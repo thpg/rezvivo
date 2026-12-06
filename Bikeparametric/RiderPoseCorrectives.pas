@@ -12,6 +12,17 @@ uses RiderShaderSharing, Classes, SysUtils, Math, fpjson, jsonparser, CastleUtil
   RiderPosePreparation;
 
 type
+  TCorrectiveComputeWeights=array of Single;
+  TCorrectiveFitState=record
+    Contact:TVector3;
+    Body:TBodyFitState;
+  end;
+  TCorrectiveSimulationState = record
+    FaceValue:TVector4;
+    AngleValues:array of Single;
+    Body:TBodySimulationState;
+  end;
+
   TRiderPoseCorrectives = class
   private
     FRig: TTripoRig;
@@ -21,6 +32,7 @@ type
     FAngleList: TSingleList;
     FWeightsSource: string;
     FWidth, FHeight: Integer;
+    FComputeControlCount:Integer;
     FReady: Boolean;
     FGpuActive, FNativeSkinActive: Boolean;
     FSkin: TSkinNode;
@@ -36,11 +48,22 @@ type
     FPrepareScratch,FPrepareInputs,FPrepareWeights:array of Single;
     FPreparedValid:Boolean;
   public
+    procedure CaptureFit(var State:TCorrectiveFitState);
+    procedure RestoreFit(const State:TCorrectiveFitState);
+    procedure CaptureSimulation(var State:TCorrectiveSimulationState);
+    procedure RestoreSimulation(const State:TCorrectiveSimulationState);
+  public
     NeededJoints: array of Boolean;
     constructor Create;
     destructor Destroy; override;
     function Load(const ModelPath: string; Scene: TCastleScene;
       Skin: TSkinNode; Rig: TTripoRig): Boolean;
+    { Same authored GLSL expressions as the normal renderer, numeric inputs only. }
+    procedure ExportComputeBodyProfile(out Data:TBodyComputeProfile);
+    function ComputeWeightsSource(out ControlCount:Integer):string;
+    function EvaluateComputeWeights(const Angles:array of TVector3;const Face:TVector4;
+      out Weights:TCorrectiveComputeWeights):Boolean;
+    property ComputeFaceShape:TVector4 read FFaceValue;
     function ShaderSource(const Prepared:Boolean=False): string;
     procedure AddPreparedUniforms(Effect:TEffectNode);
     procedure PreparePose(const Angles:TVector3List);
@@ -57,7 +80,12 @@ type
 
 implementation
 
-uses GltfCore, RiderCorrectiveData;
+uses GltfCore, RiderCorrectiveData, CharacterTextureIdentity;
+
+procedure TRiderPoseCorrectives.CaptureFit(var State:TCorrectiveFitState);
+begin State.Contact:=FContact;if FBody<>nil then FBody.CaptureFit(State.Body) end;
+procedure TRiderPoseCorrectives.RestoreFit(const State:TCorrectiveFitState);
+begin FContact:=State.Contact;FPreparedValid:=False;if FBody<>nil then FBody.RestoreFit(State.Body) end;
 
 constructor TRiderPoseCorrectives.Create;
 begin
@@ -163,6 +191,7 @@ begin
     end;
     SetLength(NeededJoints, Rig.JointCount);
     Shapes := ArrOf(Root, 'shapes'); Controls := ArrOf(Root, 'controls');
+    FComputeControlCount:=Controls.Count;
     SetLength(ControlMasks, Controls.Count);
     FreeAndNil(FPreparedExpressions);FPreparedExpressions:=TRiderPoseExpressions.Create;
     Lines := TStringList.Create;
@@ -174,6 +203,7 @@ begin
         Control := Controls.Objects[I]; Variables := ObjOf(Control, 'variables');
         Symbols.Clear;
         for K:=0 to 3 do Symbols.AddObject('uRiderFaceShape.'+'xyzw'[K+1],TObject(PtrInt(Rig.JointCount*3+K)));
+        for K:=0 to 2 do Symbols.AddObject('uRiderPsdContact.'+'xyz'[K+1],TObject(PtrInt(Rig.JointCount*3+4+K)));
         Lines.Add('  if (id == ' + IntToStr(I) + ') {');
         for K := 0 to Variables.Count - 1 do
         begin
@@ -211,7 +241,7 @@ begin
     if FPreparedExpressions<>nil then begin
       SetLength(FPrepareScratch,FPreparedExpressions.NodeCount);
       SetLength(FPrepareWeights,FPreparedExpressions.Count);
-      SetLength(FPrepareInputs,Rig.JointCount*3+4);
+      SetLength(FPrepareInputs,Rig.JointCount*3+7);
       FPreparedList.Count:=FPreparedExpressions.Count;
     end;
     Pixels := TRGBAlphaFloatImage.Create(FWidth, FHeight);
@@ -228,7 +258,9 @@ begin
       Props.FdMagnificationFilter.Value := 'NEAREST_PIXEL';
       FTexture.FdTextureProperties.Value := Props;
       FTexture.RepeatS := False; FTexture.RepeatT := False;
-      FTexture.LoadFromImage(Pixels, True, ''); Pixels := nil;
+      FTexture.LoadFromImage(Pixels, True, CharacterTextureKey('pose-rgba32f-v1',
+        FWidth, FHeight, Pixels.RawPixels, SizeUInt(FWidth)*FHeight*SizeOf(TVector4)));
+      Pixels := nil;
       for I := 0 to Shapes.Count - 1 do
       begin
         ShapeInfo := Shapes.Objects[I]; Count := ShapeInfo.Get('vertices', 0);
@@ -425,7 +457,8 @@ var J,K:Integer;Changed:Boolean;
 begin
   if(FPreparedExpressions=nil)or(FPreparedField=nil)then Exit;
   for J:=0 to Angles.Count-1 do for K:=0 to 2 do FPrepareInputs[J*3+K]:=Angles[J].Data[K];
-  for K:=0 to 3 do FPrepareInputs[Length(FPrepareInputs)-4+K]:=FFaceValue.Data[K];
+  for K:=0 to 3 do FPrepareInputs[FRig.JointCount*3+K]:=FFaceValue.Data[K];
+  for K:=0 to 2 do FPrepareInputs[FRig.JointCount*3+4+K]:=FContact.Data[K];
   FPreparedExpressions.Evaluate(FPrepareInputs,FPrepareScratch,FPrepareWeights);
   Changed:=not FPreparedValid;
   for J:=0 to High(FPrepareWeights)do begin
@@ -433,6 +466,33 @@ begin
     FPreparedList[J]:=FPrepareWeights[J];
   end;
   if Changed then begin FPreparedField.Send(FPreparedList);FPreparedValid:=True end;
+end;
+
+function TRiderPoseCorrectives.EvaluateComputeWeights(const Angles:array of TVector3;
+  const Face:TVector4;out Weights:TCorrectiveComputeWeights):Boolean;
+var Inputs,Scratch:array of Single;I,K:Integer;
+begin
+  Weights:=nil;Result:=FPreparedExpressions<>nil;
+  if not Result then Exit; { authored GLSL fallback has no scalar parser oracle }
+  if Length(Angles)<>FRig.JointCount then raise EArgumentException.Create('PSD compute angle count');
+  SetLength(Inputs,Length(Angles)*3+7);SetLength(Scratch,FPreparedExpressions.NodeCount);
+  SetLength(Weights,FPreparedExpressions.Count);
+  for I:=0 to High(Angles)do for K:=0 to 2 do Inputs[I*3+K]:=Angles[I].Data[K];
+  for K:=0 to 3 do Inputs[Length(Angles)*3+K]:=Face.Data[K];
+  for K:=0 to 2 do Inputs[Length(Angles)*3+4+K]:=FContact.Data[K];
+  FPreparedExpressions.Evaluate(Inputs,Scratch,Weights);
+end;
+
+procedure TRiderPoseCorrectives.ExportComputeBodyProfile(out Data:TBodyComputeProfile);
+begin
+  if FBody=nil then raise EInvalidOperation.Create('Corrective body compute profile missing');
+  FBody.ExportComputeProfile(Data);Data.PsdContact:=FContact;Data.PsdContactValid:=True;
+end;
+
+function TRiderPoseCorrectives.ComputeWeightsSource(out ControlCount:Integer):string;
+begin
+  ControlCount:=FComputeControlCount;Result:=FWeightsSource;
+  if not FReady then begin ControlCount:=0;Result:='float riderPsdWeight(int id){return 0.0;}' end;
 end;
 
 function TRiderPoseCorrectives.ShaderSource(const Prepared:Boolean): string;
@@ -492,4 +552,23 @@ begin
   if FBody<>nil then FBody.PrepareNativeGarment;
 end;
 
+
+procedure TRiderPoseCorrectives.CaptureSimulation(var State:TCorrectiveSimulationState);
+var I:Integer;
+begin
+  State.FaceValue:=FFaceValue;
+  SetLength(State.AngleValues,FAngleList.Count);
+  for I:=0 to FAngleList.Count-1 do State.AngleValues[I]:=FAngleList[I];
+  if FBody<>nil then FBody.CaptureSimulation(State.Body);
+end;
+
+procedure TRiderPoseCorrectives.RestoreSimulation(const State:TCorrectiveSimulationState);
+var I:Integer;
+begin
+  FFaceValue:=State.FaceValue;
+  FAngleList.Count:=Length(State.AngleValues);
+  for I:=0 to FAngleList.Count-1 do FAngleList[I]:=State.AngleValues[I];
+  FPreparedValid:=False;
+  if FBody<>nil then FBody.RestoreSimulation(State.Body);
+end;
 end.

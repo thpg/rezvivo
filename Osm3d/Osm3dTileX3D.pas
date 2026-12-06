@@ -17,7 +17,7 @@ uses
   Math,
   CastleVectors, Osm3dShadowReceiver,
   CastleImages, Osm3dManholeData, Osm3dFacadeLayout,
-  Osm3dGeoMath, Osm3dRoadSurface,
+  Osm3dGeoMath, Osm3dRoadSurface, Osm3dVehicleData,
   Osm3dGeomMesh,
   Osm3dGeoTileGrid,
   Osm3dSceneMaterials,
@@ -149,6 +149,7 @@ type
       a ground road stacked under the span. }
     IsBridge: Boolean;
     Surface: TRoadSurfaceProfile;
+    Traffic: TTrafficRoadInfo;
   end;
   TTileRoadSegArray = array of TTileRoadSeg;
 
@@ -186,6 +187,10 @@ type
     GenHash: string;        { generator / source-data hash }
     ModelInstances: TTileModelInstanceArray;
     Manholes: TManholeArray;
+    Vehicles: TTileVehicles;
+    { Runtime enrichment attempt; never serialised. Incomplete legacy roads
+      must not rebuild the surface index again at mount after worker repair. }
+    VehicleEnrichmentChecked: Boolean;
 
     { Ground-shadow state (TRANSIENT, never serialised)
  Owned/written by the single shadow worker in TTileStreamer; read by
@@ -486,7 +491,8 @@ begin
   SetLength(FTrees, 0);
   SetLength(FRoadSegs, 0);
   ModelInstances:=nil;
-  Manholes:=nil;
+  Manholes:=nil;Vehicles:=nil;
+  VehicleEnrichmentChecked:=False;
   FacadeLayouts:=nil;
   BuildingTints:=nil;
   { BUILDING_OBSTACLE }
@@ -1212,6 +1218,17 @@ begin
       for J:=0 to 2 do begin AppendNum(SB,Scale.Data[J],DEC_UV);if J<2 then SB.Append(' ');end;
       SB.Append('"/>');SB.Append(LineEnding);
     end;
+    for I:=0 to High(Model.Vehicles) do
+    with Model.Vehicles[I] do begin
+      SB.Append('<O3DVehicle model="');SB.Append(IntToStr(ModelId));
+      SB.Append('" color="');SB.Append(IntToStr(ColorId));
+      SB.Append('" seed="');SB.Append(IntToStr(Seed));
+      SB.Append('" flags="');SB.Append(IntToStr(Flags));
+      SB.Append('" source="');SB.Append(IntToStr(SourceId));SB.Append('" v="');
+      for J:=0 to 2 do begin AppendNum(SB,Position.Data[J],DEC_POS);SB.Append(' ') end;
+      AppendNum(SB,Yaw,6);SB.Append(' ');AppendNum(SB,Pitch,6);SB.Append(' ');AppendNum(SB,Roll,6);
+      SB.Append('"/>');SB.Append(LineEnding);
+    end;
     { Road centerlines — one <O3DRoad> per way id: the width once, then the
       chained polyline points in v (shared segment endpoints are not repeated).
       A way normally forms a single run within a tile; if it leaves and
@@ -1292,6 +1309,16 @@ begin
       end;
       SB.Append('/>'); SB.Append(LineEnding);
       I := J;
+    end;
+    for I:=0 to Model.RoadSegCount-1 do
+    with Model.RoadSegs[I].Traffic do if Flags<>0 then begin
+      SB.Append('<O3DTraffic index="');SB.Append(IntToStr(I));
+      SB.Append('" a="');SB.Append(IntToStr(NodeA));SB.Append('" b="');SB.Append(IntToStr(NodeB));
+      SB.Append('" flags="');SB.Append(IntToStr(Flags));SB.Append('" layer="');SB.Append(IntToStr(Layer));
+      SB.Append('" forward="');SB.Append(IntToStr(ForwardLanes));
+      SB.Append('" backward="');SB.Append(IntToStr(BackwardLanes));SB.Append('" v="');
+      AppendNum(SB,SpeedLimit,6);SB.Append(' ');AppendNum(SB,Y0,DEC_POS);SB.Append(' ');AppendNum(SB,Y1,DEC_POS);
+      SB.Append('"/>');SB.Append(LineEnding);
     end;
     { BUILDING_OBSTACLE: foundation footprints for camera/rider push-out.
       One tag per obstacle: by/my heights + ring="x z x z ...". }
@@ -1379,7 +1406,7 @@ var
   Lines:   TStringList;
   Model:   TTileModel;
   LineIdx: Integer;
-  ManholeCount, ModelInstanceCount, ObstacleCount: Integer;
+  ManholeCount, VehicleCount, ModelInstanceCount, ObstacleCount: Integer;
   L:       string;
   DocState: TDocumentState;
   SeenFormat, SeenTile, SeenGen, SeenOrigin, SeenBox: Boolean;
@@ -1700,6 +1727,44 @@ var
     Model.Manholes[N]:=R;Inc(ManholeCount);
   end;
 
+  procedure HandleVehicle(const Line:string);
+  var P:TDblArray;R:TTileVehicle;I,N:Integer;V:Int64;
+  begin
+    P:=ParseDoubleArray(GetAttr(Line,'v'));Require(Length(P)=6,'invalid vehicle placement');
+    for I:=0 to 5 do Require(not IsNan(P[I]) and not IsInfinite(P[I]) and
+      (Abs(P[I])<1e7),'non-finite vehicle placement');
+    R:=Default(TTileVehicle);R.Position:=Vector3(P[0],P[1],P[2]);
+    R.Yaw:=P[3];R.Pitch:=P[4];R.Roll:=P[5];
+    V:=StrToInt64Def(GetAttr(Line,'model'),-1);Require((V>=0)and(V<=65535),'vehicle model');R.ModelId:=V;
+    V:=StrToInt64Def(GetAttr(Line,'color'),-1);Require((V>=0)and(V<=65535),'vehicle color');R.ColorId:=V;
+    V:=StrToInt64Def(GetAttr(Line,'seed'),0);Require((V>=0)and(V<=High(LongWord)),'vehicle seed');R.Seed:=V;
+    V:=StrToInt64Def(GetAttr(Line,'flags'),0);Require((V>=0)and(V<=65535),'vehicle flags');R.Flags:=V;
+    R.SourceId:=StrToInt64Def(GetAttr(Line,'source'),0);
+    N:=VehicleCount;Require(N<100000,'too many vehicles');
+    if N=Length(Model.Vehicles)then SetLength(Model.Vehicles,Max(32,N*2));
+    Model.Vehicles[N]:=R;Inc(VehicleCount);
+  end;
+
+  procedure HandleTraffic(const Line:string);
+  var P:TDblArray;R:TTileRoadSeg;I,N:Integer;V:Int64;
+  begin
+    N:=StrToIntDef(GetAttr(Line,'index'),-1);
+    Require((N>=0)and(N<Model.RoadSegCount),'traffic road index');
+    R:=Model.RoadSegs[N];Require(R.Traffic.Flags=0,'duplicate traffic index');
+    P:=ParseDoubleArray(GetAttr(Line,'v'));Require(Length(P)=3,'traffic height/speed');
+    for I:=0 to 2 do Require(not IsNan(P[I])and not IsInfinite(P[I])and(Abs(P[I])<1e7),'traffic non-finite');
+    Require((P[0]>=0)and(P[0]<=100),'traffic speed');
+    with R.Traffic do begin
+      NodeA:=StrToInt64Def(GetAttr(Line,'a'),0);NodeB:=StrToInt64Def(GetAttr(Line,'b'),0);
+      V:=StrToInt64Def(GetAttr(Line,'flags'),-1);Require((V>=0)and(V<=TRAFFIC_ALL_FLAGS),'traffic flags');Flags:=V;
+      Layer:=StrToIntDef(GetAttr(Line,'layer'),0);Require(Abs(Int64(Layer))<=100,'traffic layer');
+      V:=StrToInt64Def(GetAttr(Line,'forward'),0);Require((V>=0)and(V<=8),'forward lanes');ForwardLanes:=V;
+      V:=StrToInt64Def(GetAttr(Line,'backward'),0);Require((V>=0)and(V<=8),'backward lanes');BackwardLanes:=V;
+      SpeedLimit:=P[0];Y0:=P[1];Y1:=P[2];
+    end;
+    Model.FRoadSegs[N]:=R;
+  end;
+
   procedure HandleModel(const Line: string);
   var P:TDblArray;R:TTileModelInstance;I,N:Integer;
   begin
@@ -1826,7 +1891,7 @@ var
 
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1339);{$ENDIF}
-  ManholeCount:=0;ModelInstanceCount:=0;ObstacleCount:=0;
+  ManholeCount:=0;ModelInstanceCount:=0;VehicleCount:=0;ObstacleCount:=0;
   { Large city tiles can exceed 200 MiB. Release text as it is consumed,
     rather than retaining the entire input alongside all decoded meshes. }
   SetLength(Raw, Stream.Size - Stream.Position);
@@ -1935,6 +2000,8 @@ begin
       else if LineIsTag(L, '<O3DManhole') then HandleManhole(L)
       else if LineIsTag(L, '<O3DTree') then
         HandleTree(L)
+      else if LineIsTag(L, '<O3DVehicle ') then HandleVehicle(L)
+      else if LineIsTag(L, '<O3DTraffic ') then HandleTraffic(L)
       else if LineIsTag(L, '<O3DModel') then
         HandleModel(L)
       else if LineIsTag(L, '<O3DRoad ') then
@@ -1959,6 +2026,7 @@ begin
 
     Require((DocState = dsDone) and (not HaveShape), 'truncated document');
     SetLength(Model.Manholes,ManholeCount);
+    SetLength(Model.Vehicles,VehicleCount);
     SetLength(Model.ModelInstances,ModelInstanceCount);
     SetLength(Model.BuildingObstacles,ObstacleCount);
     Result := Model;

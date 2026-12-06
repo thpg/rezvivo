@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "source_sha256": "e76703c0d8a5bc425ae9a04de9182b0745424cfe842f1b6b199b111b01aef473",
+  "body": "RV_BodyGeometry",
+  "wheels": [
+    {
+      "pivot": [
+        -0.7293587282314888,
+        0.3758841661412209,
+        1.7159603775024266
+      ],
+      "radius": 0.37588416614139936,
+      "steerable": true,
+      "geometry": "RV_WheelGeometry_0"
+    },
+    {
+      "pivot": [
+        0.7293595960786661,
+        0.3758841661412209,
+        1.7159603775024266
+      ],
+      "radius": 0.37588416873065655,
+      "steerable": true,
+      "geometry": "RV_WheelGeometry_1"
+    },
+    {
+      "pivot": [
+        -0.7293587282314888,
+        0.3758841661412216,
+        -1.4782752604490952
+      ],
+      "radius": 0.3758841661413993,
+      "steerable": false,
+      "geometry": "RV_WheelGeometry_2"
+    },
+    {
+      "pivot": [
+        0.7293595960786661,
+        0.3758841661412216,
+        -1.4782752604490952
+      ],
+      "radius": 0.37588416873065655,
+      "steerable": false,
+      "geometry": "RV_WheelGeometry_3"
+    }
+  ]
+}

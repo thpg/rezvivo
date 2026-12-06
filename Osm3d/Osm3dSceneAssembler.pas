@@ -18,7 +18,7 @@ uses Osm3dSceneLighting,
   Osm3dSceneMaterials,
   Math,
   Osm3dGroundComposite, Osm3dRiderShadow, Osm3dRoadMaterial, Osm3dRoadSurfaceBinding, Osm3dRoadCurbs,
-  Osm3dWind, Osm3dManholeData, Osm3dManholeRender, Osm3dRoadFurniture,
+  Osm3dWind, Osm3dManholeData, Osm3dVehicleData, Osm3dVehicleRender, Osm3dManholeRender, Osm3dRoadFurniture,
   CastleImages,
   CastleRenderOptions,
   X3DFields,
@@ -31,7 +31,7 @@ uses Osm3dSceneLighting,
   Osm3dAccessoryAtlas,
   {$IFDEF TEX_SIZE_PROFILE}Osm3dTexProfile,{$ENDIF}
   Osm3dStudioSettings,
-  Generics.Collections,
+  Generics.Collections, Osm3dStaticGeometry,
   Osm3dGeomSurface,
   Osm3dGeomRoads, Osm3dGeomBridges,
   Osm3dGeomBuildings,
@@ -109,6 +109,56 @@ type
     CompositeMesh: TGroundCompositeMesh;  { caller owns / must free }
   end;
   TTileCompositeMeshArray = array of TTileCompositeMesh;
+
+  { Immutable numeric vertex streams. Created on a worker; CreateGeometry
+    is called only on the main thread to attach fields to new X3D nodes. }
+  TPreparedGroundGeometry = class
+  private
+    FAttachAttrs:Boolean;
+    function BuildGeometry(KeepStandardUV,Consume:Boolean;
+      LogProc:TLogProc):TIndexedFaceSetNode;
+  public
+  Positions:    TStaticVec3Array;
+  Normals:      TStaticVec3Array;
+  UVs:          TStaticVec2Array;
+  CoordIdx:     TStaticIndexArray;
+  MatIdValues:  TStaticFloatArray;
+  UVValues:     TStaticFloatArray;   { interleaved: x0,y0, x1,y1, ... }
+  NormalValues: TStaticFloatArray;   { interleaved: x0,y0,z0, x1,y1,z1, ... }
+
+    constructor Create(Composite:TGroundCompositeMesh;
+      AttachMaterialIdAttribute,KeepStandardUV:Boolean;LogProc:TLogProc=nil);
+    function CreateGeometry(KeepStandardUV:Boolean;LogProc:TLogProc=nil):TIndexedFaceSetNode;
+    { The caller owns the buffers exclusively and will not reuse them. }
+    function ConsumeGeometry(KeepStandardUV:Boolean;LogProc:TLogProc=nil):TIndexedFaceSetNode;
+  end;
+
+  { Numeric ground preparation owns no X3D nodes. The tile job may build it
+    on its worker, then transfer each completed mesh to the main assembler. }
+  TPreparedCachedGroundMesh = record
+    Composite:TGroundCompositeMesh;
+    Curbs:TCurbMesh;
+    CurbStart:Integer;
+    RoadSurface:TPreparedRoadSurface;
+    Geometry:TPreparedGroundGeometry;
+    ContactIndex:TPreparedGroundIndex;
+    BridgeUnderside:TMesh;
+  end;
+  TPreparedCachedGroundTile = array of TPreparedCachedGroundMesh;
+  TPreparedCachedGround = class
+  private
+    FTiles:array of TPreparedCachedGroundTile;
+  public
+    constructor Create(const Models:TTileModelArray;const Origin:TLatLon;
+      const ScaleX:array of Double;ManualScaleLat:Double;HeightmapZoom:Integer=13);
+    destructor Destroy;override;
+    function TakeBridgeUnderside(TileIndex,MeshIndex:Integer):TMesh;
+    function Take(TileIndex,MeshIndex:Integer;out Composite:TGroundCompositeMesh;
+      var Curbs:TCurbMesh;out CurbStart:Integer):Boolean;overload;
+    function Take(TileIndex,MeshIndex:Integer;out Composite:TGroundCompositeMesh;
+      var Curbs:TCurbMesh;out CurbStart:Integer;out RoadSurface:TPreparedRoadSurface;
+      out Geometry:TPreparedGroundGeometry;out ContactIndex:TPreparedGroundIndex):Boolean;overload;
+  end;
 
   { Splits meshes into spatial 2D tile slices using triangle centroids.
     All methods are class functions (no state). }
@@ -200,7 +250,9 @@ type
       AttachShaderEffect:        Boolean;
       AttachMaterialIdAttribute: Boolean;
       LogProc: TLogProc = nil;
-      SharedEffect: TEffectNode = nil): TShapeNode;
+      SharedEffect: TEffectNode = nil;
+      PreparedGeometry:TPreparedGroundGeometry=nil;
+      ConsumePreparedGeometry:Boolean=False): TShapeNode;
   end;
 
   { TProjTri / TProjTriArray / TShadowCardKind / TShadowTreeCard(Array) now
@@ -275,6 +327,7 @@ type
   TCachedAssemblyResources = class
   private
     FBuilt:        Boolean;
+    FVehicleCatalogue: TVehicleCatalogue;
     FAtlas:        TGroundAtlas;
     { Building facade/roof atlas — built alongside the ground atlas and
       written to the same cache dir. When its PNGs are saved (DiffuseUrl
@@ -507,6 +560,7 @@ type
       tile cache the route snapper reads them back. May be empty. }
     RoadSegments:  TRoadCenterlineSegArray;
     Manholes: TManholeArray;
+    Vehicles: TTileVehicles;
     RoadFurniture: TMesh;
 
     { Ground composition (shader-merged landuse only). Composite covers all LANDUSE polygons; roads
@@ -607,6 +661,7 @@ type
     CurbVertices: TCurbMesh; { baked faces for the common ground index }
     GpuGround: TGpuGroundTile;
     Root:             TX3DRootNode;
+    UploadPreview:    TX3DRootNode;
     CenterX, CenterZ: Single;
     { Geo-tile this scene corresponds to. Valid only when the scene
       was tiled by the geo-grid (TSceneInput.Origin set); HasTileId
@@ -714,7 +769,8 @@ type
       LogProc: TLogProc = nil;
       ACache: TCachedAssemblyResources = nil;
       AWarmupOnly: Boolean = False;
-      AManualScaleLat: Double = 0.0): TAssembledScenes;
+      AManualScaleLat: Double = 0.0;
+      PreparedGround:TPreparedCachedGround = nil): TAssembledScenes;
   end;
 
 { Six-light directional rig shared by all scene-assembly paths:
@@ -734,7 +790,7 @@ function BuildPoiBatchNode(Mdl: TTileModel; AKx: Double;
 
 implementation
 
-uses Osm3dShadowSample, Osm3dStaticGeometry, Osm3dGeoTileBlock, Osm3dRtxMaterials,
+uses CastleEffectSharing, RenderComplexity, Osm3dShadowSample, Osm3dGeoTileBlock, Osm3dRtxMaterials,
   Osm3dGenerationProgress;
 
 { Off by default: per-texture load tracing (see TCachedAssemblyResources.LogTex)
@@ -1885,9 +1941,8 @@ end;
   has no path for additional vertex attributes). Reimplementing here
   keeps the helper untouched. }
 
-function BuildIndexedFaceSet(Composite: TGroundCompositeMesh;
-  AttachMaterialIdAttribute: Boolean;
-  LogProc: TLogProc): TIndexedFaceSetNode;
+constructor TPreparedGroundGeometry.Create(Composite:TGroundCompositeMesh;
+  AttachMaterialIdAttribute,KeepStandardUV:Boolean;LogProc:TLogProc);
 { Performance-critical: called once per tile by CreateShapeTiled (~500 tiles × ~17M-vertex city
   composite). So: cache TMesh.Vertices/.Indices and TGroundCompositeMesh.MaterialIds into locals
   ONCE (direct array indexing, no property-getter ref-count bump per read), do all per-vertex copies
@@ -1900,23 +1955,9 @@ var
   IRef:         TMeshIndexArray;
   MRef:         TMaterialIdArray;
 
-  Positions:    array of TVector3;
-  Normals:      array of TVector3;
-  UVs:          array of TVector2;
-  CoordIdx:     array of LongInt;
-  MatIdValues:  array of Single;
-  UVValues:     array of Single;     { interleaved: x0,y0, x1,y1, ... }
-  NormalValues: array of Single;    { interleaved: x0,y0,z0, x1,y1,z1, ... }
-
-  CoordNode:    TCoordinateNode;
-  NormalNode:   TNormalNode;
-  TexCoordNode: TTextureCoordinateNode;
-  MatIdAttr, UVAttr, NormalAttr: TFloatVertexAttributeNode;
-
   I, TriIdx, TriCount, VC: Integer;
   DoLog:        Boolean;
   DoAttrs:      Boolean;
-  KeepStandardUV: Boolean;
   PE:           ^TPoolVertex;        { pointer into EntRef — avoids per-access dynarray range check }
   UVI:          TVector2;            { this compVert's UV (lives on VtRef, not the pool) }
   Mid:          TGroundMaterialId;
@@ -1933,7 +1974,8 @@ var
   HistLine: string;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(750);{$ENDIF}
-  Result := nil;
+  inherited Create;
+  FAttachAttrs:=AttachMaterialIdAttribute;
   if (Composite = nil) or (Composite.VertexCount = 0) or
      (Composite.TriangleCount = 0) then
     Exit;
@@ -1949,7 +1991,6 @@ begin
   TriCount := Composite.TriangleCount;
   DoLog    := Assigned(LogProc);
   DoAttrs  := AttachMaterialIdAttribute;
-  KeepStandardUV := (not DoAttrs) or Osm3dStudioSettings.BuildingShadowsActive;
 
   Assert(Length(MRef) >= VC,
     'GroundComposite: materialIds size mismatch on shape build');
@@ -2092,19 +2133,49 @@ begin
     LogProc('    Per-material vertex counts:' + HistLine);
   end;
 
+end;
+
+function TPreparedGroundGeometry.CreateGeometry(KeepStandardUV:Boolean;
+  LogProc:TLogProc):TIndexedFaceSetNode;
+begin
+  Result:=BuildGeometry(KeepStandardUV,False,LogProc);
+end;
+
+function TPreparedGroundGeometry.ConsumeGeometry(KeepStandardUV:Boolean;
+  LogProc:TLogProc):TIndexedFaceSetNode;
+begin
+  Result:=BuildGeometry(KeepStandardUV,True,LogProc);
+end;
+
+function TPreparedGroundGeometry.BuildGeometry(KeepStandardUV,Consume:Boolean;
+  LogProc:TLogProc):TIndexedFaceSetNode;
+var
+  CoordNode:    TCoordinateNode;
+  NormalNode:   TNormalNode;
+  TexCoordNode: TTextureCoordinateNode;
+  MatIdAttr, UVAttr, NormalAttr: TFloatVertexAttributeNode;
+
+  DoAttrs,DoLog:Boolean;
+begin
+  Result:=nil;
+  if (Length(Positions)=0)or(Length(CoordIdx)=0)then Exit;
+  DoAttrs:=FAttachAttrs;DoLog:=Assigned(LogProc);
   { Assemble X3D nodes. Solid=True: ground is back-face culled like
  every other landuse / road shape — never viewed from below. }
   CoordNode := TCoordinateNode.Create;
-  AssignStaticField(CoordNode.FdPoint, Positions);
+  if Consume then ConsumeStaticField(CoordNode.FdPoint, Positions)
+  else AssignStaticField(CoordNode.FdPoint, Positions);
 
   NormalNode := TNormalNode.Create;
-  AssignStaticField(NormalNode.FdVector, Normals);
+  if Consume then ConsumeStaticField(NormalNode.FdVector, Normals)
+  else AssignStaticField(NormalNode.FdVector, Normals);
 
   TexCoordNode := nil;
   if KeepStandardUV then
   begin
     TexCoordNode := TTextureCoordinateNode.Create;
-    AssignStaticField(TexCoordNode.FdPoint, UVs);
+    if Consume then ConsumeStaticField(TexCoordNode.FdPoint, UVs)
+    else AssignStaticField(TexCoordNode.FdPoint, UVs);
   end;
 
   Result := TIndexedFaceSetNode.Create;
@@ -2113,7 +2184,8 @@ begin
   Result.NormalPerVertex := True;
   Result.Solid           := True;
   Result.TexCoord        := TexCoordNode;
-  AssignStaticField(Result.FdCoordIndex, CoordIdx);
+  if Consume then ConsumeStaticField(Result.FdCoordIndex, CoordIdx)
+  else AssignStaticField(Result.FdCoordIndex, CoordIdx);
 
   if DoAttrs then
   begin
@@ -2124,7 +2196,8 @@ begin
       causing the NVIDIA driver to crash on glBindAttribLocation. }
     MatIdAttr.NameField     := 'materialId';
     MatIdAttr.NumComponents := 1;
-    AssignStaticField(MatIdAttr.FdValue, MatIdValues);
+    if Consume then ConsumeStaticField(MatIdAttr.FdValue, MatIdValues)
+    else AssignStaticField(MatIdAttr.FdValue, MatIdValues);
 
     { groundUV — custom vec2 attribute. We can't rely on the standard
       castle_MultiTexCoord0 / TTextureCoordinateNode path because CGE
@@ -2134,7 +2207,8 @@ begin
     UVAttr := TFloatVertexAttributeNode.Create;
     UVAttr.NameField     := 'groundUV';
     UVAttr.NumComponents := 2;
-    AssignStaticField(UVAttr.FdValue, UVValues);
+    if Consume then ConsumeStaticField(UVAttr.FdValue, UVValues)
+    else AssignStaticField(UVAttr.FdValue, UVValues);
 
     { groundNormal — custom vec3 attribute. Same reason as groundUV: with
       TUnlitMaterial CGE does no lighting and so never uploads the geometry
@@ -2145,19 +2219,29 @@ begin
     NormalAttr := TFloatVertexAttributeNode.Create;
     NormalAttr.NameField     := 'groundNormal';
     NormalAttr.NumComponents := 3;
-    AssignStaticField(NormalAttr.FdValue, NormalValues);
+    if Consume then ConsumeStaticField(NormalAttr.FdValue, NormalValues)
+    else AssignStaticField(NormalAttr.FdValue, NormalValues);
 
     Result.SetAttrib([MatIdAttr, UVAttr, NormalAttr]);
     if DoLog then
       LogProc(Format('    materialId + groundUV + groundNormal attribs attached ' +
                      '(%d matId, %d UV-floats, %d normal-floats)',
-                     [Length(MatIdValues), Length(UVValues), Length(NormalValues)]));
+                     [MatIdAttr.FdValue.Count, UVAttr.FdValue.Count, NormalAttr.FdValue.Count]));
   end
   else
   begin
     if DoLog then
       LogProc('    materialId TFloatVertexAttributeNode SKIPPED — geometry built without it');
   end;
+end;
+
+function BuildIndexedFaceSet(Composite:TGroundCompositeMesh;
+  AttachMaterialIdAttribute:Boolean;LogProc:TLogProc):TIndexedFaceSetNode;
+var Prepared:TPreparedGroundGeometry;KeepUV:Boolean;
+begin
+  KeepUV:=(not AttachMaterialIdAttribute)or BuildingShadowsActive;
+  Prepared:=TPreparedGroundGeometry.Create(Composite,AttachMaterialIdAttribute,KeepUV,LogProc);
+  try Result:=Prepared.ConsumeGeometry(KeepUV,LogProc) finally Prepared.Free end;
 end;
 
 { Build per-material LUT uniforms: uv scales, fallback colours, roughness
@@ -2222,6 +2306,7 @@ begin
  more (was 0.45). exposure: pre-Reinhard gain — lower =>
  less highlight wash so relief stops clipping (was 2.0). }
   Effect.AddCustomField(TSFFloat.Create(Effect, True, 'u_ground_normal_strength', 2.0));
+  AttachRenderComplexity(Effect,rdWorld);
   Effect.AddCustomField(TSFFloat.Create(Effect, True, 'u_ground_spec_boost',      1.0));
   Effect.AddCustomField(TSFFloat.Create(Effect, True, 'u_ground_ambient',         0.18));
   AttachSceneLighting(Effect,True,True);
@@ -3259,6 +3344,7 @@ begin
   LodGroundRefYField := TSFFloat.Create(Result, True, 'u_lod_ground_ref_y',
                                         GlobalLODConfig.GroundReferenceY);
   Result.AddCustomField(LodGroundRefYField);
+  ShareEffectProgram(Result);
 end;
 
 { Per-chunk shadow-mask overlay effect. Layered as a SECOND effect on a
@@ -3301,6 +3387,7 @@ begin
   Result.SetParts([EffVert, EffFrag]);
   AttachShadowMaskUniforms(Result, MaskImg, MaskImgTree, OriginV, SizeV, ALogRes,
     nil, ATex, AField, ATexTree);
+  ShareEffectProgram(Result);
 end;
 
 class function TGroundCompositeShape.CreateShapeTiled(
@@ -3317,7 +3404,9 @@ class function TGroundCompositeShape.CreateShapeTiled(
   AttachShaderEffect:        Boolean;
   AttachMaterialIdAttribute: Boolean;
   LogProc: TLogProc;
-  SharedEffect: TEffectNode): TShapeNode;
+  SharedEffect: TEffectNode;
+  PreparedGeometry:TPreparedGroundGeometry;
+  ConsumePreparedGeometry:Boolean): TShapeNode;
 var
   Geo:          TIndexedFaceSetNode;
   Effect:       TEffectNode;
@@ -3331,7 +3420,14 @@ begin
   if Atlas = nil then
     raise EInvalidOperation.Create('TGroundCompositeShape.CreateShapeTiled: Atlas is nil');
 
-  Geo := BuildIndexedFaceSet(Composite, AttachMaterialIdAttribute, LogProc);
+  if PreparedGeometry<>nil then begin
+    if ConsumePreparedGeometry then
+      Geo:=PreparedGeometry.ConsumeGeometry((not AttachMaterialIdAttribute)or BuildingShadowsActive,LogProc)
+    else
+      Geo:=PreparedGeometry.CreateGeometry((not AttachMaterialIdAttribute)or BuildingShadowsActive,LogProc);
+  end
+  else
+    Geo := BuildIndexedFaceSet(Composite, AttachMaterialIdAttribute, LogProc);
   if Geo = nil then Exit;
 
   { Keep one immutable ground VBO and the original contact triangle IDs,
@@ -3340,6 +3436,7 @@ begin
     surface displacement; no terrain/detail is simplified or removed. }
   Geo.MetadataBoolean['castle.staticIndexRangeCulling'] := True;
   Geo.MetadataBoolean['castle.spatialIndexStream'] := True;
+  Geo.MetadataBoolean['castle.staticGroundBulkAttributes'] := True;
   Geo.MetadataDouble['castle.staticIndexRangePadding'] := 4.0;
 
   App := TAppearanceNode.Create;
@@ -3504,6 +3601,7 @@ begin
     actual destruction.  X3D handles this internally. }
   for I := 0 to High(Tiles) do begin
     FreeAndNil(Tiles[I].GpuGround);FreeAndNil(Tiles[I].Soundscape);
+    FreeAndNil(Tiles[I].UploadPreview);
   end;
   for I := 0 to High(Tiles) do
     if Tiles[I].Root <> nil then
@@ -3923,6 +4021,32 @@ var
     finally Counts.Free end;
   end;
 
+  procedure DistributeVehicles;
+  var I,N:Integer; T:TGeoTileId; M:TTileModel;
+    Owners:TTileModelArray;
+    Counts:specialize TDictionary<TTileModel,Integer>;
+  begin
+    SetLength(Owners,Length(Input.Vehicles));
+    Counts:=specialize TDictionary<TTileModel,Integer>.Create;
+    try
+    for I:=0 to High(Input.Vehicles) do begin
+      T:=Grid.TileAt(Proj.Unproject(Input.Vehicles[I].Position.X,Input.Vehicles[I].Position.Z));
+      if not KeepGeoCell(T.TX,T.TY) then Continue;
+      M:=ModelFor(T);Owners[I]:=M;
+      if not Counts.TryGetValue(M,N) then N:=0;
+      Counts.AddOrSetValue(M,N+1);
+    end;
+    for M in Counts.Keys do begin SetLength(M.Vehicles,Counts[M]); end;
+    Counts.Clear;
+    for I:=0 to High(Input.Vehicles) do begin
+      M:=Owners[I];if M=nil then Continue;
+      if not Counts.TryGetValue(M,N) then N:=0;
+      M.Vehicles[N]:=Input.Vehicles[I];
+      Counts.AddOrSetValue(M,N+1);
+    end;
+    finally Counts.Free end;
+  end;
+
   { File road centerline segments into their geo-tile(s). A segment is
     placed in the tile of each endpoint and, when those differ, of the
     midpoint too — so a segment straddling a boundary lands whole in
@@ -3956,6 +4080,7 @@ var
       { BRIDGE_SNAP: keep deck flag through tile cache for the route snapper. }
       Seg.IsBridge := Input.RoadSegments[I].IsBridge;
       Seg.Surface := Input.RoadSegments[I].Surface;
+      Seg.Traffic := Input.RoadSegments[I].Traffic;
 
       T0 := Grid.TileAt(Proj.Unproject(Seg.X0, Seg.Z0));
       T1 := Grid.TileAt(Proj.Unproject(Seg.X1, Seg.Z1));
@@ -4126,6 +4251,10 @@ var
       M.SetTree(K, TRec);
     end;
 
+    for K:=0 to High(M.Vehicles) do begin
+      M.Vehicles[K].Position.X:=M.Vehicles[K].Position.X-Delta.X;
+      M.Vehicles[K].Position.Z:=M.Vehicles[K].Position.Z-Delta.Z;
+    end;
     for K:=0 to High(M.Manholes) do begin
       M.Manholes[K].Position.X:=M.Manholes[K].Position.X-Delta.X;
       M.Manholes[K].Position.Z:=M.Manholes[K].Position.Z-Delta.Z;
@@ -4204,6 +4333,7 @@ begin
     DistributeTrees;
     GenerationProgress('Splitting tiles', 7, 12);
     DistributeManholes;
+    DistributeVehicles;
     GenerationProgress('Splitting tiles', 8, 12);
     DistributePlain(Input.RoadFurniture, smkRoadFurniture, True, 'road_furniture');
     GenerationProgress('Splitting tiles', 9, 12);
@@ -4304,6 +4434,7 @@ begin
   FreeAndNil(FFenceAtlas);
   FreeAndNil(FPlateAtlas);
   FreeAndNil(FAccessoryAtlas);
+  ReleaseVehicleCatalogue(FVehicleCatalogue);
   DoneCriticalSection(FShadowLock);
   inherited Destroy;
 end;
@@ -5177,13 +5308,179 @@ begin
     Result := WorldScaleLatBand(AOriginLat);
 end;
 
+function RebuildCachedGroundComposite(const Rec: TTileMeshRec;
+  const Delta: TVector3; AKx: Double): TGroundCompositeMesh;
+var
+  Verts: TMeshVertexArray;
+  Idxs:  TMeshIndexArray;
+  V, Tri: Integer;
+  Vtx:   TMeshVertex;
+  MatId: TGroundMaterialId;
+  PI:    Integer;       { post-weld pool translate }
+  PP:    TVector3;
+begin
+  {$IFDEF IAM_LIVE}IamLiveTrack(807);{$ENDIF}
+  Result := TGroundCompositeMesh.Create('cached_composite');
+  Verts := Rec.Mesh.Vertices;
+  Idxs  := Rec.Mesh.Indices;
+  Result.ReserveForSlice(Length(Verts), Rec.Mesh.TriangleCount);
+  { Weld at the cached TILE-LOCAL coordinates. Cached composite vertices are
+    tile-centre-relative (a few hundred metres at most). Delta is the tile
+    centre in the SESSION-origin frame — hundreds of km out when the camera
+    is far from where the session started. Adding Delta BEFORE the pool weld
+    (AppendVertex -> FPool.Add, 1 mm tolerance) would snap distinct verts
+    onto the same ~3 cm single-precision grid step out there and collapse
+    finely-tessellated triangles into zero area: the "sky-hole" gaps. So
+    append unshifted (weld where coords are small), then translate the
+    welded pool by Delta below. }
+  for V := 0 to High(Verts) do
+  begin
+    Vtx := Verts[V];
+    if Length(Rec.MatIds) = Length(Verts) then
+      MatId := Rec.MatIds[V]
+    else
+      MatId := 0;
+    Result.AppendVertex(Vtx, MatId);
+  end;
+  for Tri := 0 to Rec.Mesh.TriangleCount - 1 do
+    Result.AppendTriangle(
+      Integer(Idxs[Tri*3]), Integer(Idxs[Tri*3+1]), Integer(Idxs[Tri*3+2]));
+  Result.TrimArrays;
+  { Now shift the (already welded, topology-final) shared vertices into the
+    session-origin frame. Post-weld, so the weld never saw the large coords;
+    render callers use zero Delta and keep the GPU geometry tile-local. }
+  for PI := 0 to Result.Pool.Count - 1 do
+  begin
+    PP := Result.Pool.PositionOf(PI);
+    PP.X := PP.X * AKx + Delta.X;   { восток: метрика тайла → метрика кадра }
+    PP.Z := PP.Z + Delta.Z;
+    Result.Pool.SetPosition(PI, PP);
+  end;
+end;
+
+function BuildCachedBridgeUnderside(Composite:TGroundCompositeMesh;
+  Model:TTileModel;const Offset:TVector3):TMesh;
+var Ways:array of Int64;I,N:Integer;
+begin
+  N:=0;
+  SetLength(Ways,Model.RoadSegCount);
+  for I:=0 to Model.RoadSegCount-1 do
+    if Model.RoadSegs[I].IsBridge then
+    begin
+      Ways[N]:=Model.RoadSegs[I].WayId;
+      Inc(N);
+    end;
+  SetLength(Ways,N);
+  Result:=TBridgeBuilder.BuildUnderside(Composite,Ways,Offset);
+end;
+
+constructor TPreparedCachedGround.Create(const Models:TTileModelArray;
+  const Origin:TLatLon;const ScaleX:array of Double;ManualScaleLat:Double;HeightmapZoom:Integer);
+var T,M:Integer;Proj:TLocalProjection;Rec:TTileMeshRec;
+    Grid:TGeoTileGrid;TileOrigin:TVector3;
+begin
+  inherited Create;
+  if Length(ScaleX)<>Length(Models)then
+    raise EArgumentException.Create('Ground preparation scale count mismatch');
+  SetLength(FTiles,Length(Models));
+  Proj:=TLocalProjection.Create(Origin,FrameScaleLat(ManualScaleLat,Origin.Lat));
+  Grid:=nil;
+  try
+    Grid:=TGeoTileGrid.Create(HeightmapZoom,GEO_TILE_EDGE_PX,FrameScaleLat(ManualScaleLat,Origin.Lat));
+    for T:=0 to High(Models)do if Models[T]<>nil then begin
+      TileOrigin:=Proj.Project(Grid.TileCenter(Models[T].TileId));
+      SetLength(FTiles[T],Models[T].MeshCount);
+      for M:=0 to Models[T].MeshCount-1 do begin
+        Rec:=Models[T].Meshes[M];
+        if(Rec.Mesh=nil)or(Rec.Mesh.TriangleCount=0)then Continue;
+        if Length(Rec.MatIds)<>Rec.Mesh.VertexCount then Continue;
+        FTiles[T][M].Composite:=RebuildCachedGroundComposite(Rec,Vector3(0,0,0),ScaleX[T]);
+        FTiles[T][M].CurbStart:=FTiles[T][M].Composite.TriangleCount;
+        AppendUrbanRoadCurbs(FTiles[T][M].Composite,Models[T],Vector3(0,0,0),ScaleX[T],
+          FTiles[T][M].Curbs,-Models[T].Origin.Lon*Proj.MetersPerDegreeLon,
+          Models[T].Origin.Lat*Proj.MetersPerDegreeLat);
+        { Store both UV forms; the main thread decides which fields its current
+          graphics mode needs, without reading mutable render settings here. }
+        FTiles[T][M].Geometry:=TPreparedGroundGeometry.Create(FTiles[T][M].Composite,True,True);
+        FTiles[T][M].ContactIndex:=TPreparedGroundIndex.Create(
+          FTiles[T][M].Geometry.Positions,FTiles[T][M].Geometry.CoordIdx,FTiles[T][M].CurbStart);
+        FTiles[T][M].RoadSurface:=PrepareRoadSurface(FTiles[T][M].Composite,
+           Models[T],TileOrigin,TileOrigin,ScaleX[T]);
+         FTiles[T][M].BridgeUnderside:=BuildCachedBridgeUnderside(
+           FTiles[T][M].Composite,Models[T],TileOrigin);
+      end;
+    end;
+  finally Grid.Free;Proj.Free end;
+end;
+
+destructor TPreparedCachedGround.Destroy;
+var T,M:Integer;
+begin
+  for T:=0 to High(FTiles)do for M:=0 to High(FTiles[T])do begin
+    FTiles[T][M].Composite.Free;
+    FTiles[T][M].RoadSurface.Free;
+    FTiles[T][M].Geometry.Free;
+    FTiles[T][M].ContactIndex.Free;
+    FTiles[T][M].BridgeUnderside.Free;
+  end;
+  inherited;
+end;
+
+function TPreparedCachedGround.TakeBridgeUnderside(TileIndex,MeshIndex:Integer):TMesh;
+begin
+  Result:=FTiles[TileIndex][MeshIndex].BridgeUnderside;
+  FTiles[TileIndex][MeshIndex].BridgeUnderside:=nil;
+end;
+
+function TPreparedCachedGround.Take(TileIndex,MeshIndex:Integer;
+  out Composite:TGroundCompositeMesh;var Curbs:TCurbMesh;out CurbStart:Integer):Boolean;
+var Road:TPreparedRoadSurface;Geo:TPreparedGroundGeometry;Contact:TPreparedGroundIndex;
+begin
+  Result:=Take(TileIndex,MeshIndex,Composite,Curbs,CurbStart,Road,Geo,Contact);
+  Road.Free;Geo.Free;Contact.Free;
+end;
+
+function TPreparedCachedGround.Take(TileIndex,MeshIndex:Integer;
+  out Composite:TGroundCompositeMesh;var Curbs:TCurbMesh;out CurbStart:Integer;
+  out RoadSurface:TPreparedRoadSurface;out Geometry:TPreparedGroundGeometry;
+  out ContactIndex:TPreparedGroundIndex):Boolean;
+var BaseV,BaseI,I,N:Integer;
+begin
+  Composite:=nil;CurbStart:=0;RoadSurface:=nil;Geometry:=nil;ContactIndex:=nil;
+  Result:=(TileIndex>=0)and(TileIndex<Length(FTiles));
+  if Result then Result:=(MeshIndex>=0)and(MeshIndex<Length(FTiles[TileIndex]));
+  if not Result then Exit;
+  Result:=FTiles[TileIndex][MeshIndex].Composite<>nil;
+  if not Result then Exit;
+  Composite:=FTiles[TileIndex][MeshIndex].Composite;
+  CurbStart:=FTiles[TileIndex][MeshIndex].CurbStart;
+  BaseV:=Length(Curbs.Positions);BaseI:=Length(Curbs.Indices);
+  N:=Length(FTiles[TileIndex][MeshIndex].Curbs.Positions);
+  SetLength(Curbs.Positions,BaseV+N);
+  if N>0 then Move(FTiles[TileIndex][MeshIndex].Curbs.Positions[0],
+    Curbs.Positions[BaseV],N*SizeOf(TVector3));
+  N:=Length(FTiles[TileIndex][MeshIndex].Curbs.Indices);
+  SetLength(Curbs.Indices,BaseI+N);
+  for I:=0 to N-1 do
+    Curbs.Indices[BaseI+I]:=FTiles[TileIndex][MeshIndex].Curbs.Indices[I]+BaseV;
+  FTiles[TileIndex][MeshIndex].Composite:=nil;
+  FTiles[TileIndex][MeshIndex].Curbs:=Default(TCurbMesh);
+  RoadSurface:=FTiles[TileIndex][MeshIndex].RoadSurface;
+  Geometry:=FTiles[TileIndex][MeshIndex].Geometry;
+  ContactIndex:=FTiles[TileIndex][MeshIndex].ContactIndex;
+  FTiles[TileIndex][MeshIndex].RoadSurface:=nil;
+  FTiles[TileIndex][MeshIndex].Geometry:=nil;
+  FTiles[TileIndex][MeshIndex].ContactIndex:=nil;
+end;
+
 class function TSceneAssembler.AssembleCachedTiles(
   const Models: TTileModelArray; const AOrigin: TLatLon;
   AHeightmapZoom: Integer;
   const ASunDir: TVector3; out ATrees: TTileTreeRecArray;
   const APreviews: array of TTilePreviewData;
   LogProc: TLogProc; ACache: TCachedAssemblyResources;
-  AWarmupOnly: Boolean; AManualScaleLat: Double): TAssembledScenes;
+  AWarmupOnly: Boolean; AManualScaleLat: Double;
+  PreparedGround:TPreparedCachedGround): TAssembledScenes;
 var
   Proj:  TLocalProjection;
   Grid:  TGeoTileGrid;
@@ -5728,56 +6025,6 @@ var
   { Rebuild a per-tile TGroundCompositeMesh from a cached mesh record's
     geometry + matId stream, shifting vertices from the tile's
     conventional frame into this chunk's local frame (Delta). }
-  function RebuildComposite(const Rec: TTileMeshRec;
-    const Delta: TVector3; AKx: Double): TGroundCompositeMesh;
-  var
-    Verts: TMeshVertexArray;
-    Idxs:  TMeshIndexArray;
-    V, Tri: Integer;
-    Vtx:   TMeshVertex;
-    MatId: TGroundMaterialId;
-    PI:    Integer;       { post-weld pool translate }
-    PP:    TVector3;
-  begin
-    {$IFDEF IAM_LIVE}IamLiveTrack(807);{$ENDIF}
-    Result := TGroundCompositeMesh.Create('cached_composite');
-    Verts := Rec.Mesh.Vertices;
-    Idxs  := Rec.Mesh.Indices;
-    Result.ReserveForSlice(Length(Verts), Rec.Mesh.TriangleCount);
-    { Weld at the cached TILE-LOCAL coordinates. Cached composite vertices are
-      tile-centre-relative (a few hundred metres at most). Delta is the tile
-      centre in the SESSION-origin frame — hundreds of km out when the camera
-      is far from where the session started. Adding Delta BEFORE the pool weld
-      (AppendVertex -> FPool.Add, 1 mm tolerance) would snap distinct verts
-      onto the same ~3 cm single-precision grid step out there and collapse
-      finely-tessellated triangles into zero area: the "sky-hole" gaps. So
-      append unshifted (weld where coords are small), then translate the
-      welded pool by Delta below. }
-    for V := 0 to High(Verts) do
-    begin
-      Vtx := Verts[V];
-      if Length(Rec.MatIds) = Length(Verts) then
-        MatId := Rec.MatIds[V]
-      else
-        MatId := 0;
-      Result.AppendVertex(Vtx, MatId);
-    end;
-    for Tri := 0 to Rec.Mesh.TriangleCount - 1 do
-      Result.AppendTriangle(
-        Integer(Idxs[Tri*3]), Integer(Idxs[Tri*3+1]), Integer(Idxs[Tri*3+2]));
-    Result.TrimArrays;
-    { Now shift the (already welded, topology-final) shared vertices into the
-      session-origin frame. Post-weld, so the weld never saw the large coords;
-      render callers use zero Delta and keep the GPU geometry tile-local. }
-    for PI := 0 to Result.Pool.Count - 1 do
-    begin
-      PP := Result.Pool.PositionOf(PI);
-      PP.X := PP.X * AKx + Delta.X;   { восток: метрика тайла → метрика кадра }
-      PP.Z := PP.Z + Delta.Z;
-      Result.Pool.SetPosition(PI, PP);
-    end;
-  end;
-
   { Copy a cached plain mesh, shifting vertices by Delta into chunk
     space. Returns a new TMesh the caller owns. }
   function ShiftedMeshCopy(Src: TMesh; const Delta: TVector3;
@@ -5807,15 +6054,20 @@ var
   end;
 
   { Assemble one cached tile into its TX3DRootNode. }
-  function BuildTileRoot(Mdl: TTileModel; const Delta: TVector3;
-    APrev: TTilePreviewData; AKx: Double; var CurbVertices:TCurbMesh; var GpuGround:TGpuGroundTile): TX3DRootNode;
+  function BuildTileRoot(ModelIndex:Integer;Mdl: TTileModel; const Delta: TVector3;
+    APrev: TTilePreviewData; AKx: Double; var CurbVertices:TCurbMesh; var GpuGround:TGpuGroundTile;
+    out UploadPreview: TX3DRootNode): TX3DRootNode;
   var
-    Mi,BridgeI,BridgeN,CurbStart:Integer;
-    BridgeWays:array of Int64;
+    Mi,CurbStart:Integer;
+    HasPreparedGround:Boolean;
     Underside:TMesh;
     Rec:  TTileMeshRec;
     Comp: TGroundCompositeMesh;
+    PreparedRoad:TPreparedRoadSurface;
+    PreparedGeometry:TPreparedGroundGeometry;
+    PreparedContact:TPreparedGroundIndex;
     CompShape, BShape: TShapeNode;
+    UploadPreviewPlacement: TTransformNode;
     PlainCopy: TMesh;
     Pal:  Integer;
     LKIdx: Integer;
@@ -5884,6 +6136,7 @@ var
   begin
     RoofPhaseX:=Frac(-Mdl.Origin.Lon*Proj.MetersPerDegreeLon/4.0);
     RoofPhaseZ:=Frac(Mdl.Origin.Lat*Proj.MetersPerDegreeLat/4.0);
+    UploadPreview := nil;
     LodGround := nil;
     SetLength(LodBld, 64);  LodBldN := 0;
     BldDetailCollision := nil;
@@ -5974,33 +6227,51 @@ var
       if Length(Rec.MatIds) = Rec.Mesh.VertexCount then
       begin
         { Ground composite slice. }
-        Comp := RebuildComposite(Rec, Vector3(0,0,0), AKx);
+        Comp:=nil;PreparedRoad:=nil;PreparedGeometry:=nil;PreparedContact:=nil;
+        HasPreparedGround:=(PreparedGround<>nil) and
+          PreparedGround.Take(ModelIndex,Mi,Comp,CurbVertices,CurbStart,
+            PreparedRoad,PreparedGeometry,PreparedContact);
+        if Comp=nil then begin
+          Comp:=RebuildCachedGroundComposite(Rec,Vector3(0,0,0),AKx);
+          try
+            CurbStart:=Comp.TriangleCount;
+            AppendUrbanRoadCurbs(Comp,Mdl,Vector3(0,0,0),AKx,CurbVertices,
+              -Mdl.Origin.Lon*Proj.MetersPerDegreeLon,Mdl.Origin.Lat*Proj.MetersPerDegreeLat);
+          except Comp.Free;raise end;
+        end;
         try
-          CurbStart:=Comp.TriangleCount;
-          AppendUrbanRoadCurbs(Comp, Mdl, Vector3(0,0,0), AKx, CurbVertices,
-            -Mdl.Origin.Lon*Proj.MetersPerDegreeLon, Mdl.Origin.Lat*Proj.MetersPerDegreeLat);
           CompShape := TGroundCompositeShape.CreateShapeTiled(
             Comp, Atlas, -ASunDir, nil,
             SharedAtlasTex, SharedAtlasNormTex, SharedAtlasMaskTex, SharedRoadHaloTex,
             GROUND_COMPOSITE_VS, GROUND_COMPOSITE_FS,
-            True, True, nil, SharedGroundEffect);
+            True, True, nil, SharedGroundEffect,PreparedGeometry,True);
+          {$ifndef OpenGLES}
+          if (CompShape<>nil) and (Comp.VertexCount>=262144) and
+             (APrev<>nil) and (APrev.Grid>=2) and
+             (Length(APrev.Heights)=APrev.Grid*APrev.Grid) then
+          begin
+            { Use the already-prepared material from the lower terrain LODs.
+              A loading/morph scene can require other native shader variants. }
+            CompShape.Geometry.MetadataBoolean['castle.stagedGroundUpload']:=True;
+            if UploadPreview=nil then
+            begin
+              UploadPreview:=TX3DRootNode.Create;
+              UploadPreviewPlacement:=TTransformNode.Create;
+              UploadPreviewPlacement.Translation:=Vector3(Delta.X,0,Delta.Z);
+              UploadPreviewPlacement.Scale:=Vector3(AKx,1,1);
+              UploadPreviewPlacement.AddChildren(PreviewGroup(APrev,1,True));
+              UploadPreview.AddChildren(UploadPreviewPlacement);
+            end;
+          end;
+          {$endif}
           if (GpuGroundMode<>ggCpu) or RenderBuildingsActive or (Mdl.TreeCount>0) then begin
             if GpuGround=nil then GpuGround:=TGpuGroundTile.Create;
-            GpuGround.Add(CompShape.Geometry as TIndexedFaceSetNode,CurbStart);
+            GpuGround.Add(CompShape.Geometry as TIndexedFaceSetNode,CurbStart,PreparedContact);
           end;
-          { X3D has copied the local geometry. Only worker-side page priorities
-            and bridge builders below still need a session-space mesh. }
-          for ShiftI:=0 to Comp.Pool.Count-1 do
-          begin
-            ShiftP:=Comp.Pool.PositionOf(ShiftI);
-            Comp.Pool.SetPosition(ShiftI,ShiftP+Delta);
-          end;
-          SetLength(BridgeWays,Mdl.RoadSegCount); BridgeN:=0;
-          for BridgeI:=0 to Mdl.RoadSegCount-1 do
-            if Mdl.RoadSegs[BridgeI].IsBridge then
-            begin BridgeWays[BridgeN]:=Mdl.RoadSegs[BridgeI].WayId; Inc(BridgeN) end;
-          SetLength(BridgeWays,BridgeN);
-          Underside:=TBridgeBuilder.BuildUnderside(Comp,BridgeWays);
+          if HasPreparedGround then
+            Underside:=PreparedGround.TakeBridgeUnderside(ModelIndex,Mi)
+          else
+            Underside:=BuildCachedBridgeUnderside(Comp,Mdl,Delta);
           try
             if Underside<>nil then
               if UseBldComp then
@@ -6014,7 +6285,17 @@ var
 
           if CompShape <> nil then
           begin
-            AttachRoadSurface(CompShape.Geometry as TIndexedFaceSetNode, Comp, Mdl, Delta, AKx);
+            if PreparedRoad<>nil then
+              PreparedRoad.Attach(CompShape.Geometry as TIndexedFaceSetNode)
+             else
+             begin
+               for ShiftI:=0 to Comp.Pool.Count-1 do
+               begin
+                 ShiftP:=Comp.Pool.PositionOf(ShiftI);
+                 Comp.Pool.SetPosition(ShiftI,ShiftP+Delta);
+               end;
+               AttachRoadSurface(CompShape.Geometry as TIndexedFaceSetNode, Comp, Mdl, Delta, AKx);
+             end;
             if WaterShadersActive then
               AttachWaterScale(CompShape, Rec, Comp.VertexCount,
                 -Mdl.Origin.Lon*Proj.MetersPerDegreeLon,
@@ -6054,6 +6335,7 @@ var
             end;
             GroundOriginEffect.AddCustomField(TMFVec4f.Create(GroundOriginEffect,True,
               'gc_ground_grid_origin',GroundGridOrigins));
+            ShareEffectProgram(GroundOriginEffect);
             (CompShape.Appearance as TAppearanceNode).FdEffects.Add(GroundOriginEffect);
             CompactTileGeometry(CompShape);
             GroundPlacement:=TTransformNode.Create;
@@ -6063,6 +6345,7 @@ var
             Inc(TotComposite);
           end;
         finally
+          PreparedRoad.Free;PreparedGeometry.Free;PreparedContact.Free;
           Comp.Free;
         end;
       end
@@ -6333,6 +6616,19 @@ var
       end;
     end;
 
+    if RenderPOIActive and(Length(Mdl.Vehicles)>0)then begin
+      if ACache<>nil then begin
+        EnterCriticalSection(ACache.FShadowLock);
+        try
+          if ACache.FVehicleCatalogue=nil then ACache.FVehicleCatalogue:=AcquireVehicleCatalogue;
+        finally LeaveCriticalSection(ACache.FShadowLock) end;
+      end;
+      PoiBatch:=BuildVehicleBatch(Mdl.Vehicles,AKx);
+      if PoiBatch<>nil then begin
+        PoiXform:=TTransformNode.Create;PoiXform.Translation:=Delta;
+        PoiXform.AddChildren(PoiBatch);Result.AddChildren(PoiXform);
+      end;
+    end;
     if (RenderRoadsActive or RenderLanduseActive) and (Length(Mdl.Manholes)>0) then begin
       PoiBatch:=BuildManholeNode(Mdl.Manholes,AKx);
       if PoiBatch<>nil then begin
@@ -6840,7 +7136,9 @@ begin
 
       PrevT := nil;
       if T <= High(APreviews) then PrevT := APreviews[T];
-      Result.Tiles[TileCount].Root:=BuildTileRoot(Models[T],TileCtr,PrevT,Kx,Result.Tiles[TileCount].CurbVertices,Result.Tiles[TileCount].GpuGround);
+      Result.Tiles[TileCount].Root:=BuildTileRoot(T,Models[T],TileCtr,PrevT,Kx,
+        Result.Tiles[TileCount].CurbVertices,Result.Tiles[TileCount].GpuGround,
+        Result.Tiles[TileCount].UploadPreview);
 
       { Vegetation was generated on the DEM lattice before final road grading
         and terrain decimation. Anchor it to the displayed mesh, including old

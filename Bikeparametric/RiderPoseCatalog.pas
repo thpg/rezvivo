@@ -12,11 +12,32 @@ const
   BuiltinRiderPoseCount = 20;
 
 function BuiltinRiderPose(Index: Integer): TRiderPose;
+{ Convert a catalogue pose once. Saved/live poses already include this fit and
+  must be restored directly, without applying the family conversion again. }
+function RiderPoseForBicycle(const Template:TRiderPose;const Preset:string):TRiderPose;
 procedure LoadBuiltinRiderPoses(List: TRiderPoseList);
 
 implementation
 
-uses SysUtils, Math, CastleVectors, RiderHandGrip;
+uses SysUtils, Math, CastleVectors, RiderHandGrip, BikeFamilies;
+
+function RiderPoseForBicycle(const Template:TRiderPose;const Preset:string):TRiderPose;
+var BaseLean,Variation,CurveScale:Single;I:Integer;
+begin
+  Result:=Template;
+  if Template.Special or Template.Grounded or (Template.Motion.Standing>0.1) or
+    not Template.SpineManual then Exit;
+  if SameText(Preset,'city')then begin
+    BaseLean:=-22;Variation:=0.35;CurveScale:=0.45;
+  end else if IsMountainBikePreset(Preset)then begin
+    BaseLean:=-45;Variation:=0.75;CurveScale:=0.8;
+  end else Exit;
+  { Keep each seated activity's change in inclination, but around the posture
+    of this cockpit. Road, special events and grounded poses stay authored. }
+  Result.SpineAngles[0]:=BaseLean+(Template.SpineAngles[0]+54)*Variation;
+  for I:=1 to 4 do Result.SpineAngles[I]:=Template.SpineAngles[I]*CurveScale;
+  Result.ShoulderRoundDeg:=Template.ShoulderRoundDeg*CurveScale;
+end;
 
 function BuiltinRiderPose(Index: Integer): TRiderPose;
 var CurveTransfer: Single;

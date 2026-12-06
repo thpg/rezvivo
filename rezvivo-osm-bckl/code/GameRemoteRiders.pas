@@ -159,6 +159,7 @@ type
 
     function GetProfilingData: TRelayProfilingData;
     function BikeAtIndex(Index: Integer): TBikeInstance;
+    function AgentAtIndex(Index: Integer): TPhysicalAgent;
     function CountRemoteShapes: Integer;
     function HudRider(Id:Integer;out Bike:TBikeInstance;out Position:TVector3;out Ftp:Single):Boolean;
     procedure GetRemoteRiderShapeInfo(out Lines: string);
@@ -188,11 +189,17 @@ type
     property LaneManager: TLaneManager read FLaneManager;
   end;
 
+{ Pure local construction after SanitizeRemoteBikeConfig. No connection,
+  account lookup or relay publication. Shared by the receive queue and the
+  renderer's existing offline verification. }
+function BuildRemoteBike(const SafeJson:string;Owner:TComponent):TBikeInstance;
+
 implementation
 
 
 uses
-  BikeJSON, fpjson, jsonparser, GameUserData, GameMath, DebugLog, GameRiderTraffic, GameRemoteBikeConfig, GameRiderWardrobe, AppSettings, RiderTripo, RiderHair, RiderHeadAppearance;
+  CharacterArchetypes, CharacterResourceIdentity, BikeJSON, fpjson, jsonparser, GameUserData, GameMath, DebugLog, GameRiderTraffic, GameRemoteBikeConfig, GameRiderWardrobe, AppSettings, RiderTripo, RiderHair, RiderHeadAppearance,
+  BikeGeometryLib, BikeFamilies, BikePaintSchemes, CastleShaderPreparation;
 
 const
   GuestSyncInterval = 5.0;
@@ -233,6 +240,13 @@ begin
   Result := nil;
   if (Index < 0) or (Index >= FRemoteVisualCount) then Exit;
   if FRemoteVisuals[Index].Active then Result := FRemoteVisuals[Index].BikeInst;
+end;
+
+function TRemoteRidersManager.AgentAtIndex(Index: Integer): TPhysicalAgent;
+begin
+  Result := nil;
+  if (Index < 0) or (Index >= FRemoteVisualCount) then Exit;
+  if FRemoteVisuals[Index].Active then Result := FRemoteVisuals[Index].Agent;
 end;
 
 destructor TRemoteRidersManager.Destroy;
@@ -329,7 +343,7 @@ var
   Ctrl: TRemotePowerController;
   Ag: TPhysicalAgent;
   Tr: TCastleTransform;
-  Sc: TCastleScene;
+  Sc: TCastleTransform;
 begin
   for I := 0 to FRemoteVisualCount - 1 do
     if FRemoteVisuals[I].RiderId = ARiderId then Exit(I);
@@ -344,14 +358,14 @@ begin
   FRemoteVisuals[Result].LastUpdateTime := FLocalTime;
   FRemoteVisuals[Result].Active := True;
 
-  { Create Transform + empty Scene for the agent }
+  { The agent has separate world placement and model heading. Both are numeric transforms. }
   Tr := TCastleTransform.Create(FOwnerForComponents);
   Tr.Name := 'RemoteRider_' + RiderComponentSuffix(ARiderId);
   Tr.Pickable := False;
   Tr.Collides := False;
   FViewport.Items.Add(Tr);
 
-  Sc := TCastleScene.Create(FOwnerForComponents);
+  Sc := TCastleTransform.Create(FOwnerForComponents);
   Sc.Name := 'RemoteRiderScene_' + RiderComponentSuffix(ARiderId);
   Sc.Pickable := False;
   Sc.Collides := False;
@@ -418,11 +432,11 @@ end;
 
 function BuildRemoteBike(const SafeJson:string;Owner:TComponent):TBikeInstance;
 var D:TJSONData;Root,Look,Wardrobe,Rider:TJSONObject;Dyes:TJSONArray;
-  Presets:array[0..4]of string;I,Color:Integer;Headwear:TRiderHeadwear;Path:string;
+  Presets:array[0..4]of string;I,Color:Integer;Headwear:TRiderHeadwear;Path,Key:string;
 begin
   Result:=nil;D:=GetJSON(SafeJson);
   try
-    Root:=TJSONObject(D);Look:=nil;Wardrobe:=nil;
+    Root:=TJSONObject(D);Look:=nil;Wardrobe:=nil;Rider:=nil;Path:='';
     if Root.Find('appearance')is TJSONObject then Look:=TJSONObject(Root.Find('appearance'));
     if(Look<>nil)and(Look.Find('wardrobe')is TJSONObject)then Wardrobe:=TJSONObject(Look.Find('wardrobe'));
     for I:=0 to High(Presets)do begin
@@ -436,6 +450,9 @@ begin
     Result:=LoadBikeInstanceFromJSONString(Root.AsJSON,Owner,15,40,80,False);
     try
       if Result=nil then Exit;
+      Result.UseCharacterActors:=True;Result.ClothDyePresetMode:=cdmShader;
+      if Rider<>nil then Path:=Rider.Get('path','');
+      Result.CharacterProfileKey:=CharacterTopologyKey(CharacterResourceStamp(ResolveGlbFilesystemPath(Path)),Rider);
       if(Look<>nil)and(Look.Find('dyes')is TJSONArray)then begin
         Dyes:=TJSONArray(Look.Find('dyes'));
         for I:=0 to Min(6,Dyes.Count-1)do if(Length(Dyes.Strings[I])=6)and TryStrToInt('$'+Dyes.Strings[I],Color)then
@@ -447,6 +464,7 @@ begin
         Headwear:=ParseHeadwear(Look.Get('headwear','helmet'));if Presets[4]<>''then Headwear:=rhwNone;
         Result.TripoRider.SetHeadAppearance(Headwear,ParseBeard(Look.Get('beard','none')),ParseMustache(Look.Get('mustache','none')));
       end;
+      Result.PublishCharacterDefinition;Result.CommitCharacter;
     except Result.Free;Result:=nil;raise end;
   finally D.Free end;
 end;
@@ -518,6 +536,7 @@ begin
     Ms := GetTickCount64 - Ms;
     Logger.Info('[Relay] ' + Format('Built rider %d (%d ms)', [FRemoteVisuals[Idx].RiderId, Ms]));
   except
+    on E: EShaderPreparationRequired do raise;
     on E: Exception do
       Logger.Info('[Relay] ' + 'Build failed R' + IntToStr(FRemoteVisuals[Idx].RiderId) + ': ' + E.Message);
   end;
@@ -882,6 +901,7 @@ begin
   for I := 0 to FRemoteVisualCount - 1 do
     if FRemoteVisuals[I].Active and FRemoteVisuals[I].Initialized and
        Assigned(FRemoteVisuals[I].BikeInst) and
+       FRemoteVisuals[I].BikeInst.Group.Visible and
        FRemoteVisuals[I].BikeInst.Group.ExistsInRoot then
       List.Add(FRemoteVisuals[I].BikeInst.Group);
 end;
@@ -953,6 +973,8 @@ function RemoteBikeColors(const C:TBikeColors):TJSONObject;
 begin
   Result:=TJSONObject.Create;
   Put('Frame',C.Frame);Put('FrameSpec',C.FrameSpec);Put('Chrome',C.Chrome);Put('ChromeSpec',C.ChromeSpec);
+  Put('FrameAccent',C.FrameAccent);Result.Add('FrameAccentOn',C.FrameAccentOn);
+  Result.Add('FramePaintPattern',C.FramePaintPattern);
   Put('Dark',C.Dark);Put('Tire',C.Tire);Put('Seat',C.Seat);Put('Tape',C.Tape);
   Put('Spoke',C.Spoke);Put('Rim',C.Rim);Put('RimSpec',C.RimSpec);Put('TireSpec',C.TireSpec);
 end;
@@ -960,6 +982,9 @@ end;
 procedure TRemoteRidersManager.PublishBikeConfig(ALocalBike:TBikeInstance);
 var SL:TStringList;D:TJSONData;Root,Components,Obj,Rider,Colors,Look,Wardrobe:TJSONObject;Dyes:TJSONArray;
   Json,RiderPath:string;I,ColorValue:Integer;Appearance:TAppSettings;
+  SourceBike,TemporaryBike:TBikeInstance;Geometries:TBikeGeometryList;
+  TemporaryOwner:TComponent;
+  ModelInfo:TBikeModelInfo;Geometry:TBikeGeometryData;
   function Section(const Key:string):TJSONObject;
   begin
     if Root.Find(Key)is TJSONObject then Exit(TJSONObject(Root.Find(Key)));
@@ -975,7 +1000,7 @@ var SL:TStringList;D:TJSONData;Root,Components,Obj,Rider,Colors,Look,Wardrobe:TJ
   end;
 begin
   if(FRideClient=nil)or not FRideClient.Started then Exit;
-  D:=nil;SL:=TStringList.Create;
+  D:=nil;TemporaryBike:=nil;TemporaryOwner:=nil;Geometries:=nil;SL:=TStringList.Create;
   try
     try
       Appearance:=RiderSettings(FProfileIndex);
@@ -984,13 +1009,28 @@ begin
       if RiderPath=''then RiderPath:=RiderGlbUrlForGender(Appearance.GetGender);
       Json:=InjectRiderPath(SL.Text,RiderPath,True,FProfileIndex);
       D:=GetJSON(Json);if not(D is TJSONObject)then Exit;Root:=TJSONObject(D);
-      if ALocalBike<>nil then begin
+      SourceBike:=ALocalBike;
+      if SourceBike=nil then begin
+        { Relay can start before the visual exists. Serialize the same built-in
+          family/size without constructing any meshes or loading an avatar. }
+        if not LoadBikeModel(ResolveActiveBikeJsonUrl(FProfileIndex),ModelInfo,Geometries)then Exit;
+        if not FindBikeGeometry(Geometries,
+          NormalizeBikeSize(Appearance.SelectedBikeSize,ModelInfo.Family),Geometry)then Exit;
+        TemporaryOwner:=TComponent.Create(nil);
+        TemporaryBike:=TBikeInstance.Create(TemporaryOwner);
+        ConfigureBikeGeometry(TemporaryBike,Geometry,ModelInfo);
+        SourceBike:=TemporaryBike;
+      end;
+      if SourceBike<>nil then begin
+        Obj:=Section('params');Obj.Strings['Preset']:=SourceBike.Preset;
         Root.Delete('components');Components:=TJSONObject.Create;Root.Add('components',Components);
-        for I:=0 to ALocalBike.ComponentCount-1 do begin
+        for I:=0 to SourceBike.ComponentCount-1 do begin
           Obj:=TJSONObject.Create;
-          ALocalBike.Component(I).ParamsToJSON(Obj);
-          Components.Add(ALocalBike.Component(I).ComponentName,Obj);
+          SourceBike.Component(I).ParamsToJSON(Obj);
+          Components.Add(SourceBike.Component(I).ComponentName,Obj);
         end;
+      end;
+      if ALocalBike<>nil then begin
         Root.Delete('colors');Root.Add('colors',RemoteBikeColors(ALocalBike.LastBuildColors));
       end else if Appearance.FitParamsValid then begin
         Components:=Section('components');
@@ -1005,6 +1045,12 @@ begin
       end;
       Colors:=Section('colors');SL.StrictDelimiter:=True;SL.Delimiter:=',';
       SL.DelimitedText:=Appearance.BikeFitColors;ColorAt(7,'Frame');ColorAt(8,'Rim');
+      if SL.Count>10 then begin
+        ColorAt(10,'FrameAccent');
+        Colors.Booleans['FrameAccentOn']:=(Length(SL[10])=6)and TryStrToInt('$'+SL[10],ColorValue);
+      end;
+      if SL.Count>12 then Colors.Integers['FramePaintPattern']:=BikePaintPatternFromSettings(SL[12],'')
+      else if SL.Count>11 then Colors.Integers['FramePaintPattern']:=BikePaintPatternFromSettings('',SL[11]);
       Rider:=Section('tripoRider');
       if(SL.Count>9)and(Length(SL[9])=6)then Rider.Strings['helmetColor']:=SL[9];
       Root.Delete('appearance');Look:=TJSONObject.Create;Root.Add('appearance',Look);
@@ -1019,11 +1065,11 @@ begin
       Root.Delete('hud');Root.Add('hud',TJSONObject.Create(['ftp',EffectiveRiderProfile(FProfileIndex).FtpW]));
       FRideClient.PushBikeConfig(Root.AsJSON);
     except on E:Exception do Logger.Info('[Relay] Config push failed: '+E.Message)end;
-  finally D.Free;SL.Free end;
+  finally Geometries.Free;TemporaryBike.Free;TemporaryOwner.Free;D.Free;SL.Free end;
 end;
 
 procedure TRemoteRidersManager.SetLocalRiderIds(const Ids:array of Integer);
-var I,J,K:Integer;Scene:TCastleScene;
+var I,J,K:Integer;Scene:TCastleTransform;
 begin
   SetLength(FLocalRiderIds,Length(Ids));
   for I:=0 to High(Ids)do FLocalRiderIds[I]:=Ids[I];
@@ -1048,7 +1094,7 @@ begin
 end;
 
 procedure TRemoteRidersManager.ClearRemoteVisuals;
-var I:Integer;Scene:TCastleScene;
+var I:Integer;Scene:TCastleTransform;
 begin
   FPendingBuildCount := 0;
   for I:=0 to FRemoteVisualCount-1 do begin

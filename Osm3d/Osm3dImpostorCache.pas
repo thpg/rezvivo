@@ -9,8 +9,8 @@ unit Osm3dImpostorCache;
   No world geometry, collision indices, or streaming state is modified. }
 interface
 
-uses Classes, SysUtils, Math, fpjson, CastleVectors, CastleViewport, CastleFrustum,
-  CastleTransform, CastleRectangles, {$ifdef OpenGLES}CastleGLES, RenderGLES{$else}CastleGL{$endif}, CastleInternalShapesRenderer,
+uses CastleShaderPreparation, Classes, SysUtils, Math, fpjson, Generics.Collections, CastleVectors, CastleBoxes, CastleViewport, CastleFrustum,
+  CastleTransform, CastleRectangles, {$ifdef OpenGLES}CastleGLES, RenderGLES{$else}CastleGL{$endif}, CastleInternalShapesRenderer, CastleSceneInternalShape,
   CastleTimeUtils, CastleRenderOptions, Osm3dGpuTimer, GameFrameStatistics, Osm3dRtxShadow, CastleShapes, Osm3dReflectionCandidates, Osm3dFrameDepthReuse;
 
 type
@@ -33,6 +33,26 @@ type
   private
     FEnabled, FFailed, FContextHooked: Boolean;
     FWorld: TCastleTransform;
+    FParkedScenes: TCastleTransformList;
+    FHiddenParking,FNativeParking:specialize TDictionary<Int64,Byte>;
+    FParkingClassified,FParkingChanged:Boolean;
+    FParkingEye,FParkingDirection:TVector3;
+    FParkedPasses, FParkedRejectedShapes: QWord;
+    FDepthGridProgram,FDepthGridFbo,FDepthGridTexture:GLuint;
+    FGridWidth,FGridHeight:Integer;
+    FDepthGrid:array of Single;
+    FGridViewProjection,FGridScene,FGridClip:TMatrix4;
+    FParkedMainView,FParkedSceneTransform,FParkedLocalView:TMatrix4;
+    FParkedNearLimit:Single;
+    FParkedLocalViewValid:Boolean;
+    FGridSceneValid, FGridReady:Boolean;
+    FPendingGrid:TRenderParams;
+    FTrafficFrustum:TFrustum;
+    FTrafficTransform:TMatrix4;
+    FTrafficRejected:QWord;
+    FGridRejectedGroups:QWord;
+    FExtraReflectionRoot:TCastleTransform;
+    FReflectionActors,FReflectionPending:TCastleTransformList;
     FReflectionCandidates:TOsmReflectionCandidates;
     FRtx:TRtxShadow;
     FLayers: array[0..4] of TImpostorLayer;
@@ -42,7 +62,7 @@ type
     FHistoryStep:Single;
     FPresentProgram,FReuseTexture:GLuint;
     FHistoryReuse:array[0..1]of Boolean;
-    FPresentReuse,FPresentReuseValid:GLint;
+    FPresentReuse,FPresentReuseValid,FEdgeClip,FEdgeMinDepth:GLint;
     FReuseRevision:QWord;
     FHistoryFrames:QWord;
     FCollector, FFiltered, FDeferredBlending: TShapesCollector;
@@ -66,6 +86,7 @@ type
     FFrameCacheUsed: Boolean;
     FFreshDepth:TOsmFrameDepthReuse;
     FFreshDepthReady,FUseFreshDepth,FUseReflectionPreflight:Boolean;
+    FForceDepthRedraw,FUseSharedActorPoses:Boolean;
     FScreenRiders:TCastleTransformList;
     FDepthReuseFrames: QWord;
     FLightingMode: Integer;
@@ -100,6 +121,7 @@ type
     procedure SampleStability;
     procedure SetEnabled(Value: Boolean);
     procedure SetWorld(Value: TCastleTransform);
+    procedure SetExtraReflectionRoot(Value:TCastleTransform);
     procedure ContextClose(Sender: TObject);
     procedure ReleaseTargets;
     procedure EnsureResources(W,H:Integer);
@@ -110,8 +132,21 @@ type
     procedure ConfigureReuseTarget(Enabled:Boolean);
     procedure BakeShadow(const Params:TRenderParams);
     procedure LayerRange(Index:Integer;const P:TMatrix4;out N,F:Single);
-    procedure DrawCachedWorld(const Params:TRenderParams;UpdateLayers:Boolean=True);
+    procedure DrawCachedWorld(const Params:TRenderParams;UpdateLayers:Boolean=True;HistoryOnly:Boolean=False);
     procedure DrawWorld(const Params:TRenderParams);
+    function ParkedShape(const Shape:TShape):Boolean;
+    function BeyondMultisampledLayer(const Group:TStaticOcclusionGroup;const SceneTransform:TMatrix4):Boolean;
+    function SlabShape(const Shape:TShape):Boolean;
+    function LiveParkedGroup(const Group:TStaticOcclusionGroup):Boolean;
+    procedure ResetParking;
+    function SlabGroup(const Group:TStaticOcclusionGroup;const SceneTransform:TMatrix4):Boolean;
+    function ParkedGroup(const Group:TStaticOcclusionGroup;const SceneTransform:TMatrix4):Boolean;
+    function GridVisible(const Box:TBox3D;const SceneTransform:TMatrix4;Classify:Boolean;out AnyCovered:Boolean):Boolean;
+    function TrafficShapeVisible(Shape:TShape):Boolean;
+    procedure DrawLiveWorld(const Params:TRenderParams);
+    procedure ReadWorldDepthGrid(const Params:TRenderParams);
+    procedure PrepareFrameDepth;
+    procedure DrawParked(const Params:TRenderParams);
     procedure DrawTransforms(const Params:TRenderParams;One:TCastleTransform;
       Many:TCastleTransformList=nil);
     function ReflectionShape(const Shape:TShape):Boolean;
@@ -128,6 +163,7 @@ type
     procedure Invalidate;
     { Current camera after Update/resize, without changing OpenGL state. }
     function TryCurrentFrustum(out Value:TFrustum):Boolean;
+    procedure PreparePrograms;
     procedure WorldRevision(Value:QWord);
     procedure Configure(NearM,MiddleM,FarM,Hz1,Hz2,Hz3,Resolution:Single);
     procedure ConfigureOptions(const Args:TJSONObject);
@@ -137,6 +173,14 @@ type
     procedure AdvanceProbeCamera;
     procedure ProbeStability(const Args,Dest:TJSONObject);
     property WorldRoot:TCastleTransform read FWorld write SetWorld;
+    { Borrowed live actors: receivers in the reflection pass, never included
+      in cached world colour/depth or owned/reparented by this viewport. }
+    property ExtraReflectionRoot:TCastleTransform read FExtraReflectionRoot write SetExtraReflectionRoot;
+    { Update a borrowed receiver set without graph mutations, ownership or
+      notification churn for actors that remain in the scene. }
+    procedure BeginReflectionActors;
+    procedure AddReflectionActor(Actor:TCastleTransform);
+    procedure EndReflectionActors;
     property Rtx:TRtxShadow read FRtx write FRtx;
   published
     property ImpostorCache:Boolean read FEnabled write SetEnabled default False;
@@ -144,19 +188,21 @@ type
 
 implementation
 
-uses CastleRenderContext, CastleApplicationProperties, CastleProjection, CastleComponentSerialize,
+uses CastleRenderContext, CastleApplicationProperties, CastleProjection, CastleComponentSerialize, CastleScene,
   CastleLog, CastleRendererInternalShader, Osm3dRtxMaterials, Osm3dRiderShadow, Osm3dRtxScreenState,
   CastleGLUtils, RiderScreenLighting, Osm3dRawGLScope,
-  CastleInternalOcclusionCulling, CastleSceneInternalShape, CastleInternalSpatialIndexStream;
+  CastleInternalOcclusionCulling, CastleInternalSpatialIndexStream,
+  CastleInternalResourceWarmup, CastleInstanceDeformation, Osm3dStreamingMap, Osm3dWorldVisibility;
 
 const
   BaseOverscan=1.16;
+  GridBlock=16;
   LayerScale:array[0..4]of Single=(1.0,1.0,1.0,0.8,0.6);
   VS = '#version 330 core'#10+
     'out vec2 uv; void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);'+
     'uv=p;gl_Position=vec4(p*2.0-1.0,0.0,1.0);}';
   FS = '#version 330 core'#10+
-    'in vec2 uv;layout(location=0)out vec4 color;layout(location=1)out float reuseShadow;'+
+    'in vec2 uv;layout(location=0)out vec4 color;layout(location=1)out vec2 reuseSurface;float reuseShadow;'+
     'uniform sampler2D color0,depth0,color1,depth1,color2,depth2,color3,depth3,color4,depth4;'+
     'uniform sampler2D shadow1,shadow2,shadow3,shadow4;uniform bool writeReuse;uniform ivec4 shadowValid;'+
     'uniform sampler2D historyColor,historyDepth;uniform bool historyValid;'+
@@ -173,11 +219,21 @@ const
     'float d=texelFetch(tex,i,0).r,b=texelFetch(tex,i-step,0).r;'+
     'if(d>=.9999999||b>=.9999999||texelFetch(tex,i+step,0).r<.9999999)return false;'+
     'float next=2.*d-b;return next<=.1||next>=1.;}'+
-    'float depthSample(sampler2D tex,inout vec2 p){float d=texture(tex,p).r;if(d<.9999999)return d;'+
-    'ivec2 sz=textureSize(tex,0),i=ivec2(p*vec2(sz));'+
+    'float depthSample(sampler2D tex,inout vec2 p,out bool silhouette){silhouette=false;'+
+    'float d=texture(tex,p).r;if(d<.9999999)return d;'+
+    'ivec2 sz=textureSize(tex,0),i=clamp(ivec2(p*vec2(sz)),ivec2(0),sz-1);'+
     'const ivec2 steps[4]=ivec2[4](ivec2(1,0),ivec2(-1,0),ivec2(0,1),ivec2(0,-1));'+
     'for(int k=0;k<4;k++){ivec2 j=i-steps[k];if(clipEdge(tex,j,steps[k])){'+
-    'p=(vec2(j)+.5)/vec2(sz);return texelFetch(tex,j,0).r;}}return d;}'+
+    'p=(vec2(j)+.5)/vec2(sz);return texelFetch(tex,j,0).r;}}'+
+    { Colour uses a bilinear footprint. At a silhouette its nearest depth
+      texel may already be sky while the same footprint still contains an
+      opaque branch or roof. Keep the fractional coverage at the original UV.
+      A neighbouring surface outside this footprint must never fill sky. }
+    'vec2 delta=p*vec2(sz)-(vec2(i)+.5),w=abs(delta);ivec2 off=ivec2(sign(delta));'+
+    'float weight=0.;for(int k=1;k<=3;k++){ivec2 corner=ivec2(k&1,k>>1);'+
+    'float a=(corner.x==1?w.x:1.-w.x)*(corner.y==1?w.y:1.-w.y);if(a<=max(weight,.0039))continue;'+
+    'float v=texelFetch(tex,clamp(i+corner*off,ivec2(0),sz-1),0).r;'+
+    'if(v<.9999999){weight=a;d=v;silhouette=true;}}return d;}'+
     'vec4 layerColor(sampler2D imageTex,sampler2D depthTex,vec2 p){vec4 c=texture(imageTex,p);'+
     'if(c.a>.001&&c.a<.999){ivec2 i=ivec2(p*vec2(textureSize(depthTex,0)));'+
     'if(clipEdge(depthTex,i,ivec2(1,0))||clipEdge(depthTex,i,ivec2(-1,0))||'+
@@ -198,7 +254,7 @@ const
     'vec4 o=cacheProjection[n]*vec4(origin,1),v=cacheProjection[n]*vec4(dir,0);'+
     'float den=dot(plane,v);if(abs(den)>1e-8){float hit=-dot(plane,o)/den;'+
     'vec3 point=origin+dir*hit;vec4 q=cacheProjection[n]*vec4(point,1);'+
-    'vec2 delta=abs((q.xy/q.w*.5+.5-p)*vec2(sz));'+
+    'vec2 delta=abs((q.xy/q.w*0.5+0.5-p)*vec2(sz));'+
     'if(hit>0.0&&q.w>0.0&&max(delta.x,delta.y)<32.)return point;}'+
     'return origin+dir*((unproject(p,d,n).z-origin.z)/dir.z);}'+
     { History is only the unshadowed world, before live actors and UI. Negative
@@ -225,23 +281,23 @@ const
     'vec4 r=invCurrentProjection*vec4(uv*2.-1.,0,1);vec3 ray=r.xyz/r.w;'+
     'vec3 dir=(toCache[5]*vec4(ray,0)).xyz,origin=toCache[5][3].xyz;'+
     'vec4 q=cacheProjection[5]*vec4(dir,0);if(q.w<=0.)return false;'+
-    'vec2 p=q.xy/q.w*.5+.5;vec3 point=vec3(0);'+
+    'vec2 p=q.xy/q.w*0.5+0.5;vec3 point=vec3(0);'+
     'for(int k=0;k<4;k++){'+
     'if(any(lessThan(p,vec2(0)))||any(greaterThan(p,vec2(1))))return false;'+
     'float d=texture(historyDepth,p).r;if(d>=.9999999)return false;'+
     'point=surfacePoint(historyDepth,p,d,5,origin,dir);'+
     'q=cacheProjection[5]*vec4(point,1);if(q.w<=0.)return false;'+
-    'vec2 next=q.xy/q.w*.5+.5,delta=abs(next-p)*vec2(textureSize(historyDepth,0));p=next;'+
+    'vec2 next=q.xy/q.w*0.5+0.5,delta=abs(next-p)*vec2(textureSize(historyDepth,0));p=next;'+
     'if(max(delta.x,delta.y)<.1)break;}'+
     'if(!historyCovered(p)||!historySample(p,old))return false;'+
     'float d=texture(historyDepth,p).r;'+
     'vec4 now=currentProjection*fromCache[5]*vec4(unproject(p,d,5),1);'+
     'if(now.w<=0.)return false;'+
-    'vec2 error=abs(now.xy/now.w*.5+.5-uv)*vec2(textureSize(historyDepth,0));'+
+    'vec2 error=abs(now.xy/now.w*0.5+0.5-uv)*vec2(textureSize(historyDepth,0));'+
     'if(max(error.x,error.y)>1.25)return false;'+
     'point=(fromCache[5]*vec4(surfacePoint(historyDepth,p,d,5,origin,dir),1)).xyz;'+
     'now=currentProjection*vec4(point,1);if(now.w<=0.)return false;'+
-    'depth=.1+.9*(now.z/now.w*.5+.5);'+
+    'depth=.1+.9*(now.z/now.w*0.5+0.5);'+
     'return depth>=.1&&depth<.9999999&&historyAge(old,-point.z,age);}'+
     { Secondary repair only: retain the same screen pixel when the old
       surface cannot be reprojected. Do not replace the live sky with it. }
@@ -249,7 +305,7 @@ const
     'd=texture(historyDepth,uv).r;if(d>=.9999999||!historySample(uv,old))return false;'+
     'vec4 point=invCurrentProjection*vec4(uv*2.-1.,(d-.1)*2./.9-1.,1);'+
     'vec4 check=currentToHistoryClip*point;if(check.w<=0.)return false;'+
-    'return historyCovered(check.xy/check.w*.5+.5)&&historyAge(old,-point.z/point.w,age);}'+
+    'return historyCovered(check.xy/check.w*0.5+0.5)&&historyAge(old,-point.z/point.w,age);}'+
     'void fillHistory(inout float best,inout vec4 result){'+
     'if(!historyValid||result.a>.999)return;'+
     'vec4 old;float d,age;'+
@@ -270,33 +326,36 @@ const
     'vec3 cached=(toCache[n]*vec4(occ.xyz/occ.w,1)).xyz;'+
     'if(cached.z>entry+max(1e-4,abs(entry)*1e-6))return false;}'+
     'vec4 q=cacheProjection[n]*vec4(origin+dir*max(0.,(entry-origin.z)/dir.z),1);'+
-    'if(q.w<=0.)return false;vec2 p=q.xy/q.w*.5+.5;'+
-    'if(noParallax[n-1]!=0){q=cacheProjection[n]*vec4(dir,0);p=q.xy/q.w*.5+.5;}else{'+
-    'if(depthSample(depthTex,p)>=.9999999){'+
-    'q=cacheProjection[n]*vec4(origin+dir*((exitZ-origin.z)/dir.z),1);p=q.xy/q.w*.5+.5;}'+
+    'if(q.w<=0.)return false;vec2 p=q.xy/q.w*0.5+0.5;'+
+    'if(noParallax[n-1]!=0){q=cacheProjection[n]*vec4(dir,0);p=q.xy/q.w*0.5+0.5;}else{'+
+    'bool edge;if(depthSample(depthTex,p,edge)>=.9999999){'+
+    'q=cacheProjection[n]*vec4(origin+dir*((exitZ-origin.z)/dir.z),1);p=q.xy/q.w*0.5+0.5;}'+
     'for(int i=0;i<4;i++){'+
     'if(any(lessThan(p,vec2(0)))||any(greaterThan(p,vec2(1))))return false;'+
-    'float d=depthSample(depthTex,p);if(d>=.9999999)return false;'+
-    'vec3 point=surfacePoint(depthTex,p,d,n,origin,dir);q=cacheProjection[n]*vec4(point,1);'+
-    'if(q.w<=0.)return false;vec2 next=q.xy/q.w*.5+.5;'+
+    'float d=depthSample(depthTex,p,edge);if(d>=.9999999)return false;'+
+    'vec3 point=edge?origin+dir*((unproject(p,d,n).z-origin.z)/dir.z):surfacePoint(depthTex,p,d,n,origin,dir);'+
+    'q=cacheProjection[n]*vec4(point,1);'+
+    'if(q.w<=0.)return false;vec2 next=q.xy/q.w*0.5+0.5;'+
     'vec2 change=abs(next-p)*vec2(textureSize(depthTex,0));p=next;'+
     'if(max(change.x,change.y)<.1)break;}}'+
     'if(any(lessThan(p,vec2(0)))||any(greaterThan(p,vec2(1))))return false;'+
-    'float d=depthSample(depthTex,p);if(d>=0.9999999)return false;'+
+    'bool edge;float d=depthSample(depthTex,p,edge);if(d>=0.9999999)return false;'+
     'vec4 now=currentProjection*fromCache[n]*vec4(unproject(p,d,n),1.0);'+
     'if(now.w<=0.0)return false;float nd=0.1+0.9*(now.z/now.w*0.5+0.5);'+
     'if(nd<0.1)return false;'+
     'vec2 error=abs(now.xy/now.w*0.5+0.5-uv)*vec2(textureSize(imageTex,0));'+
     'if(max(error.x,error.y)>2.5)return false;'+
-    'now=currentProjection*fromCache[n]*vec4(surfacePoint(depthTex,p,d,n,origin,dir),1.0);'+
-    'if(now.w<=0.0)return false;nd=.1+.9*(now.z/now.w*.5+.5);if(nd<.1)return false;'+
+    'vec3 hit=edge?origin+dir*((unproject(p,d,n).z-origin.z)/dir.z):surfacePoint(depthTex,p,d,n,origin,dir);'+
+    'now=currentProjection*fromCache[n]*vec4(hit,1.0);'+
+    'if(now.w<=0.0)return false;nd=.1+.9*(now.z/now.w*0.5+0.5);if(nd<.1)return false;'+
     { Adjacent slabs overlap. Filtering their clipped edge gives fractional
       coverage, which must be filled by the other slab, not by the sky. }
     { Resolve colour, depth and cached shadow ownership together. Repeating
       this ray/plane search in the RTX depth pass used to do the same work
       twice and could disagree with a colour hole filled from history. }
-    'if(writeReuse&&nd<best){vec2 s=vec2(0);if(shadowValid[n-1]!=0)s=texture(shadowTex,p).rg;'+
-    'reuseShadow=s.g>.999?s.r:-1.;}vec4 c=layerColor(imageTex,depthTex,p);'+
+    'vec4 c=layerColor(imageTex,depthTex,p);if(c.a<=0.)return false;'+
+    'if(writeReuse&&nd<best){vec2 s=vec2(0);if(shadowValid[n-1]!=0&&!edge)s=texture(shadowTex,p).rg;'+
+    'reuseShadow=s.g>.999?s.r:-1.;}'+
     'if(nd<best)result=c+result*(1.-c.a);else result+=c*(1.-result.a);'+
     'best=min(best,nd);return true;}'+
     'void main(){reuseShadow=-1.;float best=1.0;vec4 result=vec4(0);float nearDepth=1.0;vec4 nearColor=vec4(0);float d=texture(depth0,uv).r;'+
@@ -304,7 +363,7 @@ const
     'nearDepth=0.1+0.9*(q.z/q.w*0.5+0.5);nearColor=texture(color0,uv);'+
     // Most pixels in the riding view need no reprojection or far texture reads.
     // Keep the overlap seam depth-tested; only skip at a safely closer depth.
-    'if(-p.z<nearSafeDepth&&nearColor.a>.999){color=nearColor;gl_FragDepth=nearDepth;return;}}'+
+    'if(-p.z<nearSafeDepth&&nearColor.a>.999){color=nearColor;reuseSurface=vec2(-1.,nearDepth);gl_FragDepth=nearDepth;return;}}'+
     'vec4 r=invCurrentProjection*vec4(uv*2.0-1.0,0.0,1.0);vec3 ray=r.xyz/r.w;'+
     'float opaqueDepth=nearColor.a>.999?nearDepth:1.;'+
     'layer(color4,depth4,shadow4,4,ray,opaqueDepth,best,result);'+
@@ -314,7 +373,7 @@ const
     'if(nearDepth<=best&&nearDepth<1.0){reuseShadow=-1.;result=nearColor+result*(1.0-nearColor.a);best=nearDepth;}'+
     'else if(nearDepth<1.)result+=nearColor*(1.-result.a);'+
     'fillHistory(best,result);'+
-    'if(best>=1.0)discard;color=result;gl_FragDepth=best;}';
+    'if(best>=1.0)discard;color=result;gl_FragDepth=best;reuseSurface=vec2(reuseShadow,best);}';
   ShadowFS = '#version 330 core'#10+
     'in vec2 uv;out vec2 saved;uniform sampler2D layerDepth,screenDepth,screenShadow,screenReuse;'+
     'uniform mat4 toScreen;uniform vec2 overscan;'+
@@ -322,7 +381,7 @@ const
     'vec2 p=(uv-.5)*overscan+.5;vec2 sz=vec2(textureSize(screenDepth,0));'+
     'if(any(lessThan(p,vec2(0)))||any(greaterThan(p,vec2(1))))return;'+
     'vec4 q=toScreen*vec4(uv*2.-1.,(d-.1)*2./.9-1.,1.);'+
-    'float expected=.1+.9*(q.z/q.w*.5+.5);'+
+    'float expected=.1+.9*(q.z/q.w*0.5+0.5);'+
     // Slab and screen share the same eye. Permit subpixel slope, but never
     // copy coverage from live actors or across a large depth discontinuity.
     'vec2 scale=vec2(textureSize(layerDepth,0))/sz;'+
@@ -336,15 +395,37 @@ const
     'if(weights>.01)saved=vec2(sum/weights,1);}';
   PresentFS = '#version 330 core'#10+
     'in vec2 uv;out vec4 color;uniform sampler2D worldColor,worldDepth,worldReuse;uniform bool reusePass,worldReuseValid;'+
+    'uniform sampler2D previousDepth;uniform mat4 edgeClip;uniform float edgeMinDepth;'+
+    { A newly exposed far sample can appear for just one frame through a
+      subpixel gap in branches. Estimate coverage from this frame only, and
+      only when opposite neighbours enclose it and the previous camera saw
+      an occluder here. A persistent opening resolves at full brightness. }
+    'vec3 resolveOpening(vec3 rgb,float d){if(d<=edgeMinDepth)return rgb;'+
+    'vec4 old=edgeClip*vec4(uv*2.-1.,(d-.1)*2./.9-1.,1.);if(old.w<=0.)return rgb;'+
+    'vec3 ndc=old.xyz/old.w;if(any(greaterThanEqual(abs(ndc.xy),vec2(1))))return rgb;'+
+    'float z=.1+.9*(ndc.z*.5+.5);if(texture(previousDepth,ndc.xy*.5+.5).r>=z-max(5e-7,(1.-z)*.06))return rgb;'+
+    'ivec2 sz=textureSize(worldDepth,0),i=ivec2(uv*vec2(sz));'+
+    'if(any(lessThan(i,ivec2(1)))||any(greaterThanEqual(i,sz-1)))return rgb;'+
+    'float limit=d-max(5e-7,(1.-d)*.06);vec3 sum=vec3(0);float pairs=0.;'+
+    'for(int k=0;k<2;k++){ivec2 a=ivec2(1-k,k);'+
+    'if(max(texelFetch(worldDepth,i-a,0).r,texelFetch(worldDepth,i+a,0).r)>=limit)continue;'+
+    'vec4 l=texelFetch(worldColor,i-a,0),r=texelFetch(worldColor,i+a,0);'+
+    'if(l.a<.999||r.a<.999)continue;sum+=(l.rgb+r.rgb)*.5;pairs+=1.;}'+
+    'if(pairs>0.)return mix(rgb,sum/pairs,pairs==2.?.75:.5);return rgb;}'+
     'void main(){float d=texture(worldDepth,uv).r;if(d>=.9999999)discard;'+
-    'if(reusePass)color=vec4(worldReuseValid?texture(worldReuse,uv).r:-1.,d,0,1);'+
-    'else {color=texture(worldColor,uv);if(color.a<0.)color.a=1.;}gl_FragDepth=d;}';
+    'if(reusePass){vec2 s=texture(worldReuse,uv).rg;color=vec4(worldReuseValid&&s.g==d?s.r:-1.,d,0,1);}'+
+    'else {color=texture(worldColor,uv);if(color.a<0.)color.a=1.;else if(color.a>=.999)color.rgb=resolveOpening(color.rgb,d);}gl_FragDepth=d;}';
+  DepthGridFS = '#version 330 core'#10+
+    'uniform sampler2D worldDepth;out float farthest;void main(){'+
+    'ivec2 base=ivec2(gl_FragCoord.xy)*16, size=textureSize(worldDepth,0);farthest=0.;'+
+    'for(int y=0;y<16;++y)for(int x=0;x<16;++x){ivec2 p=min(base+ivec2(x,y),size-1);'+
+    'farthest=max(farthest,texelFetch(worldDepth,p,0).r);}}';
 
 function CompileShader(Kind:GLenum;const Source:AnsiString):GLuint;
 var P:PAnsiChar;Ok:GLint;Msg:array[0..4095]of AnsiChar;
 begin
   Result:=glCreateShader(Kind);P:=PAnsiChar(Source);
-  glShaderSource(Result,1,@P,nil);glCompileShader(Result);
+  glShaderSource(Result,1,@P,nil);ShaderCompilationRequested('Osm3dImpostorCache');glCompileShader(Result);
   glGetShaderiv(Result,GL_COMPILE_STATUS,@Ok);
   if Ok=0 then begin
     glGetShaderInfoLog(Result,SizeOf(Msg),nil,@Msg[0]);
@@ -359,6 +440,7 @@ begin
   FReflectionCandidates:=TOsmReflectionCandidates.Create(Self);
   FFreshDepth:=TOsmFrameDepthReuse.Create;
   FUseFreshDepth:=GetEnvironmentVariable('REZVIVO_LEGACY_WORLD_DEPTH')<>'1';
+  FUseSharedActorPoses:=GetEnvironmentVariable('REZVIVO_RTX_CHARACTER_INSTANCES')<>'0';
   FUseReflectionPreflight:=GetEnvironmentVariable('REZVIVO_LEGACY_REFLECTOR_PREFLIGHT')<>'1';
   FStaticEyeFast:=GetEnvironmentVariable('REZVIVO_LEGACY_STATIC_REPROJECT')<>'1';
   FRotationEyeFast:=GetEnvironmentVariable('REZVIVO_LEGACY_ROTATION_REPROJECT')<>'1';
@@ -372,6 +454,11 @@ begin
   FCollector:=TShapesCollector.Create(True);
   FDeferredBlending:=TShapesCollector.Create(True);
   FScreenRiders:=TCastleTransformList.Create(False);
+  FParkedScenes:=TCastleTransformList.Create(False);
+  FHiddenParking:=specialize TDictionary<Int64,Byte>.Create;
+  FNativeParking:=specialize TDictionary<Int64,Byte>.Create;
+  FReflectionActors:=TCastleTransformList.Create(False);
+  FReflectionPending:=TCastleTransformList.Create(False);
   FFiltered:=TShapesCollector.Create(False);
   FRenderer:=TShapesRenderer.Create;
   FRenderer.BlendingSort:=sort3D;FRenderer.OcclusionSort:=sort3D;
@@ -387,6 +474,9 @@ destructor TOsmImpostorViewport.Destroy;
 var I:Integer;
 begin
   SetWorld(nil);
+  SetExtraReflectionRoot(nil);
+  BeginReflectionActors;EndReflectionActors;
+  FreeAndNil(FReflectionActors);FreeAndNil(FReflectionPending);
   if FContextHooked then ApplicationProperties.OnGLContextCloseObject.Remove(@ContextClose);
   ContextClose(nil);
   FFreshDepth.Free;
@@ -395,6 +485,9 @@ begin
   FCaptureCamera.Free;FFiltered.Free;FCollector.Free;FRenderer.Free;
   FDeferredBlending.Free;
   FScreenRiders.Free;
+  FParkedScenes.Free;
+  FHiddenParking.Free;
+  FNativeParking.Free;
   FStabilitySamples.Free;
   FStabilityFrames.Free;
   inherited;
@@ -403,17 +496,61 @@ end;
 procedure TOsmImpostorViewport.SetWorld(Value:TCastleTransform);
 begin
   if FWorld=Value then Exit;
-  if FWorld<>nil then FWorld.RemoveFreeNotification(Self);
+  if (FWorld<>nil)and(FWorld<>FExtraReflectionRoot)and
+     (FReflectionActors.IndexOf(FWorld)<0) then FWorld.RemoveFreeNotification(Self);
   FWorld:=Value;
+  ResetParking;
   FReflectionCandidates.Clear;
-  if FWorld<>nil then FWorld.FreeNotification(Self);
+  if (FWorld<>nil)and(FWorld<>FExtraReflectionRoot) then FWorld.FreeNotification(Self);
   Invalidate;
+end;
+
+procedure TOsmImpostorViewport.SetExtraReflectionRoot(Value:TCastleTransform);
+begin
+  if FExtraReflectionRoot=Value then Exit;
+  if (FExtraReflectionRoot<>nil)and(FExtraReflectionRoot<>FWorld)and
+     (FReflectionActors.IndexOf(FExtraReflectionRoot)<0) then FExtraReflectionRoot.RemoveFreeNotification(Self);
+  FExtraReflectionRoot:=Value;
+  if (FExtraReflectionRoot<>nil)and(FExtraReflectionRoot<>FWorld) then FExtraReflectionRoot.FreeNotification(Self);
+end;
+
+procedure TOsmImpostorViewport.BeginReflectionActors;
+begin FReflectionPending.Clear end;
+
+procedure TOsmImpostorViewport.AddReflectionActor(Actor:TCastleTransform);
+begin
+  if (Actor<>nil)and(Actor<>FWorld)and(Actor<>FExtraReflectionRoot)and
+     (FReflectionPending.IndexOf(Actor)<0) then FReflectionPending.Add(Actor);
+end;
+
+procedure TOsmImpostorViewport.EndReflectionActors;
+var I:Integer;Actor:TCastleTransform;Same:Boolean;
+begin
+  Same:=FReflectionActors.Count=FReflectionPending.Count;
+  if Same then for I:=0 to FReflectionActors.Count-1 do
+    if FReflectionActors[I]<>FReflectionPending[I] then begin Same:=False;Break end;
+  if Same then Exit;
+  for I:=0 to FReflectionActors.Count-1 do begin
+    Actor:=FReflectionActors[I];
+    if (FReflectionPending.IndexOf(Actor)<0)and(Actor<>FWorld)and
+       (Actor<>FExtraReflectionRoot) then Actor.RemoveFreeNotification(Self);
+  end;
+  for I:=0 to FReflectionPending.Count-1 do
+    if FReflectionActors.IndexOf(FReflectionPending[I])<0 then
+      FReflectionPending[I].FreeNotification(Self);
+  FReflectionActors.Clear;
+  for I:=0 to FReflectionPending.Count-1 do FReflectionActors.Add(FReflectionPending[I]);
 end;
 
 procedure TOsmImpostorViewport.Notification(AComponent:TComponent;Operation:TOperation);
 begin
   inherited;
   if (Operation=opRemove) and (AComponent=FWorld) then begin FWorld:=nil;Invalidate end;
+  if (Operation=opRemove) and (AComponent=FExtraReflectionRoot) then FExtraReflectionRoot:=nil;
+  if (Operation=opRemove)and(AComponent is TCastleTransform) then begin
+    if FReflectionActors<>nil then FReflectionActors.Remove(TCastleTransform(AComponent));
+    if FReflectionPending<>nil then FReflectionPending.Remove(TCastleTransform(AComponent));
+  end;
 end;
 
 procedure TOsmImpostorViewport.SetEnabled(Value:Boolean);
@@ -436,6 +573,7 @@ procedure TOsmImpostorViewport.WorldRevision(Value:QWord);
 begin
   if Value=FWorldRevision then Exit;
   FWorldRevision:=Value;
+  ResetParking;
   Invalidate;
 end;
 
@@ -460,6 +598,7 @@ begin if FDetailLayer then Result:=FDetail else Result:=FNear end;
 
 procedure TOsmImpostorViewport.ConfigureOptions(const Args:TJSONObject);
 begin
+  FForceDepthRedraw:=Args.Get('force_depth_redraw',FForceDepthRedraw);
   if (Args.Find('near_m')<>nil)or(Args.Find('middle_m')<>nil)or
      (Args.Find('far_m')<>nil)or(Args.Find('hz1')<>nil)or
      (Args.Find('hz2')<>nil)or(Args.Find('hz3')<>nil)or
@@ -490,6 +629,8 @@ begin
   if FRenderer<>nil then FRenderer.GLContextClose;
   FFreshDepth.ContextClose;
   ReleaseTargets;
+  if FDepthGridProgram<>0 then glDeleteProgram(FDepthGridProgram);
+  FDepthGridProgram:=0;
   if FPresentProgram<>0 then glDeleteProgram(FPresentProgram);
   FPresentProgram:=0;
   if FProgram<>0 then glDeleteProgram(FProgram);
@@ -504,6 +645,9 @@ begin
   { One cleanup for the size-dependent targets. Programs, VAO, occlusion and
     batching resources remain valid across resize and cache on/off changes. }
   FFreshDepthReady:=False;FFrameCacheUsed:=False;FShadowCapture:=-1;
+  if FDepthGridFbo<>0 then glDeleteFramebuffers(1,@FDepthGridFbo);
+  if FDepthGridTexture<>0 then glDeleteTextures(1,@FDepthGridTexture);
+  FDepthGridFbo:=0;FDepthGridTexture:=0;FDepthGrid:=nil;FGridReady:=False;
   if FNearFbo<>0 then glDeleteFramebuffers(1,@FNearFbo);
   if FNearColor<>0 then glDeleteRenderbuffers(1,@FNearColor);
   if FNearDepth<>0 then glDeleteRenderbuffers(1,@FNearDepth);
@@ -529,7 +673,8 @@ begin
   FWidth:=0;FHeight:=0;
 end;
 
-procedure TOsmImpostorViewport.EnsureResources(W,H:Integer);
+procedure TOsmImpostorViewport.PreparePrograms;
+{$ifndef OpenGLES}
 const Names:array[0..16]of PAnsiChar=('invCurrentProjection',
   'cacheProjection[0]','invCacheProjection[0]','toCache[0]','fromCache[0]',
   'currentProjection','nearSafeDepth','detailLayer','writeReuse','shadowValid',
@@ -537,7 +682,93 @@ const Names:array[0..16]of PAnsiChar=('invCurrentProjection',
   TextureNames:array[0..15]of PAnsiChar=('color0','depth0','color1','depth1',
     'color2','depth2','color3','depth3','color4','depth4','shadow1','shadow2','shadow3','shadow4',
     'historyColor','historyDepth');
-var I,Samples:Integer;Vertex,Fragment:GLuint;Ok,OldRenderbuffer,MaxSamples:GLint;S:Single;
+var I:Integer;Vertex,Fragment:GLuint;Ok:GLint;State:TOsmRawGLScope;
+{$endif}
+begin
+  {$ifndef OpenGLES}
+  if not FContextHooked then begin
+    ApplicationProperties.OnGLContextCloseObject.Add(@ContextClose);FContextHooked:=True;
+  end;
+  if FUseFreshDepth then FFreshDepth.PrepareProgram;
+  if not FEnabled then Exit;
+  State.Capture(16);
+  try
+  if FProgram=0 then begin
+  try
+  Vertex:=CompileShader(GL_VERTEX_SHADER,VS);
+  try
+    Fragment:=CompileShader(GL_FRAGMENT_SHADER,FS);
+    try
+      FProgram:=glCreateProgram();glAttachShader(FProgram,Vertex);glAttachShader(FProgram,Fragment);
+      ShaderLinkRequested('Osm3dImpostorCache');glLinkProgram(FProgram);glGetProgramiv(FProgram,GL_LINK_STATUS,@Ok);
+      if Ok=0 then raise Exception.Create('Cannot link impostor reproject shader');
+    finally glDeleteShader(Fragment) end;
+    Fragment:=CompileShader(GL_FRAGMENT_SHADER,DepthGridFS);
+    try
+      FDepthGridProgram:=glCreateProgram();
+      glAttachShader(FDepthGridProgram,Vertex);glAttachShader(FDepthGridProgram,Fragment);
+      ShaderLinkRequested('Osm3dImpostorCache.DepthGrid');glLinkProgram(FDepthGridProgram);
+      glGetProgramiv(FDepthGridProgram,GL_LINK_STATUS,@Ok);
+      if Ok=0 then raise Exception.Create('Cannot link parked visibility depth shader');
+      glUseProgram(FDepthGridProgram);
+      glUniform1i(glGetUniformLocation(FDepthGridProgram,'worldDepth'),0);
+    finally glDeleteShader(Fragment) end;
+    Fragment:=CompileShader(GL_FRAGMENT_SHADER,PresentFS);
+    try
+      FPresentProgram:=glCreateProgram();glAttachShader(FPresentProgram,Vertex);glAttachShader(FPresentProgram,Fragment);
+      ShaderLinkRequested('Osm3dImpostorCache');glLinkProgram(FPresentProgram);glGetProgramiv(FPresentProgram,GL_LINK_STATUS,@Ok);
+      if Ok=0 then raise Exception.Create('Cannot link world history presentation shader');
+      glUseProgram(FPresentProgram);
+      glUniform1i(glGetUniformLocation(FPresentProgram,'worldColor'),0);
+      glUniform1i(glGetUniformLocation(FPresentProgram,'worldDepth'),1);
+      glUniform1i(glGetUniformLocation(FPresentProgram,'worldReuse'),2);
+      glUniform1i(glGetUniformLocation(FPresentProgram,'previousDepth'),3);
+      FEdgeClip:=glGetUniformLocation(FPresentProgram,'edgeClip');
+      FEdgeMinDepth:=glGetUniformLocation(FPresentProgram,'edgeMinDepth');
+      FPresentReuse:=glGetUniformLocation(FPresentProgram,'reusePass');
+      FPresentReuseValid:=glGetUniformLocation(FPresentProgram,'worldReuseValid');
+    finally glDeleteShader(Fragment) end;
+  finally glDeleteShader(Vertex) end;
+  for I:=0 to High(Names)do FUniforms[I]:=glGetUniformLocation(FProgram,Names[I]);
+  glUseProgram(FProgram);
+  for I:=0 to High(TextureNames)do
+    glUniform1i(glGetUniformLocation(FProgram,TextureNames[I]),I);
+  glGenVertexArrays(1,@FVAO);
+  except
+    { Do not keep a partly linked program set after a failed first creation. }
+    if FProgram<>0 then glDeleteProgram(FProgram);
+    if FPresentProgram<>0 then glDeleteProgram(FPresentProgram);
+    if FDepthGridProgram<>0 then glDeleteProgram(FDepthGridProgram);
+    FDepthGridProgram:=0;
+    if FVAO<>0 then glDeleteVertexArrays(1,@FVAO);
+    FProgram:=0;FPresentProgram:=0;FVAO:=0;
+    raise;
+  end;
+  end;
+    if FShadowProgram=0 then begin
+      Vertex:=CompileShader(GL_VERTEX_SHADER,VS);
+      try
+        Fragment:=CompileShader(GL_FRAGMENT_SHADER,ShadowFS);
+        try
+          FShadowProgram:=glCreateProgram();glAttachShader(FShadowProgram,Vertex);glAttachShader(FShadowProgram,Fragment);
+          ShaderLinkRequested('Osm3dImpostorCache');glLinkProgram(FShadowProgram);glGetProgramiv(FShadowProgram,GL_LINK_STATUS,@Ok);
+          if Ok=0 then raise Exception.Create('Cannot link cached RTX visibility shader');
+          glUseProgram(FShadowProgram);
+          glUniform1i(glGetUniformLocation(FShadowProgram,'layerDepth'),0);
+          glUniform1i(glGetUniformLocation(FShadowProgram,'screenDepth'),1);
+          glUniform1i(glGetUniformLocation(FShadowProgram,'screenShadow'),2);
+          glUniform1i(glGetUniformLocation(FShadowProgram,'screenReuse'),3);
+          FShadowOverscan:=glGetUniformLocation(FShadowProgram,'overscan');
+          FShadowToScreen:=glGetUniformLocation(FShadowProgram,'toScreen');
+        finally glDeleteShader(Fragment)end;
+      finally glDeleteShader(Vertex)end;
+    end;
+  finally State.Restore end;
+  {$endif}
+end;
+
+procedure TOsmImpostorViewport.EnsureResources(W,H:Integer);
+var I,Samples:Integer;OldRenderbuffer,MaxSamples:GLint;S:Single;
   procedure AllocateTarget(var Target:TImpostorLayer;Format:GLint);
   begin
     with Target do begin
@@ -575,43 +806,7 @@ begin
     ApplicationProperties.OnGLContextCloseObject.Add(@ContextClose);FContextHooked:=True;
   end;
   ReleaseTargets;
-  if FProgram=0 then begin
-  try
-  Vertex:=CompileShader(GL_VERTEX_SHADER,VS);
-  try
-    Fragment:=CompileShader(GL_FRAGMENT_SHADER,FS);
-    try
-      FProgram:=glCreateProgram();glAttachShader(FProgram,Vertex);glAttachShader(FProgram,Fragment);
-      glLinkProgram(FProgram);glGetProgramiv(FProgram,GL_LINK_STATUS,@Ok);
-      if Ok=0 then raise Exception.Create('Cannot link impostor reproject shader');
-    finally glDeleteShader(Fragment) end;
-    Fragment:=CompileShader(GL_FRAGMENT_SHADER,PresentFS);
-    try
-      FPresentProgram:=glCreateProgram();glAttachShader(FPresentProgram,Vertex);glAttachShader(FPresentProgram,Fragment);
-      glLinkProgram(FPresentProgram);glGetProgramiv(FPresentProgram,GL_LINK_STATUS,@Ok);
-      if Ok=0 then raise Exception.Create('Cannot link world history presentation shader');
-      glUseProgram(FPresentProgram);
-      glUniform1i(glGetUniformLocation(FPresentProgram,'worldColor'),0);
-      glUniform1i(glGetUniformLocation(FPresentProgram,'worldDepth'),1);
-      glUniform1i(glGetUniformLocation(FPresentProgram,'worldReuse'),2);
-      FPresentReuse:=glGetUniformLocation(FPresentProgram,'reusePass');
-      FPresentReuseValid:=glGetUniformLocation(FPresentProgram,'worldReuseValid');
-    finally glDeleteShader(Fragment) end;
-  finally glDeleteShader(Vertex) end;
-  for I:=0 to High(Names)do FUniforms[I]:=glGetUniformLocation(FProgram,Names[I]);
-  glUseProgram(FProgram);
-  for I:=0 to High(TextureNames)do
-    glUniform1i(glGetUniformLocation(FProgram,TextureNames[I]),I);
-  glGenVertexArrays(1,@FVAO);
-  except
-    { Do not keep a partly linked program set after a failed first creation. }
-    if FProgram<>0 then glDeleteProgram(FProgram);
-    if FPresentProgram<>0 then glDeleteProgram(FPresentProgram);
-    if FVAO<>0 then glDeleteVertexArrays(1,@FVAO);
-    FProgram:=0;FPresentProgram:=0;FVAO:=0;
-    raise;
-  end;
-  end;
+  PreparePrograms;
   for I:=0 to High(FLayers) do with FLayers[I] do begin
     if (I=1)and not FDetailLayer then Continue;
     S:=LayerScale[I];if I>0 then S:=S*FResolution;
@@ -650,6 +845,235 @@ end;
 procedure TOsmImpostorViewport.DrawWorld(const Params:TRenderParams);
 begin DrawTransforms(Params,FWorld) end;
 
+function TOsmImpostorViewport.ParkedShape(const Shape:TShape):Boolean;
+var Scene:TCastleScene;Group:TStaticOcclusionGroup;
+begin
+  { Keep complete vehicles crossing the live MSAA range in the original
+    multisample pass, including their glass and wheels. }
+  Result:=False;
+  if not (Shape.ParentScene is TCastleScene) then Exit;
+  Scene:=TCastleScene(Shape.ParentScene);
+  Group:=Scene.InternalStaticOcclusionGroup(TGLShape(Shape));
+  if (Group<>nil) and (Group.Category='parked_vehicle') and Scene.HasWorldTransform then
+    Result:=LiveParkedGroup(Group) and BeyondMultisampledLayer(Group,Scene.WorldTransform);
+end;
+
+function TOsmImpostorViewport.BeyondMultisampledLayer(const Group:TStaticOcclusionGroup;
+  const SceneTransform:TMatrix4):Boolean;
+var Axis:Integer;ClosestZ:Single;
+begin
+  if FNearSamples<=1 then Exit(True);
+  if not FParkedLocalViewValid or
+     not CompareMem(@SceneTransform,@FParkedSceneTransform,SizeOf(TMatrix4)) then begin
+    FParkedSceneTransform:=SceneTransform;
+    FParkedLocalView:=FParkedMainView*SceneTransform;
+    FParkedLocalViewValid:=True;
+  end;
+  ClosestZ:=FParkedLocalView.Data[3,2];
+  for Axis:=0 to 2 do
+    ClosestZ:=ClosestZ+FParkedLocalView.Data[Axis,2]*
+      Group.Box.Data[Ord(FParkedLocalView.Data[Axis,2]>0)].Data[Axis];
+  Result:=-ClosestZ>FParkedNearLimit;
+end;
+
+function TOsmImpostorViewport.SlabShape(const Shape:TShape):Boolean;
+begin
+  Result:=not ParkedShape(Shape);
+end;
+
+function TOsmImpostorViewport.LiveParkedGroup(const Group:TStaticOcclusionGroup):Boolean;
+begin
+  if not FParkingClassified then Exit(True);
+  if FHiddenParking.Count=0 then Exit(False);
+  if Group.IsCluster then Exit(FHiddenParking.ContainsKey(Group.Identity));
+  { When the visible terrain is hiding parking, cars found only in the
+    overscan margin also stay in the current-camera pass. An open car park
+    with no occluders retains the ordinary cached draw for every car. }
+  Result:=not FNativeParking.ContainsKey(Group.Identity);
+end;
+
+procedure TOsmImpostorViewport.ResetParking;
+begin
+  FParkingClassified:=False;FParkingChanged:=False;
+  FHiddenParking.Clear;FNativeParking.Clear;
+end;
+
+function TOsmImpostorViewport.SlabGroup(const Group:TStaticOcclusionGroup;const SceneTransform:TMatrix4):Boolean;
+begin
+  Result:=(Group.Category<>'parked_vehicle') or not LiveParkedGroup(Group) or
+    not BeyondMultisampledLayer(Group,SceneTransform);
+end;
+
+procedure TOsmImpostorViewport.ReadWorldDepthGrid(const Params:TRenderParams);
+{$ifndef OpenGLES}
+var PackBuffer,PackAlignment,RowLength,SkipPixels,SkipRows,SwapBytes:GLint;ValidRead:Boolean;
+{$endif}
+begin
+  FGridReady:=False;
+  {$ifndef OpenGLES}
+  if not OcclusionCulling or (FDepthGridProgram=0) then Exit;
+  FGridWidth:=(FWidth+GridBlock-1) div GridBlock;
+  FGridHeight:=(FHeight+GridBlock-1) div GridBlock;
+  glActiveTexture(GL_TEXTURE0);
+  if FDepthGridFbo=0 then begin
+    SetLength(FDepthGrid,FGridWidth*FGridHeight);
+    glGenTextures(1,@FDepthGridTexture);glBindTexture(GL_TEXTURE_2D,FDepthGridTexture);
+    glTexImage2D(GL_TEXTURE_2D,0,GL_R32F,FGridWidth,FGridHeight,0,GL_RED,GL_FLOAT,nil);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+    glGenFramebuffers(1,@FDepthGridFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER,FDepthGridFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,FDepthGridTexture,0);
+    if glCheckFramebufferStatus(GL_FRAMEBUFFER)<>GL_FRAMEBUFFER_COMPLETE then
+      raise Exception.Create('Incomplete parked visibility framebuffer');
+  end else glBindFramebuffer(GL_FRAMEBUFFER,FDepthGridFbo);
+  glViewport(0,0,FGridWidth,FGridHeight);
+  glDisable(GL_DEPTH_TEST);glDisable(GL_BLEND);glDisable(GL_SCISSOR_TEST);glDisable(GL_CULL_FACE);
+  glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
+  glBindTexture(GL_TEXTURE_2D,FHistory[FHistoryCurrent].Depth);
+  glUseProgram(FDepthGridProgram);glBindVertexArray(FVAO);glDrawArrays(GL_TRIANGLES,0,3);
+  glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING,@PackBuffer);
+  glGetIntegerv(GL_PACK_ALIGNMENT,@PackAlignment);glGetIntegerv(GL_PACK_ROW_LENGTH,@RowLength);
+  glGetIntegerv(GL_PACK_SKIP_ROWS,@SkipRows);glGetIntegerv(GL_PACK_SKIP_PIXELS,@SkipPixels);
+  glGetIntegerv(GL_PACK_SWAP_BYTES,@SwapBytes);glPixelStorei(GL_PACK_SWAP_BYTES,0);
+  glBindBuffer(GL_PIXEL_PACK_BUFFER,0);glPixelStorei(GL_PACK_ALIGNMENT,4);
+  glPixelStorei(GL_PACK_ROW_LENGTH,0);glPixelStorei(GL_PACK_SKIP_ROWS,0);glPixelStorei(GL_PACK_SKIP_PIXELS,0);
+  glReadPixels(0,0,FGridWidth,FGridHeight,GL_RED,GL_FLOAT,@FDepthGrid[0]);
+  ValidRead:=glGetError()=GL_NO_ERROR;
+  glBindBuffer(GL_PIXEL_PACK_BUFFER,PackBuffer);glPixelStorei(GL_PACK_ALIGNMENT,PackAlignment);
+  glPixelStorei(GL_PACK_ROW_LENGTH,RowLength);glPixelStorei(GL_PACK_SKIP_ROWS,SkipRows);
+  glPixelStorei(GL_PACK_SKIP_PIXELS,SkipPixels);
+  glPixelStorei(GL_PACK_SWAP_BYTES,SwapBytes);
+  if not ValidRead then Exit;
+  FGridViewProjection:=Params.RenderingCamera.Projection*Params.RenderingCamera.Matrix;
+  FGridSceneValid:=False;FGridReady:=True;
+  {$endif}
+end;
+
+function TOsmImpostorViewport.GridVisible(const Box:TBox3D;const SceneTransform:TMatrix4;
+  Classify:Boolean;out AnyCovered:Boolean):Boolean;
+var I,X,Y,X0,Y0,X1,Y1:Integer;P:TVector4;NdcLeft,NdcRight,NdcBottom,NdcTop,Nearest:Single;
+  State:TOsmRawGLScope;AllCovered:Boolean;
+begin
+  Result:=True;AnyCovered:=False;
+  if Box.IsEmpty then Exit;
+  if FPendingGrid<>nil then begin
+    State.Capture(1);
+    try ReadWorldDepthGrid(FPendingGrid) finally FPendingGrid:=nil;State.Restore end;
+  end;
+  if not FGridReady then Exit;
+  if not FGridSceneValid or not CompareMem(@FGridScene,@SceneTransform,SizeOf(TMatrix4)) then begin
+    FGridScene:=SceneTransform;FGridClip:=FGridViewProjection*SceneTransform;FGridSceneValid:=True;
+  end;
+  NdcLeft:=1;NdcRight:=-1;NdcBottom:=1;NdcTop:=-1;Nearest:=1;
+  for I:=0 to 7 do begin
+    P:=FGridClip*Vector4(Box.Data[I and 1].X,
+      Box.Data[(I shr 1) and 1].Y,Box.Data[(I shr 2) and 1].Z,1);
+    if (P.W<=0) or (P.Z<=-P.W) then Exit;
+    P:=P*(1/P.W);
+    NdcLeft:=Min(NdcLeft,P.X);NdcRight:=Max(NdcRight,P.X);NdcBottom:=Min(NdcBottom,P.Y);NdcTop:=Max(NdcTop,P.Y);
+    Nearest:=Min(Nearest,P.Z);
+  end;
+  { Include the complete projected box plus a pixel on every edge. A single
+    background sample or an uncertain depth leaves the group visible. }
+  X0:=EnsureRange(Floor(((Max(-1,NdcLeft)*0.5+0.5)*FWidth-1)/GridBlock),0,FGridWidth-1);
+  X1:=EnsureRange(Floor(((Min(1,NdcRight)*0.5+0.5)*FWidth+1)/GridBlock),0,FGridWidth-1);
+  Y0:=EnsureRange(Floor(((Max(-1,NdcBottom)*0.5+0.5)*FHeight-1)/GridBlock),0,FGridHeight-1);
+  Y1:=EnsureRange(Floor(((Min(1,NdcTop)*0.5+0.5)*FHeight+1)/GridBlock),0,FGridHeight-1);
+  Nearest:=0.1+0.9*(Nearest*0.5+0.5)-0.000002;
+  AnyCovered:=False;AllCovered:=True;
+  for Y:=Y0 to Y1 do
+    for X:=X0 to X1 do begin
+      if FDepthGrid[Y*FGridWidth+X]>=Nearest then begin
+        AllCovered:=False;
+        if not Classify then Exit;
+      end else AnyCovered:=True;
+    end;
+  Result:=not AllCovered;
+end;
+
+function TOsmImpostorViewport.ParkedGroup(const Group:TStaticOcclusionGroup;const SceneTransform:TMatrix4):Boolean;
+var AnyCovered:Boolean;
+begin
+  if Group.Category<>'parked_vehicle' then Exit(True);
+  if FParkingClassified and not Group.IsCluster and not LiveParkedGroup(Group) then Exit(False);
+  Result:=GridVisible(Group.Box,SceneTransform,not FParkingClassified,AnyCovered);
+  { This choice affects only which pass draws a car. Fully visible parking
+    keeps its normal slab refresh rate. A car assigned to the live pass is
+    tested against fresh depth on every frame, even after it comes into view. }
+  if not FParkingClassified then begin
+    if not Result or (AnyCovered and not Group.IsCluster) then
+      FHiddenParking.AddOrSetValue(Group.Identity,0)
+    else if not Group.IsCluster then FNativeParking.AddOrSetValue(Group.Identity,0);
+  end;
+  if not Result then Inc(FGridRejectedGroups);
+  if Result and not Group.IsCluster then
+    Result:=BeyondMultisampledLayer(Group,SceneTransform);
+end;
+
+function TOsmImpostorViewport.TrafficShapeVisible(Shape:TShape):Boolean;
+var Box:TBox3D;AnyCovered:Boolean;
+begin
+  Box:=Shape.BoundingBox;
+  Result:=FTrafficFrustum.Box3DCollisionPossibleSimple(Box);
+  if Result then begin
+    Result:=GridVisible(Box,FTrafficTransform,False,AnyCovered);
+    if not Result then Inc(FTrafficRejected);
+  end;
+end;
+
+procedure TOsmImpostorViewport.DrawLiveWorld(const Params:TRenderParams);
+var Traffic:TCastleScene;OldVisible:Boolean;
+begin
+  Traffic:=nil;
+  if (OcclusionCulling or FGridReady) and (FExtraReflectionRoot is TCastleScene) then begin
+    Traffic:=TCastleScene(FExtraReflectionRoot);
+    if not Traffic.Visible or not Traffic.HasWorldTransform or not Traffic.ShapeFrustumCulling or
+       (Traffic.DistanceCulling>0) or Assigned(Traffic.InternalVisibilityTest) then Traffic:=nil;
+  end;
+  if Traffic<>nil then begin
+    FTrafficTransform:=Traffic.WorldTransform;
+    FTrafficFrustum:=Params.RenderingCamera.Frustum.TransformByInverse(FTrafficTransform);
+    if not FGridReady then FPendingGrid:=Params;
+    Traffic.InternalVisibilityTest:=@TrafficShapeVisible;
+  end;
+  OldVisible:=FWorld.Visible;FWorld.Visible:=False;
+  try inherited RenderFromView3D(Params)
+  finally
+    FWorld.Visible:=OldVisible;
+    if Traffic<>nil then Traffic.InternalVisibilityTest:=nil;
+    FPendingGrid:=nil;
+  end;
+end;
+
+procedure TOsmImpostorViewport.DrawParked(const Params:TRenderParams);
+var SavedSelfOnly:Boolean;Rejected:QWord;
+begin
+  SavedSelfOnly:=Params.InternalRenderSelfOnly;
+  Params.InternalRenderSelfOnly:=True;
+  FCollector.ShapeFilter:=@ParkedShape;
+  FCollector.WholeObjectFilter:=@ParkedGroup;
+  FCollector.WholeObjectCategory:='parked_vehicle';
+  FCollector.WholeObjectHandlesShapeFilter:=True;
+  FGridReady:=False;
+  if OcclusionCulling then FPendingGrid:=Params;
+  Rejected:=OcclusionGroupRejectedShapes;
+  try
+    FRenderer.OcclusionCulling:=OcclusionCulling;
+    DrawTransforms(Params,nil,FParkedScenes);
+    if not FParkingClassified then FParkingChanged:=True;
+    Inc(FParkedPasses);
+    Inc(FParkedRejectedShapes,OcclusionGroupRejectedShapes-Rejected);
+  finally
+    FCollector.ShapeFilter:=nil;
+    FCollector.WholeObjectFilter:=nil;
+    FCollector.WholeObjectCategory:='';
+    FCollector.WholeObjectHandlesShapeFilter:=False;
+    FPendingGrid:=nil;
+    Params.InternalRenderSelfOnly:=SavedSelfOnly;
+  end;
+end;
+
 procedure TOsmImpostorViewport.DrawTransforms(const Params:TRenderParams;
   One:TCastleTransform;Many:TCastleTransformList);
 var SavedCollector,SavedRenderer:TObject;SavedTransform:PTransformation;
@@ -674,7 +1098,14 @@ begin
     Pass.Init;Pass.UsingBlending:=False;
     FFiltered.Clear;FFiltered.AddFiltered(FCollector,[False],[False,True]);
     FRenderer.Render(FFiltered,Params,Pass);
-    Pass.UsingBlending:=True;
+    { Reflection capture stores a surface normal and its own depth. Blending
+      glass into the body normal creates invalid rays and uses the depth of
+      the body behind it. The ordinary colour pass retains authoring alpha. }
+    Pass.UsingBlending:=not RtxReflectionCaptureActive;
+    if RtxReflectionCaptureActive then begin
+      RenderContext.BlendingDisable;RenderContext.DepthBufferUpdate:=True;
+      glDisable(GL_BLEND);glDepthMask(GL_TRUE);
+    end;
     FFiltered.Clear;FFiltered.AddFiltered(FCollector,[True],[False,True]);
     { The live actor pass also draws translucent gates / markers in front of
       riders. Their original collected transforms survive the RTX depth pass;
@@ -691,16 +1122,39 @@ end;
 function TOsmImpostorViewport.ReflectionShape(const Shape:TShape):Boolean;
 begin Result:=IsRtxReflector(Shape);end;
 function TOsmImpostorViewport.HasReflectionCandidates(const Params:TRenderParams):Boolean;
+var I:Integer;
+  function VisibleActor(Actor:TCastleTransform):Boolean;
+  var B:TBox3D;
+  begin
+    Result:=False;
+    if (Actor=nil)or(Actor=FWorld)then Exit;
+    if not Actor.ExistsInRoot or not Actor.Visible then Exit;
+    if not Actor.HasWorldTransform then Exit(True);
+    B:=Actor.WorldBoundingBox;
+    Result:=B.IsEmpty or Params.RenderingCamera.Frustum.Box3DCollisionPossibleSimple(B);
+  end;
 begin
   if not FUseReflectionPreflight then Exit(True);
   Result:=FReflectionCandidates.HasCandidates(FWorld,Params.RenderingCamera.Frustum);
+  if Result then Exit;
+  { Moving models change their shape transforms every frame. Their root is
+    explicitly registered as a receiver: use current aggregate bounds instead
+    of rebuilding the static world's per-shape material candidate cache. }
+  if VisibleActor(FExtraReflectionRoot) then Exit(True);
+  for I:=0 to FReflectionActors.Count-1 do
+    if VisibleActor(FReflectionActors[I])then Exit(True);
 end;
 procedure TOsmImpostorViewport.DrawReflectors(const Params:TRenderParams);
 begin
   if FMeasuring then FStageTimers[8].BeginSample;
   FCollector.ShapeFilter:=@ReflectionShape;
   FRenderer.OcclusionCulling:=False;
-  try DrawWorld(Params);finally FCollector.ShapeFilter:=nil;
+  try
+    if FWorld<>nil then DrawWorld(Params);
+    if (FExtraReflectionRoot<>nil)and(FExtraReflectionRoot<>FWorld) then
+      DrawTransforms(Params,FExtraReflectionRoot);
+    if FReflectionActors.Count>0 then DrawTransforms(Params,nil,FReflectionActors);
+  finally FCollector.ShapeFilter:=nil;
     if FMeasuring then FStageTimers[8].EndSample;end;
 end;
 
@@ -759,10 +1213,15 @@ begin
     RenderContext.ProjectionMatrix:=P;RenderContext.DepthRange:=drFar;
     RenderContext.DepthBufferUpdate:=True;
     glClearColor(0,0,0,0);glClearDepth(1);glClear(GL_COLOR_BUFFER_BIT or GL_DEPTH_BUFFER_BIT);
-    { CGE stores occlusion queries on shapes. Only the every-frame near view
-      may write/use these queries; a far slab must never share that history. }
-    FRenderer.OcclusionCulling:=(Index=0)and OcclusionCulling;
-    DrawWorld(Params);
+    FRenderer.OcclusionCulling:=(Index=0) and OcclusionCulling;
+    if FParkedScenes.Count>0 then begin
+      FCollector.ShapeFilter:=@SlabShape;FCollector.WholeObjectFilter:=@SlabGroup;
+      FCollector.WholeObjectHandlesShapeFilter:=True;
+    end;
+    try DrawWorld(Params) finally
+      FCollector.ShapeFilter:=nil;FCollector.WholeObjectFilter:=nil;
+      FCollector.WholeObjectHandlesShapeFilter:=False;
+    end;
     if (Index=0) and (FNearFbo<>0) then begin
       glBindFramebuffer(GL_READ_FRAMEBUFFER,FNearFbo);
       glBindFramebuffer(GL_DRAW_FRAMEBUFFER,FLayers[0].Fbo);
@@ -852,12 +1311,12 @@ procedure TOsmImpostorViewport.ConfigureReuseTarget(Enabled:Boolean);
 const Buffers:array[0..1]of GLenum=(GL_COLOR_ATTACHMENT0,GL_COLOR_ATTACHMENT1);
 var I:Integer;
 begin
-  { Allocate only for RTX reuse. Both histories share this frame's R32F
-    visibility; previous-frame repair still needs only colour and depth. }
+  { Keep the depth of the surface that owned the shadow. Live parked geometry
+    can replace this surface after composition. }
   if Enabled and(FReuseTexture=0) then begin
     glActiveTexture(GL_TEXTURE0);
     glGenTextures(1,@FReuseTexture);glBindTexture(GL_TEXTURE_2D,FReuseTexture);
-    glTexImage2D(GL_TEXTURE_2D,0,GL_R32F,FWidth,FHeight,0,GL_RED,GL_FLOAT,nil);
+    glTexImage2D(GL_TEXTURE_2D,0,GL_RG32F,FWidth,FHeight,0,GL_RG,GL_FLOAT,nil);
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
@@ -877,6 +1336,7 @@ begin
 end;
 
 procedure TOsmImpostorViewport.PresentHistory(ReusePass:Boolean);
+var Clip:TMatrix4;Boundary:TVector4;
 begin
   glUseProgram(FPresentProgram);glBindVertexArray(FVAO);
   glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,FHistory[FHistoryCurrent].Color);
@@ -886,7 +1346,15 @@ begin
     { Scene/sun revision may change inside RenderScreenShadows, after colour
       was resolved. Keep its exact depth but trace every receiver this frame. }
     glUniform1i(FPresentReuseValid,Ord(FReuseRevision=FRtx.ScreenRevision));
-  end;
+  end else if FHistoryUsable then begin
+    with FHistory[FHistoryCurrent] do begin
+      Clip:=FHistory[FHistoryRead].Projection*(FHistory[FHistoryRead].View*InverseView)*InverseProjection;
+      Boundary:=Projection*Vector4(0,0,-LiveDistance,1);
+    end;
+    glUniformMatrix4fv(FEdgeClip,1,GL_FALSE,@Clip.Data[0,0]);
+    glUniform1f(FEdgeMinDepth,0.1+0.9*(Boundary.Z/Boundary.W*0.5+0.5));
+    glActiveTexture(GL_TEXTURE3);glBindTexture(GL_TEXTURE_2D,FHistory[FHistoryRead].Depth);
+  end else glUniform1f(FEdgeMinDepth,1);
   glUniform1i(FPresentReuse,Ord(ReusePass));
   if FMeasuring then FStageTimers[5].BeginSample;
   glDrawArrays(GL_TRIANGLES,0,3);
@@ -894,31 +1362,13 @@ begin
 end;
 
 procedure TOsmImpostorViewport.BakeShadow(const Params:TRenderParams);
-var State:TOsmRawGLScope;Ok:GLint;
-  Vertex,Fragment:GLuint;ToScreen:TMatrix4;
+var State:TOsmRawGLScope;ToScreen:TMatrix4;
 begin
   if not FRtxCache or not FFrameCacheUsed or (FShadowCapture<1)or(FRtx=nil)or
     not FRtx.ScreenReuseActive or (RtxScreenTexture=0) then Exit;
   State.Capture(4);
   try
-    if FShadowProgram=0 then begin
-      Vertex:=CompileShader(GL_VERTEX_SHADER,VS);
-      try
-        Fragment:=CompileShader(GL_FRAGMENT_SHADER,ShadowFS);
-        try
-          FShadowProgram:=glCreateProgram();glAttachShader(FShadowProgram,Vertex);glAttachShader(FShadowProgram,Fragment);
-          glLinkProgram(FShadowProgram);glGetProgramiv(FShadowProgram,GL_LINK_STATUS,@Ok);
-          if Ok=0 then raise Exception.Create('Cannot link cached RTX visibility shader');
-          glUseProgram(FShadowProgram);
-          glUniform1i(glGetUniformLocation(FShadowProgram,'layerDepth'),0);
-          glUniform1i(glGetUniformLocation(FShadowProgram,'screenDepth'),1);
-          glUniform1i(glGetUniformLocation(FShadowProgram,'screenShadow'),2);
-          glUniform1i(glGetUniformLocation(FShadowProgram,'screenReuse'),3);
-          FShadowOverscan:=glGetUniformLocation(FShadowProgram,'overscan');
-          FShadowToScreen:=glGetUniformLocation(FShadowProgram,'toScreen');
-        finally glDeleteShader(Fragment)end;
-      finally glDeleteShader(Vertex)end;
-    end;
+    PreparePrograms;
     with FLayers[FShadowCapture] do begin
       if Shadow=0 then begin
         glGenTextures(1,@Shadow);glBindTexture(GL_TEXTURE_2D,Shadow);
@@ -952,11 +1402,11 @@ begin
   end;
 end;
 
-procedure TOsmImpostorViewport.DrawCachedWorld(const Params:TRenderParams;UpdateLayers:Boolean);
+procedure TOsmImpostorViewport.DrawCachedWorld(const Params:TRenderParams;UpdateLayers,HistoryOnly:Boolean);
 var State:TOsmRawGLScope;OldFbo:GLint;
     OldView:TRectangle;OldProjection:TMatrix4;OldRange:TDepthRange;
     I,Best,TextureCount:Integer;W,H:Integer;Age,Score,BestScore:Double;NearM,FarM:Single;
-    Ready,OldVisible,OldOcclusion,ReusePass,WriteReuse:Boolean;Now:TTimerResult;P,D,U:TVector3;
+    Ready,ReusePass,WriteReuse:Boolean;Now:TTimerResult;P,D,U:TVector3;
 
 begin
   OldView:=RenderContext.Viewport;OldProjection:=RenderContext.ProjectionMatrix;
@@ -964,9 +1414,14 @@ begin
   W:=OldView.Width;H:=OldView.Height;
   if (W<1)or(H<1)or(Abs(OldProjection.Data[2,3]+1)>0.001)then begin
     if UpdateLayers and(FRtx<>nil)then FRtx.RenderReflections(Params,@DrawReflectors);
+    if UpdateLayers then PrepareFrameDepth;
     inherited RenderFromView3D(Params);Exit
   end;
   if UpdateLayers then TextureCount:=16 else TextureCount:=3;
+  if UpdateLayers then begin
+    FParkedMainView:=Params.RenderingCamera.Matrix;FParkedNearLimit:=LiveDistance*1.05;
+    FParkedLocalViewValid:=False;
+  end;
   State.Capture(TextureCount);OldFbo:=State.DrawFbo;
   ReusePass:=not UpdateLayers and FRtxCache and (FRtx<>nil) and FRtx.ScreenReady;
   try
@@ -1063,6 +1518,23 @@ begin
         glClearColor(0,0,0,0);glClearDepth(1);glClear(GL_COLOR_BUFFER_BIT or GL_DEPTH_BUFFER_BIT);
         Composite(Params.RenderingCamera,OldProjection,WriteReuse);
         if FRtx<>nil then FReuseRevision:=FRtx.ScreenRevision;
+        if FParkedScenes.Count>0 then begin
+          { Parking sees the complete, current world depth. A hill or a building
+            in a different slab can now hide the entire car before submission. }
+          State.Restore;
+          glBindFramebuffer(GL_DRAW_FRAMEBUFFER,FHistory[FHistoryCurrent].Fbo);
+          ConfigureReuseTarget(False);
+          RenderContext.Viewport:=Rectangle(0,0,W,H);
+          RenderContext.DepthRange:=drFar;
+          RenderContext.DepthTest:=True;
+          RenderContext.DepthBufferUpdate:=True;
+          glDisable(GL_SCISSOR_TEST);
+          DrawParked(Params);
+          glDisable(GL_CULL_FACE);glEnable(GL_DEPTH_TEST);
+          glDepthFunc(GL_LEQUAL);glDepthMask(GL_TRUE);
+          glBlendEquationSeparate(GL_FUNC_ADD,GL_FUNC_ADD);
+          glBlendFuncSeparate(GL_ONE,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
+        end;
         with FHistory[FHistoryCurrent] do begin
           Position:=P;Direction:=D;Up:=U;Captured:=Timer;Valid:=True;
           Projection:=OldProjection;View:=Params.RenderingCamera.Matrix;
@@ -1078,19 +1550,35 @@ begin
       end else PresentHistory(ReusePass);
       { Restore raw bindings before CGE uses its own state cache. }
       State.Restore;
-      OldVisible:=FWorld.Visible;FWorld.Visible:=False;
-      try inherited RenderFromView3D(Params);finally FWorld.Visible:=OldVisible end;
+      if not HistoryOnly then DrawLiveWorld(Params);
     end else begin
       if UpdateLayers then begin
         Inc(FFallbacks);
         FHistory[0].Valid:=False;FHistory[1].Valid:=False;FHistoryUsable:=False;
       end;
-      OldOcclusion:=OcclusionCulling;OcclusionCulling:=False;
-      try inherited RenderFromView3D(Params);finally OcclusionCulling:=OldOcclusion end;
+      { A cut or moving eye may leave several slabs unready. This is the
+        ordinary full-camera colour pass and owns its own visibility view. }
+      State.Restore;
+      if UpdateLayers then PrepareFrameDepth;
+      inherited RenderFromView3D(Params);
     end;
     if UpdateLayers then Inc(FFrames);
   finally
     State.Restore;
+  end;
+end;
+
+procedure TOsmImpostorViewport.PrepareFrameDepth;
+begin
+  if FFreshDepthReady or not RtxScreenExclusive or not FUseFreshDepth or FForceDepthRedraw or
+     (FRtx=nil) or not FRtx.ScreenReady then Exit;
+  if not FContextHooked then begin
+    ApplicationProperties.OnGLContextCloseObject.Add(@ContextClose);FContextHooked:=True;
+  end;
+  try FFreshDepthReady:=FFreshDepth.Prepare;
+  except
+    on E:EShaderPreparationRequired do raise;
+    on E:Exception do begin FFreshDepthReady:=False;WritelnWarning('World depth reuse',E.Message) end;
   end;
 end;
 
@@ -1106,7 +1594,16 @@ begin
   SavedOcclusion:=OcclusionCulling;OcclusionCulling:=False;
   SyncScreenShadowReceivers;
   try
-    if FFrameCacheUsed then DrawCachedWorld(Params,False)
+    if FFrameCacheUsed and FFreshDepthReady then begin
+      { Keep the cached shadow owner from world composition. Final colour
+        already contains live traffic depth; only the deferred riders need
+        their geometry submitted to the RTX depth target. }
+      DrawCachedWorld(Params,False,True);
+      if FFreshDepth.CopyToCurrent then begin
+        FRenderer.OcclusionCulling:=False;
+        DrawTransforms(Params,nil,FScreenRiders);
+      end else DrawCachedWorld(Params,False);
+    end else if FFrameCacheUsed then DrawCachedWorld(Params,False)
     else if FFreshDepthReady and FFreshDepth.CopyToCurrent then begin
       FRenderer.OcclusionCulling:=False;
       { World color already produced depth, including water and alpha-cutouts.
@@ -1132,13 +1629,65 @@ end;
 
 procedure TOsmImpostorViewport.RenderFromView3D(const Params:TRenderParams);
 var Started,Finished:TTimerResult;Ns:QWord;Screen,SavedOcclusion,DeferredShadow:Boolean;I,LightingMode:Integer;
-  SavedExclusive,SavedCache,SavedRequired,CachePath:Boolean;
+  SavedExclusive,SavedCache,SavedRequired,SavedPool,SavedExport,CachePath:Boolean;
   MainCollector,SavedDeferred:TShapesCollector;
+  procedure SelectNativePoses;
+  begin
+    UseCachedRiderMeshes:=True;RequireDeformedMeshBuffers:=True;
+    ExportInstancePoseRanges:=FUseSharedActorPoses;
+    if ExportInstancePoseRanges then UseCharacterDeformationCache:=True;
+  end;
+  procedure RestorePosePolicy;
+  begin
+    UseCachedRiderMeshes:=SavedCache;RequireDeformedMeshBuffers:=SavedRequired;
+    ExportInstancePoseRanges:=SavedExport;UseCharacterDeformationCache:=SavedPool;
+  end;
 begin
   SavedExclusive:=RtxScreenExclusive;SavedCache:=UseCachedRiderMeshes;
   SavedRequired:=RequireDeformedMeshBuffers;
+  SavedExport:=ExportInstancePoseRanges;SavedPool:=UseCharacterDeformationCache;
   Screen:=Params.RenderingCamera.Target=rtScreen;
+  if ResourceWarmupActive then begin
+    { The tiny orthographic material draw is not a world/camera frame.
+      Do not trace RTX, resize screen targets, replace cached history or hide
+      its selected riders. A whole island's synthetic projection may also
+      be numerically unsuitable for screen-depth reconstruction. Keep the
+      live material/deformation policy, but prepare only the selected mesh. }
+    try
+      if Screen then begin
+        RtxScreenExclusive:=(FRtx<>nil)and FRtx.ScreenShadows;
+        if RtxScreenExclusive then SelectNativePoses;
+        SyncScreenShadowReceivers;
+      end;
+      inherited RenderFromView3D(Params);
+    finally
+      RtxScreenExclusive:=SavedExclusive;RestorePosePolicy;
+      if Screen then SyncScreenShadowReceivers;
+    end;
+    Exit;
+  end;
   CachePath:=FEnabled and not FFailed and Screen and(FWorld<>nil)and FWorld.ExistsInRoot;
+  FParkedScenes.Clear;
+  if CachePath and (FWorld is TOsm3dStreamingMap) and FWorld.Visible and
+     WorldLayerVisible(wrlVehicles) and OcclusionCulling then begin
+    if FParkingChanged then begin
+      FParkingChanged:=False;FParkingClassified:=True;Invalidate;
+    end;
+    { Re-evaluate the workload at a new location/direction. Membership never
+      decides visibility, so ordinary movement doesn't require repartitioning. }
+    if FParkingClassified and
+      (((FParkingEye-Params.RenderingCamera.View.Translation).LengthSqr>Sqr(42)) or
+       (TVector3.DotProduct(FParkingDirection,Params.RenderingCamera.View.Direction)<0.82)) then begin
+      ResetParking;Invalidate;
+    end;
+    if not FParkingClassified then begin
+      FParkingEye:=Params.RenderingCamera.View.Translation;FParkingDirection:=Params.RenderingCamera.View.Direction;
+    end;
+    if not FParkingClassified or (FHiddenParking.Count>0) then
+      TOsm3dStreamingMap(FWorld).AppendMountedTileScenes(FParkedScenes,True);
+  end else if Screen and (FParkingClassified or FParkingChanged) then begin
+    ResetParking;Invalidate;
+  end;
   DeferredShadow:=False;
   SavedOcclusion:=OcclusionCulling;
   if Screen and(FResetOcclusionFrames>0)then begin
@@ -1155,16 +1704,17 @@ begin
   end;
   try
     if Screen then begin
-      FFrameCacheUsed:=False;FFreshDepthReady:=False;
+      FFrameCacheUsed:=False;FFreshDepthReady:=False;FGridReady:=False;FPendingGrid:=nil;
       FScreenRiders.Clear;
       FDeferredBlending.Clear;
       FShadowCapture:=-1;
       RtxScreenExclusive:=(FRtx<>nil) and FRtx.ScreenShadows;
-      if RtxScreenExclusive then begin UseCachedRiderMeshes:=True;RequireDeformedMeshBuffers:=True;end;
+      if RtxScreenExclusive then SelectNativePoses;
       ClearRtxScreenShadow;SyncScreenShadowReceivers;
       if FRtx<>nil then begin FRtx.ReflectionRanges:=TVector3.Zero;FRtx.ReflectionPreflight:=@HasReflectionCandidates end;
       if not CachePath then begin
-        if (FRtx<>nil) and (FWorld<>nil) then FRtx.RenderReflections(Params,@DrawReflectors)
+        if (FRtx<>nil) and ((FWorld<>nil)or(FExtraReflectionRoot<>nil)or
+           (FReflectionActors.Count>0)) then FRtx.RenderReflections(Params,@DrawReflectors)
         else SetRtxMaterialPass(False,0,Vector4(0,0,1,1));
       end;
       LightingMode:=Ord(RtxScreenExclusive) or (Ord((FRtx<>nil)and FRtx.ReflectionsReady) shl 1);
@@ -1173,13 +1723,9 @@ begin
         world cache, first prepare that image and its reprojected depth, then
         trace from that same depth. Riders remain live in both passes. }
       DeferredShadow:=RtxScreenExclusive and CachePath;
-      if RtxScreenExclusive and not CachePath and FUseFreshDepth and FRtx.ScreenReady then begin
-        if not FContextHooked then begin
-          ApplicationProperties.OnGLContextCloseObject.Add(@ContextClose);FContextHooked:=True;
-        end;
-        try FFreshDepthReady:=FFreshDepth.Prepare;
-        except on E:Exception do begin FFreshDepthReady:=False;WritelnWarning('World depth reuse',E.Message) end end;
-        DeferredShadow:=FFreshDepthReady;
+      if RtxScreenExclusive then begin
+        PrepareFrameDepth;
+        DeferredShadow:=DeferredShadow or FFreshDepthReady;
       end;
       if (FRtx<>nil) and not DeferredShadow then FRtx.RenderScreenShadows(Params,@DrawScreenDepth);
       SyncScreenShadowReceivers;
@@ -1198,13 +1744,16 @@ begin
     if not CachePath then
       inherited
     else try DrawCachedWorld(Params);
-    except on E:Exception do begin
+    except
+      on E:EShaderPreparationRequired do raise;
+      on E:Exception do begin
       FFrameCacheUsed:=False;
       FFailed:=True;FLastError:=E.Message;
       WritelnWarning('World impostor cache',FLastError);
       if FRtx<>nil then begin
         FRtx.ReflectionRanges:=TVector3.Zero;FRtx.RenderReflections(Params,@DrawReflectors);
       end;
+      PrepareFrameDepth;
       inherited RenderFromView3D(Params);
     end end;
     finally
@@ -1215,15 +1764,16 @@ begin
     if DeferredShadow then begin
       FRtx.RenderScreenShadows(Params,@DrawScreenDepth);
       try BakeShadow(Params);
-      except on E:Exception do begin
+      except
+        on E:EShaderPreparationRequired do raise;
+        on E:Exception do begin
         FRtxCache:=False;WritelnWarning('World RTX cache',E.Message);
       end end;
     end;
     if Screen and RtxScreenExclusive then FRtx.CompositeScreenShadows;
     if Screen then DrawScreenRiders(Params);
   finally
-    RtxScreenExclusive:=SavedExclusive;UseCachedRiderMeshes:=SavedCache;
-    RequireDeformedMeshBuffers:=SavedRequired;
+    RtxScreenExclusive:=SavedExclusive;RestorePosePolicy;
     if Screen then begin ClearRtxScreenShadow;SyncScreenShadowReceivers;end;
     OcclusionCulling:=SavedOcclusion;
     if Screen and (FStabilityRemaining>0) then SampleStability;
@@ -1328,13 +1878,16 @@ begin
   Dest.Add('reflection_candidate_rebuilds',Int64(FReflectionCandidates.Rebuilds));
   Dest.Add('reflection_candidate_hits',Int64(FReflectionCandidates.Hits));
   Dest.Add('reflection_empty_views',Int64(FReflectionCandidates.EmptyViews));
+  Dest.Add('extra_reflection_root',FExtraReflectionRoot<>nil);
   Dest.Add('enabled',FEnabled);Dest.Add('failed',FFailed);Dest.Add('error',FLastError);
   Dest.Add('world_assigned',FWorld<>nil);Dest.Add('frames',Int64(FFrames));
   Dest.Add('world_is_viewport_root',FWorld=Items);
   Dest.Add('used_this_frame',FFrameCacheUsed);
   Dest.Add('rtx_depth_reuse_frames',Int64(FDepthReuseFrames));
   Dest.Add('fresh_world_depth_copies',Int64(FFreshDepth.Copies));
+  Dest.Add('fresh_window_depth_copies',Int64(FFreshDepth.WindowCopies));
   Dest.Add('fresh_world_depth_fallbacks',Int64(FFreshDepth.Fallbacks));
+  Dest.Add('force_depth_redraw',FForceDepthRedraw);
   Dest.Add('rtx_reuse_resolved_with_color',True);
   Dest.Add('rtx_screen', (FRtx<>nil) and FRtx.ScreenShadows);
   Dest.Add('screen_material_riders',FScreenRiders.Count);
@@ -1363,7 +1916,14 @@ begin
     Bytes:=Bytes+Int64(FLayers[I].Width)*FLayers[I].Height*8;
   end;
   HistoryBytes:=Int64(FHistory[0].Width)*FHistory[0].Height*24;
-  ReuseBytes:=0;if FReuseTexture<>0 then ReuseBytes:=Int64(FWidth)*FHeight*4;
+  Dest.Add('parked_passes',Int64(FParkedPasses));
+  Dest.Add('parked_depth_rejected_groups',Int64(FGridRejectedGroups));
+  Dest.Add('traffic_depth_rejected_shapes',Int64(FTrafficRejected));
+  Dest.Add('parked_classified',FParkingClassified);
+  Dest.Add('parked_live_groups',FHiddenParking.Count);
+  Dest.Add('parked_native_objects',FNativeParking.Count);
+  Dest.Add('parked_rejected_shapes',Int64(FParkedRejectedShapes));
+  ReuseBytes:=0;if FReuseTexture<>0 then ReuseBytes:=Int64(FWidth)*FHeight*8;
   Dest.Add('rtx_resolved_reuse_bytes',ReuseBytes);
   Dest.Add('history_texture_bytes',HistoryBytes);
   Dest.Add('history_frames',Int64(FHistoryFrames));

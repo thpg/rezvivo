@@ -2,22 +2,27 @@ unit AvatarDenimMaterial;
 {$mode objfpc}{$H+}
 interface
 uses X3DNodes,TripoRig;
-procedure ApplyAvatarDenim(Shape:TShapeNode;Rig:TTripoRig;Scale:Single;Deform:Boolean=True);
+procedure ApplyAvatarDenim(Shape:TShapeNode;Rig:TTripoRig;Scale:Single;Deform:Boolean=True;Denim:Boolean=True);
 implementation
 uses SysUtils,CastleVectors,X3DFields,CastleRenderOptions,RiderShaderSharing;
 const
   DenimFoldGLSL=
-    'float adFold(vec3 p,float bend,float hip){'+#10+
-    ' float back=1.0-smoothstep(-.055,.010,p.z),y=p.y-.525;'+#10+
-    ' float knee=exp(-y*y/0.0032)*back;'+#10+
-    ' float phase=y*(72.0+12.0*bend)+8.0*abs(p.x);'+#10+
-    ' float h=.0045*bend*knee*(sin(phase)+.3*sin(phase*1.61+.7));'+#10+
-    ' float front=smoothstep(-.018,.045,p.z),upper=exp(-pow((p.y-.817)/.085,2.0));'+#10+
-    ' h+=.0032*hip*front*upper*sin((p.y+abs(p.x)*.27)*78.0);'+#10+
-    ' return h*smoothstep(.025,.065,abs(p.x));}';
+    'vec2 adSmooth(float a,float b,float x){float t=clamp((x-a)/(b-a),0.0,1.0);return vec2(t*t*(3.0-2.0*t),6.0*t*(1.0-t)/(b-a));}'+#10+
+    'vec4 adFold(vec3 p,float bend,float hip){'+#10+
+    ' vec2 back=adSmooth(-.055,.010,p.z),front=adSmooth(-.018,.045,p.z),mask=adSmooth(.025,.065,abs(p.x));'+#10+
+    ' float sx=sign(p.x),y=p.y-.525,f=72.0+12.0*bend,a=y*f+8.0*abs(p.x);'+#10+
+    ' float k=.007*bend*exp(-y*y/.0032),v=sin(a)+.3*sin(a*1.61+.7),dv=cos(a)+.483*cos(a*1.61+.7);'+#10+
+    ' float h=k*(1.0-back.x)*v;vec3 g=vec3(k*(1.0-back.x)*dv*8.0*sx,'+#10+
+    ' k*(1.0-back.x)*(dv*f-2.0*y/.0032*v),-k*back.y*v);'+#10+
+    ' y=p.y-.817;a=(p.y+abs(p.x)*.27)*78.0;k=.0048*hip*exp(-y*y/.007225);'+#10+
+    ' h+=k*front.x*sin(a);g+=vec3(k*front.x*cos(a)*21.06*sx,'+#10+
+    ' k*front.x*(78.0*cos(a)-2.0*y/.007225*sin(a)),k*front.y*sin(a));'+#10+
+    ' y=p.y-.135;a=p.y*102.0+sx*.8+abs(p.x)*17.0;k=.0035*exp(-y*y/.0025);'+#10+
+    ' h+=k*sin(a);g+=vec3(k*cos(a)*17.0*sx,k*(102.0*cos(a)-2.0*y/.0025*sin(a)),0);'+#10+
+    ' return vec4(g*mask.x+vec3(h*mask.y*sx,0,0),h*mask.x);}';
 
   DenimFS=
-    'varying vec3 adRest;'+#10+
+    'varying vec3 adRest;uniform float adDenim;'+#10+
     'float adSeam=0.0,adStitch=0.0,adWear=0.0;'+#10+
     'float adLine(float d,float w){float aa=max(fwidth(d),.00025);return 1.0-smoothstep(w-aa,w+aa,abs(d));}'+#10+
     'float adSegment(vec2 p,vec2 a,vec2 b){vec2 v=b-a;return length(p-a-v*clamp(dot(p-a,v)/dot(v,v),0.0,1.0));}'+#10+
@@ -28,11 +33,12 @@ const
     ' float fly=min(adSegment(vec2(r.x,y),vec2(.020,.984),vec2(.020,.904)),adSegment(vec2(r.x,y),vec2(.020,.904),vec2(.006,.880)));'+#10+
     ' float pocket=adSegment(q,vec2(.073,.984),vec2(.171,.925));'+#10+
     ' float coin=min(adSegment(q,vec2(.097,.966),vec2(.132,.945)),adSegment(q,vec2(.097,.966),vec2(.097,.941)));'+#10+
-    ' coin=mix(1.0,coin,step(0.0,r.x));'+#10+
+    ' coin=mix(1.0,coin,step(0.0,r.x)*adDenim);'+#10+
     ' float bd=min(adSegment(q,vec2(.049,.956),vec2(.156,.946)),adSegment(q,vec2(.049,.956),vec2(.049,.847)));'+#10+
     ' bd=min(bd,adSegment(q,vec2(.156,.946),vec2(.156,.837)));'+#10+
     ' bd=min(bd,adSegment(q,vec2(.049,.847),vec2(.1025,.819)));'+#10+
     ' bd=min(bd,adSegment(q,vec2(.1025,.819),vec2(.156,.837)));'+#10+
+    ' bd=mix(adSegment(q,vec2(.049,.933),vec2(.156,.925)),bd,adDenim);'+#10+
     ' float yoke=adSegment(q,vec2(0,.961),vec2(.187,.992));'+#10+
     ' float side=abs(r.z+.036);float sideMask=smoothstep(.160,.183,x)*(1.0-smoothstep(.94,1.01,y));'+#10+
     ' float seams=max(waist,max(front*adLine(min(fly,min(pocket,coin)),.0018),back*adLine(min(bd,yoke),.0018)));'+#10+
@@ -43,8 +49,8 @@ const
     ' stitches=max(stitches,.75*adLine(abs(y-.967)-.004,.00055));'+#10+
     ' float threadPhase=(x+y)*235.0,foot=fwidth(threadPhase);'+#10+
     ' float dash=.63+.37*cos(6.2831853*threadPhase)*exp2(-8.0*foot*foot);adStitch=stitches*dash;'+#10+
-    ' float faded=exp(-pow((y-.56)/.11,2.0))*front*.16;'+#10+
-    ' faded+=exp(-pow((y-.74)/.18,2.0))*front*.09;'+#10+
+    ' float kneeWear=(y-.56)/.11,thighWear=(y-.74)/.18;'+#10+
+    ' float faded=(exp(-kneeWear*kneeWear)*.16+exp(-thighWear*thighWear)*.09)*front*adDenim;'+#10+
     ' float warp=sin(r.x*271.0+sin(y*27.0)*.7),slub=sin(r.x*613.0+y*3.0);'+#10+
     ' float fadeFilter=exp2(-8.0*pow(fwidth(r.x*98.0),2.0));'+#10+
     ' adWear=faded+.020*warp*fadeFilter+.014*slub*fadeFilter;'+#10+
@@ -54,10 +60,10 @@ const
     '}'+#10+
     'void PLUG_main_texture_apply(inout vec4 c,const vec3 n){'+#10+
     ' c.rgb*=1.0+adWear+.09*adSeam;'+#10+
-    ' c.rgb=mix(c.rgb,c.rgb*.65+vec3(.19,.125,.056),adStitch*.72);'+#10+
+    ' c.rgb=mix(c.rgb,mix(c.rgb*.83,c.rgb*.65+vec3(.19,.125,.056),adDenim),adStitch*.72);'+#10+
     '}';
 
-procedure ApplyAvatarDenim(Shape:TShapeNode;Rig:TTripoRig;Scale:Single;Deform:Boolean);
+procedure ApplyAvatarDenim(Shape:TShapeNode;Rig:TTripoRig;Scale:Single;Deform,Denim:Boolean);
 var App:TAppearanceNode;Geo:TAbstractComposedGeometryNode;Coord:TCoordinateNode;
   Attr:TFloatVertexAttributeNode;Effect:TEffectNode;V,F:TEffectPartNode;
   I,LH,LK,RH,RK,Hip:Integer;P:TVector3;VS:string;
@@ -78,17 +84,14 @@ begin
   RH:=Rig.JointIndexByName('R_Thigh');RK:=Rig.JointIndexByName('R_Calf');Hip:=Rig.JointIndexByName('Pelvis');
   if(LH<0)or(LK<0)or(RH<0)or(RK<0)or(Hip<0)then Exit;
   VS:=DenimFoldGLSL+#10+
-    'attribute vec3 avatarDenimRest;varying vec3 adRest;mat4 bodyJoint(int j);' + #10 + '#ifndef GL_ES' + #10 + 'mat4 skinMatrix;' + #10 + '#endif' + #10 + 'uniform float adScale;'+#10+
+    'attribute vec3 avatarDenimRest;varying vec3 adRest;mat4 bodyJoint(int j);' + #10 + '#ifndef GL_ES' + #10 + 'mat4 skinMatrix;' + #10 + '#endif' + #10 + 'uniform float adScale;uniform vec4 adLegJoints;uniform float adHipJoint;'+#10+
     'void PLUG_vertex_object_space(inout vec4 p,inout vec3 n){'+#10+
-    ' int th='+IntToStr(RH)+',ca='+IntToStr(RK)+';if(avatarDenimRest.x>0.0){th='+IntToStr(LH)+';ca='+IntToStr(LK)+';}'+#10+
+    ' int th=int(adLegJoints.z),ca=int(adLegJoints.w);if(avatarDenimRest.x>0.0){th=int(adLegJoints.x);ca=int(adLegJoints.y);}'+#10+
     ' vec3 a=normalize(mat3(bodyJoint(th))*vec3(0,1,0)),b=normalize(mat3(bodyJoint(ca))*vec3(0,1,0));'+#10+
     ' float bend=clamp(1.0-dot(a,b),0.0,1.7);'+#10+
-    ' float hip=clamp(1.0-dot(a,normalize(mat3(bodyJoint('+IntToStr(Hip)+'))*vec3(0,1,0))),0.0,1.5);'+#10+
-    ' vec3 r=avatarDenimRest;float e=.001,h=adFold(r,bend,hip);vec3 grad;'+#10+
-    ' grad.x=(adFold(r+vec3(e,0,0),bend,hip)-adFold(r-vec3(e,0,0),bend,hip))/(2.0*e);'+#10+
-    ' grad.y=(adFold(r+vec3(0,e,0),bend,hip)-adFold(r-vec3(0,e,0),bend,hip))/(2.0*e);'+#10+
-    ' grad.z=(adFold(r+vec3(0,0,e),bend,hip)-adFold(r-vec3(0,0,e),bend,hip))/(2.0*e);'+#10+
-    ' grad=mat3(skinMatrix)*grad;p.xyz+=n*h*adScale;n=normalize(n-grad+n*dot(grad,n));'+#10+'}'+#10+
+    ' float hip=clamp(1.0-dot(a,normalize(mat3(bodyJoint(int(adHipJoint)))*vec3(0,1,0))),0.0,1.5);'+#10+
+    ' vec4 fold=adFold(avatarDenimRest,bend,hip);vec3 grad=mat3(skinMatrix)*fold.xyz;'+#10+
+    ' p.xyz+=n*fold.w*adScale;n=normalize(n-grad+n*dot(grad,n));'+#10+'}'+#10+
     { Only immutable pattern coordinates are read in the colour pass. Bone
       queries belong to the cached deformation pass: its temporary GPU IK
       matrices do not exist when rendering already skinned VBOs. }
@@ -98,6 +101,9 @@ begin
   Effect:=TEffectNode.Create('AvatarDenim');Effect.Language:=slGLSL;Effect.UniformMissing:=umIgnore;
   Effect.InternalCacheVertexAnimation:=Deform;
   Effect.AddCustomField(TSFFloat.Create(Effect,True,'adScale',Scale));
+  Effect.AddCustomField(TSFFloat.Create(Effect,True,'adDenim',Ord(Denim)));
+  Effect.AddCustomField(TSFVec4f.Create(Effect,True,'adLegJoints',Vector4(LH,LK,RH,RK)));
+  Effect.AddCustomField(TSFFloat.Create(Effect,True,'adHipJoint',Hip));
   V:=TEffectPartNode.Create;V.ShaderType:=stVertex;V.Contents:=VS;
   F:=TEffectPartNode.Create;F.ShaderType:=stFragment;F.Contents:=DenimFS;
   Effect.SetParts([V,F]);ShareRiderEffect(Effect);App.FdEffects.Add(Effect);

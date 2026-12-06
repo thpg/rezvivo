@@ -6,6 +6,7 @@ interface
 uses X3DNodes;
 function RiderMergeCompatible(const A,B:TShapeNode):Boolean;
 procedure RiderMergeGeometry(const A,B:TShapeNode;const Destination:TShapeNode);
+function RiderUpdateMergedGeometry(const A,B,Destination:TShapeNode):Boolean;
 implementation
 uses SysUtils,CastleVectors,CastleBoxes,X3DFields;
 
@@ -63,7 +64,7 @@ begin
   end;
 end;
 
-procedure RiderMergeGeometry(const A,B:TShapeNode;const Destination:TShapeNode);
+procedure BuildMergedGeometry(const A,B:TShapeNode;const Destination:TShapeNode;Reuse:Boolean);
 var S:array[0..1]of TIndexedTriangleSetNode;D:TIndexedTriangleSetNode;
   I,J,K,N,Offset:Integer;C:TCoordinateNode;Normal:TNormalNode;
   Attr,Source:TFloatVertexAttributeNode;
@@ -71,6 +72,13 @@ var S:array[0..1]of TIndexedTriangleSetNode;D:TIndexedTriangleSetNode;
 begin
   if not RiderMergeCompatible(A,B)then raise EArgumentException.Create('Incompatible rider parts');
   S[0]:=TIndexedTriangleSetNode(A.Geometry);S[1]:=TIndexedTriangleSetNode(B.Geometry);
+  if Reuse then begin
+    D:=TIndexedTriangleSetNode(Destination.Geometry);C:=TCoordinateNode(D.Coord);Normal:=TNormalNode(D.Normal);
+    C.FdPoint.Items.Clear;Normal.FdVector.Items.Clear;
+    if D.Tangent<>nil then D.Tangent.FdVector.Items.Clear;
+    D.FdSkinWeights0.Items.Clear;D.FdSkinJoints0.Items.Clear;D.FdIndex.Items.Clear;
+    for J:=0 to D.FdAttrib.Count-1 do TFloatVertexAttributeNode(D.FdAttrib[J]).FdValue.Items.Clear;
+  end else begin
   D:=TIndexedTriangleSetNode.Create;C:=TCoordinateNode.Create;Normal:=TNormalNode.Create;
   D.Coord:=C;D.Normal:=Normal;D.CCW:=S[0].CCW;D.Solid:=S[0].Solid;
   if S[0].Tangent<>nil then D.Tangent:=TTangentNode.Create;
@@ -78,6 +86,7 @@ begin
   for J:=0 to S[0].FdAttrib.Count-1 do begin
     Source:=TFloatVertexAttributeNode(S[0].FdAttrib[J]);Attr:=TFloatVertexAttributeNode.Create;
     Attr.NameField:=Source.NameField;Attr.NumComponents:=Source.NumComponents;D.FdAttrib.Add(Attr);
+  end;
   end;
   Offset:=0;Bounds:=TBox3D.Empty;
   for I:=0 to 1 do begin
@@ -107,8 +116,41 @@ begin
     end;
     Inc(Offset,N);
   end;
-  Destination.Appearance:=A.Appearance;Destination.Shading:=A.Shading;Destination.Collision:=A.Collision;
+  { TSFNode.Send does not fast-compare node values in CGE. Even assigning
+    the same Appearance emits chEverything and destroys the TShape bindings
+    retained by shared actors. A numeric refit must leave the graph intact. }
+  if Destination.Appearance<>A.Appearance then Destination.Appearance:=A.Appearance;
+  if Destination.Shading<>A.Shading then Destination.Shading:=A.Shading;
+  if Destination.Collision<>A.Collision then Destination.Collision:=A.Collision;
   Destination.BBox:=Bounds;
-  Destination.Geometry:=D;
+  if Reuse then begin
+    if D.InternalOriginalCoords<>nil then D.InternalOriginalCoords.Assign(C.FdPoint.Items);
+    if D.InternalOriginalNormals<>nil then D.InternalOriginalNormals.Assign(Normal.FdVector.Items);
+    if(D.Tangent<>nil)and(D.InternalOriginalTangents<>nil)then D.InternalOriginalTangents.Assign(D.Tangent.FdVector.Items);
+    C.FdPoint.Changed;Normal.FdVector.Changed;
+    if D.Tangent<>nil then D.Tangent.FdVector.Changed;
+    for J:=0 to D.FdAttrib.Count-1 do TFloatVertexAttributeNode(D.FdAttrib[J]).FdValue.Changed;
+    { Indices, UV and weights are unchanged by profile fitting. }
+  end else Destination.Geometry:=D;
+end;
+procedure RiderMergeGeometry(const A,B:TShapeNode;const Destination:TShapeNode);
+begin BuildMergedGeometry(A,B,Destination,False) end;
+function RiderUpdateMergedGeometry(const A,B,Destination:TShapeNode):Boolean;
+var D,X,Y:TIndexedTriangleSetNode;I,N:Integer;P,Q:TFloatVertexAttributeNode;
+begin
+  Result:=False;
+  if not RiderMergeCompatible(A,B)or not(Destination.Geometry is TIndexedTriangleSetNode)then Exit;
+  D:=TIndexedTriangleSetNode(Destination.Geometry);X:=TIndexedTriangleSetNode(A.Geometry);Y:=TIndexedTriangleSetNode(B.Geometry);
+  N:=TCoordinateNode(X.Coord).FdPoint.Count+TCoordinateNode(Y.Coord).FdPoint.Count;
+  if not(D.Coord is TCoordinateNode)or not(D.Normal is TNormalNode)or
+    (TCoordinateNode(D.Coord).FdPoint.Count<>N)or(TNormalNode(D.Normal).FdVector.Count<>N)or
+    (D.FdIndex.Count<>X.FdIndex.Count+Y.FdIndex.Count)or((D.Tangent=nil)<>(X.Tangent=nil))or
+    (D.FdAttrib.Count<>X.FdAttrib.Count)or not SameUv(D.TexCoord,X.TexCoord)then Exit;
+  for I:=0 to D.FdAttrib.Count-1 do begin
+    if not(D.FdAttrib[I]is TFloatVertexAttributeNode)then Exit;
+    P:=TFloatVertexAttributeNode(D.FdAttrib[I]);Q:=TFloatVertexAttributeNode(X.FdAttrib[I]);
+    if(P.NameField<>Q.NameField)or(P.NumComponents<>Q.NumComponents)or(P.FdValue.Count<>N*P.NumComponents)then Exit;
+  end;
+  BuildMergedGeometry(A,B,Destination,True);Result:=True;
 end;
 end.

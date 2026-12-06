@@ -1,14 +1,50 @@
 unit RiderFabricShader;
 {$mode objfpc}{$H+}
 interface
-uses RiderShaderSharing, X3DNodes, X3DFields, CastleVectors, CastleImages, RiderGarmentState, RiderGarmentSupport;
+uses RiderShaderSharing, X3DNodes, X3DFields, CastleVectors, CastleImages, RiderGarmentState, RiderGarmentSupport, CharacterRenderView, CastleRenderOptions;
 type
+  IGarmentAtlas = interface
+    ['{6AA56C8A-7ED8-4977-8701-99092D5E31E1}']
+    function Image:TRGBAlphaFloatImage;
+    function Key:string;
+    function Texture(Properties:TTexturePropertiesNode):TImageTextureNode;
+  end;
+  TGarmentAtlasTexture = class(TImageTextureNode)
+  private
+    FGeneration:IGarmentAtlas;
+    FShared:Boolean;
+  public
+    procedure UseGeneration(const Value:IGarmentAtlas);
+    property Generation:IGarmentAtlas read FGeneration;
+    property Shared:Boolean read FShared write FShared;
+  end;
+  TFabricAtlasView = class(TCharacterRenderView)
+  private
+    FTexture:TImageTextureNode;
+    FGeneration:IGarmentAtlas;
+  public
+    destructor Destroy;override;
+    procedure CapturePose(Source:TObject);override;
+    procedure InheritHistory(Previous:TCharacterRenderView);override;
+    function RenderValue:TObject;override;
+    procedure PrepareRender(const Options:TCastleRenderOptions);override;
+  end;
+  TFabricSimulationState = record
+    Atlas:IGarmentAtlas;
+    Garment:TRiderGarmentParameters;
+    Recipe:TGarmentRecipe;
+    GarmentBlend,HemPull,StartHemPull,AdjustTime:Single;
+    AdjustActive,GarmentExplicit:Boolean;
+    LastGarment:TVector4;
+    Stretch:TGarmentPanelStretch;
+  end;
+
   TRiderFabric = class
   private
     FBreathFields:array of TSFFloat;
     FScale: Single;
     FGarment:TRiderGarmentParameters;
-    FGarmentTexture:TImageTextureNode;
+    FGarmentTexture:TGarmentAtlasTexture;
     FConstructionTexture:TImageTextureNode;
     FGarmentFields:array of TSFVec4f;
     FDrapeFields:array of TSFVec4f;
@@ -17,18 +53,19 @@ type
     FGarmentBlend,FHemPull,FStartHemPull,FAdjustTime:Single;
     FAdjustActive:Boolean;
     FGarmentExplicit:Boolean;
-    FGarmentGeneration:Cardinal;
-    FGarmentId:Cardinal;
     FLastGarment:TVector4;
     FStretch:TGarmentPanelStretch;
     FStretchValues:TVector4List;
     FStretchFields:array of TMFVec4f;
     procedure UploadGarment(PreviousBlend:Single;Reset:Boolean);
-    procedure PublishGarment;
+    procedure PublishGarment(Force:Boolean=False);
     procedure AddGarmentFields(Eff:TEffectNode;Enabled:Boolean);
     procedure Visit(Node:TX3DNode);
     procedure RefreshRespiratoryShape(Node:TX3DNode);
   public
+    procedure CaptureSimulation(var State:TFabricSimulationState);
+    procedure RestoreSimulation(const State:TFabricSimulationState);
+    procedure RepublishGarment;
     constructor Create(Root:TX3DNode;Height:Single);
     destructor Destroy;override;
     procedure ConfigureGarment(const Params:TRiderGarmentParameters;Immediate:Boolean=True);
@@ -37,8 +74,10 @@ type
     function AdjustReach:Single;
     procedure SetPanelStretch(const Value:TGarmentPanelStretch);
     procedure RefreshRespiration(Root:TX3DNode);
+    property AtlasTexture:TGarmentAtlasTexture read FGarmentTexture;
     property Garment:TRiderGarmentParameters read FGarment;
     property PanelStretch:TGarmentPanelStretch read FStretch;
+    function OwnsBreathField(const Source:TObject):Boolean;
     procedure Update(BreathPhase:Double=0;BreathLoad:Single=0;
       Dt:Single=0);
   end;
@@ -46,8 +85,75 @@ type
 procedure ApplyRiderFabric(Root: TX3DNode);
 
 implementation
-uses RenderComplexity, SysUtils, Math, CastleRenderOptions,RiderSurfaceMotion,RiderConstructionAtlas;
-var NextGarmentId:Cardinal=0;
+uses RenderComplexity, SysUtils, Math, RiderSurfaceMotion,RiderConstructionAtlas,
+  CharacterTextureIdentity, CastleInternalRenderer;
+type
+  TGarmentAtlas = class(TInterfacedObject,IGarmentAtlas)
+  private
+    FPixels:TRGBAlphaFloatImage;
+    FKey:string;
+    FTexture:TImageTextureNode;
+  public
+    constructor Create(Pixels:TRGBAlphaFloatImage);
+    destructor Destroy;override;
+    function Image:TRGBAlphaFloatImage;
+    function Key:string;
+    function Texture(Properties:TTexturePropertiesNode):TImageTextureNode;
+  end;
+constructor TGarmentAtlas.Create(Pixels:TRGBAlphaFloatImage);
+begin
+  inherited Create;FPixels:=Pixels;
+  FKey:=CharacterTextureKey('garment-rgba32f-v3',Pixels.Width,Pixels.Height,
+    Pixels.RawPixels,Pixels.Size);
+end;
+destructor TGarmentAtlas.Destroy;
+begin
+  if FTexture<>nil then begin
+    TTextureResources.Unprepare(FTexture);FTexture.KeepExistingEnd;FTexture.FreeIfUnused;
+  end;
+  FPixels.Free;inherited;
+end;
+function TGarmentAtlas.Image:TRGBAlphaFloatImage;
+begin Result:=FPixels end;
+function TGarmentAtlas.Key:string;
+begin Result:=FKey end;
+procedure TGarmentAtlasTexture.UseGeneration(const Value:IGarmentAtlas);
+begin
+  if FGeneration=Value then Exit;
+  if Value=nil then Exit;
+  { Load first: it releases the previous image/cache before its lease ends. }
+  if not FShared then LoadFromImage(Value.Image,False,Value.Key);
+  FGeneration:=Value;
+end;
+function TGarmentAtlas.Texture(Properties:TTexturePropertiesNode):TImageTextureNode;
+begin
+  if FTexture=nil then begin
+    FTexture:=TImageTextureNode.Create;FTexture.KeepExistingBegin;
+    FTexture.TextureProperties:=Properties;
+    FTexture.RepeatS:=True;FTexture.RepeatT:=False;
+    FTexture.LoadFromImage(FPixels,False,FKey);
+  end;
+  Result:=FTexture;
+end;
+destructor TFabricAtlasView.Destroy;
+begin FTexture:=nil;FGeneration:=nil;inherited end;
+procedure TFabricAtlasView.CapturePose(Source:TObject);
+var S:TGarmentAtlasTexture;
+begin
+  S:=TGarmentAtlasTexture(Source);
+  FGeneration:=S.Generation;
+  FTexture:=FGeneration.Texture(S.FdTextureProperties.Value as TTexturePropertiesNode);
+end;
+function TFabricAtlasView.RenderValue:TObject;
+begin Result:=FTexture end;
+procedure TFabricAtlasView.InheritHistory(Previous:TCharacterRenderView);
+begin
+  FGeneration:=TFabricAtlasView(Previous).FGeneration;
+  FTexture:=TFabricAtlasView(Previous).FTexture;
+end;
+procedure TFabricAtlasView.PrepareRender(const Options:TCastleRenderOptions);
+begin if FTexture<>nil then TTextureResources.Prepare(Options,FTexture) end;
+
 const
   GarmentCoordinatesGLSL=
     'vec2 rfPanel(vec3 p){'+#10+
@@ -516,10 +622,9 @@ begin
   FStretch:=RelaxedGarmentStretch;
   for I:=Low(FStretch)to High(FStretch)do FStretchValues.Add(FStretch[I]);
   FConstructionTexture:=CreateRiderConstructionTexture;FConstructionTexture.KeepExistingBegin;
-  Inc(NextGarmentId);FGarmentId:=NextGarmentId;
   FGarment:=DefaultRiderGarment;PrepareGarmentRecipe(FGarment,FRecipe);
   FGarmentBlend:=1;
-  FGarmentTexture:=TImageTextureNode.Create;FGarmentTexture.KeepExistingBegin;
+  FGarmentTexture:=TGarmentAtlasTexture.Create;FGarmentTexture.KeepExistingBegin;
   Props:=TTexturePropertiesNode.Create;Props.GUITexture:=True;Props.GenerateMipMaps:=True;
   Props.FdMinificationFilter.Value:='AVG_PIXEL_AVG_MIPMAP';Props.FdMagnificationFilter.Value:='AVG_PIXEL';
   FGarmentTexture.FdTextureProperties.Value:=Props;
@@ -536,7 +641,7 @@ begin
 end;
 procedure TRiderFabric.UploadGarment(PreviousBlend:Single;Reset:Boolean);
 const W=GarmentAtlasWidth;H=GarmentAtlasHeight;
-var Img:TRGBAlphaFloatImage;X,Y:Integer;Broad,Fine:TGarmentHeights;V,Old:TVector4;
+var Img:TRGBAlphaFloatImage;X,Y:Integer;Broad,Fine:TGarmentHeights;V,Old:TVector4;Generation:IGarmentAtlas;
 begin
   BakeGarmentHeight(FRecipe,Broad,Fine);
   Img:=TRGBAlphaFloatImage.Create(W,H);
@@ -553,10 +658,8 @@ begin
         PVector4(Img.PixelPtr(X,Y))^:=V;
       end;
     end;
-    Inc(FGarmentGeneration);
-    FGarmentTexture.LoadFromImage(Img,True,'castle-internal:/rider/garment-panel-v3/'+IntToStr(FGarmentId)+'-'+IntToStr(FGarmentGeneration));
-    FAtlas:=Img;
-    Img:=nil;
+    Generation:=TGarmentAtlas.Create(Img);Img:=nil;
+    FGarmentTexture.UseGeneration(Generation);FAtlas:=Generation.Image;
   finally Img.Free end;
 end;
 procedure TRiderFabric.ConfigureGarment(const Params:TRiderGarmentParameters;Immediate:Boolean);
@@ -606,6 +709,12 @@ begin
   for I:=0 to High(FBreathFields)do FBreathFields[I].Send(Expansion);
 
 end;
+function TRiderFabric.OwnsBreathField(const Source:TObject):Boolean;
+var I:Integer;
+begin
+  for I:=0 to High(FBreathFields)do if FBreathFields[I]=Source then Exit(True);
+  Result:=False;
+end;
 procedure TRiderFabric.SetPanelStretch(const Value:TGarmentPanelStretch);
 var I:Integer;Changed:Boolean;
 begin
@@ -616,11 +725,11 @@ begin
   for I:=Low(FStretch)to High(FStretch)do FStretchValues[I]:=Value[I];
   for I:=0 to High(FStretchFields)do FStretchFields[I].Send(FStretchValues);
 end;
-procedure TRiderFabric.PublishGarment;
+procedure TRiderFabric.PublishGarment(Force:Boolean);
 var I:Integer;G,D:TVector4;
 begin
   G:=Vector4(GarmentSmooth(FGarmentBlend),FHemPull,FGarment.Ease,FGarment.LengthEase);
-  if not TVector4.Equals(G,FLastGarment)then begin
+  if Force or not TVector4.Equals(G,FLastGarment)then begin
     FLastGarment:=G;
     for I:=0 to High(FGarmentFields)do FGarmentFields[I].Send(G);
   end;
@@ -629,9 +738,41 @@ begin
     if not TVector4.Equals(D,FDrapeFields[I].Value)then FDrapeFields[I].Send(D);
   end;
 end;
+procedure TRiderFabric.RepublishGarment;
+begin PublishGarment(True) end;
 procedure ApplyRiderFabric(Root:TX3DNode);
 var C:TRiderFabric;
 begin
   C:=TRiderFabric.Create(Root,1.8);C.Free;
+end;
+
+procedure TRiderFabric.CaptureSimulation(var State:TFabricSimulationState);
+var I:Integer;
+begin
+  State.Atlas:=FGarmentTexture.Generation;State.Garment:=FGarment;State.Recipe:=FRecipe;
+  State.GarmentBlend:=FGarmentBlend;
+  State.HemPull:=FHemPull;
+  State.StartHemPull:=FStartHemPull;
+  State.AdjustTime:=FAdjustTime;
+  State.AdjustActive:=FAdjustActive;
+  State.GarmentExplicit:=FGarmentExplicit;
+  State.LastGarment:=FLastGarment;
+  State.Stretch:=FStretch;
+end;
+
+procedure TRiderFabric.RestoreSimulation(const State:TFabricSimulationState);
+var I:Integer;
+begin
+  FGarmentTexture.UseGeneration(State.Atlas);FGarment:=State.Garment;FRecipe:=State.Recipe;
+  if State.Atlas<>nil then FAtlas:=State.Atlas.Image;
+  FGarmentBlend:=State.GarmentBlend;
+  FHemPull:=State.HemPull;
+  FStartHemPull:=State.StartHemPull;
+  FAdjustTime:=State.AdjustTime;
+  FAdjustActive:=State.AdjustActive;
+  FGarmentExplicit:=State.GarmentExplicit;
+  FLastGarment:=State.LastGarment;
+  FStretch:=State.Stretch;
+  for I:=Low(FStretch) to High(FStretch) do FStretchValues[I]:=FStretch[I];
 end;
 end.

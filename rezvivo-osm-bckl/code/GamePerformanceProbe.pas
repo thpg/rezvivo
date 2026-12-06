@@ -40,7 +40,10 @@ type
 
 implementation
 
-uses SysUtils, Math, {$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif}, GameViewPlay, RiderRuntimeAudit, CastleRendererInternalShader;
+uses SysUtils, Math, {$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif}, GameViewPlay, RiderRuntimeAudit, CastleRendererInternalShader,
+  CastleStaticInstancePackets, CastleSceneInternalShape, CastleInstanceBatches,
+  CastleInstanceParameterCompute, CastleInstanceParameters, GameVehicleTraffic,
+  CastleInternalShapesRenderer;
 
 constructor TGamePerformanceProbe.Create(AOwner:TComponent);
 begin
@@ -61,6 +64,26 @@ begin
   MeshShaderSeconds:=0;MeshTextureSeconds:=0;
   NativeSkinUniformSeconds:=0;LightUniformSeconds:=0;OtherUniformSeconds:=0;
   SharedUploadSeconds:=0;
+  CollectShapesSeconds:=0;CollectedSortSeconds:=0;InstanceBuildSeconds:=0;
+  CollectedFilterSeconds:=0;ShapeRenderEventsSeconds:=0;ShapePassPrefixSeconds:=0;
+  CollectedFilterCalls:=0;CollectedFilterInputShapes:=0;CollectedFilterAcceptedShapes:=0;
+  VehiclePublishSeconds:=0;VehicleTransformFlushSeconds:=0;
+  InstancePrepareSeconds:=0;InstancePrepareCalls:=0;ShapePassBeginSeconds:=0;
+  ShapeDrawLoopSeconds:=0;ShapePassCleanupSeconds:=0;
+  InstanceBuildClearSeconds:=0;InstanceBuildReserveSeconds:=0;InstanceBuildLimitSeconds:=0;
+  InstanceBuildPlanSeconds:=0;InstanceBuildProcessSeconds:=0;InstanceBuildPruneSeconds:=0;
+  InstanceExpandSeconds:=0;InstanceExpandCalls:=0;
+  InstanceBindingBuildSeconds:=0;InstanceBindingBuildCalls:=0;
+  InstancePlanEvictions:=0;InstanceGroupEvictions:=0;
+  CharacterPreparedBatchHits:=0;CharacterPreparedBatchMisses:=0;
+  InstanceParameterTemplateBuilds:=0;InstanceParameterTemplateEvictions:=0;
+  InstanceTextureUsageHits:=0;InstanceTextureUsageParses:=0;
+  InstanceBindingMemoHits:=0;InstanceBindingMemoMisses:=0;
+  InstanceBindingNegativeHits:=0;InstanceBindingRejectedCalls:=0;InstanceBindingRejectedSeconds:=0;
+  CharacterSingletonBypasses:=0;
+  StaticInstanceAccepted:=0;StaticInstanceBatchesDrawn:=0;StaticInstanceFallbacks:=0;
+  StaticInstanceBuildSeconds:=0;StaticInstanceDrawSeconds:=0;StaticInstanceReleaseSeconds:=0;
+  StaticFrustumRunBuilds:=0;StaticFrustumGroupTests:=0;StaticFrustumSkippedShapes:=0;
   FStartCaptures:=CachedMeshCaptures;FStartCacheDraws:=CachedMeshDraws;
 end;
 
@@ -171,6 +194,55 @@ begin
   Work.Add('light_uniform_ms',LightUniformSeconds*1000);
   Work.Add('other_uniform_ms',OtherUniformSeconds*1000);
   Work.Add('shared_upload_ms',SharedUploadSeconds*1000);
+  Work.Add('collect_shapes_ms',CollectShapesSeconds*1000);
+  Work.Add('collected_sort_ms',CollectedSortSeconds*1000);
+  Work.Add('collected_filter_ms',CollectedFilterSeconds*1000);
+  Work.Add('collected_filter_calls',CollectedFilterCalls);
+  Work.Add('collected_filter_input_shapes',CollectedFilterInputShapes);
+  Work.Add('collected_filter_accepted_shapes',CollectedFilterAcceptedShapes);
+  Work.Add('shape_render_events_ms',ShapeRenderEventsSeconds*1000);
+  Work.Add('shape_pass_prefix_ms',ShapePassPrefixSeconds*1000);
+  Work.Add('vehicle_publish_ms',VehiclePublishSeconds*1000);
+  Work.Add('vehicle_transform_flush_ms',VehicleTransformFlushSeconds*1000);
+  Work.Add('instance_build_ms',InstanceBuildSeconds*1000);
+  Work.Add('instance_build_clear_ms',InstanceBuildClearSeconds*1000);
+  Work.Add('instance_build_reserve_ms',InstanceBuildReserveSeconds*1000);
+  Work.Add('instance_build_limit_ms',InstanceBuildLimitSeconds*1000);
+  Work.Add('instance_build_plan_ms',InstanceBuildPlanSeconds*1000);
+  Work.Add('instance_build_process_ms',InstanceBuildProcessSeconds*1000);
+  Work.Add('instance_build_prune_ms',InstanceBuildPruneSeconds*1000);
+  Work.Add('instance_expand_ms',InstanceExpandSeconds*1000);
+  Work.Add('instance_expand_calls',Int64(InstanceExpandCalls));
+  Work.Add('instance_binding_build_ms',InstanceBindingBuildSeconds*1000);
+  Work.Add('instance_binding_build_calls',Int64(InstanceBindingBuildCalls));
+  Work.Add('instance_plan_evictions',Int64(InstancePlanEvictions));
+  Work.Add('instance_group_evictions',Int64(InstanceGroupEvictions));
+  Work.Add('instance_prepared_hits',Int64(CharacterPreparedBatchHits));
+  Work.Add('instance_prepared_misses',Int64(CharacterPreparedBatchMisses));
+  Work.Add('instance_parameter_template_builds',Int64(InstanceParameterTemplateBuilds));
+  Work.Add('instance_parameter_template_evictions',Int64(InstanceParameterTemplateEvictions));
+  Work.Add('instance_texture_usage_hits',Int64(InstanceTextureUsageHits));
+  Work.Add('instance_texture_usage_parses',Int64(InstanceTextureUsageParses));
+  Work.Add('instance_binding_memo_hits',Int64(InstanceBindingMemoHits));
+  Work.Add('instance_binding_memo_misses',Int64(InstanceBindingMemoMisses));
+  Work.Add('instance_binding_negative_hits',Int64(InstanceBindingNegativeHits));
+  Work.Add('instance_binding_rejected_calls',Int64(InstanceBindingRejectedCalls));
+  Work.Add('instance_binding_rejected_ms',InstanceBindingRejectedSeconds*1000);
+  Work.Add('instance_prepare_ms',InstancePrepareSeconds*1000);
+  Work.Add('instance_prepare_calls',Int64(InstancePrepareCalls));
+  Work.Add('shape_pass_begin_ms',ShapePassBeginSeconds*1000);
+  Work.Add('shape_draw_loop_ms',ShapeDrawLoopSeconds*1000);
+  Work.Add('shape_pass_cleanup_ms',ShapePassCleanupSeconds*1000);
+  Work.Add('cpu_singletons_direct',Int64(CharacterSingletonBypasses));
+  Work.Add('static_instances_accepted',Int64(StaticInstanceAccepted));
+  Work.Add('static_instance_draw_batches',Int64(StaticInstanceBatchesDrawn));
+  Work.Add('static_instance_fallbacks',Int64(StaticInstanceFallbacks));
+  Work.Add('static_instance_build_ms',StaticInstanceBuildSeconds*1000);
+  Work.Add('static_instance_draw_ms',StaticInstanceDrawSeconds*1000);
+  Work.Add('static_instance_release_ms',StaticInstanceReleaseSeconds*1000);
+  Work.Add('static_frustum_run_builds',Int64(StaticFrustumRunBuilds));
+  Work.Add('static_frustum_group_tests',Int64(StaticFrustumGroupTests));
+  Work.Add('static_frustum_skipped_shapes',Int64(StaticFrustumSkippedShapes));
   if Reset then begin
     SharedEffectCalls:=0;SharedEffectFields:=0;SharedEffectUploads:=0;
     SharedDeformationSkips:=0;
@@ -180,6 +252,26 @@ begin
     MeshShaderSeconds:=0;MeshTextureSeconds:=0;
     NativeSkinUniformSeconds:=0;LightUniformSeconds:=0;OtherUniformSeconds:=0;
     SharedUploadSeconds:=0;
+    CollectShapesSeconds:=0;CollectedSortSeconds:=0;InstanceBuildSeconds:=0;
+    CollectedFilterSeconds:=0;ShapeRenderEventsSeconds:=0;ShapePassPrefixSeconds:=0;
+    CollectedFilterCalls:=0;CollectedFilterInputShapes:=0;CollectedFilterAcceptedShapes:=0;
+    VehiclePublishSeconds:=0;VehicleTransformFlushSeconds:=0;
+    InstancePrepareSeconds:=0;InstancePrepareCalls:=0;ShapePassBeginSeconds:=0;
+    ShapeDrawLoopSeconds:=0;ShapePassCleanupSeconds:=0;
+    InstanceBuildClearSeconds:=0;InstanceBuildReserveSeconds:=0;InstanceBuildLimitSeconds:=0;
+    InstanceBuildPlanSeconds:=0;InstanceBuildProcessSeconds:=0;InstanceBuildPruneSeconds:=0;
+    InstanceExpandSeconds:=0;InstanceExpandCalls:=0;
+    InstanceBindingBuildSeconds:=0;InstanceBindingBuildCalls:=0;
+    InstancePlanEvictions:=0;InstanceGroupEvictions:=0;
+    CharacterPreparedBatchHits:=0;CharacterPreparedBatchMisses:=0;
+    InstanceParameterTemplateBuilds:=0;InstanceParameterTemplateEvictions:=0;
+    InstanceTextureUsageHits:=0;InstanceTextureUsageParses:=0;
+    InstanceBindingMemoHits:=0;InstanceBindingMemoMisses:=0;
+    InstanceBindingNegativeHits:=0;InstanceBindingRejectedCalls:=0;InstanceBindingRejectedSeconds:=0;
+    CharacterSingletonBypasses:=0;
+    StaticInstanceAccepted:=0;StaticInstanceBatchesDrawn:=0;StaticInstanceFallbacks:=0;
+    StaticInstanceBuildSeconds:=0;StaticInstanceDrawSeconds:=0;StaticInstanceReleaseSeconds:=0;
+    StaticFrustumRunBuilds:=0;StaticFrustumGroupTests:=0;StaticFrustumSkippedShapes:=0;
   end;
   Work.Add('cached_pose_captures',Int64(CachedMeshCaptures-FStartCaptures));
   Work.Add('cached_pose_draws',Int64(CachedMeshDraws-FStartCacheDraws));

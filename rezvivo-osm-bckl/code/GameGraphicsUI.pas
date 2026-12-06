@@ -44,8 +44,11 @@ type
     FChoices: array[TGraphicsOption] of TMenuFlow;
     FButtons: array[TGraphicsOption] of array of TMenuButton;
     FRevision: Cardinal;
+    FLastAtlasSize,FMaxSamples: Integer;
+    FSmallViewport, FSampleLimitKnown: Boolean;
     FPreview: TGraphicsPreview;
     FUpscaleSmoothing: TCastleCheckbox;
+    function SmallViewport: Boolean;
     procedure ClickUpscaleSmoothing(Sender: TObject);
     procedure ClickChoice(Sender: TObject);
     procedure ClickAuto(Sender: TObject);
@@ -54,6 +57,7 @@ type
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
+    procedure GLContextOpen; override;
     procedure Refresh;
     procedure Update(const SecondsPassed: Single; var HandleInput: Boolean); override;
     property Preview:TGraphicsPreview read FPreview write FPreview;
@@ -61,7 +65,7 @@ type
 
 implementation
 
-uses GameNeuralRiders, CastleKeysMouse, Math, SysUtils, AppSettings, UiTranslations, CastleColors, Osm3dVegetationQuality;
+uses {$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif}, CastleGLUtils, Osm3dRenderProfile, GameNeuralRiders, CastleKeysMouse, Math, SysUtils, AppSettings, UiTranslations, CastleColors, Osm3dVegetationQuality;
 
 type
   TGraphicsPreviewWindow=class(TCastleView)
@@ -195,7 +199,7 @@ begin
   InsertFront(FAutoResult);
   for O := Low(TGraphicsOption) to High(TGraphicsOption) do
   begin
-    if O = goUpscaleSmoothing then Continue; { Inline checkbox in the AA row. }
+    if O in [goWorldCache,goUpscaleSmoothing] then Continue; { Diagnostic-only cache, inline AA checkbox. }
     FRows[O] := TCastleUserInterface.Create(Self);
     InsertFront(FRows[O]);
     FLabels[O] := TMenuLabel.Create(Self);
@@ -272,38 +276,107 @@ end;
 procedure TGraphicsPanel.LanguageChanged(Sender:TObject);
 begin Refresh end;
 
-procedure TGraphicsPanel.Refresh;
-var O: TGraphicsOption; I,V: Integer; Shadows: Boolean; Detail:TVegetationDetail;Values:TGraphicsValues;P:TGraphicsPreset;Selected:Integer;PresetValues:TGraphicsValues;
+procedure TGraphicsPanel.GLContextOpen;
 begin
+  inherited;
+  FMaxSamples:=0;
+  if GLFeatures.FBOMultiSampling then glGetIntegerv(GL_MAX_SAMPLES,@FMaxSamples);
+  FSampleLimitKnown:=True;
+  if FUpscaleSmoothing <> nil then Refresh;
+end;
+
+function TGraphicsPanel.SmallViewport: Boolean;
+begin
+  Result := (Container <> nil) and (Container.PixelsWidth > 0) and
+    (Container.PixelsHeight > 0) and
+    (Int64(Container.PixelsWidth) * Container.PixelsHeight <= 1600 * 900);
+end;
+
+procedure TGraphicsPanel.Refresh;
+var O: TGraphicsOption; I,V,Choice,Choices: Integer; Applies,ScreenShadows,Shadows,OffersScale: Boolean; Detail:TVegetationDetail;Values:TGraphicsValues;P:TGraphicsPreset;Selected:Integer;PresetValues:TGraphicsValues;
+begin
+  FSmallViewport := SmallViewport;
+  OffersScale := False;
   Shadows := Settings.GetGraphicsOption(Ord(goShadowSize)) <> 0;
+  ScreenShadows:=Settings.GetGraphicsOption(Ord(goWorldShadows))=3;
+  if Shadows then FLastAtlasSize:=Settings.GetGraphicsOption(Ord(goShadowSize))
+  else if FLastAtlasSize=0 then FLastAtlasSize:=2048;
+  if ScreenShadows then begin
+    BindUiText(FLabels[goShadowSize],'Shadows');
+    BindUiText(FHints[goShadowSize],'Screen shadows use the current render resolution.');
+  end else begin
+    BindUiText(FLabels[goShadowSize],GraphicsTitles[goShadowSize]);
+    BindUiText(FHints[goShadowSize],GraphicsHints[goShadowSize]);
+  end;
   for O := Low(TGraphicsOption) to High(TGraphicsOption) do
   begin
-    if O = goUpscaleSmoothing then Continue;
+    if FRows[O] = nil then Continue;
     V := Settings.GetGraphicsOption(Ord(O));
+    Applies:=GraphicsOptionAvailable(O);
+    if O in [goShadowFilter,goShadowDistance,goWorldShadows,goRtxReflections] then Applies:=Applies and Shadows;
+    if O=goVegetationAdaptive then Applies:=Applies and (Settings.GraphicsTrees>0);
+    if O in [goVegetationCache,goVegetationComplexity] then
+      Applies:=Applies and ((Settings.GraphicsTrees>0) or (Settings.GraphicsGrass<>0));
+    if O=goShadowDistance then Applies:=Applies and not ScreenShadows;
+    if O=goRtxReflections then Applies:=Applies and (Settings.GraphicsWorldShadows in [2,3]);
+    Choices:=0;
     for I := 0 to High(FButtons[O]) do
     begin
-      SelectMenuButton(FButtons[O][I], V = GraphicsChoiceValue(O,I));
-      FButtons[O][I].Enabled := Shadows or not (O in [goShadowFilter, goShadowDistance,goWorldShadows,goRtxReflections]);
-      if O=goRtxReflections then FButtons[O][I].Enabled:=Shadows and
-        (Settings.GetGraphicsOption(Ord(goWorldShadows)) in [2,3]);
-      FButtons[O][I].Enabled := FButtons[O][I].Enabled and
-        (EffectiveGraphicsValue(O, GraphicsChoiceValue(O,I)) = GraphicsChoiceValue(O,I));
+      Choice:=GraphicsChoiceValue(O,I);
+      SelectMenuButton(FButtons[O][I], V=Choice);
+      FButtons[O][I].Exists:=EffectiveGraphicsValue(O,Choice)=Choice;
+      if (O=goAntialiasing) and (Choice<0) then begin
+        FButtons[O][I].Exists := FButtons[O][I].Exists and
+          OfferRenderScale(Choice,V,not UniversalRenderer,ScreenShadows and Shadows,FSmallViewport);
+        if FButtons[O][I].Exists then OffersScale:=True;
+      end;
+      { Preserve an existing 4x framebuffer preference. Full-renderer users
+        choosing a new MSAA level get the low and high sample counts. }
+      if (O=goAntialiasing) and (Choice>0) and FSampleLimitKnown then begin
+        if Choice>FMaxSamples then FButtons[O][I].Exists:=False;
+        if (Choice=4) and (V<>4) and (FMaxSamples>=8) and
+          (EffectiveGraphicsValue(O,8)=8) then FButtons[O][I].Exists:=False;
+      end;
+      if (O=goSoftening) and (Choice=1) then BindUiText(FButtons[O][I],'On');
+      if O=goShadowFilter then begin
+        if ScreenShadows then begin
+          FButtons[O][I].Exists:=Choice=ShadowFilterForBackend(Choice,3);
+          if Choice=16 then BindUiText(FButtons[O][I],'Soft');
+        end else BindUiText(FButtons[O][I],GraphicsChoiceCaption(O,I));
+      end;
+      if O=goShadowSize then
+        if ScreenShadows and (Choice>0) then begin
+          FButtons[O][I].Exists:=Choice=FLastAtlasSize;
+          BindUiText(FButtons[O][I],'On');
+        end else BindUiText(FButtons[O][I],GraphicsChoiceCaption(O,I));
+      if FButtons[O][I].Exists then Inc(Choices);
     end;
+    FRows[O].Exists:=Applies and (Choices>1);
   end;
   FUpscaleSmoothing.Exists := Settings.GraphicsMSAA < 0;
   FUpscaleSmoothing.Checked := Settings.GraphicsUpscaleSmoothing <> 0;
-  FHints[goAntialiasing].Caption := UiText(GraphicsHints[goAntialiasing]);
+  if OffersScale then begin
+    BindUiText(FLabels[goAntialiasing], GraphicsTitles[goAntialiasing]);
+    BindUiText(FHints[goAntialiasing], GraphicsHints[goAntialiasing]);
+  end else begin
+    BindUiText(FLabels[goAntialiasing], 'Anti-aliasing');
+    BindUiText(FHints[goAntialiasing], 'MSAA smooths edges. Takes effect after restarting the game.');
+  end;
   if FUpscaleSmoothing.Exists then
     FHints[goAntialiasing].Caption := FHints[goAntialiasing].Caption + #10 +
       UiText(GraphicsHints[goUpscaleSmoothing]);
   for O:=Low(O) to High(O) do Values[O]:=Settings.GetGraphicsOption(Ord(O));
   Selected:=MatchingGraphicsPreset(Values);
   for P:=Low(P) to High(P) do begin
+    { The previous Light profile remains identifiable in existing settings. }
+    FPresetButtons[P].Exists:=UniversalRenderer or (P<>gpLight) or (Ord(P)=Selected);
     SelectMenuButton(FPresetButtons[P],Ord(P)=Selected);
     PresetValues:=GraphicsPresetValues(P,Values);
     FPresetButtons[P].Enabled:=MatchingGraphicsPreset(PresetValues)=Ord(P);
   end;
   if Selected<0 then FPresetHint.Caption:=UiText('Custom settings')
+  else if (Selected=Ord(gpBalanced)) and not UniversalRenderer then
+    FPresetHint.Caption:=UiText('Procedural vegetation and detailed materials with dynamic shadows off.')
   else FPresetHint.Caption:=UiText(GraphicsPresetHints[TGraphicsPreset(Selected)]);
   Detail:=VegetationPreset(Settings.GetGraphicsOption(Ord(goTrees)));
   FHints[goTrees].Caption:=UiText(GraphicsHints[goTrees]);
@@ -349,8 +422,7 @@ begin
   if FAutoResult.Caption <> '' then Y := Y + FAutoResult.EffectiveHeight + 14;
   for O in GraphicsDisplayOrder do
   begin
-    if O = goUpscaleSmoothing then Continue;
-    FRows[O].Exists := GraphicsOptionAvailable(O);
+    if FRows[O] = nil then Continue;
     if not FRows[O].Exists then Continue;
     FRows[O].Width := W;
     FRows[O].Anchor(hpLeft); FRows[O].Anchor(vpTop, -Y);
@@ -380,7 +452,7 @@ begin
     if FPreview<>nil then FPreview.Suspended:=False;
     Refresh;
   end;
-  if FRevision <> Settings.GraphicsRevision then Refresh;
+  if (FRevision <> Settings.GraphicsRevision) or (FSmallViewport <> SmallViewport) then Refresh;
   if GraphicsOptionAvailable(goNeuralRiders) then begin
     FHints[goNeuralRiders].Caption:=UiText(GraphicsHints[goNeuralRiders]);
     if NeuralRiderStatus<>''then FHints[goNeuralRiders].Caption:=FHints[goNeuralRiders].Caption+#10+NeuralRiderStatus;

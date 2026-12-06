@@ -26,6 +26,7 @@ type
   end;
 
 function RiderGripFrame(Grip, Side: Integer): TRiderGripFrame;
+function RiderAeroGripFrame(AngleDegrees:Single;Side:Integer):TRiderGripFrame;
 function BlendGripFrame(const A, B: TRiderGripFrame; T: Single): TRiderGripFrame;
 function TransformGripFrame(const F: TRiderGripFrame; const M: TMatrix4): TRiderGripFrame;
 function RiderFreeElbowHint(const BarHint,RightAxis:TTripoVec3;Side:Integer;DownBlend:Single):TTripoVec3;
@@ -61,6 +62,15 @@ begin
   end;
   Result.Forward := Result.Forward.Normalize;
   Result.Palm := Result.Palm.Normalize;
+end;
+
+function RiderAeroGripFrame(AngleDegrees:Single;Side:Integer):TRiderGripFrame;
+var A,S,C:Single;
+begin
+  A:=DegToRad(EnsureRange(AngleDegrees,15,65));S:=Sin(A);C:=Cos(A);
+  Result.Forward:=Vector3(C,S,0);
+  Result.Palm:=Vector3(0.55*S,-0.55*C,2*Side-1).Normalize;
+  Result.Weight:=1;
 end;
 
 function BlendGripFrame(const A, B: TRiderGripFrame; T: Single): TRiderGripFrame;

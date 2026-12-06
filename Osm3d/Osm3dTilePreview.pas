@@ -142,7 +142,8 @@ function BuildTilePreview(HM: THeightmap; const TileBox: TLatLonBox;
 
 { Меш высот (+текстура, если есть). Step 1 — полный, 2/4 — прореженный
   дальний подрежим. Серый материал, если текстуры нет (режим 1). }
-function PreviewGroup(Data: TTilePreviewData; Step: Integer): TGroupNode;
+function PreviewGroup(Data: TTilePreviewData; Step: Integer;
+  TerrainTintTextureFallback: Boolean = False): TGroupNode;
 
 { Средние цвета атласов (вызывает ассемблер после BuildImage в
   EnsureAtlas): уровни 0/1 берут цвет терраина, растеризация текстуры
@@ -419,7 +420,8 @@ begin
   Result.Material := Mat;
 end;
 
-function PreviewGroup(Data: TTilePreviewData; Step: Integer): TGroupNode;
+function PreviewGroup(Data: TTilePreviewData; Step: Integer;
+  TerrainTintTextureFallback: Boolean): TGroupNode;
 var
   G, N, IX, IZ, VI, QI, OX, OZ: Integer;
   Positions: array of TVector3;
@@ -500,13 +502,23 @@ begin
   Geo.Solid := True;
   Geo.SetCoordIndex(CoordIdx);
 
-  if Data.HasTex then
+  if Data.HasTex or TerrainTintTextureFallback then
   begin
     TexC := TTextureCoordinateNode.Create; TexC.SetPoint(TexCoords);
     Geo.TexCoord := TexC;
-    Img := TRGBImage.Create(Data.TexPx, Data.TexPx);
-    PB := PByte(Img.RawPixels);
-    Move(Data.Tex[0], PB^, Length(Data.Tex));
+    if Data.HasTex then
+    begin
+      Img := TRGBImage.Create(Data.TexPx, Data.TexPx);
+      Move(Data.Tex[0], Img.RawPixels^, Length(Data.Tex));
+    end
+    else
+    begin
+      { A single texel keeps the prepared textured shader and the map's
+        ordinary ground tint while waiting for the exact terrain. }
+      Img := TRGBImage.Create(1, 1);
+      PB := PByte(Img.RawPixels);
+      PB[0] := MAT_RGB[0][0]; PB[1] := MAT_RGB[0][1]; PB[2] := MAT_RGB[0][2];
+    end;
     PixTex := TPixelTextureNode.Create;
     PixTex.FdImage.Value := Img;
     App := TAppearanceNode.Create;

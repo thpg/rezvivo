@@ -33,6 +33,9 @@ type
     procedure ComputeBones(Skel: TBikeSkeleton); override;
     procedure BuildGeometry(Ctx: TBikeBuildContext); override;
     function ChainPath(Skel: TBikeSkeleton): TChainPath;
+    function PulleyTeeth:Integer;
+    function PulleyPitchRadius:Single; { metres, shared by mesh and chain }
+    function DerailleurCageLength:Single; { metres between pulley axles }
     procedure ParamsToJSON(Obj: TJSONObject); override;
     procedure ParamsFromJSON(Obj: TJSONObject); override;
   published
@@ -45,7 +48,7 @@ type
 implementation
 
 uses
-  DebugLog, BikeParametric_Frame, BikeGfxUtil;
+  DebugLog, BikeParametric_Frame, BikeGfxUtil, BikeMeshDetail, BikeSurfaceMaterial;
 
 const
   { Road cassette defaults — единый источник для Create и fallback'ов
@@ -135,8 +138,31 @@ begin
   Result := ADropoutZ - 0.004 - CW / 2;
 end;
 
+function TDrivetrainComponent.PulleyTeeth:Integer;
+var I:Integer;
+begin
+  if ClassicStyle then Exit(10);
+  Result:=11;
+  for I:=0 to Min(CassetteSprocketCount,Length(CassetteTeeth))-1 do
+    if CassetteTeeth[I]>=40 then Exit(13);
+end;
+
+function TDrivetrainComponent.PulleyPitchRadius:Single;
+begin Result:=0.0127/(2*Sin(Pi/PulleyTeeth)) end;
+
+function TDrivetrainComponent.DerailleurCageLength:Single;
+var I,Lo,Hi:Integer;
+begin
+  if ClassicStyle then Exit(0.046);
+  Lo:=80;Hi:=10;
+  for I:=0 to Min(CassetteSprocketCount,Length(CassetteTeeth))-1 do begin
+    Lo:=Min(Lo,CassetteTeeth[I]);Hi:=Max(Hi,CassetteTeeth[I]);
+  end;
+  Result:=EnsureRange(0.060+(Hi-Lo-17)*0.0016,0.060,0.100);
+end;
+
 procedure TDrivetrainComponent.ComputeBones(Skel: TBikeSkeleton);
-var QZ, M, RX, AY, DropZ, GuideDrop: Single; I: Integer;
+var QZ, M, RX, AY, DropZ, GuideDrop,Cage: Single; I: Integer;Guide,Mount:TVector3;
 begin
   M := Skel.MM;
 
@@ -173,11 +199,15 @@ begin
   QZ := CassetteZ(M, DropZ) + CassetteWidth * M / 2; { selected outer cog }
   RX := Skel['rear_axle'].X; AY := Skel['rear_axle'].Y;
   { rear mech bolts to the hanger at the dropout; the cage swings inboard to the cogs }
-  Skel.AddBone('deraill_pivot', Vector3(RX-0.005, AY-0.01, DropZ-0.003));
+  Mount:=Vector3(RX-0.007,AY-0.023,DropZ+0.007);
+  Skel.AddBone('deraill_pivot',Mount);
   { Leave room between the selected sprocket and the guide pulley. }
-  GuideDrop := Max(0.045, CassetteSprockets[0]*M + 0.014 + 0.008);
-  Skel.AddBone('jockey_upper', Vector3(RX-0.015, AY-GuideDrop, QZ));
-  Skel.AddBone('jockey_lower', Vector3(RX-0.035, AY-GuideDrop-0.040, QZ));
+  GuideDrop := CassetteSprockets[0]*M + PulleyPitchRadius + 0.008;
+  Guide:=Vector3(RX-0.025,AY-GuideDrop,QZ);Cage:=DerailleurCageLength;
+  Skel.AddBone('jockey_upper',Guide);
+  Skel.AddBone('jockey_lower',Guide+Vector3(0.018,-Sqrt(Sqr(Cage)-Sqr(0.018)),0));
+  Skel.AddBone('deraill_body_upper',Mount+Vector3(-0.016,-0.008,0.010));
+  Skel.AddBone('deraill_body_lower',Guide+Vector3(-0.010,0.013,0.021));
 end;
 
 function TDrivetrainComponent.ChainPath(Skel: TBikeSkeleton): TChainPath;
@@ -218,7 +248,7 @@ begin
   end;
   Centers[1].Z := CassetteZ(Skel.MM, DropZ) + CassetteWidth * Skel.MM / 2;
   Radii[1] := CassetteSprockets[0] * Skel.MM;
-  Radii[2] := 0.014; Radii[3] := 0.014;
+  Radii[2] := PulleyPitchRadius; Radii[3] := PulleyPitchRadius;
   { One directed tangent for each span. Signed radii give the S bend through
     the guide/tension pulleys; all contacts lie on the same selected rear cog. }
   for I := 0 to Count-1 do
@@ -414,32 +444,119 @@ var DL: Integer;
   end;
 
   procedure DoDerailleur;
-  var S: TBikeSkeleton; PV, JU, JL: TVector3;
+  var S: TBikeSkeleton; PV, JU, JL,Upper,Lower,Drop,Shift,Metal,Body,Spec:TVector3;
+      I:Integer;ClutchR:Single;
+
+    procedure CagePlate(ZOffset:Single);
+    var Coord:TCoordinateNode;Mesh:TIndexedFaceSetNode;Dir,Across,C,InC:TVector3;
+        K,J,FaceSide,N,Half:Integer;A,Z:Single;
+      procedure Quad(A,B,C,D:Integer);
+      begin
+        Mesh.FdCoordIndex.Items.Add(A);Mesh.FdCoordIndex.Items.Add(B);
+        Mesh.FdCoordIndex.Items.Add(C);Mesh.FdCoordIndex.Items.Add(D);
+        Mesh.FdCoordIndex.Items.Add(-1);
+      end;
+    begin
+      Half:=6;if DL<2 then Half:=4;N:=2*Half;
+      Dir:=(JL-JU).Normalize;Across:=Vector3(Dir.Y,-Dir.X,0);
+      Coord:=TCoordinateNode.Create;Mesh:=TIndexedFaceSetNode.Create;
+      Mesh.Coord:=Coord;Mesh.Solid:=True;Mesh.CreaseAngle:=0.5;
+      for FaceSide:=0 to 1 do begin
+        Z:=ZOffset+(1-2*FaceSide)*0.0015;
+        for K:=0 to N-1 do begin
+          if K<Half then begin C:=JU;InC:=JU+Dir*0.019;A:=Pi+Pi*K/(Half-1) end
+          else begin C:=JL;InC:=JL-Dir*0.019;A:=Pi*(K-Half)/(Half-1) end;
+          Coord.FdPoint.Items.Add(C+(Across*Cos(A)+Dir*Sin(A))*0.013+Vector3(0,0,Z));
+          Coord.FdPoint.Items.Add(InC+(Across*Cos(A)+Dir*Sin(A))*0.005+Vector3(0,0,Z));
+        end;
+      end;
+      for K:=0 to N-1 do begin
+        J:=(K+1)mod N;
+        Quad(2*K,2*J,2*J+1,2*K+1);
+        Quad(2*N+2*K+1,2*N+2*J+1,2*N+2*J,2*N+2*K);
+        Quad(2*K,2*N+2*K,2*N+2*J,2*J);
+        Quad(2*K+1,2*J+1,2*N+2*J+1,2*N+2*K+1);
+      end;
+      Ctx.EmitBatched(Mesh,Coord,Body,Spec,0.45,0.5,TMatrix4.Identity);
+    end;
   begin
     S := Ctx.Skeleton;
     PV := Ctx.O(S['deraill_pivot']); JU := Ctx.O(S['jockey_upper']);
     JL := Ctx.O(S['jockey_lower']);
-    { батч: весь переключатель — 1-2 меша вместо десятка Shape-нод }
+    Upper:=Ctx.O(S['deraill_body_upper']);Lower:=Ctx.O(S['deraill_body_lower']);
+    Drop:=Ctx.O(S['rear_dropout_l']);
+    Body:=Vector3(0.065,0.073,0.082);Metal:=Vector3(0.30,0.33,0.36);
+    Spec:=Vector3(0.32,0.34,0.36);
+    if ClassicStyle then begin
+      { Early Record-style exposed parallelogram: slim silver links, rounded
+        pivots and a short steel cage, without the modern clutch housing.
+        Both pulleys and chain use the same 10T/46 mm skeleton above. }
+      Body:=Ctx.Colors.Chrome;Metal:=Body;Spec:=Ctx.Colors.ChromeSpec;
+      Ctx.Finish:=bsfChrome;Ctx.BeginAccum(Ctx.Root);
+      BikeDetailTube(Ctx,[Drop,PV],[Vector2(0.003,0.009)],
+        Vector3(0,0,1),Metal,Spec,0.88,8);
+      Ctx.Add(Ctx.MakeCylinder(PV-Vector3(0,0,0.005),
+        PV+Vector3(0,0,0.014),0.010,Metal,Spec,0.88));
+      BikeDetailTube(Ctx,[PV,Upper],[Vector2(0.010,0.012)],
+        Vector3(0,0,1),Metal,Spec,0.88,10);
+      for I:=0 to 1 do begin
+        Shift:=Vector3((2*I-1)*0.013,0,0);
+        BikeDetailTube(Ctx,[Upper+Shift,Lower+Shift],
+          [Vector2(0.0035,0.0065)],Vector3(0,0,1),Metal,Spec,0.88,8);
+        Ctx.Add(Ctx.MakeCylinder(Upper+Shift-Vector3(0,0,0.008),
+          Upper+Shift+Vector3(0,0,0.013),0.006,Metal,Spec,0.88));
+        Ctx.Add(Ctx.MakeCylinder(Lower+Shift-Vector3(0,0,0.008),
+          Lower+Shift+Vector3(0,0,0.013),0.006,Metal,Spec,0.88));
+      end;
+      BikeDetailTube(Ctx,[Upper+Vector3(-0.013,0,0),Upper+Vector3(0.013,0,0)],
+        [Vector2(0.009,0.006)],Vector3(0,0,1),Metal,Spec,0.88,8);
+      BikeDetailTube(Ctx,[Lower+Vector3(-0.013,0,0),Lower+Vector3(0.013,0,0),
+        JU+Vector3(0,0,0.007)], [Vector2(0.009,0.006)],
+        Vector3(0,0,1),Metal,Spec,0.88,8);
+      CagePlate(-0.0055);CagePlate(0.0055);
+      BuildBikeSprocket(Ctx,JU,PulleyPitchRadius,PulleyTeeth,5,True,0.006);
+      BuildBikeSprocket(Ctx,JL,PulleyPitchRadius,PulleyTeeth,5,True,0.006);
+      Ctx.Add(Ctx.MakeCylinder(JU-Vector3(0,0,0.009),JU+Vector3(0,0,0.009),
+        0.0035,Metal,Spec,0.88));
+      Ctx.Add(Ctx.MakeCylinder(JL-Vector3(0,0,0.009),JL+Vector3(0,0,0.009),
+        0.0035,Metal,Spec,0.88));
+      { Cable stop and clamp bolt, on the outside of the lower knuckle. }
+      Ctx.Add(Ctx.MakeCylinder(Upper+Vector3(0.020,0.013,0.006),
+        Upper+Vector3(0.020,-0.004,0.006),0.004,Metal,Spec,0.88));
+      Ctx.Add(Ctx.MakeCylinder(Lower+Vector3(0.014,0,0.006),
+        Lower+Vector3(0.014,0,0.015),0.004,Metal,Spec,0.88));
+      Ctx.EndAccum;Ctx.Finish:=bsfPlain;
+      Exit;
+    end;
+    { Hanger, offset parallelogram and two pierced cage plates. All parts are
+      built once into material batches; no additional per-frame transforms. }
     Ctx.BeginAccum(Ctx.Root);
-    Ctx.Add(Ctx.MakeSphere(PV, 0.008, Ctx.Colors.Dark, Vector3(0.3,0.3,0.35), 0.7));
-    Ctx.Add(Ctx.MakeCylinder(PV, JU, 0.005, Ctx.Colors.Dark, MECH_BODY_SPEC, MECH_BODY_SHININESS));
-    { Cage plates — Med+ }
-    if DL >= 1 then begin
-      Ctx.Add(Ctx.MakeCylinder(JU+Vector3(0,0,0.005), JL+Vector3(0,0,0.005), 0.003,
-        Ctx.Colors.Dark, MECH_BODY_SPEC, MECH_BODY_SHININESS));
-      Ctx.Add(Ctx.MakeCylinder(JU+Vector3(0,0,-0.005), JL+Vector3(0,0,-0.005), 0.003,
-        Ctx.Colors.Dark, MECH_BODY_SPEC, MECH_BODY_SHININESS));
+    BikeDetailTube(Ctx,[Drop,PV],[Vector2(0.003,0.010),Vector2(0.003,0.008)],
+      Vector3(0,0,1),Metal,Spec,0.5,6);
+    Ctx.Add(Ctx.MakeCylinder(PV-Vector3(0,0,0.005),PV+Vector3(0,0,0.009),0.012,Metal,Spec,0.5));
+    BikeDetailTube(Ctx,[PV,Upper],[Vector2(0.012,0.014)],Vector3(0,0,1),Body,Spec,0.45,8);
+    BikeDetailBox(Ctx,Upper,Vector3(1,0,0),Vector3(0,1,0),Vector3(0,0,1),
+      Vector3(0.034,0.021,0.024),Body,Spec,0.45,0.80);
+    for I:=0 to 1 do begin
+      Shift:=Vector3((2*I-1)*0.012,0,0);
+      BikeDetailTube(Ctx,[Upper+Shift,Lower+Shift],
+        [Vector2(0.004,0.007)],Vector3(0,0,1),Metal,Spec,0.5,6);
+      if DL>=2 then begin
+        Ctx.Add(Ctx.MakeCylinder(Upper+Shift-Vector3(0,0,0.010),
+          Upper+Shift+Vector3(0,0,0.014),0.0035,Metal,Spec,0.65));
+        Ctx.Add(Ctx.MakeCylinder(Lower+Shift-Vector3(0,0,0.007),
+          Lower+Shift+Vector3(0,0,0.014),0.0035,Metal,Spec,0.65));
+      end;
     end;
-    { Jockey wheels — Med+ }
-    if DL >= 1 then begin
-      Ctx.Add(Ctx.MakeTorus(JU, 0.014, 0.003, Ctx.Colors.Dark, Vector3(0.3,0.3,0.35), 0.5, 16, 6));
-      Ctx.Add(Ctx.MakeTorus(JL, 0.014, 0.003, Ctx.Colors.Dark, Vector3(0.3,0.3,0.35), 0.5, 16, 6));
-    end;
-    { Jockey axle spheres — High+ }
-    if DL >= 2 then begin
-      Ctx.Add(Ctx.MakeSphere(JU, 0.004, Ctx.Colors.Chrome, Ctx.Colors.ChromeSpec, 1.0));
-      Ctx.Add(Ctx.MakeSphere(JL, 0.004, Ctx.Colors.Chrome, Ctx.Colors.ChromeSpec, 1.0));
-    end;
+    ClutchR:=0.014;if PulleyTeeth>11 then ClutchR:=0.019;
+    Ctx.Add(Ctx.MakeCylinder(Lower-Vector3(0,0,0.012),Lower+Vector3(0,0,0.012),ClutchR,Body,Spec,0.45));
+    BikeDetailTube(Ctx,[Lower,JU+Vector3(0,0,0.006)],
+      [Vector2(0.005,0.011)],Vector3(0,0,1),Body,Spec,0.45,6);
+    BuildBikeSprocket(Ctx,JU,PulleyPitchRadius,PulleyTeeth,5,True,0.006);
+    BuildBikeSprocket(Ctx,JL,PulleyPitchRadius,PulleyTeeth,5,True,0.006);
+    CagePlate(-0.0055);CagePlate(0.0055);
+    Ctx.Add(Ctx.MakeCylinder(JU-Vector3(0,0,0.008),JU+Vector3(0,0,0.008),0.003,Metal,Spec,0.6));
+    Ctx.Add(Ctx.MakeCylinder(JL-Vector3(0,0,0.008),JL+Vector3(0,0,0.008),0.003,Metal,Spec,0.6));
     Ctx.EndAccum;
   end;
 

@@ -10,12 +10,14 @@ type
     FWake: TEvent;
     FPath,FHeader,FPending,FError,FOwner: String;
     FSnapshotPath,FSnapshot: String;
-    FAppend,FClosed,FRelease: Boolean;
+    FAppend,FClosed,FRelease,FStarted: Boolean;
+    FGuard:TFileStream;
     function GetError: String;
   protected
     procedure Execute; override;
   public
-    constructor Create(const Path,Header:String;AppendExisting:Boolean;const OwnerKey:String='');
+    constructor Create(const Path,Header:String;AppendExisting:Boolean;
+      const OwnerKey:String='';ExistingGuard:TFileStream=nil);
     destructor Destroy; override;
     procedure Add(const Line:String);
     procedure Snapshot(const Path,Json:String);
@@ -24,8 +26,10 @@ type
   end;
 { Shared by the journal checkpoints and the saved-activity completion journal. }
 procedure AtomicSnapshot(const Path,Json:String);
+function LockRideJournal(const Path:String):TFileStream;
+function RideJournalOwnerMatches(const Path,Owner:String):Boolean;
 implementation
-uses {$ifdef MSWINDOWS}Windows,{$endif} Math;
+uses {$ifdef MSWINDOWS}Windows,{$endif} {$ifdef UNIX}BaseUnix,{$endif} Math;
 const MaxQueuedBytes=8*1024*1024;
 
 procedure Durable(Stream:TFileStream);
@@ -33,7 +37,22 @@ begin
   {$ifdef MSWINDOWS}
   if not FlushFileBuffers(Stream.Handle) then RaiseLastOSError;
   {$endif}
+  {$ifdef UNIX}
+  if not FileFlush(Stream.Handle) then RaiseLastOSError;
+  {$endif}
 end;
+
+{$ifdef UNIX}
+procedure DurableDirectory(const Path:String);
+var Handle:LongInt;
+begin
+  Handle:=fpOpen(PChar(ExtractFileDir(Path)),O_RDONLY);
+  if Handle<0 then RaiseLastOSError;
+  try
+    if not FileFlush(Handle)then RaiseLastOSError;
+  finally fpClose(Handle);end;
+end;
+{$endif}
 
 procedure AtomicSnapshot(const Path,Json:String);
 var S:TFileStream;Tmp:String;
@@ -47,17 +66,70 @@ begin
     MOVEFILE_REPLACE_EXISTING or $00000008)then RaiseLastOSError;
   {$else}
   if not RenameFile(Tmp,Path)then RaiseLastOSError;
+  {$ifdef UNIX}DurableDirectory(Path);{$endif}
   {$endif}
 end;
 
-constructor TJournalWriter.Create(const Path,Header:String;AppendExisting:Boolean;const OwnerKey:String);
+function LockRideJournal(const Path:String):TFileStream;
+{$ifdef UNIX}
+var Sidecar:String;Handle:LongInt;
+{$endif}
 begin
+  { Keep this empty sidecar in place. Deleting a lock file could allow another
+    process to lock a different inode under the same name. }
+  {$ifdef UNIX}
+  Sidecar:=Path+'.lock';
+  { Create without truncation, then obtain the lock on the open stream.
+    FPC's Unix FileCreate checks locks through a separate temporary handle. }
+  Handle:=fpOpen(PChar(Sidecar),O_CREAT or O_RDWR,&600);
+  if Handle<0 then RaiseLastOSError;
+  fpClose(Handle);
+  Result:=TFileStream.Create(Sidecar,fmOpenReadWrite or fmShareExclusive);
+  {$else}
+  Result:=TFileStream.Create(Path+'.lock',fmCreate);
+  {$endif}
+end;
+
+function RideJournalOwnerMatches(const Path,Owner:String):Boolean;
+var Tag:TStringList;
+begin
+  Result:=False;
+  if not FileExists(Path+'.owner')then Exit;
+  Tag:=TStringList.Create;
+  try
+    Tag.LoadFromFile(Path+'.owner');
+    Result:=SameFileName(ExcludeTrailingPathDelimiter(Trim(Tag.Text)),
+      ExcludeTrailingPathDelimiter(Owner));
+  finally Tag.Free;end;
+end;
+
+constructor TJournalWriter.Create(const Path,Header:String;AppendExisting:Boolean;
+  const OwnerKey:String;ExistingGuard:TFileStream);
+begin
+  FGuard:=ExistingGuard;
   inherited Create(True);FreeOnTerminate:=False;
   FLock:=SyncObjs.TCriticalSection.Create;FWake:=SyncObjs.TEvent.Create(nil,False,False,'');
-  FPath:=Path;FHeader:=Header;FAppend:=AppendExisting;FOwner:=OwnerKey;Start;
+  FPath:=Path;FHeader:=Header;FAppend:=AppendExisting;FOwner:=OwnerKey;
+  ForceDirectories(ExtractFilePath(FPath));
+  if FGuard=nil then FGuard:=LockRideJournal(FPath);
+  if FAppend then begin
+    if not FileExists(FPath)or not FileExists(FPath+'.active')then
+      raise EInOutError.Create('Saved ride is no longer available');
+    if FileExists(FPath+'.owner')and not RideJournalOwnerMatches(FPath,FOwner)then
+      raise EInOutError.Create('Saved ride belongs to a different account');
+  end else if FileExists(FPath)then raise EInOutError.Create('Recording already exists');
+  FStarted:=True;Start;
 end;
 destructor TJournalWriter.Destroy;
-begin Finish(False);FWake.Free;FLock.Free;inherited;end;
+begin
+  try
+    try
+      if FStarted then Finish(False);
+    finally inherited;end;
+  finally
+    FGuard.Free;FWake.Free;FLock.Free;
+  end;
+end;
 function TJournalWriter.GetError:String;
 begin FLock.Enter;try Result:=FError;finally FLock.Leave;end;end;
 procedure TJournalWriter.Add(const Line:String);
@@ -106,6 +178,7 @@ procedure TJournalWriter.Execute;
 var S,M:TFileStream;Data,SnapshotPath,Json:String;LastFlush:QWord;
     PosBefore,RepairPosition:Int64;Dirty,Good,Closing:Boolean;Tail:Byte;
 begin
+  if not FStarted then Exit;
   S:=nil;Dirty:=False;Good:=False;RepairPosition:=-1;LastFlush:=GetTickCount64;
   try
     repeat
@@ -142,7 +215,12 @@ begin
           if Dirty and(Closing or(Json<>'')or(GetTickCount64-LastFlush>=1000))then begin
             Durable(S);Dirty:=False;LastFlush:=GetTickCount64;
           end;
-          if Json<>''then AtomicSnapshot(SnapshotPath,Json);
+          if Json<>''then begin
+            { The CSV is durable at this point. A failed summary must not
+              truncate the journal or replay already committed telemetry. }
+            Data:='';PosBefore:=S.Position;
+            AtomicSnapshot(SnapshotPath,Json);
+          end;
           FLock.Enter;try FError:='';finally FLock.Leave;end;
         except
           { Retain telemetry on transient failures; roll back a partial write. }

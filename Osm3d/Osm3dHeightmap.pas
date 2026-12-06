@@ -1070,7 +1070,7 @@ var
   R:   TFetchResult;
   Candidates: TStringArray;
   I: Integer;
-  Automatic: Boolean;
+  Automatic, TryNetwork: Boolean;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(512);{$ENDIF}
   Result := nil;
@@ -1082,16 +1082,21 @@ begin
   Candidates := TileCandidates(ATile, True);
   for I:=0 to High(Candidates) do begin
     if FFetcher.Aborted then Exit;
-    if Automatic and not OsmEndpointCanTry('height:'+Candidates[I]) then Continue;
     Url := TTileMath.FormatTileUrl(Candidates[I], ATile);
-    if Automatic then R := FFetcher.GetUrl(Url,3000,1) else R := FFetcher.GetUrl(Url);
+    TryNetwork := not Automatic or OsmEndpointCanTry('height:'+Candidates[I]);
+    { An endpoint cooldown limits network retries, not access to downloaded
+      terrain. Other tiles can still be generated from this provider's cache. }
+    if not TryNetwork then R := FFetcher.GetUrlCachedOnly(Url)
+    else if Automatic then R := FFetcher.GetUrl(Url,3000,1)
+    else R := FFetcher.GetUrl(Url);
     if FFetcher.Aborted then Exit;
     if R.Success then begin
       Result := DecodeHeightResponse(R,ATile);
       if Result=nil then FFetcher.InvalidateGetUrl(Url);
     end;
-    { A missing tile is a coverage miss, not an outage of the whole service. }
-    if Automatic and (R.StatusCode<>404) then
+    { Cached results say nothing about current endpoint health. A missing tile
+      is a coverage miss, not an outage of the whole service. }
+    if Automatic and TryNetwork and not R.FromCache and (R.StatusCode<>404) then
       OsmEndpointResult('height:'+Candidates[I],Result<>nil);
     if Result<>nil then Exit;
   end;

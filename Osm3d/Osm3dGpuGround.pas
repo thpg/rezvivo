@@ -5,9 +5,11 @@ unit Osm3dGpuGround;
 
 interface
 
-uses Classes, SysUtils, Math, CastleVectors, CastleScene, CastleShapes,
+uses CastleShaderPreparation, Classes, SysUtils, Math, CastleVectors, CastleUtils, CastleScene, CastleShapes,
   {$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif}, X3DNodes, Generics.Collections, Osm3dGpuTimer;
 
+const
+  GROUND_CONTACT_CURB=-2; { known solid curb, not an unknown atlas material }
 type
   TGpuGroundMode = (ggCpu, ggCompare, ggGpu);
   TGroundUInts = array of Cardinal;
@@ -16,9 +18,23 @@ type
     Height,Lowest:Single;
     Triangle,LowTriangle:Cardinal;
   end;
+  { Numeric CSR index only: safe to construct/free on a tile worker. No X3D
+    ownership, GL handles, or context-close callbacks. Adopted after handoff. }
+  TPreparedGroundIndex = class
+  public
+    Bins:TGroundUInts;
+    MinX,MinZ,InvX,InvZ:Single;
+    VertexCount,TriangleCount,FirstCurb:Cardinal;
+    BinCount:Integer;
+    constructor Create(const Positions:array of TVector3;
+      const Indices:array of LongInt;CurbStart:Cardinal);
+    constructor CreateRaw(PositionData,IndexData:Pointer;
+      PositionCount,IndexCount:Integer;CurbStart:Cardinal);
+  end;
   TGpuGroundPart = class
   public
     Geometry: TIndexedFaceSetNode; { borrowed, owned by the assembled tile }
+    SurfaceMaterial: TFloatVertexAttributeNode; { borrowed, resolved once }
     Shape: TShape;                { resolved on the render thread }
     Bins: TGroundUInts;           { CSR headers then triangle IDs; upload once }
     MinX, MinZ, InvX, InvZ: Single;
@@ -27,8 +43,10 @@ type
     Buffer: GLuint;
     BufferBytes: Int64;
     FirstBufferMissFrame: QWord;
-    procedure Build(const Geo:TIndexedFaceSetNode; CurbStart:Cardinal);
+    procedure Build(const Geo:TIndexedFaceSetNode; CurbStart:Cardinal;
+      Prepared:TPreparedGroundIndex=nil);
     function SampleTriangle(T:Cardinal;LX,LZ:Single;out Y:Single):Boolean;
+    function TriangleMaterial(T:Cardinal):Integer;
     procedure CloseGpu;
     destructor Destroy; override;
   end;
@@ -42,10 +60,12 @@ type
     SceneReady:Boolean;
     constructor Create;
     destructor Destroy; override;
-    procedure Add(const Geo:TIndexedFaceSetNode; CurbStart:Cardinal);
+    procedure Add(const Geo:TIndexedFaceSetNode; CurbStart:Cardinal;
+      Prepared:TPreparedGroundIndex=nil);
     { Worker-side access to the SAME indexed triangles, before any GL upload.
       Also used by the GPU failure fallback; no duplicate surface index. }
-    function SampleGeometry(LX,LZ,ReferenceY:Single; Curbs:Boolean; out Y:Single):Boolean;
+    function SampleGeometry(LX,LZ,ReferenceY:Single; Curbs:Boolean; out Y:Single;
+      MaterialId:PInteger=nil):Boolean;
     procedure CloseGpu;
   end;
   TGpuGroundPatch = class
@@ -78,6 +98,7 @@ type
     FOver2cm:QWord;
     FPreparedShapes:QWord;
     FPrepareMs,FPrepareMaxMs:Double;
+    FReadbackMs,FUnpackMs,FSelectionMs,FDispatchMs,FRestoreMs:Double;
     FEdges,FEdgeMisses:QWord;
     FFallbackCalls,FFallbackHits:QWord;
     FFallbackMs,FFallbackMaxMs:Double;
@@ -91,6 +112,7 @@ type
   public
     constructor Create;
     destructor Destroy; override;
+    procedure PrepareProgram;
     procedure AddTile(Tile:TGpuGroundTile; Scene:TCastleScene);
     procedure RemoveTile(Tile:TGpuGroundTile);
     function Sample(Tile:TGpuGroundTile; LX,LZ,ReferenceY:Single;
@@ -106,7 +128,7 @@ function GpuGroundModeName:string;
 implementation
 
 uses AppRuntimePaths, CastleApplicationProperties, CastleInternalRenderer, CastleLog, CastleTimeUtils,
-  CastleRenderContext, CastleGLShaders;
+  CastleRenderContext, CastleGLShaders, CastleComputeProgramCache;
 
 const
   MaxBinN=512;
@@ -116,42 +138,54 @@ const
   MaxPatches=32;
   NoHeight=1.0e30;
 
-procedure TGpuGroundPart.Build(const Geo:TIndexedFaceSetNode; CurbStart:Cardinal);
-var Coord:TCoordinateNode; Counts,Cursor:TGroundUInts;
+constructor TPreparedGroundIndex.Create(const Positions:array of TVector3;
+  const Indices:array of LongInt;CurbStart:Cardinal);
+begin
+  if (Length(Positions)=0)or(Length(Indices)=0)then
+    raise Exception.Create('GPU ground: empty geometry');
+  CreateRaw(@Positions[0],@Indices[0],Length(Positions),Length(Indices),CurbStart);
+end;
+
+constructor TPreparedGroundIndex.CreateRaw(PositionData,IndexData:Pointer;
+  PositionCount,IndexCount:Integer;CurbStart:Cardinal);
+var Positions:PVector3Array;Indices:PInt32Array;
+    Counts,Cursor:TGroundUInts;
     I,J,K,X,Z,X0,X1,Z0,Z1,Count:Integer; A,B,C:TVector3;
     MaxX,MaxZ:Single;
   procedure Bounds(T:Integer);
   begin
-    A:=Coord.FdPoint.Items[Geo.FdCoordIndex.Items[T*4]];
-    B:=Coord.FdPoint.Items[Geo.FdCoordIndex.Items[T*4+1]];
-    C:=Coord.FdPoint.Items[Geo.FdCoordIndex.Items[T*4+2]];
+    A:=Positions^[Indices^[T*4]];
+    B:=Positions^[Indices^[T*4+1]];
+    C:=Positions^[Indices^[T*4+2]];
     X0:=EnsureRange(Floor((Min(A.X,Min(B.X,C.X))-MinX)*InvX),0,BinCount-1);
     X1:=EnsureRange(Floor((Max(A.X,Max(B.X,C.X))-MinX)*InvX),0,BinCount-1);
     Z0:=EnsureRange(Floor((Min(A.Z,Min(B.Z,C.Z))-MinZ)*InvZ),0,BinCount-1);
     Z1:=EnsureRange(Floor((Max(A.Z,Max(B.Z,C.Z))-MinZ)*InvZ),0,BinCount-1);
   end;
 begin
-  Geometry:=Geo; FirstCurb:=CurbStart;
-  if not(Geo.Coord is TCoordinateNode) then raise Exception.Create('GPU ground: coordinate type');
-  Coord:=TCoordinateNode(Geo.Coord);VertexCount:=Coord.FdPoint.Count;
-  if (VertexCount=0)or(Geo.FdCoordIndex.Count mod 4<>0) then raise Exception.Create('GPU ground: triangle layout');
-  TriangleCount:=Geo.FdCoordIndex.Count div 4;
+  inherited Create;
+  Positions:=PVector3Array(PositionData);Indices:=PInt32Array(IndexData);
+  FirstCurb:=CurbStart;VertexCount:=PositionCount;
+  if (PositionCount<=0)or(IndexCount<0)or(IndexCount mod 4<>0)or
+     (PositionData=nil)or((IndexCount>0)and(IndexData=nil))then
+    raise Exception.Create('GPU ground: triangle layout');
+  TriangleCount:=IndexCount div 4;
   { Bin size affects only candidate selection, never contact precision.
     Small mesh parts no longer allocate 2 MiB of empty headers each. }
   BinCount:=32;
   while (BinCount<MaxBinN) and (Int64(BinCount)*BinCount<Int64(TriangleCount)*2) do
     BinCount:=BinCount*2;
-  A:=Coord.FdPoint.Items[0];MinX:=A.X;MaxX:=A.X;MinZ:=A.Z;MaxZ:=A.Z;
+  A:=Positions^[0];MinX:=A.X;MaxX:=A.X;MinZ:=A.Z;MaxZ:=A.Z;
   for I:=1 to VertexCount-1 do begin
-    A:=Coord.FdPoint.Items[I];MinX:=Min(MinX,A.X);MaxX:=Max(MaxX,A.X);
+    A:=Positions^[I];MinX:=Min(MinX,A.X);MaxX:=Max(MaxX,A.X);
     MinZ:=Min(MinZ,A.Z);MaxZ:=Max(MaxZ,A.Z);
   end;
   InvX:=BinCount/Max(0.01,MaxX-MinX);InvZ:=BinCount/Max(0.01,MaxZ-MinZ);
   SetLength(Counts,BinCount*BinCount);
   for I:=0 to TriangleCount-1 do begin
-    if Geo.FdCoordIndex.Items[I*4+3]<>-1 then raise Exception.Create('GPU ground: non-triangle');
-    for J:=0 to 2 do if (Geo.FdCoordIndex.Items[I*4+J]<0) or
-      (Cardinal(Geo.FdCoordIndex.Items[I*4+J])>=VertexCount) then raise Exception.Create('GPU ground: invalid index');
+    if Indices^[I*4+3]<>-1 then raise Exception.Create('GPU ground: non-triangle');
+    for J:=0 to 2 do if (Indices^[I*4+J]<0) or
+      (Cardinal(Indices^[I*4+J])>=VertexCount) then raise Exception.Create('GPU ground: invalid index');
     Bounds(I);
     for Z:=Z0 to Z1 do for X:=X0 to X1 do Inc(Counts[Z*BinCount+X]);
   end;
@@ -167,7 +201,34 @@ begin
       K:=Z*BinCount+X;Bins[Cursor[K]]:=I;Inc(Cursor[K]);
     end;
   end;
-  BufferBytes:=Int64(Length(Bins))*4;
+end;
+
+procedure TGpuGroundPart.Build(const Geo:TIndexedFaceSetNode; CurbStart:Cardinal;
+  Prepared:TPreparedGroundIndex);
+var I:Integer;Coord:TCoordinateNode;Owned:TPreparedGroundIndex;
+begin
+  Geometry:=Geo;FirstCurb:=CurbStart;SurfaceMaterial:=nil;
+  for I:=0 to Geo.FdAttrib.Count-1 do
+    if (Geo.FdAttrib[I] is TFloatVertexAttributeNode) and
+      (TFloatVertexAttributeNode(Geo.FdAttrib[I]).NameField='materialId')then
+      SurfaceMaterial:=TFloatVertexAttributeNode(Geo.FdAttrib[I]);
+  if not(Geo.Coord is TCoordinateNode)then raise Exception.Create('GPU ground: coordinate type');
+  Coord:=TCoordinateNode(Geo.Coord);Owned:=nil;
+  try
+    if Prepared=nil then begin
+      Owned:=TPreparedGroundIndex.CreateRaw(Coord.FdPoint.Items.L,Geo.FdCoordIndex.Items.L,
+        Coord.FdPoint.Count,Geo.FdCoordIndex.Count,CurbStart);
+      Prepared:=Owned;
+    end;
+    if (Prepared.VertexCount<>Cardinal(Coord.FdPoint.Count))or
+       (Int64(Prepared.TriangleCount)*4<>Geo.FdCoordIndex.Count)or
+       (Prepared.FirstCurb<>CurbStart)then
+      raise Exception.Create('GPU ground: prepared geometry mismatch');
+    VertexCount:=Prepared.VertexCount;TriangleCount:=Prepared.TriangleCount;
+    Bins:=Prepared.Bins;MinX:=Prepared.MinX;MinZ:=Prepared.MinZ;
+    InvX:=Prepared.InvX;InvZ:=Prepared.InvZ;BinCount:=Prepared.BinCount;
+    BufferBytes:=Int64(Length(Bins))*4;
+  finally Owned.Free end;
 end;
 
 function TGpuGroundPart.SampleTriangle(T:Cardinal;LX,LZ:Single;out Y:Single):Boolean;
@@ -188,6 +249,22 @@ begin
   Y:=A.Y*W0+B.Y*W1+C.Y*W2;Result:=True;
 end;
 
+function TGpuGroundPart.TriangleMaterial(T:Cardinal):Integer;
+var I,V,M:Integer;
+begin
+  Result:=-1;
+  if(T>=FirstCurb)and(T<TriangleCount)then Exit(GROUND_CONTACT_CURB);
+  if (SurfaceMaterial=nil)or(SurfaceMaterial.NumComponents<>1)or(T>=TriangleCount)then Exit;
+  M:=-1;
+  for I:=0 to 2 do begin
+    V:=Geometry.FdCoordIndex.Items[T*4+I];
+    if(V<0)or(V>=SurfaceMaterial.FdValue.Count)then Exit;
+    if I=0 then M:=Round(SurfaceMaterial.FdValue.Items[V])
+    else if Round(SurfaceMaterial.FdValue.Items[V])<>M then Exit;
+  end;
+  Result:=M;
+end;
+
 procedure TGpuGroundPart.CloseGpu;
 begin
   if Buffer<>0 then glDeleteBuffers(1,@Buffer);
@@ -199,11 +276,12 @@ constructor TGpuGroundTile.Create;
 begin inherited;Parts:=specialize TObjectList<TGpuGroundPart>.Create(True) end;
 destructor TGpuGroundTile.Destroy;
 begin Parts.Free;inherited end;
-procedure TGpuGroundTile.Add(const Geo:TIndexedFaceSetNode; CurbStart:Cardinal);
+procedure TGpuGroundTile.Add(const Geo:TIndexedFaceSetNode; CurbStart:Cardinal;
+  Prepared:TPreparedGroundIndex);
 var P:TGpuGroundPart;
 begin
   P:=TGpuGroundPart.Create;
-  try P.Build(Geo,CurbStart);Parts.Add(P) except P.Free;raise end;
+  try P.Build(Geo,CurbStart,Prepared);Parts.Add(P) except P.Free;raise end;
 end;
 procedure TGpuGroundTile.CloseGpu;
 var P:TGpuGroundPart;
@@ -220,6 +298,13 @@ begin
   ApplicationProperties.OnGLContextCloseObject.Remove(@ContextClose);
   ContextClose(nil);FPatches.Free;FTiles.Free;inherited;
 end;
+procedure TOsmGpuGround.PrepareProgram;
+begin
+  {$ifndef OpenGLES}
+  if (GpuGroundMode<>ggCpu) and Assigned(glDispatchCompute) and Assigned(glFenceSync) then
+    EnsureProgram;
+  {$endif}
+end;
 procedure TOsmGpuGround.ContextClose(Sender:TObject);
 var I:Integer;T:TGpuGroundTile;
 begin
@@ -231,7 +316,7 @@ begin
   end;
   for T in FTiles do T.CloseGpu;
   FPatches.Clear;FReadback:=nil;
-  if FProgram<>0 then glDeleteProgram(FProgram);FProgram:=0;FError:='';
+  FProgram:=0;FError:=''; { program belongs to the context library }
 end;
 procedure TOsmGpuGround.AddTile(Tile:TGpuGroundTile; Scene:TCastleScene);
 begin Tile.Scene:=Scene;FTiles.Add(Tile) end;
@@ -266,12 +351,14 @@ begin
 end;
 
 function TGpuGroundTile.SampleGeometry(LX,LZ,ReferenceY:Single;
-  Curbs:Boolean; out Y:Single):Boolean;
-var P:TGpuGroundPart;X,Z,H,K,T:Integer;V,Lowest,Highest:Single;
+  Curbs:Boolean; out Y:Single;MaterialId:PInteger):Boolean;
+var P,LowPart,HighPart:TGpuGroundPart;X,Z,H,K,T,LowTri,HighTri:Integer;V,Lowest,Highest:Single;
 begin
   { A failed/unsupported GPU must not remove wheel contact. Read the existing
     scene coordinates, reconstructing just the spatial index when necessary. }
   Y:=0;Lowest:=NoHeight;Highest:=-NoHeight;
+  LowPart:=nil;HighPart:=nil;LowTri:=0;HighTri:=0;
+  if MaterialId<>nil then MaterialId^:=-1;
   for P in Parts do begin
     if Length(P.Bins)=0 then P.Build(P.Geometry,P.FirstCurb);
     X:=Floor((LX-P.MinX)*P.InvX);Z:=Floor((LZ-P.MinZ)*P.InvZ);
@@ -281,12 +368,18 @@ begin
       T:=P.Bins[P.Bins[H]+K];
       if(Cardinal(T)>=P.FirstCurb)and not Curbs then Continue;
       if not P.SampleTriangle(T,LX,LZ,V)then Continue;
-      Lowest:=Min(Lowest,V);
-      if V<=ReferenceY+0.75 then Highest:=Max(Highest,V);
+      if V<Lowest then begin Lowest:=V;LowPart:=P;LowTri:=T end;
+      if (V<=ReferenceY+0.75)and(V>Highest)then begin Highest:=V;HighPart:=P;HighTri:=T end;
     end;
   end;
   Result:=Lowest<1e19;
-  if Result then if Highest> -1e19 then Y:=Highest else Y:=Lowest;
+  if Result then begin
+    if Highest> -1e19 then begin Y:=Highest;P:=HighPart;T:=HighTri end
+    else begin Y:=Lowest;P:=LowPart;T:=LowTri end;
+    { Classify the selected support surface, never search through water for
+      an otherwise convenient patch of ground underneath it. }
+    if MaterialId<>nil then MaterialId^:=P.TriangleMaterial(T);
+  end;
 end;
 
 function TOsmGpuGround.ResolveEdge(P:TGpuGroundPatch;X,Z:Integer;
@@ -394,32 +487,19 @@ begin FRenderMs:=0 end;
 procedure TOsmGpuGround.EnsureProgram;
 const Names:array[0..7]of PChar=('uPatch','uCurbs','uBounds','uStride',
     'uFirstCurb','uTriangleBase','uInit','uBinCount');
-var S:GLuint;P:PChar;Source:AnsiString;Ok,L,I:GLint;Msg:AnsiString;
+var Source:AnsiString;I:Integer;
 begin
   if FProgram<>0 then Exit;
   if not Assigned(glDispatchCompute) or not Assigned(glFenceSync) then
     raise Exception.Create('OpenGL compute/sync unavailable');
   Source:={$I shaders/gpu_ground.glsl.inc};
-  S:=glCreateShader(GL_COMPUTE_SHADER);
-  try
-    P:=PChar(Source);glShaderSource(S,1,@P,nil);glCompileShader(S);glGetShaderiv(S,GL_COMPILE_STATUS,@Ok);
-    if Ok=0 then begin
-      glGetShaderiv(S,GL_INFO_LOG_LENGTH,@L);SetLength(Msg,Max(1,L));glGetShaderInfoLog(S,L,nil,PChar(Msg));
-      raise Exception.Create('GPU ground compile: '+Msg);
-    end;
-    FProgram:=glCreateProgram();glAttachShader(FProgram,S);glLinkProgram(FProgram);
-    glGetProgramiv(FProgram,GL_LINK_STATUS,@Ok);
-    if Ok=0 then begin
-      glGetProgramiv(FProgram,GL_INFO_LOG_LENGTH,@L);SetLength(Msg,Max(1,L));glGetProgramInfoLog(FProgram,L,nil,PChar(Msg));
-      glDeleteProgram(FProgram);FProgram:=0;raise Exception.Create('GPU ground link: '+Msg);
-    end;
-    for I:=0 to High(FUniforms)do FUniforms[I]:=glGetUniformLocation(FProgram,Names[I]);
-  finally glDeleteShader(S) end;
+  FProgram:=AcquireComputeProgram(Source,'ground contact queries');
+  for I:=0 to High(FUniforms)do FUniforms[I]:=glGetUniformLocation(FProgram,Names[I]);
 end;
 
 function TOsmGpuGround.PrepareTile(Tile:TGpuGroundTile;var PrepareBudget:Integer):Boolean;
 var P:TGpuGroundPart;Sh:TShape;VB,IB:GLuint;Stride,VC,IC:Cardinal;
-    Started:TTimerResult;Ms:Double;AllReady:Boolean;
+    Started:TTimerResult;Ms:Double;AllReady,Deferred:Boolean;
 begin
   FStage:='prepare scene';
   if Tile.PrepareFrame=FFrame then Exit(Tile.PrepareResult);
@@ -446,8 +526,13 @@ begin
       { Focus does not draw the world. Prepare only requested surface parts,
         in the scene's existing cache, at most one cold shape per frame. }
       Dec(PrepareBudget);Started:=Timer;
-      if not TX3DRendererShape(P.Shape).PrepareSurfaceQueryBuffers(Tile.Scene.RenderOptions) then
-        raise Exception.Create('GPU ground: unsupported surface buffer layout');
+      if not TX3DRendererShape(P.Shape).PrepareSurfaceQueryBuffers(Tile.Scene.RenderOptions,Deferred) then
+      begin
+        if not Deferred then
+          raise Exception.Create('GPU ground: unsupported surface buffer layout');
+        AllReady:=False;
+        Continue;
+      end;
       Ms:=Started.ElapsedTime*1000;Inc(FPreparedShapes);
       FPrepareMs:=FPrepareMs+Ms;FPrepareMaxMs:=Max(FPrepareMaxMs,Ms);
       if Ms>100 then WritelnLog('GPU ground','Surface VBO preparation %.1f ms: %s',[Ms,P.Shape.NiceName]);
@@ -474,7 +559,7 @@ end;
 procedure TOsmGpuGround.Render;
 var I,J,K,Slot,Init,PrepareBudget:Integer;P:TGpuGroundPatch;Part:TGpuGroundPart;
     Status:GLenum;OldProgram:TGLSLProgram;HasWork:Boolean;
-    VB,IB:GLuint;Stride,VC,IC,TriangleBase:Cardinal;GpuNs:QWord;T0:TTimerResult;
+    VB,IB:GLuint;Stride,VC,IC,TriangleBase:Cardinal;GpuNs:QWord;T0,Leaf:TTimerResult;
 begin
   Inc(FFrame);
   FRenderMs:=0;
@@ -497,8 +582,10 @@ begin
         Status:=glClientWaitSync(FJobs[I].Fence,0,0); { never wait on GPU }
         if(Status=GL_ALREADY_SIGNALED)or(Status=GL_CONDITION_SATISFIED)then begin
           P:=FJobs[I].Patch;SetLength(FReadback,PatchN*PatchN);
+          Leaf:=Timer;
           glBindBuffer(GL_SHADER_STORAGE_BUFFER,FJobs[I].Buffer);
           glGetBufferSubData(GL_SHADER_STORAGE_BUFFER,0,Length(FReadback)*SizeOf(TGroundResult),@FReadback[0]);
+          FReadbackMs:=FReadbackMs+Leaf.ElapsedTime*1000;Leaf:=Timer;
           SetLength(P.Heights,PatchN*PatchN);
           SetLength(P.Triangles,PatchN*PatchN);
           for K:=0 to High(P.Heights) do
@@ -507,6 +594,7 @@ begin
             end else begin
               P.Heights[K]:=FReadback[K].Lowest;P.Triangles[K]:=FReadback[K].LowTriangle;
             end;
+          FUnpackMs:=FUnpackMs+Leaf.ElapsedTime*1000;
           P.Ready:=True;P.ReadyFrame:=FFrame;P.Pending:=False;Inc(FCompleted);
           if GpuTimestampRead(FJobs[I].Timer,GpuNs) then
           begin FGpuMs:=FGpuMs+GpuNs/1e6;FGpuMaxMs:=Max(FGpuMaxMs,GpuNs/1e6) end;
@@ -518,12 +606,15 @@ begin
         Slot:=-1;for I:=0 to High(FJobs)do if FJobs[I].Fence=nil then begin Slot:=I;Break end;
         if Slot<0 then Break;
         P:=nil;
+        Leaf:=Timer;
         for I:=0 to FPatches.Count-1 do
           if not FPatches[I].Ready and not FPatches[I].Pending and
              ((P=nil)or(FPatches[I].Used<P.Used)) then
             { One tile awaiting VBO preparation must not block other tiles. }
             if PrepareTile(FPatches[I].Tile,PrepareBudget)then P:=FPatches[I];
+        FSelectionMs:=FSelectionMs+Leaf.ElapsedTime*1000;
         if P=nil then Break;
+        Leaf:=Timer;
         if FJobs[Slot].Buffer=0 then begin
           glGenBuffers(1,@FJobs[Slot].Buffer);glBindBuffer(GL_SHADER_STORAGE_BUFFER,FJobs[Slot].Buffer);
           glBufferData(GL_SHADER_STORAGE_BUFFER,PatchN*PatchN*SizeOf(TGroundResult),nil,GL_STREAM_READ);
@@ -552,15 +643,20 @@ begin
         FJobs[Slot].Fence:=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);FJobs[Slot].Patch:=P;
         if FJobs[Slot].Fence=nil then raise Exception.Create('GPU ground fence allocation failed');
         P.Pending:=True;Inc(FSubmitted);
+        FDispatchMs:=FDispatchMs+Leaf.ElapsedTime*1000;
       end;
-    except on E:Exception do begin
+    except
+      on E:EShaderPreparationRequired do raise;
+      on E:Exception do begin
       FError:=FStage+': '+E.Message+' at 0x'+HexStr(PtrUInt(ExceptAddr),16);
       WritelnWarning('GPU ground',FError);
     end end;
   finally
+    Leaf:=Timer;
     InternalSetCurrentProgram(OldProgram);
     for I:=0 to 3 do glBindBufferBase(GL_SHADER_STORAGE_BUFFER,I,0);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER,0);
+    FRestoreMs:=FRestoreMs+Leaf.ElapsedTime*1000;
     FRenderMs:=T0.ElapsedTime*1000;Inc(FRenderCalls);
     FRenderTotalMs:=FRenderTotalMs+FRenderMs;FRenderMaxMs:=Max(FRenderMaxMs,FRenderMs);
   end;
@@ -580,6 +676,8 @@ begin
     FErrorSum/Max(1,FCompared),FErrorMax,FOver2cm,FEdges,FEdgeMisses,FRenderMs,FRenderTotalMs/Max(1,FRenderCalls),FRenderMaxMs,FGpuMs/Max(1,FCompleted),FGpuMaxMs,FPreparedShapes,FPrepareMs,FPrepareMaxMs,FError]);
   Result:=Result+Format(' fallback_calls=%d fallback_hits=%d fallback_mean_ms=%.6f fallback_max_ms=%.3f',
     [FFallbackCalls,FFallbackHits,FFallbackMs/Max(1,FFallbackCalls),FFallbackMaxMs]);
+  Result:=Result+Format(' readback_total_ms=%.3f unpack_total_ms=%.3f selection_total_ms=%.3f dispatch_total_ms=%.3f restore_total_ms=%.3f',
+    [FReadbackMs,FUnpackMs,FSelectionMs,FDispatchMs,FRestoreMs]);
 end;
 function GpuGroundModeName:string;
 const Names:array[TGpuGroundMode]of string=('cpu','compare','gpu');

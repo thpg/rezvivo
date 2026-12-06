@@ -684,16 +684,14 @@ var
   SPLIT_THRESHOLD_M: Double  = 500.0;
   TILE_SIZE_M:       Double  = 250.0;
 
-  { Фоновый монтаж тайловых сцен. True (по умолчанию) — наполнение CGE-сцены
-    (Scene.Load) выполняется в отдельном потоке: сцена создаётся пустой с
-    Exists=False в основном потоке (механизмы CGE инертную сцену не трогают),
-    заполняется в фоне, затем активируется (Exists=True) обратно в main. False —
-    синхронный монтаж в основном потоке (прежнее поведение). CGE не гарантирует
-    потокобезопасность Scene.Load — при нестабильности выключить. }
-  GlobalMountInWorker: Boolean = True;
-  { Экспериментально: выносить AssembleCachedTiles (сборку X3D-графа тайла) в
-    фоновый поток TAssembleWorker. ВКЛЮЧЕНО для теста стриминга; вернуть в False,
-    если всплывут гонки при эвикте/teardown. }
+const
+  { Read-only compatibility/diagnostics flag. CGE graph traversal and node
+    lifetime are main-thread only; the unsafe worker-mount path was removed. }
+  GlobalMountInWorker = False;
+var
+  { Numeric preparation runs on a worker. The same job passes through main
+    for X3D graph construction and final Scene.Load, with no concurrent
+    accesses to the graph. False uses the entirely synchronous fallback. }
   GlobalAssembleInWorker: Boolean = True;
 
   { ── Децимация земли вдали от дорог (RQT-укрупнение пустых ячеек карв-сетки).

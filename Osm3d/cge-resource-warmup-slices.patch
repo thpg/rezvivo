@@ -1,0 +1,220 @@
+--- a/src/scene/castleinternalresourcewarmup.pas
++++ b/src/scene/castleinternalresourcewarmup.pas
+@@ -11,12 +11,19 @@
+ type
+   TResourceWarmupStats = record
+     Considered, Draws, Reused, Deferred: Cardinal;
++    SceneShapeCount, Prepared, Rendered: Cardinal;
++    BudgetExpired: Boolean;
+   end;
+ var
+   ResourceWarmupActive: Boolean = False;
++  ResourceWarmupSliced: Boolean = False;
+ procedure BeginResourceWarmup(const Target: string; Budget: Cardinal;
+-  Fallback: TStringList);
++  Fallback: TStringList; ShapeStart: Cardinal = 0; ShapeCount: Cardinal = 0;
++  TimeBudgetMS: Cardinal = 0);
+ function EndResourceWarmup: TResourceWarmupStats;
++function ResourceWarmupSelectShape(Index, Total: Cardinal): Boolean;
++function ResourceWarmupPrepareAllowed: Boolean;
++function ResourceWarmupRenderAllowed: Boolean;
+ function ResourceWarmupAllows(Known: TStringList; const Variant: string): Boolean;
+ procedure ResourceWarmupDrawn(Known: TStringList; const Variant: string);
+ function NewResourceWarmupKeys: TStringList;
+@@ -26,6 +33,9 @@
+   CurrentBudget: Cardinal;
+   CurrentFallback: TStringList;
+   CurrentStats: TResourceWarmupStats;
++  CurrentShapeStart, CurrentShapeCount, CurrentTimeBudget: Cardinal;
++  CurrentStarted: Boolean;
++  CurrentStartTime: QWord;
+ 
+ function NewResourceWarmupKeys: TStringList;
+ begin
+@@ -36,12 +46,15 @@
+ end;
+ 
+ procedure BeginResourceWarmup(const Target: string; Budget: Cardinal;
+-  Fallback: TStringList);
++  Fallback: TStringList; ShapeStart, ShapeCount, TimeBudgetMS: Cardinal);
+ begin
+   if ResourceWarmupActive then raise EInvalidOp.Create('Nested resource warmup');
+   if (Budget=0) or (Fallback=nil) then raise EArgumentException.Create('Invalid resource warmup scope');
+   CurrentTarget:=Target;CurrentBudget:=Budget;CurrentFallback:=Fallback;
+   CurrentStats:=Default(TResourceWarmupStats);
++  CurrentShapeStart:=ShapeStart;CurrentShapeCount:=ShapeCount;
++  CurrentTimeBudget:=TimeBudgetMS;CurrentStarted:=False;
++  ResourceWarmupSliced:=ShapeCount<>0;
+   ResourceWarmupActive:=True;
+ end;
+ 
+@@ -49,7 +62,47 @@
+ begin
+   Result:=CurrentStats;
+   ResourceWarmupActive:=False;
++  ResourceWarmupSliced:=False;
+   CurrentFallback:=nil;CurrentTarget:='';
++end;
++
++function ResourceWarmupSelectShape(Index, Total: Cardinal): Boolean;
++begin
++  { The ordinal is assigned before caster/transparency/visibility tests.
++    Repeated opaque/transparent visits must not double the scene length. }
++  if Total>CurrentStats.SceneShapeCount then CurrentStats.SceneShapeCount:=Total;
++  Result:=not ResourceWarmupSliced or
++    ((Index>=CurrentShapeStart) and (Index-CurrentShapeStart<CurrentShapeCount));
++end;
++
++function AdmitWork(var Admitted: Cardinal): Boolean;
++begin
++  Result:=True;
++  if not ResourceWarmupActive then Exit;
++  if CurrentTimeBudget<>0 then begin
++    { Start at actual resource work, not the scene walk. A cold atomic upload
++      may overrun. Always allow the first preparation and render to make
++      progress; a one-shape slice is the indivisible fallback, including all
++      of its passes. The caller shrinks an over-budget slice down to one. }
++    if not CurrentStarted then begin
++      CurrentStarted:=True;CurrentStartTime:=GetTickCount64;
++    end;
++    if (CurrentShapeCount<>1) and (Admitted<>0) and
++       (GetTickCount64-CurrentStartTime>=CurrentTimeBudget) then begin
++      CurrentStats.BudgetExpired:=True;Inc(CurrentStats.Deferred);Exit(False);
++    end;
++  end;
++  Inc(Admitted);
++end;
++
++function ResourceWarmupPrepareAllowed: Boolean;
++begin
++  Result:=AdmitWork(CurrentStats.Prepared);
++end;
++
++function ResourceWarmupRenderAllowed: Boolean;
++begin
++  Result:=AdmitWork(CurrentStats.Rendered);
+ end;
+ 
+ function ResourceWarmupAllows(Known: TStringList; const Variant: string): Boolean;
+--- a/src/scene/castlescene.pas
++++ b/src/scene/castlescene.pas
+@@ -1025,6 +1025,14 @@
+ 
+ procedure TCastleScene.CollectShape_SomeTests(const Shape: TGLShape);
+ begin
++  if ResourceWarmupSliced and not Shape.InternalTexturesPrepared then
++  begin
++    if not ResourceWarmupPrepareAllowed then Exit;
++    Inc(InternalDirty);
++    try
++      Shape.PrepareResources;
++    finally Dec(InternalDirty) end;
++  end;
+   if Assigned(FOnRenderShapeFilter) and
+      not FOnRenderShapeFilter(Shape.Node, Render_Params) then Exit;
+   if (Shape <> AvoidShapeRendering) and
+@@ -1115,7 +1123,9 @@
+   end else
+     ShapesFilter(Shapes, true, true, false, TestShapeVisibility, FilteredShapes);
+   for I := 0 to FilteredShapes.Count - 1 do
+-    CollectShape_SomeTests(TGLShape(FilteredShapes[I]));
++    if (not ResourceWarmupActive) or
++       ResourceWarmupSelectShape(I, FilteredShapes.Count) then
++      CollectShape_SomeTests(TGLShape(FilteredShapes[I]));
+ end;
+ 
+ procedure TCastleScene.PrepareResources(
+@@ -1357,7 +1367,13 @@
+     Assert(Params.RendererToPrepareShapes <> nil);
+     FTempPrepareParams.RendererToPrepareShapes := Params.RendererToPrepareShapes;
+     {$warnings off} // calling deprecated, but for internal purpose -- do not warn
+-    PrepareResources([], FTempPrepareParams);
++    if ResourceWarmupSliced then
++      { Selected shapes prepare their textures just before collection.
++        Register lifetime cleanup even if this scene is only warmed offscreen;
++        do not claim PreparedShapesResources/PreparedRender for the whole scene. }
++      RegisterGLContextClose
++    else
++      PrepareResources([], FTempPrepareParams);
+     {$warnings on}
+ 
+     RenderWithShadowMaps;
+--- a/src/scene/castlescenecore.pas
++++ b/src/scene/castlescenecore.pas
+@@ -548,6 +548,7 @@
+       by Shapes.Traverse.
+       Never zero. }
+     FShapesHash: TShapesHash;
++    FAllLodShapesHash: TShapesHash;
+     FSnapshotIdentity, FSnapshotRevision, FFixedLodSnapshotRevision: QWord;
+ 
+     FExposeTransforms: TStrings;
+@@ -2163,9 +2164,13 @@
+     {$endif}
+ 
+     { @exclude }
+-    procedure InternalIncShapesHash;
++    procedure InternalIncShapesHash(const CameraLodSelectionOnly: Boolean = False);
+     { @exclude }
+     property InternalShapesHash: TShapesHash read FShapesHash;
++    { Ordinal revision of TraverseAllLods. Camera LOD selection changes the
++      ordinary shape list but not this traversal. Switch, visibility and tree
++      changes still invalidate it. Pose transforms do not change the ordinal. }
++    property InternalAllLodShapesHash: TShapesHash read FAllLodShapesHash;
+     { Stable identity is never a recycled object address. Snapshot revision
+       covers geometry, visibility and material changes, not render uniforms. }
+     property InternalSnapshotIdentity: QWord read FSnapshotIdentity;
+@@ -3207,6 +3212,7 @@
+   FRootNode := nil;
+   FOwnsRootNode := true;
+   FShapesHash := 1;
++  FAllLodShapesHash := 1;
+   {$if defined(WASI) and not defined(FPC_WASM_THREADS)}
+   Inc(SnapshotIdentitySerial);
+   FSnapshotIdentity := QWord(SnapshotIdentitySerial);
+@@ -8517,7 +8523,7 @@
+ 
+         GeometryChangedForSnapshot([gcActiveShapesChanged], nil, True);
+ 
+-        InternalIncShapesHash; // TShapeTreeLOD returns now different things
++        InternalIncShapesHash(True); // TraverseAllLods still returns the same things
+       end;
+     end;
+ 
+@@ -8579,8 +8585,13 @@
+   end;
+ end;
+ 
+-procedure TCastleSceneCore.InternalIncShapesHash;
+-begin
++procedure TCastleSceneCore.InternalIncShapesHash(const CameraLodSelectionOnly: Boolean);
++begin
++  if not CameraLodSelectionOnly then
++    if FAllLodShapesHash = High(FAllLodShapesHash) then
++      FAllLodShapesHash := 1
++    else
++      Inc(FAllLodShapesHash);
+   // WritelnLog('Scene %s shapes hash changed to %d', [Name, FShapesHash]);
+   if FShapesHash = High(FShapesHash) then
+   begin
+--- a/src/scene/castlesceneinternalshape.pas
++++ b/src/scene/castlesceneinternalshape.pas
+@@ -65,6 +65,8 @@
+     procedure Changed(const InactiveOnly: boolean;
+       const Changes: TX3DChanges); override;
+     procedure PrepareResources;
++    { Partial scene warmup must not defer a cheap already-prepared shape. }
++    property InternalTexturesPrepared: Boolean read TexturesPrepared;
+     procedure GLContextClose;
+   end;
+ 
+--- a/src/scene/castleinternalrenderer_renderer.inc
++++ b/src/scene/castleinternalrenderer_renderer.inc
+@@ -701,6 +701,7 @@
+   UseCoverage, RestoreCoverage: Boolean;
+   ProfileStarted: TTimerResult;
+ begin
++  if ResourceWarmupActive and not ResourceWarmupRenderAllowed then Exit;
+   if ProfileSharedEffects then ProfileStarted := Timer;
+   InitializeFromRenderOptions;
+ 

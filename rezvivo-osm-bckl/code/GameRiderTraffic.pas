@@ -54,7 +54,8 @@ begin
   Agent.State.TrafficMoveConstraint:=nil;
   Agent.State.TrafficHeadingConstraint:=nil;
   Agent.State.TrafficSpeedLimit:=MaxSpeed;
-  Agent.State.TrafficLookAhead:=0;
+  Agent.State.TrafficLookAhead:=0;Agent.State.ObstacleWaitSeconds:=0;
+  Agent.State.TrafficSteeringActive:=False;
 end;
 
 procedure PlaceTrafficStartSlot(Manager:TLaneManager;Agent:TPhysicalAgent;Slot:Integer);
@@ -75,8 +76,11 @@ begin
   if (Manager=nil) or (Agent=nil) then Exit;
   Result := Manager.FindRider(Agent);
   if Result<0 then Result:=Manager.RegisterRider(Agent);
+  { Travel changes retain the actor identity, but not the previous footprint. }
+  if Agent.State.Walking then Manager.SetParticipantShape(Result,tpkPedestrian,0.35,0.30,1.8)
+  else Manager.SetParticipantShape(Result,tpkRider,1.1,0.45,1.75);
   if Agent.State.FreeTravel then begin
-    Manager.InvalidateRiderPose(Result);ClearTrafficConstraints(Agent);
+    BindTrafficConstraints(Manager,Agent);Agent.State.LaneOffsetExternal:=False;
   end else BindTrafficConstraints(Manager,Agent);
   Agent.State.TrafficSpeedLimit:=MaxSpeed;
 end;
@@ -112,16 +116,67 @@ begin
   Manager.SetRiderPose(H,Agent.State.WorldPosition,Dir,Width,Offset,Agent.State.CurrentSpeed);
 end;
 
+{$I GameRiderBypass.inc}
+
+procedure PublishRiderIntent(Manager:TLaneManager;Handle:Integer;A:TPhysicalAgent);
+var Intent:TTrafficIntent;I:Integer;S,Offset,BaseY,Target,Blend,Transition,FutureOffset,Span,PreviousS:Single;
+  Cursor:TPathPosition;P,Dir,Center,Correction,Prev:TVector3;
+begin
+  Intent:=Default(TTrafficIntent);
+  Intent.Ready:=A.State.AutoMove and((A.State.CurrentSpeed>0.15)or
+    (A.State.AppliedPowerWatts>0)or(A.State.Walking and(A.State.TravelTargetSpeed>0)));
+  Intent.DesiredSpeed:=A.State.CurrentSpeed;
+  if Intent.Ready then Intent.DesiredSpeed:=Max(Intent.DesiredSpeed,
+    Min(12,Sqrt(Max(0,A.State.AppliedPowerWatts)/5)));
+  if A.State.Walking then Intent.DesiredSpeed:=Max(A.State.CurrentSpeed,A.State.TravelTargetSpeed);
+  Span:=Max(75,Intent.DesiredSpeed*10+15);
+  if A.State.FreeTravel then begin
+    Intent.Count:=2;Intent.Points[0].Distance:=-15;Intent.Points[1].Distance:=Span;
+    Intent.Points[0].Position:=A.State.WorldPosition-A.State.ForwardDir*15;
+    Intent.Points[1].Position:=A.State.WorldPosition+A.State.ForwardDir*Span;
+  end else begin
+    Cursor:=A.Path.Position;Center:=A.Path.RoadCenterAt(Cursor);Dir:=A.Path.FollowDirectionXZ(Cursor);
+    Offset:=TVector3.DotProduct(A.State.WorldPosition-Center,Vector3(-Dir.Z,0,Dir.X));
+    Target:=Manager.PlannedOffset(Handle);
+    Intent.PlannedOffset:=Target;
+    Transition:=Max(3.0,Abs(Target-Offset)*2.5+A.State.CurrentSpeed*0.35);
+    BaseY:=A.State.WorldPosition.Y-Center.Y;
+    Correction:=A.State.WorldPosition-Center-Vector3(-Dir.Z,0,Dir.X)*Offset;Correction.Y:=0;
+    PreviousS:=-15;
+    for I:=0 to 40 do begin
+      if I<=5 then S:=-15+I*3 else S:=(I-5)*Span/35;
+      Cursor:=A.Path.Position;A.Path.AdvanceFollow(Cursor,S);
+      Center:=A.Path.RoadCenterAt(Cursor);Dir:=A.Path.FollowDirectionXZ(Cursor);
+      Blend:=EnsureRange(S/Transition,0,1);Blend:=Blend*Blend*(3-2*Blend);
+      FutureOffset:=Offset+(Target-Offset)*Blend;
+      P:=Center+Vector3(-Dir.Z,0,Dir.X)*FutureOffset+Vector3(0,BaseY,0)+Correction*Exp(-Abs(S)/8);
+      { Do not predict a teleport over an open route's terminal seam. }
+      if(Intent.Count>0)and((P-Prev).Length>Max(8,(S-PreviousS)*1.75+2))then begin
+        if S<=0 then Intent.Count:=0 else Break;
+      end;
+      Intent.Points[Intent.Count].Position:=P;Intent.Points[Intent.Count].Distance:=S;
+      Intent.Points[Intent.Count].RoadCenter:=Center+Vector3(0,BaseY,0);
+      Intent.Points[Intent.Count].RoadHalfWidth:=Max(0,A.Path.RoadWidthAt(Cursor)*0.5);
+      Inc(Intent.Count);Prev:=P;PreviousS:=S;
+    end;
+  end;
+  Manager.SetTrafficIntent(Handle,Intent);
+end;
+
 procedure UpdateRiderTraffic(Manager: TLaneManager; Dt: Single);
 var I: Integer; A: TPhysicalAgent; Center, Dir, Right: TVector3; Width: Single;
-    Passage:TPathNarrowPassage;
+    Passage:TPathNarrowPassage;LocalIntent:TTrafficIntent;
 begin
   if Manager=nil then Exit;
   for I:=0 to Manager.RiderCount-1 do begin
     A:=TPhysicalAgent(Manager.RiderTag(I));
-    if (A=nil) or (A.Path.PointCount<2) then Continue;
+    if A=nil then Continue;
+    Manager.SetFreeMotion(I,A.State.FreeTravel);
+    if not A.State.FreeTravel and(A.Path.PointCount<2)then Continue;
     if A.State.FreeTravel then begin
-      Manager.InvalidateRiderPose(I);ClearTrafficConstraints(A);Continue;
+      BindTrafficConstraints(Manager,A);A.State.LaneOffsetExternal:=False;
+      Manager.SetRiderPose(I,A.State.WorldPosition,A.State.ForwardDir,0,0,A.State.CurrentSpeed);
+      Manager.SetNarrowPassage(I,0,False,False,0);Continue;
     end;
     Center:=A.Path.RoadCenterAt(A.Path.Position); Dir:=A.Path.FollowDirectionXZ(A.Path.Position);
     Right:=Vector3(-Dir.Z,0,Dir.X); Width:=A.Path.RoadWidthAt(A.Path.Position);
@@ -132,11 +187,31 @@ begin
       Manager.SetNarrowPassage(I,Passage.Key,Passage.Forward,Passage.Inside,Passage.EntryDistance,Passage.Exclusive)
     else Manager.SetNarrowPassage(I,0,False,False,0);
   end;
-  Manager.Update(Dt);
+  { Coherent pose snapshot -> choose reachable lanes -> publish the chosen
+    trajectories -> resolve one shared admission -> integrate all bodies. }
+  Manager.Update(Dt,True);
+  for I:=0 to Manager.RiderCount-1 do begin
+    A:=TPhysicalAgent(Manager.RiderTag(I));if A=nil then Continue;
+    if A.State.FreeTravel or(A.Path.PointCount>=2)then begin
+      PlanRiderShoulder(Manager,I,A,Dt);
+      A.State.TrafficSteeringActive:=not A.State.FreeTravel and
+        Manager.BypassTrajectory(I,LocalIntent,A.State.TrafficSteeringTarget);
+      if A.State.TrafficSteeringActive then begin
+        LocalIntent.Ready:=A.State.AutoMove and((A.State.CurrentSpeed>0.15)or(A.State.AppliedPowerWatts>0));
+        Manager.SetTrafficIntent(I,LocalIntent);
+      end else PublishRiderIntent(Manager,I,A);
+    end;
+  end;
+  Manager.ResolveCrossings;
   for I:=0 to Manager.RiderCount-1 do begin
     A:=TPhysicalAgent(Manager.RiderTag(I));
-    if (A=nil) or (A.Path.PointCount<2) then Continue;
-    if A.State.FreeTravel then Continue;
+    if A=nil then Continue;
+    if not A.State.FreeTravel and(A.Path.PointCount<2)then Continue;
+    if A.State.FreeTravel then begin
+      BindTrafficConstraints(Manager,A);A.State.LaneOffsetExternal:=False;
+      { Free steering remains user controlled; continuous contact is shared. }
+      A.State.TrafficSpeedLimit:=Manager.TrafficLimit(I);Continue;
+    end;
     BindTrafficConstraints(Manager,A);
     A.State.LaneOffset:=Manager.GetSmoothOffset(I,A.Path.RoadWidthAt(A.Path.Position));
     A.State.TrafficSpeedLimit:=Manager.TrafficLimit(I);

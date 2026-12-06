@@ -2,17 +2,19 @@ unit GameViewTrainingOnly;
 {$mode objfpc}{$H+}{$codepage UTF8}
 interface
 uses Classes,CastleControls,CastleUIControls,CastleKeysMouse,GameTrainingFocus,GameWorkoutHud,
-  GameMenuTheme,GameBLEHud,GameUiNavigation,WorkoutFile,GameRideMetricsHud,GamePowerAccumulator;
+  GameMenuTheme,GameBLEHud,GameUiNavigation,WorkoutFile,GameRideMetricsHud,GamePowerAccumulator,
+  GameLiveRideRecorder;
 const TrainingOnlyWorld='training-only';
 type
   TTrainingLocalRide=record
     Owner:TComponent;
     ZonePower:TPowerAccumulator;
+    Recorder:TLiveRideRecorder;
     Hud:TWorkoutHud;
     Metrics:TRideMetricsHud;
     Telemetry:TBLEHudUpdater;
     Distance,ResumeSim,SimAccountedUntil:Double;
-    SimStarted,ResumeSimPaused:Boolean;
+    SimStarted,ResumeSimPaused,Finished:Boolean;
     SimLoop:Cardinal;
   end;
   { A session without a viewport, rider, route, or tile loader. The workout,
@@ -39,6 +41,7 @@ type
     procedure ClickMenu(Sender:TObject);
     procedure ClickAssistant(Sender:TObject);
     procedure ClickFinish(Sender:TObject);
+    procedure FinishRider(Index:Integer);
   public
     procedure Prepare(Plan:TWorkoutFile;Reference:Double);
     procedure StartWorkoutForAll(Plan:TWorkoutFile;Reference:Double);
@@ -85,14 +88,21 @@ var I:Integer;
 begin
   if Plan=nil then Exit;
   if not FAlive then begin Prepare(Plan,Reference);Exit end;
-  for I:=0 to FParticipantCount-1 do StartRiderWorkout(I,Plan,Reference);
+  for I:=0 to FParticipantCount-1 do
+    if not FLocals[I].Finished then StartRiderWorkout(I,Plan,Reference);
 end;
 
 procedure TViewTrainingOnly.Start;
 var Saved,Rider:TJSONObject;I:Integer;Background:TCastleRectangleControl;
 begin
-  inherited;Name:='TrainingOnly';FParticipantCount:=LocalRiderCount;FFocusedIndex:=0;
+  inherited;Name:='TrainingOnly';FParticipantCount:=LocalRiderCount;FFocusedIndex:=-1;
   FillChar(FLocals,SizeOf(FLocals),0);FillChar(FSelectors,SizeOf(FSelectors),0);
+  for I:=0 to FParticipantCount-1 do begin
+    { A saved ride belongs to the explicitly selected profile. Other local
+      profiles may have unrelated checkpoints or already completed rides. }
+    FLocals[I].Finished:=(FPlan=nil) and not RideHistoryForRider(I).HasPendingResume(TrainingOnlyWorld);
+    if not FLocals[I].Finished and (FFocusedIndex<0) then FFocusedIndex:=I;
+  end;
   Background:=TCastleRectangleControl.Create(FreeAtStop);Background.FullSize:=True;
   Background.Color:=MenuBackground;InsertBack(Background);
   FPanel:=TTrainingFocusPanel.Create(FreeAtStop);FPanel.Exists:=FParticipantCount=1;InsertFront(FPanel);
@@ -108,7 +118,9 @@ begin
   FMenu.AutoSize:=False;FMenu.AutoIcon:=False;BindUiText(FMenu,'Menu');
   FMenu.OnClick:=@ClickMenu;InsertFront(FMenu);
   FFinish:=TMenuButton.Create(FreeAtStop);FFinish.Name:='TrainingOnlyFinish';
-  FFinish.AutoSize:=False;FFinish.AutoIcon:=False;BindUiText(FFinish,'Finish ride');
+  FFinish.AutoSize:=False;FFinish.AutoIcon:=False;
+  if FParticipantCount>1 then BindUiText(FFinish,'Finish for everyone')
+  else BindUiText(FFinish,'Finish ride');
   FFinish.OnClick:=@ClickFinish;InsertFront(FFinish);
   FAssistant:=TMenuButton.Create(FreeAtStop);FAssistant.Name:='TrainingOnlyAssistant';
   FAssistant.AutoSize:=False;FAssistant.AutoIcon:=False;BindUiText(FAssistant,'Assistant');
@@ -116,6 +128,7 @@ begin
   FKeyboard:=TUiKeyboardNavigation.Create(FreeAtStop);
   try
     for I:=0 to FParticipantCount-1 do begin
+      if FLocals[I].Finished then Continue;
       FLocals[I].ResumeSim:=-1;
       FLocals[I].Owner:=TComponent.Create(FreeAtStop);
       FLocals[I].Hud:=TWorkoutHud.Create(FLocals[I].Owner);FLocals[I].Hud.ProfileIndex:=I;
@@ -147,35 +160,69 @@ begin
             FLocals[I].ResumeSimPaused:=Rider.Get('sim_paused',False);
           end;
           RideHistoryForRider(I).ResumeApplied;
-        end else if FPlan<>nil then StartRiderWorkout(I,FPlan,FReference)
-        else if(I>0)and(WorkoutPlayerForRider(0).Plan<>nil)then
-          StartRiderWorkout(I,WorkoutPlayerForRider(0).Plan,WorkoutPlayerForRider(0).InitialReferenceWatts);
+        end else if FPlan<>nil then StartRiderWorkout(I,FPlan,FReference);
       finally Saved.Free end;
       RideHistoryForRider(I).RebaseDistance(FLocals[I].Distance);
       SensorLogForRider(I).RecordingEnabled:=True;SensorLogForRider(I).UseActivityClock;
       if DeviceService<>nil then DeviceService.ForRider(I).StartSimPlayback;
     end;
   finally FreeAndNil(FPlan) end;
-  FAlive:=True;FPanel.SyncWindow(FParticipantCount=1);Resize;
+  FAlive:=True;
+  if FFocusedIndex<0 then begin
+    OpenMenu;
+    ViewMenu.FinishRide;
+    Exit;
+  end;
+  FPanel.SyncWindow(FParticipantCount=1);Resize;
   Logger.Info('[TrainingOnly] Started '+IntToStr(FParticipantCount)+' local sessions without a 3D world');
 end;
 
+procedure TViewTrainingOnly.FinishRider(Index:Integer);
+var Devices:TGameDeviceService;
+begin
+  if FLocals[Index].Finished or (FLocals[Index].Owner=nil) then Exit;
+  FLocals[Index].Finished:=True;
+  try
+    RideHistoryForRider(Index).Finish;
+  except on E:Exception do Logger.Warning('[TrainingOnly] Finish history: '+E.Message);end;
+  try
+    WorkoutPlayerForRider(Index).Stop;
+  except on E:Exception do Logger.Warning('[TrainingOnly] Stop workout: '+E.Message);end;
+  if FLocals[Index].Hud<>nil then begin
+    FLocals[Index].Hud.Exists:=False;
+    try FLocals[Index].Hud.ReleaseTrainer;
+    except on E:Exception do Logger.Warning('[TrainingOnly] Release trainer: '+E.Message);end;
+  end;
+  if FLocals[Index].Metrics<>nil then FLocals[Index].Metrics.Exists:=False;
+  if FSelectors[Index]<>nil then FSelectors[Index].Exists:=False;
+  if DeviceService<>nil then begin
+    Devices:=DeviceService.ForRider(Index);
+    try Devices.StopSimPlayback;
+    except on E:Exception do Logger.Warning('[TrainingOnly] Stop simulation: '+E.Message);end;
+    if Devices.HasControlDevice then
+      try Devices.StopTrainer;
+      except on E:Exception do Logger.Warning('[Trainer] '+E.Message);end;
+  end;
+  try
+    if SensorLogForRider(Index).IsOpen then SensorLogForRider(Index).Close;
+    SensorLogForRider(Index).RecordingEnabled:=False;
+  except on E:Exception do Logger.Warning('[TrainingOnly] Close journal: '+E.Message);end;
+  try
+    if RideUploadQueueForRider(Index)<>nil then RideUploadQueueForRider(Index).Scan;
+  except on E:Exception do Logger.Warning('[TrainingOnly] Scan upload queue: '+E.Message);end;
+  { The telemetry owner flushes this participant's daily totals at EndRide. }
+  try FreeAndNil(FLocals[Index].Telemetry);
+  except on E:Exception do Logger.Warning('[TrainingOnly] Save daily totals: '+E.Message);end;
+end;
+
 procedure TViewTrainingOnly.Stop;
-var I:Integer;Devices:TGameDeviceService;
+var I:Integer;
 begin
   FAlive:=False;
   if FPanel<>nil then FPanel.SyncWindow(False);
   for I:=0 to FParticipantCount-1 do begin
-    if FLocals[I].Hud<>nil then FLocals[I].Hud.ReleaseTrainer;
-    RideHistoryForRider(I).Finish;WorkoutPlayerForRider(I).Stop;
-    if DeviceService<>nil then begin
-      Devices:=DeviceService.ForRider(I);Devices.StopSimPlayback;
-      if Devices.HasControlDevice then
-        try Devices.StopTrainer;except on E:Exception do Logger.Warning('[Trainer] '+E.Message);end;
-    end;
-    if SensorLogForRider(I).IsOpen then SensorLogForRider(I).Close;
-    if RideUploadQueueForRider(I)<>nil then RideUploadQueueForRider(I).Scan;
-    FreeAndNil(FLocals[I].Telemetry);FreeAndNil(FLocals[I].ZonePower);
+    FinishRider(I);
+    FreeAndNil(FLocals[I].ZonePower);
   end;
   inherited;
   FillChar(FLocals,SizeOf(FLocals),0);FillChar(FSelectors,SizeOf(FSelectors),0);FParticipantCount:=0;
@@ -184,7 +231,7 @@ begin
 end;
 
 procedure TViewTrainingOnly.Resize;
-var S,SelectorY,GridRoom,TileWidth:Single;I,Columns,Rows:Integer;
+var S,SelectorY,GridRoom,TileWidth:Single;I,Columns,Rows,ActiveCount,Slot:Integer;
 begin
   if FLayoutBusy then Exit;
   inherited;if FMenu=nil then Exit;S:=TrainingFocusScale(UIScale);
@@ -196,28 +243,36 @@ begin
   FFinish.Anchor(hpRight,-12/S);FFinish.Anchor(vpTop,-12/S);
   FAssistant.Width:=136/S;FAssistant.Height:=28/S;FAssistant.FontSize:=13/S;
   FAssistant.Anchor(hpRight,-12/S);FAssistant.Anchor(vpTop,-52/S);
-  if(FGridHost=nil)or(FLocals[FFocusedIndex].Hud=nil)then Exit;
-  Columns:=Min(FParticipantCount,Min(4,Max(1,Floor((EffectiveWidth-24/S)/(140/S)))));
-  Rows:=(FParticipantCount+Columns-1)div Columns;
+  if not FAlive or (FGridHost=nil) or (FFocusedIndex<0) or FLocals[FFocusedIndex].Finished then Exit;
+  ActiveCount:=0;
+  for I:=0 to FParticipantCount-1 do
+    if not FLocals[I].Finished then Inc(ActiveCount);
+  Columns:=Min(ActiveCount,Min(4,Max(1,Floor((EffectiveWidth-24/S)/(140/S)))));
+  Rows:=(ActiveCount+Columns-1)div Columns;
   { Keep the live cards legible. On a phone the whole multi-rider training
     content scrolls instead of reducing three dashboards to tiny thumbnails. }
   GridRoom:=Max(1,EffectiveHeight-88/S);
   FContentScroll.Width:=EffectiveWidth;FContentScroll.Height:=GridRoom;
   FContentScroll.Anchor(vpTop,-88/S);FContent.Width:=EffectiveWidth;
-  { The inherited resize ran before the scroll content received its new width.
-    Reflow every participant, including hidden panels, against that width. }
-  for I:=0 to FParticipantCount-1 do
-    if FLocals[I].Hud<>nil then FLocals[I].Hud.Resize;
   FGridHost.Height:=Max(320/S,GridRoom);FGridHost.Anchor(vpTop);
-  for I:=0 to FParticipantCount-1 do FLocals[I].Metrics.Resize;
-  FSeenGridBottom:=FLocals[0].Metrics.GridBottom;
+  Slot:=0;
+  for I:=0 to FParticipantCount-1 do begin
+    if FLocals[I].Finished then Continue;
+    FLocals[I].Hud.Resize;
+    FLocals[I].Metrics.SetGridSlot(Slot,ActiveCount);
+    Inc(Slot);
+  end;
+  FSeenGridBottom:=FLocals[FFocusedIndex].Metrics.GridBottom;
   SelectorY:=FSeenGridBottom+4/S;
   TileWidth:=(EffectiveWidth-24/S-(Columns-1)*6/S)/Columns;
+  Slot:=0;
   for I:=0 to FParticipantCount-1 do begin
+    if FLocals[I].Finished then Continue;
     FSelectors[I].Width:=TileWidth;FSelectors[I].Height:=34/S;FSelectors[I].FontSize:=12/S;
-    FSelectors[I].Anchor(hpLeft,12/S+(I mod Columns)*(TileWidth+6/S));
-    FSelectors[I].Anchor(vpTop,-(SelectorY+(I div Columns)*40/S));
+    FSelectors[I].Anchor(hpLeft,12/S+(Slot mod Columns)*(TileWidth+6/S));
+    FSelectors[I].Anchor(vpTop,-(SelectorY+(Slot div Columns)*40/S));
     ApplyRiderButtonPalette(FSelectors[I],I,I=FFocusedIndex);
+    Inc(Slot);
   end;
   FContent.Height:=Max(GridRoom,SelectorY+Rows*40/S+
     FLocals[FFocusedIndex].Hud.EffectiveHeight+16/S);
@@ -226,10 +281,13 @@ begin
 end;
 
 procedure TViewTrainingOnly.ClickRider(Sender:TObject);
-var I:Integer;
+var I,Index:Integer;
 begin
-  FFocusedIndex:=EnsureRange(TComponent(Sender).Tag,0,FParticipantCount-1);
+  Index:=TComponent(Sender).Tag;
+  if not FAlive or (Index<0) or (Index>=FParticipantCount) or FLocals[Index].Finished then Exit;
+  FFocusedIndex:=Index;
   for I:=0 to FParticipantCount-1 do begin
+    if FLocals[I].Finished then Continue;
     FLocals[I].Hud.Exists:=(I=FFocusedIndex)and(WorkoutPlayerForRider(I).State<>wsIdle);
     ApplyRiderButtonPalette(FSelectors[I],I,I=FFocusedIndex);
   end;
@@ -251,6 +309,7 @@ begin
   SensorLogForRider(Index).RecordingEnabled:=True;
   with FLocals[Index]do begin
     if Simulation then begin
+      Recorder.Reset;
       if not SimStarted then begin
         if ResumeSim>=0 then Devices.SimSeekSec(ResumeSim);
         Devices.SimSetPaused(ResumeSimPaused);ResumeSim:=-1;ResumeSimPaused:=False;
@@ -263,25 +322,33 @@ begin
       SimAccountedUntil:=Max(SimAccountedUntil,Devices.SimPositionSec);
       SensorLogForRider(Index).RecordingEnabled:=Devices.SimPositionSec>=SimAccountedUntil;
     end else SimStarted:=False;
-    Hud.Step(Dt,True,(Index=FFocusedIndex)and(Container.FrontView=Self));
     Speed:=0;
     if(Devices<>nil)and(Devices.Speed<>nil)and Devices.Speed.HasData and
       (Devices.Speed.DataAgeSec<3)then Speed:=Max(0,Devices.Speed.Instant)/3.6;
-    Accounting:=ActivityAccounting(True,Paused,Player.State in[wsReady,wsRunning,wsPaused],
-      Player.State=wsRunning,Speed,Telemetry.ReadMeasuredPower);
-    if Accounting.Running then Distance:=Distance+Speed*Dt;
-    SensorLogForRider(Index).SetSessionState(Accounting.Running,Player.JournalLap,
-      EnsureRange(Round(Player.TargetWatts),0,65535));
-    Data:=Telemetry.BLEData;Data.InstantPower:=JournalPower(Accounting.Power);
-    Data.InstantSpeed:=Speed*3.6;Data.Distance:=Round(Distance);
-    if Devices<>nil then SensorLogForRider(Index).LogFrame(Data,0,Dt,Devices.ActivitySourceFlags)
-    else SensorLogForRider(Index).LogFrame(Data,0,Dt,0);
-    RideHistoryForRider(Index).Step(Dt,Distance,0,Accounting.Power.Watts,EffectiveRiderProfile(Index).FtpW,
-      Accounting.Running,Accounting.Power.Valid);
-    Telemetry.UpdatePowerMetrics(Dt,Accounting,Seconds);
+    if Simulation then begin
+      Hud.Step(Dt,True,(Index=FFocusedIndex)and(Container.FrontView=Self));
+      Accounting:=ActivityAccounting(True,Paused,Player.State in[wsReady,wsRunning,wsPaused],
+        Player.State=wsRunning,Speed,Telemetry.ReadMeasuredPower);
+      if Accounting.Running then Distance:=Distance+Speed*Dt;
+      SensorLogForRider(Index).SetSessionState(Accounting.Running,Player.JournalLap,
+        EnsureRange(Round(Player.TargetWatts),0,65535));
+      Data:=Telemetry.BLEData;Data.InstantPower:=JournalPower(Accounting.Power);
+      Data.InstantSpeed:=Speed*3.6;Data.Distance:=Round(Distance);
+      SensorLogForRider(Index).LogFrame(Data,0,Dt,Devices.ActivitySourceFlags);
+      RideHistoryForRider(Index).Step(Dt,Distance,0,Accounting.Power.Watts,EffectiveRiderProfile(Index).FtpW,
+        Accounting.Running,Accounting.Power.Valid);
+      Telemetry.UpdatePowerMetrics(Dt,Accounting,Seconds);
+      if ZonePower<>nil then ZonePower.Step(Accounting.Power.Watts,Dt,Accounting.Running,Accounting.Power.Valid);
+    end else begin
+      Recorder.RecordFrame(Index,Devices,Telemetry,Hud,ZonePower,True,
+        (Index=FFocusedIndex)and(Container.FrontView=Self),True,Speed,0,0,
+        Distance,GetTickCount64);
+      Data:=Telemetry.BLEData;
+      Accounting:=ActivityAccounting(True,False,Player.State in[wsReady,wsRunning,wsPaused],
+        Player.State=wsRunning,Speed,Telemetry.ReadMeasuredPower);
+    end;
     if Metrics<>nil then begin
       Metrics.Labels.LabelRiderName.Caption:=LocalRider(Index).DisplayName;
-      ZonePower.Step(Accounting.Power.Watts,Dt,Accounting.Running,Accounting.Power.Valid);
       if Accounting.Power.Valid then Metrics.Labels.LabelPower.Caption:=IntToStr(Round(Data.InstantPower))
       else Metrics.Labels.LabelPower.Caption:='--';
       if Accounting.Running and Accounting.Power.Valid then
@@ -308,11 +375,13 @@ end;
 procedure TViewTrainingOnly.Update(const SecondsPassed:Single;var HandleInput:Boolean);
 var I:Integer;
 begin
-  if not FAlive then Exit;
+  if not FAlive or (FFocusedIndex<0) then Exit;
   FPanel.SyncWindow((FParticipantCount=1)and(Container.PendingFrontView=Self)and not AssistantVisible(Container));
   inherited;
-  if(FParticipantCount>1)and(Abs(FSeenGridBottom-FLocals[0].Metrics.GridBottom)>0.1)then Resize;
+  if (FGridHost<>nil) and not FLocals[FFocusedIndex].Finished and
+    (Abs(FSeenGridBottom-FLocals[FFocusedIndex].Metrics.GridBottom)>0.1)then Resize;
   for I:=0 to FParticipantCount-1 do begin
+    if FLocals[I].Finished then Continue;
     StepRider(I,SecondsPassed);
     if FSelectors[I]<>nil then FSelectors[I].Caption:=IntToStr(I+1)+'. '+LocalRider(I).DisplayName;
   end;
@@ -331,7 +400,28 @@ begin
   FPanel.SyncWindow(False);ShowAssistant(Container);
 end;
 procedure TViewTrainingOnly.ClickFinish(Sender:TObject);
-begin OpenMenu;ViewMenu.FinishRide;end;
+var Index,Offset,I:Integer;
+begin
+  if not FAlive or (Container.PendingFrontView<>Self) then Exit;
+  if Sender=FFinish then begin
+    OpenMenu;
+    ViewMenu.FinishRide;
+    Exit;
+  end;
+  if not (Sender is TWorkoutHud) then Exit;
+  Index:=TWorkoutHud(Sender).ProfileIndex;
+  if (Index<0) or (Index>=FParticipantCount) or FLocals[Index].Finished then Exit;
+  FinishRider(Index);
+  for Offset:=1 to FParticipantCount-1 do begin
+    I:=(Index+Offset) mod FParticipantCount;
+    if not FLocals[I].Finished then begin
+      ClickRider(FSelectors[I]);
+      Exit;
+    end;
+  end;
+  OpenMenu;
+  ViewMenu.FinishRide;
+end;
 function TViewTrainingOnly.Press(const Event:TInputPressRelease):Boolean;
 var Command:TRideCommand;
 begin

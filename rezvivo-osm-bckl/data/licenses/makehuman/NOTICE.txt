@@ -1,6 +1,8 @@
-Anatomical rider head
+Character head and wardrobe body template
 
 The base topology, adult head targets, source skin albedo and facial-unit targets are MakeHuman CC0-1.0 asset data. No MakeHuman application code is included. REZVIVO adapts the neck, dental arches, eyes, skinning, expression fields and shader materials.
+
+The torso and arm surfaces used to fit casual tops also use the MakeHuman base mesh. REZVIVO fits them to the shared character rig and authors the clothing cuts and pose-dependent deformation.
 
 https://static.makehumancommunity.org/makehuman/faq/are_makehuman_files_free.html
 https://github.com/makehumancommunity/makehuman

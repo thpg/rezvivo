@@ -6,6 +6,13 @@ type
   TRiderHeadwear=(rhwNone,rhwHelmet,rhwBandana,rhwCap);
   TRiderBeard=(rbNone,rbStubble,rbShort,rbFull,rbGoatee);
   TRiderMustache=(rmNone,rmPencil,rmClassic,rmHandlebar);
+  THeadSimulationState=record
+    HairColor,ClothColor,LastFace:TVector3;
+    LastBlink:Single;
+    Headwear:TRiderHeadwear;
+    Beard:TRiderBeard;
+    Mustache:TRiderMustache;
+  end;
   TRiderHeadAppearance=class
   private
     type TFitVertex=record
@@ -40,6 +47,8 @@ type
     procedure AttachFit(Node:TX3DNode);
     procedure ConfigureLod(Node:TTransformNode);
   public
+    procedure CaptureSimulation(var State:THeadSimulationState);
+    procedure RestoreSimulation(const State:THeadSimulationState);
     constructor Create(Parent:TAbstractGroupingNode;const Path:String;
       const Head:TVector3;Scale:Single);
     procedure Follow(const Matrix:TMatrix4);
@@ -323,5 +332,17 @@ begin
   Result.Add('head_fit_shapes',Length(FFits));
   Result.Add('headwear_color',TJSONArray.Create([FClothColor.X,FClothColor.Y,FClothColor.Z]));
   Result.Add('headwear_color_materials',Length(FClothColors));
+end;
+procedure TRiderHeadAppearance.CaptureSimulation(var State:THeadSimulationState);
+begin
+  State.HairColor:=FHairColor;State.ClothColor:=FClothColor;
+  State.LastFace:=FLastFace;State.LastBlink:=FLastBlink;
+  State.Headwear:=FHeadwear;State.Beard:=FBeard;State.Mustache:=FMustache;
+end;
+procedure TRiderHeadAppearance.RestoreSimulation(const State:THeadSimulationState);
+begin
+  Select(State.Headwear,State.Beard,State.Mustache);
+  FHairColor:=State.HairColor;FClothColor:=State.ClothColor;
+  FLastFace:=State.LastFace;FLastBlink:=State.LastBlink;
 end;
 end.

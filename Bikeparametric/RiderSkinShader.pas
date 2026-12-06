@@ -3,6 +3,13 @@ unit RiderSkinShader;
 interface
 uses RiderShaderSharing, RiderBodyParameters, X3DNodes,X3DFields,CastleVectors;
 type
+  TSkinSimulationState = record
+    Time:Double;
+    LimbEffort:Single;
+    LimbLast:TVector2;
+    DetailActive:Boolean;
+  end;
+
   TRiderSkin=class
   private
     FScale,FHeadSurfaceOffset:Single;
@@ -23,6 +30,8 @@ type
     procedure VisitOral(Sh:TShapeNode);
     procedure SetTime(const Value:Double);
   public
+    procedure CaptureSimulation(var State:TSkinSimulationState);
+    procedure RestoreSimulation(const State:TSkinSimulationState;PublishValues:Boolean=False);
     constructor Create(Root:TX3DNode;Height:Single;const FaceFile:String;GeometricFace:Boolean=False;GeometricEyes:Boolean=False);
     { Strain already includes facial visibility and manual expression overrides. }
     procedure SetBodyProfile(const P:TRiderBodyParameters);
@@ -447,6 +456,31 @@ begin FTime:=Max(Value,0) end;
 procedure ApplyRiderSkin(Root:TX3DNode;Height:Single);
 var Skin:TRiderSkin;
 begin Skin:=TRiderSkin.Create(Root,Height,'');Skin.Free end;
+procedure TRiderSkin.CaptureSimulation(var State:TSkinSimulationState);
+begin
+  State.Time:=FTime;
+  State.LimbEffort:=FLimbEffort;
+  State.LimbLast:=FLimbLast;
+  State.DetailActive:=FDetailActive;
+end;
+
+procedure TRiderSkin.RestoreSimulation(const State:TSkinSimulationState;PublishValues:Boolean);
+var I:Integer;
+begin
+  FTime:=State.Time;
+  FLimbEffort:=State.LimbEffort;
+  FLimbLast:=State.LimbLast;
+  FDetailActive:=State.DetailActive;
+  if PublishValues then begin
+    for I:=0 to High(FLimbFields)do FLimbFields[I].Send(FLimbLast);
+    if not FDetailActive then begin
+      for I:=0 to High(FFields)do FFields[I].Send(TVector4.Zero);
+      for I:=0 to High(FMouthFields)do FMouthFields[I].Send(0);
+    end;
+  end;
+end;
+
 finalization
   FreeAndNil(SkinDiffusionImage);
+
 end.

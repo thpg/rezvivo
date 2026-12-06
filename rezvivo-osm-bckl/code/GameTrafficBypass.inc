@@ -1,0 +1,105 @@
+procedure TLaneManager.SetBypassOffset(AHandle:Integer;Enabled:Boolean;Offset:Single);
+begin
+  if(AHandle<0)or(AHandle>=FCount)then Exit;
+  if Enabled then begin
+    if not FRiders[AHandle].BypassActive and not FRiders[AHandle].BypassReturning then
+      FRiders[AHandle].BypassSmoothOffset:=FRiders[AHandle].ActualOffset;
+    FRiders[AHandle].BypassOffset:=Offset;FRiders[AHandle].BypassReturning:=False;
+  end else if FRiders[AHandle].BypassActive then FRiders[AHandle].BypassReturning:=True;
+  FRiders[AHandle].BypassActive:=Enabled;
+  if not Enabled then FRiders[AHandle].BypassPath.Count:=0;
+end;
+
+procedure TLaneManager.SetBypassTrajectory(AHandle:Integer;const Path:TTrafficIntent;Offset:Single);
+begin
+  SetBypassOffset(AHandle,True,Offset);
+  FRiders[AHandle].BypassPath:=Path;FRiders[AHandle].BypassProgress:=0;
+end;
+
+function TLaneManager.BypassTrajectory(AHandle:Integer;out Intent:TTrafficIntent;out Target:TVector3):Boolean;
+var I,N:Integer;P,V,Q,Dir:TVector3;T,L,Error,Best,S,AtS,Look:Single;
+  R:^TLaneRider;
+begin
+  Result:=False;Intent:=Default(TTrafficIntent);Target:=Vector3(0,0,0);
+  if(AHandle<0)or(AHandle>=FCount)then Exit;
+  R:=@FRiders[AHandle];if not R^.BypassActive or(R^.BypassPath.Count<2)then Exit;
+  P:=R^.WorldPosition;Best:=1e30;S:=R^.BypassProgress;
+  for I:=1 to R^.BypassPath.Count-1 do begin
+    if(R^.BypassPath.Points[I].Distance<S-0.2)or
+      (R^.BypassPath.Points[I-1].Distance>S+6)then Continue;
+    Q:=R^.BypassPath.Points[I-1].Position;V:=R^.BypassPath.Points[I].Position-Q;V.Y:=0;L:=V.LengthSqr;
+    if L<0.00001 then Continue;
+    T:=EnsureRange(TVector3.DotProduct(P-Q,V)/L,0,1);Q:=Q+V*T;
+    Error:=Sqr(P.X-Q.X)+Sqr(P.Z-Q.Z);
+    if Error<Best then begin
+      Best:=Error;AtS:=R^.BypassPath.Points[I-1].Distance+
+        (R^.BypassPath.Points[I].Distance-R^.BypassPath.Points[I-1].Distance)*T;
+      R^.BypassProgress:=Max(S,AtS);
+    end;
+  end;
+  S:=R^.BypassProgress;N:=R^.BypassPath.Count-1;
+  if(R^.BypassPath.Points[N].Distance-S<0.3)and
+    ((P-R^.BypassPath.Points[N].Position).LengthSqr<0.25)then begin
+    SetBypassOffset(AHandle,False,0);R^.BypassReturning:=False;Exit;
+  end;
+  Look:=EnsureRange(R^.Speed*0.4,0.6,1.3);
+  if not TrafficIntentAt(R^.BypassPath,Min(R^.BypassPath.Points[N].Distance,S+Look),Target,Dir)then Exit;
+  { The same validated polyline drives the bike and junction admission.
+    Do not reinterpret its metre offset as a separate distant carrot. }
+  Intent.Ready:=True;Intent.Count:=2;
+  Intent.PlannedOffset:=R^.BypassOffset;
+  Intent.Points[0]:=R^.BypassPath.Points[0];Intent.Points[0].Position:=P-R^.CollisionDir*15;
+  Intent.Points[0].Distance:=-15;
+  Intent.Points[1]:=R^.BypassPath.Points[0];Intent.Points[1].Position:=P;Intent.Points[1].Distance:=0;
+  for I:=1 to N do if R^.BypassPath.Points[I].Distance>S+0.05 then begin
+    Intent.Points[Intent.Count]:=R^.BypassPath.Points[I];
+    Intent.Points[Intent.Count].Distance:=R^.BypassPath.Points[I].Distance-S;Inc(Intent.Count);
+    if Intent.Count=Length(Intent.Points)then Break;
+  end;
+  Result:=True;
+end;
+
+function TLaneManager.BypassProbe(AHandle:Integer;Dt:Single;out Horizon:Single;
+  Replan:Boolean):Boolean;
+var J,L,Blocker:Integer;D,Right:TVector3;Gap,Across,Best,LongGap:Single;HaveLane:Boolean;
+begin
+  Result:=False;Horizon:=0;if(AHandle<0)or(AHandle>=FCount)then Exit;
+  if not FRiders[AHandle].PoseValid or FRiders[AHandle].ExternalLine or
+    FRiders[AHandle].Pedestrian or FRiders[AHandle].ManualSteering or
+    (FRiders[AHandle].RoadWidth<=0)then begin SetBypassOffset(AHandle,False,0);Exit end;
+  FRiders[AHandle].BypassQueryIn:=FRiders[AHandle].BypassQueryIn-Max(0,Dt);
+  if FRiders[AHandle].BypassQueryIn>0 then Exit;
+  FRiders[AHandle].BypassQueryIn:=0.5;
+  if FRiders[AHandle].BypassActive and(FRiders[AHandle].BypassPath.Count>1)and not Replan then Exit;
+  Horizon:=Max(20,FRiders[AHandle].Speed*2.5+10);Blocker:=-1;Best:=Horizon;
+  Right:=Vector3(-FRiders[AHandle].ForwardDir.Z,0,FRiders[AHandle].ForwardDir.X);
+  for J:=0 to FCount-1 do begin
+    if(J=AHandle)or not FRiders[J].Active or not FRiders[J].PoseValid or
+      not(FRiders[J].Kind in [tpkVehicle,tpkParkedVehicle,tpkRider,tpkPedestrian])or
+      (FRiders[J].Speed>=0.5)then Continue;
+    D:=FRiders[J].WorldPosition-FRiders[AHandle].WorldPosition;
+    if HeightSeparated(AHandle,J,D.Y)then Continue;
+    Gap:=TVector3.DotProduct(D,FRiders[AHandle].ForwardDir);
+    Across:=Abs(TVector3.DotProduct(D,Right));LongGap:=PairLongClearance(AHandle,J);
+    if(Gap< -LongGap-3)or(Gap>Best)then Continue;
+    if(Across>PairSideClearance(AHandle,J)+0.3)and
+      not(FRiders[AHandle].BypassActive and(J=FRiders[AHandle].BypassBlocker))then Continue;
+    Blocker:=J;Best:=Gap;
+  end;
+  { Keep an in-progress checked return path even when its original blocker
+    has departed. Completion or explicit invalidation releases it. }
+  if Blocker<0 then begin
+    if not FRiders[AHandle].BypassActive then SetBypassOffset(AHandle,False,0);
+    Exit;
+  end;
+  if not FRiders[AHandle].BypassActive then begin
+    HaveLane:=False;
+    for L:=0 to FLaneCount-1 do if LaneClear(AHandle,L,Horizon)then begin HaveLane:=True;Break end;
+    { A nominally clear slot is not proof that a close bicycle can reach it
+      without hitting a corner. Use the same checked path at close range. }
+    if HaveLane and(Best>Max(8,FRiders[AHandle].Speed*1.2))then Exit;
+  end;
+  FRiders[AHandle].BypassBlocker:=Blocker;
+  Horizon:=Min(70,Max(18,Best+PairLongClearance(AHandle,Blocker)+12));
+  Result:=True;
+end;

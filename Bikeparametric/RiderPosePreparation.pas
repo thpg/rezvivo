@@ -215,6 +215,15 @@ begin
   while(FPosition<=Length(FSource))and(FSource[FPosition]in['a'..'z','A'..'Z','0'..'9','_','.'])do Inc(FPosition);
   Name:=Copy(FSource,Start,FPosition-Start);
   if Name=''then raise EReadError.CreateFmt('Unexpected pose expression token at %d',[FPosition]);
+  if Take('[')then begin
+    { Authored GLSL may name a vector lane as either v.x or v[0]. Resolve
+      constant lanes to the same scalar input; dynamic indexing stays invalid. }
+    Space;Start:=FPosition;
+    while(FPosition<=Length(FSource))and(FSource[FPosition]in['0'..'9'])do Inc(FPosition);
+    if not TryStrToInt(Copy(FSource,Start,FPosition-Start),I)or(I<0)or(I>3)then
+      raise EReadError.Create('Pose expression requires a constant vector lane');
+    Expect(']');Name:=Name+'.'+'xyzw'[I+1];
+  end;
   if not Take('(')then begin
     I:=FVariables.IndexOf(Name);
     if I<0 then raise EReadError.Create('Unknown pose expression variable '+Name);

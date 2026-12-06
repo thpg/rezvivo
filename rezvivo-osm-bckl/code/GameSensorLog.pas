@@ -11,7 +11,7 @@ unit GameSensorLog;
 interface
 
 uses
-  TrainerData, GameJournalWriter, GameActivitySource;
+  Classes, TrainerData, GameJournalWriter, GameActivitySource;
 
 type
   { Запись сессии прочитанная из CSV — используется FIT-writer'ом и
@@ -83,7 +83,7 @@ type
     procedure WriteHeader;
     procedure WriteData(const Data:TTrainerDataRecord;ASlope:Single;Force:Boolean);
     procedure FlushFrame;
-    class function ReadSession(const AFileName:string;TailOnly:Boolean):TSensorSessionRecordArray;
+    class function ReadSession(const AFileName:string;TailOnly,StrictRead:Boolean):TSensorSessionRecordArray;
   public
     constructor Create(const ASessionDir: string = 'sessions'; ARiderIndex:Integer=0);
     destructor Destroy; override;
@@ -103,7 +103,8 @@ type
 
     { Close journal. Safe to call multiple times. }
     procedure Close(Completed:Boolean=True);
-    procedure Resume(const Journal:String;Elapsed:Double);
+    procedure Resume(const Journal:String;Elapsed:Double);overload;
+    procedure Resume(const Journal:String;Elapsed:Double;var Guard:TFileStream);overload;
     procedure SetSessionState(TimerActive:Boolean;Lap,TargetWatts:Integer);
     procedure SaveCheckpoint(const Path,Json:String);
     property ErrorText:String read GetError;
@@ -122,7 +123,7 @@ type
       Имя файла должно соответствовать конвенции
       session_YYYY-MM-DD_HH-MM-SS.csv (только так извлекается
       абсолютная отметка времени старта). }
-    class function LoadSession(const AFileName: string): TSensorSessionRecordArray;
+    class function LoadSession(const AFileName: string;StrictRead:Boolean=False): TSensorSessionRecordArray;
     class function CanUploadIntervals(const Rows:TSensorSessionRecordArray):Boolean;
 
     { Извлечь абсолютное время старта из имени файла session_*.csv.
@@ -144,7 +145,7 @@ implementation
 
 
 uses
-  GameUserData, AppRuntimePaths, SysUtils, Classes, DateUtils, Math, DebugLog;
+  GameUserData, AppRuntimePaths, SysUtils, DateUtils, Math, DebugLog;
 
 const
   CSVSep = ',';
@@ -268,7 +269,7 @@ begin
 
   try
     FOpened := True;
-    WriteHeader;
+    WriteHeader;FLocalError:='';
     Logger.Info('[SensorLog] ' + 'Started: ' + FFileName);
   except
     on E: Exception do
@@ -314,13 +315,21 @@ begin
 end;
 
 procedure TSensorLog.Resume(const Journal:String;Elapsed:Double);
-var Rows:TSensorSessionRecordArray;Last:TSensorSessionRecord;
+var Guard:TFileStream;
 begin
-  Close;FFileName:=Journal;
+  Close(False);
+  Guard:=LockRideJournal(Journal);
+  try Resume(Journal,Elapsed,Guard);finally Guard.Free end;
+end;
+
+procedure TSensorLog.Resume(const Journal:String;Elapsed:Double;var Guard:TFileStream);
+var Rows:TSensorSessionRecordArray;Last:TSensorSessionRecord;WriterGuard:TFileStream;
+begin
+  Close(False);FFileName:=Journal;
   if IsNan(Elapsed)or IsInfinite(Elapsed)or(Elapsed<0)then Elapsed:=0;
   { The resume UI needs only the durable tail, not a second in-memory copy of
     the full multi-hour telemetry journal. A torn last line is not durable. }
-  Rows:=ReadSession(Journal,True);
+  Rows:=ReadSession(Journal,True,True);
   FResumeElapsed:=Elapsed;FActivityClock:=True;FHasFrameData:=False;
   FSourceFlags:=ActivitySourceUnknown;
   if Length(Rows)>0 then begin
@@ -335,7 +344,9 @@ begin
   FStartTime:=UnixToDateTime(ParseStartTimeFromName(Journal),False);
   FClockElapsed:=FResumeElapsed;FStartTick:=GetTickCount64;
   FHasLast:=False;FLastWriteTick:=0;
-  FWriter:=TJournalWriter.Create(Journal,'',True,FOwnerKey);FOpened:=True;
+  WriterGuard:=Guard;Guard:=nil;
+  FWriter:=TJournalWriter.Create(Journal,'',True,FOwnerKey,WriterGuard);
+  FOpened:=True;FLocalError:='';
   { A checkpoint may be slightly newer than the last CSV row. Stop at the
     durable endpoint before crossing that gap; never extend stale power. }
   FTimerActive:=False;FRecordingEnabled:=True;
@@ -534,13 +545,16 @@ procedure TSensorLog.Close(Completed:Boolean);
 begin
   if not FOpened then Exit;
   try
-    FlushFrame;
-    if FWriter<>nil then begin
-      FWriter.Finish(Completed);
-      if FWriter.ErrorText<>''then begin
-        FLocalError:=FWriter.ErrorText;Logger.Warning('[SensorLog] '+FLocalError);
-      end;
-      FreeAndNil(FWriter);
+    try
+      FlushFrame;
+    finally
+      if FWriter<>nil then
+        try
+          FWriter.Finish(Completed);
+          if FWriter.ErrorText<>''then begin
+            FLocalError:=FWriter.ErrorText;Logger.Warning('[SensorLog] '+FLocalError);
+          end;
+        finally FreeAndNil(FWriter);end;
     end;
     Logger.Info('[SensorLog] ' + Format('Closed: %s (%d records)', [FFileName, FTotalLines]));
   except
@@ -615,10 +629,10 @@ begin
 end;
 
 class function TSensorLog.LoadSession(
-  const AFileName: string): TSensorSessionRecordArray;
-begin Result:=ReadSession(AFileName,False);end;
+  const AFileName: string;StrictRead:Boolean): TSensorSessionRecordArray;
+begin Result:=ReadSession(AFileName,False,StrictRead);end;
 
-class function TSensorLog.ReadSession(const AFileName:string;TailOnly:Boolean):TSensorSessionRecordArray;
+class function TSensorLog.ReadSession(const AFileName:string;TailOnly,StrictRead:Boolean):TSensorSessionRecordArray;
 var
   StartUnix: Int64;
   Lines: TStringList;
@@ -689,12 +703,13 @@ begin
   FS.ThousandSeparator := #0;
   if StartUnix = 0 then
   begin
+    if StrictRead then raise EReadError.Create('Invalid journal file name');
     Logger.Info('[SensorLog] ' + 'LoadSession: не удалось распознать время старта в имени: ' +
       AFileName);
     Exit;
   end;
 
-  if not FileExists(AFileName) then Exit;
+  if not FileExists(AFileName) then begin if StrictRead then raise EReadError.Create('Saved ride journal is missing');Exit;end;
 
   Lines := TStringList.Create;
   try
@@ -717,6 +732,7 @@ begin
       on E: Exception do
       begin
         Logger.Info('[SensorLog] ' + 'LoadSession read failed: ' + E.Message);
+        if StrictRead then raise;
         Exit;
       end;
     end;

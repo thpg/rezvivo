@@ -7,20 +7,32 @@ unit RiderBodyMorph;
 interface
 
 uses Classes, SysUtils, Math, fpjson, CastleVectors, X3DNodes,
-  TripoRig, RiderBodyParameters;
+  TripoRig, RiderBodyParameters, CharacterSurfaceSearch, CharacterMorphLibrary;
 
 type
+  TRiderMorphVectors = TCharacterMorphVectors;
+  TRiderMorphFields = TCharacterMorphFields;
+  TRiderMorphFitState=record
+    Last:TRiderBodyParameters;
+    Applied:Boolean;
+    Revision:Cardinal;
+    InseamFitted,SeatFitted:TVector3;
+  end;
   TRiderBodyMorph = class
   private
     type
-      TVectors = array of TVector3;
+      TVectors = TRiderMorphVectors;
       TShape = record
         Geometry: TAbstractComposedGeometryNode;
         Coord: TCoordinateNode;
         Normal: TNormalNode;
         First: Integer;
         Position, Normals: TVectors;
-        DeltaP, DeltaN: array[0..RiderBodyTargetCount-1] of TVectors;
+        TopBodyOffset: TVectors;
+        DeltaP, DeltaN: TRiderMorphFields;
+        SurfaceNormals:Boolean;
+        TopKind:Integer;
+        TopScale:Single;
       end;
     var
       FShapes: array of TShape;
@@ -29,106 +41,148 @@ type
       FRevision: Cardinal;
       FBodyVertexCount: Integer;
       FTargetCount:Integer;
+      FResourceKey: string;
+      FSurfaceSearch: TCharacterSurfaceSearch;
       FInseamVertex:Integer;
       FHasInseamPoint:Boolean;
       FInseamPoint,FInseamFitted:TVector3;
       FInseamDelta:array[0..RiderBodyTargetCount-1] of TVector3;
+      FHasSeatPoint:Boolean;
+      FSeatPoint,FSeatFitted:TVector3;
+      FSeatDelta:array[0..RiderBodyTargetCount-1] of TVector3;
   public
+    procedure CaptureFit(var State:TRiderMorphFitState);
+    procedure RestoreFit(const State:TRiderMorphFitState);
+    destructor Destroy; override;
     function Load(const Path: string; Skin: TSkinNode; Rig: TTripoRig): Boolean;
     function Apply(const Value: TRiderBodyParameters; Rig: TTripoRig): Boolean;
     procedure BindGarment(Source,Garment:TAbstractComposedGeometryNode;
-      RigFirst:Integer;Rig:TTripoRig);
+      RigFirst:Integer;Rig:TTripoRig;const SourceMap:TRiderMorphVectors=nil);
     procedure BindGarmentSurface(Garment:TAbstractComposedGeometryNode;
-      RigFirst:Integer;Rig:TTripoRig);
+      RigFirst:Integer;Rig:TTripoRig;BareBody:Boolean=False;
+      const TemplatePositions:TRiderMorphVectors=nil;const TemplateMap:TRiderMorphVectors=nil;
+      TopKind:Integer=0;TopScale:Single=1);
     procedure Measure(Rig:TTripoRig; out Height,Inseam:Single);
+    function SeatedSupport(out Point:TVector3):Boolean;
     property Revision: Cardinal read FRevision;
   end;
 
 implementation
 
-uses GltfCore, RiderCorrectiveData;
+uses GltfCore, RiderCorrectiveData, CharacterResourceIdentity, CharacterGarmentFit, MD5;
+
+type
+  TGarmentBinding = record
+    Key: string;
+    Fields: TRiderMorphFields;
+    Used: QWord;
+  end;
+var
+  BindingGuard: TRTLCriticalSection;
+  Bindings: array of TGarmentBinding;
+  BindingSequence: QWord;
+
+{ A failed lookup leaves the caller's fields unchanged. Keep this contract
+  explicit: an out parameter would finalize managed arrays before entry. }
+function FindBinding(const Key: string; var Fields: TRiderMorphFields): Boolean;
+var I: Integer;
+begin
+  Result := False;
+  EnterCriticalSection(BindingGuard);
+  try
+    Inc(BindingSequence);
+    for I := 0 to High(Bindings) do if Bindings[I].Key = Key then begin
+      Fields := Bindings[I].Fields;
+      Bindings[I].Used := BindingSequence; Exit(True);
+    end;
+  finally LeaveCriticalSection(BindingGuard) end;
+end;
+
+procedure StoreBinding(const Key: string; const Fields: TRiderMorphFields);
+var I, Index: Integer;
+begin
+  EnterCriticalSection(BindingGuard);
+  try
+    for I := 0 to High(Bindings) do if Bindings[I].Key = Key then Exit;
+    Inc(BindingSequence); Index := Length(Bindings);
+    if Index < 24 then SetLength(Bindings, Index+1)
+    else begin
+      Index := 0;
+      for I := 1 to High(Bindings) do
+        if Bindings[I].Used < Bindings[Index].Used then Index := I;
+    end;
+    Bindings[Index].Key := Key; Bindings[Index].Fields := Fields;
+    Bindings[Index].Used := BindingSequence;
+  finally LeaveCriticalSection(BindingGuard) end;
+end;
+
+procedure TRiderBodyMorph.CaptureFit(var State:TRiderMorphFitState);
+begin
+  State.Last:=FLast;State.Applied:=FApplied;State.Revision:=FRevision;State.InseamFitted:=FInseamFitted;
+  State.SeatFitted:=FSeatFitted;
+end;
+procedure TRiderBodyMorph.RestoreFit(const State:TRiderMorphFitState);
+begin
+  FLast:=State.Last;FApplied:=State.Applied;FRevision:=State.Revision;FInseamFitted:=State.InseamFitted;
+  FSeatFitted:=State.SeatFitted;
+end;
+
+destructor TRiderBodyMorph.Destroy;
+begin
+  FSurfaceSearch.Free;
+  inherited;
+end;
 
 function TRiderBodyMorph.Load(const Path: string; Skin: TSkinNode;
   Rig: TTripoRig): Boolean;
-var Data: TMemoryStream; Info, Item: TJSONObject; Shapes, Targets,PointData,DeltaData: TJSONArray;
-  I, J, K, V, Count, First: Integer; Shape: TShapeNode; P: ^TShape;
+var Source: TCharacterMorphDefinition;
+  I, J, V, Count: Integer; Shape: TShapeNode; P: ^TShape;
 begin
   Result := False;
   if (Skin=nil) or (Rig=nil) then Exit;
-  Data := OpenRiderEmbeddedData(Path, 'riderBodyShape', Info);
-  if Data=nil then Exit;
-  try
-    if not(Info.Get('version',0)in[1,2])then raise EReadError.Create('Unsupported rider body shape version');
-    Shapes:=ArrOf(Info,'shapes'); Targets:=ArrOf(Info,'targets');
-    FBodyVertexCount:=Info.Get('vertices',0);
-    if (Shapes=nil) or (Targets=nil) or not(Targets.Count in[5,RiderBodyTargetCount]) or
-      (FBodyVertexCount<=0) or (FBodyVertexCount>Rig.VertexCount) then
-      raise EReadError.Create('Invalid rider body shape header');
-    FTargetCount:=Targets.Count;
-    for K:=0 to FTargetCount-1 do
-      if Targets.Strings[K]<>RiderBodyTargetNames[K]then raise EReadError.Create('Unknown rider body target');
-    if Data.Size<>Int64(FBodyVertexCount)*FTargetCount*2*SizeOf(TVector3) then
-      raise EReadError.Create('Invalid rider body shape length');
-    SetLength(FShapes,Shapes.Count);
-    FInseamVertex:=Info.Get('inseamVertex',-1);
-    if (FInseamVertex<0) or (FInseamVertex>=FBodyVertexCount) then
-      raise EReadError.Create('Invalid rider inseam reference');
-    FHasInseamPoint:=False;
-    PointData:=ArrOf(Info,'inseamPoint');DeltaData:=ArrOf(Info,'inseamDeltas');
-    if (PointData<>nil) or (DeltaData<>nil) then begin
-      if (PointData=nil) or (PointData.Count<>3) or (DeltaData=nil) or (DeltaData.Count<>FTargetCount) then
-        raise EReadError.Create('Invalid rider anatomical inseam point');
-      FInseamPoint:=Vector3(PointData.Floats[0],PointData.Floats[1],PointData.Floats[2]);
-      for K:=0 to FTargetCount-1 do begin
-        PointData:=DeltaData.Arrays[K];
-        if PointData.Count<>3 then raise EReadError.Create('Invalid rider anatomical inseam delta');
-        FInseamDelta[K]:=Vector3(PointData.Floats[0],PointData.Floats[1],PointData.Floats[2]);
-      end;
-      FInseamFitted:=FInseamPoint;FHasInseamPoint:=True;
+  if not AcquireCharacterMorph(Path,Source) then Exit;
+  FResourceKey := CharacterResourceStamp(Path);
+  if Source.VertexCount>Rig.VertexCount then
+    raise EReadError.Create('Invalid rider body shape header');
+  FBodyVertexCount := Source.VertexCount; FTargetCount := Source.TargetCount;
+  FInseamVertex := Source.InseamVertex; FHasInseamPoint := Source.HasInseamPoint;
+  FInseamPoint := Source.InseamPoint; FInseamFitted := FInseamPoint;
+  FInseamDelta := Source.InseamDelta;
+  FHasSeatPoint:=Source.HasSeatPoint;
+  FSeatPoint:=Source.SeatPoint;FSeatFitted:=FSeatPoint;FSeatDelta:=Source.SeatDelta;
+  SetLength(FShapes,Length(Source.Shapes));
+  for I := 0 to High(Source.Shapes) do begin
+    Count := Source.Shapes[I].Count; Shape := nil;
+    for J := 0 to Skin.FdShapes.Count-1 do
+      if (Skin.FdShapes[J] is TShapeNode) and
+        (Skin.FdShapes[J].X3DName=Source.Shapes[I].Name) then
+        Shape := TShapeNode(Skin.FdShapes[J]);
+    if (Shape=nil) or not (Shape.Geometry is TAbstractComposedGeometryNode) then
+      raise EReadError.Create('Missing rider body mesh: '+Source.Shapes[I].Name);
+    P := @FShapes[I]; P^.Geometry := TAbstractComposedGeometryNode(Shape.Geometry);
+    if not (P^.Geometry.FdCoord.Value is TCoordinateNode) or
+      not (P^.Geometry.FdNormal.Value is TNormalNode) then
+      raise EReadError.Create('Missing rider body positions/normals');
+    P^.Coord := TCoordinateNode(P^.Geometry.FdCoord.Value);
+    P^.Normal := TNormalNode(P^.Geometry.FdNormal.Value);
+    if (P^.Coord.FdPoint.Count<>Count) or (P^.Normal.FdVector.Count<>Count) then
+      raise EReadError.Create('Rider body vertex count mismatch');
+    P^.First := Source.Shapes[I].First;
+    { These results belong to the instance. Authored delta fields are shared
+      immutable references; never modify them while fitting or animating. }
+    SetLength(P^.Position,Count); SetLength(P^.Normals,Count);
+    for V := 0 to Count-1 do begin
+      P^.Position[V] := P^.Coord.FdPoint.Items[V];
+      P^.Normals[V] := P^.Normal.FdVector.Items[V];
     end;
-    First:=0;
-    for I:=0 to Shapes.Count-1 do
-    begin
-      Item:=Shapes.Objects[I]; Count:=Item.Get('vertices',0);
-      if (Count<=0) or (Count>FBodyVertexCount-First) or
-        (Item.Get('first',-1)<>First) then raise EReadError.Create('Invalid rider body vertex range');
-      Shape:=nil;
-      for J:=0 to Skin.FdShapes.Count-1 do
-        if (Skin.FdShapes[J] is TShapeNode) and
-          (Skin.FdShapes[J].X3DName=Item.Get('name','')) then
-          Shape:=TShapeNode(Skin.FdShapes[J]);
-      if (Shape=nil) or not (Shape.Geometry is TAbstractComposedGeometryNode) then
-        raise EReadError.Create('Missing rider body mesh: '+Item.Get('name',''));
-      P:=@FShapes[I]; P^.Geometry:=TAbstractComposedGeometryNode(Shape.Geometry);
-      if not (P^.Geometry.FdCoord.Value is TCoordinateNode) or
-        not (P^.Geometry.FdNormal.Value is TNormalNode) then
-        raise EReadError.Create('Missing rider body positions/normals');
-      P^.Coord:=TCoordinateNode(P^.Geometry.FdCoord.Value);
-      P^.Normal:=TNormalNode(P^.Geometry.FdNormal.Value);
-      if (P^.Coord.FdPoint.Count<>Count) or (P^.Normal.FdVector.Count<>Count) then
-        raise EReadError.Create('Rider body vertex count mismatch');
-      P^.First:=First; Inc(First,Count);
-      SetLength(P^.Position,Count); SetLength(P^.Normals,Count);
-      for V:=0 to Count-1 do
-      begin
-        P^.Position[V]:=P^.Coord.FdPoint.Items[V];
-        P^.Normals[V]:=P^.Normal.FdVector.Items[V];
-      end;
-      for K:=0 to FTargetCount-1 do
-      begin
-        SetLength(P^.DeltaP[K],Count); SetLength(P^.DeltaN[K],Count);
-        Data.ReadBuffer(P^.DeltaP[K][0],Count*SizeOf(TVector3));
-        Data.ReadBuffer(P^.DeltaN[K][0],Count*SizeOf(TVector3));
-      end;
-    end;
-    if First<>FBodyVertexCount then raise EReadError.Create('Incomplete rider body shape');
-    Result:=True;
-  finally Info.Free; Data.Free end;
+    P^.DeltaP := Source.Shapes[I].DeltaP; P^.DeltaN := Source.Shapes[I].DeltaN;
+  end;
+  Result := True;
 end;
 
 procedure TRiderBodyMorph.BindGarment(Source,Garment:TAbstractComposedGeometryNode;
-  RigFirst:Integer;Rig:TTripoRig);
-var I,J,K,N,Index:Integer;
+  RigFirst:Integer;Rig:TTripoRig;const SourceMap:TRiderMorphVectors);
+var I,J,K,N,Index,A,B:Integer;T:Single;
 begin
   if(Source=nil)or(Garment=nil)or not(Garment.Coord is TCoordinateNode)or
     not(Garment.Normal is TNormalNode)then Exit;
@@ -139,6 +193,12 @@ begin
   end;
   if Index<0 then Exit;
   N:=Length(FShapes[Index].Position);
+  if Length(SourceMap)>0 then begin
+    for J:=0 to High(SourceMap)do
+      if(SourceMap[J].X<0)or(SourceMap[J].X>=N)or(SourceMap[J].Y<0)or(SourceMap[J].Y>=N)or
+        (SourceMap[J].Z<0)or(SourceMap[J].Z>1)then raise EReadError.Create('Invalid cut garment source map');
+    N:=Length(SourceMap);
+  end;
   if(TCoordinateNode(Garment.Coord).FdPoint.Count<>N)or
     (TNormalNode(Garment.Normal).FdVector.Count<>N)or
     (RigFirst<FBodyVertexCount)or(N>Rig.VertexCount-RigFirst)then
@@ -151,41 +211,90 @@ begin
     for J:=0 to N-1 do begin Position[J]:=Coord.FdPoint.Items[J];Normals[J]:=Normal.FdVector.Items[J] end;
     { Donor topology is preserved by the wardrobe. Share immutable authored
       shape fields, retaining the garment's own rest offset and normals. }
-    for K:=0 to FTargetCount-1 do begin DeltaP[K]:=FShapes[Index].DeltaP[K];DeltaN[K]:=FShapes[Index].DeltaN[K] end;
+    for K:=0 to FTargetCount-1 do
+      if Length(SourceMap)=0 then begin DeltaP[K]:=FShapes[Index].DeltaP[K];DeltaN[K]:=FShapes[Index].DeltaN[K] end
+      else begin
+        SetLength(DeltaP[K],N);SetLength(DeltaN[K],N);
+        for J:=0 to N-1 do begin
+          A:=Round(SourceMap[J].X);B:=Round(SourceMap[J].Y);T:=SourceMap[J].Z;
+          DeltaP[K][J]:=FShapes[Index].DeltaP[K][A]*(1-T)+FShapes[Index].DeltaP[K][B]*T;
+          if Length(FShapes[Index].DeltaN[K])>0 then
+            DeltaN[K][J]:=FShapes[Index].DeltaN[K][A]*(1-T)+FShapes[Index].DeltaN[K][B]*T;
+        end;
+      end;
   end;
 end;
 
 procedure TRiderBodyMorph.BindGarmentSurface(Garment:TAbstractComposedGeometryNode;
-  RigFirst:Integer;Rig:TTripoRig);
-var I,J,K,V,N,R,Dest,Count:Integer;Point,D,Delta:TVector3;Distance,Total:Single;
+  RigFirst:Integer;Rig:TTripoRig;BareBody:Boolean;
+  const TemplatePositions:TRiderMorphVectors;const TemplateMap:TRiderMorphVectors;
+  TopKind:Integer;TopScale:Single);
+var I,J,K,V,N,R,Dest,Count,A,B:Integer;Point,Delta:TVector3;Total,T:Single;
   NearShape,NearVertex:array[0..2]of Integer;NearDistance,Weight:array[0..2]of Single;
+  Key: string;
+  Points: TCharacterSurfacePoints; Near: TCharacterNearest3;
+  ReferencePositions:TRiderMorphVectors;ReferenceFields:TRiderMorphFields;
 begin
   if(Garment=nil)or not(Garment.Coord is TCoordinateNode)or not(Garment.Normal is TNormalNode)then Exit;
   for I:=0 to High(FShapes)do if FShapes[I].Geometry=Garment then Exit;
   Count:=TCoordinateNode(Garment.Coord).FdPoint.Count;
   if(RigFirst<FBodyVertexCount)or(Count>Rig.VertexCount-RigFirst)then raise EReadError.Create('Invalid tailored garment binding');
   Dest:=Length(FShapes);SetLength(FShapes,Dest+1);
+  FShapes[Dest].TopKind:=TopKind;FShapes[Dest].TopScale:=TopScale;
   with FShapes[Dest]do begin
+    SurfaceNormals:=BareBody;
     Geometry:=Garment;Coord:=TCoordinateNode(Garment.Coord);Normal:=TNormalNode(Garment.Normal);First:=RigFirst;
     SetLength(Position,Count);SetLength(Normals,Count);
-    for K:=0 to FTargetCount-1 do begin SetLength(DeltaP[K],Count);SetLength(DeltaN[K],Count)end;
+    for V:=0 to Count-1 do begin
+      Position[V]:=Coord.FdPoint.Items[V]; Normals[V]:=Normal.FdVector.Items[V];
+    end;
+  end;
+  if Count = 0 then Exit;
+  ReferencePositions:=FShapes[Dest].Position;
+  if Length(TemplateMap)>0 then begin
+    if(Length(TemplateMap)<>Count)or(Length(TemplatePositions)=0)then
+      raise EReadError.Create('Invalid anatomical fit correspondence');
+    ReferencePositions:=TemplatePositions;
+    for V:=0 to Count-1 do
+      if(TemplateMap[V].X<0)or(TemplateMap[V].X>=Length(TemplatePositions))or
+        (TemplateMap[V].Y<0)or(TemplateMap[V].Y>=Length(TemplatePositions))or
+        (TemplateMap[V].Z<0)or(TemplateMap[V].Z>1)then
+        raise EReadError.Create('Anatomical fit correspondence out of range');
+    if TopKind>0 then begin
+      SetLength(FShapes[Dest].TopBodyOffset,Count);
+      for V:=0 to Count-1 do begin
+        A:=Round(TemplateMap[V].X);B:=Round(TemplateMap[V].Y);T:=TemplateMap[V].Z;
+        FShapes[Dest].TopBodyOffset[V]:=TemplatePositions[A]*(1-T)+TemplatePositions[B]*T
+          -FShapes[Dest].Position[V];
+      end;
+    end;
+  end;
+  N:=Length(ReferencePositions);
+  Key := FResourceKey + '|surface-v2|' + IntToStr(N) + '|' +
+    MD5Print(MD5Buffer(ReferencePositions[0], N*SizeOf(TVector3)));
+  if not FindBinding(Key,ReferenceFields)then begin
+  for K:=0 to FTargetCount-1 do SetLength(ReferenceFields[K],N);
+  { A surface binding transfers position only. Nil DeltaN means zero; do not
+    allocate a second bank of zero vectors for every tailored garment. }
+  if FSurfaceSearch=nil then begin
+    SetLength(Points,FBodyVertexCount);
+    for I:=0 to Dest-1 do if FShapes[I].First<FBodyVertexCount then
+      for J:=0 to High(FShapes[I].Position)do
+        Points[FShapes[I].First+J]:=FShapes[I].Position[J];
+    FSurfaceSearch:=TCharacterSurfaceSearch.Create(Points);
   end;
   { Generated panels and sewn details have their own topology. Transfer
     only static body proportions, once at load, rather than giving them
     the jersey's pose corrections or running another animation solver. }
-  for V:=0 to Count-1 do begin
-    Point:=FShapes[Dest].Coord.FdPoint.Items[V];FShapes[Dest].Position[V]:=Point;
-    FShapes[Dest].Normals[V]:=FShapes[Dest].Normal.FdVector.Items[V];
-    for K:=0 to 2 do begin NearDistance[K]:=1e20;NearShape[K]:=-1 end;
-    for I:=0 to Dest-1 do begin
-      if FShapes[I].First>=FBodyVertexCount then Continue;
-      for J:=0 to High(FShapes[I].Position)do begin
-        D:=FShapes[I].Position[J]-Point;Distance:=D.X*D.X+D.Y*D.Y+D.Z*D.Z;
-        if Distance>=NearDistance[2]then Continue;
-        N:=2;while(N>0)and(Distance<NearDistance[N-1])do begin
-          NearDistance[N]:=NearDistance[N-1];NearShape[N]:=NearShape[N-1];NearVertex[N]:=NearVertex[N-1];Dec(N);
-        end;
-        NearDistance[N]:=Distance;NearShape[N]:=I;NearVertex[N]:=J;
+  for V:=0 to N-1 do begin
+    Point:=ReferencePositions[V];
+    Near:=FSurfaceSearch.Nearest3(Point);
+    for K:=0 to 2 do begin
+      NearDistance[K]:=Near.Distance[K];NearShape[K]:=-1;
+      for I:=0 to Dest-1 do if(FShapes[I].First<FBodyVertexCount)and
+        (Near.Index[K]>=FShapes[I].First)and
+        (Near.Index[K]<FShapes[I].First+Length(FShapes[I].Position))then begin
+        NearShape[K]:=I;NearVertex[K]:=Near.Index[K]-FShapes[I].First;Break;
       end;
     end;
     Total:=0;for K:=0 to 2 do begin Weight[K]:=0;if NearShape[K]>=0 then Weight[K]:=1/Max(1e-5,NearDistance[K]);Total:=Total+Weight[K]end;
@@ -193,7 +302,22 @@ begin
     for R:=0 to FTargetCount-1 do begin
       Delta:=TVector3.Zero;
       for K:=0 to 2 do if NearShape[K]>=0 then Delta:=Delta+FShapes[NearShape[K]].DeltaP[R][NearVertex[K]]*(Weight[K]/Total);
-      FShapes[Dest].DeltaP[R][V]:=Delta;
+      ReferenceFields[R][V]:=Delta;
+    end;
+  end;
+  StoreBinding(Key,ReferenceFields);
+  end;
+  if Length(TemplateMap)=0 then FShapes[Dest].DeltaP:=ReferenceFields
+  else begin
+    { Skin, offset fabric and clipped/turned edges inherit the SAME static
+      field. Independent nearest searches could choose opposite sides of
+      the armpit and collapse the garment's clearance on a profile change. }
+    for R:=0 to FTargetCount-1 do begin
+      SetLength(FShapes[Dest].DeltaP[R],Count);
+      for V:=0 to Count-1 do begin
+        A:=Round(TemplateMap[V].X);B:=Round(TemplateMap[V].Y);T:=TemplateMap[V].Z;
+        FShapes[Dest].DeltaP[R][V]:=ReferenceFields[R][A]*(1-T)+ReferenceFields[R][B]*T;
+      end;
     end;
   end;
 end;
@@ -231,7 +355,8 @@ end;
 
 function TRiderBodyMorph.Apply(const Value: TRiderBodyParameters; Rig:TTripoRig):Boolean;
 var P:TRiderBodyParameters; C:TRiderBodyCoefficients;
-  I,V,K,R:Integer; Position,Normal:TVector3; S:^TShape;
+  I,V,K,R,A,B,D:Integer; Position,Normal,U,W:TVector3; S:^TShape;
+  SmoothNormals,FittedPoints:TVectors;Triangles:TIndexedTriangleSetNode;
 begin
   Result:=False; P:=NormalizeRiderBody(Value);
   if FApplied and SameRiderBody(P,FLast) then Exit;
@@ -239,6 +364,10 @@ begin
   if FHasInseamPoint then begin
     FInseamFitted:=FInseamPoint;
     for K:=0 to FTargetCount-1 do FInseamFitted:=FInseamFitted+FInseamDelta[K]*C[K];
+  end;
+  if FHasSeatPoint then begin
+    FSeatFitted:=FSeatPoint;
+    for K:=0 to FTargetCount-1 do FSeatFitted:=FSeatFitted+FSeatDelta[K]*C[K];
   end;
   for I:=0 to High(FShapes) do
   begin
@@ -249,7 +378,7 @@ begin
       for K:=0 to FTargetCount-1 do
       begin
         Position:=Position+S^.DeltaP[K][V]*C[K];
-        Normal:=Normal+S^.DeltaN[K][V]*C[K];
+        if Length(S^.DeltaN[K])<>0 then Normal:=Normal+S^.DeltaN[K][V]*C[K];
       end;
       Normal:=Normal.Normalize;
       S^.Coord.FdPoint.Items[V]:=Position;
@@ -264,10 +393,48 @@ begin
       Rig.Positions[R]:=V3(Position.X,Position.Y,Position.Z);
       Rig.Normals[R]:=V3(Normal.X,Normal.Y,Normal.Z);
     end;
+    if S^.TopKind>0 then begin
+      SetLength(FittedPoints,Length(S^.Position));
+      for V:=0 to High(FittedPoints)do FittedPoints[V]:=S^.Coord.FdPoint.Items[V];
+      FitCharacterTop(FittedPoints,S^.Position,S^.TopKind,S^.TopScale,S^.TopBodyOffset);
+      for V:=0 to High(FittedPoints)do begin
+        Position:=FittedPoints[V];S^.Coord.FdPoint.Items[V]:=Position;
+        if S^.Geometry.InternalOriginalCoords<>nil then S^.Geometry.InternalOriginalCoords[V]:=Position;
+        Rig.Positions[S^.First+V]:=V3(Position.X,Position.Y,Position.Z);
+      end;
+    end;
+    if S^.SurfaceNormals and(S^.Geometry is TIndexedTriangleSetNode)then begin
+      { Bare anatomy has its own smooth surface, not the jersey's normal
+        corrections. Recompute only on a cold body-profile change. }
+      SmoothNormals:=nil;SetLength(SmoothNormals,Length(S^.Position));
+      Triangles:=TIndexedTriangleSetNode(S^.Geometry);
+      for V:=0 to Triangles.FdIndex.Count div 3-1 do begin
+        A:=Triangles.FdIndex.Items[V*3];B:=Triangles.FdIndex.Items[V*3+1];D:=Triangles.FdIndex.Items[V*3+2];
+        U:=S^.Coord.FdPoint.Items[B]-S^.Coord.FdPoint.Items[A];W:=S^.Coord.FdPoint.Items[D]-S^.Coord.FdPoint.Items[A];
+        Normal:=Vector3(U.Y*W.Z-U.Z*W.Y,U.Z*W.X-U.X*W.Z,U.X*W.Y-U.Y*W.X);
+        SmoothNormals[A]:=SmoothNormals[A]+Normal;SmoothNormals[B]:=SmoothNormals[B]+Normal;SmoothNormals[D]:=SmoothNormals[D]+Normal;
+      end;
+      for V:=0 to High(SmoothNormals)do if SmoothNormals[V].LengthSqr>1e-16 then begin
+        Normal:=SmoothNormals[V].Normalize;S^.Normal.FdVector.Items[V]:=Normal;
+        if S^.Geometry.InternalOriginalNormals<>nil then S^.Geometry.InternalOriginalNormals[V]:=Normal;
+        Rig.Normals[S^.First+V]:=V3(Normal.X,Normal.Y,Normal.Z);
+      end;
+    end;
     S^.Coord.FdPoint.Changed;
     S^.Normal.FdVector.Changed;
   end;
   FLast:=P; FApplied:=True; Inc(FRevision); Result:=True;
 end;
 
+function TRiderBodyMorph.SeatedSupport(out Point:TVector3):Boolean;
+begin
+  Result:=FHasSeatPoint;
+  Point:=FSeatFitted;
+end;
+
+initialization
+  InitCriticalSection(BindingGuard);
+finalization
+  SetLength(Bindings, 0);
+  DoneCriticalSection(BindingGuard);
 end.

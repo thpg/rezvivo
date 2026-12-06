@@ -9,6 +9,12 @@ uses
   BikeParametric;
 
 type
+  TRimBrakeLayout=record
+    IsVBrake:Boolean;
+    Axle,Radial,MountAxis,Mount:TVector3;
+    Boss,Pivot,Pad,LeverTop:array[0..1]of TVector3;
+  end;
+
   TWheelComponent = class(TBikeComponent)
   private
     FWheelRadius: Single;     { mm, outer radius (axle to ground contact) }
@@ -17,13 +23,20 @@ type
     FRearRimHeight: Single;   { mm, rim depth (extends inward from tire bead) }
     FSpokeCount: Integer;
     FHubWidth: Single;
+    FDiscBrakes,FRimBrakes,FKnobbyTires,FVBrakes:Boolean;
+    procedure BuildRimBrakes(Ctx:TBikeBuildContext);
   public
     constructor Create; override;
     class function ComponentName: string; override;
     procedure ApplyPreset(const APreset: string); override;
     procedure ComputeBones(Skel: TBikeSkeleton); override;
     procedure BuildGeometry(Ctx: TBikeBuildContext); override;
+    function RimBrakeLayout(Skel:TBikeSkeleton;Front:Boolean;out G:TRimBrakeLayout):Boolean;
   published
+    property DiscBrakes:Boolean read FDiscBrakes write FDiscBrakes;
+    property RimBrakes:Boolean read FRimBrakes write FRimBrakes;
+    property VBrakes:Boolean read FVBrakes write FVBrakes;
+    property KnobbyTires:Boolean read FKnobbyTires write FKnobbyTires;
     property WheelRadius: Single read FWheelRadius write FWheelRadius;
     property TireWidth: Single read FTireWidth write FTireWidth;
     property FrontRimHeight: Single read FFrontRimHeight write FFrontRimHeight;
@@ -44,7 +57,7 @@ const
 
 implementation
 
-uses BikeParametric_Frame, BikeMeshDetail;
+uses BikeParametric_Frame, BikeParametric_Fork, BikeMeshDetail, BikeSurfaceMaterial;
 
 { Geometry notes:
     WheelRadius = outer radius of the tire (axle to ground contact), in mm.
@@ -74,6 +87,7 @@ begin
     WheelRadius := 349;
     TireWidth   := 20;
   end else if SameText(APreset, 'mtb') then begin
+    FDiscBrakes:=True;FKnobbyTires:=True;
     WheelRadius := 368;
     TireWidth   := 29;
     SpokeCount  := 32;
@@ -83,7 +97,8 @@ begin
 end;
 
 procedure TWheelComponent.ComputeBones(Skel: TBikeSkeleton);
-var Frame:TFrameComponent;FrontHalf,RearHalf:Single;Axle,Disc,Dir:TVector3;I:Integer;Prefix:string;R:Single;
+var Frame:TFrameComponent;FrontHalf,RearHalf:Single;Axle,Disc,Dir:TVector3;
+  I,J:Integer;Prefix,Suffix:string;R:Single;G:TRimBrakeLayout;
 begin
   if WheelRadius    < 200 then WheelRadius    := DEF_WHEEL_RADIUS;
   if TireWidth      < 5   then TireWidth      := DEF_TIRE_WIDTH;
@@ -91,7 +106,20 @@ begin
   if RearRimHeight  < 5   then RearRimHeight  := DEF_RIM_HEIGHT;
   if SpokeCount     < 4   then SpokeCount     := DEF_SPOKE_COUNT;
   if HubWidth       < 20  then HubWidth       := DEF_HUB_WIDTH;
-  if (Builder=nil)or(TBikeBuilder(Builder).BarType<>btFlat)then Exit;
+  if RimBrakes then
+    for I:=0 to 1 do begin
+      if I=0 then Prefix:='front' else Prefix:='rear';
+      if not RimBrakeLayout(Skel,I=0,G) then Continue;
+      Skel.AddBone(Prefix+'_rim_mount',G.Mount);
+      for J:=0 to 1 do begin
+        if J=0 then Suffix:='_l' else Suffix:='_r';
+        Skel.AddBone(Prefix+'_rim_boss'+Suffix,G.Boss[J]);
+        Skel.AddBone(Prefix+'_rim_pivot'+Suffix,G.Pivot[J]);
+        Skel.AddBone(Prefix+'_rim_pad'+Suffix,G.Pad[J]);
+        Skel.AddBone(Prefix+'_rim_top'+Suffix,G.LeverTop[J]);
+      end;
+    end;
+  if not DiscBrakes then Exit;
   FrontHalf:=0.055;RearHalf:=0.074;
   Frame:=TFrameComponent(FindComponent(TFrameComponent));
   if Frame<>nil then begin
@@ -106,6 +134,146 @@ begin
     Skel.AddBone(Prefix+'_brake_disc',Disc);
     Skel.AddBone(Prefix+'_brake_caliper',Disc+Dir*(R-0.007));
     Skel.AddBone(Prefix+'_brake_hose_end',Disc+Dir*(R+0.005)+Vector3(0,0,-0.010));
+  end;
+end;
+
+function TWheelComponent.RimBrakeLayout(Skel:TBikeSkeleton;Front:Boolean;
+  out G:TRimBrakeLayout):Boolean;
+var Frame:TFrameComponent;M,PadRadius,RimH,Lo,Hi,T,Dist,SurfaceOffset,
+  TangentOffset,RadialDistance,Side:Single;
+  I,J:Integer;Prefix,Suffix:string;Drop,Top,Up,P,Average:TVector3;
+begin
+  G:=Default(TRimBrakeLayout);Result:=RimBrakes;
+  if not Result then Exit;
+  M:=Skel.MM;G.IsVBrake:=VBrakes;
+  Frame:=TFrameComponent(FindComponent(TFrameComponent));
+  if Front then begin Prefix:='front';RimH:=FrontRimHeight*M end
+  else begin Prefix:='rear';RimH:=RearRimHeight*M end;
+  G.Axle:=Skel[Prefix+'_axle'];
+  PadRadius:=(WheelRadius-TireWidth)*M-Min(0.008,RimH*0.5);
+  Up:=Vector3(Skel.HTDirX,Skel.HTDirY,0).Normalize;
+  if G.IsVBrake then begin
+    SurfaceOffset:=0.020;
+    for I:=0 to 1 do begin
+      if I=0 then Suffix:='_l' else Suffix:='_r';
+      Drop:=Skel[Prefix+'_dropout'+Suffix];
+      if Front then begin
+        Top:=Skel['fork_crown'+Suffix];Lo:=0;Hi:=1;
+        { Solve against the SAME curved blade centreline used by the fork.
+          A brake attached at axle.X/top-of-wheel.Y floats beside a raked fork. }
+        for J:=0 to 23 do begin
+          T:=(Lo+Hi)*0.5;P:=ForkBladePoint(Drop,Top,Up,T)-G.Axle;
+          Dist:=Sqrt(Sqr(P.X)+Sqr(P.Y));
+          if Dist<PadRadius-0.037 then Lo:=T else Hi:=T;
+        end;
+        T:=(Lo+Hi)*0.5;G.Boss[I]:=ForkBladePoint(Drop,Top,Up,T);
+        SurfaceOffset:=0.015+0.010*T*(2-T)+0.007;
+      end else begin
+        Top:=Skel['seat_stay_jct'+Suffix];P:=Top-Drop;
+        T:=EnsureRange((PadRadius-0.037)/Max(0.001,
+          Sqrt(Sqr(P.X)+Sqr(P.Y))),0.05,0.96);
+        G.Boss[I]:=Drop+P*T;
+        if Frame<>nil then SurfaceOffset:=Frame.SeatstayDia*M*0.5+0.007;
+      end;
+    end;
+    G.Mount:=(G.Boss[0]+G.Boss[1])*0.5;
+    G.Radial:=G.Mount-G.Axle;G.Radial.Z:=0;G.Radial:=G.Radial.Normalize;
+    G.MountAxis:=Vector3(G.Radial.Y,-G.Radial.X,0);
+    for I:=0 to 1 do begin
+      Side:=1-2*I;
+      G.Pivot[I]:=G.Boss[I]+G.MountAxis*SurfaceOffset;
+      G.LeverTop[I]:=G.Pivot[I]+G.Radial*0.105+Vector3(0,0,Side*0.004);
+    end;
+  end else begin
+    if Front then G.Mount:=Skel['head_tube_bottom']
+    else G.Mount:=(Skel['ss_bridge_l']+Skel['ss_bridge_r'])*0.5;
+    G.Radial:=G.Mount-G.Axle;G.Radial.Z:=0;G.Radial:=G.Radial.Normalize;
+    G.MountAxis:=Vector3(G.Radial.Y,-G.Radial.X,0);
+    if Front then SurfaceOffset:=0.024
+    else if Frame<>nil then SurfaceOffset:=Frame.SeatstayDia*M*0.5+0.008
+    else SurfaceOffset:=0.017;
+    for I:=0 to 1 do begin
+      G.Boss[I]:=G.Mount;
+      G.Pivot[I]:=G.Mount+G.MountAxis*SurfaceOffset;
+      if I=1 then G.Pivot[I]:=G.Pivot[I]+Vector3(0,0,-0.014);
+      G.LeverTop[I]:=G.Pivot[I]+Vector3(0,0,(1-2*I)*0.032)+G.Radial*0.009;
+    end;
+  end;
+  Average:=(G.Pivot[0]+G.Pivot[1])*0.5-G.Axle;
+  TangentOffset:=TVector3.DotProduct(Average,G.MountAxis);
+  RadialDistance:=Sqrt(Max(0.001,Sqr(PadRadius)-Sqr(TangentOffset)));
+  P:=G.Axle+G.Radial*RadialDistance+G.MountAxis*TangentOffset;
+  for I:=0 to 1 do begin
+    G.Pad[I]:=P;G.Pad[I].Z:=(1-2*I)*(TireWidth*M*0.8+0.004);
+  end;
+end;
+
+procedure TWheelComponent.BuildRimBrakes(Ctx:TBikeBuildContext);
+var G:TRimBrakeLayout;I,J:Integer;Side,PadLength,TireSide,ArmSide,PadStation:Single;
+  P,Q,R,ArmAtPad,AxisZ,Metal,Spec,Dark:TVector3;
+begin
+  AxisZ:=Vector3(0,0,1);Metal:=Vector3(0.32,0.34,0.36);
+  Spec:=Vector3(0.45,0.45,0.45);Dark:=Vector3(0.045,0.048,0.052);
+  for I:=0 to 1 do begin
+    if not RimBrakeLayout(Ctx.Skeleton,I=0,G) then Continue;
+    if I=0 then Ctx.BeginAccum(Ctx.SteerRoot) else Ctx.BeginAccum(Ctx.Root);
+    G.Axle:=Ctx.O(G.Axle);G.Mount:=Ctx.O(G.Mount);
+    for J:=0 to 1 do begin
+      G.Boss[J]:=Ctx.O(G.Boss[J]);G.Pivot[J]:=Ctx.O(G.Pivot[J]);
+      G.Pad[J]:=Ctx.O(G.Pad[J]);G.LeverTop[J]:=Ctx.O(G.LeverTop[J]);
+    end;
+    if G.IsVBrake then PadLength:=0.055 else PadLength:=0.042;
+    TireSide:=TireWidth*Ctx.Skeleton.MM+0.010;
+    for J:=0 to 1 do begin
+      Side:=1-2*J;
+      if G.IsVBrake then begin
+        Ctx.Add(Ctx.MakeCylinder(G.Boss[J],G.Pivot[J]+G.MountAxis*0.004,
+          0.0065,Metal,Spec,0.5));
+        PadStation:=TVector3.DotProduct(G.Pad[J]-G.Pivot[J],G.Radial);
+        ArmAtPad:=G.Pivot[J]+G.Radial*PadStation;
+        BikeDetailTube(Ctx,[G.Pivot[J],ArmAtPad,G.LeverTop[J]],
+          [Vector2(0.007,0.005),Vector2(0.008,0.0045),Vector2(0.005,0.004)],
+          AxisZ,Metal,Spec,0.45,8);
+        { A short stud joins each sliding pad holder to its lever. }
+        Ctx.Add(Ctx.MakeCylinder(G.Pad[J],ArmAtPad,0.003,Metal,Spec,0.55));
+      end else begin
+        if J=0 then Ctx.Add(Ctx.MakeCylinder(G.Mount-G.MountAxis*0.005,
+          G.Pivot[J]+G.MountAxis*0.008,0.006,Metal,Spec,0.55));
+        ArmSide:=Side*Max(TireSide,0.030);
+        ArmAtPad:=G.Pad[J];ArmAtPad.Z:=ArmSide;
+        P:=G.Pivot[J];Q:=P+Vector3(0,0,ArmSide-P.Z)*0.75+G.Radial*0.004;
+        R:=ArmAtPad+G.Radial*0.027;
+        { Arched, flattened dual-pivot arms wrap around the tyre. }
+        BikeDetailTube(Ctx,[P,Q,R,ArmAtPad],
+          [Vector2(0.009,0.005),Vector2(0.009,0.0045),
+           Vector2(0.007,0.0045),Vector2(0.006,0.004)],
+          AxisZ,Metal,Spec,0.45,8);
+        Ctx.Add(Ctx.MakeCylinder(G.Pad[J],ArmAtPad,0.003,Metal,Spec,0.5));
+      end;
+      BikeDetailBox(Ctx,G.Pad[J],G.MountAxis,G.Radial,AxisZ,
+        Vector3(PadLength,0.011,0.008),Dark,Ctx.Colors.TireSpec,0.1);
+      BikeDetailBox(Ctx,G.Pad[J]+AxisZ*(Side*0.005),G.MountAxis,G.Radial,AxisZ,
+        Vector3(PadLength*0.9,0.013,0.002),Metal,Spec,0.4);
+      if Ctx.DetailLevel>=1 then
+        Ctx.Add(Ctx.MakeCylinder(G.Pivot[J]+G.MountAxis*0.005,
+          G.Pivot[J]+G.MountAxis*0.008,0.0045,Dark,Spec,0.4));
+    end;
+    if G.IsVBrake then begin
+      P:=G.LeverTop[0];Q:=G.LeverTop[1];
+      Ctx.Add(Ctx.MakeCylinder(P,Q,0.001,Metal,Spec,0.3));
+      { Curved cable noodle and rubber boot sit above the tyre, not in it. }
+      BikeDetailTube(Ctx,[P-Vector3(0,0,0.012),P+Vector3(0,0,0.010),
+        P+Vector3(0,0,0.017)+G.Radial*0.014,
+        P+Vector3(0,0,0.017)+G.Radial*0.030],
+        [Vector2(0.0025,0.0025)],G.MountAxis,Metal,Spec,0.4,6);
+      Ctx.Add(Ctx.MakeCylinder(P-Vector3(0,0,0.013),P,
+        0.004,Dark,Ctx.Colors.TireSpec,0.1));
+    end else begin
+      P:=G.LeverTop[1];Q:=P+G.Radial*0.020;
+      Ctx.Add(Ctx.MakeCylinder(P,Q,0.004,Dark,Spec,0.3));
+      Ctx.Add(Ctx.MakeCylinder(Q,Q+G.Radial*0.030,0.0015,Dark,Spec,0.2));
+    end;
+    Ctx.EndAccum;
   end;
 end;
 
@@ -345,12 +513,18 @@ var
   WheelTrans, RotTrans: TTransformNode;
   A, I, J, LocalSpokeCount, TireSegments: Integer; OX, OY, ZO: Single;
   Mountain:Boolean;CasingR,RimOuterR,HubAngle,RotorRadius,RotorZ,AxleHalf,FlangeZ:Single;
+  HubColor,HubSpec:TVector3;HubShine:Single;
 begin
   S := Ctx.Skeleton; M := S.MM;
   WR := WheelRadius * M;
   TW := TireWidth * M;
   RimR := WR - TW;
-  Mountain:=(Builder<>nil)and(TBikeBuilder(Builder).BarType=btFlat);
+  Mountain:=KnobbyTires;
+  HubColor:=Ctx.Colors.Chrome;HubSpec:=Ctx.Colors.ChromeSpec;HubShine:=1.0;
+  if DiscBrakes then begin
+    HubColor:=Vector3(0.040,0.045,0.050);
+    HubSpec:=Vector3(0.22,0.24,0.26);HubShine:=0.45;
+  end;
 
   for I := 0 to 1 do
   begin
@@ -389,22 +563,25 @@ begin
     end;
     Ctx.AddTo(RotTrans, Ctx.MakeTorus(TVector3.Zero, RimR, CasingR,
       Ctx.Colors.Tire, Ctx.Colors.TireSpec, 0.15,TireSegments));
-    if Mountain then begin
-      MountainTread(Ctx,RimR,TW);
+    if Mountain then MountainTread(Ctx,RimR,TW);
+    if DiscBrakes then begin
       if I=0 then begin RotorRadius:=0.080;RotorZ:=S['rear_brake_disc'].Z end
       else begin RotorRadius:=0.090;RotorZ:=S['front_brake_disc'].Z end;
       MountainDisc(Ctx,RotorRadius,RotorZ);
     end;
 
+    Ctx.Finish:=bsfPaint;
+    Ctx.ColorRole:=bcrRim;
     Ctx.AddTo(RotTrans, MakeRimRing(Ctx, TVector3.Zero,
       RimOuterR, RimInnerR, RimHalfW, TireSegments,
       Ctx.Colors.Rim, Ctx.Colors.RimSpec, 0.6));
+    Ctx.ColorRole:=bcrNone;Ctx.Finish:=bsfPlain;
 
     HP1 := Vector3(0, 0, -HubWidth / 2 * M);
     HP2 := Vector3(0, 0,  HubWidth / 2 * M);
     Ctx.AddTo(RotTrans, Ctx.MakeCylinder(HP1, HP2, 0.02,
-      Ctx.Colors.Chrome, Ctx.Colors.ChromeSpec, 1.0));
-    if Mountain then begin
+      HubColor,HubSpec,HubShine));
+    if DiscBrakes then begin
       { Flanges support crossed spokes. The rotor carrier joins the left
         flange to the disc plane; the axle reaches both dropout faces. }
       AxleHalf:=Abs(RotorZ)+0.012;
@@ -413,12 +590,12 @@ begin
       for J:=0 to 1 do begin
         FlangeZ:=(2*J-1)*HubWidth*M*0.40;
         Ctx.Add(Ctx.MakeCylinder(Vector3(0,0,FlangeZ-0.002),Vector3(0,0,FlangeZ+0.002),
-          0.028,Ctx.Colors.Chrome,Ctx.Colors.ChromeSpec,1.0));
+          0.028,HubColor,HubSpec,HubShine));
       end;
       Ctx.Add(Ctx.MakeCylinder(Vector3(0,0,RotorZ),HP1+Vector3(0,0,0.004),
-        0.018,Ctx.Colors.Chrome,Ctx.Colors.ChromeSpec,1.0));
+        0.018,HubColor,HubSpec,HubShine));
       Ctx.Add(Ctx.MakeCylinder(Vector3(0,0,RotorZ-0.001),Vector3(0,0,RotorZ+0.003),
-        0.026,Ctx.Colors.Chrome,Ctx.Colors.ChromeSpec,1.0));
+        0.026,HubColor,HubSpec,HubShine));
     end;
 
     LocalSpokeCount := Max(4, SpokeCount div Ctx.LOD_SpokeDivisor);
@@ -448,7 +625,8 @@ begin
     else
       Ctx.AddSteered(WheelTrans);
   end;
-  if Mountain then MountainCalipers(Ctx);
+  if DiscBrakes then MountainCalipers(Ctx);
+  if RimBrakes then BuildRimBrakes(Ctx);
 end;
 
 end.

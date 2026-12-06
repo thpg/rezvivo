@@ -198,7 +198,7 @@ end;
 procedure TGpuBikeSpin.AttachPedal(AShape: TShapeNode; var Done: TList;
   const CrankEnd: TVector3; IsRight: Boolean);
 var Eff: TEffectNode; Part: TEffectPartNode; App: TAppearanceNode;
-    A0, Src: string;
+    Src: string;
 begin
   App := AShape.Appearance;
   if (App = nil) or (Done.IndexOf(App) >= 0) then Exit;
@@ -230,15 +230,17 @@ begin
   begin
     Eff.Language := slGLSL;
     if IsRight then Eff.X3DName := 'GpuSpinPedalR' else Eff.X3DName := 'GpuSpinPedalL';
-    A0 := GNum(ArcTan2(CrankEnd.Y, CrankEnd.X));
+    Eff.AddCustomField(TSFVec4f.Create(Eff, true, 'uPedalBind',
+      Vector4(CrankEnd.X, CrankEnd.Y, ArcTan2(CrankEnd.Y, CrankEnd.X), FPedalDir)));
     Src :=
       'uniform vec3 uPAF;' + LineEnding +
       '#define uPhase uPAF.x' + LineEnding +
       '#define uAnkleFlex uPAF.y' + LineEnding +
       '#define uFreeMul uPAF.z' + LineEnding +
-      'const vec2 T = vec2(' + GNum(CrankEnd.X) + ',' + GNum(CrankEnd.Y) + ');' + LineEnding +
-      'const float A0 = ' + A0 + ';' + LineEnding +
-      'const float DIR = ' + GNum(FPedalDir) + ';' + LineEnding +
+      'uniform vec4 uPedalBind;' + LineEnding +
+      '#define T uPedalBind.xy' + LineEnding +
+      '#define A0 uPedalBind.z' + LineEnding +
+      '#define DIR uPedalBind.w' + LineEnding +
       'float gsbAnkleCurve(float crankDeg) {' + LineEnding +   { порт BicycleAnkleFlexCurve (BikeGfxUtil) }
       '  float A = mod(crankDeg, 360.0); if (A < 0.0) A += 360.0;' + LineEnding +
       '  float S = cos(radians(A-' + GNum(ANKLE_CURVE_PHASE1) + ')) + 0.25*cos(radians(2.0*(A-' + GNum(ANKLE_CURVE_PHASE2) + ')));' + LineEnding +

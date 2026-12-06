@@ -2,7 +2,7 @@ unit GameDreamWorldScene;
 {$mode objfpc}{$H+}
 interface
 uses Classes,CastleScene,CastleViewport,CastleTransform,fpjson,X3DNodes,Osm3dDreamWorld,Osm3dWaterShader,
-  Osm3dRenderGrass,Osm3dProceduralVegetation;
+  Osm3dRenderGrass,Osm3dProceduralVegetation,GameRiderShaderWarmup;
 type
   { Same material and vegetation renderers as Real World; local baked data. }
   TDreamWorldVisual = class
@@ -23,6 +23,9 @@ type
     FGrass:TGrassRenderer;
     FModelFiles,FModelInstances,FSerial:Integer;
     FTimings:TJSONObject;
+    FShaderWarmup:TRiderShaderWarmup;
+    FShaderStage:Integer;
+    procedure ShaderContextClose(Sender:TObject);
     procedure CheckCancelled;
     procedure PreloadTexture(Node:TX3DNode);
     procedure CollectChunkTexture(Node:TX3DNode);
@@ -34,6 +37,8 @@ type
     procedure AttachTo(Parent:TCastleTransform;Preview:Boolean);
     procedure Detach;
     procedure PrepareGL(Viewport:TCastleViewport);
+    procedure InvalidatePrograms;
+    function WarmPrograms(Viewport:TCastleViewport):Boolean;
     procedure RecordRender(Ms:QWord);
     function Ready:Boolean;
     function CoastalSky:TCastleBackground;
@@ -60,7 +65,7 @@ type
     function TakeVisual:TDreamWorldVisual;
   end;
 implementation
-uses SysUtils,Math,Generics.Collections,CastleVectors,CastleRenderOptions,CastleURIUtils,CastleImages,X3DLoad,X3DFields,CastleInternalRenderer,
+uses CastleEffectSharing,CastleApplicationProperties,SysUtils,Math,Generics.Collections,CastleVectors,CastleRenderOptions,CastleURIUtils,CastleImages,X3DLoad,X3DFields,CastleInternalRenderer,
   Osm3dTileX3D,Osm3dSceneAssembler,Osm3dRiderShadow,Osm3dGeomMesh,
   Osm3dGroundComposite,Osm3dRoadSurfaceBinding,Osm3dGeomVegetation,Osm3dStudioSettings,Osm3dImageCodecLock,GameCoastalSky,
   Osm3dBuildingComposite,Osm3dFenceComposite,Osm3dWorldVisibility;
@@ -211,6 +216,8 @@ end;
 constructor TDreamWorldVisual.Create;
 begin
   inherited Create;Inc(NextVisualSerial);FSerial:=NextVisualSerial;
+  FShaderWarmup:=TRiderShaderWarmup.Create;
+  ApplicationProperties.OnGLContextCloseObject.Add(@ShaderContextClose);
   FChunks:=TList.Create;FCasterChunks:=TList.Create;FChunkParents:=TList.Create;
   FChunkRoots:=TList.Create;FTextureBindings:=TList.Create;FChunkTextures:=TList.Create;FTimings:=TJSONObject.Create;
   FScene:=TCastleScene.Create(nil);FScene.Exists:=False;FWater:=TWaterCompositeShader.Create;
@@ -270,6 +277,7 @@ var Root,CasterRoot:TX3DRootNode;Group,CastGroup:TTransformNode;Shape:TShapeNode
       Effect:=TEffectNode.Create;Effect.Language:=slGLSL;
       Part:=TEffectPartNode.Create;Part.ShaderType:=stVertex;Part.Contents:='// Dream ground local origin';Effect.SetParts([Part]);
       Effect.AddCustomField(TSFVec3f.Create(Effect,True,'gc_ground_origin',World.Tiles[I].Offset));
+      ShareEffectProgram(Effect);
       TAppearanceNode(S.Appearance).FdEffects.Add(Effect);
     finally Comp.Free;end;
   end;
@@ -348,7 +356,7 @@ begin
             AttachWaterScale(Shape,R,R.Mesh.VertexCount,World.Tiles[I].Offset.X,World.Tiles[I].Offset.Z,1);
             E:=TEffectNode.Create;E.Language:=slGLSL;
             P:=TEffectPartNode.Create;P.ShaderType:=stFragment;P.Contents:='// Dream World sunlight';E.SetParts([P]);
-            E.AddCustomField(TSFVec3f.Create(E,True,'gc_SunDirToward',World.Sun));App.FdEffects.Add(E);
+            E.AddCustomField(TSFVec3f.Create(E,True,'gc_SunDirToward',World.Sun));ShareEffectProgram(E);App.FdEffects.Add(E);
           end else AttachShadow(App,M);
         end;
         AddGround(Builder,Group,False);
@@ -394,6 +402,8 @@ end;
 destructor TDreamWorldVisual.Destroy;
 var I:Integer;
 begin
+  ApplicationProperties.OnGLContextCloseObject.Remove(@ShaderContextClose);
+  FShaderWarmup.Free;
   Detach;
   if FScene<>nil then begin
     if FGrass<>nil then FScene.Remove(FGrass);
@@ -421,6 +431,23 @@ function TDreamWorldVisual.CoastalSky:TCastleBackground;
 begin if FCoastal and(FGLStage>1)then Result:=FSky else Result:=nil;end;
 function TDreamWorldVisual.Ready:Boolean;
 begin Result:=FGLReady;end;
+procedure TDreamWorldVisual.ShaderContextClose(Sender:TObject);
+begin InvalidatePrograms end;
+procedure TDreamWorldVisual.InvalidatePrograms;
+begin FShaderStage:=0;FShaderWarmup.Finish end;
+function TDreamWorldVisual.WarmPrograms(Viewport:TCastleViewport):Boolean;
+var Root:TCastleScene;
+begin
+  Result:=False;if not FGLReady then Exit;
+  if FShaderStage=0 then begin
+    FProcedural.PreparePrograms;FGrass.PreparePrograms;Inc(FShaderStage);Exit;
+  end;
+  if FShaderStage>=3 then Exit(True);
+  if FShaderStage=1 then Root:=FScene else Root:=FCasterScene;
+  if FShaderWarmup.Step(Viewport,Root,Root,nil)then Inc(FShaderStage);
+  Result:=FShaderStage>=3;
+  if Result then FShaderWarmup.Finish;
+end;
 procedure TDreamWorldVisual.PrepareGL(Viewport:TCastleViewport);
 var Tick:QWord;I:Integer;Binding:TTextureBinding;Chunk:TCastleScene;ChunkRoot:TX3DRootNode;
 begin
@@ -469,7 +496,8 @@ begin
       end;
       FProcedural.Exists:=True;
     end;
-    4:FGrass.Exists:=True;
+    3:FProcedural.PreparePrograms;
+    4:begin FGrass.PreparePrograms;FGrass.Exists:=True end;
     5:FGLReady:=True;
   end;
   FTimings.Add('gl_step_'+IntToStr(FGLStage)+'_ms',GetTickCount64-Tick);

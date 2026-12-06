@@ -15,17 +15,20 @@ procedure RiderBadgeAppearance(Bike:TBikeInstance;out Color:TVector4;out Sex:Int
 implementation
 uses Math,CastleGLUtils,CastleColors,RiderTripo;
 procedure RiderBadgeAppearance(Bike:TBikeInstance;out Color:TVector4;out Sex:Integer);
-var C,D:TVector3;
+var C,D:TVector3;Character:TCharacterInstance;
 begin
   Color:=Vector4(0.65,0.73,0.80,1);Sex:=-1;
   if Bike=nil then Exit;
   C:=Bike.RiderClothColor(csJersey);
   if not Bike.RiderClothColorActive(csJersey) then C:=ClothDyeNativeColor(csJersey);
-  if Bike.TripoRider<>nil then C:=Bike.TripoRider.DisplayClothColor(csJersey);
-  if(Bike.TripoRider<>nil)and(Bike.TripoRider.AppearanceAddon<>nil)then
-    if Bike.TripoRider.AppearanceAddon.DisplayTopColor(D)then C:=D;
+  Character:=Bike.ReadRider;
+  if Character<>nil then begin
+    C:=Character.DisplayClothColor(csJersey);
+    if Character.AppearanceAddon<>nil then
+      if Character.AppearanceAddon.DisplayTopColor(D)then C:=D;
+    Sex:=Ord(Character.BodyParameters.Sex>=0.5);
+  end;
   Color:=Vector4(C.X,C.Y,C.Z,1);
-  if Bike.TripoRider<>nil then Sex:=Ord(Bike.TripoRider.BodyParameters.Sex>=0.5);
 end;
 constructor TRiderBadge.Create(AOwner:TComponent);
 begin inherited;Width:=24;Height:=30;Sex:=-1;Color:=White;CapturesEvents:=False end;

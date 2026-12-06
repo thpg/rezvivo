@@ -5,6 +5,12 @@ uses SysUtils, Math, CastleVectors, X3DNodes, X3DFields, RiderBodyParameters;
 type
   TRiderJointQuery = function(const Name: string; out P: TVector3): Boolean of object;
   TRiderSkinQuery = function(const Name:string;out M:TMatrix4):Boolean of object;
+  TOcclusionSimulationState = record
+    Previous,Start,Target:array[0..13]of TVector4;
+    Elapsed:Single;
+    Valid:Boolean;
+  end;
+
   TRiderOcclusion = class
   private
     FCapsules: TMFVec4f;
@@ -17,6 +23,8 @@ type
     procedure SetStrength(const Value: Single);
     function GetStrength: Single;
   public
+    procedure CaptureSimulation(var State:TOcclusionSimulationState);
+    procedure RestoreSimulation(const State:TOcclusionSimulationState);
     constructor Create(Effect: TEffectNode);
     destructor Destroy; override;
     procedure Update(Query: TRiderJointQuery; const ParentToRig: TMatrix4;
@@ -155,5 +163,23 @@ begin
     FPrevious[I]:=A[I];FPrevious[7+I]:=B[I];FValues.Add(A[I]);FValues.Add(B[I]);
   end;
   FCapsules.Send(FValues);FValid:=True;
+end;
+
+procedure TRiderOcclusion.CaptureSimulation(var State:TOcclusionSimulationState);
+begin
+  State.Previous:=FPrevious;
+  State.Start:=FStart;
+  State.Target:=FTarget;
+  State.Elapsed:=FElapsed;
+  State.Valid:=FValid;
+end;
+
+procedure TRiderOcclusion.RestoreSimulation(const State:TOcclusionSimulationState);
+begin
+  FPrevious:=State.Previous;
+  FStart:=State.Start;
+  FTarget:=State.Target;
+  FElapsed:=State.Elapsed;
+  FValid:=State.Valid;
 end;
 end.

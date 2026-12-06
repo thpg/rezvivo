@@ -152,12 +152,10 @@ type
     FTexturePreparedAt: QWord;
     FTextureImagesReleased: Boolean;
   public
-    { Фоновый монтаж (см. GlobalMountInWorker / TMountWorker в Osm3dStreamingMap).
-      Сцена создаётся пустой с Exists=False в основном потоке (CGE инертную
-      сцену не трогает), наполняется Scene.Load в отдельном потоке и активируется
-      (Exists=True) обратно в main по готовности. MountLoaded ставит фоновый
-      поток после успешной загрузки; MountFailed — если Load бросил исключение
-      (тогда тайл остаётся скрыт, без падения). }
+    { Scene.Load, graph construction and destruction run on the main thread.
+      CGE traversal stacks and node notification lists are process-global.
+      Numeric tile preparation remains on workers; an unpublished/failed scene
+      must not participate even in the parent's implicit PrepareResources. }
     MountLoaded: Boolean;
     MountFailed: Boolean;
     MountFinished: LongInt; { publish metadata only after Load/exception cleanup }
@@ -166,6 +164,13 @@ type
     MountRoot: TX3DRootNode; { borrowed from the assembled batch }
     MountErrorHandled, MountActivated: Boolean;
     procedure MountGraph(const Graph: TX3DRootNode);
+    function GroundBuffersUploaded: Boolean;
+    { Main-thread readers must wait for both mounting and the map's
+      publication of the graph. Exists=False alone is also used for ready,
+      offscreen tiles, so it cannot identify a scene still being mounted. }
+    function MountReadyForRender: Boolean;
+    procedure PrepareResources(const Options: TPrepareResourcesOptions;
+      const Params: TPrepareParams); override;
 
     class var ThisFrameEntered:     Integer;
     class var ThisFrameDrew:        Integer;
@@ -316,7 +321,8 @@ var
 
 implementation
 
-uses CastleApplicationProperties, Osm3dGpuTimer, CastleTimeUtils;
+uses CastleApplicationProperties, Osm3dGpuTimer, CastleTimeUtils, CastleShapes,
+  CastleInternalRenderer;
 
 {$ifndef MSWINDOWS}
 var ProfileEpoch: TTimerResult;
@@ -789,7 +795,10 @@ end;
 
 procedure TProfiledScene.MountGraph(const Graph: TX3DRootNode);
 begin
+  if (MainThreadID <> 0) and (GetCurrentThreadID <> MainThreadID) then
+    raise Exception.Create('Tile scene mounting must run on the main thread');
   InterlockedExchange(MountFinished, 0);
+  MountActivated := False;
   MountLoaded := False; MountFailed := False; MountError := '';
   MountRoot := Graph; Inc(MountAttempts);
   try
@@ -807,6 +816,33 @@ begin
     end;
   end;
   InterlockedExchange(MountFinished, 1);
+end;
+
+function TProfiledScene.MountReadyForRender: Boolean;
+begin
+  Result := MountActivated and
+    (InterlockedCompareExchange(MountFinished, 0, 0) <> 0) and
+    MountLoaded and not MountFailed;
+end;
+
+function TProfiledScene.GroundBuffersUploaded: Boolean;
+var Shape: TShape;
+begin
+  if Shapes <> nil then
+    for Shape in Shapes.TraverseList(True, True) do
+      if (Shape is TX3DRendererShape) and
+         not TX3DRendererShape(Shape).GroundBuffersUploaded then Exit(False);
+  Result := True;
+end;
+
+procedure TProfiledScene.PrepareResources(const Options: TPrepareResourcesOptions;
+  const Params: TPrepareParams);
+begin
+  { CGE prepares all descendants of a rendered parent, including children
+    with Exists=False. Do not let that implicit preparation traverse a graph
+    not yet published by the map. Ready hidden tiles remain preparable. }
+  if not MountReadyForRender then Exit;
+  inherited;
 end;
 
 procedure TProfiledScene.ReleasePreparedTextureImages;
@@ -842,6 +878,7 @@ var
   TCullStart, TInheritStart: Int64;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(661);{$ENDIF}
+  if not MountReadyForRender then Exit;
   Inc(ThisFrameEntered);
 
   GCpuProfiler.BeginSection(CPSection_TileCull, TCullStart);

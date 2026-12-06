@@ -1,0 +1,400 @@
+--- a/src/scene/castleinternalarraysgenerator_geometry3d.inc
++++ b/src/scene/castleinternalarraysgenerator_geometry3d.inc
+@@ -326,7 +326,42 @@
+ end;
+ 
+ procedure TAbstractIndexedFaceSetGenerator.PrepareIndexesPrimitives;
+-begin
++var
++  Source: PInt32Array;
++  I, SrcIndex, DstIndex, VertexCount: Integer;
++  A, B, C: UInt32;
++begin
++  { Static terrain is emitted as [a,b,c,-1] for each face. Validate and
++    strip separators in one pass instead of scanning all faces twice and
++    dispatching a callback for each. Preserve triangle/source vertex order. }
++  if Geometry.MetadataBoolean['castle.staticGroundBulkAttributes'] and FaceConvex and
++     not WireframeShape and not FacesNeeded and (NorImplementation=niPerVertexCoordIndexed) and
++     (CoordIndex.Count>0) and ((CoordIndex.Count mod 4)=0) then
++  begin
++    Source:=PInt32Array(CoordIndex.Items.L);
++    VertexCount:=Coord.Count;
++    IFSIndexesCount:=(CoordIndex.Count div 4)*3;
++    IndexesFromCoordIndex:=TUInt32List.Create;
++    IndexesFromCoordIndex.Count:=IFSIndexesCount;
++    SrcIndex:=0;
++    DstIndex:=0;
++    for I:=1 to CoordIndex.Count div 4 do
++    begin
++      A:=UInt32(Source^[SrcIndex]);
++      B:=UInt32(Source^[SrcIndex+1]);
++      C:=UInt32(Source^[SrcIndex+2]);
++      if (Source^[SrcIndex+3]<>-1) or (A>=UInt32(VertexCount)) or
++         (B>=UInt32(VertexCount)) or (C>=UInt32(VertexCount)) then Break;
++      IndexesFromCoordIndex.L[DstIndex]:=A;
++      IndexesFromCoordIndex.L[DstIndex+1]:=B;
++      IndexesFromCoordIndex.L[DstIndex+2]:=C;
++      Inc(SrcIndex,4);
++      Inc(DstIndex,3);
++    end;
++    if DstIndex=IFSIndexesCount then Exit;
++    FreeAndNil(IndexesFromCoordIndex);
++  end;
++
+   { calculate IFSIndexesCount by one iteration over coordIndex }
+   IFSIndexesCount := 0;
+   Geometry.InternalMakeCoordRanges(State,
+--- a/src/scene/castleinternalrenderer_cache_types.inc
++++ b/src/scene/castleinternalrenderer_cache_types.inc
+@@ -152,6 +152,9 @@
+     { Geometry-only preparation for surface queries. The first normal draw
+       replaces the minimal layout through the existing arrays/VBO path. }
+     SurfaceQueryOnly: Boolean;
++    GroundUploadPending: Boolean;
++    GroundUploadedBytes: array [TVboType] of Cardinal;
++    GroundUploadCompletedFrame: QWord;
+ 
+     { Monotonic identity of the final GPU index topology. Unlike a GL name
+       or object pointer this cannot alias a destroyed/recreated cache. Pose,
+@@ -182,7 +185,7 @@
+ 
+     { Like TX3DRendererShape.LoadArraysToVbo,
+       but takes explicit DynamicGeometry. }
+-    procedure LoadArraysToVbo(const DynamicGeometry: boolean);
++    procedure LoadArraysToVbo(const DynamicGeometry: Boolean; const StagedGround: Boolean = False);
+     procedure GLContextClose;
+   public
+     constructor Create; override;
+@@ -234,6 +237,12 @@
+ 
+ var
+   LastDeformedTopologyId: QWord = 0;
++  GroundArraysBuildFrame: QWord = High(QWord);
++  {$ifndef OpenGLES}
++  GroundUploadFrame: QWord;
++  GroundUploadRemaining: Cardinal;
++  GroundUploadStarted: Boolean;
++  {$endif}
+ 
+ function NextDeformedTopologyId: QWord;
+ begin
+@@ -359,6 +368,8 @@
+ var
+   I: TVboType;
+ begin
++  GroundUploadPending := False;
++  FillChar(GroundUploadedBytes, SizeOf(GroundUploadedBytes), 0);
+   DeformedTopologyId := NextDeformedTopologyId;
+   DeformedGeometryId := NextDeformedTopologyId;
+   FreeAndNil(IndexRangeCulling);
+@@ -391,6 +402,8 @@
+ 
+ procedure TShapeCache.InvalidateVertexData(const Changed: TVboTypes);
+ begin
++  GroundUploadPending := False;
++  FillChar(GroundUploadedBytes, SizeOf(GroundUploadedBytes), 0);
+   ClearSpatial;
+   FreeAndNil(IndexRangeCulling);
+   { The old pose cannot be replayed after geometry or weights change. }
+@@ -441,10 +454,65 @@
+   {$endif}
+ end;
+ 
+-procedure TShapeCache.LoadArraysToVbo(const DynamicGeometry: boolean);
++procedure TShapeCache.LoadArraysToVbo(const DynamicGeometry: Boolean; const StagedGround: Boolean);
+ var
+   DataUsage: TGLenum;
+   NewVbos: boolean;
++  GroundTransferred: Boolean;
++
++  {$ifndef OpenGLES}
++  function UploadGroundStream(const Kind: TVboType; const Size: Cardinal;
++    const Data: Pointer): Boolean;
++  var Amount: Cardinal;
++  begin
++    if GroundUploadedBytes[Kind] = Size then Exit(True);
++    if GroundUploadRemaining = 0 then Exit(False);
++    if Vbo[Kind] = GLObjectNone then
++      Vbo[Kind] := glCreateBuffer();
++    glBindBuffer(GL_COPY_WRITE_BUFFER, Vbo[Kind]);
++    if GroundUploadedBytes[Kind] = 0 then
++    begin
++      glBufferData(GL_COPY_WRITE_BUFFER, Size, nil, GL_STATIC_DRAW);
++      VboAllocatedSize[Kind] := Size;
++    end;
++    Amount := Min(Size - GroundUploadedBytes[Kind], GroundUploadRemaining);
++    glBufferSubData(GL_COPY_WRITE_BUFFER, GroundUploadedBytes[Kind], Amount,
++      Pointer(PtrUInt(Data) + GroundUploadedBytes[Kind]));
++    Inc(GroundUploadedBytes[Kind], Amount);
++    Dec(GroundUploadRemaining, Amount);
++    Result := GroundUploadedBytes[Kind] = Size;
++  end;
++
++  function UploadGround: Boolean;
++  const BytesPerFrame = 16 * 1024 * 1024;
++  var PreviousCopyBuffer: GLint; Frame, Started: QWord; Before: Cardinal;
++  begin
++    Frame := TFramesPerSecond.RenderFrameId;
++    if not GroundUploadStarted or (GroundUploadFrame <> Frame) then
++    begin
++      GroundUploadStarted := True;
++      GroundUploadFrame := Frame;
++      GroundUploadRemaining := BytesPerFrame;
++    end;
++    if GroundUploadRemaining = 0 then Exit(False);
++    Before := GroundUploadRemaining;
++    Started := GetTickCount64;
++    glGetIntegerv(GL_COPY_WRITE_BUFFER_BINDING, @PreviousCopyBuffer);
++    try
++      Result :=
++        UploadGroundStream(vtCoordinate, Arrays.Count * Arrays.CoordinateSize, Arrays.CoordinateArray) and
++        UploadGroundStream(vtAttribute, Arrays.Count * Arrays.AttributeSize, Arrays.AttributeArray);
++      if Result and (Arrays.Indexes <> nil) then
++        Result := UploadGroundStream(vtIndex, Arrays.Indexes.Count * SizeOf(TGeometryIndex), Arrays.Indexes.L);
++    finally
++      glBindBuffer(GL_COPY_WRITE_BUFFER, PreviousCopyBuffer);
++    end;
++    if GetEnvironmentVariable('REZVIVO_TILE_MOUNT_PROFILE') = '1' then
++      WritelnLog('ResourcePrepare', 'stage=ground_vbo_slice frame=%d bytes=%d ms=%d complete=%d',
++        [Frame, Before - GroundUploadRemaining, GetTickCount64 - Started, Ord(Result)]);
++  end;
++  {$endif}
++
+   { Bind Vbo buffer and load data. Updates AllocatedSize.
+ 
+     Uses glBufferSubData if possible, as it may be faster than glBufferData
+@@ -586,6 +654,24 @@
+   end;
+ 
+ begin
++  GroundTransferred := False;
++  {$ifndef OpenGLES}
++  if StagedGround then
++  begin
++    if not GroundUploadPending then
++    begin
++      { Partial data is never eligible for drawing or contact queries. }
++      GroundUploadPending := True;
++      FillChar(GroundUploadedBytes, SizeOf(GroundUploadedBytes), 0);
++      FreeAndNil(Vao);
++      DeformedTopologyId := NextDeformedTopologyId;
++      DeformedGeometryId := NextDeformedTopologyId;
++    end;
++    if not UploadGround then Exit;
++    GroundTransferred := True;
++    GroundUploadCompletedFrame := TFramesPerSecond.RenderFrameId;
++  end;
++  {$endif}
+   { Build from the final arrays, not the source IndexedFaceSet: the arrays
+     generator may duplicate/remap vertices for normals or UV seams. Keep
+     triangle/index order intact for surface queries. Opted-in shaders must
+@@ -649,18 +735,20 @@
+ 
+     VboCoordinatePreserveGeometryOrder := Arrays.CoordinatePreserveGeometryOrder;
+ 
+-    BufferData(vtCoordinate, btArray,
+-      Arrays.Count * Arrays.CoordinateSize, Arrays.CoordinateArray);
+-
+-    BufferData(vtAttribute, btArray,
+-      Arrays.Count * Arrays.AttributeSize, Arrays.AttributeArray);
+-
+-    if Arrays.Indexes <> nil then
+-      BufferData(vtIndex, btElementArray,
+-        Arrays.Indexes.Count * SizeOf(TGeometryIndex), Arrays.Indexes.L)
+-    else
+-      BufferData(vtIndex, btElementArray, 0, nil);
+-
++    if not GroundTransferred then
++    begin
++      BufferData(vtCoordinate, btArray,
++        Arrays.Count * Arrays.CoordinateSize, Arrays.CoordinateArray);
++
++      BufferData(vtAttribute, btArray,
++        Arrays.Count * Arrays.AttributeSize, Arrays.AttributeArray);
++
++      if Arrays.Indexes <> nil then
++        BufferData(vtIndex, btElementArray,
++          Arrays.Indexes.Count * SizeOf(TGeometryIndex), Arrays.Indexes.L)
++      else
++        BufferData(vtIndex, btElementArray, 0, nil);
++    end;
+     VboAllocatedUsage := DataUsage;
+ 
+     Arrays.FreeData;
+@@ -669,6 +757,7 @@
+       Vao := TVertexArrayObject.Create(nil);
+   end;
+ 
++  GroundUploadPending := False;
+   VboToReload := [];
+ end;
+ 
+--- a/src/scene/castleinternalrenderer_shape.inc
++++ b/src/scene/castleinternalrenderer_shape.inc
+@@ -21,6 +21,7 @@
+   { Shape that can be rendered. }
+   TX3DRendererShape = class(TShape)
+   private
++    function UsesStagedGroundUpload: Boolean;
+     { Generate VBO if needed, and reload VBO contents.
+       Assumes GLVertexBufferObject is true.
+ 
+@@ -30,7 +31,7 @@
+       twice to the Vbo.
+ 
+       We always keep assertion that Vbo is loaded <=> Arrays data is freed. }
+-    procedure LoadArraysToVbo;
++    procedure LoadArraysToVbo(const AllowStagedGround: Boolean = False);
+   public
+     { Non-nil means that we have obtained TShaderProgramCache instance,
+       with valid Hash and ShaderProgram. Note that ShaderProgram may still
+@@ -49,6 +50,7 @@
+     ProgramCacheVariants: array [TTotalRenderingPass] of array of TShaderProgramCache;
+ 
+     Cache: TShapeCache;
++    function GroundBuffersUploaded: Boolean;
+ 
+     { Read-only access for GPU surface queries. Borrowed GL names remain owned
+       by the renderer and must be refreshed after a context/cache rebuild. }
+@@ -66,7 +68,10 @@
+     function DeformedQueryGeometry(const Instance:ICastleRenderInstance=nil): QWord;
+     { Prepare only static indexed geometry in the native cache, without
+       textures, shaders or drawing. Call on the GL thread on a query miss. }
+-    function PrepareSurfaceQueryBuffers(const RenderOptions: TCastleRenderOptions): Boolean;
++    { Deferred means that the requested buffers may become ready on a later
++      frame. False with Deferred = false indicates an unsupported layout. }
++    function PrepareSurfaceQueryBuffers(const RenderOptions: TCastleRenderOptions;
++      out Deferred: Boolean): Boolean;
+   public
+ 
+     { Assign this each time before passing this shape to RenderShape. }
+@@ -163,11 +168,12 @@
+ end;
+ 
+ function TX3DRendererShape.PrepareSurfaceQueryBuffers(
+-  const RenderOptions: TCastleRenderOptions): Boolean;
++  const RenderOptions: TCastleRenderOptions; out Deferred: Boolean): Boolean;
+ {$ifdef CASTLE_WEBGL}
+ begin
+   { Native GPU terrain-query preparation requires buffer readback and numeric
+     GL names. Browser callers use the CPU geometry query path. }
++  Deferred := false;
+   Result := false;
+ end;
+ {$else}
+@@ -178,6 +184,7 @@
+   Generator: TArraysGenerator;
+   OldArray, OldIndex: GLint;
+ begin
++  Deferred := false;
+   if SurfaceQueryBuffers(Coordinates, Indices, Stride, VertexCount, IndexCount) then
+     Exit(true);
+   Result := false;
+@@ -193,6 +200,23 @@
+   { IncReference may have returned a cache already prepared by another shape. }
+   if SurfaceQueryBuffers(Coordinates, Indices, Stride, VertexCount, IndexCount) then
+     Exit(true);
++  if Cache.GroundUploadPending then
++  begin
++    { Keep the layout already being uploaded. The shared transfer budget
++      also applies when Focus or culling keeps the shape out of world renders. }
++    LoadArraysToVbo(True);
++    Deferred := Cache.GroundUploadPending;
++    Exit(SurfaceQueryBuffers(Coordinates, Indices, Stride, VertexCount, IndexCount));
++  end;
++  if UsesStagedGroundUpload then
++  begin
++    if GroundArraysBuildFrame = TFramesPerSecond.RenderFrameId then
++    begin
++      Deferred := true;
++      Exit;
++    end;
++    GroundArraysBuildFrame := TFramesPerSecond.RenderFrameId;
++  end;
+   { The same cache owns both preparations. Never change a valid warm cache,
+     and force all VBO data to reload when a later draw completes the layout. }
+   Cache.SurfaceQueryOnly := true;
+@@ -201,6 +225,12 @@
+   Generator := GeneratorClass.Create(Self);
+   try Cache.Arrays := Generator.GenerateArrays;
+   finally Generator.Free end;
++  if UsesStagedGroundUpload then
++  begin
++    LoadArraysToVbo(True);
++    Deferred := Cache.GroundUploadPending;
++    Exit(SurfaceQueryBuffers(Coordinates, Indices, Stride, VertexCount, IndexCount));
++  end;
+   glGetIntegerv(GL_ARRAY_BUFFER_BINDING, @OldArray);
+   glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, @OldIndex);
+   try LoadArraysToVbo;
+@@ -362,10 +392,24 @@
+   inherited;
+ end;
+ 
+-procedure TX3DRendererShape.LoadArraysToVbo;
++function TX3DRendererShape.UsesStagedGroundUpload: Boolean;
++begin
++  Result := (Geometry <> nil) and Geometry.MetadataBoolean['castle.stagedGroundUpload'] and
++    not DynamicGeometry and SpatialIndexBuffersSupported and
++    ((Cache = nil) or not Cache.RenderOptions.ShareSourceGeometry);
++end;
++
++function TX3DRendererShape.GroundBuffersUploaded: Boolean;
++begin
++  if not UsesStagedGroundUpload then Exit(True);
++  Result := (Cache <> nil) and not Cache.GroundUploadPending and
++    (Cache.Arrays <> nil) and not Cache.SurfaceQueryOnly and (Cache.VboToReload = []);
++end;
++
++procedure TX3DRendererShape.LoadArraysToVbo(const AllowStagedGround: Boolean);
+ begin
+   Assert(Cache <> nil);
+-  Cache.LoadArraysToVbo(DynamicGeometry);
++  Cache.LoadArraysToVbo(DynamicGeometry, AllowStagedGround and not GroundBuffersUploaded);
+ end;
+ 
+ {$endif}
+--- a/src/scene/castleinternalrenderer_renderer.inc
++++ b/src/scene/castleinternalrenderer_renderer.inc
+@@ -1675,11 +1675,19 @@
+       Shape.Cache := RendererCache.Shape_IncReference(Shape, RenderOptions);
+ 
+     { calculate Shape.Cache.Arrays }
++    if Shape.Cache.GroundUploadPending then
++      Shape.LoadArraysToVbo(True)
++    else
+     if Shape.Cache.SurfaceQueryOnly or (Shape.Cache.Arrays = nil) or
+        (Shape.Cache.VboToReload <> []) then
+     begin
+       if Shape.Cache.SurfaceQueryOnly or not FastUpdateArrays(Shape) then
+       begin
++        if not Shape.GroundBuffersUploaded then
++        begin
++          if GroundArraysBuildFrame = TFramesPerSecond.RenderFrameId then Exit;
++          GroundArraysBuildFrame := TFramesPerSecond.RenderFrameId;
++        end;
+         if Shape.Cache.SurfaceQueryOnly then
+           Shape.Cache.InvalidateVertexData(AllVboTypes);
+         { REZVIVO: no timers on the normal cached render path. Include the
+@@ -1709,7 +1717,7 @@
+         { Always after recreating Shape.Cache.Arrays, reload Shape.Cache.Vbo contents.
+           This also clears VboToReload. }
+         PrepareTick := GetTickCount64;
+-        Shape.LoadArraysToVbo;
++        Shape.LoadArraysToVbo(True);
+         Shape.Cache.SurfaceQueryOnly := false;
+         PrepareMs := GetTickCount64 - PrepareTick;
+         if PrepareMs > 100 then
+@@ -1717,6 +1725,12 @@
+             [PrepareMs, Shape.NiceName, PrepareBytes]);
+       end;
+     end;
++
++    { The preview stays active through the last upload frame. Start drawing
++      the complete detailed ground on the next frame, after publication. }
++    if Shape.Cache.GroundUploadPending or
++       ((Shape.Cache.GroundUploadedBytes[vtCoordinate] <> 0) and
++        (Shape.Cache.GroundUploadCompletedFrame = TFramesPerSecond.RenderFrameId)) then Exit;
+ 
+     if GLFeatures.VertexBufferObject then
+     begin

@@ -1,7 +1,7 @@
 unit GameLocalBotProfile;
 {$mode objfpc}{$H+}
 interface
-uses CastleVectors, RiderBodyParameters, RiderHair, RiderHeadAppearance, RiderTripo;
+uses CastleVectors, RiderBodyParameters, RiderHair, RiderHeadAppearance, RiderTripo, BikeFamilies;
 const
   LocalBotCatalogCount = 100;
   LocalBotCount = 7;
@@ -24,12 +24,15 @@ type
     Beard: TRiderBeard;
     Mustache: TRiderMustache;
     Colors: array[TClothSlot] of TVector3;
-    Frame, Rim, Helmet: TVector3;
+    Frame, FrameAccent, Rim, Helmet: TVector3;
+    BikeFamily: TBikeFamily;
+    PaintPattern: Integer;
     Ability: Single;
     Aggression,CapacitySeconds,RecoverySeconds:Single;
     EffortSeed:Cardinal;
   end;
 function LocalBotCatalogProfile(Index: Integer): TLocalBotProfile;
+function LocalBotBikeFamily(Index: Integer): TBikeFamily;
 function MakeLocalBotProfile(Index: Integer; Seed: Cardinal;
   AvatarSex: Single = -1): TLocalBotProfile;
 function LocalBotSustainablePower(const Profile: TLocalBotProfile;
@@ -75,6 +78,19 @@ const
   DetailColors: array[0..2] of TVector3 = (
     (X:0.90;Y:0.90;Z:0.86),(X:0.15;Y:0.16;Z:0.18),(X:0.38;Y:0.40;Z:0.42));
 
+function LocalBotBikeFamily(Index: Integer): TBikeFamily;
+const Families:array[0..24]of TBikeFamily=(
+  bfRoad,bfRoad,bfGravel,bfRoad,bfRoadAntique,
+  bfRoad,bfRoad,bfTT,bfRoad,bfHardtail,
+  bfRoad,bfRoad,bfGravel,bfRoad,bfFixed,
+  bfRoad,bfRoad,bfTriathlon,bfRoad,bfCity,
+  bfRoad,bfRoad,bfGravel,bfRoad,bfFullSuspension);
+begin
+  { Authored four times over the 100-person catalogue: 60% modern road,
+    12% gravel and 4% of each remaining family. Stable across respawns. }
+  Result:=Families[((Index mod 25)+25)mod 25];
+end;
+
 function LocalBotCatalogProfile(Index: Integer): TLocalBotProfile;
 var C: TCatalogEntry;
 begin
@@ -82,6 +98,11 @@ begin
   C:=Catalog[Index];
   Result:=Default(TLocalBotProfile);
   Result.CatalogIndex:=Index; Result.DisplayName:=C.Name;
+  Result.BikeFamily:=LocalBotBikeFamily(Index);
+  Result.PaintPattern:=(Index div 3)mod 3;
+  if Index mod 3=0 then Result.FrameAccent:=Vector3(0.93,0.91,0.83)
+  else if Index mod 3=1 then Result.FrameAccent:=Vector3(0.045,0.06,0.085)
+  else Result.FrameAccent:=Kits[(C.Frame+3)mod Length(Kits)];
   Result.Body:=DefaultRiderBody(C.Sex);
   Result.Body.HeightCm:=C.Height; Result.Body.WeightKg:=C.Weight;
   Result.Body.Composition:=C.Composition; Result.Body.InseamCm:=C.Inseam;
@@ -102,6 +123,9 @@ begin
   Result.Colors[csHair]:=HairColors[C.HairColor];
   Result.Colors[csSkin]:=SkinColors[C.Skin];
   Result.Frame:=Kits[C.Frame]; Result.Rim:=Vector3(0.10,0.11,0.12);
+  { Pale frames need a dark second colour: cream on ivory hides the design. }
+  if (Result.FrameAccent-Result.Frame).LengthSqr<Sqr(0.25) then
+    Result.FrameAccent:=Vector3(0.045,0.06,0.085);
   if C.Helmet=2 then Result.Helmet:=Kits[C.Kit]
   else Result.Helmet:=DetailColors[C.Helmet];
   Result.Ability:=C.Ability; Result.Aggression:=C.Aggression;

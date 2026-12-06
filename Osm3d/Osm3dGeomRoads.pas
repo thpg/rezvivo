@@ -17,7 +17,7 @@ uses
   SysUtils,
   Math,
   CastleVectors,
-  Osm3dOsmData, Osm3dRoadSurface,
+  Osm3dOsmData, Osm3dRoadSurface, Osm3dVehicleData, Osm3dRoadTraffic,
   Osm3dOsmTagUtils, Osm3dRoadWidth,
   Osm3dGeoMath,
   Osm3dHeightmap,
@@ -153,6 +153,7 @@ type
       пролётом. }
     IsBridge: Boolean;
     Surface: TRoadSurfaceProfile;
+    Traffic: TTrafficRoadInfo;
   end;
   TRoadCenterlineSegArray = array of TRoadCenterlineSeg;
 
@@ -1000,6 +1001,7 @@ type
     FHM:         THeightmap;
     FProjection: TLocalProjection;
     FSampler:    TTerrainSampler;
+    FLeftHand: Boolean;
     FIntRings:   Boolean;
     FJunctionIds: TRoadJunctionIdArray;
     FMeshes:     TRoadMeshes;       { thread-local 9 class meshes }
@@ -1059,6 +1061,7 @@ begin
   FHM         := AHM;
   FProjection := AProj;
   FSampler    := ASampler;
+  FLeftHand:=DatasetLeftHandTraffic(ADataset);
   FCarveRaw   := ACarveRaw;
   FIntRings   := AIntRings;
   FJunctionIds := AJunctionIds;
@@ -1121,6 +1124,7 @@ procedure TRoadWorker.Execute;
 var
   Idx, NI: Integer;
   Job: TRoadJob;
+  Traffic:TTrafficRoadInfo;
   Target: TMesh;
   SegRefs: array of Int64;
   NA, NB: TOSMNode;
@@ -1133,6 +1137,7 @@ begin
       Idx := InterlockedIncrement(FNextJob^) - 1;
       if Idx >= Length(FJobs^) then Break;
       Job    := FJobs^[Idx];
+      Traffic:=ParseRoadTraffic(Job.Way.Tags,Job.Params.LanesForward,Job.Params.LanesBackward,FLeftHand);
       Target := RoadMeshField(FMeshes, Job.Params.Kind);
       if Target <> nil then
       begin
@@ -1167,6 +1172,8 @@ begin
             PB := NodePlanePos(FDataset, NB, FProjection);
             PushSeg(PA, PB, Max(WayNodeWidth(Job.Way,NI,Job.Params.Width),
               WayNodeWidth(Job.Way,NI+1,Job.Params.Width)), Job.Way.Id);
+            FSegs[FSegCnt-1].Traffic:=Traffic;
+            SetTrafficEndpoints(FSegs[FSegCnt-1].Traffic,NA,NB,0,0);
             with FSegs[FSegCnt-1].Surface do
             begin
               if Job.Way.HasPhotoProfile then begin
@@ -1425,6 +1432,9 @@ var
         ASegs[bn].Width    := BridgeWidths[bi];
         ASegs[bn].WayId    := BridgeWays[bi].Id;
         ASegs[bn].IsBridge := True;
+        ASegs[bn].Traffic:=ParseRoadTraffic(BridgeWays[bi].Tags,BParams.LanesForward,
+          BParams.LanesBackward,DatasetLeftHandTraffic(Dataset));
+        SetTrafficEndpoints(ASegs[bn].Traffic,BNA,BNB,0,0);
         with ASegs[bn].Surface do
         begin
           Layout:=BParams.Layout;

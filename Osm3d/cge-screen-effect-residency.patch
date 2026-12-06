@@ -1,0 +1,90 @@
+diff --git a/src/scene/castleinternalrenderer_screen_effects.inc b/src/scene/castleinternalrenderer_screen_effects.inc
+--- a/src/scene/castleinternalrenderer_screen_effects.inc
++++ b/src/scene/castleinternalrenderer_screen_effects.inc
+@@ -54,7 +54,9 @@
+     everything else should go through this class. }
+   TScreenEffectResources = class abstract
+   public
+-    { Prepare renderer resources for given node. }
++    { Prepare renderer resources for given node, including a disabled effect.
++      Enabled selects whether to render a pass, not whether to keep its program.
++      This allows all screen effects to be prepared before entering gameplay. }
+     class procedure Prepare(
+       const RenderOptions: TCastleRenderOptions;
+       const Node: TScreenEffectNode);
+@@ -81,7 +83,12 @@
+   if Node.InternalRendererResource = nil then
+   begin
+     RendererResource := TScreenEffectResource.Create(Node);
+-    RendererResource.Prepare(RenderOptions);
++    try
++      RendererResource.Prepare(RenderOptions);
++    except
++      RendererResource.Free;
++      raise;
++    end;
+     Node.InternalRendererResource := RendererResource;
+   end;
+ end;
+@@ -172,7 +179,9 @@
+         but sometimes not...
+     }
+ 
+-    if Node.FdEnabled.Value and (not GLFeatures.EnableFixedFunction) then
++    { Disabled effects also need their executable prepared during loading.
++      Rendering checks Enabled separately; toggling it must never compile. }
++    if not GLFeatures.EnableFixedFunction then
+     begin
+       { make sure that textures inside shaders are prepared }
+       PrepareIDeclsList(Node.FdShaders);
+@@ -222,4 +231,4 @@
+   FNode := TScreenEffectNode(ANode);
+ end;
+ 
+-{$endif read_implementation}
+\ No newline at end of file
++{$endif read_implementation}
+diff --git a/src/scene/castlescenecore.pas b/src/scene/castlescenecore.pas
+--- a/src/scene/castlescenecore.pas
++++ b/src/scene/castlescenecore.pas
+@@ -5153,7 +5153,9 @@
+ 
+   procedure HandleChangeScreenEffectEnabled;
+   begin
+-    (ANode as TScreenEffectNode).InternalRendererResourceFree;
++    { Enabled only adds/removes a pass from the render chain. Keep its prepared
++      program for the next toggle; source changes and GL context loss still
++      invalidate renderer resources through their normal paths. }
+     VisibleChangeHere([vcVisibleNonGeometry]);
+   end;
+ 
+diff --git a/src/scene/castlescene.pas b/src/scene/castlescene.pas
+--- a/src/scene/castlescene.pas
++++ b/src/scene/castlescene.pas
+@@ -2264,7 +2264,7 @@
+     SE := TScreenEffectNode(ScreenEffectNodes[I]);
+     // Note: TScreenEffectResources.Prepare exits fast if already was done on this shape
+     TScreenEffectResources.Prepare(RenderOptions, SE);
+-    if TScreenEffectResources.Get(SE).ShaderProgram <> nil then
++    if SE.Enabled and (TScreenEffectResources.Get(SE).ShaderProgram <> nil) then
+       Inc(Result);
+   end;
+ end;
+@@ -2283,7 +2283,7 @@
+   begin
+     SeNode := TScreenEffectNode(ScreenEffectNodes[I]);
+     SeNodeRes := TScreenEffectResources.Get(SeNode);
+-    if SeNodeRes.ShaderProgram <> nil then
++    if SeNode.Enabled and (SeNodeRes.ShaderProgram <> nil) then
+       if Index = 0 then
+         Exit(TGLSLProgram(SeNodeRes.ShaderProgram))
+       else
+@@ -2307,7 +2307,7 @@
+   begin
+     SeNode := TScreenEffectNode(ScreenEffectNodes[I]);
+     SeNodeRes := TScreenEffectResources.Get(SeNode);
+-    if (SeNodeRes.ShaderProgram <> nil) and
++    if SeNode.Enabled and (SeNodeRes.ShaderProgram <> nil) and
+         SeNode.NeedsDepth then
+       Exit(true);
+   end;

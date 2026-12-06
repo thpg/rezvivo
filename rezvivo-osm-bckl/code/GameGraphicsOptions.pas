@@ -22,7 +22,7 @@ const
   GraphicsTitles: array[TGraphicsOption] of String =
     ('Frame rate limit', 'Anti-aliasing / render scale', 'Shadow map', 'Shadow filtering',
      'Shadow distance', '3D grass', 'Vegetation quality', 'Texture quality:',
-     'Vegetation preparation', 'Adapt vegetation to frame rate','Hair quality','Cinematic softness','World shadows','RTX reflections','Rider material complexity','Road material complexity','Vegetation complexity','Renderer','World image cache','Smooth upscaling','Neural riders');
+     'Vegetation preparation', 'Adapt vegetation to frame rate','Hair quality','Cinematic softness','World shadows','RTX reflections','People','Road material complexity','Vegetation complexity','Renderer','World image cache','Smooth upscaling','Neural riders');
   GraphicsHints: array[TGraphicsOption] of String =
     ('VSync follows your monitor. A lower limit reduces GPU load.',
      'MSAA smooths edges after restarting. Render scale reduces 3D width and height immediately; 50% uses one quarter of the pixels. Interface stays sharp. Restart to change the previous MSAA sample count.',
@@ -38,7 +38,7 @@ const
      'Soft lens edges and distant scenery. Keeps the central rider area and interface clear. Applies immediately.',
      'Cached trees reuses distant shadows. RTX screen uses one ray-traced shadow for every visible surface, including riders and distant scenery. Other shadow methods are disabled. RTX requires a ray-tracing GPU.',
      'Reflects buildings, trees and terrain in water and windows. Requires RTX world shadows.',
-     'Full keeps all cloth relief and lighting. Lower modes simplify cloth shading without changing body animation.',
+     'Controls spectator density and rider clothing detail.',
      'Full keeps detailed road relief. Lower modes use cached normals and remove parallax. Road layout and markings stay unchanged.',
      'Changes branches, needles, blade geometry and wind at the same distance. LOD distance is controlled separately.',
      'Universal keeps GPU animation and procedural shaders with lighter materials, vegetation and shadows. Takes effect after restarting the game.',
@@ -52,8 +52,7 @@ const
      'Baked vegetation, small hard shadows and light materials.',
      'Procedural vegetation, soft shadows and detailed materials.',
      'Dense vegetation, detailed materials and longer soft shadows.');
-  { World image caching is opt-in on every platform because reprojection can
-    produce visual artifacts. Preserve this default in presets and Auto. }
+  { The world-image cache is available for process-local renderer diagnostics. }
   GraphicsDefaults: TGraphicsValues = {$ifdef OpenGLES}(30,0,0,1,60,0,0,1,0,1,0,0,0,0,0,0,0,1,0,0,0){$else} (-1, 0, 2048, 16, 160, 1, 2, 3, 1, 1,2,1,1,0,3,3,3,0,0,0,0){$endif};
   GraphicsDisplayOrder: array[TGraphicsOption] of TGraphicsOption =
     (goRenderer,goFrameLimit,goAntialiasing,goWorldCache,goNeuralRiders,goRiderComplexity,goWorldComplexity,goVegetationComplexity,goWorldShadows,goRtxReflections,goShadowSize,goShadowFilter,
@@ -67,6 +66,8 @@ function GraphicsChoiceCount(Option: TGraphicsOption): Integer;
 function GraphicsChoiceValue(Option: TGraphicsOption; Index: Integer): Integer;
 function GraphicsChoiceCaption(Option: TGraphicsOption; Index: Integer): String;
 function ValidGraphicsValue(Option: TGraphicsOption; Value: Integer): Boolean;
+function OfferRenderScale(Choice, Current: Integer; FullRenderer, ScreenShadows, SmallViewport: Boolean): Boolean;
+function ShadowFilterForBackend(Filter,Backend:Integer):Integer;
 function EffectiveGraphicsValue(Option: TGraphicsOption; Value: Integer): Integer;
 function GraphicsOptionAvailable(Option: TGraphicsOption): Boolean;
 { Negative AA values are a resolution choice, never a multisample count. }
@@ -112,6 +113,8 @@ begin
   Result[goHair]:=Ord(Preset);Result[goRiderComplexity]:=Ord(Preset);
   Result[goWorldComplexity]:=Ord(Preset);Result[goVegetationComplexity]:=Ord(Preset);
   Result[goWorldShadows]:=Ord(Preset>=gpBalanced);Result[goRtxReflections]:=0;
+  if (Preset=gpBalanced) and not UniversalRenderer then
+    Result[goShadowSize]:=0;
   Result[goSoftening]:=0;
   for O:=Low(O) to High(O) do Result[O]:=EffectiveGraphicsValue(O,Result[O]);
 end;
@@ -127,11 +130,32 @@ begin
   Result:=-1;
 end;
 
+function OfferRenderScale(Choice, Current: Integer; FullRenderer, ScreenShadows, SmallViewport: Boolean): Boolean;
+begin
+  { Keep an existing explicit preference. For a new choice on the full
+    renderer, half resolution is the fallback outside the profiled case. }
+  Result := (Choice >= 0) or (Choice = Current) or not FullRenderer or
+    ((Choice = -50) and not (ScreenShadows and SmallViewport));
+end;
+
+function ShadowFilterForBackend(Filter,Backend:Integer):Integer;
+begin
+  if (Backend=3) and (Filter=4) then Result:=16 else Result:=Filter;
+end;
+
 function EffectiveGraphicsValue(Option: TGraphicsOption; Value: Integer): Integer;
 begin
   if not GraphicsOptionAvailable(Option) then Exit(0);
   Result := Value;
-  if not UniversalRenderer then Exit;
+  if not UniversalRenderer then begin
+    case Option of
+      goWorldComplexity,goHair: Result:=3;
+      goSoftening: Result:=Min(Value,1);
+      goVegetationComplexity:
+        if Value<=1 then Result:=0 else Result:=3;
+    end;
+    Exit;
+  end;
   case Option of
     goWorldShadows, goRtxReflections, goSoftening, goWorldCache: Result := 0;
     { CGE's EGL backend currently does not request multisample surfaces.

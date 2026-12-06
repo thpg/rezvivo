@@ -29,10 +29,11 @@ uses
   CastleScene, CastleTransform,
   X3DNodes, X3DFields, Generics.Collections,
   fpjson,
+  CharacterActors, CharacterArchetypes, CharacterResourceIdentity, CharacterAttachmentLights,
   RiderMotion, RiderDynamics, RiderAttention, RiderHandGrip, AvatarGait, RiderGroundTurn, RiderDrift,
   RiderTripo, RiderBodyParameters, RiderCorrectiveData, GltfCore,   { authored Tripo rig + CGE native skinning (TTripoRiderScene) }
   BikeGpuSkin,  { GPU-скин райдера: процедурная поза в вершинном шейдере (этап 2) }
-  BikeGpuSpin;  { GPU-вращение колёс/шатунов/педалей в шейдере (этап 4) }
+  BikeGpuSpin, BikeFamilies, BikeSurfaceMaterial; { GPU вращение и материалы велосипеда }
 
 { ═══════════════════════════════════════════════════════════════════
   PARAMETERS
@@ -96,6 +97,9 @@ type
   TBikeColors = record
     Frame, FrameSpec, Chrome, ChromeSpec, Dark, Tire, Seat, Tape, Spoke: TVector3;
     Rim, RimSpec, TireSpec: TVector3;
+    FrameAccent: TVector3;
+    FrameAccentOn: Boolean;
+    FramePaintPattern: Byte;
   end;
 
   { ── батчинг мелких примитивов (BeginAccum/EndAccum) ─────────────────────
@@ -110,6 +114,8 @@ type
     Color, Spec: TVector3;
     Shininess, Crease: Single;
     TexNode: TAbstractTexture2DNode;   { nil = нетекстурный бакет }
+    Finish: TBikeSurfaceFinish;
+    ColorRole: TBikeColorRole;
   end;
 
   TMeshAccum = class
@@ -138,6 +144,8 @@ type
     FSteerRoot: TTransformNode;   { SteerRot when steer enabled }
     FSceneRoot: TX3DRootNode;
     FCenterX: Single;
+    FFinish: TBikeSurfaceFinish;
+    FColorRole:TBikeColorRole;
     FSessions: array of TAccumSession;
     function CurrentSession: TAccumSession;
     function GetDetailLevel: Integer;
@@ -211,6 +219,8 @@ type
     property Root: TTransformNode read FRoot;
     property SceneRoot: TX3DRootNode read FSceneRoot;
     property CenterX: Single read FCenterX;
+    property Finish: TBikeSurfaceFinish read FFinish write FFinish;
+    property ColorRole:TBikeColorRole read FColorRole write FColorRole;
   end;
 
 { ═══════════════════════════════════════════════════════════════════
@@ -262,6 +272,7 @@ type
     { Peer-component lookup. Returns nil if the builder isn't set or the
       requested class isn't in the component list. }
     function FindComponent(AClass: TBikeComponentClass): TBikeComponent;
+    function ClassicStyle: Boolean;
     procedure SetBuilder(ABuilder: TObject);
     property Builder: TObject read FBuilder;
   end;
@@ -406,9 +417,6 @@ type
   TBikeInstance = class
   private
     FOnFoot, FOnFootSavedGpu: Boolean;
-    FOnFootPhase: Single;
-    FOnFootDynamics: TGaitDynamicsState;
-    FOnFootFrame: TGaitFrame;
     FGroundTurn: TGroundTurnFrame;
     FOwner: TComponent;
     FGroup: TCastleTransform;
@@ -514,7 +522,20 @@ type
     { ── Tripo rider: authored glb rig, GPU-skinned by CGE. ──
       FBikeSkeleton is a retained copy of the build skeleton (anchors), so
       AnimateFrame can read pedal/grip/saddle positions without a builder. }
-    FTripoRider: TTripoRiderScene;
+    FRiderEvaluator: TTripoRiderScene;
+    FCharacterActor:TCharacterActor;
+    FCharacterLights:TCharacterAttachmentLights;
+    FCharacterDefinition:ICharacterDefinition;
+    FCharacterProfileKey:string;
+    FUseCharacterActors:Boolean;
+    FCharacterDefinitionCacheEnabled:Boolean;
+    function AccessCharacter:TTripoRiderScene;
+    function ReadCharacter:TTripoRiderScene;
+    procedure AssignCharacter(Value:TTripoRiderScene);
+    property FTripoRider:TTripoRiderScene read AccessCharacter write AssignCharacter;
+    procedure ReleaseCharacter;
+    function AttachSharedCharacter(const Definition:ICharacterDefinition;const Path:string):Boolean;
+  private
     { ── cloth dye preset: цвета одежды райдера как свойство байк-инстанса.
       Стейджатся в КАЖДОГО загружаемого райдера до запечки текстуры
       (live-запечка на живой GL-сцене глушит рендер CGE — только загрузка). ── }
@@ -522,7 +543,6 @@ type
     FDyePresetColor: array[TClothSlot] of TVector3;
     FDyePresetActive: array[TClothSlot] of Boolean;
     { live-перекраска рамы/ободьев: старый->новый цвет для матчей материалов }
-    FRecolorOld, FRecolorNew: TVector3;
     FBikeSkeleton: TBikeSkeleton;
     FAnimAnchorsValid, FAnimAnchorsHaveBB: Boolean;
     FAnimBB, FAnimCrankR, FAnimCrankL, FAnimSaddle: TVector3;
@@ -650,6 +670,7 @@ type
     FPosDiagTick: Integer;               { ДИАГ: троттлинг posdiag-лога }
     FShadowSunWorld: TVector3;           { WORLD-frame sun (game mode) }
     FShadowSunUseWorld: Boolean;         { True = re-derive local dir per frame }
+    FBikeKey,FBikeFill,FBikeRim:TDirectionalLightNode;
     FShadowSoftness: Single;             { 0.15 = crisp .. 0.8 = very diffuse }
     FShadowRiderScale: Single;           { measured rider torso length / reference;
                                            scales all rider capsule radii so the
@@ -674,6 +695,7 @@ type
     procedure SetShadowSunDir(const V: TVector3);
     procedure SetShadowSunIntensity(const V: Single);
     procedure SetShadowSunWorldDir(const V: TVector3);
+    procedure ConfigureBikeLighting(WorldSun:Boolean);
     procedure SetShadowSoftness(const V: Single);
     procedure SetShadowHardEdge(const V: Boolean);
     procedure SetShadowGroundNormal(const V: TVector3);
@@ -754,10 +776,9 @@ type
     { Пушит FDyePreset* в свежесозданного райдера ДО его загрузки —
       запечка цветов произойдёт внутри LoadGlb/LoadPrepared. }
     procedure ApplyDyePresetToRider(R: TTripoRiderScene);
-    { Enumerate-callback live-перекраски: материалы с DiffuseColor≈FRecolorOld
-      получают FRecolorNew. }
+    { Semantic paint roles remain independent even when their RGBs coincide. }
     procedure GrabRecolorMat(Node: TX3DNode);
-    procedure RecolorMaterialsLive(const OldC, NewC: TVector3);
+    procedure RecolorMaterialsLive;
     { CPU-путь (GpuAnim=False): покадрово пишет вращения в именованные
       spin-трансформы из FPhase/FWheelPhase (замена TimeSensor/ROUTE, этап 4).
       Кэш узлов инвалидируется из NotifyBuildBegin. }
@@ -803,11 +824,13 @@ type
     function GroundShadowMap: TGeneratedShadowMapNode;
     procedure SetGroundShadowReceiver(const Enabled: Boolean);
     procedure SetOnFoot(Value: Boolean);
+    function GetOnFootPhase: Single;
+    function GetOnFootFrame: TGaitFrame;
     procedure AnimateOnFoot(Dt, Speed: Single; Facing: Single = 0; GroundSlope: Single = 0;
       PhaseOverride: Single = -1);
     property OnFoot: Boolean read FOnFoot write SetOnFoot;
-    property OnFootFrame: TGaitFrame read FOnFootFrame;
-    property OnFootPhase: Single read FOnFootPhase;
+    property OnFootFrame: TGaitFrame read GetOnFootFrame;
+    property OnFootPhase: Single read GetOnFootPhase;
     property GroundTurn: TGroundTurnFrame read FGroundTurn write FGroundTurn;
     procedure SetRiderEffort(Intensity: Single);
     procedure SetRiderAttention(const Value: TRiderAttentionFrame);
@@ -832,6 +855,7 @@ type
     { Set the Tripo* fields from a pose AND animate the rider to it over Duration
       seconds (default 1; 0 = instant). The grid/state then reflect the new pose. }
     procedure ApplyRiderPose(const P: TRiderPose; Duration: Single = 1.0);
+    procedure ApplyCatalogRiderPose(const P: TRiderPose; Duration: Single = 1.0);
 
     { Diagnostic: sample the pedal train over one full crank revolution and dump
       every part's position/angle into Lines. Uses the SAME math as UpdateTripoRider
@@ -935,6 +959,19 @@ type
 
     { One scene owns bicycle groups and the mounted rider. SubScene remains
       a compatibility accessor for component editors, not an enumeration. }
+    { Opt-in is selected before loading. The editor keeps a mutable graph;
+      gameplay publishes immutable prepared definitions after appearance setup. }
+    property CharacterProfileKey:string read FCharacterProfileKey write FCharacterProfileKey;
+    property UseCharacterActors:Boolean read FUseCharacterActors write FUseCharacterActors;
+    { Select before attaching a rider. Loading-only prototypes still use the
+      actor renderer, but neither acquire nor publish persistent definitions. }
+    property CharacterDefinitionCacheEnabled:Boolean read FCharacterDefinitionCacheEnabled
+      write FCharacterDefinitionCacheEnabled;
+    property CharacterActor:TCharacterActor read FCharacterActor;
+    procedure EnsureEditableCharacter;
+    procedure PrepareCharacterPoseDriver;
+    procedure PublishCharacterDefinition;
+    procedure CommitCharacter;
     property Scene: TCastleScene read FBikeScene;
     function ActiveShapeCount: Integer;
     function SubScene(Idx: Integer): TCastleScene;
@@ -953,6 +990,9 @@ type
       "tripoRider" object. Returns True if a rider path was present and loaded. }
     function LoadTripoRiderFromSection(O: TJSONObject; Prepared: TTripoGlbPrepared = nil): Boolean;
     function HasTripoRider: Boolean;
+    { Borrowed read-only evaluator, valid until another actor is acquired.
+      Does not publish a pose; use TripoRider for actual mutations. }
+    property ReadRider:TTripoRiderScene read ReadCharacter;
     { Цвета одежды райдера (preset уровня байк-инстанса): запоминаются здесь и
       стейджатся в текущего райдера; видимый результат — после перезагрузки
       райдера (запечка в текстуру при загрузке; live-запечка запрещена).
@@ -966,11 +1006,13 @@ type
       После MountBikeIntoRider RefreshShaderClothDye нельзя: FdEffects это
       chEverything и ChangedAll пересобирает весь байк (фриз nvoglv64). }
     property ClothDyePresetMode: TClothDyeMode read FDyePresetMode write FDyePresetMode;
-    { Live-перекраска рамы/ободьев: DiffuseColor существующих материалов
-      (совпадающих со старым цветом) меняется на месте — поле материала, не
-      замена узлов, живую сцену переживает. Новый цвет пишется и в FColors,
-      чтобы Rebuild*/RebrandGroup его не потеряли. }
+    { Live paint updates semantic material roles in place across all LODs.
+      Equal RGB values never merge independent roles. FColors retains the
+      palette for later fit/size rebuilds, without changing the rider. }
     procedure SetFrameColorLive(const C: TVector3);
+    procedure SetFrameAccentLive(const C:TVector3;Enabled:Boolean);
+    procedure SetPaintColorsLive(const Primary,Accent:TVector3;Enabled:Boolean);
+    procedure SetPaintDesignLive(const Primary,Accent:TVector3;Enabled:Boolean;Pattern:Integer);
     procedure SetRimColorLive(const C: TVector3);
     { Подмена райдера на заранее собранный в фоне (dye-воркер байкфита):
       публичная обёртка AdoptLoadedRider. Main-thread only. При успехе
@@ -1019,6 +1061,9 @@ type
     property ShadowGroundNormal: TVector3 read FShadowGroundN write SetShadowGroundNormal;
     { diagnostic: is the bsmCGE catcher scene currently existing/rendering? }
     function EngineShadowSceneExists: Boolean;
+    { Expose the authored receiver to the game's loading-only shader pass.
+      Creating it does not enable capsule shadows in the live scene. }
+    function CapsuleShadowSceneForPreparation: TCastleScene;
 
     { Returns LOD level (0..3) for given distance. }
     class function LODForDistance(Dist, LOD3Dist, LOD2Dist, LOD1Dist: Single): Integer;
@@ -1098,7 +1143,7 @@ type
     property GpuAnim: Boolean read FGpuAnim write SetGpuAnim;
 
     { ── Tripo rider tuning (scalar/string only; vectors stay public) ── }
-    property TripoRider: TTripoRiderScene read FTripoRider;
+    property TripoRider: TTripoRiderScene read AccessCharacter;
     property TripoRiderScale: Single read FTripoRiderScale write FTripoRiderScale;
     property TripoRiderYawDeg: Single read FTripoRiderYawDeg write FTripoRiderYawDeg;
     property TripoTorsoLeanDeg: Single read FTripoTorsoLeanDeg write FTripoTorsoLeanDeg;
@@ -1195,6 +1240,7 @@ function SubSceneForComp(const CompName: string): Integer;
 procedure BuildYield; inline;
 
 function DefaultBikeColors: TBikeColors;
+function EffectiveFrameAccent(const C:TBikeColors):TVector3;
 function RedBikeColors: TBikeColors;
 function BlueBikeColors: TBikeColors;
 function BlackBikeColors: TBikeColors;
@@ -1243,7 +1289,7 @@ var
 
 implementation
 
-uses RiderGarmentState, RiderRuntimeAudit, BikeSeatSurface,
+uses CastleEffectSharing, RiderGarmentState, RiderRuntimeAudit, BikeSeatSurface, BikeFramePaint,
   CastleRenderOptions, RiderPoseCatalog, TripoRig,
   CastleShapes,
   CastleSceneCore,  { SceneLifecycleLog — сборка/освобождение составной сцены райдера }
@@ -1379,6 +1425,8 @@ begin
        TVector3.PerfectlyEquals(Items[I].Key.Spec, AKey.Spec) and
        (Items[I].Key.Shininess = AKey.Shininess) and
        (Items[I].Key.Crease = AKey.Crease) and
+       (Items[I].Key.Finish = AKey.Finish) and
+       (Items[I].Key.ColorRole = AKey.ColorRole) and
        (Items[I].Key.TexNode = AKey.TexNode) then
       Exit(Items[I]);
   SetLength(Items, Length(Items) + 1);
@@ -1455,8 +1503,8 @@ begin
       end;
       Shape := TShapeNode.Create;
       Shape.Geometry := IFS;
-      Shape.Appearance := MakeMaterial(A.Key.Color, A.Key.Spec,
-        A.Key.Shininess);
+      Shape.Appearance := CreateBikeSurfaceMaterial(A.Key.Color, A.Key.Spec,
+        A.Key.Shininess, A.Key.Finish, A.Key.ColorRole);
       if A.Key.TexNode <> nil then
         Shape.Appearance.Texture := A.Key.TexNode;
       S.Parent.AddChildren(Shape);
@@ -1492,6 +1540,8 @@ begin
     Exit;
   end;
   Key.Color := Color;
+  Key.Finish := FFinish;
+  Key.ColorRole := FColorRole;
   Key.Spec := Spec;
   Key.Shininess := Shininess;
   Key.Crease := Crease;
@@ -1617,13 +1667,16 @@ begin
   if (AParent <> nil) and (ANode <> nil) then AParent.AddChildren(ANode);
 end;
 
+function TBikeComponent.ClassicStyle: Boolean;
+begin
+  Result := (FBuilder is TBikeBuilder) and
+    SameText(TBikeBuilder(FBuilder).Preset, 'road-antique');
+end;
+
 function TBikeBuildContext.MakeMaterial(const Color, Spec: TVector3;
   Shininess: Single): TAppearanceNode;
-var Mat: TMaterialNode;
 begin
-  Mat := TMaterialNode.Create;
-  Mat.DiffuseColor := Color; Mat.SpecularColor := Spec; Mat.Shininess := Shininess;
-  Result := TAppearanceNode.Create; Result.Material := Mat;
+  Result := CreateBikeSurfaceMaterial(Color, Spec, Shininess, FFinish, FColorRole);
 end;
 
 function TBikeBuildContext.MakeCylinder(const P1, P2: TVector3; Radius: Single;
@@ -2043,9 +2096,13 @@ end;
 
 { ═══════════════════════════ Color presets ═══════════════════════════ }
 
+function EffectiveFrameAccent(const C:TBikeColors):TVector3;
+begin if C.FrameAccentOn then Result:=C.FrameAccent else Result:=C.Frame end;
+
 function DefaultBikeColors: TBikeColors;
 begin
   Result.Frame := Vector3(0.72, 0.08, 0.04);
+  Result.FrameAccent:=Result.Frame;Result.FrameAccentOn:=False;Result.FramePaintPattern:=0;
   Result.FrameSpec := Vector3(0.95, 0.45, 0.35);
   Result.Chrome := Vector3(0.88, 0.90, 0.92);
   Result.ChromeSpec := Vector3(1.0, 1.0, 1.0);
@@ -2545,7 +2602,15 @@ const
   );
 
 function TBikeInstance.CaptureReplay: TBikePlaybackState;
+var Character:TTripoRiderScene;
 begin
+  { Checkpoint capture is an explicit CPU query. Synchronize detached motion
+    before serializing its breathing state; ordinary updates stay readback-free. }
+  Character:=ReadCharacter;
+  if FCharacterActor<>nil then begin
+    FBreathPhase:=FCharacterActor.BreathPhase;
+    FBreathLoad:=FCharacterActor.BreathLoad;
+  end;
   Result.Attention:=FAttention;Result.PartnerContact:=FPartnerContact;
   Result.BodyDynamics:=FBodyDynamics;
   Result.BodyDynamicsInput:=FBodyDynamicsInput;
@@ -2592,7 +2657,7 @@ begin
   Result.HandSlotL1:=FHandSlotL1;
   Result.Pose:=BuildRiderPose('');
   Result.Rider:=Default(TRiderPoseReplay);
-  if FTripoRider<>nil then Result.Rider:=FTripoRider.CaptureReplay;
+  if Character<>nil then Result.Rider:=Character.CaptureReplay;
 end;
 
 procedure TBikeInstance.RestoreReplay(const Saved: TBikePlaybackState);
@@ -2648,11 +2713,143 @@ begin
   AnimateFrame(FAnimElapsed);
 end;
 
+function TBikeInstance.AccessCharacter:TTripoRiderScene;
+begin
+  if FCharacterActor<>nil then Result:=FCharacterActor.AcquireEvaluation
+  else Result:=FRiderEvaluator;
+end;
+function TBikeInstance.ReadCharacter:TTripoRiderScene;
+begin
+  if FCharacterActor<>nil then Result:=FCharacterActor.ReadEvaluation
+  else Result:=FRiderEvaluator;
+end;
+procedure TBikeInstance.AssignCharacter(Value:TTripoRiderScene);
+begin FRiderEvaluator:=Value end;
+procedure TBikeInstance.CommitCharacter;
+begin
+  if FCharacterActor<>nil then begin
+    { Acquire may be implicit in an appearance/pose command. }
+    FCharacterActor.CommitIfEvaluating;
+    if FShadowSunUseWorld then FreeAndNil(FCharacterLights)
+    else begin
+      if FCharacterLights=nil then FCharacterLights:=TCharacterAttachmentLights.Create;
+      FCharacterLights.Update(FRiderEvaluator.Scene,FBikeScene,
+        FCharacterActor.InstancePacket,FCharacterActor.InstanceModelTransform);
+    end;
+  end;
+end;
+procedure TBikeInstance.ReleaseCharacter;
+var C:TTripoRiderScene;
+begin
+  FreeAndNil(FCharacterLights);
+  C:=FRiderEvaluator;
+  if FCharacterDefinition<>nil then begin
+    FreeAndNil(FCharacterActor);FGpuSkin:=nil;
+    if C<>nil then begin
+      if TObject(TMethod(C.OcclusionJointQuery).Data)=Self then C.OcclusionJointQuery:=nil;
+      if TObject(TMethod(C.ClothingSkinQuery).Data)=Self then C.ClothingSkinQuery:=nil;
+    end;
+    FCharacterDefinition:=nil;FRiderEvaluator:=nil;
+  end else begin
+    if FUseCharacterActors then FreeAndNil(FGpuSkin);
+    FRiderEvaluator:=nil;C.Free;
+  end;
+end;
+procedure TBikeInstance.EnsureEditableCharacter;
+var C,OldC:TTripoRiderScene;OldActor:TCharacterActor;
+  OldDefinition:ICharacterDefinition;OldDriver:TGpuRiderSkin;
+  OldPrimed:Boolean;OldFit:Single;
+begin
+  if FCharacterDefinition=nil then Exit;
+  OldC:=AccessCharacter;
+  C:=OldC.CreateEditableCopy(FTripoRiderPath);
+  try CommitCharacter except C.Free;raise end;
+  OldActor:=FCharacterActor;OldDefinition:=FCharacterDefinition;
+  OldDriver:=FGpuSkin;OldPrimed:=FGpuSkinPrimed;OldFit:=FTripoFitScale;
+  FCharacterActor:=nil;FCharacterDefinition:=nil;
+  FRiderEvaluator:=C;FGpuSkin:=nil;FGpuSkinPrimed:=False;FTripoFitScale:=0;
+  try
+    C.OcclusionJointQuery:=@RiderJointPos;C.ClothingSkinQuery:=@RiderClothingSkin;
+    if FGroup.HasWorldTransform then C.SetEvaluationParentWorld(FGroup.WorldTransform)
+    else C.SetEvaluationParentWorld(FGroup.Transform);
+    ApplyTripoBodyShape;UpdateTripoRider(0);
+    C.ClearEvaluationParentWorld;
+    FGroup.Add(C.Scene);
+  except
+    FGroup.Remove(C.Scene);FGpuSkin.Free;C.Free;
+    FCharacterActor:=OldActor;FCharacterDefinition:=OldDefinition;
+    FRiderEvaluator:=OldC;FGpuSkin:=OldDriver;
+    FGpuSkinPrimed:=OldPrimed;FTripoFitScale:=OldFit;
+    raise;
+  end;
+  OldActor.Free;
+  if TObject(TMethod(OldC.OcclusionJointQuery).Data)=Self then OldC.OcclusionJointQuery:=nil;
+  if TObject(TMethod(OldC.ClothingSkinQuery).Data)=Self then OldC.ClothingSkinQuery:=nil;
+  { The old cache entry stays immutable. Edits publish a fresh generation. }
+  FCharacterProfileKey:='';
+  FreeAndNil(FCharacterLights);
+end;
+
+procedure TBikeInstance.PrepareCharacterPoseDriver;
+begin
+  if (FGpuSkin<>nil) or (FRiderEvaluator=nil) or not FRiderEvaluator.Loaded then Exit;
+  FGpuSkin:=TGpuRiderSkin.Create(FRiderEvaluator,FUseCharacterActors);
+  try
+    if not FGpuSkin.Build(nil) then
+      raise EInvalidOperation.Create('Unable to prepare character pose driver');
+  except
+    FreeAndNil(FGpuSkin);raise;
+  end;
+end;
+
+procedure TBikeInstance.PublishCharacterDefinition;
+var C:TTripoRiderScene;Driver:TGpuRiderSkin;D:ICharacterDefinition;
+begin
+  if not FUseCharacterActors or(FCharacterActor<>nil)or(FRiderEvaluator=nil)then Exit;
+  PrepareCharacterPoseDriver;
+  if FOnFoot then begin
+    FGpuSkin.SetNativePose(True);
+    FRiderEvaluator.UpdateAppearance(0,0,0,0,FBreathPhase,FBreathLoad);
+  end;
+  C:=FRiderEvaluator;Driver:=FGpuSkin;
+  { Definition owns both prepared evaluators. Bicycle nodes never enter it. }
+  FGroup.Remove(C.Scene);FRiderEvaluator:=nil;FGpuSkin:=nil;
+  D:=TCharacterDefinition.Create(C,Driver);
+  FCharacterDefinition:=D;FRiderEvaluator:=D.Definition.Evaluator;
+  FGpuSkin:=TGpuRiderSkin(D.Definition.Extension);
+  FCharacterActor:=D.Definition.Instantiate(FOwner,caCycling);
+  FCharacterActor.SetPoseQueries(@RiderJointPos,@RiderClothingSkin);
+  if FOnFoot then FCharacterActor.Activity:=caWalking;
+  FGroup.Add(FCharacterActor);FCharacterActor.Visible:=FTripoShowRider;
+  if FCharacterDefinitionCacheEnabled and(FCharacterProfileKey<>'')then
+    PreparedCharacterDefinitions.Publish(FCharacterProfileKey,D);
+  CommitCharacter;
+end;
+function TBikeInstance.AttachSharedCharacter(const Definition:ICharacterDefinition;const Path:string):Boolean;
+var Slot:TClothSlot;
+begin
+  Result:=Definition<>nil;if not Result then Exit;
+  ReleaseCharacter;
+  FCharacterDefinition:=Definition;FRiderEvaluator:=Definition.Definition.Evaluator;
+  FGpuSkin:=TGpuRiderSkin(Definition.Definition.Extension);
+  FGpuSkinPrimed:=True;FTripoRiderPath:=Path;FTripoFitScale:=0;
+  FCharacterActor:=Definition.Definition.Instantiate(FOwner,caCycling,FBodyParameters);
+  FCharacterActor.SetPoseQueries(@RiderJointPos,@RiderClothingSkin);
+  if FOnFoot then FCharacterActor.Activity:=caWalking;
+  FBikeScene.Exists:=not FOnFoot;
+  FGroup.Add(FCharacterActor);
+  for Slot:=Low(Slot)to High(Slot)do if FDyePresetActive[Slot]then
+    AccessCharacter.SetClothColor(Slot,FDyePresetColor[Slot]);
+  if not FHelmetPitchFromJson then FHelmetPitchX:=AccessCharacter.HelmetPitchXDeg;
+  UpdateTripoRider(0);ApplyHelmetTint;CommitCharacter;
+end;
+
 constructor TBikeInstance.Create(AOwner: TComponent);
 var I: Integer;
 begin
   FBodyParameters:=DefaultRiderBody;
   inherited Create;
+  FCharacterDefinitionCacheEnabled:=True;
   FVisualDetailRequired:=True;
   FBodyDynamicsInput:=DefaultRiderDynamicsInput;
   FBodyDynamicsEnabled:=GetEnvironmentVariable('REZVIVO_RIDER_DYNAMICS')<>'0';
@@ -2692,6 +2889,7 @@ begin
   { Единая сцена: один корень, по именованному Transform-подграфу на часть.
     Графы частей строятся в FSubGroup[i] (см. Build/BuildWithLOD/RebuildSub). }
   FBikeScene := TCastleScene.Create(AOwner);
+  FBikeScene.RenderOptions.ShareSourceGeometry := True;
   { MountBikeIntoRider reparents the bike graph into the rider TCastleScene.
     CGE forbids one TX3DNode in two scenes unless InternalNodeSharing;
     without it ChangedAll spams "X3D node … already part of another
@@ -2765,6 +2963,9 @@ begin
   FShadowRigScene.Load(FShadowRigRoot, True);
   FGroup.Add(FShadowRigScene);
   FBikeScene.Load(FMainRoot, True);
+  FBikeKey:=FMainRoot.FindNode(TDirectionalLightNode,'LightKey',[fnNilOnMissing]) as TDirectionalLightNode;
+  FBikeFill:=FMainRoot.FindNode(TDirectionalLightNode,'LightFill',[fnNilOnMissing]) as TDirectionalLightNode;
+  FBikeRim:=FMainRoot.FindNode(TDirectionalLightNode,'LightRim',[fnNilOnMissing]) as TDirectionalLightNode;
   FTripoRider       := nil;
   FDyePresetMode    := cdmTexture;   { запечка при загрузке; без активных слотов — no-op }
   FBikeSkeleton     := nil;
@@ -2822,7 +3023,7 @@ begin
     fields from the Default pose (the compiled catalog) }
   FRiderEffort := 0.75; FRiderEffortTarget := 0.75;
   FBreathPhase := Random; FBreathLoad:=0.25;
-  ApplyRiderPose(BuiltinRiderPose(0), 0);
+  ApplyCatalogRiderPose(BuiltinRiderPose(0), 0);
 
   if SceneLifecycleLogEnabled then SceneLifecycleLog(Format(
     'BIKE-ASM Create inst=$%p owner=$%p group=$%p bikescene=$%p rigscene=$%p',
@@ -2840,9 +3041,9 @@ begin
   for I := 0 to High(FComponents) do
     FComponents[I].Free;
   FComponents := nil;
-  if (FTripoRider <> nil) and (FTripoRider.Scene <> nil) then
+  if (FCharacterDefinition=nil)and(FTripoRider <> nil)and(FTripoRider.Scene <> nil)then
     FGroup.Remove(FTripoRider.Scene);   { рендер-сцена после переворота }
-  FreeAndNil(FGpuSkin);         { эффект умрёт вместе с узлами сцены райдера }
+  if FCharacterDefinition=nil then FreeAndNil(FGpuSkin)else FGpuSkin:=nil;         { эффект умрёт вместе с узлами сцены райдера }
   FGpuSkinPrimed := False;
   FreeAndNil(FGpuSpin);
   FreeAndNil(FSteerRots);         { spin-эффекты умирают вместе с appearance'ами }
@@ -2867,7 +3068,7 @@ begin
     FBikeContainer.FreeIfUnused;
     FBikeContainer := nil;
   end;
-  FreeAndNil(FTripoRider);    { frees its TCastleScene; CGE detaches it from FGroup }
+  ReleaseCharacter;    { frees its TCastleScene; CGE detaches it from FGroup }
   FreeAndNil(FBikeSkeleton);
   FGroup.Free;
   if SceneLifecycleLogEnabled then
@@ -2992,18 +3193,28 @@ begin
 end;
 
 procedure TBikeInstance.SetOnFoot(Value: Boolean);
+var CommonPose:Boolean;
 begin
   if FOnFoot=Value then Exit;
+  if FUseCharacterActors then PrepareCharacterPoseDriver;
+  CommonPose:=FUseCharacterActors and (FGpuSkin<>nil) and FGpuSkin.Ready and
+    FGpuSkin.UsesPreparedPose;
+  if not CommonPose then EnsureEditableCharacter;
   FOnFoot:=Value;ResetPartnerContact;
   FGroundTurn:=Default(TGroundTurnFrame);
   FDrift:=Default(TRiderDriftState);
-  FOnFootDynamics:=Default(TGaitDynamicsState);
+  if FTripoRider<>nil then FTripoRider.ResetLocomotion;
   ResetRiderDynamics(FBodyDynamics);
   FPedalLeanDeg:=0;DrivePedalLean;
+  if FUseCharacterActors then FBikeScene.Exists:=not Value;
   if Value then begin
-    FOnFootSavedGpu:=FGpuAnim;SetGpuAnim(False);FOnFootPhase:=0;
+    FOnFootSavedGpu:=FGpuAnim;
+    if CommonPose then begin
+      FGpuAnim:=False;FGpuSkin.SetNativePose(True);
+      if FCharacterActor<>nil then FCharacterActor.Activity:=caWalking;
+    end else SetGpuAnim(False);
     if FTripoRider<>nil then FTripoRider.SetSkinnedAnimationShaders(True);
-    if (FTripoRider<>nil) and (FBikeContainer<>nil) then
+    if not FUseCharacterActors and (FTripoRider<>nil) and (FBikeContainer<>nil) then
     begin
       FTripoRider.Scene.RootNode.RemoveChildren(FBikeContainer);
       { This retained graph may outlive the scene when clothing is changed
@@ -3011,54 +3222,55 @@ begin
       FBikeContainer.UnregisterScene;
     end;
   end else begin
-    if (FTripoRider<>nil) and (FBikeContainer<>nil) then
+    if not FUseCharacterActors and (FTripoRider<>nil) and (FBikeContainer<>nil) then
       FTripoRider.Scene.RootNode.AddChildren(FBikeContainer);
-    SetGpuAnim(FOnFootSavedGpu);FPhaseStarted:=False;
+    if CommonPose then begin
+      FGpuAnim:=FOnFootSavedGpu;FGpuSkin.SetNativePose(not FGpuAnim);
+      if FCharacterActor<>nil then FCharacterActor.Activity:=caCycling;
+    end else SetGpuAnim(FOnFootSavedGpu);
+    { Native locomotion changed the reference skin and facial joint nodes.
+      Prime the cycling basis again before any pose packet is published. }
+    FGpuSkinPrimed:=False;
+    FPhaseStarted:=False;
   end;
 end;
 
+function TBikeInstance.GetOnFootPhase: Single;
+var Character:TTripoRiderScene;
+begin
+  if FCharacterActor<>nil then begin
+    FCharacterActor.CommitIfEvaluating;
+    Exit(FCharacterActor.Simulation.GaitPhase);
+  end;
+  Character:=ReadCharacter;
+  if Character<>nil then Result:=Character.GaitPhase else Result:=0;
+end;
+
+function TBikeInstance.GetOnFootFrame: TGaitFrame;
+var Character:TTripoRiderScene;
+begin
+  Character:=ReadCharacter;
+  if Character<>nil then Result:=Character.GaitFrame else Result:=Default(TGaitFrame);
+end;
+
 procedure TBikeInstance.AnimateOnFoot(Dt, Speed: Single; Facing,GroundSlope,PhaseOverride: Single);
-var Frame: TGaitFrame; Scale, Yaw, Direction, Effort, RunBlend: Single; Offset: TVector3;
 begin
   if not HasTripoRider then Exit;
   SetOnFoot(True);
   if not FAnimationEnabled then Exit;
-  Dt:=EnsureRange(Dt,0,0.1);Direction:=1;if Speed<0 then Direction:=-1;
-  Speed:=EnsureRange(Abs(Speed),0,8);
-  Scale:=AvatarGaitScale(FTripoRider.Rig);
-  RunBlend:=EnsureRange((Speed/Max(Scale,0.1)-2.0)/1.1,0,1);
-  RunBlend:=RunBlend*RunBlend*(3-2*RunBlend);
-  FOnFootPhase:=AdvanceGaitPhase(FOnFootPhase,Dt,Direction*Speed,Scale,RunBlend);
-  if PhaseOverride>=0 then FOnFootPhase:=Frac(PhaseOverride);
-  if FOnFootPhase<0 then FOnFootPhase:=FOnFootPhase+1;
-  Effort:=EnsureRange(0.15+Speed*0.18,0.15,1.2);
-  if not FVisualDetailRequired then begin
-    AdvanceRiderBreathing(FBreathLoad,FBreathPhase,Dt,Effort);
-    { Resume at the current gait phase; never integrate the unseen interval
-      as one large tissue step or retain a stale landing velocity. }
-    FOnFootDynamics:=Default(TGaitDynamicsState);
+  if FCharacterActor<>nil then begin
+    if FVisualDetailRequired then ApplyWorldSunToShadow;
+    FCharacterActor.BreathPhase:=FBreathPhase;
+    FCharacterActor.BreathLoad:=FBreathLoad;
+    FCharacterActor.AnimateLocomotion(Dt,Speed,Facing,GroundSlope,PhaseOverride,FVisualDetailRequired);
+    FBreathPhase:=FCharacterActor.BreathPhase;FBreathLoad:=FCharacterActor.BreathLoad;
+    CommitCharacter;
     Exit;
   end;
-  PoseAvatarGait(FTripoRider.Rig,FOnFootPhase,Speed,Speed>2.5,Frame,RunBlend,GroundSlope);
-  Frame.VerticalVelocity:=Frame.VerticalVelocity*Direction;
-  FOnFootFrame:=Frame;
-  FTripoRider.SyncProceduralPose(Frame.ShoulderProtraction[1],Frame.ShoulderProtraction[0]);
-  { The gait uses the authored rig's axes. Convert its forward vector to
-    the host's desired horizontal heading, keeping sole contact at Y=0. }
-  Yaw:=ArcTan2(Frame.Forward.X,Frame.Forward.Z)-Facing;
-  Offset:=RotatePointAroundAxis(Vector4(0,1,0,-Yaw),
-    Vector3(Frame.Offset.X,Frame.Offset.Y,Frame.Offset.Z));
-  FTripoRider.Scene.Scale:=Vector3(1,1,1);
-  FTripoRider.Scene.Rotation:=Vector4(0,1,0,-Yaw);
-  FTripoRider.Scene.Translation:=Offset;
-  AdvanceGaitDynamics(FOnFootDynamics,Frame,Effort,FBodyParameters.Composition,Dt);
-  if (FTripoRider.Correctives<>nil)and(FTripoRider.Correctives.Body<>nil)then
-    FTripoRider.Correctives.Body.SetDynamicsFrame(FOnFootDynamics.Frame,
-      TMatrix4.Identity,TVector3.Zero,Default(TSeatSurface),0);
-  AdvanceRiderBreathing(FBreathLoad,FBreathPhase,Dt,Effort);
-  FTripoRider.UpdateAppearance(Dt,Speed,Effort,FOnFootPhase,FBreathPhase,FBreathLoad);
-  ApplyWorldSunToShadow;
-  FTripoRider.EnsureNativeSkinReady;
+  FTripoRider.AnimateLocomotion(Dt,Speed,Facing,GroundSlope,PhaseOverride,
+    FVisualDetailRequired,FBreathPhase,FBreathLoad);
+  if FVisualDetailRequired then ApplyWorldSunToShadow;
+  CommitCharacter;
 end;
 
 procedure TBikeInstance.AnimateFrame(ElapsedSec: Double);
@@ -3094,7 +3306,11 @@ begin
   WheelIntv := FWheelIntervalCur; if WheelIntv < 0 then WheelIntv := FBaseWheelCycle;
   RequestedRate := 0;
   if (CrankIntv > 0.01) and (CrankIntv < 1000) then RequestedRate := 1 / CrankIntv;
-  if (FTripoRider <> nil) and FTripoRider.PoseAnimating then
+  if FCharacterActor<>nil then begin
+    FCharacterActor.CommitIfEvaluating;
+    if FCharacterActor.Simulation.PoseAnimating then P:=FCharacterActor.Simulation.Pose
+    else P:=BuildRiderPose('');
+  end else if (FTripoRider <> nil) and FTripoRider.PoseAnimating then
     P := FTripoRider.CurrentPose
   else P := BuildRiderPose('');
   { A fixed drive cannot coast while a foot is being placed on its pedal.
@@ -3137,7 +3353,7 @@ begin
   T1c := Timer;
   FDiagComps := FDiagComps * 0.95 + TimerSeconds(T1c, T0c) * 1000 * 0.05;
   T0c := Timer;
-  if FTripoRider <> nil then
+  if HasTripoRider then
   begin
     UpdateTripoRider(ElapsedSec);
     if FVisualDetailRequired then
@@ -3148,6 +3364,7 @@ begin
   { Body balance has now produced this frame's steering. Hands and the
     visible steerer must consume it in the same frame. }
   if FVisualDetailRequired and not BikeDebugDisableSteer then DriveSteerNodes;
+  CommitCharacter;
 end;
 
 function TBikeInstance.GetAnimDiag: String;
@@ -3422,27 +3639,32 @@ procedure TBikeInstance.GrabRecolorMat(Node: TX3DNode);
 var
   M: TMaterialNode;
 begin
+  if(Node is TImageTextureNode)and(Node.X3DName=BikeFramePaintTextureName)then begin
+    UpdateBikeFramePaintTexture(TImageTextureNode(Node),FColors.Frame,FColors.FrameAccent,
+      FColors.FrameAccentOn,FColors.FramePaintPattern);
+    Exit;
+  end;
   if not (Node is TMaterialNode) then Exit;
   M := TMaterialNode(Node);
-  if (Abs(M.DiffuseColor.X - FRecolorOld.X) < 1e-3) and
-     (Abs(M.DiffuseColor.Y - FRecolorOld.Y) < 1e-3) and
-     (Abs(M.DiffuseColor.Z - FRecolorOld.Z) < 1e-3) then
-    M.DiffuseColor := FRecolorNew;
+  if M.X3DName=BikeColorMaterialName(bcrFrame)then M.DiffuseColor:=FColors.Frame
+  else if M.X3DName=BikeColorMaterialName(bcrAccent)then M.DiffuseColor:=EffectiveFrameAccent(FColors)
+  else if M.X3DName=BikeColorMaterialName(bcrRim)then M.DiffuseColor:=FColors.Rim
+  else if M.X3DName=BikeColorMaterialName(bcrSuspension)then begin
+    if FColors.FrameAccentOn then M.DiffuseColor:=FColors.FrameAccent
+    else M.DiffuseColor:=Vector3(0.035,0.039,0.043);
+  end;
 end;
 
-procedure TBikeInstance.RecolorMaterialsLive(const OldC, NewC: TVector3);
+procedure TBikeInstance.RecolorMaterialsLive;
 var
   I: Integer;
 begin
-  { Пешком по всем подграфам байка: FSubGroup — корневые трансформы частей
-    (frame/wheels/crank/...). Материалы батчатся по точному цвету, так что
-    совпадение по epsilon 1e-3 находит все копии. }
-  FRecolorOld := OldC;
-  FRecolorNew := NewC;
+  { Only on an explicit palette change, never per frame. Includes all LODs;
+    no geometry rebuild, avatar reload or RGB guessing. }
   for I := 0 to BSG_COUNT - 1 do
     if (FSubGroup[I] <> nil) and (FSubGroup[I] is TAbstractGroupingNode) then
       TAbstractGroupingNode(FSubGroup[I]).EnumerateNodes(
-        TMaterialNode, @GrabRecolorMat, False);
+        TX3DNode, @GrabRecolorMat, False);
 end;
 
 procedure TBikeInstance.SetFrameColorLive(const C: TVector3);
@@ -3453,7 +3675,24 @@ begin
   FColors.Frame := C;   { чтобы Rebuild*/RebuildGroup держали новый цвет }
   if (Abs(Old.X - C.X) < 1e-4) and (Abs(Old.Y - C.Y) < 1e-4) and
      (Abs(Old.Z - C.Z) < 1e-4) then Exit;
-  RecolorMaterialsLive(Old, C);
+  RecolorMaterialsLive;
+end;
+
+procedure TBikeInstance.SetFrameAccentLive(const C:TVector3;Enabled:Boolean);
+begin SetPaintColorsLive(FColors.Frame,C,Enabled) end;
+
+procedure TBikeInstance.SetPaintColorsLive(const Primary,Accent:TVector3;Enabled:Boolean);
+begin SetPaintDesignLive(Primary,Accent,Enabled,FColors.FramePaintPattern)end;
+
+procedure TBikeInstance.SetPaintDesignLive(const Primary,Accent:TVector3;Enabled:Boolean;Pattern:Integer);
+begin
+  Pattern:=EnsureRange(Pattern,0,2);
+  if TVector3.PerfectlyEquals(FColors.Frame,Primary)and
+    TVector3.PerfectlyEquals(FColors.FrameAccent,Accent)and(FColors.FrameAccentOn=Enabled)and
+    (FColors.FramePaintPattern=Pattern)then Exit;
+  FColors.Frame:=Primary;FColors.FrameAccent:=Accent;FColors.FrameAccentOn:=Enabled;
+  FColors.FramePaintPattern:=Pattern;
+  RecolorMaterialsLive;
 end;
 
 procedure TBikeInstance.SetRimColorLive(const C: TVector3);
@@ -3464,7 +3703,7 @@ begin
   FColors.Rim := C;
   if (Abs(Old.X - C.X) < 1e-4) and (Abs(Old.Y - C.Y) < 1e-4) and
      (Abs(Old.Z - C.Z) < 1e-4) then Exit;
-  RecolorMaterialsLive(Old, C);
+  RecolorMaterialsLive;
 end;
 
 function TBikeInstance.AdoptBuiltRider(NewRider: TTripoRiderScene;
@@ -3561,6 +3800,7 @@ begin
     дельта-домножение ляжет поверх живого CPU-скиннинга. При включении
     эффект просто возвращается; юниформы дошлёт ближайший SendFrame. }
   if FGpuAnim = V then Exit;
+  EnsureEditableCharacter;
   FGpuAnim := V;
   if FGpuSkin <> nil then
     FGpuSkin.SetActive(V);
@@ -3584,6 +3824,13 @@ end;
 procedure TBikeInstance.SetAnimationEnabled(V: Boolean);
 begin
   if FAnimationEnabled = V then Exit;
+  if FCharacterActor<>nil then begin
+    { Keep this actor's frozen packet. Baking into the common mesh would
+      overwrite every other actor and change the shared shader interface. }
+    CommitCharacter;FAnimationEnabled:=V;FPhaseStarted:=False;
+    if not V then FBikeScene.TimePlayingSpeed:=0 else FBikeScene.TimePlayingSpeed:=1;
+    Exit;
+  end;
   if not V then
   begin
     FResumeGpuAnim := FGpuAnim;
@@ -3745,7 +3992,9 @@ function TBikeInstance.AnimDebugJson: TJSONObject;
 var
   Arr: TJSONArray;
   T: TTimeSensorNode;
+  Character:TTripoRiderScene;
 begin
+  Character:=ReadCharacter;
   Result := TJSONObject.Create;
   if FBikeScene = nil then
   begin
@@ -3780,13 +4029,13 @@ begin
   Result.Add('drive_metres_per_crank_rev', DriveMetresPerCrankRevolution);
   Result.Add('gpu_anim', FGpuAnim);
   Result.Add('animation_enabled', FAnimationEnabled);
-  if FTripoRider <> nil then
+  if Character <> nil then
   begin
-    Result.Add('pose_correctives_ready', (FTripoRider.Correctives <> nil) and
-      FTripoRider.Correctives.Ready);
-    Result.Add('native_skinning_shaders', FTripoRider.Scene.RenderOptions.SkinnedAnimationShaders);
-    if FTripoRider.SkinNode <> nil then
-      Result.Add('native_skinning_mode', Ord(FTripoRider.SkinNode.InternalMeshCalculation));
+    Result.Add('pose_correctives_ready', (Character.Correctives <> nil) and
+      Character.Correctives.Ready);
+    Result.Add('native_skinning_shaders', Character.Scene.RenderOptions.SkinnedAnimationShaders);
+    if Character.SkinNode <> nil then
+      Result.Add('native_skinning_mode', Ord(Character.SkinNode.InternalMeshCalculation));
   end;
   Result.Add('gpu_skin_active', (FGpuSkin <> nil) and FGpuSkin.Active);
   if FGpuSkin<>nil then begin
@@ -3996,6 +4245,7 @@ end;
 
 function TBikeInstance.RiderScene: TCastleScene;
 begin
+  if FUseCharacterActors and(FRiderEvaluator<>nil)then Exit(FRiderEvaluator.Scene);
   Result := FBikeScene;   { единая сцена: райдер внутри общего графа }
 end;
 
@@ -4056,7 +4306,7 @@ end;
 
 function TBikeInstance.HasTripoRider: Boolean;
 begin
-  Result := (FTripoRider <> nil) and FTripoRider.Loaded;
+  Result := (FRiderEvaluator <> nil) and FRiderEvaluator.Loaded;
 end;
 
 function TBikeInstance.LoadTripoRider(const AGlbPath: string; ALog: TStrings): Boolean;
@@ -4101,13 +4351,24 @@ var
 begin
   Result := False;
   if (NewRider = nil) or (not NewRider.Loaded) then Exit;
+  if FUseCharacterActors then begin
+    ReleaseCharacter;
+    FTripoRider:=NewRider;
+    FTripoRider.OcclusionJointQuery:=@RiderJointPos;
+    FTripoRider.ClothingSkinQuery:=@RiderClothingSkin;
+    FTripoRiderPath:=AGlbPath;FTripoFitScale:=0;
+    if not FHelmetPitchFromJson then FHelmetPitchX:=NewRider.HelmetPitchXDeg;
+    MountBikeIntoRider;ApplyTripoBodyShape;UpdateTripoRider(0);
+    FShadowRiderScale:=0;Exit(True);
+  end;
   if FTripoRider <> nil then
   begin
+    if FOnFoot then NewRider.CopyLocomotionFrom(FTripoRider);
     { The surface owns nodes under RiderVisContent. Release it while that
       graph is still alive, before RemoveChildren destroys RiderVis below. }
     FTripoRider.ReleaseSurfaceOverride;
     { Disable GPU plug, drop the wrapper. The TEffectNode stays on the
-      old appearances and dies with FreeAndNil(FTripoRider) below. }
+      old appearances and dies with ReleaseCharacter below. }
     InvalidateGpuRiderSkin;
     { Старая сцена райдера — текущая рендер-сцена: снимаем её с вьюпорта и
       отцепляем байк-контейнер ДО уничтожения — сцена владеет графом и
@@ -4127,7 +4388,8 @@ begin
     end;
     if FBikeContainer<>nil then FBikeContainer.UnregisterScene;
     FVisSwitch := nil;               { умрёт вместе с графом старой сцены }
-    FreeAndNil(FTripoRider);
+    FBikeKey:=nil;FBikeFill:=nil;FBikeRim:=nil;
+    ReleaseCharacter;
     FBikeScene := nil;               { висячие до MountBikeIntoRider }
     FMainRoot  := nil;
   end;
@@ -4185,6 +4447,14 @@ var
   VisGroup: TGroupNode;
 begin
   if (FTripoRider = nil) or (FTripoRider.Scene = nil) then Exit;
+  if FUseCharacterActors then begin
+    FTripoRider.Scene.Collides:=False;FTripoRider.Scene.Pickable:=False;
+    FTripoRider.Scene.ProcessEvents:=True;FTripoRider.Scene.CastGlobalLights:=True;
+    FTripoRider.Scene.ShadowMapsDefaultSize:=1024;
+    FGroup.Add(FTripoRider.Scene);
+    FBikeScene.Exists:=not FOnFoot;
+    Exit;
+  end;
   { Both sides of the reparent: CGE checks InternalNodeSharing on Self
     AND on Node.Scene (see TCastleSceneCore.ChangedAllEnumerateCallback). }
   if FBikeScene <> nil then
@@ -4286,6 +4556,10 @@ begin
   FSteerAxisCached := False;
   FSteerAngleApplied := -9999;
   FMainRoot  := Root;
+  FBikeKey:=FBikeContainer.FindNode(TDirectionalLightNode,'LightKey',[fnNilOnMissing]) as TDirectionalLightNode;
+  FBikeFill:=FBikeContainer.FindNode(TDirectionalLightNode,'LightFill',[fnNilOnMissing]) as TDirectionalLightNode;
+  FBikeRim:=FBikeContainer.FindNode(TDirectionalLightNode,'LightRim',[fnNilOnMissing]) as TDirectionalLightNode;
+  if FShadowSunUseWorld then ConfigureBikeLighting(True);
   { rig вернётся в граф под новым хостом, если режим требует }
   ApplyShadowMode;
 end;
@@ -4343,8 +4617,15 @@ begin
   StageBodyParameters(O,Path);
   if Trim(Path) = '' then Exit;   { no rider configured — leave bike riderless }
 
-  if Prepared<>nil then Result:=LoadTripoRiderPrepared(Prepared)
-  else Result := LoadTripoRider(Path);
+  if FUseCharacterActors and FCharacterDefinitionCacheEnabled then begin
+    if FCharacterProfileKey='' then
+      FCharacterProfileKey:=CharacterTopologyKey(CharacterResourceStamp(ResolveGlbFilesystemPath(Path)),O);
+    Result:=AttachSharedCharacter(PreparedCharacterDefinitions.Acquire(FCharacterProfileKey),Path);
+  end;
+  if not Result then begin
+    if Prepared<>nil then Result:=LoadTripoRiderPrepared(Prepared)
+    else Result:=LoadTripoRider(Path);
+  end;
 
   { The editor stores the glb path exactly as picked on ITS machine — often
     an absolute OS path. A bike JSON that TRAVELS (relay guests receiving
@@ -4359,7 +4640,11 @@ begin
     begin
       Path := ResolveGlbFilesystemPath('castle-data:/avatars/' + Path);
       StartupLog('[TripoRider] retrying bundled: ' + Path);
-      Result := LoadTripoRider(Path);
+      if FUseCharacterActors and FCharacterDefinitionCacheEnabled then begin
+        FCharacterProfileKey:=CharacterTopologyKey(CharacterResourceStamp(Path),O);
+        Result:=AttachSharedCharacter(PreparedCharacterDefinitions.Acquire(FCharacterProfileKey),Path);
+      end;
+      if not Result then Result:=LoadTripoRider(Path);
     end;
   end;
   if Result and(FTripoRider<>nil)and(FTripoRider.Garment<>nil)then begin
@@ -4430,6 +4715,7 @@ end;
 
 procedure TBikeInstance.InvalidateGpuRiderSkin;
 begin
+  EnsureEditableCharacter;
   { Disable the GPU plug so inverse(skinMatrix) stops running on a rest
     mesh that ApplyBodyShape is about to rewrite. Do not Free the
     TEffectNode — it stays on appearances until the rider scene dies
@@ -4473,6 +4759,13 @@ end;
 procedure TBikeInstance.ApplyTripoBodyShape;
 begin
   if FTripoRider = nil then Exit;
+  if(FCharacterActor<>nil)and FRiderEvaluator.HasParametricBody then begin
+    FCharacterActor.SetBodyParameters(FBodyParameters);
+    FGpuSkinPrimed:=False;
+    ApplyHelmetTint;AccessCharacter.HelmetPitchXDeg:=FHelmetPitchX;
+    Exit;
+  end;
+  EnsureEditableCharacter;
   { Height / limb lengths only move joint translations. Do NOT Free the GPU
     effect — destroying TEffectNode on a live scene races the renderer (UI
     freeze on the fit-page height click) and the following Build recompiled
@@ -4649,9 +4942,19 @@ begin
 end;
 
 function TBikeInstance.RiderContactsChanging: Boolean;
+var Character:TTripoRiderScene;
 begin
-  Result:=FGroundTurn.Active or FDrift.Frame.Active or FHandAnimating or
-    ((FTripoRider<>nil)and FTripoRider.PoseAnimating);
+  Result:=FGroundTurn.Active or FDrift.Frame.Active or FHandAnimating;
+  if Result then Exit;
+  if FCharacterActor<>nil then begin
+    { Pose/social controllers ask this before visibility selects the hidden
+      animation path. Reading one clock must not restore the shared rig or
+      synchronize a GPU pose. An open scope may contain uncommitted commands;
+      otherwise the actor's numeric simulation is authoritative. }
+    Character:=FCharacterActor.ActiveEvaluation;
+    if Character=nil then Exit(FCharacterActor.Simulation.PoseAnimating);
+  end else Character:=FRiderEvaluator;
+  Result:=(Character<>nil)and Character.PoseAnimating;
 end;
 
 procedure TBikeInstance.SetRiderDynamicsSituation(PowerW,LateralAccel,ExternalLeanDeg:Single;
@@ -4691,13 +4994,13 @@ begin
   Result.Add('corner_demand',FDrift.Frame.Demand);
   Result.Add('drift_holds_crank',FDrift.Frame.HoldCrank);
   Result.Add('on_foot',FOnFoot);
-  if FOnFoot then begin
-    Result.Add('phase',FOnFootPhase);
+  if FOnFoot and (FTripoRider<>nil) then begin
+    Result.Add('phase',GetOnFootPhase);
     Result.Add('seat_load_n',TJSONArray.Create([0,0]));
     A:=TJSONArray.Create;Result.Add('muscles',A);
-    for I:=0 to RD_MUSCLES-1 do A.Add(FOnFootDynamics.Frame.Muscle[I]);
+    for I:=0 to RD_MUSCLES-1 do A.Add(FTripoRider.GaitDynamics.Frame.Muscle[I]);
     A:=TJSONArray.Create;Result.Add('tissue_m',A);
-    for I:=0 to 3 do A.Add(FOnFootDynamics.Frame.Tissue[I]);
+    for I:=0 to 3 do A.Add(FTripoRider.GaitDynamics.Frame.Tissue[I]);
     Exit;
   end;
   Result.Add('steps',Int64(FBodyDynamics.Steps));Result.Add('time',FBodyDynamics.Time);
@@ -4748,13 +5051,15 @@ const Names: array[0..20] of string = ('Pelvis', 'Waist', 'Spine', 'Spine01',
 var I: Integer; V: TVector3; Ok: Boolean; Bones: TJSONObject; Errors,Targets: TJSONArray;
   P: TRiderPose; HF: TJSONArray; H: TJSONObject; J:Integer;
   F,N:TVector3; LF,LN,W:TTripoVec3; Q:TTripoVec4; Prefix:string; Twist:Single;
+  Character:TTripoRiderScene;
 begin
+  Character:=ReadCharacter;
   Result := TJSONObject.Create;
   Result.Add('phase', FPhase); Result.Add('breath_phase', FBreathPhase);
   Result.Add('dynamics',BodyDynamicsDebugJson);
   Result.Add('crank_phase', FRiderCrankPhase);
   Result.Add('breaths_per_minute',RiderBreathsPerMinute(FBreathLoad)); Result.Add('effort', FRiderEffort); Result.Add('cadence', FMotionCadence);
-  if(FTripoRider<>nil)and(FTripoRider.Lod<>nil)then Result.Add('lod',FTripoRider.Lod.DebugJson);
+  if(Character<>nil)and(Character.Lod<>nil)then Result.Add('lod',Character.Lod.DebugJson);
   Result.Add('gpu', FGpuAnim); Result.Add('last_error', FUtrLastError);
   Result.Add('partner_contact',TJSONObject.Create(['wanted',FPartnerContact.Wanted,
     'side',FPartnerContact.Side,'blend',FPartnerContact.Blend,
@@ -4775,7 +5080,7 @@ begin
   Result.Add('bike_lift',FGroundTurn.BikeLift);
   Result.Add('step_lift',TJSONArray.Create([FGroundTurn.FootLift[0],FGroundTurn.FootLift[1]]));
   P := BuildRiderPose('');
-  if (FTripoRider <> nil) and FTripoRider.PoseAnimating then P := FTripoRider.CurrentPose;
+  if (Character <> nil) and Character.PoseAnimating then P := Character.CurrentPose;
   Result.Add('free_feet', TJSONArray.Create([P.LegFreeR, P.LegFreeL]));
   Result.Add('hand_animating',FHandAnimating);
   Result.Add('hand_elapsed',FHandAnimElapsed);
@@ -4783,7 +5088,7 @@ begin
   Targets:=TJSONArray.Create;Result.Add('contact_targets',Targets);
   for I:=0 to 3 do Targets.Add(TJSONArray.Create([
     FFrameContacts[I].X,FFrameContacts[I].Y,FFrameContacts[I].Z]));
-  if FTripoRider = nil then Exit;
+  if Character = nil then Exit;
   Result.Add('bike_lean_deg', FPedalLeanApplied);
   Result.Add('steer_mesh_deg',MeshSteerAngleDeg);
   Result.Add('steer_applied_deg',FSteerAngleApplied);
@@ -4798,12 +5103,12 @@ begin
   for I := 0 to 4 do HF.Add(P.SpineAngles[I]);
   HF := TJSONArray.Create;
   Result.Add('applied_spine_deg', HF);
-  for I := 0 to 4 do HF.Add(FTripoRider.SpineAngle[I]);
+  for I := 0 to 4 do HF.Add(Character.SpineAngle[I]);
   Bones := TJSONObject.Create; Result.Add('joints', Bones);
   for I := 0 to High(Names) do
   begin
     if FGpuAnim and (FGpuSkin <> nil) then Ok := FGpuSkin.ShadowJoint(Names[I], V)
-    else Ok := FTripoRider.PosedJointParent(Names[I], V);
+    else Ok := Character.PosedJointParent(Names[I], V);
     if Ok then Bones.Add(Names[I], TJSONArray.Create([V.X, V.Y, V.Z]));
   end;
   HF:=TJSONArray.Create;Result.Add('hands',HF);
@@ -4811,11 +5116,11 @@ begin
     if FGpuAnim and (FGpuSkin<>nil) then Ok:=FGpuSkin.ShadowHandFrame(I,F,N,Twist)
     else begin
       if I=0 then Prefix:='R_' else Prefix:='L_';
-      Twist:=0;J:=FTripoRider.Rig.JointIndexByName(Prefix+'Hand');Ok:=J>=0;
+      Twist:=0;J:=Character.Rig.JointIndexByName(Prefix+'Hand');Ok:=J>=0;
       if Ok then begin
-        RiderHandAxes(FTripoRider.Rig,I,LF,LN);Q:=FTripoRider.Rig.JointWorldRot(J);
-        W:=QuatRotateV3(Q,LF);F:=FTripoRider.Scene.Transform.MultDirection(Vector3(W.X,W.Y,W.Z)).Normalize;
-        W:=QuatRotateV3(Q,LN);N:=FTripoRider.Scene.Transform.MultDirection(Vector3(W.X,W.Y,W.Z)).Normalize;
+        RiderHandAxes(Character.Rig,I,LF,LN);Q:=Character.Rig.JointWorldRot(J);
+        W:=QuatRotateV3(Q,LF);F:=Character.Scene.Transform.MultDirection(Vector3(W.X,W.Y,W.Z)).Normalize;
+        W:=QuatRotateV3(Q,LN);N:=Character.Scene.Transform.MultDirection(Vector3(W.X,W.Y,W.Z)).Normalize;
       end;
     end;
     H:=TJSONObject.Create;HF.Add(H);
@@ -4836,7 +5141,7 @@ begin
   for I := 0 to 3 do
   begin
     if FGpuAnim and (FGpuSkin <> nil) then Ok := FGpuSkin.ShadowContact(I, V)
-    else Ok := FTripoRider.PosedContactParent(I, V);
+    else Ok := Character.PosedContactParent(I, V);
     if Ok then Errors.Add((V - FFrameContacts[I]).Length) else Errors.Add(-1);
   end;
 end;
@@ -4848,6 +5153,11 @@ begin
   SyncRiderPose(Result, True);
   Result.HandPosR := FTripoHandPosR;
   Result.HandPosL := FTripoHandPosL;
+end;
+
+procedure TBikeInstance.ApplyCatalogRiderPose(const P:TRiderPose;Duration:Single);
+begin
+  ApplyRiderPose(RiderPoseForBicycle(P,Preset),Duration);
 end;
 
 procedure TBikeInstance.ApplyRiderPose(const P: TRiderPose; Duration: Single);
@@ -4954,12 +5264,20 @@ var
   Dt, progHR, progHL, twistDeg, freeR, freeL,JerseyReach: Single;
   FromFrameR,FromFrameL:TRiderGripFrame;
   ContactAttention:TRiderAttentionFrame;
+  HiddenNumeric:Boolean;
 
   procedure AdjustGrip(var Grip:TVector3; Idx,Side:Integer;const Frame:TRiderGripFrame);
   var Tangent:TVector3;
   begin
     if Idx<=0 then Exit;
-    if (BarType=btFlat)or(Idx in [5,6])then
+    if (Idx=6)and IsAeroBikePreset(Preset) then begin
+      { Frame already includes steering and the actual extension inclination. }
+      Grip:=Grip-Frame.Forward*ContactAttention.HandSlide[Side]-
+        Frame.Palm*(0.003*ContactAttention.HandRelease[Side]);
+      Exit;
+    end;
+    if (BarType=btFlat)or((Idx in [5,6])and not
+      ((Idx=6)and IsAeroBikePreset(Preset)))then
       Tangent:=Vector3(0,0,2*Side-1)
     else Tangent:=Vector3(-1,0,0);
     Tangent:=SteerPoint(Tangent)-SteerPoint(TVector3.Zero);
@@ -4981,7 +5299,9 @@ var
     end
     else begin
       Bar:=TDropBarComponent(Component(TDropBarComponent));
-      if (Idx=1)and(Bar<>nil)and not Bar.ShowHoods then
+      if (Bar<>nil)and Bar.AeroBars and(Idx=6)then
+        Result:=RiderAeroGripFrame(Bar.AeroGripAngle,Side)
+      else if (Idx=1)and(Bar<>nil)and not Bar.ShowHoods then
         Result:=RiderGripFrame(2,Side)
       else Result:=RiderGripFrame(Idx,Side);
     end;
@@ -5035,7 +5355,7 @@ var
 
 begin
   try
-  if (FTripoRider = nil) or (not FTripoRider.Loaded) then Exit;
+  if not HasTripoRider then Exit;
   EnsureAnimationAnchors;
   if not FAnimAnchorsHaveBB then Exit;
   BB := FAnimBB; CenterX := FAnimCenterX;
@@ -5120,11 +5440,17 @@ begin
   end;
   FTripoPrevElapsed := ElapsedSec;
   T0u := Timer;   { TEMP-DIAG: pose apply/advance }
-  if FTripoRider.PoseAnimating then FTripoRider.AdvancePose(Dt)
-  else FTripoRider.ApplyPose(BuildRiderPose('current'), 0);
+  HiddenNumeric:=not FVisualDetailRequired and(FCharacterActor<>nil)and
+    not FGroundTurn.Active and not FDrift.Frame.Active;
+  if HiddenNumeric then HiddenNumeric:=FCharacterActor.TryAdvanceHiddenCyclingPose(
+    Dt,BuildRiderPose('current'),LivePose);
+  if not HiddenNumeric then begin
+    if FTripoRider.PoseAnimating then FTripoRider.AdvancePose(Dt)
+    else FTripoRider.ApplyPose(BuildRiderPose('current'), 0);
+    LivePose:=FTripoRider.CurrentPose;
+  end;
   T1u := Timer;
   FDiagPoseApply := FDiagPoseApply * 0.95 + TimerSeconds(T1u, T0u) * 1000 * 0.05;
-  LivePose   := FTripoRider.CurrentPose;
   if FDrift.Frame.Blend>0 then begin
     DriftPose:=BuiltinRiderPose(DriftRiderPoseIndex);
     { Hands blend separately below, with their orientation, rather than
@@ -5180,7 +5506,7 @@ begin
   FPartnerContact.Blend:=SmoothUnit((FPartnerContact.Phase-0.20)/0.80);
   ContactAttention:=FAttention;
   JerseyReach:=0;
-  if(FTripoRider.Garment<>nil)and not(FGroundTurn.Active or FDrift.Frame.Active or
+  if not HiddenNumeric and(FTripoRider.Garment<>nil)and not(FGroundTurn.Active or FDrift.Frame.Active or
     PartnerContactActive or FHandAnimating)and(LivePose.Motion.Standing<0.1)and
     (FTripoHandPosR>0)and(FTripoHandPosL>0)then JerseyReach:=FTripoRider.Garment.AdjustReach;
   if FDrift.Frame.Active then ContactAttention:=Default(TRiderAttentionFrame);
@@ -5317,7 +5643,7 @@ begin
   end;
   Sway := Motion.Z; Bob := Motion.Y;
   LiveOffset.X := LiveOffset.X + Motion.X;
-  LivePose:=FTripoRider.MotionPose(LivePose,Motion);
+  if not HiddenNumeric then LivePose:=FTripoRider.MotionPose(LivePose,Motion);
   if PartnerContactActive then begin
     { Shift the thorax towards the companion before extending the arm.
       The pelvis stays on the saddle; both feet and the other hand retain IK. }
@@ -5329,7 +5655,8 @@ begin
   if not FBodyDynamicsEnabled then
     for i:=0 to 1 do LivePose.ScapulaProtraction[i]:=
       LivePose.ScapulaProtraction[i]+ContactAttention.Shoulder[i];
-  PelvicPitch:=FTripoRider.SplitHipHinge(LivePose);
+  PelvicPitch:=0;
+  if not HiddenNumeric then PelvicPitch:=FTripoRider.SplitHipHinge(LivePose);
   FPedalLeanDeg := Motion.BikeLean;
   FPedalSteerDeg := Motion.BikeSteer;
   if BikeDebugDisableSteer then
@@ -5514,6 +5841,12 @@ begin
     if FTripoShowRider then FVisSwitch.WhichChoice := 0
     else FVisSwitch.WhichChoice := -1;
 
+  if FUseCharacterActors then begin
+    FBikeScene.Translation:=Vector3(0,FGroundTurn.BikeLift,0);
+    if FCharacterActor<>nil then FCharacterActor.Visible:=FTripoShowRider
+    else FTripoRider.Scene.Visible:=FTripoShowRider;
+  end;
+
   { the rider's posture (lean / spine / flares / pronation / shoulders) is driven by
     its own pose animation now; the bike only reads back offset/stance/ankle below. }
 
@@ -5573,15 +5906,8 @@ begin
     пока не обновляются — вернутся в этапе 4 вместе с байком в шейдере. ── }
   if FGpuAnim then
   begin
-    if FGpuSkin = nil then
-    begin
-      FGpuSkin := TGpuRiderSkin.Create(FTripoRider);
-      if not FGpuSkin.Build(nil) then
-      begin
-        StartupLog('[gpu-skin] build failed — райдер останется в bind-позе');
-        FreeAndNil(FGpuSkin);
-      end;
-    end;
+    PrepareCharacterPoseDriver;
+    if (FGpuSkin<>nil) and FGpuSkin.UsesPreparedPose then FGpuSkin.SetNativePose(False);
     T0u := Timer;   { TEMP-DIAG: GPU uniform sends (skin + spin) }
     if FGpuSkin <> nil then
     begin
@@ -5803,6 +6129,12 @@ begin
   Result := FShadowMapLight <> nil;
 end;
 
+function TBikeInstance.CapsuleShadowSceneForPreparation: TCastleScene;
+begin
+  EnsureShadowQuad;
+  Result := FShadowScene;
+end;
+
 procedure TBikeInstance.SetShadowStrength(const V: Single);
 begin
   FShadowStrength := EnsureRange(V, 0.0, 1.0);
@@ -6013,7 +6345,9 @@ end;
 
 procedure TBikeInstance.SetShadowSunDir(const V: TVector3);
 begin
+  if FShadowSunUseWorld then ConfigureBikeLighting(False);
   FShadowSunUseWorld := False;   { explicit LOCAL direction (editor mode) }
+  if FCharacterActor<>nil then FCharacterActor.SetWorldSunDirection(TVector3.Zero);
   FShadowSunDir := V;
   { must point downward; a horizontal/upward sun would project to infinity }
   if FShadowSunDir.Y > -0.1 then FShadowSunDir.Y := -0.1;
@@ -6036,12 +6370,44 @@ end;
 procedure TBikeInstance.SetShadowSunWorldDir(const V: TVector3);
 begin
   if V.Length < 1e-6 then Exit;
+  if not FShadowSunUseWorld then ConfigureBikeLighting(True);
   FShadowSunWorld := V.Normalize;
   FShadowSunUseWorld := True;
   { the local skew direction will rotate as the bike turns — re-size the
     quad with symmetric margins (see UpdateShadowQuadSize) }
   UpdateShadowQuadSize;
   ApplyWorldSunToShadow;   { immediate, if the group is already in a viewport }
+end;
+
+procedure TBikeInstance.ConfigureBikeLighting(WorldSun:Boolean);
+begin
+  if FBikeScene=nil then Exit;
+  { Legacy editors may mount the bicycle under the rider's scene. Its
+    solar key already lights both; changing global reception there would
+    also alter skin lighting. Do not stack a second key on that graph. }
+  if WorldSun and (not FUseCharacterActors)and(FTripoRider<>nil)and
+     (FBikeScene=FTripoRider.Scene) then begin
+    if FBikeKey<>nil then FBikeKey.Intensity:=0;
+    if FBikeFill<>nil then FBikeFill.Intensity:=0;
+    if FBikeRim<>nil then FBikeRim.Intensity:=0;
+    Exit;
+  end;
+  { The bicycle has one solar key. Do not add the tile suns or copies of
+    the rider's portrait lights on top: those clip chrome to flat white. }
+  FBikeScene.RenderOptions.ReceiveGlobalLights:=not WorldSun;
+  if WorldSun then begin
+    FreeAndNil(FCharacterLights);
+    if FBikeKey<>nil then begin FBikeKey.Intensity:=1.10;FBikeKey.AmbientIntensity:=0.15 end;
+    if FBikeFill<>nil then FBikeFill.Intensity:=0.15;
+    if FBikeRim<>nil then FBikeRim.Intensity:=0;
+  end else begin
+    if FBikeKey<>nil then begin
+      FBikeKey.Intensity:=1;FBikeKey.AmbientIntensity:=0.3;
+      FBikeKey.Direction:=Vector3(-0.4,-0.7,-0.5);
+    end;
+    if FBikeFill<>nil then FBikeFill.Intensity:=0.55;
+    if FBikeRim<>nil then FBikeRim.Intensity:=0.4;
+  end;
 end;
 
 procedure TBikeInstance.UpdateShadowMapProjection;
@@ -6128,7 +6494,16 @@ begin
   if not FShadowSunUseWorld then Exit;
   { Lighting must follow heading even with rider shadows or animation off.
     The rider scene has its own mounting transform, distinct from FGroup. }
-  if FTripoRider <> nil then FTripoRider.SetWorldSunDirection(FShadowSunWorld);
+  if FOnFoot and(FCharacterActor<>nil)then
+    FCharacterActor.SetWorldSunDirection(FShadowSunWorld)
+  else if FTripoRider <> nil then FTripoRider.SetWorldSunDirection(FShadowSunWorld);
+  if (FBikeKey<>nil)and(FBikeKey.Intensity>0)and FBikeScene.HasWorldTransform then begin
+    L:=FBikeScene.WorldInverseTransform.MultDirection(FShadowSunWorld);
+    if L.Length>1e-6 then begin
+      L:=L.Normalize;
+      if (L-FBikeKey.Direction).Length>1e-4 then FBikeKey.Direction:=L;
+    end;
+  end;
   if (FShadowScene = nil) and (FShadowMapLight = nil) then Exit;
   if not FGroup.HasWorldTransform then Exit;   { not attached to a viewport yet }
 
@@ -6249,9 +6624,11 @@ end;
 { ── MCP-обёртки света райдера (published-свойства) ── }
 
 function TBikeInstance.GetMcpRiderEnv: Single;
+var Character:TTripoRiderScene;
 begin
-  if FTripoRider <> nil then
-    Result := FTripoRider.RiderEnvIntensity
+  Character:=ReadCharacter;
+  if Character <> nil then
+    Result := Character.RiderEnvIntensity
   else
     Result := 0.0;
 end;
@@ -6263,9 +6640,11 @@ begin
 end;
 
 function TBikeInstance.GetMcpRiderKey: Single;
+var Character:TTripoRiderScene;
 begin
-  if FTripoRider <> nil then
-    Result := FTripoRider.RiderKeyIntensity
+  Character:=ReadCharacter;
+  if Character <> nil then
+    Result := Character.RiderKeyIntensity
   else
     Result := 0.0;
 end;
@@ -6277,9 +6656,11 @@ begin
 end;
 
 function TBikeInstance.GetMcpRiderFill: Single;
+var Character:TTripoRiderScene;
 begin
-  if FTripoRider <> nil then
-    Result := FTripoRider.RiderFillIntensity
+  Character:=ReadCharacter;
+  if Character <> nil then
+    Result := Character.RiderFillIntensity
   else
     Result := 0.0;
 end;
@@ -6291,9 +6672,11 @@ begin
 end;
 
 function TBikeInstance.GetMcpRiderLightDiag: String;
+var Character:TTripoRiderScene;
 begin
-  if FTripoRider <> nil then
-    Result := FTripoRider.LightDiag
+  Character:=ReadCharacter;
+  if Character <> nil then
+    Result := Character.LightDiag
   else
     Result := 'rider=nil';
 end;
@@ -6502,6 +6885,7 @@ begin
   Src := Src + '}' + LineEnding;
   PartF.Contents := Src;
   Effect.FdParts.Add(PartF);
+  ShareEffectProgram(Effect);
   if BikeShadowCatcherBlend then App.SetEffects([Effect]);
   FShadowCatchApp := App;   { диаг: доступ к текстуре catcher'а }
   { Явный приём карты от нашего солнца (помимо lights-on-everything). }
@@ -6773,8 +7157,10 @@ begin
   Effect.FdParts.Add(PartF);
 
   Shape := TShapeNode.Create;
+  Shape.X3DName := 'CapsuleContactShadow';
   Shape.Geometry := IFS;
   Shape.Appearance := App;
+  ShareEffectProgram(Effect);
   App.SetEffects([Effect]);
 
   Root := TX3DRootNode.Create;
@@ -7102,22 +7488,30 @@ end;
 
 function TBikeInstance.RiderClothingSkin(const Name:string;out M:TMatrix4):Boolean;
 var J,C,R:Integer;
+  Character:TTripoRiderScene;
 begin
+  Character:=nil;
+  if FCharacterActor<>nil then Character:=FCharacterActor.ActiveEvaluation;
+  if Character=nil then Character:=ReadCharacter;
   Result:=False;M:=TMatrix4.Identity;
-  if(FTripoRider=nil)or(FTripoRider.Rig=nil)then Exit;
+  if(Character=nil)or(Character.Rig=nil)then Exit;
   if FGpuAnim and(FGpuSkin<>nil)and FGpuSkin.Ready then
     Exit(FGpuSkin.SpineSkin(Name,M));
-  J:=FTripoRider.Rig.JointIndexByName(Name);if J<0 then Exit;
-  for C:=0 to 3 do for R:=0 to 3 do M.Data[C,R]:=FTripoRider.Rig.SkinMatrix[J][C*4+R];
+  J:=Character.Rig.JointIndexByName(Name);if J<0 then Exit;
+  for C:=0 to 3 do for R:=0 to 3 do M.Data[C,R]:=Character.Rig.SkinMatrix[J][C*4+R];
   Result:=True;
 end;
 
 function TBikeInstance.RiderJointPos(const Nm: string; out P: TVector3): Boolean;
+var Character:TTripoRiderScene;
 begin
-  if not FTripoShowRider or (FTripoRider=nil) then begin P:=TVector3.Zero;Exit(False) end;
+  Character:=nil;
+  if FCharacterActor<>nil then Character:=FCharacterActor.ActiveEvaluation;
+  if Character=nil then Character:=ReadCharacter;
+  if not FTripoShowRider or (Character=nil) then begin P:=TVector3.Zero;Exit(False) end;
   if FGpuAnim and (FGpuSkin<>nil) and FGpuSkin.Ready then
     Result:=FGpuSkin.ShadowJoint(Nm,P)
-  else Result:=FTripoRider.PosedJointParent(Nm,P);
+  else Result:=Character.PosedJointParent(Nm,P);
 end;
 
 function TBikeInstance.BikeAnchor(const Nm:string;out P:TVector3):Boolean;
@@ -7172,7 +7566,7 @@ begin
   Lo:=LowPostMm;Hi:=400;
   KneeFlexDeg:=EnsureRange(KneeFlexDeg,20,45);
   try
-    ApplyRiderPose(BuiltinRiderPose(0),0);
+    ApplyCatalogRiderPose(BuiltinRiderPose(0),0);
     FBodyDynamicsEnabled:=False;
     FPhaseSynced:=True;FPhaseStarted:=True;
     FPedalRate:=85/60;FMotionCadence:=85;
@@ -7233,8 +7627,9 @@ var
   Fork:TForkComponent;Frame:TFrameComponent;Saved:TBikePlaybackState;
   SavedBones:array of TBikeBone;
   H,S,E,W,U,V,Shift,PostAxis,StemAxis:TVector3;
-  I,J,Side,StemMm,SpacerMm,MaxStem:Integer;
+  I,J,Side,StemMm,SpacerMm,MinStem,MaxStem:Integer;
   OldStem,OldSpacers,BestStem,BestSpacers,Score,Flex,Shoulder,Lengths:Single;
+  TargetFlex,TargetShoulder,PreferredStem:Single;
   P:TRiderPose;
   SavedVisualDetail:Boolean;
 
@@ -7265,9 +7660,20 @@ begin
   SavedVisualDetail:=FVisualDetailRequired;
   FVisualDetailRequired:=True;
   try
-  MaxStem:=140;if BarType=btFlat then MaxStem:=110;
+  MinStem:=60;MaxStem:=140;PreferredStem:=90;
+  TargetFlex:=40;TargetShoulder:=80;
+  if IsMountainBikePreset(Preset)then begin
+    MinStem:=35;MaxStem:=80;PreferredStem:=45;
+    TargetFlex:=30;TargetShoulder:=70;
+  end else if SameText(Preset,'city')then begin
+    MinStem:=40;MaxStem:=110;PreferredStem:=70;
+    TargetFlex:=25;TargetShoulder:=50;
+  end else if IsAeroBikePreset(Preset)then begin
+    MinStem:=50;MaxStem:=110;PreferredStem:=80;
+  end else if SameText(Preset,'gravel')then MaxStem:=120
+  else if SameText(Preset,'road-antique')or SameText(Preset,'fixed')then MaxStem:=130;
   try
-    P:=BuiltinRiderPose(0);ApplyRiderPose(P,0);
+    P:=BuiltinRiderPose(0);ApplyCatalogRiderPose(P,0);
     FBodyDynamicsEnabled:=False;FPhaseSynced:=True;FPhaseStarted:=True;
     FPedalRate:=85/60;FMotionCadence:=85;FPhase:=0.125;
     FBreathPhase:=0;FBreathLoad:=0.7;
@@ -7278,8 +7684,8 @@ begin
       No meshes, GLBs, LODs or body parameters are rebuilt in this loop. }
     for I:=0 to 10 do begin
       SpacerMm:=I*5;
-      for J:=0 to (MaxStem-60)div 5 do begin
-        StemMm:=60+J*5;MoveGrips;UpdateTripoRider(FAnimElapsed);
+      for J:=0 to (MaxStem-MinStem)div 5 do begin
+        StemMm:=MinStem+J*5;MoveGrips;UpdateTripoRider(FAnimElapsed);
         Score:=0;
         if FUtrLastError<>'' then Exit;
         for Side:=0 to 1 do begin
@@ -7293,9 +7699,9 @@ begin
           U:=H-S;V:=E-S;Lengths:=U.Length*V.Length;
           if Lengths<0.001 then Exit;
           Shoulder:=RadToDeg(ArcCos(EnsureRange(TVector3.DotProduct(U,V)/Lengths,-1.0,1.0)));
-          Score:=Score+Sqr((Flex-40)/15)+0.35*Sqr((Shoulder-80)/25);
+          Score:=Score+Sqr((Flex-TargetFlex)/15)+0.35*Sqr((Shoulder-TargetShoulder)/25);
         end;
-        Score:=Score+0.08*Sqr((StemMm-90)/40)+0.08*Sqr((SpacerMm-25)/25);
+        Score:=Score+0.08*Sqr((StemMm-PreferredStem)/40)+0.08*Sqr((SpacerMm-25)/25);
         if Score<FitScore then begin
           FitScore:=Score;BestStem:=StemMm;BestSpacers:=SpacerMm;
         end;
@@ -7645,7 +8051,7 @@ class function TBikeInstance.PrepareBuildComps(const APreset: string): TBikeComp
 begin
   { Preset name picks the base component list. Bar type is implicit in that
     choice (MTB → flat bar, everything else → drop bar). }
-  if SameText(APreset, 'mtb') then
+  if IsFlatBikePreset(APreset) then
     Result := MTBComponents
   else if SameText(APreset, 'gravel') then
     Result := GravelBikeComponents

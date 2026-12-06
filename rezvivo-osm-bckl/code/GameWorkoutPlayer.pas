@@ -14,6 +14,7 @@ type
     FInitialReference,FStageStartElapsed:Double;
     FRevision:QWord;
     FJournalLap:Integer;
+    FTimelineOwnsJournal:Boolean;
     FWaitForPedal,FRequireSignal,FSignalLost:Boolean;
     FAutoPaused,FWasPedaling,FResumeOnPedal,FPedalTracking:Boolean;
     FNoPedalingTime:Double;
@@ -39,6 +40,7 @@ type
     procedure Start(Plan:TWorkoutFile;ReferenceWatts:Double;WaitForPedal,RequireSignal:Boolean);
     procedure Stop;
     procedure Step(Seconds:Double;WorldReady,Pedaling,SignalFresh:Boolean);
+    procedure StepMeasured(Seconds:Double;Pedaling,SignalFresh:Boolean);
     procedure Pause;
     procedure Resume;
     procedure Skip;
@@ -94,7 +96,7 @@ end;
 procedure TWorkoutPlayer.JournalState;
 begin
   {$ifndef WASI}
-  if FPlan<>nil then SensorLogForRider(FRiderIndex).SetSessionState(FState=wsRunning,FJournalLap,
+  if (FPlan<>nil) and not FTimelineOwnsJournal then SensorLogForRider(FRiderIndex).SetSessionState(FState=wsRunning,FJournalLap,
     EnsureRange(Round(TargetWatts),0,65535));
   {$endif}
   NotifyStateChanged;
@@ -316,6 +318,13 @@ begin
     end;
   end;
   JournalState;
+end;
+
+procedure TWorkoutPlayer.StepMeasured(Seconds:Double;Pedaling,SignalFresh:Boolean);
+begin
+  FTimelineOwnsJournal:=True;
+  try Step(Seconds,True,Pedaling,SignalFresh)
+  finally FTimelineOwnsJournal:=False end;
 end;
 
 procedure TWorkoutPlayer.Pause;

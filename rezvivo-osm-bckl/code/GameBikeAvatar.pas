@@ -54,7 +54,7 @@ function LoadBikeInstanceFromJSONString(const AJsonText: string;
 procedure AttachTripoRiderFromJSON(Inst: TBikeInstance; const AJsonText: string;
   Prepared: TTripoGlbPrepared = nil);
 
-{ Selected bike URL: Insights provides geometry overrides for the base bike.
+{ Stable ID of the selected built-in REZVIVO family.
   Rider postures are defined independently in RiderPoseCatalog. }
 function ResolveActiveBikeJsonUrl(RiderIndex:Integer=0): string;
 
@@ -68,12 +68,13 @@ function BikeJsonUrlToFilename(const AUrl: string): string;
 { Подмена/добавление tripoRider.path в тексте bike JSON (для превью Байкфита). }
 function InjectRiderPath(const AJsonText, ARiderGlb: string; UseProfile:Boolean=True;RiderIndex:Integer=0): string;
 
-{ Загрузка с учётом Байкфита: bike JSON + подмена tripoRider.path на
+{ Загрузка с учётом Байкфита: собственная геометрия + подмена tripoRider.path на
   SelectedRiderGlb (если задан). }
 function LoadActiveBikeInstance(AOwner: TComponent;
   LOD3Dist: Single = 15.0;
   LOD2Dist: Single = 40.0;
-  LOD1Dist: Single = 80.0; RiderIndex:Integer=0): TBikeInstance;
+  LOD1Dist: Single = 80.0; RiderIndex:Integer=0;
+  SharePrepared:Boolean=False; OnFoot:Boolean=False): TBikeInstance;
 
 { Рост/inseam в см относительно rest-меша, bulk/belly — доли (0 = как в модели). }
 procedure ApplyRiderShapeAdjustments(Inst: TBikeInstance;
@@ -96,10 +97,10 @@ procedure ReorientBikeRoot(Root: TX3DRootNode);
 implementation
 
 
-uses GameNeuralRiders, GameRiderGarment, RiderGarmentState, GameRiderWardrobe, RiderBodyParameters, RiderHair, RiderHeadAppearance, GameUserData,
+uses CastleShaderPreparation, CharacterArchetypes, CharacterResourceIdentity, GameNeuralRiders, GameRiderGarment, RiderGarmentState, GameRiderWardrobe, RiderBodyParameters, RiderHair, RiderHeadAppearance, GameUserData,
   SysUtils, Math, fpjson, jsonparser, CastleURIUtils, CastleVectors, CastleBoxes,
-  CastleFilesUtils, BikeJSON, BikeParametric_Animation, BikeGeometryLib,
-  DebugLog, AppSettings, GameBikeAutoFit;
+  CastleFilesUtils, BikeFamilies, BikePaintSchemes, BikeJSON, BikeParametric_Animation, BikeParametric_Wheel, BikeGeometryLib,
+  DebugLog, AppSettings, GameBikeAutoFit, GameBikeReflections;
 
 { Remove environment nodes that belong to the standalone viewer
   (Background, NavigationInfo, Viewpoint, DirectionalLight) but keep
@@ -108,18 +109,24 @@ procedure StripEnvironmentNodes(Root: TX3DRootNode);
 var
   I: Integer;
   Child: TX3DNode;
+  Removed: Boolean;
 begin
-  I := 0;
+  I := 0; Removed := False;
   while I < Root.FdChildren.Count do
   begin
     Child := Root.FdChildren[I];
     if (Child is TBackgroundNode) or
        (Child is TNavigationInfoNode) or
        (Child is TViewpointNode) then
-      Root.FdChildren.Delete(I)
-    else
+    begin
+      Root.FdChildren.Delete(I); Removed := True;
+    end else
       Inc(I);
   end;
+  { This root may already belong to the bicycle scene. Delete alone frees
+    the nodes without invalidating CGE's bindable stacks. The old remount
+    happened to rebuild those stacks; independent bicycle scenes do not. }
+  if Removed then Root.FdChildren.Changed;
 end;
 
 { Rotate BikeRoot 180 deg so the bike faces -X.
@@ -310,6 +317,7 @@ var
   Preset: string;
   Colors: TBikeColors;
   D: TJSONData;
+  Family: TBikeFamily;
 begin
   { Лёгкий разбор заголовка вместо мастер-билдера: LoadBikeFromJSON
     конструировал полный набор компонентов только как носителя параметров
@@ -341,7 +349,16 @@ begin
       D := AJson.FindPath('tripoRider.body');
       if not (D is TJSONObject) then
         raise Exception.Create('Automatic bike fit requires rider body parameters');
-      AutoFitRoadBike(Result, ReadRiderBody(TJSONObject(D), DefaultRiderBody));
+      if not BikeFamilyFromId(Preset,Family)then
+        BikeFamilyFromId(NormalizeBikeId(Preset),Family);
+      AutoFitFamilyBike(Result,ReadRiderBody(TJSONObject(D),DefaultRiderBody),Family);
+      D:=AJson.FindPath('components.Wheels');
+      if D is TJSONObject then begin
+        if TJSONObject(D).Find('FrontRimHeight')<>nil then
+          TWheelComponent(Result.Component(TWheelComponent)).FrontRimHeight:=TJSONObject(D).Get('FrontRimHeight',50.0);
+        if TJSONObject(D).Find('RearRimHeight')<>nil then
+          TWheelComponent(Result.Component(TWheelComponent)).RearRimHeight:=TJSONObject(D).Get('RearRimHeight',50.0);
+      end;
     end;
     { Runtime-only flags — дефолты TBikeBuilder.InitDefaults, которые
       раньше копировались с мастер-билдера. }
@@ -404,6 +421,7 @@ begin
       Data.Free;
     end;
   except
+    on E: EShaderPreparationRequired do raise;
     on E: Exception do
       Logger.Info('[BikeAvatar] tripoRider JSON parse failed: ' + E.Message);
   end;
@@ -474,28 +492,10 @@ begin
 end;
 
 function ResolveActiveBikeJsonUrl(RiderIndex:Integer): string;
-var
-  S: string;
-  Fn: string;
 begin
-  S := '';
-  if RiderSettings(RiderIndex) <> nil then
-    S := Trim(RiderSettings(RiderIndex).SelectedBikeJson);
-  if S <> '' then
-  begin
-    if Pos('://', S) > 0 then
-      Result := S
-    else
-    begin
-      Fn := S;
-      if FileExists(Fn) then
-        Result := FilenameToURISafe(Fn)
-      else
-        Result := S; { assume already usable path/URL }
-    end;
-    Exit;
-  end;
-  Result := 'castle-data:/bike_road.json';
+  if RiderSettings(RiderIndex)<>nil then
+    Result:=NormalizeBikeId(RiderSettings(RiderIndex).SelectedBikeJson)
+  else Result:=BikeFamilyId(bfRoad);
 end;
 
 function ResolveActiveBikeBuildUrl(RiderIndex:Integer): string;
@@ -505,7 +505,7 @@ begin
   S := ResolveActiveBikeJsonUrl(RiderIndex);
   { Same redirect LoadActiveBikeInstance / BikeFit (BaseBikeUrl) already
     use: Insights contains geometry overrides for the base build. }
-  if IsBikeInsightsPath(S) then
+  if IsCatalogBikeId(S) then
     Result := 'castle-data:/bike_road.json'
   else
     Result := S;
@@ -566,9 +566,10 @@ begin
 end;
 
 function LoadActiveBikeInstance(AOwner: TComponent;
-  LOD3Dist: Single; LOD2Dist: Single; LOD1Dist: Single; RiderIndex:Integer): TBikeInstance;
+  LOD3Dist: Single; LOD2Dist: Single; LOD1Dist: Single; RiderIndex:Integer;
+  SharePrepared:Boolean;OnFoot:Boolean): TBikeInstance;
 var
-  Url, Fn, JsonText, Rider, Size: string;
+  Url, Fn, JsonText, Rider, Size, ProfileConfig: string;
   SL, Sizes: TStringList;
   Insights, Fitted: Boolean;
   Geometries: TBikeGeometryList;
@@ -582,11 +583,11 @@ begin
       post/stem lengths to a different catalogue frame. }
     SL:=TStringList.Create;
     try
-      ScanInsightsCatalog(SL,nil);
+      ScanBikeCatalog(SL,nil);
       if SL.Count>0 then RiderSettings(RiderIndex).SelectedBikeJson:=SL[0];
     finally SL.Free end;
   end;
-  Insights := IsBikeInsightsPath(ResolveActiveBikeJsonUrl(RiderIndex));
+  Insights := IsCatalogBikeId(ResolveActiveBikeJsonUrl(RiderIndex));
   Url := ResolveActiveBikeBuildUrl(RiderIndex);
   Logger.Info('[BikeAvatar] LoadActiveBikeInstance url=' + Url +
     ' insights=' + BoolToStr(Insights, True));
@@ -621,10 +622,8 @@ begin
     LOD3Dist, LOD2Dist, LOD1Dist, False);
   if Insights and (RiderSettings(RiderIndex) <> nil) and (Result <> nil) then
   begin
-    Fn := URIToFilenameSafe(RiderSettings(RiderIndex).SelectedBikeJson);
-    if (Fn = '') or (not FileExists(Fn)) then
-      Fn := RiderSettings(RiderIndex).SelectedBikeJson;
-    if ApplyInsightsFileToBikeInstance(Result, Fn, Size) then
+    Fn := ResolveActiveBikeJsonUrl(RiderIndex);
+    if ApplyBikeModel(Result, Fn, Size) then
       Logger.Info('[BikeAvatar] applied insights ' + ExtractFileName(Fn) +
         ' size=' + Size)
     else
@@ -636,11 +635,26 @@ begin
       RiderSettings(RiderIndex).FitHeadsetSpacer, RiderSettings(RiderIndex).FitStemLength);
   if Result <> nil then
     Result.ClothDyePresetMode := cdmShader;
+  if(Result<>nil)and SharePrepared then begin
+    Result.UseCharacterActors:=True;
+    { Authored legacy bodies retain their separate fit identity. Parametric
+      bodies derive a common topology key in LoadTripoRiderFromSection. }
+    if SameText(ExtractFileName(Rider),'MEN.glb')or SameText(ExtractFileName(Rider),'FEM.glb')then begin
+      ProfileConfig:=JsonText;
+      if RiderSettings(RiderIndex)<>nil then
+        ProfileConfig:=ProfileConfig+Format(':fit:%s:%g:%g:%g:%g',[
+          BoolToStr(RiderSettings(RiderIndex).FitParamsValid,True),
+          RiderSettings(RiderIndex).FitHeightCm,RiderSettings(RiderIndex).FitInseamCm,
+          RiderSettings(RiderIndex).FitBulk,RiderSettings(RiderIndex).FitBelly]);
+      Result.CharacterProfileKey:=CharacterArchetypeKey(CharacterResourceStamp(Rider),ProfileConfig);
+    end;
+  end;
   ApplyBikeFitColorsToInstance(Result,RiderIndex);
   AttachTripoRiderFromJSON(Result, JsonText);
   if Result<>nil then Result.BodyParameters:=AvatarBodyParameters(RiderIndex);
   if (RiderSettings(RiderIndex) <> nil) and RiderSettings(RiderIndex).FitParamsValid and (Result <> nil) then
   begin
+    if Result.CharacterActor=nil then
     ApplyRiderShapeAdjustments(Result,
       RiderSettings(RiderIndex).FitHeightCm, RiderSettings(RiderIndex).FitInseamCm,
       RiderSettings(RiderIndex).FitBulk, RiderSettings(RiderIndex).FitBelly,RiderIndex);
@@ -655,8 +669,8 @@ begin
     if Insights then begin
       Geometries:=nil;Sizes:=TStringList.Create;
       try
-        if ExtractBikeInsights(RiderSettings(RiderIndex).SelectedBikeJson,Info,Geometries)then begin
-          CollectInsightSizes(Geometries,Sizes);
+        if LoadBikeModel(ResolveActiveBikeJsonUrl(RiderIndex),Info,Geometries)then begin
+          CollectBikeSizes(Geometries,Sizes);
           Fitted:=FitCatalogBike(Result,Geometries,Sizes,Info,Result.BodyParameters,Fit);
           if Fitted then Size:=Sizes[Fit.SizeIndex];
         end;
@@ -678,6 +692,11 @@ begin
   { Шлем — live tint: райдер уже в сцене. Повторный вызов только
     применяет шлем; glb больше не грузится. }
   ApplyBikeFitColorsToInstance(Result,RiderIndex);
+  if(Result<>nil)and SharePrepared then begin
+    Result.PrepareCharacterPoseDriver;
+    Result.SetOnFoot(OnFoot);
+    Result.PublishCharacterDefinition;Result.CommitCharacter;
+  end;
 end;
 
 procedure ApplyFitKneeAnkle(Inst: TBikeInstance; KneeFlare, AnkleFlex: Single);
@@ -706,6 +725,7 @@ var
   C: TVector3;
   AnyCloth, HelmetOn: Boolean;
   HelmetC: TVector3;
+  Paint:TBikeColors;PatternText,SchemeId:String;
 begin
   if (Inst = nil) or (RiderSettings(RiderIndex) = nil) then Exit;
   if Inst.TripoRider<>nil then begin
@@ -731,10 +751,19 @@ begin
         Inst.StageRiderClothColor(S, C);
         AnyCloth := True;
       end;
-    if (SL.Count > 7) and VecOf(SL[7], C) then
-      Inst.SetFrameColorLive(C);
+    Paint:=Inst.LastBuildColors;
+    if (SL.Count > 7) and VecOf(SL[7], C) then Paint.Frame:=C;
     if (SL.Count > 8) and VecOf(SL[8], C) then
       Inst.SetRimColorLive(C);
+    if (SL.Count > 10) then begin
+      Paint.FrameAccentOn:=VecOf(SL[10],C);
+      if Paint.FrameAccentOn then Paint.FrameAccent:=C;
+    end;
+    PatternText:='';SchemeId:='';
+    if SL.Count>11 then SchemeId:=SL[11];
+    if SL.Count>12 then PatternText:=SL[12];
+    Paint.FramePaintPattern:=BikePaintPatternFromSettings(PatternText,SchemeId);
+    Inst.SetPaintDesignLive(Paint.Frame,Paint.FrameAccent,Paint.FrameAccentOn,Paint.FramePaintPattern);
     { шлем — tint материалов, живой; нужен уже смонтированный райдер }
     if (SL.Count > 9) and VecOf(SL[9], C) then
       HelmetC := C

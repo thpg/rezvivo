@@ -17,7 +17,7 @@ uses
   Math,
   Generics.Collections,
   CastleVectors, Osm3dShadowReceiver,
-  Osm3dGeoMath,
+  Osm3dGeoMath, Osm3dGenerationProgress,
   Osm3dGeoTileGrid,
   Osm3dGeoTileCache,
   Osm3dTileX3D,
@@ -119,13 +119,23 @@ type
       Model:  TTileModel;
     end;
   private type
+    { The current and forecast camera use one metric/radius policy. Forecast
+      queries only inspect it: they must not advance streaming or relax a
+      memory-pressure clamp. NearRT/ForwardRT retain the unclamped request
+      for Pump's existing diagnostic. }
+    TCameraKeyhole = record
+      EdgeM, CamE, CamN, UploadM, NearM, ForwardM: Double;
+      NearRT, ForwardRT, ScanH, MinTX, MaxTX, MinTY, MaxTY: Integer;
+    end;
+
     TTileStreamState = (
       tssUnknown,        { not yet scheduled }
       tssQueuedIO,       { scheduled for a disk load (pending or in flight) }
       tssWaitingBlock,   { its block is scheduled for generation }
       tssReadyInRAM,     { model loaded/generated, not yet in CGE }
       tssUploaded,       { handed to the host and mounted in CGE }
-      tssFailed);        { load/generation failed }
+      tssFailed,         { load/generation failed }
+      tssMounting);       { a host job owns this model until adoption }
 
     TBlockGenState = (
       bgsIdle,           { never scheduled }
@@ -282,6 +292,8 @@ type
 
     { scheduling helpers — main thread }
     procedure EnqueueIO(ASlot: TTileSlot);
+    procedure QueueReadyTileUpload(ASlot: TTileSlot);
+    function CameraKeyhole(const ACamera: TLatLon): TCameraKeyhole;
     procedure ScheduleBlockFor(const AId: TGeoTileId; ASlot: TTileSlot;
                                APriority: Double);
     { Как ScheduleBlockFor, но БЕЗ tile-slot: ставит только блок в очередь
@@ -358,6 +370,10 @@ type
     { Recompute the wanted set, schedule work, drain finished work.
       ACamera is the camera position; ADeltaSeconds the frame time. }
     procedure Pump(const ACamera: TLatLon; ADeltaSeconds: Single);
+    { Main thread, read only. Exactly the detail tiles the normal keyhole
+      would permit to upload at this camera, including radius/clamp, scan
+      limit and route filter. Does not request extra neighbours. }
+    function CameraUploadTiles(const ACamera: TLatLon): TGeoTileIdArray;
 
     { Pop one tile ready to be mounted into CGE. AModel is borrowed —
       the host builds the scene from it, then MUST call MarkUploaded,
@@ -369,6 +385,7 @@ type
     { Как MarkUploaded, но НЕ освобождает модель — передаёт владение вызывающему
       (фон-ассемблер: модель живёт в job до монтажа). }
     procedure ReleaseUploadOwnership(const ATileId: TGeoTileId);
+    procedure RetryUpload(const ATileId: TGeoTileId; var AModel: TTileModel);
     { Поставить смонтированную модель на фон-сохранение (владение уходит сюда). }
     procedure EnqueueSave(const ATileId: TGeoTileId; AModel: TTileModel);
     { Прогресс: ВОРКЕР сообщает фазу блока (потокобезопасно). }
@@ -1200,6 +1217,7 @@ begin
   try
     if FBlockPhase.TryGetValue(Key, Rec) and (Rec.Phase = APhase)
       and (Rec.Stage = Stage) and (Rec.Total = Total)
+      and (Stage <> MapQueueStage) and (Stage <> MapReadingStage) and (Stage <> MapPrepareStage)
       and (Completed <= Rec.Completed) then Exit;
     Rec.Phase := APhase; Rec.Stage := Stage;
     Rec.Completed := Completed; Rec.Total := Total;
@@ -1528,6 +1546,16 @@ begin
   RequestBlockGen(AId, APriority);
 end;
 
+procedure TTileStreamer.QueueReadyTileUpload(ASlot: TTileSlot);
+begin
+  if (ASlot.State=tssReadyInRAM) and (ASlot.Model<>nil) and
+     ASlot.WithinUpload and not ASlot.QueuedForUpload then
+  begin
+    FUploadList.Add(ASlot);
+    ASlot.QueuedForUpload:=True;
+  end;
+end;
+
 procedure TTileStreamer.WantTile(const AId: TGeoTileId;
   APriority: Double; AWithinUpload: Boolean);
 var
@@ -1544,12 +1572,19 @@ begin
     Slot.Model := nil;
     Slot.QueuedForUpload := False;
     Slot.RetryFrame := 0;
+    Slot.DesiredPriority:=APriority;Slot.WithinUpload:=AWithinUpload;
     FTiles.Add(Key, Slot);
   end;
 
-  Slot.LastWantedFrame := FFrame;
-  Slot.WithinUpload    := AWithinUpload;
-  Slot.DesiredPriority := APriority;
+  { A speculative camera request must not demote a visible/local-rider tile
+    already requested during this frame. }
+  if Slot.LastWantedFrame=FFrame then begin
+    Slot.WithinUpload:=Slot.WithinUpload or AWithinUpload;
+    Slot.DesiredPriority:=Min(Slot.DesiredPriority,APriority);
+  end else begin
+    Slot.WithinUpload:=AWithinUpload;Slot.DesiredPriority:=APriority;
+  end;
+  Slot.LastWantedFrame:=FFrame;
 
   { Дальнее превью даёт дерево (запрос суперов через хост-колбэки), а НЕ по-тайловый запрос здесь.
     Кэшированные вне upload-радиуса тайлы покрывает супер дерева. }
@@ -1574,9 +1609,14 @@ begin
         else
           ScheduleBlockFor(AId, Slot, APriority);
       end;
+    tssReadyInRAM:
+      { External camera/local-rider requests also arrive AFTER Pump. Queue
+        their ready models now: the next Pump advances FFrame, so its
+        current-frame-only promotion cannot see those external requests. }
+      QueueReadyTileUpload(Slot);
     { tssQueuedIO / tssWaitingBlock: already scheduled (DesiredPriority
       updated above; the rescore pass propagates it to the queue).
-      tssReadyInRAM / tssUploaded: handled in Pump. }
+      tssUploaded: nothing to schedule. }
   end;
 end;
 
@@ -1984,15 +2024,75 @@ begin
   FWakeGen.SetEvent;
 end;
 
+function TTileStreamer.CameraKeyhole(const ACamera: TLatLon): TCameraKeyhole;
+var PxX, PxY: Double;
+    CamTX, CamTY, NearRT, FwdRT, PrevRT, Radius: Integer;
+begin
+  Result.EdgeM := FCache.Grid.EdgeMetersAt(ACamera.Lat);
+  if Result.EdgeM < 1.0 then Result.EdgeM := FEdgeMeters;
+  Result.UploadM := UploadRadius;
+  Result.NearM := NearRadius;
+  Result.ForwardM := ForwardRadius;
+  if FLoadClampM > 0 then begin
+    Result.UploadM := Min(Result.UploadM, FLoadClampM);
+    Result.NearM := Min(Result.NearM, FLoadClampM);
+    Result.ForwardM := Min(Result.ForwardM, FLoadClampM);
+  end;
+  FCache.Grid.PixelOf(ACamera, PxX, PxY);
+  Result.CamE := PxX / FCache.Grid.EdgePx * Result.EdgeM;
+  Result.CamN := PxY / FCache.Grid.EdgePx * Result.EdgeM;
+  CamTX := Max(0, Floor(Result.CamE / Result.EdgeM));
+  CamTY := Max(0, Floor(Result.CamN / Result.EdgeM));
+  Result.NearRT := Ceil(Result.NearM / Result.EdgeM) + 1;
+  Result.ForwardRT := Ceil(Result.ForwardM / Result.EdgeM) + 1;
+  Result.ScanH := Max(1, (Trunc(Sqrt(MaxScanTiles)) - 1) div 2);
+  NearRT := Min(Result.NearRT, Result.ScanH);
+  FwdRT := Min(Result.ForwardRT, Result.ScanH);
+  PrevRT := Min(Ceil(GlobalLODConfig.Preview1x1M / Result.EdgeM) + 1, Result.ScanH);
+  PrevRT := Max(PrevRT, NearRT);
+  { Pump uses an isotropic focus equal to the camera, including while moving. }
+  Radius := Max(PrevRT, FwdRT);
+  Result.MinTX := Max(0, CamTX - Radius);
+  Result.MaxTX := CamTX + Radius;
+  Result.MinTY := Max(0, CamTY - Radius);
+  Result.MaxTY := CamTY + Radius;
+end;
+
+function TTileStreamer.CameraUploadTiles(const ACamera: TLatLon): TGeoTileIdArray;
+var K: TCameraKeyhole;
+    TX, TY, Scanned, Count: Integer;
+    Distance: Double;
+    Id: TGeoTileId;
+begin
+  Result := nil;
+  K := CameraKeyhole(ACamera);
+  Scanned := 0; Count := 0;
+  for TY := K.MinTY to K.MaxTY do begin
+    if Scanned > MaxScanTiles then Break;
+    for TX := K.MinTX to K.MaxTX do begin
+      Inc(Scanned);
+      if Scanned > MaxScanTiles then Break;
+      Distance := Hypot(K.CamE - (TX + 0.5) * K.EdgeM,
+                        K.CamN - (TY + 0.5) * K.EdgeM);
+      if (Distance > K.UploadM) or
+        ((Distance > K.NearM) and (Distance > K.ForwardM)) then Continue;
+      Id := TGeoTileId.Make(0, True, Cardinal(TX), Cardinal(TY));
+      if Assigned(WantFilter) and not WantFilter(Id) then Continue;
+      if Count = Length(Result) then SetLength(Result, Max(8, Count * 2));
+      Result[Count] := Id; Inc(Count);
+    end;
+  end;
+  SetLength(Result, Count);
+end;
+
 procedure TTileStreamer.Pump(const ACamera: TLatLon; ADeltaSeconds: Single);
 var
+  Keyhole: TCameraKeyhole;
   CamE, CamN, FocE, FocN: Double;
-  edgeM, CamPxX, CamPxY: Double;
+  edgeM: Double;
   Alpha, InstE, InstN: Double;
-  CamTX, CamTY, FocTX, FocTY: Integer;
   MinTX, MaxTX, MinTY, MaxTY, NearRT, FwdRT: Integer;
   EffUpload, EffNear, EffForward: Double;
-  PrevRT: Integer;
   ScanH: Integer;
   TX, TY, Scanned: Integer;
   TeE, TeN, DNear, DFwd, Eff: Double;
@@ -2010,9 +2110,6 @@ begin
     size at the camera latitude — Web-Mercator is conformal, so tiles are
     locally square in metres. All radii stay metres; Floor(CamE/edgeM)
     recovers the integer slippy tile (== Grid.TileAt(camera).TX/TY). }
-  edgeM := FCache.Grid.EdgeMetersAt(ACamera.Lat);
-  if edgeM < 1.0 then edgeM := FEdgeMeters;
-
   { Кламп радиусов под давлением памяти (ClampLoadRadius из карты):
     эвикнутое не возвращается в скан немедленно. Отпускается ~1%/кадр,
     когда давление ушло. }
@@ -2021,14 +2118,15 @@ begin
     FLoadClampM := FLoadClampM + UploadRadius * 0.01;
     if FLoadClampM >= UploadRadius then FLoadClampM := 0;
   end;
-  EffUpload  := UploadRadius;
-  EffNear    := NearRadius;
-  EffForward := ForwardRadius;
+  Keyhole := CameraKeyhole(ACamera);
+  edgeM := Keyhole.EdgeM;
+  CamE := Keyhole.CamE;
+  CamN := Keyhole.CamN;
+  EffUpload := Keyhole.UploadM;
+  EffNear := Keyhole.NearM;
+  EffForward := Keyhole.ForwardM;
   if FLoadClampM > 0 then
   begin
-    EffUpload  := Min(EffUpload,  FLoadClampM);
-    EffNear    := Min(EffNear,    FLoadClampM);
-    EffForward := Min(EffForward, FLoadClampM);
     { HOLE-DIAG: clamp pulled the near ring below its full radius. Detail
       prefetch inside the clamp is suppressed, so near tiles past it stay on
       their green-stub footprint — a FLAT patch, NOT a true hole (the stub
@@ -2051,9 +2149,6 @@ begin
       end;
     end;
   end;
-  FCache.Grid.PixelOf(ACamera, CamPxX, CamPxY);
-  CamE := CamPxX / FCache.Grid.EdgePx * edgeM;
-  CamN := CamPxY / FCache.Grid.EdgePx * edgeM;
   FQueueLock.Enter;
   FPrevCamE := CamE; FPrevCamN := CamN; FPrevEdgeM := edgeM;
   FQueueLock.Leave;
@@ -2082,14 +2177,8 @@ begin
   FocE := CamE;
   FocN := CamN;
 
-  CamTX := Floor(CamE / edgeM); if CamTX < 0 then CamTX := 0;
-  CamTY := Floor(CamN / edgeM); if CamTY < 0 then CamTY := 0;
-  FocTX := Floor(FocE / edgeM); if FocTX < 0 then FocTX := 0;
-  FocTY := Floor(FocN / edgeM); if FocTY < 0 then FocTY := 0;
-
-  NearRT := Ceil(EffNear / edgeM) + 1;
-  FwdRT  := Ceil(EffForward / edgeM) + 1;
-  PrevRT := Ceil(GlobalLODConfig.Preview1x1M / edgeM) + 1;   { радиус префетча детали — чуть дальше радиуса монтирования }
+  NearRT := Keyhole.NearRT;
+  FwdRT := Keyhole.ForwardRT;
 
   { кламп бокса скана (ГЛАВНЫЙ фикс «стриминг замирает на широте»)
  Радиусы заданы в МЕТРАХ, а edgeM ∝ cos(широты камеры): к северу тайл
@@ -2105,8 +2194,7 @@ begin
  помещался в MaxScanTiles и ОСТАВАЛСЯ ЦЕНТРИРОВАН на камере: ближняя
  зона (upload/монтаж) обслуживается всегда, ужимается только дальний
  префетч. Break ниже остаётся как страховка. }
-  ScanH := (Trunc(Sqrt(MaxScanTiles)) - 1) div 2;   { half-side of the cap }
-  if ScanH < 1 then ScanH := 1;
+  ScanH := Keyhole.ScanH;
   if (NearRT > ScanH) or (FwdRT > ScanH) then
   begin
     if FFrame >= FScanClampLogFrame then
@@ -2124,16 +2212,9 @@ begin
         FQueueLock.Leave;
       end;
     end;
-    if NearRT > ScanH then NearRT := ScanH;
-    if FwdRT  > ScanH then FwdRT  := ScanH;
   end;
-  if PrevRT > ScanH then PrevRT := ScanH;
-  if PrevRT < NearRT then PrevRT := NearRT;
-
-  MinTX := Min(CamTX - PrevRT, FocTX - FwdRT); if MinTX < 0 then MinTX := 0;
-  MaxTX := Max(CamTX + PrevRT, FocTX + FwdRT);
-  MinTY := Min(CamTY - PrevRT, FocTY - FwdRT); if MinTY < 0 then MinTY := 0;
-  MaxTY := Max(CamTY + PrevRT, FocTY + FwdRT);
+  MinTX := Keyhole.MinTX; MaxTX := Keyhole.MaxTX;
+  MinTY := Keyhole.MinTY; MaxTY := Keyhole.MaxTY;
 
   Scanned := 0;
   for TY := MinTY to MaxTY do
@@ -2194,13 +2275,7 @@ begin
       case Slot.State of
         tssReadyInRAM:
           if WantedNow and Slot.WithinUpload then
-          begin
-            if not Slot.QueuedForUpload then
-            begin
-              FUploadList.Add(Slot);
-              Slot.QueuedForUpload := True;
-            end;
-          end
+            QueueReadyTileUpload(Slot)
           else if ColdEnough and (DNear > SceneUnloadRadius) then
           begin
             { Несохранённая генерация не выбрасывается: сначала в
@@ -2330,13 +2405,26 @@ var
   Slot: TTileSlot;
 begin
   if not FTiles.TryGetValue(ATileId.ToKey, Slot) then Exit;
-  Slot.State := tssUploaded;
+  Slot.State := tssMounting;
   Slot.QueuedForUpload := False;
   { владение моделью переходит вызывающему — НЕ освобождаем, лишь забываем ссылку,
     чтобы эвикт/повторная загрузка не тронули её, пока фон-ассемблер её читает.
     Новый владелец (DrainAssembled) сам ставит её в сейв-очередь. }
   Slot.Model := nil;
+end;
+
+procedure TTileStreamer.RetryUpload(const ATileId: TGeoTileId; var AModel: TTileModel);
+var Slot: TTileSlot;
+begin
+  if not FTiles.TryGetValue(ATileId.ToKey, Slot) or (Slot.State <> tssMounting) then Exit;
+  if Slot.NeedsSave and (AModel <> nil) then
+  begin
+    EnqueueSave(ATileId, AModel);
+    AModel := nil;
+  end;
   Slot.NeedsSave := False;
+  Slot.State := tssFailed;
+  Slot.RetryFrame := FFrame + TileFailCooldownFrames;
 end;
 
 function TTileStreamer.NextEvict(out ATileId: TGeoTileId): Boolean;

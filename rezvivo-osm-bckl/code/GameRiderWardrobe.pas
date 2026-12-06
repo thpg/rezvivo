@@ -5,11 +5,17 @@ uses Classes, SysUtils, fpjson, RiderTripo, RiderHeadAppearance,
   CastleUIControls, CastleControls, CastleVectors, GameMenuTheme;
 const
   WardrobeSlots:array[0..4]of string=('top','bottom','outer','feet','head');
+type TWardrobePresets=array[0..4]of string;
+{ Finite material schemas for loading-time preparation. No user preference
+  writes. Outer garments hide tops, so both groups must be represented. }
+function WardrobeShaderVariantCount:Integer;
+function WardrobeShaderVariant(Index:Integer):TWardrobePresets;
 function WardrobeSelection(Slot:Integer;RiderIndex:Integer=0):string;
 procedure SelectWardrobe(const Slot,Preset:string;RiderIndex:Integer=0);
 function WardrobeRiderPath(const BasePath:string;RiderIndex:Integer=0):string;
 { Explicit selections for NPCs; never read or modify the user's outfit. }
-function WardrobeRiderPathFor(const BasePath:string;const Presets:array of string):string;
+function WardrobeRiderPathFor(const BasePath:string;const Presets:array of string;
+  BareHands:Boolean=False):string;
 function WardrobeHeadwear(RiderIndex:Integer=0):TRiderHeadwear;
 procedure WardrobeState(Rider:TTripoRiderScene;Result:TJSONObject;RiderIndex:Integer=0);
 type
@@ -34,22 +40,42 @@ type
   end;
 implementation
 uses Math, SyncObjs, md5, jsonparser, UiTranslations, GameUserData,
-  GameRouteLibraryData, GltfCore, AvatarGlbIO, AvatarWardrobe, AvatarClothMotion, X3DNodes,
-  RiderHair, RiderOcclusion, RiderBodyParameters, RiderGarmentState;
+  GameRouteLibraryData, GltfCore, AvatarGlbIO, AvatarWardrobe, AvatarWardrobeGeometry, AvatarClothMotion, X3DNodes,
+  RiderHair, RiderOcclusion, RiderBodyParameters, RiderBodyMorph, RiderGarmentState, RiderRuntimeAudit,
+  GameWardrobeLod;
 const
   SlotTitles:array[0..4]of string=('Top','Bottom','Outer layer','Footwear','Headwear');
-  OptionCount:array[0..4]of Integer=(3,3,5,4,4);
+  OptionCount:array[0..4]of Integer=(5,5,5,4,4);
   Options:array[0..4,0..4]of string=(
-    ('','tshirt','sweatshirt','',''),('','trousers','jeans','',''),
+    ('','tshirt','sweatshirt','tank_top','crop_top'),('','trousers','jeans','shorts','short_skirt'),
     ('','jacket','coat','loose_jacket','raincoat'),
     ('','sneakers','boots','loafers',''),('','beanie','cap','bucket',''));
   Titles:array[0..4,0..4]of string=(
-    ('Cycling jersey','T-shirt','Sweatshirt','',''),
-    ('Cycling shorts','Trousers','Jeans','',''),
+    ('Cycling jersey','T-shirt','Sweatshirt','Sleeveless top','Crop top'),
+    ('Cycling shorts','Trousers','Jeans','Casual shorts','Short skirt'),
     ('None','Jacket','Coat','Loose jacket','Raincoat'),
     ('Cycling shoes','Sneakers','Boots','Loafers',''),
     ('Use head editor','Beanie','Baseball cap','Bucket hat',''));
 var BuildLock:TCriticalSection;
+
+function WardrobeShaderVariantCount:Integer;
+begin Result:=OptionCount[0]+OptionCount[2]-1 end;
+
+function WardrobeShaderVariant(Index:Integer):TWardrobePresets;
+var I,N:Integer;
+begin
+  if(Index<0)or(Index>=WardrobeShaderVariantCount)then
+    raise EArgumentOutOfRangeException.Create('Wardrobe shader variant');
+  for I:=0 to High(Result)do Result[I]:='';
+  if Index=0 then Exit;
+  N:=Index;
+  if Index<OptionCount[0]then Result[0]:=Options[0,Index]
+  else begin N:=Index-OptionCount[0]+1;Result[2]:=Options[2,N]end;
+  for I:=1 to High(Result)do
+    if I<>2 then Result[I]:=Options[I,1+(N-1)mod(OptionCount[I]-1)];
+  { Head-cloth from the ordinary head editor is another material schema. }
+  if Result[2]<>''then Result[4]:='';
+end;
 
 function OptionIndex(Slot:Integer;const Preset:string):Integer;
 begin
@@ -83,7 +109,8 @@ begin
   Result:=WardrobeRiderPathFor(BasePath,Presets);
 end;
 
-function WardrobeRiderPathFor(const BasePath:string;const Presets:array of string):string;
+function WardrobeRiderPathFor(const BasePath:string;const Presets:array of string;
+  BareHands:Boolean):string;
 var O:TJSONObject;A:TJSONArray;I:Integer;Preset,Key,Dir:string;Info:TSearchRec;
 begin
   Result:=BasePath;O:=TJSONObject.Create;
@@ -93,8 +120,9 @@ begin
       Preset:='';if I<=High(Presets)then Preset:=Presets[I];
       if Preset<>''then A.Add(TJSONObject.Create(['slot',WardrobeSlots[I],'preset',Preset]));
     end;
-    if(A.Count=0)or(BasePath='')then Exit;
-    O.Add('base',BasePath);Key:='wardrobe-v15|'+O.AsJSON;
+    if((A.Count=0)and not BareHands)or(BasePath='')then Exit;
+    if BareHands then O.Add('bareHands',True);
+    O.Add('base',BasePath);Key:='wardrobe-v22|'+O.AsJSON;
     if FindFirst(BasePath,faAnyFile,Info)=0 then begin
       Key:=Key+'|'+IntToStr(Info.Time)+'|'+IntToStr(Info.Size);FindClose(Info);
     end;
@@ -135,6 +163,14 @@ begin
         P:=TJSONObject.Create(['action','add','preset',Item.Get('preset','')]);
         try ChangeWardrobe(Doc,P) finally P.Free end;
       end;
+      { Ordinary pedestrians have bare hands, not skin-coloured cycling
+        gloves. Keep this explicit in the cached definition; the user's
+        cycling wardrobe retains its original equipment by default. }
+      if O.Get('bareHands',False)then begin
+        P:=TJSONObject.Create(['action','options','bareHands',True]);
+        try ChangeWardrobe(Doc,P) finally P.Free end;
+      end;
+      AttachWardrobeLod(Doc);
       Temp:=Result+'.tmp';
       try
         Doc.SaveToFile(Temp);
@@ -153,29 +189,86 @@ type
     Slot:Integer;
     Enabled:Boolean;
   end;
+  TWardrobeSimulation=class
+    Motion:TClothSimulationState;
+    TintEnabled:array of Boolean;
+  end;
   TWardrobeAppearance=class(TRiderAppearanceAddon)
+    function SupportsGpuLocomotion:Boolean;override;
+    function ExportDetachedMotion(State:TObject;out Value:TVector4):Boolean;override;
+    procedure ImportDetachedMotion(State:TObject;const Value:TVector4);override;
+  public
     Motion:TAvatarClothMotion;
+    procedure CaptureSimulation(var State:TObject);override;
+    procedure RestoreSimulation(const State:TObject);override;
+  public
     Rider:TTripoRiderScene;
     Tints:array of TWardrobeTint;
     procedure BindColors(Doc:TGlbDoc);
     procedure ApplyColor(Slot:Integer;const Color:TVector3;Enabled:Boolean);
     procedure ClothColorChanged(Slot:TClothSlot;const Color:TVector3;Enabled:Boolean);override;
     procedure HeadwearColorChanged(const Color:TVector3;Enabled:Boolean);override;
+    procedure RefreshBody;override;
     procedure ColorState(O:TJSONObject);
     function DisplayTopColor(out Color:TVector3):Boolean;override;
     function DisplayBottomColor(out Color:TVector3):Boolean;override;
     destructor Destroy;override;
     procedure Update(Dt,Speed:Single);override;
   end;
+procedure TWardrobeAppearance.CaptureSimulation(var State:TObject);
+var S:TWardrobeSimulation;I:Integer;
+begin
+  if State=nil then State:=TWardrobeSimulation.Create;
+  if not(State is TWardrobeSimulation)then raise EInvalidOperation.Create('Invalid wardrobe state');
+  S:=TWardrobeSimulation(State);Motion.CaptureSimulation(S.Motion);
+  SetLength(S.TintEnabled,Length(Tints));
+  for I:=0 to High(Tints)do S.TintEnabled[I]:=Tints[I].Enabled;
+end;
+procedure TWardrobeAppearance.RestoreSimulation(const State:TObject);
+var S:TWardrobeSimulation;I:Integer;
+begin
+  if not(State is TWardrobeSimulation)then raise EInvalidOperation.Create('Invalid wardrobe state');
+  S:=TWardrobeSimulation(State);
+  if Length(S.TintEnabled)<>Length(Tints)then raise EInvalidOperation.Create('Wardrobe tint definition changed');
+  Motion.RestoreSimulation(S.Motion);
+  { Numeric material colours are restored by the render packet. Keep the
+    controller flags in the same actor snapshot as the cloth simulation. }
+  for I:=0 to High(Tints)do Tints[I].Enabled:=S.TintEnabled[I];
+end;
+
+function TWardrobeAppearance.SupportsGpuLocomotion:Boolean;
+begin Result:=(Motion<>nil)and not Motion.UsesHemPhysics end;
+function TWardrobeAppearance.ExportDetachedMotion(State:TObject;out Value:TVector4):Boolean;
+var S:TWardrobeSimulation;
+begin
+  Value:=TVector4.Zero;
+  Result:=SupportsGpuLocomotion and(State is TWardrobeSimulation);
+  if not Result then Exit;
+  S:=TWardrobeSimulation(State);
+  Value:=Vector4(S.Motion.Time,S.Motion.Drive,S.Motion.Velocity,S.Motion.LastSpeed);
+end;
+procedure TWardrobeAppearance.ImportDetachedMotion(State:TObject;const Value:TVector4);
+var S:TWardrobeSimulation;
+begin
+  if not(State is TWardrobeSimulation)then raise EInvalidOperation.Create('Invalid wardrobe state');
+  S:=TWardrobeSimulation(State);
+  S.Motion.Time:=Value.X;S.Motion.Drive:=Value.Y;
+  S.Motion.Velocity:=Value.Z;S.Motion.LastSpeed:=Value.W;
+end;
 destructor TWardrobeAppearance.Destroy;
 begin Motion.Free;inherited end;
+procedure TWardrobeAppearance.RefreshBody;
+begin
+  if Motion<>nil then Motion.RefreshSurfaceBindings;
+end;
 procedure TWardrobeAppearance.Update(Dt,Speed:Single);
 var World:TMatrix4;Wind,A,B:TVector3;Query:TRiderJointQuery;
   I:Integer;Side:string;Valid:Boolean;Fat,Muscle,Lean,Build:Single;
+  Stamp:TCharacterCpuStamp;
 begin
+  BeginCharacterCpu(Stamp);
   if Motion.UsesHemPhysics then begin
-    World:=Rider.Scene.Transform;
-    if Rider.Scene.HasWorldTransform then World:=Rider.Scene.WorldTransform;
+    World:=Rider.AppearanceWorldTransform;
     Wind:=RiderWindWorld;
     if Assigned(RiderWindSampler)then Wind:=RiderWindSampler(World.MultPoint(Vector3(0,1,0)));
     Motion.SetFrame(Rider.Scene.Transform,World,Wind);
@@ -191,6 +284,7 @@ begin
       Motion.SetLegContact(I,A,B,Valid,Build);
     end;
   end;
+  EndCharacterCpu(ccWardrobeContacts,Stamp);
   Motion.Update(Dt,Speed,Rider.Scene.Translation);
 end;
 
@@ -277,12 +371,14 @@ begin
 end;
 
 procedure BindGarmentBodies(Rider:TTripoRiderScene;Doc:TGlbDoc);
-var Meshes,Nodes,Items,Prims,Origins:TJSONArray;Item,Prim,Attrs:TJSONObject;
-  M,I,J,N,First,Count,Skin:Integer;UsesSkin,FitSurface:Boolean;Source,Garment:TShapeNode;
+var Meshes,Nodes,Items,Prims,Origins,Maps:TJSONArray;Item,Prim,Attrs:TJSONObject;
+  M,I,J,N,K,C,First,Count,Skin,TopKind,PrimitiveTopKind:Integer;UsesSkin,FitSurface:Boolean;Source,Garment:TShapeNode;
+  TopScale:Single;Preset:string;
+  RawMap:TWardrobeFloats;SourceMap,AnatomicalTemplate:TRiderMorphVectors;
 begin
   if Rider.BodyMorph=nil then Exit;
   Meshes:=ArrOf(Doc.Root,'meshes');Nodes:=ArrOf(Doc.Root,'nodes');
-  Items:=WardrobeItems(Doc);Skin:=Doc.MainSkinIndex;First:=0;
+  Items:=WardrobeItems(Doc);Skin:=Doc.MainSkinIndex;First:=0;TopScale:=WardrobeBindScale(Doc);
   { Match the rig loader's mesh/primitive order. Clothing follows the same
     sex, build and weight morph as its donor without rebuilding a GLB. }
   for M:=0 to CountOf(Meshes)-1 do begin
@@ -290,12 +386,16 @@ begin
     for I:=0 to CountOf(Nodes)-1 do
       if(IntOf(ObjAt(Nodes,I),'mesh',-1)=M)and(IntOf(ObjAt(Nodes,I),'skin',-1)=Skin)then UsesSkin:=True;
     if not UsesSkin then Continue;
-    Origins:=nil;FitSurface:=False;
+    Origins:=nil;Maps:=nil;FitSurface:=False;TopKind:=0;
     for I:=0 to CountOf(Items)-1 do begin
       Item:=ObjAt(Items,I);N:=Item.Get('node',-1);
       if IntOf(ObjAt(Nodes,N),'mesh',-1)=M then begin
         Origins:=ArrOf(Item,'sourceShapes');
-        FitSurface:=(Item.Get('slot','')='outer')or(Item.Get('preset','')='jeans');
+        Maps:=ArrOf(Item,'sourceMaps');
+        FitSurface:=(Item.Get('slot','')='outer')or(Item.Get('preset','')='jeans')or Item.Get('surfaceFit',False);
+        Preset:=Item.Get('preset','');
+        if Preset='tank_top'then TopKind:=1 else if Preset='crop_top'then TopKind:=2
+        else if Preset='tshirt'then TopKind:=3 else if Preset='sweatshirt'then TopKind:=4;
       end;
     end;
     Prims:=ArrOf(ObjAt(Meshes,M),'primitives');
@@ -303,19 +403,49 @@ begin
       Prim:=ObjAt(Prims,J);Attrs:=ObjOf(Prim,'attributes');
       if(Attrs=nil)or(Attrs.Find('JOINTS_0')=nil)then Continue;
       Count:=IntOf(ObjAt(ArrOf(Doc.Root,'accessors'),IntOf(Attrs,'POSITION',-1)),'count',0);
-      if J<CountOf(Origins)then begin
+      if(J<CountOf(Origins))and(Origins.Strings[J]<>'')then begin
+        SourceMap:=nil;
+        if(J<CountOf(Maps))and(Maps.Integers[J]>=0)then begin
+          RawMap:=WardrobeReadAcc(Doc,Maps.Integers[J],C);
+          if C<>3 then raise EReadError.Create('Invalid garment source map');
+          SetLength(SourceMap,Length(RawMap)div 3);
+          for K:=0 to High(SourceMap)do SourceMap[K]:=Vector3(RawMap[K*3],RawMap[K*3+1],RawMap[K*3+2]);
+        end;
         Source:=Rider.Scene.RootNode.FindNode(TShapeNode,Origins.Strings[J],[fnNilOnMissing])as TShapeNode;
         Garment:=Rider.Scene.RootNode.FindNode(TShapeNode,
           ObjAt(Meshes,M).Get('name','')+'_Primitive'+IntToStr(J),[fnNilOnMissing])as TShapeNode;
         if(Source<>nil)and(Garment<>nil)and
           (Source.Geometry is TAbstractComposedGeometryNode)and(Garment.Geometry is TAbstractComposedGeometryNode)then
           Rider.BodyMorph.BindGarment(TAbstractComposedGeometryNode(Source.Geometry),
-            TAbstractComposedGeometryNode(Garment.Geometry),First,Rider.Rig);
+            TAbstractComposedGeometryNode(Garment.Geometry),First,Rider.Rig,SourceMap);
       end else if FitSurface then begin
         Garment:=Rider.Scene.RootNode.FindNode(TShapeNode,
           ObjAt(Meshes,M).Get('name','')+'_Primitive'+IntToStr(J),[fnNilOnMissing])as TShapeNode;
-        if(Garment<>nil)and(Garment.Geometry is TAbstractComposedGeometryNode)then
-          Rider.BodyMorph.BindGarmentSurface(TAbstractComposedGeometryNode(Garment.Geometry),First,Rider.Rig);
+        if(Garment<>nil)and(Garment.Geometry is TAbstractComposedGeometryNode)then begin
+          SourceMap:=nil;
+          N:=IntOf(ObjOf(Prim,'extras'),'wardrobeAnatomicalMap',-1);
+          if N>=0 then begin
+            if AnatomicalTemplate=nil then begin
+              RawMap:=WardrobeReadAcc(Doc,IntOf(ObjOf(ObjOf(ObjOf(ObjOf(Doc.Root,'extras'),
+                'wardrobeBareBody'),'primitive'),'attributes'),'POSITION',-1),C);
+              if C<>3 then raise EReadError.Create('Invalid anatomical wardrobe template');
+              SetLength(AnatomicalTemplate,Length(RawMap)div 3);
+              for K:=0 to High(AnatomicalTemplate)do
+                AnatomicalTemplate[K]:=Vector3(RawMap[K*3],RawMap[K*3+1],RawMap[K*3+2]);
+            end;
+            RawMap:=WardrobeReadAcc(Doc,N,C);
+            if(C<>3)or(Length(RawMap)<>Count*3)then raise EReadError.Create('Invalid anatomical garment map');
+            SetLength(SourceMap,Count);
+            for K:=0 to High(SourceMap)do SourceMap[K]:=Vector3(RawMap[K*3],RawMap[K*3+1],RawMap[K*3+2]);
+          end;
+          PrimitiveTopKind:=0;
+          if(ObjOf(Prim,'extras')<>nil)and ObjOf(Prim,'extras').Get('wardrobeAnatomicalFit',False)then
+            PrimitiveTopKind:=TopKind;
+          Rider.BodyMorph.BindGarmentSurface(TAbstractComposedGeometryNode(Garment.Geometry),First,Rider.Rig,
+            (ObjOf(Prim,'extras')<>nil)and(ObjOf(Prim,'extras').Get('wardrobeBareBody',False)or
+              ObjOf(Prim,'extras').Get('wardrobeAnatomicalFit',False)),AnatomicalTemplate,SourceMap,
+              PrimitiveTopKind,TopScale);
+        end;
       end;
       Inc(First,Count);
     end;

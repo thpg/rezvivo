@@ -1,0 +1,484 @@
+diff --git a/src/scene/castleinternalresourcewarmup.pas b/src/scene/castleinternalresourcewarmup.pas
+--- a/src/scene/castleinternalresourcewarmup.pas
++++ b/src/scene/castleinternalresourcewarmup.pas
+@@ -11,17 +11,20 @@
+ type
+   TResourceWarmupStats = record
+     Considered, Draws, Reused, Deferred: Cardinal;
+-    SceneShapeCount, Prepared, Rendered: Cardinal;
++    SceneShapeCount, Prepared, Rendered, Invalidated: Cardinal;
+     BudgetExpired: Boolean;
+   end;
+ var
+   ResourceWarmupActive: Boolean = False;
+   ResourceWarmupSliced: Boolean = False;
++  ResourceWarmupUniqueResources: Boolean = False;
+ procedure BeginResourceWarmup(const Target: string; Budget: Cardinal;
+   Fallback: TStringList; ShapeStart: Cardinal = 0; ShapeCount: Cardinal = 0;
+-  TimeBudgetMS: Cardinal = 0);
++  TimeBudgetMS: Cardinal = 0; UniqueResources: Boolean = False);
+ function EndResourceWarmup: TResourceWarmupStats;
+ function ResourceWarmupSelectShape(Index, Total: Cardinal): Boolean;
++procedure ResourceWarmupShapeRange(Total: Integer; out First, PastLast: Integer);
++procedure ResourceWarmupInvalidated;
+ function ResourceWarmupPrepareAllowed: Boolean;
+ function ResourceWarmupRenderAllowed: Boolean;
+ function ResourceWarmupAllows(Known: TStringList; const Variant: string): Boolean;
+@@ -46,7 +49,8 @@
+ end;
+ 
+ procedure BeginResourceWarmup(const Target: string; Budget: Cardinal;
+-  Fallback: TStringList; ShapeStart, ShapeCount, TimeBudgetMS: Cardinal);
++  Fallback: TStringList; ShapeStart, ShapeCount, TimeBudgetMS: Cardinal;
++  UniqueResources: Boolean);
+ begin
+   if ResourceWarmupActive then raise EInvalidOp.Create('Nested resource warmup');
+   if (Budget=0) or (Fallback=nil) then raise EArgumentException.Create('Invalid resource warmup scope');
+@@ -55,6 +59,7 @@
+   CurrentShapeStart:=ShapeStart;CurrentShapeCount:=ShapeCount;
+   CurrentTimeBudget:=TimeBudgetMS;CurrentStarted:=False;
+   ResourceWarmupSliced:=ShapeCount<>0;
++  ResourceWarmupUniqueResources:=UniqueResources;
+   ResourceWarmupActive:=True;
+ end;
+ 
+@@ -63,6 +68,7 @@
+   Result:=CurrentStats;
+   ResourceWarmupActive:=False;
+   ResourceWarmupSliced:=False;
++  ResourceWarmupUniqueResources:=False;
+   CurrentFallback:=nil;CurrentTarget:='';
+ end;
+ 
+@@ -73,6 +79,24 @@
+   if Total>CurrentStats.SceneShapeCount then CurrentStats.SceneShapeCount:=Total;
+   Result:=not ResourceWarmupSliced or
+     ((Index>=CurrentShapeStart) and (Index-CurrentShapeStart<CurrentShapeCount));
++end;
++
++procedure ResourceWarmupShapeRange(Total: Integer; out First, PastLast: Integer);
++begin
++  if Cardinal(Total)>CurrentStats.SceneShapeCount then CurrentStats.SceneShapeCount:=Total;
++  First:=0;PastLast:=Total;
++  if ResourceWarmupSliced then begin
++    if CurrentShapeStart>=Cardinal(Total) then First:=Total else First:=CurrentShapeStart;
++    if CurrentShapeCount<Cardinal(Total-First) then PastLast:=First+Integer(CurrentShapeCount);
++  end;
++end;
++
++procedure ResourceWarmupInvalidated;
++begin
++  { Do not certify an interrupted ordinal slice. The owner will reconcile
++    its scene generation and retry from the new resource roster. }
++  if ResourceWarmupActive then
++  begin Inc(CurrentStats.Deferred);Inc(CurrentStats.Invalidated) end;
+ end;
+ 
+ function AdmitWork(var Admitted: Cardinal): Boolean;
+diff --git a/src/scene/castlescene.pas b/src/scene/castlescene.pas
+--- a/src/scene/castlescene.pas
++++ b/src/scene/castlescene.pas
+@@ -168,6 +168,12 @@
+ 
+       { Used by LocalRenderInside }
+       FilteredShapes: TShapeList;
++      { Borrowed pointers, owned by this scene's shape tree. Never retained by
++        the camera. No full-tree traversal for each small resource slice. }
++      FWarmupShapes, FWarmupResources: TShapeList;
++      FWarmupShapesHash, FWarmupResourcesRevision: QWord;
++      FWarmupShapesValid, FWarmupResourcesValid: Boolean;
++      FResourceRevision, FWarmupListBuilds: QWord;
+ 
+       { Valid only during TCastleScene.LocalRender.
+         Callbacks assigned to ShapeCullingFunc and ShapeCullingOctreeFunc may use it. }
+@@ -192,6 +198,7 @@
+       so it assumes that filtering by TestShapeVisibility is already done. }
+     procedure CollectShape_SomeTests(const Shape: TGLShape);
+     procedure CollectWarmupShape(const Shape:TShape);
++    function WarmupShapes(const Params: TRenderParams): TShapeList;
+ 
+     procedure ResetShapeVisible(const Shape: TShape);
+ 
+@@ -412,6 +419,10 @@
+       method when there are already no associations with current OpenGL context.
+       This is called automatically from the destructor. }
+     procedure GLContextClose; override;
++    procedure InternalChangedField(const AField: TX3DField; const Change: TX3DChange); override;
++    property InternalResourceRevision: QWord read FResourceRevision;
++    property InternalWarmupListBuilds: QWord read FWarmupListBuilds;
++    function InternalWarmupEnvironmentRevision: QWord;
+ 
+     { Shared-graph render adapter: same pass exclusions and custom filters as
+       normal collection, without testing the evaluator's last-pose bounds. }
+@@ -820,6 +831,8 @@
+   FShadowCatcher := false;
+ 
+   FilteredShapes := TShapeList.Create;
++  FWarmupShapes := TShapeList.Create;
++  FWarmupResources := TShapeList.Create;
+   FTempPrepareParams := TPrepareParams.Create;
+ end;
+ 
+@@ -831,6 +844,9 @@
+   { Make sure to free TCastleScene resources now, even though TCastleTransform.Destroy
+     will also call it later -- but then we are in more "uninitialized" state. }
+   GLContextClose;
++
++  FreeAndNil(FWarmupShapes);
++  FreeAndNil(FWarmupResources);
+ 
+   { Release now all connections between RootNode and Renderer.
+ 
+@@ -910,6 +926,11 @@
+   end;
+ 
+ begin
++  Inc(FResourceRevision);
++  FWarmupShapesValid := false;
++  FWarmupResourcesValid := false;
++  if FWarmupShapes <> nil then FWarmupShapes.Clear;
++  if FWarmupResources <> nil then FWarmupResources.Clear;
+   inherited;
+ 
+   PreparedRender := false;
+@@ -1047,7 +1068,10 @@
+ end;
+ 
+ procedure TCastleScene.CollectShape_SomeTests(const Shape: TGLShape);
+-begin
++var WarmRevision, WarmHash: QWord;
++begin
++  if ResourceWarmupActive then
++  begin WarmRevision:=FResourceRevision;WarmHash:=InternalAllLodShapesHash end;
+   if ResourceWarmupSliced and not Shape.InternalTexturesPrepared then
+   begin
+     if not ResourceWarmupPrepareAllowed then Exit;
+@@ -1055,9 +1079,14 @@
+     try
+       Shape.PrepareResources;
+     finally Dec(InternalDirty) end;
++    if (WarmRevision<>FResourceRevision) or (WarmHash<>InternalAllLodShapesHash) then
++    begin ResourceWarmupInvalidated;Exit end;
+   end;
+   if Assigned(FOnRenderShapeFilter) and
+      not FOnRenderShapeFilter(Shape.Node, Render_Params) then Exit;
++  if ResourceWarmupActive and
++    ((WarmRevision<>FResourceRevision) or (WarmHash<>InternalAllLodShapesHash)) then
++  begin ResourceWarmupInvalidated;Exit end;
+   if (Shape <> AvoidShapeRendering) and
+      ( (not AvoidNonShadowCasterRendering) or Shape.ShadowCaster) and
+      ( { implement TAbstractShapeNode.Visible here, by a trivial check }
+@@ -1070,7 +1099,131 @@
+ 
+ procedure TCastleScene.CollectWarmupShape(const Shape:TShape);
+ begin
+-  FilteredShapes.Add(Shape);
++  FWarmupShapes.Add(Shape);
++end;
++
++procedure TCastleScene.InternalChangedField(const AField: TX3DField; const Change: TX3DChange);
++var
++  UniformLightChange, AnimationValuesChange: Boolean;
++  Light: TAbstractLightNode;
++begin
++  UniformLightChange := false;
++  if (AField <> nil) and (AField.ParentNode is TAbstractLightNode) then
++  begin
++    Light := TAbstractLightNode(AField.ParentNode);
++    { These are uniforms in TLightShader. Intensity zero does not remove
++      a light from the renderer's cohort (On does). Riders update their
++      local sun direction as they turn; this must not restart warmup. }
++    UniformLightChange := (AField = Light.FdIntensity) or (AField = Light.FdColor);
++    if Light is TAbstractDirectionalLightNode then
++      UniformLightChange := UniformLightChange or
++        (AField = TAbstractDirectionalLightNode(Light).FdDirection);
++  end;
++  AnimationValuesChange := (AField is TX3DMultField) and
++    (Change in [chCoordinate, chNormal, chTangent]) and
++    TX3DMultField(AField).InternalFixedLayoutAnimationValues;
++  { Pose/instance uniforms and transforms do not replace GPU resources.
++    Material, effect, texture and geometry changes do, including redisplay
++    (fog type) and visible-non-geometry (Effect.enabled). }
++  if ((AField<>nil) and (AField.InternalSnapshotDependency or
++     ((Change=chNone) and ((AField is TSFNode) or (AField is TMFNode))))) or
++    (not UniformLightChange and not AnimationValuesChange and
++    not (Change in [chNone, chTransform, chViewpointVectors, chViewpointProjection,
++    chEnvironmentalSensorBounds, chTimeStopStart, chDragSensorEnabled,
++    chNavigationInfo, chBBox])) then
++    Inc(FResourceRevision);
++  inherited InternalChangedField(AField, Change);
++end;
++
++function TCastleScene.InternalWarmupEnvironmentRevision: QWord;
++var Light:TLightInstance;
++begin
++  Result := 0;
++  if (CastGlobalLights and (InternalGlobalLights.Count <> 0)) or (FogStack.Top <> nil) then
++    Result := FResourceRevision + 1;
++  { A point/spot light moving with a parent transform changes which shapes
++    receive it. Directional and environment lights have no positional
++    selection; animated actors exporting those lights must keep progress. }
++  if CastGlobalLights then
++    for Light in InternalGlobalLights do
++      if Light.Node is TAbstractPositionalLightNode then
++        Exit(InternalSnapshotRevision + 1);
++end;
++
++function TCastleScene.WarmupShapes(const Params: TRenderParams): TShapeList;
++type
++  TResourceBuckets = {$ifdef FPC}specialize{$endif} TObjectDictionary<TObject, TShapeList>;
++var
++  Buckets: TResourceBuckets;
++  Bucket: TShapeList;
++  Item, Previous: TShape;
++  Light: TLightInstance;
++  Shared: Boolean;
++  BuildRevision, BuildHash: QWord;
++begin
++  BuildRevision:=FResourceRevision;BuildHash:=InternalAllLodShapesHash;
++  if not FWarmupShapesValid or (FWarmupShapesHash <> InternalAllLodShapesHash) then
++  begin
++    FWarmupShapes.Clear;
++    FWarmupShapes.AllocateAtLeast(Shapes.MaxShapesCount);
++    Shapes.TraverseAllLods({$ifdef FPC}@{$endif}CollectWarmupShape, true, false);
++    if (BuildRevision<>FResourceRevision) or (BuildHash<>InternalAllLodShapesHash) then
++    begin ResourceWarmupInvalidated;Exit(nil) end;
++    FWarmupShapesHash := InternalAllLodShapesHash;
++    FWarmupShapesValid := true;
++    FWarmupResourcesValid := false;
++    Inc(FWarmupListBuilds);
++  end;
++  Result := FWarmupShapes;
++  if not ResourceWarmupUniqueResources then Exit;
++  { A shared immutable X3D model needs one resource preparation, not one per
++    parked car. Restrict this to the transform-independent renderer path.
++    Local light selection, volumetric fog, custom shaders, skins, clip planes
++    and group effects keep the complete ordinal roster. }
++  if (Params.GlobalFog <> nil) or (FogStack.Top <> nil) then Exit;
++  if Params.GlobalLights <> nil then
++    for Light in TLightInstancesList(Params.GlobalLights) do
++      if (Light.Node <> nil) and
++        (not (Light.Node is TDirectionalLightNode) or (Light.Node.FdEffects.Count <> 0)) then Exit;
++  if not FWarmupResourcesValid or (FWarmupResourcesRevision <> FResourceRevision) then
++  begin
++    FWarmupResources.Clear;
++    FWarmupResources.AllocateAtLeast(FWarmupShapes.Count);
++    Buckets := TResourceBuckets.Create([doOwnsValues]);
++    try
++      for Item in FWarmupShapes do
++      begin
++        if (BuildRevision<>FResourceRevision) or (BuildHash<>InternalAllLodShapesHash) then
++        begin ResourceWarmupInvalidated;Exit(nil) end;
++        Shared := false;
++        if (Item.Node <> nil) and not TGLShape(Item).DisableSharedCache and
++          not Item.DynamicGeometry and (Item.State.Skin = nil) and
++          (Item.State.Humanoid = nil) and (Item.State.LocalFog = nil) and
++          (Item.State.ClipPlanes = nil) and (Item.State.Effects = nil) and
++          ((Item.State.Lights = nil) or (Item.State.Lights.Count = 0)) and
++          ((Item.State.Appearance = nil) or (Item.State.Appearance.FdShaders.Count = 0)) then
++        begin
++          if not Buckets.TryGetValue(Item.Node, Bucket) then
++          begin
++            Bucket := TShapeList.Create;
++            Buckets.Add(Item.Node, Bucket);
++          end;
++          for Previous in Bucket do
++            if (Previous.Geometry = Item.Geometry) and
++              (TGLShape(Previous).OverrideRenderOptions = TGLShape(Item).OverrideRenderOptions) and
++              Previous.State.Equals(Item.State, true) then
++            begin Shared := true; Break end;
++          if not Shared then Bucket.Add(Item);
++        end;
++        if not Shared then FWarmupResources.Add(Item);
++      end;
++    finally Buckets.Free end;
++    if (BuildRevision<>FResourceRevision) or (BuildHash<>InternalAllLodShapesHash) then
++    begin ResourceWarmupInvalidated;Exit(nil) end;
++    FWarmupResourcesRevision := FResourceRevision;
++    FWarmupResourcesValid := true;
++  end;
++  Result := FWarmupResources;
+ end;
+ 
+ procedure TCastleScene.LocalRenderInside(
+@@ -1118,7 +1271,9 @@
+   end;
+ 
+ var
+-  I: Integer;
++  I, First, PastLast: Integer;
++  WarmShapes: TShapeList;
++  WarmRevision, WarmHash: QWord;
+ begin
+   { We update XxxVisible only for one value of Params.Transparent.
+     Otherwise, we would increase it twice.
+@@ -1138,17 +1293,25 @@
+ 
+   if ResourceWarmupActive then
+   begin
+-    FilteredShapes.Clear;
+-    { Match ShapesFilter's capacity reservation and avoid repeated growth
+-      when preparing a hidden scene before its first regular render. }
+-    FilteredShapes.AllocateAtLeast(Shapes.MaxShapesCount);
+-    Shapes.TraverseAllLods({$ifdef FPC}@{$endif}CollectWarmupShape,True,False);
+-  end else
+-    ShapesFilter(Shapes, true, true, false, TestShapeVisibility, FilteredShapes);
++    WarmShapes := WarmupShapes(Params);
++    if WarmShapes=nil then Exit;
++    WarmRevision:=FResourceRevision;WarmHash:=InternalAllLodShapesHash;
++    ResourceWarmupShapeRange(WarmShapes.Count, First, PastLast);
++    for I := First to PastLast - 1 do
++    begin
++      { A resource callback may close this scene's GL state and clear the
++        borrowed roster. FastList has no checked Items access; never use
++        the previous range after a generation change. }
++      if (WarmRevision<>FResourceRevision) or (WarmHash<>InternalAllLodShapesHash) or
++        (I>=WarmShapes.Count) then
++      begin ResourceWarmupInvalidated;Break end;
++      CollectShape_SomeTests(TGLShape(WarmShapes[I]));
++    end;
++    Exit;
++  end;
++  ShapesFilter(Shapes, true, true, false, TestShapeVisibility, FilteredShapes);
+   for I := 0 to FilteredShapes.Count - 1 do
+-    if (not ResourceWarmupActive) or
+-       ResourceWarmupSelectShape(I, FilteredShapes.Count) then
+-      CollectShape_SomeTests(TGLShape(FilteredShapes[I]));
++    CollectShape_SomeTests(TGLShape(FilteredShapes[I]));
+ end;
+ 
+ procedure TCastleScene.PrepareResources(
+diff --git a/src/base/castleutils_fast_list.inc b/src/base/castleutils_fast_list.inc
+--- a/src/base/castleutils_fast_list.inc
++++ b/src/base/castleutils_fast_list.inc
+@@ -151,16 +151,21 @@
+ procedure TCastleFastList{$ifndef FPC}<T>{$endif}.Add(const Item: T);
+ const
+   GrowCount = 4;
+-  GrowFactor = 1.5;
+ var
+   NewCapacity: Integer;
+ begin
+   // make sure FCapacity is large enough
+   if FCount = FCapacity then
+   begin
+-    NewCapacity := Max(FCapacity + GrowCount, Trunc(FCapacity * GrowFactor));
+-    ReallocMem(FItems, NewCapacity * SizeOf(T));
+-    FCapacity := NewCapacity;
++    { Integer growth avoids a Win64 FPC 3.2.2 -O2 miscompilation of
++      Max(Integer, Trunc(Double)): it allocated the correct buffer but
++      stored an uninitialized register as FCapacity. Keep allocation and
++      publishing the new capacity together in AllocateAtLeast, also so
++      allocation failure leaves the old list intact. }
++    NewCapacity := FCapacity + FCapacity div 2;
++    if NewCapacity < FCapacity + GrowCount then
++      NewCapacity := FCapacity + GrowCount;
++    AllocateAtLeast(NewCapacity);
+   end;
+   Assert(FCount < FCapacity);
+ 
+diff --git a/src/scene/x3d/castlefields_x3dmultfield.inc b/src/scene/x3d/castlefields_x3dmultfield.inc
+--- a/src/scene/x3d/castlefields_x3dmultfield.inc
++++ b/src/scene/x3d/castlefields_x3dmultfield.inc
+@@ -18,6 +18,9 @@
+ 
+   { X3D field with a list of values. }
+   TX3DMultField = class(TX3DField)
++  strict private
++    FInternalAnimationValues: Boolean;
++    FInternalAnimationCount: TListSize;
+   strict protected
+     { Get or set the number of items, see @link(Count).
+       @groupBegin }
+@@ -25,6 +28,14 @@
+     procedure SetCount(const Value: TListSize); virtual; abstract;
+     { @groupEnd }
+   public
++    { Notify a CPU animation update of values in an already allocated layout.
++      The producer must establish that the original arrays have the same
++      layout. Ordinary Changed notifications still run, including VBO
++      uploads. The transient scope is not copied with field values, and a
++      nested change of Count immediately stops being value-only. }
++    procedure InternalChangedAnimationValues;
++    function InternalFixedLayoutAnimationValues: Boolean;
++
+     { Number of items in this field.
+ 
+       Remember that increasing this generally sets new items to undefined
+@@ -37,4 +48,26 @@
+ 
+ {$ifdef read_implementation}
+ 
++procedure TX3DMultField.InternalChangedAnimationValues;
++var
++  SavedActive: Boolean;
++  SavedCount: TListSize;
++begin
++  SavedActive := FInternalAnimationValues;
++  SavedCount := FInternalAnimationCount;
++  FInternalAnimationCount := Count;
++  FInternalAnimationValues := true;
++  try
++    Changed;
++  finally
++    FInternalAnimationValues := SavedActive;
++    FInternalAnimationCount := SavedCount;
++  end;
++end;
++
++function TX3DMultField.InternalFixedLayoutAnimationValues: Boolean;
++begin
++  Result := FInternalAnimationValues and (Count = FInternalAnimationCount);
++end;
++
+ {$endif read_implementation}
+diff --git a/src/scene/x3d/x3dnodes_castle.inc b/src/scene/x3d/x3dnodes_castle.inc
+--- a/src/scene/x3d/x3dnodes_castle.inc
++++ b/src/scene/x3d/x3dnodes_castle.inc
+@@ -1124,6 +1124,13 @@
+     TangentNode: TTangentNode;
+     Weights0: TVector4List;
+     Joints0: TInt32List;
++    FixedLayout: Boolean;
++
++    procedure NotifyAnimatedValues(const Field: TX3DMultField);
++    begin
++      if FixedLayout then Field.InternalChangedAnimationValues
++      else Field.Changed;
++    end;
+   begin
+     if MeshCalculation <> mcCpu then
+     begin
+@@ -1161,6 +1168,17 @@
+         CoordNode, NormalNode, TangentNode,
+         Weights0, Joints0) then
+       Exit;
++    { Only subsequent poses of the same CPU-skinned arrays preserve the
++      resource layout. The first CPU bake, resized arrays and a return to
++      GPU skinning must keep the normal resource invalidation. }
++    FixedLayout := (Shape.Geometry.InternalOriginalCoords <> nil) and
++      (Shape.Geometry.InternalOriginalCoords.Count = Coords.Count) and
++      (((Normals = nil) and (Shape.Geometry.InternalOriginalNormals = nil)) or
++       ((Normals <> nil) and (Shape.Geometry.InternalOriginalNormals <> nil) and
++        (Shape.Geometry.InternalOriginalNormals.Count = Normals.Count))) and
++      (((Tangents = nil) and (Shape.Geometry.InternalOriginalTangents = nil)) or
++       ((Tangents <> nil) and (Shape.Geometry.InternalOriginalTangents <> nil) and
++        (Shape.Geometry.InternalOriginalTangents.Count = Tangents.Count)));
+     UpdateGeometryOriginalArrays(Shape.Geometry, Coords, Normals, Tangents);
+     SampleSkinAnimation(
+       Shape.Geometry.InternalOriginalCoords, Coords,
+@@ -1169,11 +1187,11 @@
+       Joints0, Weights0);
+ 
+     // Call Changed to update the display
+-    CoordNode.FdPoint.Changed;
++    NotifyAnimatedValues(CoordNode.FdPoint);
+     if NormalNode <> nil then
+-      NormalNode.FdVector.Changed;
++      NotifyAnimatedValues(NormalNode.FdVector);
+     if TangentNode <> nil then
+-      TangentNode.FdVector.Changed;
++      NotifyAnimatedValues(TangentNode.FdVector);
+   end;
+ 
+   procedure UpdateJointTexture;

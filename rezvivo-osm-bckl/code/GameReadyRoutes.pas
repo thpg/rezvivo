@@ -49,7 +49,7 @@ procedure ReadyRoutesTick;
 function ReadyRouteReference(const Id:string):string;
 function IsReadyRouteReference(const Value:string):Boolean;
 implementation
-uses jsonparser,CastleDownload,AppRuntimePaths,VeloSiteAPI,GameUpdateDownload,
+uses jsonparser,CastleDownload,AppRuntimePaths,VeloSiteAPI,Osm3dSHA256,
   GameLocalization,UiTranslations,DebugLog{$ifdef MSWINDOWS},Windows{$endif};
 type
   TBoundedRouteStream=class(TStringStream)
@@ -95,6 +95,18 @@ end;
 function ReadText(const FileName:string):string;
 var S:TStringStream;
 begin S:=TStringStream.Create('');try S.LoadFromFile(FileName);Result:=S.DataString;finally S.Free end end;
+function HasRouteChecksum(const FileName,SHA:string;ExpectedSize:Integer):Boolean;
+var Input:TFileStream;Bytes:TBytes;
+begin
+ if not FileExists(FileName)then Exit(False);
+ Input:=TFileStream.Create(FileName,fmOpenRead or fmShareDenyWrite);
+ try
+  if Input.Size<>ExpectedSize then Exit(False);
+  SetLength(Bytes,ExpectedSize);
+  Input.ReadBuffer(Bytes[0],ExpectedSize);
+  Result:=SameText(SHA256Bytes(Bytes),SHA);
+ finally Input.Free end;
+end;
 procedure AtomicSave(const FileName,Raw:string);
 var S:TStringStream;
 begin
@@ -129,24 +141,26 @@ begin
  finally O.Free;H.Free end;
 end;
 procedure TReadyRouteSync.Execute;
-var Raw,Path,SHA:string;Status,I:Integer;O:TJSONObject;A:TJSONArray;
+var Raw,Path,SHA:string;Status,I,ExpectedSize:Integer;O:TJSONObject;A:TJSONArray;Bytes:TBytes;
 begin
  try
   Raw:=Fetch('',FRevision,2*1024*1024,Status);if Status=304 then Exit;
   Catalog:=ReadObject(Raw);A:=Catalog.Arrays['items'];
   for I:=0 to A.Count-1 do begin
    FCancel.Check;O:=A.Objects[I];SHA:=O.Get('sha256','');Path:=FDirectory+'objects'+PathDelim+SHA+'.gpx';
-   if FileExists(Path)and SameText(UpdateSHA256(Path,FCancel),SHA)then begin
+   ExpectedSize:=O.Get('size_bytes',0);
+   if HasRouteChecksum(Path,SHA,ExpectedSize)then begin
+    FCancel.Check;
     AtomicSave(Path+'.json',O.AsJSON);Continue;
    end;
-   Raw:=Fetch('/'+O.Get('id','')+'/file?sha256='+SHA,'',O.Get('size_bytes',0),Status);
-   if(Status<>200)or(Length(Raw)<>O.Get('size_bytes',0))then raise Exception.Create('Incomplete ready route');
-   AtomicSave(Path+'.verify',Raw);
-   try
-    if not SameText(UpdateSHA256(Path+'.verify',FCancel),SHA)then raise Exception.Create('Ready route checksum mismatch');
-    AtomicSave(Path,Raw);
-    AtomicSave(Path+'.json',O.AsJSON);
-   finally SysUtils.DeleteFile(Path+'.verify')end;
+   Raw:=Fetch('/'+O.Get('id','')+'/file?sha256='+SHA,'',ExpectedSize,Status);
+   if(Status<>200)or(Length(Raw)<>ExpectedSize)then raise Exception.Create('Incomplete ready route');
+   SetLength(Bytes,ExpectedSize);
+   Move(Raw[1],Bytes[0],ExpectedSize);
+   if not SameText(SHA256Bytes(Bytes),SHA)then raise Exception.Create('Ready route checksum mismatch');
+   FCancel.Check;
+   AtomicSave(Path,Raw);
+   AtomicSave(Path+'.json',O.AsJSON);
   end;
   FCancel.Check;AtomicSave(FDirectory+'catalog.json',Catalog.AsJSON);
  except on E:Exception do begin ErrorText:=E.Message;FreeAndNil(Catalog)end end;

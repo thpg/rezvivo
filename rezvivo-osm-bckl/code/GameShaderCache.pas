@@ -12,7 +12,8 @@ procedure ConfigureProgramShaderCache;
 
 implementation
 
-uses SysUtils {$ifdef MSWINDOWS}, Windows, CastleGLVersion {$endif};
+uses SysUtils, CastleShaderPreparation, VegetationRenderOptions
+  {$ifdef MSWINDOWS}, Windows, CastleGLVersion {$endif};
 
 procedure ConfigureDriverShaderCache;
 {$ifdef MSWINDOWS}
@@ -52,6 +53,9 @@ end;
 
 procedure ConfigureProgramShaderCache;
 begin
+  BeginShaderPreparation('application startup');
+  VegetationShaderCompileRequest := @ShaderCompilationRequested;
+  VegetationShaderLinkRequest := @ShaderLinkRequested;
   {$ifdef MSWINDOWS}
   { Keep the existing binary cache on other drivers and in the editors.
     Respect explicit diagnostic overrides. Source linking is necessary to

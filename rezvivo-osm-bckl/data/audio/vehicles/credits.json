@@ -1,0 +1,51 @@
+[
+  {
+    "files": [
+      "engine-small.wav",
+      "engine-car.wav",
+      "engine-utility.wav"
+    ],
+    "author": "qubodup",
+    "title": "Car Engine Loop 96kHz 4s",
+    "source": "https://opengameart.org/content/car-engine-loop-96khz-4s",
+    "license": "CC-BY-3.0",
+    "license_url": "https://creativecommons.org/licenses/by/3.0/",
+    "changes": "Mono, resampled to 24 kHz, filtered, level adjusted and crossfaded for looping. Small/utility variants also pitch adjusted."
+  },
+  {
+    "files": [
+      "engine-sport.wav"
+    ],
+    "author": "domasx2",
+    "title": "Racing car engine sound loops",
+    "source": "https://opengameart.org/content/racing-car-engine-sound-loops",
+    "license": "CC0-1.0",
+    "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "changes": "Mono, resampled to 24 kHz, filtered, level adjusted and crossfaded for looping."
+  },
+  {
+    "files": [
+      "engine-bus.wav",
+      "engine-truck.wav"
+    ],
+    "author": "Dušan Oblak / Technical Museum of Slovenia / Work With Sounds",
+    "title": "City Bus MAN SG 220 – engine",
+    "source": "https://commons.wikimedia.org/wiki/File:WWS_City_Bus_MAN_SG_220_%E2%80%93_engine.oga",
+    "license": "CC-BY-4.0",
+    "license_url": "https://creativecommons.org/licenses/by/4.0/",
+    "changes": "Mono, resampled to 24 kHz, filtered, level adjusted and crossfaded for looping. Steady-engine excerpt; truck variant pitch adjusted.",
+    "excerpt": {
+      "start_seconds": 14.0,
+      "duration_seconds": 8.0
+    }
+  },
+  {
+    "files": [
+      "tyres.wav"
+    ],
+    "author": "REZVIVO",
+    "source": "tools/build_vehicle_audio.py",
+    "license": "Original project asset; no external samples",
+    "changes": "Deterministic circular filtered noise for speed-dependent tyre contact."
+  }
+]

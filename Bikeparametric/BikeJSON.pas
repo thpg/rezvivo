@@ -181,6 +181,9 @@ function ColorsToJSON(const C: TBikeColors): TJSONObject;
 begin
   Result := TJSONObject.Create;
   WriteVec3(Result, 'Frame', C.Frame);
+  WriteVec3(Result, 'FrameAccent', C.FrameAccent);
+  Result.Add('FrameAccentOn',C.FrameAccentOn);
+  Result.Add('FramePaintPattern',C.FramePaintPattern);
   WriteVec3(Result, 'FrameSpec', C.FrameSpec);
   WriteVec3(Result, 'Chrome', C.Chrome);
   WriteVec3(Result, 'ChromeSpec', C.ChromeSpec);
@@ -199,6 +202,9 @@ begin
   C := DefaultBikeColors;
   if Obj = nil then Exit;
   C.Frame := ReadVec3(Obj, 'Frame', C.Frame);
+  C.FrameAccent:=ReadVec3(Obj,'FrameAccent',C.Frame);
+  C.FrameAccentOn:=Obj.Get('FrameAccentOn',False);
+  C.FramePaintPattern:=EnsureRange(Obj.Get('FramePaintPattern',0),0,2);
   C.FrameSpec := ReadVec3(Obj, 'FrameSpec', C.FrameSpec);
   C.Chrome := ReadVec3(Obj, 'Chrome', C.Chrome);
   C.ChromeSpec := ReadVec3(Obj, 'ChromeSpec', C.ChromeSpec);

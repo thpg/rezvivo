@@ -176,7 +176,7 @@ procedure TOfflineReadinessTask.CheckRoute;
 var C:TGeoTileCache;D:TFileSystemCache;H:THTTPFetcherWithCache;Dem:TTerrariumFetcher;
     OsmHttp:THTTPFetcherWithCache;Overpass:TOverpassClient;Dataset:TOSMDataset;
     Tiles:TGeoTileIdArray;OsmTiles,HeightTiles:TStringList;A:TTileXYArray;
-    T:TTileXY;B:TLatLonBox;P:TLatLon;I:Integer;Key,Hash,Query:string;
+    T:TTileXY;B:TLatLonBox;P:TLatLon;I:Integer;Key,Hash,Query,CachedJson:string;
     TileBytes:Int64;Data:TBytes;Meta:TCacheMetadata;Json:TJSONData;
     Height:Single;HeightMap:THeightmap;S:TOfflineReadiness;Good:Boolean;Candidates:TStringArray;
   procedure AddSlippy(List:TStringList;Zoom:Integer;const Box:TLatLonBox);
@@ -232,11 +232,11 @@ begin
     for I:=0 to OsmTiles.Count-1 do begin
       CheckCancelled;T:=Slippy(OsmTiles[I],FSettings.OverpassTileZoom);
       Query:=TOverpassQueryExt.BuildCombinedFull(TTileMath.TileToLatLonBox(T),DefaultFlagsForFullScene,FSettings.OverpassTimeoutS);
-      Key:=OverpassCacheKey(Query);Good:=False;
+      Key:=FullOsmTileCacheKey(D,T,Query);Good:=False;
       if D.Get(Key,Data,Meta)and(Length(Data)>0)then begin
         Json:=nil;
         try
-          SetString(Query,PAnsiChar(@Data[0]),Length(Data));Json:=GetJSON(Query);
+          SetString(CachedJson,PAnsiChar(@Data[0]),Length(Data));Json:=GetJSON(CachedJson);
           Good:=(Json is TJSONObject)and(TJSONObject(Json).Find('elements')is TJSONArray)
             and(TJSONObject(Json).Find('remark')=nil);
         except Good:=False end;
@@ -247,7 +247,7 @@ begin
         Dataset:=TOSMDataset.Create;
         try Good:=Overpass.FetchTileInto(T,Dataset);finally Dataset.Free end;
         CheckCancelled;
-        if Good then Good:=D.Get(Key,Data,Meta);
+        if Good then Good:=D.Get(FullOsmTileCacheKey(D,T,Query),Data,Meta);
       end;
       if Good then begin Inc(S.ReadyOsm);Inc(S.LocalBytes,Length(Data))end
       else if S.FirstMissing=''then S.FirstMissing:='OSM '+OsmTiles[I];

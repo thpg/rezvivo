@@ -202,7 +202,7 @@ function CompileShader(Kind: GLenum; const Source: string): GLuint;
 var P: PChar; OK,Len: GLint; Log, ShaderText: string;
 begin
   ShaderText:=RenderShaderSource(Source, {$ifdef OpenGLES}True{$else}False{$endif});
-  Result:=glCreateShader(Kind); P:=PChar(ShaderText); glShaderSource(Result,1,@P,nil); glCompileShader(Result);
+  Result:=glCreateShader(Kind); P:=PChar(ShaderText); glShaderSource(Result,1,@P,nil); BeforeVegetationShaderCompile('TreeRenderer');glCompileShader(Result);
   glGetShaderiv(Result,GL_COMPILE_STATUS,@OK);
   if OK=0 then begin
     glGetShaderiv(Result,GL_INFO_LOG_LENGTH,@Len); SetLength(Log,Max(1,Len));
@@ -227,7 +227,7 @@ begin
     if Assigned(FShared) then FProgram:=FShared.FProgram else begin
     VS:=CompileShader(GL_VERTEX_SHADER,ReadText(IncludeTrailingPathDelimiter(ShaderDirectory)+'tree.vert'));
     FS:=CompileShader(GL_FRAGMENT_SHADER,ReadText(IncludeTrailingPathDelimiter(ShaderDirectory)+'tree.frag'));
-    FProgram:=glCreateProgram(); glAttachShader(FProgram,VS); glAttachShader(FProgram,FS); glLinkProgram(FProgram);
+    FProgram:=glCreateProgram(); glAttachShader(FProgram,VS); glAttachShader(FProgram,FS); BeforeVegetationShaderLink('TreeRenderer');glLinkProgram(FProgram);
     glGetProgramiv(FProgram,GL_LINK_STATUS,@OK);
     if OK=0 then begin
       glGetProgramiv(FProgram,GL_INFO_LOG_LENGTH,@Len); SetLength(Log,Max(1,Len));
@@ -429,7 +429,7 @@ begin
     Source:=ReadText(IncludeTrailingPathDelimiter(ShaderDirectory)+'tree.frag');
     Source:=StringReplace(Source,'#version 330 core','#version 330 core'+LineEnding+'#define LEAF_SPRAY_BAKE 1',[]);
     FS:=CompileShader(GL_FRAGMENT_SHADER,Source);
-    BakeProgram:=glCreateProgram();glAttachShader(BakeProgram,VS);glAttachShader(BakeProgram,FS);glLinkProgram(BakeProgram);
+    BakeProgram:=glCreateProgram();glAttachShader(BakeProgram,VS);glAttachShader(BakeProgram,FS);BeforeVegetationShaderLink('TreeRenderer');glLinkProgram(BakeProgram);
     glGetProgramiv(BakeProgram,GL_LINK_STATUS,@OK);
     if OK=0 then raise Exception.Create('Leaf spray program link failed');
     BakeSpecies:=glGetUniformLocation(BakeProgram,'uSpecies');BakeSpray:=glGetUniformLocation(BakeProgram,'uLeafSpray');

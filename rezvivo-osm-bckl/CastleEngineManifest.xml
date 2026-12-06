@@ -13,7 +13,7 @@ See https://castle-engine.io/project_manifest for documentation of this file.
   qualified_name="com.rezvivo.client"
   screen_orientation="any"
 >
-  <version value="0.5.0-alpha.1" code="26" />
+  <version value="0.6.0-alpha.1" code="27" />
   <android compile_sdk_version="35" target_sdk_version="35" min_sdk_version="23">
     <services>
       <service name="rezvivo" />
@@ -30,8 +30,8 @@ See https://castle-engine.io/project_manifest for documentation of this file.
   <compiler_options>
     <search_paths>
       <path value="code/" />
-      <path value="../Bikeparametric/" />
       <path value="../avatareditor-avatar/" />
+      <path value="../Bikeparametric/" />
       <path value="../TerrainGenerator/" />
       <path value="../Osm3d/" />
       <path value="../Mcp/" />

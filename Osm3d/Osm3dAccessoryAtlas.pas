@@ -87,6 +87,12 @@ function DefaultAccessoryAtlasLayout: TAtlasLayout;
 function TrafficSignalCells(Phase: Integer): TVector4;
 function AdvanceTrafficSignalCycle(var Phase: Integer; var Elapsed: Single;
   SecondsPassed: Single): Boolean;
+{ Shared world phase: all resident signal meshes and motor traffic read it.
+  Called once by the active streaming map, never per tile or per vehicle. }
+procedure AdvanceWorldTrafficSignals(SecondsPassed: Single);
+function WorldTrafficSignalPhase: Integer;
+function TrafficSignalAllows(const Direction: TVector3): Boolean;
+
 { Borrowed Phase field belongs to the appearance effect. Call while assembling
   a head mesh with the green-phase UVs, before Scene.Load. Full and Universal
   renderers, including GLES, use CGE's same texture-coordinate hook. }
@@ -96,6 +102,27 @@ procedure AttachTrafficSignalUV(Geometry: TIndexedFaceSetNode;
 implementation
 
 uses CastleUriUtils, CastleRenderOptions, Osm3dStaticGeometry;
+
+var WorldSignalClock: Double = 0;
+
+procedure AdvanceWorldTrafficSignals(SecondsPassed: Single);
+begin
+  if SecondsPassed > 0 then WorldSignalClock := WorldSignalClock + SecondsPassed;
+  while WorldSignalClock >= ACCESSORY_TL_GREEN_S + ACCESSORY_TL_YELLOW_S + ACCESSORY_TL_RED_S do
+    WorldSignalClock := WorldSignalClock - (ACCESSORY_TL_GREEN_S + ACCESSORY_TL_YELLOW_S + ACCESSORY_TL_RED_S);
+end;
+function WorldTrafficSignalPhase: Integer;
+begin
+  if WorldSignalClock < ACCESSORY_TL_GREEN_S then Result := 0
+  else if WorldSignalClock < ACCESSORY_TL_GREEN_S + ACCESSORY_TL_YELLOW_S then Result := 1
+  else Result := 2;
+end;
+function TrafficSignalAllows(const Direction: TVector3): Boolean;
+begin
+  { The existing head mesh has primary faces on +/-Z, secondary on +/-X. }
+  if Abs(Direction.Z) >= Abs(Direction.X) then Result := WorldTrafficSignalPhase = 0
+  else Result := WorldTrafficSignalPhase = 2;
+end;
 
 function TrafficSignalCells(Phase: Integer): TVector4;
 const

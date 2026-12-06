@@ -5,7 +5,8 @@ interface
 uses
   Classes,
   CastleVectors, CastleTransform, CastleViewport, CastleScene,
-  CastleThirdPersonNavigation, CastleShapes, RiderGroundTurn, RiderDrift, GameObstacleSteering;
+  CastleThirdPersonNavigation, CastleShapes, RiderGroundTurn, RiderDrift, GameObstacleSteering,
+  Osm3dTravelRoads;
 
 type
   TRiderMoveConstraint = function(Tag: Pointer; const Position, Movement: TVector3;
@@ -37,7 +38,7 @@ type
   TPhysicsActor = class
   public
     Transform: TCastleTransform;
-    Scene: TCastleScene;
+    Scene: TCastleTransform; { model pivot for heading, collision queries and bounds }
     RigidBody: TCastleRigidBody;
     Viewport: TCastleViewport;
     Navigation: TCastleThirdPersonNavigation;
@@ -97,6 +98,8 @@ type
   TPhysicsReplayState = record
     ObstacleSteering:TObstacleSteeringState;
     GroundTurn: TGroundTurnState;
+    TrafficSteeringActive:Boolean;
+    TrafficSteeringTarget:TVector3;
     AutoMove, FreeTravel: Boolean;
     WorldPosition: TVector3;
     MovementVelocity: TVector3;
@@ -171,6 +174,8 @@ type
     TravelRoadSpeedLimit:Single;
     GroundTurn: TGroundTurnState;
     PositionConstraint: TPositionConstraint;
+    TrafficSteeringActive:Boolean;
+    TrafficSteeringTarget:TVector3;
     ObstacleSteering:TObstacleSteeringState;
     CollisionHalfWidth, CollisionBodyHeight: Single;
     function CollisionHalfSize:TVector3;
@@ -242,6 +247,10 @@ type
     TrafficHeadingConstraint: TRiderHeadingConstraint;
     TrafficTag: Pointer;
     TrafficSpeedLimit: Single;
+    ObstacleWaitSeconds: Single;
+    procedure UpdateObstacleWait(Dt:Single; Blocked:Boolean);
+    function WaitingForObstacle:Boolean;
+  public
     TrafficLookAhead: Single; { zero: ordinary route steering; metres while yielding }
 
     { Ширина дороги под текущей точкой пути (метры, 0 = мимо дорог).
@@ -267,6 +276,7 @@ type
       Когда назначен, FindGroundHeightAt берёт высоту из него вместо
       raycast-а. nil = обычный raycast по сцене. }
     GroundQuery: TGroundQueryFunc;
+    TraversableGroundQuery:TGroundQueryFunc; { resident dry ground, not water/unknown }
 
     { Отдельный провайдер высоты для УКЛОНА (CurrentSlopeAngle → гравитация
       в CalculateAcceleration, инклайн FTMS): земля с поправкой FIT-слоя.
@@ -377,8 +387,58 @@ type
 
   TLaneRiderHandle = Integer;  { opaque handle returned by Register }
 
+  TTrafficParticipantKind = (tpkRider,tpkPedestrian,tpkVehicle,tpkParkedVehicle);
+
+  TTrafficIntentPoint=record
+    Position:TVector3;
+    Distance:Single; { signed metres from the current body centre }
+    RoadCenter:TVector3;
+    RoadHalfWidth:Single; { 0: unknown; never infer a road from actor width }
+  end;
+  TTrafficIntent=record
+    Count:Integer;
+    Ready:Boolean;
+    DesiredSpeed:Single; { prediction only; never replaces sensor power/physics }
+    PlannedOffset:Single;
+    ApproachDirection:TVector3; { fixed incoming road, zero: derive from path }
+    Priority:Integer; { -1 yield/stop, 0 equal roads, +1 signed main road }
+    SignalControlled:Boolean;
+    Points:array[0..80]of TTrafficIntentPoint;
+  end;
+  TTrafficCrossing=record
+    Active:Boolean;
+    Concurrent:Boolean; { geometrically conflicting, disjoint occupancy times }
+    Winner:Integer; { -1: no free exit; otherwise a stable grant until rear clear }
+    Center:TVector3;
+    EntryA,ExitA,EntryB,ExitB:Single;
+    BodyEntryA,BodyExitA,BodyEntryB,BodyExitB:Single;
+    ProgressA,ProgressB:Double;
+  end;
+  PTrafficCrossing=^TTrafficCrossing;
+  TCrossingArbitration=record
+    State,Index,Low,Component:Integer;
+    OnStack:Boolean;
+  end;
+
   TLaneRider = record
     Active: Boolean;
+    Kind:TTrafficParticipantKind;
+    HalfLength,HalfWidth,Height:Single;
+    Intent:TTrafficIntent;
+    TrafficProgress:Double;
+    CrossingTicket,CrossingProgress:Double;
+    CrossingEntry,CrossingExit:Single;
+    CrossingSeen,CrossingReady,CrossingOccupied:Boolean;
+    CrossingExitBlocker:Integer;
+    CrossingBlockedAt:Single;
+    CrossingOrder:TVector3;
+    CrossingApproach,CrossingOutgoing:TVector3;
+    CrossingPriority:Integer;
+    CrossingGranted:Boolean;
+    JunctionKey:Int64;
+    JunctionDistance,JunctionAge:Single;
+    JunctionInside:Boolean;
+    ExternalLine:Boolean; { vehicles own their directed road lane, not rider slots }
     LoopPos: Single;       { current position on loop }
     PrevLoopPos: Single;   { previous frame position }
     Lane: Single;          { fractional slots allow a safe, continuous company line }
@@ -397,8 +457,32 @@ type
     CompanyLine:Boolean;
     CompanyOffset:Single;
     PassingTime:Single; { keep the agreed right side until the entire pair clears }
+    PassingOffset:Single;
     Pedestrian:Boolean;
     FootOffset,FootSmoothOffset:Single; { metres, including a validated shoulder }
+    BypassActive,BypassReturning:Boolean;
+    BypassOffset,BypassSmoothOffset,BypassQueryIn:Single;
+    BypassBlocker:Integer;
+    BypassPath:TTrafficIntent;
+    BypassProgress:Single;
+    FreeMotion:Boolean; { observed user motion, not a lane-controlled trajectory }
+    StallAnchor:TVector3;
+    StallSince:Double;
+    RecoveryActive,RecoveryLeader:Boolean;
+    RecoveryPeer:Integer;
+    RecoveryOrigin:TVector3;
+    RecoverySince:Double;
+  end;
+
+  TTrafficForecast=record
+    Valid:Boolean;
+    BaseOffset,ActualOffset,SpeedLimit:Single;
+    Origin,MinPosition,MaxPosition:TVector3;
+    Positions,Directions:array[0..20]of TVector3; { 10 seconds, 0.5 s intervals }
+    Distances:array[0..20]of Single;
+    LaneTestCount:Integer;
+    LaneTargets:array[0..23]of Single;
+    LaneClear:array[0..23]of Boolean;
   end;
 
   TLaneReplayState = array of TLaneRider;
@@ -408,6 +492,33 @@ type
   private
     FRiders: array of TLaneRider;
     FCount: Integer;
+    FCrossings:array of TTrafficCrossing;
+    FCrossingStride:Integer;
+    FCrossingClock:Double;
+    FCrossingNodes:array of TCrossingArbitration;
+    FCrossingStack:array of Integer;
+    FTrafficRoads:TTravelRoads;
+    FJamNextProbe,FJamSince,FJamNextLog:Double;
+    FForecast:array of TTrafficForecast;
+    FForecastNext,FForecastTime,FRecoveryNext:Double;
+    FRecoveryCount:Integer;
+    procedure UpdateForecast;
+    function ForecastConflict(A,B:Integer;ShiftA:Single):Single;
+    function ForecastLaneClear(A:Integer;Offset:Single):Boolean;
+    function RecoveryPair(A,B:Integer):Boolean;
+    procedure ClearRecovery(A:Integer);
+    procedure ResolveStoppedTraffic;
+    function StoppedBlocker(A:Integer):Integer;
+    function RecoveryQueueAllowed(A:Integer):Boolean;
+    procedure PlanCrossings;
+    procedure LogStoppedTraffic;
+    procedure ArbitrateCrossings;
+    procedure CaptureCrossingApproach(A:Integer);
+    procedure ClearCrossings(AHandle:Integer);
+    function PairCrossing(A,B:Integer):PTrafficCrossing;
+    function CrossingExitClear(A:Integer;EntryDistance,ExitDistance:Single;
+      Clearing:Boolean=False;RecordBlocker:Boolean=False):Boolean;
+  private
     FPathTotalLength: Single;
     FLaneWidth: Single;
     FLaneCount: Integer;
@@ -440,6 +551,29 @@ type
     function RegisterRider(ATag: Pointer): TLaneRiderHandle;
     function FindRider(ATag: Pointer): TLaneRiderHandle;
     function RiderTag(AHandle: TLaneRiderHandle): Pointer;
+    function ParticipantKind(AHandle:TLaneRiderHandle):TTrafficParticipantKind;
+    procedure SetParticipantShape(AHandle:TLaneRiderHandle;Kind:TTrafficParticipantKind;
+      HalfLength,HalfWidth,Height:Single);
+    function HeightSeparated(A,B:Integer;DeltaY:Single):Boolean;
+    function CanOccupy(AHandle:Integer;const Position,Direction:TVector3):Boolean;
+    procedure SetJunction(AHandle:Integer;Key:Int64;Distance:Single;Inside:Boolean);
+    function JunctionLimit(AHandle:Integer):Single;
+    function ScheduledStopDistance(AHandle:Integer;AuthoredDistance:Single):Single;
+    function HasMotorTraffic:Boolean;
+    procedure SetTrafficIntent(AHandle:Integer;const Intent:TTrafficIntent);
+    procedure SetTrafficRoads(const Roads:TTravelRoads);
+    function PlannedOffset(AHandle:Integer):Single;
+    procedure ResolveCrossings;
+    function BypassProbe(AHandle:Integer;Dt:Single;out Horizon:Single;
+      Replan:Boolean=False):Boolean;
+    procedure SetBypassOffset(AHandle:Integer;Enabled:Boolean;Offset:Single);
+    procedure SetBypassTrajectory(AHandle:Integer;const Path:TTrafficIntent;Offset:Single);
+    function BypassTrajectory(AHandle:Integer;out Intent:TTrafficIntent;out Target:TVector3):Boolean;
+    function MotorOffset(AHandle:Integer;Minimum,Maximum,Current:Single):Single;
+    function MotorOffsetOnPath(AHandle:Integer;Minimum,Maximum,Current:Single;
+      const PathDirection:TVector3):Single;
+    function PairLongClearance(A,B:Integer):Single;
+    function PairSideClearance(A,B:Integer):Single;
     procedure SetRiderPose(AHandle: TLaneRiderHandle; const Position, Direction: TVector3;
       RoadWidth, ActualOffset, Speed: Single);
     procedure SetRiderHeading(AHandle: TLaneRiderHandle; const Direction: TVector3);
@@ -453,13 +587,21 @@ type
     function ConstrainHeading(Tag: Pointer;
       const Position, PreviousDir, ProposedDir: TVector3;
       Commit: Boolean): TVector3;
-    function TrafficLimit(AHandle: TLaneRiderHandle): Single;
+    function ConstrainMotorMotion(Tag:Pointer;const Position,PreviousDir,Movement:TVector3;
+      RearArm:Single;out Direction:TVector3):TVector3;
+    function TrafficLimit(AHandle: TLaneRiderHandle;AllowMotorCrawl:Boolean=False): Single;
     function TrafficLookAhead(AHandle:TLaneRiderHandle):Single;
     procedure UnregisterRider(AHandle: TLaneRiderHandle);
     procedure ReplaceRiderTag(OldTag,NewTag:Pointer);
     procedure SetRiderPos(AHandle: TLaneRiderHandle; ALoopPos: Single);
     procedure SetRiderActive(AHandle: TLaneRiderHandle; AActive: Boolean);
     procedure SetSteering(AHandle: TLaneRiderHandle; Enabled: Boolean; Axis: Single);
+    procedure SetFreeMotion(AHandle:Integer;Enabled:Boolean);
+    function PredictionConflictTime(A,B:Integer):Single;
+    function IsRecovering(AHandle:Integer):Boolean;
+    { Render-only cue for the temporary pair exemption. Simulation time keeps
+      both participants in phase and makes offline video independent of FPS. }
+    function RecoveryModelVisible(AHandle:Integer):Boolean;
     procedure SetCompanyLine(AHandle:TLaneRiderHandle;Enabled:Boolean;Offset:Single);
     procedure SetPedestrianLine(AHandle:TLaneRiderHandle;Offset:Single);
     function GetLane(AHandle: TLaneRiderHandle): Integer;
@@ -468,7 +610,7 @@ type
     function GetSmoothOffset(AHandle: TLaneRiderHandle): Single; overload;
     { Width at the physical path cursor, independent of accumulated distance. }
     function GetSmoothOffset(AHandle: TLaneRiderHandle; ARoadWidth: Single): Single; overload;
-    procedure Update(const DeltaTime: Single);
+    procedure Update(const DeltaTime: Single;DeferCrossings:Boolean=False);
     function CaptureReplay: TLaneReplayState;
     procedure RestoreReplay(const Saved: TLaneReplayState);
   published
@@ -476,6 +618,7 @@ type
     property DefaultLane: Integer read FDefaultLane;
     property PathTotalLength: Single read FPathTotalLength;
     property RiderCount: Integer read FCount;
+    property RecoveryCount:Integer read FRecoveryCount;
   end;
   {$M-}
 
@@ -559,7 +702,7 @@ procedure PlaceOnGroundSmooth(AItems: TCastleAbstractRootTransform;
 implementation
 
 uses
-  SysUtils, Math, GameTrafficCollision,
+  SysUtils, Math, GameTrafficCollision, GameMotorMotion, Osm3dVehicleData, CastleLog,
   GameMath;     { WrapDistance — replaces former nested WrapFwd helper }
 
 function SlopeDegToGradePct(AngleDeg: Single): Single;
@@ -681,6 +824,8 @@ begin
   Result.ObstacleSteering:=ObstacleSteering;
   Result.FreeTravel:=FreeTravel;
   Result.GroundTurn:=GroundTurn;
+  Result.TrafficSteeringActive:=TrafficSteeringActive;
+  Result.TrafficSteeringTarget:=TrafficSteeringTarget;
   Result.WorldPosition:=WorldPosition;
   Result.MovementVelocity:=MovementVelocity;
   Result.ForwardDir:=ForwardDir;
@@ -726,10 +871,13 @@ end;
 
 procedure TPhysicsState.RestoreReplay(const Saved: TPhysicsReplayState);
 begin
+  ObstacleWaitSeconds:=0; { restored contacts must confirm a new wait }
   AutoMove:=Saved.AutoMove;
   ObstacleSteering:=Saved.ObstacleSteering;
   FreeTravel:=Saved.FreeTravel;
   GroundTurn:=Saved.GroundTurn;
+  TrafficSteeringActive:=Saved.TrafficSteeringActive;
+  TrafficSteeringTarget:=Saved.TrafficSteeringTarget;
   WorldPosition:=Saved.WorldPosition;
   MovementVelocity:=Saved.MovementVelocity;
   ForwardDir:=Saved.ForwardDir;
@@ -816,10 +964,23 @@ begin
   Result:=Assigned(PositionConstraint)and PositionConstraint(From,ForwardDir,CollisionHalfSize,Target);
 end;
 
+procedure TPhysicsState.UpdateObstacleWait(Dt:Single;Blocked:Boolean);
+begin
+  if Blocked and AutoMove and not GroundTurn.Frame.Active and
+    (Abs(CurrentSpeed)<0.14) then
+    ObstacleWaitSeconds:=Min(10,ObstacleWaitSeconds+Max(0,Dt))
+  else ObstacleWaitSeconds:=0;
+end;
+
+function TPhysicsState.WaitingForObstacle:Boolean;
+begin Result:=ObstacleWaitSeconds>=0.2 end;
+
 procedure TPhysicsState.ResetDynamic;
 begin
+  TrafficSteeringActive:=False;TrafficSteeringTarget:=Vector3(0,0,0);
   GroundTurn:=Default(TGroundTurnState);
   ObstacleSteering:=Default(TObstacleSteeringState);
+  ObstacleWaitSeconds:=0;
   TrafficLookAhead:=0;
   AutoMove := false;
   CurrentYawRad := 0;
@@ -955,9 +1116,11 @@ end;
 procedure TLaneManager.RestoreReplay(const Saved: TLaneReplayState);
 var I: Integer;
 begin
+  for I:=0 to FCount-1 do ClearCrossings(I);
   for I:=0 to Min(FCount,Length(Saved))-1 do
-    if FRiders[I].Active and Saved[I].Active and (FRiders[I].Tag=Saved[I].Tag) then
-      FRiders[I]:=Saved[I];
+    if FRiders[I].Active and Saved[I].Active and (FRiders[I].Tag=Saved[I].Tag) and
+      not FRiders[I].ExternalLine and not Saved[I].ExternalLine then
+      begin FRiders[I]:=Saved[I];ClearCrossings(I)end;
 end;
 
 procedure TLaneManager.SetRoad(ARoadWidth, APathLength: Single);
@@ -1093,8 +1256,11 @@ begin
   end;
   FRiders[Result]:=Default(TLaneRider);
   FRiders[Result].Active:=True;FRiders[Result].Lane:=FDefaultLane;
+  FRiders[Result].HalfLength:=1.1;FRiders[Result].HalfWidth:=0.45;FRiders[Result].Height:=1.75;
   FRiders[Result].SmoothLane:=FDefaultLane;FRiders[Result].Tag:=ATag;
   FRiders[Result].DriftTimer:=2.0+Random*6.0;
+  FRiders[Result].StallSince:=FCrossingClock;
+  FForecastNext:=0;
 end;
 
 procedure TLaneManager.ReplaceRiderTag(OldTag,NewTag:Pointer);
@@ -1111,6 +1277,7 @@ procedure TLaneManager.UnregisterRider(AHandle: TLaneRiderHandle);
 begin
   if (AHandle >= 0) and (AHandle < FCount) then
   begin
+    ClearCrossings(AHandle);
     FRiders[AHandle].Active := False;
     FRiders[AHandle].Tag := nil;
     FRiders[AHandle].PoseValid := False;
@@ -1135,8 +1302,12 @@ end;
 procedure TLaneManager.SetRiderActive(AHandle: TLaneRiderHandle; AActive: Boolean);
 begin
   if (AHandle >= 0) and (AHandle < FCount) then begin
+    { Remote state refreshes set True repeatedly. Only a real reactivation
+      starts a new stall interval; disconnected time is not a traffic jam. }
+    if AActive and not FRiders[AHandle].Active then ClearRecovery(AHandle);
     FRiders[AHandle].Active := AActive;
     if not AActive then begin
+      ClearCrossings(AHandle);
       FRiders[AHandle].PassageKey:=0;FRiders[AHandle].PassageAge:=0;
       FRiders[AHandle].PassingTime:=0;
     end;
@@ -1165,15 +1336,23 @@ end;
 
 function TLaneManager.GetSmoothOffset(AHandle: TLaneRiderHandle; ARoadWidth: Single): Single;
 begin
-  if(AHandle>=0)and(AHandle<FCount)and FRiders[AHandle].Pedestrian then
-    Exit(FRiders[AHandle].FootSmoothOffset);
+  if(AHandle>=0)and(AHandle<FCount)then begin
+    if FRiders[AHandle].ExternalLine then Exit(FRiders[AHandle].ActualOffset);
+    if FRiders[AHandle].Pedestrian then Exit(FRiders[AHandle].FootSmoothOffset);
+    if FRiders[AHandle].BypassActive or FRiders[AHandle].BypassReturning then Exit(FRiders[AHandle].BypassSmoothOffset);
+  end;
   if (AHandle >= 0) and (AHandle < FCount) then
     Result := OffsetForWidth(FRiders[AHandle].SmoothLane, ARoadWidth)
   else
     Result := OffsetForWidth(FDefaultLane, ARoadWidth);
 end;
 
+{$I GameTrafficCrossings.inc}
+{$I GameTrafficArbitration.inc}
 {$I GameLaneManager.inc}
+{$I GameTrafficMotorMotion.inc}
+{$I GameTrafficBypass.inc}
+{$I GameTrafficPrediction.inc}
 
 { ======================== Shared ground placement ======================== }
 

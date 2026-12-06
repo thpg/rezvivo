@@ -75,7 +75,8 @@ begin
   Result.Add('ease',Double(V.Ease));Result.Add('length_ease',Double(V.LengthEase));Result.Add('adjusted',V.Adjusted);
 end;
 procedure PrepareGarmentRecipe(const Params:TRiderGarmentParameters;out Recipe:TGarmentRecipe);
-var P:TRiderGarmentParameters;State:Cardinal;I,Group,Strand:Integer;Side,T,Jitter:Single;
+var P:TRiderGarmentParameters;State:Cardinal;I,Group,Strand:Integer;
+  Side,T,Jitter,AnchorX,AnchorY:Single;
   function Rand:Single;inline;
   begin State:=Hash(State+$9e3779b9);Result:=(State and $ffffff)/16777215 end;
 begin
@@ -89,12 +90,16 @@ begin
       The smooth upper back and stretched sleeve remain deliberately clear. }
     if Group<>0 then State:=Hash(State xor Hash(P.Revision+17));
     Side:=1;if I mod 2=0 then Side:=-1;Jitter:=Rand-0.5;
+    { Strands from one panel share a tension point. The two sides of a shirt
+      can sit differently on the hips, including after the hem is adjusted. }
+    AnchorX:=(Hash(P.Seed xor Cardinal(Group*2+I mod 2+17))and 1023)/1023.0-0.5;
+    AnchorY:=(Hash(P.Seed xor Cardinal(Group*2+I mod 2+79))and 1023)/1023.0-0.5;
     Broad:=(Group<2)and(Strand mod 3=0);
     case Group of
-      0:begin X:=Side*(0.230+0.035*T);Y:=1.325-0.125*T;
-        Slope:=Side*(0.30+0.60*T);Length:=0.045+0.020*T end;
-      1:begin X:=Side*(0.250+0.018*Jitter);Y:=1.060+0.137*T;
-        Slope:=Side*(0.18+0.25*T);Length:=0.075-0.020*T end;
+      0:begin X:=Side*(0.202+0.081*T+0.025*AnchorX);Y:=1.342-0.124*T+0.023*AnchorY;
+        Slope:=Side*(0.18+0.91*T);Length:=0.045+0.041*T end;
+      1:begin X:=Side*(0.184+0.079*T+0.033*AnchorX);Y:=1.057+0.122*T+0.026*AnchorY;
+        Slope:=Side*(-0.19+0.74*T);Length:=0.085-0.020*T end;
       2:begin X:=Side*(0.335+0.065*T);Y:=1.055+0.110*T;
         Slope:=Side*(-0.70+1.20*T);Length:=0.025+0.040*Rand end;
       else begin X:=Side*(0.055+0.080*T);Y:=1.055+0.080*T;

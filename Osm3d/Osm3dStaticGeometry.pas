@@ -4,7 +4,13 @@ unit Osm3dStaticGeometry;
 
 interface
 
-uses CastleVectors, X3DFields, X3DNodes;
+uses Generics.Collections, CastleVectors, X3DFields, X3DNodes;
+
+type
+  TStaticVec3Array = specialize TArray<TVector3>;
+  TStaticVec2Array = specialize TArray<TVector2>;
+  TStaticFloatArray = specialize TArray<Single>;
+  TStaticIndexArray = specialize TArray<LongInt>;
 
 { Populate fields of NEW, unpublished nodes without event dispatch or the
   geometric growth used by SetValue/Send. Never use on a mounted scene. }
@@ -12,6 +18,12 @@ procedure AssignStaticField(Field: TMFVec3f; const Values: array of TVector3); o
 procedure AssignStaticField(Field: TMFVec2f; const Values: array of TVector2); overload;
 procedure AssignStaticField(Field: TMFFloat; const Values: array of Single); overload;
 procedure AssignStaticField(Field: TMFInt32; const Values: array of LongInt); overload;
+
+{ Transfer private numeric buffers to new, unpublished nodes. }
+procedure ConsumeStaticField(Field: TMFVec3f; var Values: TStaticVec3Array); overload;
+procedure ConsumeStaticField(Field: TMFVec2f; var Values: TStaticVec2Array); overload;
+procedure ConsumeStaticField(Field: TMFFloat; var Values: TStaticFloatArray); overload;
+procedure ConsumeStaticField(Field: TMFInt32; var Values: TStaticIndexArray); overload;
 
 { Call on a completed, private tile graph before Scene.Load publishes it.
   Material selection must already be final: lit geometry needs CGE normals. }
@@ -45,6 +57,34 @@ begin
   Field.Items.Capacity := Length(Values);
   Field.Items.Count := Length(Values);
   if Length(Values) <> 0 then Move(Values[0], Field.Items.L^, Length(Values)*SizeOf(LongInt));
+end;
+
+procedure ConsumeStaticField(Field: TMFVec3f; var Values: TStaticVec3Array);
+begin
+  if Field.Items.InternalAdoptArray(Values) then Exit;
+  AssignStaticField(Field, Values);
+  Values := nil;
+end;
+
+procedure ConsumeStaticField(Field: TMFVec2f; var Values: TStaticVec2Array);
+begin
+  if Field.Items.InternalAdoptArray(Values) then Exit;
+  AssignStaticField(Field, Values);
+  Values := nil;
+end;
+
+procedure ConsumeStaticField(Field: TMFFloat; var Values: TStaticFloatArray);
+begin
+  if Field.Items.InternalAdoptArray(Values) then Exit;
+  AssignStaticField(Field, Values);
+  Values := nil;
+end;
+
+procedure ConsumeStaticField(Field: TMFInt32; var Values: TStaticIndexArray);
+begin
+  if Field.Items.InternalAdoptArray(Values) then Exit;
+  AssignStaticField(Field, Values);
+  Values := nil;
 end;
 
 type

@@ -4,7 +4,7 @@ interface
 uses Classes,SysUtils,fpjson,CastleUIControls,CastleViewport,CastleScene,CastleTransform,
   CastleVectors,GamePhysicalAgent,GameAgentControllers,GameWorld,GamePath,GameTravel,
   BikeParametric,GameBLEHud,GameRiderPoseControl,GameRideMetricsHud,GameWorkoutHud,
-  GameDeviceService,GameWorkoutPlayer,GameRideHistory,GameRemoteRiders,GamePhysicsCommon;
+  GameDeviceService,GameWorkoutPlayer,GameRideHistory,GameRemoteRiders,GamePhysicsCommon,GameLiveRideRecorder;
 type
   { One local participant, including guests. The world owns physical agents;
     FreeAtStop owns scene/UI components. This class owns the plain bike, pose
@@ -14,6 +14,7 @@ type
     FIndex:Integer;
     FEnded:Boolean;
     FSimAccountedUntil:Double;
+    FLiveRecorder:TLiveRideRecorder;
     FSteering:Single;
     procedure FinishClick(Sender:TObject);
   public
@@ -32,7 +33,7 @@ type
       ABike:TBikeInstance;APose:TRiderPoseManager;AHud:TBLEHudUpdater;
       AMetrics:TRideMetricsHud;AWorkoutHud:TWorkoutHud);
     procedure CreateParticipant(Owner:TComponent;View:TCastleView;Viewport:TCastleViewport;
-      Level:TCastleScene;World:TGameWorld;Template:TPhysicalAgent;Count:Integer);
+      Level:TCastleScene;World:TGameWorld;Template:TPhysicalAgent;Count:Integer;OnFoot:Boolean);
     procedure SyncBikeFit;
     procedure BeforePhysics(Ready,Manual:Boolean;Mode:TTravelMode;Animate:Boolean);
     procedure UpdateSteering(Dt:Single;Enabled:Boolean;Lanes:TLaneManager);
@@ -176,14 +177,14 @@ end;
 
 procedure TLocalRiderRuntime.CreateParticipant(Owner:TComponent;View:TCastleView;
   Viewport:TCastleViewport;Level:TCastleScene;World:TGameWorld;
-  Template:TPhysicalAgent;Count:Integer);
+  Template:TPhysicalAgent;Count:Integer;OnFoot:Boolean);
 var Root:TCastleTransform;Scene:TCastleScene;Labels:THudLabels;LocalOwner:TComponent;
 begin
   LocalOwner:=TComponent.Create(Owner);Owner:=LocalOwner;
   Root:=TCastleTransform.Create(Owner);Root.Name:='LocalRiderRoot'+IntToStr(FIndex+1);
   Scene:=TCastleScene.Create(Owner);Scene.Name:='LocalRiderScene'+IntToStr(FIndex+1);
   Root.Add(Scene);Viewport.Items.Add(Root);Scene.Pickable:=False;Scene.Collides:=False;
-  Bike:=LoadActiveBikeInstance(Owner,12,30,65,FIndex);Scene.Add(Bike.Group);
+  Bike:=LoadActiveBikeInstance(Owner,12,30,65,FIndex,True,OnFoot);Scene.Add(Bike.Group);
   Pose:=TRiderPoseManager.Create(Bike,Cardinal(FIndex+1)*7919);
   Controller:=TPlayerAgentController.Create;
   Agent:=TPhysicalAgent.Create(Owner);Agent.Name:=LocalRider(FIndex).DisplayName;
@@ -266,6 +267,7 @@ begin
   Result.GradePct:=SlopeDegToGradePct(Agent.State.CurrentSlopeAngle);
   Result.LateralAccel:=Agent.State.CurrentSpeed*Agent.State.CurrentYawRateRad;
   Result.FtpW:=EffectiveRiderProfile(FIndex).FtpW;
+  ApplyObstacleWaiting(Result,Agent.State.WaitingForObstacle);
 end;
 
 procedure TLocalRiderRuntime.Animate(Seconds:Single;const S:TRiderSituation;Spin:Boolean);
@@ -290,7 +292,7 @@ end;
 procedure TLocalRiderRuntime.BeginRide(const Title,Route,WorldId:String;CopyWorkout:Boolean);
 var Reference:Double;
 begin
-  FEnded:=False;FSimAccountedUntil:=0;RoomRetryAt:=0;Devices.ResetSession;
+    FEnded:=False;FSimAccountedUntil:=0;RoomRetryAt:=0;FLiveRecorder.Reset;Devices.ResetSession;
   if CopyWorkout and(FIndex<>0)then begin
     Workout.Stop;
     if WorkoutPlayer.Plan<>nil then begin
@@ -312,7 +314,7 @@ end;
 procedure TLocalRiderRuntime.FinishFrame(Seconds,WallSeconds:Single;
   Ready,Manual,ShowWorkout:Boolean;Mode:TTravelMode;UpdateLabels:Boolean);
 var Accounting:TActivityAccounting;Paused:Boolean;Cur,Total:Integer;D:TTrainerDataRecord;
-  MetricsSeconds:Double;Journal:TSensorLog;
+  MetricsSeconds,Distance:Double;Journal:TSensorLog;
 begin
   if(Agent=nil)or(Hud=nil)or FEnded then Exit;
   MetricsSeconds:=Seconds;
@@ -324,6 +326,17 @@ begin
   Journal.RecordingEnabled:=(Mode=travelBicycle)and not Manual and
     (not Devices.IsSimulationActive or(Devices.SimPositionSec>=FSimAccountedUntil));
   Journal.UseActivityClock;
+  if not Devices.IsSimulationActive then begin
+    Distance:=Agent.State.CumulativeDistance;
+    FLiveRecorder.RecordFrame(FIndex,Devices,Hud,WorkoutHud,nil,
+      Ready and (Mode=travelBicycle) and not Manual and not History.RestoreNeeded,
+      ShowWorkout and (Mode=travelBicycle),False,Agent.State.CurrentSpeed,
+      Agent.State.WorldPosition.Y,SlopeDegToGradePct(Agent.State.CurrentSlopeAngle),
+      Distance,GetTickCount64);
+    if UpdateLabels then Hud.UpdateInfoLabels(Agent,nil);
+    Exit;
+  end;
+  FLiveRecorder.Reset;
   if(WorkoutHud<>nil)and(Mode=travelBicycle)then
     WorkoutHud.Step(MetricsSeconds,Ready and not Manual,ShowWorkout);
   Paused:=False;

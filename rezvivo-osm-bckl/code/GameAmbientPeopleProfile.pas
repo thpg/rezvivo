@@ -19,6 +19,8 @@ type
   end;
 function AmbientProfile(Index:Integer):TAmbientProfile;
 function SelectAmbientProfile(Kind:TAmbientKind;Seed:Cardinal):TAmbientProfile;
+function AmbientPoolProfile(Slot:Integer;Seed:Cardinal):TAmbientProfile;
+function SpectatorProfileFor(const Base:TAmbientProfile;Seed:Cardinal):TAmbientProfile;
 function AmbientNextDelay(Seed:Cardinal;Encounter:Integer):Single;
 function AmbientCanAppear(RiderDistance,CameraDistance:Single;InCamera:Boolean):Boolean;
 implementation
@@ -27,42 +29,91 @@ type TEntry=record
   Name:string[32];Sex,Height,Weight,Composition:Single;
   Hair:TRiderHairStyle;Skin,HairColor,Clothes,Outfit:Byte;
 end;
+type TSpectatorPhysique=record
+  CatalogIndex:Integer;
+  Weight,Composition,Waist:Single;
+end;
+type TShoulderShape=record Width,Slope:Single end;
 const
+  { Authored individual proportions, independent of sex, weight and outfit.
+    Slope is a relative rest-girdle adjustment, not a clinical measurement.
+    Most shoulders relax downwards; a few broad/square silhouettes remain. }
+  Shoulders:array[0..AmbientCatalogCount-1]of TShoulderShape=(
+    (Width:-0.035;Slope:11), (Width:-0.025;Slope:9),
+    (Width: 0.025;Slope:4),  (Width:-0.010;Slope:8),
+    (Width:-0.055;Slope:13), (Width:-0.040;Slope:10),
+    (Width: 0.010;Slope:7),  (Width:-0.025;Slope:10),
+    (Width:-0.045;Slope:12), (Width: 0.020;Slope:6),
+    (Width: 0.050;Slope:2),  (Width:-0.005;Slope:8),
+    (Width:-0.050;Slope:11), (Width:-0.015;Slope:9),
+    (Width: 0.015;Slope:7),  (Width: 0.025;Slope:4),
+    (Width: 0.030;Slope:6),  (Width:-0.045;Slope:12),
+    (Width: 0.040;Slope:0),  (Width:-0.035;Slope:10),
+    (Width:-0.020;Slope:9),  (Width:-0.025;Slope:11),
+    (Width: 0.035;Slope:5),  (Width:-0.015;Slope:8),
+    (Width:-0.050;Slope:12), (Width:-0.020;Slope:7),
+    (Width: 0.055;Slope:3),  (Width: 0.010;Slope:6),
+    (Width:-0.030;Slope:11), (Width: 0.015;Slope:8),
+    (Width: 0.005;Slope:9),  (Width:-0.010;Slope:10)
+  );
   { Separate stable pedestrian catalog: pairs are walking / running, each
     with its own body, hair, skin and everyday or sports clothing. }
   Catalog:array[0..AmbientCatalogCount-1]of TEntry=(
-    (Name:'Maya Chen';Sex:1;Height:165;Weight:63;Composition:0.35;Hair:rhsPonytail;Skin:1;HairColor:0;Clothes:0;Outfit:0),
+    (Name:'Maya Chen';Sex:1;Height:165;Weight:63;Composition:0.35;Hair:rhsPonytail;Skin:1;HairColor:0;Clothes:0;Outfit:2),
     (Name:'Daniel Costa';Sex:0;Height:178;Weight:70;Composition:0.75;Hair:rhsShort;Skin:2;HairColor:1;Clothes:1;Outfit:0),
-    (Name:'Oliver Jensen';Sex:0;Height:186;Weight:92;Composition:0.35;Hair:rhsSwept;Skin:0;HairColor:2;Clothes:2;Outfit:1),
-    (Name:'Amina Diallo';Sex:1;Height:172;Weight:61;Composition:0.70;Hair:rhsCoils;Skin:5;HairColor:0;Clothes:3;Outfit:0),
-    (Name:'Sofia Rossi';Sex:1;Height:159;Weight:58;Composition:0.40;Hair:rhsBraid;Skin:2;HairColor:1;Clothes:4;Outfit:2),
+    (Name:'Oliver Jensen';Sex:0;Height:186;Weight:92;Composition:0.35;Hair:rhsSwept;Skin:0;HairColor:2;Clothes:2;Outfit:0),
+    (Name:'Amina Diallo';Sex:1;Height:172;Weight:61;Composition:0.70;Hair:rhsCoils;Skin:5;HairColor:0;Clothes:3;Outfit:2),
+    (Name:'Sofia Rossi';Sex:1;Height:159;Weight:58;Composition:0.40;Hair:rhsBraid;Skin:2;HairColor:1;Clothes:4;Outfit:4),
     (Name:'Kenji Sato';Sex:0;Height:171;Weight:62;Composition:0.70;Hair:rhsSwept;Skin:1;HairColor:0;Clothes:5;Outfit:1),
-    (Name:'Yusuf Demir';Sex:0;Height:175;Weight:81;Composition:0.45;Hair:rhsCurly;Skin:3;HairColor:0;Clothes:6;Outfit:0),
-    (Name:'Emma Wilson';Sex:1;Height:168;Weight:60;Composition:0.65;Hair:rhsPonytail;Skin:0;HairColor:2;Clothes:7;Outfit:1),
-    (Name:'Priya Sharma';Sex:1;Height:162;Weight:66;Composition:0.35;Hair:rhsLongBraid;Skin:3;HairColor:0;Clothes:1;Outfit:1),
-    (Name:'Lucas Martin';Sex:0;Height:182;Weight:76;Composition:0.80;Hair:rhsShort;Skin:1;HairColor:1;Clothes:3;Outfit:0),
-    (Name:'Noah Okafor';Sex:0;Height:183;Weight:87;Composition:0.55;Hair:rhsCoils;Skin:5;HairColor:0;Clothes:5;Outfit:2),
-    (Name:'Elena Petrova';Sex:1;Height:170;Weight:63;Composition:0.60;Hair:rhsBraid;Skin:0;HairColor:1;Clothes:0;Outfit:0),
-    (Name:'Hana Kim';Sex:1;Height:158;Weight:54;Composition:0.40;Hair:rhsMedium;Skin:1;HairColor:0;Clothes:7;Outfit:0),
-    (Name:'Samuel Mensah';Sex:0;Height:179;Weight:72;Composition:0.75;Hair:rhsCoils;Skin:4;HairColor:0;Clothes:6;Outfit:1),
-    (Name:'Mateo Garcia';Sex:0;Height:173;Weight:78;Composition:0.45;Hair:rhsParted;Skin:2;HairColor:1;Clothes:4;Outfit:1),
-    (Name:'Zoe Campbell';Sex:1;Height:174;Weight:65;Composition:0.75;Hair:rhsPonytail;Skin:4;HairColor:0;Clothes:2;Outfit:0),
-    (Name:'Nora Berg';Sex:1;Height:177;Weight:79;Composition:0.35;Hair:rhsSwept;Skin:0;HairColor:2;Clothes:6;Outfit:2),
+    (Name:'Yusuf Demir';Sex:0;Height:175;Weight:81;Composition:0.45;Hair:rhsCurly;Skin:3;HairColor:0;Clothes:6;Outfit:3),
+    (Name:'Emma Wilson';Sex:1;Height:168;Weight:60;Composition:0.65;Hair:rhsPonytail;Skin:0;HairColor:2;Clothes:7;Outfit:0),
+    (Name:'Priya Sharma';Sex:1;Height:162;Weight:66;Composition:0.35;Hair:rhsLongBraid;Skin:3;HairColor:0;Clothes:1;Outfit:6),
+    (Name:'Lucas Martin';Sex:0;Height:182;Weight:76;Composition:0.80;Hair:rhsShort;Skin:1;HairColor:1;Clothes:3;Outfit:2),
+    (Name:'Noah Okafor';Sex:0;Height:183;Weight:87;Composition:0.55;Hair:rhsCoils;Skin:5;HairColor:0;Clothes:5;Outfit:5),
+    (Name:'Elena Petrova';Sex:1;Height:170;Weight:63;Composition:0.60;Hair:rhsBraid;Skin:0;HairColor:1;Clothes:0;Outfit:1),
+    (Name:'Hana Kim';Sex:1;Height:158;Weight:54;Composition:0.40;Hair:rhsMedium;Skin:1;HairColor:0;Clothes:7;Outfit:2),
+    (Name:'Samuel Mensah';Sex:0;Height:179;Weight:72;Composition:0.75;Hair:rhsCoils;Skin:4;HairColor:0;Clothes:6;Outfit:0),
+    (Name:'Mateo Garcia';Sex:0;Height:173;Weight:78;Composition:0.45;Hair:rhsParted;Skin:2;HairColor:1;Clothes:4;Outfit:7),
+    (Name:'Zoe Campbell';Sex:1;Height:174;Weight:65;Composition:0.75;Hair:rhsPonytail;Skin:4;HairColor:0;Clothes:2;Outfit:2),
+    (Name:'Nora Berg';Sex:1;Height:177;Weight:79;Composition:0.35;Hair:rhsSwept;Skin:0;HairColor:2;Clothes:6;Outfit:4),
     (Name:'Arjun Patel';Sex:0;Height:176;Weight:67;Composition:0.65;Hair:rhsShort;Skin:3;HairColor:0;Clothes:4;Outfit:1),
     (Name:'Thomas Weber';Sex:0;Height:180;Weight:86;Composition:0.40;Hair:rhsBald;Skin:1;HairColor:3;Clothes:0;Outfit:0),
-    (Name:'Sara Hassan';Sex:1;Height:163;Weight:58;Composition:0.65;Hair:rhsBraid;Skin:3;HairColor:0;Clothes:5;Outfit:0),
-    (Name:'Ana Silva';Sex:1;Height:166;Weight:68;Composition:0.40;Hair:rhsCurly;Skin:2;HairColor:1;Clothes:2;Outfit:1),
-    (Name:'Joon Park';Sex:0;Height:181;Weight:73;Composition:0.70;Hair:rhsParted;Skin:1;HairColor:0;Clothes:7;Outfit:1),
-    (Name:'Ibrahim Ali';Sex:0;Height:178;Weight:84;Composition:0.45;Hair:rhsShort;Skin:4;HairColor:0;Clothes:3;Outfit:2),
+    (Name:'Sara Hassan';Sex:1;Height:163;Weight:58;Composition:0.65;Hair:rhsBraid;Skin:3;HairColor:0;Clothes:5;Outfit:3),
+    (Name:'Ana Silva';Sex:1;Height:166;Weight:68;Composition:0.40;Hair:rhsCurly;Skin:2;HairColor:1;Clothes:2;Outfit:2),
+    (Name:'Joon Park';Sex:0;Height:181;Weight:73;Composition:0.70;Hair:rhsParted;Skin:1;HairColor:0;Clothes:7;Outfit:2),
+    (Name:'Ibrahim Ali';Sex:0;Height:178;Weight:84;Composition:0.45;Hair:rhsShort;Skin:4;HairColor:0;Clothes:3;Outfit:5),
     (Name:'Lena Fischer';Sex:1;Height:167;Weight:59;Composition:0.70;Hair:rhsPonytail;Skin:0;HairColor:2;Clothes:1;Outfit:0),
-    (Name:'Keiko Tanaka';Sex:1;Height:160;Weight:57;Composition:0.40;Hair:rhsSwept;Skin:1;HairColor:0;Clothes:5;Outfit:0),
+    (Name:'Keiko Tanaka';Sex:1;Height:160;Weight:57;Composition:0.40;Hair:rhsSwept;Skin:1;HairColor:0;Clothes:5;Outfit:6),
     (Name:'Rafael Santos';Sex:0;Height:177;Weight:71;Composition:0.75;Hair:rhsCurly;Skin:3;HairColor:0;Clothes:0;Outfit:1),
-    (Name:'Adam Kowalski';Sex:0;Height:184;Weight:91;Composition:0.35;Hair:rhsParted;Skin:0;HairColor:3;Clothes:1;Outfit:1),
-    (Name:'Fatima Benali';Sex:1;Height:169;Weight:62;Composition:0.65;Hair:rhsBraid;Skin:3;HairColor:0;Clothes:2;Outfit:0),
-    (Name:'Leila Haddad';Sex:1;Height:164;Weight:65;Composition:0.40;Hair:rhsMedium;Skin:2;HairColor:1;Clothes:7;Outfit:2),
-    (Name:'David Brown';Sex:0;Height:185;Weight:80;Composition:0.70;Hair:rhsBald;Skin:4;HairColor:0;Clothes:4;Outfit:1),
-    (Name:'Ben Taylor';Sex:0;Height:172;Weight:76;Composition:0.40;Hair:rhsShort;Skin:0;HairColor:1;Clothes:4;Outfit:0),
+    (Name:'Adam Kowalski';Sex:0;Height:184;Weight:91;Composition:0.35;Hair:rhsParted;Skin:0;HairColor:3;Clothes:1;Outfit:3),
+    (Name:'Fatima Benali';Sex:1;Height:169;Weight:62;Composition:0.65;Hair:rhsBraid;Skin:3;HairColor:0;Clothes:2;Outfit:2),
+    (Name:'Leila Haddad';Sex:1;Height:164;Weight:65;Composition:0.40;Hair:rhsMedium;Skin:2;HairColor:1;Clothes:7;Outfit:4),
+    (Name:'David Brown';Sex:0;Height:185;Weight:80;Composition:0.70;Hair:rhsBald;Skin:4;HairColor:0;Clothes:4;Outfit:3),
+    (Name:'Ben Taylor';Sex:0;Height:172;Weight:76;Composition:0.40;Hair:rhsShort;Skin:0;HairColor:1;Clothes:4;Outfit:7),
     (Name:'Isabel Moreno';Sex:1;Height:171;Weight:64;Composition:0.70;Hair:rhsPonytail;Skin:2;HairColor:1;Clothes:6;Outfit:0)
+  );
+  { Athletic spectator casting is separate from the everyday pedestrian
+    catalog. Keep authored height, skeletal proportions and identity; fit the
+    shared body AND garments through the normal static body morph, once when
+    preparing the actor. Composition is an artistic soft/muscular blend, not
+    a body-fat percentage. Individual values avoid identical silhouettes. }
+  FemaleSpectatorPhysiques:array[0..15]of TSpectatorPhysique=(
+    (CatalogIndex: 0;Weight:57;Composition:0.75;Waist:-0.060), { Maya }
+    (CatalogIndex: 3;Weight:61;Composition:0.78;Waist:-0.035), { Amina }
+    (CatalogIndex: 4;Weight:54;Composition:0.72;Waist:-0.055), { Sofia }
+    (CatalogIndex: 7;Weight:58;Composition:0.76;Waist:-0.040), { Emma }
+    (CatalogIndex: 8;Weight:56;Composition:0.73;Waist:-0.060), { Priya }
+    (CatalogIndex:11;Weight:60;Composition:0.80;Waist:-0.035), { Elena }
+    (CatalogIndex:12;Weight:51;Composition:0.72;Waist:-0.050), { Hana }
+    (CatalogIndex:15;Weight:64;Composition:0.82;Waist:-0.030), { Zoe }
+    (CatalogIndex:16;Weight:67;Composition:0.72;Waist:-0.055), { Nora }
+    (CatalogIndex:19;Weight:55;Composition:0.76;Waist:-0.040), { Sara }
+    (CatalogIndex:20;Weight:59;Composition:0.76;Waist:-0.065), { Ana }
+    (CatalogIndex:23;Weight:58;Composition:0.78;Waist:-0.035), { Lena }
+    (CatalogIndex:24;Weight:53;Composition:0.71;Waist:-0.045), { Keiko }
+    (CatalogIndex:27;Weight:60;Composition:0.77;Waist:-0.040), { Fatima }
+    (CatalogIndex:28;Weight:56;Composition:0.74;Waist:-0.060), { Leila }
+    (CatalogIndex:31;Weight:62;Composition:0.80;Waist:-0.035)  { Isabel }
   );
   Cloth:array[0..7]of TVector3=(
     (X:0.19;Y:0.43;Z:0.48),(X:0.70;Y:0.29;Z:0.17),(X:0.46;Y:0.37;Z:0.55),
@@ -81,26 +132,77 @@ begin
   Result.Name:=E.Name;Result.Kind:=TAmbientKind(Index mod 2);
   Result.Body:=DefaultRiderBody(E.Sex);Result.Body.HeightCm:=E.Height;
   Result.Body.WeightKg:=E.Weight;Result.Body.Composition:=E.Composition;Result.Body.HeadShape:=E.Sex;
+  Result.Body.ShoulderWidth:=Shoulders[Index].Width;
+  Result.Body.ShoulderSlope:=Shoulders[Index].Slope;
   Result.Hair:=E.Hair;Result.Headwear:=rhwNone;Result.Beard:=rbNone;
   Result.Colors[csSkin]:=Skin[E.Skin];Result.Colors[csHair]:=Hair[E.HairColor];
-  Result.Colors[csJersey]:=Cloth[E.Clothes];Result.Colors[csShorts]:=Vector3(0.12,0.16,0.21);
-  Result.Colors[csSocks]:=Vector3(0.65,0.66,0.63);Result.Colors[csBoots]:=Vector3(0.30,0.31,0.32);
+  Result.Colors[csJersey]:=Cloth[E.Clothes];
+  Result.Colors[csShorts]:=Cloth[(E.Clothes+3)mod Length(Cloth)]*(0.30+0.15*(Index mod 3));
+  Result.Colors[csSocks]:=Vector3(0.65,0.66,0.63);
+  if Index mod 3=0 then Result.Colors[csBoots]:=Vector3(0.86,0.84,0.78)
+  else if Index mod 3=1 then Result.Colors[csBoots]:=Vector3(0.12,0.14,0.17)
+  else Result.Colors[csBoots]:=Cloth[(E.Clothes+5)mod Length(Cloth)]*0.70;
   Result.Colors[csGloves]:=Result.Colors[csSkin];
   Result.Outfit[0]:='tshirt';Result.Outfit[1]:='trousers';Result.Outfit[3]:='sneakers';
   if Result.Kind=akRunner then begin
     Result.Speed:=2.9+(Index div 2 mod 6)*0.17;
-    if E.Outfit=1 then Result.Headwear:=rhwCap;
+    case E.Outfit mod 4 of
+      0:Result.Outfit[1]:='shorts';
+      1:begin Result.Outfit[0]:='tank_top';Result.Headwear:=rhwCap end;
+      2:begin
+        Result.Outfit[0]:='tank_top';if E.Sex>=0.5 then Result.Outfit[0]:='crop_top';
+        Result.Outfit[1]:='shorts';
+      end;
+      3:Result.Outfit[0]:='sweatshirt';
+    end;
   end else begin
     Result.Speed:=1.10+(Index div 2 mod 6)*0.08;
     Result.Outfit[1]:='jeans';
-    if E.Outfit=1 then Result.Outfit[0]:='sweatshirt';
-    if E.Outfit=2 then Result.Outfit[2]:='jacket';
+    case E.Outfit of
+      1:begin Result.Outfit[0]:='sweatshirt';Result.Outfit[1]:='trousers' end;
+      2:begin Result.Outfit[0]:='crop_top';Result.Outfit[1]:='short_skirt' end;
+      3:begin Result.Outfit[0]:='tank_top';Result.Outfit[1]:='shorts' end;
+      4:Result.Outfit[1]:='short_skirt';
+      5:Result.Outfit[2]:='jacket';
+      6:begin Result.Outfit[0]:='tank_top';Result.Outfit[1]:='trousers' end;
+      7:begin Result.Outfit[0]:='sweatshirt';Result.Outfit[4]:='beanie' end;
+    end;
+    if(Index mod 6=2)and(Result.Outfit[1]='jeans')then Result.Outfit[3]:='loafers';
   end;
 end;
 function SelectAmbientProfile(Kind:TAmbientKind;Seed:Cardinal):TAmbientProfile;
 begin Result:=AmbientProfile(Integer(Seed mod (AmbientCatalogCount div 2))*2+Ord(Kind)) end;
+function AmbientPoolProfile(Slot:Integer;Seed:Cardinal):TAmbientProfile;
+begin
+  { Woman walker / man runner / man walker / woman runner. Every four
+    slots are balanced without changing an authored identity afterwards. }
+  { Pair authored groups with different silhouettes, including for seed zero.
+    Sex and activity roles still repeat W-walk/M-run/M-walk/W-run. }
+  Result:=AmbientProfile((Integer(Seed mod 8)xor(((Slot div 4)*2)mod 8))*4+Slot mod 4);
+end;
+function SpectatorProfileFor(const Base:TAmbientProfile;Seed:Cardinal):TAmbientProfile;
+var Choices:array[0..AmbientCatalogCount-1]of Integer;I,J,N:Integer;P:TAmbientProfile;Match:Boolean;
+begin
+  N:=0;
+  for I:=0 to AmbientCatalogCount-1 do begin
+    P:=AmbientProfile(I);Match:=(P.Body.Sex>=0.5)=(Base.Body.Sex>=0.5);
+    for J:=0 to High(P.Outfit)do Match:=Match and(P.Outfit[J]=Base.Outfit[J]);
+    if Match then begin Choices[N]:=I;Inc(N)end;
+  end;
+  Result:=Base;
+  if N=0 then Exit;
+  Result:=AmbientProfile(Choices[Seed mod Cardinal(N)]);
+  if Result.Body.Sex<0.5 then Exit;
+  for I:=0 to High(FemaleSpectatorPhysiques)do
+    if FemaleSpectatorPhysiques[I].CatalogIndex=Result.CatalogIndex then begin
+      Result.Body.WeightKg:=FemaleSpectatorPhysiques[I].Weight;
+      Result.Body.Composition:=FemaleSpectatorPhysiques[I].Composition;
+      Result.Body.WaistSize:=FemaleSpectatorPhysiques[I].Waist;
+      Break;
+    end;
+end;
 function AmbientNextDelay(Seed:Cardinal;Encounter:Integer):Single;
-begin Result:=75+((QWord(Seed)+QWord(Max(0,Encounter))*7919)mod 76) end;
+begin Result:=8+((QWord(Seed)+QWord(Max(0,Encounter))*7919)mod 10) end;
 function AmbientCanAppear(RiderDistance,CameraDistance:Single;InCamera:Boolean):Boolean;
 begin
   Result:=(RiderDistance>=45)and(RiderDistance<=180)and(CameraDistance>=45)and

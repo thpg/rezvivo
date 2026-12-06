@@ -1,7 +1,7 @@
 unit Osm3dRtxDynamic;
 {$mode objfpc}{$H+}
 interface
-uses CastleVectors, CastleTransform, X3DNodes;
+uses Classes, CastleShaderPreparation, CastleVectors, CastleTransform, CastleRenderInstance, X3DNodes;
 type
   { ABI descriptor: Vulkan row-major 3x4, exactly 72 bytes. Indices are local
     to this actor; vertices/indices retain their aggregate buffer ranges. }
@@ -13,6 +13,7 @@ type
   { Borrowed render buffers, refreshed after the camera depth pass. }
   TRtxDynamicMesh=record
     Coordinates,Indices,Stride,Count,VertexCount:Cardinal;
+    SourceVertex,NormalFloat:Cardinal;
     TopologyId,GeometryId:QWord;
     Actor:Integer;
     Transform,WorldTransform:TMatrix4;
@@ -24,7 +25,8 @@ type
     FMeshes:array of TRtxDynamicMesh;
     FPreviousMeshes,FOrderedMeshes:array of TRtxDynamicMesh;
     FCount,FTriangles,FVertices,FPosed,FSkipped,FFiltered:Integer;
-    FPreviousCount:Integer;
+    FPreviousCount,FInstanceShapes,FInstancePosed,FSharedPoseShapes:Integer;
+    FPoseLeases:TInterfaceList;
     FTopologyChanged:Boolean;
     FTopologyVersion:QWord;
     FActors:array of TRtxDynamicActor;
@@ -37,6 +39,7 @@ type
     FCollectRigidActors,FPreviousRigidActors:Boolean;
     FProgram,FIndexProgram:Cardinal;
     UModel,UBoundsModel,UNormalMatrix,UStride,UCount,UOffset,UVertices,UIndexed,UReceiverBounds:Integer;
+    USourceLayout:Integer;
     ICount,IOffset,IVertexOffset,IVertices,IIndexed:Integer;
     FOrigin:TVector3;
     procedure CollectNode(const Node:TCastleTransform;const Params:TRenderParams);
@@ -48,6 +51,7 @@ type
     procedure UploadCore(const Destination,IndexDestination:Cardinal;const IndicesDirty:Boolean);
   public
     destructor Destroy;override;
+    procedure PreparePrograms;
     procedure Collect(const Casters:TCastleTransformList;const Origin:TVector3;const Params:TRenderParams);
     procedure Upload(const Destination:Cardinal);
     procedure UploadIndexed(const Destination,IndexDestination:Cardinal;const IndicesDirty:Boolean);
@@ -63,10 +67,14 @@ type
     property Posed:Integer read FPosed;
     property Skipped:Integer read FSkipped;
     property Filtered:Integer read FFiltered;
+    property InstanceShapes:Integer read FInstanceShapes;
+    property InstancePosed:Integer read FInstancePosed;
+    property SharedPoseShapes:Integer read FSharedPoseShapes;
   end;
 implementation
 uses SysUtils,Math,CastleGL,CastleScene,CastleShapes,CastleInternalRenderer,
-  CastleInternalGeometryArrays,CastleRenderContext,Osm3dRtxScreenState,Osm3dRtxRigidGroups;
+  CastleInternalGeometryArrays,CastleRenderContext,Osm3dRtxScreenState,Osm3dRtxRigidGroups,
+  CastleComputeProgramCache;
 const
   GATHER='#version 430'#10+
     'layout(local_size_x=128) in;'#10+
@@ -74,15 +82,16 @@ const
     'layout(std430,binding=1) readonly buffer Index {uint ix[];};'#10+
     'layout(std430,binding=2) buffer Output {uvec4 result[];};'#10+
     'uniform mat4 model,boundsModel,normalMatrix;uniform uint stride,count,offset,vertices;uniform int indexed;'#10+
+    'uniform uvec2 sourceLayout = uvec2(0u,3u);'#10+
     'uniform bool receiverBounds;shared uvec3 boundsLo[128],boundsHi[128];'#10+
     'uvec3 ordered(vec3 p){uvec3 b=floatBitsToUint(p);return b^((uvec3(0)-(b>>31u))|uvec3(0x80000000u));}'#10+
     'vec2 octNormal(vec3 n){n/=abs(n.x)+abs(n.y)+abs(n.z);'#10+
     'return n.z>=0.?n.xy:(1.-abs(n.yx))*mix(vec2(-1),vec2(1),greaterThanEqual(n.xy,vec2(0)));}'#10+
     'void main(){uint i=gl_GlobalInvocationID.x,l=gl_LocalInvocationID.x;uvec3 orderedP=uvec3(0);'#10+
     'if(i<count){'#10+
-    'uint j=indexed!=0?ix[i]:i;j=min(j,vertices-1u)*stride;'#10+
+    'uint j=indexed!=0?ix[i]:i;j=(sourceLayout.x+min(j,vertices-1u))*stride;'#10+
     'vec3 p=(model*vec4(v[j],v[j+1u],v[j+2u],1.)).xyz;uint normalCode=0u;'#10+
-    'if(stride>=6u){vec3 n=mat3(normalMatrix)*vec3(v[j+3u],v[j+4u],v[j+5u]);'#10+
+    'if(stride>=sourceLayout.y+3u){uint k=j+sourceLayout.y;vec3 n=mat3(normalMatrix)*vec3(v[k],v[k+1u],v[k+2u]);'#10+
     'if(dot(n,n)>1e-12)normalCode=max(1u,packSnorm2x16(octNormal(normalize(n))));}'#10+
     'result[2u+offset+i]=uvec4(floatBitsToUint(p),normalCode);if(receiverBounds)orderedP=ordered((boundsModel*vec4(v[j],v[j+1u],v[j+2u],1.)).xyz);}'#10+
     'if(!receiverBounds)return;'#10+
@@ -123,41 +132,62 @@ begin if FActorCount>0 then Result:=@FActorRevisions[0] else Result:=nil end;
 
 procedure TRtxDynamicMeshes.CollectNode(const Node:TCastleTransform;const Params:TRenderParams);
 var Scene:TCastleScene;Shapes:TShapeList;Shape:TX3DRendererShape;HasPose:Boolean;
-  I,J,K,L:Integer;Mesh:TRtxDynamicMesh;M,Local,GroupMatrix:TMatrix4;V,W:Double;
+  I,J,K,L,ShapeCount:Integer;Mesh:TRtxDynamicMesh;M,Local,GroupMatrix:TMatrix4;V,W:Double;
   SavedTransform:PTransformation;SceneTransform:TTransformation;
+  Source:ICastleRenderInstanceSource;Packet,SavedPacket:ICastleRenderInstance;Lease:IInterface;
 begin
   if (Node=nil) or not Node.ExistsInRoot or not Node.Visible or not Node.CastShadows then Exit;
-  if Node is TCastleScene then begin
+  Source:=nil;Packet:=nil;Scene:=nil;Shapes:=nil;ShapeCount:=0;
+  if Supports(Node,ICastleRenderInstanceSource,Source) then begin
+    Packet:=Source.InstancePacket;
+    if(Packet<>nil)and(Source.InstanceScene is TCastleScene)then begin
+      Scene:=TCastleScene(Source.InstanceScene);ShapeCount:=Source.InstanceShapeCount;
+      M:=Node.WorldTransform*Source.InstanceModelTransform;
+    end;
+  end else if Node is TCastleScene then begin
     Scene:=TCastleScene(Node);Shapes:=Scene.Shapes.TraverseList(True,True,False);
-    SavedTransform:=Params.Transformation;
-    SceneTransform:=IdentityTransformation;
-    SceneTransform.Transform:=Scene.WorldTransform;
-    SceneTransform.InverseTransform:=Scene.WorldInverseTransform;
-    Params.Transformation:=@SceneTransform;
+    ShapeCount:=Shapes.Count;M:=Scene.WorldTransform;
+  end;
+  if Scene<>nil then begin
+    SavedTransform:=Params.Transformation;SavedPacket:=Params.InstanceValues;
+    SceneTransform:=IdentityTransformation;SceneTransform.MultiplyMatrix(M);
+    Params.Transformation:=@SceneTransform;Params.InstanceValues:=Packet;
     try
-    for I:=0 to Shapes.Count-1 do begin
-      if not (Shapes[I] is TX3DRendererShape) then Continue;
-      Shape:=TX3DRendererShape(Shapes[I]);Mesh:=Default(TRtxDynamicMesh);
+    for I:=0 to ShapeCount-1 do begin
+      if Source<>nil then begin
+        if not(Source.InstanceShape(I)is TX3DRendererShape)then Continue;
+        Shape:=TX3DRendererShape(Source.InstanceShape(I));
+      end else begin
+        if not(Shapes[I]is TX3DRendererShape)then Continue;
+        Shape:=TX3DRendererShape(Shapes[I]);
+      end;
+      Mesh:=Default(TRtxDynamicMesh);
       if not Shape.ShadowCaster then Continue;
       { TraverseList filters graph nodes, but not Shape.Visible or the scene's
         render filter. Inactive clothing and previously drawn LOD buffers must
         never become invisible occluders. Use the colour/depth pass selection. }
-      if ((Shape.Node<>nil) and not Shape.Node.Visible) or
+      if ((Packet=nil)and(Shape.Node<>nil)and not Shape.Node.Visible) or
          (Assigned(Scene.OnRenderShapeFilter) and not Scene.OnRenderShapeFilter(Shape.Node,Params)) then
       begin Inc(FFiltered);Continue;end;
-      if not Shape.DeformedQueryBuffers(Mesh.Coordinates,Mesh.Indices,Mesh.Stride,Mesh.VertexCount,Mesh.Count,HasPose) then begin Inc(FSkipped);Continue;end;
+      if not Shape.DeformedQueryRange(Mesh.Coordinates,Mesh.Indices,Mesh.Stride,Mesh.VertexCount,
+        Mesh.Count,Mesh.SourceVertex,Mesh.NormalFloat,HasPose,Lease,Packet) then begin Inc(FSkipped);Continue end;
+      if Lease<>nil then begin
+        if FPoseLeases=nil then FPoseLeases:=TInterfaceList.Create;
+        FPoseLeases.Add(Lease);Inc(FSharedPoseShapes);
+      end;
       Mesh.TopologyId:=Shape.DeformedQueryTopology;
-      Mesh.GeometryId:=Shape.DeformedQueryGeometry;
+      Mesh.GeometryId:=Shape.DeformedQueryGeometry(Packet);
       Mesh.Stride:=Mesh.Stride div SizeOf(Single);if HasPose then Inc(FPosed);
       Mesh.Count:=(Mesh.Count div 3)*3;if Mesh.Count=0 then Continue;
-      M:=Scene.WorldTransform;Local:=Shape.State.Transform;Mesh.Transform:=M*Local;
+      if Packet<>nil then begin Inc(FInstanceShapes);if HasPose then Inc(FInstancePosed) end;
+      Local:=ResolveInstanceTransform(Packet,Shape,Shape.State.Transform);Mesh.Transform:=M*Local;
       for J:=0 to 2 do begin
         V:=Double(M.Data[3,J])-FOrigin.Data[J];
         for K:=0 to 2 do V:=V+Double(M.Data[K,J])*Local.Data[3,K];
         Mesh.Transform.Data[3,J]:=V;
       end;
       Mesh.WorldTransform:=Mesh.Transform;Mesh.Actor:=FCurrentActor;
-      if FCollectRigidActors and not HasPose and
+      if FCollectRigidActors and(Packet=nil)and not HasPose and
         RigidBikeGroup(Shape.Node,Scene.RootNode,Mesh.RigidRoot,Mesh.RigidTransform,GroupMatrix)then begin
         Mesh.RigidWorld:=M*GroupMatrix;
         for J:=0 to 2 do begin
@@ -183,7 +213,7 @@ begin
       if FCount=Length(FMeshes) then SetLength(FMeshes,Max(64,FCount*2));
       FMeshes[FCount]:=Mesh;Inc(FCount);Inc(FTriangles,Mesh.Count div 3);Inc(FVertices,Mesh.VertexCount);
     end;
-    finally Params.Transformation:=SavedTransform;end;
+    finally Params.Transformation:=SavedTransform;Params.InstanceValues:=SavedPacket end;
   end;
   for I:=0 to Node.Count-1 do CollectNode(Node[I],Params);
 end;
@@ -227,8 +257,9 @@ var I,J,K,Q,N,G,PreviousActors,FirstMesh,FirstVertex,FirstIndex,GroupFirst,RootC
     Inc(FirstVertex,Actor.VertexCount);Inc(FirstIndex,Actor.IndexCount);
   end;
 begin
-  PreviousActors:=FActorCount;FActorCount:=0;
-  FPreviousCount:=FCount;FCount:=0;FTriangles:=0;FVertices:=0;FPosed:=0;FSkipped:=0;FFiltered:=0;FOrigin:=Origin;
+  if FPoseLeases<>nil then FPoseLeases.Clear;
+  FSharedPoseShapes:=0;PreviousActors:=FActorCount;FActorCount:=0;
+  FPreviousCount:=FCount;FCount:=0;FTriangles:=0;FVertices:=0;FPosed:=0;FSkipped:=0;FFiltered:=0;FInstanceShapes:=0;FInstancePosed:=0;FOrigin:=Origin;
   { Swap reusable arrays: compare after stable grouping, never compare a newly
     collected order with last frame's already-grouped order. }
   Temporary:=FPreviousMeshes;FPreviousMeshes:=FMeshes;FMeshes:=Temporary;
@@ -300,45 +331,35 @@ begin
   UploadCore(Destination,IndexDestination,IndicesDirty);
 end;
 
-procedure TRtxDynamicMeshes.UploadCore(const Destination,IndexDestination:Cardinal;const IndicesDirty:Boolean);
-var Shader:Cardinal;OK,L,OldProgram,OldBuffer:GLint;Source:PChar;Log:string;
-  Bindings:array[0..3] of GLint;Starts,Sizes:array[0..3] of GLint64;
-  I:Integer;Offset,IndexOffset,DispatchCount:Cardinal;M:TRtxDynamicMesh;NormalMatrix,PreviousTransform:TMatrix4;
-  HaveTransform:Boolean;
-  BoundsHeader:array[0..7]of Cardinal;
+procedure TRtxDynamicMeshes.PreparePrograms;
 begin
-  if FTriangles=0 then Exit;
   if FProgram=0 then begin
-    Shader:=glCreateShader(GL_COMPUTE_SHADER);Source:=PChar(GATHER);
-    try
-      glShaderSource(Shader,1,@Source,nil);glCompileShader(Shader);glGetShaderiv(Shader,GL_COMPILE_STATUS,@OK);
-      if OK=0 then begin
-        glGetShaderiv(Shader,GL_INFO_LOG_LENGTH,@L);SetLength(Log,Max(1,L));glGetShaderInfoLog(Shader,L,nil,PChar(Log));raise Exception.Create(Log);
-      end;
-      FProgram:=glCreateProgram();glAttachShader(FProgram,Shader);glLinkProgram(FProgram);glGetProgramiv(FProgram,GL_LINK_STATUS,@OK);
-      if OK=0 then begin glDeleteProgram(FProgram);FProgram:=0;raise Exception.Create('RTX dynamic gather link failed');end;
-      { Locations belong to the linked program, not to a mesh or frame. }
+      FProgram:=AcquireComputeProgram(GATHER,'RTX dynamic vertices');
       UModel:=glGetUniformLocation(FProgram,'model');UNormalMatrix:=glGetUniformLocation(FProgram,'normalMatrix');
       UBoundsModel:=glGetUniformLocation(FProgram,'boundsModel');
       UStride:=glGetUniformLocation(FProgram,'stride');UCount:=glGetUniformLocation(FProgram,'count');
+      USourceLayout:=glGetUniformLocation(FProgram,'sourceLayout');
       UOffset:=glGetUniformLocation(FProgram,'offset');UVertices:=glGetUniformLocation(FProgram,'vertices');
       UIndexed:=glGetUniformLocation(FProgram,'indexed');UReceiverBounds:=glGetUniformLocation(FProgram,'receiverBounds');
-    finally glDeleteShader(Shader);end;
   end;
-  if (IndexDestination<>0) and IndicesDirty and (FIndexProgram=0) then begin
-    Shader:=glCreateShader(GL_COMPUTE_SHADER);Source:=PChar(GATHER_INDICES);
-    try
-      glShaderSource(Shader,1,@Source,nil);glCompileShader(Shader);glGetShaderiv(Shader,GL_COMPILE_STATUS,@OK);
-      if OK=0 then begin
-        glGetShaderiv(Shader,GL_INFO_LOG_LENGTH,@L);SetLength(Log,Max(1,L));glGetShaderInfoLog(Shader,L,nil,PChar(Log));raise Exception.Create(Log);
-      end;
-      FIndexProgram:=glCreateProgram();glAttachShader(FIndexProgram,Shader);glLinkProgram(FIndexProgram);glGetProgramiv(FIndexProgram,GL_LINK_STATUS,@OK);
-      if OK=0 then begin glDeleteProgram(FIndexProgram);FIndexProgram:=0;raise Exception.Create('RTX dynamic index gather link failed');end;
+  if FIndexProgram=0 then begin
+      FIndexProgram:=AcquireComputeProgram(GATHER_INDICES,'RTX dynamic indices');
       ICount:=glGetUniformLocation(FIndexProgram,'count');IOffset:=glGetUniformLocation(FIndexProgram,'offset');
       IVertexOffset:=glGetUniformLocation(FIndexProgram,'vertexOffset');IVertices:=glGetUniformLocation(FIndexProgram,'vertices');
       IIndexed:=glGetUniformLocation(FIndexProgram,'indexed');
-    finally glDeleteShader(Shader);end;
   end;
+end;
+
+procedure TRtxDynamicMeshes.UploadCore(const Destination,IndexDestination:Cardinal;const IndicesDirty:Boolean);
+var OldProgram,OldBuffer:GLint;
+  Bindings:array[0..3] of GLint;Starts,Sizes:array[0..3] of GLint64;
+  I:Integer;Offset,IndexOffset,DispatchCount:Cardinal;M:TRtxDynamicMesh;NormalMatrix,PreviousTransform:TMatrix4;
+  HaveTransform:Boolean;
+  PreviousSourceVertex,PreviousNormal:Cardinal;
+  BoundsHeader:array[0..7]of Cardinal;
+begin
+  if FTriangles=0 then Exit;
+  PreparePrograms;
   glGetIntegerv(GL_CURRENT_PROGRAM,@OldProgram);glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING,@OldBuffer);
   for I:=0 to 3 do begin
     glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING,I,@Bindings[I]);
@@ -356,6 +377,7 @@ begin
     end;
     glUniform1i(UReceiverBounds,Ord(RtxScreenReceiverBounds));
     HaveTransform:=False;PreviousTransform:=TMatrix4.Identity;
+    PreviousSourceVertex:=High(Cardinal); PreviousNormal:=High(Cardinal);
     for I:=0 to FCount-1 do begin
       M:=FMeshes[I];glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,M.Coordinates);
       if RtxScreenReceiverBounds then glUniformMatrix4fv(UBoundsModel,1,GL_FALSE,@M.WorldTransform.Data[0,0]);
@@ -373,6 +395,10 @@ begin
       end;
       if IndexDestination<>0 then DispatchCount:=M.VertexCount else DispatchCount:=M.Count;
       glUniform1ui(UStride,M.Stride);glUniform1ui(UCount,DispatchCount);
+      if (PreviousSourceVertex<>M.SourceVertex) or (PreviousNormal<>M.NormalFloat) then begin
+        glUniform2ui(USourceLayout,M.SourceVertex,M.NormalFloat);
+        PreviousSourceVertex:=M.SourceVertex; PreviousNormal:=M.NormalFloat;
+      end;
       glUniform1ui(UOffset,Offset);glUniform1ui(UVertices,M.VertexCount);
       glUniform1i(UIndexed,Ord((IndexDestination=0) and (M.Indices<>0)));
       glDispatchCompute((DispatchCount+127) div 128,1,1);Inc(Offset,DispatchCount);
@@ -405,8 +431,7 @@ begin
 end;
 destructor TRtxDynamicMeshes.Destroy;
 begin
-  if FProgram<>0 then glDeleteProgram(FProgram);
-  if FIndexProgram<>0 then glDeleteProgram(FIndexProgram);
+  FPoseLeases.Free;
   inherited;
 end;
 end.

@@ -25,7 +25,7 @@ type
   end;
 implementation
 uses SysUtils, Math, fpjson, jsonparser, CastleVectors, CastleBoxes,
-  GameBikeAvatar, GameLocalBotProfile, RiderBodyParameters, AppSettings;
+  GameBikeAvatar, GameLocalBotProfile, RiderBodyParameters, AppSettings, BikeFamilies;
 
 constructor TGraphicsBenchmarkRiders.Create(Owner: TComponent);
 begin
@@ -63,6 +63,7 @@ begin
         Config:=TJSONObject(GetJSON(Text.Text));
       finally Text.Free end;
       try
+        Config.Objects['params'].Strings['Preset']:=BikeFamilySlugs[P.BikeFamily];
         Rider:=Config.Objects['tripoRider'];
         Rider.Delete('body');Rider.Add('body',WriteRiderBody(P.Body));
         FJson:=Config.AsJSON;
@@ -86,7 +87,7 @@ begin
       B.TripoRider.HairStyle:=P.Hair;
       B.TripoRider.SetHeadAppearance(P.Headwear,P.Beard,P.Mustache);
       B.SetHeadwearColorLive(P.Helmet,True);
-      B.SetFrameColorLive(P.Frame);B.SetRimColorLive(P.Rim);
+      B.SetPaintDesignLive(P.Frame,P.FrameAccent,True,P.PaintPattern);B.SetRimColorLive(P.Rim);
       B.SetAnimationSpeed(60/(78+FIndex*4),0);
       B.SetWheelSpeedMps(8);
       B.ShadowSunWorldDir:=Vector3(-0.55,0.75,-0.35).Normalize;

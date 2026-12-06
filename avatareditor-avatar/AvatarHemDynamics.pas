@@ -13,10 +13,26 @@ const
 type
   THemPositions=array[0..HemPoints-1]of TVector3;
   THemOffsets=array[0..HemMovingPoints-1]of TVector3;
-  THemEdge=record A,B:Integer;Length,Compliance,Lambda:Single end;
+  THemEdge=record A,B:Integer;Length,Compliance,Lambda,MassA,MassB,Alpha:Single end;
   { A persistent, reduced garment cage, from the armhole seam to the hem.
     Only its free offsets go to the GPU;
     no rendered vertices, skeleton solve or GPU readback are involved. }
+  THemSimulationState = record
+    Target,LastTarget,StepTarget,Position,Previous,Velocity,StepOutside,Metric:THemPositions;
+    Touched:array[0..HemPoints-1]of Boolean;
+    BodyCentre,BodyX,BodyY,BodyZ:array[0..HemTorsoRows]of TVector3;
+    BodyRX,BodyRZ:array[0..HemTorsoRows]of Single;
+    HipFrame,HipInverse,Frame:TMatrix4;
+    HipCentre,HipRadii:TVector3;
+    HipValid,Valid:Boolean;
+    Edges:array of THemEdge;
+    LastSpeed,Build:Single;
+    Time,Remainder:Double;
+    LegA,LegB,LastLegA,LastLegB,LegAxis,LegX,LegY,LegZ:array[0..3]of TVector3;
+    LastLegValid:array[0..3]of Boolean;
+    LegRadius,LegTipRadius,LegWidth,LegTipWidth,LegInvLengthSqr,LegInnerWidth,LegTipInnerWidth:array[0..3]of Single;
+  end;
+
   TAvatarHemDynamics=class
   private
     FRest,FTarget,FLastTarget,FStepTarget,FPosition,FPrevious,FVelocity:THemPositions;
@@ -40,16 +56,21 @@ type
     FLegWidth,FLegTipWidth,FLegInvLengthSqr:array[0..3]of Single;
     FLegInnerWidth,FLegTipInnerWidth:array[0..3]of Single;
     FLegAxis,FLegX,FLegY,FLegZ:array[0..3]of TVector3;
+    FLegBoundsMin,FLegBoundsMax:array[0..3]of TVector3;
+    FTravelLimit:array[0..HemRows-1]of Single;
     procedure Edge(A,B:Integer;Compliance:Single);
     procedure ProjectLegEdge(A,B:Integer);
     procedure ProjectBody(var P:TVector3);
     procedure ProjectLegs(Index:Integer;FinalPass:Boolean=False);
     procedure PoseLeg(Index:Integer;const A,B:TVector3);
+    procedure UpdateLegBounds(Index:Integer);
     function PointOutside(Index:Integer):TVector3;
     function LegCorrection(Index:Integer;const P,Outside:TVector3;out D:TVector3):Boolean;
     procedure Sew;
-    procedure Step(const Gravity,Wind,Acceleration:TVector3);
+    procedure Step(const Forces:THemPositions);
   public
+    procedure CaptureSimulation(var State:THemSimulationState);
+    procedure RestoreSimulation(const State:THemSimulationState);
     constructor Create(Scale,LengthY,Density,Slack:Single;Vent:Boolean);
     procedure Reset;
     function RestPoint(Index:Integer):TVector3;
@@ -84,6 +105,11 @@ var Row,Side,Column,K,A:Integer;T,Y,Angle,Front,Back,RX,RZ,CZ,E:Single;
 begin
   inherited Create;FScale:=Scale;FLength:=LengthY*Scale;
   FDensity:=EnsureRange(Density,120,600);FVent:=Vent;FBuild:=1;
+  for Row:=0 to HemRows-1 do begin
+    FTravelLimit[Row]:=FScale*(0.014+0.010*Min(Row,HemTorsoRows));
+    if Row>HemTorsoRows then
+      FTravelLimit[Row]:=FTravelLimit[Row]+FLength*(Row-HemTorsoRows)/HemSkirtRows;
+  end;
   for Row:=0 to HemRows-1 do for Side:=0 to 1 do for Column:=0 to HemColumns-1 do begin
     T:=Max(0,(Row-HemTorsoRows)/HemSkirtRows);
     Y:=1.43-0.33*Row/HemTorsoRows;
@@ -118,6 +144,9 @@ var I:Integer;
 begin
   I:=Length(FEdges);SetLength(FEdges,I+1);FEdges[I].A:=A;FEdges[I].B:=B;
   FEdges[I].Length:=(FRest[A]-FRest[B]).Length;FEdges[I].Compliance:=Compliance;
+  FEdges[I].MassA:=Ord(A>=HemRing)*(350/FDensity);
+  FEdges[I].MassB:=Ord(B>=HemRing)*(350/FDensity);
+  FEdges[I].Alpha:=Compliance/Sqr(StepTime);
 end;
 procedure TAvatarHemDynamics.Reset;
 begin
@@ -179,6 +208,11 @@ begin
     { A pelvis is broader across its front/back corners than an ellipsoid.
       Match the rounded trouser envelope instead of adding radius to every
       direction, which would lift the complete hem away from the body. }
+    { The superellipsoid is contained in its local bounding box. Most of
+      the cage is above/below the pelvis; do not evaluate four fractional
+      powers for those non-contacts in every constraint iteration. }
+    if (Abs(Q.X)>=FHipRadii.X)or(Abs(Q.Y)>=FHipRadii.Y)or
+      (Abs(Q.Z)>=FHipRadii.Z)then Exit;
     D:=Power(Power(Abs(Q.X/FHipRadii.X),OuterwearHipPower)+
       Power(Abs(Q.Y/FHipRadii.Y),OuterwearHipPower)+
       Power(Abs(Q.Z/FHipRadii.Z),OuterwearHipPower),1/OuterwearHipPower);
@@ -246,6 +280,7 @@ begin
   FLegInnerWidth[Index]:=Max(0,InnerWidth);FLegTipInnerWidth[Index]:=Max(0,TipInnerWidth);
   PoseLeg(Index,A,B);
   FLegA[Index]:=A+FLegZ[Index]*BackOffset;FLegB[Index]:=B+FLegZ[Index]*BackOffset;
+  UpdateLegBounds(Index);
 end;
 procedure TAvatarHemDynamics.PoseLeg(Index:Integer;const A,B:TVector3);
 var Axis,X:TVector3;L:Single;
@@ -257,6 +292,26 @@ begin
   X:=Vector3(1,0,0)-Axis*Axis.X;
   if X.LengthSqr<1e-6 then X:=Vector3(0,0,1)-Axis*Axis.Z;
   FLegX[Index]:=X.Normalize;FLegZ[Index]:=TVector3.CrossProduct(FLegX[Index],Axis);
+  UpdateLegBounds(Index);
+end;
+procedure TAvatarHemDynamics.UpdateLegBounds(Index:Integer);
+var X,Y,Z,Margin:Single;A,B,E:TVector3;C:Integer;
+begin
+  { A conservative box around the complete swept section, including its
+    wider medial half and end caps. It rejects torso/other-leg particles
+    before projecting and dividing by all four section radii. }
+  X:=Max(0.001,Max(Max(FLegWidth[Index],FLegTipWidth[Index]),
+    Max(FLegInnerWidth[Index],FLegTipInnerWidth[Index])));
+  Z:=Max(0.001,Max(FLegRadius[Index],FLegTipRadius[Index]));
+  Y:=Max(0.001,Max(Max(FLegWidth[Index],FLegTipWidth[Index]),Z));
+  A:=FLegA[Index];B:=A+FLegAxis[Index];
+  Margin:=0.0001*Max(1,FScale);
+  for C:=0 to 2 do begin
+    E.Data[C]:=Abs(FLegX[Index].Data[C])*X+
+      Abs(FLegY[Index].Data[C])*Y+Abs(FLegZ[Index].Data[C])*Z+Margin;
+    FLegBoundsMin[Index].Data[C]:=Min(A.Data[C],B.Data[C])-E.Data[C];
+    FLegBoundsMax[Index].Data[C]:=Max(A.Data[C],B.Data[C])+E.Data[C];
+  end;
 end;
 function TAvatarHemDynamics.LegCorrection(Index:Integer;const P,Outside:TVector3;out D:TVector3):Boolean;
 var T,RX,RY,RZ,RI,L,AA,BB,CC,Travel,Lo,Hi,Mid:Single;Q,Local,Dir,Ray,Probe:TVector3;K:Integer;
@@ -272,6 +327,9 @@ var T,RX,RY,RZ,RI,L,AA,BB,CC,Travel,Lo,Hi,Mid:Single;Q,Local,Dir,Ray,Probe:TVect
   end;
 begin
   Result:=False;D:=TVector3.Zero;if FLegRadius[Index]<=0 then Exit;
+  if(P.X<FLegBoundsMin[Index].X)or(P.X>FLegBoundsMax[Index].X)or
+    (P.Y<FLegBoundsMin[Index].Y)or(P.Y>FLegBoundsMax[Index].Y)or
+    (P.Z<FLegBoundsMin[Index].Z)or(P.Z>FLegBoundsMax[Index].Z)then Exit;
   Q:=P-FLegA[Index];
   T:=EnsureRange(TVector3.DotProduct(Q,FLegAxis[Index])*FLegInvLengthSqr[Index],0.02,0.99);
   Q:=Q-FLegAxis[Index]*T;
@@ -284,6 +342,10 @@ begin
   if(Index<2)and(TVector3.DotProduct(Q,FLegY[Index])<0)then RY:=Min(RY,0.035*FScale);
   Local:=Vector3(TVector3.DotProduct(Q,FLegX[Index])/RX,
     TVector3.DotProduct(Q,FLegY[Index])/RY,TVector3.DotProduct(Q,FLegZ[Index])/RZ);
+  { Both the round and medial superellipse sections fit inside this box.
+    Keep the existing narrow-phase arithmetic for every possible contact. }
+  if(Abs(Local.Y)>=1)or(Abs(Local.Z)>=1)or
+    (Abs(TVector3.DotProduct(Q,FLegX[Index]))>=Max(RX,RI))then Exit;
   CC:=Sqr(SectionDistance(Q))-1;if CC>=0 then Exit;
   L:=Q.Length;
   if(Outside.LengthSqr>0.5)and(TVector3.DotProduct(Q,Outside)<Min(RX,RZ)*0.2)then Dir:=Outside
@@ -326,10 +388,10 @@ begin
     end;
   end;
 end;
-procedure TAvatarHemDynamics.Step(const Gravity,Wind,Acceleration:TVector3);
+procedure TAvatarHemDynamics.Step(const Forces:THemPositions);
 var Old:THemPositions;I,J,A,B,Row,Side:Integer;
-  Alpha,MassA,MassB,L,DL,Damping,Air,Limit:Single;
-  D,Normal,Force:TVector3;
+  Alpha,MassA,MassB,L,DL,Damping,Limit:Single;
+  D,Force:TVector3;
 begin
   Old:=FPosition;FPrevious:=FPosition;
   for I:=HemRing to HemPoints-1 do FStepOutside[I]:=PointOutside(I);
@@ -337,9 +399,7 @@ begin
   for I:=0 to High(FEdges)do FEdges[I].Lambda:=0;
   for I:=0 to HemRing-1 do FPosition[I]:=FStepTarget[I];
   for I:=HemRing to HemPoints-1 do begin
-    Normal:=FRestOutside[I];
-    Air:=0.075*(260/FDensity)*Abs(TVector3.DotProduct(Wind,Normal));
-    Force:=Gravity-Acceleration+Limited(Wind*Air,9);
+    Force:=Forces[I];
     for Side:=0 to 3 do if LegCorrection(Side,FPosition[I],TVector3.Zero,D)then
       Force:=Force+Limited(D*180,18);
     FVelocity[I]:=FVelocity[I]+Force*StepTime;
@@ -352,10 +412,10 @@ begin
         (FEdges[I].B>=HemTorsoRows*HemRing)then ProjectLegEdge(FEdges[I].A,FEdges[I].B);
     for I:=0 to High(FEdges)do begin
       A:=FEdges[I].A;B:=FEdges[I].B;
-      MassA:=Ord(A>=HemRing)*(350/FDensity);MassB:=Ord(B>=HemRing)*(350/FDensity);
+      MassA:=FEdges[I].MassA;MassB:=FEdges[I].MassB;
       if MassA+MassB=0 then Continue;
       D:=FPosition[A]-FPosition[B];L:=D.Length;if L<1e-7 then Continue;
-      Alpha:=FEdges[I].Compliance/Sqr(StepTime);
+      Alpha:=FEdges[I].Alpha;
       DL:=(-(L-FEdges[I].Length)-Alpha*FEdges[I].Lambda)/(MassA+MassB+Alpha);
       FEdges[I].Lambda:=FEdges[I].Lambda+DL;D:=D*(DL/L);
       FPosition[A]:=FPosition[A]+D*MassA;FPosition[B]:=FPosition[B]-D*MassB;
@@ -367,8 +427,7 @@ begin
         Cloth is allowed to sag, buckle and retain contact-induced folds.
         A free panel tilted by 60 degrees needs its full hanging length
         to rotate down. Structural edges still constrain the fabric length. }
-      Limit:=FScale*(0.014+0.010*Min(Row,HemTorsoRows));
-      if Row>HemTorsoRows then Limit:=Limit+FLength*(Row-HemTorsoRows)/HemSkirtRows;
+      Limit:=FTravelLimit[Row];
       D:=Limited(FPosition[I]-FStepTarget[I],Limit);FPosition[I]:=FStepTarget[I]+D;
     end;
   end;
@@ -391,6 +450,7 @@ procedure TAvatarHemDynamics.Advance(Dt:Single;const Frame:TMatrix4;
   const Gravity,Wind,Travel:TVector3;Speed:Single);
 var Inverse,Change:TMatrix4;G,W,Accel:TVector3;I,Steps,Count:Integer;Blend:Single;
   GoalLegA,GoalLegB:array[0..3]of TVector3;
+  Forces:THemPositions;Air:Single;
 begin
   if Dt<=0 then Exit;
   if Dt>0.25 then begin Reset;Dt:=StepTime end;
@@ -416,13 +476,19 @@ begin
   end;
   Accel:=Inverse.MultDirection(Travel*EnsureRange((Speed-FLastSpeed)/Max(Dt,0.001),-10.0,10.0));
   FLastSpeed:=Speed;FRemainder:=FRemainder+Dt;Steps:=0;Count:=Min(30,Trunc(FRemainder/StepTime));
+  { Gravity, wind and frame acceleration are constant across these substeps.
+    Preserve their arithmetic; only compute them once for this Advance. }
+  if Count>0 then for I:=HemRing to HemPoints-1 do begin
+    Air:=0.075*(260/FDensity)*Abs(TVector3.DotProduct(W,FRestOutside[I]));
+    Forces[I]:=G-Accel+Limited(W*Air,9);
+  end;
   while(FRemainder>=StepTime)and(Steps<30)do begin
     Blend:=(Steps+1)/Max(1,Count);
     for I:=0 to HemPoints-1 do FStepTarget[I]:=FLastTarget[I]*(1-Blend)+FTarget[I]*Blend;
     for I:=0 to 3 do if FLegRadius[I]>0 then
       PoseLeg(I,FLastLegA[I]*(1-Blend)+GoalLegA[I]*Blend,
         FLastLegB[I]*(1-Blend)+GoalLegB[I]*Blend);
-    Step(G,W,Accel);FRemainder:=FRemainder-StepTime;Inc(Steps);
+    Step(Forces);FRemainder:=FRemainder-StepTime;Inc(Steps);
   end;
   if Steps>0 then begin FLastTarget:=FTarget;FLastLegA:=GoalLegA;FLastLegB:=GoalLegB end;
   for I:=0 to 3 do if FLegRadius[I]>0 then PoseLeg(I,GoalLegA[I],GoalLegB[I]);
@@ -462,5 +528,104 @@ begin
       SignedError:=Error;EdgeA:=FEdges[I].A;EdgeB:=FEdges[I].B;
     end;
   end;
+end;
+
+procedure TAvatarHemDynamics.CaptureSimulation(var State:THemSimulationState);
+var I:Integer;
+begin
+  State.Target:=FTarget;
+  State.LastTarget:=FLastTarget;
+  State.StepTarget:=FStepTarget;
+  State.Position:=FPosition;
+  State.Previous:=FPrevious;
+  State.Velocity:=FVelocity;
+  State.StepOutside:=FStepOutside;
+  State.Metric:=FMetric;
+  State.Touched:=FTouched;
+  State.BodyCentre:=FBodyCentre;
+  State.BodyX:=FBodyX;
+  State.BodyY:=FBodyY;
+  State.BodyZ:=FBodyZ;
+  State.BodyRX:=FBodyRX;
+  State.BodyRZ:=FBodyRZ;
+  State.HipFrame:=FHipFrame;
+  State.HipInverse:=FHipInverse;
+  State.Frame:=FFrame;
+  State.HipCentre:=FHipCentre;
+  State.HipRadii:=FHipRadii;
+  State.HipValid:=FHipValid;
+  State.Valid:=FValid;
+  State.LastSpeed:=FLastSpeed;
+  State.Build:=FBuild;
+  State.Time:=FTime;
+  State.Remainder:=FRemainder;
+  State.LegA:=FLegA;
+  State.LegB:=FLegB;
+  State.LastLegA:=FLastLegA;
+  State.LastLegB:=FLastLegB;
+  State.LegAxis:=FLegAxis;
+  State.LegX:=FLegX;
+  State.LegY:=FLegY;
+  State.LegZ:=FLegZ;
+  State.LastLegValid:=FLastLegValid;
+  State.LegRadius:=FLegRadius;
+  State.LegTipRadius:=FLegTipRadius;
+  State.LegWidth:=FLegWidth;
+  State.LegTipWidth:=FLegTipWidth;
+  State.LegInvLengthSqr:=FLegInvLengthSqr;
+  State.LegInnerWidth:=FLegInnerWidth;
+  State.LegTipInnerWidth:=FLegTipInnerWidth;
+  SetLength(State.Edges,Length(FEdges));
+  for I:=0 to High(FEdges)do State.Edges[I]:=FEdges[I];
+end;
+
+procedure TAvatarHemDynamics.RestoreSimulation(const State:THemSimulationState);
+var I:Integer;
+begin
+  FTarget:=State.Target;
+  FLastTarget:=State.LastTarget;
+  FStepTarget:=State.StepTarget;
+  FPosition:=State.Position;
+  FPrevious:=State.Previous;
+  FVelocity:=State.Velocity;
+  FStepOutside:=State.StepOutside;
+  FMetric:=State.Metric;
+  FTouched:=State.Touched;
+  FBodyCentre:=State.BodyCentre;
+  FBodyX:=State.BodyX;
+  FBodyY:=State.BodyY;
+  FBodyZ:=State.BodyZ;
+  FBodyRX:=State.BodyRX;
+  FBodyRZ:=State.BodyRZ;
+  FHipFrame:=State.HipFrame;
+  FHipInverse:=State.HipInverse;
+  FFrame:=State.Frame;
+  FHipCentre:=State.HipCentre;
+  FHipRadii:=State.HipRadii;
+  FHipValid:=State.HipValid;
+  FValid:=State.Valid;
+  FLastSpeed:=State.LastSpeed;
+  FBuild:=State.Build;
+  FTime:=State.Time;
+  FRemainder:=State.Remainder;
+  FLegA:=State.LegA;
+  FLegB:=State.LegB;
+  FLastLegA:=State.LastLegA;
+  FLastLegB:=State.LastLegB;
+  FLegAxis:=State.LegAxis;
+  FLegX:=State.LegX;
+  FLegY:=State.LegY;
+  FLegZ:=State.LegZ;
+  FLastLegValid:=State.LastLegValid;
+  FLegRadius:=State.LegRadius;
+  FLegTipRadius:=State.LegTipRadius;
+  FLegWidth:=State.LegWidth;
+  FLegTipWidth:=State.LegTipWidth;
+  FLegInvLengthSqr:=State.LegInvLengthSqr;
+  FLegInnerWidth:=State.LegInnerWidth;
+  FLegTipInnerWidth:=State.LegTipInnerWidth;
+  for I:=0 to 3 do UpdateLegBounds(I);
+  SetLength(FEdges,Length(State.Edges));
+  for I:=0 to High(FEdges)do FEdges[I]:=State.Edges[I];
 end;
 end.

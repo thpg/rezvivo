@@ -28,7 +28,7 @@ uses
   Osm3dGeomBuildings, Osm3dGroundOpenings,
   Osm3dGeomFences,
   Osm3dCarveGround,
-  Osm3dGeomRoads, Osm3dRoadSurface,
+  Osm3dGeomRoads, Osm3dRoadSurface, Osm3dTrafficHeights, Osm3dParking, Osm3dBuildingObstacleIndex,
   Osm3dGroundComposite,
   Osm3dGeomBridges, Osm3dGeomSteps,
   Osm3dGeomTunnels,
@@ -3266,6 +3266,20 @@ var
   K:             TLanduseMeshKind;
   T0:            TDateTime;
 
+  procedure BuildVehicleLayer;
+  var Obstacles:TBuildingObstacleIndex;
+  begin
+    if not FSettings.GenerateRoads or(FChunk.Dataset=nil)or(AInput.GroundComposite=nil)then Exit;
+    if SurfaceQuery=nil then SurfaceQuery:=TGroundSurfaceQuery.Create(AInput.GroundComposite);
+    ResolveTrafficHeights(AInput.RoadSegments,BridgeSpecs,TunnelSpecs,TerrainSampler,Proj,SurfaceQuery);
+    Obstacles:=TBuildingObstacleIndex.Create;
+    try
+      Obstacles.AddFromCasters(AInput.BuildingShadowCasters,0);
+      AInput.Vehicles:=BuildParkedVehicles(FChunk.Dataset,Proj,TerrainSampler,SurfaceQuery,RoadIdx,Obstacles);
+      LogInfo(Format('Traffic: %d roads, %d parked vehicles',[Length(AInput.RoadSegments),Length(AInput.Vehicles)]));
+    finally Obstacles.Free end;
+  end;
+
   procedure AnchorVegetation(var Instances:TTreeInstanceArray);
   var I,Adjusted:Integer; Hit:TSurfaceHit; Difference,MaxDifference:Single;
   begin
@@ -3966,6 +3980,7 @@ begin
           [Length(AInput.Manholes),GetTickCount64 - TPhase]));
       { Trees were sampled before road grading. Store roots on the final
         surface, reusing the surface index already needed for street details. }
+      BuildVehicleLayer;
       AnchorVegetation(ATrees.Trees);
       AnchorVegetation(ATrees.Shrubs);
     finally SurfaceQuery.Free end;

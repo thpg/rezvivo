@@ -40,7 +40,24 @@ type
   TJointInf  = array[0..3] of Word;
   TWeightInf = array[0..3] of Single;
 
+  TRigFitState=record
+    BindLocal,BindWorld:array of TTripoMat4;
+    Positions,Normals:array of TTripoVec3;
+    ClothingRadiusX,ClothingRadiusZ:Single;
+  end;
+
+  TRigPoseState = record
+    Delta:array of TTripoMat4;
+    BendCache:array of TTripoVec3;
+  end;
+
   TTripoRig = class
+  public
+    procedure CaptureFit(var State:TRigFitState);
+    procedure RestoreFit(const State:TRigFitState);
+    procedure MakeFitWritable;
+    procedure CaptureSimulation(var State:TRigPoseState);
+    procedure RestoreSimulation(const State:TRigPoseState);
   public
     { mesh (skinned primitive) }
     VertexCount: Integer;
@@ -86,6 +103,7 @@ type
       зовётся из IK десятки раз за кадр). FOrderPos — обратная таблица. }
     FOrder:     array of Integer;
     FOrderPos:  array of Integer;
+    FDescendantStart, FDescendantOrder: array of Integer;
     FOrderValid: Boolean;
     { OPT (hot-frame): кэш имя→индекс для JointIndexByName — JointName после
       загрузки не меняется. Сортированные параллельные массивы + бинпоиск
@@ -93,14 +111,16 @@ type
     FNameKeys: array of string;
     FNameVals: array of Integer;
     procedure EnsureOrder;
-    { Пересчитать WorldPose/SkinMatrix только для сустава J и всех ПОСЛЕ
-      него в топологическом порядке (= J + его потомки + чужие ветки,
-      что безвредно). Инвариант: все изменения Delta[] завершаются
-      ComputePose/ComputePoseFrom, поэтому суставы до J в порядке
-      консистентны. Полный ComputePose нужен только после ResetPose. }
+    { Recompute J and its descendants in parent-first order. Call after
+      changing only J; unrelated pending changes require ComputePose.
+      The subtree index is built once with the immutable skeleton topology. }
     procedure ComputePoseFrom(J: Integer);
 
     constructor Create;
+    { An independent animated instance of a parsed rest rig. Never share
+      writable dynamic arrays: Pascal arrays are not copy-on-write. }
+    function Clone: TTripoRig;
+    function ClonePoseSkeleton: TTripoRig;
     function LoadFromFile(const FileName: string; Errors: TStrings = nil): Boolean;
     function JointIndexByName(const AName: string): Integer;
     function JointDescendsFrom(Child, Ancestor: Integer): Boolean;
@@ -192,6 +212,58 @@ implementation
 
 uses
   Math, fpjson, jsonparser, GltfCore;
+
+{ A snapshot for numeric gait jobs. Mesh buffers and scene objects are never
+  required by the pose solver. Rest matrices are private to this snapshot. }
+function TTripoRig.ClonePoseSkeleton: TTripoRig;
+begin
+  Result := TTripoRig.Create;
+  try
+    Result.JointCount := JointCount;
+    Result.JointName := Copy(JointName);
+    Result.JointParent := Copy(JointParent);
+    Result.InvBind := Copy(InvBind);
+    Result.NativeInvBind := Copy(NativeInvBind);
+    Result.BindLocal := Copy(BindLocal);
+    Result.BindWorld := Copy(BindWorld);
+    Result.ClothingRadiusX := ClothingRadiusX;
+    Result.ClothingRadiusZ := ClothingRadiusZ;
+    Result.BuildNameIndex;
+    Result.ResetPose;
+    Result.ComputePose;
+  except
+    Result.Free;
+    raise;
+  end;
+end;
+
+function TTripoRig.Clone: TTripoRig;
+begin
+  Result := TTripoRig.Create;
+  try
+    Result.VertexCount := VertexCount; Result.JointCount := JointCount;
+    Result.HasTexCoords := HasTexCoords;
+    Result.Positions := Copy(Positions); Result.Normals := Copy(Normals);
+    Result.TexCoords := Copy(TexCoords); Result.Joints := Copy(Joints);
+    Result.Weights := Copy(Weights); Result.Indices := Copy(Indices);
+    Result.JointName := Copy(JointName); Result.JointNode := Copy(JointNode);
+    Result.JointParent := Copy(JointParent); Result.InvBind := Copy(InvBind);
+    Result.NativeInvBind := Copy(NativeInvBind);
+    Result.BindWorld := Copy(BindWorld); Result.BindLocal := Copy(BindLocal);
+    Result.Delta := Copy(Delta); Result.WorldPose := Copy(WorldPose);
+    Result.SkinMatrix := Copy(SkinMatrix); Result.BendCache := Copy(BendCache);
+    Result.ClothingRadiusX := ClothingRadiusX;
+    Result.ClothingRadiusZ := ClothingRadiusZ;
+    Result.FOrder := Copy(FOrder); Result.FOrderPos := Copy(FOrderPos);
+    Result.FDescendantStart:=Copy(FDescendantStart);
+    Result.FDescendantOrder:=Copy(FDescendantOrder);
+    Result.FOrderValid := FOrderValid;
+    Result.FNameKeys := Copy(FNameKeys); Result.FNameVals := Copy(FNameVals);
+  except
+    Result.Free;
+    raise;
+  end;
+end;
 
 { ===================== joint name canonicalization ===================== }
 
@@ -560,7 +632,7 @@ procedure TTripoRig.SetJointDeltaAxisAngle(J: Integer; Ax, Ay, Az, AngleRad: Sin
 begin SetJointDeltaQuat(J, QuatFromAxisAngle(Ax, Ay, Az, AngleRad)); end;
 
 procedure TTripoRig.EnsureOrder;
-var Depth: array of Integer; I, J, P, D, Tmp, A: Integer;
+var Depth,Count,Next: array of Integer; I, J, P, D, Tmp, A: Integer;
 begin
   if FOrderValid and (Length(FOrder) = JointCount) then Exit;
   SetLength(FOrder, JointCount);
@@ -580,6 +652,22 @@ begin
     FOrder[A] := Tmp;
   end;
   for I := 0 to JointCount-1 do FOrderPos[FOrder[I]] := I;
+  SetLength(Count,JointCount);SetLength(Next,JointCount);
+  for J:=0 to JointCount-1 do begin
+    P:=J;D:=0;
+    while(P>=0)and(D<JointCount)do begin Inc(Count[P]);P:=JointParent[P];Inc(D)end;
+  end;
+  SetLength(FDescendantStart,JointCount+1);FDescendantStart[0]:=0;
+  for J:=0 to JointCount-1 do begin
+    FDescendantStart[J+1]:=FDescendantStart[J]+Count[J];Next[J]:=FDescendantStart[J];
+  end;
+  SetLength(FDescendantOrder,FDescendantStart[JointCount]);
+  for I:=0 to JointCount-1 do begin
+    J:=FOrder[I];P:=J;D:=0;
+    while(P>=0)and(D<JointCount)do begin
+      FDescendantOrder[Next[P]]:=J;Inc(Next[P]);P:=JointParent[P];Inc(D);
+    end;
+  end;
   FOrderValid := True;
 end;
 
@@ -610,9 +698,9 @@ begin
     или первом SolveTwoBone); иначе — полный пересчёт }
   if (Length(WorldPose) < JointCount) or (Length(SkinMatrix) < JointCount) then
   begin ComputePose; Exit; end;
-  for I := FOrderPos[J] to JointCount-1 do
+  for I := FDescendantStart[J] to FDescendantStart[J+1]-1 do
   begin
-    K := FOrder[I]; P := JointParent[K];
+    K := FDescendantOrder[I]; P := JointParent[K];
     if P < 0 then WorldPose[K] := Mat4Mul(BindLocal[K], Delta[K])
     else WorldPose[K] := Mat4Mul(Mat4Mul(WorldPose[P], BindLocal[K]), Delta[K]);
     SkinMatrix[K] := Mat4Mul(WorldPose[K], InvBind[K]);
@@ -1511,4 +1599,43 @@ begin
   ComputePoseFrom(J);   { OPT: затронуты только J и его потомки }
 end;
 
+
+procedure TTripoRig.MakeFitWritable;
+begin
+  { Dynamic arrays are reference counted, not copy-on-write. Only fitting may
+    write these buffers; animation borrows an immutable profile. }
+  Positions:=Copy(Positions);Normals:=Copy(Normals);
+  BindLocal:=Copy(BindLocal);BindWorld:=Copy(BindWorld);
+end;
+procedure TTripoRig.CaptureFit(var State:TRigFitState);
+begin
+  State.Positions:=Copy(Positions);State.Normals:=Copy(Normals);
+  State.BindLocal:=Copy(BindLocal);State.BindWorld:=Copy(BindWorld);
+  State.ClothingRadiusX:=ClothingRadiusX;State.ClothingRadiusZ:=ClothingRadiusZ;
+end;
+procedure TTripoRig.RestoreFit(const State:TRigFitState);
+begin
+  Positions:=State.Positions;Normals:=State.Normals;
+  BindLocal:=State.BindLocal;BindWorld:=State.BindWorld;
+  ClothingRadiusX:=State.ClothingRadiusX;ClothingRadiusZ:=State.ClothingRadiusZ;
+end;
+
+procedure TTripoRig.CaptureSimulation(var State:TRigPoseState);
+var I:Integer;
+begin
+  SetLength(State.Delta,Length(Delta));SetLength(State.BendCache,Length(BendCache));
+  for I:=0 to High(Delta)do State.Delta[I]:=Delta[I];
+  for I:=0 to High(BendCache)do State.BendCache[I]:=BendCache[I];
+end;
+
+procedure TTripoRig.RestoreSimulation(const State:TRigPoseState);
+var I:Integer;
+begin
+  if (Length(State.Delta)<>JointCount)or(Length(State.BendCache)>JointCount)then
+    raise EArgumentException.Create('Rig pose belongs to a different skeleton');
+  SetLength(Delta,Length(State.Delta));SetLength(BendCache,Length(State.BendCache));
+  for I:=0 to High(Delta)do Delta[I]:=State.Delta[I];
+  for I:=0 to High(BendCache)do BendCache[I]:=State.BendCache[I];
+  ComputePose;
+end;
 end.

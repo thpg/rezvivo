@@ -13,7 +13,7 @@ function RedactClientLog(const Text:String):String;
 implementation
 uses SyncObjs,fpjson,jsonparser,CustApp,CastleWindow,DebugLog,GameBuildInfo,DateUtils,
   GameHttpClient,GameMachineInfo,CastleFilesUtils,CastleURIUtils
-  {$ifdef MSWINDOWS},Windows{$endif}{$ifdef ANDROID},GameAndroidPlatform{$endif};
+  {$ifdef MSWINDOWS},Windows,GameUpdateDownload{$endif}{$ifdef ANDROID},GameAndroidPlatform{$endif};
 
 type
   TCrashUpload=class(TThread)
@@ -32,7 +32,7 @@ type
     Previous:TExceptionEvent;
     procedure Handle(Sender:TObject;E:Exception);
   end;
-var Worker:TCrashUpload;Hook:TCrashHook;Marker,SessionId:String;
+var Worker:TCrashUpload;Hook:TCrashHook;Marker,SessionId,SessionExecutableSHA256:String;
   CleanExit:Boolean=False;Capturing:Boolean=False;Reported:Boolean=False;
   SessionStartedUtcMs:Int64=0;
 
@@ -109,7 +109,7 @@ begin
   end;
 end;
 
-procedure QueueReport(const Id,LogFile,Version,Message,Machine:String;Build:Integer);
+procedure QueueReport(const Id,LogFile,Version,Message,Machine,ExecutableSHA256:String;Build:Integer);
 const TailLimit=768*1024;MachineLimit=64*1024;MessageLimit=32*1024;
 var J:TJSONObject;Text,Target,Oldest,Info,LogTail:String;SR:TSearchRec;Count:Integer;OldTime:LongInt;
 begin
@@ -133,6 +133,8 @@ begin
   end;
   if Info=''then Info:='[Machine snapshot unavailable in this session]';
   Info:=Copy(RedactClientLog(Info),1,MachineLimit);
+  if ExecutableSHA256<>''then
+    Info:='Executable SHA-256: '+ExecutableSHA256+#10+Info;
   LogTail:=RedactClientLog(LogTail);
   if Length(LogTail)>TailLimit then
     Delete(LogTail,1,Length(LogTail)-TailLimit);
@@ -212,7 +214,7 @@ begin
             Message:='Previous session ended unexpectedly';
             if ExitInfo<>''then Message:=Message+#10+ExitInfo;
             QueueReport(O.Get('report_id',NewId),O.Get('log',''),O.Get('version','unknown'),
-              Message,O.Get('machine',''),O.Get('build',0));
+              Message,O.Get('machine',''),O.Get('executable_sha256',''),O.Get('build',0));
           end;
           SysUtils.DeleteFile(Path);
         end;
@@ -233,6 +235,7 @@ begin
       'started_utc_ms',SessionStartedUtcMs,
       'build',ClientBuild,'version',ClientVersion,
       'machine',Copy(RedactClientLog(MachineDiagnosticsSnapshot),1,64*1024)]);
+    if SessionExecutableSHA256<>''then J.Add('executable_sha256',SessionExecutableSHA256);
     try SaveJson(Marker,J);finally J.Free;end;
   except on E:Exception do Logger.Warning('[CrashReport] Machine snapshot deferred: '+E.ClassName);end;
 end;
@@ -244,6 +247,11 @@ begin
     ForceDirectories(ClientDiagnosticsDir);RecoverReports;
     SessionId:=NewId;Marker:=ClientDiagnosticsDir+SessionId+'.running.json';
     SessionStartedUtcMs:=DateTimeToUnix(Now,False)*1000;
+    {$ifdef MSWINDOWS}
+    { Record the running image once. A later launch may use a replacement EXE. }
+    try SessionExecutableSHA256:=UpdateSHA256(SysUtils.GetModuleName(0));
+    except on E:Exception do Logger.Warning('[CrashReport] Executable SHA-256 unavailable: '+E.ClassName);end;
+    {$endif}
     RefreshCrashDiagnostics;
     Hook:=TCrashHook.Create;Hook.Previous:=Application.OnException;Application.OnException:=@Hook.Handle;
   except on E:Exception do Logger.Warning('[CrashReport] Initialization failed: '+E.ClassName);end;
@@ -265,7 +273,7 @@ begin
     ForceDirectories(ClientDiagnosticsDir);
     if SessionId=''then SessionId:=NewId;
     QueueReport(SessionId,GetLogFileName,ClientVersion,Text,
-      MachineDiagnosticsSnapshot,ClientBuild);Reported:=True;
+      MachineDiagnosticsSnapshot,SessionExecutableSHA256,ClientBuild);Reported:=True;
   except { Never replace the original exception with a reporting failure. }
   end;
   Capturing:=False;

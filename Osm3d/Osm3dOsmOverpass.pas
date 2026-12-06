@@ -14,7 +14,7 @@ uses
   Classes,
   SysUtils,
   Osm3dGeoMath,
-  Osm3dCacheHTTPFetcher,
+  Osm3dCacheHTTPFetcher, Osm3dCache,
   Osm3dOsmDirectory,
   Osm3dOsmData,
   Osm3dOsmTagUtils,   { InvariantFmt }
@@ -39,6 +39,16 @@ const
   HEALTH_COOLDOWN_SEC = 60;
 
 type
+  { A tile API can satisfy a tile request, but cannot interpret an arbitrary
+    Overpass query. Data is owned by the caller when the backup succeeds. }
+  TOsmTileBackup = record
+    Tile: TTileXY;
+    UseCase: string;
+    CoastOnly: Boolean;
+    Data: TOSMDataset;
+  end;
+  POsmTileBackup = ^TOsmTileBackup;
+
   TOverpassTileEvent = procedure(Sender: TObject; const Tile: TTileXY;
     TileIndex, TileTotal: Integer; Success: Boolean;
     BytesGot: Integer; ElapsedMs: Int64;
@@ -95,13 +105,9 @@ type
       const URL: string; const Bytes: TBytes;
       const ContentType: string): string;
 
-    function FetchOnEndpoint(const Endpoint, Query: string;
-      out Bytes: TBytes; out ElapsedMs: Int64;
-      out ErrMsg: string): Boolean;
-
     function FetchWithFallback(StartIdx: Integer; const Query: string;
       out Bytes: TBytes; out ElapsedMs: Int64;
-      out UsedEndpoint, ErrMsg: string): Boolean;
+      out UsedEndpoint, ErrMsg: string; var Backup: TOsmTileBackup): Boolean;
   public
     constructor Create(AFetcher: THTTPFetcherWithCache;
       const AEndpointList: string = ''; AMaxFrags: Integer = 256);
@@ -132,12 +138,16 @@ type
     property Log:            TLogTarget            read FLog       write FLog;
   end;
 
+function FullOsmTileCacheKey(Cache:TCacheBase; const Tile:TTileXY; const Query:string):string;
+procedure MergeOsmHighways(Dest,Source:TOSMDataset);
 function OverpassCacheKey(const Body: string): string;
+function LoadSpatialOsmRegion(Fetcher: THTTPFetcherWithCache;
+  const Tiles: array of TTileXY; const UseCase: string; const ServiceBase: string = ''; CachedOnly: Boolean = False): TOSMDataset;
 
 function OverpassFetchOnEndpoint(Fetcher: THTTPFetcherWithCache;
   const Endpoint, Query: string;
   out Bytes: TBytes; out ElapsedMs: Int64; out ErrMsg: string;
-  ConnectTimeoutLimitMs: Integer = 0): Boolean;
+  ConnectTimeoutLimitMs: Integer = 0; Backup: POsmTileBackup = nil): Boolean;
 
 type
   TOverpassQueryFlags = record
@@ -335,13 +345,16 @@ implementation
 
 uses
   StrUtils, URIParser, Osm3dGenerationProgress,
-  MD5;
+  CastleLog, MD5, Osm3dTileQueue, Osm3dOverviewCache;
 
 type
   TThreadAccess = class(TThread);
 
 threadvar
   GResolvedOverpassEndpoint: string;
+
+var
+  SpatialOsmLock: TRTLCriticalSection;
 
 { Inspect the JSON envelope without constructing a second, potentially huge,
   JSON tree. An Overpass runtime error can be HTTP 200 with partial elements. }
@@ -384,10 +397,219 @@ begin
             LowerCase(MDPrint(MDString(Body, MD_VERSION_5)));
 end;
 
+function SpatialOsmBase: string;
+begin
+  Result := Trim(GetEnvironmentVariable('REZVIVO_OSM_PBF_URL'));
+  while (Result <> '') and (Result[Length(Result)] = '/') do
+    SetLength(Result, Length(Result) - 1);
+end;
+
+function SpatialTileKey(const Base:string; const Tile:TTileXY):string;
+begin
+  Result:=OverpassCacheKey('spatial-pbf-v1:'+Base+Format('/v1/tiles/14/%d/%d',[Tile.X,Tile.Y])+#10);
+end;
+
+function OrgusTileBase:string; forward;
+
+function FullOsmTileCacheKey(Cache:TCacheBase;const Tile:TTileXY;const Query:string):string;
+var Key,Base:string;
+begin
+  Result:=OverpassCacheKey(Query);
+  if (Cache=nil) or (Tile.Zoom<>OVERPASS_TILE_ZOOM_DEFAULT) or Cache.Has(Result) then Exit;
+  Base:=SpatialOsmBase;
+  if Base<>'' then begin
+    Key:=SpatialTileKey(Base,Tile);
+    if Cache.Has(Key) then Exit(Key);
+  end;
+  Key:=SpatialTileKey(OrgusTileBase,Tile);
+  if Cache.Has(Key) then Result:=Key;
+end;
+
+function LoadSpatialOsmRegion(Fetcher: THTTPFetcherWithCache;
+  const Tiles: array of TTileXY; const UseCase: string; const ServiceBase: string; CachedOnly: Boolean): TOSMDataset;
+const MaxBatch = 32;
+var Base: string;
+    I, N, J: Integer;
+    Missing: TTileXYArray;
+    Dataset: TOSMDataset;
+    R: TFetchResult;
+
+  procedure CheckWanted;
+  begin
+    CheckGenerationCancelled;
+    if Fetcher.Aborted then raise EAbort.Create('OSM preparation cancelled');
+  end;
+
+  function Cell(const Tile: TTileXY): string;
+  begin Result:=Format('%d/%d',[Tile.X,Tile.Y]) end;
+
+  function LegacyURL(const Tile: TTileXY): string;
+  begin Result:=Base+'/v1/tiles/14/'+Cell(Tile) end;
+
+  function TileKey(const Tile: TTileXY): string;
+  begin
+    { The previous client already saved valid single-tile responses under this key. }
+    Result:=SpatialTileKey(Base,Tile);
+  end;
+
+  function ParseTile(const Tile: TTileXY; const Response: TFetchResult): Boolean;
+  begin
+    CheckWanted;
+    Result:=False;
+    if not Response.Success then Exit;
+    if OverpassEnvelopeError(Response.Data)='' then
+      try
+        TOSMJsonReader.ParseBytes(Response.Data,Dataset);
+        Exit(True);
+      except
+        on E:EAbort do raise;
+        on E:Exception do ;
+      end;
+    if Fetcher.Cache<>nil then Fetcher.Cache.Delete(TileKey(Tile));
+  end;
+
+  function BatchBody(First, Count: Integer): string;
+  var K:Integer;
+  begin
+    Result:='{"zoom":14,"tiles":[';
+    for K:=First to First+Count-1 do begin
+      if K>First then Result:=Result+',';
+      Result:=Result+'"'+Cell(Missing[K])+'"';
+    end;
+    Result:=Result+']}';
+  end;
+
+  function Prepare(First, Count: Integer; out Supported: Boolean): TFetchResult;
+  begin
+    CheckWanted;
+    Result:=FetchQueuedTiles(Fetcher,Base,Base+'/v1/cache/prepare','POST',
+      BatchBody(First,Count),Supported,Count);
+  end;
+
+  function FetchLegacySingle(K: Integer): TFetchResult;
+  var URL,Key:string; Supported:Boolean; Meta:TCacheMetadata;
+  begin
+    URL:=LegacyURL(Missing[K]);
+    Key:=TileKey(Missing[K]);
+    Result:=FetchQueuedTiles(Fetcher,Base,URL,'GET',BatchBody(K,1),Supported);
+    if not Supported then begin
+      while System.TryEnterCriticalSection(SpatialOsmLock)=0 do begin CheckWanted; Sleep(15) end;
+      try Result:=Fetcher.GetUrlWithKey(URL,Key,'',1500,1,False,45000);
+      finally LeaveCriticalSection(SpatialOsmLock) end;
+      Exit;
+    end;
+    if not Result.Success then Exit;
+    if Assigned(Fetcher.OnPrepareResponse) then Fetcher.OnPrepareResponse(Fetcher,URL,Result.Data);
+    if Assigned(Fetcher.OnValidateResponse) then
+      if Fetcher.OnValidateResponse(Fetcher,URL,Result.Data,Result.ContentType)<>'' then begin
+        Result:=TFetchResult.Failure('Invalid map tile response');Exit;
+      end;
+    if (Fetcher.Cache<>nil) and (OverpassEnvelopeError(Result.Data)='') then begin
+      Meta:=TCacheMetadata.Make(Result.ContentType,Result.ETag);
+      Meta.SizeBytes:=Length(Result.Data);
+      Fetcher.Cache.Put(Key,Result.Data,Meta);
+    end;
+  end;
+
+  function FetchRange(First, Count: Integer): Boolean;
+  var K,Half:Integer; Reply:TFetchResult; Supported,Again:Boolean; URL,Key:string;
+  begin
+    Result:=False;
+    Reply:=Prepare(First,Count,Supported);
+    if (not Supported) and (ServiceBase<>'') then Exit; { Public backup only exposes queued preparation. }
+    if Supported and not Reply.Success then begin
+      if (Reply.StatusCode=413) and (Count>1) then begin
+        Half:=Count div 2;
+        Result:=FetchRange(First,Half) and FetchRange(First+Half,Count-Half);
+      end;
+      Exit;
+    end;
+    for K:=First to First+Count-1 do begin
+      CheckWanted;
+      if Supported then begin
+        GenerationProgress(MapReadingStage,K,Length(Missing));
+        URL:=Base+'/v1/cache/14/'+Cell(Missing[K]);
+        Key:=TileKey(Missing[K]);
+        Reply:=Fetcher.GetUrlWithKey(URL,Key,'',1500,1,False,45000);
+        if Reply.StatusCode=404 then begin
+          { Eviction between readiness and download: re-prepare only this tile. }
+          Reply:=Prepare(K,1,Again);
+          if not Again or not Reply.Success then Exit;
+          Reply:=Fetcher.GetUrlWithKey(URL,Key,'',1500,1,False,45000);
+        end;
+      end else Reply:=FetchLegacySingle(K);
+      if not ParseTile(Missing[K],Reply) then Exit;
+    end;
+    Result:=True;
+  end;
+begin
+  Result:=nil;
+  Base:=ServiceBase;
+  if Base='' then Base:=SpatialOsmBase;
+  if (Base='') or (Fetcher=nil) or (Length(Tiles)=0) then Exit;
+  for I:=0 to High(Tiles) do if Tiles[I].Zoom<>OVERPASS_TILE_ZOOM_DEFAULT then Exit;
+  Dataset:=TOSMDataset.Create;
+  try
+    SetLength(Missing,Length(Tiles)); N:=0;
+    for I:=0 to High(Tiles) do begin
+      CheckWanted;
+      R:=Fetcher.GetCachedByKey(LegacyURL(Tiles[I]),TileKey(Tiles[I]));
+      if ParseTile(Tiles[I],R) then Continue;
+      { Source grids are normally disjoint; a duplicate must not count twice
+        against the server's unique-tile readiness count. }
+      J:=0;
+      while (J<N) and ((Missing[J].X<>Tiles[I].X) or (Missing[J].Y<>Tiles[I].Y)) do Inc(J);
+      if J=N then begin Missing[N]:=Tiles[I]; Inc(N) end;
+    end;
+    R.Data:=nil;
+    if CachedOnly and (N>0) then Exit;
+    SetLength(Missing,N);
+    I:=0;
+    while I<N do begin
+      J:=N-I;if J>MaxBatch then J:=MaxBatch;
+      if not FetchRange(I,J) then Exit;
+      Inc(I,J);
+    end;
+    WritelnLog('OSM PBF',Format('%s z14=%d local=%d prepared=%d',
+      [UseCase,Length(Tiles),Length(Tiles)-N,N]));
+    Result:=Dataset;Dataset:=nil;
+  finally Dataset.Free end;
+end;
+
+function OrgusTileBase: string;
+begin
+  Result:=Trim(GetEnvironmentVariable('REZVIVO_OSM_FALLBACK_URL'));
+  if Result='' then Result:='http://185.9.144.219/rezvivo-osm';
+  while (Result<>'') and (Result[Length(Result)]='/') do Delete(Result,Length(Result),1);
+end;
+
+function LoadBackupTile(Fetcher:THTTPFetcherWithCache; const Backup:TOsmTileBackup;
+  const Base:string; CachedOnly:Boolean):TOSMDataset;
+var Box:TLatLonBox; Tiles:TTileXYArray; X,Y,Side:Integer;
+begin
+  if Backup.Tile.Zoom in [7..11] then
+    Exit(LoadPackedOverview(Fetcher,Backup.Tile,Base,CachedOnly));
+  if Backup.Tile.Zoom=OVERPASS_TILE_ZOOM_DEFAULT then
+    Exit(LoadSpatialOsmRegion(Fetcher,[Backup.Tile],Backup.UseCase,Base,CachedOnly));
+  Result:=nil;
+  if not (Backup.Tile.Zoom in [12,13]) then Exit;
+  if Backup.CoastOnly then begin
+    Box:=TTileMath.TileToLatLonBox(Backup.Tile).ExpandMeters(1000);
+    Tiles:=TTileMath.TilesCoveringBox(Box,OVERPASS_TILE_ZOOM_DEFAULT);
+  end else begin
+    Side:=1 shl (OVERPASS_TILE_ZOOM_DEFAULT-Backup.Tile.Zoom);
+    SetLength(Tiles,Side*Side);
+    for Y:=0 to Side-1 do
+      for X:=0 to Side-1 do
+        Tiles[Y*Side+X]:=TTileXY.Make(Backup.Tile.X*Side+X,Backup.Tile.Y*Side+Y,OVERPASS_TILE_ZOOM_DEFAULT);
+  end;
+  Result:=LoadSpatialOsmRegion(Fetcher,Tiles,Backup.UseCase,Base,CachedOnly);
+end;
+
 function OverpassFetchOnEndpoint(Fetcher: THTTPFetcherWithCache;
   const Endpoint, Query: string;
   out Bytes: TBytes; out ElapsedMs: Int64; out ErrMsg: string;
-  ConnectTimeoutLimitMs: Integer): Boolean;
+  ConnectTimeoutLimitMs: Integer; Backup: POsmTileBackup): Boolean;
 var
   R: TFetchResult;
   Started,WaitUntil,RequestStarted: QWord;
@@ -434,6 +656,24 @@ var
       Errors:=Errors+ParseURI(Candidates[Index]).Host+': '+ErrorText;
     end;
   end;
+  function TryBackup(CachedOnly:Boolean):Boolean;
+  var Base:string;
+  begin
+    Result:=False;
+    if (Backup=nil) or not SameText(Endpoint,OSM_DIRECTORY_MODE) or Cancelled then Exit;
+    Base:=OrgusTileBase;
+    try
+      Backup^.Data:=LoadBackupTile(Fetcher,Backup^,Base,CachedOnly);
+    except
+      on E:EAbort do raise;
+      on E:Exception do begin
+        WritelnLog('OSM fallback',Backup^.Tile.ToString+': '+E.Message);
+        Exit;
+      end;
+    end;
+    Result:=Backup^.Data<>nil;
+    if Result then begin ErrMsg:='';GResolvedOverpassEndpoint:=Base end;
+  end;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(615);{$ENDIF}
   Bytes     := nil;
@@ -454,6 +694,10 @@ begin
       attempts: another worker may finish while this one is cooling down. }
     if Cancelled then Exit;
     if Cached then Exit(True);
+    if TryBackup(True) then Exit(True);
+    if (Backup<>nil) and (GetEnvironmentVariable('REZVIVO_OFFLINE')='1') then begin
+      ErrMsg:='offline: tile missing from cache';Exit;
+    end;
     if SameText(Trim(Endpoint),OSM_DIRECTORY_MODE)then begin
       Candidates:=OsmServerCandidates(Query);
       if ConnectTimeoutLimitMs<=0 then ConnectTimeoutLimitMs:=3000;
@@ -525,6 +769,7 @@ begin
           end;
         finally OsmReleaseRequest(Lease);end;
       end;
+      if (Attempt=1) and TryBackup(False) then Exit(True);
       if Errors<>'' then ErrMsg:=Errors;
       if not RetryPass or(Attempt=OVERPASS_REQUEST_ATTEMPTS)then Break;
       { 30/60 s backoff. No request lease or cache lock is held while waiting.
@@ -827,18 +1072,10 @@ begin
     Result := FEndpoints[Idx mod FEndpoints.Count];
 end;
 
-function TOverpassClient.FetchOnEndpoint(const Endpoint, Query: string;
-  out Bytes: TBytes; out ElapsedMs: Int64; out ErrMsg: string): Boolean;
-begin
-  {$IFDEF IAM_LIVE}IamLiveTrack(626);{$ENDIF}
-  Result := OverpassFetchOnEndpoint(FFetcher, Endpoint, Query,
-                                    Bytes, ElapsedMs, ErrMsg);
-end;
-
 function TOverpassClient.FetchWithFallback(StartIdx: Integer;
   const Query: string;
   out Bytes: TBytes; out ElapsedMs: Int64;
-  out UsedEndpoint, ErrMsg: string): Boolean;
+  out UsedEndpoint, ErrMsg: string; var Backup: TOsmTileBackup): Boolean;
 var
   Try_, N: Integer;
   Idx: Integer;
@@ -867,8 +1104,8 @@ begin
     Idx := (StartIdx + Try_) mod N;
     UsedEndpoint := EndpointAt(Idx);
 
-    if FetchOnEndpoint(UsedEndpoint, Query,
-                       AttemptBytes, AttemptElapsed, AttemptErr) then
+    if OverpassFetchOnEndpoint(FFetcher,UsedEndpoint,Query,AttemptBytes,
+         AttemptElapsed,AttemptErr,0,@Backup) then
     begin
       if SameText(UsedEndpoint, OSM_DIRECTORY_MODE) then UsedEndpoint := GResolvedOverpassEndpoint;
       if (Idx >= 0) and (Idx < Length(FHealthFails)) then
@@ -908,6 +1145,7 @@ var
   Elapsed: Int64;
   GotBytes: Integer;
   Cancel: Boolean;
+  Backup: TOsmTileBackup;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(630);{$ENDIF}
   Result := 0;
@@ -930,11 +1168,15 @@ begin
     Query := TOverpassQueryExt.BuildCombinedFull(TileBox,
                DefaultFlagsForFullScene, FTimeoutS);
 
+    Backup.Tile:=Tiles[I]; Backup.UseCase:='3D'; Backup.CoastOnly:=False; Backup.Data:=nil;
     Ok := FetchWithFallback(StartingEndpointIdx(Tiles[I]), Query,
-                            Bytes, Elapsed, Used, Err);
+                            Bytes, Elapsed, Used, Err, Backup);
     GotBytes := Length(Bytes);
 
-    if Ok and (GotBytes > 0) then
+    if Backup.Data<>nil then begin
+      try DeepMergeInto(Dataset,Backup.Data); Inc(OkCount);
+      finally FreeAndNil(Backup.Data) end;
+    end else if Ok and (GotBytes > 0) then
     begin
       try
         TOSMJsonReader.ParseBytes(Bytes, Dataset);
@@ -951,7 +1193,7 @@ begin
     Cancel := False;
     if Assigned(FOnTile) then
       FOnTile(Self, Tiles[I], I + 1, Length(Tiles),
-              Ok and (GotBytes > 0),
+              Ok,
               GotBytes, Elapsed, Used, Err, Cancel);
     if Cancel then Break;
   end;
@@ -969,6 +1211,7 @@ var
   GotBytes: Integer;
   Cancel:   Boolean;
   Started,ParseStarted,ParseMs:QWord;
+  Backup:TOsmTileBackup;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1587);{$ENDIF}
   Result := False;
@@ -983,11 +1226,15 @@ begin
   Err := '';
   Started:=GetTickCount64;ParseMs:=0;
 
+  Backup.Tile:=ATile; Backup.UseCase:='3D'; Backup.CoastOnly:=False; Backup.Data:=nil;
   if FetchWithFallback(StartingEndpointIdx(ATile), Query,
-                       Bytes, Elapsed, Used, Err) then
+                       Bytes, Elapsed, Used, Err, Backup) then
   begin
     GotBytes := Length(Bytes);
-    if GotBytes > 0 then
+    if Backup.Data<>nil then begin
+      try DeepMergeInto(Dataset,Backup.Data); Result:=True;
+      finally Backup.Data.Free end;
+    end else if GotBytes > 0 then
       try
         ParseStarted:=GetTickCount64;
         TOSMJsonReader.ParseBytes(Bytes, Dataset);
@@ -1060,6 +1307,20 @@ begin
   Result := TOSMRelation.Create(R.Id);
   Result.Members := Copy(R.Members);   { record array; Copy handles the string field }
   CopyOsmTags(R.Tags, Result.Tags);
+end;
+
+procedure MergeOsmHighways(Dest,Source:TOSMDataset);
+var Way:TOSMWay; Node:TOSMNode; Ref:Int64;
+begin
+  for Way in Source.Ways.Values do
+    if (Way.Tags.GetLower('highway')<>'') and (Dest.FindWay(Way.Id)=nil) then begin
+      Dest.AddWay(CloneOsmWay(Way));
+      for Ref in Way.NodeRefs do
+        if Dest.FindNode(Ref)=nil then begin
+          Node:=Source.FindNode(Ref);
+          if Node<>nil then Dest.AddNode(CloneOsmNode(Node));
+        end;
+    end;
 end;
 
 procedure TOverpassClient.DeepMergeInto(ADst, ASrc: TOSMDataset);
@@ -1207,10 +1468,16 @@ var
   Frag:  TOSMDataset;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1598);{$ENDIF}
-  Result := TOSMDataset.Create;          { published only after every source tile succeeds }
+  Result := nil;
   try
     Tiles := TTileMath.TilesCoveringBox(ABox, FTileZoom);
     GenerationProgress('OSM tiles', 0, Length(Tiles));
+    Result := LoadSpatialOsmRegion(FFetcher, Tiles, '3D');
+    if Result <> nil then begin
+      GenerationProgress('OSM tiles', Length(Tiles), Length(Tiles));
+      Exit;
+    end;
+    Result := TOSMDataset.Create;        { published only after every source tile succeeds }
     for I := 0 to High(Tiles) do
     begin
       CheckGenerationCancelled;
@@ -2004,5 +2271,11 @@ begin
 
   if FResultEvent <> nil then FResultEvent.SetEvent;
 end;
+
+initialization
+  InitCriticalSection(SpatialOsmLock);
+
+finalization
+  DoneCriticalSection(SpatialOsmLock);
 
 end.

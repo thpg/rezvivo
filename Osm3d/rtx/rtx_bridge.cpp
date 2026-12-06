@@ -39,6 +39,11 @@ struct CompactSurface { float normal[4],color[4]; };
 struct SurfaceUV { float uv0[4],uv1[4],uv2[4]; };
 struct SurfaceReference { uint64_t surface,uv; uint32_t offset,count,pad[2]; };
 static_assert(sizeof(CompactSurface)==32 && sizeof(SurfaceReference)==32,"Reflection chunk layout");
+struct ParkedPlacement {
+    uint32_t model;
+    VkTransformMatrixKHR transform;
+    std::array<float,4> tone;
+};
 struct ReflectionCamera { float invProjection[16],invView[16],sun[4],horizon[4],zenith[4],depthRange[4]; };
 struct ScreenCamera {ReflectionCamera camera;float solarU[4],solarV[4],disk[8][4];};
 static_assert(sizeof(ScreenCamera)==352,"Screen constants layout");
@@ -143,6 +148,8 @@ struct Scene {
     VkCommandBuffer cmd{}; VkFence fence{};
     uint64_t id{},triangles{},cardCount{}; uint32_t opaqueCount{},groundCount{},groundOffset{}; LARGE_INTEGER start{};
     std::vector<std::shared_ptr<Scene>> parts;
+    std::vector<ParkedPlacement> parked;
+    uint64_t parkedTriangles{},parkedInstances{},parkedModelTriangles{};
     std::vector<VkAccelerationStructureInstanceKHR> rayInstances;
     size_t staticCount{};
     bool inputsReleased{},submitted{};
@@ -177,6 +184,7 @@ struct Context {
     VkQueryPool stageQueries{};std::array<double,4> stageMs{};
     std::array<uint64_t,VK_MAX_MEMORY_TYPES> allocatedByType{};
     uint64_t uploadBytes{},hashBytesCount{},descriptorWrites{},descriptorSkipped{},handoffImages{};
+    uint64_t inheritedGlErrors{};GLenum lastInheritedGlError{};
     uint64_t resourceGeneration{1};
     double handoffSubmitMs{};
     std::array<Frame,6> frames{}; unsigned frameIndex{}; uint32_t side{},alphaSide{},alphaLayers{};
@@ -185,6 +193,9 @@ struct Context {
     std::array<uint64_t,2> uploadHash{};
     std::map<std::array<uint64_t,2>,std::weak_ptr<Scene>> meshCache;
     std::map<uint64_t,std::weak_ptr<Scene>> identityCache;uint64_t uploadIdentity{},earlyMeshReuses{};
+    // Catalogue IDs address immutable geometry for this device/context.
+    std::array<std::shared_ptr<Scene>,32> parkedModels{};
+    int uploadingModel{-1};
     uint64_t meshBuilds{},meshReuses{},staticReuses{},uploadedTriangles{},peakBuildBytes{};
     uint64_t compactedMeshes{},compactionSavedBytes{};
     Image reflectionNormal,reflectionDepth,reflectionOutput,reflectionAtlas;
@@ -321,6 +332,8 @@ struct Context {
     bool meshReuse(uint64_t identity);
     void meshAppend(const float* xyz,uint32_t triangles,const Surface* surfaces);
     void meshEnd();
+    bool beginParkedModel(uint32_t model,uint32_t triangles);
+    void placeParked(uint32_t model,const float* matrix,const float* tone);
     void finishPart(const std::shared_ptr<Scene>& s);
     void sceneChunk(const float* xyz,uint32_t triangles,const Surface* surfaces);
     void sceneCommit(const Card* cards,uint32_t count,uint64_t id);
@@ -593,7 +606,7 @@ Scene::~Scene() {
 Context::~Context() {
     // Lifecycle only. Rendering uses GPU semaphores and polls, never glFinish.
     if(device && DeviceWaitIdle) { glFinish(); DeviceWaitIdle(device); }
-    uploading.reset();assembling.reset();pending.reset(); active.reset();meshCache.clear();
+    uploading.reset();assembling.reset();pending.reset(); active.reset();parkedModels.fill(nullptr);meshCache.clear();
     for(auto& f:frames) { f.scene.reset(); if(device && DestroyBuffer) {destroyDynamic(f.dynamic);destroy(f.views);} if(f.fence) DestroyFence(device,f.fence,nullptr); }
     if(device && DestroyImage) { destroy(output); destroy(alpha);destroy(reflectionNormal);destroy(reflectionDepth);destroy(reflectionOutput);destroy(reflectionAtlas);destroy(screenDepth);destroy(screenOutput);destroy(screenSamples);destroy(screenReuse); }
     if(glReady) gl.DeleteSemaphores(1,&glReady); if(glDone) gl.DeleteSemaphores(1,&glDone);
@@ -624,6 +637,7 @@ API uint64_t __cdecl rzrt_diagnostic(Context* c,uint32_t field) {
     if(!c)return 0;
     if(field==0)return c->diagnostic;if(field==1)return c->uploadBytes;if(field==2)return c->hashBytesCount;
     if(field==3)return c->descriptorWrites;if(field==4)return c->descriptorSkipped;if(field==5)return c->handoffImages;
+    if(field==7)return c->inheritedGlErrors;if(field==8)return c->lastInheritedGlError;
     if(field>=32&&field<32+VK_MAX_MEMORY_TYPES)return c->allocatedByType[field-32];
     if(field>=64&&field<64+c->memory.memoryTypeCount)return c->memory.memoryTypes[field-64].propertyFlags;
     if(field>=96&&field<96+c->memory.memoryTypeCount)return c->memory.memoryTypes[field-96].heapIndex;

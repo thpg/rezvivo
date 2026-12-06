@@ -767,7 +767,7 @@ begin
       TileBox := TTileMath.TileToLatLonBox(Tiles[I]);
       Query   := TOverpassQueryExt.BuildCombinedFull(
                    TileBox, DefaultFlagsForFullScene, TimeoutS);
-      Key     := OverpassCacheKey(Query);
+      Key     := FullOsmTileCacheKey(FHttp.Cache,Tiles[I],Query);
 
       Data := nil;
       if FHttp.Cache.Get(Key, Data) and (Length(Data) > 0) then
@@ -823,7 +823,7 @@ begin
     TileBox := TTileMath.TileToLatLonBox(Tiles[I]);
     Query   := TOverpassQueryExt.BuildCombinedFull(
                  TileBox, DefaultFlagsForFullScene, TimeoutS);
-    Key     := OverpassCacheKey(Query);
+    Key     := FullOsmTileCacheKey(FHttp.Cache,Tiles[I],Query);
     Data    := nil;
     if FHttp.Cache.Get(Key, Data) and (Length(Data) > 0) then
     begin

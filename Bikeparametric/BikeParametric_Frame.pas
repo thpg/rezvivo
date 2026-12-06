@@ -1,5 +1,5 @@
 {
-  Parametric Bike Frame — CPU mesh of all tubes in one IndexedFaceSet.
+  Parametric Bike Frame — CPU tubes in one paint batch with a shared UV atlas.
 
   Positions/normals are baked at BuildGeometry (ComputeFrameTubes). The
   GPU tube shader (aTubeIdx/T/Phi + uTS/uTE/uTR uniforms, live endpoints
@@ -58,6 +58,7 @@ type
     FSeatstayDia: Single;
     { Rear suspension travel — belongs to frame triangle }
     FRearTravel: Single;
+    FAeroTubeRatio: Single;
   public
     constructor Create; override;
     class function ComponentName: string; override;
@@ -95,6 +96,7 @@ type
     property ChainstayDia: Single read FChainstayDia write FChainstayDia;
     property SeatstayDia: Single read FSeatstayDia write FSeatstayDia;
     { Rear suspension travel — belongs to frame triangle }
+    property AeroTubeRatio: Single read FAeroTubeRatio write FAeroTubeRatio;
     property RearTravel: Single read FRearTravel write FRearTravel;
   end;
 
@@ -113,7 +115,8 @@ procedure FrameAnimateFrame(AFrame: TFrameComponent; MM: Single;
 
 implementation
 
-uses CastleUtils, BikeParametric_Wheel, BikeParametric_Fork, BikeLog;
+uses CastleUtils, BikeParametric_Wheel, BikeParametric_Fork, BikeLog, BikeFamilies,
+  BikeSurfaceMaterial, BikeFramePaint;
 
 { ═══════════════════════════════════════════════════════════════════
   Tube index constants
@@ -244,6 +247,7 @@ begin
   FChainstayDia           := DEF_CHAINSTAY_DIA;
   FSeatstayDia            := DEF_SEATSTAY_DIA;
   FRearTravel             := 0;
+  FAeroTubeRatio          := 1;
 end;
 
 class function TFrameComponent.ComponentName: string; begin Result := 'Frame'; end;
@@ -295,7 +299,7 @@ type
     BBHalfZ, RearHalfZ: Single;
     HTDirX, HTDirY, HTPerpX, HTPerpY: Single;
     HTB, HTT: TVector3;
-    SSJctX, SSJctY, SSJctZ, SSBridgeX, SSBridgeY: Single;
+    SSJctX, SSJctY, SSJctZ, SSBridgeX, SSBridgeY, SSBridgeZ, ChainstayPivotY: Single;
   end;
 
 { Validate the frame params (fallbacks = the DEF_* defaults) and derive the
@@ -307,7 +311,8 @@ type
 procedure ComputeFrameGeom(AFrame: TFrameComponent; M, AWheelRadius,
   AForkAxleToCrown, AForkRake: Single; out G: TFrameGeom);
 var
-  SSJctLen, SinHA, BB_Y, FL, FR: Single;
+  SSJctLen, SinHA, BB_Y, FL, FR,BridgeT: Single;
+  Wheel:TWheelComponent;
 begin
   { ── Validate & copy params ── }
   G.SeatTubeLength := AFrame.SeatTubeLength; if G.SeatTubeLength < 100 then G.SeatTubeLength := DEF_SEAT_TUBE_LENGTH;
@@ -369,6 +374,27 @@ begin
   G.SSJctZ := G.BBHalfZ * 0.7;
   G.SSBridgeX := G.SSJctX + Cos(G.SA) * 0.015;
   G.SSBridgeY := G.SSJctY - Sin(G.SA) * 0.015;
+  G.SSBridgeZ := G.SSJctZ;
+  Wheel:=TWheelComponent(AFrame.FindComponent(TWheelComponent));
+  if (Wheel<>nil)and Wheel.RimBrakes and not Wheel.VBrakes then begin
+    { A rim-caliper bridge spans the actual stays just beyond the tyre,
+      rather than floating at the seat tube junction. }
+    BridgeT:=EnsureRange((AWheelRadius*M+0.035)/Max(0.01,
+      Sqrt(Sqr(G.SSJctX-G.RearAxleX)+Sqr(G.SSJctY-G.AxleY))),0.1,0.96);
+    G.SSBridgeX:=G.RearAxleX+(G.SSJctX-G.RearAxleX)*BridgeT;
+    G.SSBridgeY:=G.AxleY+(G.SSJctY-G.AxleY)*BridgeT;
+    G.SSBridgeZ:=G.RearHalfZ+(G.SSJctZ-G.RearHalfZ)*BridgeT;
+  end;
+  G.ChainstayPivotY := G.BBY;
+  if AFrame.RearTravel > 0 then begin
+    G.SSJctX := G.BBX - 0.115;
+    G.SSJctY := G.BBY + 0.275;
+    G.SSJctZ := 0.035;
+    G.SSBridgeX := G.SSJctX;
+    G.SSBridgeY := G.SSJctY;
+    G.SSBridgeZ := G.SSJctZ;
+    G.ChainstayPivotY := G.BBY + 0.065;
+  end;
 end;
 
 { ═══════════════════════════════════════════════════════════════════
@@ -426,10 +452,10 @@ begin
   T[FT_BB_SHELL].R := AFrame.SeatTubeDia / 2 * M * 1.1;
 
   { Chain stays }
-  T[FT_CHAINSTAY_L].S := O(Vector3(G.BBX, G.BBY, G.BBHalfZ));
+  T[FT_CHAINSTAY_L].S := O(Vector3(G.BBX, G.ChainstayPivotY, G.BBHalfZ));
   T[FT_CHAINSTAY_L].E := O(Vector3(G.RearAxleX, G.AxleY, G.RearHalfZ));
   T[FT_CHAINSTAY_L].R := AFrame.ChainstayDia / 2 * M;
-  T[FT_CHAINSTAY_R].S := O(Vector3(G.BBX, G.BBY, -G.BBHalfZ));
+  T[FT_CHAINSTAY_R].S := O(Vector3(G.BBX, G.ChainstayPivotY, -G.BBHalfZ));
   T[FT_CHAINSTAY_R].E := O(Vector3(G.RearAxleX, G.AxleY, -G.RearHalfZ));
   T[FT_CHAINSTAY_R].R := AFrame.ChainstayDia / 2 * M;
 
@@ -442,8 +468,8 @@ begin
   T[FT_SEATSTAY_R].R := AFrame.SeatstayDia / 2 * M;
 
   { SS bridge }
-  T[FT_SS_BRIDGE].S := O(Vector3(G.SSBridgeX, G.SSBridgeY, G.SSJctZ));
-  T[FT_SS_BRIDGE].E := O(Vector3(G.SSBridgeX, G.SSBridgeY, -G.SSJctZ));
+  T[FT_SS_BRIDGE].S := O(Vector3(G.SSBridgeX, G.SSBridgeY, G.SSBridgeZ));
+  T[FT_SS_BRIDGE].E := O(Vector3(G.SSBridgeX, G.SSBridgeY, -G.SSBridgeZ));
   T[FT_SS_BRIDGE].R := AFrame.SeatstayDia / 2 * M * 0.7;
 
   { Rear axle bridge }
@@ -508,6 +534,12 @@ begin
   if Self.SeatstayDia  < 5  then Self.SeatstayDia  := DEF_SEATSTAY_DIA;
 
   Skel.AddBone('bb', Vector3(G.BBX, G.BBY, 0));
+  if RearTravel>0 then begin
+    Skel.AddBone('rear_suspension_pivot',Vector3(G.BBX,G.ChainstayPivotY,0));
+    Skel.AddBone('rear_rocker_pivot',Vector3(G.BBX-0.080,G.BBY+0.310,0));
+    Skel.AddBone('rear_shock_upper',Vector3(G.BBX+0.125,G.BBY+0.175,0));
+    Skel.AddBone('rear_shock_lower',Vector3(G.BBX-0.060,G.BBY+0.275,0));
+  end;
   Skel.AddBone('rear_axle', Vector3(G.RearAxleX, G.AxleY, 0));
   Skel.AddBone('front_axle', Vector3(G.FrontAxleX, G.AxleY, 0));
   Skel.AddBone('bb_shell_l', Vector3(G.BBX, G.BBY, G.BBHalfZ));
@@ -521,8 +553,8 @@ begin
 
   Skel.AddBone('seat_stay_jct_l', Vector3(G.SSJctX, G.SSJctY, G.SSJctZ));
   Skel.AddBone('seat_stay_jct_r', Vector3(G.SSJctX, G.SSJctY, -G.SSJctZ));
-  Skel.AddBone('ss_bridge_l', Vector3(G.SSBridgeX, G.SSBridgeY, G.SSJctZ));
-  Skel.AddBone('ss_bridge_r', Vector3(G.SSBridgeX, G.SSBridgeY, -G.SSJctZ));
+  Skel.AddBone('ss_bridge_l', Vector3(G.SSBridgeX, G.SSBridgeY, G.SSBridgeZ));
+  Skel.AddBone('ss_bridge_r', Vector3(G.SSBridgeX, G.SSBridgeY, -G.SSBridgeZ));
 
   Skel.HeadAngleRad := G.HA;
   Skel.HTDirX := G.HTDirX; Skel.HTDirY := G.HTDirY;
@@ -535,8 +567,8 @@ begin
     G.HTB.X+G.HTDirX*G.HTLen*G.DownTubeHTRatio,
     G.HTB.Y+G.HTDirY*G.HTLen*G.DownTubeHTRatio, 0));
 
-  Skel.AddBone('cs_bb_l', Vector3(G.BBX, G.BBY, G.BBHalfZ));
-  Skel.AddBone('cs_bb_r', Vector3(G.BBX, G.BBY, -G.BBHalfZ));
+  Skel.AddBone('cs_bb_l', Vector3(G.BBX, G.ChainstayPivotY, G.BBHalfZ));
+  Skel.AddBone('cs_bb_r', Vector3(G.BBX, G.ChainstayPivotY, -G.BBHalfZ));
   Skel.AddBone('cs_rear_l', Vector3(G.RearAxleX, G.AxleY, G.RearHalfZ));
   Skel.AddBone('cs_rear_r', Vector3(G.RearAxleX, G.AxleY, -G.RearHalfZ));
   Skel.AddBone('rear_dropout_l', Vector3(G.RearAxleX, G.AxleY, G.RearHalfZ));
@@ -544,7 +576,7 @@ begin
 end;
 
 { ═══════════════════════════════════════════════════════════════════
-  BuildGeometry — CPU mesh of all tubes. GPU tube shader stubbed
+  BuildGeometry — CPU tubes with stable primary/accent material roles. GPU tube shader stubbed
   (Effect never on Appearance → aTube* spam every frame).
   ═══════════════════════════════════════════════════════════════════ }
 
@@ -554,6 +586,7 @@ var
   Tubes: TFrameTubeArray;
   Coord: TCoordinateNode;
   IFS: TIndexedFaceSetNode;
+  TexCoord:TTextureCoordinateNode;
   Shape: TShapeNode;
   FrameXf: TTransformNode;
   J, NJ, Slices, VBase, BotCenter, TopCenter, TubeI, RingI, RingCount, RingBase: Integer;
@@ -562,9 +595,16 @@ var
   Wh: TWheelComponent; LocalWR: Single;
   Fk: TForkComponent; LocalFAC, LocalFR: Single;
   Mountain: Boolean;
+  A,B,C,D,Axis:TVector3;SignSide:Single;
+
+  procedure UV(Along,Around:Single);
+  begin
+    IFS.FdTexCoordIndex.Items.Add(TexCoord.FdPoint.Items.Count);
+    TexCoord.FdPoint.Items.Add(BikeFramePaintUV(TubeI,Along,Around));
+  end;
 begin
   M := Ctx.Skeleton.MM;
-  Mountain:=(Builder<>nil)and(TBikeBuilder(Builder).BarType=btFlat);
+  Mountain:=(Builder<>nil)and(IsMountainBikePreset(TBikeBuilder(Builder).Preset));
 
   Wh := TWheelComponent(FindComponent(TWheelComponent));
   if Wh <> nil then LocalWR := Wh.WheelRadius else LocalWR := DEF_WHEEL_RADIUS;
@@ -591,10 +631,9 @@ begin
 
   { ── Build combined mesh ── }
   Coord := TCoordinateNode.Create;
-  IFS := TIndexedFaceSetNode.Create;
-  IFS.Coord := Coord;
-  IFS.Solid := False;
-  IFS.CreaseAngle := 1.5;
+  TexCoord:=TTextureCoordinateNode.Create;
+  IFS:=TIndexedFaceSetNode.Create;IFS.Coord:=Coord;IFS.TexCoord:=TexCoord;
+  IFS.Solid:=False;IFS.CreaseAngle:=1.5;
 
   for TubeI := 0 to FRAME_TUBE_COUNT - 1 do begin
     VBase := Coord.FdPoint.Count;
@@ -634,6 +673,8 @@ begin
           RadiusSide:=RadiusSide*(1.16-0.20*T);RadiusDepth:=RadiusSide;
         end;
       end;
+      if (AeroTubeRatio>1)and(TubeI in [FT_DOWN_TUBE,FT_SEAT_TUBE,FT_TOP_TUBE])then
+        RadiusDepth:=RadiusDepth*EnsureRange(AeroTubeRatio,1,2.5);
       for J:=0 to Slices-1 do begin
         Theta:=2*Pi*J/Slices;CT:=Cos(Theta);ST:=Sin(Theta);
         Pos:=Tubes[TubeI].S+(Tubes[TubeI].E-Tubes[TubeI].S)*T+
@@ -658,6 +699,13 @@ begin
       IFS.FdCoordIndex.Items.Add(RingBase + Slices + NJ);
       IFS.FdCoordIndex.Items.Add(RingBase + Slices + J);
       IFS.FdCoordIndex.Items.Add(-1);
+      { Separate UV indices close the cylindrical seam at 0/1 without
+        duplicating geometry or interpolating across another atlas row. }
+      UV(RingI/(RingCount-1),J/Slices);
+      UV(RingI/(RingCount-1),(J+1)/Slices);
+      UV((RingI+1)/(RingCount-1),(J+1)/Slices);
+      UV((RingI+1)/(RingCount-1),J/Slices);
+      IFS.FdTexCoordIndex.Items.Add(-1);
     end;
     { Bottom cap }
     for J := Slices - 1 downto 0 do begin
@@ -666,6 +714,7 @@ begin
       IFS.FdCoordIndex.Items.Add(VBase + J);
       IFS.FdCoordIndex.Items.Add(VBase + NJ);
       IFS.FdCoordIndex.Items.Add(-1);
+      UV(0,0.25);UV(0,0.25);UV(0,0.25);IFS.FdTexCoordIndex.Items.Add(-1);
     end;
     { Top cap }
     for J := 0 to Slices - 1 do begin
@@ -674,6 +723,7 @@ begin
       IFS.FdCoordIndex.Items.Add(VBase + (RingCount-1)*Slices + J);
       IFS.FdCoordIndex.Items.Add(VBase + (RingCount-1)*Slices + NJ);
       IFS.FdCoordIndex.Items.Add(-1);
+      UV(1,0.25);UV(1,0.25);UV(1,0.25);IFS.FdTexCoordIndex.Items.Add(-1);
     end;
   end;
 
@@ -694,13 +744,66 @@ begin
   end;
 
   { ── Assemble scene graph ── }
-  Shape := TShapeNode.Create;
-  Shape.Geometry := IFS;
-  Shape.Appearance := Ctx.MakeMaterial(Ctx.Colors.Frame, Ctx.Colors.FrameSpec, 0.85);
   FrameXf := TTransformNode.Create;
   FrameXf.X3DName := 'FrameMeshXf';
+  { One ordinary diffuse atlas retains lighting in Full, Universal and the
+    fixed-function fallback. White material avoids tinting the second colour.
+    Palette/graphics changes replace only the immutable texture, never the mesh. }
+  if ClassicStyle then Ctx.Finish:=bsfMetalflake else Ctx.Finish:=bsfPaint;
+  Ctx.ColorRole:=bcrNone;
+  Shape:=TShapeNode.Create;Shape.Geometry:=IFS;
+  Shape.Appearance:=Ctx.MakeMaterial(Vector3(1,1,1),Ctx.Colors.FrameSpec,0.85);
+  Shape.Appearance.X3DName:='BikeFramePaint';
+  Shape.Appearance.Texture:=CreateBikeFramePaintTexture(Ctx.Colors.Frame,Ctx.Colors.FrameAccent,
+    Ctx.Colors.FrameAccentOn,Ctx.Colors.FramePaintPattern);
   FrameXf.AddChildren(Shape);
+  Ctx.ColorRole:=bcrNone;Ctx.Finish:=bsfPlain;
   Ctx.Add(FrameXf);
+  if ClassicStyle then begin
+    { Thin lug sleeves follow the actual tube axes, including size/fit edits.
+      They are raised 0.7 mm, not coplanar decal geometry. }
+    Ctx.Finish:=bsfChrome;Ctx.BeginAccum(Ctx.Root);
+    for TubeI:=FT_DOWN_TUBE to FT_HEAD_TUBE do begin
+      A:=Tubes[TubeI].S;B:=Tubes[TubeI].E;Axis:=(B-A).Normalize;
+      T:=Min(0.026,(B-A).Length*0.20);
+      Ctx.Add(Ctx.MakeCylinder(A,A+Axis*T,Tubes[TubeI].R+0.0007,
+        Ctx.Colors.Chrome,Ctx.Colors.ChromeSpec,0.88));
+      Ctx.Add(Ctx.MakeCylinder(B-Axis*T,B,Tubes[TubeI].R+0.0007,
+        Ctx.Colors.Chrome,Ctx.Colors.ChromeSpec,0.88));
+    end;
+    for J:=0 to 1 do begin
+      if J=0 then A:=Ctx.O(Ctx.Skeleton['rear_dropout_l'])
+      else A:=Ctx.O(Ctx.Skeleton['rear_dropout_r']);
+      Ctx.Add(Ctx.MakeCylinder(A-Vector3(0,0,0.003),A+Vector3(0,0,0.003),
+        0.015,Ctx.Colors.Chrome,Ctx.Colors.ChromeSpec,0.88));
+    end;
+    Ctx.EndAccum;Ctx.Finish:=bsfPlain;
+  end;
+  if RearTravel>0 then begin
+    A:=Ctx.O(Ctx.Skeleton['rear_suspension_pivot']);
+    B:=Ctx.O(Ctx.Skeleton['rear_rocker_pivot']);
+    C:=Ctx.O(Ctx.Skeleton['rear_shock_upper']);
+    D:=Ctx.O(Ctx.Skeleton['rear_shock_lower']);Axis:=(D-C).Normalize;
+    Ctx.BeginAccum(Ctx.Root);
+    { Shock and rocker remain in the frame batch; no per-frame allocations. }
+    for J:=0 to 1 do begin
+      SignSide:=1-2*J;
+      Pos:=Vector3(0,0,SignSide*0.035);
+      Ctx.ColorRole:=bcrFrame;
+      Ctx.Add(Ctx.MakeCylinder(B+Pos,D+Pos,0.013,Ctx.Colors.Frame,Ctx.Colors.FrameSpec,0.4));
+      Ctx.Add(Ctx.MakeCylinder(B+Pos,Tubes[FT_SEATSTAY_L+J].E,
+        0.012,Ctx.Colors.Frame,Ctx.Colors.FrameSpec,0.4));
+      Ctx.ColorRole:=bcrNone;
+    end;
+    Ctx.Add(Ctx.MakeCylinder(C,D,0.010,Ctx.Colors.Chrome,Ctx.Colors.ChromeSpec,0.6));
+    Ctx.Add(Ctx.MakeCylinder(C+Axis*0.025,C+(D-C)*0.65,0.025,Ctx.Colors.Dark,Ctx.Colors.ChromeSpec,0.35));
+    for J:=0 to 3 do begin
+      case J of 0:Pos:=A;1:Pos:=B;2:Pos:=C;else Pos:=D end;
+      Ctx.Add(Ctx.MakeCylinder(Pos-Vector3(0,0,0.040),Pos+Vector3(0,0,0.040),
+        0.012,Ctx.Colors.Dark,Ctx.Colors.ChromeSpec,0.5));
+    end;
+    Ctx.EndAccum;
+  end;
 end;
 
 { ═══════════════════════════════════════════════════════════════════

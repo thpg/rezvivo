@@ -1,0 +1,28 @@
+Vehicle audio attribution and licenses
+
+See credits.json for machine-readable source links and exact processing.
+
+engine-small.wav, engine-car.wav, engine-utility.wav
+Car Engine Loop 96kHz 4s — qubodup
+https://opengameart.org/content/car-engine-loop-96khz-4s
+CC-BY-3.0 https://creativecommons.org/licenses/by/3.0/
+Changes: Mono, resampled to 24 kHz, filtered, level adjusted and crossfaded for looping. Small/utility variants also pitch adjusted.
+
+engine-sport.wav
+Racing car engine sound loops — domasx2
+https://opengameart.org/content/racing-car-engine-sound-loops
+CC0-1.0 https://creativecommons.org/publicdomain/zero/1.0/
+Changes: Mono, resampled to 24 kHz, filtered, level adjusted and crossfaded for looping.
+
+engine-bus.wav, engine-truck.wav
+City Bus MAN SG 220 – engine — Dušan Oblak / Technical Museum of Slovenia / Work With Sounds
+https://commons.wikimedia.org/wiki/File:WWS_City_Bus_MAN_SG_220_%E2%80%93_engine.oga
+CC-BY-4.0 https://creativecommons.org/licenses/by/4.0/
+Changes: Mono, resampled to 24 kHz, filtered, level adjusted and crossfaded for looping. Steady-engine excerpt; truck variant pitch adjusted.
+Original recording excerpt: start 14.000 seconds, duration 8.000 seconds.
+
+tyres.wav
+Synthesized tyre noise — REZVIVO
+tools/build_vehicle_audio.py
+Original project asset; no external samples 
+Changes: Deterministic circular filtered noise for speed-dependent tyre contact.

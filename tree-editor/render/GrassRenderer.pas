@@ -101,7 +101,7 @@ function Shader(Kind:GLenum;const Source:string):GLuint;
 var P:PChar;OK:GLint;Log:array[0..8191]of Char; ShaderText:string;
 begin
   ShaderText:=RenderShaderSource(Source, {$ifdef OpenGLES}True{$else}False{$endif});
-  Result:=glCreateShader(Kind);P:=PChar(ShaderText);glShaderSource(Result,1,@P,nil);glCompileShader(Result);
+  Result:=glCreateShader(Kind);P:=PChar(ShaderText);glShaderSource(Result,1,@P,nil);BeforeVegetationShaderCompile('GrassRenderer');glCompileShader(Result);
   glGetShaderiv(Result,GL_COMPILE_STATUS,@OK);
   if OK=0 then begin glGetShaderInfoLog(Result,SizeOf(Log),nil,@Log[0]);glDeleteShader(Result);raise Exception.Create('Grass shader: '+string(PChar(@Log[0])));end;
 end;
@@ -153,7 +153,7 @@ begin
     FragmentSource:=StringReplace(FragmentSource,'/*__GRASS_SURFACE_LIBRARY__*/',GrassSurfaceGLSL,[rfReplaceAll]);
     FS:=Shader(GL_FRAGMENT_SHADER,FragmentSource);
     try
-      FProgram:=glCreateProgram();glAttachShader(FProgram,VS);glAttachShader(FProgram,FS);glLinkProgram(FProgram);
+      FProgram:=glCreateProgram();glAttachShader(FProgram,VS);glAttachShader(FProgram,FS);BeforeVegetationShaderLink('GrassRenderer');glLinkProgram(FProgram);
       glGetProgramiv(FProgram,GL_LINK_STATUS,@OK);
       if OK=0 then begin glGetProgramInfoLog(FProgram,SizeOf(Log),nil,@Log[0]);glDeleteProgram(FProgram);FProgram:=0;raise Exception.Create('Grass link: '+string(PChar(@Log[0])));end;
     finally glDeleteShader(FS);end;

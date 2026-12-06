@@ -43,6 +43,12 @@ type
     const URL, Method: string; StatusCode: Integer;
     ResponseSize: Int64; ElapsedMs: Int64) of object;
 
+  TNetworkResultEvent = procedure(Sender: TObject; const URL, Method: string;
+    const Response: TFetchResult; ElapsedMs: QWord) of object;
+
+  TQueueProgressEvent = procedure(Sender: TObject; const URL, State: string;
+    Position, Total, CachedTiles, TileCount: Integer) of object;
+
   TCacheHitEvent       = procedure(Sender: TObject;
     const URL: string; SizeBytes: Int64) of object;
 
@@ -87,9 +93,11 @@ type
     FProgressMinBytes:    Int64;
     FProgressMinIntervalMs: Int64;
 
+    FOnQueueProgress: TQueueProgressEvent;
     FOnNetworkRequest:  TNetworkRequestEvent;
     FOnNetworkProgress: TNetworkProgressEvent;
     FOnNetworkSuccess:  TNetworkSuccessEvent;
+    FOnNetworkResult:   TNetworkResultEvent;
     FOnCacheHit:        TCacheHitEvent;
     FOnError:           TFetchErrorEvent;
     FOnValidate:        TResponseValidator;
@@ -101,9 +109,9 @@ type
     function HashBytes(const B: TBytes): string;
     function DoHttp(const URL, Method, ContentType: string;
                     const Body: TBytes; ConnectTimeoutLimitMs, AttemptLimit: Integer;
-                    const Authorization: string = ''): TFetchResult;
+                    const Authorization: string; ReadTimeoutMs: Integer; Quiet: Boolean = False): TFetchResult;
     function DoAuthenticatedOSM(const URL, Method: string; const Body: TBytes;
-      ConnectTimeoutLimitMs: Integer): TFetchResult;
+      ConnectTimeoutLimitMs, ReadTimeoutMs: Integer): TFetchResult;
     function CheckOsmAbort: Boolean;
     procedure AuthenticatedOsmProgress(Received: Int64);
     procedure InternalDataReceived(Sender: TObject;
@@ -115,7 +123,8 @@ type
                            ConnectTimeoutLimitMs: Integer = 0;
                            AttemptLimit: Integer = 0;
                            const Authorization: string = '';
-                           BypassCache: Boolean = False): TFetchResult;
+                           BypassCache: Boolean = False;
+                           ReadTimeoutMs: Integer = 0): TFetchResult;
   public
     constructor Create(ACache: TCacheBase; AOwnsCache: Boolean = False);
     destructor  Destroy; override;
@@ -131,6 +140,8 @@ type
     procedure ResetAbort;
     property Aborted: Boolean read FAbortAll;
 
+    function QueueRequest(const Method, URL, JsonBody: string; TimeoutMs: Integer): TFetchResult;
+    property OnQueueProgress: TQueueProgressEvent read FOnQueueProgress write FOnQueueProgress;
     function GetUrl(const URL: string; ConnectTimeoutLimitMs: Integer = 0;
       AttemptLimit: Integer = 0): TFetchResult;
     { Stable public-resource key, independent of expiring download URLs.
@@ -138,7 +149,8 @@ type
       Authenticated requests do not follow redirects. }
     function GetUrlWithKey(const URL, CacheKey: string;
       const Authorization: string = ''; ConnectTimeoutLimitMs: Integer = 0;
-      AttemptLimit: Integer = 0; BypassCache: Boolean = False): TFetchResult;
+      AttemptLimit: Integer = 0; BypassCache: Boolean = False;
+      ReadTimeoutMs: Integer = 0): TFetchResult;
     procedure InvalidateGetUrl(const URL: string);
     { Только из кэша, без сети; валидатор чистит битые записи. }
     function GetUrlCachedOnly(const URL: string): TFetchResult;
@@ -149,13 +161,15 @@ type
                        'application/x-www-form-urlencoded';
                      const CacheKeyOverride: string = '';
                      ConnectTimeoutLimitMs: Integer = 0;
-                     AttemptLimit: Integer = 0): TFetchResult;
+                     AttemptLimit: Integer = 0;
+                     ReadTimeoutMs: Integer = 0): TFetchResult;
     function PostString(const URL, Body: string;
                         const ContentType: string =
                           'text/plain; charset=utf-8';
                         const CacheKeyOverride: string = '';
                         ConnectTimeoutLimitMs: Integer = 0;
-                        AttemptLimit: Integer = 0): TFetchResult;
+                        AttemptLimit: Integer = 0;
+                        ReadTimeoutMs: Integer = 0): TFetchResult;
 
     property Cache:       TCacheBase read FCache;
     property UserAgent:   string  read FUserAgent  write FUserAgent;
@@ -178,6 +192,8 @@ type
       read FOnNetworkProgress write FOnNetworkProgress;
     property OnNetworkSuccess: TNetworkSuccessEvent
       read FOnNetworkSuccess write FOnNetworkSuccess;
+    property OnNetworkResult: TNetworkResultEvent
+      read FOnNetworkResult write FOnNetworkResult;
     property OnCacheHit: TCacheHitEvent
       read FOnCacheHit write FOnCacheHit;
     property OnError: TFetchErrorEvent
@@ -428,7 +444,7 @@ begin
 end;
 
 function THTTPFetcherWithCache.DoAuthenticatedOSM(const URL, Method: string;
-  const Body: TBytes; ConnectTimeoutLimitMs: Integer): TFetchResult;
+  const Body: TBytes; ConnectTimeoutLimitMs, ReadTimeoutMs: Integer): TFetchResult;
 var
   Token, Query: string;
   Response: TBytesStream;
@@ -457,10 +473,10 @@ begin
         Response.Size:=0;Response.Position:=0;
         if Assigned(FOnNetworkRequest) then FOnNetworkRequest(Self, URL, Method, Length(Body));
         if NeedsCredential then
-          Code := OsmAuthenticatedRequest(URL, Method, Query, Token, ConnectMs, FTimeoutMs,
+          Code := OsmAuthenticatedRequest(URL, Method, Query, Token, ConnectMs, ReadTimeoutMs,
             Response, @CheckOsmAbort, @AuthenticatedOsmProgress)
         else
-          Code := OsmPublicPost(URL, Query, ConnectMs, FTimeoutMs,
+          Code := OsmPublicPost(URL, Query, ConnectMs, ReadTimeoutMs,
             Response, @CheckOsmAbort, @AuthenticatedOsmProgress);
         if (Code<>401) or not IsGuest or (CredentialAttempt=1) then Break;
         InvalidateMapGuestToken(Token);
@@ -494,7 +510,7 @@ end;
 function THTTPFetcherWithCache.DoHttp(const URL, Method, ContentType: string;
                                       const Body: TBytes;
                                       ConnectTimeoutLimitMs, AttemptLimit: Integer;
-                                      const Authorization: string): TFetchResult;
+                                      const Authorization: string; ReadTimeoutMs: Integer; Quiet: Boolean): TFetchResult;
 var
   Client:      TFPHTTPClient;
   Response:    TBytesStream;
@@ -506,7 +522,7 @@ var
   StartTime:   TDateTime;
   ElapsedMs:   Int64;
   PartialSize: Int64;
-  BackoffMs:   Integer;
+  BackoffMs, GatewayRetries: Integer;
   UsedTransport:Boolean;
   TransportHeaders:TStringList;
   TransportOutput:TCheckedHttpOutput;
@@ -517,6 +533,19 @@ var
   {$ifdef REZVIVO_STARTUP_TIMING}
   TimingStart: QWord;
   {$endif}
+  function RetryTileGatewayPage:Boolean;
+  var Mime:string;
+  begin
+    Result:=False;
+    if (StatusCode<>404) or (GatewayRetries>=2) or
+       ((Pos('/v1/cache/',URL)=0) and (Pos('/v1/queue/',URL)=0) and (Pos('/v1/overview/',URL)=0)) then Exit;
+    if UsedTransport and (TransportHeaders<>nil) then Mime:=TransportHeaders.Values['Content-Type']
+    else Mime:=Client.ResponseHeaders.Values['Content-Type'];
+    { The tile API reports missing tiles as JSON or plain text. An HTML 404
+      can come from a proxy worker still running the previous configuration.
+      Repeat the same ticket, preserving its position in the preparation queue. }
+    Result:=Pos('text/html',LowerCase(Mime))>0;
+  end;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(57);{$ENDIF}
   {$ifdef REZVIVO_STARTUP_TIMING}
@@ -525,11 +554,12 @@ begin
     [TimingStart, QWord(GetCurrentThreadId), BoolToStr(GetCurrentThreadId = MainThreadID, True), Method]);
   {$endif}
   Result := TFetchResult.Failure('not attempted');
+  if ReadTimeoutMs <= 0 then ReadTimeoutMs := FTimeoutMs;
   AccountRequest := ((Method='POST') and OsmRequiresAccess(URL)) or
     ((Method='GET') and (HeightRequiresAccess(URL) or MapRequiresAccess(URL)));
   if not Assigned(OsmPlatformHttpFactory) and
      (AccountRequest or ((Method='POST') and OsmPublicNativeEndpoint(URL))) then
-    Exit(DoAuthenticatedOSM(URL, Method, Body, ConnectTimeoutLimitMs));
+    Exit(DoAuthenticatedOSM(URL, Method, Body, ConnectTimeoutLimitMs, ReadTimeoutMs));
   { Android must use its TLS transport for protected tiles too. Keep the
     endpoint allowlist and never forward account credentials on redirects. }
   EffectiveAuthorization:=Authorization;
@@ -563,7 +593,7 @@ begin
   end;
   try
     Client.AddHeader('User-Agent', FUserAgent);
-    Client.AllowRedirect  := EffectiveAuthorization = '';
+    Client.AllowRedirect := (EffectiveAuthorization = '') and not Quiet;
     if EffectiveAuthorization <> '' then begin
       if not AccountRequest and SameText(FAuthenticationHeaderName,'X-API-Key') then Client.AddHeader('X-API-Key',EffectiveAuthorization)
       else Client.AddHeader('Authorization', EffectiveAuthorization);
@@ -574,14 +604,14 @@ begin
     if (ConnectTimeoutLimitMs > 0) and
        ((FTimeoutMs <= 0) or (ConnectTimeoutLimitMs < FTimeoutMs)) then
       Client.ConnectTimeout := ConnectTimeoutLimitMs;
-    Client.IOTimeout      := FTimeoutMs;
+    Client.IOTimeout      := ReadTimeoutMs;
     Client.OnDataReceived := @InternalDataReceived;
     if (Method = 'POST') and (ContentType <> '') then
       Client.AddHeader('Content-Type', ContentType);
 
     Attempts := FMaxRetries;
     if (AttemptLimit > 0) and (Attempts > AttemptLimit) then Attempts := AttemptLimit;
-    Attempt:=0;
+    Attempt:=0; GatewayRetries:=0;
     while Attempt<Attempts do
     begin
       Inc(Attempt);
@@ -595,12 +625,12 @@ begin
       RequestBody := nil;
       TransportHeaders:=nil;TransportOutput:=nil;UsedTransport:=False;StatusCode:=0;
       try
-        if Assigned(FOnNetworkRequest) then
+        if not Quiet and Assigned(FOnNetworkRequest) then
           FOnNetworkRequest(Self, URL, Method, Length(Body));
 
         StartTime := Now;
 
-        TLS_CurURL              := URL;
+        if Quiet then TLS_CurURL := '' else TLS_CurURL := URL;
         TLS_CurMethod           := Method;
         TLS_CurStartTime        := StartTime;
         TLS_CurLastReportTime   := StartTime;
@@ -617,7 +647,7 @@ begin
             PlatformRequest.NoRedirects := not Client.AllowRedirect;
             PlatformRequest.MaxResponseBytes := FMaxResponseBytes;
             PlatformRequest.Execute(Method, URL, Client.RequestHeaders, RequestBody,
-              Client.ConnectTimeout, FTimeoutMs, TransportOutput, StatusCode, TransportHeaders);
+              Client.ConnectTimeout, ReadTimeoutMs, TransportOutput, StatusCode, TransportHeaders);
             InternalDataReceived(nil, Response.Size, Response.Size);
           end
           else if Method = 'GET' then
@@ -629,7 +659,7 @@ begin
               { Mark the attempted transport before calling it so an
                 exception never reads a stale status from the unused client. }
               UsedTransport:=True;
-              UsedTransport:=FPublicGetTransport(URL,Client.ConnectTimeout,FTimeoutMs,
+              UsedTransport:=FPublicGetTransport(URL,Client.ConnectTimeout,ReadTimeoutMs,
                 TransportOutput,TransportHeaders,StatusCode);
               if UsedTransport then InternalDataReceived(nil,
                 StrToInt64Def(Trim(TransportHeaders.Values['Content-Length']),0),Response.Size);
@@ -648,8 +678,11 @@ begin
           end
           else
           begin
-            Result := TFetchResult.Failure('Unsupported method: ' + Method);
-            Exit;
+            if Method = 'DELETE' then Client.HTTPMethod(Method, URL, Response, [])
+            else begin
+              Result := TFetchResult.Failure('Unsupported method: ' + Method);
+              Exit;
+            end;
           end;
 
           { Terminate can make FPC return normally with an incomplete body. }
@@ -683,7 +716,7 @@ begin
           Result.FromCache   := False;
           Result.ErrorMsg    := '';
 
-          if Assigned(FOnNetworkSuccess) then
+          if not Quiet and Assigned(FOnNetworkSuccess) then
             FOnNetworkSuccess(Self, URL, Method,
               Result.StatusCode, Length(Result.Data), ElapsedMs);
 
@@ -729,7 +762,7 @@ begin
               Continue;
             end;
 
-            if Assigned(FOnError) then
+            if not Quiet and Assigned(FOnError) then
               FOnError(Self, URL, ErrMsg, Attempt, PartialSize, ElapsedMs);
 
             Result := TFetchResult.Failure(ErrMsg, StatusCode);
@@ -744,6 +777,12 @@ begin
               // partial body is best-effort
             end;
 
+            if RetryTileGatewayPage then begin
+              Inc(GatewayRetries);
+              Dec(Attempt);
+              Sleep(80*GatewayRetries);
+              Continue;
+            end;
             { Do not retry on 4xx — client errors won't fix themselves. }
             if (StatusCode >= 400) and (StatusCode < 500) then
               Exit;
@@ -789,7 +828,8 @@ function THTTPFetcherWithCache.FetchInternal(const URL, Method, ContentType: str
                                             ConnectTimeoutLimitMs: Integer;
                                             AttemptLimit: Integer;
                                             const Authorization: string;
-                                            BypassCache: Boolean): TFetchResult;
+                                            BypassCache: Boolean;
+                                            ReadTimeoutMs: Integer): TFetchResult;
 var
   Key: string;
   Data: TBytes;
@@ -834,8 +874,10 @@ begin
     Exit(TFetchResult.Failure('offline: resource not available in cache'));
 
   NetworkStarted:=GetTickCount64;
-  Result := DoHttp(URL, Method, ContentType, Body, ConnectTimeoutLimitMs, AttemptLimit, Authorization);
+  Result := DoHttp(URL, Method, ContentType, Body, ConnectTimeoutLimitMs, AttemptLimit, Authorization, ReadTimeoutMs);
   AuditMapRequest(URL,Method,Result.StatusCode,Length(Result.Data),GetTickCount64-NetworkStarted);
+  if Assigned(FOnNetworkResult) then
+    FOnNetworkResult(Self, URL, Method, Result, GetTickCount64-NetworkStarted);
   if not Result.Success then Exit;
 
   if Assigned(FOnPrepareResponse) then
@@ -862,6 +904,14 @@ begin
   end;
 end;
 
+function THTTPFetcherWithCache.QueueRequest(const Method, URL, JsonBody: string; TimeoutMs: Integer): TFetchResult;
+var Body: TBytes;
+begin
+  if GetEnvironmentVariable('REZVIVO_OFFLINE')='1' then Exit(TFetchResult.Failure('offline'));
+  Body := BytesOf(JsonBody);
+  Result := DoHttp(URL, Method, 'application/json', Body, 1500, 1, '', TimeoutMs, True);
+end;
+
 function THTTPFetcherWithCache.GetUrl(const URL: string;
   ConnectTimeoutLimitMs, AttemptLimit: Integer): TFetchResult;
 begin
@@ -871,14 +921,14 @@ end;
 
 function THTTPFetcherWithCache.GetUrlWithKey(const URL, CacheKey: string;
   const Authorization: string; ConnectTimeoutLimitMs, AttemptLimit: Integer;
-  BypassCache: Boolean): TFetchResult;
+  BypassCache: Boolean; ReadTimeoutMs: Integer): TFetchResult;
 begin
   if CacheKey = '' then
     Exit(TFetchResult.Failure('An explicit cache key is required'));
   if (Pos(#13, Authorization) > 0) or (Pos(#10, Authorization) > 0) then
     Exit(TFetchResult.Failure('Invalid authorization header'));
   Result := FetchInternal(URL, 'GET', '', nil, CacheKey,
-    ConnectTimeoutLimitMs, AttemptLimit, Authorization, BypassCache);
+    ConnectTimeoutLimitMs, AttemptLimit, Authorization, BypassCache, ReadTimeoutMs);
 end;
 
 procedure THTTPFetcherWithCache.InvalidateGetUrl(const URL: string);
@@ -923,20 +973,22 @@ begin
   Result.StatusCode  := 200;
   Result.FromCache   := True;
   Result.ErrorMsg    := '';
+  if Assigned(FOnCacheHit) then FOnCacheHit(Self, URL, Length(Data));
 end;
 
 function THTTPFetcherWithCache.PostUrl(const URL: string; const Body: TBytes;
                                        const ContentType: string;
                                        const CacheKeyOverride: string;
                                        ConnectTimeoutLimitMs: Integer;
-                                       AttemptLimit: Integer): TFetchResult;
+                                       AttemptLimit, ReadTimeoutMs: Integer): TFetchResult;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(60);{$ENDIF}
-  Result := FetchInternal(URL, 'POST', ContentType, Body, CacheKeyOverride, ConnectTimeoutLimitMs, AttemptLimit);
+  Result := FetchInternal(URL, 'POST', ContentType, Body, CacheKeyOverride,
+    ConnectTimeoutLimitMs, AttemptLimit, '', False, ReadTimeoutMs);
 end;
 
 function THTTPFetcherWithCache.PostString(const URL, Body, ContentType: string;
-  const CacheKeyOverride: string; ConnectTimeoutLimitMs: Integer; AttemptLimit: Integer): TFetchResult;
+  const CacheKeyOverride: string; ConnectTimeoutLimitMs, AttemptLimit, ReadTimeoutMs: Integer): TFetchResult;
 var
   BodyBytes: TBytes;
 begin
@@ -948,7 +1000,8 @@ begin
     SetLength(BodyBytes, Length(Body));
     Move(Body[1], BodyBytes[0], Length(Body));
   end;
-  Result := PostUrl(URL, BodyBytes, ContentType, CacheKeyOverride, ConnectTimeoutLimitMs, AttemptLimit);
+  Result := PostUrl(URL, BodyBytes, ContentType, CacheKeyOverride,
+    ConnectTimeoutLimitMs, AttemptLimit, ReadTimeoutMs);
 end;
 
 initialization

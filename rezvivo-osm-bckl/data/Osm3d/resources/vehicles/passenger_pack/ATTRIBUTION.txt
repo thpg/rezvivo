@@ -1,0 +1,12 @@
+Generic passenger car pack
+Author: Comrade1280 (https://sketchfab.com/comrade1280)
+Source: https://sketchfab.com/3d-models/generic-passenger-car-pack-20f9af9b8a404d5cb022ac6fe87f21f5
+License: Creative Commons Attribution 4.0 International
+https://creativecommons.org/licenses/by/4.0/
+Modifications: extracted ten cars with four wheel subtrees each; added coordinate normalization (Y up, front +Z, ground-centred origin). Original geometry, material properties and embedded texture bytes preserved. Original authored metre scale retained.
+
+Packaging: production models share byte-identical original image files via relative textures/<SHA256>.png or .jpg. No lossy conversion. Embedded reference GLBs are archived separately.
+
+Runtime resolution optimization by REZVIVO: color/emissive max1024; normal/metallic/roughness/occlusion max512. Aspect/alpha/channels preserved; resized normals renormalized. Meshes and transforms unchanged. Original author and license above remain applicable.
+
+Rigid wheel rig by REZVIVO: body and wheel geometry reorganized into named groups for rotation, steering and suspension; neutral-pose shape, materials and texture coordinates preserved. Original author and license remain applicable.

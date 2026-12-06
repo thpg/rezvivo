@@ -1,0 +1,251 @@
+unit CharacterAssetLibrary;
+{$mode objfpc}{$H+}
+
+{ Immutable authored fields used by cyclists, walkers and runners. File and
+  JSON work is per resource revision; each consumer receives an independently
+  positioned stream and metadata object. No mutable stream is shared. }
+interface
+uses Classes, SysUtils, fpjson;
+type
+  TCharacterAssetStats = record
+    HeaderReads, BlockReads, BlockHits, ExtraReads, BytesRead, BytesCopied: QWord;
+    ReaderViews, ViewedBytes: QWord;
+    RetainedBytes, Evictions: QWord;
+  end;
+function CharacterExtra(const Path, Key: string): TJSONObject;
+function CharacterDataBlock(const Path, Key: string;
+  out Metadata: TJSONObject): TMemoryStream;
+{ Independent cursor over retained immutable bytes, without copying them.
+  Write/resize fail. Memory may only be read. Use CharacterDataBlock when
+  the consumer needs an editable copy. A view survives cache eviction. }
+function CharacterDataReader(const Path, Key: string;
+  out Metadata: TJSONObject): TMemoryStream;
+function CharacterAssetStatistics: TCharacterAssetStats;
+procedure ClearCharacterAssetLibrary;
+
+implementation
+uses jsonparser, GltfCore, CharacterResourceIdentity;
+type
+  TCharacterDataView = class(TMemoryStream)
+  private
+    FBytes: TBytes;
+  protected
+    function Realloc(var NewCapacity: PtrInt): Pointer; override;
+  public
+    constructor Create(const Bytes: TBytes);
+    destructor Destroy; override;
+    procedure SetSize({$ifdef CPU64}const NewSize: Int64{$else}NewSize: LongInt{$endif}); override;
+    function Write(const Buffer; Count: LongInt): LongInt; override;
+  end;
+  TBlock = record
+    Key: string;
+    Data: TBytes;
+  end;
+  TAsset = class
+    Stamp: string;
+    Root: TJSONObject;
+    BinOffset, BinLength: Int64;
+    Blocks: array of TBlock;
+    Used: QWord;
+    RetainedBytes: QWord;
+    destructor Destroy; override;
+  end;
+var
+  Guard: TRTLCriticalSection;
+  Assets: array of TAsset;
+  Sequence: QWord;
+  Stats: TCharacterAssetStats;
+const MaxAssets = 8; MaxRetainedBytes = 32*1024*1024;
+
+constructor TCharacterDataView.Create(const Bytes: TBytes);
+begin
+  inherited Create;
+  FBytes := Bytes;
+  if Length(FBytes)>0 then SetPointer(@FBytes[0],Length(FBytes));
+end;
+
+destructor TCharacterDataView.Destroy;
+begin
+  { TMemoryStream.Clear/Realloc must never free the borrowed array storage. }
+  SetPointer(nil,0); FBytes := nil;
+  inherited;
+end;
+
+function TCharacterDataView.Realloc(var NewCapacity: PtrInt): Pointer;
+begin
+  if NewCapacity<>0 then raise EStreamError.Create('Character data view is read-only');
+  Result := nil;
+end;
+
+procedure TCharacterDataView.SetSize({$ifdef CPU64}const NewSize: Int64{$else}NewSize: LongInt{$endif});
+begin
+  raise EStreamError.Create('Character data view is read-only');
+end;
+
+function TCharacterDataView.Write(const Buffer; Count: LongInt): LongInt;
+begin
+  Result := 0;
+  raise EStreamError.Create('Character data view is read-only');
+end;
+
+destructor TAsset.Destroy;
+begin
+  Dec(Stats.RetainedBytes,RetainedBytes);
+  Root.Free; inherited;
+end;
+
+procedure TrimAssets;
+var I,Oldest,N:Integer;
+begin
+  while(Length(Assets)>0)and(Stats.RetainedBytes>MaxRetainedBytes)do begin
+    Oldest:=0;
+    for I:=1 to High(Assets)do if Assets[I].Used<Assets[Oldest].Used then Oldest:=I;
+    Assets[Oldest].Free;Inc(Stats.Evictions);
+    N:=High(Assets);Assets[Oldest]:=Assets[N];SetLength(Assets,N);
+  end;
+end;
+
+function Acquire(const Path: string): TAsset;
+var Stamp: string; I, Oldest, N: Integer; F: TFileStream;
+  H: array[0..2] of LongWord; C: array[0..1] of LongWord;
+  S: RawByteString; D: TJSONData;
+begin
+  Stamp := CharacterResourceStamp(Path); Inc(Sequence);
+  for I := 0 to High(Assets) do
+    if Assets[I].Stamp = Stamp then begin
+      Assets[I].Used := Sequence; Exit(Assets[I]);
+    end;
+  Result := TAsset.Create; D := nil;
+  try
+    F := TFileStream.Create(Path, fmOpenRead or fmShareDenyNone);
+    try
+      if F.Size < SizeOf(H) then raise EReadError.Create('Truncated character GLB');
+      F.ReadBuffer(H, SizeOf(H));
+      if (H[0] <> GLB_MAGIC) or (H[1] <> 2) or (H[2] <> F.Size) then
+        raise EReadError.Create('Invalid character GLB');
+      while F.Position < F.Size do begin
+        if F.Size - F.Position < SizeOf(C) then raise EReadError.Create('Truncated GLB chunk');
+        F.ReadBuffer(C, SizeOf(C));
+        if Int64(C[0]) > F.Size - F.Position then raise EReadError.Create('Invalid GLB chunk size');
+        case C[1] of
+          GLB_CHUNK_JSON: begin
+            if (C[0] > 16*1024*1024) or (S <> '') then raise EReadError.Create('Invalid GLB JSON');
+            SetLength(S, C[0]); if C[0] > 0 then F.ReadBuffer(S[1], C[0]);
+          end;
+          GLB_CHUNK_BIN: begin
+            Result.BinOffset := F.Position; Result.BinLength := C[0];
+            F.Seek(C[0], soCurrent);
+          end;
+          else F.Seek(C[0], soCurrent);
+        end;
+      end;
+      D := GetJSON(S);
+      if not (D is TJSONObject) then raise EReadError.Create('Missing character GLB JSON');
+      Result.Root := TJSONObject(D); D := nil;
+      Result.RetainedBytes:=Length(S);Inc(Stats.RetainedBytes,Length(S));
+      Inc(Stats.HeaderReads); Inc(Stats.BytesRead, Length(S));
+    finally F.Free end;
+    Result.Stamp := Stamp; Result.Used := Sequence;
+    if Length(Assets) >= MaxAssets then begin
+      Oldest := 0;
+      for I := 1 to High(Assets) do
+        if Assets[I].Used < Assets[Oldest].Used then Oldest := I;
+      Assets[Oldest].Free; Assets[Oldest] := Result;
+      Inc(Stats.Evictions);
+    end else begin
+      N := Length(Assets); SetLength(Assets, N+1); Assets[N] := Result;
+    end;
+  except
+    D.Free; Result.Free; raise;
+  end;
+end;
+
+function CharacterExtra(const Path, Key: string): TJSONObject;
+var A: TAsset; O: TJSONObject;
+begin
+  Result := nil;
+  EnterCriticalSection(Guard);
+  try
+    A := Acquire(Path); Inc(Stats.ExtraReads);
+    O := ObjOf(ObjOf(A.Root, 'extras'), Key);
+    if O <> nil then Result := TJSONObject(O.Clone);
+    TrimAssets;
+  finally LeaveCriticalSection(Guard) end;
+end;
+
+function ReadData(const Path, Key: string;
+  out Metadata: TJSONObject; const ReadOnly: Boolean): TMemoryStream;
+var A: TAsset; O, V: TJSONObject; I, Index: Integer; Offset, Size: Int64;
+  F: TFileStream; Data: TBytes;
+begin
+  Result := nil; Metadata := nil;
+  EnterCriticalSection(Guard);
+  try
+    A := Acquire(Path); O := ObjOf(ObjOf(A.Root, 'extras'), Key);
+    if O = nil then Exit;
+    V := ObjAt(ArrOf(A.Root, 'bufferViews'), IntOf(O, 'bufferView', -1));
+    Offset := IntOf(V, 'byteOffset', 0); Size := IntOf(V, 'byteLength', -1);
+    if (V = nil) or (IntOf(V, 'buffer', -1) <> 0) or (Offset < 0) or
+      (Size <= 0) or (Size > High(Integer)) or (Offset > A.BinLength) or
+      (Size > A.BinLength-Offset) or (A.BinOffset = 0) then
+      raise EReadError.Create('Invalid embedded character block: '+Key);
+    Index := -1;
+    for I := 0 to High(A.Blocks) do
+      if A.Blocks[I].Key = Key then begin Index := I; Break end;
+    if Index < 0 then begin
+      SetLength(Data, Size);
+      F := TFileStream.Create(Path, fmOpenRead or fmShareDenyNone);
+      try F.Position := A.BinOffset+Offset; F.ReadBuffer(Data[0], Size)
+      finally F.Free end;
+      Index := Length(A.Blocks); SetLength(A.Blocks, Index+1);
+      A.Blocks[Index].Key := Key; A.Blocks[Index].Data := Data;
+      Inc(A.RetainedBytes,Size);Inc(Stats.RetainedBytes,Size);
+      Inc(Stats.BlockReads); Inc(Stats.BytesRead, Size);
+    end else Inc(Stats.BlockHits);
+    try
+      Metadata := TJSONObject(O.Clone);
+      if ReadOnly then begin
+        Result := TCharacterDataView.Create(A.Blocks[Index].Data);
+        Inc(Stats.ReaderViews); Inc(Stats.ViewedBytes,Size);
+      end else begin
+        Result := TMemoryStream.Create;
+        Result.WriteBuffer(A.Blocks[Index].Data[0], Size); Result.Position := 0;
+        Inc(Stats.BytesCopied, Size);
+      end;
+    except FreeAndNil(Result); FreeAndNil(Metadata); raise end;
+    { Copies own their memory; read-only views retain their array reference.
+      Even an oversized resource can leave the cache with active readers. }
+    TrimAssets;
+  finally LeaveCriticalSection(Guard) end;
+end;
+
+function CharacterDataBlock(const Path, Key: string;
+  out Metadata: TJSONObject): TMemoryStream;
+begin
+  Result := ReadData(Path,Key,Metadata,False);
+end;
+
+function CharacterDataReader(const Path, Key: string;
+  out Metadata: TJSONObject): TMemoryStream;
+begin
+  Result := ReadData(Path,Key,Metadata,True);
+end;
+
+function CharacterAssetStatistics: TCharacterAssetStats;
+begin
+  EnterCriticalSection(Guard);
+  try Result := Stats finally LeaveCriticalSection(Guard) end;
+end;
+
+procedure ClearCharacterAssetLibrary;
+var I: Integer;
+begin
+  EnterCriticalSection(Guard);
+  try
+    for I := 0 to High(Assets) do Assets[I].Free;
+    SetLength(Assets, 0);
+  finally LeaveCriticalSection(Guard) end;
+end;
+initialization InitCriticalSection(Guard);
+finalization ClearCharacterAssetLibrary; DoneCriticalSection(Guard);
+end.

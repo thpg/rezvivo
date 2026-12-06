@@ -1,0 +1,269 @@
+--- a/src/base_rendering/castlecomputeprogramcache.pas
++++ b/src/base_rendering/castlecomputeprogramcache.pas
+@@ -11,6 +11,9 @@
+   buffers, profile rows and dispatch arguments; they MUST NOT delete the program.
+   Exact final source (including the compute ABI) identifies the shared code. }
+ function AcquireComputeProgram(const Source, Owner: AnsiString): Cardinal;
++{ During preparation, submit a link once and poll its completion on later
++  frames. On drivers without asynchronous status a single program can block. }
++function PrepareComputeProgram(const Source, Owner: AnsiString): Boolean;
+ 
+ implementation
+ 
+@@ -21,7 +24,7 @@
+   TComputeEntry = record
+     Source: AnsiString;
+     Context: TObject;
+-    ProgramId: Cardinal;
++    ProgramId, PendingShader: Cardinal;
+   end;
+   TComputeProgramCache = class
+   private
+@@ -30,7 +33,7 @@
+   public
+     constructor Create;
+     destructor Destroy; override;
+-    function Acquire(const Source, Owner: AnsiString): Cardinal;
++    function Acquire(const Source, Owner: AnsiString; Wait: Boolean): Cardinal;
+   end;
+ 
+ var Cache: TComputeProgramCache;
+@@ -56,17 +59,20 @@
+     begin
+       {$ifndef NO_DESKTOP_COMPUTE}
+       if (Entries[I].Context <> nil) and (Entries[I].Context = RenderContext) then
++      begin
+         glDeleteProgram(Entries[I].ProgramId);
++        if Entries[I].PendingShader<>0 then glDeleteShader(Entries[I].PendingShader);
++      end;
+       {$endif}
+       for J := I to High(Entries) - 1 do Entries[J] := Entries[J + 1];
+       SetLength(Entries, Length(Entries) - 1);
+     end;
+ end;
+ 
+-function TComputeProgramCache.Acquire(const Source, Owner: AnsiString): Cardinal;
++function TComputeProgramCache.Acquire(const Source, Owner: AnsiString; Wait: Boolean): Cardinal;
+ {$ifndef NO_DESKTOP_COMPUTE}
+ var
+-  I, Status, InfoLength: Integer;
++  I, J, Status, InfoLength: Integer;
+   Shader, ProgramId: Cardinal;
+   SourcePtr: PChar;
+   Info: AnsiString;
+@@ -77,56 +83,80 @@
+   {$else}
+   if (RenderContext = nil) or not Assigned(glDispatchCompute) then
+     raise EInvalidOperation.Create('Compute program requires a current GL4.3 context');
+-  for I := 0 to High(Entries) do
+-    if (Entries[I].Context = RenderContext) and (Entries[I].Source = Source) then
+-      Exit(Entries[I].ProgramId);
+-
+-  { Fail before allocating any GL name when an active world requests unknown code. }
+-  ShaderCompilationRequested(String(Owner));
+-  Shader := glCreateShader(GL_COMPUTE_SHADER);
+-  ProgramId := 0;
++  I:=0;
++  while I<Length(Entries) do begin
++    if (Entries[I].Context=RenderContext) and (Entries[I].Source=Source) then Break;
++    Inc(I);
++  end;
++  if I=Length(Entries) then
++  begin
++    ShaderCompilationRequested(String(Owner));
++    ShaderLinkRequested(String(Owner));
++    I:=Length(Entries);
++    SetLength(Entries,I+1);
++    Entries[I].Source:=Source;
++    Entries[I].Context:=RenderContext;
++    try
++      Entries[I].PendingShader:=glCreateShader(GL_COMPUTE_SHADER);
++      Entries[I].ProgramId:=glCreateProgram();
++      SourcePtr:=PChar(Source);
++      glShaderSource(Entries[I].PendingShader,1,@SourcePtr,nil);
++      glCompileShader(Entries[I].PendingShader);
++      glAttachShader(Entries[I].ProgramId,Entries[I].PendingShader);
++      glLinkProgram(Entries[I].ProgramId);
++    except
++      if Entries[I].ProgramId<>0 then glDeleteProgram(Entries[I].ProgramId);
++      if Entries[I].PendingShader<>0 then glDeleteShader(Entries[I].PendingShader);
++      SetLength(Entries,I);
++      raise;
++    end;
++  end;
++  ProgramId:=Entries[I].ProgramId;
++  Shader:=Entries[I].PendingShader;
++  if Shader=0 then Exit(ProgramId);
++  if not Wait and GL_ARB_parallel_shader_compile then
++  begin
++    glGetProgramiv(ProgramId,GL_COMPLETION_STATUS_ARB,@Status);
++    if Status=0 then Exit(0);
++  end;
+   try
+-    SourcePtr := PChar(Source);
+-    glShaderSource(Shader, 1, @SourcePtr, nil);
+-    glCompileShader(Shader);
+-    glGetShaderiv(Shader, GL_COMPILE_STATUS, @Status);
+-    if Status = 0 then
+-    begin
+-      glGetShaderiv(Shader, GL_INFO_LOG_LENGTH, @InfoLength);
+-      SetLength(Info, InfoLength);
+-      if InfoLength > 0 then glGetShaderInfoLog(Shader, InfoLength, nil, PChar(Info));
+-      raise EInvalidOperation.Create(String(Owner) + ' compute compile: ' + String(Info));
+-    end;
+-    ShaderLinkRequested(String(Owner));
+-    ProgramId := glCreateProgram();
+-    glAttachShader(ProgramId, Shader);
+-    glLinkProgram(ProgramId);
+     glGetProgramiv(ProgramId, GL_LINK_STATUS, @Status);
+     if Status = 0 then
+     begin
++      glGetShaderiv(Shader,GL_COMPILE_STATUS,@Status);
++      if Status=0 then begin
++        glGetShaderiv(Shader,GL_INFO_LOG_LENGTH,@InfoLength);
++        SetLength(Info,InfoLength);
++        if InfoLength>0 then glGetShaderInfoLog(Shader,InfoLength,nil,PChar(Info));
++        raise EInvalidOperation.Create(String(Owner)+' compute compile: '+String(Info));
++      end;
+       glGetProgramiv(ProgramId, GL_INFO_LOG_LENGTH, @InfoLength);
+       SetLength(Info, InfoLength);
+       if InfoLength > 0 then glGetProgramInfoLog(ProgramId, InfoLength, nil, PChar(Info));
+       raise EInvalidOperation.Create(String(Owner) + ' compute link: ' + String(Info));
+     end;
+     glDetachShader(ProgramId, Shader);
+-    I := Length(Entries);
+-    SetLength(Entries, I + 1);
+-    Entries[I].Source := Source;
+-    Entries[I].Context := RenderContext;
+-    Entries[I].ProgramId := ProgramId;
+-    Result := ProgramId;
+-    ProgramId := 0; { ownership committed only after a successful link }
+-  finally
+-    if ProgramId <> 0 then glDeleteProgram(ProgramId);
+     glDeleteShader(Shader);
++    Entries[I].PendingShader:=0;
++    Result:=ProgramId;
++  except
++    glDeleteProgram(ProgramId);
++    glDeleteShader(Shader);
++    for J:=I to High(Entries)-1 do Entries[J]:=Entries[J+1];
++    SetLength(Entries,Length(Entries)-1);
++    raise;
+   end;
+   {$endif}
+ end;
+ 
+ function AcquireComputeProgram(const Source, Owner: AnsiString): Cardinal;
+ begin
+-  Result := Cache.Acquire(Source, Owner);
++  Result := Cache.Acquire(Source, Owner, True);
++end;
++
++function PrepareComputeProgram(const Source, Owner: AnsiString): Boolean;
++begin
++  Result:=Cache.Acquire(Source,Owner,False)<>0;
+ end;
+ 
+ initialization
+--- a/src/scene/castleinstancematrixcompute.pas
++++ b/src/scene/castleinstancematrixcompute.pas
+@@ -15,14 +15,14 @@
+     FViewLocation,FCountLocation:Integer;
+     FContext:TObject;
+     function MatrixBase(const M:TMatrix4):Integer;
+-    procedure EnsureProgram;
++    function EnsureProgram(Wait: Boolean = True): Boolean;
+     procedure ContextClose(Sender:TObject);
+   public
+     constructor Create;
+     destructor Destroy;override;
+     procedure Clear;
+     procedure GLContextClose;
+-    procedure PrepareProgram;
++    function PrepareProgram(Wait: Boolean = True): Boolean;
+     procedure Add(const ActorModel,ShapeLocal:TMatrix4;Destination:Integer);
+     procedure Execute(TextureId:Cardinal;const View:TMatrix4;AtlasRows:Integer);
+     class function Supported:Boolean;static;
+@@ -87,7 +87,7 @@
+   if FJobsUsed=Length(FJobs)then SetLength(FJobs,Max(64,Length(FJobs)*2));
+   FJobs[FJobsUsed]:=J;Inc(FJobsUsed);
+ end;
+-procedure TInstanceMatrixCompute.EnsureProgram;
++function TInstanceMatrixCompute.EnsureProgram(Wait: Boolean): Boolean;
+ {$ifndef OpenGLES}
+ const Code:AnsiString=
+   '#version 430 core'#10+
+@@ -107,7 +107,9 @@
+   if not Supported then raise EInstanceBatchUnsupported.Create('Matrix compute unavailable');
+   if(FContext<>nil)and(FContext<>RenderContext)then
+     raise EInstanceBatchUnsupported.Create('Instance matrices used in another GL context');
++  Result:=True;
+   if FProgram<>0 then Exit;
++  if not Wait and not PrepareComputeProgram(Code,'instance matrix preparation') then Exit(False);
+   FContext:=RenderContext;
+   FProgram:=AcquireComputeProgram(Code,'instance matrix preparation');
+   FViewLocation:=glGetUniformLocation(FProgram,'viewMatrix');
+@@ -115,9 +117,9 @@
+ end;
+ {$else}begin raise EInstanceBatchUnsupported.Create('Matrix compute unavailable') end;{$endif}
+ 
+-procedure TInstanceMatrixCompute.PrepareProgram;
++function TInstanceMatrixCompute.PrepareProgram(Wait: Boolean): Boolean;
+ begin
+-  if Supported then EnsureProgram;
++  Result:=not Supported or EnsureProgram(Wait);
+ end;
+ 
+ procedure TInstanceMatrixCompute.Execute(TextureId:Cardinal;const View:TMatrix4;AtlasRows:Integer);
+--- a/src/scene/castleinstanceparametercompute.pas
++++ b/src/scene/castleinstanceparametercompute.pas
+@@ -24,7 +24,7 @@
+     FProgram,FStaticBuffer,FCpuBuffer,FJobBuffer:Cardinal;
+     FCountLocation,FPhaseLocation:Integer;
+     FContext:TObject;
+-    procedure EnsureProgram;
++    function EnsureProgram(Wait: Boolean = True): Boolean;
+     procedure ContextClose(Sender:TObject);
+     procedure AddJob(Src,Dst,Count,Kind:Integer);
+     function TemplateKey(const P:ICastleInstanceParameters):String;
+@@ -34,7 +34,7 @@
+     procedure Clear;
+     procedure BeginPass;
+     procedure GLContextClose;
+-    procedure PrepareProgram;
++    function PrepareProgram(Wait: Boolean = True): Boolean;
+     procedure CopyCpu(Values:PVector4;Count,Destination:Integer);
+     procedure Initialize(const P:ICastleInstanceParameters;const Sparse:ICastleInstanceSparseParameters;
+       Destination:Integer;const FullInitialize:Boolean=True;
+@@ -186,7 +186,7 @@
+   end;
+ end;
+ 
+-procedure TInstanceParameterCompute.EnsureProgram;
++function TInstanceParameterCompute.EnsureProgram(Wait: Boolean): Boolean;
+ {$ifndef OpenGLES}
+ const Code:AnsiString=
+   '#version 430 core'#10+
+@@ -204,7 +204,9 @@
+   if not Supported then raise EInstanceBatchUnsupported.Create('Parameter init unavailable');
+   if(FContext<>nil)and(FContext<>RenderContext)then
+     raise EInstanceBatchUnsupported.Create('Instance matrices used in another GL context');
++  Result:=True;
+   if FProgram<>0 then Exit;
++  if not Wait and not PrepareComputeProgram(Code,'instance parameter initialization') then Exit(False);
+   FContext:=RenderContext;
+   FProgram:=AcquireComputeProgram(Code,'instance parameter initialization');
+   FCountLocation:=glGetUniformLocation(FProgram,'jobCount');
+@@ -212,9 +214,9 @@
+ end;
+ {$else}begin raise EInstanceBatchUnsupported.Create('Parameter init unavailable') end;{$endif}
+ 
+-procedure TInstanceParameterCompute.PrepareProgram;
+-begin
+-  if Supported then EnsureProgram;
++function TInstanceParameterCompute.PrepareProgram(Wait: Boolean): Boolean;
++begin
++  Result:=not Supported or EnsureProgram(Wait);
+ end;
+ 
+ 

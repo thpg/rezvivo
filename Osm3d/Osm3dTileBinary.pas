@@ -12,13 +12,13 @@ uses Classes, SysUtils, Osm3dTileX3D;
 type
   ETileBinaryError = class(Exception);
   TTileBinaryLayers = set of (tblMeshes, tblTrees, tblPOIs, tblRoads,
-    tblBuildings, tblModels, tblManholes);
+    tblBuildings, tblModels, tblManholes, tblVehicles);
   TTileBinary = class
   public
     class procedure SaveFile(const FileName: string; Model: TTileModel); static;
     class function LoadFile(const FileName: string;
       Layers: TTileBinaryLayers = [tblMeshes, tblTrees, tblPOIs, tblRoads,
-        tblBuildings, tblModels, tblManholes]): TTileModel; static;
+        tblBuildings, tblModels, tblManholes, tblVehicles]): TTileModel; static;
     { Header-only dependency for the route snap cache; includes origin/identity. }
     class function RoadFingerprint(const FileName: string): string; static;
     { Offline audit: validate every compressed chunk without constructing mesh
@@ -31,7 +31,7 @@ implementation
 
 uses Math, TypInfo, PasZLib, CastleVectors, Osm3dGeomMesh,
   Osm3dGeoTileGrid, Osm3dGeomPOI, Osm3dSceneMaterials, Osm3dGeoMath,
-  Osm3dRoadSurface, Osm3dBuildingObstacleIndex, Osm3dManholeData, Osm3dFacadeLayout;
+  Osm3dRoadSurface, Osm3dVehicleData, Osm3dBuildingObstacleIndex, Osm3dManholeData, Osm3dFacadeLayout;
 
 const
   MAGIC: array[0..7] of AnsiChar = 'O3DTBIN1';
@@ -560,6 +560,52 @@ begin
   M.SetRoadSegs(R);
 end;
 
+function HasTraffic(M:TTileModel):Boolean;
+var I:Integer;
+begin
+  for I:=0 to M.RoadSegCount-1 do if M.RoadSegs[I].Traffic.Flags<>0 then Exit(True);
+  Result:=False;
+end;
+
+procedure WriteTraffic(S:TStream;M:TTileModel);
+var I:Integer;R:TTrafficRoadInfo;
+begin
+  WriteU(S,M.RoadSegCount);
+  for I:=0 to M.RoadSegCount-1 do begin R:=M.RoadSegs[I].Traffic;S.WriteBuffer(R,40) end;
+end;
+
+procedure ReadTraffic(S:TStream;M:TTileModel);
+var I,N:Integer;R:TTileRoadSegArray;
+begin
+  N:=Count(S,40);Require(N=M.RoadSegCount,'TRAF count does not match ROAD');
+  ExactSize(S,Int64(N)*40);SetLength(R,N);
+  for I:=0 to N-1 do begin
+    R[I]:=M.RoadSegs[I];S.ReadBuffer(R[I].Traffic,40);
+    with R[I].Traffic do begin
+      CheckFloats(@SpeedLimit,3);
+      Require((Flags<=TRAFFIC_ALL_FLAGS)and(Abs(Int64(Layer))<=100)and(ForwardLanes<=8)and
+        (BackwardLanes<=8)and(SpeedLimit>=0)and(SpeedLimit<=100),'traffic attributes');
+    end;
+  end;
+  M.SetRoadSegs(R);
+end;
+
+procedure WriteVehicles(S:TStream;M:TTileModel);
+begin
+  WriteU(S,Length(M.Vehicles));WriteArray(S,Pointer(M.Vehicles),Length(M.Vehicles),48);
+end;
+
+procedure ReadVehicles(S:TStream;M:TTileModel);
+var I,N:Integer;
+begin
+  N:=Count(S,48);Require(N<=100000,'vehicle count');ExactSize(S,Int64(N)*48);
+  SetLength(M.Vehicles,N);ReadArray(S,Pointer(M.Vehicles),N,48);
+  for I:=0 to N-1 do with M.Vehicles[I] do begin
+    CheckFloats(@Position.X,6);
+    Require((ModelId<=65535)and(ColorId<=65535)and(Flags<=65535),'vehicle attributes');
+  end;
+end;
+
 procedure WriteBuildings(S: TStream; M: TTileModel);
 var A: TBuildingsWire; P: TUVArray; I, J, N: Integer;
 begin
@@ -694,6 +740,8 @@ begin
   if Length(Model.FacadeLayouts)>0 then Inc(H.Count);
   if Length(Model.BuildingTints)>0 then Inc(H.Count);
   if HasRoadWidths(Model) then Inc(H.Count);
+  if HasTraffic(Model)then Inc(H.Count);
+  if Length(Model.Vehicles)>0 then Inc(H.Count);
   Require(H.Count <= MAX_CHUNKS, 'too many meshes');
   SetLength(Entries, H.Count); E := 0;
   F := TFileStream.Create(FileName, fmCreate);
@@ -706,6 +754,8 @@ begin
       WriteTrees(S, Model); Emit('TREE'); WritePOIs(S, Model); Emit('POIS');
       WriteRoads(S, Model); Emit('ROAD');
       if HasRoadWidths(Model) then begin WriteRoadWidths(S,Model);Emit('RWID') end;
+      if HasTraffic(Model)then begin WriteTraffic(S,Model);Emit('TRAF') end;
+      if Length(Model.Vehicles)>0 then begin WriteVehicles(S,Model);Emit('CARS') end;
       WriteBuildings(S, Model); Emit('BULD');
       WriteModels(S, Model); Emit('MODL'); WriteManholes(S, Model); Emit('MHOL');
       if Length(Model.FacadeLayouts)>0 then begin WriteFacadeLayouts(S,Model.FacadeLayouts); Emit('FACA') end;
@@ -717,9 +767,9 @@ end;
 
 class function TTileBinary.LoadFile(const FileName: string;
   Layers: TTileBinaryLayers): TTileModel;
-var R: TTileReader; S: TMemoryStream; I: Integer; K: string; Wanted: Boolean; WidthChunk:Integer;
+var R: TTileReader; S: TMemoryStream; I: Integer; K: string; Wanted: Boolean; WidthChunk,TrafficChunk:Integer;
 begin
-  Result := nil; WidthChunk:=-1; R := TTileReader.Create(FileName);
+  Result := nil; WidthChunk:=-1;TrafficChunk:=-1; R := TTileReader.Create(FileName);
   try
     Result := TTileModel.Create;
     try
@@ -729,7 +779,10 @@ begin
         if (K='RWID') and (tblRoads in Layers) then begin
           Require(WidthChunk<0,'duplicate RWID');WidthChunk:=I;Continue;
         end;
-        Wanted := (K = 'META') or ((K = 'MESH') and (tblMeshes in Layers)) or
+        if(K='TRAF')and(tblRoads in Layers)then begin
+          Require(TrafficChunk<0,'duplicate TRAF');TrafficChunk:=I;Continue;
+        end;
+        Wanted := ((K='CARS')and(tblVehicles in Layers)) or (K = 'META') or ((K = 'MESH') and (tblMeshes in Layers)) or
           ((K = 'TREE') and (tblTrees in Layers)) or ((K = 'POIS') and (tblPOIs in Layers)) or
           ((K = 'ROAD') and (tblRoads in Layers)) or ((K = 'BULD') and (tblBuildings in Layers)) or
           ((K = 'MODL') and (tblModels in Layers)) or ((K = 'MHOL') and (tblManholes in Layers)) or
@@ -740,6 +793,7 @@ begin
           case K of
             'META': ReadMeta(S, Result); 'MESH': ReadMesh(S, Result);
             'TREE': ReadTrees(S, Result); 'POIS': ReadPOIs(S, Result);
+            'CARS': ReadVehicles(S,Result);
             'ROAD': ReadRoads(S, Result); 'BULD': ReadBuildings(S, Result);
             'MODL': ReadModels(S, Result); 'MHOL': ReadManholes(S, Result);
             'FACA': Result.FacadeLayouts:=ReadFacadeLayouts(S);
@@ -749,6 +803,10 @@ begin
         finally S.Free end;
       end;
 
+      if TrafficChunk>=0 then begin
+        S:=R.Chunk(TrafficChunk);
+        try ReadTraffic(S,Result);ExactSize(S,0) finally S.Free end;
+      end;
       if WidthChunk>=0 then begin
         S:=R.Chunk(WidthChunk);
         try ReadRoadWidths(S,Result);ExactSize(S,0) finally S.Free end;
@@ -784,7 +842,7 @@ begin
   try
     Result := 'O3DTBIN1';
     for I := 0 to High(R.Entries) do
-      if KindIs(R.Entries[I], 'META') or KindIs(R.Entries[I], 'ROAD') or KindIs(R.Entries[I], 'RWID') then
+      if KindIs(R.Entries[I], 'META') or KindIs(R.Entries[I], 'ROAD') or KindIs(R.Entries[I], 'RWID') or KindIs(R.Entries[I],'TRAF') then
         Result := Result + ':' + IntToHex(R.Entries[I].CRC, 8) + ':' +
           IntToStr(R.Entries[I].RawSize);
   finally R.Free end;

@@ -11,7 +11,8 @@ uses Classes, SysUtils, fpjson;
 
 function OpenRiderCorrectiveData(const ModelPath: string;
   out Metadata: TJSONObject): TMemoryStream;
-{ Shared bounded GLB reader for authored per-vertex data blocks. }
+{ Shared bounded GLB reader for authored per-vertex data blocks. The returned
+  stream has an independent cursor, but its contents/Memory are read-only. }
 function OpenRiderEmbeddedData(const ModelPath, Key: string;
   out Metadata: TJSONObject): TMemoryStream;
 function ReadRiderExtra(const ModelPath, Key:string):TJSONObject;
@@ -20,28 +21,13 @@ procedure EmbedRiderCorrectiveData(Root: TJSONObject; var Bin: TBytes;
 
 implementation
 
-uses jsonparser, GltfCore;
+uses jsonparser, GltfCore, CharacterAssetLibrary;
 
 const AtlasKey = 'riderPoseAtlas';
 
 function ReadRiderExtra(const ModelPath,Key:string):TJSONObject;
-var F:TFileStream; H:array[0..4]of LongWord; S:RawByteString;
-  D:TJSONData; O:TJSONObject;
 begin
-  Result:=nil;D:=nil;
-  F:=TFileStream.Create(ModelPath,fmOpenRead or fmShareDenyNone);
-  try
-    if F.Size<SizeOf(H) then Exit;
-    F.ReadBuffer(H,SizeOf(H));
-    if (H[0]<>GLB_MAGIC) or (H[1]<>2) or (H[4]<>GLB_CHUNK_JSON) or
-      (H[3]>16*1024*1024) or (H[3]>F.Size-SizeOf(H)) then Exit;
-    SetLength(S,H[3]);if H[3]>0 then F.ReadBuffer(S[1],H[3]);
-    D:=GetJSON(S);
-    if D is TJSONObject then begin
-      O:=ObjOf(ObjOf(TJSONObject(D),'extras'),Key);
-      if O<>nil then Result:=TJSONObject(O.Clone);
-    end;
-  finally D.Free;F.Free end;
+  Result := CharacterExtra(ModelPath, Key);
 end;
 
 function ReadMetadata(const Path: string): TJSONObject;
@@ -79,75 +65,15 @@ end;
 
 function OpenRiderEmbeddedData(const ModelPath, Key: string;
   out Metadata: TJSONObject): TMemoryStream;
-var
-  F: TFileStream;
-  Header: array[0..2] of LongWord;
-  Chunk: array[0..1] of LongWord;
-  Json: RawByteString;
-  D: TJSONData;
-  Root, Atlas, View: TJSONObject;
-  BinOffset, BinLength, Offset, Size: Int64;
+var Legacy: TJSONObject;
 begin
-  Result := nil; Metadata := nil;
-  F := TFileStream.Create(ModelPath, fmOpenRead or fmShareDenyNone);
-  D := nil;
-  try
-    if F.Size < SizeOf(Header) then Exit;
-    F.ReadBuffer(Header, SizeOf(Header));
-    if (Header[0] <> GLB_MAGIC) or (Header[1] <> 2) or
-       (Header[2] <> F.Size) then Exit;
-    BinOffset := 0; BinLength := 0; Json := '';
-    while F.Position < F.Size do
-    begin
-      F.ReadBuffer(Chunk, SizeOf(Chunk));
-      if Int64(Chunk[0]) > F.Size - F.Position then
-        raise EReadError.Create('Invalid avatar GLB chunk');
-      case Chunk[1] of
-        GLB_CHUNK_JSON:
-          begin
-            SetLength(Json, Chunk[0]);
-            if Chunk[0] > 0 then F.ReadBuffer(Json[1], Chunk[0]);
-          end;
-        GLB_CHUNK_BIN:
-          begin
-            BinOffset := F.Position; BinLength := Chunk[0];
-            F.Seek(Chunk[0], soCurrent);
-          end;
-        else F.Seek(Chunk[0], soCurrent);
-      end;
-    end;
-    if Json = '' then Exit;
-    D := GetJSON(Json);
-    if not (D is TJSONObject) then Exit;
-    Root := TJSONObject(D);
-    Atlas := ObjOf(ObjOf(Root, 'extras'), Key);
-    if Atlas = nil then
-    begin
-      { Do not apply abandoned sidecars to an unrelated replacement avatar. }
-      if (Key = AtlasKey) and
-        (ObjOf(ObjOf(Root, 'extras'), 'poseCorrectives') <> nil) then
-        Result := OpenSidecar(ModelPath, Metadata);
-      Exit;
-    end;
-    View := ObjAt(ArrOf(Root, 'bufferViews'), IntOf(Atlas, 'bufferView', -1));
-    Offset := IntOf(View, 'byteOffset', 0);
-    Size := IntOf(View, 'byteLength', -1);
-    if (View = nil) or (IntOf(View, 'buffer', -1) <> 0) or
-       (Offset < 0) or (Size <= 0) or (Offset > BinLength) or
-       (Size > BinLength - Offset) or (BinOffset = 0) then
-      raise EReadError.Create('Invalid embedded avatar corrective buffer');
-    Metadata := TJSONObject(Atlas.Clone);
+  Result := CharacterDataReader(ModelPath, Key, Metadata);
+  if (Result = nil) and (Key = AtlasKey) then begin
+    { Old sidecars are valid only for a model that explicitly requests them. }
+    Legacy := CharacterExtra(ModelPath, 'poseCorrectives');
     try
-      Result := TMemoryStream.Create;
-      F.Position := BinOffset + Offset;
-      Result.CopyFrom(F, Size);
-      Result.Position := 0;
-    except
-      FreeAndNil(Result); FreeAndNil(Metadata);
-      raise;
-    end;
-  finally
-    D.Free; F.Free;
+      if Legacy <> nil then Result := OpenSidecar(ModelPath, Metadata);
+    finally Legacy.Free end;
   end;
 end;
 

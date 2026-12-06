@@ -65,6 +65,40 @@ begin
   if FExploreHint<>nil then FExploreHint.Exists:=FFreeExplore;
 end;
 
+procedure TViewPlay.PrepareVehicleTraffic(Dt:Single);
+var I,N:Integer;Positions,Directions:TVehicleFoci;
+begin
+  N:=0;SetLength(Positions,Max(1,Length(FLocalRiders)));SetLength(Directions,Length(Positions));
+  for I:=0 to High(FLocalRiders)do if(FLocalRiders[I]<>nil)and
+    (FLocalRiders[I].Agent<>nil)and not FLocalRiders[I].Ended then begin
+    Positions[N]:=FLocalRiders[I].Agent.State.WorldPosition;
+    Directions[N]:=FLocalRiders[I].Agent.State.ForwardDir;Inc(N);
+  end;
+  if(N=0)and(FActiveAvatarAgent<>nil)then begin
+    Positions[0]:=FActiveAvatarAgent.State.WorldPosition;
+    Directions[0]:=FActiveAvatarAgent.State.ForwardDir;N:=1;
+  end;
+  SetLength(Positions,N);SetLength(Directions,N);
+  FVehicleTraffic.BeforePhysics(Dt,Positions,RenderPOIActive,Directions);
+end;
+
+function TViewPlay.NearbyParkedVehicles(const Position:TVector3;Radius:Single):TTileVehicles;
+begin
+  Result:=nil;
+  if(FOsmStreaming<>nil)and(FOsmStreaming.Session<>nil)and(FOsmStreaming.Session.Map<>nil)then
+    Result:=FOsmStreaming.Session.Map.NearbyParkedVehicles(Position,Radius);
+end;
+
+function TViewPlay.VehicleGround(X,Z,ReferenceY:Single;out Y:Single):Boolean;
+begin
+  Result:=False;Y:=ReferenceY;
+  if FDreamWorld<>nil then Result:=FDreamWorld.GroundNearYAt(X,Z,ReferenceY,Y)
+  { Cars sample isolated moving points, not a dense patch. Keep numerical
+    traffic and visible suspension on the exact resident surface index;
+    hidden cars must not submit terrain compute/readback jobs every few metres. }
+  else if FOsmStreaming<>nil then Result:=FOsmStreaming.GroundNearYAtCpu(X,Z,ReferenceY,Y);
+end;
+
 function TViewPlay.NearbyPeopleRoads(const Position:TVector3;Radius:Single):TTravelRoads;
 var I,N,Count:Integer;Q:TVector3;T:Single;R:TTravelRoad;RoadPos:TPathPosition;
 begin

@@ -1,9 +1,14 @@
 unit VegetationRenderOptions;
 {$mode objfpc}{$H+}
 interface
+type
+  TVegetationShaderRequest = procedure(const Owner: String);
 { Internal, process-lifetime A/B controls. No user-facing quality setting:
   each option preserves the requested population, distances and materials. }
 var
+  { The game owns its loading/active boundary. The standalone tree editor
+    remains independent of CGE and may leave these callbacks unassigned. }
+  VegetationShaderCompileRequest, VegetationShaderLinkRequest: TVegetationShaderRequest;
   VegetationCheapRejects, VegetationDepthOrder, VegetationProfileCache: Boolean;
   VegetationAcceptedRoots, VegetationStableFarBuffers: Boolean;
   VegetationAtlasBudget, VegetationCardEnvelopes: Boolean;
@@ -13,8 +18,18 @@ var
   VegetationTreeSeasonBuilds,VegetationTreeSeasonHits:QWord;
   VegetationRootUploads,VegetationRootUploadBytes:QWord;
   VegetationArenaHits,VegetationAtlasUploadBytes,VegetationAtlasPublished:QWord;
+procedure BeforeVegetationShaderCompile(const Owner: String);
+procedure BeforeVegetationShaderLink(const Owner: String);
 implementation
 uses SysUtils;
+procedure BeforeVegetationShaderCompile(const Owner: String);
+begin
+  if Assigned(VegetationShaderCompileRequest) then VegetationShaderCompileRequest(Owner);
+end;
+procedure BeforeVegetationShaderLink(const Owner: String);
+begin
+  if Assigned(VegetationShaderLinkRequest) then VegetationShaderLinkRequest(Owner);
+end;
 function Enabled(const Name: string): Boolean;
 begin Result := GetEnvironmentVariable(Name) <> '0'; end;
 initialization

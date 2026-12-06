@@ -21,7 +21,7 @@ unit BikeGpuSkin;
 interface
 
 uses
-  RiderShaderSharing, Classes, SysUtils, Math,
+  RiderShaderSharing, CharacterStateExtension, Classes, SysUtils, Math,
   CastleUtils, CastleVectors, CastleScene, X3DNodes, X3DFields,
   TripoRig, RiderTripo, RiderHandGrip, RiderMotion, RiderPosePreparation;
 
@@ -54,7 +54,45 @@ const
   GPU_POSE_UPLOAD_COUNT = GPU_POSE_MATRIX_COUNT+2; { forearm roll/pivot packed in columns }
 
 type
-  TGpuRiderSkin = class
+  TGpuRiderProfileState=class
+  public
+    Rest:array of TMatrix4;
+    BindT:array of TVector3;
+    Legs:array[0..1]of TGpuShLeg;
+    Arms:array[0..1]of TGpuShArm;
+    Spine:array[0..RiderSpineChainCount-1]of TGpuShSpine;
+    Bind:array[0..GPU_SHJ_COUNT-1]of TTripoVec3;
+    LegHint,ArmHint,Lean,Flare:TTripoVec3;
+  end;
+  TGpuRiderSkinState=class
+  public
+    FShPts: array[0..GPU_SHJ_COUNT-1] of TVector3;
+    FShValid: Boolean;
+    FShRigPts: array[0..GPU_SHJ_COUNT-1] of TTripoVec3;
+    FShRS: array[0..RiderSpineChainCount-1] of TTripoVec4;
+    FShPS: array[0..RiderSpineChainCount-1] of TTripoVec3;
+    FShDelta: array[0..RiderSpineChainCount-1] of TTripoVec4;
+    FShClavicleDelta: array[0..1] of TTripoVec4;
+    FShContacts: array[0..3] of TVector3;
+    FShHandQ,FShGripTarget:array[0..1] of TTripoVec4;
+    FShHandTwist:array[0..1] of Single;
+    FShDirty: Boolean;
+    FShInPhase, FShInStanceZ, FShInPedalDir: Single;
+    FShInInvP: TMatrix4;
+    FShInOBB, FShInCrankR, FShInCrankL: TVector3;
+    FShInGripR, FShInGripL, FShInFreeR, FShInFreeL: TVector3;
+    FShInPose: TRiderPose;
+    FShInFootYaw: TTripoVec4;
+    LastValid,NativePose:Boolean;
+    LastScalars:array[0..GPU_SKIN_SCALAR_COUNT-1]of Single;
+    LastVecs:array[0..7]of TVector3;
+    LastInvP:TMatrix4;
+    PoseMatrices,FinalMatrices,JointDeltas:array of TMatrix4;
+    Quaternions:array of TVector4;
+    Angles:array of TVector3;
+  end;
+
+  TGpuRiderSkin = class(TCharacterStateExtension)
   private
     FRider: TTripoRiderScene;
     FEffect: TEffectNode;
@@ -70,7 +108,7 @@ type
     FUHandRest: TMFMatrix4f;
     FUHandForward: array[0..1] of TSFVec3f;
     FUsePosePalette,FPrepareGarment: Boolean;
-    FUsePreparedPose,FPreparedValid:Boolean;
+    FUsePreparedPose,FPreparedValid,FNativePose,FDeferredPublication:Boolean;
     FPreparedSourceRevision,FPreparedRevision,FPreparedFaceRevision,FPreparedBodyRevision:QWord;
     FJointRouting:array of Integer;
     FPreparedInputs:array of TRiderPoseJointInput;
@@ -79,6 +117,7 @@ type
     FAngleList:TVector3List;
     FUFinal:TMFMatrix4f;
     FUQuats:TMFVec4f;
+    FUAngles:TMFVec3f;
     FUPose: TMFMatrix4f;
     FPoseList: TMatrix4List;
     FHandJointIndices: array of Integer;
@@ -138,8 +177,18 @@ type
     procedure UploadPosePalette;
     function GarmentJointMatrix(Index:Integer):TMatrix4;
     procedure PreparePoseFrame(Sender:TObject);
+    procedure ComputePreparedPose;
+    procedure PrepareNativePose;
   public
-    constructor Create(ARider: TTripoRiderScene);
+    procedure SetNativePose(Value:Boolean);override;
+    procedure SetDeferredPublication(Value:Boolean);override;
+    procedure PrepareForPublication;override;
+    procedure PrepareProfile;override;
+    procedure CaptureProfile(var State:TObject);override;
+    procedure RestoreProfile(const State:TObject);override;
+    procedure CaptureState(var State:TObject);override;
+    procedure RestoreState(const State:TObject);override;
+    constructor Create(ARider: TTripoRiderScene; CommonContract:Boolean=False);
     { Сгенерировать GLSL из рига, создать эффект и навесить на шейпы скина. }
     function Build(ALog: TStrings): Boolean;
     { After ApplyLimbLengths / HeightK: upload new bind translations + rest
@@ -255,7 +304,7 @@ end;
 
 { ═══════════ TGpuRiderSkin ═══════════ }
 
-constructor TGpuRiderSkin.Create(ARider: TTripoRiderScene);
+constructor TGpuRiderSkin.Create(ARider: TTripoRiderScene; CommonContract:Boolean);
 begin
   inherited Create;
   FRider := ARider;
@@ -265,11 +314,13 @@ begin
   FRestCount := 0;
   FRestList := TMatrix4List.Create;
   FBindTList := TVector3List.Create;
-  FUsePosePalette := GetEnvironmentVariable('REZVIVO_RIDER_POSE_PALETTE') <> '0';
-  { Full preparation reduces vertex arithmetic, but the measured 1/4-rider
-    whole-frame cost is higher on the reference machine. Retain the verified
-    experiment explicitly; the normal path keeps the compact pose palette. }
-  FUsePreparedPose:=FUsePosePalette and(GetEnvironmentVariable('REZVIVO_RIDER_PREPARED_POSE')='1');
+  { A shared character has one final palette for cycling, walking and running.
+    The legacy procedural solver remains available for private scenes only:
+    keeping both solvers live exceeds vertex uniform limits on some drivers. }
+  FUsePosePalette := CommonContract or
+    (GetEnvironmentVariable('REZVIVO_RIDER_POSE_PALETTE') <> '0');
+  FUsePreparedPose:=CommonContract or (FUsePosePalette and
+    (GetEnvironmentVariable('REZVIVO_RIDER_PREPARED_POSE')='1'));
   FPoseList := TMatrix4List.Create;
   FFinalList:=TMatrix4List.Create;FJointDeltaList:=TMatrix4List.Create;FPreparedBindRot:=TMatrix4List.Create;
   FQuatList:=TVector4List.Create;FAngleList:=TVector3List.Create;
@@ -500,6 +551,35 @@ begin
   end;
 end;
 
+procedure TGpuRiderSkin.PrepareProfile;
+begin
+  if not RefreshBind then raise EInvalidOperation.Create('Unable to prepare character bind profile');
+  FShDirty:=True;FShValid:=False;
+end;
+procedure TGpuRiderSkin.CaptureProfile(var State:TObject);
+var S:TGpuRiderProfileState;I:Integer;
+begin
+  if State=nil then State:=TGpuRiderProfileState.Create;
+  S:=TGpuRiderProfileState(State);
+  SetLength(S.Rest,FRestList.Count);SetLength(S.BindT,FBindTList.Count);
+  for I:=0 to High(S.Rest)do S.Rest[I]:=FRestList[I];
+  for I:=0 to High(S.BindT)do S.BindT[I]:=FBindTList[I];
+  S.Legs:=FShLegs;S.Arms:=FShArms;S.Spine:=FShSpine;S.Bind:=FShBind;
+  S.LegHint:=FShLegHint;S.ArmHint:=FShArmHint;S.Lean:=FShLean;S.Flare:=FShFlare;
+end;
+procedure TGpuRiderSkin.RestoreProfile(const State:TObject);
+var S:TGpuRiderProfileState;I:Integer;
+begin
+  if not(State is TGpuRiderProfileState)then raise EArgumentException.Create('Invalid character bind profile');
+  S:=TGpuRiderProfileState(State);
+  FRestList.Count:=Length(S.Rest);FBindTList.Count:=Length(S.BindT);
+  for I:=0 to High(S.Rest)do FRestList[I]:=S.Rest[I];
+  for I:=0 to High(S.BindT)do FBindTList[I]:=S.BindT[I];
+  FShLegs:=S.Legs;FShArms:=S.Arms;FShSpine:=S.Spine;FShBind:=S.Bind;
+  FShLegHint:=S.LegHint;FShArmHint:=S.ArmHint;FShLean:=S.Lean;FShFlare:=S.Flare;
+  Inc(FPreparedSourceRevision);FPreparedValid:=False;FLastValid:=False;FShValid:=False;FShDirty:=True;
+end;
+
 function TGpuRiderSkin.RefreshBind: Boolean;
 begin
   Result := False;
@@ -597,7 +677,7 @@ var
       PK_ARML: Slot := 16;
       else Exit;
     end;
-    Result := 'mat3(gskDelta[' + IntToStr(Slot + PPart[A]) + '])';
+    Result := 'mat3(gskDeltaRead(' + IntToStr(Slot + PPart[A]) + '))';
   end;
 
   procedure EmitConst(const CName: string; const V: TTripoVec3);
@@ -886,6 +966,7 @@ begin
   if FUsePreparedPose then begin
     FUFinal:=TMFMatrix4f.Create(FEffect,True,'uGskSkin',[]);FUFinal.Items.Assign(FFinalList);FEffect.AddCustomField(FUFinal);
     FUQuats:=TMFVec4f.Create(FEffect,True,'uGskSkinQuat',[]);FUQuats.Items.Assign(FQuatList);FEffect.AddCustomField(FUQuats);
+    FUAngles:=TMFVec3f.Create(FEffect,True,'uGskAngles',[]);FUAngles.Items.Assign(FAngleList);FEffect.AddCustomField(FUAngles);
   end;
   { Uniform bounds preserve the solver iterations without driver unrolling. }
   Iterations := TMFInt32.Create(FEffect, True, 'uGskIterations', [4, 8, 4]);
@@ -991,6 +1072,7 @@ begin
     if FUsePreparedPose then begin
       SL.Add('uniform mat4 uGskSkin['+IntToStr(NJ)+'];');
       SL.Add('uniform vec4 uGskSkinQuat['+IntToStr(NJ)+'];');
+      SL.Add('uniform vec3 uGskAngles['+IntToStr(NJ)+'];');
     end;
     SL.Add('uniform vec3 uBindT[' + IntToStr(NJ) + '];');
     SL.Add('#define uGripQ0 vec4(uScalars[45],uScalars[46],uScalars[47],uScalars[48])');
@@ -1094,7 +1176,13 @@ begin
     SL.Add('}');
     SL.Add('');
 
-    { ── bind-константы ── }
+    { The shared actor consumes the live final palette, never the per-vertex
+      IK solver. Do not even generate that solver's fitted bind literals:
+      ShareRiderEffect hashes the source before GLSL dead-code elimination.
+      Otherwise each shoulder slope creates a new executable family despite
+      having exactly the same parameter layout and rendering algorithm. }
+    if not FUsePreparedPose then begin
+    { ── bind-константы legacy-решателя ── }
     if LegOk[0] then
     begin
       Contact := FRider.GpuContactLocal(0);
@@ -1113,6 +1201,7 @@ begin
     EmitConst('gskLEAN', V3(HintV.X, HintV.Y, HintV.Z));
     HintV := FRider.FlareAxis;
     EmitConst('gskFLARE', V3(HintV.X, HintV.Y, HintV.Z));
+    end;
     { Rest stretch = BindWorld × fileIBM. Live uniform: HeightK updates
       uGskRest without recompiling this giant if-chain (that froze the UI). }
     SL.Add('mat4 gskRest(int j) {');
@@ -1120,6 +1209,7 @@ begin
     SL.Add('  return uGskRest[j];');
     SL.Add('}');
 
+    if not FUsePreparedPose then begin
     { позвоночник: ротации const; позиции/оффсеты с uBindT }
     for I := 0 to RiderSpineChainCount-1 do
       if FSpineEx[I] then
@@ -1160,12 +1250,12 @@ begin
           EmitConst(S + 'CO', BindLocalTrans(ArmIdx[Side,0]));
         SL.Add('#define ' + S + 'AO gskQRot(gskQConj(' + S + 'CR), uBindT[' +
           IntToStr(ArmIdx[Side,1]) + ']-uBindT[' + IntToStr(ArmIdx[Side,0]) + '])');
-        RiderHandAxes(Rig,Side,FShArms[Side].HandForward,FShArms[Side].HandPalm);
         Contact := FRider.GpuContactLocal(2 + Side);
         EmitLimbConsts(S + 'A_', ArmIdx[Side,1], ArmIdx[Side,2], ArmIdx[Side,3], Contact);
       end;
     SL.Add('');
 
+    end;
     { ── этап 5: те же bind-константы — в поля для аналитической тени ── }
     for Side := 0 to 1 do
       if LegOk[Side] then
@@ -1225,6 +1315,7 @@ begin
           MR := BindRot(ArmIdx[Side,2]);
           AXE := V3Norm(LocalOff(ArmIdx[Side,2], ArmIdx[Side,3]));
           ER := BindRot(ArmIdx[Side,3]);
+          RiderHandAxes(Rig,Side,FShArms[Side].HandForward,FShArms[Side].HandPalm);
           Contact := FRider.GpuContactLocal(2 + Side);
           CT := V3(Contact.X, Contact.Y, Contact.Z);
           L1 := BoneLen(ArmIdx[Side,1], ArmIdx[Side,2]);
@@ -1251,6 +1342,7 @@ begin
       end;
     end;
 
+    if not FUsePreparedPose then begin
     { ── позвоночник: FK-цепочка с кватернионами из uSpineQ* ── }
     SL.Add(Format('vec4 gskSpineR[%d]; vec3 gskSpineP[%d];',
       [RiderSpineChainCount,RiderSpineChainCount]));
@@ -1325,13 +1417,15 @@ begin
     if LegOk[1] then EmitLegSolve('gskLegD_L', 'gskLGL_', 'uCrankL', -1);
     if ArmOk[0] then EmitArmSolve('gskArmD_R', 'gskAC0_A_', 'gskArmBase0', 'uGripR', 'uPronR', +1);
     if ArmOk[1] then EmitArmSolve('gskArmD_L', 'gskAC1_A_', 'gskArmBase1', 'uGripL', 'uPronL', -1);
+    end;
 
     { ── getD: отображение индекса сустава в дельта-матрицу ── }
     SL.Add('#if GSK_POSE_PALETTE');
     SL.Add('uniform mat4 uGskPose['+IntToStr(GPU_POSE_UPLOAD_COUNT)+'];');
-    SL.Add('#define gskDelta uGskPose');
+    SL.Add('mat4 gskDeltaRead(int i) { return uGskPose[i]; }');
     SL.Add('#else');
     SL.Add('mat4 gskDelta['+IntToStr(GPU_POSE_MATRIX_COUNT)+'];');
+    SL.Add('mat4 gskDeltaRead(int i) { return gskDelta[i]; }');
     { Keep the dynamically indexed matrix bank small. A quaternion and pivot
       are enough; construct a twist matrix only for a vertex using a helper. }
     SL.Add('vec4 gskForeRoll[2];');
@@ -1346,7 +1440,7 @@ begin
     SL.Add('  vec4 q=gskForeRoll[side]; vec3 p=gskForePivot[side];');
     SL.Add('#endif');
     SL.Add('  if(part==4) q=normalize(vec4(q.xyz,q.w+1.0));');
-    SL.Add('  return gskDMat(q,p,vec4(0.0,0.0,0.0,1.0),p)*gskDelta[side==0?14:18];');
+    SL.Add('  return gskDMat(q,p,vec4(0.0,0.0,0.0,1.0),p)*gskDeltaRead(side==0?14:18);');
     SL.Add('}');
     if FRider.Face<>nil then SL.Add(FRider.Face.ShaderSource)
     else SL.Add('mat4 riderFaceDelta(int j){return mat4(1.0);}');
@@ -1365,7 +1459,7 @@ begin
       rotation and its origin-relative translation moves fingers away from the
       wrist. The release is deliberately small (at most 18 percent). }
     SL.Add('  if (kind >= 4 && part == 3) { float grip=uScalars[33 + kind - 4]; hand=mat4(1.0)*(1.0-grip)+uGskHandRest[handSlot]*grip; }');
-    SL.Add('  return gskDelta[slot + part] * hand * gskRest(j) * riderFaceDelta(j);');
+    SL.Add('  return gskDeltaRead(slot + part) * hand * gskRest(j) * riderFaceDelta(j);');
     if FUsePreparedPose then SL.Add('#endif');
     SL.Add('}');
 
@@ -1382,6 +1476,9 @@ begin
       SL.Add('  return atan(d[1][2], d[2][2]);');
       SL.Add('}');
       SL.Add('float riderPsdComponent(int j,int axis) {');
+      if FUsePreparedPose then
+        SL.Add('  return uGskAngles[j][axis];')
+      else
       for I := 0 to NJ - 1 do
         if FRider.Correctives.NeededJoints[I] then
         begin
@@ -1541,7 +1638,7 @@ begin
   FPrepareGarment:=(FRider.Garment<>nil)and(FRider.Correctives<>nil)and(FRider.Correctives.Body<>nil);
   FLastValid := False;   { первый SendFrame после Build обязан послать все uniform'ы }
   UploadBindUniforms;    { fill uGskRest / uBindT now that Scene is set }
-  if FUsePreparedPose then FRider.PrepareGpuPose:=@PreparePoseFrame;
+  FRider.PrepareGpuPose:=@PreparePoseFrame;
   if FRider.Lod<>nil then begin FRider.Lod.BuildBatches;FRider.Lod.SetBatchActive(True)end;
   Result := True;
   if BikeDumpShaders then
@@ -1623,7 +1720,10 @@ begin
   UpdateShadowLimbs;
   FShDirty := False; { contacts, helmet and AO reuse this frame's pose }
   if FUsePosePalette then FUPose.Send(FPoseList);
-  if FPrepareGarment and not FUsePreparedPose then
+  { Fabric integrates the strain of this frame before UpdateAppearance.
+    The compact garment query uses only its support joints; defer the full
+    render palette until face and cloth inputs have also been updated. }
+  if FPrepareGarment and (not FUsePreparedPose or FDeferredPublication) then
     FRider.Correctives.Body.PrepareGarment(@GarmentJointMatrix);
 end;
 
@@ -1636,10 +1736,22 @@ begin
   RiderPoseJoint(Input,FPoseList,Vector2(FUScalars.Items[33],FUScalars.Items[34]),Result,Delta);
 end;
 
+procedure TGpuRiderSkin.SetDeferredPublication(Value:Boolean);
+begin FDeferredPublication:=Value end;
+
+procedure TGpuRiderSkin.PrepareForPublication;
+begin ComputePreparedPose end;
+
 procedure TGpuRiderSkin.PreparePoseFrame(Sender:TObject);
+begin
+  if not FDeferredPublication then ComputePreparedPose;
+end;
+
+procedure TGpuRiderSkin.ComputePreparedPose;
 var I,Code,HandSlot:Integer;M,Previous:TMatrix4;Grip:TVector2;
   FaceRevision,BodyRevision:QWord;Changed:Boolean;
 begin
+  if FNativePose then begin PrepareNativePose;Exit end;
   if not FUsePreparedPose or not FReady or not Active or not FLastValid then Exit;
   FaceRevision:=0;BodyRevision:=0;
   if FRider.Face<>nil then FaceRevision:=FRider.Face.Revision;
@@ -1647,6 +1759,7 @@ begin
     BodyRevision:=FRider.Correctives.Body.PrepareRevision;
   if FPreparedValid and(FPreparedRevision=FPreparedSourceRevision)and
     (FPreparedFaceRevision=FaceRevision)and(FPreparedBodyRevision=BodyRevision)then Exit;
+  CountRiderWork(rwPreparedPose);
   { Snapshot numeric inputs before computation. No worker can observe changing
     rig nodes or X3D fields; the pure kernel only sees these owned values. }
   if Length(FPreparedInputs)<>FRestCount then SetLength(FPreparedInputs,FRestCount);
@@ -1660,6 +1773,10 @@ begin
   end;
   Grip:=Vector2(FUScalars.Items[33],FUScalars.Items[34]);
   RiderPoseJoints(FPreparedInputs,FPoseList,Grip,FFinalList,FJointDeltaList,FQuatList,FAngleList);
+  { Unsupported CPU expressions deliberately retain the GLSL evaluator.
+    That fallback needs current local angles too, not the cycling solver's
+    last input bank when this actor is walking or running. }
+  FUAngles.Send(FAngleList);
   if FRider.Correctives<>nil then begin
     FRider.Correctives.PreparePose(FAngleList);
     if FRider.Correctives.Body<>nil then FRider.Correctives.Body.PreparePose(FFinalList);
@@ -1673,6 +1790,47 @@ begin
   if Changed then begin FUFinal.Send(FFinalList);FUQuats.Send(FQuatList)end;
   FPreparedRevision:=FPreparedSourceRevision;FPreparedFaceRevision:=FaceRevision;
   FPreparedBodyRevision:=BodyRevision;FPreparedValid:=True;
+end;
+
+procedure TGpuRiderSkin.SetNativePose(Value:Boolean);
+begin
+  if not FReady then Exit;
+  if Value and not FUsePreparedPose then
+    raise EInvalidOperation.Create('Native character pose requires the common palette');
+  if FNativePose<>Value then begin
+    FNativePose:=Value;
+    FLastValid:=False;FPreparedValid:=False;
+  end;
+  { The common deformation program remains enabled for every activity.
+    Only facial-node evaluation differs; each actor captures this flag. }
+  if FRider.Face<>nil then FRider.Face.Gpu:=not Value;
+end;
+
+procedure TGpuRiderSkin.PrepareNativePose;
+var J:Integer;D:TTripoMat4;Skin:TSkinNode;
+begin
+  if not FReady or not Active then Exit;
+  CountRiderWork(rwNativePalette);
+  for J:=0 to FRider.Rig.JointCount-1 do begin
+    D:=FRider.Rig.Delta[J];
+    FAngleList[J]:=Vector3(ArcTan2(D[6],D[10]),
+      ArcTan2(-D[2],Sqrt(Sqr(D[0])+Sqr(D[1]))),ArcTan2(D[1],D[0]));
+  end;
+  FUAngles.Send(FAngleList);
+  { Includes facial joints after UpdateAppearance. Use the same CGE palette
+    as the native oracle, including its fitted bind and mesh-space basis. }
+  FRider.EnsureNativeSkinReady;Skin:=FRider.SkinNode;
+  if (Skin=nil) or (Skin.InternalJointMatrix.Count<>FFinalList.Count) then
+    raise EInvalidOperation.Create('Character native palette layout changed');
+  for J:=0 to FFinalList.Count-1 do begin
+    FFinalList[J]:=Skin.InternalJointMatrix[J];
+    FQuatList[J]:=RiderPoseQuaternion(FFinalList[J]);
+  end;
+  if FRider.Correctives<>nil then begin
+    FRider.Correctives.PreparePose(FAngleList);
+    if FRider.Correctives.Body<>nil then FRider.Correctives.Body.PreparePose(FFinalList);
+  end;
+  FUFinal.Send(FFinalList);FUQuats.Send(FQuatList);
 end;
 
 procedure TGpuRiderSkin.UpdateShadowLimbs;
@@ -2124,9 +2282,120 @@ begin
   FShInFootYaw := FootYaw;
   FShDirty := True;
   if (FUsePosePalette or FPrepareGarment) and (ChS or ChM or ChV) then UploadPosePalette;
-  { A model can be drawn directly after its very first SendFrame (resource
-    preparation/editor). Subsequent frames publish once after appearance. }
-  if FUsePreparedPose and not FPreparedValid then PreparePoseFrame(Self);
+  { Private scenes may be rendered directly after their first SendFrame.
+    Shared actors always finalize once at their publication boundary, including
+    frames whose distant appearance update is intentionally skipped. }
+  if FUsePreparedPose and not FPreparedValid and not FDeferredPublication then
+    PreparePoseFrame(Self);
 end;
 
+procedure TGpuRiderSkin.CaptureState(var State:TObject);
+var S:TGpuRiderSkinState;I:Integer;
+begin
+  if State=nil then State:=TGpuRiderSkinState.Create;
+  if not(State is TGpuRiderSkinState)then raise EArgumentException.Create('Invalid GPU pose state');
+  S:=TGpuRiderSkinState(State);
+  S.FShPts:=FShPts;
+  S.FShValid:=FShValid;
+  S.FShRigPts:=FShRigPts;
+  S.FShRS:=FShRS;
+  S.FShPS:=FShPS;
+  S.FShDelta:=FShDelta;
+  S.FShClavicleDelta:=FShClavicleDelta;
+  S.FShContacts:=FShContacts;
+  S.FShHandQ:=FShHandQ;
+  S.FShGripTarget:=FShGripTarget;
+  S.FShHandTwist:=FShHandTwist;
+  S.FShDirty:=FShDirty;
+  S.FShInPhase:=FShInPhase;
+  S.FShInStanceZ:=FShInStanceZ;
+  S.FShInPedalDir:=FShInPedalDir;
+  S.FShInInvP:=FShInInvP;
+  S.FShInOBB:=FShInOBB;
+  S.FShInCrankR:=FShInCrankR;
+  S.FShInCrankL:=FShInCrankL;
+  S.FShInGripR:=FShInGripR;
+  S.FShInGripL:=FShInGripL;
+  S.FShInFreeR:=FShInFreeR;
+  S.FShInFreeL:=FShInFreeL;
+  S.FShInPose:=FShInPose;
+  S.FShInFootYaw:=FShInFootYaw;
+  S.LastValid:=FLastValid;S.NativePose:=FNativePose;
+  S.LastScalars:=FLastScalars;S.LastVecs:=FLastVecs;S.LastInvP:=FLastInvP;
+  if FPoseList<>nil then begin
+    SetLength(S.PoseMatrices,FPoseList.Count);
+    for I:=0 to High(S.PoseMatrices)do S.PoseMatrices[I]:=FPoseList[I];
+  end else S.PoseMatrices:=nil;
+  if FFinalList<>nil then begin
+    SetLength(S.FinalMatrices,FFinalList.Count);
+    for I:=0 to High(S.FinalMatrices)do S.FinalMatrices[I]:=FFinalList[I];
+  end else S.FinalMatrices:=nil;
+  if FJointDeltaList<>nil then begin
+    SetLength(S.JointDeltas,FJointDeltaList.Count);
+    for I:=0 to High(S.JointDeltas)do S.JointDeltas[I]:=FJointDeltaList[I];
+  end else S.JointDeltas:=nil;
+  if FQuatList<>nil then begin
+    SetLength(S.Quaternions,FQuatList.Count);
+    for I:=0 to High(S.Quaternions)do S.Quaternions[I]:=FQuatList[I];
+  end else S.Quaternions:=nil;
+  if FAngleList<>nil then begin
+    SetLength(S.Angles,FAngleList.Count);
+    for I:=0 to High(S.Angles)do S.Angles[I]:=FAngleList[I];
+  end else S.Angles:=nil;
+end;
+
+procedure TGpuRiderSkin.RestoreState(const State:TObject);
+var S:TGpuRiderSkinState;I:Integer;
+begin
+  if not(State is TGpuRiderSkinState)then raise EArgumentException.Create('Invalid GPU pose state');
+  S:=TGpuRiderSkinState(State);
+  FShPts:=S.FShPts;
+  FShValid:=S.FShValid;
+  FShRigPts:=S.FShRigPts;
+  FShRS:=S.FShRS;
+  FShPS:=S.FShPS;
+  FShDelta:=S.FShDelta;
+  FShClavicleDelta:=S.FShClavicleDelta;
+  FShContacts:=S.FShContacts;
+  FShHandQ:=S.FShHandQ;
+  FShGripTarget:=S.FShGripTarget;
+  FShHandTwist:=S.FShHandTwist;
+  FShDirty:=S.FShDirty;
+  FShInPhase:=S.FShInPhase;
+  FShInStanceZ:=S.FShInStanceZ;
+  FShInPedalDir:=S.FShInPedalDir;
+  FShInInvP:=S.FShInInvP;
+  FShInOBB:=S.FShInOBB;
+  FShInCrankR:=S.FShInCrankR;
+  FShInCrankL:=S.FShInCrankL;
+  FShInGripR:=S.FShInGripR;
+  FShInGripL:=S.FShInGripL;
+  FShInFreeR:=S.FShInFreeR;
+  FShInFreeL:=S.FShInFreeL;
+  FShInPose:=S.FShInPose;
+  FShInFootYaw:=S.FShInFootYaw;
+  FLastValid:=S.LastValid;FNativePose:=S.NativePose;
+  FPreparedValid:=False;
+  FLastScalars:=S.LastScalars;FLastVecs:=S.LastVecs;FLastInvP:=S.LastInvP;
+  if FPoseList<>nil then begin
+    FPoseList.Count:=Length(S.PoseMatrices);
+    for I:=0 to High(S.PoseMatrices)do FPoseList[I]:=S.PoseMatrices[I];
+  end;
+  if FFinalList<>nil then begin
+    FFinalList.Count:=Length(S.FinalMatrices);
+    for I:=0 to High(S.FinalMatrices)do FFinalList[I]:=S.FinalMatrices[I];
+  end;
+  if FJointDeltaList<>nil then begin
+    FJointDeltaList.Count:=Length(S.JointDeltas);
+    for I:=0 to High(S.JointDeltas)do FJointDeltaList[I]:=S.JointDeltas[I];
+  end;
+  if FQuatList<>nil then begin
+    FQuatList.Count:=Length(S.Quaternions);
+    for I:=0 to High(S.Quaternions)do FQuatList[I]:=S.Quaternions[I];
+  end;
+  if FAngleList<>nil then begin
+    FAngleList.Count:=Length(S.Angles);
+    for I:=0 to High(S.Angles)do FAngleList[I]:=S.Angles[I];
+  end;
+end;
 end.

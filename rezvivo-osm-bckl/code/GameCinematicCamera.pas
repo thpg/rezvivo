@@ -39,7 +39,8 @@ interface
 uses
   Classes, SysUtils, Math,
   CastleVectors, CastleTransform, CastleViewport, CastleCameras, CastleLog,
-  GamePath, DebugLog, Osm3dRoadPuddles, GameCameraEncounters;
+  GamePath, DebugLog, Osm3dRoadPuddles, GameCameraEncounters, GameCameraTracking,
+  Osm3dCameraPrefetch;
 
 type
   TCameraMode = (cmMoto, cmHelicopter, cmRoadside, cmReverse, cmLowTrack,
@@ -57,6 +58,7 @@ type
   TCameraGroundQuery = function(WorldX, WorldZ, ReferenceY: Single;
     out AY: Single): Boolean of object;
   TCameraClearPathQuery = function(const AFrom, ATo:TVector3):Boolean of object;
+  TCameraWarmupReady = function(const Request:TCameraPrefetchRequest):Boolean of object;
 
   TCameraGroundSample = record
     Valid: Boolean;
@@ -85,7 +87,17 @@ type
     GroupYaw,GroupPitch,GroupPull:Single;
   end;
 
+  TCameraRetargetFallback = record
+    Valid:Boolean;
+    Target:TCastleTransform;
+    Path:TGamePath;
+    Tracking:TCameraTrackingState;
+    Shot:TCameraShotState;
+    Speed,Pitch,Radius:Single;
+  end;
+
   TCameraReplayState = record
+    Tracking:TCameraTrackingState;
     ShotSerial: Cardinal;
     Shot: TCameraShotState;
     PendingShot: TCameraShotState;
@@ -116,11 +128,19 @@ type
     ShotAge:Single;
     HelicopterCooldown:Single;
     LastInteraction:QWord;
+    PlannedShot:TCameraShotState;
+    Planned,PlanExternal:Boolean;
+    PlanTarget:TCastleTransform;
+    PlanPath:TGamePath;
+    PlanRemaining,PlanDuration,PlanSpeed,PlanPitch,PlanRadius,PendingDuration:Single;
+    ForecastSerial:QWord;
+    RetargetFallback:TCameraRetargetFallback;
   end;
 
   {$M+}
   TCinematicCamera = class
   private
+    FTracking:TCameraTrackingState;
     FViewport: TCastleViewport;
     FTarget: TCastleTransform;
     FPath: TGamePath;
@@ -130,8 +150,26 @@ type
     FShotSerial: Cardinal;
     FPending, FPreparingShot, FProbeReady: Boolean;
     FRetargetCutPending:Boolean;
+    FRetargetFallback:TCameraRetargetFallback;
     FGroupRadius:Single;
     FPendingAge: Single;
+    FPlannedShot:TCameraShotState;
+    FPlanned,FPlanExternal:Boolean;
+    FPlanTarget:TCastleTransform;
+    FPlanPath:TGamePath;
+    FPlanRemaining,FPlanDuration,FPlanSpeed,FPlanPitch,FPlanRadius,FPendingDuration:Single;
+    FForecastSerial:QWord;
+    FForecastClock:Single;
+    FForecast:TCameraPrefetchRequest;
+    FNumericForecast:TCameraPrefetchRequest;
+    FForecastCamera:TCinematicCamera;
+    FForecastTarget:TCastleTransform;
+    FForecastOnly:Boolean;
+    FCourseReady,FUseForecastPath:Boolean;
+    FCourseTarget:TCastleTransform;
+    FCoursePath:TGamePath;
+    FCoursePosition,FCourseDirection:TVector3;
+    FWarmupReady:TCameraWarmupReady;
     FLastTargetPosition: TVector3;
     FHaveTargetPosition, FTraceCamera: Boolean;
     FHeightReady: Boolean;
@@ -144,6 +182,7 @@ type
     FShotAge:Single;
     FRiderShotsEnabled:Boolean;
     FSmallScreen:Boolean;
+    FForwardHudBottom:Single;
     FHelicopterCooldown:Single;
     FClearPathQuery:TCameraClearPathQuery;
     FRiders:array[0..31]of TCameraRider;
@@ -173,9 +212,22 @@ type
     FLastLoggedLookYaw: Single;
     FLastLoggedMode: TCameraMode;
 
+    function TrackingPosition:TVector3;
+    function TrackingDirection:TVector3;
     procedure ResetTracking;
     procedure SetEnabled(const Value: Boolean);
+    procedure SetAutoSwitch(const Value:Boolean);
+    procedure SetExternalDirector(const Value:Boolean);
+    function BuildShot(M:TCameraMode):TCameraShotState;
+    procedure ConfigureForecast(ATarget:TCastleTransform;APath:TGamePath;
+      Seconds,Speed,Pitch,Radius:Single;const Shot:TCameraShotState);
+    procedure UpdateForecast(const Dt:Single);
+    function CheckForecastCourse(ATarget:TCastleTransform;APath:TGamePath):Boolean;
     procedure TryPendingShot;
+    function TryReturnToFollow:Boolean;
+    function CaptureRetargetFallback:TCameraRetargetFallback;
+    procedure RestoreRetargetFallback;
+    procedure UpdateRetargetView(const Dt:Single);
     function GetMode: TCameraMode;
     function GetPendingMode: Integer;
     procedure SetGroundQuery(const Value: TCameraGroundQuery);
@@ -236,6 +288,16 @@ type
     property ShotSerial: Cardinal read FShotSerial;
   public
     constructor Create;
+    destructor Destroy;override;
+    { Selecting a destination never moves the visible camera. The same shot
+      (including its random anchors) is later committed, not picked again. }
+    procedure PlanShot(M:TCameraMode;Seconds:Single;ATarget:TCastleTransform;
+      APath:TGamePath;Speed,Pitch,Radius:Single;External:Boolean=True);
+    function CommitPlannedShot:Boolean;
+    procedure CancelPlannedShot;
+    function Forecast(out Request:TCameraPrefetchRequest):Boolean;
+    property HasPlannedShot:Boolean read FPlanned;
+    property WarmupReady:TCameraWarmupReady read FWarmupReady write FWarmupReady;
     procedure Setup(AViewport: TCastleViewport; ATarget: TCastleTransform; APath: TGamePath);
     { New ride: discard the previous shot and place the camera immediately,
       without advancing simulation time (also works while paused). }
@@ -263,6 +325,12 @@ type
       sanity cap, temporal hold over transient query failures. }
     procedure ClampCameraAboveGround(var P: TVector3);
 
+    { Rear view composition shared by the route camera and free cycling.
+      Hud bottom is measured from the top of the viewport, not a UI offset. }
+    procedure FrameFollowView(var P,D:TVector3;
+      const TargetPosition,TargetDirection:TVector3;
+      RoadPitchDeg:Single; FramingRadius:Single=0);
+
     { Assign @FOsmStreaming.GroundNearYAt here for streaming OSM maps. Safe to
       assign even before the map activates: that method self-guards on its
       Active flag and returns False until ready. Keep the recent ground
@@ -271,8 +339,8 @@ type
     property ClearPathQuery:TCameraClearPathQuery read FClearPathQuery write FClearPathQuery;
   published
     property Enabled: Boolean read FEnabled write SetEnabled;
-    property AutoSwitch: Boolean read FAutoSwitch write FAutoSwitch;
-    property ExternalSubjectDirector:Boolean read FExternalSubjectDirector write FExternalSubjectDirector;
+    property AutoSwitch: Boolean read FAutoSwitch write SetAutoSwitch;
+    property ExternalSubjectDirector:Boolean read FExternalSubjectDirector write SetExternalDirector;
     { Запись идёт через ForceMode — тот же путь, что и ручное
       переключение, со сбросом таймера режима. }
     property Mode: TCameraMode read GetMode write ForceMode;
@@ -289,6 +357,7 @@ type
     { Current display size, not a graphics preset or an Android-only flag.
       Manual ForceMode remains available even while automatic flight is rare. }
     property SmallScreen:Boolean read FSmallScreen write FSmallScreen;
+    property ForwardHudBottom:Single read FForwardHudBottom write FForwardHudBottom;
     property EncounterKind:TCameraEncounterKind read GetEncounterKind;
     property EncounterRider:Int64 read GetEncounterRider;
   end;
@@ -296,7 +365,7 @@ type
 
 implementation
 
-uses CastleProjection, GameCameraRiderClearance;
+uses CastleProjection, GameCameraRiderClearance, GameFollowFraming;
 
 const
   { Moto — the main REAR VIEW: close behind and low, the whole rider+bike
@@ -379,6 +448,7 @@ const
 
 function TCinematicCamera.CaptureReplay: TCameraReplayState;
 begin
+  Result.Tracking:=FTracking;
   Result.ShotSerial:=FShotSerial;
   Result.Shot:=FShot;
   Result.PendingShot:=FPendingShot;
@@ -407,10 +477,17 @@ begin
   Result.Encounters:=FEncounters;Result.ShotAge:=FShotAge;
   Result.HelicopterCooldown:=FHelicopterCooldown;
   Result.LastInteraction:=FLastInteraction;
+  Result.PlannedShot:=FPlannedShot;Result.Planned:=FPlanned;
+  Result.PlanExternal:=FPlanExternal;Result.PlanTarget:=FPlanTarget;Result.PlanPath:=FPlanPath;
+  Result.PlanRemaining:=FPlanRemaining;Result.PlanDuration:=FPlanDuration;
+  Result.PlanSpeed:=FPlanSpeed;Result.PlanPitch:=FPlanPitch;Result.PlanRadius:=FPlanRadius;
+  Result.PendingDuration:=FPendingDuration;Result.ForecastSerial:=FForecastSerial;
+  Result.RetargetFallback:=FRetargetFallback;
 end;
 
 procedure TCinematicCamera.RestoreReplay(const Saved: TCameraReplayState);
 begin
+  FTracking:=Saved.Tracking;
   FShotSerial:=Saved.ShotSerial;
   FShot:=Saved.Shot;
   FPendingShot:=Saved.PendingShot;
@@ -439,6 +516,16 @@ begin
   FEncounters:=Saved.Encounters;FShotAge:=Saved.ShotAge;
   FHelicopterCooldown:=Saved.HelicopterCooldown;
   FLastInteraction:=Saved.LastInteraction;
+  FPlannedShot:=Saved.PlannedShot;FPlanned:=Saved.Planned;
+  FPlanExternal:=Saved.PlanExternal;FPlanTarget:=Saved.PlanTarget;FPlanPath:=Saved.PlanPath;
+  FPlanRemaining:=Saved.PlanRemaining;FPlanDuration:=Saved.PlanDuration;
+  FPlanSpeed:=Saved.PlanSpeed;FPlanPitch:=Saved.PlanPitch;FPlanRadius:=Saved.PlanRadius;
+  FPendingDuration:=Saved.PendingDuration;FForecastSerial:=Saved.ForecastSerial;
+  FRetargetFallback:=Saved.RetargetFallback;
+  FForecastClock:=0;FForecast:=Default(TCameraPrefetchRequest);
+  FNumericForecast:=Default(TCameraPrefetchRequest);
+  FCourseReady:=False;FCourseTarget:=nil;FCoursePath:=nil;
+  if(FViewport<>nil)and(FViewport.Camera<>nil)then ClearCameraPrefetch(PtrUInt(FViewport.Camera));
   if (FViewport<>nil) and (FViewport.Camera<>nil) then FViewport.Camera.SetView(FCamPos,FCamDir,FCamUp);
 end;
 
@@ -476,6 +563,234 @@ begin
   FLastLoggedLookYaw := 0;
   FLastLoggedMode := cmMoto;
   FTraceCamera := GetEnvironmentVariable('REZVIVO_CAMERA_TRACE') = '1';
+end;
+
+destructor TCinematicCamera.Destroy;
+begin
+  if FForecast.Owner<>0 then ClearCameraPrefetch(FForecast.Owner);
+  FForecastCamera.Free;FForecastTarget.Free;
+  inherited;
+end;
+
+procedure TCinematicCamera.CancelPlannedShot;
+begin
+  FPlanned:=False;FPlanTarget:=nil;FPlanPath:=nil;FForecastClock:=0;
+  FForecast:=Default(TCameraPrefetchRequest);
+  FNumericForecast:=Default(TCameraPrefetchRequest);
+  FCourseReady:=False;FCourseTarget:=nil;FCoursePath:=nil;
+  Inc(FForecastSerial);
+  if(FViewport<>nil)and(FViewport.Camera<>nil)then ClearCameraPrefetch(PtrUInt(FViewport.Camera),True);
+end;
+
+procedure TCinematicCamera.SetAutoSwitch(const Value:Boolean);
+begin
+  if FAutoSwitch=Value then Exit;
+  FAutoSwitch:=Value;CancelPlannedShot;
+end;
+
+procedure TCinematicCamera.SetExternalDirector(const Value:Boolean);
+begin
+  if FExternalSubjectDirector=Value then Exit;
+  FExternalSubjectDirector:=Value;CancelPlannedShot;
+end;
+
+procedure TCinematicCamera.ConfigureForecast(ATarget:TCastleTransform;APath:TGamePath;
+  Seconds,Speed,Pitch,Radius:Single;const Shot:TCameraShotState);
+var P,D,Origin,Offset:TVector3;Cursor:TPathPosition;I:Integer;C:TCinematicCamera;
+begin
+  if FForecastCamera=nil then begin
+    FForecastCamera:=TCinematicCamera.Create;
+    FForecastTarget:=TCastleTransform.Create(nil);
+  end;
+  C:=FForecastCamera;P:=ATarget.Translation;D:=ATarget.Direction;
+  if ATarget=FTarget then begin P:=TrackingPosition;D:=TrackingDirection end;
+  Origin:=P;Cursor:=Default(TPathPosition);
+  if FCourseReady and(FCourseTarget=ATarget)and(FCoursePath=APath)and not FUseForecastPath then APath:=nil;
+  if(APath<>nil)and(APath.PointCount>=2)then begin
+    Cursor:=APath.ProjectFollow(P,APath.Position,8);
+    Offset:=P-APath.GetSplinePosition(Cursor);
+    { Ordinary body sway must not bend the forecast. A deliberate turn off
+      the route must: then extrapolate the filtered heading instead. }
+    if(Offset.Length>8)or(TVector3.DotProduct(D,APath.FollowDirectionXZ(Cursor))<0.78)then
+      APath:=nil;
+  end;
+  if(APath<>nil)and(APath.PointCount>=2)then begin
+    { Preserve the lane and actual height offset, not pedal/body wobble. }
+    APath.AdvanceFollow(Cursor,Max(0,Speed)*Seconds);
+    P:=APath.GetSplinePosition(Cursor)+Offset;D:=APath.FollowDirectionXZ(Cursor);
+  end else P:=P+D*(Max(0,Speed)*Seconds);
+  FForecastTarget.Translation:=P;FForecastTarget.Direction:=D;
+  C.FTarget:=FForecastTarget;C.FViewport:=FViewport;C.FPath:=APath;C.FPathPos:=Cursor;
+  C.FTracking:=Default(TCameraTrackingState);
+  UpdateCameraTracking(C.FTracking,P,D,Speed,0);
+  C.FShot:=Shot;C.FCamPos:=FCamPos+(P-Origin);C.FCamDir:=FCamDir;
+  C.FTargetSpeed:=Speed;C.FTargetPitchDeg:=Pitch;C.FGroupRadius:=Radius;
+  C.FGroundQuery:=nil;C.FForecastOnly:=True;C.FPreparingShot:=True;C.FProbeReady:=True;
+  C.FHeightReady:=False;C.FFrameDT:=0;C.FForwardHudBottom:=FForwardHudBottom;
+  C.FNearbyCount:=FNearbyCount;SetLength(C.FNearby,FNearbyCount);
+  for I:=0 to FNearbyCount-1 do C.FNearby[I]:=FNearby[I]+(P-Origin);
+  if Shot.Mode=cmRiderPass then
+    C.FShot.Subject.Position:=Shot.Subject.Position+Shot.Subject.Direction*(Shot.Subject.Speed*Seconds);
+  if Shot.Mode=cmInteraction then begin
+    C.FShot.Subject.Position:=Shot.Subject.Position+Shot.Subject.Direction*(Shot.Subject.Speed*Seconds);
+    C.FShot.Partner.Position:=Shot.Partner.Position+Shot.Partner.Direction*(Shot.Partner.Speed*Seconds);
+  end;
+end;
+
+function TCinematicCamera.CheckForecastCourse(ATarget:TCastleTransform;APath:TGamePath):Boolean;
+var P,D,Delta,RoutePoint,RouteDir:TVector3;Cursor:TPathPosition;
+    UseRoute,NewSubject:Boolean;DotRoute,Lateral:Single;
+begin
+  P:=ATarget.Translation;D:=ATarget.Direction;
+  if ATarget=FTarget then begin P:=TrackingPosition;D:=TrackingDirection end;
+  D.Y:=0;if D.LengthSqr<0.001 then D:=Vector3(0,0,1)else D:=D.Normalize;
+  NewSubject:=not FCourseReady or(FCourseTarget<>ATarget)or(FCoursePath<>APath);
+  UseRoute:=False;
+  if(APath<>nil)and(APath.PointCount>=2)then begin
+    Cursor:=APath.ProjectFollow(P,APath.Position,8);RoutePoint:=APath.GetSplinePosition(Cursor);
+    RouteDir:=APath.FollowDirectionXZ(Cursor);Delta:=P-RoutePoint;Delta.Y:=0;
+    DotRoute:=TVector3.DotProduct(D,RouteDir);
+    if NewSubject or FUseForecastPath then UseRoute:=(Delta.Length<=8)and(DotRoute>=0.78)
+    else UseRoute:=(Delta.Length<4)and(DotRoute>0.9);
+  end;
+  Result:=False;
+  if not NewSubject then begin
+    Result:=UseRoute<>FUseForecastPath;
+    if not UseRoute then begin
+      Delta:=P-FCoursePosition;Delta.Y:=0;
+      Lateral:=Abs(Delta.X*FCourseDirection.Z-Delta.Z*FCourseDirection.X);
+      Result:=Result or(Lateral>8)or(TVector3.DotProduct(D,FCourseDirection)<0.78);
+    end;
+  end;
+  if NewSubject or Result then begin
+    FCourseReady:=True;FCourseTarget:=ATarget;FCoursePath:=APath;
+    FCoursePosition:=P;FCourseDirection:=D;FUseForecastPath:=UseRoute;
+  end;
+end;
+
+procedure TCinematicCamera.PlanShot(M:TCameraMode;Seconds:Single;ATarget:TCastleTransform;
+  APath:TGamePath;Speed,Pitch,Radius:Single;External:Boolean);
+begin
+  if(ATarget=nil)or(FViewport=nil)or(M in[cmPuddle,cmRiderPass,cmInteraction])then Exit;
+  Seconds:=EnsureRange(Seconds,0,CameraPrefetchLeadSeconds);
+  if FPlanned and(FPlanTarget=ATarget)and(FPlanPath=APath)and
+    (FPlannedShot.Mode=M)and(FPlanExternal=External)then begin
+    FPlanRemaining:=Seconds;FPlanSpeed:=Speed;FPlanPitch:=Pitch;FPlanRadius:=Radius;Exit;
+  end;
+  CancelPlannedShot;
+  FPlanTarget:=ATarget;FPlanPath:=APath;FPlanRemaining:=Seconds;
+  FPlanSpeed:=Speed;FPlanPitch:=Pitch;FPlanRadius:=Radius;FPlanExternal:=External;
+  CheckForecastCourse(ATarget,APath);
+  ConfigureForecast(ATarget,APath,Seconds,Speed,Pitch,Radius,FShot);
+  FPlannedShot:=FForecastCamera.BuildShot(M);
+  FPlanDuration:=FForecastCamera.ModeDuration(M);
+  FPlanned:=True;UpdateForecast(0);
+end;
+
+function TCinematicCamera.CommitPlannedShot:Boolean;
+var Shot:TCameraShotState;Duration,Speed,Pitch,Radius:Single;
+    Target:TCastleTransform;Path:TGamePath;Serial:QWord;
+begin
+  Result:=FPlanned;if not Result then Exit;
+  Shot:=FPlannedShot;Duration:=FPlanDuration;Target:=FPlanTarget;Path:=FPlanPath;
+  Speed:=FPlanSpeed;Pitch:=FPlanPitch;Radius:=FPlanRadius;Serial:=FForecastSerial;
+  if((FTarget<>Target)or(FPath<>Path))and
+    (FShot.Mode in[cmRoadside,cmStandShot,cmPuddle])then begin
+    { Return to the old subject first. The director can submit its next
+      subject again; it must never leave a static fallback behind. }
+    TryReturnToFollow;
+    { This is a safety return, not acceptance of the director's new subject. }
+    Result:=False;Exit;
+  end;
+  if(FTarget<>Target)or(FPath<>Path)then begin
+    { Do not Retarget/ForceMode here: that would make an intermediate cut and
+      discard the prepared shot. Keep the displayed view until this one is ready. }
+    if not FRetargetFallback.Valid then FRetargetFallback:=CaptureRetargetFallback;
+    FTarget:=Target;FPath:=Path;FTracking:=Default(TCameraTrackingState);
+    UpdateCameraTracking(FTracking,Target.Translation,Target.Direction,Speed,0);
+    FRetargetCutPending:=True;FHaveTargetPosition:=False;
+  end;
+  FTargetSpeed:=Speed;FTargetPitchDeg:=Pitch;FGroupRadius:=Radius;
+  FPlanned:=False;FForecastSerial:=Serial;
+  FPendingShot:=Shot;FPendingDuration:=Duration;FPending:=True;FPendingAge:=0;
+  FForecastClock:=0;UpdateForecast(0);TryPendingShot;
+end;
+
+function TCinematicCamera.Forecast(out Request:TCameraPrefetchRequest):Boolean;
+begin
+  Request:=FForecast;Result:=FEnabled and(FForecast.Owner<>0);
+end;
+
+procedure TCinematicCamera.UpdateForecast(const Dt:Single);
+var I:Integer;Lead,Speed,Pitch,Radius,After:Single;Target:TCastleTransform;
+    Path:TGamePath;Shot,FollowShot:TCameraShotState;C:TCinematicCamera;Previous:TCameraPrefetchRequest;
+begin
+  if not FEnabled or(FTarget=nil)or(FViewport=nil)or(FViewport.Camera=nil)then Exit;
+  FForecastClock:=FForecastClock-Dt;
+  if(FForecastClock>0)and(FForecast.Owner<>0)then begin
+    PublishCameraPrefetch(FForecast);Exit;
+  end;
+  FForecastClock:=0.25;
+  Target:=FTarget;Path:=FPath;Speed:=FTargetSpeed;Pitch:=FTargetPitchDeg;Radius:=FGroupRadius;
+  Lead:=CameraPrefetchLeadSeconds;Shot:=FShot;
+  if FPending then begin Lead:=0;Shot:=FPendingShot end
+  else if FPlanned then begin
+    Lead:=Max(0,FPlanRemaining);Shot:=FPlannedShot;Target:=FPlanTarget;Path:=FPlanPath;
+    Speed:=FPlanSpeed;Pitch:=FPlanPitch;Radius:=FPlanRadius;
+  end;
+  if Target=nil then Exit;
+  if CheckForecastCourse(Target,Path)then begin
+    Inc(FForecastSerial);
+    if Shot.Mode in[cmRoadside,cmStandShot]then begin
+      ConfigureForecast(Target,Path,Lead,Speed,Pitch,Radius,Shot);
+      Shot:=FForecastCamera.BuildShot(Shot.Mode);
+      if FPending then FPendingShot:=Shot else if FPlanned then FPlannedShot:=Shot;
+    end;
+  end;
+  Previous:=FNumericForecast;
+  if FForecastSerial=0 then Inc(FForecastSerial);
+  FForecast.Owner:=PtrUInt(FViewport.Camera);FForecast.Serial:=FForecastSerial;
+  FForecast.Projection:=FViewport.Camera.ProjectionMatrix;
+  FForecast.SecondsToCut:=Lead;FForecast.PlannedCut:=FPending or FPlanned;
+  FForecast.HasFollow:=True;FForecast.FollowOnly:=False;
+  for I:=0 to High(FForecast.Views)do begin
+    After:=I*CameraPrefetchTravelSeconds/(CameraPrefetchViewCount-1);
+    ConfigureForecast(Target,Path,Lead+After,Speed,Pitch,Radius,Shot);C:=FForecastCamera;
+    if Shot.Mode=cmOrbit then C.FShot.OrbitAngle:=Shot.OrbitAngle+
+      DegToRad(OrbitDegPerSec)*Shot.OrbitDir*After;
+    C.ComputeMode(Shot.Mode,FForecast.Views[I].Position,
+      FForecast.Views[I].Direction,FForecast.Views[I].Up);
+    C.FrameShot(FForecast.Views[I].Position,FForecast.Views[I].Direction);
+    if Shot.Mode=cmMoto then C.FrameFollowView(FForecast.Views[I].Position,
+      FForecast.Views[I].Direction,C.TrackingPosition,C.TrackingDirection,Pitch,Radius);
+  end;
+  { Keep the return corridor alive independently of the next cut. These
+    positions start NOW, not five seconds after the primary shot's lead. }
+  FollowShot:=Default(TCameraShotState);FollowShot.Mode:=cmMoto;
+  for I:=0 to High(FForecast.FollowViews)do begin
+    After:=I*CameraPrefetchTravelSeconds/(CameraPrefetchViewCount-1);
+    ConfigureForecast(FTarget,FPath,After,FTargetSpeed,FTargetPitchDeg,FGroupRadius,FollowShot);
+    C:=FForecastCamera;
+    C.ComputeMode(cmMoto,FForecast.FollowViews[I].Position,
+      FForecast.FollowViews[I].Direction,FForecast.FollowViews[I].Up);
+    C.FrameShot(FForecast.FollowViews[I].Position,FForecast.FollowViews[I].Direction);
+    C.FrameFollowView(FForecast.FollowViews[I].Position,FForecast.FollowViews[I].Direction,
+      C.TrackingPosition,C.TrackingDirection,FTargetPitchDeg,FGroupRadius);
+  end;
+  { Large course changes invalidate readiness once. The live tracking filter,
+    path projection and generous thresholds ignore small steering/body sway. }
+  if(Previous.Owner=FForecast.Owner)and(Previous.Serial=FForecast.Serial)and
+    (((Previous.Views[0].Position-FForecast.Views[0].Position).Length>12)or
+     (TVector3.DotProduct(Previous.Views[0].Direction,FForecast.Views[0].Direction)<0.78))then begin
+    Inc(FForecastSerial);FForecast.Serial:=FForecastSerial;
+    if FPlanned and(FPlannedShot.Mode in[cmRoadside,cmStandShot])then begin
+      ConfigureForecast(Target,Path,Lead,Speed,Pitch,Radius,Shot);
+      { Reposition the anchor, retaining the selected mode/duration. }
+      FPlannedShot:=FForecastCamera.BuildShot(Shot.Mode);FForecastClock:=0;
+    end;
+  end;
+  FNumericForecast:=FForecast;
+  PublishCameraPrefetch(FForecast);
 end;
 
 function TCinematicCamera.ModeName(M: TCameraMode): string;
@@ -556,7 +871,7 @@ begin
   FShot.CameraGround.Valid := False;
   FShot.LookGround.Valid := False;   { new world/target — forget both samples }
   if Assigned(FTarget) then
-    FCamPos := FTarget.Translation + Vector3(0, MotoAbove, -MotoBehind);
+    FCamPos := TrackingPosition + Vector3(0, MotoAbove, -MotoBehind);
 end;
 
 procedure TCinematicCamera.ResetAtTarget;
@@ -566,13 +881,68 @@ begin
   Update(0);
 end;
 
+function TCinematicCamera.CaptureRetargetFallback:TCameraRetargetFallback;
+begin
+  Result.Valid:=FTarget<>nil;Result.Target:=FTarget;Result.Path:=FPath;
+  Result.Tracking:=FTracking;Result.Shot:=FShot;
+  Result.Speed:=FTargetSpeed;Result.Pitch:=FTargetPitchDeg;Result.Radius:=FGroupRadius;
+end;
+
+procedure TCinematicCamera.RestoreRetargetFallback;
+begin
+  if FRetargetFallback.Valid then begin
+    FTarget:=FRetargetFallback.Target;FPath:=FRetargetFallback.Path;
+    FTracking:=FRetargetFallback.Tracking;FShot:=FRetargetFallback.Shot;
+    FTargetSpeed:=FRetargetFallback.Speed;FTargetPitchDeg:=FRetargetFallback.Pitch;
+    FGroupRadius:=FRetargetFallback.Radius;
+    UpdateCameraTracking(FTracking,FTarget.Translation,FTarget.Direction,FTargetSpeed,0);
+    FLastTargetPosition:=FTarget.Translation;FHaveTargetPosition:=True;
+    FHeightReady:=False;SyncPathPosition;
+  end;
+  FRetargetFallback:=Default(TCameraRetargetFallback);FRetargetCutPending:=False;
+end;
+
+procedure TCinematicCamera.UpdateRetargetView(const Dt:Single);
+var PendingSubject:TCameraRetargetFallback;PendingPathPos:TPathPosition;
+    P,D,U:TVector3;
+begin
+  if not FRetargetFallback.Valid then Exit;
+  { While a different rider's shot is waiting, continue the old camera's
+    shot instead of leaving a frozen camera behind a moving company. }
+  PendingSubject:=CaptureRetargetFallback;PendingPathPos:=FPathPos;
+  FTarget:=FRetargetFallback.Target;FPath:=FRetargetFallback.Path;
+  FTracking:=FRetargetFallback.Tracking;FShot:=FRetargetFallback.Shot;
+  FTargetSpeed:=FRetargetFallback.Speed;FTargetPitchDeg:=FRetargetFallback.Pitch;
+  FGroupRadius:=FRetargetFallback.Radius;FPreparingShot:=True;FProbeReady:=True;
+  try
+    UpdateCameraTracking(FTracking,FTarget.Translation,FTarget.Direction,FTargetSpeed,Dt);
+    SyncPathPosition;ComputeMode(FShot.Mode,P,D,U);FrameShot(P,D);
+    if FShot.Mode=cmMoto then
+      FrameFollowView(P,D,TrackingPosition,TrackingDirection,FTargetPitchDeg,FGroupRadius);
+    KeepLensOutsideRiders(P,D);
+    FRetargetFallback.Tracking:=FTracking;FRetargetFallback.Shot:=FShot;
+    if FProbeReady then begin
+      FCamPos:=P;FCamDir:=D;FCamUp:=U;FViewport.Camera.SetView(P,D,U);
+    end;
+  finally
+    FTarget:=PendingSubject.Target;FPath:=PendingSubject.Path;FPathPos:=PendingPathPos;
+    FTracking:=PendingSubject.Tracking;FShot:=PendingSubject.Shot;
+    FTargetSpeed:=PendingSubject.Speed;FTargetPitchDeg:=PendingSubject.Pitch;
+    FGroupRadius:=PendingSubject.Radius;FPreparingShot:=False;
+  end;
+end;
+
 procedure TCinematicCamera.Retarget(ATarget:TCastleTransform;APath:TGamePath;Cut:Boolean);
+var Previous:TCameraRetargetFallback;
 begin
   if ATarget=nil then Exit;
   if(FTarget=ATarget)and(FPath=APath)and not Cut then Exit;
+  if Cut and(FShot.Mode in[cmRoadside,cmStandShot,cmPuddle])then TryReturnToFollow;
+  Previous:=CaptureRetargetFallback;
   FTarget:=ATarget;FPath:=APath;
   ClearNearby;ResetTracking;
   if Cut then begin
+    FRetargetFallback:=Previous;
     FRetargetCutPending:=True;
     ForceMode(cmMoto);
   end;
@@ -584,8 +954,21 @@ begin
   FGroupRadius:=EnsureRange(Value,0,100);
 end;
 
+function TCinematicCamera.TrackingPosition:TVector3;
+begin
+  if FTracking.Ready then Result:=FTracking.Position else Result:=FTarget.Translation;
+end;
+function TCinematicCamera.TrackingDirection:TVector3;
+begin
+  if FTracking.Ready then Result:=CameraTrackingDirection(FTracking)else Result:=FTarget.Direction;
+end;
+
 procedure TCinematicCamera.ResetTracking;
 begin
+  CancelPlannedShot;FPendingDuration:=0;
+  if(FViewport<>nil)and(FViewport.Camera<>nil)then ClearCameraPrefetch(PtrUInt(FViewport.Camera));
+  FRetargetFallback:=Default(TCameraRetargetFallback);
+  FTracking:=Default(TCameraTrackingState);
   Inc(FShotSerial);
   FRetargetCutPending:=False;
   FShot.Mode := cmMoto;
@@ -610,7 +993,9 @@ procedure TCinematicCamera.SetEnabled(const Value: Boolean);
 begin
   if FEnabled = Value then Exit;
   FEnabled := Value;
-  if Value then ResetTracking else FPending := False;
+  if Value then ResetTracking else begin FPending:=False;CancelPlannedShot;
+    if(FViewport<>nil)and(FViewport.Camera<>nil)then ClearCameraPrefetch(PtrUInt(FViewport.Camera));
+  end;
 end;
 
 function TCinematicCamera.GetMode: TCameraMode;
@@ -626,11 +1011,13 @@ begin
   if Assigned(FPath) and Assigned(FTarget) and (FPath.PointCount>=2) then
     // Same geometry and current branch as the rider. Project continuously in
     // metres; never quantize a long GPX segment or change the physics cursor.
-    FPathPos:=FPath.ProjectFollow(FTarget.Translation,FPath.Position,2.0);
+    FPathPos:=FPath.ProjectFollow(TrackingPosition,FPath.Position,2.0);
 end;
 
 procedure TCinematicCamera.SetGroundQuery(const Value: TCameraGroundQuery);
 begin
+  CancelPlannedShot;
+  if(FViewport<>nil)and(FViewport.Camera<>nil)then ClearCameraPrefetch(PtrUInt(FViewport.Camera));
   FGroundQuery := Value;
   FPending := False;
   FShot.CameraGround.Valid := False;
@@ -644,7 +1031,7 @@ begin
   case M of
     cmMoto:       Result := 8 + Random * 4;
     cmHelicopter: Result := 6 + Random * 3;
-    cmRoadside:   Result := 5 + Random * 3;
+    cmRoadside:   Result := 3.5 + Random;
     cmReverse:    Result := 6 + Random * 3;
     cmLowTrack:   Result := 4 + Random * 2;
     cmOrbit:      Result := 6 + Random * 3;    { 6-9s — a SHORT arc, not a full circle }
@@ -693,6 +1080,11 @@ var
   OriginY: Single;
 begin
   Result := False;
+  if FForecastOnly then begin
+    { Numeric preview must never enqueue GPU readbacks or scene ray casts.
+      The real pending shot still probes the terrain before it may commit. }
+    GY:=TrackingPosition.Y;Exit(True);
+  end;
 
   { 1) Osm3d height manager — direct query against the terrain mesh.
        Streaming tiles have no colliders, so a raycast would miss there.
@@ -712,7 +1104,7 @@ begin
        the rider (the look-ahead point may be on a hill) is still bracketed. }
   if Assigned(FViewport) and Assigned(FTarget) then
   begin
-    OriginY := FTarget.Translation.Y + 60;
+    OriginY := TrackingPosition.Y + 60;
     RayResult := FViewport.Items.PhysicsRayCast(
       Vector3(X, OriginY, Z), Vector3(0, -1, 0), 200);
     if RayResult.Hit then
@@ -738,7 +1130,7 @@ var
         above the rider is NOT terrain — taking it as the floor catapults the
         camera up. Plausible slope-side terrain stays well under this cap. }
       if Assigned(FTarget) and
-         (SampleY > FTarget.Translation.Y + MaxGroundAboveRider) then Exit;
+         (SampleY > TrackingPosition.Y + MaxGroundAboveRider) then Exit;
       if (not Any) or (SampleY > Best) then Best := SampleY;
       Any := True;
     end;
@@ -775,7 +1167,7 @@ begin
     when neither an exact hit nor a recent nearby floor is available. }
   Result := GroundYAt(X, Z, GY);
   if Robust and Result and Assigned(FTarget) and
-     (GY > FTarget.Translation.Y + MaxGroundAboveRider) then Result := False;
+     (GY > TrackingPosition.Y + MaxGroundAboveRider) then Result := False;
   if FPreparingShot and Assigned(FGroundQuery) and not Result then
     FProbeReady := False;
   if not Result and Sample.Valid and (DistSq < Sqr(GroundHoldRadius)) then
@@ -836,11 +1228,11 @@ begin
     AheadPos := FPath.RoadCenterAt(LP);
     AheadDir := FPath.FollowDirectionXZ(LP);
   end else begin
-    AheadDir := FTarget.Direction;
+    AheadDir := TrackingDirection;
     AheadDir.Y := 0;
     if AheadDir.Length < 0.001 then AheadDir := Vector3(0, 0, 1)
     else AheadDir := AheadDir.Normalize;
-    AheadPos := FTarget.Translation + AheadDir * AheadDist;
+    AheadPos := TrackingPosition + AheadDir * AheadDist;
   end;
 
   { Pick random side }
@@ -880,10 +1272,10 @@ begin
   Ang  := Random * 2 * Pi;
   Dist := StandDistMin + Random * (StandDistMax - StandDistMin);
   H    := StandHeightMin + Random * (StandHeightMax - StandHeightMin);
-  FShot.StandAnchor := FTarget.Translation
+  FShot.StandAnchor := TrackingPosition
     + Vector3(Cos(Ang) * Dist, 0, Sin(Ang) * Dist);
   FShot.StandHeight := H;
-  FShot.StandAnchor.Y := FTarget.Translation.Y + H;
+  FShot.StandAnchor.Y := TrackingPosition.Y + H;
 end;
 
 { ── Camera computations ── }
@@ -896,19 +1288,20 @@ begin
     not(FShot.Mode in [cmMoto,cmReverse,cmLowTrack]) then Exit;
   if FPuddleScan>0 then Exit;
   FPuddleScan:=0.35;
-  Fwd:=FTarget.Direction;Fwd.Y:=0;if Fwd.LengthSqr<0.01 then Exit;Fwd:=Fwd.Normalize;
-  if not FindRoadPuddle(FTarget.Translation,Fwd,Max(4.0,FTargetSpeed*0.9),
+  Fwd:=TrackingDirection;Fwd.Y:=0;if Fwd.LengthSqr<0.01 then Exit;Fwd:=Fwd.Normalize;
+  if not FindRoadPuddle(TrackingPosition,Fwd,Max(4.0,FTargetSpeed*0.9),
     EnsureRange(FTargetSpeed*3.0,12.0,32.0),7.5,FLastPuddleGroup,S)then Exit;
-  Side:=TVector3.CrossProduct(Fwd,Vector3(0,1,0));Delta:=S.Position-FTarget.Translation;
+  Side:=TVector3.CrossProduct(Fwd,Vector3(0,1,0));Delta:=S.Position-TrackingPosition;
   Ahead:=TVector3.DotProduct(Delta,Fwd);
   Outward:=S.Outward;
   if Outward.LengthSqr<0.1 then begin
     Outward:=Side;if TVector3.DotProduct(Delta,Side)<0 then Outward:=-Outward;
   end;
+  CancelPlannedShot;FPendingDuration:=0;
   FPendingShot:=Default(TCameraShotState);FPendingShot.Mode:=cmPuddle;
   FPendingShot.Puddle:=S;
   FPendingShot.PuddleDuration:=EnsureRange(Ahead/FTargetSpeed+0.65,2.8,4.5);
-  FPendingShot.PuddleEntryPosition:=FTarget.Translation;
+  FPendingShot.PuddleEntryPosition:=TrackingPosition;
   { Look from the carriageway, across the wet surface toward its surroundings.
     Never place the lens beyond the curb inside buildings or vegetation. }
   FPendingShot.RoadsideAnchor:=S.Position-Outward*1.35-Fwd*Ahead+Vector3(0,0.55,0);
@@ -921,7 +1314,7 @@ function TCinematicCamera.SubjectPosition:TVector3;
 begin
   if FShot.Mode=cmRiderPass then Result:=FShot.Subject.Position
   else if FShot.Mode=cmInteraction then Result:=(FShot.Subject.Position+FShot.Partner.Position)*0.5
-  else Result:=FTarget.Translation;
+  else Result:=TrackingPosition;
 end;
 
 function TCinematicCamera.GetEncounterKind:TCameraEncounterKind;
@@ -940,7 +1333,7 @@ begin
   Rider:=Default(TCameraRider);
   if Id=0 then begin
     Result:=FTarget<>nil;if not Result then Exit;
-    Rider.Position:=FTarget.Translation;Rider.Direction:=FTarget.Direction;
+    Rider.Position:=TrackingPosition;Rider.Direction:=TrackingDirection;
     Rider.Speed:=FTargetSpeed;Rider.Pitch:=FTargetPitchDeg;Exit;
   end;
   for I:=0 to FRiderCount-1 do if FRiders[I].Id=Id then begin Rider:=FRiders[I];Exit(True) end;
@@ -988,27 +1381,46 @@ begin
 end;
 
 procedure TCinematicCamera.KeepLensOutsideRiders(var P,D:TVector3);
-var I:Integer;R:TCameraRider;FromP,Focus:TVector3;Top,Dt,Lift:Single;
+var I,Pass:Integer;R:TCameraRider;FromP,Focus:TVector3;Top,Dt,Lift:Single;
+  Lifted:Boolean;
 begin
   { A small safety cut, held for the rest of this shot. Releasing the offset
     every frame would make a drafting rider push the camera up and down. }
   Focus:=P+D*Max(2,(SubjectPosition+Vector3(0,1,0)-P).Length);
-  P.Y:=P.Y+FShot.LensLift;Top:=P.Y;Dt:=0;FromP:=P;
-  if not FPreparingShot and FHaveTargetPosition then begin
-    FromP:=FCamPos;Dt:=FFrameDT;
+  P.Y:=P.Y+FShot.LensLift;Lifted:=False;
+  for Pass:=0 to FRiderCount+1 do begin
+    { A safety lift used to re-aim at the nearby rider, tilting the road
+      underneath the HUD. Compose the final lens, then check its clearance.
+      Retrying only after a new lift also checks the framing pullback. }
+    if FShot.Mode=cmMoto then begin
+      { Re-aim after the held safety lift BEFORE applying the visible-road
+        limit. Keeping the old low-lens direction here would retreat much
+        too far to fit the rider below it, needlessly shrinking the rider. }
+      if FShot.LensLift>0 then begin
+        D:=Focus-P;if D.LengthSqr>0.001 then D:=D.Normalize;
+      end;
+      FrameFollowView(P,D,TrackingPosition,TrackingDirection,FTargetPitchDeg,FGroupRadius);
+    end;
+    Top:=P.Y;Dt:=0;FromP:=P;
+    if not FPreparingShot and FHaveTargetPosition then begin
+      FromP:=FCamPos;Dt:=FFrameDT;
+    end;
+    for I:=-1 to FRiderCount-1 do begin
+      if I<0 then begin
+        if not FindSubject(0,R)then Continue;
+        { Composition uses the stable anchor; collision safety uses the real
+          rider, including a genuine lateral move during the camera delay. }
+        R.Position:=FTarget.Translation;R.Direction:=FTarget.Direction;
+      end else R:=FRiders[I];
+      if CameraCrossesRider(FromP,P,R,Dt)then Top:=Max(Top,R.Position.Y+2.8);
+    end;
+    Lift:=Max(0,Top-P.Y);
+    if Lift<=0.0001 then Break;
+    P.Y:=Top;FShot.LensLift:=FShot.LensLift+Lift;Lifted:=True;
+    if FShot.Mode<>cmMoto then Break;
   end;
-  for I:=-1 to FRiderCount-1 do begin
-    if I<0 then begin
-      if not FindSubject(0,R)then Continue;
-    end else R:=FRiders[I];
-    if CameraCrossesRider(FromP,P,R,Dt)then Top:=Max(Top,R.Position.Y+2.8);
-  end;
-  Lift:=Max(0,Top-P.Y);
-  if Lift>0 then begin
-    P.Y:=Top;FShot.LensLift:=FShot.LensLift+Lift;
-    if not FPreparingShot then Inc(FShotSerial);
-  end;
-  if FShot.LensLift>0 then begin
+  if Lifted and not FPreparingShot then Inc(FShotSerial);
+  if (FShot.LensLift>0)and(FShot.Mode<>cmMoto) then begin
     D:=Focus-P;if D.LengthSqr>0.001 then D:=D.Normalize;
   end;
 end;
@@ -1017,6 +1429,7 @@ procedure TCinematicCamera.PrepareRiderShot(const Rider:TCameraRider;
   Kind:TCameraEncounterKind);
 var Side:TVector3;
 begin
+  CancelPlannedShot;FPendingDuration:=0;
   FPendingShot:=Default(TCameraShotState);FPendingShot.Mode:=cmRiderPass;
   FPendingShot.Subject:=Rider;FPendingShot.EncounterKind:=Kind;
   Side:=TVector3.CrossProduct(Rider.Direction,Vector3(0,1,0));
@@ -1034,6 +1447,7 @@ procedure TCinematicCamera.PrepareInteraction(const A,B:TCameraRider;
   Kind:TCameraEncounterKind;Serial:QWord);
 var Side,Fwd,Span:TVector3;
 begin
+  CancelPlannedShot;FPendingDuration:=0;
   FPendingShot:=Default(TCameraShotState);FPendingShot.Mode:=cmInteraction;
   FPendingShot.Subject:=A;FPendingShot.Partner:=B;FPendingShot.EncounterKind:=Kind;
   FPendingShot.EventSerial:=Serial;Fwd:=A.Direction;Fwd.Y:=0;
@@ -1072,7 +1486,7 @@ begin
     (FInteraction=FLastInteraction)or(FShotAge<0.8)or(FShot.Mode=cmInteraction)then Exit;
   if not FindSubject(FInteractionA,A)or not FindSubject(FInteractionB,B)then Exit;
   if((A.Position-B.Position).Length>3)or
-    (((A.Position+B.Position)*0.5-FTarget.Translation).Length>22)then Exit;
+    (((A.Position+B.Position)*0.5-TrackingPosition).Length>22)then Exit;
   FLastInteraction:=FInteraction;
   FEncounters.Cooldown:=Max(FEncounters.Cooldown,12);
   FEncounters.PeopleCooldown:=Max(FEncounters.PeopleCooldown,8);
@@ -1086,7 +1500,7 @@ begin
     Explicit interactions use the real participant ids and remain enabled. }
   if FGroupRadius>0 then Exit;
   Index:=UpdateCameraEncounters(FEncounters,FRiders,FRiderCount,
-    FTarget.Translation,FTarget.Direction,FTargetSpeed,Dt,
+    TrackingPosition,TrackingDirection,FTargetSpeed,Dt,
     FRiderShotsEnabled and FAutoSwitch and not FStationary and not FPending and
     (FShotAge>=DetailShotMinHold)and
     (FShot.Mode in[cmMoto,cmReverse,cmLowTrack,cmFrontQuarterLeft,cmFrontQuarterRight]),Kind,
@@ -1110,8 +1524,8 @@ var
   HasRoute: Boolean;
 begin
   U := Vector3(0, 1, 0);
-  TPos := FTarget.Translation;
-  Fwd := FTarget.Direction;
+  TPos := TrackingPosition;
+  Fwd := TrackingDirection;
   Fwd.Y := 0;
   if Fwd.Length > 0.001 then Fwd := Fwd.Normalize else Fwd := Vector3(0, 0, 1);
   Side := TVector3.CrossProduct(Fwd, Vector3(0, 1, 0));
@@ -1354,7 +1768,7 @@ procedure TCinematicCamera.AddNearbyRider(Id:Int64;const Position,Direction:TVec
   Speed,Pitch:Single;OnFoot:Boolean);
 begin
   if(Id=0)or(FRiderCount>=Length(FRiders))or(FTarget=nil)or
-    (((Position-FTarget.Translation).Length>36)and((Position-FCamPos).Length>12))then Exit;
+    (((Position-TrackingPosition).Length>36)and((Position-FCamPos).Length>12))then Exit;
   AddNearby(Position);
   FRiders[FRiderCount].Id:=Id;FRiders[FRiderCount].Position:=Position;
   FRiders[FRiderCount].Direction:=Direction;FRiders[FRiderCount].Speed:=Speed;
@@ -1377,7 +1791,7 @@ var
   function RiderWeight(const Pos: TVector3): Single;
   var ToLens:TVector3; Depth, Distance:Single;
   begin
-    Result := EnsureRange((30.0 - (Pos - FTarget.Translation).Length) / 10.0, 0.0, 1.0);
+    Result := EnsureRange((30.0 - (Pos - TrackingPosition).Length) / 10.0, 0.0, 1.0);
     if Result<=0 then Exit;
     ToLens:=Pos+Vector3(0,1.2,0)-P;
     Depth:=TVector3.DotProduct(ToLens,D);
@@ -1396,7 +1810,7 @@ var
     else Value:=Value+EnsureRange((Wanted-Value)*Alpha,-MaxRate*FFrameDT,MaxRate*FFrameDT);
   end;
 begin
-  Center := FTarget.Translation;
+  Center := TrackingPosition;
   TotalWeight := 1;
   for I := 0 to FNearbyCount - 1 do
   begin
@@ -1497,7 +1911,7 @@ begin
   if FViewport.Camera.ProjectionType<>ptPerspective then Exit;
   { A stable envelope, in metres, for the bike and rider through a pedal
     cycle. Do not read rest-pose skin bounds or bounds of the shadow rig. }
-  if FShot.Mode=cmRiderPass then Fwd:=FShot.Subject.Direction else Fwd:=FTarget.Direction;
+  if FShot.Mode=cmRiderPass then Fwd:=FShot.Subject.Direction else Fwd:=TrackingDirection;
   Fwd.Y:=0;
   if Fwd.Length<0.001 then Fwd:=Vector3(0,0,1) else Fwd:=Fwd.Normalize;
   Side:=TVector3.CrossProduct(Fwd,Vector3(0,1,0));
@@ -1580,27 +1994,9 @@ begin
     ForceMode(PickMovingShot);
 end;
 
-procedure TCinematicCamera.ForceMode(M: TCameraMode);
-var
-  Active: TCameraShotState;
-  P: TVector3;
-  I,Best:Integer;Distance,Nearest:Single;
+function TCinematicCamera.BuildShot(M:TCameraMode):TCameraShotState;
+var Active:TCameraShotState;P:TVector3;
 begin
-  if not Assigned(FTarget) or not Assigned(FViewport) then Exit;
-  if M in[cmPuddle,cmInteraction]then Exit; { requires a real landmark/event }
-  if(M in[cmFrontQuarterLeft,cmFrontQuarterRight,cmRiderPass])and not FRiderShotsEnabled then Exit;
-  if M=cmRiderPass then begin
-    { MCP/manual preview selects an actual visible rider, never an invented
-      actor. Auto selection additionally requires a converging encounter. }
-    Best:=-1;Nearest:=18;
-    for I:=0 to FRiderCount-1 do begin
-      Distance:=(FRiders[I].Position-FTarget.Translation).Length;
-      if Distance<Nearest then begin Best:=I;Nearest:=Distance end;
-    end;
-    if Best>=0 then PrepareRiderShot(FRiders[Best],ceNone);
-    Exit;
-  end;
-  SyncPathPosition;
   Active := FShot;
   try
     FShot := Default(TCameraShotState);
@@ -1612,27 +2008,90 @@ begin
     begin
       if Random(2) = 0 then FShot.OrbitDir := 1 else FShot.OrbitDir := -1;
       FShot.OrbitRadius := OrbitRadiusBase + (Random - 0.5) * 2 * OrbitRadiusJitter;
-      P := FCamPos - FTarget.Translation;
+      P := FCamPos - TrackingPosition;
       if Sqrt(Sqr(P.X) + Sqr(P.Z)) > 0.5 then
         FShot.OrbitAngle := ArcTan2(P.Z, P.X)
       else FShot.OrbitAngle := Random * 2 * Pi;
     end;
-    FPendingShot := FShot;
+    Result := FShot;
   finally FShot := Active end;
+end;
+
+procedure TCinematicCamera.ForceMode(M: TCameraMode);
+var I,Best:Integer;Distance,Nearest:Single;
+begin
+  if not Assigned(FTarget) or not Assigned(FViewport) then Exit;
+  if M in[cmPuddle,cmInteraction]then Exit;
+  { Leaving a stationary scenario may already display Moto because its
+    StandShot never passed preparation. There is no new view to warm. }
+  if(M=cmMoto)and(FShot.Mode=cmMoto)and not FRetargetCutPending then begin
+    FPending:=False;FPendingDuration:=0;CancelPlannedShot;
+    FModeTimer:=ModeDuration(cmMoto);Exit;
+  end;
+  if(M=cmMoto)and not FRetargetCutPending and TryReturnToFollow then Exit;
+  if(M in[cmFrontQuarterLeft,cmFrontQuarterRight,cmRiderPass])and not FRiderShotsEnabled then Exit;
+  if M=cmRiderPass then begin
+    Best:=-1;Nearest:=18;
+    for I:=0 to FRiderCount-1 do begin
+      Distance:=(FRiders[I].Position-TrackingPosition).Length;
+      if Distance<Nearest then begin Best:=I;Nearest:=Distance end;
+    end;
+    if Best>=0 then PrepareRiderShot(FRiders[Best],ceNone);
+    Exit;
+  end;
+  CancelPlannedShot;SyncPathPosition;
+  FPendingShot:=BuildShot(M);FPendingDuration:=0;
   FPending := True;
   FPendingAge := 0;
   TryPendingShot;
 end;
 
+function TCinematicCamera.TryReturnToFollow:Boolean;
+var Active,FollowShot:TCameraShotState;P,D,U:TVector3;R:TCameraPrefetchRequest;
+begin
+  Result:=False;
+  if(FTarget=nil)or(FViewport=nil)or(FViewport.Camera=nil)or FRetargetCutPending then Exit;
+  if FShot.Mode=cmMoto then Exit;
+  Active:=FShot;FShot:=BuildShot(cmMoto);FPreparingShot:=True;FProbeReady:=True;
+  try
+    ComputeMode(cmMoto,P,D,U);FrameShot(P,D);KeepLensOutsideRiders(P,D);
+    if(FGroupRadius>0)and not CloseShotSafe(P)then FProbeReady:=False;
+    FollowShot:=FShot;
+  finally FShot:=Active;FPreparingShot:=False end;
+  if not FProbeReady then Exit;
+  FForecastClock:=0;UpdateForecast(0);R:=FForecast;R.FollowOnly:=True;
+  R.FollowViews[0].Position:=P;R.FollowViews[0].Direction:=D;R.FollowViews[0].Up:=U;
+  if Assigned(FWarmupReady)and not FWarmupReady(R)then Exit;
+  CancelPlannedShot;FPending:=False;FPendingDuration:=0;FPendingAge:=0;
+  FShot:=FollowShot;FShotAge:=0;FHeightReady:=False;Inc(FShotSerial);
+  FModeTimer:=ModeDuration(cmMoto);FCamPos:=P;FCamDir:=D;FCamUp:=U;
+  FViewport.Camera.SetView(P,D,U);
+  if Assigned(Logger)then Logger.Info('[CineCam] cut=moto prepared-return=ready');
+  Result:=True;
+end;
+
 procedure TCinematicCamera.TryPendingShot;
 var
   Active: TCameraShotState;
-  P, D, U: TVector3;
+  P, D, U,Offset: TVector3;
+  FollowRequest:TCameraPrefetchRequest;
 begin
   if not FPending then Exit;
+  if(FPendingShot.Mode=cmMoto)and not FRetargetCutPending and TryReturnToFollow then Exit;
   if(FPendingShot.Mode=cmInteraction)and(FPendingShot.EncounterKind=ceSupport)and
     (FInteraction<>FPendingShot.EventSerial)then begin FPending:=False;Exit end;
   if not RefreshSubject(FPendingShot)then begin FPending:=False;Exit end;
+  if(FPendingShot.Mode=cmRoadside)and(FTargetSpeed>StillExitSpeed)then begin
+    { A prepared fixed point can be obsolete by the time its resources are
+      ready. Reposition the candidate BEFORE a cut, never show a lost group
+      for one frame and immediately cut back to Moto. The new position must
+      pass the same terrain/resource checks as every other candidate. }
+    Offset:=FPendingShot.RoadsideAnchor-TrackingPosition;Offset.Y:=0;
+    if(Offset.LengthSqr>Sqr(60.0))or
+      (TVector3.DotProduct(Offset,TrackingDirection)<-8)then begin
+      FPendingShot:=BuildShot(cmRoadside);FForecastClock:=0;Inc(FForecastSerial);
+    end;
+  end;
   Active := FShot;
   FShot := FPendingShot;
   FPreparingShot := True;
@@ -1648,6 +2107,22 @@ begin
     FShot := Active;
     FPreparingShot := False;
   end;
+  { Resource preparation may take seconds. Pending is a real request, not
+    permission to expose an unfinished view after the terrain alone resolves. }
+  if Assigned(FWarmupReady)then begin
+    UpdateForecast(0);
+    FForecast.Views[0].Position:=P;FForecast.Views[0].Direction:=D;
+    FForecast.Views[0].Up:=U;PublishCameraPrefetch(FForecast);
+    if not FWarmupReady(FForecast)then FProbeReady:=False;
+    if FPendingShot.Mode in[cmRoadside,cmStandShot,cmPuddle]then begin
+      FollowRequest:=FForecast;FollowRequest.FollowOnly:=True;
+      if not FWarmupReady(FollowRequest)then FProbeReady:=False;
+      { Admission reserves the far end too. A certificate for only today's
+        starting point cannot promise a safe return after the static shot. }
+      FollowRequest.FollowViews[0]:=FForecast.FollowViews[High(FForecast.FollowViews)];
+      if not FWarmupReady(FollowRequest)then FProbeReady:=False;
+    end;
+  end;
   if FProbeReady then
   begin
     { Switch both position and framing in the same frame. Even a short
@@ -1658,8 +2133,12 @@ begin
     FShotAge:=0;
     FPending := False;
     FRetargetCutPending:=False;
+    FRetargetFallback:=Default(TCameraRetargetFallback);
     FHeightReady := False;
-    FModeTimer := ModeDuration(FShot.Mode);
+    if FPendingDuration>0 then FModeTimer:=FPendingDuration
+    else FModeTimer:=ModeDuration(FShot.Mode);
+    if(FShot.Mode in[cmRoadside,cmPuddle])then FModeTimer:=Min(FModeTimer,4.5);
+    FPendingDuration:=0;FPlanned:=False;FForecastClock:=0;
     if FShot.Mode=cmHelicopter then FHelicopterCooldown:=SmallScreenFlightGap;
     if FShot.Mode=cmPuddle then begin
       FLastPuddleGroup:=FShot.Puddle.Group;FPuddleCooldown:=35;
@@ -1667,11 +2146,13 @@ begin
     FCamPos := P; FCamDir := D; FCamUp := U;
     if Assigned(Logger) then
       Logger.Info('[CineCam] cut=' + ModeName(FShot.Mode) + ' terrain=ready');
-  end else if FPendingAge >= 2.0 then
+  end else if ((not Assigned(FWarmupReady))and(FPendingAge>=2.0))or(FPendingAge>=30.0) then
   begin
     { Unloaded terrain or a missing surface: retain a valid shot, retry a
       different cut later. Never stall the game or snap to a guessed floor. }
     FPending := False;
+    RestoreRetargetFallback;
+    CancelPlannedShot;
     FModeTimer := 5;
   end;
 end;
@@ -1699,8 +2180,8 @@ procedure TCinematicCamera.FrameLocalGroup(var P,D:TVector3);
 var Aim,Offset:TVector3;Fov:TVector2;HalfAngle,Required:Single;
 begin
   if(FTarget=nil)or(FViewport=nil)or(FViewport.Camera=nil)then Exit;
-  Aim:=FTarget.Translation+Vector3(0,1,0);Offset:=P-Aim;
-  if Offset.LengthSqr<0.001 then Offset:=-FTarget.Direction+Vector3(0,0.3,0);
+  Aim:=TrackingPosition+Vector3(0,1,0);Offset:=P-Aim;
+  if Offset.LengthSqr<0.001 then Offset:=-TrackingDirection+Vector3(0,0.3,0);
   HalfAngle:=DegToRad(22);
   if FViewport.Camera.ProjectionType=ptPerspective then begin
     Fov:=FViewport.Camera.Perspective.EffectiveFieldOfView;
@@ -1714,6 +2195,38 @@ begin
   D:=(Aim-P).Normalize;
 end;
 
+procedure TCinematicCamera.FrameFollowView(var P,D:TVector3;
+  const TargetPosition,TargetDirection:TVector3;
+  RoadPitchDeg:Single;FramingRadius:Single);
+var Frame:TFollowFrame;Fov:TVector2;Fwd,Side,BodyUp,Center:TVector3;
+  Corners:array[0..7]of TVector3;Pitch,Required:Single;I,Pass:Integer;
+begin
+  if(FViewport=nil)or(FViewport.Camera=nil)then Exit;
+  if FViewport.Camera.ProjectionType<>ptPerspective then Exit;
+  Fov:=FViewport.Camera.Perspective.EffectiveFieldOfView;
+  if Fov.X<=0 then Fov.X:=FViewport.Camera.Perspective.FieldOfView;
+  if Fov.Y<=0 then Fov.Y:=FViewport.Camera.Perspective.FieldOfView;
+  Frame:=FollowFrame(D,Fov,FForwardHudBottom,RoadPitchDeg);D:=Frame.Direction;
+  { Same pose-independent envelope as the other shots: no mesh bounds,
+    pedalling bob, shader data or per-frame scene traversal. }
+  Fwd:=Vector3(TargetDirection.X,0,TargetDirection.Z);
+  if Fwd.LengthSqr<0.001 then Fwd:=Vector3(0,0,1)else Fwd:=Fwd.Normalize;
+  Side:=TVector3.CrossProduct(Fwd,Vector3(0,1,0));Pitch:=DegToRad(RoadPitchDeg);
+  BodyUp:=Vector3(0,Cos(Pitch),0)-Fwd*Sin(Pitch);
+  Fwd:=Fwd*Cos(Pitch)+Vector3(0,Sin(Pitch),0);
+  Center:=TargetPosition+BodyUp*0.95;
+  for I:=0 to 7 do Corners[I]:=Center+Fwd*(1.15*(2*(I and 1)-1))+
+    Side*(0.5*(2*((I shr 1)and 1)-1))+BodyUp*(1.1*(2*((I shr 2)and 1)-1));
+  for Pass:=0 to 3 do begin
+    Required:=FollowPointsRetreat(Frame,P,Corners);
+    if FramingRadius>0 then Required:=Max(Required,
+      FollowSphereRetreat(Frame,P,TargetPosition+Vector3(0,1,0),FramingRadius+1.6));
+    if Required<=0.0001 then Break;
+    P:=P+Frame.RetreatAxis*(Required+0.01);
+    ClampAboveGround(P,True);
+  end;
+end;
+
 procedure TCinematicCamera.FrameShot(var P, D: TVector3);
 begin
   if FGroupRadius>0 then begin FrameLocalGroup(P,D);Exit end;
@@ -1722,7 +2235,7 @@ begin
     AdjustForGroup(P, D);
   if FShot.Mode = cmHelicopter then ClampDownPitch(D, HeliMaxDownSin)
   else ClampDownPitch(D, MaxLookDownSin);
-  KeepRiderInFrame(P, D);
+  if FShot.Mode<>cmMoto then KeepRiderInFrame(P, D);
 end;
 
 { ── Main update ── }
@@ -1731,16 +2244,19 @@ procedure TCinematicCamera.Update(const DT: Single);
 var
   TP, TD, TU: TVector3;
   FirstFrame:Boolean;
+  NextShot:TCameraMode;
 begin
   if not FEnabled then Exit;
   if not Assigned(FViewport) or not Assigned(FTarget) or (FViewport.Camera = nil) then Exit;
   if IsNan(DT) or IsInfinite(DT) or (DT < 0) then Exit;
   FFrameDT := DT;
+  UpdateCameraTracking(FTracking,FTarget.Translation,FTarget.Direction,FTargetSpeed,DT);
   if FRetargetCutPending then begin
     SyncPathPosition;
+    UpdateForecast(DT);
     if not FPending then ForceMode(cmMoto);
     if FPending then begin FPendingAge:=FPendingAge+DT;TryPendingShot end;
-    if FRetargetCutPending then Exit;
+    if FRetargetCutPending then begin UpdateRetargetView(DT);Exit end;
   end;
   FShotAge:=FShotAge+DT;
   if FShot.Mode<>cmHelicopter then
@@ -1780,6 +2296,14 @@ begin
     end;
   end;
 
+  { A pending expensive cut must not pause the lifetime of a fixed camera.
+    Return through its independently prepared corridor before the group leaves. }
+  if FAutoSwitch and(FTargetSpeed>StillExitSpeed)and
+    (FShot.Mode in[cmRoadside,cmStandShot,cmPuddle])and
+    ((FShotAge>=4.25)or
+      (((FCamPos-TrackingPosition).Length>40)and
+       (TVector3.DotProduct(FCamPos-TrackingPosition,TrackingDirection)<0)))then TryReturnToFollow;
+
   { advance the orbit while it runs (ComputeMode has no DT) }
   if FShot.Mode = cmOrbit then
     FShot.OrbitAngle := FShot.OrbitAngle + DegToRad(OrbitDegPerSec) * FShot.OrbitDir * DT;
@@ -1813,9 +2337,20 @@ begin
   if FAutoSwitch and not FPending then
   begin
     FModeTimer := FModeTimer - DT;
+    if(FModeTimer<=CameraPrefetchLeadSeconds)and not FPlanned and
+      (not FExternalSubjectDirector or(FShot.Mode in[cmPuddle,cmRiderPass,cmInteraction]))then begin
+      if(FShot.Mode=cmInteraction)and FStationary then NextShot:=cmStandShot
+      else if FShot.Mode in[cmPuddle,cmRiderPass,cmInteraction]then NextShot:=cmMoto
+      else if FStationary then NextShot:=PickStationary else NextShot:=PickMovingShot;
+      PlanShot(NextShot,Max(0,FModeTimer),FTarget,FPath,FTargetSpeed,FTargetPitchDeg,FGroupRadius,False);
+    end;
+    if FPlanned and not FPlanExternal then begin
+      FPlanRemaining:=Max(0,FModeTimer);FPlanSpeed:=FTargetSpeed;FPlanPitch:=FTargetPitchDeg;
+    end;
     if FModeTimer <= 0 then
     begin
-      if(FShot.Mode=cmInteraction)and FStationary then ForceMode(cmStandShot)
+      if FPlanned and not FPlanExternal then CommitPlannedShot
+      else if(FShot.Mode=cmInteraction)and FStationary then ForceMode(cmStandShot)
       else if FShot.Mode in[cmPuddle,cmRiderPass,cmInteraction]then
         ForceMode(cmMoto)
       else if FExternalSubjectDirector then
@@ -1855,6 +2390,7 @@ begin
   FCamUp := Vector3(0, 1, 0);
 
   FViewport.Camera.SetView(FCamPos, FCamDir, FCamUp);
+  UpdateForecast(DT);
 end;
 
 end.

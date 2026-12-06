@@ -1,0 +1,949 @@
+diff --git a/src/scene/castleinternalocclusionculling.pas b/src/scene/castleinternalocclusionculling.pas
+--- a/src/scene/castleinternalocclusionculling.pas
++++ b/src/scene/castleinternalocclusionculling.pas
+@@ -25,7 +25,8 @@
+   CastleVectors, CastleSceneCore, CastleSceneInternalShape,
+   {$ifdef OpenGLES} CastleGLES, {$else} CastleGL, {$endif}
+   CastleGLUtils, CastleRenderContext, CastleFrustum, CastleGLShaders,
+-  CastleBoxes, CastleTransform, CastleRenderPrimitives, CastleRenderOptions;
++  CastleBoxes, CastleTransform, CastleRenderPrimitives, CastleRenderOptions,
++  CastleTimeUtils;
+ 
+ type
+   TShapeRenderEvent = procedure (const Shape: TCollectedShape;
+@@ -38,7 +39,9 @@
+     SavedDepthBufferUpdate: Boolean;
+     SavedColorChannels: TColorChannels;
+     SavedCullFace: Boolean;
++    UnitBoxGeometry: Boolean;
+     procedure GLContextOpen;
++    procedure UploadUnitBox;
+     procedure OcclusionBoxStateBegin;
+   private
+     procedure DrawBox(const Box: TBox3D);
+@@ -59,14 +62,35 @@
+     FVisibleFrame: Int64;
+     FViewIdentity: QWord;
+     FPreviousViewport:TVector4;
++    FPreviousViewFrame: Int64;
++    FLastPrefetchedQuery: TGLQuery;
++    function GroupNearPlaneSafe(const Group: TStaticOcclusionGroup;
++      const CollectedShape: TCollectedShape): Boolean;
++    procedure AskGroup(const Group: TStaticOcclusionGroup;
++      const CollectedShape: TCollectedShape; const Params: TRenderParams);
++    function GroupVisible(const Group: TStaticOcclusionGroup;
++      const CollectedShape: TCollectedShape; const Params: TRenderParams): Boolean;
+   public
+     constructor Create;
+     destructor Destroy; override;
+     property Utils: TOcclusionCullingUtilsRenderer read FUtils;
+     procedure BeginView(const Params: TRenderParams);
++    function NeedsCurrentViewQueries: Boolean;
++    function StaticGroup(const CollectedShape: TCollectedShape;
++      const Params: TRenderParams; const PassParams: TRenderOnePassParams): TStaticOcclusionGroup;
++    procedure BeginGroupPrefetch;
++    procedure PrefetchGroup(const CollectedShape: TCollectedShape;
++      const Params: TRenderParams; const PassParams: TRenderOnePassParams);
++    procedure EndGroupPrefetch;
+     procedure Render(const CollectedShape: TCollectedShape;
+       const Params: TRenderParams; const PassParams: TRenderOnePassParams;
+       const RenderShape: TShapeRenderEvent);
++  end;
++
++type
++  TOcclusionCategoryStatistics = record
++    Name: String;
++    ShapeQueries, BoxQueries: QWord;
+   end;
+ 
+ { Internal A/B switch. Pending queries always keep their owner until resolved. }
+@@ -75,14 +99,63 @@
+   OcclusionDiagnostics: Boolean = false;
+   OcclusionPending, OcclusionAged, OcclusionFallback, OcclusionReads: QWord;
+   OcclusionReadSeconds: Double;
++  UseStaticOcclusionGroups: Boolean = True;
++  UseOcclusionVisibleReuse: Boolean = True;
++  UseStaticOcclusionBox: Boolean = True;
++  UseCurrentViewOcclusion: Boolean = True;
++  { Native desktop: one batch read only on a view reset. Mobile retains
++    nonblocking fallback until its synchronization cost has been measured. }
++  UseCurrentViewBatchRead: Boolean = {$ifdef OpenGLES}False{$else}True{$endif};
++  OcclusionCurrentSyncs: QWord;
++  OcclusionConsumedResultReuses: QWord;
++  OcclusionCurrentSyncSeconds, OcclusionCurrentSyncMaxSeconds: Double;
++  OcclusionViewSamples, OcclusionViewResets, OcclusionMotionResets,
++    OcclusionProjectionResets: QWord;
++  OcclusionCurrentQueries, OcclusionCurrentResults, OcclusionCurrentRejected,
++    OcclusionCurrentPending: QWord;
++  OcclusionCurrentPendingGroups, OcclusionCurrentRepolls,
++    OcclusionCurrentLateRejected: QWord;
++  OcclusionGroupQueries, OcclusionGroupReuses, OcclusionGroupRejectedShapes,
++    OcclusionShapeQueries, OcclusionVisibleQuerySkips, OcclusionBoxVertexUploads: QWord;
++  OcclusionCategories: array of TOcclusionCategoryStatistics;
+ 
+ implementation
+ 
+ uses SysUtils,
+   CastleClassUtils, CastleInternalShapeOctree, CastleInternalGLUtils,
+-  CastleUtils, CastleTimeUtils, CastleLog;
++  CastleUtils, CastleLog, CastleScene;
+ 
+ var NextOcclusionViewIdentity: QWord = 0;
++
++function ShapeDiagnosticCategory(const Shape: TGLShape): Integer;
++var Name: String; I: Integer;
++begin
++  if Shape.OcclusionDiagnosticCategory <> 0 then
++    Exit(Shape.OcclusionDiagnosticCategory - 1);
++  Name := '';
++  if Shape.State.Appearance <> nil then
++    Name := Shape.State.Appearance.MetadataString['castle.occlusionCategory'];
++  if (Name = '') and (Shape.Node <> nil) then Name := Shape.Node.X3DName;
++  if Name = '' then Name := 'unnamed';
++  { Bound diagnostic cardinality. No ancestor scans, per-frame strings or
++    dictionary allocations; the resolved slot stays on the shape. }
++  Result := -1;
++  for I := 0 to High(OcclusionCategories) do
++    if OcclusionCategories[I].Name = Name then begin Result := I; Break end;
++  if (Result < 0) and (Length(OcclusionCategories) >= 256) then
++  begin
++    Name := 'other_names';
++    for I := 0 to High(OcclusionCategories) do
++      if OcclusionCategories[I].Name = Name then begin Result := I; Break end;
++  end;
++  if Result < 0 then
++  begin
++    Result := Length(OcclusionCategories);
++    SetLength(OcclusionCategories, Result + 1);
++    OcclusionCategories[Result].Name := Name;
++  end;
++  Shape.OcclusionDiagnosticCategory := Result + 1;
++end;
+ 
+ { TOcclusionCullingUtilsRenderer ------------------------------------------------- }
+ 
+@@ -106,6 +179,18 @@
+ procedure TOcclusionCullingUtilsRenderer.GLContextClose;
+ begin
+   FreeAndNil(RenderBox);
++  UnitBoxGeometry := False;
++end;
++
++procedure TOcclusionCullingUtilsRenderer.UploadUnitBox;
++var Verts: array[0..7] of TVector4;
++    I: Integer;
++begin
++  for I := 0 to 7 do
++    Verts[I] := Vector4(I and 1, (I shr 1) and 1, (I shr 2) and 1, 1);
++  RenderBox.SetVertexes(Verts, False);
++  UnitBoxGeometry := True;
++  Inc(OcclusionBoxVertexUploads);
+ end;
+ 
+ procedure TOcclusionCullingUtilsRenderer.OcclusionBoxStateBegin;
+@@ -160,10 +245,31 @@
+ procedure TOcclusionCullingUtilsRenderer.DrawBox(const Box: TBox3D);
+ var
+   Verts: array [0..7] of TVector4;
++  BoxMatrix: TMatrix4;
++  Extent: TVector3;
+ begin
+   if Box.IsEmpty then Exit;
+ 
+   OcclusionBoxStateBegin;
++
++  if UseStaticOcclusionBox then
++  begin
++    { One immutable cube replaces glBufferSubData to the SAME tiny VBO for
++      every queried object. Rewriting a buffer used by the preceding query
++      can serialize CPU/driver/GPU even though query reads are nonblocking. }
++    if not UnitBoxGeometry then UploadUnitBox;
++    BoxMatrix := TMatrix4.Identity;
++    Extent := Box.Size;
++    BoxMatrix.Data[0][0] := Extent.X;
++    BoxMatrix.Data[1][1] := Extent.Y;
++    BoxMatrix.Data[2][2] := Extent.Z;
++    BoxMatrix.Data[3][0] := Box.Data[0].X;
++    BoxMatrix.Data[3][1] := Box.Data[0].Y;
++    BoxMatrix.Data[3][2] := Box.Data[0].Z;
++    RenderBox.ModelViewProjection := ProjectionMatrix * CameraMatrix * SceneMatrix * BoxMatrix;
++    RenderBox.Render(pmTriangles);
++    Exit;
++  end;
+ 
+   { Verts index in octal notation indicates which of 8 vertexes it is. }
+   Verts[0] := Vector4(Box.Data[0], 1);
+@@ -178,6 +284,8 @@
+ 
+   RenderBox.ModelViewProjection := ProjectionMatrix * CameraMatrix * SceneMatrix;
+   RenderBox.SetVertexes(Verts, true);
++  UnitBoxGeometry := False;
++  Inc(OcclusionBoxVertexUploads);
+   RenderBox.Render(pmTriangles);
+ end;
+ 
+@@ -210,21 +318,40 @@
+ var
+   Pos, Dir, Up, Delta: TVector3;
+   ViewportKey:TVector4;
++  MotionCut, ProjectionChanged, SameFrame: Boolean;
+ begin
+   Pos := Params.RenderingCamera.View.Translation;
+   Dir := Params.RenderingCamera.View.Direction;
+   Up := Params.RenderingCamera.View.Up;
+   Delta := Pos - FPreviousPosition;
+   with RenderContext.Viewport do ViewportKey:=Vector4(Left,Bottom,Width,Height);
++  ProjectionChanged :=
++    (not CompareMem(@FPreviousProjection, @Utils.ProjectionMatrix, SizeOf(TMatrix4))) or
++    (not CompareMem(@FPreviousViewport,@ViewportKey,SizeOf(ViewportKey)));
++  SameFrame := FViewValid and
++    (FPreviousViewFrame = TFramesPerSecond.RenderFrameId);
++  { Opaque and transparent passes sample the same view within one frame. }
++  if SameFrame and not ProjectionChanged and
++    CompareMem(@Pos, @FPreviousPosition, SizeOf(TVector3)) and
++    CompareMem(@Dir, @FPreviousDirection, SizeOf(TVector3)) and
++    CompareMem(@Up, @FPreviousUp, SizeOf(TVector3)) then Exit;
++  { Keep the conservative cut threshold. Predictable travel can still reveal
++    an object behind a thin wall; extrapolating the camera does not prove
++    that a previous negative visibility result remains valid. }
++  MotionCut := SameFrame or (FViewValid and
++    ((Delta.Length > 1.0) or
++     (TVector3.DotProduct(Dir, FPreviousDirection) < 0.9961947) or
++     (TVector3.DotProduct(Up, FPreviousUp) < 0.9961947)));
++  FPreviousViewFrame := TFramesPerSecond.RenderFrameId;
++  Inc(OcclusionViewSamples);
+   { A query describes the preceding camera. On teleport, sharp turn or
+     projection change render conservatively for one frame and refresh queries.
+     Keep this state per viewport; shadow passes must not change it. }
+-  if (not FViewValid) or (Delta.Length > 1.0) or
+-     (TVector3.DotProduct(Dir, FPreviousDirection) < 0.9961947) or
+-     (TVector3.DotProduct(Up, FPreviousUp) < 0.9961947) or
+-     (not CompareMem(@FPreviousProjection, @Utils.ProjectionMatrix, SizeOf(TMatrix4))) or
+-     (not CompareMem(@FPreviousViewport,@ViewportKey,SizeOf(ViewportKey))) then
+-  begin
++  if (not FViewValid) or MotionCut or ProjectionChanged then
++  begin
++    Inc(OcclusionViewResets);
++    if MotionCut then Inc(OcclusionMotionResets);
++    if ProjectionChanged then Inc(OcclusionProjectionResets);
+     FVisibleFrame := TFramesPerSecond.RenderFrameId;
+     { Pending results may arrive several frames after this invalidation.
+       A one-frame force-visible flag alone cannot make those safe to use. }
+@@ -237,10 +364,6 @@
+   FPreviousUp := Up;
+   FPreviousProjection := Utils.ProjectionMatrix;
+ end;
+-
+-procedure TOcclusionCullingRenderer.Render(const CollectedShape: TCollectedShape;
+-  const Params: TRenderParams; const PassParams: TRenderOnePassParams;
+-  const RenderShape: TShapeRenderEvent);
+ 
+   { Read OpenGL(ES) occlusion query result, return if hit > 0 samples
+     (was visible). }
+@@ -263,7 +386,8 @@
+     end;
+   end;
+ 
+-  function OcclusionQueryResultAvailable(const OcclusionQueryId: TGLQuery): Boolean;
++  function OcclusionQueryResultAvailable(const OcclusionQueryId: TGLQuery;
++    const ForceNonBlocking: Boolean = False): Boolean;
+   var Available: TGLuint;
+   begin
+     {$ifdef CASTLE_WEBGL}
+@@ -284,12 +408,242 @@
+     }
+     Result := glGetQueryParameter(OcclusionQueryId, GL_QUERY_RESULT_AVAILABLE);
+     {$else}
+-    if not UseNonBlockingOcclusion then Exit(true);
++    if not UseNonBlockingOcclusion and not ForceNonBlocking then Exit(true);
+     Available := GL_FALSE;
+     glGetQueryObjectuiv(OcclusionQueryId, GL_QUERY_RESULT_AVAILABLE, @Available);
+     Result := Available <> GL_FALSE;
+     {$endif}
+   end;
++
++function TOcclusionCullingRenderer.NeedsCurrentViewQueries: Boolean;
++begin
++  {$ifdef CASTLE_WEBGL}
++  { WebGL cannot make a query result available within the current frame. }
++  Result := False;
++  {$else}
++  Result := UseCurrentViewOcclusion and UseStaticOcclusionGroups and
++    (FVisibleFrame = TFramesPerSecond.RenderFrameId);
++  {$endif}
++end;
++
++function TOcclusionCullingRenderer.StaticGroup(const CollectedShape: TCollectedShape;
++  const Params: TRenderParams; const PassParams: TRenderOnePassParams): TStaticOcclusionGroup;
++var Scene: TCastleScene;
++begin
++  Result := nil;
++  if not UseStaticOcclusionGroups or (CollectedShape.InstanceValues <> nil) or
++    CollectedShape.SceneTransformDynamic or PassParams.InsideStencilTest or
++    PassParams.UsingBlending or (Params.InternalPass <> 0) or
++    (Params.RenderingCamera.Target <> rtScreen) or
++    not (CollectedShape.Shape.ParentScene is TCastleScene) then Exit;
++  Scene := TCastleScene(CollectedShape.Shape.ParentScene);
++  if not Scene.SceneOcclusionCulling or not Scene.StaticOcclusionGrouping or
++    (Scene.InternalWorldReferences > 1) then Exit;
++  Result := Scene.InternalStaticOcclusionGroup(CollectedShape.Shape);
++  if (Result <> nil) and (Result.MemberCount < 4) then Result := nil;
++end;
++
++function TOcclusionCullingRenderer.GroupNearPlaneSafe(const Group: TStaticOcclusionGroup;
++  const CollectedShape: TCollectedShape): Boolean;
++var
++  ClipMatrix: TMatrix4;
++  NearPlane: TVector4;
++  NearestCorner: TVector3;
++  NearDistance: Single;
++  Axis: Integer;
++begin
++  { A query box clipped by the near plane can lose its front faces and
++    falsely report no samples while a member is visible. Test the minimum
++    signed near-plane distance over the COMPLETE box in scene coordinates.
++    OpenGL's near clip plane is clip.z + clip.w >= 0. This also covers the
++    camera being inside the box and works with orthographic projections. }
++  ClipMatrix := Utils.ProjectionMatrix * Utils.CameraMatrix * CollectedShape.SceneTransform;
++  for Axis := 0 to 3 do
++    NearPlane.Data[Axis] := ClipMatrix.Data[Axis][2] + ClipMatrix.Data[Axis][3];
++  for Axis := 0 to 2 do
++    if NearPlane.Data[Axis] >= 0 then NearestCorner.Data[Axis] := Group.Box.Data[0].Data[Axis]
++    else NearestCorner.Data[Axis] := Group.Box.Data[1].Data[Axis];
++  NearDistance := NearPlane.X * NearestCorner.X + NearPlane.Y * NearestCorner.Y +
++    NearPlane.Z * NearestCorner.Z + NearPlane.W;
++  Result := NearDistance > 0.0001;
++end;
++
++procedure TOcclusionCullingRenderer.AskGroup(const Group: TStaticOcclusionGroup;
++  const CollectedShape: TCollectedShape; const Params: TRenderParams);
++begin
++  if Group.QueryId = GLObjectNone then Group.QueryId := glCreateQuery();
++  glBeginQuery(QueryTarget, Group.QueryId);
++  Utils.SceneMatrix := CollectedShape.SceneTransform;
++  Utils.DrawBox(Group.Box);
++  glEndQuery(QueryTarget);
++  Group.QueryAsked := True;
++  Group.QueryFrame := TFramesPerSecond.RenderFrameId;
++  Group.QueryView := FViewIdentity;
++  Group.QueryPass := Params.InternalPass;
++  Group.QueryTransform := CollectedShape.SceneTransform;
++  Inc(OcclusionGroupQueries);
++  if Params.InternalPass = 0 then Inc(Params.Statistics.BoxesOcclusionQueriedCount);
++end;
++
++procedure TOcclusionCullingRenderer.BeginGroupPrefetch;
++begin
++  FLastPrefetchedQuery := GLObjectNone;
++end;
++
++procedure TOcclusionCullingRenderer.PrefetchGroup(const CollectedShape: TCollectedShape;
++  const Params: TRenderParams; const PassParams: TRenderOnePassParams);
++var Group: TStaticOcclusionGroup; FrameId: Int64;
++begin
++  Group := StaticGroup(CollectedShape, Params, PassParams);
++  if Group = nil then Exit;
++  FrameId := TFramesPerSecond.RenderFrameId;
++  if (Group.PrefetchFrame = FrameId) and (Group.PrefetchView = FViewIdentity) and
++    (Group.PrefetchPass = Params.InternalPass) and
++    CompareMem(@Group.PrefetchTransform, @CollectedShape.SceneTransform, SizeOf(TMatrix4)) then Exit;
++  Group.PrefetchFrame := FrameId;
++  Group.PrefetchView := FViewIdentity;
++  Group.PrefetchPass := Params.InternalPass;
++  Group.PrefetchTransform := CollectedShape.SceneTransform;
++  { Issue only, before ANY member of a group writes depth. Do not mark this
++    group evaluated: its first member must poll the result later. Retain
++    ownership of an unresolved old query and conservatively draw that group. }
++  if Group.QueryAsked and (Group.QueryId <> GLObjectNone) then
++  begin
++    if not OcclusionQueryResultAvailable(Group.QueryId, True) then Exit;
++    Group.QueryAsked := False;
++  end;
++  if not GroupNearPlaneSafe(Group, CollectedShape) then Exit;
++  AskGroup(Group, CollectedShape, Params);
++  FLastPrefetchedQuery := Group.QueryId;
++  Group.EvaluatedFrame := -1;
++  Inc(OcclusionCurrentQueries);
++end;
++
++procedure TOcclusionCullingRenderer.EndGroupPrefetch;
++{$ifndef CASTLE_WEBGL}
++var
++  SampleCount: TGLuint;
++  Started: TTimerResult;
++  Seconds: Double;
++{$endif}
++begin
++  {$ifndef CASTLE_WEBGL}
++  if UseCurrentViewBatchRead and (FLastPrefetchedQuery <> GLObjectNone) then
++  begin
++    { A ready query guarantees readiness of earlier queries of the same
++      target (OpenGL 4.6, section 4.2). Read the LAST ACTUALLY ISSUED query
++      once, after all boxes. Without this, an early pending group can submit
++      thousands of hidden meshes and keep a moving view in perpetual reset.
++      This can wait for preceding GPU work, so measure its full wall cost.
++      Keep ownership and evaluation untouched: normal consumers still read
++      and validate each current-view result. No per-group waits or glFinish. }
++    Started := Timer;
++    glGetQueryObjectuiv(FLastPrefetchedQuery, GL_QUERY_RESULT, @SampleCount);
++    Seconds := Started.ElapsedTime;
++    Inc(OcclusionCurrentSyncs);
++    OcclusionCurrentSyncSeconds := OcclusionCurrentSyncSeconds + Seconds;
++    if Seconds > OcclusionCurrentSyncMaxSeconds then
++      OcclusionCurrentSyncMaxSeconds := Seconds;
++  end;
++  {$endif}
++  FLastPrefetchedQuery := GLObjectNone;
++end;
++
++function TOcclusionCullingRenderer.GroupVisible(const Group: TStaticOcclusionGroup;
++  const CollectedShape: TCollectedShape; const Params: TRenderParams): Boolean;
++const PendingGroupPollInterval = 16;
++var FrameId: Int64;
++    Available, CurrentQuery, CurrentResult, Repoll, ConsumedNegative: Boolean;
++begin
++  FrameId := TFramesPerSecond.RenderFrameId;
++  CurrentQuery := (Group.QueryFrame = FrameId) and
++    (Group.QueryView = FViewIdentity) and (Group.QueryPass = Params.InternalPass) and
++    CompareMem(@Group.QueryTransform, @CollectedShape.SceneTransform, SizeOf(TMatrix4));
++  Repoll := False;
++  if (Group.EvaluatedFrame = FrameId) and
++     (Group.EvaluatedView = FViewIdentity) and
++     (Group.EvaluatedPass = Params.InternalPass) and
++     CompareMem(@Group.EvaluatedTransform, @CollectedShape.SceneTransform, SizeOf(TMatrix4)) then
++  begin
++    Inc(OcclusionGroupReuses);
++    if not (UseCurrentViewOcclusion and Group.Visible and Group.QueryAsked and
++      (Group.QueryId <> GLObjectNone) and CurrentQuery and
++      (Group.PrefetchFrame = FrameId) and (Group.PrefetchView = FViewIdentity)) then
++      Exit(Group.Visible);
++    { A pending result at the FIRST member must not force hundreds of later
++      members to render. Their CPU work gives GPU time to complete the query.
++      Poll only once per 16 fallback submissions; it was issued before any
++      member wrote depth, so accepting a later ready-negative is still safe. }
++    Dec(Group.CurrentPollCountdown);
++    if Group.CurrentPollCountdown > 0 then Exit(Group.Visible);
++    Repoll := True;
++    Inc(OcclusionCurrentRepolls);
++  end;
++  { A prefetched current result was already consumed on its issue frame.
++    It remains valid at age ONE on the following unchanged-view frame,
++    exactly as if we had read that query asynchronously only now. Dropping
++    it merely because QueryAsked is false creates a no-query gap: the next
++    frame draws the whole group, becomes slow, and triggers another cut.
++    Do not extend lifetime from evaluation time: validate the actual query
++    issue frame as well as BOTH view/pass/transform tuples. A pending query
++    still follows the ordinary conservative path below. }
++  ConsumedNegative := not Group.QueryAsked and not Group.Visible and
++    (Group.QueryFrame = FrameId - 1) and (Group.EvaluatedFrame = FrameId - 1) and
++    (Group.QueryView = FViewIdentity) and (Group.EvaluatedView = FViewIdentity) and
++    (Group.QueryPass = Params.InternalPass) and (Group.EvaluatedPass = Params.InternalPass) and
++    CompareMem(@Group.QueryTransform, @CollectedShape.SceneTransform, SizeOf(TMatrix4)) and
++    CompareMem(@Group.EvaluatedTransform, @CollectedShape.SceneTransform, SizeOf(TMatrix4));
++  Group.Visible := not ConsumedNegative;
++  if ConsumedNegative then Inc(OcclusionConsumedResultReuses);
++  Available := True;
++  CurrentResult := False;
++  if Group.QueryAsked and (Group.QueryId <> GLObjectNone) then
++  begin
++    Available := OcclusionQueryResultAvailable(Group.QueryId, CurrentQuery);
++    if Available then
++    begin
++      if (FrameId - Group.QueryFrame <= 1) and
++         (Group.QueryView = FViewIdentity) and
++         (Group.QueryPass = Params.InternalPass) and
++         CompareMem(@Group.QueryTransform, @CollectedShape.SceneTransform, SizeOf(TMatrix4)) then
++      begin
++        Group.Visible := OcclusionQueryHit(Group.QueryId);
++        CurrentResult := CurrentQuery;
++        if CurrentResult then
++        begin
++          Inc(OcclusionCurrentResults);
++          if not Group.Visible then
++          begin
++            Inc(OcclusionCurrentRejected);
++            if Repoll then Inc(OcclusionCurrentLateRejected);
++          end;
++        end;
++      end;
++      Group.QueryAsked := False;
++    end else if CurrentQuery then
++    begin
++      Inc(OcclusionCurrentPending);
++      if not Repoll then Inc(OcclusionCurrentPendingGroups);
++      Group.CurrentPollCountdown := PendingGroupPollInterval;
++    end;
++  end;
++  { A freshly queried box uses THIS view and current occluder depth, so a
++    camera cut does not invalidate it. Pending or old-view results still
++    fail open. No wait, prediction or extension of negative-result lifetime. }
++  if (FVisibleFrame = FrameId) and not CurrentResult then Group.Visible := True;
++  if not GroupNearPlaneSafe(Group, CollectedShape) then
++    Group.Visible := True
++  else if Available and not CurrentQuery then AskGroup(Group, CollectedShape, Params);
++  Group.EvaluatedFrame := FrameId;
++  Group.EvaluatedView := FViewIdentity;
++  Group.EvaluatedPass := Params.InternalPass;
++  Group.EvaluatedTransform := CollectedShape.SceneTransform;
++  Result := Group.Visible;
++end;
++
++procedure TOcclusionCullingRenderer.Render(const CollectedShape: TCollectedShape;
++  const Params: TRenderParams; const PassParams: TRenderOnePassParams;
++  const RenderShape: TShapeRenderEvent);
+ 
+   { We cannot trust the occlusion query results if the parent scene,
+     and so also CollectedShape, occur multiple times within the Viewport
+@@ -316,8 +670,40 @@
+   WasVisible: Boolean;
+   QueryResultAvailable, OcclusionQueryAsk: Boolean;
+   QueryResultAge: Int64;
++  Group: TStaticOcclusionGroup;
++  StaticScene: Boolean;
++  CategoryIndex: Integer;
+ begin
+   Shape := CollectedShape.Shape;
++  StaticScene := (Shape.ParentScene is TCastleScene) and
++    TCastleScene(Shape.ParentScene).StaticOcclusionGrouping and
++    not CollectedShape.SceneTransformDynamic and not SceneMultipleInstances and
++    not PassParams.InsideStencilTest and not PassParams.UsingBlending and
++    (Params.InternalPass = 0);
++
++  if StaticScene and UseStaticOcclusionGroups then
++  begin
++    Group := TCastleScene(Shape.ParentScene).InternalStaticOcclusionGroup(Shape);
++    if (Group <> nil) and (Group.MemberCount >= 4) and
++       not GroupVisible(Group, CollectedShape, Params) then
++    begin
++      Inc(OcclusionGroupRejectedShapes);
++      Exit;
++    end;
++  end;
++
++  { Only POSITIVE results are retained for several frames: keep drawing the
++    actual object. Negative results still require a fresh one-frame query.
++    This cannot hide geometry when a moving occluder leaves the view. }
++  if StaticScene and UseOcclusionVisibleReuse and not Shape.OcclusionQueryAsked and
++     (Shape.OcclusionVisibleUntil > TFramesPerSecond.RenderFrameId) and
++     (Shape.OcclusionVisibleView = FViewIdentity) and
++     (Shape.OcclusionVisiblePass = Params.InternalPass) then
++  begin
++    Inc(OcclusionVisibleQuerySkips);
++    RenderShape(CollectedShape, Params, PassParams);
++    Exit;
++  end;
+ 
+   { Get occlusion query result from previous render. }
+   if Shape.OcclusionQueryAsked and
+@@ -333,12 +719,20 @@
+       QueryResultAge := TFramesPerSecond.RenderFrameId - Shape.OcclusionQueryAskedFrameId;
+       if (QueryResultAge > MaxOcclusionQueryResultAge) or
+          (Shape.OcclusionQueryViewIdentity <> FViewIdentity) or
+-         (Shape.OcclusionQueryPass <> Params.InternalPass) then
++         (Shape.OcclusionQueryPass <> Params.InternalPass) or
++         not CompareMem(@Shape.OcclusionQueryTransform, @CollectedShape.SceneTransform, SizeOf(TMatrix4)) then
+       begin
+         WasVisible := true;
+         if OcclusionDiagnostics then Inc(OcclusionAged);
+       end else
+         WasVisible := OcclusionQueryHit(Shape.OcclusionQueryId);
++      Shape.OcclusionQueryAsked := False;
++      if WasVisible and StaticScene and UseOcclusionVisibleReuse then
++      begin
++        Shape.OcclusionVisibleUntil := Shape.OcclusionQueryAskedFrameId + 4;
++        Shape.OcclusionVisibleView := FViewIdentity;
++        Shape.OcclusionVisiblePass := Params.InternalPass;
++      end;
+     end;
+   end else
+   begin
+@@ -364,6 +758,15 @@
+     { only issue a new query if the previous one has resolved }
+     QueryResultAvailable;
+ 
++  if StaticScene and UseOcclusionVisibleReuse and WasVisible and
++     (Shape.OcclusionVisibleUntil > TFramesPerSecond.RenderFrameId) and
++     (Shape.OcclusionVisibleView = FViewIdentity) and
++     (Shape.OcclusionVisiblePass = Params.InternalPass) then
++  begin
++    OcclusionQueryAsk := False;
++    Inc(OcclusionVisibleQuerySkips);
++  end;
++
+   Shape.OcclusionQueryAsked := Shape.OcclusionQueryAsked or OcclusionQueryAsk;
+ 
+   if OcclusionQueryAsk then
+@@ -372,6 +775,14 @@
+       Shape.OcclusionQueryId := glCreateQuery();
+ 
+     glBeginQuery(QueryTarget, Shape.OcclusionQueryId);
++    Inc(OcclusionShapeQueries);
++    if OcclusionDiagnostics then
++    begin
++      CategoryIndex := ShapeDiagnosticCategory(Shape);
++      Inc(OcclusionCategories[CategoryIndex].ShapeQueries);
++      if not WasVisible then
++        Inc(OcclusionCategories[CategoryIndex].BoxQueries);
++    end;
+ 
+     if WasVisible then
+     begin
+@@ -394,6 +805,7 @@
+     Shape.OcclusionQueryAskedFrameId := TFramesPerSecond.RenderFrameId;
+     Shape.OcclusionQueryViewIdentity := FViewIdentity;
+     Shape.OcclusionQueryPass := Params.InternalPass;
++    Shape.OcclusionQueryTransform := CollectedShape.SceneTransform;
+   end else
+   begin
+     if WasVisible then
+diff --git a/src/scene/castlescene.pas b/src/scene/castlescene.pas
+--- a/src/scene/castlescene.pas
++++ b/src/scene/castlescene.pas
+@@ -175,6 +175,8 @@
+ 
+       FShapeFrustumCulling, FSceneFrustumCulling: Boolean;
+       FSceneOcclusionCulling: Boolean;
++      FStaticOcclusionGrouping: Boolean;
++      FStaticOcclusionIndex: TStaticOcclusionIndex;
+       FRenderOptions: TCastleRenderOptions;
+       FTransformOptimization: TTransformOptimization;
+ 
+@@ -569,6 +571,9 @@
+ 
+     property OnRenderShapeFilter: TRenderShapeFilter
+       read FOnRenderShapeFilter write FOnRenderShapeFilter;
++    { Internal lazy index for explicitly static scenes. Rebuilt on geometry,
++      transform, Switch or visibility revision, not on camera LOD selection. }
++    function InternalStaticOcclusionGroup(const Shape: TGLShape): TStaticOcclusionGroup;
+   published
+     { Improve performance of rendering by checking for each shape whether
+       it is inside frustum (camera pyramid of view) before rendering.
+@@ -598,6 +603,11 @@
+       the rendered pose. Depth testing still hides them behind real walls. }
+     property SceneOcclusionCulling: Boolean
+       read FSceneOcclusionCulling write FSceneOcclusionCulling default true;
++
++    { Opt in only when CPU bounds enclose rendered geometry. The index never
++      extends the lifetime of a negative visibility result. }
++    property StaticOcclusionGrouping: Boolean
++      read FStaticOcclusionGrouping write FStaticOcclusionGrouping default false;
+ 
+     { Does this scene receive shadows by shadow volumes. }
+     property ReceiveShadowVolumes: boolean
+@@ -908,10 +918,23 @@
+   ScreenEffectsGLContextClose;
+ 
+   ShapesGLContextClose;
++  FreeAndNil(FStaticOcclusionIndex);
+ 
+   ScheduleUpdateGeneratedTextures;
+ 
+   InternalInvalidateBackgroundRenderer;
++end;
++
++function TCastleScene.InternalStaticOcclusionGroup(const Shape: TGLShape): TStaticOcclusionGroup;
++begin
++  Result := nil;
++  if not FStaticOcclusionGrouping or (Shapes = nil) then Exit;
++  if FStaticOcclusionIndex = nil then
++    FStaticOcclusionIndex := TStaticOcclusionIndex.Create;
++  if not FStaticOcclusionIndex.Matches(InternalAllLodShapesHash, InternalFixedLodSnapshotRevision) then
++    FStaticOcclusionIndex.Build(Shapes.TraverseList(False, False),
++      InternalAllLodShapesHash, InternalFixedLodSnapshotRevision);
++  Result := Shape.StaticOcclusionGroup;
+ end;
+ 
+ function TCastleScene.ShapeFog(const Shape: TShape; const GlobalFog: TFogNode): TFogFunctionality;
+diff --git a/src/scene/castlesceneinternalshape.pas b/src/scene/castlesceneinternalshape.pas
+--- a/src/scene/castlesceneinternalshape.pas
++++ b/src/scene/castlesceneinternalshape.pas
+@@ -25,9 +25,49 @@
+   X3DNodes, X3DFields, CastleImages, CastleVectors, CastleClassUtils,
+   {$ifdef OpenGLES} CastleGLES, {$else} CastleGL, {$endif}
+   CastleGLUtils, CastleInternalRenderer, CastleRenderOptions, CastleShapes,
+-  CastleTimeUtils, CastleRenderInstance;
++  CastleTimeUtils, CastleRenderInstance, CastleBoxes;
+ 
+ type
++  { A conservative spatial group. Owned by the scene index; member shapes
++    only keep borrowed pointers. Bounds include WHOLE member boxes, never
++    just the grid cell. Queries are per view/pass; camera resets may prefetch
++    and consume a ready current-frame query without reusing old visibility. }
++  TStaticOcclusionGroup = class
++  public
++    Box: TBox3D;
++    MemberCount: Integer;
++    QueryId: TGLQuery;
++    QueryAsked: Boolean;
++    QueryFrame, EvaluatedFrame: Int64;
++    QueryView, EvaluatedView: QWord;
++    QueryPass, EvaluatedPass: Integer;
++    QueryTransform, EvaluatedTransform: TMatrix4;
++    PrefetchFrame: Int64;
++    PrefetchView: QWord;
++    PrefetchPass: Integer;
++    PrefetchTransform: TMatrix4;
++    CurrentPollCountdown: Integer;
++    Visible: Boolean;
++    constructor Create;
++    destructor Destroy; override;
++  end;
++
++  TStaticOcclusionIndex = class
++  private
++    FGroups: {$ifdef FPC}specialize{$endif} TObjectList<TStaticOcclusionGroup>;
++    FRevision, FGeometryRevision: QWord;
++    FValid: Boolean;
++    function GetCount: Integer;
++    function GetGroup(const Index: Integer): TStaticOcclusionGroup;
++  public
++    constructor Create;
++    destructor Destroy; override;
++    function Matches(const Revision, GeometryRevision: QWord): Boolean;
++    procedure Build(const Shapes: TShapeList; const Revision, GeometryRevision: QWord);
++    property Count: Integer read GetCount;
++    property Groups[const Index: Integer]: TStaticOcclusionGroup read GetGroup;
++  end;
++
+   { Shape within a scene rendered using OpenGL.
+     This is TShape extended with some information needed by TCastleScene.
+     Non-internal units never expose instances of this class. }
+@@ -53,6 +93,12 @@
+     OcclusionQueryAskedFrameId: TFrameId;
+     OcclusionQueryViewIdentity: QWord;
+     OcclusionQueryPass: Integer;
++    OcclusionQueryTransform: TMatrix4;
++    StaticOcclusionGroup: TStaticOcclusionGroup;
++    OcclusionVisibleUntil: Int64;
++    OcclusionVisibleView: QWord;
++    OcclusionVisiblePass: Integer;
++    OcclusionDiagnosticCategory: Integer;
+ 
+     { Do not share the cache of this shape with other shapes.
+       Offers tiny optimization when you know that this shape cannot be shared anyway.
+@@ -189,11 +235,111 @@
+   ShapeSortDiagnostics: Boolean = false;
+   ShapeSortKeyCount: QWord;
+   ShapeSortPrepareSeconds: Double;
++  StaticOcclusionIndexBuilds, StaticOcclusionIndexedShapes: QWord;
+ 
+ implementation
+ 
+ uses Generics.Defaults, Math, SysUtils,
+-  CastleScene, CastleBoxes, CastleInternalGLUtils, CastleApplicationProperties;
++  CastleScene, CastleInternalGLUtils, CastleApplicationProperties;
++
++constructor TStaticOcclusionGroup.Create;
++begin
++  inherited;
++  Box := TBox3D.Empty;
++  EvaluatedFrame := -1;
++  PrefetchFrame := -1;
++  Visible := True;
++end;
++
++destructor TStaticOcclusionGroup.Destroy;
++begin
++  FreeQuery(QueryId);
++  inherited;
++end;
++
++constructor TStaticOcclusionIndex.Create;
++begin
++  inherited;
++  FGroups := {$ifdef FPC}specialize{$endif} TObjectList<TStaticOcclusionGroup>.Create(True);
++end;
++
++destructor TStaticOcclusionIndex.Destroy;
++begin
++  FreeAndNil(FGroups);
++  inherited;
++end;
++
++function TStaticOcclusionIndex.GetCount: Integer;
++begin Result := FGroups.Count end;
++
++function TStaticOcclusionIndex.GetGroup(const Index: Integer): TStaticOcclusionGroup;
++begin Result := FGroups[Index] end;
++
++function TStaticOcclusionIndex.Matches(const Revision, GeometryRevision: QWord): Boolean;
++begin
++  Result := FValid and (FRevision = Revision) and (FGeometryRevision = GeometryRevision);
++end;
++
++procedure TStaticOcclusionIndex.Build(const Shapes: TShapeList; const Revision, GeometryRevision: QWord);
++const
++  CellSize = 16.0;
++  CellLimit = 1048576;
++var
++  Cells: {$ifdef FPC}specialize{$endif} TDictionary<QWord, TStaticOcclusionGroup>;
++  Item: TShape;
++  S: TGLShape;
++  B: TBox3D;
++  C: TVector3;
++  X, Y, Z: Int64;
++  Key: QWord;
++  G: TStaticOcclusionGroup;
++begin
++  if Matches(Revision, GeometryRevision) then Exit;
++  FValid := False;
++  { Clear current borrowers BEFORE freeing old groups. Removed shapes have
++    already been destroyed by CGE; never retain/dereference those pointers. }
++  for Item in Shapes do
++  begin
++    S := TGLShape(Item);
++    S.StaticOcclusionGroup := nil;
++    { X3D transformation fast-path invalidates bounds without Shape.Changed. }
++    S.OcclusionQueryViewIdentity := 0;
++    S.OcclusionVisibleUntil := 0;
++  end;
++  FGroups.Clear;
++  Cells := {$ifdef FPC}specialize{$endif} TDictionary<QWord, TStaticOcclusionGroup>.Create;
++  try
++    for Item in Shapes do
++    begin
++      S := TGLShape(Item);
++      if S.DynamicGeometry or (S.State.Skin <> nil) then Continue;
++      B := S.BoundingBox;
++      if B.IsEmpty or (B.MaxSize > CellSize) then Continue;
++      C := B.Center;
++      { Finite/range gate before Floor. Larger scenes retain ordinary culling. }
++      if not ((Abs(C.X) < CellSize * CellLimit) and
++              (Abs(C.Y) < CellSize * CellLimit) and
++              (Abs(C.Z) < CellSize * CellLimit)) then Continue;
++      X := Floor(C.X / CellSize); Y := Floor(C.Y / CellSize);
++      Z := Floor(C.Z / CellSize);
++      Key := QWord(X + CellLimit) or (QWord(Y + CellLimit) shl 21) or
++        (QWord(Z + CellLimit) shl 42);
++      if not Cells.TryGetValue(Key, G) then
++      begin
++        G := TStaticOcclusionGroup.Create;
++        FGroups.Add(G); Cells.Add(Key, G);
++      end;
++      G.Box.Include(B);
++      Inc(G.MemberCount);
++      S.StaticOcclusionGroup := G;
++      Inc(StaticOcclusionIndexedShapes);
++    end;
++  finally Cells.Free end;
++  FRevision := Revision;
++  FGeometryRevision := GeometryRevision;
++  FValid := True;
++  Inc(StaticOcclusionIndexBuilds);
++end;
+ 
+ { TGLShape --------------------------------------------------------------- }
+ 
+@@ -206,6 +352,11 @@
+   const Changes: TX3DChanges);
+ begin
+   inherited;
++
++  OcclusionVisibleUntil := 0;
++  { A ready result still belongs to the previous target. Do not reuse it,
++    but keep ownership of any pending query until the GPU has finished. }
++  OcclusionQueryViewIdentity := 0;
+ 
+   if Cache <> nil then
+   begin
+@@ -378,6 +529,9 @@
+   UnprepareAllTextures;
+   FreeCaches;
+   FreeQuery(OcclusionQueryId);
++  OcclusionQueryAsked := False;
++  OcclusionVisibleUntil := 0;
++  StaticOcclusionGroup := nil;
+ end;
+ 
+ procedure TGLShape.SchedulePrepareResources;
+diff --git a/src/scene/castleinternalshapesrenderer.pas b/src/scene/castleinternalshapesrenderer.pas
+--- a/src/scene/castleinternalshapesrenderer.pas
++++ b/src/scene/castleinternalshapesrenderer.pas
+@@ -103,6 +103,7 @@
+   TShapesRenderer = class
+   strict private
+     FOcclusionCullingRenderer: TOcclusionCullingRenderer;
++    FDeferredOcclusion: TCollectedShapeList;
+     FBlendingRenderer: TBlendingRenderer;
+     FRenderer: TRenderer;
+     FBatching: TBatchShapes;
+@@ -393,6 +394,7 @@
+ 
+ destructor TShapesRenderer.Destroy;
+ begin
++  FreeAndNil(FDeferredOcclusion);
+   FreeAndNil(FInstanceBatches);
+   FreeAndNil(FOcclusionCullingRenderer);
+   FreeAndNil(FBlendingRenderer);
+@@ -811,6 +813,8 @@
+   Instances:TInstanceBatches;
+   Light:TLightInstance;
+   CanInstance,LightOn,HasTemplates:Boolean;
++  RefreshOcclusionGroups: Boolean;
++  OcclusionStage: Integer;
+   InstanceParameters:ICastleInstanceParameters;
+   InstanceFeedback:ICastleRenderInstanceFeedback;
+   InstanceIndex:Integer;
+@@ -940,8 +944,42 @@
+     LightRenderEvent, Params.InternalPass, { wireframe pass } 0, Params.UserPass,
+     @Params.Statistics);
+   try
++    RefreshOcclusionGroups := EffectiveOcclusionCulling and
++      FOcclusionCullingRenderer.NeedsCurrentViewQueries and
++      (Params.RenderingCamera.Target = rtScreen) and (Params.InternalPass = 0) and
++      not PassParams.UsingBlending and not PassParams.InsideStencilTest and
++      not Assigned(OnCustomShapeSort) and (Renderer.RenderMode = rmRender) and
++      (InternalForceWireframe = weNormal);
++    if RefreshOcclusionGroups then
++    begin
++      if FDeferredOcclusion = nil then FDeferredOcclusion := TCollectedShapeList.Create(False);
++      Assert(FDeferredOcclusion.Count = 0);
++    end;
++    for OcclusionStage := 0 to Ord(RefreshOcclusionGroups) do
++    begin
++    if OcclusionStage = 1 then
++    begin
++      { Draw large/current opaque occluders once, then query all deferred
++        groups before any of their members writes depth. GPU can evaluate
++        those boxes before CPU prepares subsequent submissions. On desktop
++        one batch read prevents pending groups from submitting all hidden
++        members. Other pending/unsafe queries still draw conservatively. }
++      if Instances <> nil then Instances.EndDeformationRun(True);
++      FOcclusionCullingRenderer.BeginGroupPrefetch;
++      for CollectedShape in FDeferredOcclusion do
++        FOcclusionCullingRenderer.PrefetchGroup(CollectedShape, Params, PassParams);
++      FOcclusionCullingRenderer.EndGroupPrefetch;
++      FOcclusionCullingRenderer.Utils.OcclusionBoxStateEnd(False);
++      RenderList := FDeferredOcclusion;
++    end;
+     for CollectedShape in RenderList do
+     begin
++      if RefreshOcclusionGroups and (OcclusionStage = 0) and
++        (FOcclusionCullingRenderer.StaticGroup(CollectedShape, Params, PassParams) <> nil) then
++      begin
++        FDeferredOcclusion.Add(CollectedShape);
++        Continue;
++      end;
+       Batch:=nil;if Instances<>nil then Batch:=Instances.Group(CollectedShape);
+       if Batch<>nil then begin
+         if Batch.Rendered then Continue;
+@@ -986,6 +1024,7 @@
+         EffectiveDynamicBatching and Batching.Batch(CollectedShape)) then
+         RenderShape_OcclusionTests(CollectedShape, Params, PassParams);
+     end;
++    end;
+ 
+     if Instances<>nil then Instances.EndDeformationRun(True);
+     BatchingCommit;
+@@ -1001,6 +1040,11 @@
+     FOcclusionCullingRenderer.Utils.OcclusionBoxStateEnd(true);
+   finally
+     Renderer.InstanceBatch:=nil;
++    { TObjectList.Clear drops capacity; Count := 0 allocates a temporary
++      deletion array in FPC. Pop borrowed pointers without either allocation. }
++    if FDeferredOcclusion <> nil then
++      while FDeferredOcclusion.Count > 0 do
++        FDeferredOcclusion.Delete(FDeferredOcclusion.Count - 1);
+     try
+       if Instances<>nil then Instances.EndDeformationRun(False);
+     finally

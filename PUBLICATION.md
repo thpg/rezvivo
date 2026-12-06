@@ -13,12 +13,11 @@ belong in reviewed release packages, not Git source history.
 Removed from the source export: developer machine paths, profiles, account/token
 stores, real FIT/GPX activities, generated caches, private diagnostic reports,
 database/server configuration, previous executables, editor-only resources,
-old asphalt textures and third-party workout libraries. Bike JSON files contain
-only model metadata and geometry used by the game's parser.
+old asphalt textures and third-party workout libraries. Bicycles use REZVIVO frame geometries.
 
 Anatomy editor source trees, editor applications, training/export tools and
 intermediate anatomy datasets are excluded. Only modules directly used by the
-game are included. The Windows 0.5.0 release disables experimental neural rider
+game are included. The Windows 0.6.0 release disables experimental neural rider
 inference at compile time and excludes its model files from the installer.
 Ordinary rider geometry and animation remain available. The optional neural
 code is retained for development, but cannot be enabled in this Windows binary
@@ -28,10 +27,7 @@ through settings or environment variables.
 
 The machine-readable list is `dependencies/publication-status.json`.
 
-1. Resolve the remaining asset entries marked REVIEW, notably the BikeInsights
-   catalog, some terrain/sky textures, bicycle parts and manhole atlas. BikeInsights
-   does not grant an open redistribution license in its [terms](https://bikeinsights.com/terms);
-   permission or replacement remains an open redistribution review item. Identical
+1. Resolve the remaining asset entries marked REVIEW, including some terrain and sky textures, bicycle parts and the manhole atlas. Identical
    Streets GL files already have their MIT attribution; project-generated and
    owner-confirmed Tripo assets are recorded separately.
 2. Establish exact source provenance for unversioned runtime DLLs. OpenSSL 1.1.1

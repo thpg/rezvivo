@@ -225,6 +225,8 @@ type
 
 implementation
 
+uses Osm3dVehicleEnrichment;
+
 const
   { Пустой слот хэш-таблицы ячеек: ключи несут GZ ≥ 0 в старших 32 битах,
     «все единицы» (это был бы GZ = -1) ключом быть не может. }
@@ -1601,6 +1603,7 @@ begin
       Inc(FDiagWallMoved);
   end;
   FLastMoved := Result;
+  if Result > 0 then RefreshVehicleSurfaceHeights(AModel);
 end;
 
 function TFitCorrection.TryLockLevel(AMinResiduals: Integer;

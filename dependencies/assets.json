@@ -1056,6 +1056,942 @@
     "evidence": "byte-identical upstream file"
   },
   {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/ATTRIBUTION.txt",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1090,
+    "sha256": "22af3297c6a44ee39924f36ffb34af25b8c06220efb0846798f6fe8788e681c9"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/ambulance.glb",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 617288,
+    "sha256": "df97a54d5bfcc7e1f74d78fb107d8e16ff5d8273936cf31642af566a97df7fda"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/ambulance.wheels.json",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1092,
+    "sha256": "399e732369a89e1991633de343196ce526495b3aca5b63f6b25ff5d3cec7c880"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/citybus.glb",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 609124,
+    "sha256": "271d0648d97316ce84d60945f2c1ce5b013b52c5a51e2d98134597074cf710eb"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/citybus.wheels.json",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1100,
+    "sha256": "2141f638d58b519f93982f77042a40b905830be482fb47275a1757312e1feb31"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/fire_truck.glb",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 782572,
+    "sha256": "a96f43efbd46be5e68048439af06d13c73954fc9dbd5df65b9a1f3f7fa4a9d45"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/fire_truck.wheels.json",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1089,
+    "sha256": "2a3a1ac09df86282374209a8f0963777d6ea297ec5907eebf6fb56a9f8c981f1"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/garbage_truck.glb",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1054312,
+    "sha256": "0a0af76e3a60cb2d3de5c0f7faa2cd226d0faf8b9d2bfe63043f81c6e1dd9cc4"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/garbage_truck.wheels.json",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1562,
+    "sha256": "0a342ff88d9008609fd916ac39a1a956e730b2aeabe3a367f1fb5f30c5aba74f"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/police_sedan.glb",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 525752,
+    "sha256": "e5c64f4848d2c13a14853b7cf0e7ea378aab1c283cd6a9193ecc91efe96d72be"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/police_sedan.wheels.json",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1092,
+    "sha256": "21cf4ffa7e2986935a204cfb7afedbf100cfb35bcb87447251c66e0ef5ab3a39"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/postvan.glb",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 290708,
+    "sha256": "2720561412d8497d3cb8359cbe9c1b680494c4929d4980b22cff5e33e8297225"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/postvan.wheels.json",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1096,
+    "sha256": "001c8830255ed9145a8fd5477dd6b702cbe342d566f9f666fb2cade5e0b83283"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/road_service_truck.glb",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 536408,
+    "sha256": "b34883713884459ec96ec0aa669b9aaca9dbe5adb91ecd83ed6af57dfe940f0f"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/road_service_truck.wheels.json",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1094,
+    "sha256": "2ce78732d177d16d9de0978fe5ba40f2ad5b1afcfb289208b5db3c8e6632bf7b"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/school_bus.glb",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 707420,
+    "sha256": "629954d85c5478a7f19b66af09b90bb3c0f02ce230ecfaf705e84fa8c8d0d7f8"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/school_bus.wheels.json",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1564,
+    "sha256": "29975113e551c9caffc5430b598140bfa222c35a5b91d2d5eccddf1826e89053"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/taxi.glb",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 452032,
+    "sha256": "84e77b223d7b31c09db3f760d4f7e03ce6e5d331493a0509d0a23d170aed39b0"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/taxi.wheels.json",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1092,
+    "sha256": "c602eca92768f2140f2e208fdc133218bb15f3b41ff7dd2f2d13a858f01a2209"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/0d0980546fb5e23f48d0c1150a4f85f6f05dbce1cd1871e8cb936a293a12f0a9.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 36327,
+    "sha256": "0d0980546fb5e23f48d0c1150a4f85f6f05dbce1cd1871e8cb936a293a12f0a9"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/178b89d34926ee10145906f5f8cbd9d77ba5fdeb707d68a77107b2616aef2a05.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 305458,
+    "sha256": "178b89d34926ee10145906f5f8cbd9d77ba5fdeb707d68a77107b2616aef2a05"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/1b3366772c6d43a5ed8c694c80594d565198311fb3cb16fcc9ac6c88a25be64f.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 15564,
+    "sha256": "1b3366772c6d43a5ed8c694c80594d565198311fb3cb16fcc9ac6c88a25be64f"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/1d5fed12c585b9f65961b83ccbf552d3b1aa5606400a83d755955f841a094f99.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 152627,
+    "sha256": "1d5fed12c585b9f65961b83ccbf552d3b1aa5606400a83d755955f841a094f99"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/1f7b5f07a76499a8b901e11b1379acb2883ff78524a2c3347329a6ff6f295d1a.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 38664,
+    "sha256": "1f7b5f07a76499a8b901e11b1379acb2883ff78524a2c3347329a6ff6f295d1a"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/23c1835ac674fbccb113a9cfd0e9fe57302f814ab00a87ebcf4a1bb2a4111dbc.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 148402,
+    "sha256": "23c1835ac674fbccb113a9cfd0e9fe57302f814ab00a87ebcf4a1bb2a4111dbc"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/23c7eea031f04142bd23e542f54be4e8fa6042ff7d3ee213a10923ee3ab20edd.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 35069,
+    "sha256": "23c7eea031f04142bd23e542f54be4e8fa6042ff7d3ee213a10923ee3ab20edd"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/25d79ce529e9ebc40734183bd4c68acb210176986a09c70e2d60cacfac91261a.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 63416,
+    "sha256": "25d79ce529e9ebc40734183bd4c68acb210176986a09c70e2d60cacfac91261a"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/29aab52d009ae912b61164aa4cbf8515c61cf71bd38fc042ac414c6f58d6516c.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 17309,
+    "sha256": "29aab52d009ae912b61164aa4cbf8515c61cf71bd38fc042ac414c6f58d6516c"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/2a4ba7ce0e107d589bed37d503dd8a2e6497806e4da0ff82828c2ecb652fe508.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 155283,
+    "sha256": "2a4ba7ce0e107d589bed37d503dd8a2e6497806e4da0ff82828c2ecb652fe508"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/2e21c702db866129a501c49747f6df61f42fdd0c2907954fd9068127c6a5e84e.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 195650,
+    "sha256": "2e21c702db866129a501c49747f6df61f42fdd0c2907954fd9068127c6a5e84e"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/46450e4a54dc7e91404df41ff6272c25b29d5733d2120d070bc850e2bf308325.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 38594,
+    "sha256": "46450e4a54dc7e91404df41ff6272c25b29d5733d2120d070bc850e2bf308325"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/4da17dd73d6522fef06de638afb18a885acafd7c0a94d5ccd46de833a8a60662.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 424508,
+    "sha256": "4da17dd73d6522fef06de638afb18a885acafd7c0a94d5ccd46de833a8a60662"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/4f0b5c894f744417be118b4537a3100bf30cd79f13923df6e535e8ff8233289a.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 138879,
+    "sha256": "4f0b5c894f744417be118b4537a3100bf30cd79f13923df6e535e8ff8233289a"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/50a76c65cb77755c1158d322de9d18c9d66ffeef649f843d7f630f17b0dd3106.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 27250,
+    "sha256": "50a76c65cb77755c1158d322de9d18c9d66ffeef649f843d7f630f17b0dd3106"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/53454a100f966452d6b4a41df8144739322f9d7d2a7d6f9dce3ee6e0d7739b6f.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 31925,
+    "sha256": "53454a100f966452d6b4a41df8144739322f9d7d2a7d6f9dce3ee6e0d7739b6f"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/645bea1bbeb336f0c3a565cf1dd2bb271dce1f7a4e845b9d429341968e464569.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 26694,
+    "sha256": "645bea1bbeb336f0c3a565cf1dd2bb271dce1f7a4e845b9d429341968e464569"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/6f302fbe89430fdac634574537ebd6d41b88d3f898ab94d2d88dc3d0210d8cc3.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 41423,
+    "sha256": "6f302fbe89430fdac634574537ebd6d41b88d3f898ab94d2d88dc3d0210d8cc3"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/7bd1be0c4214417367eba5fc8a23f3a6749603c1cec53904e4d431daafcd6413.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 23425,
+    "sha256": "7bd1be0c4214417367eba5fc8a23f3a6749603c1cec53904e4d431daafcd6413"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/812d7ccf096abebb69db5a030736f4a8194f932c49aeda116416262f3b3964d6.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 372983,
+    "sha256": "812d7ccf096abebb69db5a030736f4a8194f932c49aeda116416262f3b3964d6"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/93da573c62cc2b3e349454d3db3fd8d6fe7120d07f63f771cd21497cd887f15f.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 22222,
+    "sha256": "93da573c62cc2b3e349454d3db3fd8d6fe7120d07f63f771cd21497cd887f15f"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/bdf8dfbf0e9abe91cf9f44e3321abc8583fe52a3ef6d4ca90677893cd742bf7b.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 562699,
+    "sha256": "bdf8dfbf0e9abe91cf9f44e3321abc8583fe52a3ef6d4ca90677893cd742bf7b"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/be2ee6cffdaf5d2926fe7d8a10a68d5fb5e1812da6d66d3cb9531f07a81378df.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 513990,
+    "sha256": "be2ee6cffdaf5d2926fe7d8a10a68d5fb5e1812da6d66d3cb9531f07a81378df"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/c86ceaf2c7bab26616ad2d44dda345ee13db7ba04f598fb70a6df14a9378bb4d.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 29092,
+    "sha256": "c86ceaf2c7bab26616ad2d44dda345ee13db7ba04f598fb70a6df14a9378bb4d"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/c91a48bfcae48a6011004bd8e197ff570a1f2306c3dd4fd3392cc9d803dfdcab.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 520095,
+    "sha256": "c91a48bfcae48a6011004bd8e197ff570a1f2306c3dd4fd3392cc9d803dfdcab"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/d20827485cc65b38832a1d93d106063ac2d2eb822e703ccf57b6937deb4b16a4.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 29592,
+    "sha256": "d20827485cc65b38832a1d93d106063ac2d2eb822e703ccf57b6937deb4b16a4"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/d51ddad3dab12fbcd4d729e2268d530da70c1b2858cd75948bf75473cbf4af7f.jpg",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 815335,
+    "sha256": "d51ddad3dab12fbcd4d729e2268d530da70c1b2858cd75948bf75473cbf4af7f"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/da312a7c8f6244b97888ec99106eb4bbf4585cc960fad6cb6899dd268105c323.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 175699,
+    "sha256": "da312a7c8f6244b97888ec99106eb4bbf4585cc960fad6cb6899dd268105c323"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/dac1a8ee9cb2ab9b260d54119f89c2a9d754229e34234285caf771edcfd2014f.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 30818,
+    "sha256": "dac1a8ee9cb2ab9b260d54119f89c2a9d754229e34234285caf771edcfd2014f"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/e0d60854a44ec26d699c85a8cc26ca4a077a73631558e7c141bdc85689a7c569.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 30350,
+    "sha256": "e0d60854a44ec26d699c85a8cc26ca4a077a73631558e7c141bdc85689a7c569"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/e7ac8e95186e91f7dc7c0440a0d00cf0b2cd8dd1d4ddd9d2e35a98323a145dc2.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 161045,
+    "sha256": "e7ac8e95186e91f7dc7c0440a0d00cf0b2cd8dd1d4ddd9d2e35a98323a145dc2"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/e8f75707dfe742e626b1fff4d149052b106dce5f67f4598ed7273e05a01c723d.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 237807,
+    "sha256": "e8f75707dfe742e626b1fff4d149052b106dce5f67f4598ed7273e05a01c723d"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/edce708a77fbc203e0d47ab0788add0f44e4e1792104dda5cfaa3b4aa9c4134e.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 380417,
+    "sha256": "edce708a77fbc203e0d47ab0788add0f44e4e1792104dda5cfaa3b4aa9c4134e"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/eec9b2d1b5cc3730c679bfe518d212961bc8878f63c28901ba10f1595263d7f7.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 33883,
+    "sha256": "eec9b2d1b5cc3730c679bfe518d212961bc8878f63c28901ba10f1595263d7f7"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/ef5993b413e50c96506b997058d71368dec065f6cb40fef8f84f128f40dc399b.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 406254,
+    "sha256": "ef5993b413e50c96506b997058d71368dec065f6cb40fef8f84f128f40dc399b"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/f23ec8902a948e1e8c80ae4e8bf052a5428bf83e12820fca80600a452bb08765.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 161622,
+    "sha256": "f23ec8902a948e1e8c80ae4e8bf052a5428bf83e12820fca80600a452bb08765"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/f2972beb57d43ab07c1b890ba98586ca38601bf8254a30e1bd2715ba945b2a46.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 164222,
+    "sha256": "f2972beb57d43ab07c1b890ba98586ca38601bf8254a30e1bd2715ba945b2a46"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/textures/f592efa29d1b8e3d12baf2e855fc71f36de609d67a24a332f0bcb130672d4ae5.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 489849,
+    "sha256": "f592efa29d1b8e3d12baf2e855fc71f36de609d67a24a332f0bcb130672d4ae5"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/towtruck.glb",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 559704,
+    "sha256": "04be55e0bb0a67b52a8f5b2036e2b34f3a1803205c0687ffb917d0a678b531ea"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/civil_service_pack/towtruck.wheels.json",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see civil_service_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1094,
+    "sha256": "d8f0c782398f42d8f84d749b6c9363f50f1b82b3052ce0aad03a91a57430334c"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/ATTRIBUTION.txt",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1232,
+    "sha256": "09715562031ff77a0c3f5be73e60078fcd7e2f17eb266fe6544b03efa176920c"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/compact.glb",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 325888,
+    "sha256": "d4b69cda34dc659fd022d9bba476288adb08bc4e15abfbd813cdc27fb2392e2d"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/compact.wheels.json",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1097,
+    "sha256": "b9df9a352c18be7d37904ecf5cbe1bc803d3982865db31387db488f0cd1c11bf"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/coupe.glb",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 289888,
+    "sha256": "f248ec9f63a000e0e97242b36441f36a4e199336a97692bba268c40e40fa5446"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/coupe.wheels.json",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1094,
+    "sha256": "8b27e3286134a2f5a88327abd8cda78545a5cc28ac015d0d80d7dc256c9717db"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/hatchback.glb",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 320504,
+    "sha256": "9ae148cd06b4fb8dbc94615c269c9cc9cf1af8958d06d2a98df4f09e476712e4"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/hatchback.wheels.json",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1092,
+    "sha256": "4b5f7f78388629357b13e65d5495b999b621b80767737c9e87dbe48216115c2c"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/minivan.glb",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 340552,
+    "sha256": "114965217ff475539f89d79b48b6ec6a934ff2bba3767801163e6dd6a6671988"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/minivan.wheels.json",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1094,
+    "sha256": "c65785eb9544a4f4b84f80f10345cd4260161e76cc8655e803b5ce32a4660751"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/offroad.glb",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 296744,
+    "sha256": "2bd4ab3e7d78c3030ce0e87e0664b2ce65e1d6f336f9ae5e8b81eb785fc4da4c"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/offroad.wheels.json",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1093,
+    "sha256": "8d924a204cc9d8e4a8546d5a230a3b79d0e89fde99a8359efa916b906800b9e0"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/pickup.glb",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 334412,
+    "sha256": "3af6da2f729afb6447177b3a532c03edef280d092d9ef7979a3b9779012fe4b5"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/pickup.wheels.json",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1095,
+    "sha256": "fb85c5279fce7792811790ff3c99c5aac1fb09d550b6e9b02a18231781841b16"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/sedan.glb",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 352528,
+    "sha256": "e0509e2292ceceaa3a8939e7b664922d17f9a8ff2167c18ee942c860763de831"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/sedan.wheels.json",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1096,
+    "sha256": "fb30e4423b14e6f3490f9813f78039ab2f1ca91ec2190da56914fbb890b3ffac"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/sport.glb",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 299364,
+    "sha256": "f0dea14632a571a7a31743546a33dbd8fe3d9c12741aa4b370b61887a8863714"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/sport.wheels.json",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1094,
+    "sha256": "4792d41c22f5a262a23f840384a59059e0a723cb20625eac2f2dba9b4b054729"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/suv.glb",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 380792,
+    "sha256": "2ecc073ff1fac8379a07182a1bb6922e029d6fbdebca33bff582f8d5a4ec3309"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/suv.wheels.json",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1095,
+    "sha256": "8ac650799b4226dd4946d3a216b494fb189b19c444810ac9ec211afd17a730d7"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/06776c0fb25ed76a24f381d5812333fe8da6b4a969faaa9086e2fc89f9666104.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 23510,
+    "sha256": "06776c0fb25ed76a24f381d5812333fe8da6b4a969faaa9086e2fc89f9666104"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/078b986778fa330ca80759a2c25ebd5b264a2e15ddef8ad2b6a07913fe3b63d4.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 26747,
+    "sha256": "078b986778fa330ca80759a2c25ebd5b264a2e15ddef8ad2b6a07913fe3b63d4"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/319ca5653c40d9acecbe9327b1bfb14bf41e8434f140b8214871c7f752cccdb1.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 19419,
+    "sha256": "319ca5653c40d9acecbe9327b1bfb14bf41e8434f140b8214871c7f752cccdb1"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/45e2e46cb0c9bf6d663cb10774511c12c0459895eee3e0b1a1f8a4257f6b7971.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 18841,
+    "sha256": "45e2e46cb0c9bf6d663cb10774511c12c0459895eee3e0b1a1f8a4257f6b7971"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/477e4dcf4f65ecaca0981c0f2a170b3f7d9526104c97c02f07004081c1a82a4f.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 21943,
+    "sha256": "477e4dcf4f65ecaca0981c0f2a170b3f7d9526104c97c02f07004081c1a82a4f"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/496994c27ad1af3582945df58f3f59ffbb0e28c5a0375453f4325ce0626ca05c.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 390165,
+    "sha256": "496994c27ad1af3582945df58f3f59ffbb0e28c5a0375453f4325ce0626ca05c"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/4a8e45842e0e3b67899264cc51d5cfc3a5552bfbd4c5c77837e0fc799dd7e30e.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 19305,
+    "sha256": "4a8e45842e0e3b67899264cc51d5cfc3a5552bfbd4c5c77837e0fc799dd7e30e"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/4e652655b4c78b8c165b82b6950fb431a964c6a80bf1128642b0b090c99fe4a4.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 281354,
+    "sha256": "4e652655b4c78b8c165b82b6950fb431a964c6a80bf1128642b0b090c99fe4a4"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/5287fdb9aa36d5f71dfc7a700e22704fdf0ef012acf7e92824b72b3fbdb5ab22.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 422832,
+    "sha256": "5287fdb9aa36d5f71dfc7a700e22704fdf0ef012acf7e92824b72b3fbdb5ab22"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/52c244a5a9a2c6a25ab9927c743b8c621e593f3bb2a667d9c77f2213b159a1d9.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 390518,
+    "sha256": "52c244a5a9a2c6a25ab9927c743b8c621e593f3bb2a667d9c77f2213b159a1d9"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/554de76b9620f6764c7664937dbea4dfea810144cc6473ade0f2ff46fe6ea49b.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 25468,
+    "sha256": "554de76b9620f6764c7664937dbea4dfea810144cc6473ade0f2ff46fe6ea49b"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/58ff090f02c93394c397753237cf8b4db1adf013c5499a2e4744e3701a5dfa3f.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 30552,
+    "sha256": "58ff090f02c93394c397753237cf8b4db1adf013c5499a2e4744e3701a5dfa3f"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/68954c8b8dd02da64a54b06fb711c0b2656e6bcc6729d72673036ab34e4d1a12.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 31355,
+    "sha256": "68954c8b8dd02da64a54b06fb711c0b2656e6bcc6729d72673036ab34e4d1a12"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/6e49ad6cb66dd385d3561693892ce98ccc882229151fb88a3da6055b8c95a21b.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 20116,
+    "sha256": "6e49ad6cb66dd385d3561693892ce98ccc882229151fb88a3da6055b8c95a21b"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/74df9f9af977ee52f0ca852303d7ab2d84fdd3efee7fa8feaedfce2bc564d09f.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 24088,
+    "sha256": "74df9f9af977ee52f0ca852303d7ab2d84fdd3efee7fa8feaedfce2bc564d09f"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/7f4459456f133d0de277f80fd3e91ef7a6c2b0e8a95ed5e1df3efcb3e8181dcc.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 296374,
+    "sha256": "7f4459456f133d0de277f80fd3e91ef7a6c2b0e8a95ed5e1df3efcb3e8181dcc"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/834d2ddc307ab6520612238deee77a179dacf266251012fc2f98bca47394e8da.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 25108,
+    "sha256": "834d2ddc307ab6520612238deee77a179dacf266251012fc2f98bca47394e8da"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/88bee0a978b4c366020b9347ffff1d8c90642b4b5bffa1f29bd96d4727f90c83.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 379629,
+    "sha256": "88bee0a978b4c366020b9347ffff1d8c90642b4b5bffa1f29bd96d4727f90c83"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/8db8c480a605d1eda31479a93196f137c03ddfd9da54b793eaae018b8227c955.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 417922,
+    "sha256": "8db8c480a605d1eda31479a93196f137c03ddfd9da54b793eaae018b8227c955"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/8e51fd8fe62488225e6f5520f517325f5d16dae40d50e45fb0d0cbcff02d9148.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 21559,
+    "sha256": "8e51fd8fe62488225e6f5520f517325f5d16dae40d50e45fb0d0cbcff02d9148"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/973ffa48d60c876c83487e06a49ef5571b1b97161c15f1842bfbbd72727c85fb.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 210404,
+    "sha256": "973ffa48d60c876c83487e06a49ef5571b1b97161c15f1842bfbbd72727c85fb"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/a2f47f12ce7aa4bc7190fedb20d880f3dc4aeb28d9f0d97326077f62532aa8a8.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 211167,
+    "sha256": "a2f47f12ce7aa4bc7190fedb20d880f3dc4aeb28d9f0d97326077f62532aa8a8"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/a54760a89c9e19f20ab189c64871d5ad125365e2a6c7a1a7dbfee84816564290.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 19111,
+    "sha256": "a54760a89c9e19f20ab189c64871d5ad125365e2a6c7a1a7dbfee84816564290"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/a5a7b2902463908ac1b393570abe08385ee222e7f5f7a309a8f4ec9b7ca65a44.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 385255,
+    "sha256": "a5a7b2902463908ac1b393570abe08385ee222e7f5f7a309a8f4ec9b7ca65a44"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/a6cc7d4bb590044d4757871812e5207e3bc63908430525e0b7275adafd6e3abd.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 351446,
+    "sha256": "a6cc7d4bb590044d4757871812e5207e3bc63908430525e0b7275adafd6e3abd"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/a7ac2bf6f1661bc4b6623c3d2d2b4fd0b9937a82091757c7bb4b474790986ab0.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 20214,
+    "sha256": "a7ac2bf6f1661bc4b6623c3d2d2b4fd0b9937a82091757c7bb4b474790986ab0"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/ae206590eece782bf2a8ef221d2ff518f434d9d1b75037d1d9636be1d9cb2cb0.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 507922,
+    "sha256": "ae206590eece782bf2a8ef221d2ff518f434d9d1b75037d1d9636be1d9cb2cb0"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/b6fe229bb9c97a37b42a143dd369826d6913218ed5444140fc056cfc1ccf089c.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 484316,
+    "sha256": "b6fe229bb9c97a37b42a143dd369826d6913218ed5444140fc056cfc1ccf089c"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/bf353d16840ea478b92594337a59276ae45ab9227bb56388f5182237006e4e6d.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 417443,
+    "sha256": "bf353d16840ea478b92594337a59276ae45ab9227bb56388f5182237006e4e6d"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/c37b5033f2875e9a81d7012f8b15fbd5716d15a3cd92165f18b0600f4300612a.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 209859,
+    "sha256": "c37b5033f2875e9a81d7012f8b15fbd5716d15a3cd92165f18b0600f4300612a"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/c60181a5c3a63b23a6059e4cd887e2ff7e4fd322957fefff89cac871759d0665.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 24625,
+    "sha256": "c60181a5c3a63b23a6059e4cd887e2ff7e4fd322957fefff89cac871759d0665"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/d10a1844f02f45595004b5d7dd75a3f4e55f4dcbb21834ec1314803eae9a2b32.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 372242,
+    "sha256": "d10a1844f02f45595004b5d7dd75a3f4e55f4dcbb21834ec1314803eae9a2b32"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/d649e7cd7509ef5e81a6cc228024695254e99661ab2cbe24163ead976c70faab.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 431448,
+    "sha256": "d649e7cd7509ef5e81a6cc228024695254e99661ab2cbe24163ead976c70faab"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/d9023d0fc69d329abd28d0236661dd1d2b71ba3ff52f4a879e232cf86e6be2f8.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 400475,
+    "sha256": "d9023d0fc69d329abd28d0236661dd1d2b71ba3ff52f4a879e232cf86e6be2f8"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/e0c55a368fd21490c78d9c3f3e49341d5675a22659b06153c7c47e0afe03d6f8.jpg",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 818702,
+    "sha256": "e0c55a368fd21490c78d9c3f3e49341d5675a22659b06153c7c47e0afe03d6f8"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/e348dd7d71f5244cb918117114e87b28e5e1514b513e393d58702c53d452672a.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 23519,
+    "sha256": "e348dd7d71f5244cb918117114e87b28e5e1514b513e393d58702c53d452672a"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/textures/f8960c11abceacbe1f308b103247b75ffa99f0d8166c02ef8d361ef3ce3fc844.png",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 21748,
+    "sha256": "f8960c11abceacbe1f308b103247b75ffa99f0d8166c02ef8d361ef3ce3fc844"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/wagon.glb",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 334352,
+    "sha256": "8193555a4c77f8bf93d5f4490015816d370fee76d14a7b21032094fa4c9b8c66"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/wagon.wheels.json",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
+    "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
+    "bytes": 1097,
+    "sha256": "7c1232de7a5e7894e07ce1cbec28a4efe3f34ef6ce81298c3208af2425ac6996"
+  },
+  {
     "path": "rezvivo-osm-bckl/data/audio/city.ogg",
     "bytes": 336388,
     "sha256": "c200a57c77152cebb4b75a580ecbdaf2d34d3b38a425473a0a86605ca1417fe9",
@@ -1112,6 +2048,78 @@
     "source": "rezvivo-osm-bckl/data/audio/credits.json"
   },
   {
+    "path": "rezvivo-osm-bckl/data/audio/vehicles/LICENSES.txt",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 1436,
+    "sha256": "4a73b914aac48d37e1b83f9b52d6620b1b3877d211141704677dba779a43a636"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/audio/vehicles/credits.json",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 1848,
+    "sha256": "fb8fed1ab1f8975e53aee0e8078ec9a384988ba2ad40b239fcbc820924ef770c"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/audio/vehicles/engine-bus.wav",
+    "license": "CC-BY-4.0",
+    "source": "Dušan Oblak / Technical Museum of Slovenia / Work With Sounds",
+    "evidence": "See data/audio/vehicles/credits.json and LICENSES.txt.",
+    "bytes": 376364,
+    "sha256": "00cc8194cb18de26cfd5f45a15d85b3e4686e68d9310aaf0ff138a2f8d910fe9"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/audio/vehicles/engine-car.wav",
+    "license": "CC-BY-3.0",
+    "source": "qubodup",
+    "evidence": "See data/audio/vehicles/credits.json and LICENSES.txt.",
+    "bytes": 188204,
+    "sha256": "9d4007090ec8f07e9822bc96ce5bd5a08cf086c43e34d5b9d896ca00894b87a1"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/audio/vehicles/engine-small.wav",
+    "license": "CC-BY-3.0",
+    "source": "qubodup",
+    "evidence": "See data/audio/vehicles/credits.json and LICENSES.txt.",
+    "bytes": 174266,
+    "sha256": "13a551a0ad21eee1bfb926af9e84c6763b6038a52ba5c180d2495e3650c182c4"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/audio/vehicles/engine-sport.wav",
+    "license": "CC0-1.0",
+    "source": "domasx2",
+    "evidence": "See data/audio/vehicles/credits.json and LICENSES.txt.",
+    "bytes": 40320,
+    "sha256": "e163b306f045c86dcc2f0d8e663b6cd60db9224b2a722b892293b688d7cd9fde"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/audio/vehicles/engine-truck.wav",
+    "license": "CC-BY-4.0",
+    "source": "Dušan Oblak / Technical Museum of Slovenia / Work With Sounds",
+    "evidence": "See data/audio/vehicles/credits.json and LICENSES.txt.",
+    "bytes": 404690,
+    "sha256": "a2a71cd8fdbde3b6f9c9212988898e7d8705970a705a41d19ab6950b022f647f"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/audio/vehicles/engine-utility.wav",
+    "license": "CC-BY-3.0",
+    "source": "qubodup",
+    "evidence": "See data/audio/vehicles/credits.json and LICENSES.txt.",
+    "bytes": 206814,
+    "sha256": "9aefa9d3940ad3dc85feb2fdec5bb6f4a447e2dc0674aca519b3395612d0bb25"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/audio/vehicles/tyres.wav",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "See data/audio/vehicles/credits.json and LICENSES.txt.",
+    "bytes": 192044,
+    "sha256": "4171cf96f4e217c1d1742ff81d543727a1f1a92135954a807a358917e79e5b4a"
+  },
+  {
     "path": "rezvivo-osm-bckl/data/audio/wheel-front.wav",
     "bytes": 10924,
     "sha256": "b43a091e6050de862334eff70804789659752a25d1a9b367ecd0a3d333724548",
@@ -1134,8 +2142,8 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/avatars/RIDER.glb",
-    "bytes": 20778680,
-    "sha256": "bd7d4ba14d234002675240eea24fe8c69dd6827e5a7b1e09d5ff439a75167579",
+    "bytes": 20995280,
+    "sha256": "3e8243a69252dbeb2c6b737735d364474122ed8c8e1ec56855d98973b635ff6e",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO; MakeHuman CC0 head asset data",
     "evidence": "Project-created rider with adapted CC0 head; data/licenses/makehuman/NOTICE.txt"
@@ -1245,6 +2253,22 @@
     "evidence": "project owner confirmed rider and helmet authorship on 2026-09-27"
   },
   {
+    "path": "rezvivo-osm-bckl/data/avatars/wardrobe-lod.bin",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 1420264,
+    "sha256": "dcd1d47745a1c221a82b6918e15de109f57b27ee656f189399ab1a91abe4cc65"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/avatars/wardrobe-lod.json",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 31608,
+    "sha256": "4ccc2c2fd4c429e6256fbd4b14f629e4a2deddfb9e76c1c48331f4fde016dee5"
+  },
+  {
     "path": "rezvivo-osm-bckl/data/bike/cranks/crank_l.glb",
     "bytes": 141532,
     "sha256": "42d45f7344c21220e02c0e4d79cc31f44ab61410a05296f56b809741fe9ba1af",
@@ -1261,6 +2285,14 @@
     "evidence": "project-generated model, texture or configuration"
   },
   {
+    "path": "rezvivo-osm-bckl/data/bike/dropbar-classic.glb",
+    "license": "REVIEW",
+    "source": "not established by files alone",
+    "evidence": "Derived from the bundled dropbar.glb, with the integrated stem removed.",
+    "bytes": 38352,
+    "sha256": "b091172761593b57ee3069800e9648c80a2b1138f3872861064f1fb4d0ca46dc"
+  },
+  {
     "path": "rezvivo-osm-bckl/data/bike/dropbar.glb",
     "bytes": 38188,
     "sha256": "7f368146bd300ff66f9c650741e2993a62cd030d2c6c3bb682a58c34c80f4089",
@@ -1275,825 +2307,9 @@
     "source": "not established by files alone"
   },
   {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/3t-cycling-exploro-racemax.json",
-    "bytes": 40224,
-    "sha256": "f10deb48a640446707bb043aa02b976328ff76de5d3107f904394f37ee772abc",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/3t-cycling-strada-italia.json",
-    "bytes": 52704,
-    "sha256": "67839b198999466f284ec02989fcb7ce94bfe5f05297558b994e591cc8cbf1db",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/allied-cycle-works-alfa.json",
-    "bytes": 39598,
-    "sha256": "dc046e8b78fc3c0f00efcb526a3357e5f009ac1c740b6d5b0c1a36a16d6dd82e",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/argon-18-sum.json",
-    "bytes": 39652,
-    "sha256": "a4c92330653510155b50b83ba584d27e0743e8fd0d7273176270a1522f62cc3c",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/bianchi-oltre-rc.json",
-    "bytes": 20119,
-    "sha256": "6c2a86c30e5532407fee44c59dfe6c839d5820417a531a5ed6ba1cb7b57c07e0",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/bianchi-specialissima.json",
-    "bytes": 13749,
-    "sha256": "da69ec66293bf4344fb868cdb3f9ea6e19b2a38326bbdb1cf32fb01323198c22",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/bmc-switzerland-kaius.json",
-    "bytes": 39583,
-    "sha256": "6b7dd270e1adcf669e16e8dd36b053f699c460f872f352712264e1d7ce4f9a0c",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/bmc-switzerland-roadmachine-01.json",
-    "bytes": 39778,
-    "sha256": "d41acd53c8be9e7d8077d9177dcda3bb5824d6fe00e80b2f0dfe0c77891ddce2",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/bmc-switzerland-teammachine-r.json",
-    "bytes": 78773,
-    "sha256": "ed1b47162fef85946e42457141cd47305d6462689d941b7a4e55fa1027d5671a",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/bmc-switzerland-teammachine-slr-01-one.json",
-    "bytes": 39643,
-    "sha256": "0e227d1639ce502275c98cc98946a7706ed8733882f0d13aaf3d0d78b125771f",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/bmc-switzerland-timemachine.json",
-    "bytes": 26765,
-    "sha256": "d3eccea9fd61d5a022ff72913de51d49233caada138476830c3ee6d24709af65",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/cannondale-bikes-scalpel.json",
-    "bytes": 27674,
-    "sha256": "b41ccb60e1cff5b3375627eea8d6f4c481beae35baa4368f7b00d6cde81ebca3",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/cannondale-bikes-supersix-evo.json",
-    "bytes": 54433,
-    "sha256": "99a8ef4148de227af91b0909be6d6b165dbf23a752497c9af9e306f4406a2386",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/cannondale-bikes-synapse-carbon.json",
-    "bytes": 46783,
-    "sha256": "e33a1b6ac9d4ad5ece127c5510eef139c21fe7ccfd66ee3d1edfda8c91773d16",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/cannondale-bikes-systemsix.json",
-    "bytes": 46575,
-    "sha256": "99fd0d1bd74e759a628c5a0f86ee668837740cbe42057a9ed7a450d272890ba3",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/cannondale-bikes-topstone-carbon.json",
-    "bytes": 40959,
-    "sha256": "c436bec4070c82eb90c1ab4791e54ba508cec17d8eaec4767df28df5598a6b4b",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/canyon-bicycles-aeroad.json",
-    "bytes": 105841,
-    "sha256": "0619264bb0608b1c785989a26b9f925a2137c6e78966f5064c471c939e97224a",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/canyon-bicycles-endurace-cf-slx.json",
-    "bytes": 86273,
-    "sha256": "da08ea57b2fdef8693f51b47730b78e30e6c24d9f798329db24128afca87de8b",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/canyon-bicycles-grail.json",
-    "bytes": 106325,
-    "sha256": "4d1159c09fd99320f4da3db35d6d0f1e53a45f8a112f9d94bb4d3f8bdb181dcd",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/canyon-bicycles-grizl.json",
-    "bytes": 47777,
-    "sha256": "d81f0255880feaa7248af5829005d98544be75da4fff330e4181876b0bf99953",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/canyon-bicycles-spectral.json",
-    "bytes": 15700,
-    "sha256": "10c45e8b88f0ad7b8ff18e97099b0b2897ab65c4a0d3d6e056223248ca12bf4e",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/canyon-bicycles-speedmax.json",
-    "bytes": 63473,
-    "sha256": "285889e7e200464d0ed59e0e57b71e4f3222c75e0b32032a413c295274436caa",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/canyon-bicycles-ultimate.json",
-    "bytes": 46396,
-    "sha256": "a3fd015c9d5c65d99b24edda7300f76939fba762c61c60cbf7e5cbdfe2ea1d20",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/cervelo-cycles-aspero-5.json",
-    "bytes": 36327,
-    "sha256": "cac7a81574ef8784fc3ac81ecf3c617b8679dab3755829587b6ae1cccb4ba3e9",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/cervelo-cycles-caledonia-5.json",
-    "bytes": 87921,
-    "sha256": "588fc806c45fa3981d29f7c802c0d84e4453af44d0ae5b08c4681e10a83a7d05",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/cervelo-cycles-p5.json",
-    "bytes": 36178,
-    "sha256": "f7282828c57af964defe7db59204efd4853aa3159e07bcc3cd49c5625fd8882e",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/cervelo-cycles-r5.json",
-    "bytes": 72038,
-    "sha256": "5b19f8aca1bfa00ced4ef712de32b12ec7abab2d30e0836d2ee63d1e393b515a",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/cervelo-cycles-s5.json",
-    "bytes": 43005,
-    "sha256": "2909d2b30f3219817b6b8764dd7dba71908b91b72058d4f3fc4f07b6d78acc07",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/cervelo-cycles-soloist.json",
-    "bytes": 76108,
-    "sha256": "db9da1d6ea0ce09b7a79292ef678803e9c6df68ed4f51aeaaeb0f1d76b6fed8a",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/chapter2-toa.json",
-    "bytes": 39681,
-    "sha256": "a800142f191bc39e3a5151e7e50d11429ac11d37f656366014b1853a310996cf",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/colnago-c68.json",
-    "bytes": 52826,
-    "sha256": "c46d671e215452f6e99c2e02822a6da87bf316c2eed54caaf5ca1ea8d991856c",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/colnago-v4rs.json",
-    "bytes": 46176,
-    "sha256": "355e75b23b4844e7464e47308d559ea9e36837d898e222b00cd5f4da15804335",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/colnago-y1rs.json",
-    "bytes": 59964,
-    "sha256": "9b375da4ffc18dede4c085aa2d09b201263a8ed107008470fcd07911fc96c1cb",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/cube-bikes-litening-air.json",
-    "bytes": 39887,
-    "sha256": "0659a2f39acc0fb43854feabc5de1517d3eacfdb23b9b3e727a4233441bc8509",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/de-rosa-sk-pininfarina.json",
-    "bytes": 52776,
-    "sha256": "d32ff744d69da1f8c115154c66fc934fd5f9de6606b7fc30aee4ebe62c71ad60",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/enve-melee.json",
-    "bytes": 59543,
-    "sha256": "4242dc797c014f60363e6f86556105be26298446a8ee22876a532e918c6900ef",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/enve-mog.json",
-    "bytes": 39767,
-    "sha256": "dd63375690ea228736abe28668bbdbca0a0efaafd531d89d5eba2f1aabad278d",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/factor-bikes-o2-disc.json",
-    "bytes": 33097,
-    "sha256": "cdbc5f381b73a56fbb8206073d3f9ab3afaecf65a8f928741c78f0fe4cb2da3b",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/factor-bikes-ostro-gravel.json",
-    "bytes": 39816,
-    "sha256": "c754c65c05e4b1bfcb02d2c92d081db7fb79a7154f42bcdfc71db1a2f0a40c37",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/factor-bikes-ostro-vam.json",
-    "bytes": 46391,
-    "sha256": "2f0feeee5c0abc07ca25966fd5b9ef5ec472f32c5878f229352bf95784883fbd",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/felt-bicycles-ar.json",
-    "bytes": 39748,
-    "sha256": "c7dd82bc1a39ba616a5d9b26dd5ce4c5e41d71127796864d1712954ea7728ab5",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/focus-bikes-izalco-max.json",
-    "bytes": 46688,
-    "sha256": "ea55a7e51641369fc30fced0b00a157e27470459122d466389ac8fc9e0735071",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/giant-bicycles-defy-advanced-sl-0.json",
-    "bytes": 85241,
-    "sha256": "a24bca2757563b12697bff814e63d7aa5b7b119910eed0f6aef7f54c09bb85b0",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/giant-bicycles-propel-advanced-pro-2023.json",
-    "bytes": 78697,
-    "sha256": "02251f72347062a5d480e2d462ef7d5842abe85657026c1d78f1dd24a75aa933",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/giant-bicycles-revolt-advanced-pro.json",
-    "bytes": 79065,
-    "sha256": "8c89ed526ff1b0fe6db59b761a6a20dc3ba603418768c32517294b16fd5934a7",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/giant-bicycles-tcr-advanced-sl.json",
-    "bytes": 39779,
-    "sha256": "69026d4bbce87f9c93e0ad2239db62d849b6eeca036087039d8d77debc1c12bd",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/giant-bicycles-trinity.json",
-    "bytes": 26715,
-    "sha256": "7c3c5adc7b4c6403c9534498519b2ea50961d1520940a3a5d7378804984492fb",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/lapierre-xelius-drs.json",
-    "bytes": 39599,
-    "sha256": "3ef8f79dc16170b481c6477745c411daa5510f867d5c41234ddf2e9768b35c57",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/liv-cycling-langma-advanced.json",
-    "bytes": 33661,
-    "sha256": "9b57d96a54b23d78a3ddc9b2d527a2af3fa7e0fc36c9c3664606777ae15a5e1e",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/look-cycle-785-huez.json",
-    "bytes": 33626,
-    "sha256": "3323188cc6746015fe632f5b1ab637e35db1b88c04f7eb424617879847462ac1",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/look-cycle-795.json",
-    "bytes": 40288,
-    "sha256": "f1fcd7e41b0952d7d1d874717c24089388d53b39ae2a447cc9ed939a8e28b005",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/merida-bikes-reacto.json",
-    "bytes": 40928,
-    "sha256": "4baeddb7f176cee6f9cb82de5ce1ad432804aa46b6ca9718a7b8355d7dd2ef3f",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/merida-bikes-scultura.json",
-    "bytes": 41856,
-    "sha256": "3bb2704de7453f5aa0300231baaf187a34c73b151cc84e17d1687ea2c3a732db",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/moots-cycles-vamoots-disc-rsl.json",
-    "bytes": 59409,
-    "sha256": "deb4e17c1520f82c9c8f9f5c579c9f75214633323f84baf3901f0a99b4e21b45",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/open-cycle-up.json",
-    "bytes": 33649,
-    "sha256": "6d9a00e5e044bb2bfdb15a0fc0dbce8ddded715ecdc5206d39b0910847576758",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/orbea-oiz.json",
-    "bytes": 14035,
-    "sha256": "1d69d02a74f4f3ec188e40bbb85b9bd1269bd7d112724a74bdeb2a3041ab554e",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/orbea-orca-aero.json",
-    "bytes": 46645,
-    "sha256": "be734cc901e4cf79da035dc029db47df258fab546c66ed9922e50651bc74cf29",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/orbea-orca.json",
-    "bytes": 47851,
-    "sha256": "328e988d9de0d74a9f1444c582de64387cf1dd275b21c5a462bcde760cb84624",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/orbea-terra.json",
-    "bytes": 41352,
-    "sha256": "1cb04c874cdb48e18e748bea8292daf70a363313c936880fe4a34cab97d34e93",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/parlee-cycles-altum-altum-disc.json",
-    "bytes": 39630,
-    "sha256": "b621b56a21f8eb7894728a436dc17fbe0beceb583fafc7e29968b4b816b17cbf",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/pinarello-dogma-x.json",
-    "bytes": 72428,
-    "sha256": "518266dd03f20dded2fefdaac48a8296d7022d02463ec0b4317b5a0a962b14ef",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/pinarello-f.json",
-    "bytes": 59436,
-    "sha256": "c5854501cfb49f405616da6b5f86c9cf798dfab564ee57ee69cbe97112fc11cf",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/pinarello-grevil.json",
-    "bytes": 27307,
-    "sha256": "a6e1a2f6ef284da0a4fa3466452c2388f5607b0771505616884c30790ec8fa14",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/pinarello-prince.json",
-    "bytes": 59363,
-    "sha256": "f3cb2d3380b8206a068b436f27c1ec6c783023f3926d3c46ceddf5f9368a2803",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/polygon-helios-a9.json",
-    "bytes": 39723,
-    "sha256": "d5e47d183688d74ac91b470b22362fb19b1e611272b9b23b867305a9e5f92c16",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/rezvivo-track-fixed.json",
-    "license": "GPL-3.0-or-later",
-    "source": "REZVIVO",
-    "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 4523,
-    "sha256": "46afcfd4108c0b4e07dcc31497fb11fb7856df93005d730d8e1aff37d6fe3ce1"
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/rezvivo-trail-mtb.json",
-    "license": "GPL-3.0-or-later",
-    "source": "REZVIVO",
-    "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 4507,
-    "sha256": "ddb5b653d6b031504062fee3b5fac0bebc690e686d466f251c70a547b4c73a94"
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/ribble-cycles-ultra-sl-r.json",
-    "bytes": 33132,
-    "sha256": "a6715052485a663dbfcbd4e2abcca568b6ac06f6b03b96a526a673f85cc4fa08",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/ridley-bikes-helium-slx.json",
-    "bytes": 36100,
-    "sha256": "02d72ac9bbb354d59503880ae90c82b5e44863bc40f956d54bd9f089ee5f0e75",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/ridley-bikes-kanzo-fast.json",
-    "bytes": 33177,
-    "sha256": "99ceb332c03c3c4686fd55db003655d2f49ae569ae0cc26d5b3372e506a3a469",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/ridley-bikes-noah-fast-disc.json",
-    "bytes": 33315,
-    "sha256": "c52a8804465d6f119fc4b99c70a59c84d5a2d5d33e07a166b7188f19e87d1200",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/rose-bikes-x-lite.json",
-    "bytes": 39998,
-    "sha256": "7201fb17f406dac3fa8e5792600b5fa966f1eafb7bcf1699b399e6ffd7ab3935",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/salsa-cycles-warbird.json",
-    "bytes": 48074,
-    "sha256": "c75177451519c6a2c6951325470556e23ea8cda45d90868c10cd6a982f3d7364",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/santa-cruz-bicycles-hightower.json",
-    "bytes": 34128,
-    "sha256": "9b608abf819e16f8db83bfd5fd74318aa2eea0aa3c1961d299fcc2c382e91e33",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/santa-cruz-bicycles-stigmata.json",
-    "bytes": 41034,
-    "sha256": "793bea6c67bc36bfb87806d675102b5b2944c46370c836de9cc9aaeb91cb6b02",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/scott-sports-addict-gravel.json",
-    "bytes": 33998,
-    "sha256": "03a0ed1449598f6d5b7221eb9d961248b6bf30f9d8126d05d9874de7e1c672c8",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/scott-sports-addict-rc.json",
-    "bytes": 46973,
-    "sha256": "81704ab9372f9b10ae951fed4d60885b4285d8224b49990131f0a785e72046df",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/scott-sports-foil.json",
-    "bytes": 47046,
-    "sha256": "8636a3e310fc9bad4c3ebd3c0499694a4e069e9e2aed512afa5ac5fb7bc29356",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/scott-sports-spark-rc.json",
-    "bytes": 14175,
-    "sha256": "e1a642ffb6daeeb4cae11d7144b7a505a6979b115cd73fd6d30235617eaf5f40",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/specialized-bicycles-aethos.json",
-    "bytes": 39993,
-    "sha256": "3052df2061075b0c2377a68b2a73aea17625ba111fae2a6b76b48d4b6c0fc366",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/specialized-bicycles-allez-sprint.json",
-    "bytes": 46147,
-    "sha256": "08462b67fb64a7bfa1b9b0a2bb18cbc4c288dcc17c968e7e8d5449ddbc976c98",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/specialized-bicycles-diverge-str.json",
-    "bytes": 91573,
-    "sha256": "fa9747cb399e4940d525d3e34f53c93c4192e9719a2f612c9c8b20af8b2f43d4",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/specialized-bicycles-epic-8.json",
-    "bytes": 26856,
-    "sha256": "c132067175830d18009bdf3142da55c22e377a34149152a9169430877ffdc209",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/specialized-bicycles-roubaix-sl8.json",
-    "bytes": 39663,
-    "sha256": "57c673f8bf46c3c573ffb106906bdfc3067930d3bd3a5650ff669501eac44e07",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/specialized-bicycles-s-works-crux.json",
-    "bytes": 39731,
-    "sha256": "5916279fcd4df160328bea48cb9d6db18b98d8ab39aad6041d9065cf4e1a3762",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/specialized-bicycles-stumpjumper-15.json",
-    "bytes": 39819,
-    "sha256": "2eb51a3261a510a100e8590a7848b8319830ffceab773ba25053289f4a7e5dbc",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/specialized-bicycles-tarmac-sl8.json",
-    "bytes": 98143,
-    "sha256": "1ff804666d31e150b2e7860d1b070b056aea946b21c35165e1c4fdccba2ddf37",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/time-alpe-d-huez.json",
-    "bytes": 33706,
-    "sha256": "91a6931927fc548d5264cf45cc7629ee6d35854c76ecbc233c0d624499978202",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/trek-bikes-checkpoint-gen-3.json",
-    "bytes": 46282,
-    "sha256": "d9a3d8bf310ba9c892ef60a6c8234ebe2befb62e76f773fb6c8bf270717935f8",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/trek-bikes-domane.json",
-    "bytes": 55508,
-    "sha256": "068d2dc5b6a60616fd30a4a803e660644426b8445ea873e7d26b9e298476d17d",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/trek-bikes-emonda.json",
-    "bytes": 54182,
-    "sha256": "c06438e4e96ad0c5f773f624086e5813cc712394b32746fc8e33a03204ec7174",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/trek-bikes-fuel-ex.json",
-    "bytes": 54280,
-    "sha256": "60eeb173cf546f3d17546bed46c9ef0cc424c74b1b54d64aeaa220944b1a5e45",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/trek-bikes-madone.json",
-    "bytes": 79914,
-    "sha256": "8f910971a7c9b5273e4a9044649955e7836ca0ee2b4fee42ccc6791c0b4dc255",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/trek-bikes-speed-concept.json",
-    "bytes": 26762,
-    "sha256": "02592dce02a661b2d751526a47809341bec5aaaf71d07fba143fac62bae59ca3",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/trek-bikes-supercaliber.json",
-    "bytes": 33342,
-    "sha256": "23008dc76d1bde132dbbc7aad3c42959eff2432df3e109fd6eeb25d21bb7bdb6",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/van-rysel-rcr.json",
-    "bytes": 39842,
-    "sha256": "34051c87c8e07ecbde2adc4aa6bf36c5e37ccbab5a70adb792b34a5fc7dbc1c5",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/van-rysel-ultra-rcr.json",
-    "bytes": 20242,
-    "sha256": "151ee78cc1411594e79f4aa46ced9da0265641d401d580ee47cba6c100079bfd",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/wilier-triestina-filante-id2.json",
-    "bytes": 33203,
-    "sha256": "09d966fd742778dd69626f7de38538a3889591c24e93bb4963adaa95cac9744a",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/wilier-triestina-rave-slr-id2.json",
-    "bytes": 36057,
-    "sha256": "89265f74742f328b51ddcf9a51be2ffc7ac78d65b23a2331572a888a7aa6684f",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/winspace-cycle-co-t1600.json",
-    "bytes": 33141,
-    "sha256": "cd2883c6b9e89dcc8916d6e4287fcffb51226c500bf0e1d84017bc3c3d02f8aa",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/yeti-cycles-sb140.json",
-    "bytes": 33149,
-    "sha256": "0ac14be218471aab74868f5f045c11d22622be35190df0150b15e12926349d2c",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
-    "path": "rezvivo-osm-bckl/data/bike_jsons/yoeleo-r12.json",
-    "bytes": 46405,
-    "sha256": "cde2c5f5dae02aada6a964410355addf296c4f6ddd513e3cea81967ff3400361",
-    "license": "REVIEW",
-    "source": "BikeInsights; geometry-only projection",
-    "note": "Confirm database redistribution terms or replace with an original catalog before publication."
-  },
-  {
     "path": "rezvivo-osm-bckl/data/bike_road.json",
-    "bytes": 4786,
-    "sha256": "36143f5eaae588832eefebb670351307488148aff3bfeebc637cfcda20f95906",
+    "bytes": 5042,
+    "sha256": "2dd40ae9a4d27a18a5537a2939189a21201d72b61eed633c9f2e2f0cbc72f74c",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-generated model, texture or configuration"
@@ -2645,8 +2861,8 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/licenses/makehuman/NOTICE.txt",
-    "bytes": 584,
-    "sha256": "ea16fb56f2a713e76cb436d05f804c982d7cc3665ae36248733b0d78ee01e6fb",
+    "bytes": 800,
+    "sha256": "01a8071e8a53f53369898c64fb287bd21be769e3263256781cbd3dfaed67f9de",
     "license": "CC0-1.0",
     "source": "MakeHuman asset data",
     "evidence": "Included MakeHuman notice and upstream asset license"
@@ -4706,8 +4922,8 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/shaders/rtx/reflection.spv",
-    "bytes": 13384,
-    "sha256": "8b1d06d2e120e2595e2f0a3012c2681d080b3a6fd001791158eb9cea35fa477d",
+    "bytes": 15156,
+    "sha256": "142f17b2d930b9437c7b0a87c0c27d8d114847a0783145445188106b166c719b",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Compiled from Osm3d/rtx/*.comp with Osm3d/rtx/build.ps1"
@@ -5004,96 +5220,96 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/ar.json",
-    "bytes": 29522,
-    "sha256": "3f0ff286e7b071baaa5b5f446ff0c96bf8bca195addba4dd6c716839a6200df2",
+    "bytes": 30791,
+    "sha256": "f994eba531d54c7fdcb7cfe9d2288f026e9c0489e0ca4f97a86deaf9b7b7c1f4",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/de.json",
-    "bytes": 24471,
-    "sha256": "fb87eef9eef269f9f3005d2a4a9e758bc99aff083ffb1dde4a5153fa4983a4c1",
+    "bytes": 25554,
+    "sha256": "4d5c2ed782ce1d57ef7b53b8678e171ee2e1dca8e98651f9da68e306465388f2",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/en.json",
-    "bytes": 98723,
-    "sha256": "c6d3de182287890c656fcb172659da60bb24a59a5afede5c308b1cc53f695b5c",
+    "bytes": 100103,
+    "sha256": "24495ff2f6ed7ac7b8f776720fbac5127a3d3581268b958d6b24a705a57a8b24",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/es.json",
-    "bytes": 24512,
-    "sha256": "fdcb4680dbf54813c9c075e281ebf003c24b2b97f2d6f8f4bd0f0500d39bd053",
+    "bytes": 25612,
+    "sha256": "d45153b5351527a0606ee85c7358d2bce2384a68a83e587b9832fe3e12de6617",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/fr.json",
-    "bytes": 25281,
-    "sha256": "1edba6650cc344b2c4185d82c9f702b8cd7d7370bc83409311dce0ae25a1eb83",
+    "bytes": 26397,
+    "sha256": "f9c0306d439a139f5926ebf94f4c5fadf66440161d635d174ad4ffa4664e2d7f",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/it.json",
-    "bytes": 24271,
-    "sha256": "3d6ba3644a5ff33fbf41929f97f96000d7bdc42ce18250a9a16ed75072f05701",
+    "bytes": 25345,
+    "sha256": "04bb98f190e98023f5d6c8103f51f104163475ecaa219bc79942ac5cce90ed26",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/ja.json",
-    "bytes": 27819,
-    "sha256": "2fdedf9e832cc84ec9a1dc2aed24fa322463189a28121978c40fbad8b2c2e733",
+    "bytes": 29030,
+    "sha256": "5bbd7d9e57071581ffb41b4eda729ac095bdf1c579cb04c6b6bfd037e51fbfcc",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/ko.json",
-    "bytes": 25607,
-    "sha256": "0f072b8954a72d917493b97db5f7cd833d2088ad92cbf0cd4e17e30904a024af",
+    "bytes": 26722,
+    "sha256": "b85f5d1846243bcb2a1eef405381d732cfb64b8d77af9f36943fce47d886d05b",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/pt.json",
-    "bytes": 24113,
-    "sha256": "f6243dfa2996cbeb1c4c078b8a9fab04cba5654e7e14041632d87acbe06d15ae",
+    "bytes": 25177,
+    "sha256": "c2960fc011607b0822befa2997d7870c52d3ecd7bc79071d0523765ad1f8a03b",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/ru.json",
-    "bytes": 154256,
-    "sha256": "592f12aed027d4cf2c2d0377578d832361406a6e907d8b3453bbaff9b7b6fae3",
+    "bytes": 157192,
+    "sha256": "78ae65f5febdd4ee3b99c8e382cc642dd62e55d7dc839b65da71da76aa559a89",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/zh-Hans.json",
-    "bytes": 22624,
-    "sha256": "a3810fc666f33188f1eeed3c956a180ff4e9c93d20d8b7c43ce3a6308f360f3c",
+    "bytes": 23597,
+    "sha256": "f022f41b3db777e06a39022f1b3358bc458c5e75d9e5ebf678c65b2a9ec44b41",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/zh-Hant.json",
-    "bytes": 22444,
-    "sha256": "0f2ec7a4b64b4855724f262f9cd7b632f2f6b2aaffae71472ce88d21461d8177",
+    "bytes": 23420,
+    "sha256": "4ed31ebecbdc9c2088ea018a4347e6c36f57727915c48a3cb06a532ab553ddea",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"

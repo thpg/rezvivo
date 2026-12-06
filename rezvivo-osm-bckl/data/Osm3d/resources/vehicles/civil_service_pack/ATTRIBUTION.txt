@@ -1,0 +1,10 @@
+Generic civil service vehicles pack
+Author: Comrade1280 (https://sketchfab.com/comrade1280)
+Source: https://sketchfab.com/3d-models/generic-civil-service-vehicles-pack-8ff2a13f30914932a70c7950cfa58465
+License: Creative Commons Attribution 4.0 International
+https://creativecommons.org/licenses/by/4.0/
+Changes: extracted whole vehicle subtrees including wheels/accessories, normalized +Z front/Y-up/ground-centred origin, retained original authored metre scale. Original image bytes shared via relative SHA256 filenames without re-encoding. Geometry and material properties retained.
+
+Runtime resolution optimization by REZVIVO: color/emissive max1024; normal/metallic/roughness/occlusion max512. Aspect/alpha/channels preserved; resized normals renormalized. Meshes and transforms unchanged. Original author and license above remain applicable.
+
+Rigid wheel rig by REZVIVO: body and wheel geometry reorganized into named groups for rotation, steering and suspension; neutral-pose shape, materials and texture coordinates preserved. Original author and license remain applicable.

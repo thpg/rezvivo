@@ -10,17 +10,25 @@ type
   TGarmentPanelStretch=array[0..8]of TVector4;
   TGarmentStrainEvent=procedure(const Value:TGarmentPanelStretch)of object;
   TGarmentJointResolver=function(Index:Integer):TMatrix4 of object;
+  TGarmentSupportAnchor=record
+    P,C:TVector3;Blend:Single;J:array[0..3]of Integer;W:array[0..3]of Single;
+    Score:Single;
+  end;
+  TGarmentSupportFit=record
+    Anchors:array[0..15]of TGarmentSupportAnchor;
+    RestU,RestV:array[0..11]of TVector3;
+    Used:array of Integer;
+    Ready:Boolean;
+  end;
   TRiderGarmentSupport=class
   private
-    type TAnchor=record
-      P,C:TVector3;Blend:Single;J:array[0..3]of Integer;W:array[0..3]of Single;
-      Score:Single;
-    end;
-    var A:array[0..15]of TAnchor;RestU,RestV:array[0..11]of TVector3;
+    var A:array[0..15]of TGarmentSupportAnchor;RestU,RestV:array[0..11]of TVector3;
       Palette:TMatrix4List;Rotations:TVector4List;Used:array of Integer;Ready:Boolean;
     procedure PrepareRotations(const Joints:TMatrix4List);
     function Point(Index:Integer;const Joints:TMatrix4List):TVector3;
   public
+    procedure CaptureFit(var State:TGarmentSupportFit);
+    procedure RestoreFit(const State:TGarmentSupportFit);
     constructor Create;
     destructor Destroy;override;
     procedure BeginBind;
@@ -59,6 +67,21 @@ begin
   U:=(P[I*4+Right]-P[I*4+Left]+P[(I+1)*4+Right]-P[(I+1)*4+Left])*0.25;
   V:=P[(I+1)*4+K]-P[I*4+K];
 end;
+procedure TRiderGarmentSupport.CaptureFit(var State:TGarmentSupportFit);
+begin State.Anchors:=A;State.RestU:=RestU;State.RestV:=RestV;State.Used:=Copy(Used);State.Ready:=Ready end;
+procedure TRiderGarmentSupport.RestoreFit(const State:TGarmentSupportFit);
+var I,N:Integer;
+begin
+  A:=State.Anchors;RestU:=State.RestU;RestV:=State.RestV;Ready:=State.Ready;
+  N:=0;
+  SetLength(Used,Length(State.Used));for I:=0 to High(Used)do begin
+    Used[I]:=State.Used[I];if Used[I]>=N then N:=Used[I]+1;
+  end;
+  { Restoring a fitted profile must also work on a fresh evaluator. Both
+    EvaluateNative and EvaluateResolved write the used joint slots directly. }
+  if Palette.Count<N then Palette.Count:=N;
+  if Rotations.Count<N then Rotations.Count:=N;
+end;
 constructor TRiderGarmentSupport.Create;
 begin inherited;Palette:=TMatrix4List.Create;Rotations:=TVector4List.Create;BeginBind end;
 destructor TRiderGarmentSupport.Destroy;
@@ -82,6 +105,7 @@ end;
 procedure TRiderGarmentSupport.PrepareRotations(const Joints:TMatrix4List);
 var I,J:Integer;
 begin
+  if Rotations.Count<>Joints.Count then Rotations.Count:=Joints.Count;
   for I:=0 to High(Used)do begin J:=Used[I];Rotations[J]:=RiderPoseQuaternion(Joints[J]) end;
 end;
 function TRiderGarmentSupport.Point(Index:Integer;const Joints:TMatrix4List):TVector3;

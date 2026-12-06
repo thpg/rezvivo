@@ -3,7 +3,7 @@ unit GameBikeAutoFit;
 
 interface
 
-uses Classes, BikeParametric, RiderBodyParameters, BikeGeometryLib;
+uses Classes, BikeParametric, RiderBodyParameters, BikeGeometryLib, BikeFamilies;
 
 type
   TAutomaticBikeFit = record
@@ -14,6 +14,8 @@ type
 
 function ChooseRiderBikeSize(Geometries: TBikeGeometryList; Sizes: TStrings;
   const Body: TRiderBodyParameters; FlatBar: Boolean): Integer;
+function ChooseFamilyBikeSize(Geometries:TBikeGeometryList;Sizes:TStrings;
+  const Body:TRiderBodyParameters;Family:TBikeFamily):Integer;
 function FitCatalogBike(Bike: TBikeInstance; Geometries: TBikeGeometryList;
   Sizes: TStrings; const Info: TBikeModelInfo; const Body: TRiderBodyParameters;
   out Fit: TAutomaticBikeFit): Boolean;
@@ -22,6 +24,8 @@ function FitCatalogBike(Bike: TBikeInstance; Geometries: TBikeGeometryList;
   This is a starting road fit for generated riders, not a change to the
   player's saved fit. All dimensions here are millimetres. }
 procedure AutoFitRoadBike(Bike: TBikeInstance; const Body: TRiderBodyParameters);
+procedure AutoFitFamilyBike(Bike:TBikeInstance;const Body:TRiderBodyParameters;
+  Family:TBikeFamily);
 
 implementation
 
@@ -39,23 +43,37 @@ begin
   Reach:=EnsureRange(380+0.20*(Torso-950+Arms-565),340,430);
 end;
 
-function ChooseRiderBikeSize(Geometries:TBikeGeometryList;Sizes:TStrings;
-  const Body:TRiderBodyParameters;FlatBar:Boolean):Integer;
+function ChooseFamilyBikeSize(Geometries:TBikeGeometryList;Sizes:TStrings;
+  const Body:TRiderBodyParameters;Family:TBikeFamily):Integer;
 var I:Integer;G:TBikeGeometryData;Stack,Reach,SeatTube,Arms,Score,Best:Single;
 begin
   Result:=-1;if(Geometries=nil)or(Sizes=nil)then Exit;
   RoadFrameTargets(Body,Stack,Reach,SeatTube,Arms);
-  if FlatBar then begin Stack:=Stack+25;Reach:=Reach+55;SeatTube:=SeatTube-90 end;
+  case Family of
+    bfRoadAntique:Stack:=Stack+5;
+    bfTT:begin Stack:=Stack-35;Reach:=Reach+17 end;
+    bfTriathlon:begin Stack:=Stack-10;Reach:=Reach+17 end;
+    bfGravel:Stack:=Stack+30;
+    bfFixed:begin Stack:=Stack-20;Reach:=Reach+5 end;
+    bfHardtail:begin Stack:=Stack+65;Reach:=Reach+55;SeatTube:=SeatTube-80 end;
+    bfFullSuspension:begin Stack:=Stack+70;Reach:=Reach+60;SeatTube:=SeatTube-80 end;
+    bfCity:begin Stack:=Stack+85;Reach:=Reach-30;SeatTube:=SeatTube-40 end;
+  end;
   Best:=Infinity;
   for I:=0 to Sizes.Count-1 do begin
-    if not FindInsightGeometry(Geometries,Sizes[I],G)then Continue;
+    if not FindBikeGeometry(Geometries,Sizes[I],G)then Continue;
     if(G.Stack<=0)or(G.Reach<=0)or(G.SeatTubeLength<=0)then Continue;
-    { Size labels are not dimensions. Compare the actual frame geometry;
-      inseam and arm length matter independently of standing height. }
     Score:=Sqr((G.Stack-Stack)/35)+Sqr((G.Reach-Reach)/25)+
       0.35*Sqr((G.SeatTubeLength-SeatTube)/60);
     if Score<Best then begin Best:=Score;Result:=I end;
   end;
+end;
+
+function ChooseRiderBikeSize(Geometries:TBikeGeometryList;Sizes:TStrings;
+  const Body:TRiderBodyParameters;FlatBar:Boolean):Integer;
+begin
+  if FlatBar then Result:=ChooseFamilyBikeSize(Geometries,Sizes,Body,bfHardtail)
+  else Result:=ChooseFamilyBikeSize(Geometries,Sizes,Body,bfRoad);
 end;
 
 function FitCatalogBike(Bike:TBikeInstance;Geometries:TBikeGeometryList;
@@ -66,8 +84,8 @@ var G:TBikeGeometryData;Snapshot,O:TJSONObject;I:Integer;Saved:TBikePlaybackStat
 begin
   Result:=False;Fit:=Default(TAutomaticBikeFit);Fit.SizeIndex:=-1;
   if(Bike=nil)or not Bike.HasTripoRider then Exit;
-  Fit.SizeIndex:=ChooseRiderBikeSize(Geometries,Sizes,Body,SameText(Info.BarType,'flat'));
-  if(Fit.SizeIndex<0)or not FindInsightGeometry(Geometries,Sizes[Fit.SizeIndex],G)then Exit;
+  Fit.SizeIndex:=ChooseFamilyBikeSize(Geometries,Sizes,Body,Info.Family);
+  if(Fit.SizeIndex<0)or not FindBikeGeometry(Geometries,Sizes[Fit.SizeIndex],G)then Exit;
   Snapshot:=TJSONObject.Create;Saved:=Bike.CaptureReplay;OldPreset:=Bike.Preset;
   OldFlat:=Bike.BarType=btFlat;
   try
@@ -97,61 +115,20 @@ begin
   end;
 end;
 
-procedure AutoFitRoadBike(Bike: TBikeInstance; const Body: TRiderBodyParameters);
-var
-  P: TRiderBodyParameters;
-  Frame: TFrameComponent;
-  Fork: TForkComponent;
-  Seat: TSeatComponent;
-  Crank: TCranksetComponent;
-  Bar: TDropBarComponent;
-  Inseam, Arms, HA, TargetStack, TargetReach, TargetSeatTube: Single;
+procedure AutoFitRoadBike(Bike:TBikeInstance;const Body:TRiderBodyParameters);
+begin AutoFitFamilyBike(Bike,Body,bfRoad) end;
+
+procedure AutoFitFamilyBike(Bike:TBikeInstance;const Body:TRiderBodyParameters;
+  Family:TBikeFamily);
+var Geos:TBikeGeometryList;Sizes:TStringList;Info:TBikeModelInfo;I:Integer;
 begin
-  Frame:=TFrameComponent(Bike.Component(TFrameComponent));
-  Fork:=TForkComponent(Bike.Component(TForkComponent));
-  Seat:=TSeatComponent(Bike.Component(TSeatComponent));
-  Crank:=TCranksetComponent(Bike.Component(TCranksetComponent));
-  Bar:=TDropBarComponent(Bike.Component(TDropBarComponent));
-  if (Frame=nil) or (Fork=nil) or (Seat=nil) or (Crank=nil) or (Bar=nil) then
-    raise Exception.Create('Automatic road fit requires a complete road bicycle');
-  P:=NormalizeRiderBody(Body);
-  Inseam:=10*RiderBodyInseamCm(P);
-
-  { Size the frame and cockpit independently of girth/weight. Long legs
-    need more stack; a longer torso/arms need more reach. Keep real wheel
-    and tyre dimensions instead of scaling the whole bicycle. }
-  RoadFrameTargets(P,TargetStack,TargetReach,TargetSeatTube,Arms);
-  Frame.SeatTubeLength:=TargetSeatTube;
-  Frame.Stack:=TargetStack;Frame.Reach:=TargetReach;
-  Frame.SeatTubeAngle:=74;
-  Frame.HeadTubeAngle:=73;
-  Frame.BBDrop:=70;
-  Frame.ChainstayLength:=410;
-  Frame.EffectiveTopTubeLength:=0;
-  Frame.TopTubeSeatRatio:=0.94;
-  Frame.TopTubeHTRatio:=0.86;
-  Frame.DownTubeHTRatio:=0.16;
-  HA:=DegToRad(Frame.HeadTubeAngle);
-  { Frame geometry is driven by wheelbase and head tube length, NOT the
-    informational Stack/Reach fields. Solve the actual anchor equations. }
-  Frame.HeadTubeLength:=(Frame.Stack-Frame.BBDrop+
-    Fork.ForkRake*Cos(HA))/Sin(HA)-Fork.ForkAxleToCrown;
-  Frame.Wheelbase:=Frame.ChainstayLength+Frame.Reach+
-    (Fork.ForkAxleToCrown+Frame.HeadTubeLength)*Cos(HA)+Fork.ForkRake*Sin(HA);
-  Fork.HeadsetSpacer:=25;
-  Fork.StemLength:=5*Round(EnsureRange(90+0.20*(Arms-565),65,120)/5);
-  Fork.StemAngle:=7;
-  Bar.BarWidth:=10*Round(EnsureRange(P.HeightCm*2.30-10*P.Sex,360,440)/10);
-  Bar.BarReach:=75;
-  Bar.BarDrop:=120;
-  Crank.CrankLength:=2.5*Round(EnsureRange(Inseam*0.205,155,175)/2.5);
-  Crank.QFactorHalf:=ROAD_QFACTOR_HALF;
-
-  { Temporary build height only. Once the rider is mounted, its actual
-    joints and cleats determine the seat height in FitSaddleToRider.
-    Do not treat an inseam coefficient as the final skeletal fit. }
-  Seat.SaddleOffset:=0;
-  Seat.SeatpostExtension:=100;
+  Geos:=nil;Sizes:=TStringList.Create;
+  try
+    if not LoadBikeModel(BikeFamilyId(Family),Info,Geos)then Exit;
+    CollectBikeSizes(Geos,Sizes);
+    I:=ChooseFamilyBikeSize(Geos,Sizes,Body,Family);
+    if I>=0 then ConfigureBikeGeometry(Bike,Geos[I],Info);
+  finally Sizes.Free;Geos.Free end;
 end;
 
 end.

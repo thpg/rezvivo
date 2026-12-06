@@ -53,9 +53,12 @@ const
   DEF_STEM_LENGTH        = 100;   { mm }
   DEF_STEM_DIA           = 24;    { mm }
 
+{ Centre line used both by the blade mesh and attached brake bosses. }
+function ForkBladePoint(const Drop,Crown,Up:TVector3;T:Single):TVector3;
+
 implementation
 
-uses BikeParametric_Frame, BikeParametric_Wheel, BikeMeshDetail;
+uses BikeParametric_Frame, BikeParametric_Wheel, BikeMeshDetail, BikeSurfaceMaterial;
 
 constructor TForkComponent.Create;
 begin
@@ -151,6 +154,12 @@ end;
   to the other dropout. A hole in the crown's upper surface is lofted into
   the crown race. Shared vertices keep the shoulders smooth at every LOD;
   there are no blade end caps or overlapping shells at the crown. }
+function ForkBladePoint(const Drop,Crown,Up:TVector3;T:Single):TVector3;
+begin
+  Result:=BikeBezier(Drop,Drop+(Crown-Drop)*0.4,
+    Crown-Up*((Crown-Drop).Length*0.22),Crown,T);
+end;
+
 function MakeForkBody(Ctx: TBikeBuildContext;
   const CrownPos, CrownNeg, DropPos, DropNeg, HeadBase, Up: TVector3;
   LatTop, DepTop, LatTip, DepTip, HeadRadius: Single): TTransformNode;
@@ -193,8 +202,7 @@ var
     U := 1 - T;
     C1 := Drop + (Crown - Drop) * 0.4;
     C2 := Crown - Up * ((Crown - Drop).Length * 0.22);
-    C := Drop * (U*U*U) + C1 * (3*U*U*T) +
-      C2 * (3*U*T*T) + Crown * (T*T*T);
+    C := ForkBladePoint(Drop,Crown,Up,T);
     Tangent := ((C1 - Drop) * (3*U*U) + (C2 - C1) * (6*U*T) +
       (Crown - C2) * (3*T*T)).Normalize * Side;
     N := Lateral * Side;
@@ -312,13 +320,13 @@ begin
 
   if Ctx.AccumActive then
   begin
-    Ctx.EmitBatched(IFS, Coord, Ctx.Colors.Frame, Ctx.Colors.FrameSpec,
+    Ctx.EmitBatched(IFS, Coord, EffectiveFrameAccent(Ctx.Colors), Ctx.Colors.FrameSpec,
       0.85, 1.5, TMatrix4.Identity);
     Exit(nil);
   end;
   Shape := TShapeNode.Create;
   Shape.Geometry := IFS;
-  Shape.Appearance := Ctx.MakeMaterial(Ctx.Colors.Frame, Ctx.Colors.FrameSpec, 0.85);
+  Shape.Appearance := Ctx.MakeMaterial(EffectiveFrameAccent(Ctx.Colors), Ctx.Colors.FrameSpec, 0.85);
   Result := TTransformNode.Create;
   Result.AddChildren(Shape);
 end;
@@ -339,6 +347,7 @@ begin
   Exposed:=EnsureRange(ForkTravel+18,70,ForkAxleToCrown*0.42)*M;
   Metal:=Vector3(0.57,0.59,0.61);MetalSpec:=Vector3(0.90,0.91,0.92);
   LowerColor:=Vector3(0.035,0.039,0.043);LowerSpec:=Vector3(0.25,0.27,0.29);
+  if Ctx.Colors.FrameAccentOn then LowerColor:=Ctx.Colors.FrameAccent;
   Ctx.BeginAccum(Ctx.SteerRoot);
   Crown:=Ctx.O(S['head_tube_bottom']);
   Ctx.Add(Ctx.MakeCylinder(Crown-Up*0.035,Crown+Up*0.003,0.021,
@@ -349,32 +358,41 @@ begin
     Seal:=Top-Up*Exposed;
     { The slider and stanchion share an axis. Offset belongs to the axle lug. }
     Foot:=Seal-Up*((Seal.Y-Drop.Y-0.030)/Max(0.1,Up.Y));
+    Ctx.ColorRole:=bcrSuspension;Ctx.Finish:=bsfPaint;
     BikeDetailTube(Ctx,[Crown-Up*0.018,
       (Crown-Up*0.018+Top)*0.5,Top],
       [Vector2(0.027,0.014),Vector2(0.024,0.012),Vector2(OuterR,0.015)],
       ForwardAxis,LowerColor,LowerSpec,0.65);
+    Ctx.ColorRole:=bcrNone;Ctx.Finish:=bsfPlain;
     { Two separate telescoping surfaces and a dust seal. The offset lives
       at the dropout; both stanchions stay parallel to the steering axis. }
     Ctx.Add(Ctx.MakeCylinder(Seal,Top+Up*0.005,InnerR,Metal,MetalSpec,0.85));
+    Ctx.ColorRole:=bcrSuspension;Ctx.Finish:=bsfPaint;
     BikeDetailTube(Ctx,[Foot,Foot+(Seal-Foot)*0.12,
       Foot+(Seal-Foot)*0.70,Seal-Up*0.016,Seal],
       [Vector2(OuterR*0.93,OuterR*0.86),Vector2(OuterR*1.06,OuterR),
        Vector2(OuterR,OuterR*0.94),Vector2(OuterR,OuterR),Vector2(OuterR,OuterR)],
       ForwardAxis,LowerColor,LowerSpec,0.65);
+    Ctx.ColorRole:=bcrNone;Ctx.Finish:=bsfPlain;
     Ctx.Add(Ctx.MakeCylinder(Seal-Up*0.004,Seal+Up*0.005,OuterR+0.002,
       Ctx.Colors.Dark,Ctx.Colors.FrameSpec,0.4));
+    Ctx.ColorRole:=bcrSuspension;Ctx.Finish:=bsfPaint;
     BikeDetailTube(Ctx,[Foot+Up*0.025,Foot,Drop],
       [Vector2(OuterR*0.90,OuterR*0.90),Vector2(OuterR,OuterR*0.88),
        Vector2(0.019,0.014)],Vector3(0,0,1),LowerColor,LowerSpec,0.65);
+    Ctx.ColorRole:=bcrNone;Ctx.Finish:=bsfPlain;
     Ctx.Add(Ctx.MakeCylinder(Drop-Vector3(0,0,0.012),Drop+Vector3(0,0,0.012),0.019,
       Ctx.Colors.Dark,Ctx.Colors.ChromeSpec,0.6));
     T:=EnsureRange((Drop.Y+WheelR-0.030-Foot.Y)/Max(0.01,Seal.Y-Foot.Y),0.35,0.93);
     BraceEnds[Side]:=Foot+(Seal-Foot)*T+ForwardAxis*(OuterR*0.7);
     Ctx.Add(Ctx.MakeCylinder(Top+Up*0.012,Top+Up*0.018,InnerR*0.70,
       Ctx.Colors.Chrome,Ctx.Colors.ChromeSpec,0.75));
-    if Ctx.DetailLevel>0 then
+    if Ctx.DetailLevel>0 then begin
+      Ctx.ColorRole:=bcrSuspension;Ctx.Finish:=bsfPaint;
       Ctx.Add(Ctx.MakeCylinder(Top+Up*0.018,Top+Up*0.021,InnerR*0.52,
         LowerColor,LowerSpec,0.65));
+      Ctx.ColorRole:=bcrNone;Ctx.Finish:=bsfPlain;
+    end;
   end;
   { Arch clears the top of the tyre and ties the lower legs together. }
   Brace:=(BraceEnds[0]+BraceEnds[1])*0.5;
@@ -384,9 +402,11 @@ begin
     Arch[I]:=BraceEnds[0]*(1-T)+BraceEnds[1]*T;
     Arch[I].Y:=Arch[I].Y+Sin(Pi*T)*(Brace.Y-(BraceEnds[0].Y+BraceEnds[1].Y)*0.5);
   end;
+  Ctx.ColorRole:=bcrSuspension;Ctx.Finish:=bsfPaint;
   BikeDetailTube(Ctx,Arch,[Vector2(0.013,0.009)],ForwardAxis,
     LowerColor,LowerSpec,0.65);
   Ctx.EndAccum;
+  Ctx.ColorRole:=bcrNone;Ctx.Finish:=bsfPlain;
 end;
 
 procedure TForkComponent.BuildGeometry(Ctx: TBikeBuildContext);
@@ -403,12 +423,15 @@ begin
   if Fr <> nil then HeadRadius := Max(10, Fr.HeadTubeDia) * 0.5 * M
   else HeadRadius := 22 * M;
   HeadRadius := Max(4 * M, HeadRadius - M);
+  if ClassicStyle then Ctx.Finish:=bsfChrome else Ctx.Finish:=bsfPaint;
+  Ctx.ColorRole:=bcrAccent;
   Ctx.BeginAccum(Ctx.SteerRoot);
   Ctx.Add(MakeForkBody(Ctx, Ctx.O(S['fork_crown_l']), Ctx.O(S['fork_crown_r']),
     Ctx.O(S['front_dropout_l']), Ctx.O(S['front_dropout_r']),
     Ctx.O(S['head_tube_bottom']), Up,
     ForkBladeDia * 0.5 * M, 25 * M, ForkTipDia * 0.5 * M, 15 * M, HeadRadius));
   Ctx.EndAccum;
+  Ctx.ColorRole:=bcrNone;Ctx.Finish:=bsfPlain;
 end;
 
 end.

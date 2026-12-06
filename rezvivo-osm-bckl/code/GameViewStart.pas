@@ -362,6 +362,7 @@ begin
   if FOwnerKey<>RiderDataDir(FProfileIndex)then FreeAndNil(FDetails);
   FOwnerKey:=RiderDataDir(FProfileIndex);
   FreeAndNil(FItems);FItems:=RideHistoryForRider(FProfileIndex).List;
+  RideUploadQueueForRider(FProfileIndex).Scan;
   for I:=FItems.Count-1 downto 0 do
     if(FItems.Items[I]is TJSONObject)and(FItems.Objects[I].Get('account','')<>FOwnerKey)then FItems.Delete(I);
   Build;
@@ -427,7 +428,8 @@ begin
     if RideHistoryForRider(FProfileIndex).CanResume(O)then begin
       Action('ContinueActivity','Continue saved ride',@ClickContinue);
       Action('FinishSavedActivity','Finish saved ride',@ClickFinishSaved);
-    end;
+    end else if (Journal<>'')and((O.Get('save_error','')<>'')or FileExists(Journal+'.active'))then
+      Action('RetrySavedActivity','Finish saved ride',@ClickFinishSaved);
     Action('RepeatActivity','Repeat for everyone',@ClickRepeat);
     if(Journal<>'')and(FileExists(Journal)or FileExists(ChangeFileExt(Journal,'.fit')))then
       Action('ExportActivityFit','Export FIT',@ClickExportFit);

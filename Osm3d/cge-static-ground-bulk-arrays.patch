@@ -1,0 +1,81 @@
+--- a/src/scene/castleinternalarraysgenerator_geometry3d.inc
++++ b/src/scene/castleinternalarraysgenerator_geometry3d.inc
+@@ -83,6 +83,8 @@
+   end;
+ 
+   TIndexedFaceSetGenerator = class(TAbstractIndexedFaceSetGenerator)
++  protected
++    procedure GenerateCoordinate; override;
+   public
+     constructor Create(AShape: TShape); override;
+   end;
+@@ -247,16 +249,21 @@
+ procedure TAbstractIndexedFaceSetGenerator.AddLineIndexes(const T0, T1: UInt32);
+ begin
+   Assert(WireframeShape); // this is only used when WireframeShape
+-  TrivialIndexesFromCoordIndex.L[IFSNextIndex] := T0; IndexesFromCoordIndex.L[IFSNextIndex] := CoordIndex.Items.L[T0]; Inc(IFSNextIndex);
+-  TrivialIndexesFromCoordIndex.L[IFSNextIndex] := T1; IndexesFromCoordIndex.L[IFSNextIndex] := CoordIndex.Items.L[T1]; Inc(IFSNextIndex);
++  if TrivialIndexesFromCoordIndex<>nil then TrivialIndexesFromCoordIndex.L[IFSNextIndex] := T0;
++  IndexesFromCoordIndex.L[IFSNextIndex] := CoordIndex.Items.L[T0]; Inc(IFSNextIndex);
++  if TrivialIndexesFromCoordIndex<>nil then TrivialIndexesFromCoordIndex.L[IFSNextIndex] := T1;
++  IndexesFromCoordIndex.L[IFSNextIndex] := CoordIndex.Items.L[T1]; Inc(IFSNextIndex);
+ end;
+ 
+ procedure TAbstractIndexedFaceSetGenerator.AddTriangleIndexes(const T0, T1, T2: UInt32);
+ begin
+   Assert(not WireframeShape); // this is not used when WireframeShape
+-  TrivialIndexesFromCoordIndex.L[IFSNextIndex] := T0; IndexesFromCoordIndex.L[IFSNextIndex] := CoordIndex.Items.L[T0]; Inc(IFSNextIndex);
+-  TrivialIndexesFromCoordIndex.L[IFSNextIndex] := T1; IndexesFromCoordIndex.L[IFSNextIndex] := CoordIndex.Items.L[T1]; Inc(IFSNextIndex);
+-  TrivialIndexesFromCoordIndex.L[IFSNextIndex] := T2; IndexesFromCoordIndex.L[IFSNextIndex] := CoordIndex.Items.L[T2]; Inc(IFSNextIndex);
++  if TrivialIndexesFromCoordIndex<>nil then TrivialIndexesFromCoordIndex.L[IFSNextIndex] := T0;
++  IndexesFromCoordIndex.L[IFSNextIndex] := CoordIndex.Items.L[T0]; Inc(IFSNextIndex);
++  if TrivialIndexesFromCoordIndex<>nil then TrivialIndexesFromCoordIndex.L[IFSNextIndex] := T1;
++  IndexesFromCoordIndex.L[IFSNextIndex] := CoordIndex.Items.L[T1]; Inc(IFSNextIndex);
++  if TrivialIndexesFromCoordIndex<>nil then TrivialIndexesFromCoordIndex.L[IFSNextIndex] := T2;
++  IndexesFromCoordIndex.L[IFSNextIndex] := CoordIndex.Items.L[T2]; Inc(IFSNextIndex);
+ end;
+ 
+ procedure TAbstractIndexedFaceSetGenerator.PrepareIndexesTriangle2(
+@@ -338,8 +345,13 @@
+   { calculate TrivialIndexesFromCoordIndex, IndexesFromCoordIndex contents: triangulate }
+   IndexesFromCoordIndex := TUInt32List.Create;
+   IndexesFromCoordIndex.Count := IFSIndexesCount;
+-  TrivialIndexesFromCoordIndex := TUInt32List.Create;
+-  TrivialIndexesFromCoordIndex.Count := IFSIndexesCount;
++  { Only crease-angle normals need indices into the original coordIndex.
++    Vertex-aligned and per-face normals never read this second large list. }
++  if NorImplementation=niPerVertexNonIndexed then
++  begin
++    TrivialIndexesFromCoordIndex := TUInt32List.Create;
++    TrivialIndexesFromCoordIndex.Count := IFSIndexesCount;
++  end;
+   IFSNextIndex := 0;
+   Geometry.InternalMakeCoordRanges(State,
+     {$ifdef FPC}@{$endif} PrepareIndexesCoordsRange2);
+@@ -397,6 +409,26 @@
+ end;
+ 
+ { TIndexedFaceSetGenerator -------------------------------------------------- }
++
++procedure TIndexedFaceSetGenerator.GenerateCoordinate;
++var Node:TIndexedFaceSetNode;
++begin
++  Node:=TIndexedFaceSetNode(Geometry);
++  { Static ground already copied all streams in GenerateCoordinateBegin.
++    No per-face data, tangent calculation or vertex remapping remains here.
++    Keep the generic path for all other layouts (including lit/textured ones),
++    and keep Begin/End and index triangulation unchanged. }
++  if Node.MetadataBoolean['castle.staticGroundBulkAttributes'] and
++     (Arrays.Indexes<>nil) and Arrays.CoordinatePreserveGeometryOrder and
++     (Node.Normal is TNormalNode) and Node.NormalPerVertex and
++     (Node.FdNormalIndex.Count=0) and (Normals<>nil) and
++     (Normals.Count=Coord.Count) and (NorImplementation=niPerVertexCoordIndexed) and
++     (TexCoordsNeeded=0) and (Arrays.ColorType=ctNone) and
++     not Arrays.HasFogCoord and not Arrays.HasTangent and
++     not Arrays.HasSkinWeights0 and not Arrays.HasSkinJoints0 and
++     not FacesNeeded and not WireframeShape then Exit;
++  inherited;
++end;
+ 
+ constructor TIndexedFaceSetGenerator.Create(AShape: TShape);
+ var

@@ -1,8 +1,3 @@
-{ BikeGeometryLib — Bike Insights (apolloState) parser + apply to TBikeInstance.
-
-  Shared by the game BikeFit page (and available to the editor). Listing a
-  catalog is filename-only so opening a folder of ~1400 dumps stays cheap;
-  a file is parsed only when the user picks it. }
 unit BikeGeometryLib;
 
 {$mode objfpc}{$H+}
@@ -11,10 +6,10 @@ interface
 
 uses
   Classes, SysUtils, Generics.Collections,
-  BikeParametric;
+  BikeParametric, BikeFamilies;
 
 type
-  { Geometry data extracted from a single BikeGeometry entry in JSON }
+  { Original family geometry for one size; all dimensions are millimetres. }
   TBikeGeometryData = record
     Size: string;
     HeadTubeAngle: Single;
@@ -45,6 +40,7 @@ type
   end;
 
   TBikeModelInfo = record
+    Family: TBikeFamily;
     BrandName: string;
     BikeName: string;
     VersionName: string;
@@ -60,6 +56,33 @@ type
 
   TBikeGeometryList = specialize TList<TBikeGeometryData>;
 
+function BikeCatalogLocation: string;
+function BikeModelDisplayName(const FileName: string): string;
+function BikeModelCaption(const Info: TBikeModelInfo;
+  const FallbackFile: string): string;
+function IsCatalogBikeId(const APath: string): Boolean;
+procedure ScanBikeCatalog(APaths, ANames: TStrings);
+function LoadBikeModel(const FileName: string;
+  out ModelInfo: TBikeModelInfo;
+  out Geometries: TBikeGeometryList): Boolean;
+function CollectBikeSizes(Geometries: TBikeGeometryList;
+  ASizes: TStrings): Integer;
+function FindBikeGeometry(Geometries: TBikeGeometryList;
+  const ASize: string; out Geo: TBikeGeometryData): Boolean;
+procedure ConfigureBikeGeometry(Inst: TBikeInstance;
+  const Geo: TBikeGeometryData; const Info: TBikeModelInfo);
+procedure ApplyGeometryToBikeInstance(Inst: TBikeInstance;
+  const Geo: TBikeGeometryData; const Info: TBikeModelInfo);
+function ApplyBikeModel(Inst: TBikeInstance;
+  const FileName, ASize: string): Boolean;
+procedure ReadFitAdjustments(Inst: TBikeInstance;
+  out SeatExt, SaddleOffset, Spacers, StemLen: Single);
+procedure ApplyFitAdjustments(Inst: TBikeInstance;
+  SeatExt, SaddleOffset, Spacers, StemLen: Single);
+procedure ReadFrameStackReach(Inst: TBikeInstance;
+  out StackMm, ReachMm: Single);
+
+{ Deprecated source compatibility; these do not import geometry. }
 function InsightsCatalogDir: string;
 function InsightsDisplayName(const FileName: string): string;
 function InsightsModelCaption(const Info: TBikeModelInfo;
@@ -73,16 +96,7 @@ function CollectInsightSizes(Geometries: TBikeGeometryList;
   ASizes: TStrings): Integer;
 function FindInsightGeometry(Geometries: TBikeGeometryList;
   const ASize: string; out Geo: TBikeGeometryData): Boolean;
-procedure ApplyGeometryToBikeInstance(Inst: TBikeInstance;
-  const Geo: TBikeGeometryData; const Info: TBikeModelInfo);
-function ApplyInsightsFileToBikeInstance(Inst: TBikeInstance;
-  const FileName, ASize: string): Boolean;
-procedure ReadFitAdjustments(Inst: TBikeInstance;
-  out SeatExt, SaddleOffset, Spacers, StemLen: Single);
-procedure ApplyFitAdjustments(Inst: TBikeInstance;
-  SeatExt, SaddleOffset, Spacers, StemLen: Single);
-procedure ReadFrameStackReach(Inst: TBikeInstance;
-  out StackMm, ReachMm: Single);
+function ApplyInsightsFileToBikeInstance(Inst:TBikeInstance;const FileName,ASize:string):Boolean;
 
 implementation
 
@@ -97,528 +111,159 @@ uses
   BikeParametric_FlatBar,
   BikeParametric_Crankset, BikeParametric_Drivetrain;
 
-function InsightsCatalogDir: string;
-var
-  Fn: string;
+{ A small generated catalogue replaces copied model geometry. The old API
+  names remain as source compatibility wrappers for standalone editors. }
+function BikeCatalogLocation: string;
+begin Result := 'built-in REZVIVO families' end;
+
+function BikeModelDisplayName(const FileName: string): string;
+var F: TBikeFamily;
 begin
-  Fn := URIToFilenameSafe('castle-data:/bike_jsons/');
-  if Fn <> '' then
-    Result := IncludeTrailingPathDelimiter(Fn)
-  else
-    Result := '';
+  BikeFamilyFromId(NormalizeBikeId(FileName), F);
+  Result := 'REZVIVO ' + BikeFamilyCaptions[F];
 end;
 
-function InsightsDisplayName(const FileName: string): string;
-begin
-  Result := BikeCatalogDisplayName(FileName);
-end;
-
-function InsightsModelCaption(const Info: TBikeModelInfo;
+function BikeModelCaption(const Info: TBikeModelInfo;
   const FallbackFile: string): string;
+begin Result := 'REZVIVO ' + BikeFamilyCaptions[Info.Family] end;
+
+function IsCatalogBikeId(const APath: string): Boolean;
+var F: TBikeFamily;
 begin
-  if Info.BrandName <> '' then
-    Result := Trim(BikeBrandDisplayName(Info.BrandName) + ' ' + Info.BikeName)
-  else
-    Result := Trim(Info.BikeName);
-  if Info.VersionName <> '' then
-  begin
-    if Result <> '' then
-      Result := Result + ' (' + Info.VersionName + ')'
-    else
-      Result := Info.VersionName;
-  end;
-  if Result = '' then
-    Result := InsightsDisplayName(FallbackFile);
+  Result := BikeFamilyFromId(APath,F) or
+    (Pos('bike_jsons',LowerCase(APath))>0);
 end;
 
-function IsBikeInsightsPath(const APath: string): Boolean;
+procedure ScanBikeCatalog(APaths, ANames: TStrings);
+var F: TBikeFamily;
 begin
-  Result := Pos('bike_jsons', LowerCase(APath)) > 0;
-end;
-
-{ castle-data:/file has ':/' not '://'. Always try URI + catalog dir. }
-function ResolveInsightsFilename(const APath: string): string;
-var
-  Conv, Catalog: string;
-begin
-  Result := Trim(APath);
-  if Result = '' then Exit;
-  if FileExists(Result) then Exit;
-  Conv := URIToFilenameSafe(Result);
-  if (Conv <> '') and FileExists(Conv) then
-    Exit(Conv);
-  Catalog := InsightsCatalogDir;
-  if Catalog <> '' then
-  begin
-    Conv := Catalog + ExtractFileName(StringReplace(Result, '/',
-      PathDelim, [rfReplaceAll]));
-    if FileExists(Conv) then
-      Exit(Conv);
+  if APaths=nil then Exit;
+  APaths.Clear;if ANames<>nil then ANames.Clear;
+  for F:=Low(F) to High(F) do begin
+    APaths.Add(BikeFamilyId(F));
+    if ANames<>nil then ANames.Add('REZVIVO '+BikeFamilyCaptions[F]);
   end;
 end;
 
-procedure ScanInsightsCatalog(APaths, ANames: TStrings);
-var
-  Dir, Fn, Url, Disp: string;
-  SR: TSearchRec;
-  Pair: TStringList;
-  I: Integer;
+function LoadBikeModel(const FileName: string;
+  out ModelInfo: TBikeModelInfo; out Geometries: TBikeGeometryList): Boolean;
+var F: TBikeFamily; I: Integer; D,HA,SA: Single; G: TBikeGeometryData;
 begin
-  if APaths = nil then Exit;
-  APaths.Clear;
-  if ANames <> nil then
-    ANames.Clear;
-  Dir := InsightsCatalogDir;
-  if (Dir = '') or (not DirectoryExists(Dir)) then Exit;
-
-  Pair := TStringList.Create;
-  try
-    Pair.Sorted := True;
-    Pair.Duplicates := dupAccept;
-    if FindFirst(Dir + '*.json', faAnyFile, SR) = 0 then
-    try
-      repeat
-        if (SR.Attr and faDirectory) <> 0 then Continue;
-        Fn := Dir + SR.Name;
-        Disp := InsightsDisplayName(SR.Name);
-        Url := 'castle-data:/bike_jsons/' + SR.Name;
-        Pair.Add(Disp + '=' + Url);
-      until FindNext(SR) <> 0;
-    finally
-      FindClose(SR);
-    end;
-    for I := 0 to Pair.Count - 1 do
-    begin
-      APaths.Add(Pair.ValueFromIndex[I]);
-      if ANames <> nil then
-        ANames.Add(Pair.Names[I]);
-    end;
-  finally
-    Pair.Free;
+  ModelInfo:=Default(TBikeModelInfo);Geometries:=nil;
+  if not BikeFamilyFromId(FileName,F) then begin
+    { Only old catalogue selections are migrated here, never arbitrary files. }
+    if Pos('bike_jsons',LowerCase(FileName))=0 then Exit(False);
+    BikeFamilyFromId(NormalizeBikeId(FileName),F);
   end;
-end;
-
-function ExtractBikeInsights(const FileName: string;
-  out ModelInfo: TBikeModelInfo;
-  out Geometries: TBikeGeometryList): Boolean;
-
-  function SafeFloat(D: TJSONData; Default: Single): Single;
-  begin
-    if (D = nil) or D.IsNull then Exit(Default);
-    case D.JSONType of
-      jtNumber:
-        Result := D.AsFloat;
-      jtString:
-        Result := StrToFloatDef(D.AsString, Default);
-      jtBoolean:
-        if D.AsBoolean then Result := 1 else Result := 0;
-    else
-      Result := Default;
-    end;
-  end;
-
-  function SafeInt(D: TJSONData; Default: Integer): Integer;
-  begin
-    if (D = nil) or D.IsNull then Exit(Default);
-    case D.JSONType of
-      jtNumber:
-        Result := D.AsInteger;
-      jtString:
-        Result := StrToIntDef(D.AsString, Default);
-      jtBoolean:
-        if D.AsBoolean then Result := 1 else Result := 0;
-    else
-      Result := Default;
-    end;
-  end;
-
-  function SafeStr(D: TJSONData; const Default: string): string;
-  begin
-    if (D = nil) or D.IsNull then Exit(Default);
-    case D.JSONType of
-      jtString:
-        Result := D.AsString;
-      jtNumber:
-        Result := D.AsJSON;
-      jtBoolean:
-        if D.AsBoolean then Result := 'true' else Result := 'false';
-    else
-      Result := Default;
-    end;
-  end;
-
-  function ObjGetStr(const Obj: TJSONObject; const AName: string;
-    const Default: string): string;
-  begin
-    Result := SafeStr(Obj.Find(AName), Default);
-  end;
-
-  function ObjGetFloat(const Obj: TJSONObject; const AName: string;
-    Default: Single): Single;
-  begin
-    Result := SafeFloat(Obj.Find(AName), Default);
-  end;
-
-  function ObjGetInt(const Obj: TJSONObject; const AName: string;
-    Default: Integer): Integer;
-  begin
-    Result := SafeInt(Obj.Find(AName), Default);
-  end;
-
-  function GetFloatPath(const Obj: TJSONObject; const Path: string;
-    Default: Single): Single;
-  var
-    Parts: TStringList;
-    CurObj: TJSONObject;
-    JData: TJSONData;
-    J: Integer;
-  begin
-    Result := Default;
-    Parts := TStringList.Create;
-    try
-      Parts.Delimiter := '.';
-      Parts.StrictDelimiter := True;
-      Parts.DelimitedText := Path;
-      CurObj := Obj;
-      for J := 0 to Parts.Count - 2 do
-      begin
-        if not CurObj.Find(Parts[J], JData) then Exit;
-        if not (JData is TJSONObject) then Exit;
-        CurObj := JData as TJSONObject;
+  ModelInfo.Family:=F;ModelInfo.BrandName:='REZVIVO';
+  ModelInfo.BikeName:=BikeFamilyCaptions[F];
+  ModelInfo.CategoryName:=BikeFamilySlugs[F];
+  ModelInfo.BarType:='drop';ModelInfo.SuspensionType:='rigid';
+  if F in [bfHardtail,bfFullSuspension,bfCity] then ModelInfo.BarType:='flat';
+  ModelInfo.FixedGear:=F=bfFixed;
+  ModelInfo.ChainringTeeth:=50;ModelInfo.RearSprocketTeeth:=18;
+  case F of
+    bfRoadAntique:ModelInfo.ChainringTeeth:=48;
+    bfTT,bfTriathlon:ModelInfo.ChainringTeeth:=52;
+    bfGravel:ModelInfo.ChainringTeeth:=42;
+    bfCity:ModelInfo.ChainringTeeth:=38;
+    bfHardtail,bfFullSuspension:begin
+      ModelInfo.ChainringTeeth:=32;ModelInfo.SuspensionType:='front';
+      ModelInfo.ForkTravel:=120;
+      if F=bfFullSuspension then begin
+        ModelInfo.ForkTravel:=140;ModelInfo.RearTravel:=140;
+        ModelInfo.SuspensionType:='full';
       end;
-      if CurObj.Find(Parts[Parts.Count - 1], JData) then
-        Result := SafeFloat(JData, Default);
-    finally
-      Parts.Free;
     end;
   end;
-
-  function GetStrPath(const Obj: TJSONObject; const Path: string;
-    Default: string): string;
-  var
-    Parts: TStringList;
-    CurObj: TJSONObject;
-    JData: TJSONData;
-    J: Integer;
-  begin
-    Result := Default;
-    Parts := TStringList.Create;
-    try
-      Parts.Delimiter := '.';
-      Parts.StrictDelimiter := True;
-      Parts.DelimitedText := Path;
-      CurObj := Obj;
-      for J := 0 to Parts.Count - 2 do
-      begin
-        if not CurObj.Find(Parts[J], JData) then Exit;
-        if not (JData is TJSONObject) then Exit;
-        CurObj := JData as TJSONObject;
+  Geometries:=TBikeGeometryList.Create;
+  for I:=0 to High(BikeSizeNames) do begin
+    D:=I-2;G:=Default(TBikeGeometryData);G.Size:=BikeSizeNames[I];
+    G.Stack:=555+26*D;G.Reach:=385+11*D;G.SeatTubeLength:=500+28*D;
+    G.HeadTubeAngle:=EnsureRange(73+0.35*D,71.5,73.5);
+    G.SeatTubeAngle:=74-0.25*D;G.ChainstayLength:=410+2*D;
+    G.BBDrop:=72;G.ForkAxleToCrown:=375;G.ForkRake:=45;
+    G.WheelBSD:=622;G.TireWidth:=28;G.StemLength:=95+5*D;
+    G.StemAngle:=6;G.StemAngleValid:=True;
+    G.HandlebarWidth:=EnsureRange(400+10*D,380,440);
+    G.CrankLength:=EnsureRange(170+2.5*D,160,175);
+    G.HasJunctionRatios:=True;G.TopTubeHTRatio:=0.14;G.DownTubeHTRatio:=0.18;
+    case F of
+      bfRoadAntique:begin
+        G.Stack:=560+27*D;G.Reach:=382+11*D;G.HeadTubeAngle:=72.5+0.2*D;
+        G.SeatTubeAngle:=73;G.ChainstayLength:=425+2*D;
+        G.BBDrop:=70;G.ForkRake:=50;G.TireWidth:=28;
       end;
-      if CurObj.Find(Parts[Parts.Count - 1], JData) then
-        Result := SafeStr(JData, Default);
-    finally
-      Parts.Free;
-    end;
-  end;
-
-  function GetFloatFallback(const Obj: TJSONObject;
-    const Path1, Path2: string; Default: Single): Single;
-  begin
-    Result := GetFloatPath(Obj, Path1, Default);
-    if Result = Default then
-      Result := GetFloatPath(Obj, Path2, Default);
-  end;
-
-  function IsNonNull(const Obj: TJSONObject; const Key: string): Boolean;
-  var
-    JData: TJSONData;
-  begin
-    Result := Obj.Find(Key, JData) and (not JData.IsNull);
-  end;
-
-  function GetLengthMm(const Obj: TJSONObject; const Path: string;
-    Default: Single): Single;
-  var
-    UnitPath, UnitStr: string;
-  begin
-    Result := GetFloatPath(Obj, Path, Default);
-    if Result <> Default then
-    begin
-      UnitPath := Path + '_unit';
-      UnitStr := GetStrPath(Obj, UnitPath, 'mm');
-      if LowerCase(UnitStr) = 'cm' then
-        Result := Result * 10
-      else if LowerCase(UnitStr) = 'in' then
-        Result := Result * 25.4;
-    end;
-  end;
-
-  function GetLengthMmFallback(const Obj: TJSONObject;
-    const Path1, Path2: string; Default: Single): Single;
-  begin
-    Result := GetLengthMm(Obj, Path1, Default);
-    if Result = Default then
-      Result := GetLengthMm(Obj, Path2, Default);
-  end;
-
-var
-  SL: TStringList;
-  JsonData: TJSONData;
-  Apollo, Obj, GeoObj, BaseBuildObj, DiagObj: TJSONObject;
-  JData, DiagData: TJSONData;
-  Key: string;
-  I: Integer;
-  Geo: TBikeGeometryData;
-  FirstBuildFound: Boolean;
-  DiagStr: string;
-  HTTopY, HTBotY, TTJctY, DTJctY, HTPxLen: Single;
-  Fn: string;
-begin
-  Result := False;
-  ModelInfo := Default(TBikeModelInfo);
-  Geometries := TBikeGeometryList.Create;
-
-  Fn := ResolveInsightsFilename(FileName);
-  if (Fn = '') or (not FileExists(Fn)) then Exit;
-
-  SL := TStringList.Create;
-  JsonData := nil;
-  try
-    try
-    SL.LoadFromFile(Fn);
-    JsonData := GetJSON(SL.Text);
-    if not (JsonData is TJSONObject) then Exit;
-    JData := (JsonData as TJSONObject).FindPath('props.apolloState');
-    if (JData = nil) or not (JData is TJSONObject) then Exit;
-    Apollo := JData as TJSONObject;
-    FirstBuildFound := False;
-
-    for I := 0 to Apollo.Count - 1 do
-    begin
-      Key := Apollo.Names[I];
-      if not (Apollo.Items[I] is TJSONObject) then Continue;
-      Obj := Apollo.Items[I] as TJSONObject;
-
-      if (Copy(Key, 1, 5) = 'Bike:') and (Length(Key) < 40) then
-      begin
-        ModelInfo.BikeName := ObjGetStr(Obj, 'name', '');
-      end;
-
-      if Copy(Key, 1, 6) = 'Brand:' then
-        ModelInfo.BrandName := ObjGetStr(Obj, 'name', '');
-
-      if (Copy(Key, 1, 12) = 'BikeVersion:') and (ModelInfo.VersionName = '') then
-        ModelInfo.VersionName := ObjGetStr(Obj, 'name', '');
-
-      if (Copy(Key, 1, 10) = 'BikeBuild:') and (not FirstBuildFound) then
-      begin
-        FirstBuildFound := True;
-        ModelInfo.BuildName := ObjGetStr(Obj, 'name', '');
-        ModelInfo.BarType := ObjGetStr(Obj, 'bar_type', '');
-        { Bike Insights calls a MTB riser bar "moto". It belongs to the
-          flat-bar geometry path, including its shorter cockpit. }
-        if SameText(ModelInfo.BarType,'moto')then ModelInfo.BarType:='flat';
-        ModelInfo.SuspensionType := ObjGetStr(Obj, 'suspension_type', '');
-        ModelInfo.ForkTravel := GetLengthMm(Obj, 'fork_travel', 0);
-        ModelInfo.RearTravel := GetLengthMm(Obj, 'rear_travel', 0);
-        ModelInfo.FixedGear:=SameText(ObjGetStr(Obj,'drivetrain_type',''),'fixed');
-        ModelInfo.ChainringTeeth:=ObjGetInt(Obj,'chainring_teeth',0);
-        ModelInfo.RearSprocketTeeth:=ObjGetInt(Obj,'sprocket_teeth',0);
-      end;
-
-      if Copy(Key, 1, 13) = 'BikeCategory:' then
-        if ObjGetInt(Obj, 'level', 0) = 3 then
-          ModelInfo.CategoryName := ObjGetStr(Obj, 'name', '');
-
-      if Copy(Key, 1, 13) = 'BikeGeometry:' then
-      begin
-        GeoObj := Obj;
-        Geo := Default(TBikeGeometryData);
-        Geo.Size := ObjGetStr(GeoObj, 'size', '');
-
-        Geo.HeadTubeAngle := GetFloatFallback(GeoObj,
-          'frame.head_tube_angle', 'calculated.frame.head_tube_angle', 0);
-        Geo.SeatTubeAngle := GetFloatFallback(GeoObj,
-          'frame.seat_tube_angle', 'calculated.frame.seat_tube_angle', 0);
-        Geo.ChainstayLength := GetLengthMmFallback(GeoObj,
-          'frame.chainstay_length', 'calculated.frame.chainstay_length', 0);
-        Geo.Wheelbase := GetLengthMmFallback(GeoObj,
-          'frame.wheelbase', 'calculated.frame.wheelbase', 0);
-
-        Geo.BBDrop := GetLengthMmFallback(GeoObj,
-          'frame.bottom_bracket_drop', 'calculated.frame.bottom_bracket_drop', 0);
-
-        Geo.Stack := GetLengthMmFallback(GeoObj,
-          'frame.stack', 'calculated.frame.stack', 0);
-        Geo.Reach := GetLengthMmFallback(GeoObj,
-          'frame.reach', 'calculated.frame.reach', 0);
-
-        Geo.SeatTubeLength := GetLengthMm(GeoObj,
-          'frame.seat_tube_length_center_st_top', 0);
-        if Geo.SeatTubeLength = 0 then
-          Geo.SeatTubeLength := GetLengthMm(GeoObj,
-            'calculated.frame.seat_tube_length_center_st_top', 0);
-        if Geo.SeatTubeLength = 0 then
-          Geo.SeatTubeLength := GetLengthMm(GeoObj,
-            'frame.seat_tube_length_center_center', 0);
-        if Geo.SeatTubeLength = 0 then
-          Geo.SeatTubeLength := GetLengthMm(GeoObj,
-            'calculated.frame.seat_tube_length_center_center', 0);
-        if Geo.SeatTubeLength = 0 then
-          Geo.SeatTubeLength := GetLengthMm(GeoObj,
-            'frame.seat_tube_length_unknown', 0);
-        if Geo.SeatTubeLength = 0 then
-          Geo.SeatTubeLength := GetLengthMm(GeoObj,
-            'calculated.frame.seat_tube_length_unknown', 0);
-
-        Geo.HeadTubeLength := GetLengthMmFallback(GeoObj,
-          'frame.head_tube_length', 'calculated.frame.head_tube_length', 0);
-
-        Geo.EffectiveTopTubeLength := GetLengthMm(GeoObj,
-          'frame.effective_top_tube_length_center_center', 0);
-        if Geo.EffectiveTopTubeLength = 0 then
-          Geo.EffectiveTopTubeLength := GetLengthMm(GeoObj,
-            'calculated.frame.effective_top_tube_length_center_center', 0);
-        if Geo.EffectiveTopTubeLength = 0 then
-          Geo.EffectiveTopTubeLength := GetLengthMm(GeoObj,
-            'frame.effective_top_tube_length_unknown', 0);
-
-        Geo.ForkRake := GetLengthMmFallback(GeoObj,
-          'fork.offset', 'calculated.fork.offset', 0);
-        Geo.ForkAxleToCrown := GetLengthMm(GeoObj,
-          'fork.axle_to_crown_distance', 0);
-        if Geo.ForkAxleToCrown = 0 then
-          Geo.ForkAxleToCrown := GetLengthMm(GeoObj,
-            'calculated.fork.axle_to_crown_distance', 0);
-        if Geo.ForkAxleToCrown = 0 then
-          Geo.ForkAxleToCrown := GetLengthMm(GeoObj, 'fork.length_unknown', 0);
-        if Geo.ForkAxleToCrown = 0 then
-          Geo.ForkAxleToCrown := GetLengthMm(GeoObj, 'calculated.fork.length', 0);
-        if Geo.ForkAxleToCrown = 0 then
-          Geo.ForkAxleToCrown := GetLengthMm(GeoObj, 'fork.length', 0);
-
-        Geo.TopTubeSlope := GetFloatFallback(GeoObj,
-          'calculated.frame.top_tube_slope', 'frame.top_tube_slope', 0);
-        Geo.SeatTubeLengthToTT := GetLengthMm(GeoObj,
-          'frame.seat_tube_length_center_tt_top', 0);
-        if Geo.SeatTubeLengthToTT = 0 then
-          Geo.SeatTubeLengthToTT := GetLengthMm(GeoObj,
-            'calculated.frame.seat_tube_length_center_tt_top', 0);
-
-        Geo.HasJunctionRatios := False;
-        Geo.TopTubeHTRatio := 0;
-        Geo.DownTubeHTRatio := 0;
-        DiagStr := GetStrPath(GeoObj, 'calculated.diagram_calcs', '');
-        if DiagStr <> '' then
-        begin
-          DiagData := nil;
-          try
-            try
-              DiagData := GetJSON(DiagStr);
-            except
-              DiagData := nil;
-            end;
-            if DiagData is TJSONObject then
-            begin
-              DiagObj := DiagData as TJSONObject;
-              HTTopY  := GetFloatPath(DiagObj, 'headTubeTop.cy', 0);
-              HTBotY  := GetFloatPath(DiagObj, 'headTubeBottom.cy', 0);
-              TTJctY  := GetFloatPath(DiagObj, 'headTubeTopTubeIntersection.cy', 0);
-              DTJctY  := GetFloatPath(DiagObj, 'headTubeDownTubeIntersection.cy', 0);
-              HTPxLen := HTBotY - HTTopY;
-              if HTPxLen > 1 then
-              begin
-                Geo.TopTubeHTRatio  := (TTJctY - HTTopY) / HTPxLen;
-                Geo.DownTubeHTRatio := (HTBotY - DTJctY) / HTPxLen;
-                Geo.HasJunctionRatios := True;
-              end;
-            end;
-          finally
-            DiagData.Free;
-          end;
+      bfTT,bfTriathlon:begin
+        G.Stack:=520+25*D;G.Reach:=402+12*D;G.SeatTubeLength:=500+25*D;
+        G.SeatTubeAngle:=76;G.HeadTubeAngle:=73;G.ChainstayLength:=412;
+        G.StemLength:=80+5*D;G.StemAngle:=-6;G.ForkRake:=43;
+        if F=bfTriathlon then begin
+          G.Stack:=G.Stack+25;G.SeatTubeAngle:=78;G.StemAngle:=0;
+          G.ChainstayLength:=418;G.TireWidth:=30;
         end;
-
-        Geo.StemLength := GetLengthMmFallback(GeoObj,
-          'base_build.stem_length', 'calculated.base_build.stem_length', 0);
-        if GeoObj.Find('base_build', JData) and (JData is TJSONObject) then
-        begin
-          BaseBuildObj := JData as TJSONObject;
-          if IsNonNull(BaseBuildObj, 'stem_angle') then
-          begin
-            Geo.StemAngle := ObjGetFloat(BaseBuildObj, 'stem_angle', 0.0);
-            Geo.StemAngleValid := True;
-          end;
+      end;
+      bfGravel:begin
+        G.Stack:=585+26*D;G.Reach:=385+12*D;G.SeatTubeLength:=490+28*D;
+        G.HeadTubeAngle:=71+0.25*D;G.SeatTubeAngle:=74;
+        G.ChainstayLength:=435+2*D;G.BBDrop:=75;
+        G.ForkAxleToCrown:=410;G.ForkRake:=50;G.TireWidth:=45;
+        G.StemLength:=80+5*D;G.HandlebarWidth:=440+10*D;
+      end;
+      bfFixed:begin
+        G.Stack:=535+26*D;G.Reach:=390+11*D;
+        G.HeadTubeAngle:=74;G.SeatTubeAngle:=75;G.ChainstayLength:=400;
+        G.BBDrop:=55;G.ForkRake:=35;G.TireWidth:=25;
+      end;
+      bfHardtail,bfFullSuspension:begin
+        G.Stack:=620+16*D;G.Reach:=440+23*D;G.SeatTubeLength:=420+25*D;
+        G.HeadTubeAngle:=68.5;G.SeatTubeAngle:=75;G.ChainstayLength:=435+2*D;
+        G.BBDrop:=60;G.ForkAxleToCrown:=530;G.ForkRake:=44;
+        G.TireWidth:=58;G.StemLength:=45;G.StemAngle:=0;
+        G.HandlebarWidth:=760+10*D;
+        if F=bfFullSuspension then begin
+          G.Stack:=G.Stack+5;G.Reach:=G.Reach+5;
+          G.HeadTubeAngle:=66.5;G.SeatTubeAngle:=76;
+          G.ChainstayLength:=440+2*D;G.BBDrop:=40;
+          G.ForkAxleToCrown:=550;G.TireWidth:=62;
         end;
-
-        Geo.CrankLength := GetLengthMmFallback(GeoObj,
-          'base_build.crank_length', 'calculated.base_build.crank_length', 0);
-        if Geo.CrankLength = 0 then
-          Geo.CrankLength := GetLengthMm(GeoObj, 'calculated.fit.crank_length', 0);
-
-        Geo.HandlebarWidth := GetLengthMmFallback(GeoObj,
-          'base_build.handlebar_width', 'calculated.base_build.handlebar_width', 0);
-        Geo.WheelBSD := GetLengthMmFallback(GeoObj,
-          'base_build.wheel_bsd', 'calculated.base_build.wheel_bsd', 0);
-
-        Geo.TireWidth := GetLengthMmFallback(GeoObj,
-          'base_build.tire_width', 'calculated.base_build.tire_width', 0);
-        Geo.TireOuterDiameter := GetLengthMmFallback(GeoObj,
-          'base_build.tire_outer_diameter', 'calculated.base_build.tire_outer_diameter', 0);
-
-        if (Geo.HeadTubeAngle > 0) and
-           ((Geo.Wheelbase > 0) or ((Geo.Stack > 0) and (Geo.Reach > 0))) then
-          Geometries.Add(Geo);
+      end;
+      bfCity:begin
+        G.Stack:=640+22*D;G.Reach:=355+10*D;G.SeatTubeLength:=460+28*D;
+        G.HeadTubeAngle:=70;G.SeatTubeAngle:=72;G.ChainstayLength:=460+2*D;
+        G.BBDrop:=65;G.ForkAxleToCrown:=430;G.ForkRake:=55;G.TireWidth:=45;
+        G.StemLength:=70;G.StemAngle:=30;G.HandlebarWidth:=620+10*D;
+        G.TopTubeHTRatio:=0.35;
       end;
     end;
-    Result := Geometries.Count > 0;
-    except
-      FreeAndNil(Geometries);
-      raise;
-    end;
-  finally
-    JsonData.Free;
-    SL.Free;
+    HA:=DegToRad(G.HeadTubeAngle);SA:=DegToRad(G.SeatTubeAngle);
+    { The renderer uses horizontal chainstay projection. Derive head tube
+      and wheelbase from the same equations as the skeleton, not a second
+      independently interpolated geometry table. }
+    G.HeadTubeLength:=(G.Stack-G.BBDrop+G.ForkRake*Cos(HA))/Sin(HA)-G.ForkAxleToCrown;
+    G.Wheelbase:=G.ChainstayLength+G.Reach+
+      (G.ForkAxleToCrown+G.HeadTubeLength)*Cos(HA)+G.ForkRake*Sin(HA);
+    G.EffectiveTopTubeLength:=G.Reach+G.Stack/Tan(SA);
+    if F=bfRoadAntique then
+      G.SeatTubeLength:=(G.Stack-G.HeadTubeLength*Sin(HA)*G.TopTubeHTRatio)/Sin(SA);
+    G.SeatTubeLengthToTT:=G.SeatTubeLength*0.96;
+    if F=bfRoadAntique then G.SeatTubeLengthToTT:=G.SeatTubeLength;
+    if F=bfCity then G.SeatTubeLengthToTT:=G.SeatTubeLength*0.62;
+    G.TireOuterDiameter:=G.WheelBSD+2*G.TireWidth;
+    Geometries.Add(G);
   end;
+  Result:=True;
 end;
 
-function LooksLikeCrankSize(const S: string): Boolean;
-var
-  T: string;
+function CollectBikeSizes(Geometries: TBikeGeometryList; ASizes: TStrings): Integer;
+var G: TBikeGeometryData;
 begin
-  T := LowerCase(Trim(S));
-  Result := (Length(T) >= 2) and (Copy(T, Length(T) - 1, 2) = 'mm');
+  Result:=0;if ASizes=nil then Exit;ASizes.Clear;
+  if Geometries<>nil then for G in Geometries do ASizes.Add(G.Size);
+  Result:=ASizes.Count; { XS..XXL order, never alphabetic sorting }
 end;
 
-function CollectInsightSizes(Geometries: TBikeGeometryList;
-  ASizes: TStrings): Integer;
-var
-  Unique: TStringList;
-  Geo: TBikeGeometryData;
-begin
-  Result := 0;
-  if ASizes = nil then Exit;
-  ASizes.Clear;
-  if Geometries = nil then Exit;
-  Unique := TStringList.Create;
-  try
-    Unique.Sorted := True;
-    Unique.Duplicates := dupIgnore;
-    for Geo in Geometries do
-      if (Geo.Size <> '') and (not LooksLikeCrankSize(Geo.Size)) then
-        Unique.Add(Geo.Size);
-    { some dumps only label geometries with crank length — keep those }
-    if Unique.Count = 0 then
-      for Geo in Geometries do
-        if Geo.Size <> '' then
-          Unique.Add(Geo.Size);
-    ASizes.Assign(Unique);
-    Result := ASizes.Count;
-  finally
-    Unique.Free;
-  end;
-end;
-
-function FindInsightGeometry(Geometries: TBikeGeometryList;
+function FindBikeGeometry(Geometries: TBikeGeometryList;
   const ASize: string; out Geo: TBikeGeometryData): Boolean;
 var
   Item: TBikeGeometryData;
@@ -640,205 +285,128 @@ begin
   end;
 end;
 
-procedure ApplyGeometryToBikeInstance(Inst: TBikeInstance;
+procedure ConfigureBikeGeometry(Inst: TBikeInstance;
   const Geo: TBikeGeometryData; const Info: TBikeModelInfo);
-var
-  FrameComp: TFrameComponent;
-  ForkComp: TForkComponent;
-  WheelComp: TWheelComponent;
-  SeatComp: TSeatComponent;
-  CrankComp: TCranksetComponent;
-  DriveComp:TDrivetrainComponent;
-  DropBar: TDropBarComponent;
-  FlatBar: TFlatBarComponent;
-  WantFlat, HaveFlat: Boolean;
-  Comps: TBikeComponentClassArray;
-  SinHA: Single;
-  BikePreset:string;
+var Fr: TFrameComponent; Fk: TForkComponent; W: TWheelComponent;
+  Seat: TSeatComponent; Cr: TCranksetComponent; Dr: TDrivetrainComponent;
+  Drop: TDropBarComponent; Flat: TFlatBarComponent;
+  I: Integer; C,Defaults: TBikeComponent; Obj:TJSONObject; Preset:string;
 begin
-  if Inst = nil then Exit;
-
-  WantFlat := SameText(Info.BarType, 'flat');
-  BikePreset:='road';
-  if WantFlat then BikePreset:='mtb' else if Info.FixedGear then BikePreset:='fixed';
-  HaveFlat := Inst.BarType = btFlat;
-  if WantFlat then
-    Comps := MTBComponents
-  else
-    Comps := RoadBikeComponents;
-  if WantFlat <> HaveFlat then
-    Inst.EnsureComponents(Comps);
-
-  FrameComp := TFrameComponent(Inst.Component(TFrameComponent));
-  ForkComp  := TForkComponent(Inst.Component(TForkComponent));
-  WheelComp := TWheelComponent(Inst.Component(TWheelComponent));
-  SeatComp  := TSeatComponent(Inst.Component(TSeatComponent));
-  CrankComp := TCranksetComponent(Inst.Component(TCranksetComponent));
-  DriveComp := TDrivetrainComponent(Inst.Component(TDrivetrainComponent));
-  DropBar   := TDropBarComponent(Inst.Component(TDropBarComponent));
-  FlatBar   := TFlatBarComponent(Inst.Component(TFlatBarComponent));
-
-  if CrankComp<>nil then CrankComp.ApplyPreset(BikePreset);
-  if DriveComp<>nil then begin
-    DriveComp.ApplyPreset(BikePreset);
-    if Info.FixedGear and(Info.RearSprocketTeeth>=8)then
-      DriveComp.CassetteTeeth[0]:=EnsureRange(Info.RearSprocketTeeth,8,32);
+  if Inst=nil then Exit;
+  Preset:=BikeFamilySlugs[Info.Family];
+  Inst.EnsureComponents(TBikeInstance.PrepareBuildComps(Preset));
+  { A type switch must not retain the previous bicycle's suspension, tubes,
+    external model, brake or drivetrain flags. Never reset rider/animation. }
+  for I:=0 to Inst.ComponentCount-1 do begin
+    C:=Inst.Component(I);
+    if not ((C is TFrameComponent) or (C is TForkComponent) or
+      (C is TWheelComponent) or (C is TSeatComponent) or
+      (C is TCranksetComponent) or (C is TDrivetrainComponent) or
+      (C is TDropBarComponent) or (C is TFlatBarComponent)) then Continue;
+    Defaults:=TBikeComponentClass(C.ClassType).Create;Obj:=TJSONObject.Create;
+    try Defaults.ParamsToJSON(Obj);C.ParamsFromJSON(Obj);
+    finally Obj.Free;Defaults.Free end;
   end;
-  if DropBar<>nil then DropBar.ShowHoods:=not Info.FixedGear;
-  if ForkComp<>nil then begin
-    ForkComp.ForkAxleToCrown:=DEF_FORK_AXLE_TO_CROWN;
-    ForkComp.ForkRake:=DEF_FORK_RAKE;ForkComp.StemLength:=100;ForkComp.StemAngle:=7;
-    if WantFlat then begin ForkComp.StemLength:=50;ForkComp.StemAngle:=0 end;
-    if Info.ForkTravel>0 then ForkComp.ForkAxleToCrown:=410+Info.ForkTravel;
+  Fr:=TFrameComponent(Inst.Component(TFrameComponent));
+  Fk:=TForkComponent(Inst.Component(TForkComponent));
+  W:=TWheelComponent(Inst.Component(TWheelComponent));
+  Seat:=TSeatComponent(Inst.Component(TSeatComponent));
+  Cr:=TCranksetComponent(Inst.Component(TCranksetComponent));
+  Dr:=TDrivetrainComponent(Inst.Component(TDrivetrainComponent));
+  Drop:=TDropBarComponent(Inst.Component(TDropBarComponent));
+  Flat:=TFlatBarComponent(Inst.Component(TFlatBarComponent));
+  Fr.HeadTubeAngle:=Geo.HeadTubeAngle;Fr.SeatTubeAngle:=Geo.SeatTubeAngle;
+  Fr.ChainstayLength:=Geo.ChainstayLength;Fr.Wheelbase:=Geo.Wheelbase;
+  Fr.BBDrop:=Geo.BBDrop;Fr.Stack:=Geo.Stack;Fr.Reach:=Geo.Reach;
+  Fr.EffectiveTopTubeLength:=Geo.EffectiveTopTubeLength;
+  Fr.SeatTubeLength:=Geo.SeatTubeLength;Fr.HeadTubeLength:=Geo.HeadTubeLength;
+  Fr.TopTubeHTRatio:=Geo.TopTubeHTRatio;Fr.DownTubeHTRatio:=Geo.DownTubeHTRatio;
+  Fr.TopTubeSeatRatio:=Geo.SeatTubeLengthToTT/Geo.SeatTubeLength;
+  Fr.RearTravel:=Info.RearTravel;
+  Fk.ForkAxleToCrown:=Geo.ForkAxleToCrown;Fk.ForkRake:=Geo.ForkRake;
+  Fk.StemLength:=Geo.StemLength;Fk.StemAngle:=Geo.StemAngle;
+  Fk.ForkTravel:=Info.ForkTravel;Fk.HeadsetSpacer:=20;
+  W.WheelRadius:=Geo.TireOuterDiameter/2;W.TireWidth:=Geo.TireWidth/2;
+  W.FrontRimHeight:=50;W.RearRimHeight:=50;W.SpokeCount:=24;
+  W.DiscBrakes:=not (Info.Family in [bfRoadAntique,bfFixed,bfCity]);
+  W.RimBrakes:=Info.Family in [bfRoadAntique,bfCity];
+  W.VBrakes:=Info.Family=bfCity;
+  W.KnobbyTires:=Info.Family in [bfGravel,bfHardtail,bfFullSuspension];
+  Seat.UseModel:=True;Seat.SeatpostExtension:=150;
+  Cr.UseModels:=False;
+  Cr.ApplyPreset('road');Dr.ApplyPreset('road');
+  if Info.Family in [bfHardtail,bfFullSuspension] then begin
+    Cr.ApplyPreset('mtb');Dr.ApplyPreset('mtb');
+    Cr.QFactorHalf:=MTB_QFACTOR_HALF;
+    Fr.DownTubeDia:=44;Fr.SeatTubeDia:=34;Fr.TopTubeDia:=32;Fr.HeadTubeDia:=56;
+    Fr.ChainstayDia:=24;Fr.SeatstayDia:=16;Fr.BBShellWidth:=73;
+    Fr.RearDropoutSpacing:=148;Fr.FrontDropoutSpacing:=110;
+    Fk.ForkBladeDia:=36;Fk.ForkTipDia:=20;Fk.StemDia:=28;
+    Seat.SeatpostDia:=31.6;W.FrontRimHeight:=25;W.RearRimHeight:=25;W.SpokeCount:=28;
   end;
-  if WheelComp<>nil then begin
-    WheelComp.WheelRadius:=DEF_WHEEL_RADIUS;WheelComp.TireWidth:=DEF_TIRE_WIDTH;
-    WheelComp.FrontRimHeight:=DEF_RIM_HEIGHT;WheelComp.RearRimHeight:=DEF_RIM_HEIGHT;WheelComp.SpokeCount:=16;
-    if WantFlat then begin
-      WheelComp.WheelRadius:=368;WheelComp.TireWidth:=29;
-      WheelComp.FrontRimHeight:=20;WheelComp.RearRimHeight:=20;WheelComp.SpokeCount:=28;
+  if Info.FixedGear then begin
+    Cr.ApplyPreset('fixed');Dr.ApplyPreset('fixed');
+    Dr.CassetteTeeth[0]:=Info.RearSprocketTeeth;Fr.RearDropoutSpacing:=120;
+  end;
+  Cr.CrankLength:=Geo.CrankLength;
+  Cr.ChainringTeeth:=Info.ChainringTeeth;
+  Cr.InnerChainringTeeth:=34;
+  if Info.Family=bfRoadAntique then Cr.InnerChainringTeeth:=38;
+  if Info.Family in [bfTT,bfTriathlon]then Cr.InnerChainringTeeth:=36;
+  Cr.SingleChainring:=Info.Family in [bfFixed,bfGravel,bfHardtail,bfFullSuspension,bfCity];
+  { Own frame/transmission geometry; the authored contact models for the
+    saddle and ordinary drop bar remain available independently of the frame. }
+  Cr.UseModels:=False;Cr.CrankTexturePathR:='';Cr.CrankTexturePathL:='';
+  Dr.CassetteTexturePath:='';
+  if Drop<>nil then begin
+    Drop.ShowHoods:=not Info.FixedGear;
+    Drop.AeroBars:=IsAeroBikePreset(Preset);
+    Drop.UseModel:=Drop.ShowHoods and not Drop.AeroBars;
+    Drop.BarWidth:=Geo.HandlebarWidth;
+    Drop.AeroRise:=40;Drop.AeroReach:=240;Drop.AeroSpacing:=180;
+    Drop.AeroGripAngle:=35;Drop.AeroPadLength:=100;Drop.AeroPadTilt:=7;
+    if Info.Family=bfTriathlon then begin
+      Drop.AeroRise:=75;Drop.AeroReach:=250;Drop.AeroSpacing:=200;
+      Drop.AeroGripAngle:=50;Drop.AeroPadLength:=120;Drop.AeroPadTilt:=12;
     end;
-    if Info.FixedGear then WheelComp.SpokeCount:=24;
+    if Info.Family=bfGravel then begin Drop.BarDrop:=115;Drop.BarReach:=70;Drop.Flare:=14 end;
   end;
-
-  if ForkComp <> nil then
-    ForkComp.ForkTravel := Info.ForkTravel;
-  if FrameComp <> nil then
-    FrameComp.RearTravel := Info.RearTravel;
-
-  if FrameComp <> nil then
-  begin
-    FrameComp.HeadTubeAngle := Geo.HeadTubeAngle;
-    FrameComp.SeatTubeAngle := Geo.SeatTubeAngle;
-    FrameComp.ChainstayLength := Geo.ChainstayLength;
-    FrameComp.Wheelbase := Geo.Wheelbase;
-    FrameComp.BBDrop := Geo.BBDrop;
-    FrameComp.Stack := Geo.Stack;
-    FrameComp.Reach := Geo.Reach;
-    FrameComp.EffectiveTopTubeLength := Geo.EffectiveTopTubeLength;
-    if Geo.SeatTubeLength > 0 then
-      FrameComp.SeatTubeLength := Geo.SeatTubeLength;
-    if Geo.HeadTubeLength > 0 then FrameComp.HeadTubeLength := Geo.HeadTubeLength;
-    FrameComp.TopTubeHTRatio:=0.15;FrameComp.DownTubeHTRatio:=0.20;
-    FrameComp.TopTubeSeatRatio:=0.97;FrameComp.TopTubeSlope:=0;
-    if Geo.HasJunctionRatios then
-    begin
-      if Geo.TopTubeHTRatio > 0 then
-        FrameComp.TopTubeHTRatio := Geo.TopTubeHTRatio;
-      if Geo.DownTubeHTRatio > 0 then
-        FrameComp.DownTubeHTRatio := Geo.DownTubeHTRatio;
+  if Flat<>nil then Flat.FlatBarWidth:=Geo.HandlebarWidth;
+  case Info.Family of
+    bfRoadAntique:begin
+      Fr.DownTubeDia:=29;Fr.SeatTubeDia:=28.6;Fr.TopTubeDia:=25.4;Fr.HeadTubeDia:=32;
+      Fr.ChainstayDia:=18;Fr.SeatstayDia:=12;Fk.ForkBladeDia:=18;Fk.ForkTipDia:=11;
+      Seat.SeatpostDia:=25.4;Drop.BarDrop:=145;Drop.BarReach:=95;Drop.HoodLength:=78;
+      Drop.ModelURL:='bike/dropbar-classic.glb';Drop.ModelHasStem:=False;
+      W.FrontRimHeight:=22;W.RearRimHeight:=22;W.SpokeCount:=32;
     end;
-    if Geo.TopTubeSlope > 0 then
-      FrameComp.TopTubeSlope := Geo.TopTubeSlope;
-    if (Geo.SeatTubeLengthToTT > 0) and (Geo.SeatTubeLength > 0) then
-      FrameComp.TopTubeSeatRatio := Geo.SeatTubeLengthToTT / Geo.SeatTubeLength;
-  end;
-
-  if ForkComp <> nil then
-  begin
-    if Geo.ForkRake > 0 then
-      ForkComp.ForkRake := Geo.ForkRake;
-    if Geo.ForkAxleToCrown > 0 then
-      ForkComp.ForkAxleToCrown := Geo.ForkAxleToCrown;
-    if Geo.StemLength > 0 then
-      ForkComp.StemLength := Geo.StemLength;
-    if Geo.StemAngleValid then
-      ForkComp.StemAngle := Geo.StemAngle;
-    if(FrameComp<>nil)and(Geo.HeadTubeLength<=0)and(Geo.Stack>0)then begin
-      { Stack is measured from the bottom bracket, not from the ground. }
-      SinHA:=Sin(DegToRad(Geo.HeadTubeAngle));
-      if SinHA>0.01 then FrameComp.HeadTubeLength:=Max(20,
-        (Geo.Stack-Geo.BBDrop+ForkComp.ForkRake*Cos(DegToRad(Geo.HeadTubeAngle)))/SinHA-ForkComp.ForkAxleToCrown);
+    bfTT,bfTriathlon:begin
+      Fr.AeroTubeRatio:=2.1;Fr.DownTubeDia:=34;Fr.SeatTubeDia:=30;
+      Fr.SeatStayJctHeight:=Geo.SeatTubeLength*0.70;
+      W.FrontRimHeight:=60;W.RearRimHeight:=80;W.SpokeCount:=20;
+      Seat.SaddleLength:=240;Seat.SaddleOffset:=15;
+    end;
+    bfGravel:begin W.FrontRimHeight:=35;W.RearRimHeight:=35;W.SpokeCount:=28 end;
+    bfCity:begin
+      Flat.FlatBarRise:=90;Flat.FlatBarSweep:=35;
+      Fr.DownTubeDia:=34;Fr.TopTubeDia:=28;Seat.SaddleWidth:=175;
+      Fr.SeatStayJctHeight:=Geo.SeatTubeLength*0.96;
+      W.FrontRimHeight:=25;W.RearRimHeight:=25;W.SpokeCount:=32;
     end;
   end;
-
-  if WheelComp <> nil then
-  begin
-    if Geo.TireOuterDiameter > 0 then
-      WheelComp.WheelRadius := Geo.TireOuterDiameter / 2
-    else if (Geo.WheelBSD > 0) and (Geo.TireWidth > 0) then
-      WheelComp.WheelRadius := (Geo.WheelBSD + Geo.TireWidth * 2) / 2
-    else if Geo.WheelBSD > 0 then
-      WheelComp.WheelRadius := (Geo.WheelBSD + 56) / 2;
-    if Geo.TireWidth > 0 then
-      WheelComp.TireWidth := Geo.TireWidth / 2;
-  end;
-
-  if (Geo.CrankLength > 0) and (CrankComp <> nil) then
-    CrankComp.CrankLength := Geo.CrankLength;
-  if(CrankComp<>nil)and(Info.ChainringTeeth>=20)then
-    CrankComp.ChainringTeeth:=EnsureRange(Info.ChainringTeeth,20,64);
-
-  if Geo.HandlebarWidth > 0 then
-  begin
-    if FlatBar <> nil then
-      FlatBar.FlatBarWidth := Geo.HandlebarWidth;
-    if DropBar <> nil then
-      DropBar.BarWidth := Geo.HandlebarWidth;
-  end;
-
-  if WantFlat then
-  begin
-    if CrankComp <> nil then
-      CrankComp.QFactorHalf := MTB_QFACTOR_HALF;
-    if FrameComp <> nil then
-    begin
-      FrameComp.DownTubeDia := 44;
-      FrameComp.SeatTubeDia := 34;
-      FrameComp.TopTubeDia := 32;
-      FrameComp.HeadTubeDia := 56;
-      FrameComp.ChainstayDia := 24;
-      FrameComp.SeatstayDia := 16;
-      FrameComp.BBShellWidth := 73;
-      FrameComp.RearDropoutSpacing := 148;
-      FrameComp.FrontDropoutSpacing := 110;
-    end;
-    if ForkComp <> nil then
-    begin
-      ForkComp.ForkBladeDia := 36;
-      ForkComp.ForkTipDia := 20;
-      ForkComp.StemDia := 28;
-    end;
-    if SeatComp <> nil then
-      SeatComp.SeatpostDia := 31.6;
-  end
-  else
-  begin
-    if CrankComp <> nil then
-      CrankComp.QFactorHalf := ROAD_QFACTOR_HALF;
-    if FrameComp <> nil then
-    begin
-      FrameComp.DownTubeDia := 36;
-      FrameComp.SeatTubeDia := 32;
-      FrameComp.TopTubeDia := 30;
-      FrameComp.HeadTubeDia := 44;
-      FrameComp.ChainstayDia := 20;
-      FrameComp.SeatstayDia := 14;
-      FrameComp.BBShellWidth := 68;
-      FrameComp.RearDropoutSpacing := 130;
-      FrameComp.FrontDropoutSpacing := 100;
-      if Info.FixedGear then FrameComp.RearDropoutSpacing:=120;
-    end;
-    if ForkComp <> nil then
-    begin
-      ForkComp.ForkBladeDia := 20;
-      ForkComp.ForkTipDia := 14;
-      ForkComp.StemDia := 24;
-    end;
-    if SeatComp <> nil then
-      SeatComp.SeatpostDia := 24;
-  end;
-
-  { Preset is a component-layout key in serialized bikes, not a caption. }
-  Inst.Preset := BikePreset;
-
-  if WantFlat <> HaveFlat then
-    Inst.BuildWithLOD(Comps, Inst.LastBuildColors, nil, 15, 40, 80)
-  else
-    Inst.RebuildAllWithLOD(15, 40, 80);
+  Inst.Preset:=Preset;
 end;
 
-function ApplyInsightsFileToBikeInstance(Inst: TBikeInstance;
+procedure ApplyGeometryToBikeInstance(Inst: TBikeInstance;
+  const Geo: TBikeGeometryData; const Info: TBikeModelInfo);
+begin
+  if Inst=nil then Exit;
+  ConfigureBikeGeometry(Inst,Geo,Info);
+  Inst.BuildWithLOD(TBikeInstance.PrepareBuildComps(Inst.Preset),
+    Inst.LastBuildColors,nil,15,40,80);
+end;
+
+function ApplyBikeModel(Inst: TBikeInstance;
   const FileName, ASize: string): Boolean;
 var
   Info: TBikeModelInfo;
@@ -849,8 +417,8 @@ begin
   if Inst = nil then Exit;
   Geos := nil;
   try
-    if not ExtractBikeInsights(FileName, Info, Geos) then Exit;
-    if not FindInsightGeometry(Geos, ASize, Geo) then Exit;
+    if not LoadBikeModel(FileName, Info, Geos) then Exit;
+    if not FindBikeGeometry(Geos, NormalizeBikeSize(ASize,Info.Family), Geo) then Exit;
     ApplyGeometryToBikeInstance(Inst, Geo, Info);
     Result := True;
   finally
@@ -918,5 +486,16 @@ begin
   StackMm := Frame.Stack;
   ReachMm := Frame.Reach;
 end;
+
+
+function InsightsCatalogDir:string; begin Result:=BikeCatalogLocation end;
+function InsightsDisplayName(const FileName:string):string; begin Result:=BikeModelDisplayName(FileName) end;
+function InsightsModelCaption(const Info:TBikeModelInfo;const FallbackFile:string):string; begin Result:=BikeModelCaption(Info,FallbackFile) end;
+function IsBikeInsightsPath(const APath:string):Boolean; begin Result:=IsCatalogBikeId(APath) end;
+procedure ScanInsightsCatalog(APaths,ANames:TStrings); begin ScanBikeCatalog(APaths,ANames) end;
+function ExtractBikeInsights(const FileName:string;out ModelInfo:TBikeModelInfo;out Geometries:TBikeGeometryList):Boolean; begin Result:=LoadBikeModel(FileName,ModelInfo,Geometries) end;
+function CollectInsightSizes(Geometries:TBikeGeometryList;ASizes:TStrings):Integer; begin Result:=CollectBikeSizes(Geometries,ASizes) end;
+function FindInsightGeometry(Geometries:TBikeGeometryList;const ASize:string;out Geo:TBikeGeometryData):Boolean; begin Result:=FindBikeGeometry(Geometries,ASize,Geo) end;
+function ApplyInsightsFileToBikeInstance(Inst:TBikeInstance;const FileName,ASize:string):Boolean; begin Result:=ApplyBikeModel(Inst,FileName,ASize) end;
 
 end.

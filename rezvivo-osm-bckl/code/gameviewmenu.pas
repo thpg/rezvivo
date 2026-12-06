@@ -61,9 +61,12 @@ type
   private
     FVersionButton:TMenuButton;
     FResumeButton, FEndRideButton, FDevicesSummary: TMenuButton;
+    FWindowModeButton: TMenuButton;
+    FWindowModeGlyph: TMenuGlyph;
     FSessionLabel: TCastleLabel;
     FRoomButton:TMenuButton;
     FRoomView:TViewRideRooms;
+    procedure ClickWindowMode(Sender: TObject);
     procedure ClickRoom(Sender:TObject);
     procedure LaunchRoom(Sender:TObject);
     procedure RoomSignIn(Sender:TObject);
@@ -257,7 +260,7 @@ implementation
 
 uses AppRuntimePaths, GameTravelUI, UiTranslations, GameBuildInfo, GameClientUpdate,GameAccountChange,CastleMessages,
   Math, GameDeviceSensor, GameDeviceTypes, CastleApplicationProperties, CastleWindow, CastleLog, CastleURIUtils,
-  GameViewPlay,GameViewTrainingOnly,GameAssistantUI,
+  GameViewPlay,GameViewTrainingOnly,GameAssistantUI,GameWindowMode,
   GameViewLogin,GameReadyRoutes,
   GameDreamWorldScene, AppSettings, VeloSiteAPI, GameDeviceService, GameUserData, GameWorkoutPlayer, GameRideHistory, DebugLog, GameLocalization, GameRouteLibraryData, Osm3dDreamWorld,GameRideCommands,GameRideRooms;
 
@@ -383,6 +386,14 @@ begin
   FDevicesSummary:=TMenuButton.Create(FreeAtStop);FDevicesSummary.Name:='MenuDevicesStatus';
   FDevicesSummary.AutoSize:=False;FDevicesSummary.AutoIcon:=False;
   FDevicesSummary.OnClick:=@ClickDevices;InsertFront(FDevicesSummary);
+  FWindowModeButton:=TMenuButton.Create(FreeAtStop);FWindowModeButton.Name:='MenuWindowMode';
+  FWindowModeButton.AutoSize:=False;FWindowModeButton.AutoIcon:=False;
+  FWindowModeButton.Caption:='';FWindowModeButton.OnClick:=@ClickWindowMode;
+  FWindowModeButton.Exists:=GameFullScreenAvailable;InsertFront(FWindowModeButton);
+  FWindowModeGlyph:=TMenuGlyph.Create(FWindowModeButton);
+  FWindowModeGlyph.CapturesEvents:=False;FWindowModeGlyph.Color:=MenuText;
+  FWindowModeGlyph.Anchor(hpMiddle);FWindowModeGlyph.Anchor(vpMiddle);
+  FWindowModeButton.InsertFront(FWindowModeGlyph);
   FResumeButton:=TMenuButton.Create(FreeAtStop);FResumeButton.Name:='ResumeRideButton';
   FRoomButton:=TMenuButton.Create(FreeAtStop);FRoomButton.Name:='RideWithFriend';
   FRoomButton.AutoSize:=False;FRoomButton.AutoIcon:=False;BindTravelText(FRoomButton, 'Ride with a friend');
@@ -613,7 +624,7 @@ begin
 end;
 
 procedure TViewMenu.LayoutTiles;
-var S,TileW,TileH,BottomInset,PageLeft,H:Single; L:TMenuLayout;I:Integer;
+var S,TileW,TileH,BottomInset,PageLeft,H,WindowModeSlot:Single; L:TMenuLayout;I:Integer;
   procedure SizeTile(Tile:TMenuTile);
   begin
     if Tile=nil then Exit;Tile.SetTileSize(TileW,TileH,S);
@@ -622,6 +633,7 @@ var S,TileW,TileH,BottomInset,PageLeft,H:Single; L:TMenuLayout;I:Integer;
 begin
   if(EffectiveWidth<=0)or(EffectiveHeight<=0)then Exit;
   S:=Max(0.65,Min(1,UIScale));BottomInset:=8;
+  if GameFullScreenAvailable then WindowModeSlot:=48 else WindowModeSlot:=0;
   L:=MenuLayout(EffectiveWidth,EffectiveHeight,{$ifdef ANDROID}True{$else}False{$endif},SessionUnderneath);
   FCompact:=L.Compact;
   TileW:=L.NavigationWidth-24;
@@ -653,9 +665,14 @@ begin
     if FProfileLabelDetail<>nil then begin FProfileLabelDetail.FontSize:=12/S;FProfileLabelDetail.FontScale:=1;end;
   end;
   if FDevicesSummary<>nil then begin
-    FDevicesSummary.Width:=Min(250/S,Max(100,EffectiveWidth-PageLeft-260/S));
+    FDevicesSummary.Width:=Min(250/S,Max(100,EffectiveWidth-PageLeft-(260+WindowModeSlot)/S));
     FDevicesSummary.Height:=40/S;FDevicesSummary.FontSize:=14/S;
-    FDevicesSummary.Anchor(hpRight,-270/S);FDevicesSummary.Anchor(vpTop,-16/S);
+    FDevicesSummary.Anchor(hpRight,-(270+WindowModeSlot)/S);FDevicesSummary.Anchor(vpTop,-16/S);
+  end;
+  if FWindowModeButton<>nil then begin
+    FWindowModeButton.Width:=40/S;FWindowModeButton.Height:=40/S;
+    FWindowModeButton.Anchor(hpRight,-270/S);FWindowModeButton.Anchor(vpTop,-16/S);
+    FWindowModeGlyph.Width:=24/S;FWindowModeGlyph.Height:=24/S;
   end;
   if FTravelSelector<>nil then begin FTravelSelector.Anchor(hpLeft,PageLeft);FTravelSelector.Anchor(vpTop,-16/S) end;
   if FRoomButton<>nil then begin
@@ -696,11 +713,15 @@ begin
     FTravelSelector.Anchor(hpLeft,108);FTravelSelector.Anchor(vpTop,-10);
     FDevicesSummary.Width:=210;FDevicesSummary.Height:=40;FDevicesSummary.FontSize:=14;
     FDevicesSummary.Anchor(hpLeft,108);FDevicesSummary.Anchor(vpTop,-60);
+    FWindowModeButton.Width:=40;FWindowModeButton.Height:=40;
+    FWindowModeButton.Anchor(hpLeft,330);FWindowModeButton.Anchor(vpTop,-60);
+    FWindowModeGlyph.Width:=24;FWindowModeGlyph.Height:=24;
     FRoomButton.Width:=220;FRoomButton.Height:=40;FRoomButton.FontSize:=14;
-    FRoomButton.Anchor(hpLeft,330);FRoomButton.Anchor(vpTop,-60);
+    FRoomButton.Anchor(hpLeft,330+WindowModeSlot);FRoomButton.Anchor(vpTop,-60);
     if EffectiveWidth<660 then begin
       FTravelSelector.Anchor(hpLeft,12);FTravelSelector.Anchor(vpTop,-60);
-      FDevicesSummary.Width:=(EffectiveWidth-36)/2;FDevicesSummary.Anchor(hpLeft,12);FDevicesSummary.Anchor(vpTop,-108);
+      FDevicesSummary.Width:=(EffectiveWidth-36-WindowModeSlot)/2;FDevicesSummary.Anchor(hpLeft,12);FDevicesSummary.Anchor(vpTop,-108);
+      FWindowModeButton.Anchor(hpLeft,20+FDevicesSummary.Width);FWindowModeButton.Anchor(vpTop,-108);
       FRoomButton.Width:=FDevicesSummary.Width;FRoomButton.Anchor(hpRight,-12);FRoomButton.Anchor(vpTop,-108);
     end;
     if SessionUnderneath then begin
@@ -813,6 +834,18 @@ begin
   if Assigned(DeviceService) and DeviceService.IsSimulationActive then Text:=UiText('Devices: simulation')
   else if Assigned(DeviceService) and(DeviceService.HasSensor(skPower)or DeviceService.HasSensor(skHeartRate))then Text:=UiText('Devices connected')else Text:=UiText('Connect devices');
   if FDevicesSummary.Caption<>Text then FDevicesSummary.Caption:=Text;
+  FWindowModeButton.Exists:=GameFullScreenAvailable;
+  if GameFullScreenActive then begin
+    FWindowModeGlyph.Kind:=mgWindow;Text:=UiText('Windowed mode (Alt+Enter)');
+  end else begin
+    FWindowModeGlyph.Kind:=mgFullscreen;Text:=UiText('Full screen (Alt+Enter)');
+  end;
+  if FWindowModeButton.Tooltip<>Text then FWindowModeButton.Tooltip:=Text;
+end;
+
+procedure TViewMenu.ClickWindowMode(Sender: TObject);
+begin
+  ToggleGameFullScreen;
 end;
 
 procedure TViewMenu.ClickQuit(Sender: TObject);
@@ -826,13 +859,22 @@ begin
 end;
 
 procedure TViewMenu.Stop;
+var OldGlobe:TGlobeMap;
 begin
   { Detach borrowed ride objects before FreeAtStop destroys page controls. }
   HideEmbeddedPage;
-  if FGlobe <> nil then FGlobe.SetActive(False);
+  OldGlobe:=FGlobe;FGlobe:=nil;
+  if OldGlobe<>nil then begin
+    { Returning to a saved ride can switch views while the globe is still
+      inside Update. Keep its tile state alive until the event returns. }
+    FreeAtStop.RemoveComponent(OldGlobe);
+    RemoveControl(OldGlobe);
+    OldGlobe.SetActive(False);
+    ApplicationProperties.FreeDelayed(OldGlobe);
+  end;
   CloseDevicePrompt;FreeAndNil(FPendingWorkout);
+  FillChar(FLocalRiderTiles,SizeOf(FLocalRiderTiles),0);
   inherited;
-  FGlobe := nil;
   FGlobeCredit := nil;
   FPageHost := nil;FPageScroll:=nil;FNavScroll:=nil;FNavPanel:=nil;FMenuButton:=nil;FNavShade:=nil;
   FProfilePane:=nil;FProfileButton:=nil;FProfileLabelName:=nil;FProfileLabelDetail:=nil;
@@ -840,6 +882,7 @@ begin
   FTileBikeFit:=nil;FTileTraining:=nil;FTileProfile:=nil;FTileEvents:=nil;
   FTravelSelector:=nil;FWorldModeBar:=nil;FWorldTrack:=nil;FWorldExplore:=nil;FExplorePage:=nil;
   FResumeButton:=nil;FEndRideButton:=nil;FDevicesSummary:=nil;FSessionLabel:=nil;FNavBackground:=nil;FTopBar:=nil;
+  FWindowModeButton:=nil;FWindowModeGlyph:=nil;
   FVersionButton:=nil;
   FRoomButton:=nil;FRoomView:=nil;
   FStartPage:=nil;FHistoryPage:=nil;FTileHome:=nil;FTileHistory:=nil;FTileAssistant:=nil;
@@ -1563,6 +1606,7 @@ const
 var ImportPath:String;
 begin
   inherited;
+  if not Active or (FPageScroll=nil) then Exit;
   if FEndRequested then begin FinishRide;Exit;end;
   if FLaunchEditorWorkout<>nil then begin
     StartWorkout(FLaunchEditorWorkout,FLaunchEditorReference);
@@ -1588,6 +1632,7 @@ begin
 
 
   ApplyUserInterfaceScale(Container);
+  if not Active or (FPageScroll=nil) then Exit;
   if (EffectiveWidth <> FLastLayoutW) or
      (EffectiveHeight <> FLastLayoutH) or
      (Abs(FPageScroll.ScrollArea.Width-Max(1,EffectiveWidth-FPageScroll.Border.TotalWidth))>0.1) or
@@ -1599,6 +1644,7 @@ begin
     пока юзер сидит в меню, и реальные обработчики (auto-assign
     sim-сенсоров и т.д.) не отрабатывают до входа в FreeRide. }
   CheckSynchronize(0);
+  if not Active or (FPageScroll=nil) then Exit;
   if FPendingImport<>'' then begin
     ImportPath:=FPendingImport;FPendingImport:='';
     if SameText(ExtractFileExt(ImportPath),'.zwo') then begin

@@ -4,7 +4,25 @@ unit Osm3dRoadSurfaceBinding;
 
 interface
 
-uses Osm3dStaticGeometry, CastleVectors, X3DNodes, Osm3dGroundComposite, Osm3dTileX3D;
+uses Osm3dStaticGeometry, CastleVectors, X3DNodes, Osm3dGroundComposite, Osm3dTileX3D,
+  Osm3dRoadMaterial, Osm3dRoadPuddles;
+
+type
+  TRoadSurfaceFloats = array of Single;
+  { Worker-owned numeric result. Registry handles are append-only and their
+    registration is locked; attaching nodes and publishing requests stay on
+    the main thread. No borrowed model/composite pointer survives preparation. }
+  TPreparedRoadSurface = class
+  public
+    Coord,Style:TRoadSurfaceFloats;
+    Requests:TRoadPageRequests;
+    Puddles:TRoadPuddleSites;
+    procedure Attach(Geo:TIndexedFaceSetNode);
+  end;
+
+function PrepareRoadSurface(Composite:TGroundCompositeMesh;Model:TTileModel;
+  const TileOrigin,GeometryOffset:TVector3;EastScale:Single;
+  AreaCondition:Integer=0):TPreparedRoadSurface;
 
 procedure AttachRoadSurface(Geo: TIndexedFaceSetNode;
   Composite: TGroundCompositeMesh; Model: TTileModel;
@@ -13,7 +31,7 @@ procedure AttachRoadSurface(Geo: TIndexedFaceSetNode;
 implementation
 
 uses SysUtils, Math, Generics.Collections, Osm3dRoadSurface,
-  Osm3dRoadMaterial, Osm3dGeomRoads, Osm3dRoadCurbs, Osm3dRoadPuddles;
+  Osm3dGeomRoads, Osm3dRoadCurbs, Osm3dGeomMesh;
 
 type
   TWayInfo = record
@@ -78,7 +96,8 @@ end;
   normals. Collect adjacent materials once, not by searching terrain per frame.
   Samples along each side let a way cross meadow, forest and sand without a
   hard-coded green border or a new serialized field in photo-authored tiles. }
-function EdgeLandSamples(Composite:TGroundCompositeMesh; const Owners:TRoadOwnerArray):TLandSamples;
+function EdgeLandSamples(Composite:TGroundCompositeMesh; const Owners:TRoadOwnerArray;
+  const GeometryOffset:TVector3):TLandSamples;
 var AtPosition:specialize TDictionary<QWord,Integer>;I,M,N:Integer;P:TVector3;K:QWord;UV:TVector2;
   function PositionKey(const V:TVector3):QWord;
   begin Result:=(QWord(LongWord(Int64(Round(V.X*100)))) shl 32) or LongWord(Int64(Round(V.Z*100))) end;
@@ -88,12 +107,12 @@ begin
     for I:=0 to Composite.VertexCount-1 do begin
       M:=Composite.MatIdOf(I);
       if (M>22) or (M=20) then Continue;
-      K:=PositionKey(Composite.PositionOf(I));AtPosition.AddOrSetValue(K,M);
+      K:=PositionKey(Composite.PositionOf(I)+GeometryOffset);AtPosition.AddOrSetValue(K,M);
     end;
     SetLength(Result,64);
     for I:=0 to Composite.VertexCount-1 do begin
       if not IsRibbonMaterial(Composite.MatIdOf(I)) or (Owners[I]=0) then Continue;
-      P:=Composite.PositionOf(I);K:=PositionKey(P);
+      P:=Composite.PositionOf(I)+GeometryOffset;K:=PositionKey(P);
       if not AtPosition.TryGetValue(K,M) then Continue;
       UV:=Composite.UVOf(I);
       if UV.X<ROAD_JUNCTION_UV_SHIFT*0.5 then Continue;
@@ -106,33 +125,43 @@ begin
 end;
 
 function SurfaceOwners(Composite:TGroundCompositeMesh; Model:TTileModel;
-  const TileOrigin:TVector3; EastScale:Single):TRoadOwnerArray;
+  const TileOrigin,GeometryOffset:TVector3; EastScale:Single):TRoadOwnerArray;
 type TIntArray=array of Integer;
 var Parent:TIntArray; Area:array of Single; Centers:array of TVector3;
   I,J,A,B,C,R,Mat:Integer; P,Q,T,V:TVector3; Seg:TTileRoadSeg;
-  ar,dx,dz,k,dist,best:Single;
+  ar,dx,dz,k,dist,best:Single;Indices:TMeshIndexArray;NeedsRecovery:Boolean;
   function Root(N:Integer):Integer;
   begin
     while Parent[N]<>N do begin Parent[N]:=Parent[Parent[N]]; N:=Parent[N] end;
     Result:=N;
   end;
 begin
-  SetLength(Result,Composite.VertexCount); SetLength(Parent,Length(Result));
+  SetLength(Result,Composite.VertexCount);NeedsRecovery:=False;
+  for I:=0 to High(Result)do begin
+    Result[I]:=Composite.OsmIdOf(I);
+    if(Result[I]=0)and IsRibbonMaterial(Composite.MatIdOf(I))then NeedsRecovery:=True;
+  end;
+  { New caches retain all road owners. Do not allocate/scan the complete
+    terrain union-find just to reconstruct IDs that are already present. }
+  if not NeedsRecovery then Exit;
+  Indices:=Composite.Indices;
+  SetLength(Parent,Length(Result));
   SetLength(Area,Length(Result)); SetLength(Centers,Length(Result));
-  for I:=0 to High(Result) do begin Result[I]:=Composite.OsmIdOf(I); Parent[I]:=I end;
+  for I:=0 to High(Result) do Parent[I]:=I;
   for I:=0 to Composite.TriangleCount-1 do
   begin
-    A:=Composite.Indices[I*3]; B:=Composite.Indices[I*3+1]; C:=Composite.Indices[I*3+2];
+    A:=Indices[I*3]; B:=Indices[I*3+1]; C:=Indices[I*3+2];
     Mat:=Composite.MatIdOf(A);
     if not IsRibbonMaterial(Mat) or (Result[A]<>0) or (Result[B]<>0) or (Result[C]<>0) then Continue;
     Parent[Root(B)]:=Root(A); Parent[Root(C)]:=Root(A);
   end;
   for I:=0 to Composite.TriangleCount-1 do
   begin
-    A:=Composite.Indices[I*3]; B:=Composite.Indices[I*3+1]; C:=Composite.Indices[I*3+2];
+    A:=Indices[I*3]; B:=Indices[I*3+1]; C:=Indices[I*3+2];
     Mat:=Composite.MatIdOf(A);
     if not IsRibbonMaterial(Mat) or (Result[A]<>0) then Continue;
-    R:=Root(A); P:=Composite.PositionOf(A); Q:=Composite.PositionOf(B); T:=Composite.PositionOf(C);
+    R:=Root(A);P:=Composite.PositionOf(A)+GeometryOffset;
+    Q:=Composite.PositionOf(B)+GeometryOffset;T:=Composite.PositionOf(C)+GeometryOffset;
     ar:=Abs((Q.X-P.X)*(T.Z-P.Z)-(Q.Z-P.Z)*(T.X-P.X));
     if ar>Area[R] then begin Area[R]:=ar; Centers[R]:=(P+Q+T)/3 end;
   end;
@@ -178,9 +207,9 @@ begin
   Result:=True;
 end;
 
-procedure AttachRoadSurface(Geo: TIndexedFaceSetNode;
-  Composite: TGroundCompositeMesh; Model: TTileModel;
-  const TileOrigin: TVector3; EastScale: Single; AreaCondition: Integer);
+function PrepareRoadSurface(Composite:TGroundCompositeMesh;Model:TTileModel;
+  const TileOrigin,GeometryOffset:TVector3;EastScale:Single;
+  AreaCondition:Integer):TPreparedRoadSurface;
 var
   Owners: TRoadOwnerArray;
   LandSamples:TLandSamples;
@@ -201,12 +230,11 @@ var
   LocalP:TVector3; SegmentIndex:Integer;
   EdgeStart,EdgeEnd,AreaA,AreaB,AreaC:TVector3;
   MinT,MaxT:Single;
-  Coord,Style:array of Single;
+  Coord,Style:TRoadSurfaceFloats;
+  Indices:TMeshIndexArray;
   Requests:TRoadPageRequests;
   RequestCount:Integer;
   R:TRoadPageRequest;
-  A:TRoadCoordAttribute;
-  SA:TFloatVertexAttributeNode;
   Puddles:TRoadPuddleCollector;
   procedure RequestPoint(AProfile,ABlock:Integer; const AP:TVector3);
   begin
@@ -228,9 +256,10 @@ var
     end;
   end;
 begin
-  if (Geo=nil) or (Composite=nil) then Exit;
+  Result:=nil;if Composite=nil then Exit;
   RequestCount:=0;
-  Owners:=SurfaceOwners(Composite,Model,TileOrigin,EastScale);
+  Owners:=SurfaceOwners(Composite,Model,TileOrigin,GeometryOffset,EastScale);
+  Indices:=Composite.Indices;
   HasUnpaved:=False;
   Ways:=specialize TDictionary<Int64,TWayInfo>.Create;
   RequestsByKey:=specialize TDictionary<QWord,Integer>.Create;
@@ -343,10 +372,10 @@ begin
 
     SetLength(Coord,Composite.VertexCount*4);
     SetLength(Style,Composite.VertexCount*4);
-    if HasUnpaved then LandSamples:=EdgeLandSamples(Composite,Owners);
+    if HasUnpaved then LandSamples:=EdgeLandSamples(Composite,Owners,GeometryOffset);
     for I:=0 to Composite.VertexCount-1 do
     begin
-      M:=Composite.MatIdOf(I); P:=Composite.PositionOf(I);
+      M:=Composite.MatIdOf(I);P:=Composite.PositionOf(I)+GeometryOffset;
       // Existing road buckets preserve highway class even in old tile caches.
       // Keep the marking bit separate: bit 0 = markings, higher bits = grain.
       // Unknown-owner junctions inherit their road class without gaining lines.
@@ -421,10 +450,11 @@ begin
     // the actual page footprint, even on long triangles.
     for Tri:=0 to Composite.TriangleCount-1 do
     begin
-      V0:=Composite.Indices[Tri*3]; Profile:=Round(Coord[V0*4+3]);
+      V0:=Indices[Tri*3]; Profile:=Round(Coord[V0*4+3]);
       if (Coord[V0*4+2]>=1) and (Style[V0*4+2]<ROAD_STYLE_UNPAVED) then begin
-        V1:=Composite.Indices[Tri*3+1];V2:=Composite.Indices[Tri*3+2];
-        Puddles.Triangle(Composite.PositionOf(V0),Composite.PositionOf(V1),Composite.PositionOf(V2),
+        V1:=Indices[Tri*3+1];V2:=Indices[Tri*3+2];
+        Puddles.Triangle(Composite.PositionOf(V0)+GeometryOffset,
+          Composite.PositionOf(V1)+GeometryOffset,Composite.PositionOf(V2)+GeometryOffset,
           Composite.NormalOf(V0),Composite.NormalOf(V1),Composite.NormalOf(V2),
           Vector4(Coord[V0*4],Coord[V0*4+1],Coord[V0*4+2],Coord[V0*4+3]),
           Vector4(Coord[V1*4],Coord[V1*4+1],Coord[V1*4+2],Coord[V1*4+3]),
@@ -434,9 +464,10 @@ begin
       if (Profile=0) or (Profile < -1) then Continue;
       if Profile<0 then
       begin
-        V1:=Composite.Indices[Tri*3+1]; V2:=Composite.Indices[Tri*3+2];
+        V1:=Indices[Tri*3+1]; V2:=Indices[Tri*3+2];
         if (Coord[V1*4+3]>=0) or (Coord[V2*4+3]>=0) then Continue;
-        AreaA:=Composite.PositionOf(V0); AreaB:=Composite.PositionOf(V1); AreaC:=Composite.PositionOf(V2);
+        AreaA:=Composite.PositionOf(V0)+GeometryOffset;AreaB:=Composite.PositionOf(V1)+GeometryOffset;
+        AreaC:=Composite.PositionOf(V2)+GeometryOffset;
         MinS:=Min(AreaA.Z,Min(AreaB.Z,AreaC.Z)); MaxS:=Max(AreaA.Z,Max(AreaB.Z,AreaC.Z));
         MinT:=Min(AreaA.X,Min(AreaB.X,AreaC.X)); MaxT:=Max(AreaA.X,Max(AreaB.X,AreaC.X));
         if (MaxS-MinS>16384) or (MaxT-MinT>16384) then Continue;
@@ -455,7 +486,7 @@ begin
       MinS:=Coord[V0*4]; MaxS:=MinS;
       for E:=1 to 2 do
       begin
-        V1:=Composite.Indices[Tri*3+E];
+        V1:=Indices[Tri*3+E];
         if Round(Coord[V1*4+3])<>Profile then Profile:=0;
         MinS:=Min(MinS,Coord[V1*4]); MaxS:=Max(MaxS,Coord[V1*4]);
       end;
@@ -463,7 +494,7 @@ begin
       for Block:=Floor(MinS/16) to Floor(MaxS/16) do
         for E:=0 to 2 do
         begin
-          V0:=Composite.Indices[Tri*3+E]; V1:=Composite.Indices[Tri*3+(E+1) mod 3];
+          V0:=Indices[Tri*3+E]; V1:=Indices[Tri*3+(E+1) mod 3];
           S0:=Coord[V0*4]; S1:=Coord[V1*4]; DS:=S1-S0;
           if Abs(DS)<1e-6 then
           begin
@@ -476,20 +507,36 @@ begin
             Lo:=Max(0.0,Lo); Hi:=Min(1.0,Hi);
             if Lo>Hi then Continue;
           end;
-          EdgeStart:=Composite.PositionOf(V0); EdgeEnd:=Composite.PositionOf(V1);
+          EdgeStart:=Composite.PositionOf(V0)+GeometryOffset;EdgeEnd:=Composite.PositionOf(V1)+GeometryOffset;
           RequestPoint(Profile,Block,EdgeStart+(EdgeEnd-EdgeStart)*Lo);
           RequestPoint(Profile,Block,EdgeStart+(EdgeEnd-EdgeStart)*Hi);
         end;
     end;
-    A:=TRoadCoordAttribute.Create;
-    A.NameField:='roadCoord'; A.NumComponents:=4; AssignStaticField(A.FdValue, Coord);
-    SA:=TFloatVertexAttributeNode.Create;
-    SA.NameField:='roadStyle'; SA.NumComponents:=4; AssignStaticField(SA.FdValue, Style);
-    Geo.FdAttrib.Add(A); Geo.FdAttrib.Add(SA);
     SetLength(Requests,RequestCount);
-    A.Publish(Requests);
-    RegisterRoadPuddles(Geo,Puddles.Sites);
+    Result:=TPreparedRoadSurface.Create;
+    Result.Coord:=Coord;Result.Style:=Style;Result.Requests:=Requests;Result.Puddles:=Puddles.Sites;
   finally Puddles.Free;RequestsByKey.Free; Ways.Free end;
+end;
+
+procedure TPreparedRoadSurface.Attach(Geo:TIndexedFaceSetNode);
+var A:TRoadCoordAttribute;SA:TFloatVertexAttributeNode;
+begin
+  if Geo=nil then Exit;
+  A:=TRoadCoordAttribute.Create;
+  A.NameField:='roadCoord';A.NumComponents:=4;AssignStaticField(A.FdValue,Coord);
+  SA:=TFloatVertexAttributeNode.Create;
+  SA.NameField:='roadStyle';SA.NumComponents:=4;AssignStaticField(SA.FdValue,Style);
+  Geo.FdAttrib.Add(A);Geo.FdAttrib.Add(SA);
+  A.Publish(Requests);RegisterRoadPuddles(Geo,Puddles);
+end;
+
+procedure AttachRoadSurface(Geo:TIndexedFaceSetNode;Composite:TGroundCompositeMesh;
+  Model:TTileModel;const TileOrigin:TVector3;EastScale:Single;AreaCondition:Integer);
+var Prepared:TPreparedRoadSurface;
+begin
+  if(Geo=nil)or(Composite=nil)then Exit;
+  Prepared:=PrepareRoadSurface(Composite,Model,TileOrigin,TVector3.Zero,EastScale,AreaCondition);
+  try Prepared.Attach(Geo) finally Prepared.Free end;
 end;
 
 end.

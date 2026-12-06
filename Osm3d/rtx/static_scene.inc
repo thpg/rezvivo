@@ -247,7 +247,10 @@ void Context::meshAppend(const float* xyz,uint32_t triangles,const Surface* surf
 
 void Context::meshEnd(){
     if(!uploading)throw std::runtime_error("RTX mesh collection has not started");
-    if(!uploadOpaque&&!uploadGround){uploading.reset();return;}
+    if(!uploadOpaque&&!uploadGround&&uploading->parked.empty()){
+        if(uploadingModel>=0)throw std::runtime_error("Empty parked vehicle prototype");
+        uploading.reset();return;
+    }
     auto s=meshCache[uploadHash].lock();
     if(s){++meshReuses;uploading.reset();}
     else{
@@ -258,15 +261,43 @@ void Context::meshEnd(){
         }
         finishPart(s);meshCache[uploadHash]=s;++meshBuilds;uploadedTriangles+=s->triangles;
     }
+    if(uploadingModel>=0){
+        parkedModels[size_t(uploadingModel)]=s;
+        uploadingModel=-1;
+        return;
+    }
     assembling->parts.push_back(s);
     if(uploadIdentity)identityCache[uploadIdentity]=s;
     for(auto& p:assembling->parts)releaseBuildInputs(*p);
     peakBuildBytes=std::max(peakBuildBytes,sceneBytes(*assembling));
 }
 
+bool Context::beginParkedModel(uint32_t model,uint32_t triangles){
+    if(!assembling||uploading||model>=parkedModels.size())
+        throw std::runtime_error("Invalid parked vehicle prototype request");
+    if(parkedModels[model])return true;
+    meshBegin(triangles,0,0);
+    uploadingModel=int(model);
+    return false;
+}
+
+void Context::placeParked(uint32_t model,const float* matrix,const float* tone){
+    if(!uploading||uploadingModel>=0||model>=parkedModels.size()||!parkedModels[model]||!matrix||!tone)
+        throw std::runtime_error("Invalid parked vehicle placement");
+    ParkedPlacement p{};
+    p.model=model;
+    memcpy(&p.transform,matrix,sizeof(p.transform));
+    memcpy(p.tone.data(),tone,sizeof(p.tone));
+    uploading->parked.push_back(p);
+    // Identical terrain with different parked transforms is a different tile.
+    hashBytes(uploadHash,&p.model,sizeof(p.model));
+    hashBytes(uploadHash,&p.transform,sizeof(p.transform));
+    hashBytes(uploadHash,p.tone.data(),sizeof(p.tone));
+}
+
 void Context::sceneBegin(bool reuseStatic){
     poll();if(pending)throw std::runtime_error("A BVH scene is already pending");
-    uploading.reset();
+    uploading.reset();uploadingModel=-1;
     auto s=std::make_shared<Scene>();s->c=this;QueryPerformanceCounter(&s->start);
     if(reuseStatic&&active){
         s->parts.assign(active->parts.begin(),active->parts.begin()+active->staticCount);++staticReuses;
@@ -306,20 +337,44 @@ void Context::sceneCommit(const Card* cards,uint32_t count,uint64_t id){
 void Context::buildTop(const std::shared_ptr<Scene>& s){
     // Frame descriptors refer to the tree buffer; the immutable part owns it.
     std::vector<SurfaceReference> refs;
+    uint32_t usedModels=0;
+    auto place=[&](const Scene& part,bool ground,const ParkedPlacement* car){
+        const auto handle=ground?part.groundBlas:part.blas;
+        if(!handle)return;
+        VkAccelerationStructureInstanceKHR inst{};
+        SurfaceReference ref{part.surfaces.address,part.surfaceUV.address,
+            ground?part.groundOffset:0,ground?part.groundCount:part.opaqueCount,{0,0}};
+        if(car){
+            inst.transform=car->transform;
+            // Parked prototypes have no building-atlas UVs. Preserve the ABI
+            // and all four tone floats in unused reference words. Saturation
+            // is nonnegative, so its sign bit identifies a local-space hit.
+            memcpy(&ref.uv,car->tone.data(),sizeof(ref.uv));
+            memcpy(ref.pad,car->tone.data()+2,sizeof(ref.pad));
+            ref.pad[0]|=0x80000000u;
+        }else inst.transform.matrix[0][0]=inst.transform.matrix[1][1]=inst.transform.matrix[2][2]=1;
+        inst.mask=ground?2:1;
+        inst.flags=VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR|
+            (part.cardCount?VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR:VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR);
+        inst.instanceCustomIndex=static_cast<uint32_t>(refs.size());
+        VkAccelerationStructureDeviceAddressInfoKHR ai{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
+        ai.accelerationStructure=handle;
+        inst.accelerationStructureReference=GetAccelerationStructureDeviceAddressKHR(device,&ai);
+        s->rayInstances.push_back(inst);
+        refs.push_back(ref);
+    };
     for(const auto& p:s->parts){
         s->triangles+=p->triangles;s->groundCount+=p->groundCount;s->opaqueCount+=p->opaqueCount;
-        for(int ground=0;ground<2;++ground){
-            const auto handle=ground?p->groundBlas:p->blas;if(!handle)continue;
-            VkAccelerationStructureInstanceKHR inst{};
-            inst.transform.matrix[0][0]=inst.transform.matrix[1][1]=inst.transform.matrix[2][2]=1;
-            inst.mask=ground?2:1;
-            inst.flags=VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR|
-                (p->cardCount?VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR:VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR);
-            inst.instanceCustomIndex=static_cast<uint32_t>(refs.size());
-            VkAccelerationStructureDeviceAddressInfoKHR ai{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};ai.accelerationStructure=handle;
-            inst.accelerationStructureReference=GetAccelerationStructureDeviceAddressKHR(device,&ai);
-            s->rayInstances.push_back(inst);
-            refs.push_back({p->surfaces.address,p->surfaceUV.address,ground?p->groundOffset:0,ground?p->groundCount:p->opaqueCount,{0,0}});
+        place(*p,false,nullptr);
+        place(*p,true,nullptr);
+        for(const auto& car:p->parked){
+            const Scene& model=*parkedModels[car.model];
+            const auto bit=uint32_t(1)<<car.model;
+            if(!(usedModels&bit)){
+                usedModels|=bit;s->triangles+=model.triangles;s->parkedModelTriangles+=model.triangles;
+            }
+            ++s->parkedInstances;s->parkedTriangles+=model.triangles;
+            place(model,false,&car);
         }
     }
     if(refs.size()>65535)throw std::runtime_error("RTX scene has too many mesh chunks");
@@ -365,6 +420,7 @@ void Context::poll(){
     if(!pending->submitted){
         bool partsReady=true;
         for(auto& p:pending->parts){releaseBuildInputs(*p);partsReady&=p->inputsReleased;}
+        for(auto& model:parkedModels)if(model){releaseBuildInputs(*model);partsReady&=model->inputsReleased;}
         if(!partsReady)return;
         buildTop(pending);
     }
@@ -374,6 +430,7 @@ void Context::poll(){
     for(auto& p:pending->parts)releaseBuildInputs(*p);releaseBuildInputs(*pending);
     active=std::move(pending);stats.sceneId=active->id;stats.triangles=active->triangles;stats.cards=active->cardCount;
     stats.bytes=output.size+alpha.size+sceneBytes(*active);
+    for(const auto& model:parkedModels)if(model)stats.bytes+=sceneBytes(*model);
 }
 
 API int __cdecl rzrt_scene_begin(Context* c,int reuseStatic){try{if(!c)throw std::runtime_error("No RTX context");c->sceneBegin(reuseStatic!=0);return 1;}catch(const std::exception& e){error=e.what();return 0;}}
@@ -381,6 +438,8 @@ API int __cdecl rzrt_mesh_begin(Context* c,uint32_t capacity,uint32_t uv,uint32_
 API int __cdecl rzrt_mesh_begin_identity(Context* c,uint32_t capacity,uint32_t uv,uint32_t ground,uint64_t identity){try{if(!c)throw std::runtime_error("No RTX context");c->meshBegin(capacity,uv,ground,identity);return 1;}catch(const std::exception& e){error=e.what();return 0;}}
 API int __cdecl rzrt_mesh_reuse(Context* c,uint64_t identity){try{if(!c)throw std::runtime_error("No RTX context");return c->meshReuse(identity)?1:0;}catch(const std::exception& e){error=e.what();return -1;}}
 API int __cdecl rzrt_mesh_end(Context* c){try{if(!c)throw std::runtime_error("No RTX context");c->meshEnd();return 1;}catch(const std::exception& e){error=e.what();return 0;}}
+API int __cdecl rzrt_parked_model(Context* c,uint32_t model,uint32_t triangles){try{if(!c)throw std::runtime_error("No RTX context");return c->beginParkedModel(model,triangles)?1:0;}catch(const std::exception& e){error=e.what();return -1;}}
+API int __cdecl rzrt_parked_place(Context* c,uint32_t model,const float* matrix,const float* tone){try{if(!c)throw std::runtime_error("No RTX context");c->placeParked(model,matrix,tone);return 1;}catch(const std::exception& e){error=e.what();return 0;}}
 API int __cdecl rzrt_scene_chunk(Context* c,const float* xyz,uint32_t n,const Surface* surfaces){try{if(!c)throw std::runtime_error("No RTX context");c->sceneChunk(xyz,n,surfaces);return 1;}catch(const std::exception& e){error=e.what();return 0;}}
 API int __cdecl rzrt_scene_commit(Context* c,const Card* cards,uint32_t n,uint64_t id){try{if(!c)throw std::runtime_error("No RTX context");c->sceneCommit(cards,n,id);return 1;}catch(const std::exception& e){error=e.what();return 0;}}
 API uint64_t __cdecl rzrt_cache_stat(Context* c,uint32_t field){
@@ -391,6 +450,9 @@ API uint64_t __cdecl rzrt_cache_stat(Context* c,uint32_t field){
         case 4:return c->uploadedTriangles;case 5:return c->peakBuildBytes;
         case 6:return c->compactedMeshes;case 7:return c->compactionSavedBytes;
         case 8:return c->earlyMeshReuses;
+        case 9:return c->active?c->active->parkedInstances:0;
+        case 10:return c->active?c->active->parkedModelTriangles:0;
+        case 11:return c->active?c->active->parkedTriangles:0;
         default:return 0;
     }
 }

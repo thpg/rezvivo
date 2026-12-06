@@ -67,20 +67,20 @@
   },
   "components": {
     "Frame": {
-      "SeatTubeLength": 460,
+      "SeatTubeLength": 500,
       "SeatTubeAngle": 74,
-      "HeadTubeAngle": 71.75,
-      "HeadTubeLength": 116,
-      "ChainstayLength": 420,
-      "BBDrop": 70,
-      "Wheelbase": 1006,
-      "Stack": 551,
-      "Reach": 365,
-      "EffectiveTopTubeLength": 525,
-      "TopTubeHTRatio": 0.300717,
-      "DownTubeHTRatio": 0.300717,
-      "TopTubeSeatRatio": 0.974022,
-      "TopTubeSlope": 11.5,
+      "HeadTubeAngle": 73,
+      "HeadTubeLength": 143.82699904893218,
+      "ChainstayLength": 410,
+      "BBDrop": 72,
+      "Wheelbase": 989.7240481864546,
+      "Stack": 555,
+      "Reach": 385,
+      "EffectiveTopTubeLength": 544.1436890961384,
+      "TopTubeHTRatio": 0.14,
+      "DownTubeHTRatio": 0.18,
+      "TopTubeSeatRatio": 0.96,
+      "TopTubeSlope": 0,
       "BBShellWidth": 68,
       "RearDropoutSpacing": 130,
       "FrontDropoutSpacing": 100,
@@ -92,27 +92,28 @@
       "HeadTubeDia": 44,
       "ChainstayDia": 20,
       "SeatstayDia": 14,
-      "RearTravel": 0
+      "RearTravel": 0,
+      "AeroTubeRatio": 1
     },
     "Fork": {
-      "ForkAxleToCrown": 403,
-      "ForkRake": 65,
+      "ForkAxleToCrown": 375,
+      "ForkRake": 45,
       "ForkBladeDia": 20,
       "ForkTipDia": 14,
       "ForkTravel": 0,
       "HeadsetSpacer": 20,
-      "StemLength": 100,
-      "StemAngle": -6,
+      "StemLength": 95,
+      "StemAngle": 6,
       "StemDia": 24
     },
     "DropBar": {
-      "BarWidth": 440,
+      "BarWidth": 400,
       "BarDrop": 130,
       "BarReach": 80,
       "HoodLength": 102,
       "HoodAngle": 45,
       "TapeColor": -1,
-      "UseModel": true,
+      "UseModel": false,
       "ModelURL": "bike/dropbar.glb",
       "ModelScale": 1,
       "ModelOffsetX": 0,
@@ -122,7 +123,13 @@
       "ModelRotY": 0,
       "ModelRotZ": 0,
       "ModelHasStem": true,
-      "ModelSteererBone": "fork_stock"
+      "ModelSteererBone": "fork_stock",
+      "ShowHoods": true,
+      "AeroBars": false,
+      "AeroRise": 45,
+      "AeroReach": 240,
+      "AeroSpacing": 180,
+      "Flare": 0
     },
     "Seat": {
       "SeatpostExtension": 120,
@@ -130,7 +137,7 @@
       "SaddleLength": 270,
       "SaddleWidth": 140,
       "SeatpostDia": 24,
-      "UseModel": true,
+      "UseModel": false,
       "ModelURL": "bike/seat.glb",
       "ModelScale": 1,
       "ModelOffsetX": 0,
@@ -144,15 +151,18 @@
       "RodBone": "seat_rod"
     },
     "Wheels": {
-      "WheelRadius": 340,
-      "TireWidth": 24,
+      "WheelRadius": 339,
+      "TireWidth": 14,
       "FrontRimHeight": 50,
-      "RearRimHeight": 60,
-      "SpokeCount": 16,
-      "HubWidth": 60
+      "RearRimHeight": 50,
+      "SpokeCount": 24,
+      "HubWidth": 60,
+      "DiscBrakes": true,
+      "RimBrakes": false,
+      "KnobbyTires": false
     },
     "Crankset": {
-      "UseModels": true,
+      "UseModels": false,
       "ModelPathR": "bike/cranks/crank_r.glb",
       "ModelPathL": "bike/cranks/crank_l.glb",
       "CrankLength": 170,
@@ -160,13 +170,14 @@
       "ChainringTeeth": 32,
       "QFactorHalf": 74,
       "PedalCenterOffset": 52,
-      "CrankTexturePathR": "Crank-Shimano-FC-R9200-R.png",
-      "CrankTexturePathL": "Crank-Shimano-FC-R9200-L.png"
+      "CrankTexturePathR": "",
+      "CrankTexturePathL": "",
+      "SingleChainring": false
     },
     "Drivetrain": {
       "CassetteSprocketCount": 5,
       "CassetteWidth": 35,
-      "CassetteTexturePath": "Cassette_Shimano_Dura_Ace.png",
+      "CassetteTexturePath": "",
       "CassetteSprockets": [
         22,
         28,
@@ -180,7 +191,8 @@
         17,
         22,
         28
-      ]
+      ],
+      "FixedGear": false
     },
     "Animation": {
       "CrankCycleInterval": 2,

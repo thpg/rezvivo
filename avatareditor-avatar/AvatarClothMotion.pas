@@ -15,6 +15,30 @@ type
     A,B,Aspect:TMFVec4f;
     Floor:TSFFloat;
   end;
+  TClothSurfaceBinding = record
+    Source,Target:TFloatVertexAttributeNode;
+    Map:array of TVector3;
+  end;
+  TSkirtFitVertex = record
+    Index:Integer;
+    Joints:TJointInf;
+    Weights:TWeightInf;
+  end;
+  TSkirtFitSource = record
+    Coord:TCoordinateNode;
+    Vertices:array of TSkirtFitVertex;
+  end;
+  TClothSimulationState = record
+    Time,Drive,Velocity,LastSpeed:Single;
+    LocalFrame,WorldFrame:TMatrix4;
+    Wind:TVector3;
+    HasFrame:Boolean;
+    LegA,LegB:array[0..3]of TVector3;
+    LegValid:array[0..3]of Boolean;
+    Build:Single;
+    Hem:THemSimulationState;
+  end;
+
   TAvatarClothMotion = class
   private
     FDoc: TGlbDoc;
@@ -27,6 +51,7 @@ type
     FSolvers:array of TAvatarClothSolver;
     FBindings:array of TClothRenderBinding;
     FContacts:array of TClothContactUniforms;
+    FSurfaceBindings:array of TClothSurfaceBinding;
     FHem:TAvatarHemDynamics;
     FHemTexture:TPixelTextureNode;
     FHemProfile:TVector4;
@@ -45,18 +70,30 @@ type
     FLegEnvelope,FLegWidthEnvelope:TVector4;
     FLegInnerEnvelope:TVector4;
     FLegCentreOffset:Single;
+    FSkirtSources:array of TSkirtFitSource;
+    FSkirtHipFields:array of TMFVec3f;
+    FSkirtRadiiFields:array of TSFVec4f;
+    FSkirtOffsetFields:array of TSFVec2f;
+    FSkirtScale:Single;
+    procedure BindSkirtFitSource(Coord:TCoordinateNode;Item:TJSONObject;PrimIndex:Integer);
+    procedure RefreshSkirtFit;
     procedure MeasureLowerLayer;
     procedure BindGarmentCage(Item:TJSONObject);
     procedure UpdateGarmentPose;
     function HasHem:Boolean;
     function HemShader:string;
+    function ShortSkirtShader:string;
+    procedure AddRigParameters(Effect:TEffectNode);
     procedure Visit(Node: TX3DNode);
     procedure AttachPhysics(Shape:TShapeNode;Item:TJSONObject;PrimIndex:Integer);
     procedure UploadPhysics;
   public
+    procedure CaptureSimulation(var State:TClothSimulationState);
+    procedure RestoreSimulation(const State:TClothSimulationState);
     constructor Create(Root: TX3DNode; Doc: TGlbDoc;Rig:TTripoRig;Simulate:Boolean=True);
     destructor Destroy;override;
     procedure Update(Dt, Speed: Single;const Offset:TVector3;Reset:Boolean=False);
+    procedure RefreshSurfaceBindings;
     procedure SetFrame(const Local,World:TMatrix4;const Wind:TVector3);
     procedure SetLegContact(Index:Integer;const A,B:TVector3;Valid:Boolean;Build:Single);
     procedure State(O:TJSONObject);
@@ -65,9 +102,29 @@ type
     property UsesHemPhysics:Boolean read HasHem;
     property SkinQuery:TRiderSkinQuery read FSkinQuery write FSkinQuery;
   end;
+procedure AdvanceClothMotionState(var State:TClothSimulationState;Dt,Speed:Single);
 implementation
-uses GltfCore, AvatarWardrobe, AvatarWardrobeGeometry, AvatarGarmentPattern, AvatarFabricMaterial, AvatarDenimMaterial, RiderShaderSharing, CastleRenderOptions;
+uses GltfCore, AvatarWardrobe, AvatarWardrobeGeometry, AvatarGarmentPattern, AvatarFabricMaterial, AvatarDenimMaterial, AvatarGarmentDrape, RiderShaderSharing, CastleRenderOptions, RiderRuntimeAudit;
+
+procedure AdvanceClothMotionState(var State:TClothSimulationState;Dt,Speed:Single);
+var I,N:Integer;Step,Acceleration:Single;
+begin
+  Dt:=EnsureRange(Dt,0.0,0.1);if Dt<=0 then Exit;
+  State.Time:=State.Time+Dt;Acceleration:=EnsureRange((Speed-State.LastSpeed)/Dt,-8.0,8.0);State.LastSpeed:=Speed;
+  N:=Max(1,Ceil(Dt/0.01));Step:=Dt/N;
+  for I:=1 to N do begin
+    State.Velocity:=State.Velocity+(Speed*1.8+Acceleration*0.3-18*State.Drive-7*State.Velocity)*Step;
+    State.Drive:=EnsureRange(State.Drive+State.Velocity*Step,-2.0,2.0);
+  end;
+end;
+
 const
+  ClothRigNames:array[0..10]of string=('Pelvis','R_Thigh','L_Thigh',
+    'R_Calf','L_Calf','R_Foot','L_Foot','R_Forearm','L_Forearm','R_Hand','L_Hand');
+  ClothRigGLSL='uniform vec4 acRigPoints[11];'+#10+
+    'mat4 bodyJoint(int j);'+#10+
+    'mat4 acRigJoint(int slot){return bodyJoint(int(acRigPoints[slot].w));}'+#10+
+    'vec3 acRigPivot(int slot){return acRigPoints[slot].xyz;}'+#10;
   ClothVS =
     'attribute float avatarClothFree;' + #10 + '#ifndef GL_ES' + #10 + 'attribute vec4 castle_Vertex;' + #10 + '#endif' + #10 + ''+#10+
     'uniform vec2 acMotion;uniform vec4 acCloth;'+#10+
@@ -90,6 +147,11 @@ const
     ' vec3 grad=wave*vec3(13.0,7.0,0.0)/acScale*cos(phase)*0.4;'+#10+
     ' n=normalize(n-grad+n*dot(grad,n));'+#10+
     '#ifdef AVATAR_DYNAMIC_HEM'+#10+'acHemDeform(castle_Vertex.xyz,castle_Normal,p,n);'+#10+'#endif'+#10+
+    '#ifdef AVATAR_SHORT_SKIRT'+#10+
+    ' float lag=clamp(acDrive,-1.5,1.5)*.012*acScale;'+#10+
+    ' p.z-=lag*free;p.x+=.0025*acScale*free*sin(acTime*2.1)*min(1.0,abs(acDrive));'+#10+
+    ' n=normalize(n+vec3(0,-n.z*lag*6.0/acScale,0));'+#10+
+    ' acSkirtContact(castle_Vertex.xyz,p,n);'+#10+'#endif'+#10+
     '}';
 
 constructor TAvatarClothMotion.Create(Root: TX3DNode; Doc: TGlbDoc;Rig:TTripoRig;Simulate:Boolean);
@@ -106,6 +168,7 @@ begin
   FRig.ClothingRadiusX:=0;FRig.ClothingRadiusZ:=0;
   MeasureLowerLayer;
   if Root<>nil then Root.EnumerateNodes(TShapeNode,@Visit,False);
+  RefreshSurfaceBindings;
   { All runtime bindings and solver data now belong to the motion object.
     The game may release the large authoring document after construction. }
   FDoc:=nil;
@@ -188,7 +251,7 @@ procedure TAvatarClothMotion.MeasureLowerLayer;
 var Items,Prims:TJSONArray;Item,Attrs:TJSONObject;I,J,V,K,L,C,Joint,N,Slot,Pass:Integer;
   P,W,Ids,Indices:TWardrobeFloats;A,B,Q,Axis,Lat,Front:TVector3;M:TTripoMat4;
   Scale,T,Weight,Denom,Lateral,Depth,RX,RZ,Metric:Single;Side,First,Last:string;
-  Outer,Inner:Boolean;
+  Outer,Inner,Skirt:Boolean;
   procedure Expand(var Envelope:TVector4;Required:Single);
   var Extra:Single;
   begin
@@ -203,12 +266,14 @@ begin
   FLegWidthEnvelope:=Vector4(0.110,0.080,0.083,0.063)*Scale;
   FLegInnerEnvelope:=FLegWidthEnvelope;
   Items:=WardrobeItems(FDoc);
-  Outer:=False;
+  Outer:=False;Skirt:=False;
   for I:=0 to CountOf(Items)-1 do begin
     Item:=ObjAt(Items,I);
-    if Item.Get('enabled',False)and(Item.Get('slot','')='outer')then begin Outer:=True;Break end;
+    if not Item.Get('enabled',False)then Continue;
+    Outer:=Outer or(Item.Get('slot','')='outer');
+    Skirt:=Skirt or(Item.Get('preset','')='short_skirt');
   end;
-  if not Outer then Exit;
+  if not(Outer or Skirt)then Exit;
   FLegCentreOffset:=0;
   for I:=0 to CountOf(Items)-1 do begin
     Item:=ObjAt(Items,I);
@@ -229,6 +294,7 @@ begin
     N:=IntOf(ObjAt(ArrOf(FDoc.Root,'nodes'),Item.Get('node',-1)),'mesh',-1);
     Prims:=ArrOf(ObjAt(ArrOf(FDoc.Root,'meshes'),N),'primitives');
     for J:=0 to CountOf(Prims)-1 do begin
+      if J=Item.Get('skirtPrimitive',-1)then Continue;
       Attrs:=ObjOf(ObjAt(Prims,J),'attributes');
       P:=WardrobeReadAcc(FDoc,IntOf(Attrs,'POSITION',-1),C);
       Ids:=WardrobeReadAcc(FDoc,IntOf(Attrs,'JOINTS_0',-1),C);
@@ -386,17 +452,214 @@ begin
   end;
 end;
 
+procedure TAvatarClothMotion.BindSkirtFitSource(Coord:TCoordinateNode;Item:TJSONObject;PrimIndex:Integer);
+var Mesh,Prim,Attrs:TJSONObject;Ids,W,Indices:TWardrobeFloats;
+  Seen:array of Boolean;Source:TSkirtFitSource;I,J,V,N,C,Count,Bone:Integer;
+begin
+  { Keep only references and immutable skin influences, not the GLB document.
+    Coord is the morphed rest surface when RefreshBody runs. The generated
+    skirt itself must never participate in its own contact envelope. }
+  if(Item.Get('preset','')<>'short_skirt')or(PrimIndex<0)or
+    (PrimIndex=Item.Get('skirtPrimitive',-1))then Exit;
+  Mesh:=ObjAt(ArrOf(FDoc.Root,'meshes'),IntOf(FDoc.NodeObj(Item.Get('node',-1)),'mesh',-1));
+  Prim:=ObjAt(ArrOf(Mesh,'primitives'),PrimIndex);Attrs:=ObjOf(Prim,'attributes');
+  Ids:=WardrobeReadAcc(FDoc,IntOf(Attrs,'JOINTS_0',-1),C);
+  W:=WardrobeReadAcc(FDoc,IntOf(Attrs,'WEIGHTS_0',-1),C);
+  Indices:=WardrobeReadAcc(FDoc,IntOf(Prim,'indices',-1),C);N:=Coord.FdPoint.Count;
+  if(Length(Ids)<>N*4)or(Length(W)<>N*4)then raise EReadError.Create('Invalid skirt contact skin');
+  Source:=Default(TSkirtFitSource);Source.Coord:=Coord;
+  SetLength(Source.Vertices,N);SetLength(Seen,N);Count:=0;
+  for I:=0 to High(Indices)do begin
+    V:=Round(Indices[I]);if(V<0)or(V>=N)then raise EReadError.Create('Invalid skirt contact index');
+    if Seen[V]then Continue;Seen[V]:=True;
+    Source.Vertices[Count].Index:=V;
+    for J:=0 to 3 do begin
+      Bone:=Round(Ids[V*4+J]);
+      if(Bone<0)or(Bone>=FRig.JointCount)then raise EReadError.Create('Invalid skirt contact joint');
+      Source.Vertices[Count].Joints[J]:=Bone;Source.Vertices[Count].Weights[J]:=W[V*4+J];
+    end;
+    Inc(Count);
+  end;
+  if Count=0 then Exit;
+  SetLength(Source.Vertices,Count);N:=Length(FSkirtSources);SetLength(FSkirtSources,N+1);
+  FSkirtSources[N]:=Source;
+end;
+
+procedure TAvatarClothMotion.RefreshSkirtFit;
+type TLegSample=record T,Width,Depth:Single;Inner:Boolean end;
+var Palette:array of TTripoMat4;InverseHip:TTripoMat4;
+  HipPoints:array of AvatarGlbIO.TVec3;
+  Sections:array[0..SkirtHipSectionCount-1]of AvatarGlbIO.TVec3;
+  Samples:array of TLegSample;
+  A,Axis,Lat,Front:array[0..1]of TVector3;Thigh:array[0..1]of Integer;
+  LegWidth,LegInner,LegDepth,LegPositive,LegNegative,LegOffset:TVector2;
+  I,J,K,V,Side,N,HipCount,SampleCount,Waist,Bone,Pass:Integer;
+  Source:^TSkirtFitSource;Vertex:^TSkirtFitVertex;Q,P,D:TVector3;R,Skinned:TTripoVec3;
+  HipWeight,Weight,T,Lateral,Depth,RX,RZ,Metric,Positive,Negative,Centre,Extra:Single;
+  function JointPoint(Joint:Integer):TVector3;
+  var Rest:TTripoMat4;Point:TTripoVec3;
+  begin
+    Rest:=Mat4Inverse(FRig.NativeInvBind[Joint]);
+    Point:=Mat4MulPoint(InverseHip,Mat4MulPoint(Palette[Joint],TripoRig.V3(Rest[12],Rest[13],Rest[14])));
+    Result:=Vector3(Point.X,Point.Y,Point.Z);
+  end;
+  procedure Expand(var Radii:TVector2;Required:Single);
+  var Extra,Denom:Single;
+  begin
+    Extra:=Required-(Radii.X*(1-T)+Radii.Y*T);if Extra<=0 then Exit;
+    Denom:=Sqr(1-T)+Sqr(T);
+    Radii.X:=Radii.X+Extra*(1-T)/Denom;Radii.Y:=Radii.Y+Extra*T/Denom;
+  end;
+begin
+  if(Length(FSkirtHipFields)=0)or(Length(FSkirtSources)=0)or(FPelvis<0)then Exit;
+  { Final static body morph AND skeleton fit, never the current animated pose.
+    The shader works in the pelvis skin frame, so measure in that same frame.
+    These existing uniform fields are captured/restored with each actor's
+    immutable profile packet. No vertex scan or envelope fit runs per frame. }
+  SetLength(Palette,FRig.JointCount);
+  for J:=0 to High(Palette)do Palette[J]:=Mat4Mul(FRig.BindWorld[J],FRig.NativeInvBind[J]);
+  InverseHip:=Mat4Inverse(Palette[FPelvis]);Waist:=FRig.JointIndexByName('Waist');
+  Thigh[0]:=FRig.JointIndexByName('R_Thigh');Thigh[1]:=FRig.JointIndexByName('L_Thigh');
+  for Side:=0 to 1 do begin
+    A[Side]:=JointPoint(Thigh[Side]);
+    if Side=0 then J:=FRig.JointIndexByName('R_Calf')else J:=FRig.JointIndexByName('L_Calf');
+    Axis[Side]:=JointPoint(J)-A[Side];
+    Lat[Side]:=(Vector3(1,0,0)-Axis[Side]*(Axis[Side].X/Max(Axis[Side].LengthSqr,1e-8))).Normalize;
+    Front[Side]:=TVector3.CrossProduct(Lat[Side],Axis[Side]).Normalize;
+  end;
+  N:=0;for I:=0 to High(FSkirtSources)do Inc(N,Length(FSkirtSources[I].Vertices));
+  SetLength(HipPoints,N);SetLength(Samples,N*2);HipCount:=0;SampleCount:=0;
+  for I:=0 to High(FSkirtSources)do begin
+    Source:=@FSkirtSources[I];
+    for V:=0 to High(Source^.Vertices)do begin
+      Vertex:=@Source^.Vertices[V];Q:=Source^.Coord.FdPoint.Items[Vertex^.Index];
+      Skinned:=TripoRig.V3(0,0,0);HipWeight:=0;
+      for K:=0 to 3 do begin
+        Bone:=Vertex^.Joints[K];Weight:=Vertex^.Weights[K];if Weight<=0 then Continue;
+        R:=Mat4MulPoint(Palette[Bone],TripoRig.V3(Q.X,Q.Y,Q.Z));
+        Skinned:=V3Add(Skinned,V3Scale(R,Weight));
+        if(Bone=FPelvis)or(Bone=Waist)then HipWeight:=HipWeight+Weight;
+      end;
+      R:=Mat4MulPoint(InverseHip,Skinned);P:=Vector3(R.X,R.Y,R.Z);
+      if HipWeight>=0.45 then begin HipPoints[HipCount]:=AvatarGlbIO.V3(P.X,P.Y,P.Z);Inc(HipCount)end;
+      for Side:=0 to 1 do begin
+        Weight:=0;for K:=0 to 3 do if Vertex^.Joints[K]=Thigh[Side]then Weight:=Weight+Vertex^.Weights[K];
+        if Weight<0.45 then Continue;
+        D:=P-A[Side];T:=TVector3.DotProduct(D,Axis[Side])/Max(Axis[Side].LengthSqr,1e-8);
+        if(T<0.06)or(T>0.94)then Continue;D:=D-Axis[Side]*T;
+        Lateral:=TVector3.DotProduct(D,Lat[Side]);if Side=0 then Lateral:=-Lateral;
+        Samples[SampleCount].T:=T;Samples[SampleCount].Width:=Abs(Lateral);
+        Samples[SampleCount].Depth:=TVector3.DotProduct(D,Front[Side]);
+        Samples[SampleCount].Inner:=Lateral<0;Inc(SampleCount);
+      end;
+    end;
+  end;
+  SetLength(HipPoints,HipCount);FitSkirtHipSections(HipPoints,FSkirtScale,Sections);
+  for I:=0 to High(FSkirtHipFields)do begin
+    FSkirtHipFields[I].Items.Clear;
+    for J:=0 to High(Sections)do FSkirtHipFields[I].Items.Add(Vector3(Sections[J].X,Sections[J].Y,Sections[J].Z));
+    FSkirtHipFields[I].Changed;
+  end;
+  if SampleCount=0 then Exit;
+  LegWidth:=Vector2(0.03,0.02)*FSkirtScale;
+  LegInner:=LegWidth;LegPositive:=LegWidth;LegNegative:=LegWidth;
+  { The upper thigh is not centred on the bone: posterior gluteal tissue
+    must not become extra volume at the front. Measure signed bounds, then
+    enclose the section around their own centre. These are BODY extents;
+    the shader adds the cloth clearance once, after fitting. }
+  for Pass:=0 to 1 do for I:=0 to SampleCount-1 do begin
+    T:=Samples[I].T;Lateral:=Samples[I].Width;Depth:=Samples[I].Depth;
+    if Pass=0 then begin
+      if Samples[I].Inner then Expand(LegInner,Lateral)else Expand(LegWidth,Lateral);
+      if Depth>=0 then Expand(LegPositive,Depth)else Expand(LegNegative,-Depth);
+    end else begin
+      if Samples[I].Inner then RX:=LegInner.X*(1-T)+LegInner.Y*T
+      else RX:=LegWidth.X*(1-T)+LegWidth.Y*T;
+      Positive:=LegPositive.X*(1-T)+LegPositive.Y*T;
+      Negative:=LegNegative.X*(1-T)+LegNegative.Y*T;
+      Centre:=(Positive-Negative)*0.5;RZ:=(Positive+Negative)*0.5;Depth:=Depth-Centre;
+      if Samples[I].Inner then Metric:=Sqrt(Sqrt(Sqr(Sqr(Lateral/Max(0.001,RX)))+Sqr(Sqr(Depth/Max(0.001,RZ)))))
+      else Metric:=Sqrt(Sqr(Lateral/Max(0.001,RX))+Sqr(Depth/Max(0.001,RZ)));
+      if Metric>1 then begin
+        if Samples[I].Inner then Expand(LegInner,RX*Metric)else Expand(LegWidth,RX*Metric);
+        { Equal expansion of both signed bounds preserves the measured
+          centre, instead of drifting it while processing vertices. }
+        Extra:=RZ*(Metric-1);Expand(LegPositive,Positive+Extra);Expand(LegNegative,Negative+Extra);
+      end;
+    end;
+  end;
+  LegDepth:=(LegPositive+LegNegative)*0.5;LegOffset:=(LegPositive-LegNegative)*0.5;
+  for I:=0 to High(FSkirtRadiiFields)do FSkirtRadiiFields[I].Send(Vector4(LegWidth.X,LegWidth.Y,LegDepth.X,LegDepth.Y));
+  for I:=0 to High(FSkirtOffsetFields)do FSkirtOffsetFields[I].Send(LegOffset);
+end;
+
+procedure TAvatarClothMotion.AddRigParameters(Effect:TEffectNode);
+var Points:TMFVec4f;I,J:Integer;Rest:TTripoMat4;
+begin
+  Points:=TMFVec4f.Create(Effect,True,'acRigPoints',[]);
+  Effect.AddCustomField(Points);
+  for I:=0 to High(ClothRigNames)do begin
+    J:=FRig.JointIndexByName(ClothRigNames[I]);
+    if J<0 then raise EReadError.Create('Clothing rig joint missing: '+ClothRigNames[I]);
+    Rest:=Mat4Inverse(FRig.NativeInvBind[J]);
+    Points.Items.Add(Vector4(Rest[12],Rest[13],Rest[14],J));
+  end;
+end;
+
+function TAvatarClothMotion.ShortSkirtShader:string;
+var S:TStringList;I,J,K:Integer;
+begin
+  S:=TStringList.Create;
+  try
+    S.Add('#define AVATAR_SHORT_SKIRT');
+    S.Add(ClothRigGLSL);S.Add('uniform float acSkirtScale;');
+    S.Add('attribute vec2 acSkirtParam;uniform vec4 acSkirtRadii;uniform vec2 acSkirtLegOffsets;');
+    S.Add('uniform vec3 acSkirtHipSections['+IntToStr(SkirtHipSectionCount)+'];');
+    S.Add('void acSkirtContact(vec3 rest,inout vec4 p,inout vec3 n){');
+    { A convex section spans both legs. An ellipse inscribed in their
+      combined bounding box does not enclose the legs at its corners.
+      Sample their actual support points instead, retaining the sewn row
+      coordinates and the existing cached GPU deformation. }
+    S.Add('float row=clamp(acSkirtParam.y,0.0,1.0),y=(1.025-0.30*row)*acSkirtScale;');
+    S.Add('float freedom=1.0-smoothstep(0.94,1.025,y/acSkirtScale);if(freedom<0.0001)return;');
+    S.Add('mat4 hip=acRigJoint(0);');
+    S.Add('vec3 hx=hip[0].xyz,hy=hip[1].xyz,hz=hip[2].xyz,ix=cross(hy,hz),iy=cross(hz,hx),iz=cross(hx,hy);float det=dot(hx,ix);if(abs(det)<1e-8)return;mat3 invHip=transpose(mat3(ix,iy,iz))/det;');
+    S.Add('vec3 a[2],b[2];');
+    for I:=0 to 1 do begin
+      J:=1+I;K:=3+I;
+      S.Add('a['+IntToStr(I)+']=invHip*((acRigJoint('+IntToStr(J)+')*vec4(acRigPivot('+IntToStr(J)+'),1.0)).xyz-hip[3].xyz);');
+      S.Add('b['+IntToStr(I)+']=invHip*((acRigJoint('+IntToStr(K)+')*vec4(acRigPivot('+IntToStr(K)+'),1.0)).xyz-hip[3].xyz);');
+    end;
+    S.Add('float waist=1.0-smoothstep(0.0,0.30,row),rx=(0.191-0.026*waist+0.003*row)*acSkirtScale,rz=(0.138-0.028*waist)*acSkirtScale,cz=-0.032*acSkirtScale;');
+    S.Add('float angle=acSkirtParam.x*6.283185307;vec2 dir=vec2(sin(angle),cos(angle)),sn=normalize(dir/vec2(rx,rz));');
+    S.Add('vec2 base=vec2(0.0,cz)+dir*vec2(rx,rz),support=base;float supportHeight=dot(sn,base),bodyHeight=-1e6;');
+    S.Add('float sectionRow=row*'+IntToStr(SkirtHipSectionCount-1)+'.0;int sectionIndex=min('+IntToStr(SkirtHipSectionCount-2)+',int(floor(sectionRow)));');
+    S.Add('vec3 hipSection=mix(acSkirtHipSections[sectionIndex],acSkirtHipSections[sectionIndex+1],sectionRow-float(sectionIndex));');
+    S.Add('vec2 hipRadius=hipSection.xy;if(min(hipRadius.x,hipRadius.y)>1e-6){vec2 point=vec2(0.0,hipSection.z)+hipRadius*hipRadius*sn/max(1e-6,length(hipRadius*sn))+sn*(0.008*acSkirtScale);float h=dot(sn,point);bodyHeight=h;if(h>supportHeight){supportHeight=h;support=point;}}');
+    S.Add('for(int i=0;i<2;i++){vec3 ab=b[i]-a[i],lateral=normalize(vec3(1.0,0.0,0.0)-ab*(ab.x/max(dot(ab,ab),1e-8))),depthAxis=normalize(cross(lateral,ab));');
+    S.Add('vec3 ca=a[i]+depthAxis*acSkirtLegOffsets.x,cb=b[i]+depthAxis*acSkirtLegOffsets.y;ab=cb-ca;float t=clamp((ca.y-y)/max(0.03*acSkirtScale,-ab.y),0.04,0.90);vec3 c=ca+ab*t;');
+    S.Add('vec2 radius=vec2(mix(acSkirtRadii.x,acSkirtRadii.y,t),mix(acSkirtRadii.z,acSkirtRadii.w,t));');
+    S.Add('radius*=sqrt(vec2(1.0)+min(vec2(2.0),ab.xz*ab.xz/max(ab.y*ab.y,0.0025)));');
+    S.Add('vec2 point=c.xz+radius*radius*sn/max(1e-6,length(radius*sn))+sn*(0.008*acSkirtScale);float h=dot(sn,point);bodyHeight=max(bodyHeight,h);if(h>supportHeight){supportHeight=h;support=point;}}');
+    S.Add('vec3 q=invHip*(p.xyz-hip[3].xyz);q.xz+=(support-base)*freedom;');
+    { Preserve outward folds, but an inward fold may not consume the skin
+      clearance. Project against the body support plane, not against the
+      base skirt, so free fabric retains its drape. }
+    S.Add('q.xz+=sn*max(0.0,bodyHeight-dot(sn,q.xz))*freedom;p.xyz=(hip*vec4(q,1.0)).xyz;');
+    S.Add('vec3 outward=normalize(transpose(invHip)*vec3(sn.x,0.0,sn.y));n=normalize(mix(n,outward,0.85*freedom));}');
+    Result:=S.Text;
+  finally S.Free end;
+end;
+
 function TAvatarClothMotion.HemShader:string;
-var S:TStringList;I,J,K:Integer;Side:string;
+var S:TStringList;I,J,K:Integer;
   function Num(X:Single):string;
   begin Str(X:0:9,Result) end;
-  function Pivot(J:Integer):string;
-  var M:TTripoMat4;
-  begin M:=Mat4Inverse(FRig.NativeInvBind[J]);Result:='vec3('+Num(M[12])+','+Num(M[13])+','+Num(M[14])+')' end;
 begin
   S:=TStringList.Create;
   try
     S.Add('#define AVATAR_DYNAMIC_HEM');
+    S.Add(ClothRigGLSL);
     S.Add('#ifndef AVATAR_HEM_UNIFORMS');S.Add('#define AVATAR_HEM_UNIFORMS');
     S.Add('uniform vec4 uGarmentHem;uniform sampler2D uGarmentMotion;');S.Add('#endif');
     S.Add('uniform vec4 uGarmentClearance,uGarmentLegRadii,uGarmentLegWidths,uGarmentLegInnerWidths;uniform float uGarmentSlack,uGarmentLegOffset;');
@@ -406,26 +669,23 @@ begin
     S.Add('mat4 bodyJoint(int j);' + #10 + '#ifndef GL_ES' + #10 + 'mat4 skinMatrix;' + #10 + '#endif' + #10 + 'uniform vec4 uBodyProfile;');
     S.Add('attribute vec4 riderTissue;attribute vec3 castle_Normal;');
     S.Add('mat4 garmentHip;mat3 garmentHipInverse;vec3 garmentA[4],garmentB[4],garmentX[4],garmentArmA[2],garmentArmB[2],garmentRadii,garmentOut;float garmentBuild,garmentFreedom,garmentArmContact;');
-    S.Add('void acGarmentPrepare(){garmentHip=bodyJoint('+IntToStr(FRig.JointIndexByName('Pelvis'))+');');
+    S.Add('void acGarmentPrepare(){garmentHip=acRigJoint(0);');
     { Body proportions can scale the skin frame. Transpose alone is not
       its inverse and inflated contact around the pelvis on scaled riders. }
     S.Add('vec3 hx=garmentHip[0].xyz,hy=garmentHip[1].xyz,hz=garmentHip[2].xyz;vec3 ix=cross(hy,hz),iy=cross(hz,hx),iz=cross(hx,hy);float det=dot(hx,ix);');
     S.Add('garmentHipInverse=abs(det)>1e-8?transpose(mat3(ix,iy,iz))/det:mat3(1.0);');
     S.Add('garmentBuild=clamp(1.0+0.18*uBodyProfile.x+0.09*uBodyProfile.y,0.88,1.27);garmentRadii=uGarmentClearance.xyz*garmentBuild;');
     for I:=0 to 3 do begin
-      if I mod 2=0 then Side:='R_'else Side:='L_';
-      if I<2 then begin J:=FRig.JointIndexByName(Side+'Thigh');K:=FRig.JointIndexByName(Side+'Calf')end
-      else begin J:=FRig.JointIndexByName(Side+'Calf');K:=FRig.JointIndexByName(Side+'Foot')end;
-      S.Add('garmentA['+IntToStr(I)+']=(bodyJoint('+IntToStr(J)+')*vec4('+Pivot(J)+',1)).xyz;');
-      S.Add('garmentB['+IntToStr(I)+']=(bodyJoint('+IntToStr(K)+')*vec4('+Pivot(K)+',1)).xyz;');
-      S.Add('garmentX['+IntToStr(I)+']=normalize(mat3(bodyJoint('+IntToStr(J)+'))*vec3(1,0,0));');
+      J:=I+1;K:=I+3;
+      S.Add('garmentA['+IntToStr(I)+']=(acRigJoint('+IntToStr(J)+')*vec4(acRigPivot('+IntToStr(J)+'),1)).xyz;');
+      S.Add('garmentB['+IntToStr(I)+']=(acRigJoint('+IntToStr(K)+')*vec4(acRigPivot('+IntToStr(K)+'),1)).xyz;');
+      S.Add('garmentX['+IntToStr(I)+']=normalize(mat3(acRigJoint('+IntToStr(J)+'))*vec3(1,0,0));');
       S.Add('{vec3 offset=normalize(cross(garmentX['+IntToStr(I)+'],garmentB['+IntToStr(I)+']-garmentA['+IntToStr(I)+']))*uGarmentLegOffset*garmentBuild;garmentA['+IntToStr(I)+']+=offset;garmentB['+IntToStr(I)+']+=offset;}');
     end;
     for I:=0 to 1 do begin
-      if I=0 then Side:='R_'else Side:='L_';
-      J:=FRig.JointIndexByName(Side+'Forearm');K:=FRig.JointIndexByName(Side+'Hand');
-      S.Add('garmentArmA['+IntToStr(I)+']=(bodyJoint('+IntToStr(J)+')*vec4('+Pivot(J)+',1)).xyz;');
-      S.Add('garmentArmB['+IntToStr(I)+']=(bodyJoint('+IntToStr(K)+')*vec4('+Pivot(K)+',1)).xyz;');
+      J:=7+I;K:=9+I;
+      S.Add('garmentArmA['+IntToStr(I)+']=(acRigJoint('+IntToStr(J)+')*vec4(acRigPivot('+IntToStr(J)+'),1)).xyz;');
+      S.Add('garmentArmB['+IntToStr(I)+']=(acRigJoint('+IntToStr(K)+')*vec4(acRigPivot('+IntToStr(K)+'),1)).xyz;');
       S.Add('garmentArmB['+IntToStr(I)+']+=normalize(garmentArmB['+IntToStr(I)+']-garmentArmA['+IntToStr(I)+'])*0.065*uGarmentHem.z;');
     end;
     S.Add('}');
@@ -454,7 +714,7 @@ begin
     S.Add('vec3 ta=mat3(skin)*a+(acLinedOffset(rest+a*e,garmentOut)-acLinedOffset(rest-a*e,garmentOut))/(2.0*e);');
     S.Add('vec3 tb=mat3(skin)*b+(acLinedOffset(rest+b*e,garmentOut)-acLinedOffset(rest-b*e,garmentOut))/(2.0*e);');
     S.Add('vec3 area=cross(ta,tb);if(dot(area,area)>1e-12)n=normalize(area);p+=d;}');
-    S.Add('vec3 acGarmentPush(vec3 p){vec3 start=p;if(uGarmentClearance.x<0.001)return vec3(0);vec3 hc='+Pivot(FRig.JointIndexByName('Pelvis'))+'+vec3(0.0,0.0,-0.012*uGarmentHem.z);');
+    S.Add('vec3 acGarmentPush(vec3 p){vec3 start=p;if(uGarmentClearance.x<0.001)return vec3(0);vec3 hc=acRigPivot(0)+vec3(0.0,0.0,-0.012*uGarmentHem.z);');
     S.Add('if(garmentFreedom>0.001)for(int pass=0;pass<2;pass++){vec3 q=garmentHipInverse*(p-garmentHip[3].xyz)-hc;float d=pow(dot(pow(abs(q/garmentRadii),vec3('+Num(OuterwearHipPower)+')),vec3(1.0)),'+Num(1/OuterwearHipPower)+');if(d<1.04&&d>0.001){float depth=d<0.96?1.0-d:(1.04-d)*(1.04-d)/0.16;p+=mat3(garmentHip)*(q*(depth/d));}');
     S.Add('for(int i=0;i<4;i++){vec3 a=garmentA[i],ab=garmentB[i]-a;float t=clamp(dot(p-a,ab)/max(dot(ab,ab),1e-5),0.025,0.99);vec3 q=p-a-ab*t;vec3 ay=normalize(ab),ax=normalize(garmentX[i]-ay*dot(garmentX[i],ay)),az=cross(ax,ay);');
     S.Add('float rz=(i<2?mix(uGarmentLegRadii.x,uGarmentLegRadii.y,t):mix(uGarmentLegRadii.z,uGarmentLegRadii.w,t))*garmentBuild,rx=(i<2?mix(uGarmentLegWidths.x,uGarmentLegWidths.y,t):mix(uGarmentLegWidths.z,uGarmentLegWidths.w,t))*garmentBuild;');
@@ -491,12 +751,15 @@ procedure TAvatarClothMotion.Visit(Node: TX3DNode);
 var Sh: TShapeNode; App: TAppearanceNode; Mat: TPhysicalMaterialNode;
   Geo: TAbstractComposedGeometryNode; Coord: TCoordinateNode;
   Attr,Contact: TFloatVertexAttributeNode; Eff: TEffectNode; VS: TEffectPartNode;
-  Items,Origins,TintMaterials: TJSONArray; Item: TJSONObject; I,J,PrimIndex: Integer; Name,Id,MaterialName: string;
+  Items,Origins,TintMaterials,SourceMaps: TJSONArray; Item: TJSONObject; I,J,PrimIndex: Integer; Name,Id,MaterialName: string;
   SourceShape: TShapeNode; SourceGeo: TAbstractComposedGeometryNode;
   YMin,YMax,Freedom,Scale: Single; P: TVector3; Motion: TSFVec2f;
-  HasDonor,IsFabric,Outer,Denim:Boolean;K,Mask:Integer;Marker,Value,Slack,Density:Single;
+  HasDonor,IsFabric,Outer,Denim,Trousers:Boolean;K,Mask:Integer;Marker,Value,Slack,Density:Single;
   TextureField:TSFNode;Pixels:TRGBAlphaFloatImage;Props:TTexturePropertiesNode;
   Pattern:TOuterwearPattern;
+  SkirtUV:TWardrobeFloats;SkirtPrim:TJSONObject;UVComponents:Integer;
+  HipSections:array[0..SkirtHipSectionCount-1]of AvatarGlbIO.TVec3;HipField:TMFVec3f;
+  RawMap:TWardrobeFloats;Map:array of TVector3;MapComponents,MapIndex,A,B:Integer;
   procedure ZeroAttribute(const Name:string;Components:Integer);
   var A:TFloatVertexAttributeNode;K:Integer;
   begin
@@ -528,7 +791,8 @@ begin
     MaterialName:=StrOf(ObjAt(ArrOf(FDoc.Root,'materials'),TintMaterials.Integers[I]),'name','');
     if(MaterialName<>'')and((App.X3DName=MaterialName)or(Mat.X3DName=MaterialName))then begin
       IsFabric:=True;
-      if ApplyAvatarFabric(Sh,Item.Get('preset',''))then Inc(FFabricSurfaces);
+      if ApplyAvatarFabric(Sh,Item.Get('preset',''),WardrobeBindScale(FDoc),FDoc)then Inc(FFabricSurfaces);
+      ApplyGarmentDrape(Sh,FRig,Item.Get('preset',''),WardrobeBindScale(FDoc));
       Break;
     end;
   end;
@@ -539,13 +803,46 @@ begin
   { Preset garments retain the donor's vertex ordering. Share its authored
     corrective attributes so the sewn edges stay together during bending. }
   Outer:=Item.Get('slot','')='outer';Denim:=Item.Get('preset','')='jeans';
+  Trousers:=Denim or(Item.Get('preset','')='trousers');
   HasDonor:=False;Origins:=ArrOf(Item,'sourceShapes');I:=Pos('_Primitive',Sh.X3DName);
+  SourceMaps:=ArrOf(Item,'sourceMaps');
   PrimIndex:=StrToIntDef(Copy(Sh.X3DName,I+10,MaxInt),-1);
-  if not Outer and not Denim and (I>0) and (PrimIndex>=0) and (PrimIndex<CountOf(Origins)) then begin
+  BindSkirtFitSource(Coord,Item,PrimIndex);
+  if not Outer and not Trousers and (I>0) and (PrimIndex>=0) and (PrimIndex<CountOf(Origins))and
+    (Origins.Strings[PrimIndex]<>'')then begin
     SourceShape:=FRoot.FindNode(TShapeNode,Origins.Strings[PrimIndex],[fnNilOnMissing]) as TShapeNode;
     if (SourceShape<>nil) and (SourceShape.Geometry is TAbstractComposedGeometryNode) then begin
       SourceGeo:=TAbstractComposedGeometryNode(SourceShape.Geometry);
-      if (SourceGeo.Coord is TCoordinateNode) and
+      if(PrimIndex<CountOf(SourceMaps))and(SourceMaps.Integers[PrimIndex]>=0)and
+        (SourceGeo.Coord is TCoordinateNode)then begin
+        RawMap:=WardrobeReadAcc(FDoc,SourceMaps.Integers[PrimIndex],MapComponents);
+        if(MapComponents<>3)or(Length(RawMap)<>Coord.FdPoint.Count*3)then
+          raise EReadError.Create('Invalid cut cloth deformation map');
+        SetLength(Map,Coord.FdPoint.Count);
+        for MapIndex:=0 to High(Map)do begin
+          A:=Round(RawMap[MapIndex*3]);B:=Round(RawMap[MapIndex*3+1]);
+          if(A<0)or(B<0)or(A>=TCoordinateNode(SourceGeo.Coord).FdPoint.Count)or
+            (B>=TCoordinateNode(SourceGeo.Coord).FdPoint.Count)then
+            raise EReadError.Create('Cut cloth source vertex outside donor');
+          Map[MapIndex]:=Vector3(A,B,RawMap[MapIndex*3+2]);
+        end;
+        HasDonor:=True;
+        for J:=0 to SourceGeo.FdAttrib.Count-1 do
+          if SourceGeo.FdAttrib[J]is TFloatVertexAttributeNode then begin
+            Attr:=TFloatVertexAttributeNode(SourceGeo.FdAttrib[J]);
+            if Pos('rider',Attr.NameField)<>1 then Continue;
+            { Weight derivatives refer to the donor's joint ordering. Cut
+              vertices merge that ordering, so use the base CoR normal. }
+            if Pos('riderGradient',Attr.NameField)=1 then begin ZeroAttribute(Attr.NameField,4);Continue end;
+            Contact:=TFloatVertexAttributeNode.Create;
+            Contact.NameField:=Attr.NameField;Contact.NumComponents:=Attr.NumComponents;
+            for MapIndex:=1 to Coord.FdPoint.Count*Attr.NumComponents do Contact.FdValue.Items.Add(0);
+            Geo.FdAttrib.Add(Contact);
+            MapIndex:=Length(FSurfaceBindings);SetLength(FSurfaceBindings,MapIndex+1);
+            FSurfaceBindings[MapIndex].Source:=Attr;FSurfaceBindings[MapIndex].Target:=Contact;
+            FSurfaceBindings[MapIndex].Map:=Map;
+          end;
+      end else if (SourceGeo.Coord is TCoordinateNode) and
         (TCoordinateNode(SourceGeo.Coord).FdPoint.Count=Coord.FdPoint.Count) then begin
         HasDonor:=True;
         for J:=0 to SourceGeo.FdAttrib.Count-1 do
@@ -565,7 +862,7 @@ begin
   { Sewn hardware shares the same displacement as its cloth panel. Other
     accessories keep their skin weights without a garment cage. }
   if not IsFabric and not Outer then Exit;
-  if Outer or Denim then begin
+  if Outer or Trousers then begin
     Scale:=WardrobeBindScale(FDoc);
     for J:=0 to Geo.FdAttrib.Count-1 do
       if(Geo.FdAttrib[J]is TFloatVertexAttributeNode)and
@@ -588,14 +885,18 @@ begin
         Geo.FdAttrib.Add(Contact);Geo.FdAttrib.Remove(Attr);Break;
       end;
   end;
-  if Denim and IsFabric then begin
-    ApplyAvatarDenim(Sh,FRig,WardrobeBindScale(FDoc),not(FSimulate and Item.Get('simulation',False)));
+  if Trousers and IsFabric then begin
+    ApplyAvatarDenim(Sh,FRig,WardrobeBindScale(FDoc),not(FSimulate and Item.Get('simulation',False)),Denim);
     if FSimulate and Item.Get('simulation',False)then AttachPhysics(Sh,Item,PrimIndex)
     else Inc(FDenimSurfaces);
     { Preserve the editor's optional full cloth solver. The runtime uses
       cached pose folds instead of wind billowing for this heavy fabric. }
     Exit;
   end;
+  { Tops use strain-driven drape above. Wind billow biased the entire torso
+    outwards and cannot represent either a seam or a compressed fold. }
+  if IsFabric and((Item.Get('preset','')='crop_top')or(Item.Get('preset','')='tank_top')or
+    (Item.Get('preset','')='tshirt')or(Item.Get('preset','')='sweatshirt'))then Exit;
   if FSimulate and Item.Get('simulation',False)and(Item.Get('slot','')<>'outer')then begin AttachPhysics(Sh,Item,PrimIndex);Exit end;
   YMin:=Coord.FdPoint.Items[0].Y;YMax:=YMin;
   for I:=0 to Coord.FdPoint.Count-1 do begin
@@ -645,18 +946,83 @@ begin
   end else Eff.AddCustomField(TSFVec4f.Create(Eff,True,'uGarmentHem',Vector4(0,0,0,0)));
   VS:=TEffectPartNode.Create;VS.ShaderType:=stVertex;VS.Contents:=ClothVS;
   if Item.Get('tailPrimitive',-1)>=0 then VS.Contents:=HemShader+ClothVS;
+  if(Item.Get('skirtPrimitive',-1)>=0)and(Item.Get('skirtPrimitive',-1)=PrimIndex)then begin
+    { The shared gait solver already keeps wrists/elbows outside clothing.
+      Give it the skirt envelope as well; it applies body scale itself and
+      carries these rest parameters into both CPU and GPU actor profiles. }
+    FRig.ClothingRadiusX:=Max(FRig.ClothingRadiusX,0.20);
+    FRig.ClothingRadiusZ:=Max(FRig.ClothingRadiusZ,0.15);
+    FSkirtScale:=WardrobeBindScale(FDoc);
+    Eff.AddCustomField(TSFFloat.Create(Eff,True,'acSkirtScale',FSkirtScale));
+    K:=Length(FSkirtRadiiFields);SetLength(FSkirtRadiiFields,K+1);
+    FSkirtRadiiFields[K]:=TSFVec4f.Create(Eff,True,'acSkirtRadii',Vector4(
+      FLegWidthEnvelope.X,FLegWidthEnvelope.Y,FLegEnvelope.X,FLegEnvelope.Y));
+    Eff.AddCustomField(FSkirtRadiiFields[K]);
+    K:=Length(FSkirtOffsetFields);SetLength(FSkirtOffsetFields,K+1);
+    FSkirtOffsetFields[K]:=TSFVec2f.Create(Eff,True,'acSkirtLegOffsets',Vector2(0,0));
+    Eff.AddCustomField(FSkirtOffsetFields[K]);
+    MeasureSkirtHipSections(FDoc,Item,HipSections);
+    HipField:=TMFVec3f.Create(Eff,True,'acSkirtHipSections',[]);
+    for I:=0 to High(HipSections)do HipField.Items.Add(Vector3(HipSections[I].X,HipSections[I].Y,HipSections[I].Z));
+    Eff.AddCustomField(HipField);
+    K:=Length(FSkirtHipFields);SetLength(FSkirtHipFields,K+1);FSkirtHipFields[K]:=HipField;
+    { Fabric can replace the render UV node with MultiTextureCoordinate.
+      The sewn row coordinates belong to the source mesh, not those material
+      mappings (the glTF loader may also flip their vertical coordinate). }
+    SkirtPrim:=ObjAt(ArrOf(ObjAt(ArrOf(FDoc.Root,'meshes'),
+      IntOf(FDoc.NodeObj(Item.Get('node',-1)),'mesh',-1)),'primitives'),PrimIndex);
+    SkirtUV:=WardrobeReadAcc(FDoc,IntOf(ObjOf(SkirtPrim,'attributes'),'TEXCOORD_0',-1),UVComponents);
+    if(UVComponents<>2)or(Length(SkirtUV)<>Coord.FdPoint.Count*2)then
+      raise EReadError.Create('Skirt requires its sewn panel coordinates');
+    Attr:=TFloatVertexAttributeNode.Create;Attr.NameField:='acSkirtParam';Attr.NumComponents:=2;
+    for I:=0 to Coord.FdPoint.Count-1 do begin
+      Attr.FdValue.Items.Add(SkirtUV[I*2]);
+      Attr.FdValue.Items.Add(SkirtUV[I*2+1]);
+    end;
+    Geo.FdAttrib.Add(Attr);
+    VS.Contents:=ShortSkirtShader+ClothVS;
+  end;
+  if(Item.Get('tailPrimitive',-1)>=0)or
+    ((Item.Get('skirtPrimitive',-1)>=0)and(Item.Get('skirtPrimitive',-1)=PrimIndex))then
+    AddRigParameters(Eff);
   Eff.SetParts([VS]);ShareRiderEffect(Eff);App.FdEffects.Add(Eff);Eff.Scene:=FRoot.Scene;
 end;
 
+procedure TAvatarClothMotion.RefreshSurfaceBindings;
+var I,V,K,A,B,C,Near:Integer;T,Value:Single;Binding:^TClothSurfaceBinding;
+  Discrete:Boolean;
+begin
+  RefreshSkirtFit;
+  { These are rest-surface fields. Transfer them only when body parameters
+    change, not every pose. Animation still uses the shared GPU skin path. }
+  for I:=0 to High(FSurfaceBindings)do begin
+    Binding:=@FSurfaceBindings[I];C:=Binding^.Source.NumComponents;
+    Discrete:=(Binding^.Source.NameField='riderPsdSpan')or(Binding^.Source.NameField='riderTissue');
+    for V:=0 to High(Binding^.Map)do begin
+      A:=Round(Binding^.Map[V].X);B:=Round(Binding^.Map[V].Y);T:=Binding^.Map[V].Z;
+      Near:=A;if T>0.5 then Near:=B;
+      for K:=0 to C-1 do begin
+        if Discrete then Value:=Binding^.Source.FdValue.Items[Near*C+K]
+        else Value:=Binding^.Source.FdValue.Items[A*C+K]*(1-T)+Binding^.Source.FdValue.Items[B*C+K]*T;
+        Binding^.Target.FdValue.Items[V*C+K]:=Value;
+      end;
+    end;
+    Binding^.Target.FdValue.Changed;
+  end;
+end;
+
 procedure TAvatarClothMotion.Update(Dt,Speed: Single;const Offset:TVector3;Reset:Boolean);
-var I,N,K: Integer; Step,Acceleration: Single;
+var I,K: Integer;
   Local,World,Inverse,ToParent:TMatrix4;Forward,Wind,Gravity:TVector3;
   Offsets:THemOffsets;
   GpuOffsets:array[0..HemMovingPoints-1]of TVector4;
+  Numeric:TClothSimulationState;
+  Stamp:TCharacterCpuStamp;
 begin
   for I:=0 to High(FSolvers) do FSolvers[I].Update(Dt,Speed,TripoRig.V3(Offset.X,Offset.Y,Offset.Z),Reset);
   if Length(FSolvers)>0 then UploadPhysics;
   if FHem<>nil then begin
+    BeginCharacterCpu(Stamp);
     if Reset then FHem.Reset;
     Local:=TMatrix4.Identity;Local.Data[3,0]:=Offset.X;Local.Data[3,1]:=Offset.Y;Local.Data[3,2]:=Offset.Z;
     World:=Local;
@@ -675,7 +1041,11 @@ begin
         FLegInnerEnvelope.Data[K]*FBuild,FLegInnerEnvelope.Data[K+1]*FBuild)
       else FHem.SetLeg(I,TVector3.Zero,TVector3.Zero,0);
     end;
+    EndCharacterCpu(ccClothPose,Stamp);
+    BeginCharacterCpu(Stamp);
     FHem.Advance(Dt,Local,Gravity,Wind,ToParent.MultDirection(Forward),Speed);
+    EndCharacterCpu(ccClothHem,Stamp);
+    BeginCharacterCpu(Stamp);
     FHem.Offsets(Offsets);
     for I:=0 to HemMovingPoints-1 do GpuOffsets[I]:=Vector4(Offsets[I].X,Offsets[I].Y,Offsets[I].Z,0);
     { Update one tiny float texture in place, shared by all panels and
@@ -684,14 +1054,13 @@ begin
     Move(GpuOffsets,FHemTexture.FdImage.Value.RawPixels^,SizeOf(GpuOffsets));
     if FHemTexture.InternalRendererResource<>nil then
       FHemTexture.InternalRendererResource.UpdateTextureContentsRgbaFloat(HemRing,HemRows-1,@GpuOffsets[0]);
+    EndCharacterCpu(ccClothUpload,Stamp);
   end;
   Dt:=EnsureRange(Dt,0.0,0.1);if Dt<=0 then Exit;
-  FTime:=FTime+Dt;Acceleration:=EnsureRange((Speed-FLastSpeed)/Dt,-8.0,8.0);FLastSpeed:=Speed;
-  N:=Max(1,Ceil(Dt/0.01));Step:=Dt/N;
-  for I:=1 to N do begin
-    FVelocity:=FVelocity+(Speed*1.8+Acceleration*0.3-18*FDrive-7*FVelocity)*Step;
-    FDrive:=EnsureRange(FDrive+FVelocity*Step,-2.0,2.0);
-  end;
+  Numeric:=Default(TClothSimulationState);
+  Numeric.Time:=FTime;Numeric.Drive:=FDrive;Numeric.Velocity:=FVelocity;Numeric.LastSpeed:=FLastSpeed;
+  AdvanceClothMotionState(Numeric,Dt,Speed);
+  FTime:=Numeric.Time;FDrive:=Numeric.Drive;FVelocity:=Numeric.Velocity;FLastSpeed:=Numeric.LastSpeed;
   for I:=0 to High(FMotions) do FMotions[I].Send(Vector2(FTime,FDrive));
 end;
 
@@ -722,5 +1091,41 @@ begin
     FLegInnerEnvelope.X,FLegInnerEnvelope.Y,FLegInnerEnvelope.Z,FLegInnerEnvelope.W]));
   A:=TJSONArray.Create;O.Add('cloth_physics',A);
   for I:=0 to High(FSolvers) do begin S:=TJSONObject.Create;FSolvers[I].State(S);A.Add(S) end;
+end;
+
+procedure TAvatarClothMotion.CaptureSimulation(var State:TClothSimulationState);
+begin
+  State.Time:=FTime;
+  State.Drive:=FDrive;
+  State.Velocity:=FVelocity;
+  State.LastSpeed:=FLastSpeed;
+  State.LocalFrame:=FLocalFrame;
+  State.WorldFrame:=FWorldFrame;
+  State.Wind:=FWind;
+  State.HasFrame:=FHasFrame;
+  State.LegA:=FLegA;
+  State.LegB:=FLegB;
+  State.LegValid:=FLegValid;
+  State.Build:=FBuild;
+  if FSimulate and(Length(FSolvers)>0)then
+    raise EInvalidOperation.Create('Shared actors require the reduced garment cage');
+  if FHem<>nil then FHem.CaptureSimulation(State.Hem);
+end;
+
+procedure TAvatarClothMotion.RestoreSimulation(const State:TClothSimulationState);
+begin
+  FTime:=State.Time;
+  FDrive:=State.Drive;
+  FVelocity:=State.Velocity;
+  FLastSpeed:=State.LastSpeed;
+  FLocalFrame:=State.LocalFrame;
+  FWorldFrame:=State.WorldFrame;
+  FWind:=State.Wind;
+  FHasFrame:=State.HasFrame;
+  FLegA:=State.LegA;
+  FLegB:=State.LegB;
+  FLegValid:=State.LegValid;
+  FBuild:=State.Build;
+  if FHem<>nil then FHem.RestoreSimulation(State.Hem);
 end;
 end.

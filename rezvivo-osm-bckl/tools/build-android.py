@@ -1,7 +1,7 @@
 """Build an isolated Android ARM64 APK using the CGE/FPC toolchain.
 
 Requires a working FPC aarch64-android cross compiler on PATH, Android SDK/NDK,
-JDK 17 and the project's CGE patches. Mobile-specific patches are checked
+JDK 17 and the project's CGE patches. Mobile and shared rendering patches are checked
 and applied when needed before compiling or packaging.
 Never modifies release metadata, user settings or the Windows executable.
 """
@@ -14,9 +14,57 @@ ROOT=Path(__file__).resolve().parents[1]
 def run(args,cwd):
     subprocess.run([str(x) for x in args],cwd=cwd,check=True)
 
-def ensure_mobile_patches(engine):
-    for name in ('cge-opengles3.patch','cge-android-permissions.patch','cge-scissor-context-close.patch','cge-android-back-navigation.patch','cge-android-gamepad.patch','cge-android-input-compile.patch','cge-traverse-worker-stack.patch','cge-android-shader-jobs.patch','cge-synchronous-download-threading.patch'):
-        patch=ROOT.parent/'Osm3d'/name
+def mobile_patches():
+    patches=[ROOT.parent/'Osm3d'/name for name in ('cge-opengles3.patch','cge-android-permissions.patch','cge-scissor-context-close.patch','cge-android-back-navigation.patch','cge-android-gamepad.patch','cge-android-input-compile.patch','cge-traverse-worker-stack.patch','cge-android-shader-jobs.patch','cge-synchronous-download-threading.patch')]
+    patches.append(ROOT.parent/'Bikeparametric/cge-warmup-binding-cache.patch')
+    patches.append(ROOT.parent/'Osm3d/cge-static-ground-bulk-arrays.patch')
+    patches.append(ROOT.parent/'Osm3d/cge-resource-warmup-slices.patch')
+    patches.append(ROOT.parent/'Osm3d/cge-static-occlusion.patch')
+    patches.append(ROOT.parent/'Osm3d/cge-camera-warmup-liveness.patch')
+    patches.append(ROOT.parent/'Osm3d/cge-screen-effect-residency.patch')
+    patches.extend(ROOT.parent/'Osm3d'/name for name in (
+        'cge-streamed-ground-upload.patch', 'cge-empty-mesh-render.patch',
+        'cge-character-compute-preparation.patch', 'cge-prepared-ground-array-adoption.patch',
+        'cge-native-rtx-instance-ranges.patch'))
+    return patches
+
+
+def file_sha256(path):
+    digest=hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda:stream.read(1024*1024),b''):digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_engine_state(engine,state_path,patches):
+    state=json.loads(state_path.read_text(encoding='utf-8'))
+    def state_digest(path):
+        if state.get('line_endings') == 'lf':
+            return hashlib.sha256(path.read_bytes().replace(b'\r\n', b'\n')).hexdigest()
+        return file_sha256(path)
+    expected={patch.name:state_digest(patch) for patch in patches}
+    if state.get('schema')!=1 or state.get('patches')!=expected:
+        raise ValueError('Android CGE state does not pin the current patch set')
+    paths=set()
+    for patch in patches:
+        paths.update(re.findall(r'^\+\+\+ b/([^\r\n\t]+)',patch.read_text(encoding='utf-8-sig'),re.M))
+    hashes=state.get('files',{})
+    if not paths or set(hashes)!=paths:
+        raise ValueError('Android CGE state does not cover the current patch targets')
+    for path in sorted(paths):
+        target=engine/path
+        if not target.resolve().is_relative_to(engine) or not target.is_file() or state_digest(target)!=hashes[path]:
+            raise ValueError('Integrated Android CGE does not match the reviewed engine state: '+path)
+    print('Verified integrated Android CGE state:',len(paths),'files',flush=True)
+
+
+def ensure_mobile_patches(engine,state_path=None):
+    patches=mobile_patches()
+    if state_path is not None:
+        verify_engine_state(engine,state_path,patches)
+        return
+    for patch in patches:
+        name=patch.name
         command=['git','apply','--ignore-space-change']
         applied=subprocess.run(command+['--reverse','--check',str(patch)],cwd=engine,capture_output=True)
         if applied.returncode==0:continue
@@ -25,6 +73,12 @@ def ensure_mobile_patches(engine):
         # the original prerequisite's context lines have since changed.
         if name=='cge-android-input-compile.patch':
             successor=ROOT.parent/'Osm3d/cge-android-shader-jobs.patch'
+            if subprocess.run(command+['--reverse','--check',str(successor)],cwd=engine,capture_output=True).returncode==0:
+                continue
+        # Liveness extends the sliced resource pass. Recognize its final
+        # state when the prerequisite's old context no longer reverse-applies.
+        if name=='cge-resource-warmup-slices.patch':
+            successor=ROOT.parent/'Osm3d/cge-camera-warmup-liveness.patch'
             if subprocess.run(command+['--reverse','--check',str(successor)],cwd=engine,capture_output=True).returncode==0:
                 continue
         check=subprocess.run(command+['--check',str(patch)],cwd=engine,capture_output=True)
@@ -37,16 +91,25 @@ def main():
     ap.add_argument('--engine',type=Path,required=True)
     ap.add_argument('--out',type=Path,required=True)
     ap.add_argument('--native-library',type=Path,help='Package an already compiled ARM64 library; optional')
+    ap.add_argument('--native-manifest',type=Path,help='Verify the precompiled library using its build report')
+    ap.add_argument('--engine-state',type=Path,help='Verify the exact contents of a reviewed integrated CGE snapshot')
     ap.add_argument('--compiler-option',action='append',default=[])
     ap.add_argument('--stage-only',action='store_true')
     args=ap.parse_args()
+    if args.native_manifest and not args.native_library:ap.error('--native-manifest requires --native-library')
     stage=args.out.resolve();stage.mkdir(parents=True,exist_ok=True)
     marker=stage/'.rezvivo-android-stage'
     if not marker.exists() and any(stage.iterdir()):
         raise ValueError('Choose an empty Android output directory')
     marker.write_text(str(ROOT),encoding='utf-8')
     engine=args.engine.resolve()
-    ensure_mobile_patches(engine)
+    state = args.engine_state
+    locks = ROOT.parent/'dependencies'
+    if state is None and (locks/'android-engine.json').is_file():
+        head = subprocess.run(['git', '-C', str(engine), 'rev-parse', 'HEAD'], capture_output=True, text=True)
+        if head.returncode == 0 and head.stdout.strip() == json.loads((locks/'engine.json').read_text())['commit']:
+            state = locks/'android-engine.json'
+    ensure_mobile_patches(engine,state)
     service=engine/'tools/build-tool/data/android/services/rezvivo'
     # This is a project-owned CGE Java service, with no edits to engine Java.
     shutil.copytree(ROOT/'platforms/android/service',service,dirs_exist_ok=True)
@@ -58,11 +121,10 @@ def main():
         # its GLES implementation always falls back to the ordinary rider.
         if relative.parts[1] in ('speech', 'neural-riders'):continue
         target=stage/relative;target.parent.mkdir(parents=True,exist_ok=True)
-        if not target.exists() or target.stat().st_mtime_ns!=source.stat().st_mtime_ns or target.stat().st_size!=source.stat().st_size:
-            shutil.copy2(source,target)
+        shutil.copy2(source,target)
         name=relative.relative_to('data').as_posix()
         digest.update(name.encode('utf-8'));digest.update(b'\0')
-        with source.open('rb') as stream:
+        with target.open('rb') as stream:
             for chunk in iter(lambda:stream.read(1024*1024),b''):digest.update(chunk)
         files.append(relative)
     # Refuse a stale extra asset instead of silently putting obsolete/private
@@ -99,8 +161,17 @@ def main():
     command=[binary,'--project='+str(stage),'--os=android','--cpu=aarch64','--compiler=fpc']
     command+=['--compiler-option='+value for value in args.compiler_option]
     if args.native_library:
+        expected_native_sha=None
+        if args.native_manifest:
+            native_report=json.loads(args.native_manifest.read_text(encoding='utf-8'))
+            if (native_report.get('version')!=release['version'] or native_report.get('build')!=release['build'] or
+                    native_report.get('abi')!='arm64-v8a' or native_report.get('sha256')!=file_sha256(args.native_library)):
+                raise ValueError('Android native library does not match the build report and release metadata')
+            expected_native_sha=native_report['sha256']
         native=stage/'castle-engine-output/android/libthird_person_navigation_android_aarch64.so'
         native.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(args.native_library,native)
+        if expected_native_sha and file_sha256(native)!=expected_native_sha:
+            raise ValueError('Android native library changed while being staged')
     else:run(command+['compile'],stage)
     run(command+['--assume-compiled','--mode=debug','package'],stage)
 

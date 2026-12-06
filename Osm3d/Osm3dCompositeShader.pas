@@ -83,7 +83,7 @@ function CompositeShaderMaxClock: Single;
 implementation
 
 uses
-  SyncObjs, CastleSceneCore;
+  SyncObjs, CastleSceneCore, CastleEffectSharing;
 
 var
   { Live singletons, one per class (few -> linear search). Process-lifetime objects:
@@ -179,6 +179,7 @@ begin
     if Effect = nil then Exit;
     try
       if FTimeField <> nil then FTimeField.Value := FClock;
+      ShareEffectProgram(Effect);
       ChainEffectApp(App, Effect);
       N := Length(FBindings);
       SetLength(FBindings, N + 1);

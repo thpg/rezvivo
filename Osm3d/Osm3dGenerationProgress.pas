@@ -2,6 +2,10 @@ unit Osm3dGenerationProgress;
 {$mode objfpc}{$H+}
 interface
 uses SysUtils, Osm3dWorkerPool;
+const
+  MapQueueStage = 'Map server queue';
+  MapPrepareStage = 'Preparing tiles %d/%d';
+  MapReadingStage = 'Reading map data';
 type
   TGenerationProgressEvent = procedure(const Stage: string;
     Completed, Total: Int64) of object;

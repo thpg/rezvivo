@@ -297,7 +297,7 @@ function ResolveRiderGlbPath(const AUrlOrPath: string): string;
 implementation
 
 uses
-  fpjson, jsonparser, CastleFilesUtils, CastleURIUtils, Osm3dRenderProfile, Osm3dGpuGround,
+  BikeFamilies, fpjson, jsonparser, CastleFilesUtils, CastleURIUtils, Osm3dRenderProfile, Osm3dGpuGround,
   RenderComplexity, TreeRenderer, GrassRenderer, DebugLog, Osm3dStudioSettings, TreeSeason, PBRTextureUnit, Osm3dVegetationQuality,RiderHair;
 
 const
@@ -386,14 +386,15 @@ begin
   FSimulationUseRoute := True;
   FSelectedMapUrl := '';
   FGraphics := GraphicsDefaults;
+  FGraphics[goWorldCache] := Ord(GetEnvironmentVariable('REZVIVO_TEST_WORLD_CACHE') = '1');
   FAudio := AudioDefaults;
   FOcclusionCulling := True;
   FTrainingFocusOnTop := True;
   FProceduralTrees := True; FTreeSeason := 0.25;
   FLanguage := '';
   FGender := 'male';
-  FSelectedBikeJson := '';
-  FSelectedBikeSize := '';
+  FSelectedBikeJson := BikeFamilyId(bfRoad);
+  FSelectedBikeSize := 'M';
   FSelectedRiderGlb := '';
   FFitParamsValid := False;
   FFitSeatpostExt := 0;
@@ -564,8 +565,8 @@ begin
           FTreeSeason := WrapTreeSeason(TJSONObject(UiObj).Get('tree_season', 0.25));
           FLanguage       := TJSONObject(UiObj).Get('language', '');
           FGender         := TJSONObject(UiObj).Get('gender', '');
-          FSelectedBikeJson := TJSONObject(UiObj).Get('selected_bike_json', '');
-          FSelectedBikeSize := TJSONObject(UiObj).Get('selected_bike_size', '');
+          FSelectedBikeJson := NormalizeBikeId(TJSONObject(UiObj).Get('selected_bike_json', ''));
+          FSelectedBikeSize := NormalizeBikeSize(TJSONObject(UiObj).Get('selected_bike_size', ''),bfRoad);
           FSelectedRiderGlb := TJSONObject(UiObj).Get('selected_rider_glb', '');
           FBikeFitColors := TJSONObject(UiObj).Get('bikefit_colors', '');
           FFitParamsValid := TJSONObject(UiObj).Get('fit_params', False);
@@ -594,6 +595,7 @@ begin
             FGraphics[goTrees]:=LegacyTreeQuality(TJSONObject(GraphicsObj).Get('tree_distance',100));
           for Option := Low(TGraphicsOption) to High(TGraphicsOption) do
           begin
+            if Option = goWorldCache then Continue; { Ignore the retired profile setting. }
             V := TJSONObject(GraphicsObj).Get(GraphicsKeys[Option], FGraphics[Option]);
             if ValidGraphicsValue(Option, V) then FGraphics[Option] := V;
           end;
@@ -676,7 +678,8 @@ begin
     GraphicsJson := TJSONObject.Create;
     Root.Add('graphics', GraphicsJson);
     for Option := Low(TGraphicsOption) to High(TGraphicsOption) do
-      if FGraphicsPreviewActive then
+      if Option = goWorldCache then Continue
+      else if FGraphicsPreviewActive then
         GraphicsJson.Add(GraphicsKeys[Option], FGraphicsPreviewValues[Option])
       else
         GraphicsJson.Add(GraphicsKeys[Option], FGraphics[Option]);
@@ -1029,7 +1032,11 @@ begin
   if (Index < Ord(Low(TGraphicsOption))) or (Index > Ord(High(TGraphicsOption))) then
     raise ERangeError.Create('Unknown graphics option');
   FLock.Enter;
-  try Result := FGraphics[TGraphicsOption(Index)]; finally FLock.Leave end;
+  try
+    Result:=FGraphics[TGraphicsOption(Index)];
+    if Index=Ord(goShadowFilter) then
+      Result:=ShadowFilterForBackend(Result,EffectiveGraphicsValue(goWorldShadows,FGraphics[goWorldShadows]));
+  finally FLock.Leave end;
   { Keep the full-renderer preferences on disk. Capability limits apply only
     to the active renderer and never destroy the user's other profile. }
   Result := EffectiveGraphicsValue(TGraphicsOption(Index), Result);

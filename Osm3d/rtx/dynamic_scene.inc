@@ -1,5 +1,10 @@
 Buffer Context::sharedBuffer(VkDeviceSize size,VkBufferUsageFlags usage,GLuint& glBuffer,GLuint& glMemory,HANDLE& exported) {
     Buffer result;
+    GLint oldBinding{};bool bindingChanged=false;
+    auto checkGl=[](const char* stage) {
+        const auto e=glGetError();
+        if(e!=GL_NO_ERROR)throw std::runtime_error(std::string("GL/Vulkan posed buffer ")+stage+": GL error "+std::to_string(e));
+    };
     try {
     VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
     external.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
@@ -20,14 +25,26 @@ Buffer Context::sharedBuffer(VkDeviceSize size,VkBufferUsageFlags usage,GLuint& 
     VkBufferDeviceAddressInfo address{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};address.buffer=result.handle;
     result.address=GetBufferDeviceAddress(device,&address);
     VkMemoryGetWin32HandleInfoKHR hi{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR};hi.memory=result.memory;hi.handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-    CHECK(GetMemoryWin32HandleKHR(device,&hi,&exported));gl.CreateMemoryObjects(1,&glMemory);
-    GLint yes=GL_TRUE;gl.MemoryObjectParameteriv(glMemory,0x9581,&yes);
-    gl.ImportMemoryWin32Handle(glMemory,req.size,0x9587,exported);
-    GLint old{};glGetIntegerv(0x90D3 /*SHADER_STORAGE_BUFFER_BINDING*/,&old);
-    gl.GenBuffers(1,&glBuffer);gl.BindBuffer(0x90D2,glBuffer);gl.BufferStorageMem(0x90D2,intptr_t(bc.size),glMemory,0);gl.BindBuffer(0x90D2,old);
-    if(glGetError())throw std::runtime_error("GL/Vulkan posed mesh buffer import failed");
+    CHECK(GetMemoryWin32HandleKHR(device,&hi,&exported));
+    // glGetError is context-wide and sticky. Attribute only errors from this
+    // import to the bridge; retain unrelated incoming errors in diagnostics.
+    for(unsigned n=0;;++n) {
+        const auto e=glGetError();if(e==GL_NO_ERROR)break;
+        ++inheritedGlErrors;lastInheritedGlError=e;
+        if(e==0x0507 /*CONTEXT_LOST*/ || n==15)
+            throw std::runtime_error("GL error state unavailable before posed buffer import: "+std::to_string(e));
+    }
+    gl.CreateMemoryObjects(1,&glMemory);checkGl("create memory");
+    GLint yes=GL_TRUE;gl.MemoryObjectParameteriv(glMemory,0x9581,&yes);checkGl("dedicated memory");
+    gl.ImportMemoryWin32Handle(glMemory,req.size,0x9587,exported);checkGl("import memory");
+    glGetIntegerv(0x90D3 /*SHADER_STORAGE_BUFFER_BINDING*/,&oldBinding);checkGl("read buffer binding");
+    gl.GenBuffers(1,&glBuffer);checkGl("create buffer");
+    gl.BindBuffer(0x90D2,glBuffer);bindingChanged=true;checkGl("bind buffer");
+    gl.BufferStorageMem(0x90D2,intptr_t(bc.size),glMemory,0);checkGl("allocate buffer storage");
+    gl.BindBuffer(0x90D2,oldBinding);bindingChanged=false;checkGl("restore buffer binding");
     return result;
     }catch(...){
+        if(bindingChanged)gl.BindBuffer(0x90D2,oldBinding);
         if(glBuffer)gl.DeleteBuffers(1,&glBuffer);glBuffer=0;
         if(glMemory)gl.DeleteMemoryObjects(1,&glMemory);glMemory=0;
         if(exported)CloseHandle(exported);exported=nullptr;

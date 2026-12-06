@@ -166,6 +166,8 @@ type
       из рельефного меша тайла. }
     function GroundShadowAt(WorldX, WorldZ: Single): Single;
     function GroundNearYAt(WorldX,WorldZ,ReferenceY:Single; out AY:Single):Boolean;
+    function GroundNearYAtCpu(WorldX,WorldZ,ReferenceY:Single;out AY:Single):Boolean;
+    function TraversableGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;out AY:Single):Boolean;
     function GroundNearYCorrAt(WorldX,WorldZ,ReferenceY:Single; out AY:Single):Boolean;
     function GroundYAt(WorldX, WorldZ: Single; out AY: Single): Boolean;
 
@@ -592,6 +594,22 @@ begin
   AY:=0; Result:=False;
   if not FActive or (FSession=nil) or (FSession.Map=nil) then Exit;
   Result:=FSession.Map.GroundNearYAt(WorldX,WorldZ,ReferenceY,AY);
+end;
+
+function TGameOsmStreaming.GroundNearYAtCpu(WorldX,WorldZ,ReferenceY:Single;
+  out AY:Single):Boolean;
+begin
+  AY:=0;Result:=False;
+  if not FActive or(FSession=nil)or(FSession.Map=nil)then Exit;
+  Result:=FSession.Map.GroundNearYAtCpu(WorldX,WorldZ,ReferenceY,AY);
+end;
+
+function TGameOsmStreaming.TraversableGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;
+  out AY:Single):Boolean;
+begin
+  AY:=0;Result:=False;
+  if not FActive or(FSession=nil)or(FSession.Map=nil)then Exit;
+  Result:=FSession.Map.TraversableGroundNearYAt(WorldX,WorldZ,ReferenceY,AY);
 end;
 
 function TGameOsmStreaming.GroundNearYCorrAt(WorldX,WorldZ,ReferenceY:Single;

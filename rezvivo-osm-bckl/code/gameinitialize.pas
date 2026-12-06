@@ -31,7 +31,7 @@ uses AppRuntimePaths, AvatarGait, SysUtils,
   CastleWindow, CastleScene, CastleControls, CastleLog,
   CastleFilesUtils, CastleSceneCore, CastleKeysMouse, CastleColors,
   CastleUIControls, CastleApplicationProperties, CastleSoundEngine,
-  CastleTransform, CastleRenderOptions, CastleGLShaders, CastleGLVersion,
+  CastleTransform, CastleRenderOptions, CastleGLShaders, CastleGLVersion, CastleGLUtils,
   {$ifndef WASI}OpenSSL, OpenSSLSockets, SSLSockets,{$endif}
   DebugLog,
   {$ifdef ANDROID}GameAndroidPlatform,{$endif}
@@ -50,7 +50,8 @@ uses AppRuntimePaths, AvatarGait, SysUtils,
   RideUploadQueue, VeloSiteAPI, GameOsmAccess,
   GameLocalization, AppSettings, GameGraphicsOptions,
   GameMcpServer,GameClientUpdate,GameCrashReports,GameAudio,GameOfflineReadiness,
-  GameStreamingRetirement, GameShaderCache, GameScreenshots, GameVideoCapture, GameNeuralRiders;
+  GameStreamingRetirement, GameShaderCache, GameScreenshots, GameVideoCapture, GameNeuralRiders,
+  GameWindowMode;
 
 var
   Window: TCastleWindow;
@@ -187,6 +188,7 @@ begin
   Window.Container.Controls.InsertFront(CreateGameScreenshotControl(Window));
   Window.Container.Controls.InsertFront(CreateGameVideoControl(Window));
   Window.Container.Controls.InsertFront(CreateNeuralRiderNoticeControl(Window));
+  Window.Container.Controls.InsertFront(CreateGameWindowModeControl(Window));
 
   { Скан недозагруженных заездов. Если приложение упало с активной
     сессией, CSV остался без маркера .uploaded — фоновая очередь
@@ -237,7 +239,8 @@ begin
   ShutdownClientUpdates;
   if VeloSite <> nil then VeloSite.ShutdownAsync;
   ShutdownOfflineReadiness;
-  if Assigned(DeviceService) then FreeAndNil(DeviceService);
+  { Keep device contexts alive until all views have released trainer control. }
+  if Assigned(DeviceService) then DeviceService.BeginShutdown;
   { Views must finish their history and close the sensor journal while the
     journal singleton and upload queue are still alive. ExitProc otherwise
     closes the journal as an interrupted ride before this unit finalizes. }
@@ -245,6 +248,7 @@ begin
   if Window <> nil then Window.Close(False);
   Application.MainWindow := nil;
   Application.DestroyComponents;
+  if Assigned(DeviceService) then FreeAndNil(DeviceService);
   FreeAndNil(GameSound);
   Window := nil;
   if Assigned(WorkoutLib) then FreeAndNil(WorkoutLib);
@@ -260,6 +264,8 @@ initialization
     Most of your actual application initialization (in particular, any file reading)
     should happen inside ApplicationInitialize. }
 
+  if GetEnvironmentVariable('REZVIVO_GL_DEBUG') = '1' then
+    TGLFeatures.Debug := True;
   ConfigureDriverShaderCache;
   Application.OnInitialize := @ApplicationInitialize;
 
@@ -286,6 +292,7 @@ initialization
   { Handle command-line parameters like --fullscreen and --window.
     By doing this last, you let user to override your fullscreen / mode setup. }
   Window.ParseParameters;
+  PrepareGameWindowMode(Window);
 
 finalization
   ShutdownGame;

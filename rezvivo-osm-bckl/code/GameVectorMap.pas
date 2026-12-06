@@ -4,7 +4,7 @@ unit GameVectorMap;
 interface
 uses Classes, SysUtils, fpjson, CastleUIControls, CastleVectors, CastleRectangles,
   CastleGLUtils, CastleFonts, CastleGLImages, CastleGLShaders, CastleRenderContext,
-  Osm3dGeoMath, Osm3dVectorMap, Osm3dFlatMap, GameGlobeMath;
+  Osm3dGeoMath, Osm3dVectorMap, Osm3dFlatMap, Osm3dFlatMapLoading, GameGlobeMath;
 const VECTOR_MAP_MIN_ZOOM = 0;
 type
   TVectorMapTile=class
@@ -32,6 +32,7 @@ type
     FVao:TVertexArrayObject; FBuffer:Cardinal;
     FPosition,FEndpoint,FColor,FLocal,FExtent:TGLSLAttribute;
     FBuilds,FUploads:QWord; FBuildMs:Double;
+    FLoadLog:TFlatMapLoadLog;
     procedure RebuildFeatures;
     procedure BuildGeometry;
     procedure PlaceLabels;
@@ -52,10 +53,14 @@ type
     function Idle:Boolean;
     function Stats:TJSONObject;
     procedure Render;override;
+    property LoadLog:TFlatMapLoadLog read FLoadLog write FLoadLog;
   end;
+{ Geometry and labels use the same two context-resident programs for every
+  map widget. Tile arrival, zoom and new widgets only supply data. }
+procedure PrepareVectorMapPrograms;
 implementation
 uses Math, Generics.Collections, CastleColors, CastleTextureFontData,
-  CastleUnicode, CastleTimeUtils, CastleRenderOptions,
+  CastleUnicode, CastleTimeUtils, CastleRenderOptions, CastleApplicationProperties,
   {$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif},
   Osm3dStudioSettings, Osm3dOsmOverpass, Osm3dMapOverview, Osm3dMapWorld;
 
@@ -87,6 +92,34 @@ const
     'float w=max(fwidth(d),0.001); float ink=smoothstep(0.5-w*0.55,0.5+w*0.55,d);'+
     'float halo=smoothstep(0.5-w*2.0,0.5-w*0.8,d);'+
     'gl_FragColor=vec4(mix(vec3(0.99,0.985,0.965),color.rgb,ink),halo*color.a); }';
+
+var MapProgram,MapFontProgram:TGLSLProgram;
+
+procedure PrepareVectorMapPrograms;
+var P:TGLSLProgram;
+begin
+  if MapProgram=nil then begin
+    P:=TGLSLProgram.Create;
+    try
+      P.Name:='VectorMap';
+      P.AttachVertexShader(MapVS);P.AttachFragmentShader(MapFS);P.Link;
+      MapProgram:=P;P:=nil;
+    finally P.Free end;
+  end;
+  if MapFontProgram=nil then begin
+    P:=TGLSLProgram.Create;
+    try
+      P.Name:='VectorMapLabels';
+      P.AttachVertexShader({$I image.vs.inc});P.AttachFragmentShader(FontFS);P.Link;
+      MapFontProgram:=P;P:=nil;
+    finally P.Free end;
+  end;
+end;
+
+procedure ReleaseVectorMapPrograms;
+begin
+  FreeAndNil(MapProgram);FreeAndNil(MapFontProgram);
+end;
 
 function MapColor(Value:LongWord):TVector4;
 begin Result:=Vector4(((Value shr 16)and 255)/255,((Value shr 8)and 255)/255,(Value and 255)/255,1);end;
@@ -127,7 +160,8 @@ begin
 end;
 procedure TVectorMap.ReleaseGpu;
 begin
-  FreeAndNil(FAtlas);FreeAndNil(FFontShader);FreeAndNil(FVao);FreeAndNil(FShader);
+  FreeAndNil(FAtlas);FreeAndNil(FVao);
+  FFontShader:=nil;FShader:=nil; { borrowed, resident until context close }
   if FBuffer<>0 then begin glDeleteBuffers(1,@FBuffer);FBuffer:=0;end;
   FUpload:=True;
 end;
@@ -217,7 +251,7 @@ begin
         if D<BestD then begin Best:=T;BestD:=D;end;
       end;
       if Best=nil then Break;
-      Best.Task:=TFlatMapVectorTask.Create(Best.Tile,DefaultCacheRoot,RequiredZoom);Best.Task.Start;Inc(Active);
+      Best.Task:=TFlatMapVectorTask.Create(Best.Tile,DefaultCacheRoot,RequiredZoom,FLoadLog);Best.Task.Start;Inc(Active);
     end;
   end;
   Bytes:=0;for I:=0 to FTiles.Count-1 do begin T:=TVectorMapTile(FTiles[I]);
@@ -505,9 +539,9 @@ var I,Padding:Integer;It:TCastleStringIterator;G:TTextureFontData.TGlyph;
 begin
   if FFont=nil then Exit;
   if FAtlas=nil then begin
+    PrepareVectorMapPrograms;
     FAtlas:=TDrawableImage.Create(FFont.FontData.Image,True,False);
-    FFontShader:=TGLSLProgram.Create;
-    FFontShader.AttachVertexShader({$I image.vs.inc});FFontShader.AttachFragmentShader(FontFS);FFontShader.Link;
+    FFontShader:=MapFontProgram;
     FAtlas.CustomShader:=FFontShader;
   end;
   TDrawableImage.BatchingBegin;
@@ -549,7 +583,7 @@ begin
     TDrawableImage.BatchingFlush;
     if FVertexCount>0 then begin
       if FShader=nil then begin
-        FShader:=TGLSLProgram.Create;FShader.AttachVertexShader(MapVS);FShader.AttachFragmentShader(MapFS);FShader.Link;
+        PrepareVectorMapPrograms;FShader:=MapProgram;
         FPosition:=FShader.Attribute('position');FEndpoint:=FShader.Attribute('endpoint');FColor:=FShader.Attribute('vertex_color');
         FLocal:=FShader.Attribute('local');FExtent:=FShader.Attribute('extent');
         FVao:=TVertexArrayObject.Create(nil);glGenBuffers(1,@FBuffer);FUpload:=True;
@@ -597,4 +631,6 @@ begin
     'cpu_bytes',Bytes+Int64(Length(FVertices))*SizeOf(TMapDrawVertex),
     'geometry_builds',Int64(FBuilds),'gpu_uploads',Int64(FUploads),'build_ms',FBuildMs]);
 end;
+initialization
+  ApplicationProperties.OnGLContextClose.Add(@ReleaseVectorMapPrograms);
 end.

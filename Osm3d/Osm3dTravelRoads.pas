@@ -1,13 +1,14 @@
 unit Osm3dTravelRoads;
 {$mode objfpc}{$H+}
 interface
-uses Math, CastleVectors, Osm3dTileX3D;
+uses Math, CastleVectors, Osm3dTileX3D, Osm3dVehicleData;
 type
   TTravelRoad = record
     A,B:TVector3;
     Width:Single;
     WayId:Int64;
     Bridge:Boolean;
+    Traffic:TTrafficRoadInfo;
   end;
   TTravelRoads=array of TTravelRoad;
   { Small, immutable road layer retained when the render source model is freed.
@@ -45,8 +46,9 @@ begin
   SetLength(FRoads,Model.RoadSegCount);N:=0;FX:=1e30;FZ:=1e30;MaxX:=-1e30;MaxZ:=-1e30;
   for I:=0 to Model.RoadSegCount-1 do begin
     R:=Model.RoadSegs[I];if (R.Width<=0)or(Sqr(R.X1-R.X0)+Sqr(R.Z1-R.Z0)<0.01)then Continue;
-    FRoads[N].A:=Vector3(CenterX+R.X0*ScaleX,0,CenterZ+R.Z0);
-    FRoads[N].B:=Vector3(CenterX+R.X1*ScaleX,0,CenterZ+R.Z1);
+    FRoads[N].A:=Vector3(CenterX+R.X0*ScaleX,R.Traffic.Y0,CenterZ+R.Z0);
+    FRoads[N].B:=Vector3(CenterX+R.X1*ScaleX,R.Traffic.Y1,CenterZ+R.Z1);
+    FRoads[N].Traffic:=R.Traffic;
     FRoads[N].Width:=R.Width;FRoads[N].WayId:=R.WayId;FRoads[N].Bridge:=R.IsBridge;
     FX:=Min(FX,Min(FRoads[N].A.X,FRoads[N].B.X));FZ:=Min(FZ,Min(FRoads[N].A.Z,FRoads[N].B.Z));
     MaxX:=Max(MaxX,Max(FRoads[N].A.X,FRoads[N].B.X));MaxZ:=Max(MaxZ,Max(FRoads[N].A.Z,FRoads[N].B.Z));Inc(N);

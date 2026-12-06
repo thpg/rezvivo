@@ -55,6 +55,8 @@ type
     FZoneCasterCount: array[0..3] of Integer;
     FVisibleCasterCount: Integer;
     FSubmitMilliseconds: Double;
+    FMeasureStages:Boolean;
+    FStageCpuMS:array[0..8]of Double;
     FRenderSerial, FCaptures, FCacheDraws: QWord;
     FAtlasSize, FTileSize, FFilter: Integer;
     FZoneHalfExtent: array[0..3] of Single;
@@ -88,6 +90,7 @@ type
     constructor Create;
     destructor Destroy; override;
     procedure Configure(const ASize, AFilter, ADistance: Integer);
+    procedure PreparePrograms;
     procedure Render(const Viewport: TCastleViewport;
       const Focus, SunDirection: TVector3; const Strength: Single);
     procedure SetGroundProbe(const Point: TVector3; const Enabled: Boolean;
@@ -328,9 +331,10 @@ const
 
 implementation
 
-uses Osm3dWind, SysUtils, Math, CastleBoxes, CastleRectangles, CastleTimeUtils, CastleApplicationProperties,
+uses CastleEffectSharing, Osm3dWind, SysUtils, Math, CastleBoxes, CastleRectangles, CastleTimeUtils, CastleApplicationProperties,
   CastleSceneCore, CastleInternalRenderer, {$ifdef OpenGLES}CastleGLES, RenderGLES{$else}CastleGL{$endif}, Osm3dRenderInstanced, Osm3dStudioSettings,
-  CastleRendererInternalShader, CastleRendererInternalTextureEnv, Osm3dProceduralVegetation, Osm3dRtxScreenState;
+  CastleRendererInternalShader, CastleRendererInternalTextureEnv, Osm3dProceduralVegetation, Osm3dRtxScreenState,
+  Osm3dRtxMaterials;
 
 type
   { Each ground scene owns its own X3D node. Only the GPU resource is borrowed. }
@@ -565,6 +569,9 @@ begin
       FFragment.Contents := '#define GC_RIDER_SHADOW' + #10 + '#define GC_RIDER_ATLAS' + #10 + FSource
     else if HasMap then FFragment.Contents := '#define GC_RIDER_SHADOW' + #10 + FSource
     else FFragment.Contents := FSource;
+    { The three shadow modes are finite program families. Never reuse the
+      identity of the old code after replacing its source. }
+    ShareEffectProgram(Self);
   end;
 end;
 
@@ -664,7 +671,13 @@ end;
 
 procedure TRiderShadowViewport.RenderWithoutScreenEffects;
 var Previous, P, D, U: TVector3;ScreenTexture:Cardinal;ScreenView,ScreenFocus:TVector4;
+    PreviousReflection:TRtxMaterialPass;
 begin
+  { A menu preview has another camera and screen rectangle. It must never
+    sample the ride's reflection image, including when no shadow atlas exists. }
+  PreviousReflection:=RtxMaterialPass;
+  SetRtxMaterialPass(False,0,Vector4(0,0,1,1));
+  try
   if (Camera = nil) or (CurrentMap = nil) then
   begin inherited; Exit end;
   Previous := CurrentReceiverCamera;
@@ -676,6 +689,9 @@ begin
   finally
     RtxScreenTexture:=ScreenTexture;RtxScreenView:=ScreenView;RtxScreenFocus:=ScreenFocus;
     SetGroundRiderShadowCamera(Previous);
+  end;
+  finally
+    SetRtxMaterialPass(PreviousReflection.Capture,PreviousReflection.Texture,PreviousReflection.View);
   end;
 end;
 
@@ -693,9 +709,16 @@ begin
      (Pos('WorldCaster_', Shape.X3DName) = 1));
 end;
 
+procedure TRiderShadowAtlas.PreparePrograms;
+begin
+  { The query may first become eligible long after the initial camera view. }
+  FProbe.PrepareProgram;
+end;
+
 constructor TRiderShadowAtlas.Create;
 begin
   inherited Create;
+  FMeasureStages:=GetEnvironmentVariable('REZVIVO_RENDER_DIAGNOSTICS')='1';
   Configure(AtlasSize, 16, 160);
   FProbe := TShadowGroundProbe.Create;
   FForest:=TForestShadowCache.Create;
@@ -828,7 +851,7 @@ begin
 end;
 
 procedure TRiderShadowAtlas.RenderSelected(const Camera: TRenderingCamera);
-var I:Integer;Caster:TCastleTransform;UseForest:Boolean;
+var I:Integer;Caster:TCastleTransform;UseForest:Boolean;Started:TTimerResult;
 begin
   FWorldSelected.Clear;FRidersSelected.Clear;FTreesSelected.Clear;
   UseForest:=FRtxRequested and FForest.Ready and (FRenderingZone=3);
@@ -840,6 +863,7 @@ begin
   end;
   { RTX supplies static buildings only. Vegetation stays on the same path
     before/after BVH readiness, so warming a cache cannot freeze nearby leaves. }
+  if FMeasureStages then Started:=Timer;
   if FTemporal.Ready(FRenderingZone) or FTemporal.StaticReady(FRenderingZone) then begin
     if FFrameRtx then FRtx.CopyDepth else begin
       FWorldSelected.Clear;
@@ -850,16 +874,22 @@ begin
       FShadowMinDepth,FShadowMaxDepth);
   end else if FFrameRtx then FRtx.CopyDepth
   else FViewport.InternalRenderShadowCasters(Camera,FWorldSelected,@AcceptShadowShape);
+  if FMeasureStages then begin
+    FStageCpuMS[5]:=FStageCpuMS[5]+TimerSeconds(Timer,Started)*1000;Started:=Timer;
+  end;
   if UseForest then
     FForest.Draw(FLayout.Zones[FRenderingZone].X,FLayout.Zones[FRenderingZone].Y,
       FZoneHalfExtent[FRenderingZone],FShadowMinDepth,FShadowMaxDepth)
   else if not FTemporal.Ready(FRenderingZone) and (FTreesSelected.Count>0) then
     FViewport.InternalRenderShadowCasters(Camera,FTreesSelected,nil,False);
+  if FMeasureStages then FStageCpuMS[6]:=FStageCpuMS[6]+TimerSeconds(Timer,Started)*1000;
   if FWorldShadows and FProbeEnabled and (FRenderingZone=FProbeZone) and
     FProbe.SampleDue(FProbePoint) then
     FProbe.Submit(FProbePoint,FProbeClip,FTileSize,2*FZoneHalfExtent[FRenderingZone]/FTileSize);
+  if FMeasureStages then Started:=Timer;
   if FRidersSelected.Count>0 then
     FViewport.InternalRenderShadowCasters(Camera,FRidersSelected,nil,False);
+  if FMeasureStages then FStageCpuMS[7]:=FStageCpuMS[7]+TimerSeconds(Timer,Started)*1000;
 end;
 
 procedure TRiderShadowAtlas.Render(const Viewport: TCastleViewport;
@@ -885,7 +915,9 @@ var
   ForestRevision:QWord;
   GpuNs:QWord;
   MotionPosition,ShadowAhead:TVector3;
+  StageStarted:TTimerResult;
 begin
+  FillChar(FStageCpuMS,SizeOf(FStageCpuMS),0);
   FWorldShapeCount := 0;
   ClearRtxScreenShadow;FFrameScreen:=False;
   { Callers refill the list every frame, but the resident world usually
@@ -923,7 +955,9 @@ begin
     FRtx.SetDynamicCasters(FCasters);
     Viewport.Camera.GetWorldView(CameraPosition,CameraDirection,CameraUp);
     WindObserveCamera(CameraPosition,PtrUInt(Viewport.Camera));
-    FRtx.Prepare(FWorldCasters,FRtxRevision,CameraPosition,SunDirection,FAtlasSize,FWorldDistance,@AcceptShadowShape);
+    { Screen rays cover the visible surfaces. Static collection already covers
+      at least 600 m. Keep the raster cascade distance out of its invalidation key. }
+    FRtx.Prepare(FWorldCasters,FRtxRevision,CameraPosition,SunDirection,FAtlasSize,160,@AcceptShadowShape);
     Exit;
   end;
   if FWorldShadows then
@@ -935,6 +969,7 @@ begin
     Exit;
   end;
   StartTime := Timer;
+  if FMeasureStages then StageStarted:=StartTime;
   if TemporalShadowMeasure then begin
     while FShadowTimer.ReadSample(GpuNs) do begin
       FShadowGpuMS:=GpuNs/1000000;
@@ -1012,8 +1047,10 @@ begin
     TTextureResources.Unprepare(FMap);
     FMap.Size := MapSize;
   end;
+  if FMeasureStages then begin FStageCpuMS[0]:=TimerSeconds(Timer,StageStarted)*1000;StageStarted:=Timer end;
   TTextureResources.Prepare(FOptions, FMap);
   Resource := TGeneratedShadowMapResource(TTextureResources.Get(FMap));
+  if FMeasureStages then begin FStageCpuMS[1]:=TimerSeconds(Timer,StageStarted)*1000;StageStarted:=Timer end;
   RenderTileSize:=FMap.Size div 2;
   { A newly mounted tile has not connected its receiver effect yet. Do this
     before shadow collection prepares ALL scene shapes (including ground).
@@ -1026,6 +1063,7 @@ begin
     SetGroundRiderShadow(FMap, CurrentMatrix, 1, True, True)
   else
     SetGroundRiderShadow(FMap, CurrentMatrix, Strength, True, False);
+  if FMeasureStages then begin FStageCpuMS[2]:=TimerSeconds(Timer,StageStarted)*1000;StageStarted:=Timer end;
   FViewport := Viewport;
   PreviousX := 0; PreviousY := 0;
   Viewport.Camera.GetWorldView(CameraPosition,CameraDirection,CameraUp);
@@ -1101,6 +1139,7 @@ begin
         FLayout.Zones[3].X,FLayout.Zones[3].Y,FZoneHalfExtent[3],
         MinDepth,MaxDepth,FTileSize);
     end;
+    if FMeasureStages then begin FStageCpuMS[3]:=TimerSeconds(Timer,StageStarted)*1000;StageStarted:=Timer end;
     for Zone := 0 to 3 do
     begin
       FRenderingZone := Zone;
@@ -1162,6 +1201,7 @@ begin
     FViewport := nil;
     FSelected.Clear;
   end;
+  if FMeasureStages then begin FStageCpuMS[4]:=TimerSeconds(Timer,StageStarted)*1000;StageStarted:=Timer end;
   if FFrameScreen or (FProbeEnabled and (FProbeZone < 0)) then FProbe.Reset;
   Viewport.Camera.GetWorldView(CameraPosition,CameraDirection,CameraUp);
   CurrentWorldMatrices := Matrices;
@@ -1175,6 +1215,7 @@ begin
   EnterCriticalSection(RegistryLock);
   try SyncGroundRiderShadowEffects(False);
   finally LeaveCriticalSection(RegistryLock) end;
+  if FMeasureStages then FStageCpuMS[8]:=TimerSeconds(Timer,StageStarted)*1000;
   FSubmitMilliseconds := TimerSeconds(Timer, StartTime) * 1000;
   if TemporalShadowMeasure then FShadowTimer.EndSample;
   Inc(FRenderSerial);
@@ -1190,7 +1231,9 @@ begin
   if Result then Result:=FRtx.TryGetScreenCasterRay(ToSun,MaxRayDistance,ConeTangent);
 end;
 procedure TRiderShadowAtlas.RtxSnapshot(const J:TJSONObject);
-var Zones:TJSONArray; Row,Temporal:TJSONObject; I:Integer;
+const StageNames:array[0..8]of string=('setup_bounds','map_prepare','receiver_prepare',
+  'backend_cache','zones_total','world_render','trees_render','actors_render','publish');
+var Zones:TJSONArray; Row,Temporal,Stages:TJSONObject; I:Integer;
 begin
   J.Add('enabled',FRtxRequested);
   J.Add('screen_world_pass',FFrameScreen);
@@ -1213,6 +1256,9 @@ begin
   Temporal.Add('gpu_sum_ms',FShadowGpuSumMS);
   Temporal.Add('gpu_samples',Int64(FShadowGpuSamples));
   Temporal.Add('cpu_submit_ms',FSubmitMilliseconds);
+  Temporal.Add('cpu_stages_enabled',FMeasureStages);
+  Stages:=TJSONObject.Create;Temporal.Add('cpu_stages_ms',Stages);
+  for I:=0 to High(FStageCpuMS)do Stages.Add(StageNames[I],FStageCpuMS[I]);
   J.Add('temporal',Temporal);
   J.Add('avatar_receiver',FAvatarReceiver);
   J.Add('view_distance',FLayout.ViewDistance);

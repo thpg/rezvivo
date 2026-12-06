@@ -35,6 +35,7 @@ type
     destructor Destroy;override;
     procedure Resize;override;
     procedure Step(Seconds:Single;WorldReady:Boolean;ShowHud:Boolean=True);
+    procedure Refresh(WorldReady,ShowHud,WasDone:Boolean);
     function ControlsTrainer:Boolean;
     property ProfileIndex:Integer read FProfileIndex write SetProfileIndex;
     property FocusMode:Boolean read FFocusMode write SetFocusMode;
@@ -223,9 +224,25 @@ begin if Assigned(OnFinishRide)then OnFinishRide(Self);end;
 function TWorkoutHud.ControlsTrainer:Boolean;
 begin Result:=Player.NeedsTrainerControl;end;
 
-procedure TWorkoutHud.Step(Seconds:Single;WorldReady:Boolean;ShowHud:Boolean);
-var Fresh,CadenceFresh,Pedaling,Done:Boolean;P,C:Double;Target:Integer;NowTick:QWord;S,Next:TWorkoutSegment;
-    Status,Goal,Message:String;Device:Pointer;WasDone:Boolean;
+procedure TWorkoutHud.Step(Seconds:Single;WorldReady,ShowHud:Boolean);
+var PowerFresh,CadenceFresh,WasDone:Boolean;P,C:Double;
+begin
+  WasDone:=Player.State=wsFinished;
+  if Player.State<>wsIdle then begin
+    PowerFresh:=(RiderDevices<>nil)and Assigned(RiderDevices.Power)and
+      RiderDevices.Power.HasData and(RiderDevices.Power.DataAgeSec<3);
+    P:=0;if PowerFresh then P:=RiderDevices.Power.Instant;
+    CadenceFresh:=(RiderDevices<>nil)and Assigned(RiderDevices.Cadence)and
+      RiderDevices.Cadence.HasData and(RiderDevices.Cadence.DataAgeSec<3);
+    C:=0;if CadenceFresh then C:=RiderDevices.Cadence.Instant;
+    Player.Step(Seconds,WorldReady,WorkoutPedaling(PowerFresh,CadenceFresh,P,C),PowerFresh);
+  end;
+  Refresh(WorldReady,ShowHud,WasDone);
+end;
+
+procedure TWorkoutHud.Refresh(WorldReady,ShowHud,WasDone:Boolean);
+var Done:Boolean;Target:Integer;NowTick:QWord;S,Next:TWorkoutSegment;
+    Status,Goal,Message:String;Device:Pointer;
     TrainerState:TTrainerControlStatus;
 begin
   Exists:=(Player.State<>wsIdle)and ShowHud;
@@ -241,15 +258,6 @@ begin
     FChart.FtpWatts:=Round(Player.InitialReferenceWatts);
     RefreshControls;Resize;
   end;
-  Fresh:=(RiderDevices<>nil)and Assigned(RiderDevices.Power)and
-    RiderDevices.Power.HasData and(RiderDevices.Power.DataAgeSec<3);
-  P:=0;if Fresh then P:=RiderDevices.Power.Instant;
-  CadenceFresh:=(RiderDevices<>nil)and Assigned(RiderDevices.Cadence)and
-    RiderDevices.Cadence.HasData and(RiderDevices.Cadence.DataAgeSec<3);
-  C:=0;if CadenceFresh then C:=RiderDevices.Cadence.Instant;
-  Pedaling:=WorkoutPedaling(Fresh,CadenceFresh,P,C);
-  WasDone:=Player.State=wsFinished;
-  Player.Step(Seconds,WorldReady,Pedaling,Fresh);
   Done:=Player.State=wsFinished;S:=Player.Stage;
   FTitle.Caption:=Player.Plan.Name+'  ·  '+Format(UiText('%s elapsed · %s remaining'),
     [FormatWorkoutDuration(Player.Elapsed),

@@ -188,6 +188,9 @@ type
 
     { Останавливает скан. Зовётся автоматически из деструктора. }
     procedure DisableContinuousScan;
+    { Quiesce callbacks without disconnecting trainer control. Views may still
+      finish their rides until Destroy releases the transport hub. }
+    procedure BeginShutdown;
 
     { ── Подключение / отключение конкретного устройства ── }
     procedure ConnectDevice(AEntry: TGameDeviceEntry; ExplicitRequest: Boolean = True);
@@ -661,28 +664,49 @@ begin
 
 end;
 
+procedure TGameDeviceService.BeginShutdown;
+var
+  I: Integer;
+  Context: TGameDeviceService;
+begin
+  if FHub <> nil then begin FHub.BeginShutdown; Exit end;
+  FOnLog := nil;
+  FOnDevicesChanged := nil;
+  FOnSensorDataChanged := nil;
+  FOnConnectionChanged := nil;
+  OnSimSeek := nil;
+  if FContexts <> nil then
+    for I := 1 to FContexts.Count - 1 do
+    begin
+      Context := TGameDeviceService(FContexts[I]);
+      Context.FOnLog := nil;
+      Context.FOnDevicesChanged := nil;
+      Context.FOnSensorDataChanged := nil;
+      Context.FOnConnectionChanged := nil;
+      Context.OnSimSeek := nil;
+    end;
+  Settings.OnSimulationChanged := nil;
+  if FManager <> nil then
+  begin
+    FManager.OnDeviceFound := nil;
+    FManager.OnDeviceDataReceived := nil;
+    FManager.OnDeviceConnectionChanged := nil;
+  end;
+  DisableContinuousScan;
+end;
+
 destructor TGameDeviceService.Destroy;
 var
   K: TSensorKind;
   I:Integer;
 begin
   if FHub=nil then begin
+  BeginShutdown;
   if FContexts<>nil then begin
     for I:=FContexts.Count-1 downto 1 do TObject(FContexts[I]).Free;
     FreeAndNil(FContexts);
   end;
-  Settings.OnSimulationChanged := nil;
-  { Снимаем подписку на OnUpdate ДО уничтожения менеджера —
-    иначе тик после освобождения FManager упадёт с AV. }
-  DisableContinuousScan;
-
-  if Assigned(FManager) then
-  begin
-    FManager.OnDeviceFound := nil;
-    FManager.OnDeviceDataReceived := nil;
-    FManager.OnDeviceConnectionChanged := nil;
-    FManager.DisconnectAll;
-  end;
+  if Assigned(FManager) then FManager.DisconnectAll;
   end;
 
   for K := Low(TSensorKind) to High(TSensorKind) do

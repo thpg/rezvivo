@@ -10,7 +10,7 @@ unit Osm3dRenderInstanced;
 
 interface
 
-uses
+uses CastleShaderPreparation,
   Classes,
   SysUtils,
   Osm3dGpuAccount,
@@ -391,7 +391,7 @@ begin
   PSrc := PAnsiChar(PortableSource);
   SrcLen := Length(PortableSource);
   glShaderSource(Result, 1, @PSrc, @SrcLen);
-  glCompileShader(Result);
+  ShaderCompilationRequested('Osm3dRenderInstanced');glCompileShader(Result);
 
   glGetShaderiv(Result, GL_COMPILE_STATUS, @Status);
   if Status = GL_FALSE then
@@ -414,7 +414,7 @@ begin
   Result := glCreateProgram();
   glAttachShader(Result, VS);
   glAttachShader(Result, FS);
-  glLinkProgram(Result);
+  ShaderLinkRequested('Osm3dRenderInstanced');glLinkProgram(Result);
 
   glGetProgramiv(Result, GL_LINK_STATUS, @Status);
   if Status = GL_FALSE then

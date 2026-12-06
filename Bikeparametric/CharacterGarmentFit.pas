@@ -1,0 +1,131 @@
+unit CharacterGarmentFit;
+{$mode objfpc}{$H+}
+interface
+uses CastleVectors, CharacterMorphLibrary;
+
+{ Cold rest-shape fitting only. Kind: 1 tank, 2 crop, 3 T-shirt, 4 sweatshirt. }
+procedure FitCharacterTop(var Points:TCharacterMorphVectors;
+  const Reference:TCharacterMorphVectors;Kind:Integer;Scale:Single;
+  const BodyOffset:TCharacterMorphVectors=nil);
+
+implementation
+uses Math;
+
+function Smooth(A,B,X:Single):Single;
+begin Result:=EnsureRange((X-A)/(B-A),0.0,1.0);Result:=Result*Result*(3-2*Result) end;
+
+{$I CharacterTopEase.inc}
+
+procedure FitCharacterTop(var Points:TCharacterMorphVectors;
+  const Reference:TCharacterMorphVectors;Kind:Integer;Scale:Single;
+  const BodyOffset:TCharacterMorphVectors);
+const Sections=20;Planes=32;Top=1.39;
+type TSections=array[0..Sections-1,0..Planes-1]of Single;
+var Support,Next:TSections;
+  Used:array[0..Sections-1]of Boolean;
+  NX,NZ:array[0..Planes-1]of Single;
+  I,J,K,A,B,Lo,Hi:Integer;
+  Anatomical:Boolean;
+  Body,Bind:TVector3;
+  Hem,Slope,Step,T,Y,X,Z,D,Radius,Limit,Denom,Blend,Angle,CenterZ,Ease:Single;
+begin
+  if(Kind<1)or(Kind>4)or(Scale<=0)or(Length(Points)<>Length(Reference))then Exit;
+  Anatomical:=(Length(BodyOffset)=Length(Points))and(Length(Points)>0);
+  Hem:=1.025;Slope:=0.45;
+  case Kind of
+    2:begin Hem:=1.15;Slope:=0.45 end;
+    3:begin Hem:=0.981;Slope:=0.18 end;
+    4:begin Hem:=0.979;Slope:=0.13 end;
+  end;
+  Step:=(Top-Hem)/(Sections-1);CenterZ:=-0.035*Scale;
+  for J:=0 to Planes-1 do begin
+    Angle:=2*Pi*J/Planes;NX[J]:=Cos(Angle);NZ[J]:=Sin(Angle);
+  end;
+  for I:=0 to Sections-1 do begin
+    Used[I]:=False;
+    for J:=0 to Planes-1 do Support[I,J]:=-1e20;
+  end;
+  { Supporting planes form a convex cloth section around the fitted body.
+    They bridge the cleavage, ribs and local muscle hollows. A normal
+    extrusion would reproduce all of those hollows as painted-on fabric.
+    Reference coordinates select the torso, so arms never widen its shell. }
+  for I:=0 to High(Points)do begin
+    Body:=Points[I];Bind:=Reference[I];
+    if Anatomical then begin Body:=Body+BodyOffset[I];Bind:=Bind+BodyOffset[I] end;
+    Y:=Bind.Y/Scale;
+    if(Y<Hem-0.006)or(Y>Top)or(Abs(Bind.X)>0.17*Scale)then Continue;
+    T:=EnsureRange((Y-Hem)/Step,0.0,Sections-1.0);
+    if Anatomical then begin A:=Round(T);B:=A end
+    else begin A:=Min(Sections-2,Floor(T));B:=A+1 end;
+    for K:=A to B do begin
+      Used[K]:=True;
+      for J:=0 to Planes-1 do begin
+        D:=Body.X*NX[J]+(Body.Z-CenterZ)*NZ[J];
+        Support[K,J]:=Max(Support[K,J],D);
+      end;
+    end;
+  end;
+  Lo:=-1;for I:=0 to Sections-1 do if Used[I]then begin Lo:=I;Break end;
+  if Lo<0 then Exit;
+  for I:=0 to Sections-1 do if not Used[I]then begin
+    A:=I;while(A>0)and not Used[A]do Dec(A);
+    B:=I;while(B<Sections-1)and not Used[B]do Inc(B);
+    if not Used[A]then A:=B;if not Used[B]then B:=A;
+    T:=0;if B>A then T:=(I-A)/(B-A);
+    for J:=0 to Planes-1 do Support[I,J]:=Support[A,J]*(1-T)+Support[B,J]*T;
+  end;
+  { Below a support point, a relaxed panel cannot snap back into the skin.
+    Limit its inward slope while allowing the silhouette to taper. This
+    is recomputed on a body-profile change, never in the frame loop. }
+  for I:=Sections-2 downto 0 do for J:=0 to Planes-1 do
+    Support[I,J]:=Max(Support[I,J],Support[I+1,J]-Slope*Step*Scale);
+  if Anatomical then begin
+    { Fair each longitudinal fabric panel over neighbouring body sections.
+      The eased surface at each vertex supplies the contact constraint below.
+      Applying it to the most prominent point of an entire horizontal section
+      would print a rigid ledge across the chest for every body profile. }
+    for K:=1 to 2 do begin
+      Next:=Support;
+      for I:=1 to Sections-2 do for J:=0 to Planes-1 do
+        Next[I,J]:=(Support[Max(0,I-2),J]+4*Support[I-1,J]+6*Support[I,J]
+          +4*Support[I+1,J]+Support[Min(Sections-1,I+2),J])/16;
+      Support:=Next;
+    end;
+  end;
+  for I:=0 to High(Points)do begin
+    Bind:=Reference[I];Body:=Points[I];
+    if Anatomical then begin Body:=Body+BodyOffset[I];Bind:=Bind+BodyOffset[I] end;
+    Y:=Bind.Y/Scale;
+    if(Y<Hem-0.012)or(Y>1.43)then Continue;
+    Blend:=(1-Smooth(0.155,0.205,Abs(Bind.X)/Scale))*(1-Smooth(1.34,1.43,Y));
+    if Blend<=0 then Continue;
+    T:=EnsureRange((Y-Hem)/Step,0.0,Sections-1.0);Lo:=Min(Sections-2,Floor(T));Hi:=Lo+1;T:=T-Lo;
+    X:=Body.X;Z:=Body.Z-CenterZ;Radius:=Sqrt(X*X+Z*Z);
+    if Radius<1e-6 then Continue;
+    X:=X/Radius;Z:=Z/Radius;Limit:=1e20;
+    for J:=0 to Planes-1 do begin
+      Denom:=NX[J]*X+NZ[J]*Z;
+      if Denom>1e-5 then begin
+        D:=Support[Lo,J]*(1-T)+Support[Hi,J]*T;
+        Limit:=Min(Limit,D/Denom);
+      end;
+    end;
+    { Bridge hollows in the skin support. All vertices sewn to a given
+      body point receive the same translation, retaining their own eased
+      cut and the thickness of the turned hem. }
+    if(Limit<1e10)and(Anatomical or(Limit>Radius))then begin
+      D:=Limit-Radius;
+      if Anatomical then begin
+        { Fit both sides of the support surface. Outward-only corrections
+          bridge hollows but leave a small skin protrusion plus the whole
+          garment ease on top of it. Here a protrusion may take up ease.
+          Leave at least 2 mm between the panel and its anatomical source. }
+        Ease:=Scale*CharacterTopEase(Kind,Y);
+        D:=Max(0.002*Scale-Ease,D-0.38*Ease);
+      end;
+      D:=D*Blend;
+      Points[I].X:=Points[I].X+X*D;Points[I].Z:=Points[I].Z+Z*D;
+    end;
+  end;
+end;
+end.

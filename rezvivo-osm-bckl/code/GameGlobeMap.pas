@@ -3,7 +3,7 @@ unit GameGlobeMap;
 interface
 uses Classes, SysUtils, fpjson, CastleUIControls, CastleViewport, CastleVectors, CastleScene,
   CastleKeysMouse, CastleImages, X3DNodes, Osm3dGeoMath, Osm3dFlatMap,
-  GameGlobeMath, GameGlobePatch, GameVectorMap;
+  Osm3dFlatMapLoading, CastleControls, GameMenuTheme, GameGlobeMath, GameGlobePatch, GameVectorMap;
 type
   TGlobeLine=record Id:Int64;Color:TVector4;Width:Single;Segments:array of array of TLatLon;end;
   TGlobeStroke=record Id:Int64;Color:TVector4;Width:Single;Count:Integer;Points,Triangles:array of TVector2;end;
@@ -29,6 +29,12 @@ type
     FScene:TCastleScene;FSceneRoot:TX3DRootNode;
     FVectorMap:TVectorMap;
     FAttribution:TCastleUserInterface;
+    FLoadLog:TFlatMapLoadLog;
+    FLoadPanel:TMenuPanel;
+    FLoadTitle:TMenuLabel;
+    FLoadLabels:array[0..3] of TMenuLabel;
+    FLoadUpdateAt:QWord;
+    FLoadStatusTopInset:Single;
     FOnChanged,FOnSelect:TNotifyEvent;
     FFitArea:TCastleUserInterface;
     procedure SyncProjection;
@@ -43,6 +49,7 @@ type
     procedure RenderMapLines;
     procedure PaintOverlay;
     procedure ZoomStep(Delta:Single);
+    procedure UpdateLoadStatus;
   protected
     procedure RenderOverlay;virtual;
   public
@@ -73,10 +80,11 @@ type
     property Zoom:Integer read FZoom;
     property FitArea:TCastleUserInterface read FFitArea write FFitArea;
     property TileLoadingPaused:Boolean read FLoadingPaused;
+    property LoadStatusTopInset:Single read FLoadStatusTopInset write FLoadStatusTopInset;
   end;
 implementation
 uses Math, CastleTransform, CastleRectangles, CastleColors, CastleGLUtils, CastleGLImages,
-  CastleRenderContext, CastleControls, Osm3dStudioSettings, GameGlobeCoverage;
+  CastleRenderContext, Osm3dStudioSettings, GameGlobeCoverage, UiTranslations;
 type
   TGlobeOverlay=class(TCastleUserInterface)
     Map:TGlobeMap;
@@ -103,7 +111,7 @@ begin
   if Old<>nil then begin Old.KeepExistingEnd;Old.FreeIfUnused;end;
 end;
 constructor TGlobeMap.Create(AOwner:TComponent);
-var Overlay:TGlobeOverlay;Attribution:TCastleLabel;
+var Overlay:TGlobeOverlay;Attribution:TCastleLabel;I:Integer;
 begin
   inherited;FTiles:=TList.Create;FCenter:=TLatLon.Make(35,35);
   FAltitude:=2.8;FTargetAltitude:=FAltitude;FRequestedZoom:=-1;
@@ -117,7 +125,8 @@ begin
   FSouth:=TGlobePatch.CreatePatch(TTileXY.Make(0,0,2),-1);FSceneRoot.AddChildren(FSouth.Node);
   FScene:=TCastleScene.Create(Self);FScene.Load(FSceneRoot,True);
   FScene.ProcessEvents:=False;FScene.Pickable:=False;FScene.Collides:=False;Items.Add(FScene);
-  FVectorMap:=TVectorMap.Create(Self);InsertFront(FVectorMap);
+  FLoadLog:=TFlatMapLoadLog.Create;
+  FVectorMap:=TVectorMap.Create(Self);FVectorMap.LoadLog:=FLoadLog;InsertFront(FVectorMap);
   { A viewport child gets CGE's ordinary 2D render state. Drawing directly
     after inherited viewport Render still uses its perspective/depth state. }
   Overlay:=TGlobeOverlay.Create(Self);Overlay.Map:=Self;Overlay.FullSize:=True;InsertFront(Overlay);
@@ -125,6 +134,22 @@ begin
   Attribution.FontSize:=11;Attribution.Color:=White;Attribution.Frame:=True;
   Attribution.Anchor(hpRight,-8);Attribution.Anchor(vpBottom,4);InsertFront(Attribution);
   FAttribution:=Attribution;
+  FLoadStatusTopInset:=8;
+  FLoadPanel:=TMenuPanel.Create(Self);FLoadPanel.Name:='FlatMapLoadStatus';
+  FLoadPanel.Anchor(hpRight,-8);FLoadPanel.Anchor(vpTop,-FLoadStatusTopInset);
+  FLoadPanel.Exists:=False;InsertFront(FLoadPanel);
+  FLoadTitle:=TMenuLabel.Create(Self);FLoadTitle.Name:='FlatMapLoadTitle';
+  FLoadTitle.FontSize:=12;FLoadTitle.Color:=MenuMuted;
+  FLoadTitle.Anchor(hpLeft,10);FLoadTitle.Anchor(vpTop,-8);
+  BindUiText(FLoadTitle,'Map servers');FLoadPanel.InsertFront(FLoadTitle);
+  for I:=0 to High(FLoadLabels) do begin
+    FLoadLabels[I]:=TMenuLabel.Create(Self);
+    FLoadLabels[I].Name:='FlatMapLoadRequest'+IntToStr(I);
+    FLoadLabels[I].FontSize:=11;FLoadLabels[I].Exists:=False;
+    FLoadLabels[I].Anchor(hpLeft,10);
+    FLoadLabels[I].Anchor(vpTop,-(32+I*34));
+    FLoadPanel.InsertFront(FLoadLabels[I]);
+  end;
   SyncProjection;
 end;
 destructor TGlobeMap.Destroy;
@@ -143,6 +168,7 @@ begin
     FSceneRoot.RemoveChildren(FSouth.Node);FreeAndNil(FSouth);
   finally FScene.EndChangesSchedule;end;
   for I:=0 to FTiles.Count-1 do TObject(FTiles[I]).Free;FTiles.Free;
+  FreeAndNil(FLoadLog);
   Items.Remove(FScene);FreeAndNil(FScene);FSceneRoot:=nil;
   inherited;
 end;
@@ -164,6 +190,7 @@ procedure TGlobeMap.SetActive(Value:Boolean);
 var I:Integer;T:TGlobeTile;
 begin
   FActive:=Value;FDrag:=False;FZoomAnchor:=False;
+  if not Value then FLoadPanel.Exists:=False;
   if not Value then FVectorMap.StopLoading;
   if Value then Changed else for I:=0 to FTiles.Count-1 do begin
     T:=TGlobeTile(FTiles[I]);if T.Task<>nil then begin T.Task.Cancel;T.Attempted:=T.Texture<>nil;T.Detailed:=T.DetailReady;end;
@@ -178,6 +205,7 @@ procedure TGlobeMap.PauseTileLoading(Value:Boolean);
 var I:Integer;T:TGlobeTile;
 begin
   FLoadingPaused:=Value;
+  if Value then FLoadPanel.Exists:=False;
   if Value then FVectorMap.StopLoading;
   if Value then for I:=0 to FTiles.Count-1 do begin
     T:=TGlobeTile(FTiles[I]);if T.Task<>nil then T.Task.Cancel;
@@ -334,6 +362,7 @@ begin
   end;
   if FDirty then begin PrepareTiles;FDirty:=False;end;
   FVectorMap.Prepare(FView,RenderRect,UIScale,SecondsPassed,True,FLoadingPaused);
+  if not FActive then Exit;
   FLoadDelay:=Max(0,FLoadDelay-SecondsPassed);NowTick:=GetTickCount64;Active:=0;Uploads:=0;
   for I:=FTiles.Count-1 downto 0 do begin T:=TGlobeTile(FTiles[I]);
     if T.Task<>nil then begin
@@ -385,7 +414,7 @@ begin
       visible tiles before scheduling the heavier OSM/DEM pass. }
     T.Task:=TFlatMapTask.Create(T.Tile.Zoom,T.Tile.X,T.Tile.Y,DefaultCacheRoot,Pass=1,
       (Pass=0)and(T.Tile.Zoom>=FLAT_MAP_DETAIL_ZOOM)and(T.Tile.Zoom<VECTOR_MAP_MIN_ZOOM),
-      Pass=0,T.Tile.Zoom>=VECTOR_MAP_MIN_ZOOM);T.Task.Start;Inc(Active);
+      Pass=0,T.Tile.Zoom>=VECTOR_MAP_MIN_ZOOM,FLoadLog);T.Task.Start;Inc(Active);
   end;
   if FMeshDirty then begin PositionPatches;FMeshDirty:=False;end;
   { Active coverage pins its sources, including ancestors and descendants. }
@@ -399,9 +428,104 @@ begin
   if FDelay>0 then begin FDelay:=FDelay-SecondsPassed;
     if(FDelay<=0)and not FDrag and Assigned(FOnChanged)then FOnChanged(Self);
   end;
+  if NowTick>=FLoadUpdateAt then UpdateLoadStatus;
 end;
+
+procedure TGlobeMap.UpdateLoadStatus;
+const HeaderHeight=32; RowHeight=34;
+var Rows:TFlatMapRequests; Selected:array[0..3] of TFlatMapRequest;
+    Tick:QWord; I,N,Limit:Integer; W,H,VisibleTop,VisibleBottom,Scale:Single;
+    Bounds:TFloatRectangle; Ancestor:TCastleUserInterface;
+    L:TMenuLabel; R:TFlatMapRequest; Caption,Source,Status,Host:string;
+
+  procedure SelectRows(Active,FeatureRequest:Boolean; MaxRows:Integer);
+  var Row:TFlatMapRequest; IsFeature:Boolean;
+  begin
+    for Row in Rows do begin
+      if N>=MaxRows then Exit;
+      IsFeature:=FlatMapFeatureRequest(Row);
+      if (Row.Active=Active) and (IsFeature=FeatureRequest) and not Row.Cancelled
+        and (Row.Active or (Tick-Row.UpdatedAt<=18000)) then begin
+        Selected[N]:=Row;
+        Inc(N);
+      end;
+    end;
+  end;
+
+begin
+  Tick:=GetTickCount64;
+  FLoadUpdateAt:=Tick+200;
+  N:=0;
+  Bounds:=RenderRect;
+  VisibleTop:=Bounds.Top;VisibleBottom:=Max(0,Bounds.Bottom);
+  if Container<>nil then VisibleTop:=Min(VisibleTop,Container.UnscaledHeight);
+  Ancestor:=Parent;
+  while Ancestor<>nil do begin
+    if Ancestor is TCastleScrollView then begin
+      VisibleTop:=Min(VisibleTop,Ancestor.RenderRect.Top);
+      VisibleBottom:=Max(VisibleBottom,Ancestor.RenderRect.Bottom);
+    end;
+    Ancestor:=Ancestor.Parent;
+  end;
+  Scale:=Max(0.25,UIScale);
+  H:=(VisibleTop-VisibleBottom)/Scale-FLoadStatusTopInset;
+  if FActive and not FLoadingPaused and (EffectiveWidthForChildren>=275)
+    and (H>=HeaderHeight+RowHeight+8) then begin
+    Rows:=FLoadLog.Snapshot;
+    Limit:=EnsureRange(Trunc((H-HeaderHeight-8)/RowHeight),1,Length(Selected));
+    SelectRows(True,True,Min(2,Limit));
+    SelectRows(False,True,Limit);
+    SelectRows(True,False,Min(N+1,Limit));
+    SelectRows(False,False,Limit);
+  end;
+  FLoadPanel.Exists:=N>0;
+  if not FLoadPanel.Exists then Exit;
+  FLoadPanel.Anchor(vpTop,-FLoadStatusTopInset-(Bounds.Top-VisibleTop)/Scale);
+  W:=Min(372,EffectiveWidthForChildren-16);
+  FLoadPanel.Width:=W;
+  FLoadPanel.Height:=HeaderHeight+N*RowHeight;
+  for I:=0 to High(FLoadLabels) do begin
+    L:=FLoadLabels[I];L.Exists:=I<N;
+    if not L.Exists then Continue;
+    R:=Selected[I];
+    Source:=R.Source;
+    if Source='PBF overview' then Source:='PBF z7–11';
+    if Source='Map background' then Source:=UiText('Map');
+    Caption:=Source+' · '+R.Tile.ToString;
+    if R.Method<>'' then Caption:=R.Method+' '+Caption;
+    Host:=R.Host;
+    if Length(Host)>28 then Host:=Copy(Host,1,25)+'…';
+    L.Color:=MenuText;
+    if R.Active then begin
+      if R.QueueState='queued' then Status:=Format(UiText('Queue %d/%d'),[R.QueuePosition,R.QueueTotal])
+      else if (R.QueueState='running') and (R.TileCount>0) then
+        Status:=Format(UiText('Preparing tiles %d/%d'),[R.CachedTiles,R.TileCount])
+      else if R.QueueState='running' then Status:=UiText('Reading map data')
+      else Status:=UiText('Loading…');
+      Status:=Status+Format(' · %.1f s',[(Tick-R.StartedAt)/1000]);
+      L.Color:=MenuAccent;
+    end else if R.Cached then Status:=UiText('From cache')
+    else if R.Status>0 then begin
+      Status:='HTTP '+IntToStr(R.Status);
+      if (R.Status>=200) and (R.Status<300) then L.Color:=MenuSuccess
+      else if R.Status=404 then L.Color:=MenuWarning
+      else L.Color:=MenuError;
+    end else begin
+      Status:=UiText('Connection failed');
+      L.Color:=MenuError;
+    end;
+    if not R.Active and (R.ElapsedMs>0) then
+      Status:=Status+Format(' · %d ms',[Int64(R.ElapsedMs)]);
+    if (Host<>'') and not R.Cached then Status:=Host+' · '+Status;
+    Caption:=Caption+LineEnding+Status;
+    L.MaxWidth:=W-20;
+    if L.Caption<>Caption then L.Caption:=Caption;
+  end;
+end;
+
 function TGlobeMap.MapStats:TJSONObject;
 var I,V,R,D,P,Partial,MinZ,MaxZ,Rendered,Fallback,FromDetail:Integer;T:TGlobeTile;Workers:TFlatMapWorkerStats;
+    Requests:TJSONArray; Row:TFlatMapRequest;
 begin
   V:=0;R:=0;D:=0;P:=0;Partial:=0;MinZ:=18;MaxZ:=0;Rendered:=0;Fallback:=0;FromDetail:=0;
   for I:=0 to FTiles.Count-1 do begin T:=TGlobeTile(FTiles[I]);
@@ -417,6 +541,13 @@ begin
     'rendered',Rendered,'fallback',Fallback,'rendered_detail',FromDetail,'uncovered',FUncovered,'loading_paused',FLoadingPaused]);
   Workers:=FlatMapWorkerStats;
   Result.Add('vector',FVectorMap.Stats);
+  Requests:=TJSONArray.Create;
+  for Row in FLoadLog.Snapshot do
+    Requests.Add(TJSONObject.Create(['tile',Row.Tile.ToString,'source',Row.Source,
+      'host',Row.Host,'path',Row.Path,'method',Row.Method,'active',Row.Active,'cached',Row.Cached,
+      'cached_tiles',Row.CachedTiles,'tile_count',Row.TileCount,'queue_state',Row.QueueState,'queue_position',Row.QueuePosition,'queue_total',Row.QueueTotal,
+      'cancelled',Row.Cancelled,'status',Row.Status,'bytes',Row.Bytes,'ms',Int64(Row.ElapsedMs)]));
+  Result.Add('map_requests',Requests);
   Result.Add('fractional_zoom',FView.NominalZoom);
   Result.Add('exists',Exists);Result.Add('active',FActive);
   Result.Add('rect',TJSONArray.Create([RenderRect.Left,RenderRect.Bottom,RenderRect.Width,RenderRect.Height]));

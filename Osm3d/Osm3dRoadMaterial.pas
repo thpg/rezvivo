@@ -44,6 +44,8 @@ function RoadMaterialRegisterArea(Row: Integer; Condition: Integer = 0): Integer
 procedure SetRoadMaterialMode(Mode: TRoadMaterialMode; SavePreference: Boolean = True);
 function RoadMaterialMode: TRoadMaterialMode;
 function RoadMaterialModeName: string;
+function RoadPageCandidateWins(CandidateDistance: Single; CandidateProfile, CandidateBlock: Integer;
+  BestDistance: Single; BestProfile, BestBlock: Integer): Boolean;
 procedure RoadMaterialRender(const Focus: TVector3);
 function RoadMaterialDebug: string;
 
@@ -70,6 +72,7 @@ const
 type
   TProfile = record Width, Seed, Origin: Single; AreaRow, MotorLanes, Condition, Unpaved: Integer; IsArea, Concrete: Boolean; Layout:TRoadLaneLayout end;
   TPage = record Profile, Block: Integer; LastWanted: QWord; Distance: Single end;
+  TRoadPageWanted = record Address, Profile, Block: Integer; Distance: Single end;
   TRoadTextureNode = class(TShaderTextureNode)
   public Kind: Integer end;
   TRoadTextureResource = class(TSingleTextureResource)
@@ -95,6 +98,13 @@ type
     FocusPosition: TVector3;
     LastSubmitMs: Double;
     LastScan: TTimerResult;
+    Wanted: array of TRoadPageWanted;
+    WantedCount: Integer;
+    WantedByAddress: specialize TDictionary<Integer,Integer>;
+    RequestRevision: QWord;
+    SelectionValid, Settled: Boolean;
+    OwnerChanges: QWord;
+    LastConflictAddress, PreviousProfile, PreviousBlock, NewProfile, NewBlock: Integer;
     Failed: Boolean;
     constructor Create;
     destructor Destroy; override;
@@ -103,6 +113,7 @@ type
     procedure Ensure;
     procedure UploadLayouts;
     procedure WriteDirectory(Profile, Block, Page: Integer);
+    procedure SelectRequests(const Focus: TVector3);
     procedure Bake(Page, Profile, Block: Integer);
   end;
 
@@ -111,6 +122,7 @@ var
   Profiles: array of TProfile;
   ProfileMap: specialize TDictionary<string,Integer>;
   Attributes: TRoadCoordAttribute = nil;
+  RoadRequestRevision: QWord = 0;
   Effects: TRoadGroundEffect = nil;
   CurrentMode: TRoadMaterialMode = rmmCached;
   Cache: TCache = nil;
@@ -123,7 +135,11 @@ end;
 function RoadMaterialSamplingGLSL: string;
 begin
   Result := '#define RP_LIVE_FINISH' + #10 + '#ifndef RZ_SURFACE_UNIFORM' + #10 + '#define RZ_SURFACE_UNIFORM' + #10 + 'uniform vec4 rz_surface;' + #10 + '#endif' + #10 + RoadMaterialGLSL +
-    'uniform float rp_mode, rz_complexity;' + #10 +
+    'uniform float rp_mode;' + #10 +
+    '#ifndef RZ_WORLD_COMPLEXITY_UNIFORM' + #10 +
+    '#define RZ_WORLD_COMPLEXITY_UNIFORM' + #10 +
+    'uniform float rz_complexity;' + #10 +
+    '#endif' + #10 +
     'uniform sampler2D rp_color, rp_normal, rp_table, rp_height;' + #10 +
     'varying vec4 vRoadCoord, vRoadStyle;' + #10 +
     'vec4 rp_laneLayout(vec4 coord, vec4 style) {' + #10 +
@@ -256,6 +272,15 @@ begin
   Inc(Result,((Block mod BlocksPerRoad)+BlocksPerRoad) mod BlocksPerRoad);
 end;
 
+function RoadPageCandidateWins(CandidateDistance: Single; CandidateProfile, CandidateBlock: Integer;
+  BestDistance: Single; BestProfile, BestBlock: Integer): Boolean;
+begin
+  Result := (BestProfile = 0) or (CandidateDistance < BestDistance) or
+    ((CandidateDistance = BestDistance) and
+     ((CandidateProfile < BestProfile) or
+      ((CandidateProfile = BestProfile) and (CandidateBlock < BestBlock))));
+end;
+
 procedure TRoadCoordAttribute.Publish(const Requests: TRoadPageRequests);
 var I:Integer;
 begin
@@ -270,6 +295,7 @@ begin
       FMaxX:=Max(FMaxX,Requests[I].MaxX); FMaxZ:=Max(FMaxZ,Requests[I].MaxZ);
     end;
     FNext := Attributes; Attributes := Self; FPublished := True;
+    Inc(RoadRequestRevision);
   finally LeaveCriticalSection(Lock) end;
 end;
 
@@ -278,6 +304,7 @@ var A: TRoadCoordAttribute;
 begin
   EnterCriticalSection(Lock);
   try
+    if FPublished then Inc(RoadRequestRevision);
     if FPublished then
       if Attributes=Self then Attributes:=FNext else
       begin
@@ -393,6 +420,7 @@ begin Result:=Bind(TextureUnit) end;
 constructor TCache.Create;
 begin
   inherited;
+  WantedByAddress:=specialize TDictionary<Integer,Integer>.Create;
   SetLength(Directory,TableSize*TableSize);
   ApplicationProperties.OnGLContextCloseObject.Add(@ContextClose);
 end;
@@ -400,6 +428,7 @@ destructor TCache.Destroy;
 begin
   ApplicationProperties.OnGLContextCloseObject.Remove(@ContextClose);
   ContextClose(nil);
+  WantedByAddress.Free;
   inherited;
 end;
 procedure TCache.ContextClose(Sender: TObject);
@@ -419,6 +448,7 @@ begin
   ProgramId:=0; FBO:=0; VAO:=0;
   FillChar(Textures,SizeOf(Textures),0);
   FillChar(Pages,SizeOf(Pages),0);
+  SelectionValid:=False; Settled:=False;
   if Length(Directory)>0 then FillChar(Directory[0],Length(Directory)*SizeOf(TVector4),0);
 end;
 
@@ -596,10 +626,47 @@ begin
   Inc(Generated);
 end;
 
+procedure TCache.SelectRequests(const Focus: TVector3);
+const RadiusSquared = 150*150;
+var
+  A: TRoadCoordAttribute; R: TRoadPageRequest; I,Index,Address: Integer;
+  Dx,Dz,Distance,ClosestSquared: Single;
+begin
+  if RequestRevision<>RoadRequestRevision then WantedByAddress.Clear;
+  WantedCount:=0; RequestCount:=0; ClosestSquared:=MaxSingle;
+  A:=Attributes;
+  while A<>nil do begin
+    Dx:=Max(Max(A.FMinX-Focus.X,Focus.X-A.FMaxX),0.0);
+    Dz:=Max(Max(A.FMinZ-Focus.Z,Focus.Z-A.FMaxZ),0.0);
+    if Dx*Dx+Dz*Dz<=RadiusSquared then for I:=0 to High(A.FRequests) do begin
+      R:=A.FRequests[I];
+      Dx:=Max(Max(R.MinX-Focus.X,Focus.X-R.MaxX),0.0);
+      Dz:=Max(Max(R.MinZ-Focus.Z,Focus.Z-R.MaxZ),0.0);
+      Distance:=Dx*Dx+Dz*Dz;
+      Inc(RequestCount); ClosestSquared:=Min(ClosestSquared,Distance);
+      if (Distance>RadiusSquared) or (R.Profile<=0) or (R.Profile>=Length(Profiles)) then Continue;
+      Address:=PageAddress(R.Profile,R.Block);
+      if not WantedByAddress.TryGetValue(Address,Index) or (Index>=WantedCount) or
+         (Wanted[Index].Address<>Address) then begin
+        Index:=WantedCount; Inc(WantedCount);
+        if WantedCount>Length(Wanted) then SetLength(Wanted,Max(32,2*Length(Wanted)));
+        WantedByAddress.AddOrSetValue(Address,Index);
+      end else if not RoadPageCandidateWins(Distance,R.Profile,R.Block,
+        Wanted[Index].Distance,Wanted[Index].Profile,Wanted[Index].Block) then Continue;
+      Wanted[Index].Address:=Address; Wanted[Index].Distance:=Distance;
+      Wanted[Index].Profile:=R.Profile; Wanted[Index].Block:=R.Block;
+    end;
+    A:=A.FNext;
+  end;
+  if RequestCount=0 then Closest:=1e20 else Closest:=Sqrt(ClosestSquared);
+  FocusPosition:=Focus; RequestRevision:=RoadRequestRevision; SelectionValid:=True; Settled:=False;
+end;
+
 procedure RoadMaterialRender(const Focus: TVector3);
 var
-  A: TRoadCoordAttribute; R: TRoadPageRequest; I,J,Slot,BestP,BestB,Address: Integer;
-  Dx,Dz,Dist,BestDist: Single;
+  I,J,Slot,BestP,BestB,Address: Integer;
+  BestDist: Single;
+  W: TRoadPageWanted;
   OldProgram,OldVAO,OldFBO,OldTex,OldActive: GLint;
   VP, ScissorBox: array[0..3] of GLint;
   Mask: array[0..3] of GLboolean;
@@ -614,51 +681,44 @@ begin
     Cache.UploadLayouts;
     if (CurrentMode<>rmmCached) or Cache.Failed then Exit;
     Inc(Cache.Frame);
+    if Cache.Settled and (Cache.RequestRevision=RoadRequestRevision) and
+       (Cache.FocusPosition.X=Focus.X) and (Cache.FocusPosition.Z=Focus.Z) then Exit;
     // Bound both scheduling and generation to 40 Hz, independently of the
     // unlimited render FPS. A missing page immediately uses the direct shader.
     if (Cache.Frame>1) and (TimerSeconds(Timer,Cache.LastScan)<0.025) then Exit;
     Cache.LastScan:=Timer;
+    if not Cache.SelectionValid or (Cache.RequestRevision<>RoadRequestRevision) or
+       (Cache.FocusPosition.X<>Focus.X) or (Cache.FocusPosition.Z<>Focus.Z) then
+      Cache.SelectRequests(Focus);
     BestP:=0; BestB:=0; BestDist:=150*150;
     for I:=0 to PageCount-1 do Cache.Pages[I].Distance:=1e20;
-    Cache.RequestCount:=0; Cache.Closest:=1e20; Cache.FocusPosition:=Focus;
-    A:=Attributes;
-    while A<>nil do
-    begin
-      Dx:=Max(Max(A.FMinX-Focus.X,Focus.X-A.FMaxX),0.0);
-      Dz:=Max(Max(A.FMinZ-Focus.Z,Focus.Z-A.FMaxZ),0.0);
-      if Dx*Dx+Dz*Dz>150*150 then begin A:=A.FNext; Continue end;
-      for I:=0 to High(A.FRequests) do
-      begin
-        R:=A.FRequests[I];
-        Dx:=Max(Max(R.MinX-Focus.X,Focus.X-R.MaxX),0.0);
-        Dz:=Max(Max(R.MinZ-Focus.Z,Focus.Z-R.MaxZ),0.0);
-        Dist:=Dx*Dx+Dz*Dz;
-        Inc(Cache.RequestCount); Cache.Closest:=Min(Cache.Closest,Sqrt(Dist));
-        if Dist>150*150 then Continue;
-        Address:=PageAddress(R.Profile,R.Block);
-        J:=Round(Cache.Directory[Address].X)-1;
-        if (J>=0) and (Abs(Cache.Directory[Address].Y-R.Block)<0.1) and
-           (Abs(Cache.Directory[Address].Z-Profiles[R.Profile].AreaRow)<0.1) and
-           (Abs(Cache.Directory[Address].W-Profiles[R.Profile].Condition)<0.1) then
-        begin Cache.Pages[J].LastWanted:=Cache.Frame; Cache.Pages[J].Distance:=Min(Cache.Pages[J].Distance,Dist); Inc(Cache.Hits) end
-        else
-        begin
-          Inc(Cache.Misses);
-          if Dist<BestDist then
-          begin BestDist:=Dist; BestP:=R.Profile; BestB:=R.Block end;
+    for I:=0 to Cache.WantedCount-1 do begin
+      W:=Cache.Wanted[I];
+      J:=Round(Cache.Directory[W.Address].X)-1;
+      if (J>=0) and (Cache.Pages[J].Profile=W.Profile) and (Cache.Pages[J].Block=W.Block) then begin
+        Cache.Pages[J].LastWanted:=Cache.Frame;
+        Cache.Pages[J].Distance:=W.Distance; Inc(Cache.Hits);
+      end else begin
+        Inc(Cache.Misses);
+        if RoadPageCandidateWins(W.Distance,W.Profile,W.Block,BestDist,BestP,BestB) then begin
+          BestDist:=W.Distance; BestP:=W.Profile; BestB:=W.Block;
         end;
       end;
-      A:=A.FNext;
     end;
-    if BestP=0 then Exit;
-    Slot:=-1;
-    for I:=0 to PageCount-1 do
+    if BestP=0 then begin Cache.Settled:=True; Exit end;
+    Address:=PageAddress(BestP,BestB);
+    Slot:=Round(Cache.Directory[Address].X)-1;
+    if Slot>=0 then begin
+      Inc(Cache.OwnerChanges); Cache.LastConflictAddress:=Address;
+      Cache.PreviousProfile:=Cache.Pages[Slot].Profile; Cache.PreviousBlock:=Cache.Pages[Slot].Block;
+      Cache.NewProfile:=BestP; Cache.NewBlock:=BestB;
+    end else for I:=0 to PageCount-1 do
       if Cache.Pages[I].Profile=0 then begin Slot:=I; Break end;
     if Slot<0 then
       for I:=0 to PageCount-1 do
         if (Cache.Pages[I].Distance>BestDist+0.01) and
            ((Slot<0) or (Cache.Pages[I].Distance>Cache.Pages[Slot].Distance)) then Slot:=I;
-    if Slot<0 then Exit; // no cache thrashing; missing areas use the direct material
+    if Slot<0 then begin Cache.Settled:=True; Exit end;
     Started:=Timer;
     glGetIntegerv(GL_CURRENT_PROGRAM,@OldProgram);
     glGetIntegerv(GL_VERTEX_ARRAY_BINDING,@OldVAO);
@@ -714,7 +774,10 @@ begin
       Result:=Result+Format(' pages_generated=%d hits=%d misses=%d submit_ms=%.3f failed=%s',
         [Cache.Generated,Cache.Hits,Cache.Misses,Cache.LastSubmitMs,BoolToStr(Cache.Failed,True)])+
         Format(' requests=%d closest=%.1f focus=%.1f,%.1f frame=%d',
-        [Cache.RequestCount,Cache.Closest,Cache.FocusPosition.X,Cache.FocusPosition.Z,Cache.Frame]);
+        [Cache.RequestCount,Cache.Closest,Cache.FocusPosition.X,Cache.FocusPosition.Z,Cache.Frame])+
+        Format(' settled=%s owners=%d replacements=%d last_address=%d old=%d/%d new=%d/%d',
+          [BoolToStr(Cache.Settled,True),Cache.WantedCount,Cache.OwnerChanges,Cache.LastConflictAddress,
+           Cache.PreviousProfile,Cache.PreviousBlock,Cache.NewProfile,Cache.NewBlock]);
   finally LeaveCriticalSection(Lock) end;
 end;
 

@@ -1,0 +1,61 @@
+--- a/src/base_rendering/castlerendercontext.pas
++++ b/src/base_rendering/castlerendercontext.pas
+@@ -125,6 +125,7 @@
+       WarningViewportTooLargeDone: Boolean;
+       FCurrentProgram: TGLSLProgram;
+       FCurrentVao: TVertexArrayObject;
++      FCurrentVaoKnown, FCurrentProgramKnown: Boolean;
+       FBlendingSourceFactor: TBlendingSourceFactor;
+       FBlendingDestinationFactor: TBlendingDestinationFactor;
+       FBlendingEnabled: Boolean;
+@@ -311,6 +312,12 @@
+       @nil if none.. }
+     property CurrentVao: TVertexArrayObject read FCurrentVao write SetCurrentVao;
+ 
++    { Call after restoring raw OpenGL program / VAO bindings outside this
++      class. Their numeric names need not belong to a managed wrapper.
++      Forget the cached wrappers without changing GL state; the next setter
++      must bind even when its value is nil or equals the previous wrapper. }
++    procedure InvalidateProgramAndVaoBindings;
++
+     { Does the current color buffer have any alpha channel.
+       Some blending features depend on storing alpha in the color channel. }
+     function ColorBufferHasAlpha: Boolean; deprecated 'use GLFeatures.AlphaBits > 0';
+@@ -753,18 +760,20 @@
+ 
+ procedure TRenderContext.SetCurrentProgram(const Value: TGLSLProgram);
+ begin
+-  if FCurrentProgram <> Value then
++  if (not FCurrentProgramKnown) or (FCurrentProgram <> Value) then
+   begin
+     FCurrentProgram := Value;
++    FCurrentProgramKnown := True;
+     InternalSetCurrentProgram(Value);
+   end;
+ end;
+ 
+ procedure TRenderContext.SetCurrentVao(const Value: TVertexArrayObject);
+ begin
+-  if FCurrentVao <> Value then
++  if (not FCurrentVaoKnown) or (FCurrentVao <> Value) then
+   begin
+     FCurrentVao := Value;
++    FCurrentVaoKnown := True;
+     if GLFeatures.VertexArrayObject then
+     begin
+       if Value <> nil then
+@@ -773,6 +782,14 @@
+         glBindVertexArray(GLObjectNone);
+     end;
+   end;
++end;
++
++procedure TRenderContext.InvalidateProgramAndVaoBindings;
++begin
++  FCurrentProgram := nil;
++  FCurrentVao := nil;
++  FCurrentProgramKnown := False;
++  FCurrentVaoKnown := False;
+ end;
+ 
+ function TRenderContext.ColorBufferHasAlpha: Boolean;

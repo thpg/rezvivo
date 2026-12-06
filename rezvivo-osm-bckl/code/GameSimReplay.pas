@@ -3,7 +3,7 @@ unit GameSimReplay;
 interface
 uses Classes, SysUtils, Contnrs, CastleVectors, GamePhysicalAgent,
   GameCinematicCamera, GameRiderPoseControl, BikeParametric, GamePhysicsCommon,
-  GameSimCameraTrack, GameLocalBots, GameAmbientPeople;
+  GameSimCameraTrack, GameLocalBots, GameAmbientPeople, GameCameraTracking;
 type
   TSimAgentCheckpoint = record
     Agent: TPhysicalAgent; { identity only; never dereferenced after removal }
@@ -21,6 +21,7 @@ type
     Bike: TBikePlaybackState;
     Pose: TPoseManagerReplay;
     Camera: TCameraReplayState;
+    CameraChaseTracking: TCameraTrackingState;
     CameraMode: Integer;
     CameraPosition, CameraDirection, CameraUp: TVector3;
     RandomSeed: LongInt;
@@ -39,6 +40,7 @@ type
   public
     CameraEndState: TCameraReplayState;
     CameraEndChase: TVector4;
+    CameraEndChaseTracking: TCameraTrackingState;
     CameraEndSeed: LongInt;
   public
     constructor Create;
@@ -66,7 +68,10 @@ end;
 destructor TSimReplayHistory.Destroy;
 begin FCameraTrack.Free; FItems.Free; inherited; end;
 procedure TSimReplayHistory.Clear;
-begin FItems.Clear; FCameraTrack.Clear; FBytes:=0; FSpacing:=0.1 end;
+begin
+  FItems.Clear; FCameraTrack.Clear; FBytes:=0; FSpacing:=0.1;
+  CameraEndChaseTracking:=Default(TCameraTrackingState);
+end;
 function TSimReplayHistory.GetMemoryBytes: SizeInt;
 begin Result:=FBytes+FCameraTrack.MemoryBytes end;
 function TSimReplayHistory.Latest: Double;

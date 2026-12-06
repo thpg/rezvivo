@@ -11,7 +11,8 @@ unit GameTransportBase;
 interface
 
 uses
-  Classes, SysUtils, syncobjs, TrainerData, GameTrainerControl, FECAcknowledgement;
+  Classes, SysUtils, syncobjs, TrainerData, GameTrainerControl, FECAcknowledgement,
+  GameActivitySamples;
 
 type
   TTransportSession = class;
@@ -41,6 +42,7 @@ type
     FDisconnecting: Boolean;
     FNativeGearingActive: Boolean;
     FLastTelemetryTick: QWord;
+    FActivitySamples: TActivitySampleBuffer;
     function ExecuteControl(const Command: TTrainerCommand): TTrainerControlState;
   protected
     FCommandResult: TTrainerControlState;
@@ -82,6 +84,8 @@ type
     function Connect: Boolean; virtual; abstract;
     procedure Disconnect; virtual; abstract;
     function IsConnectionAlive: Boolean; virtual;
+    function ActivityValueAt(Metric: TActivityMetric; Tick: QWord;
+      var NextChange: QWord): TActivityValue;
 
     { --- Управление трейнером --- }
     function RequestControl: Boolean; virtual; abstract;
@@ -212,6 +216,8 @@ begin
 
   FLock.Enter;
   try
+    if (FConnectionState=csConnected) and (AState<>csConnected) then
+      FActivitySamples.Disconnect(GetTickCount64);
     FConnectionState := AState;
   finally
     FLock.Leave;
@@ -399,12 +405,18 @@ begin
 end;
 
 procedure TTransportSession.NotifyDataReceived;
+var Snapshot: TTrainerDataRecord;
 begin
   if FDestroying then Exit;
-  FLastTelemetryTick := GetTickCount64;
-  LearnTrainerMetrics(FDeviceInfo, FLastData);
+  FLock.Enter;
+  try
+    FLastTelemetryTick := GetTickCount64;
+    Snapshot := FLastData;
+    LearnTrainerMetrics(FDeviceInfo,Snapshot);
+    if TransportType<>ttSim then FActivitySamples.Receive(FLastTelemetryTick,Snapshot,FDeviceInfo);
+  finally FLock.Leave end;
   if Assigned(FOnDataReceived) then
-    FOnDataReceived(Self, FLastData);
+    FOnDataReceived(Self, Snapshot);
 end;
 
 procedure TTransportSession.PublishMeasurement(const Data: TTrainerDataRecord);
@@ -417,9 +429,19 @@ begin
     MergeTrainerData(FLastData, Data);
     LearnTrainerMetrics(FDeviceInfo, Data);
     FLastTelemetryTick := GetTickCount64;
+    if TransportType<>ttSim then FActivitySamples.Receive(FLastTelemetryTick,Data,FDeviceInfo);
     Snapshot := FLastData;
   finally FLock.Leave end;
   if Assigned(FOnDataReceived) then FOnDataReceived(Self, Snapshot);
+end;
+
+function TTransportSession.ActivityValueAt(Metric: TActivityMetric; Tick: QWord;
+  var NextChange: QWord): TActivityValue;
+begin
+  FLock.Enter;
+  try
+    Result:=FActivitySamples.ReadAt(Metric,Tick,NextChange);
+  finally FLock.Leave end;
 end;
 
 function TTransportSession.SetGearedSimulation(Grade,Wind,RiderWeight,BikeWeight,Ratio:Single):Boolean;

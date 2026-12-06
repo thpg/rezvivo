@@ -43,7 +43,7 @@ function WaterShaderClock: Single;
 implementation
 
 uses
-  Osm3dRtxMaterials, Osm3dSunSky, Osm3dStudioSettings, Osm3dSceneLighting
+  CastleEffectSharing, Osm3dRtxMaterials, Osm3dSunSky, Osm3dStudioSettings, Osm3dSceneLighting
 ;
 
 {
@@ -379,6 +379,7 @@ begin
   Part.Contents := '// Per-tile compensated water phase origin'; E.SetParts([Part]);
   E.AddCustomField(TSFVec2f.Create(E,True,'waterOriginHi',Hi));
   E.AddCustomField(TSFVec2f.Create(E,True,'waterOriginLo',Lo));
+  ShareEffectProgram(E);
   (Shape.Appearance as TAppearanceNode).FdEffects.Add(E);
 end;
 

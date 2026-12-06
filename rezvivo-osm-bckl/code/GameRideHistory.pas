@@ -26,6 +26,7 @@ type
     function CanResume(Activity:TJSONObject):Boolean;
     procedure RequestResume(Activity:TJSONObject);
     procedure CancelResume;
+    function HasPendingResume(const World:String):Boolean;
     function TakeResume:TJSONObject;
     procedure ResumeApplied;
     function CheckpointDue:Boolean;
@@ -42,7 +43,7 @@ var RideHistory:TRideHistory;
 implementation
 uses Math,DateUtils,GameUserData,GameRouteLibraryData,GameSensorLog,DebugLog,
   GameWorkoutPlayer,GameDailyTraining,GameActivityAccounting,GameRideCompletion,GameAccountChange,
-  GameRideJournalRecovery;
+  GameRideJournalRecovery,GameJournalWriter;
 
 constructor TRideHistory.Create(ARiderIndex:Integer);
 begin inherited Create;FRiderIndex:=ARiderIndex;FLoad:=TTrainingLoad.Create;end;
@@ -62,7 +63,7 @@ begin
 end;
 
 procedure TRideHistory.BeginRide(const Title,Route,World:String);
-var Id:String;Resume,Rider:TJSONData;
+var Id,Journal:String;Resume,Rider:TJSONData;Guard:TFileStream;
 begin
   Finish;
   BeginRideAccount(FRiderIndex);FAccountHeld:=True;
@@ -75,8 +76,12 @@ begin
     ((World='')and not SameFileName(FPending.Get('route',''),Route)))then
     CancelResume;
   if FPending<>nil then begin
+    Journal:=FPending.Get('journal','');
+    Guard:=LockRideJournal(Journal);
+    try
+    if not CanResume(FPending)then raise EReadError.Create('Saved ride is no longer available');
     FCurrent:=FPending;FPending:=nil;FRestoreNeeded:=True;
-    RecoverJournalTail(FCurrent,TSensorLog.LoadSession(FCurrent.Get('journal','')));
+    RecoverJournalTail(FCurrent,TSensorLog.LoadSession(Journal,True));
     FFile:=RiderDataDir(FRiderIndex)+'activities'+PathDelim+FCurrent.Get('id','')+'.json';
     FElapsed:=FCurrent.Get('seconds',0.0);FDistance:=FCurrent.Get('distance_m',0.0);
     FWork:=FCurrent.Get('work_j',0.0);FPowerSeconds:=FCurrent.Get('power_seconds',0.0);
@@ -95,7 +100,8 @@ begin
     FLastRawDistanceValid:=FLastRawDistanceValid and not IsNan(FLastRawDistance) and
       not IsInfinite(FLastRawDistance) and(FLastRawDistance>=0);
     if FCurrent.Find('load') is TJSONObject then FLoad.RestoreState(FCurrent.Objects['load']);
-    SensorLogForRider(FRiderIndex).Resume(FCurrent.Get('journal',''),FCurrent.Get('journal_elapsed',0.0));
+    SensorLogForRider(FRiderIndex).Resume(Journal,FCurrent.Get('journal_elapsed',0.0),Guard);
+    finally Guard.Free;end;
     FLastSave:=GetTickCount64;Exit;
   end;
   Id:=FormatDateTime('yyyymmdd-hhnnss-zzz',Now);
@@ -147,6 +153,7 @@ begin
 end;
 
 procedure TRideHistory.Save(Completed:Boolean);
+var Target:String;
 begin
   if FCurrent=nil then Exit;
   FCurrent.Booleans['complete']:=Completed;
@@ -163,7 +170,11 @@ begin
   end;
   FCurrent.Delete('save_error');
   try
-    if SensorLogForRider(FRiderIndex).IsOpen then SensorLogForRider(FRiderIndex).SaveCheckpoint(FFile,FCurrent.AsJSON)
+    if SensorLogForRider(FRiderIndex).IsOpen then begin
+      Target:=FFile;
+      if Completed then Target:=Target+'.completing';
+      SensorLogForRider(FRiderIndex).SaveCheckpoint(Target,FCurrent.AsJSON);
+    end
     else WriteAccountJSON(FFile,FCurrent);
   except on E:Exception do begin
     FCurrent.Strings['save_error']:=E.Message;Logger.Warning('[RideHistory] '+E.Message);
@@ -172,6 +183,7 @@ begin
 end;
 
 procedure TRideHistory.Finish;
+var Log:TSensorLog;
 begin
   try
   if FCurrent=nil then Exit;
@@ -180,7 +192,20 @@ begin
   end;
   FRestoreNeeded:=False;FCurrent.Delete('resume');
   if FElapsed>0.1 then begin
-    Save(True);FreeAndNil(FLast);FLast:=FCurrent;FCurrent:=nil;
+    Log:=SensorLogForRider(FRiderIndex);
+    if Log.IsOpen then begin
+      Save(True);
+      Log.Close(False);
+      try
+        if Log.ErrorText<>''then raise EWriteError.Create(Log.ErrorText);
+        if FCurrent.Get('save_error','')<>''then raise EWriteError.Create(FCurrent.Get('save_error',''));
+        CommitRideCompletion(FFile,FOwnerDir,RiderSessionDir(FRiderIndex));
+      except on E:Exception do begin
+        FCurrent.Strings['save_error']:=E.Message;
+        Logger.Warning('[RideHistory] '+E.Message);
+      end;end;
+    end else Save(True);
+    FreeAndNil(FLast);FLast:=FCurrent;FCurrent:=nil;
   end else FreeAndNil(FCurrent);
   finally
     if FAccountHeld then begin EndRideAccount(FRiderIndex);FAccountHeld:=False;end;
@@ -199,11 +224,15 @@ end;
 procedure TRideHistory.RequestResume(Activity:TJSONObject);
 begin
   if not CanResume(Activity)then raise Exception.Create('Saved ride is unavailable');
-  CancelSavedRideCompletion(RiderDataDir(FRiderIndex)+'activities'+PathDelim+Activity.Get('id','')+'.json',RiderDataDir(FRiderIndex));
+  CancelSavedRideCompletion(RiderDataDir(FRiderIndex)+'activities'+PathDelim+Activity.Get('id','')+'.json',RiderDataDir(FRiderIndex),RiderSessionDir(FRiderIndex));
   FreeAndNil(FPending);FPending:=Activity.Clone as TJSONObject;
 end;
 procedure TRideHistory.CancelResume;
 begin FreeAndNil(FPending);end;
+function TRideHistory.HasPendingResume(const World:String):Boolean;
+begin
+  Result:=CanResume(FPending) and (FPending.Get('world','')=World);
+end;
 function TRideHistory.TakeResume:TJSONObject;
 begin
   Result:=nil;if not FRestoreNeeded or(FCurrent=nil)then Exit;
@@ -235,15 +264,30 @@ begin
   if(FCurrent<>nil)and(FCurrent.Get('id','')=Id)then
     raise Exception.Create('Finish the current ride before completing its recording');
   Path:=RiderDataDir(FRiderIndex)+'activities'+PathDelim+Id+'.json';
-  CompleteSavedRide(Path,RiderDataDir(FRiderIndex));
+  CompleteSavedRide(Path,RiderDataDir(FRiderIndex),RiderSessionDir(FRiderIndex));
+  if(FLast<>nil)and(FLast.Get('id','')=Id)then FLast.Delete('save_error');
 end;
 
 function TRideHistory.AccountChangeError(const HasLiveWorld:Boolean):String;
+var O:TJSONObject;Journal:String;
 begin
   Result:='';
   if AccountChangePending(FRiderIndex) then Exit('Account change in progress. Please wait.');
   if HasLiveWorld or(FCurrent<>nil)or SensorLogForRider(FRiderIndex).IsOpen then
     Exit('Finish your ride before switching accounts.');
+  if(FLast<>nil)and(FLast.Get('save_error','')<>'')and
+    (FLast.Get('account','')=RiderDataDir(FRiderIndex))then begin
+    Journal:=FLast.Get('journal','');
+    if(Journal<>'')and not FileExists(Journal+'.active')then begin
+      try
+        O:=ReadCompletedRide(RiderDataDir(FRiderIndex)+'activities'+PathDelim+
+          FLast.Get('id','')+'.json',RiderDataDir(FRiderIndex),RiderSessionDir(FRiderIndex));
+        try
+          if O.Get('complete',False)and(O.Get('save_error','')='')then FLast.Delete('save_error');
+        finally O.Free end;
+      except on E:Exception do Logger.Warning('[RideHistory] '+E.Message);end;
+    end;
+  end;
   if(SensorLogForRider(FRiderIndex).ErrorText<>'')or((FLast<>nil)and(FLast.Get('save_error','')<>''))then
     Result:='The last ride could not be saved. Restart the app to recover it before switching accounts.';
 end;
@@ -256,7 +300,7 @@ begin
 end;
 
 function TRideHistory.List:TJSONArray;
-var Files:TStringList;Search:TSearchRec;Dir:String;I:Integer;O:TJSONObject;
+var Files:TStringList;Search:TSearchRec;Dir,Name:String;I:Integer;O:TJSONObject;
 begin
   Result:=TJSONArray.Create;Dir:=RiderDataDir(FRiderIndex)+'activities'+PathDelim;
   Files:=TStringList.Create;
@@ -265,9 +309,17 @@ begin
       repeat if(Search.Attr and faDirectory)=0 then Files.Add(Search.Name);until FindNext(Search)<>0;
       FindClose(Search);
     end;
+    if FindFirst(Dir+'*.json.completing',faAnyFile,Search)=0 then begin
+      repeat
+        if(Search.Attr and faDirectory)<>0 then Continue;
+        Name:=ChangeFileExt(Search.Name,'');
+        if Files.IndexOf(Name)<0 then Files.Add(Name);
+      until FindNext(Search)<>0;
+      FindClose(Search);
+    end;
     Files.Sort;
     for I:=Files.Count-1 downto Max(0,Files.Count-200)do begin
-      try O:=ReadCompletedRide(Dir+Files[I],RiderDataDir(FRiderIndex));if O<>nil then Result.Add(O);
+      try O:=ReadCompletedRide(Dir+Files[I],RiderDataDir(FRiderIndex),RiderSessionDir(FRiderIndex));if O<>nil then Result.Add(O);
       except on E:Exception do Logger.Warning('[RideHistory] '+E.Message);end;
     end;
   finally Files.Free;end;

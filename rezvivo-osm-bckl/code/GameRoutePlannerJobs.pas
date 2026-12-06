@@ -85,7 +85,7 @@ procedure TPlannerTask.LoadRoads;
 const ZOOM=13;
 var Tiles:TTileXYArray; First,Last:TTileXY; TileBox,LoadedBox:TLatLonBox;
     I,J:Integer; Query,FullQuery,Err,Used,Key:string; Bytes:TBytes; Elapsed:Int64;
-    Data:TOSMDataset; Endpoints:TStringList; OK:Boolean;RoadFlags:TOverpassQueryFlags;
+    Data:TOSMDataset; Backup:TOsmTileBackup; Endpoints:TStringList; OK:Boolean;RoadFlags:TOverpassQueryFlags;
   function ValidJSON(const B:TBytes):Boolean;
   var S:RawByteString; D:TJSONData;
   begin
@@ -123,7 +123,8 @@ begin
       { Reuse the game's full OSM cache where present; uncached regions only
         request roads and their nodes, without buildings, terrain or trees. }
       FullQuery:=TOverpassQueryExt.BuildCombinedFull(TileBox,DefaultFlagsForFullScene,OVERPASS_TIMEOUT_DEFAULT);
-      OK:=FFetcher.Cache.Get(OverpassCacheKey(FullQuery),Bytes) and ValidJSON(Bytes);
+      Backup.Tile:=Tiles[I]; Backup.UseCase:='route roads'; Backup.CoastOnly:=False; Backup.Data:=nil;
+      OK:=FFetcher.Cache.Get(FullOsmTileCacheKey(FFetcher.Cache,Tiles[I],FullQuery),Bytes) and ValidJSON(Bytes);
       Query:=TOverpassQueryExt.BuildCombinedFull(TileBox,RoadFlags,25);
       Key:=OverpassCacheKey(Query);
       if not OK then begin
@@ -133,14 +134,17 @@ begin
           for J:=0 to Endpoints.Count-1 do begin
             if Terminated then Exit;
             Used:=Trim(Endpoints[J]); if Used='' then Continue;
-            OK:=OverpassFetchOnEndpoint(FFetcher,Used,Query,Bytes,Elapsed,Err) and ValidJSON(Bytes);
+            OK:=OverpassFetchOnEndpoint(FFetcher,Used,Query,Bytes,Elapsed,Err,0,@Backup) and
+              ((Backup.Data<>nil) or ValidJSON(Bytes));
             if OK then Break;
             FFetcher.Cache.Delete(Key);
           end;
         end;
       end;
       if not OK then raise Exception.Create(UiText('Could not load roads: ')+Err);
-      TOSMJsonReader.ParseBytes(Bytes,Data);
+      if Backup.Data<>nil then begin
+        try MergeOsmHighways(Data,Backup.Data); finally FreeAndNil(Backup.Data) end;
+      end else TOSMJsonReader.ParseBytes(Bytes,Data);
     end;
     if Terminated then Exit;
     SetProgress(UiText('Preparing the road network…'));

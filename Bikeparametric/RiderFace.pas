@@ -1,7 +1,8 @@
 unit RiderFace;
 {$mode objfpc}{$H+}
 interface
-uses X3DNodes,X3DFields,CastleVectors,CastleScene,CastleTransform,TripoRig,fpjson;
+uses Classes, X3DNodes,X3DFields,CastleVectors,CastleScene,CastleTransform,TripoRig,fpjson,
+  CastleRenderInstance,CharacterRenderView;
 const
   RiderFaceJointCount=15;
   RiderFaceNames:array[0..RiderFaceJointCount-1]of String=(
@@ -9,11 +10,31 @@ const
     'Face_CheekL','Face_CheekR','Face_BrowL','Face_BrowR',
     'Face_UpperLidL','Face_LowerLidL','Face_UpperLidR','Face_LowerLidR','Face_EyeL','Face_EyeR');
 type
+  TRiderFaceViewState=record
+    HeadDelta:TMatrix4;
+    Visibility,TargetVisibility,Distance,Facing,Pixels:Single;
+    LastSeen:QWord;
+  end;
+  TRiderFaceView=class(TCharacterRenderView)
+    State:TRiderFaceViewState;
+    procedure CapturePose(Source:TObject);override;
+    procedure InheritHistory(Previous:TCharacterRenderView);override;
+    procedure ApplyFeedback(Source:TObject);override;
+  end;
   TRiderFaceReplay=record
     Valid,Manual:Boolean;
     Visibility:Single;
     Requested:TVector3;
   end;
+  TFaceSimulationState = record
+    View:TRiderFaceViewState;
+    OverrideExpression,WasActive,Suspended,Gpu:Boolean;
+    Requested,Controls,EyeControls:TVector3;
+    Revision:QWord;
+    Matrices:array[0..RiderFaceJointCount-1]of TMatrix4;
+    MatrixCount:Integer;
+  end;
+
   TRiderFace=class
   private
     FScene:TCastleScene;
@@ -37,10 +58,15 @@ type
     FHeadShape:TAbstractShapeNode;
     FLastSeen:QWord;
     function FilterShape(const Shape:TAbstractShapeNode;const Params:TRenderParams):Boolean;
+    function FilterShapeCore(const Shape:TAbstractShapeNode;const Params:TRenderParams):Boolean;
+    function CaptureView:TRiderFaceViewState;
+    procedure RestoreView(const S:TRiderFaceViewState);
     procedure ResetNodes;
     procedure Evaluate;
     procedure SetGpu(Value:Boolean);
   public
+    procedure CaptureSimulation(var State:TFaceSimulationState);
+    procedure RestoreSimulation(const State:TFaceSimulationState);
     constructor Create(Scene:TCastleScene;Rig:TTripoRig;Height:Single;const JointNodes:array of TTransformNode);
     destructor Destroy;override;
     procedure Update(Dt,Effort:Single;BreathPhase:Double;BreathLoad:Single;FaceTime:Double=0);
@@ -54,6 +80,7 @@ type
     procedure RestoreReplay(const Saved:TRiderFaceReplay);
     procedure DebugJson(Result:TJSONObject);
     function RecentlyRenderedFar(const MinDistance:Single):Boolean;
+    function NeedsNativeFacialPose:Boolean;
     property Valid:Boolean read FValid;
     property Visibility:Single read FVisibility;
     property Revision:QWord read FRevision;
@@ -68,6 +95,12 @@ function RiderFaceStrain(Effort:Single):Single;
 function RiderFaceBlink(Time:Double):Single;
 implementation
 uses Math,SysUtils,CastleRenderOptions,CastleRenderContext,CastleQuaternions;
+function TRiderFace.NeedsNativeFacialPose:Boolean;
+begin
+  { The far compute gait currently owns neutral facial joints. Preserve the
+    exact CPU facial pose throughout its visibility fade and reactivation. }
+  Result:=FValid and ((FVisibility>0)or(FTargetVisibility>0)or FWasActive);
+end;
 function TRiderFace.RecentlyRenderedFar(const MinDistance:Single):Boolean;
 begin
   { Uses the existing head draw sample, independent of face orientation/LOD. }
@@ -122,7 +155,38 @@ begin
     FScene.OnRenderShapeFilter:=FPreviousFilter;
   FMatrices.Free;inherited;
 end;
+function TRiderFace.CaptureView:TRiderFaceViewState;
+begin
+  Result.HeadDelta:=FHeadDelta;Result.Visibility:=FVisibility;
+  Result.TargetVisibility:=FTargetVisibility;Result.Distance:=FDistance;
+  Result.Facing:=FFacing;Result.Pixels:=FPixels;Result.LastSeen:=FLastSeen;
+end;
+procedure TRiderFace.RestoreView(const S:TRiderFaceViewState);
+begin
+  FHeadDelta:=S.HeadDelta;FVisibility:=S.Visibility;
+  FTargetVisibility:=S.TargetVisibility;FDistance:=S.Distance;
+  FFacing:=S.Facing;FPixels:=S.Pixels;FLastSeen:=S.LastSeen;
+end;
+procedure TRiderFaceView.CapturePose(Source:TObject);
+begin
+  State.HeadDelta:=TRiderFace(Source).FHeadDelta;
+  State.Visibility:=TRiderFace(Source).FVisibility;
+end;
+procedure TRiderFaceView.InheritHistory(Previous:TCharacterRenderView);
+begin State:=TRiderFaceView(Previous).State end;
+procedure TRiderFaceView.ApplyFeedback(Source:TObject);
+begin TRiderFace(Source).RestoreView(State) end;
 function TRiderFace.FilterShape(const Shape:TAbstractShapeNode;const Params:TRenderParams):Boolean;
+var V:TObject;Saved:TRiderFaceViewState;
+begin
+  V:=ResolveInstanceValue(Params.InstanceValues,Self);
+  if V=Self then Exit(FilterShapeCore(Shape,Params));
+  if not(V is TRiderFaceView)then raise EInvalidOperation.Create('Invalid character face view');
+  Saved:=CaptureView;RestoreView(TRiderFaceView(V).State);
+  try Result:=FilterShapeCore(Shape,Params);
+  finally TRiderFaceView(V).State:=CaptureView;RestoreView(Saved) end;
+end;
+function TRiderFace.FilterShapeCore(const Shape:TAbstractShapeNode;const Params:TRenderParams):Boolean;
 var M:TMatrix4;P,F:TVector3;Clip:TVector4;
 begin
   Result:=True;if Assigned(FPreviousFilter)then Result:=FPreviousFilter(Shape,Params);
@@ -306,5 +370,38 @@ begin
       CastleQuaternions.QuatFromAxisAngle(FNodes[0].Rotation);
     Result.Add('native_jaw_deg',RadToDeg(2*ArcCos(EnsureRange(Abs(Q.Data.Real),0,1))));
   end;
+end;
+
+procedure TRiderFace.CaptureSimulation(var State:TFaceSimulationState);
+var I:Integer;
+begin
+  State.Gpu:=FGpu;
+  State.OverrideExpression:=FOverride;
+  State.WasActive:=FWasActive;
+  State.Suspended:=FSuspended;
+  State.Requested:=FRequested;
+  State.Controls:=FControls;
+  State.EyeControls:=FEyeControls;
+  State.Revision:=FRevision;
+  State.View:=CaptureView;
+  State.MatrixCount:=FMatrices.Count;
+  for I:=0 to FMatrices.Count-1 do State.Matrices[I]:=FMatrices[I];
+end;
+
+procedure TRiderFace.RestoreSimulation(const State:TFaceSimulationState);
+var I:Integer;
+begin
+  { Pose-node values were restored with the packet. Do not reset them here. }
+  FGpu:=State.Gpu;
+  FOverride:=State.OverrideExpression;
+  FWasActive:=State.WasActive;
+  FSuspended:=State.Suspended;
+  FRequested:=State.Requested;
+  FControls:=State.Controls;
+  FEyeControls:=State.EyeControls;
+  FRevision:=State.Revision;
+  RestoreView(State.View);
+  FMatrices.Count:=State.MatrixCount;
+  for I:=0 to FMatrices.Count-1 do FMatrices[I]:=State.Matrices[I];
 end;
 end.

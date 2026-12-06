@@ -53,9 +53,10 @@ uses GameAmbientPeopleProfile, GameNeuralRiders, GameVideoCapture, GameRiderVisi
   CastleWindow, CastleUIControls, CastleControls, CastleApplicationProperties, CastleImages, CastleTimeUtils,
   CastleVectors, CastleCameras, CastleGLShaders, CastleGLUtils, CastleLog, CastleRendererInternalShader,
   CastleScene, CastleShapes, CastleTransform, X3DNodes, X3DFields, CastleRenderOptions, CastleInternalRenderer, Osm3dRtxScreenState,
+  CastleInternalOcclusionCulling, CastleSceneInternalShape, CastleInstanceBatches,
   McpRegistry, McpStdio, McpLocalPipe, McpPhotoTools, McpPhotoViewTools, Osm3dStreamingLauncher, CastleViewport,
   AppSettings, GameDeviceService, GameDeviceTypes, GameDeviceSensor, TrainerData,
-  GameSimCameraTrack, GameMotionTrace, GameCinematicCamera, Osm3dRoadPuddles,
+  GameSimCameraTrack, GameMotionTrace, GameCinematicCamera, Osm3dRoadPuddles,Osm3dCameraPrefetch,
   BikeParametric, RiderShaderSharing, RiderScreenLighting, RiderPoseCatalog, RiderAttention, RiderLod, RiderDynamics, RiderGroundTurn, RiderDrift, GameBikeAvatar, GamePath, GamePhysicsCommon, GamePhysicsBase, Osm3dRiderShadow, Osm3dRenderInstanced, Osm3dStudioSettings,
   Osm3dProceduralVegetation, Osm3dWorldVisibility, TreeSeason, TreeRenderer, TreeGPUData, GrassRenderer,
   GameViewMenu, GameViewPlay,GameViewTrainingOnly,
@@ -492,6 +493,10 @@ var Mode:TTravelMode;
 begin
   Mode:=ParseTravel(AParams.Get('mode','bicycle'));
   EnsureMenuVisible;ViewMenu.SelectTravelMode(Mode);
+  { PushView may still be pending inside this MCP event. The menu's current
+    stack does not yet report the live ride underneath. Apply explicitly;
+    ChangeTravelMode is idempotent when the menu already applied it. }
+  if ViewPlay.SessionAlive then ViewPlay.ChangeTravelMode(Mode);
   AResult.Add('mode',TravelIds[Settings.TravelMode]);
 end;
 procedure CmdExploreStart(const AParams:TJSONObject;AResult:TJSONObject);
@@ -780,6 +785,11 @@ var
   Ag: TPhysicalAgent;
   Recorded: TSimCameraFrame;
   Cine:TCameraReplayState;
+  Forecast:TCameraPrefetchRequest;
+  Work:TCameraPrefetchStats;
+  Kind:TCameraPrefetchKind;
+  Views:TJSONArray;
+  I:Integer;
   Puddle:TRoadPuddleSite;
   R: TJSONObject;
 begin
@@ -859,6 +869,18 @@ begin
     AResult.Add('camera_shot_age',Cine.ShotAge);
     AResult.Add('camera_shot_serial',Int64(Cine.ShotSerial));
     AResult.Add('camera_transition','cut');
+    AResult.Add('warmup',ViewPlay.CameraWarmupDiagnostics);
+    if ViewPlay.CinematicCam.Forecast(Forecast)then begin
+      R:=TJSONObject.Create(['serial',Int64(Forecast.Serial),'seconds_to_cut',Forecast.SecondsToCut,
+        'planned_cut',Forecast.PlannedCut,'ready',CameraPrefetchReady(Forecast.Owner,Forecast.Serial)]);
+      AResult.Add('forecast',R);Views:=TJSONArray.Create;R.Add('views',Views);
+      for I:=0 to High(Forecast.Views)do Views.Add(TJSONObject.Create([
+        'position',TJSONArray.Create([Forecast.Views[I].Position.X,Forecast.Views[I].Position.Y,Forecast.Views[I].Position.Z]),
+        'direction',TJSONArray.Create([Forecast.Views[I].Direction.X,Forecast.Views[I].Direction.Y,Forecast.Views[I].Direction.Z])]));
+      Work:=CameraPrefetchStats;
+      for Kind:=Low(Kind)to High(Kind)do R.Add('work_'+IntToStr(Ord(Kind)),
+        TJSONObject.Create(['queued',Int64(Work[Kind].Queued),'completed',Int64(Work[Kind].Completed),'reused',Int64(Work[Kind].Reused)]));
+    end;
     if Cine.Shot.Mode in[cmRiderPass,cmInteraction]then
       AResult.Add('encounter_position',TJSONArray.Create([Cine.Shot.Subject.Position.X,
         Cine.Shot.Subject.Position.Y,Cine.Shot.Subject.Position.Z]));
@@ -1279,7 +1301,7 @@ begin
     PoseIndex:=AParams.Get('pose_index',0);
     if (PoseIndex<0) or (PoseIndex>=BuiltinRiderPoseCount) then
       raise Exception.Create('Pose index outside the rider catalogue');
-    Bike.ApplyRiderPose(BuiltinRiderPose(PoseIndex),0);
+    Bike.ApplyCatalogRiderPose(BuiltinRiderPose(PoseIndex),0);
   end;
   { Explicit MCP diagnostic only. Keep the live GPU animation/deformation
     path; a paused simulation already prevents the normal clock advancing. }
@@ -2150,6 +2172,18 @@ begin
     ViewPlay.SetOcclusionCulling(AParams.Get('occlusion', True), AParams.Get('persist', False));
   if AParams.Find('dynamic_batching') <> nil then
     ViewPlay.MainViewport.DynamicBatching := AParams.Get('dynamic_batching', False);
+  if AParams.Find('occlusion_groups') <> nil then
+    UseStaticOcclusionGroups := AParams.Get('occlusion_groups', True);
+  if AParams.Find('occlusion_visible_reuse') <> nil then
+    UseOcclusionVisibleReuse := AParams.Get('occlusion_visible_reuse', True);
+  if AParams.Find('occlusion_static_box') <> nil then
+    UseStaticOcclusionBox := AParams.Get('occlusion_static_box', True);
+  if AParams.Find('occlusion_current') <> nil then
+    UseCurrentViewOcclusion := AParams.Get('occlusion_current', True);
+  if AParams.Find('occlusion_current_sync') <> nil then
+    UseCurrentViewBatchRead := AParams.Get('occlusion_current_sync', UseCurrentViewBatchRead);
+  if AParams.Find('occlusion_diagnostics') <> nil then
+    OcclusionDiagnostics := AParams.Get('occlusion_diagnostics', False);
   if AParams.Find('tree_pass_batching')<>nil then TreePassBatching:=AParams.Get('tree_pass_batching',True);
   if AParams.Find('tree_draw_mask')<>nil then TreeDiagnosticDrawMask:=Cardinal(AParams.Get('tree_draw_mask',-1));
   if AParams.Find('grass_base_instance')<>nil then GrassBaseInstance:=AParams.Get('grass_base_instance',True);
@@ -2158,6 +2192,8 @@ begin
   if AParams.Find('tree_fragment_reuse')<>nil then TreeFragmentWorkReuse:=AParams.Get('tree_fragment_reuse',True);
   if AParams.Find('grass_vertex_cache')<>nil then GrassVertexCache:=AParams.Get('grass_vertex_cache',True);
   if AParams.Find('ground_index_culling')<>nil then UseStaticIndexRangeCulling:=AParams.Get('ground_index_culling',True);
+  if AParams.Find('character_skip_singleton_preparation')<>nil then
+    SkipCharacterSingletonPreparation:=AParams.Get('character_skip_singleton_preparation',True);
   if AParams.Find('ground_merge_gap')<>nil then StaticIndexCullMergeGapTriangles:=EnsureRange(AParams.Get('ground_merge_gap',0),0,65536);
   if AParams.Find('ground_max_ranges')<>nil then StaticIndexCullMultiDrawMaxRanges:=EnsureRange(AParams.Get('ground_max_ranges',1024),1,8192);
   if AParams.Find('rtx_receiver_bounds')<>nil then RtxScreenReceiverBounds:=AParams.Get('rtx_receiver_bounds',True);
@@ -2202,6 +2238,7 @@ begin
   AResult.Add('tree_prepared_bytes',TreePreparedFrameBytes);
   AResult.Add('grass_vertex_cache',GrassVertexCache);
   AResult.Add('ground_index_culling',UseStaticIndexRangeCulling);
+  AResult.Add('character_skip_singleton_preparation',SkipCharacterSingletonPreparation);
   AResult.Add('ground_merge_gap',StaticIndexCullMergeGapTriangles);
   AResult.Add('ground_max_ranges',StaticIndexCullMultiDrawMaxRanges);
   AResult.Add('rtx_receiver_bounds',RtxScreenReceiverBounds);
@@ -2535,6 +2572,9 @@ procedure CmdPerfState(const AParams: TJSONObject; AResult: TJSONObject);
 var
   Stats: TRenderStatistics;
   WorldCache:TJSONObject;
+  CategoryRows: TJSONArray;
+  CategoryRow: TJSONObject;
+  CategoryIndex: Integer;
   B: TCacheBatch;
   T: TCacheTile;
   TileCount: Integer;
@@ -2578,6 +2618,48 @@ begin
   AResult.Add('viewport_visible', ViewPlay.MainViewport.Exists);
   AResult.Add('dynamic_batching', ViewPlay.MainViewport.DynamicBatching);
   AResult.Add('occlusion', ViewPlay.MainViewport.OcclusionCulling);
+  AResult.Add('occlusion_groups', UseStaticOcclusionGroups);
+  AResult.Add('occlusion_visible_reuse', UseOcclusionVisibleReuse);
+  AResult.Add('occlusion_static_box', UseStaticOcclusionBox);
+  AResult.Add('occlusion_current', UseCurrentViewOcclusion);
+  AResult.Add('occlusion_current_sync', UseCurrentViewBatchRead);
+  AResult.Add('occlusion_current_sync_total', Int64(OcclusionCurrentSyncs));
+  AResult.Add('occlusion_current_sync_seconds', OcclusionCurrentSyncSeconds);
+  AResult.Add('occlusion_current_sync_max_seconds', OcclusionCurrentSyncMaxSeconds);
+  AResult.Add('occlusion_consumed_result_reuses_total', Int64(OcclusionConsumedResultReuses));
+  AResult.Add('occlusion_current_queries_total', Int64(OcclusionCurrentQueries));
+  AResult.Add('occlusion_current_results_total', Int64(OcclusionCurrentResults));
+  AResult.Add('occlusion_current_rejected_total', Int64(OcclusionCurrentRejected));
+  AResult.Add('occlusion_current_pending_total', Int64(OcclusionCurrentPending));
+  AResult.Add('occlusion_current_pending_groups_total', Int64(OcclusionCurrentPendingGroups));
+  AResult.Add('occlusion_current_repolls_total', Int64(OcclusionCurrentRepolls));
+  AResult.Add('occlusion_current_late_rejected_total', Int64(OcclusionCurrentLateRejected));
+  AResult.Add('occlusion_view_samples_total', Int64(OcclusionViewSamples));
+  AResult.Add('occlusion_view_resets_total', Int64(OcclusionViewResets));
+  AResult.Add('occlusion_motion_resets_total', Int64(OcclusionMotionResets));
+  AResult.Add('occlusion_projection_resets_total', Int64(OcclusionProjectionResets));
+  AResult.Add('occlusion_pending_total', Int64(OcclusionPending));
+  AResult.Add('occlusion_aged_total', Int64(OcclusionAged));
+  AResult.Add('occlusion_fallback_total', Int64(OcclusionFallback));
+  AResult.Add('occlusion_group_queries_total', Int64(OcclusionGroupQueries));
+  AResult.Add('occlusion_group_reuses_total', Int64(OcclusionGroupReuses));
+  AResult.Add('occlusion_group_rejected_shapes_total', Int64(OcclusionGroupRejectedShapes));
+  AResult.Add('occlusion_shape_queries_total', Int64(OcclusionShapeQueries));
+  AResult.Add('occlusion_visible_query_skips_total', Int64(OcclusionVisibleQuerySkips));
+  AResult.Add('occlusion_box_vertex_uploads_total', Int64(OcclusionBoxVertexUploads));
+  AResult.Add('occlusion_index_builds_total', Int64(StaticOcclusionIndexBuilds));
+  AResult.Add('occlusion_indexed_shapes_total', Int64(StaticOcclusionIndexedShapes));
+  AResult.Add('occlusion_diagnostics', OcclusionDiagnostics);
+  CategoryRows := TJSONArray.Create;
+  AResult.Add('occlusion_categories', CategoryRows);
+  for CategoryIndex := 0 to High(OcclusionCategories) do
+  begin
+    CategoryRow := TJSONObject.Create;
+    CategoryRows.Add(CategoryRow);
+    CategoryRow.Add('name', OcclusionCategories[CategoryIndex].Name);
+    CategoryRow.Add('queries', Int64(OcclusionCategories[CategoryIndex].ShapeQueries));
+    CategoryRow.Add('boxes', Int64(OcclusionCategories[CategoryIndex].BoxQueries));
+  end;
   if Assigned(ViewPlay.Bike) and Assigned(ViewPlay.Bike.RiderScene) then
   begin
     AResult.Add('rider_shape_culling', ViewPlay.Bike.RiderScene.ShapeFrustumCulling);
@@ -2788,6 +2870,13 @@ procedure CmdBikeFitHair(const AParams:TJSONObject;AResult:TJSONObject);
 var P:TBikeFitPage;
 begin
   P:=EnsureBikeFitPage;P.McpSetHair(AParams.Get('style','short'));
+  P.McpFillStatus(AResult);AResult.Add('ok',True);
+end;
+
+procedure CmdBikeFitPaint(const AParams:TJSONObject;AResult:TJSONObject);
+var P:TBikeFitPage;
+begin
+  P:=EnsureBikeFitPage;P.McpPaintScheme(AParams.Get('index',-1));
   P.McpFillStatus(AResult);AResult.Add('ok',True);
 end;
 
@@ -3152,7 +3241,7 @@ begin
     '{"type":"object","properties":{"transform":{"type":"string"},"node":{"type":"string"},"nodes":{"type":"boolean"},"geometry":{"type":"boolean"},"shapes":{"type":"boolean"},"visible":{"type":"boolean"},"brief":{"type":"boolean"}}}',@CmdPerfObjects);
   RegisterMcpCommand('perf.world_cache',
     'Process-local world cache tuning for comparisons; persistent graphics settings are unchanged.',
-    '{"type":"object","properties":{"detail_layer":{"type":"boolean"},"detail_m":{"type":"number"},"detail_hz":{"type":"number"},"overscan_x":{"type":"number"},"overscan_y":{"type":"number"},"rtx_cache":{"type":"boolean"},"invalidate":{"type":"boolean"}}}',@CmdPerfWorldCache);
+    '{"type":"object","properties":{"detail_layer":{"type":"boolean"},"detail_m":{"type":"number"},"detail_hz":{"type":"number"},"overscan_x":{"type":"number"},"overscan_y":{"type":"number"},"rtx_cache":{"type":"boolean"},"force_depth_redraw":{"type":"boolean"},"invalidate":{"type":"boolean"}}}',@CmdPerfWorldCache);
   RegisterMcpCommand('perf.world_passes',
     'Explicit asynchronous GPU timing of world cache captures 0..4 and composition. Start then stop. Capture means are per refresh, not per displayed frame.',
     '{"type":"object","properties":{"start":{"type":"boolean"}}}',@CmdPerfWorldPasses);
@@ -3169,9 +3258,10 @@ begin
     'discard_shadow_shader (diagnostic: remove the disabled ground-shadow shader). Each key optional.',
     '{"type":"object","properties":{"anim":{"type":"boolean"},"tree_draw_mask":{"type":"integer"},' +
     '"tree_prepared_frames":{"type":"boolean"},"tree_fragment_reuse":{"type":"boolean"},"grass_vertex_cache":{"type":"boolean"},"ground_index_culling":{"type":"boolean"},"rtx_receiver_bounds":{"type":"boolean"},"rtx_rider_lighting":{"type":"boolean"},"rider_visibility":{"type":"boolean"},"wheel_probes":{"type":"boolean"},' +
+    '"character_skip_singleton_preparation":{"type":"boolean"},' +
     '"ground_merge_gap":{"type":"integer"},"ground_max_ranges":{"type":"integer"},"wind_time":{"type":"number"},' +
     '"riders":{"type":"boolean"},"terrain":{"type":"boolean"},"shadows":{"type":"boolean"},"tree_pass_batching":{"type":"boolean"},"grass_base_instance":{"type":"boolean"},"shared_effect_revisions":{"type":"boolean"},"shared_uniform_arrays":{"type":"boolean"},"shared_effect_bindings":{"type":"boolean"},"binary_shader_names":{"type":"boolean"},"cached_mesh_bindings":{"type":"boolean"},"tree_parameter_cache":{"type":"boolean"},"program_uniform_cache":{"type":"boolean"},"stack_mesh_attributes":{"type":"boolean"},"pose_cache":{"type":"boolean"},"delayed_pose":{"type":"boolean"},' +
-    '"occlusion":{"type":"boolean"},"persist":{"type":"boolean"},"world_shadows":{"type":"boolean"},"dynamic_batching":{"type":"boolean"},"log_shaders":{"type":"boolean"},' +
+    '"occlusion":{"type":"boolean"},"occlusion_groups":{"type":"boolean"},"occlusion_visible_reuse":{"type":"boolean"},"occlusion_static_box":{"type":"boolean"},"occlusion_current":{"type":"boolean"},"occlusion_current_sync":{"type":"boolean"},"occlusion_diagnostics":{"type":"boolean"},"persist":{"type":"boolean"},"world_shadows":{"type":"boolean"},"dynamic_batching":{"type":"boolean"},"log_shaders":{"type":"boolean"},' +
     '"shadow_partitions":{"type":"integer","enum":[0,1,2,4]},"shadow_live_near":{"type":"boolean"},"shadow_measure":{"type":"boolean"},"shadow_static":{"type":"boolean"},"shadow_single_pass":{"type":"boolean"},"shadow_freeze_reuse":{"type":"boolean"},"wind_speed_control":{"type":"boolean"},"moving_tree_distance":{"type":"number","minimum":0,"maximum":300},' +
     '"vegetation_branches":{"type":"boolean"},"procedural_trees":{"type":"boolean"},"tree_season":{"type":"number","minimum":0,"maximum":1},"vegetation":{"type":"boolean"},"grass":{"type":"boolean"},"grass_lod":{"type":"boolean"},"curb_contacts":{"type":"boolean"},"road_material":{"type":"string","enum":["legacy","direct","cached"]},' +
     '"buildings":{"type":"boolean"},"other":{"type":"boolean"},"ground":{"type":"boolean"},' +
@@ -3259,7 +3349,7 @@ begin
     @CmdBikeFitNudge);
   RegisterMcpCommand('bikefit.set_color',
     'Set or clear a color slot of the bike-fit result preview. slot: ' +
-    'jersey|shorts|socks|boots|gloves|skin|hair|helmet|frame|rim; r,g,b 0..255; ' +
+    'jersey|shorts|socks|boots|gloves|skin|hair|helmet|frame|rim|accent; r,g,b 0..255; ' +
     'on=false restores stock. Jersey also controls wardrobe tops/outerwear, ' +
     'shorts controls trousers, boots controls footwear, helmet controls hats. ' +
     'Colors update live without rebuilding the wardrobe.',
@@ -3269,6 +3359,11 @@ begin
     '"on":{"type":"boolean"}},' +
     '"required":["slot"]}',
     @CmdBikeFitSetColor);
+  RegisterMcpCommand('bikefit.paint',
+    'Choose one of the current bicycle family''s three two-tone paint schemes. '+
+    'index 0..2; -1 restores solid paint. Updates both colours atomically and saves this local rider''s choice.',
+    '{"type":"object","properties":{"index":{"type":"integer","minimum":-1,"maximum":2}},"required":["index"]}',
+    @CmdBikeFitPaint);
   RegisterMcpCommand('bikefit.set_hair',
     'Select and save rider hairstyle: bald, short, curly, medium, ponytail, braid, long_braid, double_braids, dreadlocks.',
     '{"type":"object","properties":{"style":{"type":"string"}},"required":["style"]}',
@@ -3282,8 +3377,8 @@ begin
     '"strain":{"type":"number"}}}',@CmdBikeFitHead);
   RegisterMcpCommand('bikefit.clothing',
     'Select the avatar editor clothing for cycling and walking. Empty value restores cycling kit / removes outerwear or hat. Omit fields to inspect.',
-    '{"type":"object","properties":{"top":{"enum":["","tshirt","sweatshirt"]},'+
-    '"bottom":{"enum":["","trousers","jeans"]},"outer":{"enum":["","jacket","coat","loose_jacket","raincoat"]},'+
+    '{"type":"object","properties":{"top":{"enum":["","tshirt","sweatshirt","tank_top","crop_top"]},'+
+    '"bottom":{"enum":["","trousers","jeans","shorts","short_skirt"]},"outer":{"enum":["","jacket","coat","loose_jacket","raincoat"]},'+
     '"feet":{"enum":["","sneakers","boots","loafers"]},"head":{"enum":["","beanie","cap","bucket"]},'+
     '"garment":{"type":"object"},"pull_jersey":{"type":"boolean"},"rearrange_folds":{"type":"boolean"}}}',@CmdBikeFitClothing);
   RegisterMcpCommand('bikefit.camera',

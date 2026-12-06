@@ -9,6 +9,37 @@ interface
 uses Classes, SysUtils, Math, fpjson, CastleUtils, CastleVectors, X3DNodes, X3DFields,
   TripoRig, RiderBodyParameters, RiderDynamics, BikeSeatSurface, RiderPosePreparation, RiderGarmentSupport;
 type
+  TBodyFitState=record
+    Profile:TVector4;
+    Last:TRiderBodyParameters;
+    Applied:Boolean;
+    Lengths:array of Single;
+    Thighs:array of TRiderPoseThigh;
+    BellyCentre,BellyRadii:TVector3;
+    ThighRadius:Single;
+    Garment:TGarmentSupportFit;
+  end;
+  TBodySimulationState = record
+    Frame:TVector2;
+    UseDynamics:Boolean;
+    DynamicValues:array of TVector4;
+  end;
+
+  TBodyComputeProfile=record
+    JointCount:Integer;
+    PsdContact:TVector3;
+    PsdContactValid:Boolean;
+    Muscles:array of TRiderPoseMuscle;
+    Thighs:array of TRiderPoseThigh;
+    Profile:TVector4;
+    BellyCentre,BellyRadii:TVector3;
+    ThighRadius:Single;
+    Garment:TGarmentSupportFit;
+  end;
+  TBodyComputeFrame=record
+    Frame:TVector2;
+    Dynamics:array of TVector4;
+  end;
   TRiderBodyDeformation = class
   private
     type
@@ -54,6 +85,14 @@ type
     procedure SendConstants;
     procedure RefreshSurfaceGradients;
   public
+    { Numeric snapshots only: no graph/resources retained and no pose mutation. }
+    procedure ExportComputeProfile(out Data:TBodyComputeProfile);
+    procedure ExportComputeFrame(out Data:TBodyComputeFrame);
+    procedure CaptureFit(var State:TBodyFitState);
+    procedure RestoreFit(const State:TBodyFitState);
+    procedure PublishFit;
+    procedure CaptureSimulation(var State:TBodySimulationState);
+    procedure RestoreSimulation(const State:TBodySimulationState);
     destructor Destroy; override;
     function Load(const Path:string; Skin:TSkinNode; Rig:TTripoRig):Boolean;
     procedure AddUniforms(Effect:TEffectNode; Gpu:Boolean);
@@ -75,6 +114,53 @@ type
   end;
 implementation
 uses GltfCore, RiderCorrectiveData, RiderRuntimeAudit;
+
+procedure TRiderBodyDeformation.ExportComputeProfile(out Data:TBodyComputeProfile);
+begin
+  Data:=Default(TBodyComputeProfile);if FRig<>nil then Data.JointCount:=FRig.JointCount;
+  Data.Muscles:=Copy(FMuscles);
+  Data.Thighs:=Copy(FPreparedThighs);Data.Profile:=FProfile;
+  Data.BellyCentre:=FBellyCentre;Data.BellyRadii:=FBellyRadii;Data.ThighRadius:=FThighRadius;
+  if FGarmentSupport<>nil then FGarmentSupport.CaptureFit(Data.Garment);
+end;
+procedure TRiderBodyDeformation.ExportComputeFrame(out Data:TBodyComputeFrame);
+var I:Integer;
+begin
+  Data:=Default(TBodyComputeFrame);Data.Frame:=FFrame;
+  if FDynamicValues<>nil then begin
+    SetLength(Data.Dynamics,FDynamicValues.Count);
+    for I:=0 to High(Data.Dynamics)do Data.Dynamics[I]:=FDynamicValues[I];
+  end;
+end;
+
+procedure TRiderBodyDeformation.CaptureFit(var State:TBodyFitState);
+var I:Integer;
+begin
+  State.Profile:=FProfile;State.Last:=FLast;State.Applied:=FApplied;
+  SetLength(State.Lengths,FLengths.Count);
+  for I:=0 to FLengths.Count-1 do State.Lengths[I]:=FLengths[I];
+  State.Thighs:=Copy(FPreparedThighs);State.BellyCentre:=FBellyCentre;
+  State.BellyRadii:=FBellyRadii;State.ThighRadius:=FThighRadius;
+  if FGarmentSupport<>nil then FGarmentSupport.CaptureFit(State.Garment);
+end;
+procedure TRiderBodyDeformation.PublishFit;
+begin SendConstants end;
+procedure TRiderBodyDeformation.RestoreFit(const State:TBodyFitState);
+var I:Integer;
+begin
+  FProfile:=State.Profile;FLast:=State.Last;FApplied:=State.Applied;
+  FLengths.Count:=Length(State.Lengths);
+  for I:=0 to High(State.Lengths)do begin
+    FLengths[I]:=State.Lengths[I];FMuscles[I].RestLength:=State.Lengths[I];
+  end;
+  SetLength(FPreparedThighs,Length(State.Thighs));
+  for I:=0 to High(State.Thighs)do FPreparedThighs[I]:=State.Thighs[I];
+  FBellyCentre:=State.BellyCentre;
+  FBellyRadii:=State.BellyRadii;FThighRadius:=State.ThighRadius;
+  if FGarmentSupport<>nil then FGarmentSupport.RestoreFit(State.Garment);
+  FPreparedValid:=False;FDynamicValid[0]:=False;FDynamicValid[1]:=False;
+  Inc(FPrepareRevision);
+end;
 
 destructor TRiderBodyDeformation.Destroy;
 begin FGarmentSupport.Free;FInfo.Free;FLengths.Free;FDynamicValues.Free;FPreparedValues.Free;FPreparedScratch.Free;inherited end;
@@ -598,12 +684,23 @@ begin
     S.Add(' if(abs(det)>1e-4)n=normalize(base-dual*(dot(radial,base)/det));}');
     S.Add('vec3 bodySeatPush(vec3 p){if(uBodyDynamics[3].z<.001)return vec3(0);');
     S.Add(' vec4 v=vec4(p,1);vec3 seat=vec3(dot(uBodyDynamics[4],v),dot(uBodyDynamics[5],v),dot(uBodyDynamics[6],v));');
-    S.Add(' if(seat.y<-.09 || seat.y>.10 || seat.x<uBodyDynamics[8].x || seat.x>uBodyDynamics['+IntToStr(7+SeatSurfaceCount)+'].x)return vec3(0);');
+    S.Add(' if(seat.y<-.05 || seat.y>.05 || seat.x<uBodyDynamics[8].x || seat.x>uBodyDynamics['+IntToStr(7+SeatSurfaceCount)+'].x)return vec3(0);');
     S.Add(' float f=clamp((seat.x-uBodyDynamics[8].x)/max(.001,uBodyDynamics['+IntToStr(7+SeatSurfaceCount)+'].x-uBodyDynamics[8].x)*'+IntToStr(SeatSurfaceCount-1)+'.0,0.0,'+IntToStr(SeatSurfaceCount-1)+'.0);int i=min(int(f),'+IntToStr(SeatSurfaceCount-2)+');vec4 section=mix(uBodyDynamics[8+i],uBodyDynamics[9+i],f-float(i));');
     S.Add(' float lateral=abs(seat.z)/max(section.z,.005);if(lateral>=1.0)return vec3(0);');
+    { The cushion is a thin contact shell, not a solid half-space extending
+      under the saddle. The latter caught the inner thigh below the rails
+      and lifted isolated vertices by 6 cm, tearing a flap into the bibs.
+      Root support supplies the seated position; only shallow soft-tissue
+      compression belongs here. Smooth all three boundaries, including the
+      longitudinal ends, so contact normals follow the same continuous map. }
     S.Add(' float top=section.y-section.w*pow(lateral,4.0);float depth=max(0.0,top+.001-seat.y);');
-    S.Add(' float edge=1.0-smoothstep(.83,1.0,lateral);float bottom=smoothstep(-.09,-.06,seat.y);');
-    S.Add(' return uBodyDynamics[7].xyz*(depth*edge*bottom*uBodyDynamics[3].z); }');
+    S.Add(' float edge=1.0-smoothstep(.70,1.0,lateral);float shell=1.0-smoothstep(.016,.030,depth);');
+    S.Add(' float ends=smoothstep(0.0,.016,seat.x-uBodyDynamics[8].x)*(1.0-smoothstep(-.016,0.0,seat.x-uBodyDynamics['+IntToStr(7+SeatSurfaceCount)+'].x));');
+    { Resolve shallow penetration completely. Attenuating the correction
+      itself leaves the compressed cloth visibly inside the cushion. The
+      finite shell above already bounds the affected tissue and movement. }
+    S.Add(' float compression=depth;');
+    S.Add(' return uBodyDynamics[7].xyz*(compression*edge*shell*ends*uBodyDynamics[3].z); }');
     S.Add('vec3 bodySoftPush(vec3 p){float w=riderTissue.z;if(w>2.0)return vec3(0);vec3 push=bodySeatPush(p);if(abs(w)<.0001)return push;');
     if Prepared then S.Add(' float soft=uBodyPrepared['+IntToStr(Length(FMuscles)*2)+'].w;')
     else S.Add(' float soft=clamp(.45+.22*uBodyProfile.x-.12*uBodyProfile.y,.25,.8);');
@@ -687,5 +784,24 @@ begin
     S.Add('}');
     Result:=S.Text;
   finally S.Free end;
+end;
+
+procedure TRiderBodyDeformation.CaptureSimulation(var State:TBodySimulationState);
+var I:Integer;
+begin
+  State.Frame:=FFrame;
+  State.UseDynamics:=FUseDynamics;
+  SetLength(State.DynamicValues,FDynamicValues.Count);
+  for I:=0 to FDynamicValues.Count-1 do State.DynamicValues[I]:=FDynamicValues[I];
+end;
+
+procedure TRiderBodyDeformation.RestoreSimulation(const State:TBodySimulationState);
+var I:Integer;
+begin
+  FFrame:=State.Frame;
+  FUseDynamics:=State.UseDynamics;
+  FDynamicValues.Count:=Length(State.DynamicValues);
+  for I:=0 to FDynamicValues.Count-1 do FDynamicValues[I]:=State.DynamicValues[I];
+  FDynamicValid[0]:=False;FDynamicValid[1]:=False;FPreparedValid:=False;
 end;
 end.

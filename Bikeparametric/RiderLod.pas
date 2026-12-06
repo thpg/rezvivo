@@ -5,8 +5,19 @@ unit RiderLod;
 interface
 uses Classes,SysUtils,Math,fpjson,CastleVectors,CastleScene,CastleRenderOptions,
   CastleRenderContext,CastleTransform,CastleTimeUtils,CastleSceneCore,CastleShapes,
-  X3DNodes,X3DFields;
+  X3DNodes,X3DFields,CastleRenderInstance,CharacterRenderView;
 type
+  TRiderLodViewState=record
+    Level:Integer;
+    Pixels,Distance:Single;
+    ProjectionFrame:TFrameId;
+  end;
+  TRiderLodView=class(TCharacterRenderView)
+    State:TRiderLodViewState;
+    procedure CapturePose(Source:TObject);override;
+    procedure InheritHistory(Previous:TCharacterRenderView);override;
+    procedure ApplyFeedback(Source:TObject);override;
+  end;
   TRiderLod=class
   private
     type
@@ -50,10 +61,14 @@ type
       FBatchDependencies:array of TBatchDependency;
       FDependencyBatch,FOwnChangeDepth:Integer;
       FGeometryObserverAttached:Boolean;
+      FTopologySealed:Boolean;
       FPreviousGeometryChanged:TSceneGeometryChanged;
       FProjectionFrame:TFrameId;
       FTriangles,FVertices:array[0..2]of Integer;
     function Filter(const Shape:TAbstractShapeNode;const Params:TRenderParams):Boolean;
+    function FilterCore(const Shape:TAbstractShapeNode;const Params:TRenderParams):Boolean;
+    function CaptureView:TRiderLodViewState;
+    procedure RestoreView(const S:TRiderLodViewState);
     procedure BuildMembership;
     function FindMembership(const Shape:TAbstractShapeNode):Integer;
     procedure RefreshSelection;
@@ -78,12 +93,22 @@ type
     procedure Update;
     procedure BuildBatches;
     procedure SetBatchActive(const Value:Boolean);
+    procedure SealTopology;
     function DebugJson:TJSONObject;
   end;
+{ Wardrobe keeps the original kit vertices as deformation donors. Their
+  explicitly hidden material must not reach drawing or shadow queries. }
+function RiderShapePermanentlyHidden(const Shape:TAbstractShapeNode):Boolean;
 var
   RiderLodOverride:Integer=-1; { -1 automatic, 0 full, 1 medium, 2 far; diagnostics }
 implementation
-uses GltfCore,RiderCorrectiveData,RiderGeometryMerge;
+uses GltfCore,RiderCorrectiveData,RiderGeometryMerge,RiderRuntimeAudit;
+
+function RiderShapePermanentlyHidden(const Shape:TAbstractShapeNode):Boolean;
+begin
+  Result:=(Shape is TShapeNode)and(TShapeNode(Shape).Appearance<>nil)and
+    (TShapeNode(Shape).Appearance.X3DName='AvatarHiddenBase');
+end;
 
 function LodTexCoord(Source:TAbstractTextureCoordinateNode;const Map:array of Cardinal):TAbstractTextureCoordinateNode;
 var I:Integer;UV:TTextureCoordinateNode;Multi:TMultiTextureCoordinateNode;
@@ -166,6 +191,8 @@ begin
   inherited Create;FScene:=Scene;FSkin:=Skin;
   FUseMembership:=GetEnvironmentVariable('REZVIVO_RIDER_MEMBERSHIP')<>'0';
   if(Skin=nil)or(Scene=nil)then Exit;
+  { The hidden-donor rule also applies to models without optional LOD maps. }
+  FPrevious:=Scene.OnRenderShapeFilter;Scene.OnRenderShapeFilter:=@Filter;FFilterAttached:=True;
   if GetEnvironmentVariable('REZVIVO_TEST_RIDER_LOD')='0'then Exit;
   Data:=OpenRiderEmbeddedData(Path,'riderLod',Info);if Data=nil then Exit;
   try
@@ -223,10 +250,14 @@ begin
     Scene.BeginChangesSchedule;
     try
       for I:=0 to High(FParts)do for K:=1 to 2 do Skin.FdShapes.Add(FParts[I].Shapes[K]);
+      { MFNode.Add changes the list, but does not notify the scene. Without
+        this publication the filter rejects the original skin at distance
+        while the renderer has never received its derived LOD shapes.
+        CPU skinning happened to hide the bug by rebuilding the scene later. }
+      if Length(FParts)>0 then Skin.FdShapes.Changed;
     finally Scene.EndChangesSchedule end;
     FAttached:=True;
     BuildMembership;
-    FPrevious:=Scene.OnRenderShapeFilter;Scene.OnRenderShapeFilter:=@Filter;FFilterAttached:=True;
   finally Info.Free;Data.Free end;
 end;
 
@@ -280,6 +311,8 @@ end;
 
 procedure TRiderLod.Invalidate;
 begin FDirty:=True end;
+procedure TRiderLod.SealTopology;
+begin FTopologySealed:=True end;
 procedure TRiderLod.SetBatchActive(const Value:Boolean);
 begin
   if FBatchActive=Value then Exit;
@@ -496,13 +529,14 @@ begin
 end;
 
 procedure TRiderLod.RefreshSelection;
-var L,I,J,M:Integer;Revision:QWord;Allowed:Boolean;
+var L,I,J,M:Integer;Revision:QWord;Allowed:Boolean;Stamp:TCharacterCpuStamp;
 begin
   L:=FLevel;if RiderLodOverride>=0 then L:=EnsureRange(RiderLodOverride,0,2);
   { Models without an authored LOD retain level zero. }
   if Length(FParts)=0 then L:=0;
   Revision:=FScene.InternalSnapshotRevision;
   if FSelectionValid and(FSelectionRevision=Revision)and(FSelectionLevel=L)then Exit;
+  BeginCharacterCpu(Stamp);
   { Scene revision covers visibility/material/geometry edits, including direct
     editor changes. Effect uniform updates intentionally do not invalidate it.
     We cache only pure membership, never previous filter callbacks or results. }
@@ -522,6 +556,7 @@ begin
     FBatchSelected[I]:=Allowed;
   end;
   FSelectionRevision:=Revision;FSelectionLevel:=L;FSelectionValid:=True;
+  EndCharacterCpu(ccLodSelection,Stamp);
 end;
 
 function TRiderLod.BatchAllowed(const Index:Integer):Boolean;
@@ -555,10 +590,16 @@ begin
             current TShape retains its old Geometry until ChangedAll. Keep
             that node alive across the swap and rebuild once for all batches,
             rather than leave dangling geometry in render/association caches. }
-          Retired[I]:=FBatches[I].Shape.Geometry;
-          if Retired[I]<>nil then Retired[I].KeepExistingBegin;
-          RiderMergeGeometry(FBatches[I].Source[0],FBatches[I].Source[1],FBatches[I].Shape);
-          Rebuilt:=True;
+          if not RiderUpdateMergedGeometry(FBatches[I].Source[0],FBatches[I].Source[1],FBatches[I].Shape)then begin
+            { Published actor packets borrow TShape and parameter bindings.
+              ChangedAll would free them. A changed batch layout must fall
+              back to its intact source parts for this asset generation. }
+            if FTopologySealed then begin FBatches[I].Valid:=False;Continue end;
+            Retired[I]:=FBatches[I].Shape.Geometry;
+            if Retired[I]<>nil then Retired[I].KeepExistingBegin;
+            RiderMergeGeometry(FBatches[I].Source[0],FBatches[I].Source[1],FBatches[I].Shape);
+            Rebuilt:=True;
+          end;
         end;
       end;
     finally FScene.EndChangesSchedule end;
@@ -572,10 +613,37 @@ begin
   CaptureBatchDependencies;
 end;
 
-function TRiderLod.Filter(const Shape:TAbstractShapeNode;const Params:TRenderParams):Boolean;
-var I,K,Level:Integer;Source:TAbstractShapeNode;M:TMatrix4;A,B:TVector4;
-  HeightPixels:Single;
+function TRiderLod.CaptureView:TRiderLodViewState;
 begin
+  Result.Level:=FLevel;Result.Pixels:=FPixels;Result.Distance:=FDistance;
+  Result.ProjectionFrame:=FProjectionFrame;
+end;
+procedure TRiderLod.RestoreView(const S:TRiderLodViewState);
+begin
+  FLevel:=S.Level;FPixels:=S.Pixels;FDistance:=S.Distance;
+  FProjectionFrame:=S.ProjectionFrame;
+end;
+procedure TRiderLodView.CapturePose(Source:TObject);
+begin State.ProjectionFrame:=High(TFrameId) end;
+procedure TRiderLodView.InheritHistory(Previous:TCharacterRenderView);
+begin State:=TRiderLodView(Previous).State end;
+procedure TRiderLodView.ApplyFeedback(Source:TObject);
+begin TRiderLod(Source).RestoreView(State) end;
+function TRiderLod.Filter(const Shape:TAbstractShapeNode;const Params:TRenderParams):Boolean;
+var V:TObject;Saved:TRiderLodViewState;
+begin
+  V:=ResolveInstanceValue(Params.InstanceValues,Self);
+  if V=Self then Exit(FilterCore(Shape,Params));
+  if not(V is TRiderLodView)then raise EInvalidOperation.Create('Invalid character LOD view');
+  Saved:=CaptureView;RestoreView(TRiderLodView(V).State);
+  try Result:=FilterCore(Shape,Params);
+  finally TRiderLodView(V).State:=CaptureView;RestoreView(Saved) end;
+end;
+function TRiderLod.FilterCore(const Shape:TAbstractShapeNode;const Params:TRenderParams):Boolean;
+var I,K,Level:Integer;Source:TAbstractShapeNode;M:TMatrix4;A,B:TVector4;
+  HeightPixels,ClipW:Single;
+begin
+  if RiderShapePermanentlyHidden(Shape)then Exit(False);
   { A collector is free to visit a batch before its source parts. Decide the
     level once before either path, never inherit last frame's batch level. }
   if(Length(FParts)>0)and(Params.RenderingCamera.Target=rtScreen)and
@@ -583,8 +651,13 @@ begin
     FProjectionFrame:=TFramesPerSecond.RenderFrameId;
     M:=Params.RenderingCamera.Matrix*Params.Transformation^.Transform;
     A:=M*Vector4(0,0.1,0,1);B:=M*Vector4(0,1.9,0,1);FDistance:=Max(0.1,Abs((A.Z+B.Z)*0.5));
+    { Perspective divides by depth; orthographic projection has W=1.
+      Using distance unconditionally made close editor/probe views select
+      the distant mesh. The homogeneous projection works for both cameras. }
+    ClipW:=Max(0.001,Abs(Params.RenderingCamera.Projection.Data[2,3]*(A.Z+B.Z)*0.5+
+      Params.RenderingCamera.Projection.Data[3,3]));
     HeightPixels:=1.8*0.5*Abs(Params.RenderingCamera.Projection.Data[1,1])*
-      RenderContext.Viewport.Height/FDistance;
+      RenderContext.Viewport.Height/ClipW;
     FPixels:=HeightPixels;
     case FLevel of
       0:if HeightPixels<65 then FLevel:=2 else if HeightPixels<150 then FLevel:=1;

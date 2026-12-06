@@ -56,6 +56,7 @@ type
   private
     FOwner:TComponent;
     FViewport:TCastleViewport;
+    FRoadUsers:TCastleTransform;
     FLevel:TCastleScene;
     FWorld:TGameWorld;
     FAvatar:TPhysicalAgent;
@@ -87,6 +88,7 @@ type
     FMaxPrepareMs,FLastSwitchMs,FMaxSwitchMs:QWord;
     FPrepareTimes:array[0..4]of QWord;
     FShaderWarmup:TRiderShaderWarmup;
+    FWarmIndex:Integer;
     FOnReady:TLocalBotReady;
     FOnRosterChanged:TNotifyEvent;
     FCrossings:TBotCrossingArray;
@@ -100,6 +102,7 @@ type
     FCrossError:string;
     FCrossLength:Single;
     FCrossRetryAt:Double;
+    procedure WarmupContextClose(Sender:TObject);
     procedure TryCrossing;
     procedure TryOncoming;
     function ReserveTrafficSlot:Boolean;
@@ -119,6 +122,8 @@ type
     { Initial loading only. One model stage / resource group per frame.
       Models remain cached and detached when absent: no GLB/texture loads while riding. }
     procedure PrepareNext;
+    function WarmResources:Boolean;
+    procedure InvalidateResources;
     procedure ResetOnRoute(Lanes:TLaneManager;Avatar:TPhysicalAgent);
     procedure BeforePhysics(Dt:Single;AvatarBike:TBikeInstance=nil);
     procedure ApplySocialLook(ActorIndex:Integer;var Situation:TRiderSituation);
@@ -129,6 +134,7 @@ type
     procedure SetRouteExcursion(Active:Boolean;const Nearest:TPathPosition);
     function AnimationStep(Index:Integer;Dt:Single):Single;
     procedure InvalidateShadowPose(Index:Integer);
+    property RoadUsers:TCastleTransform read FRoadUsers;
     procedure AppendShadowCasters(List:TCastleTransformList;UseRtx:Boolean=False);
     procedure SetRenderEnabled(Value:Boolean);
     procedure SetAnimationEnabled(Value:Boolean);
@@ -155,10 +161,10 @@ type
     property OnRosterChanged:TNotifyEvent read FOnRosterChanged write FOnRosterChanged;
   end;
 implementation
-uses Math, CastleTimeUtils, CastleURIUtils, RiderBodyParameters, RiderGarmentState, jsonparser,
-  BikeGeometryLib, BikeParametric_Frame, BikeParametric_Crankset,
+uses CharacterActors, CharacterArchetypes, CharacterResourceIdentity, Math, CastleTimeUtils, CastleURIUtils, RiderBodyParameters, RiderGarmentState, jsonparser,
+  BikeGeometryLib, BikeFamilies, BikeParametric_Frame, BikeParametric_Crankset,
   GameBikeAvatar, GameRiderTraffic, GameAgentNetwork, GameMath, DebugLog, AppSettings, UiTranslations,
-  GameUserData, RiderHandGrip;
+  GameUserData, RiderHandGrip, CastleApplicationProperties;
 
 function TLocalBotAgent.RequestedCadence:Single;
 begin
@@ -204,6 +210,9 @@ var I:Integer;Text:TStringList;AvatarSex:Single;
 begin
   inherited Create;
   FOwner:=Owner;FViewport:=Viewport;FLevel:=Level;FWorld:=World;FAvatar:=Avatar;
+  FRoadUsers:=TCastleTransform.Create(FOwner);
+  FRoadUsers.Name:='LocalRoadUsers';
+  FViewport.Items.Add(FRoadUsers);
   FFtp:=EnsureRange(Ftp,70,600);FReferencePower:=FFtp*0.75;
   FRenderEnabled:=True;FAnimationEnabled:=True;FRenderLimit:=LocalBotVisibleLimit;
   { Reproducible isolated MCP rides; never changes a normal user's roster. }
@@ -212,6 +221,7 @@ begin
     Seed:=Cardinal(StrToQWordDef(GetEnvironmentVariable('REZVIVO_TEST_BOT_SEED'),Seed));
   FPoseCachePolicy:=-1;ResetBotSocial(FSocial,Seed xor $73518423);
   FShaderWarmup:=TRiderShaderWarmup.Create;
+  ApplicationProperties.OnGLContextCloseObject.Add(@WarmupContextClose);
   FAgents:=TList.Create;FBikes:=TList.Create;FPoses:=TList.Create;
   Text:=TStringList.Create;
   try
@@ -225,6 +235,7 @@ end;
 destructor TLocalBots.Destroy;
 var I:Integer;
 begin
+  ApplicationProperties.OnGLContextCloseObject.Remove(@WarmupContextClose);
   { World owns agents; FreeAtStop owns their transforms/scenes. Detach before
     bike destruction and before World/LaneManager/viewport are destroyed. }
   RemoveCrossing;
@@ -234,19 +245,37 @@ begin
   for I:=0 to FPoses.Count-1 do TObject(FPoses[I]).Free;
   for I:=0 to High(FShadows)do FreeAndNil(FShadows[I]);
   for I:=0 to FBikes.Count-1 do TObject(FBikes[I]).Free;
-  FPoses.Free;FBikes.Free;FAgents.Free;
+  FPoses.Free;FBikes.Free;FAgents.Free;FRoadUsers.Free;
   inherited;
 end;
 
 function TLocalBots.GetAgent(Index:Integer):TLocalBotAgent;
 begin Result:=TLocalBotAgent(FAgents[Index]) end;
 
+procedure TLocalBots.WarmupContextClose(Sender:TObject);
+begin FWarmIndex:=0 end;
+
+procedure TLocalBots.InvalidateResources;
+begin FWarmIndex:=0;FShaderWarmup.Finish end;
+
+function TLocalBots.WarmResources:Boolean;
+var B:TBikeInstance;A:TLocalBotAgent;
+begin
+  Result:=False;if not FReady then Exit;
+  if FWarmIndex>=FBikes.Count then Exit(True);
+  B:=TBikeInstance(FBikes[FWarmIndex]);A:=GetAgent(FWarmIndex);
+  if(B=nil)or FShaderWarmup.Step(FViewport,A.Actor.Transform,B.Group,B.RiderScene)then
+    Inc(FWarmIndex);
+  Result:=FWarmIndex>=FBikes.Count;
+  if Result then FShaderWarmup.Finish;
+end;
+
 procedure TLocalBots.CreateBot(Index:Integer;Seed:Cardinal;AvatarSex:Single);
-var A:TLocalBotAgent;T:TCastleTransform;S:TCastleScene;
+var A:TLocalBotAgent;T,S:TCastleTransform;
 begin
   FProfiles[Index]:=MakeLocalBotProfile(Index,Seed,AvatarSex);
   T:=TCastleTransform.Create(FOwner);T.Name:='LocalBotTransform'+IntToStr(Index);
-  S:=TCastleScene.Create(FOwner);S.Name:='LocalBotScene'+IntToStr(Index);T.Add(S);
+  S:=TCastleTransform.Create(FOwner);S.Name:='LocalBotScene'+IntToStr(Index);T.Add(S);
   A:=TLocalBotAgent.Create(FOwner);A.Name:=FProfiles[Index].DisplayName;
   A.Oncoming:=Index=LocalBotOncomingIndex;
   A.SetupActor(T,S,nil,FViewport,nil,FLevel);
@@ -266,7 +295,7 @@ var I:Integer;B:TBikeInstance;A:TLocalBotAgent;Slot:TClothSlot;Tick:QWord;
   Advance:Boolean;
   Config, Rider,Wheels:TJSONObject;
   Garment:TRiderGarmentParameters;
-  Pose:TObject;
+  Pose:TObject;ProfileKey,ModelPath:string;
 begin
   if FReady or FPreparing then Exit;
   { A native modal loop / thread wait can pump window messages. Never start
@@ -278,15 +307,20 @@ begin
     try
       case FPrepareStage of
         0:begin
-          FGlbWorker:=TTripoGlbWorker.Create(ResolveRiderGlbPath('castle-data:/avatars/RIDER.glb'));
+          ModelPath:=ResolveRiderGlbPath('castle-data:/avatars/RIDER.glb');
           Config:=TJSONObject(GetJSON(FJson));
           try
+            Config.Objects['params'].Strings['Preset']:=BikeFamilySlugs[FProfiles[I].BikeFamily];
             Wheels:=Config.Objects['components'].Objects['Wheels'];
             { Authored identities keep their wheel choice across sessions.
               Road defaults centre on 50 mm; no rider's fit is inherited. }
             Wheels.Integers['FrontRimHeight']:=40+5*(FProfiles[I].CatalogIndex mod 5);
             Wheels.Integers['RearRimHeight']:=Wheels.Integers['FrontRimHeight']+
               5*((FProfiles[I].CatalogIndex div 5)mod 2);
+            if FProfiles[I].BikeFamily in [bfHardtail,bfFullSuspension,bfCity,bfRoadAntique]then begin
+              Wheels.Integers['FrontRimHeight']:=25+5*(FProfiles[I].CatalogIndex mod 2);
+              Wheels.Integers['RearRimHeight']:=Wheels.Integers['FrontRimHeight'];
+            end;
             Rider:=Config.Objects['tripoRider'];
             Rider.Delete('body');Rider.Add('body',WriteRiderBody(FProfiles[I].Body));
             Garment:=DefaultRiderGarment(FProfiles[I].EffortSeed);
@@ -298,17 +332,23 @@ begin
               saved for an older model. No user fit/profile is inherited. }
             Rider.Floats['stanceHalf']:=0;
             Rider.Floats['footYawDeg']:=0;
+            ProfileKey:=CharacterTopologyKey(CharacterResourceStamp(ResolveGlbFilesystemPath(ModelPath)),Rider);
             FPrepareJson:=Config.AsJSON;
           finally Config.Free end;
           B:=LoadBikeInstanceFromJSONString(FPrepareJson,FOwner,12,30,65,False,True,True);
           FBikes[I]:=B;B.ShadowMode:=bsmNone;
+          B.UseCharacterActors:=True;B.CharacterProfileKey:=ProfileKey;
+          if PreparedCharacterDefinitions.Acquire(ProfileKey)=nil then
+            FGlbWorker:=TTripoGlbWorker.Create(ModelPath);
           A.Actor.Scene.Add(B.Group);
           B.ClothDyePresetMode:=cdmShader;
           for Slot:=Low(Slot)to High(Slot)do B.StageRiderClothColor(Slot,FProfiles[I].Colors[Slot]);
         end;
         1:begin
-          if not FGlbWorker.Finished then Exit;
-          AttachTripoRiderFromJSON(B,FPrepareJson,FGlbWorker.Prepared);
+          if FGlbWorker<>nil then begin
+            if not FGlbWorker.Finished then Exit;
+            AttachTripoRiderFromJSON(B,FPrepareJson,FGlbWorker.Prepared);
+          end else AttachTripoRiderFromJSON(B,FPrepareJson);
           FreeAndNil(FGlbWorker);
           FPrepareJson:='';
           if not B.HasTripoRider then raise Exception.Create('Companion rider model unavailable');
@@ -321,15 +361,17 @@ begin
           B.TripoRider.HairStyle:=FProfiles[I].Hair;
           B.TripoRider.SetHeadAppearance(FProfiles[I].Headwear,FProfiles[I].Beard,FProfiles[I].Mustache);
           B.SetHeadwearColorLive(FProfiles[I].Helmet,True);
-          B.SetFrameColorLive(FProfiles[I].Frame);B.SetRimColorLive(FProfiles[I].Rim);
+          B.SetPaintDesignLive(FProfiles[I].Frame,FProfiles[I].FrameAccent,True,FProfiles[I].PaintPattern);
+          B.SetRimColorLive(FProfiles[I].Rim);
           FPoses[I]:=TRiderPoseManager.Create(B,FProfiles[I].EffortSeed);
           A.Physics.SetWheelProbeHalfSpan(B.AxleHalfSpanM);
-          B.AnimationEnabled:=FAnimationEnabled;
           B.AnimateFrame(Single(0));
           B.RiderScene.RenderOptions.CachedAnimationRevision:=1;
           FShadows[I]:=TBotShadow.Create(FOwner);B.Group.Add(FShadows[I]);
           FShadows[I].UpdatePose(B);
           if Assigned(FOnReady)then FOnReady(B,A);
+          B.PublishCharacterDefinition;B.CommitCharacter;
+          B.AnimationEnabled:=FAnimationEnabled;
         end;
         { All four SubScene accessors now refer to the same bicycle scene.
           Upload textures once; compile/draw shapes in bounded loading steps. }
@@ -364,6 +406,7 @@ begin
       B:=TBikeInstance(FBikes[I]);if B<>nil then B.Group.Exists:=FRenderEnabled;
       Inc(FPrepareIndex);FPrepareStage:=0;FReady:=FPrepareIndex>=LocalBotCount;
       if FReady then begin
+        FWarmIndex:=FBikes.Count;
         FShaderWarmup.Finish;
         Logger.Info(Format('[LocalBots] prepared %d cached riders; max stage=%d ms; visible cap=%d',
           [LocalBotCount,FMaxPrepareMs,LocalBotVisibleLimit]));
@@ -481,10 +524,10 @@ begin
       scenes receive no updates/draws; keep their prepared GPU pipeline. }
     B.AnimationEnabled:=FAnimationEnabled;
     B.Group.Exists:=FRenderEnabled;
-    FViewport.Items.Add(A.Actor.Transform);
+    FRoadUsers.Add(A.Actor.Transform);
   end else begin
     if B<>nil then B.ResetPartnerContact;
-    Dec(FVisibleCount);FViewport.Items.Remove(A.Actor.Transform);
+    Dec(FVisibleCount);FRoadUsers.Remove(A.Actor.Transform);
     if A.Oncoming then begin
       A.Spawned:=False;A.PowerControl.SetEnabled(False);
       FNextOncoming:=FElapsed+LocalBotOncomingInterval;
@@ -706,7 +749,9 @@ begin
   { A powered rider yielding to oncoming traffic is still riding. Otherwise
     the waiting company stops across the very space needed to finish passing. }
   if FStarted and FAvatar.State.AutoMove and(FAvatar.State.AppliedPowerWatts>20)and
-    (FAvatar.State.TrafficLookAhead>0)then RiderMoving:=True;
+    ((FAvatar.State.TrafficLookAhead>0)or
+     (Assigned(FAvatar.State.TrafficMoveConstraint)and
+      (FAvatar.State.TrafficSpeedLimit<0.2)))then RiderMoving:=True;
   if RiderMoving then FStarted:=True;
   if RiderMoving or FExcursion.Active then FElapsed:=FElapsed+Dt;
   { One companion can wait at the start; nobody races a motionless player.
@@ -940,7 +985,7 @@ begin
 end;
 
 procedure TLocalBots.CreateCrossing(RouteIndex,VisualIndex:Integer);
-var T:TCastleTransform;S:TCastleScene;B:TBikeInstance;
+var T,S:TCastleTransform;B:TBikeInstance;
   Points:array of TVector3;Widths:array of Single;I:Integer;Start:TPathPosition;
 begin
   if(FCrossAgent<>nil)or(RouteIndex<0)or(RouteIndex>=Length(FCrossings))or
@@ -950,7 +995,7 @@ begin
   FCrossOwner:=TComponent.Create(nil);FCrossRoute:=RouteIndex;FCrossVisual:=VisualIndex;
   FCrossAgent:=TLocalBotAgent.Create(FCrossOwner);
   try
-    T:=TCastleTransform.Create(FCrossOwner);S:=TCastleScene.Create(FCrossOwner);T.Add(S);
+    T:=TCastleTransform.Create(FCrossOwner);S:=TCastleTransform.Create(FCrossOwner);T.Add(S);
     FCrossAgent.SetupActor(T,S,nil,FViewport,nil,FLevel);
     FCrossAgent.PowerControl:=TPowerController.Create;FCrossAgent.SetController(FCrossAgent.PowerControl);
     FCrossAgent.RecreatePhysics(pmKinematicCurrent);FCrossAgent.SetPhysicsLOD(plMinimal);
@@ -1192,6 +1237,9 @@ begin
       'ground_pending',A.StartGroundPending,'ground_valid',A.Physics.GroundPlacementValid,
       'position',TJSONArray.Create([P.X,P.Y,P.Z]),'name',A.Name,'catalog_index',FProfiles[I].CatalogIndex,'body',WriteRiderBody(FProfiles[I].Body)]));
     B:=TBikeInstance(FBikes[I]);
+    Rows.Objects[Rows.Count-1].Add('bike_family',BikeFamilySlugs[FProfiles[I].BikeFamily]);
+    Rows.Objects[Rows.Count-1].Add('paint_pattern',FProfiles[I].PaintPattern);
+    if B<>nil then Rows.Objects[Rows.Count-1].Add('bike_preset',B.Preset);
     if (B<>nil)and(B.RiderScene<>nil)then begin
       if FPoses[I]<>nil then begin
         Rows.Objects[Rows.Count-1].Add('pose',TRiderPoseManager(FPoses[I]).CurrentPoseName);
@@ -1201,6 +1249,9 @@ begin
       Rows.Objects[Rows.Count-1].Add('pedal_phase',B.CaptureReplay.Phase);
       Rows.Objects[Rows.Count-1].Add('pose_cache_revision',Int64(B.RiderScene.RenderOptions.CachedAnimationRevision));
       Rows.Objects[Rows.Count-1].Add('model_enabled',B.Group.Exists);
+      Rows.Objects[Rows.Count-1].Add('shared_character',B.CharacterActor<>nil);
+      if B.CharacterActor<>nil then
+        Rows.Objects[Rows.Count-1].Add('character_frames',Int64(B.CharacterActor.PublishedFrames));
       ReadFitAdjustments(B,SeatExt,SaddleOff,Spacers,Stem);
       Fit:=TJSONObject.Create(['seatpost_mm',SeatExt,'saddle_offset_mm',SaddleOff,
         'spacers_mm',Spacers,'stem_mm',Stem,'wheelbase_mm',B.AxleHalfSpanM*2000]);

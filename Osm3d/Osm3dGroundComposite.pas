@@ -1101,6 +1101,10 @@ begin
     'const float SUN_INTENSITY  = 8.0;' + #10 +
     'uniform float u_ground_ambient;         /* was const 0.45; flat fill, normal-independent */' + #10 +
     'uniform float u_ground_normal_strength; /* normal-map relief multiplier (1=raw) */' + #10 +
+    '#ifndef RZ_WORLD_COMPLEXITY_UNIFORM' + #10 +
+    '#define RZ_WORLD_COMPLEXITY_UNIFORM' + #10 +
+    'uniform float rz_complexity;' + #10 +
+    '#endif' + #10 +
     'uniform float u_ground_spec_boost;      /* specular strength multiplier (1=physical, >1 = wetter/shinier) */' + #10 +
     '/* Direction TOWARD the sun in world space. Default used only when' + #10 +
     '   the application has not set the uniform. */' + #10 +
@@ -1257,9 +1261,10 @@ begin
     '    float lodDist  = length(gLodToCamera.xz);' + #10 +
     '    float camAboveGround = max(0.0, gLodCamWorld.y - u_lod_ground_ref_y);' + #10 +
     '    float hScale   = 1.0 + camAboveGround / u_lod_height_ref;' + #10 +
-    '    float nearDist = u_lod_near_base * hScale;' + #10 +
+    '    float detailRange = rz_complexity>2.5 ? 1.0 : (rz_complexity>1.5 ? 0.55 : 0.25);' + #10 +
+    '    float nearDist = u_lod_near_base * hScale * detailRange;' + #10 +
     '    /* discard-LOD удалён: дальний срез — TLODNode уровня D */' + #10 +
-    '    bool useNormalMap = lodDist < nearDist;' + #10 +
+    '    bool useNormalMap = rz_complexity>0.5 && lodDist < nearDist;' + #10 +
     '#ifdef DIAG_LODGATE' + #10 +
     '    fragment_color = vec4(useNormalMap ? vec3(0.0,1.0,0.0) : vec3(1.0,0.0,0.0), 1.0); return;' + #10 +
     '#endif' + #10 +
@@ -1363,7 +1368,7 @@ begin
     '    vec4 rndW = vec4(1.0, 0.0, 0.0, 0.0);' + #10 +
     '    bool proceduralRoad=vRoadCoord.w < -1.5 || (rp_mode>0.5 && vRoadCoord.z>0.05);' + #10 +
     '    float rndOn = 0.0;' + #10 +
-    '    if (!isRoadOriented && !proceduralRoad) {' + #10 +
+    '    if (rz_complexity>0.5 && !isRoadOriented && !proceduralRoad) {' + #10 +
     '        vec3 rp = u_ground_rnd[matId];' + #10 +
     '        if (rp.x > 0.0001) {' + #10 +
     '            rndOn = 1.0;' + #10 +

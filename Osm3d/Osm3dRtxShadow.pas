@@ -2,9 +2,9 @@ unit Osm3dRtxShadow;
 {$ifdef ANDROID}{$define OpenGLES}{$endif}
 {$mode objfpc}{$H+}
 interface
-uses Classes, SysUtils, Dynlibs, Generics.Collections, CastleVectors, CastleBoxes,
+uses CastleShaderPreparation, Classes, SysUtils, Dynlibs, Generics.Collections, CastleVectors, CastleBoxes,
   CastleTriangles, CastleShapes, CastleTransform, TreeRenderer, TreeModel,
-  fpjson, X3DNodes{$ifndef OpenGLES}, Osm3dRtxDynamic, Osm3dGpuTimer{$endif};
+  fpjson, X3DNodes{$ifndef OpenGLES}, Osm3dRtxDynamic, Osm3dGpuTimer, Osm3dRtxParked{$endif};
 const
   RTX_SCREEN_MAX_RAY_DISTANCE = 1000000;
 type
@@ -41,6 +41,7 @@ type
     FLibrary:TLibHandle;
     FContext:Pointer;
     FInitialized,FStandaloneRaster:Boolean;
+    FScreenProgramsPrepared,FReflectionProgramPrepared:Boolean;
     FStandaloneAlpha:Cardinal;
     FCreate:function(Shader:PWideChar;Size,AlphaSize,Layers:Cardinal):Pointer;cdecl;
     FDestroy:procedure(Context:Pointer);cdecl;
@@ -53,6 +54,12 @@ type
     FMeshBeginIdentity:function(Context:Pointer;Capacity,UVCapacity,GroundCapacity:Cardinal;Identity:QWord):LongInt;cdecl;
     FMeshReuse:function(Context:Pointer;Identity:QWord):LongInt;cdecl;
     FMeshEnd:function(Context:Pointer):LongInt;cdecl;
+    FParkedModel:function(Context:Pointer;Model,Capacity:Cardinal):LongInt;cdecl;
+    FParkedPlace:function(Context:Pointer;Model:Cardinal;Matrix,Tone:Pointer):LongInt;cdecl;
+    {$ifndef OpenGLES}
+    FParkedTile:TRtxParkedTile;
+    FParkedPaint:Boolean;
+    {$endif}
     FSceneChunk:function(Context:Pointer;Vertices:Pointer;Triangles:Cardinal;Surfaces:Pointer):LongInt;cdecl;
     FSceneCommit:function(Context:Pointer;Cards:Pointer;Count:Cardinal;ID:QWord):LongInt;cdecl;
     FCacheStat:function(Context:Pointer;Field:Cardinal):QWord;cdecl;
@@ -141,6 +148,7 @@ type
     FDeferredTrees,FActiveDeferredTrees:Integer;
     FBuildNear:Integer;
     FCollecting,FWaiting,FFailed,FActive:Boolean;
+    FOwnCpuPoseConsumer:Boolean;
     FError,FDevice:string;
     FStats:TRtxStats;
     FTransform:TMatrix4;
@@ -156,11 +164,14 @@ type
     procedure BeginStage(Index:Integer);
     procedure EndStage(Index:Integer);
     procedure Initialize(Size:Integer);
+    procedure PreparePrograms;
     procedure Release;
     procedure Fail(const Msg:string);
     procedure AddTriangle(Shape:TObject;const Triangle,Normal:TTriangle3;
       const TexCoord:TTriangle4;const Face:TFaceIndex);
     procedure FlushChunk;
+    function PrepareParkedModels:Boolean;
+    procedure PlaceParkedModels(const SceneMatrix:TMatrix4);
     procedure PublishBuildingAtlas;
     function CollectGround:Boolean;
     procedure CopyLOD(const Layer:Integer;Texture:Cardinal;Source:Integer;
@@ -169,6 +180,7 @@ type
     procedure UploadCards;
     function AllocateLayer:Integer;
     function AlphaTexture:Cardinal;
+    procedure SetCpuPoseConsumer(Needed:Boolean);
     {$endif}
     procedure SetReflections(Value:Boolean);
     procedure SetScreenShadows(Value:Boolean);
@@ -192,6 +204,9 @@ type
     procedure Snapshot(const J:TJSONObject);
     procedure DiagnosticDepth(const J:TJSONObject);
     function ScreenImage(Index:Integer):Cardinal;
+    { Last reflection capture, for explicit diagnostics only. No readback or
+      state changes: 0 normal/mask, 1 surface depth, 2 reflected radiance. }
+    function ReflectionImage(Index:Integer):Cardinal;
     procedure RenderReflections(const Params:TRenderParams;Draw:TRtxDrawReflectors);
     procedure RenderScreenShadows(const Params:TRenderParams;Draw:TRtxDrawReflectors);
     procedure CompositeScreenShadows;
@@ -226,9 +241,9 @@ implementation
 {$else}
 uses Math, {$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif}, CastleLog, CastleScene, CastleSceneCore,
   CastleUriUtils, TreeMath, TreeLOD, TreeSeason, Osm3dProceduralVegetation,
-  Osm3dStudioSettings, Osm3dRenderInstanced, Osm3dRtxMaterials,
+  Osm3dStudioSettings, Osm3dRenderInstanced, Osm3dRtxMaterials, Osm3dVehicleMaterial,
   CastleRenderContext, CastleRectangles, CastleRenderOptions, X3DFields,
-  CastleInternalRenderer, Osm3dBuildingComposite, Osm3dGroundComposite, Osm3dRtxScreenState,
+  CastleInternalRenderer, CastleRendererInternalShader, Osm3dBuildingComposite, Osm3dGroundComposite, Osm3dRtxScreenState,
   Osm3dRawGLScope;
 const
   ALPHA_SIZE=256;
@@ -263,13 +278,13 @@ function ProgramFor(const Fragment:string;const Vertex:string='#version 330'#10'
 var V,F:Cardinal;OK,L:GLint;P:PChar;Log:string;
   function Shader(Kind:GLenum;const Source:string):Cardinal;
   begin
-    Result:=glCreateShader(Kind);P:=PChar(Source);glShaderSource(Result,1,@P,nil);glCompileShader(Result);glGetShaderiv(Result,GL_COMPILE_STATUS,@OK);
+    Result:=glCreateShader(Kind);P:=PChar(Source);glShaderSource(Result,1,@P,nil);ShaderCompilationRequested('Osm3dRtxShadow');glCompileShader(Result);glGetShaderiv(Result,GL_COMPILE_STATUS,@OK);
     if OK=0 then begin glGetShaderiv(Result,GL_INFO_LOG_LENGTH,@L);SetLength(Log,Max(1,L));glGetShaderInfoLog(Result,L,nil,PChar(Log));glDeleteShader(Result);raise Exception.Create(Log);end;
   end;
 begin
   V:=Shader(GL_VERTEX_SHADER,Vertex);F:=0;Result:=0;
   try
-    F:=Shader(GL_FRAGMENT_SHADER,Fragment);Result:=glCreateProgram();glAttachShader(Result,V);glAttachShader(Result,F);glLinkProgram(Result);
+    F:=Shader(GL_FRAGMENT_SHADER,Fragment);Result:=glCreateProgram();glAttachShader(Result,V);glAttachShader(Result,F);ShaderLinkRequested('Osm3dRtxShadow');glLinkProgram(Result);
     glGetProgramiv(Result,GL_LINK_STATUS,@OK);if OK=0 then begin glDeleteProgram(Result);Result:=0;raise Exception.Create('RTX copy shader link failed');end;
   finally glDeleteShader(V);if F<>0 then glDeleteShader(F);end;
 end;
@@ -295,6 +310,12 @@ begin
   if FReflections=Value then Exit;
   FReflections:=Value;FReflectionError:='';
 end;
+procedure TRtxShadow.SetCpuPoseConsumer(Needed:Boolean);
+begin
+  if FOwnCpuPoseConsumer=Needed then Exit;
+  if Needed then Inc(CpuAnimationPoseConsumers)else Dec(CpuAnimationPoseConsumers);
+  FOwnCpuPoseConsumer:=Needed;
+end;
 procedure TRtxShadow.SetScreenShadows(Value:Boolean);
 begin
   if FScreenShadows=Value then Exit;
@@ -302,6 +323,7 @@ begin
     Recreate on an explicit backend switch, never during ordinary frames. }
   if FInitialized then Release;
   FScreenShadows:=Value;FScreenError:='';FFailed:=False;FError:='';
+  SetCpuPoseConsumer(Value and not FRasterComparison);
   ClearRtxScreenShadow;
 end;
 function TRtxShadow.GetScreenReady:Boolean;
@@ -321,7 +343,9 @@ begin
 end;
 destructor TRtxShadow.Destroy;
 var I:Integer;
-begin Release;for I:=0 to High(FStageTimers) do FStageTimers[I].Free;
+begin
+  SetCpuPoseConsumer(False);
+  Release;for I:=0 to High(FStageTimers) do FStageTimers[I].Free;
   FDynamicMeshes.Free;FDynamicCasters.Free;FSlots.Free;FMeshIdentities.Free;inherited;end;
 procedure TRtxShadow.BeginStage(Index:Integer);
 var NS:QWord;
@@ -336,6 +360,10 @@ procedure TRtxShadow.Fail(const Msg:string);
 begin
   Release;
   FError:=Msg;FFailed:=True;FActive:=False;FCollecting:=False;FWaiting:=False;
+  { A failed backend no longer consumes CPU poses. Keeping its registration
+    alive forced every distant actor back through the CPU evaluator even
+    though no RTX depth/mesh pass could use the result. }
+  SetCpuPoseConsumer(False);
   FVertices:=nil;FCards:=nil;
   if FScreenShadows then WritelnLog('RTX','Screen shadows unavailable: '+Msg)
   else WritelnLog('RTX','Falling back to raster shadows: '+Msg);
@@ -362,6 +390,12 @@ begin
   Pointer(FSceneBegin):=Proc('rzrt_scene_begin');Pointer(FSceneChunk):=Proc('rzrt_scene_chunk');
   Pointer(FMeshBegin):=Proc('rzrt_mesh_begin');Pointer(FMeshEnd):=Proc('rzrt_mesh_end');
   Pointer(FMeshBeginIdentity):=Proc('rzrt_mesh_begin_identity');Pointer(FMeshReuse):=Proc('rzrt_mesh_reuse');
+  { The extension is additive to ABI 11. Older optional bridges still render
+    the original tile geometry, including every parked vehicle. }
+  if GetEnvironmentVariable('REZVIVO_RTX_PARKED_INSTANCES')<>'0' then begin
+    Pointer(FParkedModel):=GetProcedureAddress(FLibrary,'rzrt_parked_model');
+    Pointer(FParkedPlace):=GetProcedureAddress(FLibrary,'rzrt_parked_place');
+  end;
   Pointer(FSceneCommit):=Proc('rzrt_scene_commit');Pointer(FCacheStat):=Proc('rzrt_cache_stat');
   Pointer(FReflectionSize):=Proc('rzrt_reflection_size');
   Pointer(FReflectionTexture):=Proc('rzrt_reflection_texture');Pointer(FReflect):=Proc('rzrt_reflect');Pointer(FReflectionMS):=Proc('rzrt_reflection_ms');
@@ -374,7 +408,8 @@ begin
   Pointer(FDynamicActorRevisions):=Proc('rzrt_dynamic_actor_revisions');
   Pointer(FStageMS):=Proc('rzrt_stage_ms');Pointer(FDiagnostic):=Proc('rzrt_diagnostic');
   Shader:=UTF8Decode(UriToFilenameSafe('castle-data:/shaders/rtx/shadow.spv'));
-  FContext:=FCreate(PWideChar(Shader),IfThen(FScreenShadows,1,Size),ALPHA_SIZE,ALPHA_LAYERS);
+  ShaderPipelineCreationRequested('RTX shadow pipeline',1);
+  FContext:=FCreate(PWideChar(Shader),Size,ALPHA_SIZE,ALPHA_LAYERS);
   if FContext=nil then raise Exception.Create(string(FErrorText()));
   FDevice:=string(FDeviceName(FContext));
   end else begin
@@ -397,6 +432,7 @@ begin
     'void main(){float a=texture(source,vec3(uv,layer)).a;float c=(coverage!=0?a:smoothstep(.04,.44,a))*leaf;'+
     'if(seasonal!=0){float w=coverage!=0?a:smoothstep(.008,.22,a);float l=texture(source,vec3(uv,layer+12)).a; l=(coverage!=0?l:smoothstep(.04,.44,l))*leaf;c=l+w*(1.-l);'+
     'if(fruit!=0){float f=texture(source,vec3(uv,layer+24)).a*fruitAmount;c=f+c*(1.-f);}}color=vec4(c);}');
+  PreparePrograms;
   WritelnLog('Shadow cache','Backend: '+FDevice);
 end;
 function TRtxShadow.AlphaTexture:Cardinal;
@@ -427,8 +463,10 @@ begin
   if FCopyProgram<>0 then glDeleteProgram(FCopyProgram);FCopyProgram:=0;
   if FStandaloneAlpha<>0 then glDeleteTextures(1,@FStandaloneAlpha);FStandaloneAlpha:=0;
   if (FContext<>nil) and Assigned(FDestroy) then FDestroy(FContext);FContext:=nil;
+  FScreenProgramsPrepared:=False;FReflectionProgramPrepared:=False;
   if FLibrary<>NilHandle then UnloadLibrary(FLibrary);FLibrary:=NilHandle;
   FSlots.Clear;FVertices:=nil;FCards:=nil;FActive:=False;FCollecting:=False;FWaiting:=False;
+  FreeAndNil(FParkedTile);Pointer(FParkedModel):=nil;Pointer(FParkedPlace):=nil;
   FMeshIdentities.Clear;FCurrentMeshIdentity:=0;
   FillChar(FActiveLayers,SizeOf(FActiveLayers),0);FillChar(FBuildLayers,SizeOf(FBuildLayers),0);
   FStats:=Default(TRtxStats);FSubmittedID:=0;FRevision:=0;
@@ -495,7 +533,7 @@ begin
   for I:=0 to 2 do begin FVertices[FVertexCount]:=P[I];Inc(FVertexCount);end;
   N:=TVector3.CrossProduct(FVertices[FVertexCount-2]-FVertices[FVertexCount-3],FVertices[FVertexCount-1]-FVertices[FVertexCount-3]).Normalize;
   S:=Default(TRtxSurface);S.Normal:=Vector4(N.X,N.Y,N.Z,0);
-  S.Color:=Vector4(FSurfaceColor.X,FSurfaceColor.Y,FSurfaceColor.Z,0);
+  S.Color:=Vector4(FSurfaceColor.X,FSurfaceColor.Y,FSurfaceColor.Z,Ord(FParkedPaint));
   if FGroundShape then begin
     S.Normal.W:=-1-MatID;
     S.Color:=FGroundColors[EnsureRange(MatID,0,GROUND_MAT_COUNT-1)];
@@ -550,6 +588,56 @@ begin
   Result:=FGroundIndex>=FShapeIFS.FdCoordIndex.Count;
   if Result then FGroundIndex:=0;
 end;
+function TRtxShadow.PrepareParkedModels:Boolean;
+var Car:TRtxParkedCar;S:TShape;Lookup:LongInt;
+begin
+  Result:=False;
+  while FParkedTile.NextModel<Length(FParkedTile.Prototype) do begin
+    Car:=FParkedTile.Prototype[FParkedTile.NextModel];
+    if Car=nil then begin Inc(FParkedTile.NextModel);Continue end;
+    if not TimeAvailable then Exit;
+    if not FParkedTile.ModelOpen then begin
+      Lookup:=FParkedModel(FContext,Car.Model,Car.Triangles);
+      if Lookup<0 then raise Exception.Create(string(FErrorText()));
+      if Lookup>0 then begin Inc(FParkedTile.NextModel);Continue end;
+      FParkedTile.ModelOpen:=True;FParkedTile.NextPart:=0;
+    end;
+    while FParkedTile.NextPart<Car.Parts.Count do begin
+      if not TimeAvailable then Exit;
+      S:=Car.Parts[FParkedTile.NextPart];
+      FTransform:=Car.PartMatrix(S);FGroundShape:=False;FBldUV:=nil;FBldMat:=nil;FShapeIFS:=nil;
+      FSurfaceColor:=Vector3(0.48,0.46,0.43);
+      if S.State.MaterialInfo<>nil then FSurfaceColor:=S.State.MaterialInfo.MainColor;
+      FParkedPaint:=S.State.Appearance.MetadataBoolean['rezvivo.vehiclePaint'];
+      try S.LocalTriangulate(@AddTriangle,False) finally FParkedPaint:=False end;
+      Inc(FParkedTile.NextPart);
+    end;
+    FlushChunk;
+    if FMeshEnd(FContext)=0 then raise Exception.Create(string(FErrorText()));
+    FParkedTile.ModelOpen:=False;Inc(FParkedTile.NextModel);
+  end;
+  Result:=True;
+end;
+
+procedure TRtxShadow.PlaceParkedModels(const SceneMatrix:TMatrix4);
+var Car:TRtxParkedCar;Local,M:TMatrix4;Transform:array[0..2,0..3] of Single;
+  R,C:Integer;V:Double;Tone:TVector4;
+begin
+  for Car in FParkedTile.Cars do if Car.Complete then begin
+    Local:=Car.PlacementMatrix;M:=SceneMatrix*Local;
+    for R:=0 to 2 do begin
+      V:=Double(SceneMatrix.Data[3,R])-FBuildOrigin.Data[R];
+      for C:=0 to 2 do begin
+        Transform[R,C]:=M.Data[C,R];
+        V:=V+Double(SceneMatrix.Data[C,R])*Local.Data[3,C];
+      end;
+      Transform[R,3]:=V;
+    end;
+    Tone:=VehicleTone(Car.Color);
+    if FParkedPlace(FContext,Car.Model,@Transform,@Tone)=0 then raise Exception.Create(string(FErrorText()));
+  end;
+end;
+
 function TRtxShadow.TimeAvailable:Boolean;
 begin Result:=(GetTickCount64<FDeadline) and (FBakesThisStep<2);end;
 procedure TRtxShadow.Prepare(const Casters:TCastleTransformList;Revision:QWord;
@@ -557,7 +645,7 @@ procedure TRtxShadow.Prepare(const Casters:TCastleTransformList;Revision:QWord;
 var Scene:TCastleScene;Shapes:TShapeList;Shape:TShape;Box:TBox3D;I,K:Integer;
     M,Local:TMatrix4;V:Double;UpHint:TVector3;NativeReady:Boolean;
     TreeRevision:QWord;RefreshTrees,Rebase,SunChanged:Boolean;SnapshotFocus,Lead:TVector3;
-    MeshIdentity:TRtxMeshIdentity;ReuseResult:LongInt;TransformWord:Cardinal;InputRevision:QWord;
+    MeshIdentity:TRtxMeshIdentity;ReuseResult:LongInt;TransformWord:Cardinal;InputRevision:QWord;ContextAtlasSize:Integer;
     Attr:TFloatVertexAttributeNode;E:TEffectNode;App:TAppearanceNode;Field:TX3DField;TexNode:TX3DNode;
   function SceneSnapshotRevision(const S:TCastleScene):QWord;
   begin
@@ -571,6 +659,7 @@ var Scene:TCastleScene;Shapes:TShapeList;Shape:TShape;Box:TBox3D;I,K:Integer;
     for N:=0 to Shapes.Count-1 do begin
       S:=Shapes[N];
       if (S.Node<>nil) and not S.Node.Visible then Continue;
+      if (FParkedTile<>nil) and FParkedTile.Contains(S) then Continue;
       if not FScreenShadows and not Accept(S) and not (FReflections and IsRtxGround(S)) then Continue;
       if not Intersects(S.BoundingBox.Transform(Scene.WorldTransform)) then Continue;
       Triangles:=S.TrianglesCount;Inc(Count,Triangles);
@@ -586,6 +675,7 @@ var Scene:TCastleScene;Shapes:TShapeList;Shape:TShape;Box:TBox3D;I,K:Integer;
     end;
     if (Count>=High(Cardinal) div 3) or (UVCount>Count) then raise Exception.Create('RTX tile geometry exceeds device addressing');
     if FMeshBeginIdentity(FContext,Count,UVCount,GroundCount,FCurrentMeshIdentity)=0 then raise Exception.Create(string(FErrorText()));
+    if FParkedTile<>nil then PlaceParkedModels(Scene.WorldTransform);
     FMeshOpen:=True;
   end;
   procedure PruneMeshIdentities;
@@ -645,6 +735,7 @@ begin
     if FRasterComparison=FBuiltRasterComparison then Exit;
     FFailed:=False;FError:='';
   end;
+  SetCpuPoseConsumer(FScreenShadows and not FRasterComparison);
   try
     Lead:=FPrefetchOffset;
     if Lead.Length>16 then Lead:=Lead.Normalize*16;
@@ -672,8 +763,12 @@ begin
     Revision:=Revision xor (QWord(Ord(FScreenShadows)) shl 62);
     FObservedTrees:=TreeRevision;
     SunChanged:=(FSun-Sun.Normalize).Length>0.005;
-    if FInitialized and ((Size<>FAtlasSize) or (SunChanged and not FScreenShadows) or (FStandaloneRaster<>FRasterComparison)) then Release;
-    if not FInitialized then Initialize(Size);
+    { Sun direction is snapshot data, not a shader/context variant. Rebuild
+      projections below while retaining the active snapshot and all programs. }
+    ContextAtlasSize:=Size;
+    if FScreenShadows and not FRasterComparison then ContextAtlasSize:=1;
+    if FInitialized and ((ContextAtlasSize<>FAtlasSize) or (FStandaloneRaster<>FRasterComparison)) then Release;
+    if not FInitialized then Initialize(ContextAtlasSize);
     if not FStandaloneRaster then
       if FReadStats(FContext,@FStats)=0 then raise Exception.Create(string(FErrorText()));
     if FWaiting and (FStats.SceneID=FSubmittedID) then begin
@@ -718,7 +813,7 @@ begin
       FSun:=Sun.Normalize;UpHint:=Vector3(0,1,0);if Abs(FSun.Y)>0.99 then UpHint:=Vector3(0,0,1);
       FSide:=TVector3.CrossProduct(FSun,UpHint).Normalize;FUp:=TVector3.CrossProduct(FSide,FSun);
       FVertexCount:=0;FCardCount:=0;FSource:=0;FShape:=0;FCell:=0;FEntry:=0;FGroundIndex:=0;
-      FCollectedTriangles:=0;FMeshOpen:=False;
+      FCollectedTriangles:=0;FMeshOpen:=False;FreeAndNil(FParkedTile);
       if not FStandaloneRaster then
         if FSceneBegin(FContext,Ord(FReuseStatic))=0 then raise Exception.Create(string(FErrorText()));
       PruneMeshIdentities;
@@ -735,7 +830,7 @@ begin
         if not Scene.ExistsInRoot or
           (not (FScreenShadows and FFixedLodSnapshots) and
            not Intersects(Scene.WorldBoundingBox)) then begin Inc(FSource);FShape:=0;Continue;end;
-        if not FMeshOpen then begin
+        if not FMeshOpen and (FParkedTile=nil) then begin
           FCurrentMeshIdentity:=0;
           if FScreenShadows and FEarlyMeshReuse then begin
             M:=Scene.WorldTransform;
@@ -756,12 +851,21 @@ begin
         if FScreenShadows and FFixedLodSnapshots then
           Shapes:=Scene.Shapes.TraverseFixedLodList(True,False)
         else Shapes:=Scene.Shapes.TraverseList(True,True,False);
-        if not FMeshOpen then BeginTileMesh;
+        if not FMeshOpen then begin
+          { A fixed screen snapshot includes every loaded caster. Other
+            passes have per-part acceptance/clipping and keep that exact path. }
+          if FScreenShadows and FFixedLodSnapshots and Assigned(FParkedModel) and Assigned(FParkedPlace) then begin
+            if FParkedTile=nil then FParkedTile:=TRtxParkedTile.Create(Shapes);
+            if not PrepareParkedModels then Break;
+          end;
+          BeginTileMesh;
+        end;
         while (FShape<Shapes.Count) and TimeAvailable do begin
           Shape:=Shapes[FShape];Inc(FShape);
           { CGE's shape-tree visibility accounts for invisible parents;
             Shape.visible itself is checked separately by its renderer. }
           if (Shape.Node<>nil) and not Shape.Node.Visible then Continue;
+          if (FParkedTile<>nil) and FParkedTile.Contains(Shape) then Continue;
           { The screen pass also collects non-casters (terrain for contacts).
             Do not turn standalone ocean surfaces into opaque ray blockers:
             depth reconstruction roundoff then shadows alternating scanlines
@@ -813,7 +917,7 @@ begin
           groups. No whole-city CPU snapshot or duplicated upload array. }
         FlushChunk;
         if FMeshEnd(FContext)=0 then raise Exception.Create(string(FErrorText()));
-        FMeshOpen:=False;
+        FMeshOpen:=False;FreeAndNil(FParkedTile);
       end else if (Casters[FSource] is TOsmProceduralVegetation) and RenderTreesActive and (FReflections or FScreenShadows) then begin
         NativeReady:=TOsmProceduralVegetation(Casters[FSource]).CollectRtxTrees(Self,FCell,FEntry);
         if not NativeReady then Break;
@@ -842,7 +946,10 @@ begin
     if FSceneCommit(FContext,Pointer(FCards),FCardCount,FSubmittedID)=0 then
       raise Exception.Create(string(FErrorText()));
     FCollecting:=False;FWaiting:=True;
-  except on E:Exception do Fail(E.Message);end;
+  except
+    on E:EShaderPreparationRequired do raise;
+    on E:Exception do Fail(E.Message);
+  end;
 end;
 function TRtxShadow.AllocateLayer:Integer;
 var Pair:specialize TPair<string,TRtxProjection>;Key:string;Oldest:QWord;
@@ -919,16 +1026,56 @@ begin
   if R=0 then Inc(FTraceFallbacks);
   if R<0 then Fail(string(FErrorText())) else Result:=R=1;
 end;
-procedure TRtxShadow.UploadCards;
+procedure TRtxShadow.PreparePrograms;
 const Project='uniform vec3 origin,du,dv,ray;uniform float rayLength;vec4 projected(vec3 p){p-=origin;return vec4(2.*dot(p,du)/dot(du,du)-1.,2.*dot(p,dv)/dot(dv,dv)-1.,2.*dot(p,ray)/rayLength-1.,1.);}';
-var S:TGLState;OldBuffer:GLint;I:Integer;
+var S:TGLState;Shader:UnicodeString;
 begin
-  SaveGL(S);glGetIntegerv(GL_ARRAY_BUFFER_BINDING,@OldBuffer);
+  SaveGL(S);
   try
+    { The version-11 bridge retains pipelines on target resize. Prepare the
+      selected screen mode and reflections even before any reflector appears.
+      Do not require R8 storage support in the legacy atlas-only mode. Tiny
+      staging targets need no real camera; the actual pass resizes images and
+      attaches its own FBO. Switching shadow modes reinitializes during loading. }
+    if FContext<>nil then begin
+      if FScreenShadows and not FScreenProgramsPrepared then begin
+        Shader:=UTF8Decode(UriToFilenameSafe('castle-data:/shaders/rtx/screen_shadow.spv'));
+        ShaderPipelineCreationRequested('RTX screen soft/hard/filter pipelines',3);
+        if FScreenSize(FContext,PWideChar(Shader),1,1)=0 then
+          raise Exception.Create(string(FErrorText()));
+        FScreenProgramsPrepared:=True;
+      end;
+      if not FReflectionProgramPrepared then begin
+        Shader:=UTF8Decode(UriToFilenameSafe('castle-data:/shaders/rtx/reflection.spv'));
+        ShaderPipelineCreationRequested('RTX reflection pipeline',1);
+        if FReflectionSize(FContext,PWideChar(Shader),1,1)=0 then
+          raise Exception.Create(string(FErrorText()));
+        FReflectionProgramPrepared:=True;
+      end;
+    end;
     if FCardProgram=0 then FCardProgram:=ProgramFor('#version 330'#10'in vec2 uv;flat in vec2 info;uniform sampler2DArray mask;'+CARD_COVERAGE_GLSL+
       'void main(){if(texture(mask,vec3(uv,info.x)).r<threshold(uv,info.y))discard;}',
       '#version 330'#10'layout(location=0)in vec4 base;layout(location=1)in vec4 edgeU;layout(location=2)in vec4 edgeV;layout(location=3)in vec4 spare;out vec2 uv;flat out vec2 info;'+Project+
       'const vec2 corner[6]=vec2[6](vec2(0,0),vec2(1,0),vec2(1,1),vec2(0,0),vec2(1,1),vec2(0,1));void main(){uv=corner[gl_VertexID];info=vec2(base.w,spare.x);gl_Position=projected(base.xyz+uv.x*edgeU.xyz+uv.y*edgeV.xyz);}');
+    if FScreenComposite=0 then begin
+      FScreenComposite:=ProgramFor('#version 330'#10+
+      'in vec2 uv;out vec4 color;uniform sampler2D coverage;uniform float strength;'#10+
+      'void main(){float s=texture(coverage,uv).r*strength;'#10+
+      'color=vec4(mix(vec3(1.),vec3(.42,.45,.55),clamp(s,0.,1.)),1.);}'#10);
+      glUseProgram(FScreenComposite);
+      glUniform1i(glGetUniformLocation(FScreenComposite,'coverage'),0);
+      FScreenStrengthUniform:=glGetUniformLocation(FScreenComposite,'strength');
+    end;
+        if FRgbaCopyProgram=0 then FRgbaCopyProgram:=ProgramFor('#version 330'#10'in vec2 uv;out vec4 color;uniform sampler2D source;void main(){color=texture(source,uv);}');
+    if not FStandaloneRaster then FDynamicMeshes.PreparePrograms;
+  finally RestoreGL(S) end;
+end;
+procedure TRtxShadow.UploadCards;
+var S:TGLState;OldBuffer:GLint;I:Integer;
+begin
+  SaveGL(S);glGetIntegerv(GL_ARRAY_BUFFER_BINDING,@OldBuffer);
+  try
+    PreparePrograms;
     if FCardVAO=0 then glGenVertexArrays(1,@FCardVAO);
     if FCardBuffer=0 then glGenBuffers(1,@FCardBuffer);
     glBindVertexArray(FCardVAO);glBindBuffer(GL_ARRAY_BUFFER,FCardBuffer);glBufferData(GL_ARRAY_BUFFER,FCardCount*SizeOf(TRtxCard),Pointer(FCards),GL_STATIC_DRAW);
@@ -967,6 +1114,7 @@ procedure TRtxShadow.Snapshot(const J:TJSONObject);
 var I:Integer;Memory:TJSONArray;Entry:TJSONObject;
 begin
   J.Add('active',FActive and not FFailed);J.Add('failed',FFailed);J.Add('error',FError);J.Add('device',FDevice);
+  J.Add('cpu_pose_consumer',FOwnCpuPoseConsumer);
   J.Add('collecting',FCollecting);J.Add('waiting_bvh',FWaiting);J.Add('sources_done',FSource);
   J.Add('active_scene',Int64(FActiveSceneID));J.Add('submitted_scene',Int64(FSubmittedID));
   J.Add('active_trees',Int64(FActiveTrees));J.Add('observed_trees',Int64(FObservedTrees));
@@ -979,6 +1127,8 @@ begin
   J.Add('silhouettes',FSlots.Count);J.Add('individual_tree_bakes',FBakedTrees);J.Add('projection_reuses',FReusedProjections);
   J.Add('cached_raster',FRasterComparison);
   J.Add('vulkan_loaded',FContext<>nil);
+  J.Add('vulkan_programs_prepared',(FContext<>nil) and
+    (not FScreenShadows or FScreenProgramsPrepared) and FReflectionProgramPrepared);
   J.Add('trace_fallbacks',FTraceFallbacks);J.Add('reflections',FReflections);
   J.Add('reflection_frames',FReflectionFrames);J.Add('reflection_error',FReflectionError);
   J.Add('reflection_receiver_pixels',FDebugReceivers);J.Add('reflection_hit_pixels',FDebugHits);
@@ -996,6 +1146,8 @@ begin
   J.Add('screen_sun_radius_deg',ScreenSunRadius);J.Add('screen_rays',ScreenRayCount);
   if FDynamicMeshes<>nil then begin
     J.Add('dynamic_posed_shapes',FDynamicMeshes.Posed);
+    J.Add('dynamic_instance_shapes',FDynamicMeshes.InstanceShapes);
+    J.Add('dynamic_instance_posed_shapes',FDynamicMeshes.InstancePosed);
     J.Add('dynamic_skipped_shapes',FDynamicMeshes.Skipped);
     J.Add('dynamic_filtered_shapes',FDynamicMeshes.Filtered);
     J.Add('dynamic_unique_vertices',FDynamicMeshes.VertexCount);
@@ -1013,6 +1165,10 @@ begin
     J.Add('uploaded_triangles',FCacheStat(FContext,4));J.Add('build_peak_bytes',FCacheStat(FContext,5));
     J.Add('compacted_blas',FCacheStat(FContext,6));J.Add('compaction_saved_bytes',FCacheStat(FContext,7));
     J.Add('early_mesh_reuses',FCacheStat(FContext,8));
+    J.Add('parked_instances',FCacheStat(FContext,9));
+    J.Add('parked_model_triangles',FCacheStat(FContext,10));
+    J.Add('parked_placed_triangles',FCacheStat(FContext,11));
+    J.Add('dynamic_shared_pose_shapes',FDynamicMeshes.SharedPoseShapes);
     J.Add('reflection_ms',FReflectionMS(FContext));J.Add('gpu_slot_waits',FFrameWaits(FContext));
     J.Add('ground_triangles',FGroundTriangles(FContext));
     J.Add('screen_ms',FScreenMS(FContext));J.Add('screen_bytes',FScreenBytes(FContext));
@@ -1026,6 +1182,8 @@ begin
     J.Add('material_upload_bytes',FDiagnostic(FContext,1));J.Add('geometry_hashed_bytes',FDiagnostic(FContext,2));
     J.Add('descriptor_writes',FDiagnostic(FContext,3));J.Add('descriptor_skipped',FDiagnostic(FContext,4));
     J.Add('interop_images',FDiagnostic(FContext,5));
+    J.Add('interop_inherited_gl_errors',FDiagnostic(FContext,7));
+    J.Add('interop_last_inherited_gl_error',FDiagnostic(FContext,8));
     Memory:=TJSONArray.Create;J.Add('vulkan_buffer_heaps',Memory);
     for I:=0 to Integer(FDiagnostic(FContext,6))-1 do begin
       Entry:=TJSONObject.Create;Memory.Add(Entry);Entry.Add('memory_type',I);
@@ -1199,7 +1357,9 @@ begin
       I:=FScreenTrace(FContext,@C,FActiveSceneID);
       if I<>1 then raise Exception.Create('Screen shadow trace unavailable: '+string(FErrorText()));
       Tex:=FScreenTexture(FContext,1);Inc(FScreenFrames);
-    except on E:Exception do begin
+    except
+      on E:EShaderPreparationRequired do raise;
+      on E:Exception do begin
       Fail(E.Message);FScreenError:=E.Message;WritelnWarning('RTX screen shadows',E.Message);
     end;end;
   finally
@@ -1217,15 +1377,7 @@ begin
   BeginStage(3);
   SaveGL(S);
   try
-    if FScreenComposite=0 then begin
-      FScreenComposite:=ProgramFor('#version 330'#10+
-      'in vec2 uv;out vec4 color;uniform sampler2D coverage;uniform float strength;'#10+
-      'void main(){float s=texture(coverage,uv).r*strength;'#10+
-      'color=vec4(mix(vec3(1.),vec3(.42,.45,.55),clamp(s,0.,1.)),1.);}'#10);
-      glUseProgram(FScreenComposite);
-      glUniform1i(glGetUniformLocation(FScreenComposite,'coverage'),0);
-      FScreenStrengthUniform:=glGetUniformLocation(FScreenComposite,'strength');
-    end;
+    PreparePrograms;
     if FVAO=0 then glGenVertexArrays(1,@FVAO);
     glUseProgram(FScreenComposite);glBindVertexArray(FVAO);
     glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,RtxScreenTexture);
@@ -1270,7 +1422,7 @@ begin
       if (FUploadedAtlas<>FReflectionTexture(FContext,3)) and (FBuildingAtlas<>nil) then begin
         if FImageWrite(FContext,1)=0 then raise Exception.Create(string(FErrorText()));
         ConfigureTarget:=True;
-        if FRgbaCopyProgram=0 then FRgbaCopyProgram:=ProgramFor('#version 330'#10'in vec2 uv;out vec4 color;uniform sampler2D source;void main(){color=texture(source,uv);}');
+        PreparePrograms;
         glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_TEXTURE_2D,0,0);
         glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,FReflectionTexture(FContext,3),0);
         glViewport(0,0,1024,1024);glDisable(GL_DEPTH_TEST);glDisable(GL_SCISSOR_TEST);glDisable(GL_BLEND);glDisable(GL_CULL_FACE);glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
@@ -1319,7 +1471,7 @@ begin
             Eye:=C.InverseProjection*Vector4(((I mod W)+0.5)/W*2-1,((I div W)+0.5)/H*2-1,
               ((DebugDepth[I]-0.1)/0.9)*2-1,1);
             Distance:=-Eye.Z/Eye.W;
-            if (FReflectionRanges.X>0)and(Distance>FReflectionRanges.X)and
+            if (DebugPixels[I].W<1.5)and(FReflectionRanges.X>0)and(Distance>FReflectionRanges.X)and
               ((Distance<FReflectionRanges.Y)or(Distance>FReflectionRanges.Z))then Inc(FDebugCachedReflections)
             else Inc(FDebugTracedReflections);
           end;
@@ -1330,7 +1482,10 @@ begin
           Inc(FDebugHits);if DebugHorizontal[I]then Inc(FDebugHorizontalHits);
         end;
       end;
-    except on E:Exception do begin FReflectionError:=E.Message;WritelnWarning('RTX reflections',E.Message);end;end;
+    except
+      on E:EShaderPreparationRequired do raise;
+      on E:Exception do begin FReflectionError:=E.Message;WritelnWarning('RTX reflections',E.Message);end;
+    end;
   finally
     RenderContext.Viewport:=OldView;RenderContext.DepthRange:=OldRange;RenderContext.ProjectionMatrix:=OldProjection;
     RestoreGL(S);
@@ -1338,6 +1493,15 @@ begin
   end;
 end;
 {$endif}
+function TRtxShadow.ReflectionImage(Index:Integer):Cardinal;
+begin
+  Result:=0;
+  {$ifndef OpenGLES}
+  if (FContext<>nil)and ReflectionsReady and(FReflectionWidth>0)and
+    Assigned(FReflectionTexture)and(Index>=0)and(Index<=2)then
+    Result:=FReflectionTexture(FContext,Index);
+  {$endif}
+end;
 function TRtxShadow.TryGetScreenCasterRay(out ToSun:TVector3;
   out MaxRayDistance,ConeTangent:Single):Boolean;
 begin

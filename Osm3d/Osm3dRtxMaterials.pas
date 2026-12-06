@@ -3,6 +3,13 @@ unit Osm3dRtxMaterials;
 {$mode objfpc}{$H+}
 interface
 uses Classes, CastleVectors, CastleShapes, X3DNodes, X3DFields;
+type
+  TRtxMaterialPass = record
+    Capture:Boolean;
+    Texture:Cardinal;
+    View:TVector4;
+  end;
+function RtxMaterialPass:TRtxMaterialPass;
 procedure AttachRtxMaterial(Effect:TEffectNode);
 procedure AttachRtxGroundCaptureFlag(Effect:TEffectNode);
 procedure SetRtxMaterialPass(Capture:Boolean;Texture:Cardinal;const View:TVector4);
@@ -61,6 +68,10 @@ function RtxMaterialRevision:QWord;
 begin Result:=BindingRevision end;
 function RtxMaterialViewport:TVector4;
 begin Result:=CurrentView;end;
+function RtxMaterialPass:TRtxMaterialPass;
+begin
+  Result.Capture:=Capturing;Result.Texture:=TextureName;Result.View:=CurrentView;
+end;
 procedure SetRtxMaterialViewport(const View:TVector4);
 begin SetRtxMaterialPass(Capturing,TextureName,View);end;
 function RtxReflectionCaptureActive:Boolean;

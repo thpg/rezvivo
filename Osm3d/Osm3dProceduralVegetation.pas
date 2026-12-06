@@ -5,7 +5,7 @@ interface
 uses Classes, SysUtils, Generics.Collections, CastleTransform, CastleVectors,
   CastleBoxes, CastleFrustum, Osm3dTileX3D, Osm3dGeoMath,
   TreeModel, TreeMath, TreeRuntime, TreeRenderer, TreeFoliageLOD, TreeDistantArena,
-  CastleGLUtils, Osm3dVegetationBudget, Osm3dRtxShadow, Osm3dMotionPrefetch;
+  CastleGLUtils, Osm3dVegetationBudget, Osm3dRtxShadow, Osm3dMotionPrefetch, Osm3dCameraPrefetch;
 type
   TSpeciesVersions = array[TTreeSpecies] of QWord;
   TSpeciesCounts = array[TTreeSpecies] of Integer;
@@ -28,14 +28,17 @@ type
     Bounds: TBox3D;
     Entries: TProceduralEntries;
     Count: Integer;
+    SpeciesPresent:array[TTreeSpecies]of Boolean;
     FarItems: array[TTreeSpecies] of TTreeGPUItems;
     FarCount: TSpeciesCounts;
     FarVersion: TSpeciesVersions;
     Dirty, Uploaded: Boolean;
+    FutureBufferVersion:TSpeciesVersions;
   end;
   TProceduralCells = array of TProceduralCell;
   TProceduralDrawEntry=record Cell:TProceduralCell;Entry,Order,Bin:Integer;end;
   TProceduralFarBatch = class
+    Complete: Boolean;
     LastUse: QWord;
     Origin: TTreeWorldPosition;
     CellIDs: array of Integer;
@@ -50,7 +53,7 @@ type
     Entry: Integer;
     Renderer: TTreeRenderer;
     Quality, Wanted, BuiltQuality, Distance, Priority, Weight: Single;
-    InRange, Enabled, Compact: Boolean;
+    InRange, Enabled, Compact, FutureOnly: Boolean;
     TargetBytes, BuiltBudget, DataBytes, GPUBytes: Int64;
     RetryAt, SettingsAt, LeafFraction, NeedleDetail: Single;
     BranchSides, BranchSegments: Integer;
@@ -88,6 +91,9 @@ type
     FDrawEntries:array of TProceduralDrawEntry;
     FDetails: specialize TObjectList<TProceduralDetail>;
     FBatches: array[0..5] of TProceduralFarBatch;
+    FFutureBatches:array[0..CameraPrefetchMaxViews-1]of TProceduralFarBatch;
+    FFutureCells:TProceduralCells;
+    FFutureRoles:array of Byte;
     FArenas:array[TTreeSpecies]of TTreeRenderer;
     FArenaUnavailable:array[TTreeSpecies]of Boolean;
     FArenaFailures:QWord;
@@ -114,21 +120,29 @@ type
     FMainViewFrustum:TFrustum;
     FMotion: TMotionPrefetch;
     FPrefetchOffset: TVector3;
+    FFuture:TCameraPrefetchRequest;
+    FHaveFuture:Boolean;
+    FFuturePlanAt:QWord;
+    FFutureWanted,FFutureReady:Integer;
+    FPrefetchArenas:Boolean;
+    FFutureMissingAtlas,FFutureDirtyCells,FFutureBuffers,FFutureBatchMisses:Integer;
     FPlanTime, FSeconds, FDelta, FAtlasPlanTime: Single;
     FGenerationCount, FUploadCount, FDiscardedJobs, FShadowMembershipVersion: QWord;
     FSelectionHash: LongWord;
     FMemory: TGLMemoryInfo;
-    FCacheBudget, FDetailBytes, FFreeVram: Int64;
+    FCacheBudget, FDetailBytes, FFreeVram, FBlockedDetailBytes: Int64;
     FMemoryTime, FUploadTime, FTargetFPS: Single;
     FLastRenderTick: QWord;
     FLastColorFrame: Int64;
     FLastAtlasUploadFrame:Int64;
+    FLastDetailUploadFrame:Int64;
     FLastColorCamera: TCastleCamera;
     FQualityRevision: Cardinal;
     FLoad: TTreeLoadControl;
     FDrawCalls, FTriangles, FFarTrees, FAtlasCount, FCrownProxies, FFoliageShoots: Integer;
     FShadowDraws: QWord;
     FSeason: Single;
+    function PrepareFutureView(const Request:TCameraPrefetchRequest;out FollowReady:Boolean):Boolean;
     procedure ContextClose(Sender: TObject);
     procedure PollJob;
     function AtlasRetryReady(S:TTreeSpecies):Boolean;
@@ -142,10 +156,15 @@ type
     procedure QueueDetail;
     procedure QueueAtlasAhead;
     procedure UploadCell(Cell: TProceduralCell);
+    function UseCellBuffers:Boolean;
+    function EnsureCellBuffer(Cell:TProceduralCell;Species:TTreeSpecies):Boolean;
+    procedure DisableCellBuffer(Species:TTreeSpecies;const Reason:string);
     procedure ReleaseDetail(Index: Integer);
     procedure RebuildBounds;
     function FarBatch(const Cells:TProceduralCells;CellCount:Integer;
-      const Origin:TTreeWorldPosition):TProceduralFarBatch;
+      const Origin:TTreeWorldPosition;Future:Boolean=False):TProceduralFarBatch;
+    function ReadyFarBatch(const Cells:TProceduralCells;CellCount:Integer;
+      const Origin:TTreeWorldPosition):Boolean;
     function CellInRange(Cell: TProceduralCell; const Camera: TVector3): Boolean;
     function FindCell(ID: Integer): TProceduralCell;
     function GetShadowCacheRevision:QWord;
@@ -157,6 +176,7 @@ type
     destructor Destroy; override;
     procedure AddTile(const Trees: TTileTreeRecArray; TileX, TileZ: Single;
       Projection: TLocalProjection);
+    procedure PreparePrograms;
     procedure RemoveTile(TileX, TileZ: Single);
     function LocalBoundingBox: TBox3D; override;
     function Diagnostics: string;
@@ -171,7 +191,7 @@ function ProceduralVegetationDiagnostics: string;
 function ProceduralTreeQuality(const Distance: Single): Single;
 implementation
 uses {$IFDEF MSWINDOWS}Windows,{$ENDIF} Math, {$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif}, CastleRenderContext, CastleRenderOptions,
-  CastleApplicationProperties, CastleUriUtils, Osm3dProceduralTreeData,
+  CastleApplicationProperties, CastleShaderPreparation, CastleUriUtils, Osm3dProceduralTreeData,
   Osm3dStudioSettings, Osm3dRenderInstanced, Osm3dWind, TreeSeason, TreeLOD, CastleLog,
   Osm3dVegetationQuality, CastleTimeUtils, Osm3dRtxMaterials, TreeGPUData, Osm3dShadowSchedule,VegetationRenderOptions;
 const
@@ -347,6 +367,7 @@ begin
   inherited;
   FLastColorFrame:=-1;
   FLastAtlasUploadFrame:=-1;
+  FLastDetailUploadFrame:=-1;
   FCells:=specialize TObjectList<TProceduralCell>.Create(True);
   FDetails:=specialize TObjectList<TProceduralDetail>.Create(True);
   FDetailJobs:=specialize TObjectList<TProceduralJob>.Create(True);
@@ -359,9 +380,23 @@ begin
   FAtlasDir:=URIToFilenameSafe('castle-data:/procedural-trees/lod-atlases/');
   for S:=Low(S) to High(S) do FProfiles[S]:=DefaultTreeParams(S);
   Collides:=False;CastShadows:=True;
+  RegisterCameraPrefetch(@PrepareFutureView);
+end;
+
+procedure TOsmProceduralVegetation.PreparePrograms;
+begin
+  if not FHooked then begin
+    ApplicationProperties.OnGLContextCloseObject.Add(@ContextClose);FHooked:=True;
+  end;
+  if FShared=nil then begin
+    FShared:=TTreeRenderer.Create;
+    try FShared.Initialize(FShaderDir);
+    except FreeAndNil(FShared);raise end;
+  end;
 end;
 destructor TOsmProceduralVegetation.Destroy;
 begin
+  UnregisterCameraPrefetch(@PrepareFutureView);
   if LastRenderer=Self then LastRenderer:=nil;
   if FHooked then ApplicationProperties.OnGLContextCloseObject.Remove(@ContextClose);
   FreeAndNil(FJob);
@@ -373,12 +408,15 @@ end;
 procedure TOsmProceduralVegetation.ContextClose(Sender: TObject);
 var C: TProceduralCell; I: Integer;S:TTreeSpecies;
 begin
+  FLastDetailUploadFrame:=-1;FFuturePlanAt:=0;FHaveFuture:=False;FPrefetchArenas:=False;
   CancelDetails;
   for I:=FDetails.Count-1 downto 0 do ReleaseDetail(I);
   for C in FCells do begin
     C.Dirty:=True;
+    C.FutureBufferVersion:=Default(TSpeciesVersions);
   end;
   for I:=Low(FBatches) to High(FBatches) do FreeAndNil(FBatches[I]);
+  for I:=Low(FFutureBatches)to High(FFutureBatches)do FreeAndNil(FFutureBatches[I]);
   for S:=Low(S)to High(S)do begin
     if FArenas[S]<>nil then begin FArenas[S].Release;FreeAndNil(FArenas[S]);end;
     FArenaUnavailable[S]:=False;
@@ -424,6 +462,7 @@ begin
       end;
       J:=C.Count;if J=Length(C.Entries) then SetLength(C.Entries,Max(16,J*2));
       C.Entries[J].Instance:=ProceduralTreeInstance(Trees[I],Projection);
+      C.SpeciesPresent[C.Entries[J].Instance.Species]:=True;
       C.Entries[J].Position.X:=Trees[I].X;C.Entries[J].Position.Y:=Trees[I].Y;C.Entries[J].Position.Z:=Trees[I].Z;
       A:=ResolveTreeParams(C.Entries[J].Instance,FProfiles[C.Entries[J].Instance.Species]);
       C.Entries[J].ShadowBucket:=TreeModel.Hash32(A.Seed) and 3;
@@ -481,11 +520,13 @@ begin
 end;
 
 procedure TOsmProceduralVegetation.Plan(const Camera: TVector3;const Frustum:TFrustum);
-type TCandidate=record Cell:TProceduralCell;Entry:Integer;Distance,Priority:Single;end;
+type TCandidate=record Cell:TProceduralCell;Entry:Integer;Distance,Priority,PrepareDistance:Single;FutureOnly:Boolean;end;
 var Candidates:array of TCandidate;
-    N,I,K,ActiveCount:Integer;C:TProceduralCell;D:TProceduralDetail;
-    Dist,CacheDistance,Preload,TotalWeight,Weight:Single;
+    N,I,K,ActiveCount,CurrentCount:Integer;C:TProceduralCell;D:TProceduralDetail;
+    Dist,CacheDistance,Preload,TotalWeight,FutureWeight,Weight,FutureDistance,FollowDistance:Single;
+    IsCurrent,IsFuture:Boolean;
     Predicted,TreePosition:TVector3;Started:TTimerResult;
+    FuturePath,FollowPath:TCameraPrefetchPath;
   function CacheWeight(Distance:Single):Single;
   begin
     if Distance>=ProceduralTreeDistance then Result:=0.35
@@ -505,34 +546,52 @@ var Candidates:array of TCandidate;
 begin
   Started:=Timer;
   for D in FDetails do begin D.Wanted:=0;D.InRange:=False;D.Enabled:=False;end;
-  N:=0;TotalWeight:=0;Preload:=TreePreloadDistance;
+  N:=0;CurrentCount:=0;TotalWeight:=0;FutureWeight:=0;Preload:=TreePreloadDistance;
+  FuturePath:=BuildCameraPrefetchPath(FFuture);
+  FollowPath:=BuildCameraPrefetchPath(CameraPrefetchCorridor(FFuture,True));
   FPrefetchOffset:=FMotion.CacheOffset(Preload,ProceduralTreeDistance,16,2.5);
   Predicted:=Camera+FPrefetchOffset;
   for C in FCells do begin
     { Membership depends on position only; frustum culling is for drawing. }
-    if (Abs(Predicted.X-C.Origin.X)>Preload*1.12+CELL_METERS) or
-       (Abs(Predicted.Z-C.Origin.Z)>Preload*1.12+CELL_METERS) then Continue;
+    if ((Abs(Predicted.X-C.Origin.X)>Preload*1.12+CELL_METERS) or
+       (Abs(Predicted.Z-C.Origin.Z)>Preload*1.12+CELL_METERS))and
+       (not FHaveFuture or not CameraPrefetchPathNear(FuturePath,WorldPos(C.Origin),Preload+CELL_METERS*2,True))then Continue;
     for I:=0 to C.Count-1 do begin
       TreePosition:=WorldPos(C.Entries[I].Position);
       Dist:=(TreePosition-Camera).Length;CacheDistance:=(TreePosition-Predicted).Length;
       D:=C.Entries[I].Detail;
       { Build before an atlas enters the visible transition. A small exit
         margin reuses completed buffers when the camera turns or oscillates. }
-      if (CacheDistance>Preload) and ((D=nil) or (D.Renderer=nil) or (CacheDistance>Preload*1.12)) then Continue;
+      IsCurrent:=(CacheDistance<=Preload)or((D<>nil)and(D.Renderer<>nil)and(CacheDistance<=Preload*1.12));
+      FutureDistance:=MaxSingle;
+      if FHaveFuture and CameraPrefetchPathNear(FuturePath,TreePosition,Preload)then
+        FutureDistance:=CameraPrefetchPathDistance(FuturePath,TreePosition);
+      IsFuture:=FHaveFuture and(FutureDistance<=Preload);
+      if not IsCurrent and not IsFuture then Continue;
       if N=Length(Candidates) then SetLength(Candidates,Max(128,N*2));
       Candidates[N].Cell:=C;Candidates[N].Entry:=I;Candidates[N].Distance:=Dist;
+      Candidates[N].FutureOnly:=not IsCurrent;
+      Candidates[N].PrepareDistance:=Dist;
       Candidates[N].Priority:=PrefetchPriority(TreePosition,Camera,Predicted,ProceduralTreeDistance);
       { Keep a complete circle resident, but finish the current view first.
         Dense Ultra forests contain thousands of hidden trees; they must not
         hold up visible crowns. The nearest 25 m always prepare in all directions. }
       if (Dist>25) and not Frustum.Box3DCollisionPossibleSimple(C.Entries[I].Bounds) then
         Candidates[N].Priority:=25+(Candidates[N].Priority-25)*3;
+      if not IsCurrent then begin
+        Candidates[N].Priority:=100000+FutureDistance;
+        if FFuture.HasFollow and CameraPrefetchPathNear(FollowPath,TreePosition,Preload)then begin
+          FollowDistance:=CameraPrefetchPathDistance(FollowPath,TreePosition);
+          if FollowDistance<=Preload then Candidates[N].Priority:=50000+FollowDistance;
+        end;
+        Candidates[N].PrepareDistance:=FutureDistance;
+        FutureWeight:=FutureWeight+CacheWeight(FutureDistance);
+      end else begin TotalWeight:=TotalWeight+CacheWeight(Dist);Inc(CurrentCount) end;
       Inc(N);
-      TotalWeight:=TotalWeight+CacheWeight(Dist);
     end;
   end;
   if N>1 then Sort(0,N-1);
-  ActiveCount:=Ceil(N*FLoad.ActiveFraction);
+  ActiveCount:=Ceil(CurrentCount*FLoad.ActiveFraction);
   if VegetationDetail.TreeStableRange then ActiveCount:=N;
   FSelectionHash:=0;
   for K:=0 to N-1 do begin
@@ -543,13 +602,16 @@ begin
     if D=nil then begin
       D:=TProceduralDetail.Create;D.Cell:=C;D.Entry:=I;C.Entries[I].Detail:=D;FDetails.Add(D);
     end;
-    Weight:=CacheWeight(Dist);
+    Weight:=CacheWeight(Candidates[K].PrepareDistance);D.FutureOnly:=Candidates[K].FutureOnly;
     D.InRange:=True;D.Distance:=Dist;D.Priority:=Candidates[K].Priority;D.Weight:=Weight;
     { 10% headroom for replacing buffers and fading trees leaving the circle. }
     D.TargetBytes:=Max(Int64(1024),Min(Int64(2)*1024*1024,
       Trunc(FCacheBudget*0.9*D.Weight/Max(1,TotalWeight))));
+    { A separate bounded reserve cannot take detail away from the live view. }
+    if D.FutureOnly then D.TargetBytes:=Max(Int64(1024),Min(Int64(2)*1024*1024,
+      Trunc(Min(FCacheBudget div 2,Int64(64)*1024*1024)*Weight/Max(1,FutureWeight))));
     D.TargetBytes:=(D.TargetBytes div 64)*64;
-    D.Enabled:=(K<ActiveCount) or (Dist<=25);
+    D.Enabled:=not D.FutureOnly and((K<ActiveCount) or (Dist<=25));
     if D.Enabled then D.Wanted:=ProceduralTreeQuality(Dist);
   end;
   FPlanTime:=FSeconds+FLoad.PlanInterval;
@@ -610,7 +672,7 @@ procedure TOsmProceduralVegetation.QueueDetail;
 var D,Best:TProceduralDetail;Score:Single;E:TProceduralEntry;
     BestItems:array[0..3]of TProceduralDetail;BestScores:array[0..3]of Single;
     NeedsBuild,Reclaim,MemoryPressure:Boolean; Job:TProceduralJob;
-    Running,Slots,I,J:Integer;Started:TTimerResult;
+    Running,Slots,I,J:Integer;Started:TTimerResult;Limit,Headroom:Int64;
 begin
   if not ProceduralVegetationActive then Exit;
   Started:=Timer;
@@ -623,11 +685,20 @@ begin
   Slots:=Min(FWorkerLimit-Running,8-FDetailJobs.Count);
   if Slots<=0 then Exit;
   for I:=0 to Slots-1 do begin BestItems[I]:=nil;BestScores[I]:=MaxSingle;end;
-  MemoryPressure:=FDetailBytes>FCacheBudget*0.90;
+  Limit:=FCacheBudget;
+  if FHaveFuture then Inc(Limit,Min(FCacheBudget div 2,Int64(64)*1024*1024));
+  { Admission keeps usage below Limit, so testing usage > Limit can never
+    start reclaim. Reserve room for the bounded queue's next replacements. }
+  Headroom:=Max(Int64(16)*1024*1024,Limit div 10);
+  MemoryPressure:=(FDetailBytes>Limit-Headroom)or(FBlockedDetailBytes>0);
     { Select one small batch in one traversal. Ultra has thousands of resident
       candidates; rescanning them for each free worker wastes the frame budget. }
     for D in FDetails do if D.InRange and (D.RetryAt<=FSeconds) then begin
-      Reclaim:=MemoryPressure and (D.GPUBytes>D.TargetBytes*1.25);
+      Reclaim:=(MemoryPressure and(D.GPUBytes>Max(D.TargetBytes+1024,Trunc(D.TargetBytes*1.25))))or
+        ((FBlockedDetailBytes>0)and(D.GPUBytes>D.TargetBytes+64));
+      { Six normal snapshots leave two slots for shrink jobs, even when every
+        normal result is waiting for space. Retain useful completed work. }
+      if(FDetailJobs.Count>=6)and not Reclaim then Continue;
       { Adaptation limits drawing, not preparation ahead. Otherwise a loaded
         GPU disables speculative jobs precisely when the ride needs them,
         and restoring the frame rate starts another cold-cache transition. }
@@ -651,6 +722,9 @@ begin
   for I:=0 to Slots-1 do begin
     Best:=BestItems[I];
     if Best=nil then Exit;
+    Reclaim:=(MemoryPressure and(Best.GPUBytes>Max(Best.TargetBytes+1024,Trunc(Best.TargetBytes*1.25))))or
+      ((FBlockedDetailBytes>0)and(Best.GPUBytes>Best.TargetBytes+64));
+    if(FDetailJobs.Count>=6)and not Reclaim then Continue;
     E:=Best.Cell.Entries[Best.Entry];
     if not FShared.HasSeasonLOD(FProfiles[E.Instance.Species]) then begin
       if (FJob=nil)and not FShared.AtlasPending and AtlasRetryReady(E.Instance.Species) then begin
@@ -667,6 +741,7 @@ begin
     Job.Profile:=FProfiles[E.Instance.Species];Job.MaxBytes:=Best.TargetBytes;
     Job.Quality:=4;
     FDetailJobs.Add(Job);Job.Dispatch;
+    if Best.FutureOnly then CountCameraPrefetch(cpTrees,1,0,0);
   end;
   finally FQueueMS:=FQueueMS+TimerSeconds(Timer,Started)*1000;end;
 end;
@@ -698,6 +773,7 @@ begin
         FAtlasAttempts[FAtlasUploadingSpecies]:=0;FAtlasRetryAt[FAtlasUploadingSpecies]:=0;
       end;
     except on E:Exception do begin
+      if E is EShaderPreparationRequired then raise;
       FShared.CancelLODAtlas;AtlasFailed(FAtlasUploadingSpecies,E.Message);
     end;end;
     Exit;
@@ -714,17 +790,25 @@ begin
         FShared.UploadLODAtlas(FJob.Atlas);Inc(FAtlasCount);Inc(FUploadCount);
         FUploadTime:=FSeconds+FLoad.UploadInterval;FAtlasAttempts[S]:=0;FAtlasRetryAt[S]:=0;
       end;
-    except on E:Exception do begin FShared.CancelLODAtlas;AtlasFailed(S,E.Message);end;end;
+    except on E:Exception do begin
+      if E is EShaderPreparationRequired then raise;
+      FShared.CancelLODAtlas;AtlasFailed(S,E.Message);
+    end;end;
   finally FreeAndNil(FJob);end;
 end;
 
 procedure TOsmProceduralVegetation.PollDetails;
 var C:TProceduralCell;D:TProceduralDetail;E:TProceduralEntry;Job:TProceduralJob;
-    NewBytes,UploadedBytes:Int64;P:array[0..0]of TTreeWorldPosition;
+    NewBytes,UploadedBytes,Limit:Int64;P:array[0..0]of TTreeWorldPosition;
     Instances:array[0..0]of TreeModel.TTreeInstance;
     I,Admitted:Integer;Started,ItemStarted:TTimerResult;Elapsed,Budget:Double;
 begin
+  if FLastDetailUploadFrame=TFramesPerSecond.RenderFrameId then Exit;
+  FLastDetailUploadFrame:=TFramesPerSecond.RenderFrameId;
+  Limit:=FCacheBudget;
+  if FHaveFuture then Inc(Limit,Min(FCacheBudget div 2,Int64(64)*1024*1024));
   Started:=Timer;Admitted:=0;UploadedBytes:=0;Budget:=FLoad.UploadBudgetMS;
+  FBlockedDetailBytes:=0;
   I:=0;
   while I<FDetailJobs.Count do begin
     Job:=FDetailJobs[I];
@@ -742,8 +826,9 @@ begin
     if (Job.MaxBytes>D.TargetBytes*1.5) and (NewBytes>D.TargetBytes*1.5) then begin
       Inc(FDiscardedJobs);RecycleDetailJob(I);Continue;
     end;
-    if (FDetailBytes-D.GPUBytes+NewBytes>FCacheBudget) and (NewBytes>=D.GPUBytes) then begin
-      D.RetryAt:=FSeconds+0.5;Inc(FDiscardedJobs);RecycleDetailJob(I);Continue;
+    if (FDetailBytes-D.GPUBytes+NewBytes>Limit) and (NewBytes>=D.GPUBytes) then begin
+      FBlockedDetailBytes:=Max(FBlockedDetailBytes,NewBytes-D.GPUBytes);
+      Inc(I);Continue;
     end;
     ItemStarted:=Timer;
     E:=C.Entries[D.Entry];
@@ -753,6 +838,7 @@ begin
       D.Renderer.UploadDistantTreesAt(Instances,P,FProfiles[E.Instance.Species],E.Position);
     end;
     D.Renderer.UploadPreparedTree(Job.Prepared);
+    if D.FutureOnly then CountCameraPrefetch(cpTrees,0,1,0);
     Inc(FUploadCount);Inc(FGenerationCount);FBuildMS:=FBuildMS+Job.BuildMS;
     D.DataBytes:=Job.Prepared.UploadBytes;D.BuiltQuality:=Job.Quality;
     Inc(FDetailBytes,NewBytes-D.GPUBytes);D.GPUBytes:=NewBytes;
@@ -795,10 +881,216 @@ begin
   Cell.Dirty:=False;Cell.Uploaded:=True;
 end;
 
+function TOsmProceduralVegetation.UseCellBuffers:Boolean;
+begin
+  Result:=VegetationStableFarBuffers or FPrefetchArenas;
+end;
+
+function TOsmProceduralVegetation.EnsureCellBuffer(Cell:TProceduralCell;Species:TTreeSpecies):Boolean;
+begin
+  Result:=False;if FArenaUnavailable[Species] then Exit;
+  if (Cell.FutureBufferVersion[Species]=Cell.FarVersion[Species]) and
+    ((FArenas[Species]<>nil) or (Length(Cell.FarItems[Species])=0)) then Exit(True);
+  try
+    if FArenas[Species]=nil then begin
+      FArenas[Species]:=TTreeRenderer.Create;FArenas[Species].Initialize(FShaderDir,FShared);
+    end;
+    { Empty ranges also have a version: remove old billboard instances when
+      a whole cell/species becomes detailed. Both live and future use this. }
+    FArenas[Species].EnsureDistantCell(Cell.ID,Cell.FarVersion[Species],Cell.Origin,Cell.FarItems[Species]);
+    Cell.FutureBufferVersion[Species]:=Cell.FarVersion[Species];Result:=True;
+  except on E:Exception do begin
+    DisableCellBuffer(Species,E.Message);
+  end end;
+end;
+
+procedure TOsmProceduralVegetation.DisableCellBuffer(Species:TTreeSpecies;const Reason:string);
+var C:TProceduralCell;
+begin
+  FArenaUnavailable[Species]:=True;Inc(FArenaFailures);
+  FArenaLastError:=SpeciesName(Species)+': '+Reason;
+  if FArenas[Species]<>nil then begin FArenas[Species].Release;FreeAndNil(FArenas[Species]) end;
+  for C in FCells do C.FutureBufferVersion[Species]:=0;
+  WriteLnLog('Vegetation arena',FArenaLastError+'; using legacy batches for this context');
+end;
+
+function TOsmProceduralVegetation.PrepareFutureView(const Request:TCameraPrefetchRequest;out FollowReady:Boolean):Boolean;
+var I,J,Budget,N,PriorityPass,CellIndex,CellCount:Integer;PrimaryVisible,FollowVisible,NearPrimary,NearFollow:Boolean;Vw:TCameraPrefetchView;OnlyPrimary,OnlyFollow:TCameraPrefetchRequest;C:TProceduralCell;D:TProceduralDetail;S:TTreeSpecies;
+    Frusta:array[0..CameraPrefetchMaxViews-1]of TFrustum;
+    P,V,U,TreePosition:TVector3;FutureVisible,Ready,NeedPacked:Boolean;Tick:QWord;Origin:TTreeWorldPosition;
+    PrimaryPath,FollowPath:TCameraPrefetchPath;PrimaryDistance,FollowDistance:Single;
+    UploadStarted:TTimerResult;UploadMS,UploadBudgetMS:Double;
+begin
+  Result:=True;FollowReady:=Request.HasFollow;
+  FFutureMissingAtlas:=0;FFutureDirtyCells:=0;FFutureBuffers:=0;FFutureBatchMisses:=0;
+  if not ExistsInRoot or not RenderTreesActive or(World=nil)or
+    (PtrUInt(World.MainCamera)<>Request.Owner)or(FCells.Count=0)then Exit;
+  Tick:=GetTickCount64;FHaveFuture:=True;FFuture:=Request;
+  { Prepare stable cell GPU ranges for the entire five-second corridor.
+    The live renderer selects the same ranges after a cut. Frustum/origin
+    changes only change draw commands, never invalidate the resident data. }
+  FPrefetchArenas:=True;
+  for I:=0 to CameraPrefetchTotalViews(Request)-1 do begin
+    Vw:=CameraPrefetchView(Request,I);
+    P:=WorldInverseTransform.MultPoint(Vw.Position);
+    V:=WorldInverseTransform.MultDirection(Vw.Direction);
+    U:=WorldInverseTransform.MultDirection(Vw.Up);
+    Vw.Position:=P;Vw.Direction:=V;Vw.Up:=U;
+    if I<CameraPrefetchViewCount then FFuture.Views[I]:=Vw
+    else FFuture.FollowViews[I-CameraPrefetchViewCount]:=Vw;
+    Frusta[I].Init(Request.Projection*LookDirMatrix(P,V,U));
+  end;
+  OnlyPrimary:=CameraPrefetchCorridor(FFuture,False);
+  OnlyFollow:=CameraPrefetchCorridor(FFuture,True);
+  PrimaryPath:=BuildCameraPrefetchPath(OnlyPrimary);FollowPath:=BuildCameraPrefetchPath(OnlyFollow);
+  if not FHooked then begin ApplicationProperties.OnGLContextCloseObject.Add(@ContextClose);FHooked:=True end;
+  if FShared=nil then begin FShared:=TTreeRenderer.Create;FShared.Initialize(FShaderDir) end;
+  FShared.Season:=FSeason;
+  if FLastColorFrame<>TFramesPerSecond.RenderFrameId then begin
+    { A renderer outside the live frustum must still finish its jobs. }
+    if FLastRenderTick=0 then FDelta:=1/60 else FDelta:=Min(0.1,(Tick-FLastRenderTick)*0.001);
+    FSeconds:=FSeconds+FDelta;FLastRenderTick:=Tick;
+    World.MainCamera.GetWorldView(P,V,U);
+    FLocalViewer:=WorldInverseTransform.MultPoint(P);
+    FMainViewFrustum.Init(Request.Projection*LookDirMatrix(P,V,U)*WorldTransform);
+  end;
+  if Tick>=FFuturePlanAt then begin
+    RefreshMemoryBudget;
+    { The live colour pass normally planned already. Do not repeat its whole
+      world traversal in the same frame just to drain future GPU buffers. }
+    if ProceduralVegetationActive and(FSeconds>=FPlanTime)then Plan(FLocalViewer,FMainViewFrustum);
+    FFuturePlanAt:=Tick+250;
+  end;
+  PollJob;PollDetails;
+  if ProceduralVegetationActive and(FError='')then QueueDetail;
+  Budget:=256;UploadMS:=0;UploadBudgetMS:=FLoad.UploadBudgetMS;
+  FFutureWanted:=0;FFutureReady:=0;NeedPacked:=False;
+  if Length(FFutureCells)<FCells.Count then SetLength(FFutureCells,FCells.Count);
+  if Length(FFutureRoles)<FCells.Count then SetLength(FFutureRoles,FCells.Count);
+  CellCount:=0;
+  { Classify once. The old two passes repeated every frustum intersection,
+    including for the tens of thousands of trees far outside either view. }
+  for C in FCells do begin
+    PrimaryVisible:=False;FollowVisible:=False;
+    for J:=0 to CameraPrefetchTotalViews(FFuture)-1 do
+      if((J<CameraPrefetchViewCount)and not PrimaryVisible)or
+        ((J>=CameraPrefetchViewCount)and not FollowVisible)then
+      if CellInRange(C,CameraPrefetchView(FFuture,J).Position)and
+        Frusta[J].Box3DCollisionPossibleSimple(C.Bounds)then begin
+        if J<CameraPrefetchViewCount then PrimaryVisible:=True else FollowVisible:=True;
+      end;
+    FutureVisible:=PrimaryVisible or FollowVisible;
+    if not FutureVisible then Continue;
+    FFutureCells[CellCount]:=C;FFutureRoles[CellCount]:=Ord(PrimaryVisible)+2*Ord(FollowVisible);Inc(CellCount);
+  end;
+  { Both priorities share one time budget, with a hard operation cap. Eight
+    tiny instance buffers are not eight expensive shader compilations. }
+  for PriorityPass:=0 to 1 do
+  for CellIndex:=0 to CellCount-1 do begin
+    PrimaryVisible:=(FFutureRoles[CellIndex]and 1)<>0;FollowVisible:=(FFutureRoles[CellIndex]and 2)<>0;
+    if((PriorityPass=0)<>FollowVisible)then Continue;
+    C:=FFutureCells[CellIndex];
+    Ready:=True;
+    for S:=Low(S)to High(S)do if C.SpeciesPresent[S]then begin
+      if not FShared.HasSeasonLOD(FProfiles[S])then begin
+        Ready:=False;Inc(FFutureMissingAtlas);
+        if(FJob=nil)and not FShared.AtlasPending and AtlasRetryReady(S)then begin
+          FJob:=TProceduralJob.Create(True);FJob.AtlasJob:=True;FJob.Profile:=FProfiles[S];
+          FJob.AtlasDirectory:=FAtlasDir;FJob.Priority:=tpLower;FJob.Start;
+        end;
+      end;
+    end;
+    NearPrimary:=PrimaryVisible and CameraPrefetchPathNear(PrimaryPath,WorldPos(C.Origin),ProceduralTreeDistance+8+CELL_METERS*2,True);
+    NearFollow:=FollowVisible and CameraPrefetchPathNear(FollowPath,WorldPos(C.Origin),ProceduralTreeDistance+8+CELL_METERS*2,True);
+    if ProceduralVegetationActive and(NearPrimary or NearFollow)then
+    for I:=0 to C.Count-1 do begin
+      TreePosition:=WorldPos(C.Entries[I].Position);PrimaryDistance:=MaxSingle;FollowDistance:=MaxSingle;
+      if NearPrimary and CameraPrefetchPathNear(PrimaryPath,TreePosition,ProceduralTreeDistance+8)then
+        PrimaryDistance:=CameraPrefetchPathDistance(PrimaryPath,TreePosition);
+      if NearFollow and CameraPrefetchPathNear(FollowPath,TreePosition,ProceduralTreeDistance+8)then
+        FollowDistance:=CameraPrefetchPathDistance(FollowPath,TreePosition);
+      if Min(PrimaryDistance,FollowDistance)<=ProceduralTreeDistance+8 then begin
+        Inc(FFutureWanted);D:=C.Entries[I].Detail;
+        if(D<>nil)and(D.Renderer<>nil)then Inc(FFutureReady)else begin
+          if PrimaryDistance<=ProceduralTreeDistance+8 then Result:=False;
+          if FollowDistance<=ProceduralTreeDistance+8 then FollowReady:=False;
+        end;
+      end;
+    end;
+    if C.Dirty and(Budget>0)and(UploadMS<UploadBudgetMS)then begin
+      UploadStarted:=Timer;UploadCell(C);UploadMS:=UploadMS+TimerSeconds(Timer,UploadStarted)*1000;Dec(Budget);
+    end;
+    if C.Dirty or not C.Uploaded then begin Ready:=False;Inc(FFutureDirtyCells) end;
+    if C.Uploaded then
+      for S:=Low(S)to High(S)do begin
+        if FArenaUnavailable[S]then begin NeedPacked:=True;Continue end;
+        if (C.FutureBufferVersion[S]=C.FarVersion[S]) and
+          ((FArenas[S]<>nil) or (Length(C.FarItems[S])=0))then Continue;
+        if(Budget<=0)or(UploadMS>=UploadBudgetMS)then begin Ready:=False;Inc(FFutureBuffers);Continue end;
+        UploadStarted:=Timer;
+        if EnsureCellBuffer(C,S) then CountCameraPrefetch(cpTrees,0,1,0)
+        else begin Ready:=False;NeedPacked:=True;Inc(FFutureBuffers) end;
+        UploadMS:=UploadMS+TimerSeconds(Timer,UploadStarted)*1000;
+        Dec(Budget);
+      end;
+    if not Ready then begin
+      if PrimaryVisible then Result:=False;
+      if FollowVisible then FollowReady:=False;
+    end;
+  end;
+  if NeedPacked then begin
+    { Driver fallback: never certify an unavailable arena. Prepare the real
+      packed fallback, retaining its bounded uploads and memory limit. }
+    if Length(FFutureCells)<FCells.Count then SetLength(FFutureCells,FCells.Count);
+    Budget:=1;
+    for J:=CameraPrefetchTotalViews(FFuture)-1 downto 0 do begin
+      N:=0;Ready:=True;P:=CameraPrefetchView(FFuture,J).Position;
+      for C in FCells do if CellInRange(C,P)and Frusta[J].Box3DCollisionPossibleSimple(C.Bounds)then begin
+        FFutureCells[N]:=C;Inc(N);if C.Dirty or not C.Uploaded then Ready:=False;
+      end;
+      if not Ready then begin if J<CameraPrefetchViewCount then Result:=False else FollowReady:=False;Continue end;
+      Origin:=Default(TTreeWorldPosition);
+      Origin.X:=Floor(P.X/CELL_METERS)*CELL_METERS;Origin.Z:=Floor(P.Z/CELL_METERS)*CELL_METERS;
+      if ReadyFarBatch(FFutureCells,N,Origin)then Continue;
+      if J<CameraPrefetchViewCount then Result:=False else FollowReady:=False;Inc(FFutureBatchMisses);
+      if Budget>0 then begin
+        if FarBatch(FFutureCells,N,Origin,True)<>nil then CountCameraPrefetch(cpTrees,0,1,0);
+        Dec(Budget);
+      end;
+    end;
+  end;
+  if FError<>'' then begin Result:=False;FollowReady:=False end;
+end;
+
+function FarBatchMatches(B:TProceduralFarBatch;const Cells:TProceduralCells;
+  CellCount:Integer;const Origin:TTreeWorldPosition;CheckVersions:Boolean):Boolean;
+var I:Integer;
+begin
+  Result:=False;if(B=nil)or not B.Complete then Exit;
+  if(Length(B.CellIDs)<>CellCount)or(B.Origin.X<>Origin.X)or
+    (B.Origin.Y<>Origin.Y)or(B.Origin.Z<>Origin.Z)then Exit;
+  for I:=0 to CellCount-1 do begin
+    if B.CellIDs[I]<>Cells[I].ID then Exit;
+    if CheckVersions and not CompareMem(@B.CellVersions[I],@Cells[I].FarVersion,SizeOf(TSpeciesVersions))then Exit;
+  end;
+  Result:=True;
+end;
+
+function TOsmProceduralVegetation.ReadyFarBatch(const Cells:TProceduralCells;
+  CellCount:Integer;const Origin:TTreeWorldPosition):Boolean;
+var I:Integer;
+begin
+  for I:=Low(FBatches)to High(FBatches)do
+    if FarBatchMatches(FBatches[I],Cells,CellCount,Origin,True)then Exit(True);
+  for I:=Low(FFutureBatches)to High(FFutureBatches)do
+    if FarBatchMatches(FFutureBatches[I],Cells,CellCount,Origin,True)then Exit(True);
+  Result:=False;
+end;
+
 function TOsmProceduralVegetation.FarBatch(const Cells:TProceduralCells;CellCount:Integer;
-  const Origin:TTreeWorldPosition):TProceduralFarBatch;
-var B:TProceduralFarBatch;C:TProceduralCell;I,J,K,N,Slot,First:Integer;S:TTreeSpecies;
-    Match,SameCells,Changed,Rebuild:Boolean;Oldest:QWord;
+  const Origin:TTreeWorldPosition;Future:Boolean):TProceduralFarBatch;
+var B,SwapBatch:TProceduralFarBatch;C:TProceduralCell;I,K,N,Slot,First,FutureSlot:Integer;S:TTreeSpecies;
+    SameCells,Changed,Rebuild:Boolean;Oldest:QWord;FutureBytes,NewBytes:Int64;
     PackedItems:TTreeGPUItems;Offset:TTreeWorldPosition;
   procedure CopyCell(const Cell:TProceduralCell;Dest:Integer);
   var V,Count:Integer;
@@ -818,14 +1110,46 @@ begin
     B:=FBatches[I];
     if B=nil then begin Slot:=I;Oldest:=0;Continue;end;
     if B.LastUse<Oldest then begin Slot:=I;Oldest:=B.LastUse;end;
-    Match:=(Length(B.CellIDs)=CellCount) and
-      (B.Origin.X=Origin.X) and (B.Origin.Y=Origin.Y) and (B.Origin.Z=Origin.Z);
-    if Match then for J:=0 to CellCount-1 do
-      if B.CellIDs[J]<>Cells[J].ID then begin Match:=False;Break;end;
-    if Match then begin Slot:=I;SameCells:=True;Break;end;
+    if FarBatchMatches(B,Cells,CellCount,Origin,False)then begin Slot:=I;SameCells:=True;Break end;
   end;
-  if FBatches[Slot]=nil then FBatches[Slot]:=TProceduralFarBatch.Create;
-  B:=FBatches[Slot];B.LastUse:=FBatchUse;B.Origin:=Origin;
+  if not SameCells then begin
+    Oldest:=High(QWord);FutureSlot:=0;
+    for I:=Low(FFutureBatches)to High(FFutureBatches)do begin
+      B:=FFutureBatches[I];
+      if B=nil then begin FutureSlot:=I;Oldest:=0;Continue end;
+      if B.LastUse<Oldest then begin FutureSlot:=I;Oldest:=B.LastUse end;
+      if FarBatchMatches(B,Cells,CellCount,Origin,False)then begin FutureSlot:=I;SameCells:=True;Break end;
+    end;
+    if SameCells and not Future then begin
+      SwapBatch:=FBatches[Slot];FBatches[Slot]:=FFutureBatches[FutureSlot];
+      NewBytes:=0;FutureBytes:=0;
+      if SwapBatch<>nil then for S:=Low(S)to High(S)do
+        Inc(NewBytes,Int64(SwapBatch.Count[S])*SizeOf(TTreeGPUItem)*2);
+      for I:=Low(FFutureBatches)to High(FFutureBatches)do
+        if(I<>FutureSlot)and(FFutureBatches[I]<>nil)then
+          for S:=Low(S)to High(S)do Inc(FutureBytes,Int64(FFutureBatches[I].Count[S])*SizeOf(TTreeGPUItem)*2);
+      if(NewBytes>4*1024*1024)or(FutureBytes+NewBytes>32*1024*1024)then FreeAndNil(SwapBatch);
+      FFutureBatches[FutureSlot]:=SwapBatch;CountCameraPrefetch(cpTrees,0,0,1);
+    end else if Future then begin
+      NewBytes:=0;FutureBytes:=0;
+      for I:=0 to CellCount-1 do for S:=Low(S)to High(S)do Inc(NewBytes,Cells[I].FarCount[S]*SizeOf(TTreeGPUItem)*2);
+      for I:=Low(FFutureBatches)to High(FFutureBatches)do
+        if(I<>FutureSlot)and(FFutureBatches[I]<>nil)then
+          for S:=Low(S)to High(S)do Inc(FutureBytes,FFutureBatches[I].Count[S]*SizeOf(TTreeGPUItem)*2);
+      { Conservative buffer capacity allowance. A memory-heavy unavailable
+        shot is skipped instead of evicting the currently displayed view. }
+      if(NewBytes>4*1024*1024)or(FutureBytes+NewBytes>32*1024*1024)then Exit(nil);
+      if FFutureBatches[FutureSlot]=nil then FFutureBatches[FutureSlot]:=TProceduralFarBatch.Create;
+      B:=FFutureBatches[FutureSlot];
+    end;
+  end;
+  if not Future or(SameCells and FarBatchMatches(FBatches[Slot],Cells,CellCount,Origin,False))then begin
+    if FBatches[Slot]=nil then FBatches[Slot]:=TProceduralFarBatch.Create;
+    B:=FBatches[Slot];
+  end;
+  { Publish a signature only after every species was uploaded successfully.
+    A driver exception must not leave a partly updated batch marked ready. }
+  B.Complete:=False;B.LastUse:=FBatchUse;B.Origin:=Origin;
   for S:=Low(S) to High(S) do begin
     Changed:=not SameCells;Rebuild:=not SameCells;N:=0;
     for I:=0 to CellCount-1 do begin
@@ -837,7 +1161,10 @@ begin
     end;
     if not Changed then Continue;
     B.Count[S]:=N;
-    if N=0 then Continue;
+    if N=0 then begin
+      if B.Renderer[S]<>nil then begin B.Renderer[S].Release;FreeAndNil(B.Renderer[S]) end;
+      Continue;
+    end;
     if B.Renderer[S]=nil then begin
       B.Renderer[S]:=TTreeRenderer.Create;B.Renderer[S].Initialize(FShaderDir,FShared);
       Rebuild:=True;
@@ -862,13 +1189,14 @@ begin
   for I:=0 to CellCount-1 do begin
     B.CellIDs[I]:=Cells[I].ID;B.CellVersions[I]:=Cells[I].FarVersion;B.CellCounts[I]:=Cells[I].FarCount;
   end;
+  B.Complete:=True;
   Result:=B;
 end;
 
 procedure TOsmProceduralVegetation.LocalRender(const Params:TRenderParams);
 var Projection,View,Model:TTreeMat4;M,V:TMatrix4;Frustum:TFrustum;
     Camera,LocalCamera,Sun,Right:TVector3;Eye:TTreeVec3;Env:TTreeRenderEnvironment;
-    Depth,FreshColor:Boolean;C:TProceduralCell;D:TProceduralDetail;S:TTreeSpecies;I,CellIndex,UploadBudget:Integer;
+    Depth,FreshColor:Boolean;C:TProceduralCell;D:TProceduralDetail;S:TTreeSpecies;I,CellIndex,UploadBudget,CellBufferBudget:Integer;
     Instance:TreeModel.TTreeInstance;
     Target,OldQ,DetailDistance,LeafDistance,AdaptiveDetail:Single;
     Stats:TTreeRenderStats;Tick:QWord;OldLevel:Integer;
@@ -876,6 +1204,7 @@ var Projection,View,Model:TTreeMat4;M,V:TMatrix4;Frustum:TFrustum;
     OldPolygon:array[0..1]of GLint;Viewport:array[0..3]of GLint;
     WasDepth,WasBlend,WasCull,OldDepthMask:GLBoolean;
     VisibleCount,EntryCount,DrawIndex:Integer;Batch:TProceduralFarBatch;BatchOrigin:TTreeWorldPosition;
+    FutureRequest:TCameraPrefetchRequest;
   function CellKey(Cell:TProceduralCell):Int64;
   var P:TVector3;Bin:Integer;
   begin
@@ -910,30 +1239,34 @@ var Projection,View,Model:TTreeMat4;M,V:TMatrix4;Frustum:TFrustum;
   var S:TTreeSpecies;J:Integer;R:TTreeRenderer;Cell:TProceduralCell;UseArena:Boolean;
   begin
     M:=WorldTransform*TranslationMatrix(WorldPos(BatchOrigin));Model:=ToTreeMatrix(M);
-    if VegetationStableFarBuffers then begin
+    if UseCellBuffers then begin
       if Length(FArenaIDs)<VisibleCount then SetLength(FArenaIDs,Length(FVisibleCells));
       for J:=0 to VisibleCount-1 do FArenaIDs[J]:=FDrawCells[J].ID;
     end;
     for S:=Low(S) to High(S) do begin
-        UseArena:=VegetationStableFarBuffers and not FArenaUnavailable[S];
-        if UseArena then try
+        UseArena:=UseCellBuffers and not FArenaUnavailable[S];
+        if UseArena then begin
           for J:=0 to VisibleCount-1 do begin
             Cell:=FDrawCells[J];
-            if(Length(Cell.FarItems[S])=0)and(FArenas[S]=nil)then Continue;
-            if FArenas[S]=nil then begin FArenas[S]:=TTreeRenderer.Create;FArenas[S].Initialize(FShaderDir,FShared);end;
-            FArenas[S].EnsureDistantCell(Cell.ID,Cell.FarVersion[S],Cell.Origin,Cell.FarItems[S]);
+            if FPrefetchArenas and not VegetationStableFarBuffers and
+              ((Cell.FutureBufferVersion[S]<>Cell.FarVersion[S]) or
+               ((FArenas[S]=nil) and (Length(Cell.FarItems[S])>0))) then begin
+              { Migrate the live view gradually too. Until a species' ranges
+                are ready, draw its existing packed batch without holes. }
+              if CellBufferBudget<=0 then begin UseArena:=False;Break end;
+              Dec(CellBufferBudget);
+            end;
+            if not EnsureCellBuffer(Cell,S) then begin UseArena:=False;Break end;
           end;
-          R:=FArenas[S];if R=nil then Continue;
-          R.SelectDistantCells(FArenaIDs,VisibleCount,BatchOrigin);
-        except on E:Exception do begin
-          { A failed optional arena must never hide the species or publish
-            invalid offsets. The original per-species batch keeps the same
-            cells, descriptors, atlas and LOD. Retry after context recreation. }
-          FArenaUnavailable[S]:=True;UseArena:=False;Inc(FArenaFailures);
-          FArenaLastError:=SpeciesName(S)+': '+E.Message;
-          if FArenas[S]<>nil then begin FArenas[S].Release;FreeAndNil(FArenas[S]);end;
-          WriteLnLog('Vegetation arena',FArenaLastError+'; using legacy batches for this context');
-        end;end;
+          if UseArena then begin
+            R:=FArenas[S];if R=nil then Continue;
+            try R.SelectDistantCells(FArenaIDs,VisibleCount,BatchOrigin)
+            except on E:Exception do begin
+              if E is EShaderPreparationRequired then raise;
+              DisableCellBuffer(S,E.Message);UseArena:=False;
+            end end;
+          end;
+        end;
         if not UseArena then begin
           if Batch=nil then Batch:=FarBatch(FVisibleCells,VisibleCount,BatchOrigin);
           R:=Batch.Renderer[S];if(R=nil)or(Batch.Count[S]=0)then Continue;
@@ -998,6 +1331,9 @@ begin
       LastRenderer:=Self;FDrawCalls:=0;FTriangles:=0;FFarTrees:=0;FCrownProxies:=0;FFoliageShoots:=0;
     end;
     if FreshColor then begin
+      if FHaveFuture and not ReadCameraPrefetch(PtrUInt(Params.RenderingCamera.Camera),FutureRequest)then begin
+        FHaveFuture:=False;FPlanTime:=0;
+      end;
       FMainViewFrustum:=Frustum;
       { Several world-cache slabs use the same camera in one frame. Measure
         actual frame time and advance adaptation/LOD once, not once per slab. }
@@ -1011,7 +1347,8 @@ begin
         WorldInverseTransform.MultDirection(Vector3(-V.Data[0,2],-V.Data[1,2],-V.Data[2,2])),
         Tick,PtrUInt(Params.RenderingCamera.Camera)) then begin
         FPlanTime:=0;FAtlasPlanTime:=0;FPrefetchOffset:=TVector3.Zero;
-        CancelDetails;
+        { Keep immutable jobs/results for the union of live and planned views.
+          PollDetails rejects only entries that actually left that union. }
       end;
       if FLastRenderTick=0 then FDelta:=1/60
       else FDelta:=Min((Tick-FLastRenderTick)*0.001,0.1);
@@ -1117,8 +1454,9 @@ begin
     BatchOrigin:=Default(TTreeWorldPosition);
     BatchOrigin.X:=Floor(LocalCamera.X/CELL_METERS)*CELL_METERS;
     BatchOrigin.Z:=Floor(LocalCamera.Z/CELL_METERS)*CELL_METERS;
-    Batch:=nil;
-    if not VegetationStableFarBuffers then Batch:=FarBatch(FVisibleCells,VisibleCount,BatchOrigin);
+    Batch:=nil;CellBufferBudget:=0;
+    if FreshColor then CellBufferBudget:=2;
+    if not UseCellBuffers then Batch:=FarBatch(FVisibleCells,VisibleCount,BatchOrigin);
     FShared.BeginBatch(Projection,View,Eye,Env,VegetationWindNow);
     M:=WorldTransform*TranslationMatrix(WorldPos(BatchOrigin));Model:=ToTreeMatrix(M);
     if Length(FDrawCells)<VisibleCount then SetLength(FDrawCells,Length(FVisibleCells));
@@ -1185,12 +1523,18 @@ begin
   end;
 end;
 function TOsmProceduralVegetation.Diagnostics:string;
-var C:TProceduralCell;D:TProceduralDetail;N,I,Ready,Active,Waiting,CompactCount,Queued,MissingClose,MissingVisible,AtlasPendingCount:Integer;GPU,AtlasPendingMemory:Int64;ArenaUploads:QWord;AtlasLatency:Single;S:TTreeSpecies;Job:TProceduralJob;
+var C:TProceduralCell;D:TProceduralDetail;N,I,Ready,Active,Waiting,CompactCount,Queued,MissingClose,MissingVisible,AtlasPendingCount,FutureBatches:Integer;GPU,AtlasPendingMemory,FutureBytes:Int64;ArenaUploads:QWord;AtlasLatency:Single;S:TTreeSpecies;Job:TProceduralJob;
 begin
   N:=0;for C in FCells do Inc(N,C.Count);GPU:=0;
   if FShared<>nil then GPU:=FShared.LODTextureBytes;
   for I:=Low(FBatches) to High(FBatches) do if FBatches[I]<>nil then
     for S:=Low(S) to High(S) do Inc(GPU,Int64(FBatches[I].Count[S])*64);
+  FutureBatches:=0;FutureBytes:=0;
+  for I:=Low(FFutureBatches)to High(FFutureBatches)do if FFutureBatches[I]<>nil then begin
+    Inc(FutureBatches);
+    for S:=Low(S)to High(S)do Inc(FutureBytes,Int64(FFutureBatches[I].Count[S])*SizeOf(TTreeGPUItem));
+  end;
+  Inc(GPU,FutureBytes);
   ArenaUploads:=0;
   for S:=Low(S)to High(S)do if FArenas[S]<>nil then begin
     Inc(GPU,FArenas[S].DistantArenaBytes);Inc(ArenaUploads,FArenas[S].DistantArenaUploadBytes);
@@ -1228,6 +1572,10 @@ begin
     [ArenaUploads,VegetationArenaHits,AtlasPendingCount,AtlasPendingMemory,VegetationAtlasUploadBytes,VegetationAtlasPublished,AtlasLatency*1000,VegetationTreeSeasonBuilds,VegetationTreeSeasonHits]);
   Result:=Result+Format(' atlas_failures=%d atlas_last_error=%s',[FAtlasFailureCount,FAtlasLastError]);
   Result:=Result+Format(' arena_failures=%d arena_last_error=%s',[FArenaFailures,FArenaLastError]);
+  Result:=Result+Format(' future_trees=%d future_ready=%d future_serial=%d future_batches=%d future_batch_bytes=%d',
+    [FFutureWanted,FFutureReady,FFuture.Serial,FutureBatches,FutureBytes]);
+  Result:=Result+Format(' future_missing_atlas=%d future_dirty_cells=%d future_pending_buffers=%d future_batch_misses=%d prefetch_cell_buffers=%d',
+    [FFutureMissingAtlas,FFutureDirtyCells,FFutureBuffers,FFutureBatchMisses,Ord(FPrefetchArenas)]);
 end;
 function ProceduralVegetationDiagnostics:string;
 begin if LastRenderer=nil then Result:='inactive' else Result:=LastRenderer.Diagnostics;end;

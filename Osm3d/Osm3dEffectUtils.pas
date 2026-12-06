@@ -29,7 +29,7 @@ function BuildGroundBlendEffect(GR, GG, GB, FR, FG, FB, NearM, FarM: Single): TE
 implementation
 
 uses
-  SysUtils, MD5, CastleRenderOptions;
+  SysUtils, X3DFields, CastleVectors, CastleRenderOptions, CastleEffectSharing;
 
 {$IFDEF IAM_LIVE}
 uses
@@ -62,27 +62,28 @@ end;
 
 
 function BuildGroundBlendEffect(GR, GG, GB, FR, FG, FB, NearM, FarM: Single): TEffectNode;
-var Eff: TEffectNode; PV, PF: TEffectPartNode; FS: TFormatSettings; VS, FSrc: string;
+var Eff: TEffectNode; PV, PF: TEffectPartNode; VS, FSrc: string;
 begin
-  FS := DefaultFormatSettings; FS.DecimalSeparator := '.';
   VS := 'varying vec3 osm3dBlendEye;' + LineEnding +
     'void PLUG_vertex_eye_space(const in vec4 vertex_eye, const in vec3 normal_eye)' + LineEnding +
     '{ osm3dBlendEye = vertex_eye.xyz; }' + LineEnding;
   FSrc := 'varying vec3 osm3dBlendEye;' + LineEnding +
+    'uniform vec3 osm3dBlendNearColor, osm3dBlendFarColor;' + LineEnding +
+    'uniform float osm3dBlendNear, osm3dBlendFar;' + LineEnding +
     'void PLUG_fragment_modify(inout vec4 fragment_color)' + LineEnding +
     '{' + LineEnding +
-    Format('  float t = clamp((length(osm3dBlendEye) - %.1f) / (%.1f - %.1f), 0.0, 1.0);',
-      [NearM, FarM, NearM], FS) + LineEnding +
-    Format('  fragment_color.rgb = mix(vec3(%.4f, %.4f, %.4f), vec3(%.4f, %.4f, %.4f), t);',
-      [GR, GG, GB, FR, FG, FB], FS) + LineEnding +
+    '  float t = clamp((length(osm3dBlendEye) - osm3dBlendNear) / max(0.001, osm3dBlendFar - osm3dBlendNear), 0.0, 1.0);' + LineEnding +
+    '  fragment_color.rgb = mix(osm3dBlendNearColor, osm3dBlendFarColor, t);' + LineEnding +
     '  fragment_color.a = 1.0;' + LineEnding +
     '}' + LineEnding;
   PV := TEffectPartNode.Create; PV.ShaderType := stVertex;   PV.Contents := VS;
   PF := TEffectPartNode.Create; PF.ShaderType := stFragment; PF.Contents := FSrc;
   Eff := TEffectNode.Create; Eff.SetParts([PV, PF]);
-  { Tile placeholders have no instance uniforms. Reuse their identical
-    program instead of linking a new copy for every arriving distant tile. }
-  Eff.InternalSharedCodeKey := 'osm-ground-blend:' + MD5Print(MD5String(VS + #0 + FSrc));
+  Eff.AddCustomField(TSFVec3f.Create(Eff, True, 'osm3dBlendNearColor', Vector3(GR, GG, GB)));
+  Eff.AddCustomField(TSFVec3f.Create(Eff, True, 'osm3dBlendFarColor', Vector3(FR, FG, FB)));
+  Eff.AddCustomField(TSFFloat.Create(Eff, True, 'osm3dBlendNear', NearM));
+  Eff.AddCustomField(TSFFloat.Create(Eff, True, 'osm3dBlendFar', FarM));
+  ShareEffectProgram(Eff);
   Result := Eff;
 end;
 

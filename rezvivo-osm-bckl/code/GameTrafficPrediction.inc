@@ -1,0 +1,356 @@
+{ Shared time-domain preview. Paths remain owned by their controllers; this
+  cache predicts their physical motion, including finite lane-change time.
+  No GL/scene queries, allocations after capacity growth or extra physics ticks. }
+procedure TLaneManager.SetFreeMotion(AHandle:Integer;Enabled:Boolean);
+begin
+  if(AHandle<0)or(AHandle>=FCount)then Exit;
+  if FRiders[AHandle].FreeMotion<>Enabled then FForecastNext:=0;
+  FRiders[AHandle].FreeMotion:=Enabled;
+end;
+
+procedure TLaneManager.UpdateForecast;
+var I,J,K:Integer;S,V,NextV,Desired,Acceleration,EndS,Radius,T,Alignment,PreviewLimit,PreviewDt:Single;
+    P,D,Base,Correction:TVector3;HavePath:Boolean;
+begin
+  if Length(FForecast)<Length(FRiders)then begin
+    SetLength(FForecast,Length(FRiders));FForecastNext:=0;
+  end;
+  if FCrossingClock<FForecastNext then Exit;
+  PreviewDt:=EnsureRange(FCrossingClock-FForecastTime,0,0.3);
+  FForecastTime:=FCrossingClock;
+  FForecastNext:=FCrossingClock+0.2;
+  for I:=0 to FCount-1 do begin
+    FForecast[I].Valid:=FRiders[I].Active and FRiders[I].PoseValid;
+    if not FForecast[I].Valid then Continue;
+    FForecast[I].Origin:=FRiders[I].WorldPosition;
+    FForecast[I].BaseOffset:=FRiders[I].Intent.PlannedOffset;
+    FForecast[I].ActualOffset:=FRiders[I].ActualOffset;
+    FForecast[I].SpeedLimit:=MaxSpeed;
+    FForecast[I].LaneTestCount:=0;
+    V:=FRiders[I].Speed;S:=0;D:=FRiders[I].CollisionDir;
+    Desired:=FRiders[I].Intent.DesiredSpeed;
+    if Desired<=0 then Desired:=Max(V,1);
+    if not FRiders[I].Intent.Ready then Desired:=0;
+    Acceleration:=1;if FRiders[I].Kind=tpkVehicle then Acceleration:=2;
+    if FRiders[I].Kind=tpkPedestrian then Acceleration:=0.6;
+    HavePath:=not FRiders[I].FreeMotion and
+      TrafficIntentAt(FRiders[I].Intent,0,Base,D);
+    if HavePath then begin
+      Correction:=FRiders[I].WorldPosition-Base;
+      EndS:=Max(0,FRiders[I].Intent.Points[FRiders[I].Intent.Count-1].Distance);
+    end else begin Correction:=Vector3(0,0,0);EndS:=1e30 end;
+    FForecast[I].MinPosition:=FRiders[I].WorldPosition;
+    FForecast[I].MaxPosition:=FRiders[I].WorldPosition;
+    for K:=0 to 20 do begin
+      if K>0 then begin
+        NextV:=V+EnsureRange(Desired-V,-1.0,Acceleration*0.5);
+        S:=Min(EndS,S+(V+NextV)*0.25);V:=NextV;
+      end;
+      if HavePath and TrafficIntentAt(FRiders[I].Intent,S,P,D)then
+        P:=P+Correction*Exp(-S/20)
+      else begin D:=FRiders[I].CollisionDir;P:=FRiders[I].WorldPosition+D*S end;
+      if K=0 then P:=FRiders[I].WorldPosition;
+      if FRiders[I].Kind=tpkVehicle then begin
+        if K=0 then D:=FRiders[I].CollisionDir
+        else D:=MotorBodyHeading(FForecast[I].Directions[K-1],
+          P-FForecast[I].Positions[K-1],Max(0.5,FRiders[I].HalfLength*0.6));
+      end;
+      FForecast[I].Positions[K]:=P;FForecast[I].Directions[K]:=D;
+      FForecast[I].Distances[K]:=S;
+      FForecast[I].MinPosition.X:=Min(FForecast[I].MinPosition.X,P.X);
+      FForecast[I].MinPosition.Z:=Min(FForecast[I].MinPosition.Z,P.Z);
+      FForecast[I].MaxPosition.X:=Max(FForecast[I].MaxPosition.X,P.X);
+      FForecast[I].MaxPosition.Z:=Max(FForecast[I].MaxPosition.Z,P.Z);
+    end;
+    Radius:=FRiders[I].HalfLength+FRiders[I].HalfWidth+0.2;
+    FForecast[I].MinPosition:=FForecast[I].MinPosition-Vector3(Radius,0,Radius);
+    FForecast[I].MaxPosition:=FForecast[I].MaxPosition+Vector3(Radius,0,Radius);
+  end;
+  { Gentle advance braking when the future occupied envelopes meet. The
+    normal following/junction solver still owns the final stopping distance. }
+  for I:=0 to FCount-1 do if FForecast[I].Valid and(FRiders[I].Speed>0.5)then
+    for J:=0 to FCount-1 do if(J<>I)and FForecast[J].Valid then begin
+      T:=ForecastConflict(I,J,0);if(T<0.5)or(T>10)then Continue;
+      Alignment:=TVector3.DotProduct(FRiders[I].CollisionDir,FRiders[J].CollisionDir);
+      Correction:=FRiders[J].WorldPosition-FRiders[I].WorldPosition;
+      if(Alignment>0.5)and(TVector3.DotProduct(Correction,FRiders[I].CollisionDir)<0)then Continue;
+      if Abs(Alignment)<0.65 then begin
+        { Motor junctions have their own persistent grant, signs and stop
+          line. For cyclists alone use the same right-hand approach order. }
+        if(FRiders[I].Kind=tpkVehicle)or(FRiders[J].Kind=tpkVehicle)then Continue;
+        D:=Vector3(-FRiders[I].CollisionDir.Z,0,FRiders[I].CollisionDir.X);
+        if TVector3.DotProduct(-FRiders[J].CollisionDir,D)<0 then Continue;
+      end;
+      { Apply advance braking as a bounded acceleration over elapsed preview
+        time, not an instantaneous percentage loss at every replan. Close
+        physical gaps still have the ordinary stopping-distance limit. }
+      PreviewLimit:=Max(0,FRiders[I].Speed-Min(2.0,FRiders[I].Speed/(T+1.5))*PreviewDt);
+      { Forecasting acceleration toward the road speed must not repeatedly
+        brake a convoy below its leader's speed. Matching the leader already
+        prevents that future catch; the ordinary gap solver still brakes
+        harder whenever the actual following distance requires it. }
+      if Alignment>0.5 then PreviewLimit:=Max(PreviewLimit,FRiders[J].Speed*Alignment);
+      FForecast[I].SpeedLimit:=Min(FForecast[I].SpeedLimit,PreviewLimit);
+    end;
+end;
+
+function TLaneManager.ForecastConflict(A,B:Integer;ShiftA:Single):Single;
+var K:Integer;P0,P1,Q0,Q1,D0,D1,DA,DB,CA,CB:TVector3;
+    EnterAt,LeaveAt,T0,T1,ShiftTime:Single;
+  function Shifted(K:Integer):TVector3;
+  var Blend,Lateral,S,Speed:Single;Dir:TVector3;
+  begin
+    Blend:=EnsureRange(K*0.5/ShiftTime,0,1);Blend:=Blend*Blend*(3-2*Blend);
+    S:=FForecast[A].Distances[K];
+    if Abs(ShiftA)>0.001 then Blend:=Min(Blend,S*0.35/Abs(ShiftA));
+    Lateral:=ShiftA*Blend;
+    if(FRiders[A].Kind=tpkVehicle)and(K>0)then begin
+      Speed:=S/(K*0.5);
+      Lateral:=MotorOffsetAfterTravel(FForecast[A].ActualOffset,FForecast[A].BaseOffset+ShiftA,S,Speed)-
+        MotorOffsetAfterTravel(FForecast[A].ActualOffset,FForecast[A].BaseOffset,S,Speed);
+    end;
+    Dir:=FForecast[A].Directions[K];
+    Result:=FForecast[A].Positions[K]+CA+Vector3(-Dir.Z,0,Dir.X)*Lateral;
+  end;
+  function AxisClear(const Axis:TVector3):Boolean;
+  var X,V,R,Lo,Hi,Swap,C,S:Single;
+    function Extent(I,Sample:Integer):Single;
+    begin
+      C:=Abs(TVector3.DotProduct(Axis,FForecast[I].Directions[Sample]));
+      S:=Abs(Axis.X*FForecast[I].Directions[Sample].Z-Axis.Z*FForecast[I].Directions[Sample].X);
+      Result:=FRiders[I].HalfLength*C+FRiders[I].HalfWidth*S;
+    end;
+  begin
+    R:=Max(Extent(A,K),Extent(A,K+1))+Max(Extent(B,K),Extent(B,K+1))+0.12;
+    X:=TVector3.DotProduct(D0,Axis);V:=TVector3.DotProduct(D1-D0,Axis);
+    if Abs(V)<0.000001 then Exit(Abs(X)<R);
+    Lo:=(-R-X)/V;Hi:=(R-X)/V;
+    if Lo>Hi then begin Swap:=Lo;Lo:=Hi;Hi:=Swap end;
+    EnterAt:=Max(EnterAt,Lo);LeaveAt:=Min(LeaveAt,Hi);
+    Result:=EnterAt<=LeaveAt;
+  end;
+begin
+  Result:=-1;
+  if(A<0)or(B<0)or(A=B)or(A>=FCount)or(B>=FCount)or
+    (A>=Length(FForecast))or(B>=Length(FForecast))then Exit;
+  if not FRiders[A].Active or not FRiders[B].Active or not FRiders[A].PoseValid or not FRiders[B].PoseValid or
+    not FForecast[A].Valid or not FForecast[B].Valid or RecoveryPair(A,B)then Exit;
+  CA:=FRiders[A].WorldPosition-FForecast[A].Origin;
+  CB:=FRiders[B].WorldPosition-FForecast[B].Origin;
+  if(FForecast[A].MinPosition.X+CA.X-Abs(ShiftA)>FForecast[B].MaxPosition.X+CB.X)or
+    (FForecast[B].MinPosition.X+CB.X>FForecast[A].MaxPosition.X+CA.X+Abs(ShiftA))or
+    (FForecast[A].MinPosition.Z+CA.Z-Abs(ShiftA)>FForecast[B].MaxPosition.Z+CB.Z)or
+    (FForecast[B].MinPosition.Z+CB.Z>FForecast[A].MaxPosition.Z+CA.Z+Abs(ShiftA))then Exit;
+  ShiftTime:=Max(1.5,Abs(ShiftA)/0.8);
+  for K:=0 to 19 do begin
+    P0:=Shifted(K);P1:=Shifted(K+1);
+    Q0:=FForecast[B].Positions[K]+CB;Q1:=FForecast[B].Positions[K+1]+CB;
+    if HeightSeparated(A,B,Q0.Y-P0.Y)and HeightSeparated(A,B,Q1.Y-P1.Y)and
+      ((Q0.Y-P0.Y)*(Q1.Y-P1.Y)>0)then Continue;
+    D0:=Q0-P0;D1:=Q1-P1;D0.Y:=0;D1.Y:=0;
+    DA:=FForecast[A].Directions[K];DB:=FForecast[B].Directions[K];
+    EnterAt:=0;LeaveAt:=1;
+    if not AxisClear(DA)or not AxisClear(Vector3(-DA.Z,0,DA.X))or
+      not AxisClear(DB)or not AxisClear(Vector3(-DB.Z,0,DB.X))then Continue;
+    T0:=K*0.5;T1:=EnsureRange(EnterAt,0,1)*0.5;
+    Exit(T0+T1);
+  end;
+end;
+
+function TLaneManager.PredictionConflictTime(A,B:Integer):Single;
+begin
+  UpdateForecast;
+  Result:=ForecastConflict(A,B,0);
+end;
+
+function TLaneManager.ForecastLaneClear(A:Integer;Offset:Single):Boolean;
+var B,K:Integer;T:Single;
+begin
+  Result:=True;
+  if(A<0)or(A>=Length(FForecast))or not FForecast[A].Valid then Exit;
+  for K:=0 to FForecast[A].LaneTestCount-1 do
+    if Abs(Offset-FForecast[A].LaneTargets[K])<0.005 then Exit(FForecast[A].LaneClear[K]);
+  for B:=0 to FCount-1 do if(B<>A)and FRiders[B].Active and FRiders[B].PoseValid then begin
+    T:=ForecastConflict(A,B,Offset-FForecast[A].BaseOffset);
+    if T<0 then Continue;
+    { Moving away from a present contact must remain possible. The exact
+      per-step sweep guards the initial envelope; future contacts do not. }
+    if(T<0.6)and(Abs(Offset-FRiders[A].ActualOffset)>0.005)then Continue;
+    Result:=False;Break;
+  end;
+  K:=FForecast[A].LaneTestCount;
+  if K<Length(FForecast[A].LaneTargets)then begin
+    FForecast[A].LaneTargets[K]:=Offset;FForecast[A].LaneClear[K]:=Result;
+    Inc(FForecast[A].LaneTestCount);
+  end;
+end;
+
+function TLaneManager.IsRecovering(AHandle:Integer):Boolean;
+begin
+  Result:=(AHandle>=0)and(AHandle<FCount)and FRiders[AHandle].RecoveryActive;
+end;
+
+function TLaneManager.RecoveryModelVisible(AHandle:Integer):Boolean;
+begin
+  if not IsRecovering(AHandle)then Exit(True);
+  { Two short disappearances per simulation second, visible for 320ms and
+    hidden for 180ms. This query never changes collision, registration, pose
+    or model lifetime. ClearRecovery immediately restores ordinary rendering. }
+  Result:=Frac(Max(0.0,FCrossingClock-FRiders[AHandle].RecoverySince)*2)<0.64;
+end;
+
+function TLaneManager.RecoveryPair(A,B:Integer):Boolean;
+begin
+  Result:=(A<>B)and IsRecovering(A)and IsRecovering(B)and
+    (FRiders[A].RecoveryPeer=B)and(FRiders[B].RecoveryPeer=A);
+end;
+
+procedure TLaneManager.ClearRecovery(A:Integer);
+var B:Integer;
+begin
+  if(A<0)or(A>=FCount)then Exit;
+  if FRiders[A].RecoveryActive then begin
+    B:=FRiders[A].RecoveryPeer;
+    if RecoveryPair(A,B)then begin
+      FRiders[B].RecoveryActive:=False;FRiders[B].StallSince:=FCrossingClock;
+      FRiders[B].StallAnchor:=FRiders[B].WorldPosition;
+    end;
+  end;
+  FRiders[A].RecoveryActive:=False;FRiders[A].StallSince:=FCrossingClock;
+  FRiders[A].StallAnchor:=FRiders[A].WorldPosition;FForecastNext:=0;
+  if A<Length(FForecast)then FForecast[A].Valid:=False;
+end;
+
+function TLaneManager.StoppedBlocker(A:Integer):Integer;
+var B:Integer;D,Move:TVector3;Limit,Best:Double;
+begin
+  Result:=-1;Best:=1;Move:=FRiders[A].CollisionDir*3;
+  for B:=0 to FCount-1 do if(B<>A)and FRiders[B].Active and FRiders[B].PoseValid and
+    (FRiders[B].Speed<0.3)and not RecoveryPair(A,B)then begin
+    D:=FRiders[A].WorldPosition-FRiders[B].WorldPosition;
+    if HeightSeparated(A,B,-D.Y)or
+      (D.LengthSqr>Sqr(3+FRiders[A].HalfLength+FRiders[B].HalfLength+2))then Continue;
+    { Use the same footprint as actual movement. A bicycle's box corners
+      may overlap a neighbour while both swept ellipses are still clear. }
+    if FRiders[A].ExternalLine or FRiders[B].ExternalLine then
+      Limit:=TrafficBoxSweepLimit(D.X,D.Z,Move.X,Move.Z,
+        FRiders[A].CollisionDir.X,FRiders[A].CollisionDir.Z,
+        FRiders[B].CollisionDir.X,FRiders[B].CollisionDir.Z,3,
+        FRiders[A].HalfLength,FRiders[A].HalfWidth,FRiders[B].HalfLength,FRiders[B].HalfWidth)
+    else Limit:=TrafficSweepLimit(D.X,D.Z,Move.X,Move.Z,
+        FRiders[A].CollisionDir.X,FRiders[A].CollisionDir.Z,
+        FRiders[B].CollisionDir.X,FRiders[B].CollisionDir.Z,3,
+        FRiders[A].HalfLength,FRiders[A].HalfWidth,FRiders[B].HalfLength,FRiders[B].HalfWidth);
+    if Limit<Best then begin Best:=Limit;Result:=B end;
+  end;
+end;
+
+function TLaneManager.RecoveryQueueAllowed(A:Integer):Boolean;
+var I,B,C:Integer;
+begin
+  Result:=False;B:=A;
+  for I:=0 to FCount do begin
+    if(B<0)then Exit(True);
+    { Propagate red lights, STOP and intentional waiting through the whole
+      stationary queue, even if the rear cars cannot see the junction yet. }
+    if(FRiders[B].Kind=tpkParkedVehicle)or not FRiders[B].Intent.Ready then Exit;
+    { Waiting outside a reserved single-file corridor is intentional too.
+      A long out-and-back passage can take minutes. Its waiting queue must
+      not become permeable while the admitted rider is still clearing it. }
+    if(FRiders[B].PassageKey<>0)and not FRiders[B].PassageInside then
+      for C:=0 to FCount-1 do if(C<>B)and FRiders[C].Active and FRiders[C].PoseValid and
+        (FRiders[C].PassageKey=FRiders[B].PassageKey)and
+        (FRiders[C].PassageInside or(FRiders[C].Speed>0.3))then Exit;
+    B:=StoppedBlocker(B);if B=A then Exit(True);
+  end;
+  Result:=True; { a genuine cycle, with every participant requesting motion }
+end;
+
+procedure TLaneManager.ResolveStoppedTraffic;
+var A,B,J:Integer;D:TVector3;Clearance,Direct,Reverse,Stalled:Double;
+    NearbyRecovery,BodiesClear,SafelySeparated:Boolean;
+begin
+  if FCrossingClock<FRecoveryNext then Exit;
+  FRecoveryNext:=FCrossingClock+0.2;
+  for A:=0 to FCount-1 do if FRiders[A].Active and FRiders[A].PoseValid then begin
+    if FRiders[A].RecoveryActive then begin
+      B:=FRiders[A].RecoveryPeer;
+      if not RecoveryPair(A,B)or not FRiders[B].Active or not FRiders[B].PoseValid then
+        begin ClearRecovery(A);Continue end;
+      if(FRiders[A].WorldPosition-FRiders[A].StallAnchor).LengthSqr>0.0225 then begin
+        FRiders[A].StallAnchor:=FRiders[A].WorldPosition;
+        FRiders[A].StallSince:=FCrossingClock;
+      end;
+      D:=FRiders[A].WorldPosition-FRiders[B].WorldPosition;
+      Clearance:=TrafficBoxClearance(D.X,D.Z,
+        ArcTan2(FRiders[A].CollisionDir.Z,FRiders[A].CollisionDir.X),
+        ArcTan2(FRiders[B].CollisionDir.Z,FRiders[B].CollisionDir.X),
+        FRiders[A].HalfLength,FRiders[A].HalfWidth,FRiders[B].HalfLength,FRiders[B].HalfWidth);
+      BodiesClear:=Clearance>=0;
+      SafelySeparated:=Clearance>0.4;
+      if not FRiders[A].ExternalLine and not FRiders[B].ExternalLine then begin
+        TrafficPairClearance(D.X,D.Z,
+          ArcTan2(FRiders[A].CollisionDir.Z,FRiders[A].CollisionDir.X),
+          ArcTan2(FRiders[B].CollisionDir.Z,FRiders[B].CollisionDir.X),Direct,Reverse,
+          FRiders[A].HalfLength,FRiders[A].HalfWidth,FRiders[B].HalfLength,FRiders[B].HalfWidth);
+        BodiesClear:=(Direct>=0)and(Reverse>=0);
+        { Squared normalized ellipse clearance: 0.1 leaves about 5% of
+          the relevant radius as skin, without waiting for empty box corners. }
+        SafelySeparated:=(Direct>0.1)and(Reverse>0.1);
+      end;
+      { A pause or newly red signal cancels a not-yet-started release. Keep
+        the pair exemption during actual overlap only, so the moving body
+        can finish clearing it instead of becoming stuck inside the other. }
+      if BodiesClear and
+        (not RecoveryQueueAllowed(A)or not RecoveryQueueAllowed(B))then begin
+        ClearRecovery(A);Continue;
+      end;
+      if SafelySeparated and
+        (((FRiders[A].WorldPosition-FRiders[A].RecoveryOrigin).LengthSqr>0.25)or
+         ((FRiders[B].WorldPosition-FRiders[B].RecoveryOrigin).LengthSqr>0.25))then ClearRecovery(A);
+      { If the elected mover is held by something outside this pair, do not
+        create a new permanent lock. Abort only outside overlap; during an
+        overlap both may clear after the short initial priority interval. }
+      if FRiders[A].RecoveryActive and BodiesClear and
+        (FCrossingClock-Max(FRiders[A].StallSince,FRiders[B].StallSince)>8)then ClearRecovery(A);
+      Continue;
+    end;
+    if not FRiders[A].Intent.Ready or(FRiders[A].Speed>0.3)or
+      ((FRiders[A].WorldPosition-FRiders[A].StallAnchor).LengthSqr>0.0225)then begin
+      FRiders[A].StallAnchor:=FRiders[A].WorldPosition;FRiders[A].StallSince:=FCrossingClock;
+    end;
+  end;
+  for A:=0 to FCount-1 do begin
+    if not FRiders[A].Active or not FRiders[A].PoseValid or FRiders[A].RecoveryActive or
+      not FRiders[A].Intent.Ready or(FRiders[A].Kind=tpkParkedVehicle)or
+      (FCrossingClock-FRiders[A].StallSince<12)then Continue;
+    B:=StoppedBlocker(A);
+    if(B<0)or FRiders[B].RecoveryActive or
+      (FCrossingClock-FRiders[B].StallSince<8)or not RecoveryQueueAllowed(A)then Continue;
+    { One release per local queue, keeping third participants solid. A
+      model stays exempt only from its named peer until both bodies clear. }
+    NearbyRecovery:=False;
+    for J:=0 to FCount-1 do if FRiders[J].RecoveryActive and
+      (FCrossingClock-FRiders[J].RecoverySince<10)and
+      ((FRiders[J].WorldPosition-FRiders[A].WorldPosition).LengthSqr<400)then begin
+      NearbyRecovery:=True;Break;
+    end;
+    if NearbyRecovery then Continue;
+    FRiders[A].RecoveryActive:=True;FRiders[B].RecoveryActive:=True;
+    FRiders[A].RecoveryPeer:=B;FRiders[B].RecoveryPeer:=A;
+    FRiders[A].RecoveryLeader:=True;FRiders[B].RecoveryLeader:=False;
+    if FRiders[B].FreeMotion and not FRiders[A].FreeMotion then begin
+      FRiders[A].RecoveryLeader:=False;FRiders[B].RecoveryLeader:=True;
+    end;
+    FRiders[A].RecoveryOrigin:=FRiders[A].WorldPosition;
+    FRiders[B].RecoveryOrigin:=FRiders[B].WorldPosition;
+    FRiders[A].RecoverySince:=FCrossingClock;FRiders[B].RecoverySince:=FCrossingClock;
+    Stalled:=FCrossingClock-FRiders[A].StallSince;
+    FRiders[A].StallAnchor:=FRiders[A].WorldPosition;FRiders[A].StallSince:=FCrossingClock;
+    FRiders[B].StallAnchor:=FRiders[B].WorldPosition;FRiders[B].StallSince:=FCrossingClock;
+    Inc(FRecoveryCount);FForecastNext:=0;
+    J:=A;if not FRiders[A].RecoveryLeader then J:=B;
+    WritelnLog('Traffic recovery',Format('pair=%d,%d leader=%d stalled=%.1fs',
+      [A,B,J,Stalled]));
+  end;
+end;

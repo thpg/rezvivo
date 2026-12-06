@@ -238,6 +238,8 @@ const
 
 implementation
 
+uses CastleEffectSharing;
+
 const
   { Alias of the shared atlas gutter; u_fnc_cell_inset = G/TilePixels below must match it. }
   FNC_CELL_GUTTER = ATLAS_CELL_GUTTER;
@@ -481,6 +483,7 @@ begin
   Effect.AddCustomField(TSFFloat.Create(Effect, True,
     'u_lod_ground_ref_y', 0.0));
 
+  ShareEffectProgram(Effect);
   App.SetEffects([Effect]);
 
   Result := TShapeNode.Create;

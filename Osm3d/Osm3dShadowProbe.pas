@@ -33,6 +33,7 @@ type
   public
     destructor Destroy; override;
     procedure ContextClose;
+    procedure PrepareProgram;
     procedure Reset;
     function SampleDue(const Point: TVector3): Boolean;
     procedure Submit(const Point, ClipPoint: TVector3; const TileSize: Integer;
@@ -68,6 +69,25 @@ begin
   FValid := False;
   FHasSubmitted := False;
   FMinSerial := FSerial + 1; { discard outstanding results after a toggle/teleport }
+end;
+
+procedure TShadowGroundProbe.PrepareProgram;
+var P: TGLSLProgram;
+begin
+  if FProgram <> nil then Exit;
+  P := TGLSLProgram.Create;
+  try
+    P.AttachVertexShader(SHADOW_PROBE_VS);
+    P.AttachFragmentShader(SHADOW_PROBE_FS);
+    P.Link;
+    FLocation := P.Uniform('probe');
+    FStepLocation := P.Uniform('stepSize');
+    glGenVertexArrays(1, @FVAO);
+    FProgram := P;
+  except
+    P.Free;
+    raise;
+  end;
 end;
 
 procedure TShadowGroundProbe.ContextClose;
@@ -155,16 +175,7 @@ begin
      (Abs(ClipPoint.Z) >= 1) then begin Reset; Exit end;
   glGetQueryiv(SHADOW_PROBE_QUERY, GL_CURRENT_QUERY, @ActiveQuery);
   if ActiveQuery <> 0 then Exit;
-  if FProgram = nil then
-  begin
-    FProgram := TGLSLProgram.Create;
-    FProgram.AttachVertexShader(SHADOW_PROBE_VS);
-    FProgram.AttachFragmentShader(SHADOW_PROBE_FS);
-    FProgram.Link;
-    FLocation := FProgram.Uniform('probe');
-    FStepLocation := FProgram.Uniform('stepSize');
-    glGenVertexArrays(1, @FVAO);
-  end;
+  PrepareProgram;
   if FQueries[Slot].Id = 0 then glGenQueries(1, @FQueries[Slot].Id);
   SavedContextProgram := RenderContext.CurrentProgram;
   glGetIntegerv(GL_CURRENT_PROGRAM, @SavedProgram);

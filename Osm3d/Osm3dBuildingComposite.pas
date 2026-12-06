@@ -9,7 +9,7 @@ unit Osm3dBuildingComposite;
 
 interface
 
-uses Osm3dStaticGeometry, Osm3dSceneLighting,
+uses CastleEffectSharing, Osm3dStaticGeometry, Osm3dSceneLighting,
   Classes,
   SysUtils,
   CastleImages,
@@ -379,6 +379,7 @@ begin
   Effect.AddCustomField(TSFVec3f.Create(Effect, True, 'gc_SunDirToward', Sun));
   Effect.AddCustomField(TSFFloat.Create(Effect, True, 'u_bld_detail_near', BUILDING_DETAIL_NEAR));
   Effect.AddCustomField(TSFFloat.Create(Effect, True, 'u_bld_detail_far', BUILDING_DETAIL_FAR));
+  ShareEffectProgram(Effect);
   App.SetEffects([Effect]);
   Result := TShapeNode.Create; Result.X3DName := 'BuildingNearDetails';
   Result.Geometry := Geo; Result.Appearance := App;
@@ -596,6 +597,7 @@ begin
   { Whole-tile CPU distance culling handles the far gate. Avoid a fragment
     discard here: it prevents early depth rejection behind nearby facades. }
 
+  ShareEffectProgram(Effect);
   App.SetEffects([Effect]);
 
   Result := TShapeNode.Create;

@@ -85,7 +85,7 @@ type
   TRideUploadQueue = class
   private
     FRiderIndex:Integer;
-    FOwnerKey:String;
+    FOwnerKey,FRepairedOwner:String;
     FThread: TRideUploadThread;
     function ComputeIdempotencyKey(const ACsvPath: String): String;
   public
@@ -115,25 +115,25 @@ implementation
 
 
 uses
-  Generics.Collections, md5, GameSensorLog, FitFile, DebugLog, GameThreadWatch,GameUserData,GameAccountChange;
+  Generics.Collections, md5, GameSensorLog, FitFile, DebugLog, GameThreadWatch,GameUserData,GameAccountChange,GameRideCompletion,GameJournalWriter;
 
 const
   UPLOAD_NAMESPACE = 'velosite.ride.v1:';
 
 function JournalMayUpload(const CsvPath,ExpectedOwner:String):Boolean;
-var Owner:TStringList;
+var Guard:TFileStream;
 begin
   Result:=False;
   if FileExists(CsvPath+'.active')then Exit;
-  if not FileExists(CsvPath+'.owner')then Exit;
-  Owner:=TStringList.Create;
   try
+    Guard:=LockRideJournal(CsvPath);
     try
-      Owner.LoadFromFile(CsvPath+'.owner');
-      Result:=ExcludeTrailingPathDelimiter(Trim(Owner.Text))=
-        ExcludeTrailingPathDelimiter(ExpectedOwner);
-    except Result:=False;end;
-  finally Owner.Free;end;
+      Result:=FileExists(CsvPath)and not FileExists(CsvPath+'.active')and
+        RideJournalOwnerMatches(CsvPath,ExpectedOwner);
+    finally Guard.Free;end;
+  except
+    { A writer or completion transaction may still own the journal. }
+  end;
 end;
 
 { ══════════════════════════════════════════════════════════════════
@@ -516,6 +516,10 @@ begin
     FThread.RequestShutdown;FThread.WaitFor;FreeAndNil(FThread);
   end;
   FOwnerKey:=Owner;
+  if FRepairedOwner<>Owner then begin
+    RepairRideCompletions(Owner,RiderSessionDir(FRiderIndex));
+    FRepairedOwner:=Owner;
+  end;
   if not Api.IsAuthorized or(Api.CachedProfile.Id<=0)then Exit;
   Dir := IncludeTrailingPathDelimiter(RiderSessionDir(FRiderIndex));
   if (GetEnvironmentVariable('REZVIVO_TEST_AUTH_FILE')<>'') and

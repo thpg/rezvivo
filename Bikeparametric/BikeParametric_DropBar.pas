@@ -11,6 +11,17 @@ uses
 type
   TBarPlaceArray = array of TVector3;   { hand-grip positions read from the bar glb }
 
+  TAeroCockpitSide = record
+    Base:array[0..7]of TVector3;
+    Extension:array[0..12]of TVector3;
+    BaseHand,Hand,GripDirection,GripUp,Pad,PadForward,PadUp,
+      RiserFoot,RiserTop:TVector3;
+  end;
+  TAeroCockpitLayout = record
+    Origin:TVector3;
+    Side:array[0..1]of TAeroCockpitSide;
+  end;
+
   { TDropBarComponent }
 
   TDropBarComponent = class(TBikeComponent)
@@ -21,6 +32,9 @@ type
     FHoodLength: Single;
     FHoodAngle:  Single;
     FShowHoods: Boolean;
+    FAeroBars:Boolean;
+    FAeroRise,FAeroReach,FAeroSpacing,FFlare:Single;
+    FAeroGripAngle,FAeroPadLength,FAeroPadTilt:Single;
     FTapeColor:  Integer;   { packed $RRGGBB; -1 = inherit Ctx.Colors.Tape }
     { external handlebar model (glb in data/) }
     FUseModel:     Boolean;
@@ -33,9 +47,12 @@ type
     FModelStemShift, FModelStemReference: TVector3;
     { drop-curve bend: horizontal tops end at FXt; ellipse semi-axes FAell/FBell }
     FXt, FAell, FBell, FHkX, FHkY: Single;
+    procedure ComputeAeroBones(Skel:TBikeSkeleton);
+    procedure BuildAeroGeometry(Ctx:TBikeBuildContext);
     procedure ComputeArc(M: Single);
     function  ArcOffset(U: Single): TVector3;
     procedure BuildSteererStem(Ctx: TBikeBuildContext; const StemE: TVector3; StemDia, M: Single);
+    procedure BuildClassicStem(Ctx:TBikeBuildContext;const StemE:TVector3;ImportedBar:Boolean);
     function  TryLoadModel: TX3DRootNode;
     function  ReadModelBones(out AForkStock, APlaceR, APlaceL: TVector3): Boolean;
     { Read every PlaceR1..N / PlaceL1..N transform from the bar glb (until the first
@@ -50,12 +67,21 @@ type
     procedure ApplyPreset(const APreset: string); override;
     procedure ComputeBones(Skel: TBikeSkeleton); override;
     procedure BuildGeometry(Ctx: TBikeBuildContext); override;
+    procedure AeroLayout(Skel:TBikeSkeleton;out G:TAeroCockpitLayout);
   published
     property BarWidth:   Single  read FBarWidth   write FBarWidth;    { mm, C-C at hoods }
     property BarDrop:    Single  read FBarDrop    write FBarDrop;     { mm, top to hook bottom }
     property BarReach:   Single  read FBarReach   write FBarReach;    { mm, center to forward-most }
     property HoodLength: Single  read FHoodLength write FHoodLength;  { mm, shifter body length (scales whole shifter) }
     property HoodAngle:  Single  read FHoodAngle  write FHoodAngle;   { degrees, shifter tilt (45 = neutral) }
+    property AeroBars:Boolean read FAeroBars write FAeroBars;
+    property AeroRise:Single read FAeroRise write FAeroRise;
+    property AeroReach:Single read FAeroReach write FAeroReach;
+    property AeroSpacing:Single read FAeroSpacing write FAeroSpacing;
+    property AeroGripAngle:Single read FAeroGripAngle write FAeroGripAngle;
+    property AeroPadLength:Single read FAeroPadLength write FAeroPadLength;
+    property AeroPadTilt:Single read FAeroPadTilt write FAeroPadTilt;
+    property Flare:Single read FFlare write FFlare;
     property ShowHoods: Boolean read FShowHoods write FShowHoods;
     { Bar-tape colour as packed $RRGGBB. -1 (default) = global Ctx.Colors.Tape. }
     property TapeColor:  Integer read FTapeColor  write FTapeColor;
@@ -83,7 +109,7 @@ type
 implementation
 
 uses
-  CastleURIUtils, SyncObjs, X3DFields;
+  CastleURIUtils, SyncObjs, X3DFields, BikeMeshDetail, BikeSurfaceMaterial;
 
 const
   { defaults — единый источник для Create и fallback'ов ComputeBones }
@@ -405,6 +431,8 @@ begin
   FHoodLength := DEF_HOOD_LENGTH;
   FHoodAngle  := DEF_HOOD_ANGLE;
   FShowHoods := True;
+  FAeroBars:=False;FAeroRise:=45;FAeroReach:=240;FAeroSpacing:=180;FFlare:=0;
+  FAeroGripAngle:=35;FAeroPadLength:=100;FAeroPadTilt:=7;
   FTapeColor  := -1;
   FUseModel     := True;
   FModelURL     := 'bike/dropbar.glb';
@@ -452,6 +480,182 @@ begin
   Result := Vector3(FXt + FAell * Cos(Phi), -FBell + FBell * Sin(Phi), 0);
 end;
 
+procedure TDropBarComponent.AeroLayout(Skel:TBikeSkeleton;out G:TAeroCockpitLayout);
+var I,J:Integer;W,H,R,HalfPad,SideSign,A,Tilt,T:Single;
+  Palm,StartGrip,CurveStart:TVector3;
+begin
+  G:=Default(TAeroCockpitLayout);G.Origin:=Skel['stem_end'];
+  W:=EnsureRange(BarWidth,340,480)*Skel.MM*0.5;
+  H:=EnsureRange(AeroRise,20,120)*Skel.MM;
+  R:=EnsureRange(AeroReach,180,300)*Skel.MM;
+  HalfPad:=EnsureRange(AeroSpacing,140,280)*Skel.MM*0.5;
+  A:=DegToRad(EnsureRange(AeroGripAngle,15,65));
+  Tilt:=DegToRad(EnsureRange(AeroPadTilt,0,20));
+  for I:=0 to 1 do with G.Side[I] do begin
+    SideSign:=1-2*I;
+    { A shallow wing sweeps into round bullhorn grips. The risers are placed
+      on that very wing, not on an independent horizontal approximation. }
+    Base[0]:=G.Origin;
+    Base[1]:=G.Origin+Vector3(-0.009,-0.004,SideSign*W*0.45);
+    Base[2]:=G.Origin+Vector3(-0.010,-0.013,SideSign*W*0.86);
+    Base[3]:=G.Origin+Vector3(-0.003,-0.019,SideSign*W*0.98);
+    Base[4]:=G.Origin+Vector3(0.017,-0.020,SideSign*W);
+    Base[5]:=G.Origin+Vector3(0.044,-0.018,SideSign*W);
+    Base[6]:=G.Origin+Vector3(0.070,-0.012,SideSign*W);
+    Base[7]:=G.Origin+Vector3(0.100,-0.006,SideSign*W);
+    BaseHand:=Base[6]+Vector3(0,0.014,0);
+    J:=1;while (J<3)and(Abs(Base[J].Z)<HalfPad) do Inc(J);
+    T:=(HalfPad-Abs(Base[J-1].Z))/Max(0.001,Abs(Base[J].Z-Base[J-1].Z));
+    RiserFoot:=Base[J-1]+(Base[J]-Base[J-1])*T;
+    RiserTop:=G.Origin+Vector3(-0.015,H-0.011,SideSign*HalfPad);
+    PadForward:=Vector3(Cos(Tilt),Sin(Tilt),0);PadUp:=Vector3(-Sin(Tilt),Cos(Tilt),0);
+    Pad:=G.Origin+Vector3(-0.030,H+0.018+
+      EnsureRange(AeroPadLength,80,150)*Skel.MM*0.5*Sin(Tilt),SideSign*HalfPad)+PadUp*0.008;
+    GripDirection:=Vector3(Cos(A),Sin(A),0);GripUp:=Vector3(-Sin(A),Cos(A),0);
+    Palm:=G.Origin+Vector3(R,H+Sin(A)*0.070,SideSign*(HalfPad-0.012));
+    Hand:=Palm+GripUp*0.013;
+    StartGrip:=Palm-GripDirection*0.045;
+    CurveStart:=G.Origin+Vector3(R*0.42,H,SideSign*HalfPad);
+    Extension[0]:=G.Origin+Vector3(-0.055,H,SideSign*HalfPad);
+    Extension[1]:=G.Origin+Vector3(0.015,H,SideSign*HalfPad);
+    Extension[2]:=CurveStart;
+    for J:=1 to 7 do Extension[J+2]:=BikeBezier(CurveStart,
+      CurveStart+Vector3(R*0.18,0,0),StartGrip-GripDirection*0.025,StartGrip,J/7);
+    Extension[10]:=Palm-GripDirection*0.015;
+    Extension[11]:=Palm+GripDirection*0.020;
+    Extension[12]:=Palm+GripDirection*0.045;
+  end;
+end;
+
+procedure TDropBarComponent.ComputeAeroBones(Skel:TBikeSkeleton);
+var G:TAeroCockpitLayout;I,J:Integer;Side:string;
+begin
+  AeroLayout(Skel,G);Skel.AddBone('bar_center',G.Origin);
+  for I:=0 to 1 do with G.Side[I] do begin
+    if I=0 then begin Side:='r';Skel.AddBone('bar_right',Base[4]) end
+    else begin Side:='l';Skel.AddBone('bar_left',Base[4]) end;
+    Skel.AddBone('aero_pad_'+Side,Pad);Skel.AddBone('aero_tip_'+Side,Hand);
+    Skel.AddBone('aero_grip_start_'+Side,Extension[9]);
+    Skel.AddBone('aero_grip_end_'+Side,Extension[12]);
+    Skel.AddBone('hood_base_'+Side,BaseHand);Skel.AddBone('hood_tip_'+Side,Base[7]);
+    Skel.AddBone('ramp_start_'+Side,BaseHand);
+    for J:=1 to 4 do Skel.AddBone('place_'+Side+'_'+IntToStr(J),BaseHand);
+    Skel.AddBone('place_'+Side+'_5',Base[1]+Vector3(0,0.010,0));
+    Skel.AddBone('place_'+Side+'_6',Hand);
+  end;
+end;
+
+{ Rounded, concave cups. Shell and foam have separate closed surfaces and
+  share their contact frame with aero_pad; no flat intersecting pad boxes. }
+procedure AeroPadSurface(Ctx:TBikeBuildContext;const Center,Forward,Up:TVector3;
+  PadLength,PadWidth,Top,Thickness:Single;const Color,Spec:TVector3;Shine:Single);
+var Coord:TCoordinateNode;Mesh:TIndexedFaceSetNode;NX,NZ,I,J,K,A,B,Count:Integer;
+  U,V,Edge,Width,Y:Single;
+  procedure Face(P,Q,R,S:Integer);
+  begin
+    Mesh.FdCoordIndex.Items.Add(P);Mesh.FdCoordIndex.Items.Add(Q);
+    Mesh.FdCoordIndex.Items.Add(R);Mesh.FdCoordIndex.Items.Add(S);
+    Mesh.FdCoordIndex.Items.Add(-1);
+  end;
+begin
+  NX:=8;NZ:=8;if Ctx.DetailLevel<2 then begin NX:=4;NZ:=4 end;
+  Count:=(NX+1)*(NZ+1);
+  Coord:=TCoordinateNode.Create;Mesh:=TIndexedFaceSetNode.Create;Mesh.Coord:=Coord;
+  Mesh.Solid:=True;Mesh.CreaseAngle:=1.0;
+  for K:=0 to 1 do
+    for I:=0 to NX do begin
+      U:=2*I/NX-1;
+      Edge:=EnsureRange((Abs(U)-0.65)/0.35,0,1);
+      Width:=PadWidth*0.5*(1-0.25*Edge*Edge);
+      for J:=0 to NZ do begin
+        V:=2*J/NZ-1;
+        Y:=Top+0.014*Sqr(V)*Sqr(V)-K*Thickness;
+        Coord.FdPoint.Items.Add(Center+Forward*(U*PadLength*0.5)+
+          Vector3(0,0,V*Width)+Up*Y);
+      end;
+    end;
+  for I:=0 to NX-1 do for J:=0 to NZ-1 do begin
+    A:=I*(NZ+1)+J;B:=A+NZ+1;
+    Face(A,A+1,B+1,B);Face(A+Count,B+Count,B+1+Count,A+1+Count);
+  end;
+  for I:=0 to NX-1 do begin
+    A:=I*(NZ+1);B:=A+NZ+1;
+    Face(A,B,B+Count,A+Count);Face(A+NZ,A+NZ+Count,B+NZ+Count,B+NZ);
+  end;
+  for J:=0 to NZ-1 do begin
+    A:=J;B:=NX*(NZ+1)+J;
+    Face(A,A+Count,A+1+Count,A+1);Face(B,B+1,B+1+Count,B+Count);
+  end;
+  Ctx.EmitBatched(Mesh,Coord,Color,Spec,Shine,1.0,TMatrix4.Identity);
+end;
+
+procedure TDropBarComponent.BuildAeroGeometry(Ctx:TBikeBuildContext);
+var G:TAeroCockpitLayout;I,J,DL:Integer;PadLength:Single;
+  O,P,Q,StemBase,Up,PadBase,Col,Spec,Tape,Metal:TVector3;
+  Pts:array of TVector3;
+begin
+  AeroLayout(Ctx.Skeleton,G);DL:=Ctx.DetailLevel;O:=Ctx.O(G.Origin);
+  Col:=Vector3(0.023,0.025,0.028);Spec:=Vector3(0.22,0.22,0.24);
+  Metal:=Vector3(0.23,0.25,0.28);
+  Tape:=Ctx.Colors.Tape;if TapeColor>=0 then Tape:=PackRGB(TapeColor);
+  PadLength:=EnsureRange(AeroPadLength,80,150)*Ctx.Skeleton.MM;
+  StemBase:=Ctx.O(Ctx.Skeleton['stem_base']);
+  Up:=Vector3(Ctx.Skeleton.HTDirX,Ctx.Skeleton.HTDirY,0).Normalize;
+  Ctx.BeginAccum(Ctx.SteerRoot);
+  Ctx.Add(Ctx.MakeCylinder(Ctx.O(Ctx.Skeleton['head_tube_top']),StemBase+Up*0.008,
+    0.014,Col,Spec,0.35));
+  Ctx.Add(Ctx.MakeCylinder(StemBase-Up*0.012,StemBase+Up*0.011,0.020,Col,Spec,0.35));
+  BikeDetailTube(Ctx,[StemBase,O],[Vector2(0.016,0.020),Vector2(0.018,0.013)],
+    Vector3(0,0,1),Col,Spec,0.35);
+  for I:=0 to 1 do with G.Side[I] do begin
+    for J:=0 to High(Base) do Base[J]:=Ctx.O(Base[J]);
+    for J:=0 to High(Extension) do Extension[J]:=Ctx.O(Extension[J]);
+    RiserFoot:=Ctx.O(RiserFoot);RiserTop:=Ctx.O(RiserTop);Pad:=Ctx.O(Pad);
+    BikeDetailTube(Ctx,Base,[Vector2(0.012,0.026),Vector2(0.008,0.030),
+      Vector2(0.007,0.022),Vector2(0.010,0.015),Vector2(0.011,0.012)],
+      Vector3(0,1,0),Col,Spec,0.35);
+    BikeDetailTube(Ctx,[Base[4],Base[5],Base[6],Base[7]],
+      [Vector2(0.014,0.014)],Vector3(0,0,1),Tape,Vector3(0.10,0.10,0.11),0.18);
+    { Brake levers in the ends of the base grips, separate from extension
+      shifters; they retain their silhouette at the simplified LOD. }
+    P:=Base[7];Q:=P+Vector3(0.012,-0.028,0);
+    BikeDetailTube(Ctx,[P+Vector3(0.008,0,0),Q,Q+Vector3(-0.035,-0.016,0)],
+      [Vector2(0.004,0.006),Vector2(0.004,0.005),Vector2(0.003,0.004)],
+      Vector3(0,0,1),Col,Spec,0.4,6);
+    Ctx.Add(Ctx.MakeCylinder(P-Vector3(0.005,0,0),P+Vector3(0.007,0,0),
+      0.010,Col,Spec,0.4));
+    BikeDetailTube(Ctx,[RiserFoot,RiserTop],
+      [Vector2(0.009,0.019),Vector2(0.009,0.014)],Vector3(0,0,1),Col,Spec,0.3,8);
+    { Real clamp around the 22.2 mm extension tube below the armrest. }
+    P:=Extension[1]-Vector3(0.030,0,0);
+    Ctx.Add(Ctx.MakeCylinder(P-Vector3(0.012,0,0),P+Vector3(0.012,0,0),
+      0.0145,Col,Spec,0.4));
+    PadBase:=Pad-PadUp*0.008;
+    BikeDetailTube(Ctx,[P+Vector3(0,0.010,0),PadBase-PadUp*0.003],
+      [Vector2(0.017,0.004)],Vector3(0,0,1),Col,Spec,0.3,6);
+    BikeDetailTube(Ctx,Extension,[Vector2(0.0111,0.0111)],
+      Vector3(0,0,1),Col,Spec,0.35);
+    SetLength(Pts,4);for J:=0 to 3 do Pts[J]:=Extension[9+J];
+    BikeDetailTube(Ctx,Pts,[Vector2(0.013,0.013)],Vector3(0,0,1),
+      Tape,Vector3(0.10,0.10,0.11),0.18);
+    P:=Extension[12];Q:=P+GripDirection*0.014;
+    Ctx.Add(Ctx.MakeCylinder(P,Q,0.014,Col,Spec,0.4));
+    if DL>0 then Ctx.Add(Ctx.MakeCylinder(Q-GripDirection*0.001,
+      Q+GripDirection*0.002,0.007,Metal,Spec,0.45));
+    AeroPadSurface(Ctx,PadBase,PadForward,PadUp,PadLength+0.004,0.084,
+      0,0.003,Col,Spec,0.35);
+    AeroPadSurface(Ctx,PadBase,PadForward,PadUp,PadLength,0.080,
+      0.008,0.008,Vector3(0.065,0.068,0.072),Vector3(0.08,0.08,0.09),0.12);
+    if DL>=2 then begin
+      for J:=0 to 1 do begin
+        P:=RiserTop+Vector3((2*J-1)*0.008,0,0);
+        Ctx.Add(Ctx.MakeCylinder(P,P+Vector3(0,0.004,0),0.0025,Metal,Spec,0.5));
+      end;
+    end;
+  end;
+  Ctx.EndAccum;
+end;
+
 procedure TDropBarComponent.ComputeBones(Skel: TBikeSkeleton);
 var M, HW, BZ, HoodC, HoodS: Single;
     StemEnd, HB, Off: TVector3;
@@ -461,6 +665,7 @@ var M, HW, BZ, HoodC, HoodS: Single;
     Names: array[0..1] of string; I: Integer;
     PRs, PLs: TBarPlaceArray; J, NP: Integer;Data:TDropBarModelData;
 begin
+  if AeroBars then begin ComputeAeroBones(Skel);Exit end;
   M := Skel.MM;
 
   if BarWidth   < 300 then BarWidth   := DEF_BAR_WIDTH;
@@ -501,7 +706,7 @@ begin
 
     { shifter mounts at the bend start (arc u=0 = (FXt,0)) }
     Off := ArcOffset(0.0);
-    HB := Vector3(StemEnd.X + Off.X, StemEnd.Y + Off.Y, BZ);
+    HB := Vector3(StemEnd.X + Off.X, StemEnd.Y + Off.Y, BZ-Signs[I]*Off.Y*Tan(DegToRad(Flare)));
     if HandsOK then begin
       if Names[I] = 'r' then PlaceLocal := PR else PlaceLocal := PL;
       HB := StemBase + OffMM
@@ -510,21 +715,21 @@ begin
     Skel.AddBone('hood_base_' + Names[I], HB);
     Skel.AddBone('hood_tip_'  + Names[I], Vector3(HB.X + HoodC, HB.Y + HoodS, BZ));
 
-    Off := ArcOffset(0.10); Skel.AddBone('curve_top_'  + Names[I], Vector3(StemEnd.X + Off.X, StemEnd.Y + Off.Y, BZ));
-    Off := ArcOffset(0.40); Skel.AddBone('curve_mid_'  + Names[I], Vector3(StemEnd.X + Off.X, StemEnd.Y + Off.Y, BZ));
-    Off := ArcOffset(0.65); Skel.AddBone('drop_upper_' + Names[I], Vector3(StemEnd.X + Off.X, StemEnd.Y + Off.Y, BZ));
-    Off := ArcOffset(0.85); Skel.AddBone('drop_lower_' + Names[I], Vector3(StemEnd.X + Off.X, StemEnd.Y + Off.Y, BZ));
-    Off := ArcOffset(1.00); Skel.AddBone('hook_start_' + Names[I], Vector3(StemEnd.X + Off.X, StemEnd.Y + Off.Y, BZ));
-    Skel.AddBone('hook_end_' + Names[I], Vector3(StemEnd.X + FHkX, StemEnd.Y + FHkY, BZ));
+    Off := ArcOffset(0.10); Skel.AddBone('curve_top_'  + Names[I], Vector3(StemEnd.X + Off.X, StemEnd.Y + Off.Y, BZ-Signs[I]*Off.Y*Tan(DegToRad(Flare))));
+    Off := ArcOffset(0.40); Skel.AddBone('curve_mid_'  + Names[I], Vector3(StemEnd.X + Off.X, StemEnd.Y + Off.Y, BZ-Signs[I]*Off.Y*Tan(DegToRad(Flare))));
+    Off := ArcOffset(0.65); Skel.AddBone('drop_upper_' + Names[I], Vector3(StemEnd.X + Off.X, StemEnd.Y + Off.Y, BZ-Signs[I]*Off.Y*Tan(DegToRad(Flare))));
+    Off := ArcOffset(0.85); Skel.AddBone('drop_lower_' + Names[I], Vector3(StemEnd.X + Off.X, StemEnd.Y + Off.Y, BZ-Signs[I]*Off.Y*Tan(DegToRad(Flare))));
+    Off := ArcOffset(1.00); Skel.AddBone('hook_start_' + Names[I], Vector3(StemEnd.X + Off.X, StemEnd.Y + Off.Y, BZ-Signs[I]*Off.Y*Tan(DegToRad(Flare))));
+    Skel.AddBone('hook_end_' + Names[I], Vector3(StemEnd.X + FHkX, StemEnd.Y + FHkY, BZ-Signs[I]*FHkY*Tan(DegToRad(Flare))));
     if not HandsOK then begin
       if not FShowHoods then
         Skel.AddBone('place_'+Names[I]+'_1',Skel['ramp_start_'+Names[I]]+Vector3(0,0.014,0))
       else Skel.AddBone('place_'+Names[I]+'_1',HB+Vector3(HoodC*0.25,HoodS*0.25,0));
       Skel.AddBone('place_'+Names[I]+'_2',Skel['ramp_start_'+Names[I]]+Vector3(0,0.014,0));
       Off:=ArcOffset(0.65);
-      Skel.AddBone('place_'+Names[I]+'_3',Vector3(StemEnd.X+Off.X,StemEnd.Y+Off.Y,BZ+Signs[I]*0.014));
+      Skel.AddBone('place_'+Names[I]+'_3',Vector3(StemEnd.X+Off.X,StemEnd.Y+Off.Y,BZ+Signs[I]*(0.014-Off.Y*Tan(DegToRad(Flare)))));
       Off:=ArcOffset(0.45);
-      Skel.AddBone('place_'+Names[I]+'_4',Vector3(StemEnd.X+Off.X,StemEnd.Y+Off.Y,BZ+Signs[I]*0.014));
+      Skel.AddBone('place_'+Names[I]+'_4',Vector3(StemEnd.X+Off.X,StemEnd.Y+Off.Y,BZ+Signs[I]*(0.014-Off.Y*Tan(DegToRad(Flare)))));
       Skel.AddBone('place_'+Names[I]+'_5',Vector3(StemEnd.X,StemEnd.Y+0.014,BZ*0.50));
       Skel.AddBone('place_'+Names[I]+'_6',Vector3(StemEnd.X,StemEnd.Y+0.014,BZ*0.31));
     end;
@@ -633,10 +838,66 @@ begin
   Result := Data.BonesOK;
 end;
 
+procedure TDropBarComponent.BuildClassicStem(Ctx:TBikeBuildContext;
+  const StemE:TVector3;ImportedBar:Boolean);
+var Up,Base,Head,P,Q,Metal,Spec:TVector3;Side:Integer;Z:Single;
+begin
+  Up:=Vector3(Ctx.Skeleton.HTDirX,Ctx.Skeleton.HTDirY,0).Normalize;
+  Base:=Ctx.O(Ctx.Skeleton['stem_base']);Head:=Ctx.O(Ctx.Skeleton['head_tube_top']);
+  Metal:=Ctx.Colors.Chrome;Spec:=Ctx.Colors.ChromeSpec;Ctx.Finish:=bsfChrome;
+  { A quill enters the threaded headset; it does not clamp around the outside
+    of a modern steerer. The expander bolt is separate from the bar clamp. }
+  Ctx.Add(Ctx.MakeCylinder(Head-Up*0.006,Base+Up*0.006,0.0111,Metal,Spec,0.88));
+  Ctx.Add(Ctx.MakeCylinder(Head-Up*0.002,Head+Up*0.006,0.019,Metal,Spec,0.88));
+  BikeDetailTube(Ctx,[Head+Up*0.006,Head+Up*0.011],
+    [Vector2(0.019,0.019)],Vector3(0,0,1),Metal,Spec,0.88,6);
+  BikeDetailTube(Ctx,[Base-Up*0.014,Base,(Base+StemE)*0.5,StemE],
+    [Vector2(0.011,0.011),Vector2(0.013,0.014),Vector2(0.012,0.014),Vector2(0.013,0.014)],
+    Vector3(0,0,1),Metal,Spec,0.88);
+  P:=Base+Up*0.008;
+  BikeDetailTube(Ctx,[P,P+Up*0.006],[Vector2(0.005,0.005)],
+    Vector3(0,0,1),Metal,Spec,0.88,6);
+  { Wraparound split clamp and its transverse pinch bolt under the bar. }
+  Ctx.Add(Ctx.MakeCylinder(StemE-Vector3(0,0,0.012),
+    StemE+Vector3(0,0,0.012),0.018,Metal,Spec,0.88));
+  P:=StemE+Vector3(-0.003,-0.021,0);
+  BikeDetailTube(Ctx,[StemE+Vector3(0,-0.010,0),P],
+    [Vector2(0.010,0.007)],Vector3(0,0,1),Metal,Spec,0.88,8);
+  Ctx.Add(Ctx.MakeCylinder(P-Vector3(0,0,0.017),P+Vector3(0,0,0.017),
+    0.003,Metal,Spec,0.88));
+  for Side:=0 to 1 do begin
+    Z:=1-2*Side;
+    BikeDetailTube(Ctx,[P+Vector3(0,0,Z*0.013),P+Vector3(0,0,Z*0.018)],
+      [Vector2(0.005,0.005)],Vector3(0,1,0),Metal,Spec,0.88,6);
+  end;
+  if ImportedBar then begin
+    { The bundled bar has flattened tops. Short collars follow its exact cut
+      section (65 x 27 mm) and blend into the round 26 mm clamping centre. }
+    for Side:=0 to 1 do begin
+      Z:=1-2*Side;
+      P:=StemE+Vector3(0,0,Z*0.010);
+      Q:=StemE+Vector3(-0.0127,0.0075,Z*0.043);
+      BikeDetailTube(Ctx,[P,StemE+Vector3(-0.005,0.004,Z*0.025),Q],
+        [Vector2(0.013,0.013),Vector2(0.023,0.014),Vector2(0.0345,0.0155)],
+        Vector3(1,0,0),Metal,Spec,0.88,Max(12,Ctx.LOD_CylSlices));
+    end;
+  end;
+  Ctx.Finish:=bsfPlain;
+  if Ctx.DetailLevel>=1 then begin
+    { The bolt sockets and clamp split remain dark, not chrome paint. }
+    P:=Base+Up*0.014;
+    BikeDetailTube(Ctx,[P,P+Up*0.0008],[Vector2(0.0025,0.0025)],
+      Vector3(0,0,1),Ctx.Colors.Dark,Vector3(0.10,0.10,0.10),0.2,6);
+    Ctx.Add(Ctx.MakeBox(StemE+Vector3(0,-0.018,0),0.026,0.004,0.001,
+      Ctx.Colors.Dark,Vector3(0.10,0.10,0.10),0.2));
+  end;
+end;
+
 procedure TDropBarComponent.BuildSteererStem(Ctx: TBikeBuildContext;
   const StemE: TVector3; StemDia, M: Single);
 var S: TBikeSkeleton;
 begin
+  if ClassicStyle then begin BuildClassicStem(Ctx,StemE,False);Exit end;
   S := Ctx.Skeleton;
   Ctx.Add(Ctx.MakeCylinder(Ctx.O(S['head_tube_top']), Ctx.O(S['stem_base']), 0.014, Ctx.Colors.Chrome, Ctx.Colors.ChromeSpec, 1.0));
   Ctx.Add(Ctx.MakeCylinder(Ctx.O(S['stem_base']), StemE, StemDia / 2 * M, Ctx.Colors.Chrome, Ctx.Colors.ChromeSpec, 1.0));
@@ -656,6 +917,7 @@ var S: TBikeSkeleton; M: Single; DL, NArc, I, Si: Integer;
     TPos, RxNode, RyNode, RzNode: TTransformNode;
     Fit:TModelStemFit;
 begin
+  if AeroBars then begin BuildAeroGeometry(Ctx);Exit end;
   S := Ctx.Skeleton; M := S.MM; DL := Ctx.DetailLevel;
   BarR := 0.0105; TapeR := 0.012;
   StemE := Ctx.O(S['stem_end']);
@@ -673,7 +935,8 @@ begin
       if not FModelHasStem then
       begin
         Ctx.BeginAccum(Ctx.SteerRoot);
-        BuildSteererStem(Ctx, StemE, LocalStemDia, M);
+        if ClassicStyle then BuildClassicStem(Ctx,StemE,True)
+        else BuildSteererStem(Ctx, StemE, LocalStemDia, M);
         Ctx.EndAccum;
       end;
       { locate the steerer bone (if named) so we can align it to the bike }
@@ -765,14 +1028,14 @@ begin
 
     { bend: front half-ellipse, hood_base (u=0) -> drops bottom (u=1) }
     Off := ArcOffset(0.0);
-    PB := Ctx.O(Vector3(S['stem_end'].X + Off.X, S['stem_end'].Y + Off.Y, SideSign * HW));
+    PB := Ctx.O(Vector3(S['stem_end'].X + Off.X, S['stem_end'].Y + Off.Y, SideSign * (HW-Off.Y*Tan(DegToRad(Flare)))));
     if DL >= 2 then
       Ctx.Add(Ctx.MakeSphere(PB, TapeR, TapeCol, TapeSpec, 0.35));
     for I := 1 to NArc do begin
       U1 := I / NArc;
       PA := PB;
       Off := ArcOffset(U1);
-      PB := Ctx.O(Vector3(S['stem_end'].X + Off.X, S['stem_end'].Y + Off.Y, SideSign * HW));
+      PB := Ctx.O(Vector3(S['stem_end'].X + Off.X, S['stem_end'].Y + Off.Y, SideSign * (HW-Off.Y*Tan(DegToRad(Flare)))));
       Ctx.Add(Ctx.MakeCylinder(PA, PB, TapeR, TapeCol, TapeSpec, 0.35));
       if DL >= 2 then
         Ctx.Add(Ctx.MakeSphere(PB, TapeR, TapeCol, TapeSpec, 0.35));
@@ -780,7 +1043,7 @@ begin
 
     { horizontal hook end (parallel to ground, no flick) }
     PA := PB;
-    PB := Ctx.O(Vector3(S['stem_end'].X + FHkX, S['stem_end'].Y + FHkY, SideSign * HW));
+    PB := Ctx.O(Vector3(S['stem_end'].X + FHkX, S['stem_end'].Y + FHkY, SideSign * (HW-FHkY*Tan(DegToRad(Flare)))));
     Ctx.Add(Ctx.MakeCylinder(PA, PB, TapeR, TapeCol, TapeSpec, 0.35));
 
     Ctx.Add(Ctx.MakeSphere(PB, 0.013, BARE_BAR_COL, Vector3(0.18, 0.18, 0.2), 0.4));

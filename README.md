@@ -18,6 +18,14 @@ and ride records.
 [Report an issue on the website](https://rezvivo.com/feedback) or
 [GitHub Issues](https://github.com/thpg/rezvivo/issues) · [License](LICENSE)
 
+## What's new in 0.6.0-alpha.1
+
+- Busy roads render more smoothly. Riders and spectators share animation work, and parked vehicles hidden behind terrain take less rendering time.
+- Passenger cars and service vehicles have distinct models and engine sounds. Spectators wave with more natural arm movements, and some dance by the roadside.
+- The in-ride graphics panel has illustrated controls and fewer quality levels. Distant scenery now renders directly, removing flashes along its outlines.
+- Bicycles use REZVIVO frame geometries. A backup map service supplies tiles when the primary services are unavailable.
+- Ride time and work are preserved when a frame stalls. One rider can finish their own workout while the rest of a local group continues.
+
 ## Features
 
 Train on a smart trainer or explore the world in 3D. This guide covers the current project, including map-making tools. REZVIVO is in alpha; platform-specific and experimental features are identified below.

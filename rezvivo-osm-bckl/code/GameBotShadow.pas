@@ -1,7 +1,7 @@
 unit GameBotShadow;
 {$mode objfpc}{$H+}
 interface
-uses Classes, CastleScene, CastleTransform, CastleVectors, X3DNodes, BikeParametric;
+uses Classes, CastleScene, CastleTransform, CastleVectors, X3DNodes, BikeParametric, RiderTripo;
 const
   { Eleven body segments, six frame tubes and sixteen segments per wheel. }
   BotShadowMaxSegments = 49;
@@ -15,12 +15,14 @@ type
     FPoints:array[0..BotShadowMaxSegments*12-1]of TVector3;
     FIndices:array[0..BotShadowMaxSegments*60-1]of Integer;
     FWheelCircle:array[0..16]of TVector3;
+    procedure UpdateModel(Bike:TBikeInstance; Character:TCharacterInstance);
   protected
     procedure LocalRender(const Params:TRenderParams);override;
   public
     Active:Boolean;
     constructor Create(AOwner:TComponent);override;
     procedure UpdatePose(Bike:TBikeInstance);
+    procedure UpdateCharacter(Character:TCharacterInstance);
   end;
 implementation
 uses Math, CastleRenderOptions, CastleRenderContext, RiderRuntimeAudit;
@@ -58,10 +60,25 @@ begin
 end;
 
 procedure TBotShadow.UpdatePose(Bike:TBikeInstance);
+begin
+  if Bike<>nil then UpdateModel(Bike,Bike.ReadRider);
+end;
+
+procedure TBotShadow.UpdateCharacter(Character:TCharacterInstance);
+begin
+  if Character<>nil then UpdateModel(nil,Character);
+end;
+
+procedure TBotShadow.UpdateModel(Bike:TBikeInstance; Character:TCharacterInstance);
 const HexCircle:array[0..5]of TVector2=(
   (X:1;Y:0),(X:0.5;Y:0.866025404),(X:-0.5;Y:0.866025404),
   (X:-1;Y:0),(X:-0.5;Y:-0.866025404),(X:0.5;Y:-0.866025404));
 var I,J,PointCount,IndexCount:Integer;A,B,C,D:TVector3;
+  function Joint(const Name:string;out P:TVector3):Boolean;
+  begin
+    if Bike<>nil then Result:=Bike.RiderJointPos(Name,P)
+    else Result:=Character.PosedJointParent(Name,P);
+  end;
   procedure Segment(const P,Q:TVector3;R:Single);
   var K,O:Integer;Along,Side,Up,W:TVector3;
   begin
@@ -78,14 +95,14 @@ var I,J,PointCount,IndexCount:Integer;A,B,C,D:TVector3;
   procedure Limb(const First,Last:string;R:Single);
   var P,Q:TVector3;
   begin
-    if Bike.RiderJointPos(First,P)and Bike.RiderJointPos(Last,Q)then
-      Segment(P,Q,R*Bike.BodyParameters.HeightCm/180);
+    if Joint(First,P)and Joint(Last,Q)then
+      Segment(P,Q,R*Character.BodyParameters.HeightCm/180);
   end;
   procedure Frame(const First,Last:string;R:Single);
   var P,Q:TVector3;
   begin if Bike.BikeAnchor(First,P)and Bike.BikeAnchor(Last,Q)then Segment(P,Q,R) end;
 begin
-  if Bike=nil then Exit;
+  if Character=nil then Exit;
   CountRiderWork(rwBotShadowPose);
   PointCount:=0;
   Limb('Pelvis','Spine02',0.17);Limb('Spine02','NeckTwist01',0.18);
@@ -93,10 +110,10 @@ begin
   Limb('L_Upperarm','L_Forearm',0.052);Limb('L_Forearm','L_Hand',0.040);
   Limb('R_Thigh','R_Calf',0.095);Limb('R_Calf','R_Foot',0.06);
   Limb('L_Thigh','L_Calf',0.095);Limb('L_Calf','L_Foot',0.06);
-  if Bike.RiderJointPos('NeckTwist01',A)and Bike.RiderJointPos('Head',B)then begin
+  if Joint('NeckTwist01',A)and Joint('Head',B)then begin
     D:=B-A;if D.Length>0.001 then begin D:=D.Normalize;Segment(B-D*0.03,B+D*0.18,0.10) end;
   end;
-  if not Bike.OnFoot then begin
+  if (Bike<>nil)and not Bike.OnFoot then begin
   Frame('bb','seat_tube_top',0.025);Frame('bb','head_tube_bottom',0.025);
   Frame('seat_tube_top','head_tube_top',0.022);Frame('bb','rear_axle',0.018);
   Frame('seat_tube_top','rear_axle',0.014);Frame('head_tube_bottom','front_axle',0.022);

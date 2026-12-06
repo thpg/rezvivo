@@ -117,6 +117,8 @@ begin
   FSearch.Width:=FPanel.Width-24;
   FSearch.Anchor(vpTop,-SearchTop);
   FPanel.Height:=SearchTop+FSearch.EffectiveHeight+8;
+  FMap.LoadStatusTopInset:=108;
+  if EffectiveWidthForChildren<750 then FMap.LoadStatusTopInset:=Max(108,FPanel.Height+16);
   FStart.Anchor(hpLeft,20);FStart.Anchor(vpBottom,12);
   FCoords.Anchor(hpLeft,20);FCoords.Anchor(vpBottom,60);
 end;

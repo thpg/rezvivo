@@ -21,6 +21,11 @@
   the GPU); a pass whose every effect is off gets its NODE disabled, so it
   costs nothing at all.
 
+  All five nodes stay attached to the viewport. CGE prepares even disabled
+  screen effects on its first BeforeRender during loading and retains their
+  programs across Enabled changes. Disabled passes do not render or request
+  a depth buffer; no shader compilation is needed when an effect is toggled.
+
   FOG works off the DEPTH buffer, so it covers EVERYTHING that writes depth —
   including the raw-GL instanced vegetation that never receives TCastleFog.
   Keep Viewport.Fog = nil while it is on (double fog otherwise). Sky is

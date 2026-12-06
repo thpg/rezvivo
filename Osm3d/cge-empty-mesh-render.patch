@@ -1,0 +1,14 @@
+--- a/src/scene/castleinternalrenderer_renderer.inc
++++ b/src/scene/castleinternalrenderer_renderer.inc
+@@ -1726,6 +1726,11 @@
+       end;
+     end;
+ 
++    { Empty indexed shapes legitimately have no coordinate VBO. A core
++      profile rejects nonzero attribute offsets without a buffer bound. }
++    if (Shape.Cache.Arrays.Count = 0) or
++       (Shape.Cache.Arrays.HasIndexes and (Shape.Cache.Arrays.IndexesCount = 0)) then Exit;
++
+     { The preview stays active through the last upload frame. Start drawing
+       the complete detailed ground on the next frame, after publication. }
+     if Shape.Cache.GroundUploadPending or

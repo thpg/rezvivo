@@ -105,7 +105,7 @@ type
     destructor Destroy; override;
 
     procedure SetupActor(const ATransform: TCastleTransform;
-      const AScene: TCastleScene; const ARigidBody: TCastleRigidBody;
+      const AScene: TCastleTransform; const ARigidBody: TCastleRigidBody;
       const AViewport: TCastleViewport; const ANavigation: TCastleThirdPersonNavigation;
       const ALevelScene: TCastleScene);
 
@@ -150,7 +150,7 @@ type
       AOwner: TComponent;
       const AName: string;
       const ATransform: TCastleTransform;
-      const AScene: TCastleScene;
+      const AScene: TCastleTransform;
       const ARigidBody: TCastleRigidBody;
       const AViewport: TCastleViewport;
       const ANavigation: TCastleThirdPersonNavigation;
@@ -299,7 +299,7 @@ begin
 end;
 
 procedure TPhysicalAgent.SetupActor(const ATransform: TCastleTransform;
-  const AScene: TCastleScene; const ARigidBody: TCastleRigidBody;
+  const AScene: TCastleTransform; const ARigidBody: TCastleRigidBody;
   const AViewport: TCastleViewport; const ANavigation: TCastleThirdPersonNavigation;
   const ALevelScene: TCastleScene);
 begin
@@ -957,7 +957,7 @@ class function TPhysicalAgent.SpawnOnPath(
   AOwner: TComponent;
   const AName: string;
   const ATransform: TCastleTransform;
-  const AScene: TCastleScene;
+  const AScene: TCastleTransform;
   const ARigidBody: TCastleRigidBody;
   const AViewport: TCastleViewport;
   const ANavigation: TCastleThirdPersonNavigation;

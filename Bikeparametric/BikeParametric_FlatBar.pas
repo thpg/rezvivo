@@ -79,8 +79,8 @@ procedure TFlatBarComponent.ComputeBones(Skel: TBikeSkeleton);
 var HalfW,Sign,A:Single;I:Integer;Side:string;Inner,Outer,Mount,ForwardAxis,Outward:TVector3;
 begin
   FlatBarWidth:=EnsureRange(FlatBarWidth,400,1000);
-  FlatBarRise:=EnsureRange(FlatBarRise,0,80);
-  FlatBarSweep:=EnsureRange(FlatBarSweep,0,25);
+  FlatBarRise:=EnsureRange(FlatBarRise,0,150);
+  FlatBarSweep:=EnsureRange(FlatBarSweep,0,45);
   HalfW:=FlatBarWidth/2;A:=DegToRad(FlatBarSweep);
   Skel.AddBone('bar_center',Skel['stem_end']);
   for I:=0 to 1 do begin

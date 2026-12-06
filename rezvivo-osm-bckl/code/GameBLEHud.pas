@@ -81,7 +81,7 @@ type
     function ReadMeasuredPower: TMeasuredPower;
     function ReadSensorPower: TMeasuredPower;
     procedure UpdatePowerMetrics(const SecondsPassed: Single;
-      const Accounting: TActivityAccounting; const WallSeconds:Single);
+      const Accounting: TActivityAccounting; const WallSeconds:Single; LocalEnd:TDateTime=0);
 
     { Set label references — call once after design is loaded }
     procedure SetLabels(const ALabels: THudLabels);
@@ -173,7 +173,7 @@ begin
 end;
 
 procedure TBLEHudUpdater.UpdatePowerMetrics(const SecondsPassed: Single;
-  const Accounting: TActivityAccounting; const WallSeconds:Single);
+  const Accounting: TActivityAccounting; const WallSeconds:Single; LocalEnd:TDateTime);
 var RecordingError:String;
 begin
   if FLabels.LabelRecordingStatus<>nil then begin
@@ -184,8 +184,9 @@ begin
   FPowerAvailable:=Accounting.Running and Accounting.Power.Valid;
   FPowerMetrics.Step(Accounting.Power.Watts,SecondsPassed,Accounting.Running,Accounting.Power.Valid);
   FFtp:=EffectiveRiderProfile(FProfileIndex).FtpW;
+  if LocalEnd=0 then LocalEnd:=Now;
   DailyTrainingForRider(FProfileIndex).Step(Accounting.Power.Watts,SecondsPassed,WallSeconds,FFtp,
-    Accounting.Running,Accounting.Power.Valid,Now);
+    Accounting.Running,Accounting.Power.Valid,LocalEnd);
 end;
 
 procedure TBLEHudUpdater.Reset;

@@ -8,7 +8,7 @@ interface
 function SanitizeRemoteBikeConfig(const Input:string;out Output,ErrorText:string):Boolean;
 
 implementation
-uses RiderBodyParameters, SysUtils,Classes,Math,fpjson,jsonparser;
+uses BikeFamilies, RiderBodyParameters, SysUtils,Classes,Math,fpjson,jsonparser;
 
 procedure Require(B:Boolean);
 begin if not B then raise Exception.Create('Invalid remote bike configuration');end;
@@ -117,7 +117,7 @@ begin
     Numbers(S,O,'TopTubeHTRatio,DownTubeHTRatio,TopTubeSeatRatio,SeatStayJctRatio',0,1.5);
     Numbers(S,O,'BBShellWidth,RearDropoutSpacing,FrontDropoutSpacing',20,300);
     Numbers(S,O,'DownTubeDia,SeatTubeDia,TopTubeDia,HeadTubeDia,ChainstayDia,SeatstayDia',1,150);
-    Numbers(S,O,'RearTravel',0,300);
+    Numbers(S,O,'RearTravel',0,300);Numbers(S,O,'AeroTubeRatio',1,2.5);
   end else if Name='Fork'then begin
     Numbers(S,O,'ForkAxleToCrown',100,1000);
     Numbers(S,O,'ForkRake,ForkTravel,HeadsetSpacer,StemLength',0,300);
@@ -134,27 +134,42 @@ begin
       Booleans(S,O,'ModelHasPost,UseBoneAngle');
       O.Add('ModelURL','bike/seat.glb');O.Add('RodBone','seat_rod');
     end else begin
+      Booleans(S,O,'ShowHoods,AeroBars');
+      Numbers(S,O,'AeroRise',20,120);Numbers(S,O,'AeroReach',180,300);
+      Numbers(S,O,'AeroSpacing',140,280);Numbers(S,O,'Flare',0,30);
+      Numbers(S,O,'AeroGripAngle',15,65);Numbers(S,O,'AeroPadLength',80,150);
+      Numbers(S,O,'AeroPadTilt',0,20);
       Numbers(S,O,'BarWidth',200,1000);Numbers(S,O,'BarDrop,BarReach,HoodLength',1,350);
       Numbers(S,O,'HoodAngle',-90,90);Numbers(S,O,'TapeColor',-1,$FFFFFF,True);
-      Booleans(S,O,'ModelHasStem');
-      O.Add('ModelURL','bike/dropbar.glb');O.Add('ModelSteererBone','fork_stock');
+      { Only bundled models. Keep the model and presence of an integral stem
+        together: accepting a foreign path with ModelHasStem=False used to
+        produce two stems after falling back to the ordinary bundled bar. }
+      if SameText(S.Get('ModelURL',''),'bike/dropbar-classic.glb')then begin
+        O.Add('ModelURL','bike/dropbar-classic.glb');O.Add('ModelHasStem',False);
+      end else begin
+        O.Add('ModelURL','bike/dropbar.glb');O.Add('ModelHasStem',True);
+      end;
+      O.Add('ModelSteererBone','fork_stock');
     end;
   end else if Name='FlatBar'then begin
     Numbers(S,O,'FlatBarWidth',200,1200);Numbers(S,O,'FlatBarRise',0,300);
     Numbers(S,O,'FlatBarSweep',-85,85);Numbers(S,O,'GripColor',-1,$FFFFFF,True);
   end else if Name='Wheels'then begin
+    Booleans(S,O,'DiscBrakes,RimBrakes,KnobbyTires,VBrakes');
     Numbers(S,O,'WheelRadius',100,600);Numbers(S,O,'TireWidth,FrontRimHeight,RearRimHeight,HubWidth',1,250);
     Numbers(S,O,'SpokeCount',4,64,True);
   end else if Name='Crankset'then begin
     Numbers(S,O,'CrankLength',80,250);Numbers(S,O,'ChainringRadius',10,150);
-    Numbers(S,O,'ChainringTeeth',10,80,True);Numbers(S,O,'QFactorHalf',30,150);
-    Numbers(S,O,'PedalCenterOffset',10,100);Booleans(S,O,'UseModels');
+    Numbers(S,O,'ChainringTeeth,InnerChainringTeeth',10,80,True);Numbers(S,O,'QFactorHalf',30,150);
+    Numbers(S,O,'PedalCenterOffset',10,100);Numbers(S,O,'Chainline',30,80);
+    Booleans(S,O,'UseModels,SingleChainring');
     O.Add('ModelPathR','bike/cranks/crank_r.glb');O.Add('ModelPathL','bike/cranks/crank_l.glb');
-    O.Add('CrankTexturePathR','Crank-Shimano-FC-R9200-R.png');O.Add('CrankTexturePathL','Crank-Shimano-FC-R9200-L.png');
+    O.Add('CrankTexturePathR','');O.Add('CrankTexturePathL','');
   end else if Name='Drivetrain'then begin
+    Booleans(S,O,'FixedGear');
     Numbers(S,O,'CassetteSprocketCount',1,13,True);Numbers(S,O,'CassetteWidth',1,80);
     NumberArray(S,O,'CassetteSprockets',13,10,150);NumberArray(S,O,'CassetteTeeth',13,5,80,True);
-    O.Add('CassetteTexturePath','Cassette_Shimano_Dura_Ace.png');
+    O.Add('CassetteTexturePath','');
   end else if Name='Animation'then begin
     Numbers(S,O,'CrankCycleInterval',0.2,10);Numbers(S,O,'RiderWeight',20,250);
     Numbers(S,O,'BikeWeight',2,60);Numbers(S,O,'DragCoefficient',0.05,2);
@@ -172,7 +187,7 @@ begin
 end;
 procedure AppearanceConfig(Root,Safe:TJSONObject);
 const Slots:array[0..4]of string=('top','bottom','outer','feet','head');
-  Options:array[0..4]of string=('||tshirt|sweatshirt|','||trousers|jeans|',
+  Options:array[0..4]of string=('||tshirt|sweatshirt|tank_top|crop_top|','||trousers|jeans|shorts|short_skirt|',
     '||jacket|coat|loose_jacket|raincoat|','||sneakers|boots|loafers|','||beanie|cap|bucket|');
 var S,O,W,T:TJSONObject;D:TJSONData;A,B:TJSONArray;I:Integer;Hex:string;Ch:Char;
 begin
@@ -199,7 +214,7 @@ end;
 
 function SanitizeRemoteBikeConfig(const Input:string;out Output,ErrorText:string):Boolean;
 const CompNames:array[0..8]of string=('Frame','Fork','DropBar','FlatBar','Seat','Wheels','Crankset','Drivetrain','Animation');
-  ColorNames:array[0..11]of string=('Frame','FrameSpec','Chrome','ChromeSpec','Dark','Tire','Seat','Tape','Spoke','Rim','RimSpec','TireSpec');
+  ColorNames:array[0..12]of string=('Frame','FrameSpec','Chrome','ChromeSpec','Dark','Tire','Seat','Tape','Spoke','Rim','RimSpec','TireSpec','FrameAccent');
 var Data:TJSONData;Root,Safe,S,O,C:TJSONObject;Name,Preset,Path,Color:string;Ch:Char;Garment:TJSONObject;
 begin
   Output:='';ErrorText:='';Result:=False;Data:=nil;Safe:=nil;
@@ -210,12 +225,14 @@ begin
       S:=ObjectAt(Root,'params');Preset:='road';
       if S<>nil then begin
         Preset:=LowerCase(S.Get('Preset','road'));
-        if(Preset<>'mtb')and(Preset<>'gravel')then Preset:='road';
+        if not IsKnownBikePreset(Preset)then Preset:='road';
       end;
       Safe.Add('params',TJSONObject.Create(['Preset',Preset]));
       S:=ObjectAt(Root,'colors');
       if S<>nil then begin
         O:=TJSONObject.Create;Safe.Add('colors',O);
+        Booleans(S,O,'FrameAccentOn');
+        Numbers(S,O,'FramePaintPattern',0,2,True);
         for Name in ColorNames do begin
           if S.Find(Name)=nil then Continue;
           Require((S.Find(Name)is TJSONArray)and(S.Find(Name).Count=3));

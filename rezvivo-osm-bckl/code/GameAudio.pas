@@ -2,7 +2,8 @@ unit GameAudio;
 {$mode objfpc}{$H+}
 interface
 uses Classes,fpjson,CastleSoundEngine,GameAudioOptions,GameAudioCues,
-  GameWorkoutPlayer,GamePhysicsCommon,Osm3dSoundscape;
+  GameWorkoutPlayer,GamePhysicsCommon,Osm3dSoundscape,CastleVectors,
+  GameVehicleAudio,GameVehicleAudioState;
 type
   TGameAudio=class(TComponent)
   private
@@ -22,6 +23,7 @@ type
     FDuck:Single;
     FMenuOpen,FRiding:Boolean;
     FCounts:array[0..4]of Integer;
+    FVehicleAudio:TGameVehicleAudio;
     function LoadSound(const AssetName:string;Stream:Boolean):TCastleSound;
     function SafeDuration(Sound:TCastleSound):Single;
     procedure PlayEffect(Index:Integer;Level:Single=1);
@@ -34,6 +36,7 @@ type
     procedure StopRide;
     procedure ResetContacts;
     procedure SetEnvironment(const Mix:TEnvironmentMix;Speed:Single);
+    procedure SetVehicles(const Cars:TVehicleAudioFrame;const Listener:TVector3);
     procedure StepRide(State:TPhysicsState;Player:TWorkoutPlayer;Advancing,MenuOpen:Boolean);
     function Diagnostics:TJSONObject;
   end;
@@ -59,14 +62,19 @@ begin
   FRevision:=High(Cardinal);FLastTick:=GetTickCount64;
   for K:=Low(K)to High(K)do begin
     FLoops[K]:=TCastlePlayingSound.Create(Self);
-    FLoops[K].Sound:=LoadSound(AmbienceNames[K],True);
-    FLoopDuration[K]:=SafeDuration(FLoops[K].Sound);
+    { City/highway recordings contained vehicles unrelated to the scene.
+      Traffic now comes exclusively from the active vehicle emitters. }
+    if not(K in[esCity,esHighway])then begin
+      FLoops[K].Sound:=LoadSound(AmbienceNames[K],True);
+      FLoopDuration[K]:=SafeDuration(FLoops[K].Sound);
+    end;
     FLoops[K].Loop:=True;FLoops[K].Volume:=0;
   end;
   for I:=0 to High(FEffects)do begin
     FEffects[I]:=LoadSound(EffectNames[I],False);FEffectDuration[I]:=SafeDuration(FEffects[I]);
   end;
   for I:=0 to High(FVoices)do FVoices[I]:=TCastlePlayingSound.Create(Self);
+  FVehicleAudio:=TGameVehicleAudio.Create(Self);
   ApplicationProperties.OnUpdate.Add(@Update);
 end;
 
@@ -108,6 +116,10 @@ begin
   end;
   for I:=0 to High(FVoices)do
     if FVoices[I].Playing then FVoices[I].Volume:=FVoiceGains[I]*Gain(FVoiceGroups[I]);
+  Target:=Gain(aoAmbience);
+  if FMenuOpen then Target:=Target*0.4;
+  if FDuck>0 then Target:=Target*0.45;
+  if FVehicleAudio<>nil then FVehicleAudio.Update(Dt,Target,FRiding);
 end;
 
 procedure TGameAudio.PlayEffect(Index:Integer;Level:Single);
@@ -146,17 +158,21 @@ begin
   FRiding:=False;FTargets:=Default(TEnvironmentMix);FLevels:=FTargets;
   for K:=Low(K)to High(K)do if FLoops[K]<>nil then FLoops[K].Stop;
   for I:=1 to High(FVoices)do if FVoices[I]<>nil then FVoices[I].Stop;
+  if FVehicleAudio<>nil then FVehicleAudio.Stop;
   ResetContacts;FDuck:=0;
 end;
 
 procedure TGameAudio.SetEnvironment(const Mix:TEnvironmentMix;Speed:Single);
 begin
   FTargets:=Mix;
-  FTargets[esCity]:=Mix[esCity]*0.75;
-  FTargets[esHighway]:=Mix[esHighway]*(1-0.75*Mix[esCity]);
+  FTargets[esCity]:=0;
+  FTargets[esHighway]:=0;
   FTargets[esForest]:=Mix[esForest]*(1-0.35*Mix[esCity]);
   FTargets[esWind]:=(0.16+EnsureRange(Speed/25,0.0,0.35))*(1-0.65*Mix[esForest])*(1-0.45*Mix[esCity]);
 end;
+
+procedure TGameAudio.SetVehicles(const Cars:TVehicleAudioFrame;const Listener:TVector3);
+begin FVehicleAudio.SetFrame(Cars,Listener) end;
 
 procedure TGameAudio.StepRide(State:TPhysicsState;Player:TWorkoutPlayer;Advancing,MenuOpen:Boolean);
 var Cue:TWorkoutAudioCue;Impact,Grade:Single;
@@ -177,6 +193,7 @@ var A,B,C,D:TJSONObject;K:TEnvironmentSound;I:Integer;
 begin
   Result:=TJSONObject.Create;Result.Add('device_open',SoundEngine.IsContextOpenSuccess);Result.Add('riding',FRiding);
   Result.Add('device_info',SoundEngine.Information);
+  Result.Add('vehicles',FVehicleAudio.Diagnostics);
   A:=TJSONObject.Create;B:=TJSONObject.Create;C:=TJSONObject.Create;D:=TJSONObject.Create;
   Result.Add('target',A);Result.Add('volume',B);Result.Add('events',C);Result.Add('duration',D);
   for K:=Low(K)to High(K)do begin

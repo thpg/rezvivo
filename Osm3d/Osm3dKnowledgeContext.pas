@@ -83,7 +83,7 @@ begin
       if not Scope.HitsBox(TTileMath.TileToLatLonBox(Tiles[I])) then Continue;
       if Assigned(Progress) then Progress('knowledge:read_osm',I,Length(Tiles));
       Query:=TOverpassQueryExt.BuildCombinedFull(TTileMath.TileToLatLonBox(Tiles[I]),DefaultFlagsForFullScene,TimeoutS);
-      Key:=OverpassCacheKey(Query); Source:=TJSONObject.Create(['cache_key',Key]); Sources.Add(Source);
+      Key:=FullOsmTileCacheKey(Cache,Tiles[I],Query); Source:=TJSONObject.Create(['cache_key',Key]); Sources.Add(Source);
       if not Cache.Get(Key,Data) then begin Inc(Missing); Source.Add('status','cache_miss'); Continue end;
       Inc(TotalBytes,Length(Data));
       if (Length(Data)>32*1024*1024) or (TotalBytes>96*1024*1024) then raise ETileKnowledge.Create('OSM context exceeds byte limit');

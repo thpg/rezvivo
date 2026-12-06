@@ -14,6 +14,14 @@ type
     DetailLevel:Integer;
     ShaderDetail:Single;
   end;
+  THairPhysicsProfile=record
+    TorsoA,TorsoB:TVector3;TorsoRadius:Single;
+    Rest:THairPoints;
+    Lengths,Compliance:array[0..HairPointCount-1]of Single;
+    Pinned:array[0..HairPointCount-1]of Boolean;
+    Proxy:array[0..2,0..HairGuideCount-1]of Integer;
+    GuidePinned:array[0..HairGuideCount-1]of LongWord;
+  end;
   TRiderHairPhysics = class
   private
     FGuides:THairGuides;
@@ -28,6 +36,8 @@ type
     procedure CollideTorso(var P:TVector3);
     procedure Step(const Dt:Single;const Gravity,Wind,Acceleration:TVector3);
   public
+    function ExportProfile:THairPhysicsProfile;
+    procedure ImportProfile(const Profile:THairPhysicsProfile);
     procedure SetGuides(const Guides:THairGuides;Helmet:Boolean);
     procedure SetTorso(const A,B:TVector3;Radius:Single);
     procedure Reset;
@@ -46,6 +56,22 @@ function Limited(const V:TVector3;Limit:Single):TVector3;
 begin
   Result:=V;
   if V.LengthSqr>Sqr(Limit)then Result:=V*(Limit/Sqrt(V.LengthSqr));
+end;
+function TRiderHairPhysics.ExportProfile:THairPhysicsProfile;
+var I:Integer;
+begin
+  Result.TorsoA:=FTorsoA;Result.TorsoB:=FTorsoB;Result.TorsoRadius:=FTorsoRadius;
+  Result.Rest:=FRest;Result.Lengths:=FLengths;Result.Compliance:=FCompliance;
+  Result.Pinned:=FPinned;Result.Proxy:=FProxy;
+  for I:=0 to HairGuideCount-1 do Result.GuidePinned[I]:=FGuides[I].Pinned;
+end;
+procedure TRiderHairPhysics.ImportProfile(const Profile:THairPhysicsProfile);
+var I:Integer;
+begin
+  FRest:=Profile.Rest;FLengths:=Profile.Lengths;FCompliance:=Profile.Compliance;
+  FPinned:=Profile.Pinned;FProxy:=Profile.Proxy;
+  FTorsoA:=Profile.TorsoA;FTorsoB:=Profile.TorsoB;FTorsoRadius:=Profile.TorsoRadius;
+  for I:=0 to HairGuideCount-1 do FGuides[I].Pinned:=Profile.GuidePinned[I];
 end;
 procedure TRiderHairPhysics.SetGuides(const Guides:THairGuides;Helmet:Boolean);
 var I,J,K,L,G,Best:Integer;FullLength,T,Score,BestScore:Single;

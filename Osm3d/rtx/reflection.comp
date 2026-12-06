@@ -31,7 +31,8 @@ void main() {
     eye/=eye.w;
     // Cached colour already contains its reflection. Only receivers in the
     // live slab and the one slab being refreshed need another ray query.
-    if(depthRange.w>.5 && -eye.z>horizon.w && (-eye.z<zenith.w || -eye.z>sun.w))return;
+    // Mask 2 is a live vehicle: it never belongs to cached world colour.
+    if(nm.a<1.5 && depthRange.w>.5 && -eye.z>horizon.w && (-eye.z<zenith.w || -eye.z>sun.w))return;
     vec3 pos=(invView*eye).xyz;
     vec3 N=normalize(nm.xyz*2.-1.),V=normalize(invView[3].xyz-pos);
     if(dot(N,V)<0.)N=-N;
@@ -52,6 +53,15 @@ void main() {
         SurfaceReference r=references[rayQueryGetIntersectionInstanceCustomIndexEXT(q,true)];
         if(t>=r.range.y)return;
         Surface s=Surfaces(r.surface).values[t+r.range.x];normal=normalize(s.normal.xyz);albedo=s.color.rgb;
+        if((r.range.z&0x80000000u)!=0u){
+            normal=normalize(transpose(mat3(rayQueryGetIntersectionWorldToObjectEXT(q,true)))*normal);
+            if(s.color.w>.5){
+                vec4 tone=uintBitsToFloat(uvec4(r.uv,r.range.z&0x7fffffffu,r.range.w));
+                vec3 axis=vec3(.577350269);
+                vec3 shifted=albedo*tone.x+cross(axis,albedo)*tone.y+axis*dot(axis,albedo)*(1.-tone.x);
+                albedo=max(vec3(0.),mix(vec3(dot(albedo,vec3(.2126,.7152,.0722))),shifted,tone.z))*tone.w;
+            }
+        }
         if(s.normal.w>0.){
             SurfaceUV u=SurfaceUVs(r.uv).values[floatBitsToUint(s.color.w)];
             vec2 bary=rayQueryGetIntersectionBarycentricsEXT(q,true);

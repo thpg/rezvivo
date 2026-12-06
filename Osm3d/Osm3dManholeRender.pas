@@ -4,7 +4,7 @@ interface
 uses Osm3dManholeData, X3DNodes;
 function BuildManholeNode(const Points:TManholeArray; EastScale:Single):TAbstractChildNode;
 implementation
-uses SysUtils, Math, CastleVectors, CastleRenderOptions, Osm3dRiderShadow;
+uses SysUtils, Math, CastleVectors, CastleRenderOptions, CastleEffectSharing, Osm3dRiderShadow;
 const BASE='castle-data:/Osm3d/resources/textures/Manholes/';
 function Texture(const S:string):TImageTextureNode;
 var P:TTexturePropertiesNode;
@@ -93,6 +93,7 @@ begin
     '    +mix(vec3(0.04),mh_albedo,mh_metal)*environment;'+#10+
     '}'+#10;
   Eff.SetParts([Frag]);Eff.SetGroundFragment(Frag);App.SetEffects([Eff]);
+  ShareEffectProgram(Eff);
   Result:=Shape;
 end;
 end.

@@ -2,7 +2,7 @@ unit TreeNeedleMesh;
 {$mode objfpc}{$H+}
 {$ifdef ANDROID}{$define OpenGLES}{$endif}
 interface
-uses SysUtils, Classes, {$ifdef OpenGLES}CastleGLES{$else}GL,GLExt{$endif};
+uses VegetationRenderOptions, SysUtils, Classes, {$ifdef OpenGLES}CastleGLES{$else}GL,GLExt{$endif};
 type
   { Owns only an optional program. Shoot descriptors stay in the existing VBO.
     Uniforms are mirrored from CPU uploads, never read back from the driver. }
@@ -191,7 +191,7 @@ end;
 function TTreeNeedleMesh.Compile(Kind:GLenum;const Source:string):GLuint;
 var P:PChar;OK,N:GLint;Log:string;
 begin
-  Result:=glCreateShader(Kind);P:=PChar(Source);glShaderSource(Result,1,@P,nil);glCompileShader(Result);
+  Result:=glCreateShader(Kind);P:=PChar(Source);glShaderSource(Result,1,@P,nil);BeforeVegetationShaderCompile('TreeNeedleMesh');glCompileShader(Result);
   glGetShaderiv(Result,GL_COMPILE_STATUS,@OK);
   if OK=0 then begin
     glGetShaderiv(Result,GL_INFO_LOG_LENGTH,@N);SetLength(Log,Max(1,N));
@@ -209,7 +209,7 @@ begin
   try
     VS:=Compile(MeshShaderNV,NeedleMeshVertexSource(VertexSource));
     FS:=Compile(GL_FRAGMENT_SHADER,NeedleMeshFragmentSource(FragmentSource));
-    FProgram:=glCreateProgram();glAttachShader(FProgram,VS);glAttachShader(FProgram,FS);glLinkProgram(FProgram);
+    FProgram:=glCreateProgram();glAttachShader(FProgram,VS);glAttachShader(FProgram,FS);BeforeVegetationShaderLink('TreeNeedleMesh');glLinkProgram(FProgram);
     glGetProgramiv(FProgram,GL_LINK_STATUS,@OK);
     if OK=0 then begin
       glGetProgramiv(FProgram,GL_INFO_LOG_LENGTH,@N);SetLength(Log,Max(1,N));

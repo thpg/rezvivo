@@ -9,7 +9,7 @@ const
 function CreateSunSkyEffect:TEffectNode;
 procedure SetSkySun(const LightDirection:TVector3;Visible:Boolean=True);
 implementation
-uses Classes,SysUtils,CastleRenderOptions;
+uses Classes,SysUtils,CastleRenderOptions,CastleEffectSharing;
 type
   TSunSkyEffect=class(TEffectNode)
   public
@@ -40,7 +40,7 @@ begin
     ' float halo=pow(max(dot(normalize(rz_sky_ray),L),0.),180.)*.10*visible;'+#10+
     ' vec3 tint=mix(vec3(1,.57,.27),vec3(1,.98,.91),smoothstep(0.,.4,L.y));'+#10+
     ' color.rgb=mix(color.rgb,tint,clamp(disc+halo,0.,1.));}';
-  SetParts([V,P]);Effects.Add(Self);
+  SetParts([V,P]);ShareEffectProgram(Self);Effects.Add(Self);
 end;
 destructor TSunSkyEffect.Destroy;
 begin if Effects<>nil then Effects.Remove(Self);inherited;end;

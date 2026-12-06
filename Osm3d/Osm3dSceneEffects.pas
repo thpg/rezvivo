@@ -42,7 +42,7 @@ procedure AttachCounterEffectFS(Shape: TShapeNode; SlotIndex: Integer);
 implementation
 
 uses
-  X3DFields,
+  X3DFields, CastleEffectSharing,
   Osm3dStudioSettings,
   Osm3dEffectUtils,
   Osm3dGlslLib,     { DEFAULT_SUN_TOWARD — единый дефолт солнца }
@@ -320,6 +320,7 @@ begin
 
   { Append, not replace — preserve the building LOD effect.
     Same KeepExisting dance as AttachCounterEffectFS. }
+  ShareEffectProgram(Effect);
   ChainEffectApp(App, Effect);
 end;
 

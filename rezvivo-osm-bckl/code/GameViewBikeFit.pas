@@ -12,13 +12,13 @@ unit GameViewBikeFit;
 
 interface
 
-uses GameRiderGarment, RiderGarmentState, GameRiderWardrobe, GameTravel, RiderBodyParameters, GameMenuTheme, GameMenuDialog, Osm3dRiderShadow, RiderHair, RiderHeadAppearance,
+uses GameRiderGarment, RiderGarmentState, GameRiderWardrobe, GameTravel, RiderBodyParameters, GameMenuTheme, GameMenuDialog, GameColorDialog, Osm3dRiderShadow, RiderHair, RiderHeadAppearance,
   Classes, SysUtils, Math, fpjson, AppSettings,
   CastleComponentSerialize, CastleUIControls, CastleControls,
   CastleVectors, CastleColors, CastleURIUtils, CastleFilesUtils,
   CastleViewport, CastleScene, CastleCameras, CastleTransform,
   CastleProjection, CastleBoxes, CastleRenderOptions, X3DNodes,
-  BikeParametric, RiderTripo, RiderPoseCatalog, BikeGeometryLib, GameBikeAvatar, GameMenuTile;
+  BikeParametric, BikePaintSchemes, BikeFamilies, RiderTripo, RiderPoseCatalog, BikeGeometryLib, GameBikeAvatar, GameMenuTile;
 
 type
   TBikeFitPage = class(TMenuEmbeddedPage)
@@ -85,6 +85,7 @@ type
     procedure LayoutHairList;
   private
     FBikeControls,FCadenceControls,FEffortControls:TCastleUserInterface;
+    FBicycleRows:TMenuScrollView;
     FDyeTitle:TCastleLabel;
     FVpResult: TCastleViewport;
     FPreviewItems: TCastleRootTransform;
@@ -143,10 +144,30 @@ type
     FPrevKey, FPrevFill: TCastleDirectionalLight;  { свет вьюпорта результата }
 
     { ── color strip: оверлей слева на панели результата ──
-      0..6 = TClothSlot (одежда/кожа/волосы), 7 = рама, 8 = ободы. }
+      0..6 = TClothSlot, 7 = frame, 8 = rims, 9 = headwear, 10 = accent.
+      Existing CSV indices are stable; scheme ID is at 11, paint layout at 12. }
     FDyeStrip: TCastleRectangleControl;
-    FDyeBtns: array[0..9] of TCastleButton;
-    FDyePop: TCastleRectangleControl;
+    FBikeDyeStrip: TCastleRectangleControl;
+    FPaintPanel:TCastleRectangleControl;
+    FPaintTitle:TCastleLabel;
+    FPaintButtons:array[0..2]of TMenuButton;
+    FPaintNames:array[0..2]of TCastleLabel;
+    FPaintMain,FPaintAccent:array[0..2]of TCastleRectangleControl;
+    FPaintSolid:TMenuButton;
+    FBikeAccentC:TVector3;
+    FBikeAccentOn:Boolean;
+    FBikePaintId:String;
+    FBikePaintPattern:Integer;
+    function PaintFamily:TBikeFamily;
+    procedure RefreshPaintSchemes;
+    procedure ClickPaintScheme(Sender:TObject);
+    procedure ApplyAccentColorLive(const C:TVector3;AOn:Boolean);
+  private
+    FCustomColor: TMenuColorDialog;
+    FCustomColorSlot,FCustomColorProfile:Integer;
+    FDyeCustomButton:TMenuButton;
+    FDyeBtns: array[0..10] of TCastleButton;
+    FDyePop: TMenuDialog;
     FDyePopSw: array[0..12] of TCastleButton;  { [0] = «выкл», 1..12 = палитра }
     FDyePopSlot: Integer;                      { -1 = закрыт }
     FDyeColor: array[TClothSlot] of TVector3;
@@ -170,6 +191,7 @@ type
     FFitHeightCm, FFitInseamCm, FFitWeightKg, FFitComposition: Single;
     FFitSex,FFitArmCm,FFitHead:Single;
     FFitDimensions:array[0..4]of Single;
+    FFitShoulderSlope:Single;
     FDimensionDown,FDimensionUp:array[0..4]of TCastleButton;
     FDimensionLabels:array[0..4]of TCastleLabel;
     FBodyRows:TCastleScrollView;
@@ -283,7 +305,11 @@ type
     procedure BuildColorStrip;
     procedure ClickDyeSlot(Sender: TObject);
     procedure ClickDyeSw(Sender: TObject);
+    procedure ClickCustomColor(Sender:TObject);
+    procedure ApplyCustomColor(Sender:TObject);
+    procedure ApplyDyeColor(Slot:Integer;const C:TVector3;AOn:Boolean);
     procedure CloseDyePopup;
+    procedure ClickDyeClose(Sender:TObject);
     procedure FillDyePopup(AIdx: Integer);
     procedure UpdateDyeStripVisuals;
     procedure ApplyClothSlot(Slot: TClothSlot; const C: TVector3; AOn: Boolean);
@@ -316,6 +342,7 @@ type
     { MCP: цвет слота — jersey|shorts|socks|boots|gloves|skin|hair|frame|rim|
       helmet; AOn=False = «выкл» (сток). C — компоненты 0..1. }
     procedure McpSetColor(const ASlot: string; const C: TVector3; AOn: Boolean);
+    procedure McpPaintScheme(Index:Integer);
     procedure McpFillStatus(AResult: TJSONObject);
     procedure McpSetHair(const Id:String);
     procedure McpHead(AParams:TJSONObject;AResult:TJSONObject);
@@ -637,6 +664,7 @@ begin
   FBottomRow:=nil;FColParams:=nil;FColResult:=nil;
   FillChar(FSectionButtons,SizeOf(FSectionButtons),0);
   FBikeControls:=nil;FCadenceControls:=nil;FEffortControls:=nil;
+  FBicycleRows:=nil;FBikeDyeStrip:=nil;FCustomColor:=nil;FDyeCustomButton:=nil;
   FBodyRows:=nil;FAppearanceRows:=nil;FFitOverlay:=nil;
   FWardrobePanel:=nil;FillChar(FGarmentButtons,SizeOf(FGarmentButtons),0);
   FHairBox:=nil;FHairSelect:=nil;FHairPreview:=nil;FHairTitle:=nil;
@@ -674,12 +702,16 @@ begin
   FVpResult:=nil;FPreviewItems:=nil;FNavResult:=nil;FPrevKey:=nil;FPrevFill:=nil;
   FPopupOverlay:=nil;FPopupTitle:=nil;FPopupScroll:=nil;FPopupList:=nil;FBikeFilter:=nil;
   FDyeStrip:=nil;FDyePop:=nil;FDyeTitle:=nil;
+  FBikeDyeStrip:=nil;FPaintPanel:=nil;FPaintTitle:=nil;FPaintSolid:=nil;
+  FillChar(FPaintButtons,SizeOf(FPaintButtons),0);FillChar(FPaintNames,SizeOf(FPaintNames),0);
+  FillChar(FPaintMain,SizeOf(FPaintMain),0);FillChar(FPaintAccent,SizeOf(FPaintAccent),0);
   FillChar(FDyeBtns,SizeOf(FDyeBtns),0);
   FillChar(FDyePopSw,SizeOf(FDyePopSw),0);
 end;
 
 procedure TBikeFitPage.FreeLayout;
 begin
+  if FCustomColor<>nil then FCustomColor.Cancel;
   FreePreviewBikes;
   if FPopupOverlay <> nil then
   begin
@@ -742,6 +774,11 @@ begin
   BindUiText(FSectionButtons[0],'Bicycle');BindTravelText(FSectionButtons[1], 'Rider');
   BindUiText(FSectionButtons[2],'Appearance');
 
+  FBicycleRows:=TMenuScrollView.Create(FUiOwner);
+  FBicycleRows.Name:='BikeParameterRows';FBicycleRows.FullSize:=True;
+  FBicycleRows.ScrollArea.AutoSizeToChildren:=False;
+  FBicycleRows.ScrollArea.WidthFraction:=1;FColParams.InsertFront(FBicycleRows);
+
   BikeBlock := TCastleRectangleControl.Create(FUiOwner);
   TCastleRectangleControl(BikeBlock).Color := MenuSurface;
   BikeBlock.WidthFraction := 1.0;
@@ -750,7 +787,7 @@ begin
   BikeBlock.Border.Right := 10;
   BikeBlock.Anchor(hpMiddle, 0);
   BikeBlock.Anchor(vpTop, -48);
-  FColParams.InsertFront(BikeBlock);
+  FBicycleRows.ScrollArea.InsertFront(BikeBlock);
   FBikeControls:=BikeBlock;
 
   Cap := TMenuLabel.Create(FUiOwner);
@@ -789,7 +826,7 @@ begin
   FBtnAutoFit.Name:='BikeFitAutoFit';
   FBtnAutoFit.Enabled:=False;
   TMenuButton(FBtnAutoFit).Style:=mbPrimary;
-  FColParams.InsertFront(FBtnAutoFit);
+  FBicycleRows.ScrollArea.InsertFront(FBtnAutoFit);
 
   FPopupOverlay:=TMenuDialog.Create(FUiOwner);FPopupOverlay.Exists:=False;
   FPopupOverlay.CloseButton.Name:='BikePickerClose';
@@ -816,22 +853,22 @@ begin
   FPopupList.WidthFraction:=1;
 
 
-  MakeFitRow(FColParams, UiText('Saddle height'), -134,
+  MakeFitRow(FBicycleRows.ScrollArea, UiText('Saddle height'), -134,
     FBtnSeatHDown, FBtnSeatHUp, FLblSeatH);
   FBtnSeatHDown.OnClick := @ClickSeatHDown;
   FBtnSeatHUp.OnClick := @ClickSeatHUp;
 
-  MakeFitRow(FColParams, UiText('Saddle offset'), -172,
+  MakeFitRow(FBicycleRows.ScrollArea, UiText('Saddle offset'), -172,
     FBtnSeatODown, FBtnSeatOUp, FLblSeatO);
   FBtnSeatODown.OnClick := @ClickSeatODown;
   FBtnSeatOUp.OnClick := @ClickSeatOUp;
 
-  MakeFitRow(FColParams, UiText('Spacers'), -210,
+  MakeFitRow(FBicycleRows.ScrollArea, UiText('Spacers'), -210,
     FBtnSpacersDown, FBtnSpacersUp, FLblSpacers);
   FBtnSpacersDown.OnClick := @ClickSpacersDown;
   FBtnSpacersUp.OnClick := @ClickSpacersUp;
 
-  MakeFitRow(FColParams, UiText('Stem'), -248,
+  MakeFitRow(FBicycleRows.ScrollArea, UiText('Stem'), -248,
     FBtnStemDown, FBtnStemUp, FLblStem);
   FBtnStemDown.OnClick := @ClickStemDown;
   FBtnStemUp.OnClick := @ClickStemUp;
@@ -1055,6 +1092,7 @@ begin
       FVpResult.Items := FPreviewItems;
       FPreviewItems.Add(FVpResult.Camera);
     end;
+    if FResultBike<>nil then FResultBike.PublishCharacterDefinition;
     FResultBike := nil;
     FLiveRide := False;
     FLiveSettingsDirty := False;
@@ -1072,6 +1110,7 @@ begin
   FResultBike := ViewPlay.RiderBike(FProfileIndex);
   FLiveRide := FResultBike <> nil;
   if not FLiveRide then Exit;
+  FResultBike.EnsureEditableCharacter;
   FPreviewItems.Remove(FVpResult.Camera);
   FVpResult.Items := ViewPlay.MainViewport.Items;
   FVpResult.Items.Add(FVpResult.Camera);
@@ -1220,7 +1259,7 @@ begin
   ScanLibraries;
 
   FSelBike := -1;
-  Want := FRiderSettings.SelectedBikeJson;
+  Want := NormalizeBikeId(FRiderSettings.SelectedBikeJson);
   if Want <> '' then
     for I := 0 to FBikePaths.Count - 1 do
       if SameText(FBikePaths[I], Want) or
@@ -1231,7 +1270,7 @@ begin
       end;
   if (FSelBike < 0) and (FBikePaths.Count > 0) then FSelBike := 0;
   LoadSelectedInsights;
-  Want := FRiderSettings.SelectedBikeSize;
+  Want := NormalizeBikeSize(FRiderSettings.SelectedBikeSize,FModelInfo.Family);
   FSelSize := -1;
   if Want <> '' then
     for I := 0 to FSizeNames.Count - 1 do
@@ -1240,7 +1279,8 @@ begin
         FSelSize := I;
         Break;
       end;
-  if (FSelSize < 0) and (FSizeNames.Count > 0) then FSelSize := 0;
+  if (FSelSize < 0) and (FSizeNames.Count > 0) then
+    FSelSize:=ChooseFamilyBikeSize(FGeoList,FSizeNames,CurrentBody,FModelInfo.Family);
 
   if (Settings.TravelMode<>travelFlight) and Assigned(ViewPlay) and ViewPlay.SessionAlive and ViewMenu.RideUnderneath then
     AttachLiveRide
@@ -1259,6 +1299,7 @@ end;
 
 procedure TBikeFitPage.PageHidden;
 begin
+  if FCustomColor<>nil then FCustomColor.Cancel;
   FPreviewAnimationPaused:=False;
   { Bike BuildYield can dispatch a queued tab switch. Release the scene only
     after the active rebuild returns, never from inside that rebuild. }
@@ -1302,9 +1343,9 @@ procedure TBikeFitPage.ScanLibraries;
 begin
   FBikePaths.Clear;
   FBikeNames.Clear;
-  ScanInsightsCatalog(FBikePaths, FBikeNames);
+  ScanBikeCatalog(FBikePaths, FBikeNames);
   Logger.Info(Format('[BikeFit] library rider=%s bikes=%d dir=%s',
-    [CurrentRiderName, FBikePaths.Count, InsightsCatalogDir]));
+    [CurrentRiderName, FBikePaths.Count, BikeCatalogLocation]));
 end;
 
 function TBikeFitPage.CurrentBikeCaption: string;
@@ -1517,22 +1558,22 @@ begin
   Url := FBikePaths[FSelBike];
   T0 := GetTickCount64;
   try
-    if not ExtractBikeInsights(Url, FModelInfo, FGeoList) then
+    if not LoadBikeModel(Url, FModelInfo, FGeoList) then
     begin
-      Logger.Info('[BikeFit] insights parse fail ' + Url);
+      Logger.Info('[BikeFit] catalogue load fail ' + Url);
       Exit;
     end;
-    CollectInsightSizes(FGeoList, FSizeNames);
+    CollectBikeSizes(FGeoList, FSizeNames);
     if (FSelBike >= 0) and (FSelBike < FBikeNames.Count) then
-      FBikeNames[FSelBike] := InsightsModelCaption(FModelInfo, Url);
-    Logger.Info(Format('[BikeFit] insights %s sizes=%d %d ms',
+      FBikeNames[FSelBike] := BikeModelCaption(FModelInfo, Url);
+    Logger.Info(Format('[BikeFit] bicycle %s sizes=%d %d ms',
       [ExtractFileName(Url), FSizeNames.Count, GetTickCount64 - T0]));
   except
     on E: Exception do
     begin
       FreeAndNil(FGeoList);
       FSizeNames.Clear;
-      Logger.Info('[BikeFit] insights exception ' + E.Message + ' url=' + Url);
+      Logger.Info('[BikeFit] catalogue exception ' + E.Message + ' url=' + Url);
     end;
   end;
 end;
@@ -1550,7 +1591,7 @@ begin
   FSelSize := -1;
   LoadSelectedInsights;
   if FSizeNames.Count > 0 then
-    FSelSize := 0;
+    FSelSize:=ChooseFamilyBikeSize(FGeoList,FSizeNames,CurrentBody,FModelInfo.Family);
   FSelPose := 0;
   FPoseTimer := 0;
   FDirtyResult := True;
@@ -1780,7 +1821,7 @@ begin
   if FLiveRide then
   begin
     if (FSelBike >= 0) and (FSelBike < FBikePaths.Count) then
-      if ApplyInsightsFileToBikeInstance(FResultBike, FBikePaths[FSelBike],
+      if ApplyBikeModel(FResultBike, FBikePaths[FSelBike],
         CurrentSizeName) then
       begin
         ApplyFitToPreview;
@@ -1839,13 +1880,13 @@ begin
   if (FResultBike <> nil) and (FSelBike >= 0) and (FSelBike < FBikePaths.Count) then
   begin
     T0 := GetTickCount64;
-    if ApplyInsightsFileToBikeInstance(FResultBike, FBikePaths[FSelBike],
+    if ApplyBikeModel(FResultBike, FBikePaths[FSelBike],
       CurrentSizeName) then
-      Logger.Info(Format('[BikeFit] apply insights %s size=%s %d ms',
+      Logger.Info(Format('[BikeFit] apply bicycle %s size=%s %d ms',
         [ExtractFileName(FBikePaths[FSelBike]), CurrentSizeName,
          GetTickCount64 - T0]))
     else
-      Logger.Info('[BikeFit] apply insights failed ' + FBikePaths[FSelBike]);
+      Logger.Info('[BikeFit] apply bicycle failed ' + FBikePaths[FSelBike]);
   end;
   if FResultBike <> nil then
   begin
@@ -1880,7 +1921,7 @@ begin
   P := BuiltinRiderPose(Idx);
   P.KneeFlare := FFitKneeFlare;
   P.AnkleFlex := FFitAnkleFlex;
-  FResultBike.ApplyRiderPose(P, Max(0.05, FPoseBlendSec));
+  FResultBike.ApplyCatalogRiderPose(P, Max(0.05, FPoseBlendSec));
 end;
 
 procedure TBikeFitPage.AdvancePoseCycle;
@@ -1986,13 +2027,14 @@ end;
 { ═══════════════════════ color strip (верхний оверлей панели результата) ══ }
 
 const
-  DyeSlotCaption: array[0..9] of string = (
-    'Jersey', 'Bib shorts', 'Socks', 'Shoes', 'Gloves', 'Skin', 'Hair', 'Frame', 'Rims', 'Helmet');
+  DyeSlotCaption: array[0..10] of string = (
+    'Jersey', 'Bib shorts', 'Socks', 'Shoes', 'Gloves', 'Skin', 'Hair', 'Frame', 'Rims', 'Helmet','Accent');
   { 0..6 = TClothSlot, 7 = рама, 8 = ободы, 9 = шлем (индексы 7/8 — как в
     сохранённых настройках, не менять!) }
   DyeIdxFrame  = 7;
   DyeIdxRim    = 8;
   DyeIdxHelmet = 9;
+  DyeIdxAccent = 10;
 
 function DyeSlotTitle(Index,FProfileIndex:Integer):string;
 begin
@@ -2340,6 +2382,8 @@ end;
 
 function TBikeFitPage.KeyboardRoot:TCastleUserInterface;
 begin
+  if(FCustomColor<>nil)and FCustomColor.Exists then Exit(FCustomColor);
+  if(FDyePop<>nil)and FDyePop.Exists then Exit(FDyePop);
   Result:=nil;
   if(FHairOverlay<>nil)and FHairOverlay.Exists then Result:=FHairCard;
 end;
@@ -2429,12 +2473,12 @@ procedure TBikeFitPage.UpdateHeadCamera(Reset:Boolean);
 var M:TMatrix4;HeadCenter,P,D,U,Offset:TVector3;Dist,Yaw:Single;
 begin
   if Reset then FHeadCameraReady:=False;
-  if (FResultBike=nil)or(FResultBike.TripoRider=nil)or not FResultBike.TripoRider.Loaded then Exit;
+  if (FResultBike=nil)or(FResultBike.ReadRider=nil)or not FResultBike.ReadRider.Loaded then Exit;
   Reset:=Reset or not FHeadCameraReady;
-  M:=FResultBike.TripoRider.HeadWorldFrame;
+  M:=FResultBike.ReadRider.HeadWorldFrame;
   Offset:=Vector3(0,0.055,0);Dist:=0.62;
   if FHeadCategory=1 then begin Offset.Y:=-0.060;Dist:=0.90 end;
-  if(FHeadCategory=1)and(FResultBike.TripoRider.HairStyle=rhsLongBraid)then begin Offset.Y:=-0.13;Dist:=1.05 end;
+  if(FHeadCategory=1)and(FResultBike.ReadRider.HairStyle=rhsLongBraid)then begin Offset.Y:=-0.13;Dist:=1.05 end;
   HeadCenter:=M.MultPoint(Offset);
   FNavResult.ModelBox:=Box3D(HeadCenter-Vector3(0.30,0.36,0.30),HeadCenter+Vector3(0.30,0.36,0.30));
   if Reset then begin
@@ -2454,6 +2498,7 @@ var
   I: Integer;
   B: TCastleButton;
   Lbl: TCastleLabel;
+  Grid:TMenuFlow;
 begin
   FDyeStrip := TCastleRectangleControl.Create(FUiOwner);
   FDyeStrip.Color := MenuSurface;
@@ -2463,6 +2508,12 @@ begin
   FDyeStrip.Anchor(vpTop, -94);
   FAppearanceRows.ScrollArea.InsertFront(FDyeStrip);
 
+  FBikeDyeStrip:=TCastleRectangleControl.Create(FUiOwner);
+  FBikeDyeStrip.Name:='BicycleColors';FBikeDyeStrip.Color:=MenuSurface;
+  FBicycleRows.ScrollArea.InsertFront(FBikeDyeStrip);
+  Lbl:=TMenuLabel.Create(FUiOwner);BindUiText(Lbl,'Color');Lbl.Color:=MenuText;
+  Lbl.FontSize:=16;Lbl.Anchor(hpLeft,6);Lbl.Anchor(vpTop,-8);FBikeDyeStrip.InsertFront(Lbl);
+
   Lbl := TMenuLabel.Create(FUiOwner);
   BindUiText(Lbl, 'Color');
   Lbl.Color := MenuText;
@@ -2471,7 +2522,7 @@ begin
   Lbl.Anchor(vpTop, -8);
   FDyeStrip.InsertFront(Lbl);
 
-  for I := 0 to 9 do
+  for I := 0 to High(FDyeBtns) do
   begin
     B := TMenuButton.Create(FUiOwner);
     B.Name:='AppearanceColor'+IntToStr(I);
@@ -2486,22 +2537,44 @@ begin
     B.OnClick := @ClickDyeSlot;
     B.Anchor(hpLeft, 54 + I * 48);
     B.Anchor(vpMiddle, 0);
-    FDyeStrip.InsertFront(B);
+    if(I=DyeIdxFrame)or(I=DyeIdxRim)or(I=DyeIdxAccent)then FBikeDyeStrip.InsertFront(B)
+    else FDyeStrip.InsertFront(B);
     FDyeBtns[I] := B;
   end;
 
+  FPaintPanel:=TCastleRectangleControl.Create(FUiOwner);FPaintPanel.Color:=MenuSurface;
+  FPaintPanel.Name:='BicyclePaintSchemes';FBicycleRows.ScrollArea.InsertFront(FPaintPanel);
+  FPaintTitle:=TMenuLabel.Create(FUiOwner);BindUiText(FPaintTitle,'Two-tone paint');
+  FPaintTitle.Color:=MenuText;FPaintTitle.Anchor(hpLeft,6);FPaintTitle.Anchor(vpTop,-4);
+  FPaintPanel.InsertFront(FPaintTitle);
+  for I:=0 to 2 do begin
+    FPaintButtons[I]:=TMenuButton.Create(FUiOwner);
+    with FPaintButtons[I]do begin
+      Name:='BicyclePaintScheme'+IntToStr(I+1);Caption:='';AutoIcon:=False;AutoSize:=False;
+      Tag:=I;OnClick:=@ClickPaintScheme;FPaintPanel.InsertFront(FPaintButtons[I]);
+    end;
+    FPaintMain[I]:=TCastleRectangleControl.Create(FUiOwner);
+    FPaintMain[I].Anchor(hpLeft,6);FPaintMain[I].Anchor(vpTop,-6);
+    FPaintMain[I].CapturesEvents:=False;FPaintButtons[I].InsertFront(FPaintMain[I]);
+    FPaintAccent[I]:=TCastleRectangleControl.Create(FUiOwner);
+    FPaintAccent[I].Anchor(hpRight,-6);FPaintAccent[I].Anchor(vpTop,-6);
+    FPaintAccent[I].CapturesEvents:=False;FPaintButtons[I].InsertFront(FPaintAccent[I]);
+    FPaintNames[I]:=TMenuLabel.Create(FUiOwner);FPaintNames[I].Color:=MenuText;
+    FPaintNames[I].Anchor(hpMiddle);FPaintNames[I].Anchor(vpBottom,8);
+    FPaintNames[I].CapturesEvents:=False;FPaintButtons[I].InsertFront(FPaintNames[I]);
+  end;
+  FPaintSolid:=TMenuButton.Create(FUiOwner);FPaintSolid.Name:='BicyclePaintSolid';
+  BindUiText(FPaintSolid,'Solid color');FPaintSolid.AutoIcon:=False;
+  FPaintSolid.Tag:=-1;FPaintSolid.OnClick:=@ClickPaintScheme;FPaintPanel.InsertFront(FPaintSolid);
+
   { попап палитры: [0] = «выкл», дальше 12 swatch'ей сеткой 7×2 }
-  FDyePop := TCastleRectangleControl.Create(FUiOwner);
-  FDyePop.Color := MenuSurface;
-  FDyePop.Width := 7 * 44 + 12;
-  FDyePop.Height := 2 * 44 + 44;
-  FDyePop.Anchor(hpMiddle);
-  FDyePop.Anchor(vpTop, -90);
+  FDyePop := TMenuDialog.Create(FUiOwner);
+  FDyePop.PreferredWidth:=354;FDyePop.PreferredHeight:=300;
   FDyePop.Exists := False;
-  FColResult.InsertFront(FDyePop);
-  FDyeTitle:=TMenuLabel.Create(FUiOwner);FDyeTitle.Color:=MenuText;
-  FDyeTitle.FontSize:=18;FDyeTitle.Anchor(hpLeft,8);FDyeTitle.Anchor(vpTop,-6);
-  FDyePop.InsertFront(FDyeTitle);
+  FDyePop.CloseButton.Name:='ColorPresetsClose';FDyePop.CloseButton.OnClick:=@ClickDyeClose;
+  FDyeTitle:=FDyePop.Title;
+  Grid:=TMenuFlow.Create(FUiOwner);Grid.Width:=308;Grid.Spacing:=4;
+  FDyePop.Content.InsertFront(Grid);
   for I := 0 to 12 do
   begin
     B := TMenuButton.Create(FUiOwner);
@@ -2512,14 +2585,67 @@ begin
     B.CustomBackground := True;
     B.Tag := I;
     B.OnClick := @ClickDyeSw;
-    B.Anchor(hpLeft, 6 + (I mod 7) * 44);
-    B.Anchor(vpTop, -36 - (I div 7) * 44);
-    FDyePop.InsertFront(B);
+    B.Anchor(hpLeft, (I mod 7) * 44);
+    B.Anchor(vpTop, -(I div 7) * 44);
+    Grid.InsertFront(B);
     FDyePopSw[I] := B;
   end;
 
+  FDyeCustomButton:=TMenuButton.Create(FUiOwner);FDyeCustomButton.Name:='ColorCustom';
+  BindUiText(FDyeCustomButton,'Custom color');FDyeCustomButton.FontSize:=16;
+  FDyeCustomButton.WidthFraction:=1;FDyeCustomButton.Height:=44;
+  FDyeCustomButton.OnClick:=@ClickCustomColor;FDyePop.Content.InsertFront(FDyeCustomButton);
+  FCustomColor:=TMenuColorDialog.Create(FUiOwner);FCustomColor.OnApply:=@ApplyCustomColor;
+
   { The wardrobe is constructed next. ApplyHairStyle refreshes all colours
     once both groups exist, never while one still belongs to the old layout. }
+end;
+
+function TBikeFitPage.PaintFamily:TBikeFamily;
+begin
+  Result:=bfRoad;
+  if(FSelBike>=0)and(FSelBike<FBikePaths.Count)then BikeFamilyFromId(FBikePaths[FSelBike],Result);
+end;
+
+procedure TBikeFitPage.RefreshPaintSchemes;
+var I:Integer;P:TBikePaintScheme;Selected:Boolean;
+begin
+  if FPaintPanel=nil then Exit;
+  for I:=0 to 2 do begin
+    P:=BikePaintScheme(PaintFamily,I);
+    FPaintMain[I].Color:=Vector4(P.Primary,1);FPaintAccent[I].Color:=Vector4(P.Accent,1);
+    BindUiText(FPaintNames[I],P.Caption);
+    Selected:=FBikeAccentOn and(FBikePaintId=P.Id);
+    SelectMenuButton(FPaintButtons[I],Selected);
+  end;
+  SelectMenuButton(FPaintSolid,not FBikeAccentOn);
+end;
+
+procedure TBikeFitPage.ClickPaintScheme(Sender:TObject);
+begin McpPaintScheme((Sender as TMenuButton).Tag)end;
+
+procedure TBikeFitPage.McpPaintScheme(Index:Integer);
+var P:TBikePaintScheme;Main:TVector3;
+begin
+  if(Index< -1)or(Index>=BikePaintSchemeCount)then raise ERangeError.Create('Invalid paint scheme');
+  if FCustomColor<>nil then FCustomColor.Cancel;
+  CloseDyePopup;
+  if Index<0 then begin FBikeAccentOn:=False;FBikePaintId:='' end
+  else begin
+    P:=BikePaintScheme(PaintFamily,Index);FBikePaintId:=P.Id;
+    FBikePaintPattern:=Index;
+    FBikeFrameC:=P.Primary;FBikeAccentC:=P.Accent;FBikeFrameOn:=True;FBikeAccentOn:=True;
+  end;
+  if FBikeFrameOn then Main:=FBikeFrameC else Main:=FOrigFrameC;
+  if FResultBike<>nil then FResultBike.SetPaintDesignLive(Main,FBikeAccentC,FBikeAccentOn,FBikePaintPattern);
+  UpdateDyeStripVisuals;SaveBikeFitColors;
+end;
+
+procedure TBikeFitPage.ApplyAccentColorLive(const C:TVector3;AOn:Boolean);
+begin
+  FBikePaintId:='';FBikeAccentOn:=AOn;if AOn then FBikeAccentC:=C;
+  if FResultBike<>nil then FResultBike.SetFrameAccentLive(C,AOn);
+  UpdateDyeStripVisuals;SaveBikeFitColors;
 end;
 
 procedure TBikeFitPage.CloseDyePopup;
@@ -2527,6 +2653,9 @@ begin
   FDyePopSlot := -1;
   if FDyePop <> nil then FDyePop.Exists := False;
 end;
+
+procedure TBikeFitPage.ClickDyeClose(Sender:TObject);
+begin CloseDyePopup end;
 
 procedure TBikeFitPage.FillDyePopup(AIdx: Integer);
 
@@ -2607,7 +2736,7 @@ begin
     FDyePopSw[I].CustomColorFocused := C;
     FDyePopSw[I].CustomColorPressed := C;
   end;
-  FDyePop.Exists := True;
+  FDyePop.Show(Container);
 end;
 
 procedure TBikeFitPage.ClickDyeSlot(Sender: TObject);
@@ -2636,13 +2765,41 @@ begin
     C4 := TCastleButton(Sender).CustomColorNormal;
     C := Vector3(C4.X, C4.Y, C4.Z);
   end;
-  if FDyePopSlot <= Ord(High(TClothSlot)) then
-    ApplyClothSlot(TClothSlot(FDyePopSlot), C, Sw <> 0)
-  else if FDyePopSlot = DyeIdxHelmet then
-    ApplyHelmetColorLive(C, Sw <> 0)
-  else
-    ApplyBikeColorLive(FDyePopSlot = DyeIdxFrame, C, Sw <> 0);
+  ApplyDyeColor(FDyePopSlot,C,Sw<>0);
   CloseDyePopup;
+end;
+
+procedure TBikeFitPage.ApplyDyeColor(Slot:Integer;const C:TVector3;AOn:Boolean);
+begin
+  if(Slot<0)or(Slot>High(FDyeBtns))then Exit;
+  if Slot<=Ord(High(TClothSlot))then ApplyClothSlot(TClothSlot(Slot),C,AOn)
+  else if Slot=DyeIdxHelmet then ApplyHelmetColorLive(C,AOn)
+  else if Slot=DyeIdxAccent then ApplyAccentColorLive(C,AOn)
+  else ApplyBikeColorLive(Slot=DyeIdxFrame,C,AOn);
+end;
+
+procedure TBikeFitPage.ClickCustomColor(Sender:TObject);
+var C:TVector3;
+begin
+  if(FDyePopSlot<0)or(FCustomColor=nil)then Exit;
+  FCustomColorSlot:=FDyePopSlot;FCustomColorProfile:=FProfileIndex;
+  if FDyePopSlot<=Ord(High(TClothSlot))then C:=FDyeColor[TClothSlot(FDyePopSlot)]
+  else if FDyePopSlot=DyeIdxHelmet then C:=FHelmetC
+  else if FDyePopSlot=DyeIdxAccent then begin
+    if FBikeAccentOn then C:=FBikeAccentC else if FBikeFrameOn then C:=FBikeFrameC else C:=FOrigFrameC;
+  end
+  else if FDyePopSlot=DyeIdxFrame then begin
+    if FBikeFrameOn then C:=FBikeFrameC else C:=FOrigFrameC;
+  end else begin if FBikeRimOn then C:=FBikeRimC else C:=FOrigRimC end;
+  CloseDyePopup;
+  FCustomColor.Open(Container,C,UiText(DyeSlotTitle(FCustomColorSlot,FProfileIndex)));
+end;
+
+procedure TBikeFitPage.ApplyCustomColor(Sender:TObject);
+begin
+  { A delayed click must never paint another local rider after a tab/profile switch. }
+  if(FCustomColor=nil)or(FCustomColorProfile<>FProfileIndex)or not Exists then Exit;
+  ApplyDyeColor(FCustomColorSlot,FCustomColor.SelectedColor,True);
 end;
 
 procedure TBikeFitPage.UpdateDyeStripVisuals;
@@ -2652,7 +2809,7 @@ var
   C: TVector4;
   On_: Boolean;
 begin
-  for I := 0 to 9 do
+  for I := 0 to High(FDyeBtns) do
   begin
     if FDyeBtns[I] = nil then Continue;
     BindUiText(FDyeBtns[I],DyeSlotTitle(I,FProfileIndex));
@@ -2674,6 +2831,10 @@ begin
       if FBikeRimOn then C := Vector4(FBikeRimC, 1)
                     else C := Vector4(0.16, 0.16, 0.18, 1);
     end
+    else if I=DyeIdxAccent then begin
+      if FBikeAccentOn then C:=Vector4(FBikeAccentC,1)
+      else C:=Vector4(0.16,0.16,0.18,1);
+    end
     else
     begin
       if FHelmetOn then C := Vector4(FHelmetC, 1)
@@ -2691,6 +2852,7 @@ begin
     for I:=0 to High(WardrobeColorSlots)do
       if FDyeBtns[WardrobeColorSlots[I]]<>nil then
         FWardrobePanel.SetColor(I,FDyeBtns[WardrobeColorSlots[I]].CustomColorNormal);
+  RefreshPaintSchemes;
 end;
 
 procedure TBikeFitPage.ApplyClothSlot(Slot: TClothSlot; const C: TVector3;
@@ -2719,6 +2881,7 @@ procedure TBikeFitPage.ApplyBikeColorLive(AFrame: Boolean; const C: TVector3;
 begin
   if AFrame then
   begin
+    FBikePaintId:='';
     FBikeFrameOn := AOn;
     if AOn then FBikeFrameC := C;
     if FResultBike <> nil then
@@ -2762,11 +2925,13 @@ begin
 end;
 
 procedure TBikeFitPage.ReapplyColorsAfterBuild;
+var Main:TVector3;
 begin
   if FResultBike = nil then Exit;
   FOrigFrameC := FResultBike.LastBuildColors.Frame;
   FOrigRimC := FResultBike.LastBuildColors.Rim;
-  if FBikeFrameOn then FResultBike.SetFrameColorLive(FBikeFrameC);
+  Main:=FOrigFrameC;if FBikeFrameOn then Main:=FBikeFrameC;
+  FResultBike.SetPaintDesignLive(Main,FBikeAccentC,FBikeAccentOn,FBikePaintPattern);
   if FBikeRimOn then FResultBike.SetRimColorLive(FBikeRimC);
   ApplyRiderShaderDye;
   ReapplyHelmetColor;
@@ -2795,6 +2960,9 @@ begin
     if FBikeFrameOn then SL.Add(HexOf(FBikeFrameC)) else SL.Add('');
     if FBikeRimOn then SL.Add(HexOf(FBikeRimC)) else SL.Add('');
     if FHelmetOn then SL.Add(HexOf(FHelmetC)) else SL.Add('');
+    if FBikeAccentOn then SL.Add(HexOf(FBikeAccentC))else SL.Add('');
+    SL.Add(FBikePaintId);
+    SL.Add(IntToStr(FBikePaintPattern));
     FRiderSettings.BikeFitColors := SL.DelimitedText;
   finally
     SL.Free;
@@ -2823,6 +2991,7 @@ begin
   for S := Low(TClothSlot) to High(TClothSlot) do FDyeOn[S] := False;
   FBikeFrameOn := False;
   FBikeRimOn := False;
+  FBikeAccentOn:=False;FBikePaintId:='';FBikePaintPattern:=0;FBikeAccentC:=Vector3(1,1,1);
   FHelmetOn := False;
   SL := TStringList.Create;
   try
@@ -2853,6 +3022,10 @@ begin
       FHelmetC := C;
       FHelmetOn := True;
     end;
+    if(SL.Count>10)and VecOf(SL[10],C)then begin FBikeAccentC:=C;FBikeAccentOn:=True end;
+    if SL.Count>11 then FBikePaintId:=SL[11];
+    if SL.Count>12 then FBikePaintPattern:=BikePaintPatternFromSettings(SL[12],FBikePaintId)
+    else FBikePaintPattern:=BikePaintPatternFromSettings('',FBikePaintId);
   finally
     SL.Free;
   end;
@@ -2868,6 +3041,7 @@ begin
     ApplyBikeColorLive(True, C, AOn)
   else if SameText(ASlot, 'rim') then
     ApplyBikeColorLive(False, C, AOn)
+  else if SameText(ASlot,'accent')then ApplyAccentColorLive(C,AOn)
   else if SameText(ASlot, 'helmet') then
     ApplyHelmetColorLive(C, AOn)
   else if ClothSlotOfName(ASlot, Slot) then
@@ -2887,12 +3061,14 @@ end;
 
 procedure TBikeFitPage.ClickSection(Sender:TObject);
 begin
+  if FCustomColor<>nil then FCustomColor.Cancel;
   FSection:=(Sender as TMenuButton).Tag;ClosePopup;CloseDyePopup;CloseHairList(nil);LayoutSections;
 end;
 
 function TBikeFitPage.HandleBack:Boolean;
 begin
   Result:=True;
+  if(FCustomColor<>nil)and FCustomColor.Exists then begin FCustomColor.Cancel;Exit end;
   if(FHairOverlay<>nil)and FHairOverlay.Exists then begin CloseHairList(nil);Exit;end;
   if FValuePopup<>nil then begin CancelValue(nil);Exit;end;
   if(FDyePop<>nil)and FDyePop.Exists then begin CloseDyePopup;Exit;end;
@@ -2901,7 +3077,7 @@ begin
 end;
 
 procedure TBikeFitPage.LayoutSections;
-var S,W,TabW:Single;I:Integer;
+var S,W,TabW,BikeW,CardW:Single;I,J,K:Integer;
   procedure Row(B:TCastleButton;Section,Index:Integer;Top:Single);
   var C:TCastleUserInterface;J:Integer;
   begin
@@ -2910,6 +3086,7 @@ var S,W,TabW:Single;I:Integer;
     { ScrollView draws its scrollbar over the content. Reserve its width so
       the rightmost body buttons remain fully visible and clickable. }
     if Section=1 then C.Border.Right:=10+FBodyRows.EffectiveScrollBarWidth;
+    if Section=0 then C.Border.Right:=10+FBicycleRows.EffectiveScrollBarWidth;
     for J:=0 to C.ControlsCount-1 do
       if C.Controls[J] is TCastleLabel then begin
         TCastleLabel(C.Controls[J]).FontScale:=1;TCastleLabel(C.Controls[J]).FontSize:=14/S;
@@ -2965,17 +3142,39 @@ begin
     FSectionButtons[I].Anchor(hpLeft,8+I*(TabW+8));FSectionButtons[I].Anchor(vpTop,-44/S);
     SelectMenuButton(FSectionButtons[I],FSection=I);
   end;
-  FBikeControls.Exists:=FSection=0;FBikeControls.Anchor(vpTop,-92/S);
+  FBicycleRows.Exists:=(FSection=0)and not FOnFootPreview;
+  FBicycleRows.Border.Top:=92/S;FBicycleRows.Border.Bottom:=106/S;
+  FBicycleRows.ScrollArea.Height:=552/S;
+  BikeW:=W-FBicycleRows.EffectiveScrollBarWidth;
+  FBikeControls.Exists:=FSection=0;FBikeControls.Anchor(vpTop);
   FBikeControls.Height:=78/S;
   FBtnBikePick.Parent.Height:=36/S;
   FBtnBikePick.Height:=32/S;FBtnBikePick.FontScale:=1;FBtnBikePick.FontSize:=14/S;
   FBtnBikePick.Border.Right:=78/S;
   FBtnSizePick.Height:=32/S;FBtnSizePick.Width:=65/S;FBtnSizePick.FontScale:=1;FBtnSizePick.FontSize:=14/S;
-  FBtnAutoFit.Exists:=FSection=0;FBtnAutoFit.Width:=W-24/S;FBtnAutoFit.Height:=34/S;
+  FBtnAutoFit.Exists:=FSection=0;FBtnAutoFit.Width:=BikeW-24/S;FBtnAutoFit.Height:=34/S;
   FBtnAutoFit.FontScale:=1;FBtnAutoFit.FontSize:=15/S;
-  FBtnAutoFit.Anchor(hpMiddle);FBtnAutoFit.Anchor(vpTop,-178/S);
-  Row(FBtnSeatHDown,0,0,224);Row(FBtnSeatODown,0,1,224);
-  Row(FBtnSpacersDown,0,2,224);Row(FBtnStemDown,0,3,224);
+  FBtnAutoFit.Anchor(hpMiddle);FBtnAutoFit.Anchor(vpTop,-86/S);
+  Row(FBtnSeatHDown,0,0,132);Row(FBtnSeatODown,0,1,132);
+  Row(FBtnSpacersDown,0,2,132);Row(FBtnStemDown,0,3,132);
+  FBikeDyeStrip.Width:=BikeW-20;FBikeDyeStrip.Height:=84/S;
+  FBikeDyeStrip.Anchor(hpMiddle);FBikeDyeStrip.Anchor(vpTop,-292/S);
+  FPaintPanel.Width:=BikeW-20;FPaintPanel.Height:=158/S;
+  FPaintPanel.Anchor(hpMiddle);FPaintPanel.Anchor(vpTop,-384/S);
+  FPaintTitle.FontScale:=1;FPaintTitle.FontSize:=15/S;
+  CardW:=(FPaintPanel.Width-24)/3;
+  for I:=0 to 2 do begin
+    FPaintButtons[I].Width:=CardW;FPaintButtons[I].Height:=76/S;
+    FPaintButtons[I].Anchor(hpLeft,6+I*(CardW+6));FPaintButtons[I].Anchor(vpTop,-30/S);
+    FPaintMain[I].Width:=(CardW-12)*0.64;FPaintMain[I].Height:=34/S;
+    FPaintAccent[I].Width:=(CardW-12)*0.36;FPaintAccent[I].Height:=34/S;
+    FPaintNames[I].FontScale:=1;FPaintNames[I].FontSize:=12/S;
+    FPaintNames[I].MaxWidth:=CardW-10;
+  end;
+  FPaintSolid.Width:=FPaintPanel.Width-12;FPaintSolid.Height:=34/S;
+  FPaintSolid.FontScale:=1;FPaintSolid.FontSize:=14/S;
+  FPaintSolid.Anchor(hpMiddle);FPaintSolid.Anchor(vpTop,-114/S);
+  RefreshPaintSchemes;
   FBodyRows.Exists:=FSection=1;
   FBodyRows.Name:='RiderBodyRows';
   FNameCaption.Exists:=FSection=1;FNameCaption.Anchor(hpLeft,10/S);FNameCaption.Anchor(vpTop,-94/S);
@@ -3023,7 +3222,7 @@ begin
   FLblEffort.FontScale:=1;FLblEffort.FontSize:=16/S;
   FAppearanceRows.Exists:=FSection=2;
   FAppearanceRows.Border.Top:=92/S;FAppearanceRows.Border.Bottom:=106/S;
-  FAppearanceRows.ScrollArea.Height:=844/S;
+  FAppearanceRows.ScrollArea.Height:=800/S;
   FWardrobePanel.WidthFraction:=0;FWardrobePanel.Width:=W-20;
   FWardrobePanel.Anchor(hpMiddle);FWardrobePanel.Anchor(vpTop,-116/S);FWardrobePanel.Resize;
   FHairBox.Width:=W-20;FHairBox.Height:=104/S;
@@ -3034,7 +3233,7 @@ begin
   FHairPreview.Width:=72/S;FHairPreview.Height:=54/S;FHairPreview.Anchor(hpLeft,8/S);
   FHairSelect.Caption:=MenuSummary(UiText('Head editor'),FHairSelect.Font,
     (FHairSelect.Width-122/S)*UIScale,2);
-  FDyeStrip.Width:=W-20;FDyeStrip.Height:=266/S;
+  FDyeStrip.Width:=W-20;FDyeStrip.Height:=222/S;
   for I:=0 to 3 do begin
     FGarmentButtons[I].Width:=(W-28)/2;FGarmentButtons[I].Height:=38/S;
     FGarmentButtons[I].FontScale:=1;FGarmentButtons[I].FontSize:=13/S;
@@ -3042,11 +3241,19 @@ begin
     FGarmentButtons[I].Anchor(vpTop,-(468+(I div 2)*44)/S);
   end;
   FDyeStrip.Anchor(vpTop,-570/S);
+  J:=0;
   for I:=0 to High(FDyeBtns)do begin
     FDyeBtns[I].Width:=(W-40)/2;FDyeBtns[I].Height:=40/S;
     FDyeBtns[I].FontScale:=1;FDyeBtns[I].FontSize:=14/S;
-    FDyeBtns[I].Anchor(hpLeft,6+(I mod 2)*(W-28)/2);
-    FDyeBtns[I].Anchor(vpTop,-(34+(I div 2)*44)/S);
+    if(I=DyeIdxFrame)or(I=DyeIdxRim)or(I=DyeIdxAccent)then begin
+      case I of DyeIdxFrame:K:=0;DyeIdxAccent:K:=1;else K:=2 end;
+      FDyeBtns[I].Width:=(BikeW-44)/3;
+      FDyeBtns[I].Anchor(hpLeft,6+K*(BikeW-26)/3);
+      FDyeBtns[I].Anchor(vpTop,-34/S);
+    end else begin
+      FDyeBtns[I].Anchor(hpLeft,6+(J mod 2)*(W-28)/2);
+      FDyeBtns[I].Anchor(vpTop,-(34+(J div 2)*44)/S);Inc(J);
+    end;
   end;
   if FOnFootPreview then begin
     FSectionButtons[0].Exists:=False;
@@ -3056,9 +3263,9 @@ begin
     FFitOverlay.Exists:=False;
     FBtnKneeDown.Parent.Exists:=False;FBtnAnkleDown.Parent.Exists:=False;
     FBodyRows.ScrollArea.Height:=464/S;
-    FDyeBtns[7].Exists:=False;FDyeBtns[8].Exists:=False;
+    FDyeBtns[7].Exists:=False;FDyeBtns[8].Exists:=False;FDyeBtns[10].Exists:=False;
   end else begin
-    FSectionButtons[0].Exists:=True;FDyeBtns[7].Exists:=True;FDyeBtns[8].Exists:=True;
+    FSectionButtons[0].Exists:=True;FDyeBtns[7].Exists:=True;FDyeBtns[8].Exists:=True;FDyeBtns[10].Exists:=True;
   end;
   LayoutHairList;
 end;
@@ -3163,7 +3370,7 @@ begin
     if AParams.Find('pose_index')<>nil then begin
       PoseIndex:=AParams.Get('pose_index',0);
       if (PoseIndex<0)or(PoseIndex>=BuiltinRiderPoseCount)then raise Exception.Create('Invalid rider pose');
-      FResultBike.ApplyRiderPose(BuiltinRiderPose(PoseIndex),0);
+      FResultBike.ApplyCatalogRiderPose(BuiltinRiderPose(PoseIndex),0);
       for I:=0 to FPoseNames.Count-1 do
         if PtrInt(FPoseNames.Objects[I])=PoseIndex then begin FSelPose:=I;Break end;
     end;
@@ -3314,6 +3521,7 @@ begin
   Result.WeightKg:=FFitWeightKg;Result.Composition:=FFitComposition;
   Result.ArmLengthCm:=FFitArmCm;Result.HeadShape:=FFitHead;
   Result.PelvisWidth:=FFitDimensions[0];Result.ShoulderWidth:=FFitDimensions[1];
+  Result.ShoulderSlope:=FFitShoulderSlope;
   Result.WaistSize:=FFitDimensions[2];Result.ThighSize:=FFitDimensions[3];Result.CalfSize:=FFitDimensions[4];
   Result:=NormalizeRiderBody(Result);
 end;
@@ -3326,6 +3534,7 @@ begin
   FFitWeightKg:=P.WeightKg;FFitComposition:=P.Composition;
   FFitArmCm:=P.ArmLengthCm;FFitHead:=P.HeadShape;
   FFitDimensions[0]:=P.PelvisWidth;FFitDimensions[1]:=P.ShoulderWidth;
+  FFitShoulderSlope:=P.ShoulderSlope;
   FFitDimensions[2]:=P.WaistSize;FFitDimensions[3]:=P.ThighSize;FFitDimensions[4]:=P.CalfSize;
 end;
 
@@ -3605,8 +3814,20 @@ begin
 end;
 
 procedure TBikeFitPage.McpFillStatus(AResult: TJSONObject);
-var FaceState, HairState: TJSONObject;
+var FaceState, HairState,PaintState:TJSONObject;Schemes:TJSONArray;I:Integer;P:TBikePaintScheme;C:TBikeColors;
 begin
+  PaintState:=TJSONObject.Create;AResult.Add('paint',PaintState);
+  PaintState.Add('scheme',FBikePaintId);PaintState.Add('two_tone',FBikeAccentOn);
+  PaintState.Add('pattern',FBikePaintPattern);
+  Schemes:=TJSONArray.Create;PaintState.Add('choices',Schemes);
+  for I:=0 to 2 do begin P:=BikePaintScheme(PaintFamily,I);Schemes.Add(P.Id)end;
+  if FResultBike<>nil then begin
+    C:=FResultBike.LastBuildColors;
+    PaintState.Add('primary',TJSONArray.Create([C.Frame.X,C.Frame.Y,C.Frame.Z]));
+    PaintState.Add('accent',TJSONArray.Create([C.FrameAccent.X,C.FrameAccent.Y,C.FrameAccent.Z]));
+    PaintState.Add('applied_two_tone',C.FrameAccentOn);
+    PaintState.Add('applied_pattern',C.FramePaintPattern);
+  end;
   if FResultBike<>nil then WardrobeState(FResultBike.TripoRider,AResult, FProfileIndex)
   else WardrobeState(nil,AResult, FProfileIndex);
   AResult.Add('auto_fit_pending',FAutoFitPending);

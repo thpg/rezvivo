@@ -7,7 +7,7 @@ unit Osm3dFlatMap;
   prerequisite. All coordinates remain tile-local doubles. }
 interface
 uses Classes, SysUtils, SyncObjs, CastleImages, Osm3dCacheHTTPFetcher,
-  Osm3dGeoMath, Osm3dVectorMap;
+  Osm3dGeoMath, Osm3dVectorMap, Osm3dFlatMapLoading;
 type
   TFlatMapWorkerStats=record
     Limit,Active,Peak,Sources,LoadingSources,PinnedSources,OsmRequests,OsmRequestsPeak:Integer;
@@ -16,6 +16,7 @@ type
   TFlatMapTask=class(TThread)
   private
     FHttp:THTTPFetcherWithCache;FLock:TCriticalSection;
+    FLoadObserver:TFlatMapLoadObserver;
     FImage:TCastleImage;FDone,FDetail,FRequestedDetail,FCachedOnly,FCancelled,FImagePartial,FFinalTaken:Boolean;FZ,FX,FY:Integer;
     FOverviewFallback,FBackgroundOnly:Boolean;
     FOverviewZoom:Integer;
@@ -23,7 +24,8 @@ type
   protected
     procedure Execute;override;
   public
-    constructor Create(Z,X,Y:Integer;const CacheRoot:string;Detail:Boolean=False;CachedOnly:Boolean=False;OverviewFallback:Boolean=False;BackgroundOnly:Boolean=False);
+    constructor Create(Z,X,Y:Integer;const CacheRoot:string;Detail:Boolean=False;CachedOnly:Boolean=False;
+      OverviewFallback:Boolean=False;BackgroundOnly:Boolean=False;LoadLog:TFlatMapLoadLog=nil);
     destructor Destroy;override;
     procedure Cancel;
     function Done:Boolean;
@@ -40,11 +42,12 @@ type
   TFlatMapVectorTask=class(TThread)
   private
     FHttp:THTTPFetcherWithCache; FLock:TCriticalSection;
+    FLoadObserver:TFlatMapLoadObserver;
     FData:TMapVectorData; FTile:TTileXY; FDone:Boolean; FMaxZoom:Integer;
   protected
     procedure Execute;override;
   public
-    constructor Create(const Tile:TTileXY;const CacheRoot:string;MaxZoom:Integer=18);
+    constructor Create(const Tile:TTileXY;const CacheRoot:string;MaxZoom:Integer=18;LoadLog:TFlatMapLoadLog=nil);
     destructor Destroy;override;
     procedure Cancel;
     function Done:Boolean;
@@ -73,7 +76,8 @@ implementation
 uses Math, Types, Generics.Collections, FPImage, FPReadPNG, FPWritePNG,
   Osm3dCache, Osm3dOsmData, Osm3dOsmOverpass,
   Osm3dOsmDirectory, Osm3dGeomUtils, Osm3dHeightmap, Osm3dCoastline,
-  Osm3dOsmTagUtils, CastleVectors, fpjson, jsonparser, Osm3dMapOverview, Osm3dMapWorld, Osm3dMapSeed
+  Osm3dOsmTagUtils, CastleVectors, fpjson, jsonparser, Osm3dMapOverview, Osm3dMapWorld, Osm3dMapSeed,
+  Osm3dOverviewCache
   {$ifdef MSWINDOWS}, Windows{$endif};
 const SIDE=512;
 type
@@ -156,7 +160,8 @@ begin SourceLock.Enter;try Dec(ActiveBuilds);finally SourceLock.Leave;end;end;
 
 function World(Http:THTTPFetcherWithCache;Z,X,Y:Integer;Cancel:TThread;LandOnly:Boolean=False;Quality:PInteger=nil):TCastleImage;forward;
 
-constructor TFlatMapTask.Create(Z,X,Y:Integer;const CacheRoot:string;Detail,CachedOnly,OverviewFallback,BackgroundOnly:Boolean);
+constructor TFlatMapTask.Create(Z,X,Y:Integer;const CacheRoot:string;Detail,CachedOnly,OverviewFallback,BackgroundOnly:Boolean;
+  LoadLog:TFlatMapLoadLog);
 begin
   inherited Create(True);FreeOnTerminate:=False;FZ:=Z;FX:=X;FY:=Y;FRequestedDetail:=Detail;FCachedOnly:=CachedOnly;
   FOverviewFallback:=OverviewFallback;
@@ -164,9 +169,10 @@ begin
   FOverviewZoom:=Math.Min(Z,FLAT_MAP_WORLD_ZOOM);
   FLock:=SyncObjs.TCriticalSection.Create;FHttp:=THTTPFetcherWithCache.Create(TFileSystemCache.Create(CacheRoot),True);
   FHttp.TimeoutMs:=5000;FHttp.MaxRetries:=1;
+  if LoadLog<>nil then FLoadObserver:=TFlatMapLoadObserver.Create(LoadLog,TTileXY.Make(X,Y,Z),FHttp);
 end;
 destructor TFlatMapTask.Destroy;
-begin Cancel;WaitFor;FImage.Free;FHttp.Free;FLock.Free;inherited;end;
+begin Cancel;WaitFor;FImage.Free;FHttp.Free;FLoadObserver.Free;FLock.Free;inherited;end;
 procedure TFlatMapTask.Cancel;
 begin if FCancelled then Exit;FCancelled:=True;Terminate;FHttp.AbortAllRequests;end;
 function TFlatMapTask.Done:Boolean;
@@ -485,10 +491,16 @@ begin
 end;
 
 function LoadSource(Http:THTTPFetcherWithCache;const Tile:TTileXY;Cancel:TThread;CoastOnly:Boolean):TOSMDataset;
-var Q,Err:string;B:TBytes;
-    Elapsed:Int64;OK:Boolean;Box:TLatLonBox;
+var Q,Err:string;B:TBytes;Cached:TFetchResult;
+    Elapsed:Int64;OK:Boolean;Box:TLatLonBox;Backup:TOsmTileBackup;
 begin
   Result:=nil;if FlatMapCancelled(Http,Cancel)then Exit;
+  if not CoastOnly then begin
+    Result := LoadPackedOverview(Http, Tile);
+    if Result <> nil then Exit;
+    Result := LoadSpatialOsmRegion(Http, [Tile], 'flat-map');
+    if Result <> nil then Exit;
+  end;
   if CoastOnly then begin
     Box:=TTileMath.TileToLatLonBox(Tile).ExpandMeters(1000);
     Q:=Format('[bbox:%.7f,%.7f,%.7f,%.7f][out:json][timeout:25];way["natural"="coastline"];(._;>;);out body;',
@@ -499,9 +511,17 @@ begin
   { Identical full-scene query, tile and timeout to 3D. Rendering selects
     features locally; the shared raw cache keeps buildings, trees and POIs. }
   end;
-  OK:=Http.Cache.Get(OverpassCacheKey(Q),B);
+  Cached:=Http.GetCachedByKey('overpass-cache://cache',OverpassCacheKey(Q));
+  OK:=Cached.Success;B:=Cached.Data;
   if OK and not ValidOsm(B)then begin Http.Cache.Delete(OverpassCacheKey(Q));OK:=False;end;
-  if not OK then OK:=OverpassFetchOnEndpoint(Http,'auto',Q,B,Elapsed,Err);
+  if not OK then begin
+    Backup.Tile:=Tile; Backup.UseCase:='flat-map'; Backup.CoastOnly:=CoastOnly; Backup.Data:=nil;
+    OK:=OverpassFetchOnEndpoint(Http,'auto',Q,B,Elapsed,Err,0,@Backup);
+    if Backup.Data<>nil then begin
+      if FlatMapCancelled(Http,Cancel) then Backup.Data.Free else Result:=Backup.Data;
+      Exit;
+    end;
+  end;
   if not OK or FlatMapCancelled(Http,Cancel)then Exit;
   Result:=TOSMDataset.Create;
   try TOSMJsonReader.ParseBytes(B,Result);
@@ -586,16 +606,17 @@ begin
   finally Retired.Free;Pins.Free;end;
 end;
 
-constructor TFlatMapVectorTask.Create(const Tile:TTileXY;const CacheRoot:string;MaxZoom:Integer);
+constructor TFlatMapVectorTask.Create(const Tile:TTileXY;const CacheRoot:string;MaxZoom:Integer;LoadLog:TFlatMapLoadLog);
 begin
   inherited Create(True);FreeOnTerminate:=False;FTile:=Tile;
   FMaxZoom:=MaxZoom;
   FLock:=SyncObjs.TCriticalSection.Create;
   FHttp:=THTTPFetcherWithCache.Create(TFileSystemCache.Create(CacheRoot),True);
   FHttp.TimeoutMs:=5000;FHttp.MaxRetries:=1;
+  if LoadLog<>nil then FLoadObserver:=TFlatMapLoadObserver.Create(LoadLog,Tile,FHttp);
 end;
 destructor TFlatMapVectorTask.Destroy;
-begin Cancel;WaitFor;FData.Free;FHttp.Free;FLock.Free;inherited;end;
+begin Cancel;WaitFor;FData.Free;FHttp.Free;FLoadObserver.Free;FLock.Free;inherited;end;
 procedure TFlatMapVectorTask.Cancel;
 begin if Terminated then Exit;Terminate;FHttp.AbortAllRequests;end;
 function TFlatMapVectorTask.Done:Boolean;
@@ -1008,11 +1029,11 @@ end;
 
 function FlatMapTileInfo(Http:THTTPFetcherWithCache;Z,X,Y:Integer;
   Detailed,CachedOnly:Boolean;out ActualDetail:Boolean;Cancel:TThread):TCastleImage;
-var Key:string;Raster:TRaster;D:TOSMDataset;I,J,K,P,SZ,DX,DY:Integer;T:TTileXY;
+var Key:string;Raster:TRaster;D,BatchData:TOSMDataset;I,J,K,P,SZ,DX,DY:Integer;T:TTileXY;
     TF:TTerrariumFetcher;HM:THeightmap;Box:TLatLonBox;Posi:TLatLon;
     Mpp,HX,HY,Shade:Double;C:LongWord;AllOK,HasDEM,NearCoast:Boolean;Base:TCastleImage;W:TOSMWay;
     SourcesHere:array of TOSMDataset;Row:array of Single;CV:TVector4;HPX,HPY:Single;
-    Pins:Classes.TList;
+    Pins:Classes.TList; SourceTiles:TTileXYArray;
 begin
   ActualDetail:=False;Result:=nil;if(Z<0)or(Z>19)or(X<0)or(Y<0)or(X>=1 shl Z)or(Y>=1 shl Z)or FlatMapCancelled(Http,Cancel)then Exit;
   Key:=FLAT_MAP_VERSION+':'+IntToStr(Z)+'/'+IntToStr(X)+'/'+IntToStr(Y);
@@ -1026,7 +1047,7 @@ begin
   { One bounded CPU budget shared by all globe widgets. Fetching, rasterising,
     DEM shading and PNG encoding run without holding the source-cache lock. }
   if not BeginBuild(Http,Cancel)then Exit;
-  Raster:=nil;HM:=nil;TF:=nil;Base:=nil;Pins:=nil;
+  Raster:=nil;HM:=nil;TF:=nil;Base:=nil;Pins:=nil;BatchData:=nil;
   try
     Pins:=Classes.TList.Create;
     if FlatMapCancelled(Http,Cancel)then Exit;
@@ -1039,10 +1060,23 @@ begin
       Exit;
     end;
     Raster:=TRaster.Create(Z,X,Y);AllOK:=True;SZ:=Math.Max(14,Z);P:=1 shl(SZ-Z);
-    SetLength(SourcesHere,P*P);K:=0;
+    SetLength(SourceTiles,P*P);K:=0;
     for J:=0 to P-1 do for I:=0 to P-1 do begin
-      T:=TTileXY.Make((X*P+I)shr(SZ-14),(Y*P+J)shr(SZ-14),14);
-      D:=Source(Http,T,Cancel,Pins);SourcesHere[K]:=D;Inc(K);if D=nil then AllOK:=False;
+      SourceTiles[K]:=TTileXY.Make((X*P+I)shr(SZ-14),(Y*P+J)shr(SZ-14),14);
+      Inc(K);
+    end;
+    if Length(SourceTiles)>1 then
+      BatchData:=LoadSpatialOsmRegion(Http,SourceTiles,'flat-map');
+    if BatchData<>nil then begin
+      SetLength(SourcesHere,1);
+      SourcesHere[0]:=BatchData;
+    end else begin
+      SetLength(SourcesHere,Length(SourceTiles));
+      for K:=0 to High(SourceTiles) do begin
+        D:=Source(Http,SourceTiles[K],Cancel,Pins);
+        SourcesHere[K]:=D;
+        if D=nil then AllOK:=False;
+      end;
     end;
     if FlatMapCancelled(Http,Cancel)then Exit;
     if not AllOK then Exit;
@@ -1107,7 +1141,7 @@ begin
       except end;
     end;
   finally
-    try Base.Free;HM.Free;TF.Free;Raster.Free;ReleaseSources(Pins);
+    try Base.Free;HM.Free;TF.Free;Raster.Free;BatchData.Free;ReleaseSources(Pins);
     finally EndBuild;end;
   end;
 end;

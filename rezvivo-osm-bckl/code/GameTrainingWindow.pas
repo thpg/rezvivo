@@ -8,6 +8,7 @@ type
   TTrainingWindow = class
   private
     FActive, FOnTop: Boolean;
+    FRestoreFullScreen: Boolean;
     FWindow: TCastleWindow;
     FMinWidth, FMinHeight: Integer;
     FFullScreenKey: TKey;
@@ -26,7 +27,7 @@ type
 function TrainingFocusScale(const UIScale: Single): Single;
 
 implementation
-uses Math {$ifdef MSWINDOWS},MultiMon{$endif};
+uses Math, GameWindowMode {$ifdef MSWINDOWS},MultiMon{$endif};
 var PixelScale: Single = 1;
 
 function TrainingFocusScale(const UIScale: Single): Single;
@@ -34,41 +35,36 @@ begin Result := Max(0.01, UIScale / PixelScale); end;
 
 {$ifdef MSWINDOWS}
 type
-  TWindowLookup = record Target: TCastleWindow; Handle: HWND; end;
-  PWindowLookup = ^TWindowLookup;
   TGetWindowDpi = function(W: HWND): UINT; stdcall;
-
-function FindEngineWindow(W: HWND; Param: LPARAM): BOOL; stdcall;
-begin
-  Result := True;
-  { CGE stores Self here; enumeration is confined to the current UI thread. }
-  if GetWindowLongPtr(W, GWLP_USERDATA) = PtrInt(PWindowLookup(Param)^.Target) then
-  begin PWindowLookup(Param)^.Handle := W; Result := False; end;
-end;
 {$endif}
 
 procedure TTrainingWindow.SetActive(const Value: Boolean);
 {$ifdef MSWINDOWS}
-var Lookup: TWindowLookup; Monitor: TMonitorInfo; R: TRect;
+var Monitor: TMonitorInfo; R: TRect;
     GetDpi: TGetWindowDpi; Width, Height, Margin: Integer;
+    WasVisible: Boolean;
 {$endif}
 begin
   if Value = FActive then Exit;
   if not Value then begin Restore; Exit; end;
   {$ifdef MSWINDOWS}
-  Lookup.Target := Application.MainWindow; Lookup.Handle := 0;
-  if (Lookup.Target = nil) or Lookup.Target.Closed then Exit;
-  EnumThreadWindows(GetCurrentThreadId, @FindEngineWindow, LPARAM(@Lookup));
-  if Lookup.Handle = 0 then Exit;
-  FHandle := Lookup.Handle; FWindow := Lookup.Target;
+  FWindow := Application.MainWindow;
+  FHandle := GameNativeWindowHandle(FWindow);
+  if FHandle = 0 then Exit;
+  Monitor.cbSize := SizeOf(Monitor);
+  if not GetMonitorInfo(MonitorFromWindow(FHandle, MONITOR_DEFAULTTONEAREST), @Monitor) then Exit;
+  FRestoreFullScreen := GameFullScreenActive;
+  SetGameFullScreen(False);
   FillChar(FPlacement, SizeOf(FPlacement), 0); FPlacement.length := SizeOf(FPlacement);
-  if not GetWindowPlacement(FHandle, @FPlacement) then Exit;
+  if not GetWindowPlacement(FHandle, @FPlacement) then begin
+    SetGameFullScreen(FRestoreFullScreen);Exit;
+  end;
+  WasVisible := IsWindowVisible(FHandle);
+  if not WasVisible then FPlacement.showCmd := SW_HIDE;
   FStyle := GetWindowLongPtr(FHandle, GWL_STYLE);
   FExStyle := GetWindowLongPtr(FHandle, GWL_EXSTYLE);
   FMinWidth := FWindow.MinWidth; FMinHeight := FWindow.MinHeight;
   FFullScreenKey := FWindow.SwapFullScreen_Key;
-  Monitor.cbSize := SizeOf(Monitor);
-  if not GetMonitorInfo(MonitorFromWindow(FHandle, MONITOR_DEFAULTTONEAREST), @Monitor) then Exit;
   PixelScale := 1;
   Pointer(GetDpi) := GetProcAddress(GetModuleHandle('user32.dll'), 'GetDpiForWindow');
   if Assigned(GetDpi) then PixelScale := Max(1, GetDpi(FHandle) / 96);
@@ -77,7 +73,7 @@ begin
   FActive := True;
   FWindow.MinWidth := Round(360*PixelScale); FWindow.MinHeight := Round(660*PixelScale);
   FWindow.SwapFullScreen_Key := keyNone;
-  if IsZoomed(FHandle) or IsIconic(FHandle) then ShowWindow(FHandle, SW_RESTORE);
+  if WasVisible and (IsZoomed(FHandle) or IsIconic(FHandle)) then ShowWindow(FHandle, SW_RESTORE);
   SetWindowLongPtr(FHandle, GWL_STYLE,
     (FStyle and not (WS_POPUP or WS_MAXIMIZE or WS_MINIMIZE)) or WS_OVERLAPPEDWINDOW);
   R.Left:=0; R.Top:=0; R.Right:=Round(360*PixelScale); R.Bottom:=Round(660*PixelScale);
@@ -106,6 +102,8 @@ begin
   if not FActive then Exit;
   FActive:=False; PixelScale:=1;
   {$ifdef MSWINDOWS}
+  { Alt+Enter may have temporarily expanded the compact training window. }
+  SetGameFullScreen(False);
   FWindow.MinWidth:=FMinWidth; FWindow.MinHeight:=FMinHeight;
   FWindow.SwapFullScreen_Key:=FFullScreenKey;
   if IsWindow(FHandle) then begin
@@ -117,6 +115,7 @@ begin
       SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE or SWP_FRAMECHANGED);
   end;
   FHandle:=0; FWindow:=nil;
+  SetGameFullScreen(FRestoreFullScreen);
   {$endif}
 end;
 

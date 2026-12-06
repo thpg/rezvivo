@@ -21,7 +21,7 @@ unit Osm3dGeomPlates;
 
 interface
 
-uses Osm3dStaticGeometry,
+uses CastleEffectSharing, Osm3dStaticGeometry,
   Classes,
   SysUtils,
   Math,
@@ -2531,6 +2531,7 @@ begin
       Format('u_plt_poi%d', [PoiI]), PLATE_POI_COLORS[PoiI]));
   Effect.AddCustomField(TSFFloat.Create(Effect, True, 'u_plt_lodmax', PLATE_LOD_MAX_M));
 
+  ShareEffectProgram(Effect);
   App.SetEffects([Effect]);
 
   Result := TShapeNode.Create;

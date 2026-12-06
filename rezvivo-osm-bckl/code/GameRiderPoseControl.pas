@@ -118,6 +118,8 @@ type
     property SharpTurnAccel: Single read FSharpTurnAccel  write FSharpTurnAccel;
   end;
 
+{ Visual-only. Sensor/HUD/workout/recording data never passes through here. }
+procedure ApplyObstacleWaiting(var S:TRiderSituation;Waiting:Boolean);
 procedure SetRiderLookTarget(var S: TRiderSituation;
   const Position, ForwardDir, Target: TVector3);
 
@@ -125,6 +127,11 @@ implementation
 
 uses
   Math, RiderPoseCatalog;
+
+procedure ApplyObstacleWaiting(var S:TRiderSituation;Waiting:Boolean);
+begin
+  if Waiting then begin S.CadenceRpm:=0;S.PowerW:=0;S.CompanySupport:=False end;
+end;
 
 procedure SetRiderLookTarget(var S: TRiderSituation;
   const Position, ForwardDir, Target: TVector3);
@@ -336,7 +343,7 @@ procedure TRiderPoseManager.ApplyIndex(Idx: Integer; Duration: Single);
 begin
   if (Idx < 0) or (Idx >= FPoses.Count) then Exit;
   if Duration < 0 then Duration := FTransitionSec;
-  FBike.ApplyRiderPose(FPoses[Idx], Duration);
+  FBike.ApplyCatalogRiderPose(FPoses[Idx], Duration);
   FCurIdx     := Idx;
   FDwellTimer := 0;
   if FPoses[Idx].Grounded then FWaitingTimer:=9+NextRandom*11;
@@ -503,7 +510,7 @@ begin
   end;
   i := FPoses.IndexByName(AName);
   if i < 0 then Exit;
-  FBike.ApplyRiderPose(FPoses[i], FTransitionSec);   { event override — plays even though Special }
+  FBike.ApplyCatalogRiderPose(FPoses[i], FTransitionSec);   { event override — plays even though Special }
   FSpecialActive := True;
   FSpecialTimer  := HoldSec;    { <= 0 -> hold until ClearSpecial }
   FCurIdx := i;                 { retain support metadata during the event }

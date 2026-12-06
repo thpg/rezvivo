@@ -3,7 +3,7 @@ unit Osm3dRenderGrass;
 {$mode objfpc}{$H+}{$Q-}{$R-}
 interface
 uses {$IFDEF MSWINDOWS}Windows,{$ENDIF}Classes,SysUtils,Math,SyncObjs,CastleVectors,CastleBoxes,CastleFrustum,
-  CastleTransform,CastleRenderContext,{$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif},Osm3dGeomMesh,GrassModel,GrassRenderer,Osm3dRiderShadow,Osm3dMotionPrefetch;
+  CastleTransform,CastleRenderContext,{$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif},Osm3dGeomMesh,GrassModel,GrassRenderer,Osm3dRiderShadow,Osm3dMotionPrefetch,Osm3dCameraPrefetch;
 type
   TGrassTriangle=packed record
     A,B,C:TVector3;Material:Integer;
@@ -54,6 +54,13 @@ type
     FDrawRunCount:Integer;
     FRenderView:TMatrix4;
     FRenderCameraId:PtrUInt;
+    FLastDrainFrame:Int64;
+    FFuture:TCameraPrefetchRequest;
+    FHaveFuture:Boolean;
+    FFutureWanted,FFutureReady:Integer;
+    FLiveCenter:TVector3;
+    function PrepareFutureView(const Request:TCameraPrefetchRequest;out FollowReady:Boolean):Boolean;
+    procedure EnsureRenderer;
     procedure RenderAfterOpaque(const Transformation:TTransformation;
       const PassParams:TRenderOnePassParams);
     procedure ContextClose(Sender:TObject);
@@ -67,6 +74,7 @@ type
     constructor Create(AOwner:TComponent);override;
     destructor Destroy;override;
     procedure LocalRender(const Params:TRenderParams);override;
+    procedure PreparePrograms;
     function LocalBoundingBox:TBox3D;override;
     procedure AddTile(Grass:TMesh;const TriMat:array of Integer;ACenterX,ACenterZ:Single);
     procedure EnqueueTile(Grass:TMesh;const TriMat:array of Integer;ACenterX,ACenterZ:Single);
@@ -113,16 +121,9 @@ type
     Step:Single;
     Offsets,TriangleIds,LargeIds:TGrassTriangleIds;
   end;
-  TGrassSource=class
-    References:LongInt;
-    Id:Int64;
-    CenterX,CenterZ,LastX,LastZ:Single;
-    Pending,Valid:Boolean;
-    Box:TBox3D;
-    Triangles:TGrassTriangles;
-    { Built once by the single worker and immutable afterwards. The source's
-      job reference also owns this index when a tile is removed by the UI. }
-    Spatial:TGrassSpatialIndex;
+  TGrassRegion=class
+    LastX,LastZ:Single;
+    Valid:Boolean;
     Buffer:GLuint;
     RootBuffer,HeadBuffer,PatchTexture:GLuint;
     RootBytes:Int64;
@@ -137,10 +138,24 @@ type
     IndexBytes:Int64;
     BufferCapacity:NativeInt;
     Cells:TGrassCells;
-    constructor Create;
-    procedure Release;
+    procedure CopyFrom(Other:TGrassRegion);
+    procedure Swap(Other:TGrassRegion);
     procedure FreeAcceptedGPU;
     procedure FreeGPU;
+  end;
+  TGrassSource=class(TGrassRegion)
+    References:LongInt;
+    Id:Int64;
+    CenterX,CenterZ:Single;
+    Pending,FuturePending,FollowPending:Boolean;
+    Future,Follow:TGrassRegion;
+    Box:TBox3D;
+    Triangles:TGrassTriangles;
+    { The worker and both regions share one immutable source/index. }
+    Spatial:TGrassSpatialIndex;
+    constructor Create;
+    destructor Destroy;override;
+    procedure Release;
   end;
   TGrassJob=class
     Source:TGrassSource;
@@ -149,6 +164,7 @@ type
     RootRadius:Single;
     Profiles:TGrassProfiles;
     Generation:LongInt;
+    Future,Follow:Boolean;
     destructor Destroy;override;
   end;
   TGrassResult=class
@@ -156,6 +172,7 @@ type
     CameraX,CameraZ:Single;
     Radius:Integer;
     Generation:LongInt;
+    Future,Follow:Boolean;
     VisitedTriangles:Integer;
     IndexBytes:Int64;
     Patches,RootPatches:TGrassPatches;
@@ -296,21 +313,39 @@ begin Lo.X:=Min(Lo.X,P.X);Lo.Y:=Min(Lo.Y,P.Y);Lo.Z:=Min(Lo.Z,P.Z);Hi.X:=Max(Hi.X
 function DistanceSq(const B:TBox3D;const P:TVector3):Single;
 begin Result:=Sqr(Max(0,Max(B.Data[0].X-P.X,P.X-B.Data[1].X)))+Sqr(Max(0,Max(B.Data[0].Z-P.Z,P.Z-B.Data[1].Z)));end;
 constructor TGrassSource.Create;
-begin inherited Create;References:=1;Box:=TBox3D.Empty;end;
+begin inherited Create;References:=1;Box:=TBox3D.Empty;Future:=TGrassRegion.Create;Follow:=TGrassRegion.Create;end;
+destructor TGrassSource.Destroy;
+begin Follow.Free;Future.Free;inherited end;
 procedure TGrassSource.Release;
 begin if InterlockedDecrement(References)=0 then Free;end;
-procedure TGrassSource.FreeAcceptedGPU;
+procedure TGrassRegion.FreeAcceptedGPU;
 begin
   if RootBuffer<>0 then AccDeleteBuffers(1,@RootBuffer);RootBuffer:=0;
   if HeadBuffer<>0 then AccDeleteBuffers(1,@HeadBuffer);HeadBuffer:=0;
   if PatchTexture<>0 then glDeleteTextures(1,@PatchTexture);PatchTexture:=0;
   RootBytes:=0;RootPatchCount:=0;
 end;
-procedure TGrassSource.FreeGPU;
+procedure TGrassRegion.FreeGPU;
 begin
   if Buffer<>0 then AccDeleteBuffers(1,@Buffer);Buffer:=0;
   FreeAcceptedGPU;RootRetryAt:=0;RootUploadAttempts:=0;
-  BufferCapacity:=0;PatchCount:=0;Cells:=nil;
+  BufferCapacity:=0;PatchCount:=0;Cells:=nil;Valid:=False;
+end;
+procedure TGrassRegion.CopyFrom(Other:TGrassRegion);
+begin
+  LastX:=Other.LastX;LastZ:=Other.LastZ;Valid:=Other.Valid;
+  Buffer:=Other.Buffer;RootBuffer:=Other.RootBuffer;HeadBuffer:=Other.HeadBuffer;
+  PatchTexture:=Other.PatchTexture;RootBytes:=Other.RootBytes;RootPatchCount:=Other.RootPatchCount;
+  RootRetryAt:=Other.RootRetryAt;RootUploadAttempts:=Other.RootUploadAttempts;Profiles:=Other.Profiles;
+  RootCandidates:=Other.RootCandidates;RootRejected:=Other.RootRejected;PatchCount:=Other.PatchCount;
+  CacheRadius:=Other.CacheRadius;VisitedTriangles:=Other.VisitedTriangles;IndexBytes:=Other.IndexBytes;
+  BufferCapacity:=Other.BufferCapacity;Cells:=Other.Cells;
+end;
+procedure TGrassRegion.Swap(Other:TGrassRegion);
+var Temp:TGrassRegion;
+begin
+  Temp:=TGrassRegion.Create;
+  try Temp.CopyFrom(Self);CopyFrom(Other);Other.CopyFrom(Temp) finally Temp.Free end;
 end;
 destructor TGrassJob.Destroy;
 begin Source.Release;inherited Destroy;end;
@@ -530,6 +565,7 @@ var I,Selected,X,Z,X0,X1,Z0,Z1,MinX,MinZ,N,K,C,Dest,Grid,BuildRadius:Integer;
 begin
   Result:=TGrassResult.Create;Result.Id:=Job.Source.Id;Result.CameraX:=Job.CameraX;Result.CameraZ:=Job.CameraZ;
   Result.Generation:=Job.Generation;
+  Result.Future:=Job.Future;Result.Follow:=Job.Follow;
   try
   BuildRadius:=Job.Radius;if BuildRadius<=0 then BuildRadius:=RADIUS;
   BuildRadius:=EnsureRange(Ceil(BuildRadius/CELL)*CELL,CELL,256);
@@ -605,6 +641,7 @@ begin
       try
         try Res:=BuildPatches(Job,Self);
         except on E:Exception do begin Res:=TGrassResult.Create;Res.Id:=Job.Source.Id;Res.CameraX:=Job.CameraX;Res.CameraZ:=Job.CameraZ;Res.Generation:=Job.Generation;Res.Error:=E.Message;end;end;
+        Res.Future:=Job.Future;Res.Follow:=Job.Follow;
         if Terminated then Res.Free else Owner.PushResult(Res);
       finally Job.Free;end;
     until Terminated;
@@ -614,6 +651,8 @@ constructor TGrassRenderer.Create(AOwner:TComponent);
 begin
   inherited Create(AOwner);
   FLastPrepareFrame:=-1;
+  FLastDrainFrame:=-1;
+  RegisterCameraPrefetch(@PrepareFutureView);
   { Visual blades never participate in navigation or contact queries. }
   Collides:=False;Pickable:=False;
   FSources:=TList.Create;FJobs:=TList.Create;FResults:=TList.Create;
@@ -623,6 +662,7 @@ begin
 end;
 destructor TGrassRenderer.Destroy;
 begin
+  UnregisterCameraPrefetch(@PrepareFutureView);
   {$IFDEF TILE_MEM_PROFILE}MemProbeRemove(Self);{$ENDIF}
   if FContextHooked then ApplicationProperties.OnGLContextCloseObject.Remove(@ContextClose);
   if FWorker<>nil then begin
@@ -643,7 +683,8 @@ procedure TGrassRenderer.ContextClose(Sender:TObject);
 var I:Integer;S:TGrassSource;
 begin
   FLastPrepareFrame:=-1;
-  for I:=0 to FSources.Count-1 do begin S:=TGrassSource(FSources[I]);S.FreeGPU;S.Valid:=False;end;
+  FLastDrainFrame:=-1;InterlockedIncrement(FGeneration);
+  for I:=0 to FSources.Count-1 do begin S:=TGrassSource(FSources[I]);S.FreeGPU;S.Future.FreeGPU;S.Follow.FreeGPU;end;
   FreeAndNil(FShadowBinding);FreeAndNil(FRenderer);
 end;
 function TGrassRenderer.PopJob:TObject;
@@ -654,6 +695,7 @@ begin
     Best:=-1;Near:=MaxSingle;
     for I:=0 to FJobs.Count-1 do begin
       Job:=TGrassJob(FJobs[I]);Distance:=DistanceSq(Job.Source.Box,Vector3(Job.CameraX,0,Job.CameraZ));
+      if Job.Future then begin if Job.Follow then Distance:=Distance+5e11 else Distance:=Distance+1e12 end;
       if Distance<Near then begin Near:=Distance;Best:=I end;
     end;
     if Best>=0 then begin Result:=TObject(FJobs[Best]);FJobs.Delete(Best) end;
@@ -694,7 +736,7 @@ end;
 function TGrassRenderer.LocalBoundingBox:TBox3D;
 begin Result:=FBox;end;
 procedure TGrassRenderer.Schedule(const Camera:TVector3);
-var I,K,TargetRadius:Integer;S:TGrassSource;Job:TGrassJob;Centre:TVector3;Profiles:TGrassProfiles;RootRadius:Single;NowTicks:QWord;
+var I,K,TargetRadius:Integer;S:TGrassSource;Job:TGrassJob;Centre:TVector3;Profiles:TGrassProfiles;RootRadius:Single;NowTicks:QWord;Request:TCameraPrefetchRequest;
 begin
   NowTicks:=GetTickCount64;
   if FRenderer<>nil then Profiles:=FRenderer.Profiles else
@@ -705,6 +747,8 @@ begin
   FPrefetchOffset:=FMotion.CacheOffset(TargetRadius,VegetationDetail.Grass.ViewEnd,
     VegetationDetail.GrassRefreshStep+CELL+4,2);
   Centre:=Camera+FPrefetchOffset;
+  FLiveCenter:=Centre;
+  if FHaveFuture and not ReadCameraPrefetch(FRenderCameraId,Request)then FHaveFuture:=False;
   RootRadius:=Min(TargetRadius,VegetationDetail.Grass.BladeEnd+
     VegetationDetail.GrassRefreshStep+CELL*2+FPrefetchOffset.Length);
   { Queued work follows the latest camera. An in-flight worker owns its
@@ -712,7 +756,15 @@ begin
   FLock.Acquire;
   try
     for I:=FJobs.Count-1 downto 0 do begin
-      Job:=TGrassJob(FJobs[I]);Job.CameraX:=Centre.X;Job.CameraZ:=Centre.Z;
+      Job:=TGrassJob(FJobs[I]);
+      if Job.Future then begin
+        if not FHaveFuture then begin
+          if Job.Follow then Job.Source.FollowPending:=False else Job.Source.FuturePending:=False;
+          FJobs.Delete(I);Job.Free;
+        end;
+        Continue;
+      end;
+      Job.CameraX:=Centre.X;Job.CameraZ:=Centre.Z;
       Job.Radius:=TargetRadius;Job.Generation:=FGeneration;
       Job.Profiles:=Profiles;Job.RootRadius:=RootRadius;
       if Job.Source.RootRetryAt>NowTicks then Job.RootRadius:=0;
@@ -723,10 +775,23 @@ begin
   finally FLock.Release end;
   for I:=0 to FSources.Count-1 do begin
     S:=TGrassSource(FSources[I]);
+    { Promotion only swaps handles/metadata. No new generation or upload at a cut. }
+    if S.Future.Valid and CompareMem(@S.Future.Profiles,@Profiles,SizeOf(Profiles))and
+      (Sqrt(Sqr(S.Future.LastX-Centre.X)+Sqr(S.Future.LastZ-Centre.Z))+TargetRadius<=S.Future.CacheRadius+1)and
+      (not S.Valid or(Sqrt(Sqr(S.LastX-Centre.X)+Sqr(S.LastZ-Centre.Z))+TargetRadius>S.CacheRadius))then begin
+      S.Swap(S.Future);CountCameraPrefetch(cpGrass,0,0,1);
+    end;
+    if S.Follow.Valid and CompareMem(@S.Follow.Profiles,@Profiles,SizeOf(Profiles))and
+      (Sqrt(Sqr(S.Follow.LastX-Centre.X)+Sqr(S.Follow.LastZ-Centre.Z))+TargetRadius<=S.Follow.CacheRadius+1)and
+      (not S.Valid or(Sqrt(Sqr(S.LastX-Centre.X)+Sqr(S.LastZ-Centre.Z))+TargetRadius>S.CacheRadius))then begin
+      S.Swap(S.Follow);CountCameraPrefetch(cpGrass,0,0,1);
+    end;
+    if not FHaveFuture and not S.FuturePending then S.Future.FreeGPU;
+    if not FHaveFuture and not S.FollowPending then S.Follow.FreeGPU;
     if DistanceSq(S.Box,Centre)>Sqr(TargetRadius+8)then begin if not S.Pending then begin S.FreeGPU;S.Valid:=False;end;Continue;end;
     if S.Pending then Continue;
-    if S.Valid and (S.CacheRadius=TargetRadius) and CompareMem(@S.Profiles,@Profiles,SizeOf(Profiles)) and
-       (Sqr(S.LastX-Centre.X)+Sqr(S.LastZ-Centre.Z)<Sqr(VegetationDetail.GrassRefreshStep)) and
+    if S.Valid and (S.CacheRadius>=TargetRadius) and CompareMem(@S.Profiles,@Profiles,SizeOf(Profiles)) and
+       (Sqrt(Sqr(S.LastX-Centre.X)+Sqr(S.LastZ-Centre.Z))<S.CacheRadius-TargetRadius+VegetationDetail.GrassRefreshStep) and
        not(VegetationAcceptedRoots and(RootRadius>0)and(S.RootRetryAt<>0)and(S.RootRetryAt<=NowTicks)) then Continue;
     Job:=TGrassJob.Create;Job.Source:=S;InterlockedIncrement(S.References);Job.CameraX:=Centre.X;Job.CameraZ:=Centre.Z;S.Pending:=True;
     Job.Radius:=TargetRadius;Job.Generation:=FGeneration;
@@ -758,7 +823,7 @@ begin
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER,OldPBO);
   end;
 end;
-procedure UploadGrassAccepted(S:TGrassSource;R:TGrassResult);
+procedure UploadGrassAccepted(S:TGrassRegion;R:TGrassResult);
 var Table:TGrassPatches;NewTexture:GLuint;TableRows,I:Integer;
     MaxSize:GLint;ErrorCode:GLenum;RootBytes:Int64;DelayMS:QWord;
   procedure CheckUpload(const Operation:string);
@@ -828,8 +893,10 @@ begin
   end;end;
 end;
 procedure TGrassRenderer.Drain;
-var J,Processed,PreviousRadius:Integer;R:TGrassResult;S:TGrassSource;Started:QWord;Bytes:NativeInt;
+var J,Processed,PreviousRadius:Integer;R:TGrassResult;S:TGrassRegion;Source:TGrassSource;Started:QWord;Bytes:NativeInt;
 begin
+  if FLastDrainFrame=TFramesPerSecond.RenderFrameId then Exit;
+  FLastDrainFrame:=TFramesPerSecond.RenderFrameId;
   Started:=GetTickCount64;Processed:=0;
   { A batch completed by the CPU worker must not become an unbounded burst
     of GL allocations. Leave the rest queued for subsequent frames. }
@@ -844,8 +911,15 @@ begin
     Inc(Processed);
     try
       for J:=0 to FSources.Count-1 do begin
-        S:=TGrassSource(FSources[J]);if S.Id<>R.Id then Continue;S.Pending:=False;
+        Source:=TGrassSource(FSources[J]);if Source.Id<>R.Id then Continue;
+        if R.Future then begin
+          if R.Follow then begin S:=Source.Follow;Source.FollowPending:=False end
+          else begin S:=Source.Future;Source.FuturePending:=False end;
+        end
+        else begin S:=Source;Source.Pending:=False end;
         if R.Generation<>FGeneration then Break;
+        if not R.Future and S.Valid and
+          (Sqrt(Sqr(R.CameraX-FLiveCenter.X)+Sqr(R.CameraZ-FLiveCenter.Z))>R.Radius-VegetationDetail.Grass.ViewEnd)then Break;
         if R.Error<>'' then begin
           FError:=R.Error;WritelnLog('Grass',R.Error);S.Valid:=True;
           S.LastX:=R.CameraX;S.LastZ:=R.CameraZ;Break;
@@ -872,6 +946,8 @@ begin
           UploadGrassAccepted(S,R);
           glBindBuffer(GL_ARRAY_BUFFER,0);
         end;
+        S.Valid:=True;
+        if R.Future then CountCameraPrefetch(cpGrass,0,1,0);
         Break;
       end;
     finally R.Free;end;
@@ -880,14 +956,14 @@ end;
 procedure TGrassRenderer.RemoveTile(ACenterX,ACenterZ:Single);
 var I:Integer;S:TGrassSource;
 begin
-  for I:=FSources.Count-1 downto 0 do begin S:=TGrassSource(FSources[I]);if(Abs(S.CenterX-ACenterX)<0.5)and(Abs(S.CenterZ-ACenterZ)<0.5)then begin S.FreeGPU;FSources.Delete(I);S.Release;end;end;RebuildBox;
+  for I:=FSources.Count-1 downto 0 do begin S:=TGrassSource(FSources[I]);if(Abs(S.CenterX-ACenterX)<0.5)and(Abs(S.CenterZ-ACenterZ)<0.5)then begin S.FreeGPU;S.Future.FreeGPU;S.Follow.FreeGPU;FSources.Delete(I);S.Release;end;end;RebuildBox;
 end;
 procedure TGrassRenderer.ClearTiles;
 var I:Integer;S:TGrassSource;
 begin
   InterlockedIncrement(FGeneration);FMotion.Reset;FPrefetchOffset:=TVector3.Zero;
   FLastPrepareFrame:=-1;
-  for I:=0 to FSources.Count-1 do begin S:=TGrassSource(FSources[I]);S.FreeGPU;S.Release;end;FSources.Clear;FBox:=TBox3D.Empty;
+  for I:=0 to FSources.Count-1 do begin S:=TGrassSource(FSources[I]);S.FreeGPU;S.Future.FreeGPU;S.Follow.FreeGPU;S.Release;end;FSources.Clear;FBox:=TBox3D.Empty;
   FLock.Acquire;try
     for I:=0 to FJobs.Count-1 do TObject(FJobs[I]).Free;FJobs.Clear;
     for I:=0 to FResults.Count-1 do TObject(FResults[I]).Free;FResults.Clear;
@@ -897,7 +973,11 @@ class procedure TGrassRenderer.CleanupSharedGL;
 begin { All resources are owned by renderer instances. }end;
 function TGrassRenderer.MemoryBytesGPU:Int64;
 var I:Integer;
-begin Result:=0;for I:=0 to FSources.Count-1 do Inc(Result,Int64(TGrassSource(FSources[I]).BufferCapacity)+TGrassSource(FSources[I]).RootBytes);if FRenderer<>nil then Inc(Result,GRASS_BAKE_SIZE*GRASS_BAKE_SIZE*GRASS_ATLAS_LAYERS*4*4 div 3);end;
+begin Result:=0;for I:=0 to FSources.Count-1 do begin
+  Inc(Result,Int64(TGrassSource(FSources[I]).BufferCapacity)+TGrassSource(FSources[I]).RootBytes);
+  Inc(Result,Int64(TGrassSource(FSources[I]).Future.BufferCapacity)+TGrassSource(FSources[I]).Future.RootBytes);
+  Inc(Result,Int64(TGrassSource(FSources[I]).Follow.BufferCapacity)+TGrassSource(FSources[I]).Follow.RootBytes);
+end;if FRenderer<>nil then Inc(Result,GRASS_BAKE_SIZE*GRASS_BAKE_SIZE*GRASS_ATLAS_LAYERS*4*4 div 3);end;
 function TGrassRenderer.DiagString:string;
 var I,N,T,Visited:Integer;Submitted,IndexBytes,RootsBytes,RootPatches,RootTableBytes:Int64;Candidates,Rejected:QWord;
 begin N:=0;T:=0;Visited:=0;IndexBytes:=0;for I:=0 to FSources.Count-1 do begin Inc(N,TGrassSource(FSources[I]).PatchCount);Inc(T,Length(TGrassSource(FSources[I]).Triangles));Inc(Visited,TGrassSource(FSources[I]).VisitedTriangles);Inc(IndexBytes,TGrassSource(FSources[I]).IndexBytes);end;
@@ -924,6 +1004,86 @@ begin
   FRenderView:=Params.RenderingCamera.Matrix;
   FRenderCameraId:=PtrUInt(Params.RenderingCamera.Camera);
   Params.AddRenderEvent(@RenderAfterOpaque);
+end;
+
+procedure TGrassRenderer.EnsureRenderer;
+var Dir:string;
+begin
+  if not FContextHooked then begin ApplicationProperties.OnGLContextCloseObject.Add(@ContextClose);FContextHooked:=True end;
+  if FRenderer<>nil then Exit;
+  FRenderer:=TGrassPatchRenderer.Create;
+  try
+    Dir:=URIToFilenameSafe('castle-data:/procedural-trees/');
+    FRenderer.Initialize(Dir+'shaders',GroundRiderShadowGLSL);
+    FShadowBinding:=TGroundShadowGLBinding.Create(FRenderer.ProgramHandle);
+    FRenderer.LoadProfiles(Dir+'grass-atlases/profiles.json');FRenderer.LoadAtlas(Dir+'grass-atlases');
+  except FreeAndNil(FShadowBinding);FreeAndNil(FRenderer);raise end;
+end;
+
+procedure TGrassRenderer.PreparePrograms;
+begin
+  EnsureRenderer;
+end;
+
+function TGrassRenderer.PrepareFutureView(const Request:TCameraPrefetchRequest;out FollowReady:Boolean):Boolean;
+var Profiles:TGrassProfiles;
+  function PrepareCorridor(const R:TCameraPrefetchRequest;IsFollow:Boolean):Boolean;
+  var I,TargetRadius:Integer;S:TGrassSource;Job:TGrassJob;P,Lo,Hi,Centre:TVector3;
+    Spread,RootRadius:Single;
+  function Covers(R:TGrassRegion):Boolean;
+  begin
+    Result:=R.Valid and CompareMem(@R.Profiles,@Profiles,SizeOf(Profiles))and
+      (Sqrt(Sqr(R.LastX-Centre.X)+Sqr(R.LastZ-Centre.Z))+VegetationDetail.Grass.ViewEnd+Spread+8<=R.CacheRadius);
+  end;
+begin
+  Result:=True;
+  Lo:=Vector3(MaxSingle,0,MaxSingle);Hi:=Vector3(-MaxSingle,0,-MaxSingle);
+  for I:=0 to High(R.Views)do begin
+    P:=WorldInverseTransform.MultPoint(R.Views[I].Position);
+    Lo.X:=Min(Lo.X,P.X);Lo.Z:=Min(Lo.Z,P.Z);Hi.X:=Max(Hi.X,P.X);Hi.Z:=Max(Hi.Z,P.Z);
+  end;
+  Centre:=(Lo+Hi)*0.5;
+  { Stable metre-grid centre and a safety margin absorb small forecast changes. }
+  Centre.X:=Round(Centre.X/8)*8;Centre.Z:=Round(Centre.Z/8)*8;
+  Spread:=0;
+  for I:=0 to High(R.Views)do begin
+    P:=WorldInverseTransform.MultPoint(R.Views[I].Position);P.Y:=0;
+    Spread:=Max(Spread,(P-Centre).Length);
+  end;
+  TargetRadius:=Ceil(VegetationDetail.GrassCacheRadius+Spread+16);
+  RootRadius:=Min(TargetRadius,VegetationDetail.Grass.BladeEnd+Spread+VegetationDetail.GrassRefreshStep+CELL*2+16);
+  for I:=0 to FSources.Count-1 do begin
+    S:=TGrassSource(FSources[I]);
+    if DistanceSq(S.Box,Centre)>Sqr(TargetRadius+8)then Continue;
+    Inc(FFutureWanted);
+    if Covers(S)or Covers(S.Future)or Covers(S.Follow)then begin Inc(FFutureReady);Continue end;
+    Result:=False;
+    if(IsFollow and S.FollowPending)or(not IsFollow and S.FuturePending)then Continue;
+    Job:=TGrassJob.Create;Job.Source:=S;InterlockedIncrement(S.References);
+    Job.CameraX:=Centre.X;Job.CameraZ:=Centre.Z;Job.Radius:=TargetRadius;
+    Job.RootRadius:=RootRadius;Job.Profiles:=Profiles;Job.Generation:=FGeneration;Job.Future:=True;Job.Follow:=IsFollow;
+    if IsFollow then S.FollowPending:=True else S.FuturePending:=True;
+    FLock.Acquire;
+    try
+      { At most one region per corridor and source; old jobs remain useful and
+        are never restarted just because the rider swayed a few centimetres. }
+      FJobs.Add(Job);
+    finally FLock.Release end;
+    CountCameraPrefetch(cpGrass,1,0,0);RTLEventSetEvent(FEvent);
+  end;
+  end;
+begin
+  Result:=True;FollowReady:=Request.HasFollow;
+  FFutureWanted:=0;FFutureReady:=0;
+  if not ExistsInRoot or not RenderGrassActive or(World=nil)or
+    (PtrUInt(World.MainCamera)<>Request.Owner)or(FSources.Count=0)then Exit;
+  FHaveFuture:=True;FFuture:=Request;
+  EnsureRenderer;Profiles:=FRenderer.Profiles;
+  { Two small reusable regions, not a huge circle bridging unrelated shots. }
+  if Request.HasFollow then FollowReady:=PrepareCorridor(CameraPrefetchCorridor(Request,True),True);
+  Result:=PrepareCorridor(CameraPrefetchCorridor(Request,False),False);
+  Drain;
+  if FError<>'' then begin Result:=False;FollowReady:=False end;
 end;
 
 procedure TGrassRenderer.RenderAfterOpaque(const Transformation:TTransformation;
@@ -1010,9 +1170,9 @@ begin
       one upload budget per displayed frame and identical buffers in every
       pass; completed worker results wait for the next frame. }
     WindObserveCamera(WorldCamera,FRenderCameraId);
-    if FMotion.Observe(Camera,
+    FMotion.Observe(Camera,
       WorldInverseTransform.MultDirection(Vector3(-View.Data[0,2],-View.Data[1,2],-View.Data[2,2])),
-      GetTickCount64,FRenderCameraId) then InterlockedIncrement(FGeneration);
+      GetTickCount64,FRenderCameraId);
     Schedule(Camera);
   end else Inc(FPrepareSkipped);
   if FSources.Count=0 then Exit;
@@ -1026,12 +1186,7 @@ begin
   glGetIntegerv(GL_DEPTH_FUNC,@OldDepthFunc);glGetBooleanv(GL_DEPTH_WRITEMASK,@OldMask);
   WasCull:=glIsEnabled(GL_CULL_FACE);WasBlend:=glIsEnabled(GL_BLEND);WasDepth:=glIsEnabled(GL_DEPTH_TEST);
   try
-  if FRenderer=nil then begin
-    FRenderer:=TGrassPatchRenderer.Create;
-    try Dir:=URIToFilenameSafe('castle-data:/procedural-trees/');FRenderer.Initialize(Dir+'shaders',GroundRiderShadowGLSL);
-      FShadowBinding:=TGroundShadowGLBinding.Create(FRenderer.ProgramHandle);FRenderer.LoadProfiles(Dir+'grass-atlases/profiles.json');FRenderer.LoadAtlas(Dir+'grass-atlases');
-    except FreeAndNil(FShadowBinding);FreeAndNil(FRenderer);raise;end;
-  end;
+  EnsureRenderer;
   if PrepareFrame then begin
     Drain;FLastPrepareFrame:=TFramesPerSecond.RenderFrameId;Inc(FPrepareFrames);
   end;

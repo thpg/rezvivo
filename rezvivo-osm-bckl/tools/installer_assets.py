@@ -67,6 +67,16 @@ def redundant_assets(root):
     for name in ('MEN.glb', 'FEM.glb', 'MEN.pose.bin', 'MEN.pose.json', 'FEM.pose.bin', 'FEM.pose.json'):
         omit(root/'data/avatars'/name, 'Retired separate body; shared RIDER.glb contains shape fields and pose atlas')
 
+    vehicles = root/'data/Osm3d/resources/vehicles'
+    for path in (vehicles/'source-manifests').glob('*.json'):
+        omit(path, 'Original vehicle extraction report')
+    for name in ('optimization-manifest.json', 'extraction-manifest.json'):
+        for path in vehicles.rglob(name):
+            omit(path, 'Vehicle preparation report; the renderer reads the models and wheel definitions')
+
+    for path in (root/'data/bike_jsons').rglob('*'):
+        omit(path, 'Retired copied bicycle catalogue; built-in REZVIVO families replace it')
+
     for path in (root/'data/road').rglob('*'):
         omit(path, 'Legacy photographic asphalt; roads use procedural materials')
     surfaces = root/SURFACES

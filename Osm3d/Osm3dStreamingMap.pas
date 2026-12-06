@@ -31,7 +31,7 @@ uses UiTranslations,
   Osm3dPrevTexFetcher,   { превью-текстуры по блокам (.ptex.png) }
   Osm3dWarmupOverlay,    { плоский прогрев маршрута — общий для студии и игры }
   Osm3dHeightmap,        { THeightmap / THeightmapSampler — source-height dump }
-  Osm3dTileX3D, Osm3dSoundscape, Osm3dTravelRoads,
+  Osm3dTileX3D, Osm3dSoundscape, Osm3dTravelRoads, Osm3dVehicleData, Osm3dVehicleEnrichment,
   Osm3dTilePreview,
   CastleRenderOptions,   { stVertex / stFragment для TEffectPartNode.ShaderType }
   Osm3dEffectUtils,   { ChainEffectApp — навесить блендинг-эффект на меш земли }
@@ -66,12 +66,13 @@ uses UiTranslations,
   Osm3dFitHeightLayer,     { TFitHeightLayer — второй слой высот фетчера }
   Osm3dFitLayerBuild,      { BuildFitHeightLayer — сборка слоя из папки }
   Osm3dBuildingObstacleIndex, Osm3dRouteBuildings, { BUILDING_OBSTACLE: camera/rider push-out }
-  Osm3dGlslLib;            { DEFAULT_SUN_RAY_DIR — единый дефолт солнца }
+  Osm3dGlslLib, Osm3dCameraPrefetch;
 
 type
   TCacheBatch = class;
   TGroundPositionArray = array of TVector3;
   TGroundIndexArray = array of Cardinal;
+  TGroundMaterialArray = array of SmallInt;
   TGroundBinArray = array of array of Integer;
   TPreparedTileGround = record
     HasMarineWater, GroundHasField: Boolean;
@@ -79,6 +80,7 @@ type
     GroundMinX, GroundMaxX, GroundMinZ, GroundMaxZ: Single;
     GroundVertices: TGroundPositionArray;
     GroundIndices: TGroundIndexArray;
+    GroundMaterials:TGroundMaterialArray;
     GroundBin: TGroundBinArray;
   end;
   { Numeric side-products belong to one exclusively job-owned tile model.
@@ -156,6 +158,7 @@ type
 
   TCacheTile = class
     Scene:  TProfiledScene;
+    UploadPreview: TCastleScene;
     Batch:  TCacheBatch;
     Tile:   TGeoTileId;
     Active: Boolean;
@@ -175,6 +178,7 @@ type
     HasMarineWater: Boolean; { captured before the source model is released }
     Soundscape: TSoundscapeField;
     TravelRoads:TTravelRoadIndex;
+    Vehicles:TTileVehicles;
     { Set once the snapped-route (green) cluster has been parented to
       this tile — guards against the completion sweep and a later
       MountBatch both mounting it. }
@@ -192,6 +196,7 @@ type
     GroundMinZ, GroundMaxZ: Single;
     GroundVertices: TGroundPositionArray; { tile-local positions }
     GroundIndices: TGroundIndexArray; { source triangle order }
+    GroundMaterials:TGroundMaterialArray; { per triangle; -1 unknown }
     { GroundGridN*GroundGridN ячеек; каждая — динамический массив
       индексов треугольников (индекс i → GroundVertices[GroundIndices[i*3..i*3+2]]). }
     GroundBin: TGroundBinArray;
@@ -205,7 +210,8 @@ type
     AccPhase: Integer;   { traffic-light phase: 0=green, 1=yellow, 2=red }
     { Advance this tile's batch accessory sprites one frame (traffic-light
       phase changes only the atlas-cell uniform, never shape membership). }
-    function SampleGround(const LX,LZ,ReferenceY:Single; out AY:Single):Boolean;
+    function SampleGround(const LX,LZ,ReferenceY:Single; out AY:Single;
+      MaterialId:PInteger=nil):Boolean;
     procedure AnimateAccessories(SecondsPassed: Single);
   end;
 
@@ -235,24 +241,22 @@ type
 
   TCacheBatchList = specialize TList<TCacheBatch>;
 
-  { Задание фонового монтажа: пустую инертную сцену Scene (Exists=False, уже
-    добавленную в граф) наполняет Scene.Load(Root) в TMountWorker. }
-  TMountJob = record
-    Scene: TProfiledScene;
-    Root:  TX3DRootNode;
-  end;
-
   TTilePreviewDataArray = array of TTilePreviewData;
 
-  { Задание фон-ассемблера: превращает модели (владеет ими) в X3D-граф.
-    Владение: Models/Previews/BatchBorder — job; Previews освобождает воркер
-    после сборки; BatchBorder/Assembled — MountAssembled; Models — DrainAssembled. }
+  { One owner through all four stages. Workers only prepare numeric data;
+    main creates/loads/frees CGE graphs. Derived preparation reads immutable
+    assembled metadata while the job still owns the entire graph and models. }
+  TTilePreparationStage = (tpsTraffic, tpsGraph, tpsDerived, tpsMount);
   TAssembleJob = record
+    Stage:       TTilePreparationStage;
     Ids:         TGeoTileIdArray;
     Models:      TTileModelArray;
     Previews:    TTilePreviewDataArray;
     BatchBorder: TBorderWorldMap;
     Assembled:   TAssembledScenes;
+    PreparedGround:TPreparedCachedGround;
+    PrepareGround:Boolean;
+    ManualScaleLat:Double;
     Trees:       TTileTreeRecArray;
     TAsm0:       QWord;
     TAsmMs:      QWord;
@@ -261,6 +265,7 @@ type
     CpuEnabled, CpuGrass: Boolean;
     CpuMode:     TGpuGroundMode;
     CpuOrigin:   TLatLon;
+    CpuHeightmapZoom:Integer;
     CpuScaleX:   array of Double;
     CpuResident: array of Boolean;
     CpuGrassRules: TGrassSourceRules;
@@ -288,6 +293,9 @@ type
     FLocalRiderTiles:array[0..71]of TGeoTileId;
     FLocalRiderTileCount:Integer;
     FWarmupTilePins,FCombinedTilePins:TGeoTileIdArray;
+    FFutureCameraPins:TGeoTileIdArray;
+    FFutureCameraRoles:array of Byte;
+    FFutureCameraSerial,FFutureCameraAt:QWord;
     FBlockGen:  TOsm3dBlockGenerator;
     FEdge:      Double;
     { Широта метрики КАДРА сессии (EffectiveWorldScaleLat: ручная фиксация
@@ -505,17 +513,7 @@ type
       (Queue → PublishFitCorrection). Для лёгкого пути страницы маршрутов:
       простой клик даёт голубые высоты, тайлы не грузятся. }
     FFitCorrWorker: TThread;
-    { Фоновый монтаж сцен (GlobalMountInWorker). FMountWorker наполняет
-      Scene.Load в фоне инертные (Exists=False) сцены из FMountQueue; main
-      активирует их (Exists=True) по готовности (Scene.MountLoaded). Перед
-      освобождением любой сцены (EvictBatch/TeardownAll/destructor) main делает
-      FlushMountWorker — ждёт, пока поток не отпустит все сцены. }
-    FMountWorker:  TThread;
-    FMountQueue:   specialize TQueue<TMountJob>;
-    FMountLock:    TRTLCriticalSection;
-    FMountWake:    PRTLEvent;
-    FMountPending: Integer;
-    { Фон-ассемблер (GlobalAssembleInWorker) — nil, если выключен. }
+    { Numeric tile preparation. Graph assembly/mounting is drained on main. }
     FAssembleWorker: TThread;
     FAsmQueue:       specialize TQueue<TAssembleJob>;
     FAsmDoneQueue:   specialize TQueue<TAssembleJob>;
@@ -632,6 +630,9 @@ type
     procedure SetWarmupTilePins(const Ids:array of TGeoTileId);
     procedure RefreshPinnedUnion;
     procedure WantLocalRiderTiles;
+    procedure WantFutureCameraTiles;
+    function PrepareFutureCamera(const Request:TCameraPrefetchRequest;out FollowReady:Boolean):Boolean;
+    function FutureCameraTile(const Id:TGeoTileId):Boolean;
     procedure BuildWorldGraph;
     procedure LogMain(const AMsg: string);
     { Как LogMain, но дополнительно прокидывает строку в callback хоста
@@ -640,8 +641,7 @@ type
     function  GetGlobalScene: TCastleScene;
 
     { cache helpers }
-    procedure EnqueueMount(Sc: TProfiledScene; Root: TX3DRootNode);
-    procedure FlushMountWorker;
+    procedure MountScene(Sc: TProfiledScene; Root: TX3DRootNode);
     procedure SyncMountedExists;
     function TileSceneReady(const AId: TGeoTileId): Boolean;
     procedure ActivateTile(ATile: TCacheTile);
@@ -663,6 +663,7 @@ type
     function EnqueueTileShadow(ACT: TCacheTile): Boolean;
 
     { assemble + cache a pack of delivered tile models }
+    procedure PrepareMotorTraffic(const Models:array of TTileModel);
     procedure MountBatch(const AIds: array of TGeoTileId;
       const AModels: array of TTileModel);
     { Общий пролог MountBatch / EnqueueAssembleBatch: красные сферы высот
@@ -679,6 +680,8 @@ type
       const CpuGrassRules: TGrassSourceRules);
     procedure EnqueueAssembleBatch(const AIds: array of TGeoTileId;
       const AModels: array of TTileModel);
+    procedure QueueTilePreparation(const Job: TAssembleJob);
+    function PendingAssemblyJobs: Integer;
     procedure DrainAssembled;
     procedure FreeAssembleJob(const J: TAssembleJob);
     procedure FreeRemainingAssembleJobs;
@@ -741,6 +744,8 @@ type
       skipped (their Y is not ground). Feeds GroundYAt. }
     procedure BuildGroundField(ACT: TCacheTile; AModel: TTileModel;
       const Curbs: TCurbMesh);
+    function ResolveGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;
+      out AY:Single;const AllowGpuPatch:Boolean):Boolean;
 
     { Приварка граничных вершин делегатных моделей к уже загруженным
       соседям ДО сборки сцены. Для каждой модели пачки, у которой ещё нет
@@ -853,6 +858,7 @@ type
       small ground neighbourhood even for stopped or off-camera riders. }
     procedure SetLocalRiderPositions(const Positions:array of TVector3);
     procedure RenderGpuGround;
+    procedure PrepareGpuPrograms;
     function GpuGroundInfo:string;
     function GrassDiagnostics:string;
     procedure ProbeGpuGround(X,Z,ReferenceY:Single; out CpuY,GpuY:Single;
@@ -867,6 +873,7 @@ type
     { Borrowed, fully mounted sources. The atlas filters building shapes and
       light-space bounds; no terrain or grass is a caster in this experiment. }
     procedure AppendWorldShadowCasters(const AList: TCastleTransformList);
+    procedure AppendMountedTileScenes(const AList: TCastleTransformList; OnlyWithVehicles: Boolean);
     procedure RefreshRenderVisibility;
 
     { Hand the streaming map the FIT route to overlay. Call once before
@@ -994,6 +1001,7 @@ type
       under the deck, missing green Y (disappearing spheres), way flips.
       Optionally refreshes Y from resident tiles first. }
     function NearbyTravelRoads(const P:TVector3;Radius:Single):TTravelRoads;
+    function NearbyParkedVehicles(const P:TVector3;Radius:Single):TTileVehicles;
     function AnalyzeSnapPathJSON(ARefreshY: Boolean = True;
       ABridgeClearM: Single = 1.5): string;
     { Full parallel dump of raw vs snapped arrays (+ Y channels) for MCP.
@@ -1049,15 +1057,14 @@ type
       matrix with axis labels and min/max/mean. }
     function CameraTileHeights(LocalX, LocalZ: Single): string;
 
-    { Ground height query for the host (the game avatar physics).
-      Finds the resident tile covering world XZ and nearest-vertex
-      samples its retained terrain mesh. Returns True and sets AY to the
-      world-space ground Y when a terrain sample is available; returns
-      False when no tile covers XZ yet (not streamed in) or the tile has
-      no terrain mesh — the caller should then keep its previous Y.
-      Cheap: one dictionary lookup + a nearest-vertex scan of one tile's
-      terrain vertices. No collision octree needed. }
+    { Sample the highest reachable surface of the resident terrain, including
+      bridges, curbs and neighbouring tile seams. False means no contact;
+      the caller should keep its previous Y. }
     function GroundNearYAt(WorldX,WorldZ,ReferenceY:Single; out AY:Single):Boolean;
+    { Sparse moving contacts, e.g. traffic: query the same indexed triangles
+      synchronously, without scheduling a 256x256 GPU patch and its readback. }
+    function GroundNearYAtCpu(WorldX,WorldZ,ReferenceY:Single;out AY:Single):Boolean;
+    function TraversableGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;out AY:Single):Boolean;
     function GroundNearYCorrAt(WorldX,WorldZ,ReferenceY:Single; out AY:Single):Boolean;
     function NearestCurbPoint(WorldX,WorldZ:Single; out P:TVector3):Boolean;
     function GroundShadowAt(WorldX, WorldZ: Single): Single;
@@ -1129,20 +1136,8 @@ type
     of the map — it only reads the map's cache / block generator /
     projection (all thread-safe for concurrent reads) and writes the
     snapped route into the map under the main thread via Synchronize. }
-  { Фоновый монтаж: берёт задания из FMap.FMountQueue и наполняет инертные
-    сцены Scene.Load в фоне. Создание/Add сцены и финальный GPU-аплоад (через
-    Exists=True) остаются в основном потоке — здесь только CPU-разбор графа. }
-  TMountWorker = class(TThread)
-  private
-    FMap: TOsm3dStreamingMap;
-  protected
-    procedure Execute; override;
-  public
-    constructor Create(AMap: TOsm3dStreamingMap);
-  end;
-
-  { Фон-ассемблер X3D-графа тайла (см. GlobalAssembleInWorker). Мирроринг
-    TMountWorker: сериализованная очередь заданий из FAsmQueue -> FAsmDoneQueue. }
+  { Worker stages prepare traffic and numeric tile derivatives.
+    CGE graph assembly and mounting are main-thread stages. }
   TAssembleWorker = class(TThread)
   private
     FMap: TOsm3dStreamingMap;
@@ -1193,7 +1188,7 @@ function PrepareTileCpu(Model:TTileModel;const Curbs:TCurbMesh;Serial:QWord;
 
 implementation
 
-uses Osm3dRouteSnapCache,Osm3dCoastline,Osm3dWaterProfile,Osm3dWorldVisibility;
+uses Osm3dGenerationProgress,Osm3dRouteSnapCache,Osm3dCoastline,Osm3dWaterProfile,Osm3dWorldVisibility;
 
 { Off by default: per-frame diagnostics (DIAG ~1 s, FRAME GAP, the SH drn /
   SH drn2 shadow traces, WATER DIAG) are render-loop chatter — thousands of
@@ -1326,7 +1321,8 @@ begin
   if (Batch = nil) or (Batch.Assembled = nil) then Exit;
   Phases := Batch.Assembled.AccessoryPhaseFields;
   if Length(Phases) = 0 then Exit;
-  if not AdvanceTrafficSignalCycle(AccPhase, AccTimer, SecondsPassed) then Exit;
+  if AccPhase = WorldTrafficSignalPhase then Exit;
+  AccPhase := WorldTrafficSignalPhase;
   Cells := TrafficSignalCells(AccPhase);
   for I := 0 to High(Phases) do
     if Phases[I] <> nil then
@@ -1429,20 +1425,24 @@ begin
 end;
 {$ENDIF}
 
-function TOsm3dStreamingMap.PendingTileWork: Integer;
+function TOsm3dStreamingMap.PendingAssemblyJobs: Integer;
 begin
-  Result := InterlockedCompareExchange(FMountPending, 0, 0) +
-    InterlockedCompareExchange(FAsmPending, 0, 0);
-  if FStreamer <> nil then Inc(Result, FStreamer.PendingVisibleTiles);
+  Result := InterlockedCompareExchange(FAsmPending, 0, 0);
   if FAsmDoneQueue <> nil then
   begin
     EnterCriticalSection(FAsmLock);
     try
-      Inc(Result, FAsmDoneQueue.Count);
+      Result := InterlockedCompareExchange(FAsmPending, 0, 0) + FAsmDoneQueue.Count;
     finally
       LeaveCriticalSection(FAsmLock);
     end;
   end;
+end;
+
+function TOsm3dStreamingMap.PendingTileWork: Integer;
+begin
+  Result := PendingAssemblyJobs;
+  if FStreamer <> nil then Inc(Result, FStreamer.PendingVisibleTiles);
 end;
 
 constructor TOsm3dStreamingMap.Create(AOwner: TComponent;
@@ -1455,6 +1455,7 @@ constructor TOsm3dStreamingMap.Create(AOwner: TComponent;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1265);{$ENDIF}
   inherited Create(AOwner);
+  RegisterCameraPrefetch(@PrepareFutureCamera);
 
   if GpuGroundMode<>ggCpu then FGpuGround:=TOsmGpuGround.Create;
   UploadsPerFrame  := 1;
@@ -1550,14 +1551,6 @@ begin
   FFitCorrProgTotal := 0;
   FFitCorrStageRun  := False;
   FillChar(FWuStageErr, SizeOf(FWuStageErr), 0);
-
-  { Фоновый монтаж сцен (см. GlobalMountInWorker). }
-  FMountQueue := specialize TQueue<TMountJob>.Create;
-  InitCriticalSection(FMountLock);
-  FMountWake := RTLEventCreate;
-  FMountPending := 0;
-  if GlobalMountInWorker then
-    FMountWorker := TMountWorker.Create(Self);
 
   { Фон-ассемблер: создаём только если включён (иначе путь синхронный). }
   FAsmQueue := nil; FAsmDoneQueue := nil; FAssembleWorker := nil; FAsmPending := 0;
@@ -1687,7 +1680,6 @@ begin
   if FHmFetcher<>nil then FHmFetcher.RequestBackgroundStop;
   if FBlockGen<>nil then FBlockGen.AbortFetches;
   if FAssembleWorker<>nil then begin FAssembleWorker.Terminate;RTLEventSetEvent(FAsmWake)end;
-  if FMountWorker<>nil then begin FMountWorker.Terminate;RTLEventSetEvent(FMountWake)end;
   if FSnapWorker<>nil then FSnapWorker.Terminate;
   if FFitCorrWorker<>nil then FFitCorrWorker.Terminate;
   if FWarmup<>nil then FWarmup.HideWarmup;
@@ -1699,7 +1691,6 @@ begin
   if not FOwnWorkersJoined then
   begin
     if FAssembleWorker<>nil then FAssembleWorker.WaitFor;
-    if FMountWorker<>nil then FMountWorker.WaitFor;
     if FSnapWorker<>nil then FSnapWorker.WaitFor;
     if FFitCorrWorker<>nil then FFitCorrWorker.WaitFor;
     { Keep the objects and queues for their existing destructor cleanup.
@@ -1715,6 +1706,7 @@ end;
 destructor TOsm3dStreamingMap.Destroy;
 begin
   SceneLifecycleLog('OSM-DESTROY step 0: begin');
+  UnregisterCameraPrefetch(@PrepareFutureCamera);
   { Stop producing tiles before waiting for the current assembly/mount job.
     Their models stay owned by the streamer until the readers have joined. }
   FDestroying := True;
@@ -1760,27 +1752,6 @@ begin
     DoneCriticalSection(FAsmLock);
   end else
     SceneLifecycleLog('OSM-DESTROY step 3: no assemble worker');
-
-  { Фоновый монтаж — Terminate ПЕРВЫМ по той же причине: поток держит
-    ссылки на сцены, которые ниже освобождаются (TeardownAll / FBatchList);
-    после WaitFor он их гарантированно отпустил. }
-  if FMountWorker <> nil then
-  begin
-    SceneLifecycleLog('OSM-DESTROY step 4a: mount worker terminate...');
-    FMountWorker.Terminate;
-    RTLEventSetEvent(FMountWake);   { разбудить из WaitFor, чтобы увидел Terminated }
-    if not FOwnWorkersJoined then FMountWorker.WaitFor;
-    SceneLifecycleLog('OSM-DESTROY step 4b: mount worker joined');
-    FreeAndNil(FMountWorker);
-  end else
-    SceneLifecycleLog('OSM-DESTROY step 4: no mount worker');
-  if FMountQueue <> nil then FreeAndNil(FMountQueue);
-  if FMountWake <> nil then
-  begin
-    RTLEventDestroy(FMountWake);
-    FMountWake := nil;
-  end;
-  DoneCriticalSection(FMountLock);
 
   { Snap worker first — it reads FCache / FBlockGen / FProj, so it must
     be fully stopped before any of those are freed. Cancel flag short-
@@ -1995,14 +1966,20 @@ begin
       ApplyWorldVisibility(Tile.Scene.RootNode);
 end;
 
-procedure TOsm3dStreamingMap.AppendWorldShadowCasters(const AList: TCastleTransformList);
+procedure TOsm3dStreamingMap.AppendMountedTileScenes(const AList: TCastleTransformList; OnlyWithVehicles: Boolean);
 var Tile: TCacheTile;
 begin
   for Tile in FTileIndex.Values do
     if (Tile.Scene <> nil) and
        (InterlockedCompareExchange(Tile.Scene.MountFinished, 0, 0) <> 0) and
-       Tile.Scene.MountLoaded and Tile.Scene.ExistsInRoot then
+       Tile.Scene.MountLoaded and Tile.Scene.ExistsInRoot and
+       (not OnlyWithVehicles or (Length(Tile.Vehicles) > 0)) then
       AList.Add(Tile.Scene);
+end;
+
+procedure TOsm3dStreamingMap.AppendWorldShadowCasters(const AList: TCastleTransformList);
+begin
+  AppendMountedTileScenes(AList, False);
   if (FProceduralRenderer <> nil) and FProceduralRenderer.ExistsInRoot then
     AList.Add(FProceduralRenderer);
 end;
@@ -2741,7 +2718,7 @@ var
   Scene:     TProfiledScene;
   CT:        TCacheTile;
   Key:       string;
-  N, I, J:   Integer;
+  N, I, J, V:   Integer;
   TAsm0, TLoadMs: QWord;
   MountProfile: Boolean;
   TreePartitionStarted: QWord;
@@ -2824,6 +2801,9 @@ begin
     end;
 
     Scene := TProfiledScene.Create(Self);
+    { Static native tile meshes share conservative spatial occlusion tests.
+      Animated people/traffic and procedural vegetation use separate scenes. }
+    Scene.StaticOcclusionGrouping := True;
     { bsmCGE (теневой источник байка, Global): в его shadow-volume проход
       попадают ВСЕ сцены с CastShadows=True. Тайловые сцены — миллионы
       вершин, silhouette-экстракция по ним вешает main thread навсегда
@@ -2868,18 +2848,7 @@ begin
       LogMain(Format('BuildingShadows TEST: shadow-sun (Shadows=True) '
         + 'injected into tile %s', [Key]));
     end;
-    if GlobalMountInWorker then
-    begin
-      { отложенный фоновый монтаж: сцену НЕ наполняем здесь. Сначала main
-        завершит всю работу со сценой (свойства ниже, Exists=False, Add в граф),
-        и лишь потом отдаём её фоновому потоку (EnqueueMount после Add). }
-      Scene.MountLoaded := False;
-      Scene.MountFailed := False;
-    end
-    else
-    begin
-      Scene.MountGraph(Root);
-    end;
+    MountScene(Scene, Root);
     { CGE's native DistanceCulling measures from the scene bounding-box
       centre, which a single runaway vertex can drag far off the tile.
       Disabled here (0) — UpdateDistanceCulling does the cut per frame
@@ -2895,15 +2864,22 @@ begin
     Scene.Pickable := False;
     Scene.Exists := False;              { the base-tile ring turns it on }
     Batch.Owner.Add(Scene);
-    { Сцена создана, настроена, инертна (Exists=False) и добавлена в граф — main
-      с её ГРАФОМ закончил (дальше только CT.Scene := Scene и работа с моделью).
-      Теперь фоновый поток наполняет её Scene.Load; активирует обратно main по
-      готовности (SyncMountedExists в Update). }
-    if GlobalMountInWorker then
-      EnqueueMount(Scene, Root);
 
     CT := TCacheTile.Create;
     CT.Scene  := Scene;
+    if Assembled.Tiles[I].UploadPreview <> nil then
+    begin
+      CT.UploadPreview := TCastleScene.Create(nil);
+      CT.UploadPreview.Name := 'StagedGroundPreview';
+      CT.UploadPreview.CastShadows := False;
+      CT.UploadPreview.ReceiveShadowVolumes := False;
+      CT.UploadPreview.Load(Assembled.Tiles[I].UploadPreview, True);
+      Assembled.Tiles[I].UploadPreview := nil;
+      CT.UploadPreview.Collides := False;
+      CT.UploadPreview.Pickable := False;
+      CT.UploadPreview.Exists := False;
+      Batch.Owner.Add(CT.UploadPreview);
+    end;
     CT.Soundscape:=Assembled.Tiles[I].Soundscape;
     Assembled.Tiles[I].Soundscape:=nil;
     CT.GpuGround:=Assembled.Tiles[I].GpuGround;
@@ -2943,6 +2919,11 @@ begin
          AModels[J].TileId.Equals(CT.Tile) then
       begin
         CT.TravelRoads:=TTravelRoadIndex.Create(AModels[J],CT.CenterX,CT.CenterZ,TileScaleX(CT.Tile));
+        CT.Vehicles:=Copy(AModels[J].Vehicles);
+        for V:=0 to High(CT.Vehicles)do begin
+          CT.Vehicles[V].Position.X:=CT.CenterX+CT.Vehicles[V].Position.X*TileScaleX(CT.Tile);
+          CT.Vehicles[V].Position.Z:=CT.CenterZ+CT.Vehicles[V].Position.Z;
+        end;
         CpuReady:=(I<Length(CpuData))and PreparedTileCpuMatches(CpuData[I],
           AModels[J],CT.Tile,CpuSerial,FOrigin,CT.CenterX,CT.CenterZ,TileScaleX(CT.Tile));
         CpuGroundNeeded:=not((GpuGroundMode=ggGpu)and(CT.GpuGround<>nil));
@@ -2950,6 +2931,7 @@ begin
           if not CpuGroundNeeded then begin
             { A runtime CPU->GPU switch does not retain an unused CPU grid. }
             CpuData[I].Ground.GroundVertices:=nil;CpuData[I].Ground.GroundIndices:=nil;
+            CpuData[I].Ground.GroundMaterials:=nil;
             CpuData[I].Ground.GroundBin:=nil;CpuData[I].Ground.GroundHasField:=True;
             Inc(GpuGroundOnly);
           end;
@@ -3194,6 +3176,28 @@ begin
   { Tree silhouettes come from the generated species atlases in the shared shadow pass. }
 end;
 
+procedure TOsm3dStreamingMap.PrepareMotorTraffic(const Models:array of TTileModel);
+var I:Integer;DS:TOSMDataset;Box:TLatLonBox;Needed:Boolean;
+begin
+  if(FBlockGen=nil)or FDestroying then Exit;
+  Needed:=False;Box:=Default(TLatLonBox);
+  for I:=0 to High(Models)do if NeedsVehicleEnrichment(Models[I])then begin
+    if not Needed then Box:=Models[I].Box else begin
+      Box.MinLat:=Min(Box.MinLat,Models[I].Box.MinLat);Box.MaxLat:=Max(Box.MaxLat,Models[I].Box.MaxLat);
+      Box.MinLon:=Min(Box.MinLon,Models[I].Box.MinLon);Box.MaxLon:=Max(Box.MaxLon,Models[I].Box.MaxLon);
+    end;Needed:=True;
+  end;
+  if not Needed then Exit;
+  DS:=nil;
+  try
+    try
+      DS:=FBlockGen.CachedOsmDatasetForBox(Box);
+      if DS=nil then Exit;
+      for I:=0 to High(Models)do if not FDestroying then EnrichVehicleLayer(Models[I],DS);
+    except on E:Exception do LogMain('motor layer enrichment skipped: '+E.Message) end;
+  finally DS.Free end;
+end;
+
 procedure TOsm3dStreamingMap.MountBatch(const AIds: array of TGeoTileId;
   const AModels: array of TTileModel);
 var
@@ -3242,6 +3246,7 @@ begin
       сшивка границ, альфа-маски деревьев. }
     PrepareBatchForAssemble(AIds, Models, Previews, BatchBorder);
 
+    PrepareMotorTraffic(Models);
     Assembled := TSceneAssembler.AssembleCachedTiles(
       Models, FOrigin, FHeightmapZoom, FSunDir, Trees, Previews, nil, FAsmCache,
       False, FManualScaleLat);
@@ -3583,6 +3588,7 @@ const
                        smkFarmland, smkForest];
 var
   MeshI, T, K, GX, GZ, N, Idx: Integer;
+  Source:TTileMeshRec;
   Msh: TMesh;
   A, B, C: TVector3;
   MinX, MaxX, MinZ, MaxZ: Single;
@@ -3640,12 +3646,15 @@ begin
     The triangle sequence and all coordinates remain unchanged. }
   SetLength(Result.GroundVertices, VertexCount + Length(Curbs.Positions));
   SetLength(Result.GroundIndices, TriCount * 3 + Length(Curbs.Indices));
+  SetLength(Result.GroundMaterials,TriCount+Length(Curbs.Indices) div 3);
+  for K:=0 to High(Result.GroundMaterials)do Result.GroundMaterials[K]:=-1;
   OutTri := 0;
   OutVertex := 0;
   for MeshI := 0 to AModel.MeshCount - 1 do
   begin
-    if not (AModel.Meshes[MeshI].Material in GROUND_MESH_KINDS) then Continue;
-    Msh := AModel.Meshes[MeshI].Mesh;
+    Source:=AModel.Meshes[MeshI];
+    if not (Source.Material in GROUND_MESH_KINDS) then Continue;
+    Msh := Source.Mesh;
     if Msh = nil then Continue;
     Idxs := Msh.Indices;
     Verts := Msh.Vertices;
@@ -3656,6 +3665,11 @@ begin
     end;
     for K := 0 to Msh.TriangleCount * 3 - 1 do
       Result.GroundIndices[OutTri * 3 + K] := OutVertex + Idxs[K];
+    if Length(Source.MatIds)=Msh.VertexCount then
+      for K:=0 to Msh.TriangleCount-1 do
+        if (Source.MatIds[Idxs[K*3]]=Source.MatIds[Idxs[K*3+1]])and
+          (Source.MatIds[Idxs[K*3]]=Source.MatIds[Idxs[K*3+2]])then
+          Result.GroundMaterials[OutTri+K]:=Source.MatIds[Idxs[K*3]];
     Inc(OutVertex, Msh.VertexCount);
     Inc(OutTri, Msh.TriangleCount);
   end;
@@ -3670,6 +3684,7 @@ begin
   for K := 0 to High(Curbs.Indices) do
     Result.GroundIndices[OutTri * 3 + K] := OutVertex + Curbs.Indices[K];
   TriCount := OutTri + Length(Curbs.Indices) div 3;
+  for K:=OutTri to TriCount-1 do Result.GroundMaterials[K]:=GROUND_CONTACT_CURB;
 
   { 3) Bin-сетка GroundGridN x GroundGridN: треугольник попадает во все
        ячейки, которые пересекает его XZ-AABB. GroundYAt перебирает
@@ -3733,6 +3748,7 @@ begin
   Tile.GroundMinX:=Data.GroundMinX;Tile.GroundMaxX:=Data.GroundMaxX;
   Tile.GroundMinZ:=Data.GroundMinZ;Tile.GroundMaxZ:=Data.GroundMaxZ;
   Tile.GroundVertices:=Data.GroundVertices;Tile.GroundIndices:=Data.GroundIndices;
+  Tile.GroundMaterials:=Data.GroundMaterials;
   Tile.GroundBin:=Data.GroundBin;
   Data:=Default(TPreparedTileGround);
 end;
@@ -3808,6 +3824,11 @@ end;
 destructor TCacheTile.Destroy;
 begin
   if (GpuOwner<>nil)and(GpuGround<>nil) then GpuOwner.RemoveTile(GpuGround);
+  if UploadPreview <> nil then
+  begin
+    if (Batch <> nil) and (Batch.Owner <> nil) then Batch.Owner.Remove(UploadPreview);
+    FreeAndNil(UploadPreview);
+  end;
   FreeAndNil(TravelRoads);FreeAndNil(Soundscape);FreeAndNil(GpuGround);inherited;
 end;
 
@@ -3820,6 +3841,19 @@ begin
   SetLength(Result,N);
 end;
 
+function TOsm3dStreamingMap.NearbyParkedVehicles(const P:TVector3;Radius:Single):TTileVehicles;
+var CT:TCacheTile;I,N:Integer;
+begin
+  Result:=nil;N:=0;if FTileIndex=nil then Exit;
+  for CT in FTileIndex.Values do begin
+    if(CT.Scene=nil)or not CT.Scene.Exists then Continue;
+    for I:=0 to High(CT.Vehicles)do if RoadDistanceSq(P,CT.Vehicles[I].Position)<Sqr(Radius)then begin
+      if N=Length(Result)then SetLength(Result,Max(32,N*2));Result[N]:=CT.Vehicles[I];Inc(N);
+    end;
+  end;
+  SetLength(Result,N);
+end;
+
 procedure TOsm3dStreamingMap.RenderGpuGround;
 var CT:TCacheTile;
 begin
@@ -3827,6 +3861,12 @@ begin
   for CT in FTileIndex.Values do if CT.GpuGround<>nil then
     CT.GpuGround.SceneReady:=TileSceneReady(CT.Tile);
   FGpuGround.Render;
+end;
+procedure TOsm3dStreamingMap.PrepareGpuPrograms;
+begin
+  if FGpuGround<>nil then FGpuGround.PrepareProgram;
+  if FProceduralRenderer<>nil then FProceduralRenderer.PreparePrograms;
+  if FGrassRenderer<>nil then FGrassRenderer.PreparePrograms;
 end;
 function TOsm3dStreamingMap.GrassDiagnostics:string;
 begin
@@ -3875,7 +3915,7 @@ begin
     Diagnostics.Add('tile',Id.ToString);
     Diagnostics.Add('pending',PendingTileWork);
     Diagnostics.Add('assembling',InterlockedCompareExchange(FAsmPending,0,0));
-    Diagnostics.Add('mounting',InterlockedCompareExchange(FMountPending,0,0));
+    Diagnostics.Add('mounting',0); { main-thread mount is synchronous }
     Diagnostics.Add('resident',FTileIndex.Count);
     Diagnostics.Add('scene_ready',TileSceneReady(Id));
     if FStreamer<>nil then Diagnostics.Add('streamer',FStreamer.DescribeTile(Id));
@@ -3900,6 +3940,18 @@ end;
 
 function TOsm3dStreamingMap.GroundNearYAt(WorldX,WorldZ,ReferenceY:Single;
   out AY:Single):Boolean;
+begin
+  Result:=ResolveGroundNearYAt(WorldX,WorldZ,ReferenceY,AY,True);
+end;
+
+function TOsm3dStreamingMap.GroundNearYAtCpu(WorldX,WorldZ,ReferenceY:Single;
+  out AY:Single):Boolean;
+begin
+  Result:=ResolveGroundNearYAt(WorldX,WorldZ,ReferenceY,AY,False);
+end;
+
+function TOsm3dStreamingMap.ResolveGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;
+  out AY:Single;const AllowGpuPatch:Boolean):Boolean;
 var TileId,OtherId:TGeoTileId; CT,Other:TCacheTile; GY,Low,HighY:Single; GHit,AnyHit:Boolean;
   DX,DZ,I,J:Integer;TX,TY:Int64;
 begin
@@ -3938,11 +3990,11 @@ begin
     Exit(False);
   end;
 
-  if LocalRiderTile(TileId)and(CT.GpuGround<>nil)then
+  if (not AllowGpuPatch or LocalRiderTile(TileId))and(CT.GpuGround<>nil)then
     Exit(CT.GpuGround.SampleGeometry(WorldX-CT.CenterX,WorldZ-CT.CenterZ,
       ReferenceY,CurbContactsEnabled,AY));
 
-  if (FGpuGround<>nil) and (CT.GpuGround<>nil) then begin
+  if AllowGpuPatch and (FGpuGround<>nil) and (CT.GpuGround<>nil) then begin
     GHit:=FGpuGround.Sample(CT.GpuGround,WorldX-CT.CenterX,WorldZ-CT.CenterZ,
       ReferenceY,CurbContactsEnabled,GY,GpuGroundMode=ggGpu);
     if GpuGroundMode=ggGpu then begin AY:=GY;Exit(GHit) end;
@@ -3951,12 +4003,15 @@ begin
   if Result and GHit then FGpuGround.Compare(AY,GY);
 end;
 
-function TCacheTile.SampleGround(const LX,LZ,ReferenceY:Single; out AY:Single):Boolean;
-var N,GX,GZ,Idx,K,Tri:Integer; A,B,C:TVector3;
+function TCacheTile.SampleGround(const LX,LZ,ReferenceY:Single; out AY:Single;
+  MaterialId:PInteger):Boolean;
+var N,GX,GZ,Idx,K,Tri,BestTri,LowTri:Integer; A,B,C:TVector3;
   Det,W0,W1,W2,BestY,Tolerance,SampleY,LowestY:Single;
   Found,AnySurface:Boolean;
 begin
   Result:=False; AY:=0;
+  BestTri:=-1;LowTri:=-1;
+  if MaterialId<>nil then MaterialId^:=-1;
   if (GroundMaxX - GroundMinX < 1.0) or
      (GroundMaxZ - GroundMinZ < 1.0) then Exit;
 
@@ -3996,17 +4051,51 @@ begin
     if (W0 < -Tolerance) or (W1 < -Tolerance) or (W2 < -Tolerance) then Continue;
 
     SampleY:=A.Y*W0+B.Y*W1+C.Y*W2;
-    if (not AnySurface) or (SampleY<LowestY) then LowestY:=SampleY;
+    if (not AnySurface) or (SampleY<LowestY) then begin LowestY:=SampleY;LowTri:=Tri end;
     AnySurface:=True;
     // Highest reachable floor: curbs remain solid, upper decks/terrain do
     // not steal contact from a rider already travelling underneath them.
     if (SampleY<=ReferenceY+0.75) and ((not Found) or (SampleY>BestY)) then
-    begin BestY:=SampleY; Found:=True end;
+    begin BestY:=SampleY;BestTri:=Tri; Found:=True end;
   end;
 
   if not AnySurface then Exit;
-  if Found then AY:=BestY else AY:=LowestY;
+  if Found then begin AY:=BestY;Tri:=BestTri end else begin AY:=LowestY;Tri:=LowTri end;
+  if (MaterialId<>nil)and(Tri>=0)and(Tri<Length(GroundMaterials))then MaterialId^:=GroundMaterials[Tri];
   Result:=True;
+end;
+
+function TOsm3dStreamingMap.TraversableGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;
+  out AY:Single):Boolean;
+var Id,OtherId:TGeoTileId;CT,Other:TCacheTile;DX,DZ,I,J,M,LowM,HighM:Integer;
+  TX,TY:Int64;H,Low,HighY:Single;Hit:Boolean;
+begin
+  Result:=False;AY:=0;
+  if(FProj=nil)or(FCache=nil)or(FCache.Grid=nil)or(FTileIndex=nil)then Exit;
+  Id:=FCache.Grid.TileAt(FProj.Unproject(WorldX,WorldZ));
+  if not FTileIndex.TryGetValue(Id.ToKey,CT)or(CT=nil)then Exit;
+  DX:=0;DZ:=0;
+  if WorldX<CT.GeoMinX+1 then DX:=1 else if WorldX>CT.GeoMaxX-1 then DX:=-1;
+  if WorldZ<CT.GeoMinZ+1 then DZ:=1 else if WorldZ>CT.GeoMaxZ-1 then DZ:=-1;
+  Low:=1e30;HighY:=-1e30;LowM:=-1;HighM:=-1;
+  for J:=0 to Ord(DZ<>0)do for I:=0 to Ord(DX<>0)do begin
+    TX:=Int64(Id.TX)+I*DX;TY:=Int64(Id.TY)+J*DZ;
+    if(TX<0)or(TY<0)then Continue;
+    OtherId:=TGeoTileId.Make(0,True,TX,TY);
+    if not FTileIndex.TryGetValue(OtherId.ToKey,Other)then Continue;
+    if not Other.GroundHasField then Continue;
+    M:=-1;
+    if Other.GpuGround<>nil then
+      Hit:=Other.GpuGround.SampleGeometry(WorldX-Other.CenterX,WorldZ-Other.CenterZ,
+        ReferenceY,CurbContactsEnabled,H,@M)
+    else Hit:=Other.SampleGround(WorldX-Other.CenterX,WorldZ-Other.CenterZ,ReferenceY,H,@M);
+    if not Hit then Continue;
+    if H<Low then begin Low:=H;LowM:=M end;
+    if(H<=ReferenceY+0.75)and(H>HighY)then begin HighY:=H;HighM:=M end;
+  end;
+  if Low>1e19 then Exit;
+  if HighY> -1e19 then begin AY:=HighY;M:=HighM end else begin AY:=Low;M:=LowM end;
+  Result:=(M=GROUND_CONTACT_CURB)or((M>=0)and(M<GROUND_MAT_COUNT)and(M<>GROUND_MAT_WATER));
 end;
 
 function TOsm3dStreamingMap.GroundNearYCorrAt(WorldX,WorldZ,ReferenceY:Single;
@@ -6744,6 +6833,14 @@ begin
   AStage := ''; APct := -1; Result := False;
   if (FStreamer = nil) or not FStreamer.BlockProgressForTile(AId, Progress) then Exit;
   if Progress.Phase = bpWait then Exit;
+  if Progress.Stage=MapPrepareStage then begin
+    AStage := Format(UiText(MapPrepareStage),[Progress.Completed,Progress.Total]);
+    Exit(True);
+  end;
+  if Progress.Stage=MapQueueStage then begin
+    AStage := Format(UiText('Queue %d/%d'),[Progress.Completed,Progress.Total]);
+    Exit(True);
+  end;
   AStage := UiText(Progress.Stage);
   if Progress.Total > 0 then
     APct := EnsureRange(Integer(Progress.Completed * 100 div Progress.Total), 0, 100);
@@ -6869,7 +6966,7 @@ begin
     for Key in FLoadTiles.Keys do
     begin
       Lt  := FLoadTiles[Key];
-      if TileSceneReady(Lt.Id) then begin Gone.Add(Key); Continue; end;  { смонтирован }
+      if TileSceneReady(Lt.Id) then begin Gone.Add(Key); Continue; end;
       { текст прогресса }
       Txt := LoadPhaseText(Lt.Id);
       if (Txt <> Lt.Last) and (Lt.Text <> nil) then
@@ -7062,15 +7159,6 @@ begin
     for CT in ABatch.Tiles do
       if FStreamer.HasPendingShadow(CT.Tile.ToString) then Exit;
 
-  { То же — отложить, если сцена тайла ещё наполняется mount-воркером: освободить
-    её сейчас значило бы дёрнуть сцену в момент Scene.Load. Дальний батч новых
-    задач монтажа не получает, поэтому воркер добьёт её за кадр-два, и тогда батч
-    выгрузится чисто. НЕблокирующая замена прежнему FlushMountWorker (см. ниже). }
-  for CT in ABatch.Tiles do
-    if (CT.Scene <> nil) and
-       (InterlockedCompareExchange(CT.Scene.MountFinished, 0, 0) = 0) then
-      Exit;
-
   { 1 — out of the render tree and the live set. }
   if ABatch.Owner <> nil then
     Remove(ABatch.Owner);
@@ -7183,7 +7271,8 @@ end;
 function TOsm3dStreamingMap.LocalRiderBatch(B:TCacheBatch):Boolean;
 var I:Integer;
 begin
-  for I:=0 to B.Tiles.Count-1 do if LocalRiderTile(B.Tiles[I].Tile)then Exit(True);
+  for I:=0 to B.Tiles.Count-1 do
+    if LocalRiderTile(B.Tiles[I].Tile)or FutureCameraTile(B.Tiles[I].Tile)then Exit(True);
   Result:=False;
 end;
 
@@ -7192,9 +7281,11 @@ var I,N:Integer;
 begin
   if FStreamer=nil then Exit;
   N:=Length(FWarmupTilePins);
-  SetLength(FCombinedTilePins,N+FLocalRiderTileCount);
+  SetLength(FCombinedTilePins,N+FLocalRiderTileCount+Length(FFutureCameraPins));
   for I:=0 to N-1 do FCombinedTilePins[I]:=FWarmupTilePins[I];
   for I:=0 to FLocalRiderTileCount-1 do FCombinedTilePins[N+I]:=FLocalRiderTiles[I];
+  Inc(N,FLocalRiderTileCount);
+  for I:=0 to High(FFutureCameraPins)do FCombinedTilePins[N+I]:=FFutureCameraPins[I];
   FStreamer.SetPinnedTiles(FCombinedTilePins);
 end;
 
@@ -7236,6 +7327,63 @@ begin
     or render pass: just keep bounded requests current and use normal uploads. }
   for I:=0 to FLocalRiderTileCount-1 do
     FStreamer.WantTile(FLocalRiderTiles[I],1.0+I*0.001,True);
+end;
+
+function TOsm3dStreamingMap.FutureCameraTile(const Id:TGeoTileId):Boolean;
+var I:Integer;
+begin
+  for I:=0 to High(FFutureCameraPins)do if FFutureCameraPins[I].ToKey=Id.ToKey then Exit(True);
+  Result:=False;
+end;
+
+procedure TOsm3dStreamingMap.WantFutureCameraTiles;
+var I:Integer;R:TCameraPrefetchRequest;
+begin
+  if FStreamer=nil then Exit;
+  if(World=nil)or not ReadCameraPrefetch(PtrUInt(World.MainCamera),R)then begin
+    if Length(FFutureCameraPins)>0 then begin
+      FFutureCameraPins:=nil;FFutureCameraSerial:=0;RefreshPinnedUnion;
+    end;
+    Exit;
+  end;
+  for I:=0 to High(FFutureCameraPins)do
+    FStreamer.WantTile(FFutureCameraPins[I],10000+I*0.001,True);
+end;
+
+function TOsm3dStreamingMap.PrepareFutureCamera(const Request:TCameraPrefetchRequest;out FollowReady:Boolean):Boolean;
+var I,J,K,N,Role,SampleIndex:Integer;P:TVector3;Id:TGeoTileId;Tile:TCacheTile;CameraTiles:TGeoTileIdArray;
+begin
+  Result:=True;FollowReady:=Request.HasFollow;
+  if FDestroying or(World=nil)or(FCache=nil)or(FProj=nil)or(FStreamer=nil)or
+    (PtrUInt(World.MainCamera)<>Request.Owner)then Exit;
+  if(FFutureCameraSerial<>Request.Serial)or(GetTickCount64>=FFutureCameraAt)then begin
+    FFutureCameraPins:=nil;FFutureCameraRoles:=nil;
+    { Pin both corridors at once. Follow tiles get first priority; never let
+      a speculative cut evict the route needed to return to the riders. }
+    for I:=CameraPrefetchTotalViews(Request)-1 downto 0 do begin
+      SampleIndex:=I;P:=CameraPrefetchView(Request,SampleIndex).Position;
+      if I>=CameraPrefetchViewCount then Role:=2 else Role:=1;
+      CameraTiles:=FStreamer.CameraUploadTiles(FProj.Unproject(P.X,P.Z));
+      for J:=0 to High(CameraTiles)do begin
+        Id:=CameraTiles[J];K:=0;
+        while(K<Length(FFutureCameraPins))and(FFutureCameraPins[K].ToKey<>Id.ToKey)do Inc(K);
+        if K=Length(FFutureCameraPins)then begin
+          N:=K+1;SetLength(FFutureCameraPins,N);SetLength(FFutureCameraRoles,N);
+          FFutureCameraPins[K]:=Id;FFutureCameraRoles[K]:=0;
+        end;
+        FFutureCameraRoles[K]:=FFutureCameraRoles[K]or Role;
+      end;
+    end;
+    FFutureCameraSerial:=Request.Serial;FFutureCameraAt:=GetTickCount64+500;
+    RefreshPinnedUnion;
+  end;
+  WantFutureCameraTiles;
+  for I:=0 to High(FFutureCameraPins)do
+    if not FTileIndex.TryGetValue(FFutureCameraPins[I].ToKey,Tile)or
+      (Tile.Scene=nil)or not Tile.Scene.MountReadyForRender then begin
+      if(FFutureCameraRoles[I]and 1)<>0 then Result:=False;
+      if(FFutureCameraRoles[I]and 2)<>0 then FollowReady:=False;
+    end;
 end;
 
 procedure TOsm3dStreamingMap.PurgeFarBatches(const ACamPos: TVector3);
@@ -7326,7 +7474,6 @@ begin
   {$IFDEF IAM_LIVE}IamLiveTrack(847);{$ENDIF}
   if FBatchList = nil then Exit;
 
-  FlushMountWorker;   { дождаться фонового монтажа перед освобождением сцен }
   for B in FBatchList do
   begin
     for CT in B.Tiles do
@@ -7495,10 +7642,11 @@ begin
       end;
       StreamTile := FCache.Grid.TileAt(StreamLL);
 
-      { Accessory sprites (traffic-light blink) — animate the CURRENT tile only,
-        so per-frame node updates stay where the camera is. }
-      if FTileIndex.TryGetValue(StreamTile.ToKey, CurCT) and (CurCT <> nil) then
-        CurCT.AnimateAccessories(SecondsPassed);
+      { One clock for visible signals and vehicle right-of-way. Update every
+        resident tile; a signal across a tile boundary must not stay frozen. }
+      if AnimateTrafficSignalsActive then AdvanceWorldTrafficSignals(SecondsPassed);
+      for CurCT in FTileIndex.Values do
+        if CurCT <> nil then CurCT.AnimateAccessories(SecondsPassed);
 
       { Wind uniforms track WindNow every frame -> push un-rate-limited to
         every resident tile's shadow effect, in phase with the 3D canopy. }
@@ -7836,6 +7984,7 @@ begin
       TPump0 := GetTickCount64;
       FStreamer.Pump(StreamLL, SecondsPassed);
       WantLocalRiderTiles;
+      WantFutureCameraTiles;
       { Route-only: печём ВЕСЬ коридор пути на диск (порция за кадр). Камерный
         keyhole (ограниченный коридором WantFilter'ом) монтирует ближние тайлы. }
       if FRouteOnlyGeom then PumpRouteCorridorPregen;
@@ -7847,16 +7996,17 @@ begin
         наполнил, и держать скрытыми ещё не готовые (дёшево — тайлов единицы). }
       SyncMountedExists;
 
-      { Drain up to UploadsPerFrame ready tile models into one pack and
-        assemble + cache them with a single AssembleCachedTiles call.
-        Во время прогрева (под оверлеем фризы не видны) бюджет ×4 — тайлы
-        маршрута нужны смонтированными к постановке райдера. }
+      { One background adoption at a time. The next tile must weld against
+        the preceding tile's published border, even when both were already
+        cached. Streamer I/O and DEM generation can keep running ahead. }
       Budget := UploadsPerFrame;
-      if FWarmupShown then Budget := Budget * 4;
+      if GlobalAssembleInWorker then Budget := 1
+      else if FWarmupShown then Budget := Budget * 4;
       if Budget < 1 then Budget := 1;
       { Most frames have nothing to upload. Allocate the owned batch only
         after the first ready model has actually been taken from the queue. }
-      if FStreamer.NextUpload(Id, Model) then
+      if (not GlobalAssembleInWorker or (PendingAssemblyJobs = 0)) and
+        FStreamer.NextUpload(Id, Model) then
       begin
         SetLength(BatchIds,    Budget);
         SetLength(BatchModels, Budget);
@@ -8387,7 +8537,7 @@ procedure TAssembleWorker.Execute;
 var
   Job: TAssembleJob;
   Got: Boolean;
-  k,I,J: Integer;
+  I,J: Integer;
   CpuStarted:QWord;
 begin
   while not Terminated do
@@ -8404,14 +8554,27 @@ begin
         LeaveCriticalSection(FMap.FAsmLock);
       end;
       if not Got then Break;
-      { тяжёлая сборка X3D-графа — вне главного потока. Реестр теней (FAsmCache)
-        потокобезопасен (критсекция), атласы прогреты и только читаются. }
+      { No X3D construction, traversal or destruction on this thread. Even
+        private nodes share CGE's destruction notifications and parent lists. }
       Job.Failed := False;
       try
-        Job.Assembled := TSceneAssembler.AssembleCachedTiles(
-          Job.Models, FMap.FOrigin, FMap.FHeightmapZoom, FMap.FSunDir,
-          Job.Trees, Job.Previews, nil, FMap.FAsmCache,
-          False, FMap.FManualScaleLat);
+      case Job.Stage of
+      tpsTraffic:
+      begin
+        FMap.PrepareMotorTraffic(Job.Models);
+        if Job.PrepareGround and not Terminated then begin
+          CpuStarted:=GetTickCount64;
+          Job.PreparedGround:=TPreparedCachedGround.Create(Job.Models,
+            Job.CpuOrigin,Job.CpuScaleX,Job.ManualScaleLat,Job.CpuHeightmapZoom);
+          if(GetTickCount64-CpuStarted>=20)or
+            (GetEnvironmentVariable('REZVIVO_TILE_MOUNT_PROFILE')='1')then
+            FMap.LogMain(Format('TILE_GROUND_PREPARE worker=1 serial=%d elapsed_ms=%d',
+              [Job.CpuSerial,GetTickCount64-CpuStarted]));
+        end;
+        Job.Stage := tpsGraph;
+      end;
+      tpsDerived:
+      begin
         { The same owned models and baked curbs that main used to scan again.
           Read numeric assembled metadata only; never touch a live scene. }
         if Job.CpuEnabled and(Job.Assembled<>nil)and not Terminated then begin
@@ -8440,28 +8603,27 @@ begin
           end;end;
           Job.CpuMs:=GetTickCount64-CpuStarted;
         end;
+        Job.Stage := tpsMount;
+      end;
+      else raise Exception.Create('Invalid numeric tile preparation stage');
+      end;
         if Terminated then Job.Failed:=True;
       except
         on E: Exception do
         begin
           Job.Failed := True;
-          FMap.LogMain('async assemble FAILED: ' + E.Message);
+          FMap.LogMain('tile preparation FAILED: ' + E.Message);
         end;
       end;
-      { превью потреблены сборкой — освобождаем здесь }
-      for k := 0 to High(Job.Previews) do
-        if Job.Previews[k] <> nil then FreeAndNil(Job.Previews[k]);
-      SetLength(Job.Previews, 0);
-      Job.TAsmMs := GetTickCount64 - Job.TAsm0;
       EnterCriticalSection(FMap.FAsmLock);
       try
         FMap.FAsmDoneQueue.Enqueue(Job);
-        { Transfer the outer managed array before main may adopt its contents. }
-        Job.CpuData:=nil;
+        InterLockedDecrement(FMap.FAsmPending);
+        { Transfer all ownership before main may adopt or free the job. }
+        Job:=Default(TAssembleJob);
       finally
         LeaveCriticalSection(FMap.FAsmLock);
       end;
-      InterLockedDecrement(FMap.FAsmPending);
     until Terminated;
   end;
 end;
@@ -8475,6 +8637,7 @@ begin
     if J.Previews[k] <> nil then J.Previews[k].Free;
   if J.BatchBorder <> nil then J.BatchBorder.Free;
   if J.Assembled <> nil then J.Assembled.Free;
+  J.PreparedGround.Free;
 end;
 
 procedure TOsm3dStreamingMap.FreeRemainingAssembleJobs;
@@ -8497,6 +8660,7 @@ begin
   N := Length(AModels);
   if N = 0 then Exit;
   Job:=Default(TAssembleJob);
+  Job.Stage:=tpsTraffic;
   { Общий с MountBatch пролог: красные сферы, превью земли, сшивка границ,
     альфа-маски деревьев. }
   PrepareBatchForAssemble(AIds, AModels, Previews, Border);
@@ -8513,12 +8677,16 @@ begin
   Inc(FAsmSerial);Job.CpuSerial:=FAsmSerial;
   Job.CpuEnabled:=GetEnvironmentVariable('REZVIVO_TILE_DERIVED_WORKER')<>'0';
   Job.CpuMode:=GpuGroundMode;Job.CpuGrass:=FGrassRenderer<>nil;Job.CpuOrigin:=FOrigin;
+  Job.CpuHeightmapZoom:=FHeightmapZoom;
+  Job.PrepareGround:=RenderRoadsActive and RenderLanduseActive;
+  Job.ManualScaleLat:=FManualScaleLat;
+  SetLength(Job.CpuScaleX,N);
+  for I:=0 to N-1 do if AModels[I]<>nil then
+    Job.CpuScaleX[I]:=TileScaleX(AModels[I].TileId);
   if Job.CpuEnabled then begin
     Job.CpuGrassRules:=CaptureGrassSourceRules;
-    SetLength(Job.CpuScaleX,N);
     SetLength(Job.CpuResident,N);
     for I:=0 to N-1 do if AModels[I]<>nil then begin
-      Job.CpuScaleX[I]:=TileScaleX(AModels[I].TileId);
       Job.CpuResident[I]:=FTileIndex.ContainsKey(AModels[I].TileId.ToKey);
     end;
   end;
@@ -8526,26 +8694,35 @@ begin
     их, пока воркер читает (модель теперь живёт в job). }
   for I := 0 to N - 1 do
     FStreamer.ReleaseUploadOwnership(AIds[I]);
+  QueueTilePreparation(Job);
+end;
+
+procedure TOsm3dStreamingMap.QueueTilePreparation(const Job:TAssembleJob);
+begin
   EnterCriticalSection(FAsmLock);
   try
     FAsmQueue.Enqueue(Job);
+    InterLockedIncrement(FAsmPending);
   finally
     LeaveCriticalSection(FAsmLock);
   end;
-  InterLockedIncrement(FAsmPending);
   RTLEventSetEvent(FAsmWake);
 end;
 
 procedure TOsm3dStreamingMap.DrainAssembled;
-var Job: TAssembleJob; Got: Boolean; I, Budget: Integer;
+var
+  Job: TAssembleJob;
+  Got, HandedOff: Boolean;
+  I, Budget: Integer;
+  Started, DrainStarted: QWord;
+  Graph: TAssembledScenes;
+  Border: TBorderWorldMap;
 begin
   if(FAsmDoneQueue=nil)or FDestroying then Exit;
-  { не монтировать несколько тяжёлых load-фаз за один кадр — тот же бюджет,
-    что и у синхронного дренажа, иначе фризы стакаются. Во время прогрева
-    (под оверлеем фризы не видны) — ×4, как в Update. }
-  Budget := UploadsPerFrame;
-  if FWarmupShown then Budget := Budget * 4;
-  if Budget < 1 then Budget := 1;
+  { Each graph/mount stage consumes one slot. Never wait for a worker here;
+    a numeric result comes back on a later frame. }
+  Budget := Max(1, UploadsPerFrame);
+  DrainStarted := GetTickCount64;
   while Budget > 0 do
   begin
     Got := False;
@@ -8557,153 +8734,115 @@ begin
       LeaveCriticalSection(FAsmLock);
     end;
     if not Got then Break;
-    try
-    if Job.CpuError<>'' then LogMain('tile derived preparation fallback: '+Job.CpuError);
-    try
-    if not Job.Failed then
-      { MountAssembled владеет и освобождает Assembled + BatchBorder }
-      MountAssembled(Job.Assembled, Job.Trees, Job.BatchBorder,
-                     Job.Models, Job.Ids, Job.TAsmMs,Job.CpuData,Job.CpuSerial,Job.CpuGrassRules)
-    else
-    begin
-      FreeAndNil(Job.BatchBorder);
-      FreeAndNil(Job.Assembled);
-    end;
-    finally Job.CpuData:=nil;end;
-    if Job.CpuEnabled and(GetEnvironmentVariable('REZVIVO_TILE_MOUNT_PROFILE')='1')then
-      LogMain(Format('tile derived worker: serial=%d tiles=%d cpu_ms=%d failed=%d',
-        [Job.CpuSerial,Length(Job.Ids),Job.CpuMs,Ord(Job.Failed)]));
-    { Модели MountAssembled не освобождает. Обычно отдаём их в
-      фон-сохранение (монтаж закончил, модель стабильна). НО прогревный
-      тайл уже записан в кэш сразу при генерации (ждущий тайл) —
-      повторно писать не нужно, спрашиваем стример и просто освобождаем. }
-    for I := 0 to High(Job.Models) do
-      if Job.Models[I] <> nil then
-        if FStreamer.AlreadyOnDisk(Job.Ids[I]) then
-          FreeAndNil(Job.Models[I])     { уже на диске — не переписываем }
-        else begin
-          FStreamer.EnqueueSave(Job.Ids[I], Job.Models[I]);
-          Job.Models[I]:=nil;           { ownership moved to the save queue }
-        end;
-    for I := 0 to High(Job.Ids) do
-      SwapGreenToDetail(Job.Ids[I]);
-    Inc(FDiagMounted, Length(Job.Ids));
     Dec(Budget);
-    finally
-      { A failed mount must not leak the models retained by its job. The
-        assembled graph belongs to MountAssembled/Batch already; do not
-        free it here. Successfully queued models were nilled above. }
+    HandedOff := False;
+    try
+      if Job.Failed then Continue;
+      if Job.Stage = tpsGraph then
+      begin
+        Started := GetTickCount64;
+        try
+          try
+            Job.Assembled := TSceneAssembler.AssembleCachedTiles(
+              Job.Models, FOrigin, FHeightmapZoom, FSunDir,
+              Job.Trees, Job.Previews, nil, FAsmCache, False, FManualScaleLat,
+              Job.PreparedGround);
+          except on E:Exception do
+          begin
+            LogMain('tile graph assembly FAILED: ' + E.Message);
+            Continue;
+          end;end;
+        finally
+          FreeAndNil(Job.PreparedGround);
+          for I:=0 to High(Job.Previews)do FreeAndNil(Job.Previews[I]);
+          Job.Previews:=nil;
+        end;
+        Job.TAsmMs:=GetTickCount64-Started;
+        if(Job.TAsmMs>=20)or(GetEnvironmentVariable('REZVIVO_TILE_MOUNT_PROFILE')='1')then
+          LogMain(Format('TILE_GRAPH_BUILD main=1 serial=%d elapsed_ms=%d',
+            [Job.CpuSerial, Job.TAsmMs]));
+        if Job.CpuEnabled and(Job.Assembled<>nil)then
+        begin
+          Job.Stage:=tpsDerived;
+          QueueTilePreparation(Job);
+          HandedOff:=True;
+          Continue;
+        end;
+        Job.Stage:=tpsMount;
+      end;
+      if Job.Stage<>tpsMount then
+        raise Exception.Create('Invalid main-thread tile preparation stage');
+      if Job.CpuError<>'' then LogMain('tile derived preparation fallback: '+Job.CpuError);
+      { Transfer graph ownership before MountAssembled, which retains it in
+        the batch (or frees an empty batch). Models remain job-owned. }
+      Graph:=Job.Assembled;Job.Assembled:=nil;
+      Border:=Job.BatchBorder;Job.BatchBorder:=nil;
+      MountAssembled(Graph, Job.Trees, Border, Job.Models, Job.Ids,
+        Job.TAsmMs, Job.CpuData, Job.CpuSerial, Job.CpuGrassRules);
       Job.CpuData:=nil;
-      for I:=0 to High(Job.Models)do FreeAndNil(Job.Models[I]);
+      if Job.CpuEnabled and(GetEnvironmentVariable('REZVIVO_TILE_MOUNT_PROFILE')='1')then
+        LogMain(Format('tile derived worker: serial=%d tiles=%d cpu_ms=%d failed=0',
+          [Job.CpuSerial,Length(Job.Ids),Job.CpuMs]));
+      for I:=0 to High(Job.Models)do
+      begin
+        if not FTileIndex.ContainsKey(Job.Ids[I].ToKey) then Continue;
+        FStreamer.MarkUploaded(Job.Ids[I]);
+        if Job.Models[I]<>nil then
+          if FStreamer.AlreadyOnDisk(Job.Ids[I])then
+            FreeAndNil(Job.Models[I])
+          else begin
+            FStreamer.EnqueueSave(Job.Ids[I],Job.Models[I]);
+            Job.Models[I]:=nil;
+          end;
+        SwapGreenToDetail(Job.Ids[I]);
+        Inc(FDiagMounted);
+      end;
+    finally
+      if not HandedOff then
+      begin
+        for I:=0 to High(Job.Ids) do
+          FStreamer.RetryUpload(Job.Ids[I], Job.Models[I]);
+        FreeAssembleJob(Job);
+      end;
+      Job:=Default(TAssembleJob);
+      { One indivisible stage can exceed the budget, but do not stack more
+        graph builds/loads into that same moving frame. }
+      if GetTickCount64-DrainStarted>=4 then Budget:=0;
     end;
   end;
 end;
 
-constructor TMountWorker.Create(AMap: TOsm3dStreamingMap);
-begin
-  FMap := AMap;
-  inherited Create(False);    { стартуем сразу }
-end;
-
-procedure TMountWorker.Execute;
-var
-  Job: TMountJob;
-  Got: Boolean;
-begin
-  while not Terminated do
-  begin
-    RTLEventWaitFor(FMap.FMountWake, 200);
-    if Terminated then Break;
-    repeat
-      Got := False;
-      EnterCriticalSection(FMap.FMountLock);
-      try
-        if FMap.FMountQueue.Count > 0 then
-        begin
-          Job := FMap.FMountQueue.Dequeue;
-          Got := True;
-        end;
-      finally
-        LeaveCriticalSection(FMap.FMountLock);
-      end;
-      if not Got then Break;
-
-      { MountGraph publishes the complete result after exception cleanup.
-        The batch retains its root for one bounded retry. }
-      if Job.Scene <> nil then Job.Scene.MountGraph(Job.Root);
-      InterLockedDecrement(FMap.FMountPending);
-    until Terminated;
-  end;
-end;
-
-procedure TOsm3dStreamingMap.EnqueueMount(Sc: TProfiledScene;
+{ Only called on main. Construction, Load and teardown of CGE graphs share
+  traversal pools and notification lists, even when Exists is False. }
+procedure TOsm3dStreamingMap.MountScene(Sc: TProfiledScene;
   Root: TX3DRootNode);
-var
-  Job: TMountJob;
+var Started, Elapsed: QWord;
 begin
   if Sc = nil then Exit;
   if Sc.Exists then FFarClipDirty := True;
   Sc.Exists := False;
   Sc.MountRoot := Root; Sc.MountErrorHandled := False;
-  Sc.MountLoaded := False; Sc.MountFailed := False;
-  InterlockedExchange(Sc.MountFinished, 0);
-  if FMountWorker = nil then
-  begin
-    { поток не создан — синхронный монтаж тут же }
-    Sc.MountGraph(Root);
-    Exit;
-  end;
-  Job.Scene := Sc;
-  Job.Root  := Root;
-  EnterCriticalSection(FMountLock);
-  try
-    InterLockedIncrement(FMountPending);
-    FMountQueue.Enqueue(Job);
-  finally
-    LeaveCriticalSection(FMountLock);
-  end;
-  RTLEventSetEvent(FMountWake);
+  Started := GetTickCount64;
+  Sc.MountGraph(Root);
+  Elapsed := GetTickCount64 - Started;
+  if (Elapsed >= 20) or
+     (GetEnvironmentVariable('REZVIVO_TILE_MOUNT_PROFILE') = '1') then
+    LogMain(Format('TILE_SCENE_LOAD main=1 elapsed_ms=%d success=%d',
+      [Elapsed, Ord(Sc.MountLoaded)]));
 end;
 
-procedure TOsm3dStreamingMap.FlushMountWorker;
-var
-  Spins: Integer;
-begin
-  if FMountWorker = nil then Exit;
-  Spins := 0;
-  { Ждём, пока фоновый поток не отпустит все сцены (FMountPending=0). Лимит —
-    предохранитель от вечного цикла; в норме очередь разбирается за миллисекунды
-    (Scene.Load одного тайла), а выгрузка случается редко. Спин дольше ~5 с
-    логируем: молчаливое минутное ожидание на главном потоке не отличить от
-    зависания. }
-  while (FMountPending > 0) and (Spins < 200000) do
-  begin
-    RTLEventSetEvent(FMountWake);
-    Sleep(1);
-    Inc(Spins);
-    if Spins mod 5000 = 0 then
-      LogMain(Format('FlushMountWorker: still waiting, pending=%d (%d s)',
-        [FMountPending, Spins div 1000]));
-  end;
-  if FMountPending > 0 then
-    LogMain(Format('FlushMountWorker: TIMEOUT with pending=%d — scenes may still be in use',
-      [FMountPending]));
-end;
-
-{ Покадровая синхронизация видимости сцен фонового монтажа. Сцена видима ровно
-  когда тайл активен И уже наполнен фоновым потоком (MountLoaded). Это «догоняет»
-  активацию после завершения фоновой загрузки (ActivateTile мог сработать, пока
-  MountLoaded был ещё False) и держит инертной незагруженную сцену (в т.ч.
-  MountFailed — она так и остаётся скрытой). }
+{ Publication follows successful mounting; failed/unpublished graphs remain
+  excluded from rendering and resource preparation. }
 procedure TOsm3dStreamingMap.SyncMountedExists;
 var
   Bi, Ti: Integer;
   Bn: TCacheBatch;
   CT: TCacheTile;
   Sc: TProfiledScene;
-  Want: Boolean;
+  Want, ReleaseImages: Boolean;
 begin
   if FBatchList = nil then Exit;
+  ReleaseImages := PendingTileWork = 0;
   for Bi := 0 to FBatchList.Count - 1 do
   begin
     Bn := FBatchList[Bi];
@@ -8722,7 +8861,7 @@ begin
         EnsureLoadTile(CT.Tile);
         if Sc.MountAttempts < 2 then
         begin
-          EnqueueMount(Sc, Sc.MountRoot);
+          MountScene(Sc, Sc.MountRoot);
           Continue;
         end;
         if FWarmupShown then WarmupFail(2,
@@ -8735,12 +8874,15 @@ begin
         SwapGreenToDetail(CT.Tile);
       end;
       Want := CT.Active and Sc.MountLoaded;
+      if CT.UploadPreview <> nil then
+        CT.UploadPreview.Exists := Want and WorldLayerVisible(wrlGround) and
+          not Sc.GroundBuffersUploaded;
       if Sc.Exists <> Want then
       begin
         Sc.Exists := Want;
         FFarClipDirty := True;
       end;
-      if Sc.MountLoaded and (FAsmPending = 0) and (FMountPending = 0) then
+      if Sc.MountLoaded and ReleaseImages then
         Sc.ReleasePreparedTextureImages;
     end;
   end;

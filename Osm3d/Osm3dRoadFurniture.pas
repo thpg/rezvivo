@@ -9,7 +9,7 @@ const
 function RoadFurnitureUV(Cell:Integer; U,V:Single):TVector2;
 procedure ApplyRoadFurnitureMaterial(Shape:TShapeNode);
 implementation
-uses CastleRenderOptions, Osm3dRiderShadow;
+uses CastleRenderOptions, CastleEffectSharing, Osm3dRiderShadow;
 function RoadFurnitureUV(Cell:Integer; U,V:Single):TVector2;
 begin
   Result:=Vector2(((Cell mod 4)*256+4+U*248)/1024,
@@ -47,6 +47,7 @@ begin
     ' gc_riderRelativePosition=position_eye_to_world_space(vec4(p.xyz,0.0)).xyz;'+#10+
     '}'+#10;
   Eff.SetParts([Frag]);Eff.SetGroundFragment(Frag);App.SetEffects([Eff]);
+  ShareEffectProgram(Eff);
   Shape.Appearance:=App;
 end;
 end.

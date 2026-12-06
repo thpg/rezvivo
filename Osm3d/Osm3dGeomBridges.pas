@@ -126,7 +126,7 @@ type
     { Reverse only bridge deck faces into a concrete underside. Works on
       cached composites too; never enters the wheel ground-height index. }
     class function BuildUnderside(Composite:TGroundCompositeMesh;
-      const BridgeWayIds:array of Int64):TMesh; static;
+      const BridgeWayIds:array of Int64;const Offset:TVector3):TMesh; static;
     { Найти в датасете мостовые пути (OsmWayIsBridge + реальный класс дороги)
       и разобрать каждый в TBridgeSpec. Чистая функция — геометрию не пишет.
       AFitLayer (опц.) — второй слой высот: верхний уровень (настил) ставит
@@ -183,7 +183,7 @@ implementation
 uses Generics.Collections, Osm3dGeomSurface;
 
 class function TBridgeBuilder.BuildUnderside(Composite:TGroundCompositeMesh;
-  const BridgeWayIds:array of Int64):TMesh;
+  const BridgeWayIds:array of Int64;const Offset:TVector3):TMesh;
 var Ways:specialize TDictionary<Int64,Boolean>; I,J,Tri,Id,Base:Integer;
   V:TMeshVertex; A,B,C,N:TVector3;
 begin
@@ -197,9 +197,9 @@ begin
       Id:=Composite.Indices[Tri*3];
       if not (Composite.MatIdOf(Id) in [24..29]) or
          not Ways.ContainsKey(Composite.OsmIdOf(Id)) then Continue;
-      A:=Composite.PositionOf(Id);
-      B:=Composite.PositionOf(Composite.Indices[Tri*3+1]);
-      C:=Composite.PositionOf(Composite.Indices[Tri*3+2]);
+      A:=Composite.PositionOf(Id)+Offset;
+      B:=Composite.PositionOf(Composite.Indices[Tri*3+1])+Offset;
+      C:=Composite.PositionOf(Composite.Indices[Tri*3+2])+Offset;
       N:=TVector3.CrossProduct(B-A,C-A);
       if (N.Y<=0) or (N.LengthSqr<1e-12) then Continue;
       if Result=nil then Result:=TMesh.Create('bridge_underside');
@@ -207,7 +207,7 @@ begin
       for J:=0 to 2 do
       begin
         Id:=Composite.Indices[Tri*3+J]; V:=Default(TMeshVertex);
-        V.Position:=Composite.PositionOf(Id); V.Normal:=-Composite.NormalOf(Id);
+        V.Position:=Composite.PositionOf(Id)+Offset; V.Normal:=-Composite.NormalOf(Id);
         V.UV:=Vector2(Composite.UVOf(Id).Y,0); { blank concrete facade strip }
         V.OsmId:=Composite.OsmIdOf(Id);
         Result.AddVertex(V);

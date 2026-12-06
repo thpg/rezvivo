@@ -1,0 +1,932 @@
+--- a/src/scene/castleinstancebatches.pas
++++ b/src/scene/castleinstancebatches.pas
+@@ -8,6 +8,7 @@
+   CastleRenderInstance, CastleInstanceParameters, CastleRendererInternalShader,CastleInstanceMatrixCompute,
+   CastleInstanceParameterCompute,CastleInstanceResidentParameters,CastleInstanceDeformation;
+ type
++  ENativePoseUnavailable = class(EInstanceBatchUnsupported);
+   TInstanceMaterialRows=record Rows:array[0..3]of TVector4 end;
+   TInstanceDrawItem=record
+     Shape:TGLShape;
+@@ -67,7 +68,7 @@
+     FPoseMemoFrame:QWord;
+     FPoseLease,FCompletedLease:IInterface;
+     FPoseFirst,FPoseVertexCount:Integer;
+-    FPoseReady,FPoseCapture:Boolean;
++    FPoseReady,FPoseCapture,FNativePose:Boolean;
+     FPoseFused,FPoseStorePending:Boolean;
+     FPoseStorageBase,FPoseStorageCount,FPoseToken:Integer;
+     FBindingOwner:ICastleInstanceParameters;
+@@ -87,12 +88,13 @@
+     DirectionalLights:TInstanceDirectionalLights;
+     Items:array of TInstanceDrawItem;
+     Rejected,Rendered,Submitted:Boolean;
++    RigidColor:Boolean;
+     destructor Destroy;override;
+     procedure Bind(const ProgramObject:TX3DShaderProgram;const TextureUnit:Integer);
+     procedure Unbind;
+     procedure CopyItem(const Index:Integer;const Destination:TCollectedShape);
+     procedure PlanDeformation(const CanCache:Boolean;
+-      VertexCount:Integer;SourceGeometryId,ProfileGeometryId:QWord;const Requested:Boolean);
++      VertexCount:Integer;SourceGeometryId,ProfileGeometryId:QWord;const Requested,NativePose:Boolean);
+     procedure PrepareDeformation(const ProgramObject:TX3DShaderProgram);
+     procedure CompleteDeformation(const Success:Boolean);
+     class function DeformationSupported:Boolean;static;
+@@ -117,6 +119,7 @@
+     FUseBindingMemos:Boolean;
+     FEnvironments:{$ifdef FPC}specialize{$endif} TDictionary<String,String>;
+     FCollected:{$ifdef FPC}specialize{$endif} TDictionary<TCollectedShape,TInstanceDrawBatch>;
++    FShapeUses:{$ifdef FPC}specialize{$endif} TDictionary<TGLShape,Integer>;
+     FRenderShapes,FRenderPool:TCollectedShapeList;
+     FRenderPoolUsed:Integer;
+     FPackets:{$ifdef FPC}specialize{$endif} TDictionary<Pointer,Integer>;
+@@ -133,6 +136,7 @@
+     FTextureUsage:TInstanceTextureUsageCache;
+     FUseParameterCompute:Boolean;
+     FAtlasHeight:Integer;
++    FRigidColorGroupCount:Integer;
+     FMaxTextureUnits,FMaxDrawRows:Integer;
+     FCacheFrame:QWord;
+     FLastMaintenanceFrame:QWord;
+@@ -170,6 +174,8 @@
+       every small garment/hair shape. }
+     procedure EndDeformationRun(const Success:Boolean);
+     procedure Build(const Shapes:TCollectedShapeList;const View:TMatrix4);
++    procedure BuildRigidColors(const Shapes:TCollectedShapeList;const View:TMatrix4);
++    procedure FinishRigidColors;
+     procedure ExpandOrdinary(const Shapes:TCollectedShapeList);
+     { Static packets borrow source scene shapes only until the current pass
+       ends. Release binding/plan owners while keeping reusable GL buffers. }
+@@ -182,6 +188,8 @@
+   end;
+ var
+   UseCharacterInstancing:Boolean=True;
++  SkipCharacterSingletonPreparation:Boolean=True;
++  CharacterSingletonBypasses:QWord;
+   UseCharacterResidentParameters:Boolean=True;
+   UseCharacterPreparedBatches:Boolean=True;
+   UseCharacterLightRows:Boolean=True;
+@@ -423,7 +431,8 @@
+       { Active sampler types must use distinct units even on the direct path. }
+       ProgramObject.Uniform('castle_InstancePose').SetValue(Integer(FUnit+2));
+       if not ProgramObject.CachedDeformationReady then
+-        ProgramObject.SetUniform('castle_DeformationMode',0);
++        if FPoseReady then ProgramObject.SetUniform('castle_DeformationMode',2)
++        else ProgramObject.SetUniform('castle_DeformationMode',0);
+       if FPoseReady then begin
+         InstanceDeformationPool.MarkShaderRead;
+         glActiveTexture(GL_TEXTURE0+FUnit+2);
+@@ -454,7 +463,7 @@
+ class function TInstanceDrawBatch.DeformationSupported:Boolean;
+ begin Result:=UseCharacterDeformationCache and InstanceDeformationPool.Available end;
+ procedure TInstanceDrawBatch.PlanDeformation(const CanCache:Boolean;
+-  VertexCount:Integer;SourceGeometryId,ProfileGeometryId:QWord;const Requested:Boolean);
++  VertexCount:Integer;SourceGeometryId,ProfileGeometryId:QWord;const Requested,NativePose:Boolean);
+ {$ifndef OpenGLES}
+ var Pool:TInstanceDeformationPool;I,Base,Slot:Integer;Ready:Boolean;
+   DeformKey:String;Address:Pointer;
+@@ -478,6 +487,7 @@
+ begin
+   if ProfileSharedEffects then Started:=Timer;
+   try
++  FNativePose:=NativePose;
+   FPoseLease:=nil;FPoseReady:=False;FPoseCapture:=False;FPoseFused:=False;FPoseVertexCount:=VertexCount;
+   if not CanCache then Exit;
+   if not UseCharacterDeformationCache or(VertexCount<=0)or(FCount<=0)then Exit;
+@@ -513,7 +523,9 @@
+   if AllReady then begin FPoseReady:=True;Exit end;
+   if not Requested or(VertexCount>High(Integer)div FCount)then Exit;
+   if not Pool.Allocate(VertexCount*FCount,FPoseFirst,FPoseLease)then Exit;
+-  FPoseFused:=Pool.PlanStorage(FPoseFirst,VertexCount*FCount,
++  { Native readers also consume unreferenced vertices. Transform feedback
++    produces a dense range, including vertices omitted by an indexed draw. }
++  if not FNativePose then FPoseFused:=Pool.PlanStorage(FPoseFirst,VertexCount*FCount,
+     FPoseStorageBase,FPoseStorageCount,FPoseToken);
+   for I:=0 to FCount-1 do FDraws[I].Z:=FPoseFirst+I*VertexCount;
+   FPoseCapture:=True;
+@@ -532,6 +544,8 @@
+ begin
+   if ProfileSharedEffects then Started:=Timer;
+   try
++  if FNativePose and (not ProgramObject.CachedDeformation or not(FPoseReady or FPoseCapture)) then
++    raise ENativePoseUnavailable.Create('Native pose range unavailable');
+   if not ProgramObject.CachedDeformation then Exit;
+   if FPoseReady then begin
+     Inc(CharacterDeformationReuses,FCount);Exit;
+@@ -556,7 +570,10 @@
+     end;
+     FOwner.EndDeformationRun(True);
+     Pool.MakeVisible;
+-    glGetIntegerv(GL_TRANSFORM_FEEDBACK_ACTIVE,@Active);if Active<>0 then Exit;
++    glGetIntegerv(GL_TRANSFORM_FEEDBACK_ACTIVE,@Active);if Active<>0 then begin
++      if FNativePose then raise ENativePoseUnavailable.Create('Native pose feedback is busy');
++      Exit;
++    end;
+     Feedback:=Pool.FeedbackObject;
+     if Feedback<>0 then glGetIntegerv(GL_TRANSFORM_FEEDBACK_BINDING,@OldFeedback)
+     else begin
+@@ -566,7 +583,10 @@
+     end;
+     glGetIntegerv(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING,@OldGeneric);
+     WasDiscard:=glIsEnabled(GL_RASTERIZER_DISCARD)<>GL_FALSE;
+-    if glGetError()<>GL_NO_ERROR then Exit;
++    if glGetError()<>GL_NO_ERROR then begin
++      if FNativePose then raise ENativePoseUnavailable.Create('Native pose feedback unavailable');
++      Exit;
++    end;
+     CaptureValid:=False;
+     try
+       if Feedback<>0 then glBindTransformFeedback(GL_TRANSFORM_FEEDBACK,Feedback);
+@@ -592,7 +612,10 @@
+       else glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER,0,OldFeedback);
+       glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER,OldGeneric);
+     end;
+-    if not CaptureValid then Exit;
++    if not CaptureValid then begin
++      if FNativePose then raise ENativePoseUnavailable.Create('Native pose feedback failed');
++      Exit;
++    end;
+     if ProfileSharedEffects then begin
+       InstanceDeformationCaptureSeconds:=InstanceDeformationCaptureSeconds+TimerSeconds(Timer,StageStarted);
+       StageStarted:=Timer;
+@@ -624,8 +647,14 @@
+ 
+ procedure TInstanceDrawBatch.CompleteDeformation(const Success:Boolean);
+ {$ifndef OpenGLES}
+-var Pool:TInstanceDeformationPool;Started:TTimerResult;
+-begin
++var Pool:TInstanceDeformationPool;Started:TTimerResult;I,Base:Integer;Lease:IInterface;
++begin
++  if FNativePose and Success then begin
++    Pool:=InstanceDeformationPool;
++    for I:=0 to FCount-1 do
++      if Pool.Borrow(FPoseKeys[I],Base,Lease) then
++        Items[I].Shape.PublishInstancePose(Items[I].InstanceValues,Base,Lease);
++  end;
+   if not FPoseStorePending then Exit;
+   if ProfileSharedEffects then Started:=Timer;
+   try
+@@ -720,6 +749,7 @@
+   FBindingMemos:={$ifdef FPC}specialize{$endif} TObjectDictionary<String,TInstanceBindingMemo>.Create([doOwnsValues]);
+   FEnvironments:={$ifdef FPC}specialize{$endif} TDictionary<String,String>.Create;
+   FCollected:={$ifdef FPC}specialize{$endif} TDictionary<TCollectedShape,TInstanceDrawBatch>.Create;
++  FShapeUses:={$ifdef FPC}specialize{$endif} TDictionary<TGLShape,Integer>.Create;
+   FPackets:={$ifdef FPC}specialize{$endif} TDictionary<Pointer,Integer>.Create;
+   FMaterialReads:={$ifdef FPC}specialize{$endif} TDictionary<TObject,TInstanceMaterialRows>.Create;
+   FRenderShapes:=TCollectedShapeList.Create(False);
+@@ -732,6 +762,7 @@
+ destructor TInstanceBatches.Destroy;
+ begin
+   GLContextClose;FPlans.Free;FBindingMemos.Free;FEnvironments.Free;FGroups.Free;FFreeGroups.Free;FKeys.Free;FCollected.Free;FPackets.Free;FMaterialReads.Free;
++  FShapeUses.Free;
+   FRenderShapes.Free;FRenderPool.Free;FMatrixCompute.Free;FParameterCompute.Free;FResident.Free;
+   FTextureUsage.Free;inherited;
+ end;
+@@ -797,6 +828,7 @@
+   FPlans.Clear;
+   FBindingMemos.Clear;
+   FKeys.Clear;FGroups.Clear;
++  FRigidColorGroupCount:=0;
+   FFreeGroups.Clear;
+   {$ifndef OpenGLES}if FTexture<>0 then glDeleteTextures(1,@FTexture);{$endif}
+   FTexture:=0;FAtlasHeight:=0;FMaxTextureUnits:=0;FMaxDrawRows:=0;
+@@ -1361,6 +1393,103 @@
+   end;
+ end;
+ 
++procedure TInstanceBatches.BuildRigidColors(const Shapes:TCollectedShapeList; const View:TMatrix4);
++type
++  TKey = packed record
++    Geometry,VertexStreams,Appearance,Scene,Options,Fog: Pointer;
++    Winding,Depth,Volume: Byte;
++  end;
++var
++  C:TCollectedShape; B:TInstanceDrawBatch; S:TGLShape; Material:TPhysicalMaterialNode;
++  M,MV:TMatrix4; Normal:TMatrix3; Base,I,J,N,Size,DescriptorBase:Integer;
++  Header:TKey; Key,Name:String; Color:TVector4; Rows:array[0..15] of TVector4;
++  Descriptors:TInstanceParameterVectors; Node:TX3DNode; Field:TX3DField;
++  Found,Compatible:Boolean;
++begin
++  { This batcher is exclusively owned by the static color pass. Nothing below
++    constructs a per-car material layout, pose cache, or shader descriptor. }
++  FinishRigidColors;
++  FMatrixView:=View; FUseParameterCompute:=False; DescriptorBase:=-1;
++  for C in Shapes do begin
++    S:=C.Shape; Name:=S.State.Appearance.MetadataString['castle.staticInstanceField'];
++    M:=C.SceneTransform*S.State.Transform;
++    Header.Geometry:=Pointer(S.Geometry); Header.VertexStreams:=Pointer(S.Cache);
++    Header.Appearance:=Pointer(S.State.Appearance);
++    Header.Scene:=Pointer(S.ParentScene); Header.Options:=Pointer(C.RenderOptions); Header.Fog:=Pointer(S.Fog);
++    Header.Winding:=Ord(M.Determinant<0); Header.Depth:=Ord(C.DepthRange); Header.Volume:=Ord(C.ShadowVolumesReceiver);
++    Found:=False; Compatible:=S.State.Effects<>nil;
++    if Compatible then begin
++      SetLength(Key,SizeOf(Header)+S.State.Effects.Count*SizeOf(Pointer));
++      Move(Header,Key[1],SizeOf(Header)); Size:=SizeOf(Header);
++      for I:=0 to S.State.Effects.Count-1 do begin
++        Node:=S.State.Effects[I];
++        if (Node is TEffectNode) and TEffectNode(Node).Enabled then begin
++          Field:=TEffectNode(Node).Field(Name);
++          if Field<>nil then begin
++            if Found or not (Field is TSFVec4f) or (TEffectNode(Node).FdParts.Count<>0) or
++               (TEffectNode(Node).InterfaceDeclarations=nil) or
++               (TEffectNode(Node).InterfaceDeclarations.Count<>1) or
++               (TEffectNode(Node).MetadataString['castle.staticInstanceField']<>Name) then begin
++              Compatible:=False; Break;
++            end;
++            Color:=TSFVec4f(Field).Value; Found:=True; Node:=nil;
++          end;
++        end;
++        { Every other inherited effect must be the identical live node. }
++        Move(Node,Key[Size+1],SizeOf(Pointer)); Inc(Size,SizeOf(Pointer));
++      end;
++    end;
++    if not Compatible or not Found then begin FRenderShapes.Add(C); Continue end;
++    if not FKeys.TryGetValue(Key,B) then begin
++      if FRigidColorGroupCount=FGroups.Count then FGroups.Add(TInstanceDrawBatch.Create);
++      B:=FGroups[FRigidColorGroupCount]; Inc(FRigidColorGroupCount);
++      B.FOwner:=Self; B.RigidColor:=True; B.Rejected:=False; B.FBindingsValid:=True;
++      if (Length(B.Bindings)<>1) or (B.Bindings[0].Name<>Name) then begin
++        SetLength(B.Bindings,1); B.Bindings[0].Name:=Name;
++        B.Bindings[0].Entry:=Default(TInstanceParameterEntry);
++        B.Bindings[0].Entry.Kind:=ipVec4; B.Bindings[0].Entry.ElementCount:=1;
++        B.BindingKey:=InstanceBindingSchemaKey(B.Bindings);
++      end;
++      if DescriptorBase<0 then begin
++        InstanceBindingDescriptors(B.Bindings,Descriptors);
++        DescriptorBase:=Append(@Descriptors[0],Length(Descriptors));
++      end;
++      FKeys.Add(Key,B); FCollected.Add(C,B); FRenderShapes.Add(C);
++    end;
++    Material:=TPhysicalMaterialNode(S.State.Appearance.Material);
++    MV:=View*M; Normal:=ModelViewToNormalMatrix(MV);
++    Move(M,Rows[0],SizeOf(M)); Move(MV,Rows[4],SizeOf(MV));
++    for J:=0 to 2 do Rows[8+J]:=Vector4(Normal.Data[J,0],Normal.Data[J,1],Normal.Data[J,2],0);
++    Rows[11]:=Vector4(Material.FdBaseColor.Value,1-Material.FdTransparency.Value);
++    Rows[12]:=Vector4(Material.FdEmissiveColor.Value,0);
++    Rows[13]:=Vector4(Material.FdMetallic.Value,0,0,0);
++    Rows[14]:=Vector4(Material.FdRoughness.Value,0,0,0);
++    Rows[15]:=Color; Base:=Append(@Rows[0],Length(Rows));
++    N:=B.FCount;
++    if N=Length(B.Items) then begin
++      SetLength(B.Items,Max(8,2*N)); SetLength(B.FDraws,Length(B.Items));
++    end;
++    B.Items[N].Shape:=S; B.Items[N].RenderOptions:=C.RenderOptions;
++    B.Items[N].SceneTransform:=C.SceneTransform; B.Items[N].DepthRange:=C.DepthRange;
++    B.Items[N].ShadowVolumesReceiver:=C.ShadowVolumesReceiver; B.Items[N].ShadowCatcher:=C.ShadowCatcher;
++    B.FDraws[N]:=Vector4(Base+15,Base,0,DescriptorBase); Inc(B.FCount);
++  end;
++end;
++
++procedure TInstanceBatches.FinishRigidColors;
++var I,J:Integer; B:TInstanceDrawBatch;
++begin
++  for I:=0 to FRigidColorGroupCount-1 do begin
++    B:=FGroups[I];
++    for J:=0 to B.Count-1 do begin
++      B.Items[J].Shape:=nil; B.Items[J].RenderOptions:=nil;
++    end;
++    B.ResetPass;
++  end;
++  FRigidColorGroupCount:=0; FPrepared:=False; FUsed:=0;
++  FKeys.Clear; FCollected.Clear; FRenderShapes.ClearKeepCapacity;
++end;
++
+ procedure TInstanceBatches.Build(const Shapes:TCollectedShapeList;const View:TMatrix4);
+ var Source,Scratch:TCollectedShape;ShapeIndex,I,Limit:Integer;
+   Stage:TTimerResult;
+@@ -1372,10 +1501,25 @@
+   CachedPatches:PInstanceParameterPatch;CachedPatchCount:Integer;
+   CachedLayout:TInstanceParameterLayout;CachedValues:PVector4;CachedBase:Integer;
+   LastModel,LastModelView:TMatrix4;LastNormal:TMatrix3;HasMatrix:Boolean;
++  CountUnique,CanBypass,AllUnique:Boolean;
++  StaticPacket:ICastleStaticRenderInstance;
+   Rows:TInstanceParameterVectors;
+   LightMemo:array of TDirectionalRowsMemo;
+   LightMemoCount:Integer;
+   LightScene,LightSceneToEye:TMatrix4;HasLightScene:Boolean;
++  procedure CountShape(const Shape:TGLShape);
++  var UsesCount:Integer;
++  begin
++    if not FShapeUses.TryGetValue(Shape,UsesCount) then FShapeUses.Add(Shape,1)
++    else if UsesCount=1 then FShapeUses[Shape]:=2;
++  end;
++  function CanUseOrdinary(const C:TCollectedShape):Boolean;
++  var G:ICastleInstanceGpuParameters;
++  begin
++    Result:=CountUnique and (C.InstanceValues<>nil);
++    if Result and Supports(C.InstanceValues,ICastleInstanceGpuParameters,G) then
++      Result:=(G.GpuProducer=nil) and not G.GpuBootstrapRequested;
++  end;
+   function Process(C:TCollectedShape):Boolean;
+ var P:ICastleInstanceParameters;L:TInstanceParameterLayout;
+   B,Template:TInstanceDrawBatch;Representative:TCollectedShape;Key:String;Base,DrawBase,I,J,Limit,KeyBytes:Integer;
+@@ -1651,6 +1795,24 @@
+   MaintainFrame(True);
+   Inc(CharacterInstanceBuilds);
+   if ProfileSharedEffects then Stage:=Timer;
++  { GroupKey always contains the original shape for character packets.
++    A shape used only once by a CPU actor already takes the ordinary draw
++    path in Group. Avoid packing matrices and material rows that it discards.
++    Static packets can substitute a canonical shape; retain their full key. }
++  CountUnique:=SkipCharacterSingletonPreparation and ExportInstancePoseRanges and
++    not ResourceWarmupActive;
++  if CountUnique then begin
++    FShapeUses.Clear;
++    for Source in Shapes do begin
++      if Source.InstanceValues=nil then Continue;
++      if Supports(Source.InstanceValues,ICastleStaticRenderInstance,StaticPacket) then begin
++        CountUnique:=False;Break;
++      end;
++      if Source.InstanceTemplate=nil then CountShape(Source.Shape)
++      else for ShapeIndex:=0 to Source.InstanceTemplate.Count-1 do
++        CountShape(Source.InstanceTemplate[ShapeIndex]);
++    end;
++  end;
+   FMatrixView:=View;UseMatrixCompute:=TInstanceMatrixCompute.Supported;
+   FUseParameterCompute:=TInstanceParameterCompute.Supported;
+   if FUseParameterCompute then FParameterCompute.BeginPass;
+@@ -1681,12 +1843,20 @@
+       for Source in Shapes do
+         if Source.InstanceTemplate=nil then begin
+           if ProfileSharedEffects then Stage:=Timer;
+-          if not Process(Source)then AddFallback(Source);
++          if CanUseOrdinary(Source) and (FShapeUses[Source.Shape]=1) then begin
++            AddFallback(Source);Inc(CharacterSingletonBypasses);
++          end else if not Process(Source)then AddFallback(Source);
+           if ProfileSharedEffects then InstanceBuildProcessSeconds:=
+             InstanceBuildProcessSeconds+TimerSeconds(Timer,Stage);
+         end else begin
+           if ProfileSharedEffects then Stage:=Timer;
+-          Plan:=PreparedPlan(Source);
++          CanBypass:=CanUseOrdinary(Source);
++          AllUnique:=CanBypass;
++          if AllUnique then for ShapeIndex:=0 to Source.InstanceTemplate.Count-1 do
++            if FShapeUses[Source.InstanceTemplate[ShapeIndex]]<>1 then begin
++              AllUnique:=False;Break;
++            end;
++          if AllUnique then Plan:=nil else Plan:=PreparedPlan(Source);
+           if ProfileSharedEffects then begin
+             InstanceBuildPlanSeconds:=InstanceBuildPlanSeconds+TimerSeconds(Timer,Stage);
+             Stage:=Timer;
+@@ -1695,6 +1865,11 @@
+           for ShapeIndex:=0 to Source.InstanceTemplate.Count-1 do begin
+             Scratch.Shape:=Source.InstanceTemplate[ShapeIndex];
+             PreparedEntry:=nil;if Plan<>nil then PreparedEntry:=@Plan.Entries[ShapeIndex];
++            if CanBypass and (AllUnique or (FShapeUses[Scratch.Shape]=1)) then begin
++              { A partially reused plan can outlive groups for skipped shapes. }
++              if PreparedEntry<>nil then PreparedEntry^.Batch:=nil;
++              AddFallback(Scratch);Inc(CharacterSingletonBypasses);Continue;
++            end;
+             if not Process(Scratch)then begin
+               if PreparedEntry<>nil then PreparedEntry^.Batch:=nil;
+               AddFallback(Scratch);
+--- a/src/scene/castleinstancedeformation.pas
++++ b/src/scene/castleinstancedeformation.pas
+@@ -58,6 +58,7 @@
+     function Source(const Descriptor:String):QWord;overload;
+     function Source(const Descriptor:String;out Data:TInstanceDeformationSource):QWord;overload;
+     function Find(const Key:TInstanceDeformationKey;out VertexBase:Integer):Boolean;
++    function Borrow(const Key:TInstanceDeformationKey;out VertexBase:Integer;out Lease:IInterface):Boolean;
+     function Allocate(Vertices:Integer;out First:Integer;out Lease:IInterface):Boolean;
+     function FeedbackObject:Cardinal;
+     function StorageSupported:Boolean;
+@@ -70,6 +71,7 @@
+     procedure Store(const Key:TInstanceDeformationKey;VertexBase:Integer;const Lease:IInterface;
+       SourceData:TInstanceDeformationSource=nil);
+     property Buffer:Cardinal read FBuffer;
++    property Generation:QWord read FGeneration;
+     property Texture:Cardinal read FTexture;
+     property ErrorSerial:QWord read FErrorSerial;
+   end;
+@@ -275,6 +277,15 @@
+   I:=EntrySlot(Key,Result);
+   if Result then begin
+     FEntries[I].Value.LastUsed:=FFrame;VertexBase:=FEntries[I].Value.VertexBase;
++  end;
++end;
++function TInstanceDeformationPool.Borrow(const Key:TInstanceDeformationKey;out VertexBase:Integer;out Lease:IInterface):Boolean;
++var I:Integer;
++begin
++  I:=EntrySlot(Key,Result);
++  if Result then begin
++    FEntries[I].Value.LastUsed:=FFrame;
++    VertexBase:=FEntries[I].Value.VertexBase;Lease:=FEntries[I].Value.Lease;
+   end;
+ end;
+ function TInstanceDeformationPool.EntrySlot(const Key:TInstanceDeformationKey;
+--- a/src/scene/castleinternalmeshindexranges.pas
++++ b/src/scene/castleinternalmeshindexranges.pas
+@@ -31,6 +31,10 @@
+       FIndexCount, FSelectedIndexCount, FTestedNodes: Cardinal;
+       FMergeGapIndices: Cardinal;
+       FFrustum: TFrustum;
++      FProjection, FModelView: TMatrix4;
++      FViewValid: Boolean;
++      FViewGap: Cardinal;
++      FViewMaxRanges: Integer;
+       FPositiveCorner: array[TFrustumPlane, 0..2] of Byte;
+     procedure AppendRange(const First, Count: Cardinal);
+     procedure SelectNode(const Index: Integer; PlaneMask: Byte);
+@@ -43,6 +47,8 @@
+       Returned ranges are ascending, non-overlapping, and triangle-aligned. }
+     procedure Select(const Frustum: TFrustum;
+       const MergeGapTriangles: Cardinal = 0; const MaxDrawRanges: Integer = 128);
++    procedure SelectView(const Projection, ModelView: TMatrix4;
++      const MergeGapTriangles: Cardinal; const MaxDrawRanges: Integer);
+     property IndexCount: Cardinal read FIndexCount;
+     property SelectedIndexCount: Cardinal read FSelectedIndexCount;
+     property TestedNodes: Cardinal read FTestedNodes;
+@@ -56,7 +62,7 @@
+ 
+ implementation
+ 
+-uses Math;
++uses Math, SysUtils;
+ 
+ const
+   LeafTriangles = 512;
+@@ -175,6 +181,7 @@
+   const MergeGapTriangles: Cardinal; const MaxDrawRanges: Integer);
+ var Plane: TFrustumPlane; Mask: Byte; I: Integer;
+ begin
++  FViewValid := False;
+   FFrustum := Frustum;
+   FMergeGapIndices := Min(MergeGapTriangles, Cardinal(65536)) * 3;
+   FRangeCount := 0;
+@@ -205,6 +212,19 @@
+   end;
+ end;
+ 
++procedure TStaticMeshIndexRanges.SelectView(const Projection, ModelView: TMatrix4;
++  const MergeGapTriangles: Cardinal; const MaxDrawRanges: Integer);
++var Frustum: TFrustum;
++begin
++  if FViewValid and (FViewGap=MergeGapTriangles) and (FViewMaxRanges=MaxDrawRanges) and
++     CompareMem(@Projection,@FProjection,SizeOf(TMatrix4)) and
++     CompareMem(@ModelView,@FModelView,SizeOf(TMatrix4)) then Exit;
++  Frustum.Init(Projection,ModelView);
++  Select(Frustum,MergeGapTriangles,MaxDrawRanges);
++  FProjection:=Projection; FModelView:=ModelView;
++  FViewGap:=MergeGapTriangles; FViewMaxRanges:=MaxDrawRanges; FViewValid:=True;
++end;
++
+ function TStaticMeshIndexRanges.GetRange(const Index: Integer): TMeshIndexRange;
+ begin
+   Result := FRanges[Index];
+--- a/src/scene/castleinternalrenderer.pas
++++ b/src/scene/castleinternalrenderer.pas
+@@ -205,7 +205,7 @@
+   X3DCameraUtils, CastleProjection, CastleRectangles, CastleTriangles,
+   CastleCameras, CastleSceneInternalShape, CastleApplicationProperties,
+   CastleRenderContext, CastleInternalGLUtils, CastleTimeUtils, CastleUriUtils,
+-  CastleFrustum, CastleInternalPoseCache, CastleInstanceBatches, CastleInstanceParameters,
++  CastleFrustum, CastleInternalPoseCache, CastleInstanceBatches, CastleInstanceParameters, CastleInstanceDeformation,
+   CastleShaderPreparation;
+ 
+ {$define read_implementation}
+--- a/src/scene/castleinternalrenderer_cache.inc
++++ b/src/scene/castleinternalrenderer_cache.inc
+@@ -1095,6 +1095,11 @@
+     end;
+   end;
+ 
++  { A new light/material combination can appear after the program library
++    has been sealed. An optional rigid draw has an exact ordinary fallback.
++    Decline it before requesting any compile, link or binary load. }
++  if Shader.OptionalRigidInstance and ShaderPreparationStatistics.Sealed then
++    raise EInstanceBatchUnsupported.Create('Rigid instance program is outside the prepared library');
+   Result := TShaderProgramCache.Create;
+   ProgramCaches.Add(Result);
+   Result.References := 1;
+--- a/src/scene/castleinternalrenderer_cache_types.inc
++++ b/src/scene/castleinternalrenderer_cache_types.inc
+@@ -95,6 +95,9 @@
+   private
+     procedure CloseContext(Sender:TObject);
+   public
++    SharedLease:IInterface;
++    SharedBase:Cardinal;
++    SharedRevision,SharedGeneration,SharedGeometry:QWord;
+     PoseVbo:array[0..1]of TGLBuffer;
+     PoseFrame,PoseRevision,SourceGeometryId:QWord;
+     PoseSize:Cardinal;
+@@ -391,6 +394,7 @@
+ 
+ procedure TShapePoseCache.ClearPose;
+ begin
++  SharedLease:=nil;
+   FreeBuffer(PoseVbo[0]);
+   FreeBuffer(PoseVbo[1]);
+   PoseSize := 0;
+--- a/src/scene/castleinternalrenderer_final_globals.inc
++++ b/src/scene/castleinternalrenderer_final_globals.inc
+@@ -51,10 +51,9 @@
+   DefaultDepthRange = drFar;
+ 
+ var
+-  { Experimental opt-in static geometry (metadata castle.staticIndexRangeCulling).
+-    Disabled by default: traversal cost can offset saved vertex shader work.
+-    Runtime A/B preserves the original VBOs and prepared bounds. }
+-  UseStaticIndexRangeCulling: Boolean = False;
++  { Opt-in static geometry (metadata castle.staticIndexRangeCulling).
++    Visible ranges share the original index VBO. }
++  UseStaticIndexRangeCulling: Boolean = True;
+   { Optional conservative overdraw experiment. Zero keeps every rejected
+     gap; e.g. 512 bridges gaps of at most 512 invisible triangles. }
+   StaticIndexCullMergeGapTriangles: Cardinal = 0;
+--- a/src/scene/castleinternalrenderer_meshrenderer.inc
++++ b/src/scene/castleinternalrenderer_meshrenderer.inc
+@@ -507,6 +507,9 @@
+     if P.CachedDeformation then P.SetUniform('castle_DeformationMode', 0);
+     if Shape.Cache=nil then Exit;
+     C:=Shape.Cache.PoseCache(Renderer.InstanceValues);
++    { This draw selected the ordinary layout for this instance. Its current
++      output supersedes any range published by an earlier instanced draw. }
++    if C.SharedLease<>nil then C.SharedLease:=nil;
+     Frame := Decision.Frame;
+     if not Decision.Enabled then
+     begin
+@@ -991,8 +994,7 @@
+             { The active projection contains each world-cache layer's near
+               and far planes. Never reuse the main camera's frustum here:
+               reflections, shadow maps and editor views have their own. }
+-            RangeFrustum.Init(RenderContext.ProjectionMatrix, ShapeModelView);
+-            RangeCulling.Select(RangeFrustum, StaticIndexCullMergeGapTriangles,
++            RangeCulling.SelectView(RenderContext.ProjectionMatrix, ShapeModelView, StaticIndexCullMergeGapTriangles,
+               StaticIndexCullMultiDrawMaxRanges);
+             {$ifndef OpenGLES}
+             if MultiRangeDraw and (RangeCulling.RangeCount > 1) then
+@@ -1599,7 +1601,7 @@
+   {$ifndef OpenGLES}
+   Shader.CacheDeformation := Shader.NeedsSkinWeightsJoints and
+     ((Renderer.InstanceBatch=nil)or(TInstanceDrawBatch.DeformationSupported and
+-      (UseCharacterDeformationCheapShapes or
++      (ExportInstancePoseRanges or UseCharacterDeformationCheapShapes or
+        TInstanceDrawBatch(Renderer.InstanceBatch).ExpensiveDeformation))) and
+     GLFeatures.TransformFeedbackVaryings and
+     Assigned(glTransformFeedbackVaryings) and Assigned(glBeginTransformFeedback) and
+@@ -1636,14 +1638,18 @@
+     if Renderer.InstanceBatch<>nil then begin
+       Shader.InstanceBindings:=TInstanceDrawBatch(Renderer.InstanceBatch).Bindings;
+       Shader.InstanceBindingKey:=TInstanceDrawBatch(Renderer.InstanceBatch).BindingKey;
++      Shader.OptionalRigidInstance:=TInstanceDrawBatch(Renderer.InstanceBatch).RigidColor;
+       Shader.InstanceDirectionalLights:=TInstanceDrawBatch(Renderer.InstanceBatch).DirectionalLights;
+       InstanceSourceGeometryId:=0;InstanceProfileGeometryId:=0;
+       if Shape.Cache<>nil then InstanceSourceGeometryId:=Shape.Cache.DeformedGeometryId;
+       if ProfileStreams<>nil then InstanceProfileGeometryId:=ProfileStreams.GeometryId;
+       TInstanceDrawBatch(Renderer.InstanceBatch).PlanDeformation(
+         Shader.CacheDeformation,Arrays.Count,InstanceSourceGeometryId,InstanceProfileGeometryId,
+-        UseCachedRiderMeshes and(Renderer.RenderingCamera.Target in[rtShadowMap,rtVarianceShadowMap]));
+-      Shader.CacheDeformationReady:=TInstanceDrawBatch(Renderer.InstanceBatch).DeformationReady;
++        ExportInstancePoseRanges or (UseCachedRiderMeshes and(Renderer.RenderingCamera.Target in[rtShadowMap,rtVarianceShadowMap])),
++        ExportInstancePoseRanges and Shader.NeedsSkinWeightsJoints);
++      { One native shader handles both capture and replay. A new pose or a
++        different selection of the same crowd cannot require another link. }
++      Shader.CacheDeformationReady:=TInstanceDrawBatch(Renderer.InstanceBatch).DeformationReady and not ExportInstancePoseRanges;
+       Shader.CacheDeformationFused:=TInstanceDrawBatch(Renderer.InstanceBatch).DeformationFused;
+     end;
+ 
+--- a/src/scene/castleinternalrenderer_renderer.inc
++++ b/src/scene/castleinternalrenderer_renderer.inc
+@@ -700,8 +700,34 @@
+   Shader: TShader;
+   UseCoverage, RestoreCoverage: Boolean;
+   ProfileStarted: TTimerResult;
++  {$ifndef OpenGLES}
++  Ranges: TStaticMeshIndexRanges;
++  ModelView: TMatrix4;
++  {$endif}
+ begin
+   if ResourceWarmupActive and not ResourceWarmupRenderAllowed then Exit;
++  {$ifndef OpenGLES}
++  { Test only immutable opted-in geometry with current bounds. The matrices
++    match RenderShapeCreateMeshRenderer exactly, including a reflected view
++    or a shadow projection. A preparing mesh must still reach its upload. }
++  if UseStaticIndexRangeCulling and not ResourceWarmupActive and
++     (InstanceBatch=nil) and (InstanceValues=nil) and (Shape.Cache<>nil) and
++     (Shape.Cache.IndexRangeCulling<>nil) and (Shape.Cache.VboToReload=[]) and
++     (Shape.Cache.Vbo[vtIndex]<>GLObjectNone) then begin
++    Ranges:=Shape.Cache.IndexRangeCulling;
++    if (Ranges.IndexCount<>0) and (Shape.Cache.Arrays<>nil) and
++       (Ranges.IndexCount=Shape.Cache.Arrays.IndexesCount) then begin
++      ModelView:=(RenderingCamera.CurrentMatrix*SceneTransform)*Shape.State.Transformation.Transform;
++      Ranges.SelectView(RenderContext.ProjectionMatrix,ModelView,
++        StaticIndexCullMergeGapTriangles,StaticIndexCullMultiDrawMaxRanges);
++      if Ranges.RangeCount=0 then begin
++        Inc(StaticIndexCullPasses); Inc(StaticIndexCullCandidateIndices,Ranges.IndexCount);
++        Inc(StaticIndexCullTestedNodes,Ranges.TestedNodes);
++        Exit;
++      end;
++    end;
++  end;
++  {$endif}
+   if ProfileSharedEffects then ProfileStarted := Timer;
+   InitializeFromRenderOptions;
+ 
+--- a/src/scene/castleinternalrenderer_shape.inc
++++ b/src/scene/castleinternalrenderer_shape.inc
+@@ -61,6 +61,10 @@
+     function DeformedQueryBuffers(out Coordinates, Indices: TGLBuffer;
+       out Stride, VertexCount, IndexCount: Cardinal; out Posed: Boolean;
+       const Instance:ICastleRenderInstance=nil): Boolean;
++    procedure PublishInstancePose(const Instance:ICastleRenderInstance;Base:Cardinal;const Lease:IInterface);
++    function DeformedQueryRange(out Coordinates,Indices:TGLBuffer;
++      out Stride,VertexCount,IndexCount,FirstVertex,NormalFloat:Cardinal;out Posed:Boolean;
++      out Lease:IInterface;const Instance:ICastleRenderInstance):Boolean;
+     { Identity of the final index data, including context/reallocation changes.
+       Query together with DeformedQueryBuffers, never use a borrowed GL name
+       or the triangle count as topology identity. }
+@@ -150,6 +154,44 @@
+   if Posed then begin Coordinates:=Pose.PoseVbo[Pose.PoseRead];Stride:=10*SizeOf(Single);end;
+   if Cache.Arrays.HasIndexes then begin Indices:=Cache.Vbo[vtIndex];IndexCount:=Cache.Arrays.IndexesCount;end
+   else IndexCount:=VertexCount;
++end;
++
++procedure TX3DRendererShape.PublishInstancePose(const Instance:ICastleRenderInstance;
++  Base:Cardinal;const Lease:IInterface);
++var P:TShapePoseCache;
++begin
++  {$ifndef OpenGLES}
++  P:=Cache.PoseCache(Instance);P.SharedLease:=Lease;P.SharedBase:=Base;
++  P.SharedRevision:=Instance.UniformRevision;P.SharedGeneration:=InstanceDeformationPool.Generation;
++  P.SharedGeometry:=DeformedQueryGeometry(Instance);
++  {$endif}
++end;
++
++function TX3DRendererShape.DeformedQueryRange(out Coordinates,Indices:TGLBuffer;
++  out Stride,VertexCount,IndexCount,FirstVertex,NormalFloat:Cardinal;out Posed:Boolean;
++  out Lease:IInterface;const Instance:ICastleRenderInstance):Boolean;
++var P:TShapePoseCache;Pool:TInstanceDeformationPool;
++begin
++  FirstVertex:=0;NormalFloat:=3;Lease:=nil;
++  {$ifndef OpenGLES}
++  if ExportInstancePoseRanges and (Instance<>nil) and (Cache<>nil) and
++     (Cache.Arrays<>nil) and (Cache.VboToReload=[]) then begin
++    P:=Cache.PoseCache(Instance);
++    if (P.SharedLease<>nil) and (P.SharedRevision=Instance.UniformRevision) then begin
++      Pool:=InstanceDeformationPool;
++      if (P.SharedGeneration=Pool.Generation) and (Pool.Buffer<>0) and
++         (P.SharedGeometry=DeformedQueryGeometry(Instance)) then begin
++        Pool.MakeVisible;
++        Lease:=P.SharedLease;FirstVertex:=P.SharedBase;NormalFloat:=4;
++        Coordinates:=Pool.Buffer;Stride:=InstanceDeformationVertexBytes;VertexCount:=Cache.Arrays.Count;
++        Indices:=GLObjectNone;IndexCount:=VertexCount;
++        if Cache.Arrays.HasIndexes then begin Indices:=Cache.Vbo[vtIndex];IndexCount:=Cache.Arrays.IndexesCount end;
++        Posed:=True;Exit(True);
++      end;
++    end;
++  end;
++  {$endif}
++  Result:=DeformedQueryBuffers(Coordinates,Indices,Stride,VertexCount,IndexCount,Posed,Instance);
+ end;
+ 
+ function TX3DRendererShape.DeformedQueryTopology: QWord;
+--- a/src/scene/castleinternalshapesrenderer.pas
++++ b/src/scene/castleinternalshapesrenderer.pas
+@@ -108,7 +108,7 @@
+     FRenderer: TRenderer;
+     FBatching: TBatchShapes;
+     FInstanceBatches:TObject;
+-    FStaticFrame,FStaticBatches:TObject;
++    FStaticFrame,FStaticBatches,FStaticColorBatches:TObject;
+     FStaticCollecting:Boolean;
+     FDynamicBatching: Boolean;
+     FOcclusionCulling: Boolean;
+@@ -414,6 +414,7 @@
+ destructor TShapesRenderer.Destroy;
+ begin
+   FreeAndNil(FStaticBatches);
++  FreeAndNil(FStaticColorBatches);
+   FreeAndNil(FStaticFrame);
+   FreeAndNil(FDeferredOcclusion);
+   FreeAndNil(FInstanceBatches);
+@@ -501,6 +502,7 @@
+ begin
+   FStaticCollecting:=False;
+   if FStaticBatches<>nil then TInstanceBatches(FStaticBatches).GLContextClose;
++  if FStaticColorBatches<>nil then TInstanceBatches(FStaticColorBatches).GLContextClose;
+   if FStaticFrame<>nil then TStaticInstanceFrame(FStaticFrame).Clear;
+   if FInstanceBatches<>nil then TInstanceBatches(FInstanceBatches).GLContextClose;
+   if FOcclusionCullingRenderer <> nil then
+@@ -848,19 +850,18 @@
+ 
+ procedure TShapesRenderer.RenderStaticBatches(const Params:TRenderParams;
+   const PassParams:TRenderOnePassParams);
+-var Instances:TInstanceBatches;C,Fallback:TCollectedShape;B:TInstanceDrawBatch;
+-  I:Integer;
++var Frame:TStaticInstanceFrame;
++  procedure Submit(Instances:TInstanceBatches;BatchShapes:TCollectedShapeList;Colored:Boolean);
++var C,Fallback:TCollectedShape;B:TInstanceDrawBatch;I:Integer;
+   Stage:TTimerResult;
+ begin
+-  FStaticCollecting:=False;
+-  if(FStaticFrame=nil)or(TStaticInstanceFrame(FStaticFrame).Shapes.Count=0)then Exit;
+-  if FStaticBatches=nil then FStaticBatches:=TInstanceBatches.Create;
+-  Instances:=TInstanceBatches(FStaticBatches);Fallback:=TCollectedShape.Create;
++  Fallback:=TCollectedShape.Create;
+   try
+     Instances.DisableShadowVolumeCastingLights:=PassParams.DisableShadowVolumeCastingLights;
+     if ProfileSharedEffects then Stage:=Timer;
+     try
+-      Instances.Build(TStaticInstanceFrame(FStaticFrame).Shapes,Params.RenderingCamera.CurrentMatrix);
++      if Colored then Instances.BuildRigidColors(BatchShapes,Params.RenderingCamera.CurrentMatrix)
++      else Instances.Build(BatchShapes,Params.RenderingCamera.CurrentMatrix);
+     finally
+       if ProfileSharedEffects then StaticInstanceBuildSeconds:=
+         StaticInstanceBuildSeconds+TimerSeconds(Timer,Stage);
+@@ -906,12 +907,24 @@
+       GL draw buffers remain allocated for the next pass. }
+     if ProfileSharedEffects then Stage:=Timer;
+     try
+-      try Instances.ForgetPassBindings;
+-      finally TStaticInstanceFrame(FStaticFrame).Clear end;
++      if Colored then Instances.FinishRigidColors else Instances.ForgetPassBindings;
+     finally
+       if ProfileSharedEffects then StaticInstanceReleaseSeconds:=
+         StaticInstanceReleaseSeconds+TimerSeconds(Timer,Stage);
+     end;
++  end;
++  end;
++begin
++  FStaticCollecting:=False;
++  if FStaticFrame=nil then Exit;
++  Frame:=TStaticInstanceFrame(FStaticFrame);
++  if Frame.Shapes.Count<>0 then begin
++    if FStaticBatches=nil then FStaticBatches:=TInstanceBatches.Create;
++    Submit(TInstanceBatches(FStaticBatches),Frame.Shapes,False);
++  end;
++  if Frame.RigidColors.Count<>0 then begin
++    if FStaticColorBatches=nil then FStaticColorBatches:=TInstanceBatches.Create;
++    Submit(TInstanceBatches(FStaticColorBatches),Frame.RigidColors,True);
+   end;
+ end;
+ 
+@@ -948,7 +961,7 @@
+   Batch:TInstanceDrawBatch;
+   Instances:TInstanceBatches;
+   Light:TLightInstance;
+-  CanInstance,LightOn,HasTemplates:Boolean;
++  CanInstance,CanInstanceRigid,LightOn,HasTemplates,HasInstanceValues:Boolean;
+   RefreshOcclusionGroups: Boolean;
+   OcclusionStage: Integer;
+   InstanceParameters:ICastleInstanceParameters;
+@@ -1001,9 +1014,14 @@
+     Assert(Batching.Batched.Count = 0);
+   end;
+ 
+-  HasTemplates:=False;
++  HasTemplates:=False;HasInstanceValues:=False;
+   for CollectedShape in Shapes.FCollected do
+-    if CollectedShape.InstanceTemplate<>nil then begin HasTemplates:=True;Break end;
++  begin
++    if CollectedShape.InstanceValues<>nil then HasInstanceValues:=True;
++    if CollectedShape.InstanceTemplate<>nil then begin
++      HasTemplates:=True;HasInstanceValues:=True;Break;
++    end;
++  end;
+   if ProfileSharedEffects then ShapePassPrefixSeconds:=ShapePassPrefixSeconds+
+     TimerSeconds(Timer,ProfileStage);
+   FrameProfiler.Start(fmRenderCollectedShapesSort);
+@@ -1049,10 +1067,14 @@
+   end;
+ 
+   Instances:=nil;RenderList:=Shapes.FCollected;FallbackShape:=nil;
+-  CanInstance:=not PassParams.UsingBlending and not RequireDeformedMeshBuffers and
++  CanInstanceRigid:=not PassParams.UsingBlending and
+     (InternalForceWireframe=weNormal)and(Renderer.RenderMode=rmRender)and
+     not Assigned(OnCustomShapeSort)and
+     TInstanceBatches.Supported;
++  { A native consumer of posed vertices affects animated packets only.
++    Static packets explicitly reject skin, dynamic geometry and placements. }
++  CanInstance:=HasInstanceValues and CanInstanceRigid and
++    (not RequireDeformedMeshBuffers or ExportInstancePoseRanges);
+   { Point/spot radius selection is per shape. Until that selection is part of
+     the batch key, retain the exact original renderer for these views. }
+   if CanInstance and(Params.GlobalLights<>nil)then
+@@ -1078,15 +1100,11 @@
+     Instances.DisableShadowVolumeCastingLights:=PassParams.DisableShadowVolumeCastingLights;
+     Instances.Build(Shapes.FCollected,Params.RenderingCamera.CurrentMatrix);
+     RenderList:=Instances.RenderShapes;
+-  end else begin
+-    for CollectedShape in Shapes.FCollected do
+-      if CollectedShape.InstanceTemplate<>nil then begin
+-        if FInstanceBatches=nil then FInstanceBatches:=TInstanceBatches.Create;
+-        Instances:=TInstanceBatches(FInstanceBatches);
+-        Instances.ExpandOrdinary(Shapes.FCollected);
+-        RenderList:=Instances.RenderShapes;
+-        Break;
+-      end;
++  end else if HasTemplates then begin
++    if FInstanceBatches=nil then FInstanceBatches:=TInstanceBatches.Create;
++    Instances:=TInstanceBatches(FInstanceBatches);
++    Instances.ExpandOrdinary(Shapes.FCollected);
++    RenderList:=Instances.RenderShapes;
+   end;
+ 
+   if HasTemplates and not CanInstance then begin
+@@ -1099,8 +1117,8 @@
+   { Resource warmup intentionally draws only a small native representative.
+     Instanced submission bypasses that vertex limit and must not turn a
+     camera prewarm into a full static-scene render. }
+-  FStaticCollecting:=UseStaticInstancing and CanInstance and
+-    not ResourceWarmupActive and
++  FStaticCollecting:=UseStaticInstancing and CanInstanceRigid and
++    (not ResourceWarmupActive or PreparingStaticInstanceVariant) and
+     not EffectiveDynamicBatching and not PassParams.InsideStencilTest and
+     not PassParams.OnlyDepth and(Params.InternalPass=0)and
+     (Params.RenderingCamera.Target=rtScreen);
+@@ -1186,7 +1204,8 @@
+           except
+             on E:EInstanceBatchUnsupported do begin
+               Batch.Rejected:=True;Inc(CharacterInstanceFallbacks);
+-              if Supports(CollectedShape.InstanceValues,ICastleInstanceParameters,InstanceParameters)and
++              if not (E is ENativePoseUnavailable) and
++                Supports(CollectedShape.InstanceValues,ICastleInstanceParameters,InstanceParameters)and
+                 (InstanceParameters.ParameterLayout<>nil)then InstanceParameters.ParameterLayout.RejectGpu;
+               WritelnLog('Character instances','Fallback: '+E.Message);
+             end;
+--- a/src/scene/castlerendererinternalshader.pas
++++ b/src/scene/castlerendererinternalshader.pas
+@@ -450,6 +450,7 @@
+       must identify the complete alias/type/offset layout, never actor values. }
+     InstanceBindings: TInstanceParameterBindings;
+     InstanceBindingKey: String;
++    OptionalRigidInstance: Boolean;
+     InstanceDirectionalLights:TInstanceDirectionalLights;
+ 
+     { Final-source identity for opaque, non-skinned native depth programs.
+@@ -746,6 +747,9 @@
+     render-pass flags are temporarily set. Multiple viewports may coexist. }
+   CpuAnimationPoseConsumers: Integer = 0;
+   UseDelayedRiderMeshes: Boolean = False;
++  { Active only inside a viewport whose native consumer accepts a leased
++    range in the shared object-space position/normal/tangent buffer. }
++  ExportInstancePoseRanges: Boolean = False;
+   UseSharedUniformArrayCache: Boolean = True;
+   UseSharedEffectBindings: Boolean = True;
+   UseSharedEffectRevisionCache: Boolean = True;
+@@ -1712,6 +1716,7 @@
+   ReusedResidentProgram := nil;
+   InstanceBindings := nil;
+   InstanceBindingKey := '';
++  OptionalRigidInstance := False;
+   InstanceDirectionalLights:=nil;
+   for ShaderType := Low(TShaderType) to High(TShaderType) do
+     Source[ShaderType].Clear;
+--- a/src/scene/castlestaticinstancepackets.pas
++++ b/src/scene/castlestaticinstancepackets.pas
+@@ -11,7 +11,7 @@
+   TStaticInstanceFrame = class
+   private
+     FPackets: {$ifdef FPC}specialize{$endif} TDictionary<String, ICastleRenderInstance>;
+-    FShapes, FPool: TCollectedShapeList;
++    FShapes, FPool, FRigidColors: TCollectedShapeList;
+     FUsed: Integer;
+     function PacketKey(const Source:TCollectedShape):String;
+   public
+@@ -22,10 +22,13 @@
+     { Call only after the draw batcher has released all pass-local bindings. }
+     procedure Clear;
+     property Shapes:TCollectedShapeList read FShapes;
++    property RigidColors:TCollectedShapeList read FRigidColors;
+   end;
+ 
+ var
+   UseStaticInstancing:Boolean=True;
++  { Only a sliced, isolated representative may prepare a static batch. }
++  PreparingStaticInstanceVariant:Boolean=False;
+   StaticInstanceAccepted,StaticInstanceBatchesDrawn,StaticInstanceFallbacks:QWord;
+   StaticInstanceBuildSeconds, StaticInstanceDrawSeconds,
+     StaticInstanceReleaseSeconds: Double;
+@@ -128,9 +131,10 @@
+   inherited;
+   FPackets:={$ifdef FPC}specialize{$endif} TDictionary<String,ICastleRenderInstance>.Create;
+   FShapes:=TCollectedShapeList.Create(False);FPool:=TCollectedShapeList.Create(True);
++  FRigidColors:=TCollectedShapeList.Create(False);
+ end;
+ destructor TStaticInstanceFrame.Destroy;
+-begin Clear;FPool.Free;FShapes.Free;FPackets.Free;inherited end;
++begin Clear;FRigidColors.Free;FPool.Free;FShapes.Free;FPackets.Free;inherited end;
+ 
+ class function TStaticInstanceFrame.Accepts(const Source:TCollectedShape):Boolean;
+ var S:TGLShape;
+@@ -190,6 +194,11 @@
+ begin
+   Result:=False;
+   if not Accepts(Source)then Exit;
++  { One authored, numerical placement override needs only the instance matrix
++    and its color. Retain the original material and its normal runtime uniforms. }
++  if Source.Shape.State.Appearance.MetadataString['castle.staticInstanceField']<>'' then begin
++    FRigidColors.Add(Source); Inc(StaticInstanceAccepted); Exit(True);
++  end;
+   Key:=PacketKey(Source);
+   if not FPackets.TryGetValue(Key,P)then begin
+     try P:=TStaticDrawPacket.Create(Source.Shape);
+@@ -207,6 +216,7 @@
+ var I:Integer;
+ begin
+   if FShapes<>nil then FShapes.ClearKeepCapacity;
++  if FRigidColors<>nil then FRigidColors.ClearKeepCapacity;
+   if FPool<>nil then for I:=0 to FUsed-1 do begin
+     FPool[I].InstanceValues:=nil;FPool[I].InstanceTemplate:=nil;
+     FPool[I].Shape:=nil;FPool[I].RenderOptions:=nil;

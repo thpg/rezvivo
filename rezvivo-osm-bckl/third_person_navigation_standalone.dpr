@@ -41,6 +41,7 @@ uses
   AvatarGarmentPattern in '../avatareditor-avatar/AvatarGarmentPattern.pas',
   AvatarFabricMaterial in '../avatareditor-avatar/AvatarFabricMaterial.pas',
   AvatarDenimMaterial in '../avatareditor-avatar/AvatarDenimMaterial.pas',
+  AvatarGarmentDrape in '../avatareditor-avatar/AvatarGarmentDrape.pas',
   AvatarClothMotion in '../avatareditor-avatar/AvatarClothMotion.pas',
 
   { ── Cross-platform game code ── }

@@ -2,7 +2,7 @@ unit Osm3dForestShadowCache;
 {$ifdef ANDROID}{$define OpenGLES}{$endif}
 {$mode objfpc}{$H+}
 interface
-uses CastleVectors, CastleTransform, CastleViewport, CastleRenderOptions,
+uses CastleShaderPreparation, CastleVectors, CastleTransform, CastleViewport, CastleRenderOptions,
   X3DNodes, fpjson;
 type
   { Reusable projected depth storage. Compositing writes nearest depth into
@@ -211,7 +211,7 @@ var VS,FS:Cardinal;OK:GLint;
   var P:PGLchar;N,Status:GLint;Msg:array[0..2047]of AnsiChar;
   begin
     Result:=glCreateShader(Kind);P:=PGLchar(Source);N:=Length(Source);
-    glShaderSource(Result,1,@P,@N);glCompileShader(Result);
+    glShaderSource(Result,1,@P,@N);ShaderCompilationRequested('Osm3dForestShadowCache');glCompileShader(Result);
     glGetShaderiv(Result,GL_COMPILE_STATUS,@Status);
     if Status=0 then begin
       glGetShaderInfoLog(Result,SizeOf(Msg),nil,@Msg[0]);glDeleteShader(Result);
@@ -226,7 +226,7 @@ begin
     FS:=Shader(GL_FRAGMENT_SHADER,ShadowDepthFragmentSource({$ifdef OpenGLES}True{$else}False{$endif}));
     try
       FProgram:=glCreateProgram();glAttachShader(FProgram,VS);glAttachShader(FProgram,FS);
-      glLinkProgram(FProgram);glGetProgramiv(FProgram,GL_LINK_STATUS,@OK);
+      ShaderLinkRequested('Osm3dForestShadowCache');glLinkProgram(FProgram);glGetProgramiv(FProgram,GL_LINK_STATUS,@OK);
       if OK=0 then begin glDeleteProgram(FProgram);FProgram:=0;raise Exception.Create('Forest shadow cache link failed');end;
     finally glDeleteShader(FS) end;
   finally glDeleteShader(VS) end;

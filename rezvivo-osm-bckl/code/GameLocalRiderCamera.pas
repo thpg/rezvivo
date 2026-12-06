@@ -13,6 +13,10 @@ type
     FShotSerial:Cardinal;
     FDwell,FGroupCredit,FShotRadius:Single;
     FGroupShot:Boolean;
+    FNextValid,FNextGroup:Boolean;
+    FNextChosen,FNextCursor:Integer;
+    FNextCredit:Single;
+    FNextMode:TCameraMode;
     function ValidAgent(A:TPhysicalAgent):Boolean;
   public
     constructor Create;
@@ -45,6 +49,7 @@ begin
   FSelected:=-1;FNextIndividual:=0;
   FShotSerial:=0;FDwell:=0;FGroupCredit:=1;
   FGroupShot:=False;FShotRadius:=0;
+  FNextValid:=False;
 end;
 function TLocalRiderCamera.ValidAgent(A:TPhysicalAgent):Boolean;
 begin
@@ -86,8 +91,10 @@ begin
   if FCamera<>Camera then begin
     FCamera:=Camera;FSelected:=-1;FDwell:=0;
     FGroupShot:=False;FGroupCredit:=1;
+    FNextValid:=False;
   end;
   if Count=1 then begin
+    FNextValid:=False;
     Camera.ExternalSubjectDirector:=False;
     Camera.GroupRadius:=0;
     if(FSelected<>First)or FGroupShot then
@@ -95,6 +102,7 @@ begin
     FSelected:=First;FGroupShot:=False;Result:=First;Exit;
   end;
   if not Camera.AutoSwitch then begin
+    FNextValid:=False;
     Camera.ExternalSubjectDirector:=False;Camera.GroupRadius:=0;
     OldSelected:=FSelected;
     if(FSelected<0)or(FSelected>High(Agents))then FSelected:=First
@@ -110,28 +118,35 @@ begin
   { Finish short encounters before selecting another participant. Only the
     normal shot timer is managed here; event logic keeps its usual guards. }
   if Camera.Mode in[cmPuddle,cmRiderPass,cmInteraction]then begin
+    if FNextValid then begin Camera.CancelPlannedShot;FNextValid:=False end;
     Camera.GroupRadius:=0;Result:=FSelected;Exit;
   end;
   if FGroupShot then begin
     FShotRadius:=Max(FShotRadius,Radius);Camera.GroupRadius:=FShotRadius;
   end;
+  if Camera.PendingMode>=0 then begin Result:=FSelected;Exit end;
   FDwell:=Max(0,FDwell-Dt);
   { A separated/opposing group invalidates its composition immediately.
     Normal subject/mode selection is otherwise held for the whole dwell. }
   if FGroupShot and((Span>=80)or not Aligned)then FDwell:=0;
   if(FSelected<0)or(FSelected>High(Agents))then FDwell:=0
   else if not ValidAgent(Agents[FSelected])then FDwell:=0;
-  if FDwell>0 then begin Result:=FSelected;Exit end;
-  OldSelected:=FSelected;OldGroup:=FGroupShot;
+  if FNextValid then begin
+    if(FNextChosen>High(Agents))or not ValidAgent(Agents[FNextChosen])or
+      (FNextGroup and((Span>=80)or not Aligned))then begin
+      Camera.CancelPlannedShot;FNextValid:=False;
+    end;
+  end;
+  if FDwell>5 then begin Result:=FSelected;Exit end;
+  if not FNextValid then begin
   GroupChance:=0;
   if Aligned and(Span<80)then
     GroupChance:=0.75*EnsureRange((80-Span)/55,0,1);
-  FGroupCredit:=FGroupCredit+GroupChance;
-  ChooseGroup:=(GroupChance>0)and(FGroupCredit>=1);
-  if ChooseGroup then FGroupCredit:=FGroupCredit-1;
+  FNextCredit:=FGroupCredit+GroupChance;FNextCursor:=FNextIndividual;
+  ChooseGroup:=(GroupChance>0)and(FNextCredit>=1);
+  if ChooseGroup then FNextCredit:=FNextCredit-1;
   if ChooseGroup then begin
-    Chosen:=Leader;Target:=FGroupTarget;Path:=nil;FShotRadius:=Max(0.5,Radius);
-    Camera.GroupRadius:=FShotRadius;
+    Chosen:=Leader;
     if(FShotSerial mod 2)=0 then Mode:=cmReverse else Mode:=cmMoto;
   end else begin
     Chosen:=First;
@@ -140,8 +155,7 @@ begin
       if ValidAgent(Agents[I])then begin Chosen:=I;Break end;
     end;
     { Group plans do not advance this cursor: every individual gets a turn. }
-    FNextIndividual:=(Chosen+1)mod Length(Agents);
-    Target:=Agents[Chosen].Actor.Transform;Path:=Agents[Chosen].Path;Camera.GroupRadius:=0;
+    FNextCursor:=(Chosen+1)mod Length(Agents);
     if Abs(Agents[Chosen].State.CurrentSpeed)<0.3 then Mode:=cmStandShot
     else if Chosen=Leader then begin
       if(FShotSerial mod 3)<2 then Mode:=cmReverse else Mode:=cmFrontQuarterLeft;
@@ -150,10 +164,17 @@ begin
       else Mode:=cmMoto;
     end;
   end;
-  FSelected:=Chosen;FGroupShot:=ChooseGroup;
-  if(OldSelected<>Chosen)or(OldGroup<>ChooseGroup)or(FShotSerial=0)then
-    Camera.Retarget(Target,Path,True);
-  Camera.ForceMode(Mode);
+  FNextChosen:=Chosen;FNextGroup:=ChooseGroup;FNextMode:=Mode;FNextValid:=True;
+  end;
+  Chosen:=FNextChosen;
+  if FNextGroup then begin Target:=FGroupTarget;Path:=nil;Radius:=Max(0.5,Radius) end
+  else begin Target:=Agents[Chosen].Actor.Transform;Path:=Agents[Chosen].Path;Radius:=0 end;
+  Camera.PlanShot(FNextMode,FDwell,Target,Path,Abs(Agents[Chosen].State.CurrentSpeed),
+    Agents[Chosen].State.CurrentModelPitch,Radius);
+  if FDwell>0 then begin Result:=FSelected;Exit end;
+  if not Camera.CommitPlannedShot then begin Result:=FSelected;Exit end;
+  FSelected:=Chosen;FGroupShot:=FNextGroup;FShotRadius:=Radius;
+  FGroupCredit:=FNextCredit;FNextIndividual:=FNextCursor;FNextValid:=False;
   Inc(FShotSerial);FDwell:=6+((FShotSerial-1)mod 5);
   Result:=FSelected;
 end;

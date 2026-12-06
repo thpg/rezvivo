@@ -40,7 +40,7 @@ type
   end;
   TMenuGlyphKind=(mgHome,mgWorld,mgMountain,mgTraining,mgHistory,mgSettings,
     mgArrow,mgBicycle,mgCalendar,mgAssistant,mgTrainer,mgPower,mgCadence,
-    mgHeart,mgSteering);
+    mgHeart,mgSteering,mgFullscreen,mgWindow);
   TMenuGlyph=class(TCastleUserInterface)
   public
     Kind:TMenuGlyphKind;
@@ -262,6 +262,14 @@ begin
       Line([3,4,3,9,8,9,12,12,16,9,21,9,21,4]);
       Line([12,12,12,21]);Line([9,21,15,21]);
       Line([1,4,5,4]);Line([19,4,23,4]);
+    end;
+    mgFullscreen:begin
+      Line([9,3,3,3,3,9]);Line([15,3,21,3,21,9]);
+      Line([3,15,3,21,9,21]);Line([15,21,21,21,21,15]);
+    end;
+    mgWindow:begin
+      Line([8,8,8,3,21,3,21,16,16,16]);
+      Line([3,8,16,8,16,21,3,21,3,8]);Line([3,12,16,12]);
     end;
   end;
 end;

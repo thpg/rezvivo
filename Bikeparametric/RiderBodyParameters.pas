@@ -17,6 +17,9 @@ type
       Zero preserves old profiles. Breadths affect skeletal spacing; girths
       change soft-tissue envelopes without changing height or limb length. }
     PelvisWidth, ShoulderWidth, WaistSize, ThighSize, CalfSize: Single;
+    { Downward shoulder-girdle rotation from the authored neutral, degrees.
+      Independent of breadth and muscle mass. Zero preserves saved riders. }
+    ShoulderSlope: Single;
   end;
 
 const
@@ -56,6 +59,7 @@ begin
   Result.ArmLengthCm := 0;
   Result.HeadShape := Result.Sex;
   Result.PelvisWidth:=0;Result.ShoulderWidth:=0;
+  Result.ShoulderSlope:=0;
   Result.WaistSize:=0;Result.ThighSize:=0;Result.CalfSize:=0;
 end;
 
@@ -69,6 +73,7 @@ begin
   Result.HeadShape := SafeValue(Value.HeadShape, 0, 1, Result.Sex);
   Result.PelvisWidth:=SafeValue(Value.PelvisWidth,-0.18,0.18,0);
   Result.ShoulderWidth:=SafeValue(Value.ShoulderWidth,-0.14,0.14,0);
+  Result.ShoulderSlope:=SafeValue(Value.ShoulderSlope,-4,16,0);
   Result.WaistSize:=SafeValue(Value.WaistSize,-0.20,0.20,0);
   Result.ThighSize:=SafeValue(Value.ThighSize,-0.18,0.18,0);
   Result.CalfSize:=SafeValue(Value.CalfSize,-0.18,0.18,0);
@@ -91,6 +96,7 @@ begin
     (Abs(A.HeadShape-B.HeadShape)<0.00001) and
     (Abs(A.PelvisWidth-B.PelvisWidth)<0.00001) and
     (Abs(A.ShoulderWidth-B.ShoulderWidth)<0.00001) and
+    (Abs(A.ShoulderSlope-B.ShoulderSlope)<0.00001) and
     (Abs(A.WaistSize-B.WaistSize)<0.00001) and
     (Abs(A.ThighSize-B.ThighSize)<0.00001) and
     (Abs(A.CalfSize-B.CalfSize)<0.00001);
@@ -111,6 +117,7 @@ begin
     Result.HeadShape := O.Get('headShape', Double(Result.HeadShape));
     Result.PelvisWidth:=O.Get('pelvisWidth',Double(Result.PelvisWidth));
     Result.ShoulderWidth:=O.Get('shoulderWidth',Double(Result.ShoulderWidth));
+    Result.ShoulderSlope:=O.Get('shoulderSlope',Double(Result.ShoulderSlope));
     Result.WaistSize:=O.Get('waistSize',Double(Result.WaistSize));
     Result.ThighSize:=O.Get('thighSize',Double(Result.ThighSize));
     Result.CalfSize:=O.Get('calfSize',Double(Result.CalfSize));
@@ -123,7 +130,7 @@ var P: TRiderBodyParameters;
 begin
   P := NormalizeRiderBody(Value);
   Result := TJSONObject.Create;
-  Result.Add('version', 2);
+  Result.Add('version', 3);
   Result.Add('sex', Double(P.Sex));
   Result.Add('heightCm', Double(P.HeightCm));
   Result.Add('weightKg', Double(P.WeightKg));
@@ -133,6 +140,7 @@ begin
   Result.Add('headShape', Double(P.HeadShape));
   Result.Add('pelvisWidth',Double(P.PelvisWidth));
   Result.Add('shoulderWidth',Double(P.ShoulderWidth));
+  Result.Add('shoulderSlope',Double(P.ShoulderSlope));
   Result.Add('waistSize',Double(P.WaistSize));
   Result.Add('thighSize',Double(P.ThighSize));
   Result.Add('calfSize',Double(P.CalfSize));
