@@ -24,8 +24,11 @@ type
   private
     var A:array[0..15]of TGarmentSupportAnchor;RestU,RestV:array[0..11]of TVector3;
       Palette:TMatrix4List;Rotations:TVector4List;Used:array of Integer;Ready:Boolean;
+      CachedJoints:array of TMatrix4;
+      CachedStrain:TGarmentPanelStretch;
+      CacheValid:Boolean;
     procedure PrepareRotations(const Joints:TMatrix4List);
-    function Point(Index:Integer;const Joints:TMatrix4List):TVector3;
+    function Point(Index:Integer;const Joints:TMatrix4List;const JointRotations:TVector4List):TVector3;
   public
     procedure CaptureFit(var State:TGarmentSupportFit);
     procedure RestoreFit(const State:TGarmentSupportFit);
@@ -34,7 +37,7 @@ type
     procedure BeginBind;
     procedure Consider(const Rig:TTripoRig;Index:Integer;const Canonical:TVector3;const Centre:TVector4);
     procedure EndBind(const Rig:TTripoRig);
-    function Evaluate(const Joints:TMatrix4List):TGarmentPanelStretch;
+    function Evaluate(const Joints:TMatrix4List;JointRotations:TVector4List=nil):TGarmentPanelStretch;
     function EvaluateNative(const Rig:TTripoRig):TGarmentPanelStretch;
     function EvaluateResolved(const Resolve:TGarmentJointResolver):TGarmentPanelStretch;
   end;
@@ -44,11 +47,13 @@ implementation
 const Y:array[0..3]of Single=(1.035,1.155,1.285,1.405);
   X:array[0..3]of Single=(0,0.16,0,-0.16);
   Z:array[0..3]of Single=(0.105,-0.025,-0.13,-0.025);
+const RelaxedStretch:TGarmentPanelStretch=(
+  (Data:(1,1,1,1)),(Data:(1,1,1,1)),(Data:(1,1,1,1)),
+  (Data:(1,1,1,1)),(Data:(1,1,1,1)),(Data:(1,1,1,1)),
+  (Data:(0,0,0,0)),(Data:(0,0,0,0)),(Data:(0,0,0,0)));
 function RelaxedGarmentStretch:TGarmentPanelStretch;
-var I:Integer;
 begin
-  for I:=0 to 5 do Result[I]:=Vector4(1,1,1,1);
-  for I:=6 to 8 do Result[I]:=Vector4(0,0,0,0);
+  Result:=RelaxedStretch;
 end;
 function GarmentSurfaceStrain(const RestU,RestV,U,V:TVector3):TVector3;
 var E,F,G,Height:Single;DU,DV:TVector3;
@@ -72,6 +77,7 @@ begin State.Anchors:=A;State.RestU:=RestU;State.RestV:=RestV;State.Used:=Copy(Us
 procedure TRiderGarmentSupport.RestoreFit(const State:TGarmentSupportFit);
 var I,N:Integer;
 begin
+  CacheValid:=False;
   A:=State.Anchors;RestU:=State.RestU;RestV:=State.RestV;Ready:=State.Ready;
   N:=0;
   SetLength(Used,Length(State.Used));for I:=0 to High(Used)do begin
@@ -88,7 +94,7 @@ destructor TRiderGarmentSupport.Destroy;
 begin Rotations.Free;Palette.Free;inherited end;
 procedure TRiderGarmentSupport.BeginBind;
 var I:Integer;
-begin Ready:=False;SetLength(Used,0);for I:=0 to 15 do A[I].Score:=1e20 end;
+begin CacheValid:=False;Ready:=False;SetLength(Used,0);for I:=0 to 15 do A[I].Score:=1e20 end;
 procedure TRiderGarmentSupport.Consider(const Rig:TTripoRig;Index:Integer;
   const Canonical:TVector3;const Centre:TVector4);
 var I,K:Integer;D:Single;
@@ -108,11 +114,11 @@ begin
   if Rotations.Count<>Joints.Count then Rotations.Count:=Joints.Count;
   for I:=0 to High(Used)do begin J:=Used[I];Rotations[J]:=RiderPoseQuaternion(Joints[J]) end;
 end;
-function TRiderGarmentSupport.Point(Index:Integer;const Joints:TMatrix4List):TVector3;
+function TRiderGarmentSupport.Point(Index:Integer;const Joints:TMatrix4List;const JointRotations:TVector4List):TVector3;
 var I,D:Integer;M:TMatrix4;Q,Ref,QI,H:TVector4;V,Axis,Linear,Centre:TVector3;L:Single;
 begin
   D:=0;for I:=1 to 3 do if A[Index].W[I]>A[Index].W[D]then D:=I;
-  Ref:=Rotations[A[Index].J[D]];Q:=Vector4(0,0,0,0);
+  Ref:=JointRotations[A[Index].J[D]];Q:=Vector4(0,0,0,0);
   Linear:=TVector3.Zero;Centre:=TVector3.Zero;
   for I:=0 to 3 do if A[Index].W[I]>0 then begin
     M:=Joints[A[Index].J[I]];
@@ -120,7 +126,7 @@ begin
     Linear+=Vector3(H.X,H.Y,H.Z)*A[Index].W[I];
     H:=M*Vector4(A[Index].C.X,A[Index].C.Y,A[Index].C.Z,1);
     Centre+=Vector3(H.X,H.Y,H.Z)*A[Index].W[I];
-    QI:=Rotations[A[Index].J[I]];if TVector4.DotProduct(QI,Ref)<0 then QI:=-QI;
+    QI:=JointRotations[A[Index].J[I]];if TVector4.DotProduct(QI,Ref)<0 then QI:=-QI;
     Q+=QI*A[Index].W[I];
   end;
   L:=Sqrt(TVector4.DotProduct(Q,Q));if L<1e-8 then Exit(Linear);Q:=Q*(1/L);
@@ -131,7 +137,7 @@ end;
 procedure TRiderGarmentSupport.EndBind(const Rig:TTripoRig);
 var I,K,J,N:Integer;Found:Boolean;M:TTripoMat4;T:TMatrix4;P:array[0..15]of TVector3;
 begin
-  Ready:=False;
+  CacheValid:=False;Ready:=False;
   for I:=0 to 15 do if A[I].Score>0.015 then Exit;
   SetLength(Used,0);
   for I:=0 to 15 do for K:=0 to 3 do if A[I].W[K]>0 then begin
@@ -144,21 +150,35 @@ begin
     M:=Mat4Mul(Rig.BindWorld[I],Rig.NativeInvBind[I]);Move(M,T,SizeOf(T));Palette.Add(T);
   end;
   PrepareRotations(Palette);
-  for I:=0 to 15 do P[I]:=Point(I,Palette);
+  for I:=0 to 15 do P[I]:=Point(I,Palette,Rotations);
   for I:=0 to 2 do for K:=0 to 3 do PanelBasis(P,I,K,RestU[I*4+K],RestV[I*4+K]);
   Ready:=True;
 end;
-function TRiderGarmentSupport.Evaluate(const Joints:TMatrix4List):TGarmentPanelStretch;
+function TRiderGarmentSupport.Evaluate(const Joints:TMatrix4List;JointRotations:TVector4List):TGarmentPanelStretch;
 var I,K:Integer;P:array[0..15]of TVector3;U,V,S:TVector3;
 begin
-  Result:=RelaxedGarmentStretch;
-  if not Ready then Exit;
-  PrepareRotations(Joints);
-  for I:=0 to 15 do P[I]:=Point(I,Joints);
+  if not Ready then Exit(RelaxedGarmentStretch);
+  if CacheValid then begin
+    for I:=0 to High(Used) do
+      if not TMatrix4.PerfectlyEquals(CachedJoints[I],Joints[Used[I]]) then begin
+        CacheValid:=False;
+        Break;
+      end;
+    if CacheValid then Exit(CachedStrain);
+  end;
+  if JointRotations=nil then begin
+    PrepareRotations(Joints);
+    JointRotations:=Rotations;
+  end;
+  for I:=0 to 15 do P[I]:=Point(I,Joints,JointRotations);
   for I:=0 to 2 do for K:=0 to 3 do begin
     PanelBasis(P,I,K,U,V);S:=GarmentSurfaceStrain(RestU[I*4+K],RestV[I*4+K],U,V);
     Result[I].Data[K]:=S.X;Result[I+3].Data[K]:=S.Y;Result[I+6].Data[K]:=S.Z;
   end;
+  SetLength(CachedJoints,Length(Used));
+  for I:=0 to High(Used) do CachedJoints[I]:=Joints[Used[I]];
+  CachedStrain:=Result;
+  CacheValid:=True;
 end;
 function TRiderGarmentSupport.EvaluateNative(const Rig:TTripoRig):TGarmentPanelStretch;
 var I,J:Integer;M:TTripoMat4;T:TMatrix4;

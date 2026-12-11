@@ -162,6 +162,7 @@ begin
     '  float block=floor(p.x/16.0);' + #10 +
     '  style=floor(style+vec4(0.5)); coord.w=floor(coord.w+0.5);' + #10 +
     '  bool area=coord.w< -0.5; float row=floor(p.y/16.0);' + #10 +
+    '  if(area)style.xy=vec2(0.); // Area edge distances are not lane counts.' + #10 +
     '  float condition=floor(mod(style.z,128.0)/16.0);' + #10 +
     '  float unpaved=floor(style.z/1024.);' + #10 +
     '  int address=area ? int(condition)*4096+int(mod(row,64.0))*64+int(mod(block,64.0)) : 24576+int(coord.w)*64+int(mod(block,64.0));' + #10 +

@@ -104,14 +104,14 @@ function BuildingDetailGroup(Shape: TShapeNode): TCollisionNode;
 const
   BUILDING_COMPOSITE_VS = {$I shaders/building_material.vs.glsl.inc};
   BUILDING_COMPOSITE_FS = '#define PI 3.141592653589793' + #10 +
-    SCENE_LIGHTING_GLSL + GLSL_PBR_HELPERS + {$I shaders/building_material.glsl.inc};
+    SCENE_LIGHTING_GLSL + SNOW_SURFACE_GLSL + GLSL_PBR_HELPERS + {$I shaders/building_material.glsl.inc};
   BUILDING_DETAIL_VS = {$I shaders/building_detail.vs.glsl.inc};
   BUILDING_DETAIL_FS = '#define PI 3.141592653589793' + #10 +
     SCENE_LIGHTING_GLSL + GLSL_PBR_HELPERS + {$I shaders/building_detail.glsl.inc};
 
 implementation
 
-uses
+uses Osm3dFixedLights,SceneDaylight,
   Osm3dRiderShadow,
   Osm3dBuildingFacade, Osm3dArchitectureAtlas,
   Osm3dStudioSettings,   { EnableShaderAtomicCounters gate }
@@ -365,6 +365,7 @@ begin
   Effect.SetShaderLibraries(['castle-shader:/EyeWorldSpace.glsl']);
   AttachSceneLighting(Effect);
   PV := TEffectPartNode.Create; PV.ShaderType := stVertex;
+  BindDaylight(Effect);
   PV.Contents := BUILDING_DETAIL_VS;
   PF := TEffectPartNode.Create; PF.ShaderType := stFragment;
   if Osm3dStudioSettings.BuildingShadowsActive then
@@ -377,6 +378,7 @@ begin
   Sun := SunDirToward;
   if Sun.LengthSqr < 0.001 then Sun := DEFAULT_SUN_TOWARD;
   Effect.AddCustomField(TSFVec3f.Create(Effect, True, 'gc_SunDirToward', Sun));
+  BindSolarDirection(Effect,TSFVec3f(Effect.Field('gc_SunDirToward')));
   Effect.AddCustomField(TSFFloat.Create(Effect, True, 'u_bld_detail_near', BUILDING_DETAIL_NEAR));
   Effect.AddCustomField(TSFFloat.Create(Effect, True, 'u_bld_detail_far', BUILDING_DETAIL_FAR));
   ShareEffectProgram(Effect);
@@ -424,6 +426,7 @@ function BuildBuildingCompositeInternal(Composite: TGroundCompositeMesh;
 var
   Geo:        TIndexedFaceSetNode;
   Facade: TBuildingFacadeData;
+  LampPoints:TFixedLampPoints;LampCount:Integer;DoorLo,DoorHi:TVector2;LampPos:TVector3;
   DetailGeos: TBuildingDetailGeometryArray;
   DetailShape: TShapeNode;
   DetailApp: TAppearanceNode;
@@ -453,6 +456,14 @@ begin
     Geo := BuildBuildingIFS(Composite);
     if Geo = nil then Exit;
     Facade.AttachInfo(Geo);
+    LampCount:=0;
+    for I:=0 to High(Facade.Frames) do with Facade.Frames[I] do if DoorBounds(DoorLo,DoorHi) then begin
+      LampPos:=Origin+U.Normalize*(DoorHi.X+0.20)+V.Normalize*(DoorHi.Y-0.18)+Normal*0.17;
+      AppendFixedLamp(LampPoints,LampCount,LampPos,-4.6);
+    end;
+    for I:=0 to High(Facade.AuthoredLampPositions) do
+      AppendFixedLamp(LampPoints,LampCount,Facade.AuthoredLampPositions[I],-4.6);
+    SetLength(LampPoints,LampCount);
     PhotoTints:=Facade.PhotoTintColors;
     if WantDetails then
     begin
@@ -509,6 +520,7 @@ begin
   PF.Contents:=RTX_MATERIAL_GLSL+PF.Contents;
   if GetEnvironmentVariable('REZVIVO_LEGACY_BUILDING_CAPTURE')='1' then
     PF.Contents := '#define RZ_LEGACY_BUILDING_CAPTURE' + #10 + PF.Contents;
+  BindDaylight(Effect);
   AttachRtxMaterial(Effect);
   AttachSceneLighting(Effect);
   Effect.SetParts([PV, PF]);
@@ -581,6 +593,7 @@ begin
   if (Sun.X = 0) and (Sun.Y = 0) and (Sun.Z = 0) then
     Sun := DEFAULT_SUN_TOWARD;
   Effect.AddCustomField(TSFVec3f.Create(Effect, True, 'gc_SunDirToward', Sun));
+  BindSolarDirection(Effect,TSFVec3f(Effect.Field('gc_SunDirToward')));
   Effect.AddCustomField(TSFVec3f.Create(Effect, True,
     'u_sky_zenith',  Vector3(0.32, 0.52, 0.82)));
   Effect.AddCustomField(TSFVec3f.Create(Effect, True,
@@ -602,6 +615,7 @@ begin
 
   Result := TShapeNode.Create;
   Result.X3DName := 'AtlasBuildingComposite';
+  RegisterFixedLamps(Result,LampPoints);
   Result.Geometry   := Geo;
   Result.Appearance := App;
   CompactTileGeometry(Result);

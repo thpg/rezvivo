@@ -8,6 +8,8 @@ type
   TGameAudio=class(TComponent)
   private
     FLoops:array[TEnvironmentSound]of TCastlePlayingSound;
+    FCrickets:TCastlePlayingSound;
+    FCricketDuration,FCricketTarget,FCricketLevel:Single;
     FEffects:array[0..4]of TCastleSound;
     FVoices:array[0..9]of TCastlePlayingSound;
     FVoiceGroups:array[0..9]of TAudioOption;
@@ -43,7 +45,7 @@ type
 var GameSound:TGameAudio;
 procedure PlayMenuClick;
 implementation
-uses SysUtils,Math,CastleApplicationProperties,CastleLog,AppSettings;
+uses SysUtils,Math,SceneDaylight,CastleApplicationProperties,CastleLog,AppSettings;
 const
   AmbienceNames:array[TEnvironmentSound]of string=('city','forest','sea','highway','wind');
   EffectNames:array[0..4]of string=('click','countdown','interval-start','wheel-front','wheel-rear');
@@ -70,6 +72,8 @@ begin
     end;
     FLoops[K].Loop:=True;FLoops[K].Volume:=0;
   end;
+  FCrickets:=TCastlePlayingSound.Create(Self);FCrickets.Sound:=LoadSound('crickets',True);
+  FCrickets.Loop:=True;FCrickets.Volume:=0;FCricketDuration:=SafeDuration(FCrickets.Sound);
   for I:=0 to High(FEffects)do begin
     FEffects[I]:=LoadSound(EffectNames[I],False);FEffectDuration[I]:=SafeDuration(FEffects[I]);
   end;
@@ -96,7 +100,16 @@ function TGameAudio.Gain(Group:TAudioOption):Single;
 begin Result:=FVolumes[aoMaster]*FVolumes[Group]/10000;end;
 
 procedure TGameAudio.Update(Sender:TObject);
-var NowTick:QWord;Dt,A,Target:Single;K:TEnvironmentSound;O:TAudioOption;I:Integer;
+var NowTick:QWord;Dt,A,AmbienceGain:Single;K:TEnvironmentSound;O:TAudioOption;I:Integer;
+  procedure MixLoop(Voice:TCastlePlayingSound;Duration,Target:Single;var Level:Single);
+  var Volume:Single;
+  begin
+    if not FRiding then Target:=0;
+    Level:=Level+(Target-Level)*A;Volume:=Level*AmbienceGain;
+    Voice.Volume:=Volume;
+    if Volume<0.001 then Voice.Stop
+    else if not Voice.Playing and(Duration>0)then SoundEngine.Play(Voice);
+  end;
 begin
   NowTick:=GetTickCount64;Dt:=Min(0.15,(NowTick-FLastTick)*0.001);FLastTick:=NowTick;
   if FRevision<>Settings.AudioRevision then begin
@@ -104,22 +117,14 @@ begin
     FRevision:=Settings.AudioRevision;
   end;
   FDuck:=Max(0,FDuck-Dt);A:=1-Exp(-Dt/1.5);
-  for K:=Low(K)to High(K)do begin
-    Target:=FTargets[K];if not FRiding then Target:=0;
-    FLevels[K]:=FLevels[K]+(Target-FLevels[K])*A;
-    Target:=FLevels[K]*Gain(aoAmbience);
-    if FMenuOpen then Target:=Target*0.4;
-    if FDuck>0 then Target:=Target*0.45;
-    FLoops[K].Volume:=Target;
-    if Target<0.001 then FLoops[K].Stop
-    else if not FLoops[K].Playing and(FLoopDuration[K]>0)then SoundEngine.Play(FLoops[K]);
-  end;
+  AmbienceGain:=Gain(aoAmbience);
+  if FMenuOpen then AmbienceGain:=AmbienceGain*0.4;
+  if FDuck>0 then AmbienceGain:=AmbienceGain*0.45;
+  for K:=Low(K)to High(K)do MixLoop(FLoops[K],FLoopDuration[K],FTargets[K],FLevels[K]);
+  MixLoop(FCrickets,FCricketDuration,FCricketTarget,FCricketLevel);
   for I:=0 to High(FVoices)do
     if FVoices[I].Playing then FVoices[I].Volume:=FVoiceGains[I]*Gain(FVoiceGroups[I]);
-  Target:=Gain(aoAmbience);
-  if FMenuOpen then Target:=Target*0.4;
-  if FDuck>0 then Target:=Target*0.45;
-  if FVehicleAudio<>nil then FVehicleAudio.Update(Dt,Target,FRiding);
+  if FVehicleAudio<>nil then FVehicleAudio.Update(Dt,AmbienceGain,FRiding);
 end;
 
 procedure TGameAudio.PlayEffect(Index:Integer;Level:Single);
@@ -156,6 +161,7 @@ procedure TGameAudio.StopRide;
 var K:TEnvironmentSound;I:Integer;
 begin
   FRiding:=False;FTargets:=Default(TEnvironmentMix);FLevels:=FTargets;
+  FCricketTarget:=0;FCricketLevel:=0;if FCrickets<>nil then FCrickets.Stop;
   for K:=Low(K)to High(K)do if FLoops[K]<>nil then FLoops[K].Stop;
   for I:=1 to High(FVoices)do if FVoices[I]<>nil then FVoices[I].Stop;
   if FVehicleAudio<>nil then FVehicleAudio.Stop;
@@ -167,7 +173,7 @@ begin
   FTargets:=Mix;
   FTargets[esCity]:=0;
   FTargets[esHighway]:=0;
-  FTargets[esForest]:=Mix[esForest]*(1-0.35*Mix[esCity]);
+  NatureLevels(Mix,DaylightHour,FTargets[esForest],FCricketTarget);
   FTargets[esWind]:=(0.16+EnsureRange(Speed/25,0.0,0.35))*(1-0.65*Mix[esForest])*(1-0.45*Mix[esCity]);
 end;
 
@@ -200,6 +206,7 @@ begin
     A.Add(AmbienceNames[K],FTargets[K]);B.Add(AmbienceNames[K],FLoops[K].Volume);
     D.Add(AmbienceNames[K],FLoopDuration[K]);
   end;
+  A.Add('crickets',FCricketTarget);B.Add('crickets',FCrickets.Volume);D.Add('crickets',FCricketDuration);
   for I:=0 to High(FCounts)do begin C.Add(EffectNames[I],FCounts[I]);D.Add(EffectNames[I],FEffectDuration[I]);end;
 end;
 end.

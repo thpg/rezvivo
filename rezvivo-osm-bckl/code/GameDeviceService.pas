@@ -168,6 +168,7 @@ type
     procedure ClearPowerMeters;
     procedure ClearSteeringControllers;
     function IsPowerMeterSelected(Entry:TGameDeviceEntry):Boolean;
+    function ComparisonPowerSensor(Index:Integer):TDeviceSensor;
     function ComparisonPowerText:String;
     function ComparisonPowerLineCount:Integer;
     property RiderIndex:Integer read FRiderIndex;
@@ -541,8 +542,24 @@ end;
 function TGameDeviceService.ComparisonPowerLineCount:Integer;
 begin Result:=FAssignments.PowerMeterCount end;
 
+function TGameDeviceService.ComparisonPowerSensor(Index:Integer):TDeviceSensor;
+var Sel:TDeviceSelection; E:TGameDeviceEntry; I:Integer;
+begin
+  Result:=nil;
+  if (Index<0) or (Index>=FAssignments.PowerMeterCount) then Exit;
+  Sel:=FAssignments.PowerMeter(Index);
+  for I:=0 to FDevices.Count-1 do begin
+    E:=FDevices[I];
+    if SameText(E.DeviceInfo.Address,Sel.Address) and
+      SameText(TRANSPORT_TYPE_NAMES[E.DeviceInfo.TransportType],Sel.Transport) then begin
+      if (E.ConnectionState=gdcsConnected) and CanUseDevice(E) then Result:=E.FindSensor(skPower);
+      Exit;
+    end;
+  end;
+end;
+
 function TGameDeviceService.ComparisonPowerText:String;
-var I,J:Integer;Sel:TDeviceSelection;E:TGameDeviceEntry;S,P:TDeviceSensor;D:Single;
+var I:Integer;Sel:TDeviceSelection;S,P:TDeviceSensor;D:Single;
   function CompactName(const Name:String):String;
   var K,Glyphs:Integer;
   begin
@@ -556,12 +573,8 @@ var I,J:Integer;Sel:TDeviceSelection;E:TGameDeviceEntry;S,P:TDeviceSensor;D:Sing
 begin
   Result:='';P:=Sensor(skPower);
   for I:=0 to FAssignments.PowerMeterCount-1 do begin
-    Sel:=FAssignments.PowerMeter(I);E:=nil;
-    for J:=0 to FDevices.Count-1 do
-      if SameText(TRANSPORT_TYPE_NAMES[FDevices[J].DeviceInfo.TransportType],Sel.Transport)and
-        SameText(FDevices[J].DeviceInfo.Address,Sel.Address)then begin E:=FDevices[J];Break end;
-    if(E<>nil)and not CanUseDevice(E)then E:=nil;
-    S:=nil;if(E<>nil)and(E.ConnectionState=gdcsConnected)then S:=E.FindSensor(skPower);
+    Sel:=FAssignments.PowerMeter(I);
+    S:=ComparisonPowerSensor(I);
     if Result<>'' then Result:=Result+LineEnding;
     Result:=Result+CompactName(Sel.Name)+': ';
     if(S=nil)or not S.HasData or(S.DataAgeSec>=3)then begin Result:=Result+'--';Continue end;

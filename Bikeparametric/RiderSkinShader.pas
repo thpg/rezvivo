@@ -136,8 +136,10 @@ const
     ' float cheek=rsFurrow(abs(m.x)-(0.014+0.016*sqrt(clamp((0.028-m.y)/0.050,0.0,1.0))),0.0013)*rsBand(m.y,-0.014,-0.004,0.025,0.039);'+#10+
     ' return (brow+0.50*cheek)*front*rsFaceValid*rsPortrait*rsFace.w; }'+#10+
     'float rsMicro(vec2 p){'+#10+
-    ' vec2 q=p/0.00065;vec2 f=exp2(-6.0*fwidth(q)*fwidth(q));'+#10+
-    ' return (sin(q.x*6.283185+sin(q.y*3.1))*sin(q.y*5.7+sin(q.x*2.3)))*f.x*f.y; }'+#10+
+    { At this footprint the filtered contribution is below 1/16384.
+      Evaluate the procedural pores only on surfaces close enough to resolve them. }
+    ' vec2 q=p/0.00065,fw=fwidth(q);float spread=dot(fw,fw);if(spread>2.34)return 0.0;'+#10+
+    ' return sin(q.x*6.283185+sin(q.y*3.1))*sin(q.y*5.7+sin(q.x*2.3))*exp2(-6.0*spread); }'+#10+
     'void PLUG_fragment_eye_space(const vec4 v,inout vec3 n){'+#10+
     // Retain compatibility with older imported portraits. The anatomical
     // head has consistently wound, single-sided eyelid and lip loops.
@@ -204,11 +206,15 @@ const
     // Fine brow strands use rest-space coordinates, so they follow the same
     // deformed loops as the brow surface, without another draw or atlas.
     ' float t=(abs(p.x)-0.010)/0.048;float eyeY=(rsEyeL.y+rsEyeR.y)*0.5;'+#10+
-    ' float line=eyeY+0.021+0.004*sin(clamp(t,0.0,1.0)*3.141593)-0.003*t;'+#10+
+    ' float arch=clamp(0.5+4.0*(skin.r-skin.b-.14),0.0,1.0);'+#10+
+    ' float line=eyeY+.020+(.003+.003*arch)*sin(clamp(t,0.0,1.0)*3.141593)-.0025*t+.00065*sign(p.x);'+#10+
     ' float thick=mix(0.0024,0.0006,clamp(t,0.0,1.0));float fw=max(fwidth(p.y),0.00022);'+#10+
     ' float brow=(1.0-smoothstep(thick-fw,thick+fw,abs(p.y-line)))*rsBand(t,-0.07,0.12,0.86,1.06)*smoothstep(0.035,0.060,p.z);'+#10+
     ' float strand=sin((abs(p.x)+(p.y-line)*0.75)*6800.0);float detail=exp2(-4.0*pow(fwidth(p.x*6800.0),2.0));'+#10+
-    ' c.rgb=mix(c.rgb,vec3(0.065,0.038,0.024)*(0.90+0.20*strand*detail),brow*0.77); }'+#10+
+    ' float cheek=exp(-dot((vec3(abs(p.x),p.y,p.z)-vec3(.047,eyeY-.030,.073))*vec3(35,48,35),'+#10+
+    ' (vec3(abs(p.x),p.y,p.z)-vec3(.047,eyeY-.030,.073))*vec3(35,48,35)));'+#10+
+    ' c.rgb*=vec3(1.)+cheek*vec3(.046,-.015,-.021)+rsLip*vec3(.044,-.025,-.022);'+#10+
+    ' c.rgb=mix(c.rgb,skin*vec3(.21,.16,.14)*(.90+.20*strand*detail),brow*(.55+.18*arch)); }'+#10+
     ' if(rsPortrait>0.5 && rsFaceValid>0.5 && rsGeometricEyes>0.5 && rsCleanPortrait<0.5){'+#10+
     ' vec3 q=rsEyeOffset();float lid=(1.0-smoothstep(0.94,1.22,length(q.xy/vec2(0.019,0.014))))*(1.0-smoothstep(0.016,0.025,abs(q.z)));'+#10+
     ' vec3 skin=rsPosition.x<0.0?rsSkinL:rsSkinR;skin*=0.97+0.03*rsPores;'+#10+

@@ -1,6 +1,6 @@
 {
   "id": "krylatskoye-island",
-  "revision": 3,
+  "revision": 4,
   "coastal": true,
   "road_condition": 2,
   "title": "Крылатский остров",
@@ -33017,7 +33017,7 @@
       "material": "asphalt",
       "walkable": true,
       "water": false,
-      "ground_material": 13,
+      "ground_material": 26,
       "grass_material": -1
     },
     "rocky_headlands": {

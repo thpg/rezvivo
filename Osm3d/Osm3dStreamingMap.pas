@@ -9223,7 +9223,7 @@ begin
         Footprints:=nil;
       end;
       PrepareBuildingSafeRoute(SnapCenters,SnapWidths,FMap.FProj,ObstacleIndex,
-        Ride,RideWidths,DetourCount,@RideSource);
+        Ride,RideWidths,DetourCount,@RideSource,FMap.FRoute,SnapWays);
       if RouteNeedsTurnarounds(SnapCenters) then
         FMap.LogMain(Format('route mode: out-and-back, endpoint gap %.1f m, no closing edge',
           [SnapCenters[0].DistanceTo(SnapCenters[High(SnapCenters)])]));

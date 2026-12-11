@@ -839,7 +839,7 @@ begin
     Frame.Feet[I].KneeFlexion:=180-RadToDeg(ArcCos(EnsureRange(V3Dot(A,B),-1.0,1.0)));
     Frame.Feet[I].Error:=V3Len(V3Sub(R.JointWorldPos(Foot[I]),Target));
   end;
-  Arm(0);Arm(1);R.ApplyHandGrip(0.17+Run*0.2,0.17+Run*0.2);R.ComputePose;
+  Arm(0);Arm(1);R.ApplyHandGrip(0.17+Run*0.2,0.17+Run*0.2);
   Frame.FootContactsValid:=True;
 end;
 

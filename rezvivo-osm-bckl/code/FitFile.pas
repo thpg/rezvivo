@@ -59,6 +59,7 @@ type
     (Osm3dFitDatum): координаты, СЫРАЯ высота FIT и время от старта —
     все из одной FRawPoints, поэтому индекс-в-индекс согласованы. }
   TFitGeoAltPoint = record
+    SourceIndex: Integer; { index of the corresponding raw telemetry sample }
     Lat, Lon: Double;    { градусы }
     AltM:     Double;    { сырая высота FIT, м (до датум-коррекции) }
     TimeSec:  Double;    { секунды от первой точки }
@@ -260,9 +261,9 @@ type
     procedure WriteFileIdDefinition;
     procedure WriteFileIdData;
 
-    procedure WriteRecordDefinition;
+    procedure WriteRecordDefinition(LocalType:Byte);
     procedure WriteRecordData(const ARec: TSensorSessionRecord; DistanceM: Double);
-    procedure WriteDeveloperMetadata;
+    procedure WriteDeveloperMetadata(HasSecondaryPower:Boolean);
     procedure WriteEventDefinition;
     procedure WriteEventData(const ARec: TSensorSessionRecord;
       Event, EventType: Byte);
@@ -1120,6 +1121,7 @@ begin
     { тот же GPS-фильтр, что в LoadFromFile — иначе (0,0)-выброс }
     if (FRawPoints[I].LatSemi = INVALID_S32) or
        (FRawPoints[I].LonSemi = INVALID_S32) then Continue;
+    Result[N].SourceIndex := I;
     Result[N].Lat := FRawPoints[I].LatSemi * SEMICIRCLE_TO_DEG;
     Result[N].Lon := FRawPoints[I].LonSemi * SEMICIRCLE_TO_DEG;
     if FRawPoints[I].AltRaw <> INVALID_U32 then
@@ -1215,9 +1217,7 @@ end;
 const
   FIT_EPOCH_UNIX = 631065600;     { 1989-12-31 00:00:00 UTC }
 
-  { Local message types (4 бита, наши собственные индексы; мы используем
-    четыре разных, поэтому хватает 0..3). Каждый перед использованием
-    эмитим definition, потом data. }
+  { Four-bit local types. Both record definitions describe global message 20. }
   LMT_FILE_ID  = 0;
   LMT_RECORD   = 1;
   LMT_LAP      = 2;
@@ -1225,6 +1225,8 @@ const
   LMT_ACTIVITY = 0;     { переиспользуем: file_id уже не нужен в конце }
   LMT_EVENT = 4;
   LMT_DEVELOPER = 5;
+  LMT_RECORD_SECONDARY = 6;
+  DEV_SECONDARY_POWER = 3;
 
   { Заголовки записей: data = local_type только; definition = $40 | local_type. }
   HDR_DEF = $40;
@@ -1409,12 +1411,13 @@ begin
   WriteLongWordLE(ToFitTimestamp(FStartUnix));
 end;
 
-procedure TFitFileWriter.WriteDeveloperMetadata;
+procedure TFitFileWriter.WriteDeveloperMetadata(HasSecondaryPower:Boolean);
 const
   AppId: array[0..15] of Byte = ($9D,$6E,$A2,$91,$27,$32,$4C,$0D,
     $A3,$C6,$84,$52,$45,$5A,$56,$49);
-  Names: array[0..2] of String = ('target_power', 'journal_elapsed_ms', 'interval_index');
-  Units: array[0..2] of String = ('W', 'ms', '');
+  Names: array[0..DEV_SECONDARY_POWER] of String =
+    ('target_power', 'journal_elapsed_ms', 'interval_index', 'secondary_power');
+  Units: array[0..DEV_SECONDARY_POWER] of String = ('W', 'ms', '', 'watts');
 var I: Integer;
 begin
   { A stable application id and typed fields let independent FIT tools read
@@ -1435,8 +1438,9 @@ begin
   WriteByte(2); WriteByte(1); WriteByte(FT_UINT8);
   WriteByte(3); WriteByte(24); WriteByte(FT_STRING);
   WriteByte(8); WriteByte(8); WriteByte(FT_STRING);
-  for I := 0 to 2 do
+  for I := 0 to High(Names) do
   begin
+    if (I=DEV_SECONDARY_POWER) and not HasSecondaryPower then Continue;
     WriteByte(LMT_DEVELOPER); WriteByte(0); WriteByte(I);
     if I = 1 then WriteByte(FT_UINT32) else WriteByte(FT_UINT16);
     WriteString(Names[I], 24); WriteString(Units[I], 8);
@@ -1485,9 +1489,9 @@ end;
     cadence    (4,   uint8,  1)
   Всего 16 байт + 1 байт header = 17 байт на запись. }
 
-procedure TFitFileWriter.WriteRecordDefinition;
+procedure TFitFileWriter.WriteRecordDefinition(LocalType:Byte);
 begin
-  WriteByte(HDR_DEF or $20 or LMT_RECORD);
+  WriteByte(HDR_DEF or $20 or LocalType);
   WriteByte(0);
   WriteByte(0);
   WriteWordLE(GMSG_RECORD);
@@ -1499,8 +1503,11 @@ begin
   WriteByte(9);   WriteByte(2); WriteByte(FT_SINT16); { grade }
   WriteByte(3);   WriteByte(1); WriteByte(FT_UINT8);  { heart_rate }
   WriteByte(4);   WriteByte(1); WriteByte(FT_UINT8);  { cadence }
-  WriteByte(1);                   { developer fields }
+  WriteByte(1+Ord(LocalType=LMT_RECORD_SECONDARY));
   WriteByte(0); WriteByte(2); WriteByte(0); { target_power, uint16, developer 0 }
+  if LocalType=LMT_RECORD_SECONDARY then begin
+    WriteByte(DEV_SECONDARY_POWER); WriteByte(2); WriteByte(0);
+  end;
 end;
 
 procedure TFitFileWriter.WriteRecordData(const ARec: TSensorSessionRecord; DistanceM: Double);
@@ -1510,7 +1517,9 @@ var
   DistanceRaw: LongWord;
   GradeRaw: SmallInt;
 begin
-  WriteByte(LMT_RECORD);
+  { Omit an absent developer field: some FIT readers expose its raw unsigned
+    invalid sentinel as 65535 watts. Both channels share the record timestamp. }
+  if ARec.HasSecondaryPower then WriteByte(LMT_RECORD_SECONDARY) else WriteByte(LMT_RECORD);
   WriteLongWordLE(ToFitTimestamp(ARec.TimestampUtcUnix));
 
   DistanceRaw := Round(Min($FFFFFFFE, Max(0, DistanceM * 100)));
@@ -1535,6 +1544,7 @@ begin
 
   if ARec.HasSessionState then WriteWordLE(ARec.TargetWatts)
   else WriteWordLE($FFFF);
+  if ARec.HasSecondaryPower then WriteWordLE(ARec.SecondaryPower);
   Inc(FRecordCount);
 end;
 
@@ -1683,7 +1693,7 @@ var
   DataSize: LongWord;
   FS: TFileStream;
   Cur, Prev: TSensorSessionRecord;
-  TimerRunning, HaveTimerState, LapChanged, TargetChanged, UseElapsed: Boolean;
+  TimerRunning, HaveTimerState, LapChanged, TargetChanged, UseElapsed, HasSecondaryPower: Boolean;
   Delta, ClockNow, LapStartClock, LapTimerStart, LapDistanceStart, LapWorkStart: Double;
   LapStartUnix: Int64;
   TempName: String;
@@ -1706,6 +1716,7 @@ begin
     if Length(ARecords) = 0 then raise Exception.Create('No sensor records to export');
     FBuf.Clear;
     FRecordCount := 0;
+    HasSecondaryPower := False;
     FTotalDistance := 0;
     FMaxSpeedMs := 0;
     FTimerSec := 0;
@@ -1717,6 +1728,7 @@ begin
     for I := 0 to High(ARecords) do
     begin
       Cur := ARecords[I];
+      if Cur.HasSecondaryPower then HasSecondaryPower:=True;
       if IsNan(Cur.ElapsedSec) or IsInfinite(Cur.ElapsedSec) or
         IsNan(Cur.SpeedKmh) or IsInfinite(Cur.SpeedKmh) or
         IsNan(Cur.SlopePct) or IsInfinite(Cur.SlopePct) or
@@ -1736,8 +1748,9 @@ begin
     WriteHeader(0);
     WriteFileIdDefinition;
     WriteFileIdData;
-    WriteDeveloperMetadata;
-    WriteRecordDefinition;
+    WriteDeveloperMetadata(HasSecondaryPower);
+    WriteRecordDefinition(LMT_RECORD);
+    if HasSecondaryPower then WriteRecordDefinition(LMT_RECORD_SECONDARY);
     WriteEventDefinition;
     WriteLapDefinition;
     LapStartClock := 0; LapTimerStart := 0; LapDistanceStart := 0; LapWorkStart := 0;

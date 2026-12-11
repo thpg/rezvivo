@@ -27,6 +27,7 @@ type
     function BuildEffect: TEffectNode; override;
   public
     function MeshLift: Single; override;
+    procedure Tick(SecondsElapsed: Single); override;
   end;
 
 { Per-frame / teardown / диагностика — тонкие обёртки над общим
@@ -177,6 +178,19 @@ const
     '' + #10 +
     'void PLUG_fragment_modify(inout vec4 fragment_color) {' + #10 +
     '  if (abs(water_mat_id-20.0)>=0.5) return;' + #10 +
+    '  if(rz_surface.w>.55){' + #10 +
+    '    // Solid ice has no wave normals or moving reflection requests.' + #10 +
+    '    if(rz_capture>.5)return;' + #10 +
+    '    vec2 iceXZ=water_data.xy;' + #10 +
+    '    float frost=waterNoise(waterCoordinates(iceXZ,.13));' + #10 +
+    '    float ridge=abs(waterNoise(waterCoordinates(iceXZ,.23))+.12*frost);' + #10 +
+    '    float footprint=max(length(dFdx(iceXZ)),length(dFdy(iceXZ)));' + #10 +
+    '    float seam=(1.-smoothstep(.006,.028+.14*footprint,ridge))*(1.-smoothstep(.07,.65,footprint));' + #10 +
+    '    vec3 ice=mix(vec3(.47,.60,.69),vec3(.66,.77,.82),smoothstep(-.38,.42,frost));' + #10 +
+    '    ice=mix(ice,vec3(.86,.91,.93),seam*.56);' + #10 +
+    '    fragment_color=vec4(ice*(.74+.26*clamp(gc_SunDirToward.y,0.,1.)),1.);' + #10 +
+    '    return;' + #10 +
+    '  }' + #10 +
     '  // Old imported tiles without the optional stream get calm small-water waves.' + #10 +
     '  float scale=water_scale>0.0 ? clamp(water_scale,0.005,1.0) : 0.01;' + #10 +
     '  vec2 xz=water_data.xy;' + #10 +
@@ -310,6 +324,11 @@ begin
   Result.AddCustomField(TSFFloat.Create(Result, True, 'sea_state',
     WaterSeaStateActive));
   { Ветер: windSpeedAt() / uWind* — из composite FS, не дублируем. }
+end;
+
+procedure TWaterCompositeShader.Tick(SecondsElapsed: Single);
+begin
+  if WorldSnowCover<=0.55 then inherited Tick(SecondsElapsed);
 end;
 
 function TWaterCompositeShader.MeshLift: Single;

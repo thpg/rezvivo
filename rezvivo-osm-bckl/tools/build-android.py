@@ -26,6 +26,8 @@ def mobile_patches():
         'cge-streamed-ground-upload.patch', 'cge-empty-mesh-render.patch',
         'cge-character-compute-preparation.patch', 'cge-prepared-ground-array-adoption.patch',
         'cge-native-rtx-instance-ranges.patch'))
+    patches.append(ROOT.parent/'Bikeparametric/cge-character-warmup-catalog.patch')
+    patches.append(ROOT.parent/'Osm3d/cge-screen-emission-coverage.patch')
     return patches
 
 
@@ -119,7 +121,8 @@ def main():
         # ship its DLLs or a 200 MiB unused language model in the mobile APK.
         # Neural suit inference currently requires desktop OpenGL 4.3 compute;
         # its GLES implementation always falls back to the ordinary rider.
-        if relative.parts[1] in ('speech', 'neural-riders'):continue
+        # Character material samples require desktop draw-coverage receipts.
+        if relative.parts[1] in ('speech', 'neural-riders', 'character-samples'):continue
         target=stage/relative;target.parent.mkdir(parents=True,exist_ok=True)
         shutil.copy2(source,target)
         name=relative.relative_to('data').as_posix()

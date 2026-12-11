@@ -642,6 +642,11 @@ begin
     S.Add('radius*=sqrt(vec2(1.0)+min(vec2(2.0),ab.xz*ab.xz/max(ab.y*ab.y,0.0025)));');
     S.Add('vec2 point=c.xz+radius*radius*sn/max(1e-6,length(radius*sn))+sn*(0.008*acSkirtScale);float h=dot(sn,point);bodyHeight=max(bodyHeight,h);if(h>supportHeight){supportHeight=h;support=point;}}');
     S.Add('vec3 q=invHip*(p.xyz-hip[3].xyz);q.xz+=(support-base)*freedom;');
+    { The moving thigh draws its own hem up and around the leg. Its partner
+      and the waistband stay anchored. Collision clearance is applied last. }
+    S.Add('vec2 lead=mix((b[1]-a[1]).xz,(b[0]-a[0]).xz,smoothstep(-.35,.35,sn.x))/acSkirtScale;');
+    S.Add('float tension=clamp(dot(lead,sn),-.22,.48),hem=smoothstep(.38,1.,row);');
+    S.Add('q.y+=acSkirtScale*.041*tension*hem;q.xz+=sn*acSkirtScale*(.004+.003*sin(6.*acSkirtParam.x+3.*tension))*hem;');
     { Preserve outward folds, but an inward fold may not consume the skin
       clearance. Project against the body support plane, not against the
       base skirt, so free fabric retains its drape. }
@@ -663,11 +668,11 @@ begin
     S.Add('#ifndef AVATAR_HEM_UNIFORMS');S.Add('#define AVATAR_HEM_UNIFORMS');
     S.Add('uniform vec4 uGarmentHem;uniform sampler2D uGarmentMotion;');S.Add('#endif');
     S.Add('uniform vec4 uGarmentClearance,uGarmentLegRadii,uGarmentLegWidths,uGarmentLegInnerWidths;uniform float uGarmentSlack,uGarmentLegOffset;');
-    { CGE compiles each effect as a separate GLSL object. Declare the
-      shared skin interface explicitly; its definitions live in the native
-      corrective or procedural GPU skin effect. }
-    S.Add('mat4 bodyJoint(int j);' + #10 + '#ifndef GL_ES' + #10 + 'mat4 skinMatrix;' + #10 + '#endif' + #10 + 'uniform vec4 uBodyProfile;');
-    S.Add('attribute vec4 riderTissue;attribute vec3 castle_Normal;');
+    S.Add(RiderBodyProfileGLSL);
+    S.Add(RiderTissueAttributeGLSL);
+    S.Add('#ifndef GL_ES');
+    S.Add('mat4 skinMatrix;attribute vec3 castle_Normal;');
+    S.Add('#endif');
     S.Add('mat4 garmentHip;mat3 garmentHipInverse;vec3 garmentA[4],garmentB[4],garmentX[4],garmentArmA[2],garmentArmB[2],garmentRadii,garmentOut;float garmentBuild,garmentFreedom,garmentArmContact;');
     S.Add('void acGarmentPrepare(){garmentHip=acRigJoint(0);');
     { Body proportions can scale the skin frame. Transpose alone is not

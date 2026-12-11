@@ -1992,5 +1992,15 @@
   "Screen shadows use the current render resolution.": "Экранные тени используют текущее разрешение рендера.",
   "People": "Люди",
   "Shadows": "Тени",
-  "Procedural vegetation and detailed materials with dynamic shadows off.": "Процедурная растительность и детальные материалы. Динамические тени выключены."
+  "Procedural vegetation and detailed materials with dynamic shadows off.": "Процедурная растительность и детальные материалы. Динамические тени выключены.",
+  "Stored pedal energy · %d J": "Запас энергии педалирования · %d Дж",
+  "Time of day": "Время суток",
+  "Noon 12:00": "Полдень 12:00",
+  "Afternoon 16:30": "День 16:30",
+  "Sunset 18:00": "Закат 18:00",
+  "Dusk 19:30": "Сумерки 19:30",
+  "Night 23:00": "Ночь 23:00",
+  "Predawn 04:45": "Предрассвет 04:45",
+  "Dawn 06:00": "Рассвет 06:00",
+  "Morning 08:00": "Утро 08:00"
 }

@@ -1,0 +1,204 @@
+--- a/src/base_rendering/castleglimages_rendertotexture.inc
++++ b/src/base_rendering/castleglimages_rendertotexture.inc
+@@ -48,4 +48,5 @@
+ 
+     FramebufferBound: Boolean;
++    FScreenEmissionTarget, FPreviousEmissionTarget: Boolean;
+     FColorBufferAlpha: Boolean;
+     FMultiSampling: Cardinal;
+@@ -186,4 +187,7 @@
+       This is also automatically called in destructor. }
+     procedure GLContextClose;
++
++    { Store inverse emission coverage in the alpha channel during this FBO render. }
++    property ScreenEmissionTarget: Boolean read FScreenEmissionTarget write FScreenEmissionTarget;
+ 
+     { Begin rendering into the texture. Commands following this will
+@@ -713,4 +717,6 @@
+     Assert(FramebufferBound);
+   end;
++  FPreviousEmissionTarget := RenderContext.ScreenEmissionTarget;
++  RenderContext.ScreenEmissionTarget := FScreenEmissionTarget and (Framebuffer <> GLObjectNone);
+ end;
+ 
+@@ -800,4 +806,5 @@
+   end;
+ 
++  RenderContext.ScreenEmissionTarget := FPreviousEmissionTarget;
+   Dec(FOffscreenRendering);
+ end;
+--- a/src/base_rendering/castleglutils_draw_primitive_2d.inc
++++ b/src/base_rendering/castleglutils_draw_primitive_2d.inc
+@@ -237,5 +237,5 @@
+ procedure GLBlendFunction(
+   SourceFactor: TBlendingSourceFactor;
+-  DestinationFactor: TBlendingDestinationFactor); deprecated 'use RenderContext.BlendingEnable';
++  DestinationFactor: TBlendingDestinationFactor; const ScreenEmission: Boolean = false); deprecated 'use RenderContext.BlendingEnable';
+ 
+ {$endif read_interface}
+@@ -749,5 +749,5 @@
+ procedure GLBlendFunction(
+   SourceFactor: TBlendingSourceFactor;
+-  DestinationFactor: TBlendingDestinationFactor);
++  DestinationFactor: TBlendingDestinationFactor; const ScreenEmission: Boolean);
+ begin
+   {$ifndef OpenGLES}
+@@ -772,7 +772,17 @@
+   {$endif}
+ 
+-  glBlendFunc(
+-    BlendingSourceFactorToGL[SourceFactor],
+-    BlendingDestinationFactorToGL[DestinationFactor]);
++  if ScreenEmission then
++  begin
++    { Opaque draws store inverse emission coverage. A translucent foreground
++      attenuates the light visible through it by its ordinary opacity. }
++    if DestinationFactor = bdOneMinusSrcAlpha then
++      glBlendFuncSeparate(BlendingSourceFactorToGL[SourceFactor], GL_ONE_MINUS_SRC_ALPHA,
++        GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
++    else
++      glBlendFuncSeparate(BlendingSourceFactorToGL[SourceFactor],
++        BlendingDestinationFactorToGL[DestinationFactor], GL_ZERO, GL_ONE);
++  end else
++    glBlendFunc(BlendingSourceFactorToGL[SourceFactor],
++      BlendingDestinationFactorToGL[DestinationFactor]);
+ end;
+ 
+--- a/src/base_rendering/castlerendercontext.pas
++++ b/src/base_rendering/castlerendercontext.pas
+@@ -130,4 +130,5 @@
+       FBlendingDestinationFactor: TBlendingDestinationFactor;
+       FBlendingEnabled: Boolean;
++      FScreenEmissionTarget: Boolean;
+       FFixedFunctionAlphaTest: Boolean;
+       FFixedFunctionAlphaCutoff: Single;
+@@ -139,4 +140,6 @@
+     procedure SetLineWidth(const Value: Single);
+     procedure SetPointSize(const Value: Single);
++    procedure SetScreenEmissionTarget(const Value: Boolean);
++    procedure ApplyBlendFactors;
+     procedure SetGlobalAmbient(const Value: TCastleColorRGB);
+     procedure WarnContextNotCurrent;
+@@ -332,4 +335,8 @@
+       const DestinationFactor: TBlendingDestinationFactor = bdOneMinusSrcAlpha);
+     procedure BlendingDisable;
++    { An opaque screen surface can store remaining non-emissive coverage in
++      its alpha channel. Transparent draws still use their actual opacity. }
++    property ScreenEmissionTarget: Boolean read FScreenEmissionTarget write SetScreenEmissionTarget;
++    function WriteScreenEmission: Boolean;
+ 
+     { Enable alpha test with old/buggy OpenGL implementations that use deprecated fixed-function pipeline.
+@@ -463,5 +470,6 @@
+   begin
+     FClearColor := ClearColor;
+-    glClearColor(FClearColor.X, FClearColor.Y, FClearColor.Z, FClearColor.W);
++    if FScreenEmissionTarget then glClearColor(FClearColor.X, FClearColor.Y, FClearColor.Z, 1)
++    else glClearColor(FClearColor.X, FClearColor.Y, FClearColor.Z, FClearColor.W);
+   end;
+   Mask := 0;
+@@ -798,4 +806,25 @@
+ end;
+ 
++procedure TRenderContext.ApplyBlendFactors;
++begin
++  {$warnings off}
++  GLBlendFunction(FBlendingSourceFactor, FBlendingDestinationFactor, FScreenEmissionTarget);
++  {$warnings on}
++end;
++
++function TRenderContext.WriteScreenEmission: Boolean;
++begin
++  Result := FScreenEmissionTarget and not FBlendingEnabled;
++end;
++
++procedure TRenderContext.SetScreenEmissionTarget(const Value: Boolean);
++begin
++  if FScreenEmissionTarget = Value then Exit;
++  FScreenEmissionTarget := Value;
++  ApplyBlendFactors;
++  if Value then glClearColor(FClearColor.X, FClearColor.Y, FClearColor.Z, 1)
++  else glClearColor(FClearColor.X, FClearColor.Y, FClearColor.Z, FClearColor.W);
++end;
++
+ procedure TRenderContext.BlendingEnable(
+   const SourceFactor: TBlendingSourceFactor = bsSrcAlpha;
+@@ -814,5 +843,5 @@
+     FBlendingDestinationFactor := DestinationFactor;
+     {$warnings off} // using deprecated routine that should be internal here
+-    GLBlendFunction(SourceFactor, DestinationFactor);
++    ApplyBlendFactors;
+     {$warnings on}
+   end;
+--- a/src/scene/castleinternalrenderer_meshrenderer.inc
++++ b/src/scene/castleinternalrenderer_meshrenderer.inc
+@@ -781,4 +781,10 @@
+           CurrentMeshShader.UniformCastle_ModelMatrix.SetValue(
+             Shader.SceneTransform * ResolveInstanceTransform(Renderer.InstanceValues,Shape,Shape.State.Transformation.Transform));
++        if (CurrentMeshShader.UniformCastle_ScreenEmission.Location <> GLUniformLocationNone) and
++           (CurrentMeshShader.ScreenEmissionEnabled <> RenderContext.WriteScreenEmission) then
++        begin
++          CurrentMeshShader.ScreenEmissionEnabled := RenderContext.WriteScreenEmission;
++          CurrentMeshShader.UniformCastle_ScreenEmission.SetValue(CurrentMeshShader.ScreenEmissionEnabled);
++        end;
+         CurrentMeshShader.UniformCastle_ProjectionMatrix.SetValue(RenderContext.ProjectionMatrix);
+         if Shader.NeedsNormals then
+--- a/src/scene/castlerendererinternalshader.pas
++++ b/src/scene/castlerendererinternalshader.pas
+@@ -64,4 +64,5 @@
+     UniformCastle_ModelViewMatrix,
+     UniformCastle_ModelMatrix,
++    UniformCastle_ScreenEmission,
+     UniformCastle_ProjectionMatrix,
+     UniformCastle_NormalMatrix,
+@@ -78,4 +79,5 @@
+     UniformCastle_UnlitColor: TGLSLUniform;
+ 
++    ScreenEmissionEnabled: Boolean;
+     { Attributes initialized after linking.
+       Initializing them only once after linking allows the mesh renderer to go fast. }
+@@ -1026,4 +1028,6 @@
+   UniformCastle_ModelViewMatrix       := Uniform('castle_ModelViewMatrix'      , umIgnore);
+   UniformCastle_ModelMatrix           := Uniform('castle_ModelMatrix'          , umIgnore);
++  ScreenEmissionEnabled := false; { uniforms default to zero after linking }
++  UniformCastle_ScreenEmission := Uniform('castle_ScreenEmission', umIgnore);
+   UniformCastle_ProjectionMatrix      := Uniform('castle_ProjectionMatrix'     , umIgnore);
+   UniformCastle_NormalMatrix          := Uniform('castle_NormalMatrix'         , umIgnore);
+--- a/src/scene/castlescreeneffects.pas
++++ b/src/scene/castlescreeneffects.pas
+@@ -93,5 +93,5 @@
+       ScreenPoint: packed array [0..3] of TScreenPoint;
+ 
+-      FScreenEffectsEnable: Boolean;
++      FScreenEffectsEnable, FScreenEffectEmission: Boolean;
+       FResolutionScale, CurrentResolutionScale: Single;
+       FResolutionSmoothing: Boolean;
+@@ -213,4 +213,7 @@
+     property ScreenEffectsTimeScale: Single
+       read FScreenEffectsTimeScale write FScreenEffectsTimeScale {$ifdef FPC}default 1{$endif};
++
++    { Expose per-material emission coverage in the source alpha of the first screen effect. }
++    property ScreenEffectEmission: Boolean read FScreenEffectEmission write FScreenEffectEmission default false;
+ 
+     { Enable or disable all screen effects added by AddScreenEffect.
+@@ -587,5 +590,7 @@
+       //glTexParameteri(ScreenEffectTextureTarget, GL_TEXTURE_COMPARE_MODE_ARB, GL_NONE);
+       //glTexParameteri(ScreenEffectTextureTarget, GL_DEPTH_TEXTURE_MODE_ARB, GL_LUMINANCE);
+-    end else
++    end else if FScreenEffectEmission then
++      TexImage2D({$ifdef OpenGLES} GL_RGBA {$else} GL_RGBA8 {$endif}, GL_RGBA, GL_UNSIGNED_BYTE)
++    else
+       TexImage2D({$ifdef OpenGLES} GL_RGB {$else} GL_RGB8 {$endif},
+         GL_RGB, GL_UNSIGNED_BYTE);
+@@ -602,4 +607,5 @@
+        (CurrentScreenEffectsNeedDepth <> (ScreenEffectTextureDepth <> GLObjectNone)) or
+        (ScreenEffectRTT = nil) or
++       (ScreenEffectRTT.ScreenEmissionTarget <> FScreenEffectEmission) or
+        (ScreenEffectTextureWidth  <> SR.Width ) or
+        (ScreenEffectTextureHeight <> SR.Height) then
+@@ -639,4 +645,6 @@
+       ScreenEffectRTT.CompleteTextureTarget := ScreenEffectTextureTarget;
+       { use the same multi-sampling strategy as container }
++      ScreenEffectRTT.ColorBufferAlpha := FScreenEffectEmission;
++      ScreenEffectRTT.ScreenEmissionTarget := FScreenEffectEmission;
+       ScreenEffectRTT.MultiSampling := GLFeatures.CurrentMultiSampling;
+       if CurrentScreenEffectsNeedDepth then

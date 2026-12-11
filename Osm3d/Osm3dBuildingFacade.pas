@@ -59,6 +59,7 @@ type
     Frames: TBuildingFacadeFrames;
     DetailVertices: TBuildingDetailVertices;
     DetailIndices: TBuildingDetailIndices;
+    AuthoredLampPositions:array of TVector3;
     HouseCount: Integer;
     AuthoredBalconies, AuthoredCornices, AuthoredPanes:Integer;
     PhotoTintColors:array of TVector3;
@@ -183,6 +184,15 @@ var
   AtlasMesh:TMesh;
   AtlasRecipe:TArchitectureRecipe;
   AtlasPart:TArchComponent;
+
+  procedure NotePorchLens(const Position:TVector3);
+  var K:Integer;
+  begin
+    { A box has separate vertices on each face. Publish one emitter. }
+    for K:=High(AuthoredLampPositions) downto 0 do
+      if (AuthoredLampPositions[K]-Position).LengthSqr<0.20 then Exit;
+    K:=Length(AuthoredLampPositions);SetLength(AuthoredLampPositions,K+1);AuthoredLampPositions[K]:=Position;
+  end;
 
   procedure PrepareAuthoredPanes;
   type TPane=record Parent:Integer; Lo,Hi:TVector2; Identity:Single end;
@@ -656,6 +666,7 @@ begin
           Payload is forwarded directly by the vertex shader. No automatic
           windows, invented entrance or duplicate near-detail geometry. }
         NN:=Mesh.NormalOf(I);Rel:=P-Houses[H].MinP;
+        if Trunc((-UV0.Y+ARCHITECTURE_UV_MARKER+0.25)/65536)=5 then NotePorchLens(P);
         if (Trunc((-UV0.Y+ARCHITECTURE_UV_MARKER+0.25)/65536)=1) and
            (Abs(NN.Y)<=0.65) then HasAuthoredGlass:=True;
         SetInfo(I,Rel.X*NN.Z-Rel.Z*NN.X,Rel.Y,Houses[H].Seed,
@@ -727,6 +738,12 @@ begin
       Box(Frame,MinX,MaxY-0.13,MaxX,MaxY,0.006,0.14,Vector3(0.65,0.64,0.59),0.87);
       if HasDoor then
       begin
+        { The material carries the same fixture at distance. Negative roughness
+          marks the diffuser in the shared detail mesh; its magnitude is roughness. }
+        Box(Frame,DoorHi.X+0.077,DoorHi.Y-0.335,DoorHi.X+0.323,DoorHi.Y-0.025,
+          0.008,0.10,Vector3(0.18,0.20,0.21),0.62);
+        Box(Frame,DoorHi.X+0.108,DoorHi.Y-0.295,DoorHi.X+0.292,DoorHi.Y-0.078,
+          0.10,0.15,Vector3(0.75,0.76,0.67),-0.42);
         Box(Frame,MinX,MinY+0.06,DoorLo.X-0.07,MinY+0.26,0.006,0.075,Vector3(0.40,0.39,0.36),0.93);
         Box(Frame,DoorHi.X+0.07,MinY+0.06,MaxX,MinY+0.26,0.006,0.075,Vector3(0.40,0.39,0.36),0.93);
       end else

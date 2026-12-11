@@ -119,8 +119,8 @@ begin
   if Forward.Length<0.001 then Exit;Forward:=Forward.Normalize;
   Right:=TrafficRight(Forward);
   Horizon:=Max(20,FRiders[AHandle].Speed*5+6);Best:=1e30;
-  { Stay inside the directed carriageway; never enter oncoming lanes to pass.
-    Test the whole lateral sweep against adjacent actors before selecting it. }
+  { Ordinary obstacle avoidance stays inside the directed carriageway.
+    PlanCyclePass owns the timed excursion around a slower bicycle. }
   for K:=0 to 8 do begin
     if K=0 then Target:=EnsureRange(Current,Minimum,Maximum)
     else if K=1 then Target:=EnsureRange(0.0,Minimum,Maximum)
@@ -190,15 +190,17 @@ begin
   { A route seek/reconnect teleport releases the old entry priority. }
   if FRiders[AHandle].PoseValid and
     ((Position-FRiders[AHandle].WorldPosition).Length>Max(8,FRiders[AHandle].Speed*FLastDT*3+2))then begin
+    FForecastNext:=0;
     FRiders[AHandle].PassageKey:=0;FRiders[AHandle].PassageAge:=0;
     FRiders[AHandle].PassingTime:=0;
+    FRiders[AHandle].YieldUntil:=0;FRiders[AHandle].YieldBlend:=False;
     ClearCrossings(AHandle);
   end else if FRiders[AHandle].PoseValid then
     FRiders[AHandle].TrafficProgress:=FRiders[AHandle].TrafficProgress+
       Sqrt(Sqr(Position.X-FRiders[AHandle].WorldPosition.X)+Sqr(Position.Z-FRiders[AHandle].WorldPosition.Z));
   D:=Vector3(Direction.X,0,Direction.Z);
   if D.Length<0.001 then D:=Vector3(0,0,1) else D:=D.Normalize;
-  if FRiders[AHandle].PoseValid and
+  if not FRiders[AHandle].PoseValid or
     (TVector3.DotProduct(D,FRiders[AHandle].ForwardDir)<0.85)then FForecastNext:=0;
   FRiders[AHandle].WorldPosition:=Position;
   FRiders[AHandle].ForwardDir:=D;
@@ -223,6 +225,7 @@ begin
     ClearCrossings(AHandle);
     FRiders[AHandle].PoseValid:=False;
     FRiders[AHandle].PassingTime:=0;
+    FRiders[AHandle].YieldUntil:=0;FRiders[AHandle].YieldBlend:=False;
     FRiders[AHandle].PassageKey:=0;FRiders[AHandle].PassageAge:=0;
   end;
 end;
@@ -287,7 +290,8 @@ end;
 function TLaneManager.LaneClear(AHandle: Integer; ALane, Clearance: Single): Boolean;
 var J: Integer; Target,OtherTarget,Gap,Across,FutureAcross,CurrentAcross,LowSide,HighSide,LongGap,SideGap: Single;
     Right,OtherRight,Delta,Future: TVector3;
-    Cooperative:Boolean;
+    Cooperative,Separated:Boolean;
+    Closing,ShiftTime:Single;
 begin
   Result:=True;
   if not FRiders[AHandle].PoseValid then begin
@@ -312,6 +316,10 @@ begin
     if (HeightSeparated(AHandle,J,Delta.Y)) or (Delta.Length>Clearance+5) then Continue;
     LongGap:=PairLongClearance(AHandle,J);SideGap:=PairSideClearance(AHandle,J);
     LowSide:=Min(CurrentAcross,Target)-SideGap;HighSide:=Max(CurrentAcross,Target)+SideGap;
+    if PassingRiderLines(AHandle,J,Target,Separated) then begin
+      if not Separated then Exit(False);
+      Continue; { ForecastLaneClear below still checks the moving footprints. }
+    end;
     Gap:=TVector3.DotProduct(Delta,FRiders[AHandle].ForwardDir);
     if Abs(Gap)>=Clearance then Continue;
     { A same-direction follower behind the full bicycle clearance already
@@ -319,6 +327,21 @@ begin
       must not reserve every exit lane in front of its leader. }
     if(Gap< -LongGap)and(TVector3.DotProduct(FRiders[J].ForwardDir,FRiders[AHandle].ForwardDir)>0.5)and
       (FRiders[J].Speed<=FRiders[AHandle].Speed+0.5)then Continue;
+    { Several riders can yield in single file. A longitudinal gap that
+      stays open throughout the shift does not reserve the roadside slot.
+      The shared trajectory forecast below still checks the complete sweep. }
+    if(FRiders[AHandle].Kind=tpkRider)and
+      (FRiders[AHandle].YieldBlend or
+       ((FRiders[AHandle].YieldUntil>0)and(Abs(ALane-FDefaultLane)<0.01))or
+      ((FRiders[AHandle].YieldUntil>FCrossingClock)and(Target>=CurrentAcross-0.01)))and
+      (FRiders[J].Kind=tpkRider)and(Min(FRiders[J].Speed,FRiders[AHandle].Speed)>0.5)and
+      (TVector3.DotProduct(FRiders[AHandle].ForwardDir,FRiders[J].ForwardDir)>0.95)then begin
+      Closing:=Sign(Gap)*(FRiders[AHandle].Speed-FRiders[J].Speed);
+      if FRiders[AHandle].Intent.Ready and FRiders[J].Intent.Ready then
+        Closing:=Max(Closing,Sign(Gap)*(FRiders[AHandle].Intent.DesiredSpeed-FRiders[J].Intent.DesiredSpeed));
+      ShiftTime:=Max(2.0,Abs(Target-CurrentAcross)/0.75+0.5);
+      if Abs(Gap)-Max(0.0,Closing)*ShiftTime>LongGap+1 then Continue;
+    end;
     { Company riders may follow a moving wheel, but an oncoming rider or
       a stopped obstacle still reserves the full approach corridor. }
     if FRiders[AHandle].CompanyLine and(FRiders[J].Kind=tpkRider)and(Gap>=Max(2.8,LongGap))and(FRiders[J].Speed>0.5)and
@@ -367,8 +390,12 @@ begin
     Keep extrapolation read-only; only committed motion updates the snapshot. }
   CurrentHeading:=FRiders[I].CollisionDir;
   HeadingLength:=Sqrt(Sqr(Movement.X)+Sqr(Movement.Z));
-  if (HeadingLength>0.000001) and not FRiders[I].ExternalLine then
+  if (HeadingLength>0.000001) and not FRiders[I].ExternalLine then begin
     CurrentHeading:=Vector3(Movement.X/HeadingLength,0,Movement.Z/HeadingLength);
+    { Translation along a checked reverse leg preserves the bicycle's nose.
+      Both footprint types are symmetric about their longitudinal axis. }
+    if TVector3.DotProduct(CurrentHeading,FRiders[I].CollisionDir)<-0.9999 then CurrentHeading:=-CurrentHeading;
+  end;
   if Travel>0.000001 then for J:=0 to FCount-1 do begin
     if (J=I) or not FRiders[J].Active or not FRiders[J].PoseValid then Continue;
     if RecoveryPair(I,J)then Continue;
@@ -432,13 +459,15 @@ end;
 
 function TLaneManager.TrafficLimit(AHandle: TLaneRiderHandle;AllowMotorCrawl:Boolean): Single;
 var J: Integer; Delta,Right,PairForward,PairRight: TVector3; Gap,Across,LeaderSpeed,LeadLimit: Single;
-    PeerWins,Exclusive:Boolean;SideRequest,LongGap,SideGap,FollowingGap:Single;
+    PeerWins,Exclusive,Separated:Boolean;SideRequest,LongGap,SideGap,FollowingGap:Single;
     Crossing:PTrafficCrossing;
 begin
   Result:=JunctionLimit(AHandle);
   if (AHandle<0) or (AHandle>=FCount) or not FRiders[AHandle].PoseValid then Exit;
-  if(AHandle<Length(FForecast))and FForecast[AHandle].Valid then
+  if(AHandle<Length(FForecast))and FForecast[AHandle].Valid then begin
+    UpdateForecastLimits;
     Result:=Min(Result,FForecast[AHandle].SpeedLimit);
+  end;
   if FRiders[AHandle].RecoveryActive then begin
     if not FRiders[AHandle].RecoveryLeader and
       (FCrossingClock-FRiders[AHandle].RecoverySince<1.5)then Exit(0);
@@ -495,6 +524,11 @@ begin
     if (Gap<=0) or (Across>=SideGap) then Continue;
     LeaderSpeed:=Max(0,FRiders[J].Speed*TVector3.DotProduct(
       FRiders[J].ForwardDir,FRiders[AHandle].ForwardDir));
+    { A bicycle on the outgoing leg can lie directly on the tangent of the
+      incoming leg. Separate lines on the same bend need no following brake. }
+    if PassingRiderLines(AHandle,J,TargetOffset(AHandle),Separated) and Separated and
+       (Abs(FRiders[AHandle].ActualOffset-FRiders[J].ActualOffset)>=SideGap+0.15) and
+       (ContactTimeLeft(AHandle,J)<0) then Continue;
     FollowingGap:=LongGap+0.1;
     if FRiders[AHandle].Kind=tpkVehicle then
       FollowingGap:=LongGap+1+FRiders[AHandle].Speed*0.9;
@@ -532,38 +566,66 @@ begin
 end;
 
 function TLaneManager.TrafficLookAhead(AHandle:TLaneRiderHandle):Single;
-var J:Integer;Delta,Right:TVector3;Gap:Single;
+var
+  J: Integer;
+  Delta, Right, PairDir: TVector3;
+  Gap, Across, Closing, NearM, LongGap, TightHorizon: Single;
+  SideHeading, EdgeRoom, SideLimit, Contact: Single;
+  Adjusting, Oncoming, NearEdge: Boolean;
 begin
-  Result:=0;
-  if(AHandle<0)or(AHandle>=FCount)then Exit;
-  if(AHandle>=0)and(AHandle<FCount)and FRiders[AHandle].Pedestrian then
-    Exit(Max(0.8,FRiders[AHandle].Speed*0.45));
-  if(AHandle>=0)and(AHandle<FCount)and(FRiders[AHandle].PassingTime>0)then
-    Exit(Max(0.7,FRiders[AHandle].Speed*0.65));
-  { A nearby stopped wheel needs the same tight steering horizon as an
-    oncoming pass. The normal five-metre route carrot otherwise drives us
-    into its rear before reaching the already selected free lane. Preserve
-    ordinary route smoothing as soon as there is lateral clearance. }
+  Result := 0;
+  if (AHandle < 0) or (AHandle >= FCount) then Exit;
+  if FRiders[AHandle].Pedestrian then Exit(Max(0.8, FRiders[AHandle].Speed*0.45));
   if not FRiders[AHandle].PoseValid then Exit;
-  Right:=Vector3(-FRiders[AHandle].ForwardDir.Z,0,FRiders[AHandle].ForwardDir.X);
-  if(Abs(TargetOffset(AHandle)-FRiders[AHandle].ActualOffset)<0.005)and
-    (Abs(TVector3.DotProduct(FRiders[AHandle].CollisionDir,Right))<0.03)then Exit;
-  for J:=0 to FCount-1 do begin
-    if(J=AHandle)or not FRiders[J].Active or not FRiders[J].PoseValid or
-      (FRiders[J].Speed>0.5)then Continue;
-    Delta:=FRiders[J].WorldPosition-FRiders[AHandle].WorldPosition;
-    if(HeightSeparated(AHandle,J,Delta.Y))or(Delta.LengthSqr>100)then Continue;
-    Gap:=TVector3.DotProduct(Delta,FRiders[AHandle].ForwardDir);
-    { Keep the short horizon while straightening alongside the obstacle.
-      Restoring the distant carrot at the first clear centimetre otherwise
-      lets the bicycle's remaining yaw carry it over a narrow road edge. }
-    if(Gap> -2.4)and(Gap<8)and(Abs(TVector3.DotProduct(Delta,Right))<1.6)then
-      Exit(Min(Max(0.7,FRiders[AHandle].Speed*0.65),Max(0.25,(Gap-2.4)*0.5)));
+  Right := Vector3(-FRiders[AHandle].ForwardDir.Z, 0, FRiders[AHandle].ForwardDir.X);
+  SideHeading := TVector3.DotProduct(FRiders[AHandle].CollisionDir, Right);
+  EdgeRoom := FRiders[AHandle].RoadWidth*0.5 - FRiders[AHandle].HalfWidth -
+    Abs(FRiders[AHandle].ActualOffset);
+  NearEdge := (SideHeading*Sign(FRiders[AHandle].ActualOffset) > 0.055) and
+    (EdgeRoom < 0.6 + Abs(SideHeading)*Max(1.0,FRiders[AHandle].Speed));
+  Adjusting := (Abs(TargetOffset(AHandle)-FRiders[AHandle].ActualOffset) >= 0.005) or
+    (Abs(SideHeading) >= 0.03);
+  if not Adjusting and (FRiders[AHandle].PassingTime <= 0) then Exit;
+  for J := 0 to FCount-1 do
+  begin
+    if (J = AHandle) or not FRiders[J].Active or not FRiders[J].PoseValid then Continue;
+    Oncoming := (FRiders[AHandle].PassingTime > 0) and
+      (TVector3.DotProduct(FRiders[AHandle].ForwardDir, FRiders[J].ForwardDir) < -0.65);
+    if not Oncoming and ((FRiders[J].Speed > 0.5) or not Adjusting) then Continue;
+    Delta := FRiders[J].WorldPosition-FRiders[AHandle].WorldPosition;
+    if (Delta.LengthSqr > Sqr(25)) or HeightSeparated(AHandle,J,Delta.Y) then Continue;
+    PairDir := FRiders[AHandle].ForwardDir;
+    Closing := FRiders[AHandle].Speed;
+    if Oncoming then
+    begin
+      PairDir := (PairDir-FRiders[J].ForwardDir).Normalize;
+      Closing := Closing + FRiders[J].Speed;
+    end;
+    Gap := TVector3.DotProduct(Delta, PairDir);
+    Across := Abs(Delta.Z*PairDir.X - Delta.X*PairDir.Z);
+    LongGap := PairLongClearance(AHandle,J);
+    NearM := LongGap + EnsureRange(Closing*0.85, 1.6, 15.0);
+    SideLimit := PairSideClearance(AHandle,J) + 0.65;
+    { Finish straightening after passing a stopped wheel at the road edge.
+      Releasing the tight steering while still pointing off the pavement
+      consumes the last lateral clearance during the turn back. }
+    if NearEdge and not Oncoming then SideLimit := SideLimit + 1.2;
+    if (Gap <= -LongGap) or (Gap >= NearM) or (Across >= SideLimit) then Continue;
+    Contact := ContactTimeLeft(AHandle,J);
+    { A predicted safe pass needs no sharp correction. At a stopped nose,
+      the newly planned departure can already predict clearance while the
+      actual bicycle still has to turn to execute it. }
+    if (Contact < 0) or (Contact > 1.1) then
+      if not ((FRiders[J].Speed <= 0.5) and (NearEdge or
+        ((Gap < LongGap+1.6) and (Across < PairSideClearance(AHandle,J)+0.35)))) then Continue;
+    TightHorizon := Max(0.7, FRiders[AHandle].Speed*0.65);
+    if not Oncoming then TightHorizon := Min(TightHorizon, Max(0.55,(Gap-LongGap)*0.5));
+    if (Result = 0) or (TightHorizon < Result) then Result := TightHorizon;
   end;
 end;
 
 procedure TLaneManager.PlanOncoming(const Dt:Single);
-var I,J:Integer;Delta,Right,PairForward:TVector3;Along,Across,Horizon,Width,Target:Single;
+var I,J:Integer;Delta,Right,PairForward:TVector3;Along,Across,Horizon,Width,Target,Contact,BlendRate:Single;
   procedure ChooseSide(A,B:Integer);
   var R,D:TVector3;PeerOffset,Edge,Candidate,Clearance:Single;
   begin
@@ -581,10 +643,14 @@ var I,J:Integer;Delta,Right,PairForward:TVector3;Along,Across,Horizon,Width,Targ
       if Candidate>Edge then Candidate:=PeerOffset-Clearance;
       if(Candidate< -Edge)or(Candidate>Edge)then Exit;
     end;
-    FRiders[A].PassingOffset:=Candidate;FRiders[A].PassingTime:=1.2;
+    FRiders[A].PassingOffset:=Candidate;FRiders[A].PassingTime:=1.2;FRiders[A].PassingPeer:=B;
+    FRiders[A].PassingBlendRate:=Max(FRiders[A].PassingBlendRate,BlendRate);
   end;
 begin
-  for I:=0 to FCount-1 do FRiders[I].PassingTime:=Max(0,FRiders[I].PassingTime-Max(0,Dt));
+  for I:=0 to FCount-1 do begin
+    FRiders[I].PassingTime:=Max(0,FRiders[I].PassingTime-Max(0,Dt));
+    FRiders[I].PassingBlendRate:=0.85;
+  end;
   { Decide both sides from the same pose snapshot, before lane selection.
     Centre-following on a cycle track must still leave its right half usable.
     Truly single-file passages remain governed by their entry reservation. }
@@ -611,8 +677,25 @@ begin
       { Keep an agreed pass until the bodies have passed each other. A clear
         prediction is the result of that manoeuvre, not a reason to return
         both riders to the centre line before they meet. }
-      if(Delta.LengthSqr>Sqr(18))and(FRiders[I].PassingTime<=0)and
-        (FRiders[J].PassingTime<=0)and(ForecastConflict(I,J,0)<0)then Continue;
+      Contact:=ContactTimeLeft(I,J);
+      if (Contact<0) and
+         not ((FRiders[I].PassingTime>0) and (FRiders[I].PassingPeer=J)) and
+         not ((FRiders[J].PassingTime>0) and (FRiders[J].PassingPeer=I)) then
+      begin
+        { A queued bicycle immediately behind its passing leader occupies
+          the same corridor, even if the lead pair is currently stopped.
+          Carry their convention through that short, aligned queue. }
+        Horizon:=PairLongClearance(I,J)+1.6;
+        if ((FRiders[I].PassingTime>0) or (FRiders[J].PassingTime>0)) and
+           not FRiders[I].FreeMotion and not FRiders[J].FreeMotion then Horizon:=Max(Horizon,8.0);
+        if (Delta.LengthSqr>Sqr(Horizon)) or (Across>=PairSideClearance(I,J)) then Continue;
+      end;
+      { A successful plan clears the predicted contact before the bikes
+        have actually reached their respective sides. Keep the deadline
+        for completing the agreed pass while they are still approaching. }
+      Horizon:=Max(0.0,Along-PairLongClearance(I,J))/Max(0.5,FRiders[I].Speed+FRiders[J].Speed);
+      if Contact>=0 then Horizon:=Min(Horizon,Contact);
+      BlendRate:=EnsureRange(6.0/Max(Horizon,0.5),0.85,3.0);
       ChooseSide(I,J);ChooseSide(J,I);
     end;
   for I:=0 to FCount-1 do if(FRiders[I].PassingTime>0)and not FRiders[I].ExternalLine and
@@ -621,6 +704,7 @@ begin
       merely to form the minimum passing line. }
     Target:=FRiders[I].PassingOffset;
     FRiders[I].Lane:=LaneForOffset(Target,FRiders[I].RoadWidth);
+    ReserveRiderLine(I);
   end;
 end;
 
@@ -668,23 +752,40 @@ begin
 end;
 
 procedure TLaneManager.Update(const DeltaTime: Single;DeferCrossings:Boolean);
-var I,L,Best: Integer; Approach,Cost,BestCost,Alpha,Preferred: Single;
-begin
-  FCrossingClock:=FCrossingClock+Max(0,DeltaTime);
-  ResolveStoppedTraffic;
-  UpdateForecast;
-  PlanOncoming(DeltaTime);
-  for I:=0 to FCount-1 do begin
-    if not FRiders[I].Active then Continue;
+var I:Integer;Alpha,Smoothed,Remaining,Preferred:Single;
+  procedure KeepClearSteeringTarget(A:Integer);
+  var B:Integer;Current,Next,Actual:Single;Clear:Boolean;
+  begin
+    if (FRiders[A].Intent.RouteKey=0) or not FRiders[A].Active or FRiders[A].ManualSteering or
+       FRiders[A].FreeMotion or FRiders[A].BypassActive or (FRiders[A].PassingTime>0) then Exit;
+    Current:=OffsetForWidth(FRiders[A].SmoothLane,FRiders[A].RoadWidth);
+    Next:=TargetOffset(A);Actual:=FRiders[A].ActualOffset;
+    if (Abs(Current-Next)<0.05) or
+       ((Current>=Min(Actual,Next)-0.01) and (Current<=Max(Actual,Next)+0.01)) then Exit;
+    for B:=0 to FCount-1 do if (A<>B) and FRiders[B].Active and FRiders[B].PoseValid and
+      PassingRiderLines(A,B,Current,Clear) and not Clear then begin
+      if PassingRiderLines(A,B,Next,Clear) and Clear then begin
+        { Cancel the remainder of the old, rejected steering command. The
+          bicycle starts the accepted turn at its actual road position,
+          with normal yaw, lateral acceleration and collision limits. }
+        FRiders[A].SmoothLane:=LaneForOffset(FRiders[A].ActualOffset,FRiders[A].RoadWidth);
+        Exit;
+      end;
+    end;
+  end;
+  procedure SelectLane(I:Integer);
+  var L,Best:Integer;Approach,Cost,BestCost,Preferred:Single;
+  begin
+    if not FRiders[I].Active then Exit;
     if FRiders[I].PassageKey<>0 then FRiders[I].PassageAge:=FRiders[I].PassageAge+Max(0,DeltaTime);
     if FRiders[I].JunctionKey<>0 then FRiders[I].JunctionAge:=FRiders[I].JunctionAge+Max(0,DeltaTime);
-    if FRiders[I].ExternalLine or FRiders[I].FreeMotion then Continue;
-    if FRiders[I].BypassActive then Continue;
+    if FRiders[I].ExternalLine or FRiders[I].FreeMotion then Exit;
+    if FRiders[I].BypassActive then Exit;
     if FRiders[I].Pedestrian then begin
-      FRiders[I].Lane:=FLaneCount-1;Continue;
+      FRiders[I].Lane:=FLaneCount-1;Exit;
     end;
     FRiders[I].Lane:=EnsureRange(FRiders[I].Lane,0,FLaneCount-1);
-    if FRiders[I].PassingTime>0 then Continue;
+    if FRiders[I].PassingTime>0 then Exit;
     if FRiders[I].ManualSteering then
     begin
       { Center holds the selected line. Request the next slot only after the
@@ -696,15 +797,20 @@ begin
         L:=EnsureRange(Round(FRiders[I].Lane)-Sign(FRiders[I].SteeringAxis),0,FLaneCount-1);
         if (L<>FRiders[I].Lane) and LaneClear(I,L,4) then FRiders[I].Lane:=L;
       end;
-      Continue;
+      Exit;
     end;
+    if YieldToMotor(I)then Exit;
     if FRiders[I].CompanyLine then begin
       Preferred:=LaneForOffset(FRiders[I].CompanyOffset,FRiders[I].RoadWidth);
       { 2.8 m between centres is longer than a bicycle. Collision sweeps,
         heading constraints and TrafficLimit still arbitrate every step. }
       if LaneClear(I,Preferred,12+FRiders[I].Speed)then begin
-        FRiders[I].Lane:=Preferred;Continue;
+        FRiders[I].Lane:=Preferred;Exit;
       end;
+      { A blocked request to join a companion is also a reason to stay on
+        our present line. Trying the default lane here can send us across
+        the same rider again before the overtake is complete. }
+      if LaneClear(I,FRiders[I].Lane,12+FRiders[I].Speed) then Exit;
     end;
     Approach:=12+Min(18,FRiders[I].Speed*0.8);
     if not LaneClear(I,FRiders[I].Lane,Approach) then begin
@@ -717,8 +823,18 @@ begin
     end else if (FRiders[I].Lane<>FDefaultLane) and LaneClear(I,FDefaultLane,Approach+5) then
       FRiders[I].Lane:=FDefaultLane;
   end;
+begin
+  FCrossingClock:=FCrossingClock+Max(0,DeltaTime);
+  ResolveStoppedTraffic;
+  UpdateForecast;
+  PlanOncoming(DeltaTime);
+  for I:=0 to FCount-1 do begin
+    SelectLane(I);
+    ReserveRiderLine(I);
+  end;
   Alpha:=1-Exp(-3*Max(DeltaTime,0));
   for I:=0 to FCount-1 do begin
+    KeepClearSteeringTarget(I);
     if FRiders[I].BypassActive or FRiders[I].BypassReturning then begin
       FRiders[I].BypassSmoothOffset:=FRiders[I].BypassSmoothOffset+
         (TargetOffset(I)-FRiders[I].BypassSmoothOffset)*Alpha;
@@ -730,7 +846,20 @@ begin
         EnsureRange((FRiders[I].FootOffset-FRiders[I].FootSmoothOffset)*Alpha,
           -0.65*Max(0,DeltaTime),0.85*Max(0,DeltaTime));
     end;
-    if FRiders[I].CompanyLine and not FRiders[I].ManualSteering and(FRiders[I].PassingTime<=0) then
+    if FRiders[I].PassingTime>0 then
+      FRiders[I].SmoothLane:=FRiders[I].SmoothLane+(FRiders[I].Lane-FRiders[I].SmoothLane)*
+        (1-Exp(-FRiders[I].PassingBlendRate*Max(DeltaTime,0)))
+    else if FRiders[I].YieldBlend and not FRiders[I].ManualSteering then begin
+      Smoothed:=OffsetForWidth(FRiders[I].SmoothLane,FRiders[I].RoadWidth);
+      Remaining:=OffsetForWidth(FRiders[I].Lane,FRiders[I].RoadWidth)-Smoothed;
+      Smoothed:=Smoothed+EnsureRange(Remaining*(1-Exp(-Max(DeltaTime,0))),
+        -0.75*Max(DeltaTime,0),0.75*Max(DeltaTime,0));
+      FRiders[I].SmoothLane:=LaneForOffset(Smoothed,FRiders[I].RoadWidth);
+      Preferred:=FDefaultLane;
+      if FRiders[I].CompanyLine then Preferred:=LaneForOffset(FRiders[I].CompanyOffset,FRiders[I].RoadWidth);
+      if(FCrossingClock>=FRiders[I].YieldUntil)and(Abs(Remaining)<0.02)and
+        (Abs(Smoothed-OffsetForWidth(Preferred,FRiders[I].RoadWidth))<0.02)then FRiders[I].YieldBlend:=False;
+    end else if FRiders[I].CompanyLine and not FRiders[I].ManualSteering then
       FRiders[I].SmoothLane:=FRiders[I].SmoothLane+
         (FRiders[I].Lane-FRiders[I].SmoothLane)*(1-Exp(-Max(DeltaTime,0)))
     else FRiders[I].SmoothLane:=FRiders[I].SmoothLane+(FRiders[I].Lane-FRiders[I].SmoothLane)*Alpha;

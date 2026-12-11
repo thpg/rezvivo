@@ -1,5 +1,8 @@
 { Generated from building_material.vs.glsl by tools/embed_building_shaders.py. }
+  '#ifndef RZ_MATERIAL_ID_ATTRIBUTE' + #10 +
+  '#define RZ_MATERIAL_ID_ATTRIBUTE' + #10 +
   'attribute float materialId;' + #10 +
+  '#endif' + #10 +
   'attribute vec2 bldUV;' + #10 +
   'attribute vec3 bldNormal;' + #10 +
   'attribute vec4 bldInfo;' + #10 +
@@ -10,6 +13,7 @@
   'varying vec2 vBldUV;' + #10 +
   'varying vec3 vBldNormalOS;' + #10 +
   'varying vec2 vBldMetric;' + #10 +
+  'varying vec2 vBldSnowXZ;' + #10 +
   'flat varying vec2 vBldSeed;' + #10 +
   '' + #10 +
   'void PLUG_vertex_object_space(const in vec4 vertex_object,' + #10 +
@@ -18,6 +22,7 @@
   '    vBldMatId = materialId;' + #10 +
   '    vBldUV = bldUV;' + #10 +
   '    vBldNormalOS = bldNormal;' + #10 +
+  '    vBldSnowXZ = mod(castle_ModelMatrix[3].xz,4096.0)+(mat3(castle_ModelMatrix)*vertex_object.xyz).xz;' + #10 +
   '    vBldMetric = bldInfo.xy;' + #10 +
   '    vBldSeed = bldInfo.zw;' + #10 +
   '    // Exact RGB24 + bounded surface payload in baked architectural meshes.' + #10 +

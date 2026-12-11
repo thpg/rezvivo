@@ -37,6 +37,7 @@ begin
     // segment bends. Rotating it around the guide pulled lobes off the scalp.
     '  float bend=smoothstep(0.0,0.75,s);'+#10+
     '  p.xyz=mix(a,b,fract(s))+mix(offset,rhRotate(offset,old,flow),bend);'+#10+
+    '  if(abs(rhStyle-4.0)<.1){float tip=smoothstep(1.5,7.,s);p.xyz+=rhRotate(offset,old,flow)*(.09*tip*sin(riderHairBind.x*1.37+s*.65));}'+#10+
     '  n=normalize(rhRotate(n,old,flow));'+#10+
     '  rhPosedFlow=normalize(rhRotate(riderHairStrand,old,flow));'+#10+
     ' } else if(abs(rhStyle-3.0)<0.1||abs(rhStyle-7.0)<0.1){'+#10+
@@ -84,19 +85,22 @@ begin
     '  float hairline=-0.038+0.072*smoothstep(-0.75,0.15,front)+0.080*smoothstep(0.25,0.85,front);'+#10+
     '  float ear=smoothstep(0.054,0.069,abs(rhRestPosition.x))*(1.0-smoothstep(0.016,0.042,abs(rhRestPosition.z-0.026)));'+#10+
     '  hairline=max(hairline,mix(hairline,0.083,ear));'+#10+
-    '  hairline+=0.00065*(sin(az*35.0)+0.25*sin(az*113.0));'+#10+
+    '  float lock=az*31.0+.62*sin(az*8.0)+.35*sin(az*17.0);'+#10+
+    '  hairline-=.0028*(1.0-smoothstep(.3,.9,front));hairline+=.0026*sin(az*3.0+.48)+.0017*sin(lock);'+#10+
+    '  float fibre=az*238.0+sin(az*39.0)+rhRestPosition.y*68.0;'+#10+
+    '  hairline+=.0024*sin(fibre)*exp2(-2.0*fwidth(fibre)*fwidth(fibre));'+#10+
     '  float edge=max(fwidth(rhRestPosition.y-hairline),0.00015);'+#10+
     '  c.a=smoothstep(-edge,edge,rhRestPosition.y-hairline);if(c.a<0.5)discard;'+#10+
-    '  float strand=atan(p.x,p.z)*42.0+sin(p.y*45.0)*0.6;'+#10+
+    '  float strand=az*68.0+sin(az*9.0+p.y*18.0)*1.4+sin(p.y*45.0)*.6;'+#10+
     '  float fade=exp2(-4.0*fwidth(strand)*fwidth(strand));'+#10+
-    '  shade=0.69+0.10*sin(strand*6.283185)*fade;'+#10+
+    '  shade=.72+.026*sin(strand*6.283185)*fade+.026*sin(lock+p.y*25.0)+.022*sin(az*5.0+p.y*21.0);'+#10+
     '  shade=mix(shade,0.41+0.58*rhScalpRelief(),rhCurl());'+#10+
     ' }'+#10+
     ' else {'+#10+
     '  vec4 atlas=texture2D(rhAtlas,rhUV);'+#10+
     // The atlas already has dense roots and sparse tips. An additional root
     // fade erased the first centimetres of long tails at their attachment.
-    '  float coverage=mix(1.0,atlas.a,rhParam.z);float edge=max(fwidth(coverage),0.04);'+#10+
+    '  float coverage=mix(1.0,atlas.a,rhParam.z);coverage+=(1.0-coverage)*0.12*(1.0-smoothstep(.1,2.2,rhParam.y));float edge=max(fwidth(coverage),0.04);'+#10+
     '  c.a=clamp((coverage-0.30)/edge+0.5,0.0,1.0);'+#10+
     '  if(c.a<0.12)discard;'+#10+
     '  shade=mix(0.40,1.05,atlas.r)*(0.88+0.20*rhParam.w);'+#10+

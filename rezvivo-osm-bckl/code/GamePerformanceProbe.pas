@@ -54,7 +54,7 @@ begin
   FCore:=TFrameSamples.Create;
   FSubmit:=TFrameSamples.Create;FGPU:=TFrameSamples.Create;
   FFreeKiB:=-1;FTotalKiB:=-1;FReset:=True;
-  ResetRiderRuntimeAudit;RiderRuntimeAuditActive:=True;
+  RiderRuntimeAuditActive:=True;ResetRiderRuntimeAudit;
   ProfileSharedEffects:=True;
   SharedEffectCalls:=0;SharedEffectFields:=0;SharedEffectUploads:=0;
   SharedDeformationSkips:=0;
@@ -83,13 +83,13 @@ begin
   CharacterSingletonBypasses:=0;
   StaticInstanceAccepted:=0;StaticInstanceBatchesDrawn:=0;StaticInstanceFallbacks:=0;
   StaticInstanceBuildSeconds:=0;StaticInstanceDrawSeconds:=0;StaticInstanceReleaseSeconds:=0;
-  StaticFrustumRunBuilds:=0;StaticFrustumGroupTests:=0;StaticFrustumSkippedShapes:=0;
+  StaticFrustumRunBuilds:=0;StaticFrustumGroupTests:=0;StaticFrustumSkippedShapes:=0;StaticEarlyHiddenParts:=0;
   FStartCaptures:=CachedMeshCaptures;FStartCacheDraws:=CachedMeshDraws;
 end;
 
 destructor TGamePerformanceProbe.Destroy;
 begin
-  RiderRuntimeAuditActive:=False;
+  RiderRuntimeAuditActive:=False;ResetRiderRuntimeAudit;
   ProfileSharedEffects:=False;
   FShaders.Free;FPipeline.Free;FTimer.Free;FMemory.Free;
   FWall.Free;FCPU.Free;FCore.Free;FSubmit.Free;FGPU.Free;
@@ -159,6 +159,7 @@ begin
   O.Add('overwritten',Int64(V.Seen-QWord(V.Count)));
   O.Add('rejected',Int64(V.Rejected));
   if V.Count=0 then Exit;
+  O.Add('over_33_3_ms',V.Over33Ms);O.Add('over_50_ms',V.Over50Ms);
   O.Add('mean_ms',V.MeanMs);O.Add('median_ms',V.MedianMs);
   O.Add('p95_ms',V.P95Ms);O.Add('p99_ms',V.P99Ms);O.Add('max_ms',V.MaxMs);
   O.Add('fps',V.FPS);O.Add('low_1_percent_fps',V.Low1FPS);
@@ -243,6 +244,7 @@ begin
   Work.Add('static_frustum_run_builds',Int64(StaticFrustumRunBuilds));
   Work.Add('static_frustum_group_tests',Int64(StaticFrustumGroupTests));
   Work.Add('static_frustum_skipped_shapes',Int64(StaticFrustumSkippedShapes));
+  Work.Add('static_early_hidden_parts',Int64(StaticEarlyHiddenParts));
   if Reset then begin
     SharedEffectCalls:=0;SharedEffectFields:=0;SharedEffectUploads:=0;
     SharedDeformationSkips:=0;
@@ -271,7 +273,7 @@ begin
     CharacterSingletonBypasses:=0;
     StaticInstanceAccepted:=0;StaticInstanceBatchesDrawn:=0;StaticInstanceFallbacks:=0;
     StaticInstanceBuildSeconds:=0;StaticInstanceDrawSeconds:=0;StaticInstanceReleaseSeconds:=0;
-    StaticFrustumRunBuilds:=0;StaticFrustumGroupTests:=0;StaticFrustumSkippedShapes:=0;
+    StaticFrustumRunBuilds:=0;StaticFrustumGroupTests:=0;StaticFrustumSkippedShapes:=0;StaticEarlyHiddenParts:=0;
   end;
   Work.Add('cached_pose_captures',Int64(CachedMeshCaptures-FStartCaptures));
   Work.Add('cached_pose_draws',Int64(CachedMeshDraws-FStartCacheDraws));

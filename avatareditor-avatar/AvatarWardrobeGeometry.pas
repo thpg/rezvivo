@@ -28,6 +28,8 @@ procedure FitSkirtHipSections(const Points:array of TVec3;Scale:Single;var Secti
 procedure MeasureSkirtHipSections(Doc:TGlbDoc;Item:TJSONObject;var Sections:array of TVec3);
 procedure BuildShortSkirt(Doc:TGlbDoc;Mesh:TJSONObject;Material:Integer);
 procedure ShapeBareHandPalms(Doc:TGlbDoc;Mesh:TJSONObject);
+procedure FitBareSkinJoins(Doc:TGlbDoc);
+function BareDigitPrimitives(Doc:TGlbDoc;Prims:TJSONArray):TJSONArray;
 implementation
 uses GltfCore, AvatarWardrobe, AvatarGarmentPattern;
 type
@@ -199,8 +201,9 @@ begin Result:=EnsureRange((X-A)/(B-A),0.0,1.0);Result:=Result*Result*(3-2*Result
 
 procedure ShapeBareHandPalms(Doc:TGlbDoc;Mesh:TJSONObject);
 var Origin,ForwardAxis,WidthAxis,PalmAxis:array[0..1]of TVec3;
-  I,J,K,C,Side:Integer;Prims:TJSONArray;Attr:TJSONObject;P:TFloats;
-  D,Q,A,B:TVec3;S,T,W,H,Blend,R,NewT:Single;Prefix:string;
+  I,J,K,C,Side,Digit:Integer;Prims:TJSONArray;Attr:TJSONObject;P,Js,Ws,Ns:TFloats;
+  Twist,Hand:array[0..1] of Integer;
+  D,Q,A,B,Radial:TVec3;S,T,W,H,Blend,R,NewT,RadiusW,RadiusH,HandWeight:Single;Prefix:string;
   function Dot(const A,B:TVec3):Single;
   begin Result:=A.X*B.X+A.Y*B.Y+A.Z*B.Z end;
   function UnitVector(const A:TVec3):TVec3;
@@ -213,7 +216,8 @@ begin
   S:=WardrobeBindScale(Doc);
   for Side:=0 to 1 do begin
     if Side=0 then Prefix:='R_'else Prefix:='L_';
-    Origin[Side]:=BindPoint(Doc,Palette(Doc,Prefix+'Hand'));
+    Hand[Side]:=Palette(Doc,Prefix+'Hand');Twist[Side]:=Palette(Doc,Prefix+'ForearmTwist02');
+    Origin[Side]:=BindPoint(Doc,Hand[Side]);
     A:=BindPoint(Doc,Palette(Doc,Prefix+'Index1'));
     B:=BindPoint(Doc,Palette(Doc,Prefix+'Little1'));
     ForwardAxis[Side]:=UnitVector(V3Sub(V3Scale(V3Add(A,B),0.5),Origin[Side]));
@@ -227,27 +231,64 @@ begin
   for I:=0 to CountOf(Prims)-1 do begin
     Attr:=ObjOf(ObjAt(Prims,I),'attributes');
     P:=WardrobeReadAcc(Doc,IntOf(Attr,'POSITION',-1),C);
+    Js:=WardrobeReadAcc(Doc,IntOf(Attr,'JOINTS_0',-1),C);
+    Ws:=WardrobeReadAcc(Doc,IntOf(Attr,'WEIGHTS_0',-1),C);
     for J:=0 to Length(P)div 3-1 do begin
       K:=J*3;Q:=V3(P[K],P[K+1],P[K+2]);Side:=Ord(Q.X>0);
       D:=V3Sub(Q,Origin[Side]);T:=Dot(D,ForwardAxis[Side]);
       W:=Dot(D,WidthAxis[Side]);H:=Dot(D,PalmAxis[Side]);
-      NewT:=T;if T<0 then NewT:=T*0.24;
+      NewT:=T;if T<0 then NewT:=T*0.62;
+      { The proximal edge stays inside the forearm. A constant-radius cuff
+        straddled its surface and opened a bright ring under wrist flexion. }
+      RadiusW:=S*(0.018+0.009*Smooth(-0.012*S,0.022*S,NewT));
+      RadiusH:=S*(0.013+0.007*Smooth(-0.012*S,0.022*S,NewT));
       Blend:=1-Smooth(0,0.030*S,T);
       { Match the existing wrist inside its skin ring, then blend into the
         metacarpals. Keep distal finger/thumb boundaries in place. }
-      R:=Sqrt(Sqr((W-0.001*S)/(0.026*S))+Sqr((H+0.001*S)/(0.019*S)));
+      R:=Sqrt(Sqr((W-0.001*S)/RadiusW)+Sqr((H+0.001*S)/RadiusH));
       if R>1e-6 then begin
         W:=W+(0.001*S+(W-0.001*S)/R-W)*Blend;
         H:=H+(-0.001*S+(H+0.001*S)/R-H)*Blend;
       end;
       Blend:=Smooth(0.008*S,0.028*S,T)*(1-Smooth(0.055*S,0.088*S,T));
-      H:=H*(1-0.10*Blend);
+      { Preserve finger openings, flatten the glove dome and articulate the
+        thenar and hypothenar pads around the shallow central hollow. }
+      R:=W/S;
+      H:=H*(1-0.23*Blend);
+      H:=H+S*Blend*(0.0034*Exp(-Sqr((R-0.020)/0.011))
+        +0.0023*Exp(-Sqr((R+0.023)/0.010))-0.0027*Exp(-Sqr(R/0.016)));
+      W:=W*(1-0.054*Blend)+S*0.0018*Blend;
       Q:=V3Add(Origin[Side],V3Add(V3Scale(ForwardAxis[Side],NewT),
         V3Add(V3Scale(WidthAxis[Side],W),V3Scale(PalmAxis[Side],H))));
       P[K]:=Q.X;P[K+1]:=Q.Y;P[K+2]:=Q.Z;
+      if (NewT<=0.012*S) and (Twist[Side]>=0) then begin
+        HandWeight:=Smooth(-0.016*S,0.014*S,NewT);
+        Js[J*4]:=Twist[Side];Js[J*4+1]:=Hand[Side];Ws[J*4]:=1-HandWeight;Ws[J*4+1]:=HandWeight;
+        for Digit:=2 to 3 do begin Js[J*4+Digit]:=0;Ws[J*4+Digit]:=0 end;
+      end;
     end;
+    Attr.Delete('JOINTS_0');Attr.Add('JOINTS_0',Acc(Doc,Js,4,'VEC4',True));
+    Attr.Delete('WEIGHTS_0');Attr.Add('WEIGHTS_0',Acc(Doc,Ws,4,'VEC4'));
     Attr.Delete('POSITION');Attr.Add('POSITION',Acc(Doc,P,3,'VEC3'));
     Attr.Delete('TANGENT');
+  end;
+  RebuildGarmentNormals(Doc,Mesh);
+  { Blend the two donor primitives into the same rounded wrist. Their glove
+    edge has a hard normal even after the vertices join in bind position. }
+  for I:=0 to CountOf(Prims)-1 do begin
+    Attr:=ObjOf(ObjAt(Prims,I),'attributes');
+    P:=WardrobeReadAcc(Doc,IntOf(Attr,'POSITION',-1),C);Ns:=WardrobeReadAcc(Doc,IntOf(Attr,'NORMAL',-1),C);
+    for J:=0 to Length(P) div 3-1 do begin
+      K:=J*3;Q:=V3(P[K],P[K+1],P[K+2]);Side:=Ord(Q.X>0);D:=V3Sub(Q,Origin[Side]);
+      T:=Dot(D,ForwardAxis[Side]);Blend:=1-Smooth(0.009*S,0.030*S,T);
+      if Blend<=0 then Continue;
+      W:=(Dot(D,WidthAxis[Side])-0.001*S)/Sqr(0.027*S);
+      H:=(Dot(D,PalmAxis[Side])+0.001*S)/Sqr(0.020*S);
+      Radial:=UnitVector(V3Add(V3Scale(WidthAxis[Side],W),V3Scale(PalmAxis[Side],H)));
+      A:=UnitVector(V3Add(V3Scale(V3(Ns[K],Ns[K+1],Ns[K+2]),1-Blend),V3Scale(Radial,Blend)));
+      Ns[K]:=A.X;Ns[K+1]:=A.Y;Ns[K+2]:=A.Z;
+    end;
+    Attr.Delete('NORMAL');Attr.Add('NORMAL',Acc(Doc,Ns,3,'VEC3'));
   end;
 end;
 
@@ -263,6 +304,151 @@ begin
     Frame.Hip[I]:=BindPoint(Doc,Palette(Doc,Side+'Thigh'));
     Frame.Knee[I]:=BindPoint(Doc,Palette(Doc,Side+'Calf'));
     Frame.Ankle[I]:=BindPoint(Doc,Palette(Doc,Side+'Foot'));
+  end;
+end;
+
+function BareDigitPrimitives(Doc:TGlbDoc;Prims:TJSONArray):TJSONArray;
+var Frame:TGarmentFrame;I,J,K,H,C,Side,Used,VI:Integer;Pr,Attr:TJSONObject;
+  P,Joints,Weights,Indices,Kept:TFloats;Collar:array of Boolean;Hand:array[0..1] of Integer;
+  Axis:array[0..1] of TVec3;D,Inside:TVec3;Along:Single;
+begin
+  InitGarmentFrame(Doc,Frame);Hand[0]:=Palette(Doc,'R_Hand');Hand[1]:=Palette(Doc,'L_Hand');
+  for Side:=0 to 1 do begin
+    D:=V3Sub(Frame.Wrist[Side],Frame.Elbow[Side]);
+    Axis[Side]:=V3Scale(D,1/Max(0.001,Sqrt(Sqr(D.X)+Sqr(D.Y)+Sqr(D.Z))));
+  end;
+  Result:=TJSONArray(Prims.Clone);
+  for I:=0 to CountOf(Result)-1 do begin
+    Pr:=ObjAt(Result,I);Attr:=ObjOf(Pr,'attributes');P:=WardrobeReadAcc(Doc,IntOf(Attr,'POSITION',-1),C);
+    Indices:=WardrobeReadAcc(Doc,IntOf(Pr,'indices',-1),C);SetLength(Collar,Length(P) div 3);
+    for J:=0 to High(Collar) do begin
+      K:=J*3;Side:=Ord(P[K]>0);D:=V3Sub(V3(P[K],P[K+1],P[K+2]),Frame.Wrist[Side]);
+      Along:=D.X*Axis[Side].X+D.Y*Axis[Side].Y+D.Z*Axis[Side].Z;
+      { The digit donor has a disconnected wrist lining below the glove.
+        The thumb and finger openings lie distal to this empty interval. }
+      Collar[J]:=(Along<0.016*Frame.Scale) and (Sqr(D.X)+Sqr(D.Y)+Sqr(D.Z)<Sqr(0.05*Frame.Scale));
+    end;
+    SetLength(Kept,Length(Indices));Used:=0;
+    for J:=0 to Length(Indices) div 3-1 do begin
+      K:=J*3;
+      if Collar[Round(Indices[K])] and Collar[Round(Indices[K+1])] and Collar[Round(Indices[K+2])] then Continue;
+      for H:=0 to 2 do begin Kept[Used]:=Indices[K+H];Inc(Used) end;
+    end;
+    if (Used=Length(Indices)) or (Used=0) then Continue;
+    SetLength(Kept,Used);Pr.Delete('indices');Pr.Add('indices',Acc(Doc,Kept,1,'SCALAR',True));
+    Joints:=WardrobeReadAcc(Doc,IntOf(Attr,'JOINTS_0',-1),C);Weights:=WardrobeReadAcc(Doc,IntOf(Attr,'WEIGHTS_0',-1),C);
+    { Historical LODs reference source vertex IDs. Preserve the array and
+      collapse the retired island inside the palm for those index maps. }
+    for VI:=0 to High(Collar) do if Collar[VI] then begin
+      K:=VI*3;Side:=Ord(P[K]>0);Inside:=V3Add(Frame.Wrist[Side],V3Scale(Axis[Side],0.025*Frame.Scale));
+      P[K]:=Inside.X;P[K+1]:=Inside.Y;P[K+2]:=Inside.Z;
+      for H:=0 to 3 do begin Joints[VI*4+H]:=Hand[Side];Weights[VI*4+H]:=Ord(H=0) end;
+    end;
+    Attr.Delete('POSITION');Attr.Add('POSITION',Acc(Doc,P,3,'VEC3'));
+    Attr.Delete('JOINTS_0');Attr.Add('JOINTS_0',Acc(Doc,Joints,4,'VEC4',True));
+    Attr.Delete('WEIGHTS_0');Attr.Add('WEIGHTS_0',Acc(Doc,Weights,4,'VEC4'));
+  end;
+end;
+
+procedure FitBareSkinJoins(Doc:TGlbDoc);
+var Meshes,Prims,Mats:TJSONArray;Me,Prim,Attrs,Meta,Pbr,BasePbr:TJSONObject;
+  M,I,J,K,C,Side,Bone:Integer;P,N,Joints,Weights:TFloats;Frame:TGarmentFrame;
+  Axis:array[0..1] of TVec3;BoneLength:array[0..1] of Single;
+  Arm,Twist1,Twist2,Hand:array[0..1] of Integer;Prefix:string;
+  V,D,Radial,Normal:TVec3;BaseY,NeckZ,MinZ,MaxZ,S,T,Along,Blend,Radius,Tip,W1,W2,WH:Single;
+  Skin,Changed:Boolean;
+  function Dot(const A,B:TVec3):Single;inline;
+  begin Result:=A.X*B.X+A.Y*B.Y+A.Z*B.Z end;
+begin
+  Meshes:=ArrOf(Doc.Root,'meshes');InitGarmentFrame(Doc,Frame);S:=Frame.Scale;
+  { Use the same authored skin factor at the junctions with the fingers,
+    instead of independently chosen colours for each generated donor. }
+  Mats:=ArrOf(Doc.Root,'materials');BasePbr:=nil;
+  for I:=0 to CountOf(Mats)-1 do if Pos('skin - ',LowerCase(ObjAt(Mats,I).Get('name','')))=1 then begin
+    BasePbr:=ObjOf(ObjAt(Mats,I),'pbrMetallicRoughness');Break;
+  end;
+  if (BasePbr<>nil) and (ArrOf(BasePbr,'baseColorFactor')<>nil) then
+    for I:=0 to CountOf(Mats)-1 do if Pos('part_skin - wardrobe',LowerCase(ObjAt(Mats,I).Get('name','')))=1 then begin
+      Pbr:=ObjOf(ObjAt(Mats,I),'pbrMetallicRoughness');
+      Pbr.Delete('baseColorFactor');Pbr.Add('baseColorFactor',ArrOf(BasePbr,'baseColorFactor').Clone);
+    end;
+  BaseY:=1e6;NeckZ:=0;
+  for M:=0 to CountOf(Meshes)-1 do if Pos('head_neck',LowerCase(ObjAt(Meshes,M).Get('name','')))=1 then begin
+    Prim:=ObjAt(ArrOf(ObjAt(Meshes,M),'primitives'),0);if Prim=nil then Continue;
+    Attrs:=ObjOf(Prim,'attributes');P:=WardrobeReadAcc(Doc,IntOf(Attrs,'POSITION',-1),C);
+    for J:=0 to Length(P) div 3-1 do BaseY:=Min(BaseY,P[J*3+1]);
+    MinZ:=1e6;MaxZ:=-1e6;
+    for J:=0 to Length(P) div 3-1 do if P[J*3+1]<BaseY+0.004*S then begin
+      MinZ:=Min(MinZ,P[J*3+2]);MaxZ:=Max(MaxZ,P[J*3+2]);
+    end;
+    NeckZ:=(MinZ+MaxZ)*0.5;Break;
+  end;
+  for Side:=0 to 1 do begin
+    if Side=0 then Prefix:='R_' else Prefix:='L_';
+    Axis[Side]:=V3Sub(Frame.Wrist[Side],Frame.Elbow[Side]);BoneLength[Side]:=Sqrt(Dot(Axis[Side],Axis[Side]));
+    Axis[Side]:=V3Scale(Axis[Side],1/Max(0.001,BoneLength[Side]));
+    Arm[Side]:=Palette(Doc,Prefix+'Forearm');Twist1[Side]:=Palette(Doc,Prefix+'ForearmTwist01');
+    Twist2[Side]:=Palette(Doc,Prefix+'ForearmTwist02');Hand[Side]:=Palette(Doc,Prefix+'Hand');
+  end;
+  for M:=0 to CountOf(Meshes)-1 do begin
+    Me:=ObjAt(Meshes,M);Prims:=ArrOf(Me,'primitives');
+    for I:=0 to CountOf(Prims)-1 do begin
+      Prim:=ObjAt(Prims,I);Meta:=ObjOf(Prim,'extras');if Meta=nil then Continue;
+      Skin:=Meta.Get('wardrobeBareBody',False);
+      if not Skin and not Meta.Get('wardrobeAnatomicalFit',False) then Continue;
+      Attrs:=ObjOf(Prim,'attributes');P:=WardrobeReadAcc(Doc,IntOf(Attrs,'POSITION',-1),C);
+      N:=WardrobeReadAcc(Doc,IntOf(Attrs,'NORMAL',-1),C);
+      Joints:=WardrobeReadAcc(Doc,IntOf(Attrs,'JOINTS_0',-1),C);Weights:=WardrobeReadAcc(Doc,IntOf(Attrs,'WEIGHTS_0',-1),C);
+      Changed:=False;
+      for J:=0 to Length(P) div 3-1 do begin
+        K:=J*3;V:=V3(P[K],P[K+1],P[K+2]);Side:=Ord(V.X>0);
+        if Skin and (V.Y>BaseY-0.017*S) and (Abs(V.X)<0.09*S) then begin
+          { The scan and the torso overlap vertically. End the torso inside
+            the scan instead of drawing two almost coincident neck surfaces. }
+          T:=Smooth(BaseY+0.005*S,BaseY+0.033*S,V.Y);Radius:=1-0.19*T;
+          P[K]:=V.X*Radius;P[K+2]:=NeckZ+(V.Z-NeckZ)*Radius;
+          { The scan's cervical rings have horizontal radial normals. The
+            shoulder donor points skyward here, leaving a bright collar. }
+          Radial:=V3(V.X,0,V.Z-NeckZ);
+          Radial:=V3Scale(Radial,1/Max(0.0001,Sqrt(Dot(Radial,Radial))));
+          Blend:=Smooth(BaseY-0.016*S,BaseY+0.016*S,V.Y);
+          Normal:=V3Add(V3Scale(V3(N[K],N[K+1],N[K+2]),1-Blend),V3Scale(Radial,Blend));
+          Normal:=V3Scale(Normal,1/Max(0.0001,Sqrt(Dot(Normal,Normal))));
+          N[K]:=Normal.X;N[K+1]:=Normal.Y;N[K+2]:=Normal.Z;
+          Changed:=True;Continue;
+        end;
+        if Abs(V.X)<Abs(Frame.Elbow[Side].X) then Continue;
+        D:=V3Sub(V,Frame.Wrist[Side]);Along:=Dot(D,Axis[Side]);T:=1+Along/Max(0.001,BoneLength[Side]);
+        if (T<0.18) or (T>1.22) then Continue;
+        Radial:=V3Sub(D,V3Scale(Axis[Side],Along));if Dot(Radial,Radial)>Sqr(0.080*S) then Continue;
+        if Skin then begin
+          { Extend the open anatomical forearm inside the palm. Their two
+            donor meshes have different rest cuts and different joint weights. }
+          Tip:=Smooth(-0.052*S,-0.004*S,Along);
+          Normal:=V3Scale(Radial,1/Max(0.00001,Sqrt(Dot(Radial,Radial))));
+          Blend:=0.72*Tip;
+          Normal:=V3Add(V3Scale(V3(N[K],N[K+1],N[K+2]),1-Blend),V3Scale(Normal,Blend));
+          Normal:=V3Scale(Normal,1/Max(0.001,Sqrt(Dot(Normal,Normal))));
+          N[K]:=Normal.X;N[K+1]:=Normal.Y;N[K+2]:=Normal.Z;
+          Along:=Along+0.024*S*Tip;
+          V:=V3Add(Frame.Wrist[Side],V3Add(V3Scale(Axis[Side],Along),V3Scale(Radial,1-0.31*Tip)));
+          P[K]:=V.X;P[K+1]:=V.Y;P[K+2]:=V.Z;
+        end;
+        { Carry pronation down the forearm, including its sleeve. The skin
+          donor bound even the wrist to the elbow and occasionally the torso. }
+        W1:=Smooth(0.18,0.65,T);W2:=Smooth(0.56,0.91,T);WH:=Smooth(-0.016*S,0.014*S,Along);
+        Bone:=J*4;Joints[Bone]:=Arm[Side];Joints[Bone+1]:=Twist1[Side];Joints[Bone+2]:=Twist2[Side];Joints[Bone+3]:=Hand[Side];
+        Weights[Bone]:=(1-W1)*(1-WH);Weights[Bone+1]:=(W1-W2)*(1-WH);Weights[Bone+2]:=W2*(1-WH);Weights[Bone+3]:=WH;
+        Changed:=True;
+      end;
+      if not Changed then Continue;
+      Attrs.Delete('JOINTS_0');Attrs.Add('JOINTS_0',Acc(Doc,Joints,4,'VEC4',True));
+      Attrs.Delete('WEIGHTS_0');Attrs.Add('WEIGHTS_0',Acc(Doc,Weights,4,'VEC4'));
+      if Skin then begin
+        Attrs.Delete('POSITION');Attrs.Add('POSITION',Acc(Doc,P,3,'VEC3'));
+        Attrs.Delete('NORMAL');Attrs.Add('NORMAL',Acc(Doc,N,3,'VEC3'));
+      end;
+    end;
   end;
 end;
 
@@ -954,6 +1140,16 @@ const SideNames:array[0..1] of string=('L','R');
   ShoeZ:array[0..8] of Single=(-0.078,-0.072,-0.047,0,0.055,0.12,0.17,0.198,0.205);
   ShoeW:array[0..8] of Single=(0.008,0.047,0.054,0.052,0.059,0.061,0.053,0.029,0.001);
   ShoeH:array[0..8] of Single=(0.07,0.108,0.135,0.145,0.124,0.103,0.088,0.071,0.054);
+  function Instep(X,Z:Single):TVec3;
+  var Station:Integer;Frac,W,H,Seam:Single;
+  begin
+    Station:=0;while (Station<7) and (ShoeZ[Station+1]<Z) do Inc(Station);
+    Frac:=(Z-ShoeZ[Station])/(ShoeZ[Station+1]-ShoeZ[Station]);
+    W:=ShoeW[Station]+(ShoeW[Station+1]-ShoeW[Station])*Frac;
+    H:=ShoeH[Station]+(ShoeH[Station+1]-ShoeH[Station])*Frac;
+    Seam:=0.046+0.009*Smooth(0.10,0.205,Z);
+    Result:=V3(CX+X*Scale,Scale*(Seam+(H-0.046)*Sqrt(Max(0,1-Sqr(X/W)))+0.0011),CZ+Z*Scale);
+  end;
 begin
   IsHead:=(Preset='beanie') or (Preset='cap') or (Preset='bucket');
   Mesh:=TJSONObject.Create;Materials:=TJSONArray.Create;
@@ -1001,27 +1197,26 @@ begin
           if Preset='loafers' then Height:=Height*0.85;
           Spring:=0.009*Scale*Smooth(0.10,0.205,ShoeZ[I]);
           Y:=(Height+0.045*Scale)/2+Cos(Theta)*(Height-0.045*Scale)/2+Spring;
+          if Preset='sneakers' then
+            Y:=Spring+Scale*0.046+(Height-Scale*0.046)*Max(0,Cos(Theta));
           B.Vertex(CX+Width*Sin(Theta),Y,CZ+ShoeZ[I]*Scale,J/32,I/8);
         end;
         for I:=0 to 7 do for J:=0 to 31 do begin K:=I*32;B.Quad(K+J,K+32+J,K+32+(J+1) mod 32,K+(J+1) mod 32) end;
-        if Preset='sneakers'then begin
-          { A padded heel collar and a tongue interrupt the old featureless
-            wedge. They are batched in the existing upper material. }
+        if Preset='sneakers' then begin
           B.Lathe(CX,CZ-0.022*Scale,[0.108*Scale,0.116*Scale,0.119*Scale],
-            [0.048*Scale,0.050*Scale,0.046*Scale],[0.048*Scale,0.050*Scale,0.047*Scale],24);
-          N:=Length(B.Points)div 3;
-          for I:=0 to 5 do for J:=0 to 4 do begin
-            T:=I/5;Z:=0.006+0.092*T;Y:=0.148-0.036*T;
-            B.Vertex(CX+(J/4-0.5)*0.061*Scale,(Y+0.003*Sin(J/4*Pi))*Scale,CZ+Z*Scale,J/4,T);
-          end;
-          for I:=0 to 4 do for J:=0 to 3 do begin K:=N+I*5+J;B.Quad(K,K+5,K+6,K+1)end;
+            [0.047*Scale,0.049*Scale,0.046*Scale],[0.046*Scale,0.049*Scale,0.046*Scale],24);
         end;
         B.Finish(Primary);
         { A rounded outsole with a modest toe spring, rather than a flat
           slab extending through the front of the upper. }
         for I:=0 to 8 do for J:=0 to 31 do begin
           Theta:=2*Pi*J/32;Y:=Scale*(0.039+0.010*Cos(Theta)+0.009*Smooth(0.10,0.205,ShoeZ[I]));
-          B.Vertex(CX+ShoeW[I]*Scale*1.03*Sin(Theta),Y,CZ+ShoeZ[I]*Scale,J/32,I/8);
+          Width:=ShoeW[I]*Scale*1.03;
+          if Preset='sneakers' then begin
+            Width:=ShoeW[I]*Scale;
+            Y:=Scale*(0.046+0.017*Min(0,Cos(Theta))+0.009*Smooth(0.10,0.205,ShoeZ[I]));
+          end;
+          B.Vertex(CX+Width*Sin(Theta),Y,CZ+ShoeZ[I]*Scale,J/32,I/8);
         end;
         for I:=0 to 7 do for J:=0 to 31 do begin K:=I*32;B.Quad(K+J,K+32+J,K+32+(J+1) mod 32,K+(J+1) mod 32) end;
         if Preset='sneakers' then B.Finish(Accent) else B.Finish(Detail);
@@ -1038,12 +1233,23 @@ begin
         if Preset<>'loafers' then begin
           { Cross-lacing follows the instep, using small flattened cords.
             No separate object, material or draw for each lace. }
+          if Preset='sneakers' then begin
+            for I:=0 to 3 do for K:=0 to 1 do begin
+              for J:=0 to 4 do begin
+                T:=J/4;P:=Instep((1-2*K)*(-0.030+0.060*T),0.011+0.019*(I+T));
+                P.Y:=P.Y+K*0.0009*Scale;
+                if J>0 then B.Cord(A0,P,0.0016*Scale);
+                A0:=P;
+              end;
+            end;
+          end else begin
           for I:=0 to 4 do begin
             A0:=V3(CX-0.031*Scale,Scale*(0.151-I*0.0072),CZ+Scale*(0.010+I*0.017));
             A1:=V3(CX+0.031*Scale,Scale*(0.151-(I+1)*0.0072),CZ+Scale*(0.010+(I+1)*0.017));
             B.Cord(A0,A1,0.0018*Scale);
             A0.X:=CX+0.031*Scale;A1.X:=CX-0.031*Scale;
             A0.Y:=A0.Y+0.0012*Scale;A1.Y:=A1.Y+0.0012*Scale;B.Cord(A0,A1,0.0018*Scale);
+          end;
           end;
           B.Finish(Accent);
         end else begin

@@ -5,7 +5,7 @@ uses CastleVectors,Generics.Collections,Osm3dTravelRoads,Osm3dVehicleData;
 type
   TMotorPathPoint=record
     Position,RoadCenter:TVector3;
-    Distance,Speed,Width,MinOffset,MaxOffset:Single;
+    Distance,Speed,Width,MinOffset,MaxOffset,BorrowLeft:Single;
     Junction:Int64;
     Signal,Stop:Boolean;
     Approach:TVector3;
@@ -17,6 +17,12 @@ type
     ResumeReverse:Boolean;
   end;
   TMotorPath=array of TMotorPathPoint;
+  TMotorCyclePassPhase=(cpFollowing,cpPassing,cpReturning);
+  TMotorCyclePass=record
+    Phase:TMotorCyclePassPhase;
+    Line,ReturnAt,SightEnd,SpeedLimit:Single; { offsets and stations in the motor path frame }
+    Borrowing:Boolean;
+  end;
   TMotorEdges=array of Integer;
   TMotorAdjacency=specialize TDictionary<Int64,TMotorEdges>;
   TMotorTurnResult=record Len,Radius,Handle:Single;Fits:Boolean end;
@@ -45,8 +51,12 @@ procedure SampleMotorPath(const Path:TMotorPath;Distance:Single;
 { A corridor forecast needs geometry, not another braking-speed lookahead
   for every future point. Resolve its segment once for all of these values. }
 procedure SampleMotorGeometry(const Path:TMotorPath;Distance:Single;
-  out Position,Direction,Center:TVector3;out HalfWidth,LowOffset,HighOffset:Single);
-procedure MotorPathBounds(const Path:TMotorPath;Distance:Single;out LowOffset,HighOffset:Single);
+  out Position,Direction,Center:TVector3;out HalfWidth,LowOffset,HighOffset:Single;
+  Passing:Boolean=False);
+procedure MotorPathBounds(const Path:TMotorPath;Distance:Single;out LowOffset,HighOffset:Single;
+  Passing:Boolean=False);
+function MotorPassRoadClear(const Path:TMotorPath;Start,Finish,Sight,Line,Cruise:Single;
+  Borrowing:Boolean):Boolean;
 procedure SampleMotorCorridor(const Path:TMotorPath;Distance:Single;out Center:TVector3;out HalfWidth:Single);
 function ProjectMotorPath(const Path:TMotorPath;const Position:TVector3;
   MinDistance,MaxDistance:Single;out Distance,Offset:Single;out Projected:TVector3):Boolean;
@@ -81,6 +91,15 @@ begin
   Lo:=Min(0,-(Count-0.5)*LW+HalfWidth+0.12);
   if(Road.Traffic.Flags and TRAFFIC_LEFT_HAND)<>0 then begin V:=Hi;Hi:=-Lo;Lo:=-V end;
 end;
+function BorrowableLane(const Road:TTravelRoad;Reverse:Boolean;HalfWidth:Single):Single;
+var LW:Single;
+begin
+  Result:=0;
+  if not MotorRoadUsable(Road,not Reverse) or
+    ((Road.Traffic.Flags and (TRAFFIC_LEFT_HAND or TRAFFIC_ROUNDABOUT or TRAFFIC_TUNNEL))<>0)then Exit;
+  LW:=Road.Width/Max(1,Road.Traffic.ForwardLanes+Road.Traffic.BackwardLanes);
+  if LW>=2*HalfWidth+0.3 then Result:=LW;
+end;
 {$I GameMotorTurns.inc}
 constructor TMotorRoadNetwork.Create(const Roads:TTravelRoads);
 var I,K:Integer;Key:Int64;Edges:TMotorEdges;
@@ -103,7 +122,7 @@ function TMotorRoadNetwork.Build(Start:Integer;Reverse:Boolean;StartT:Single;
 var N,Step,I,K,Next,J,Choices,Index:Integer;Rev,NR,TryRev:Boolean;Edges:TMotorEdges;
   EndNode:Int64;A,B,C,D,E,F,Dir,ND,Dim,CenterShift,IncomingShift,OutgoingShift:TVector3;
   T,Len,NextLen,Radius,Handle,ChosenRadius,ChosenHandle,CurveRadius,Dot,Score,Best,Speed,Width,Lo,Hi,NLo,NHi:Single;
-  LastWay:Int64;Signal,Stop:Boolean;NodeFlags:LongWord;
+  LastWay:Int64;Signal,Stop,Gate:Boolean;Borrow,NextBorrow,SegmentBorrow:Single;NodeFlags:LongWord;
   TurnKey:Int64;Turn:TMotorTurnResult;
   procedure Add(const P:TVector3;V,W,LowLane,HighLane:Single;Node:Int64=0;Sig:Boolean=False;Halt:Boolean=False);
   var L:Single;
@@ -118,6 +137,7 @@ var N,Step,I,K,Next,J,Choices,Index:Integer;Rev,NR,TryRev:Boolean;Edges:TMotorEd
     Result[N].RoadCenter:=P-CenterShift;
     Result[N].Approach:=Dir;
     Result[N].Priority:=TrafficApproachPriority(FRoads[Index].Traffic,Rev);
+    Result[N].BorrowLeft:=SegmentBorrow;
     Result[N].MinOffset:=LowLane;Result[N].MaxOffset:=HighLane;
     if N>0 then Result[N].Distance:=Result[N-1].Distance+L;
     Result[N].Junction:=Node;Result[N].Signal:=Sig;Result[N].Stop:=Halt;Inc(N);
@@ -132,6 +152,7 @@ begin
     Width:=FRoads[Index].Width;Speed:=FRoads[Index].Traffic.SpeedLimit;
     IncomingShift:=MotorLanePoint(FRoads[Index],Rev,0)-FRoads[Index].A;CenterShift:=IncomingShift;
     LaneBounds(FRoads[Index],Rev,Dim.X*0.5,Lo,Hi);
+    Borrow:=BorrowableLane(FRoads[Index],Rev,Dim.X*0.5);SegmentBorrow:=Borrow;
     T:=1;if Rev then T:=0;B:=MotorLanePoint(FRoads[Index],Rev,T);
     Dir:=FRoads[Index].B-FRoads[Index].A;if Rev then Dir:=-Dir;Dir.Y:=0;Dir:=Dir.Normalize;
     EndNode:=FRoads[Index].Traffic.NodeB;if Rev then EndNode:=FRoads[Index].Traffic.NodeA;
@@ -191,9 +212,11 @@ begin
     if Rev then begin Signal:=(NodeFlags and TRAFFIC_SIGNAL_A)<>0;Stop:=(NodeFlags and TRAFFIC_STOP_A)<>0 end;
     LaneBounds(FRoads[Next],NR,Dim.X*0.5,NLo,NHi);
     { Do not change lanes in a turn. A gate is held until the tail clears it. }
-    if(Choices>1)or(Dot<0.985)or Signal or Stop or
+    NextBorrow:=BorrowableLane(FRoads[Next],NR,Dim.X*0.5);
+    Gate:=(Choices>1)or(Dot<0.985)or Signal or Stop or
       ((not Rev)and((NodeFlags and TRAFFIC_YIELD_B)<>0))or
-      (Rev and((NodeFlags and TRAFFIC_YIELD_A)<>0))then Add(D,Speed,Width,0,0,EndNode,Signal,Stop)
+      (Rev and((NodeFlags and TRAFFIC_YIELD_A)<>0));
+    if Gate then begin SegmentBorrow:=0;Add(D,Speed,Width,0,0,EndNode,Signal,Stop)end
     else Add(D,Speed,Width,Lo,Hi);
     for J:=1 to 10 do begin
       T:=J/10;
@@ -202,11 +225,18 @@ begin
       { The endpoint starts the next straight: restore its lane corridor.
         Leaving it at zero pinned cars to the centre for the entire segment,
         so a roadside obstacle could never be passed after the first turn. }
-      if J=10 then
+      if J=10 then begin
+        SegmentBorrow:=NextBorrow;
         { Speed at a point applies to the following segment. The turn has
           ended here; its cap must not survive over the entire next street. }
         Add(F,FRoads[Next].Traffic.SpeedLimit,FRoads[Next].Width,NLo,NHi)
-      else Add(F,Speed,Min(Width,FRoads[Next].Width),0,0);
+      end else if Gate then Add(F,Speed,Min(Width,FRoads[Next].Width),0,0)
+      else begin
+        { Collinear OSM way splits do not close a through lane. Use the
+          intersection of both carriageways across this short connection. }
+        SegmentBorrow:=Max(0.0,Max(Lo,NLo)-Max(Lo-Borrow,NLo-NextBorrow));
+        Add(F,Speed,Min(Width,FRoads[Next].Width),Max(Lo,NLo),Min(Hi,NHi));
+      end;
     end;
     LastWay:=FRoads[Index].WayId;Index:=Next;Rev:=NR;A:=E;
     Result[N-1].ResumeWay:=FRoads[Index].WayId;
@@ -318,14 +348,49 @@ begin
   end;
 end;
 
-procedure MotorPathBounds(const Path:TMotorPath;Distance:Single;out LowOffset,HighOffset:Single);
-var I:Integer;
+function LeftBound(const Point:TMotorPathPoint;Passing:Boolean):Single;inline;
 begin
-  LowOffset:=0;HighOffset:=0;if Length(Path)<2 then Exit;I:=Segment(Path,Distance);
-  LowOffset:=Path[I].MinOffset;HighOffset:=Path[I].MaxOffset;
+  Result:=Point.MinOffset;if Passing then Result:=Result-Point.BorrowLeft;
+end;
+procedure SegmentBounds(const Path:TMotorPath;I:Integer;Distance:Single;Passing:Boolean;
+  out LowOffset,HighOffset:Single);inline;
+begin
+  LowOffset:=LeftBound(Path[I],Passing);HighOffset:=Path[I].MaxOffset;
   if Path[I+1].Distance-Distance<18 then begin
-    LowOffset:=Max(LowOffset,Path[I+1].MinOffset);HighOffset:=Min(HighOffset,Path[I+1].MaxOffset);
+    LowOffset:=Max(LowOffset,LeftBound(Path[I+1],Passing));
+    HighOffset:=Min(HighOffset,Path[I+1].MaxOffset);
   end;
+end;
+procedure MotorPathBounds(const Path:TMotorPath;Distance:Single;out LowOffset,HighOffset:Single;
+  Passing:Boolean);
+begin
+  LowOffset:=0;HighOffset:=0;if Length(Path)<2 then Exit;
+  SegmentBounds(Path,Segment(Path,Distance),Distance,Passing,LowOffset,HighOffset);
+end;
+
+function MotorPassRoadClear(const Path:TMotorPath;Start,Finish,Sight,Line,Cruise:Single;
+  Borrowing:Boolean):Boolean;
+var I,First:Integer;V,Heading:TVector3;Horizontal,Grade,HighestGrade,Lo,Hi:Single;
+begin
+  Result:=False;
+  if(Length(Path)<2)or(Sight>Path[High(Path)].Distance)then Exit;
+  First:=Segment(Path,Start);Heading:=TVector3.Zero;HighestGrade:=-1e9;
+  for I:=First to High(Path)-1 do begin
+    if Path[I].Distance>Sight then Break;
+    if (Path[I+1].Junction<>0)and(Path[I+1].Distance<=Sight)then Exit;
+    if (Path[I].Junction<>0)and(Start-Path[I].Distance<8)then Exit;
+    if (I=First)or(Path[I].Distance<=Finish)then begin
+      SegmentBounds(Path,I,Min(Finish,Path[I+1].Distance),Borrowing,Lo,Hi);
+      if(Line<Lo-0.001)or(Line>Hi+0.001)or(Path[I].Speed+0.5<Cruise)then Exit;
+    end;
+    V:=Path[I+1].Position-Path[I].Position;Horizontal:=Sqrt(Sqr(V.X)+Sqr(V.Z));
+    if Horizontal<0.01 then Continue;
+    Grade:=V.Y/Horizontal;V.Y:=0;V:=V/Horizontal;
+    if I=First then Heading:=V;
+    if(TVector3.DotProduct(Heading,V)<0.94)or(Borrowing and(HighestGrade-Grade>0.07))then Exit;
+    HighestGrade:=Max(HighestGrade,Grade);
+  end;
+  Result:=True;
 end;
 procedure SampleMotorCorridor(const Path:TMotorPath;Distance:Single;out Center:TVector3;out HalfWidth:Single);
 var I:Integer;T,D:Single;
@@ -349,11 +414,15 @@ begin
   Width:=Path[I].Width;Speed:=Path[I].Speed;
   for M:=I+1 to High(Path)do begin
     D:=Path[M].Distance-Distance;if D>100 then Break;
-    Speed:=Min(Speed,Sqrt(Max(0,Sqr(Path[M].Speed)+4*Max(0,D-2.5))));
+    { A terminal point already includes nose clearance. The turn anticipation
+      margin would otherwise stop every car 2.5 m short of its destination. }
+    if M<High(Path) then D:=D-2.5;
+    Speed:=Min(Speed,Sqrt(Max(0,Sqr(Path[M].Speed)+4*Max(0,D))));
   end;
 end;
 procedure SampleMotorGeometry(const Path:TMotorPath;Distance:Single;
-  out Position,Direction,Center:TVector3;out HalfWidth,LowOffset,HighOffset:Single);
+  out Position,Direction,Center:TVector3;out HalfWidth,LowOffset,HighOffset:Single;
+  Passing:Boolean);
 var I:Integer;T,D:Single;
 begin
   Position:=Vector3(0,0,0);Direction:=Vector3(0,0,1);Center:=Position;
@@ -366,9 +435,6 @@ begin
   if Direction.Length>0.001 then Direction:=Direction.Normalize else Direction:=Vector3(0,0,1);
   Center:=Path[I].RoadCenter+(Path[I+1].RoadCenter-Path[I].RoadCenter)*T;
   HalfWidth:=(Path[I].Width+(Path[I+1].Width-Path[I].Width)*T)*0.5;
-  LowOffset:=Path[I].MinOffset;HighOffset:=Path[I].MaxOffset;
-  if Path[I+1].Distance-Distance<18 then begin
-    LowOffset:=Max(LowOffset,Path[I+1].MinOffset);HighOffset:=Min(HighOffset,Path[I+1].MaxOffset);
-  end;
+  SegmentBounds(Path,I,Distance,Passing,LowOffset,HighOffset);
 end;
 end.

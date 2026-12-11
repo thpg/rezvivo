@@ -102,6 +102,59 @@ begin
   Writeln('PASS separate material profiles, reuse within material');
 end;
 
+procedure CheckPageCandidateSelection;
+var L: TRoadLaneLayout; Seed: Single; Profile, Other: Integer;
+
+  function Winner(const FirstBlock, SecondBlock: Integer;
+    const FirstDistance, SecondDistance: Single): Integer;
+  begin
+    Result:=FirstBlock;
+    if RoadPageCandidateWins(SecondDistance,Profile,SecondBlock,
+      FirstDistance,Profile,FirstBlock) then
+      Result:=SecondBlock;
+  end;
+
+  procedure CheckAliasedBlocks(const BlockA, BlockB: Integer);
+  var Scan, Owner, Selected, Bakes: Integer;
+  begin
+    { These blocks share an address in the road directory's 64-block
+      ring. Alternate enumeration order as mounted tiles can reorder. }
+    Check(Abs(BlockA-BlockB)=64,'Fixture blocks alias the directory ring');
+    Owner:=High(Integer);
+    Bakes:=0;
+    for Scan:=0 to 250 do
+    begin
+      if Odd(Scan) then Selected:=Winner(BlockA,BlockB,9,9)
+      else Selected:=Winner(BlockB,BlockA,9,9);
+      Check(Selected=BlockA,'Stable full-key tie break at one directory address');
+      if Selected<>Owner then
+      begin
+        Owner:=Selected;
+        Inc(Bakes);
+      end;
+    end;
+    Check(Bakes=1,'Fixed focus does not alternate the directory owner');
+    Check(Winner(BlockA,BlockB,9,4)=BlockB,'Closer alias may replace the owner');
+    Check(Winner(BlockB,BlockA,4,9)=BlockB,'Closer alias wins independently of order');
+  end;
+
+begin
+  L:=Default(TRoadLaneLayout);
+  Profile:=RoadMaterialRegister(739571415,6,2,L,Seed,3,False);
+  Other:=RoadMaterialRegisterArea(-17,3);
+  Check((Profile>0) and (Other>Profile),'Separate ordered profile identities');
+  Check(not RoadPageCandidateWins(9,Profile,0,9,Profile,0),'Identical key is not a new owner');
+  Check(RoadPageCandidateWins(9,Profile,64,9,Other,-64),
+    'Equal distance orders profiles before blocks');
+  Check(not RoadPageCandidateWins(9,Other,-64,9,Profile,64),
+    'Reverse comparison loses equal-distance profile tie');
+  Check(RoadPageCandidateWins(4,Other,-64,9,Profile,64),
+    'Nearest request wins across profiles before tie-breaking');
+  CheckAliasedBlocks(0,64);
+  CheckAliasedBlocks(-65,-1);
+  Writeln('PASS deterministic directory winner, negative blocks, and distance change');
+end;
+
 procedure CheckUnpavedTags;
 const Values:array[0..5] of string=('dirt','earth','gravel','compacted','fine_gravel','sand');
   Kinds:array[0..5] of Integer=(4,4,5,6,7,8);
@@ -159,6 +212,47 @@ begin
   finally Geo.Free;Model.Free;Comp.Free end;
 end;
 
+procedure CheckPavedBorders(M:Integer; Bridge:Boolean);
+var Comp:TGroundCompositeMesh;Model:TTileModel;S:TPreparedRoadSurface;
+  Seg:TTileRoadSeg;I,Side:Integer;Left,Right:Single;
+  procedure Strip(X0,X1:Single;Mat:Integer;Owner:Int64);
+  var N,J:Integer;V:TMeshVertex;
+  begin
+    N:=Comp.VertexCount;V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);V.OsmId:=Owner;
+    for J:=0 to 3 do begin
+      if J mod 2=0 then V.Position.X:=X0 else V.Position.X:=X1;
+      V.Position.Z:=6*(J div 2);V.UV:=Vector2(J mod 2,V.Position.Z/4);
+      Comp.AppendVertex(V,Mat);
+    end;
+    Comp.AppendTriangle(N,N+2,N+1);Comp.AppendTriangle(N+1,N+2,N+3);
+  end;
+begin
+  Comp:=TGroundCompositeMesh.Create;Model:=TTileModel.Create;S:=nil;
+  try
+    Seg:=Default(TTileRoadSeg);Seg.WayId:=93;Seg.Width:=4;Seg.Z1:=6;Seg.IsBridge:=Bridge;
+    Seg.Surface.Asphalt:=ROAD_SURFACE_ASPHALT;Seg.Surface.UVMax:=1;Seg.Surface.UVScale:=4;
+    Seg.Surface.ForwardLanes:=1;Seg.Surface.BackwardLanes:=1;Seg.Surface.Condition:=2;
+    Model.AddRoadSeg(Seg);
+    Strip(-2,2,M,93);Strip(-3,-2,GROUND_MAT_SAND,0);Strip(2,3,GROUND_MAT_PAVEMENT,0);
+    Comp.TrimArrays;
+    S:=PrepareRoadSurface(Comp,Model,TVector3.Zero,TVector3.Zero,1,2);
+    for I:=0 to 3 do begin
+      Left:=S.Style[I*4];Right:=S.Style[I*4+1];
+      if M=GROUND_MAT_ROAD_MINOR then begin
+        Check((Round(Left)=1) and (Right=1),'Lane counts and hard kerb survive encoding');
+        if Bridge then Check(Left=1,'No sand on bridge decks')
+        else Check(Round(Frac(Left)*64)=GROUND_MAT_SAND+1,'Sand encoded on exposed side');
+      end else begin
+        Side:=Ord(Frac(S.Style[I*4+3])>0);
+        Check(Round(Frac(S.Style[I*4+2+Side])*64)=GROUND_MAT_SAND+1,'Real adjacent land on polygon');
+        Check(Frac(S.Style[I*4+3-Side])=0,'No deposit along an internal diagonal or hard edge');
+        Check(Abs(S.Style[I*4+Side]-4*(I mod 2))<0.001,'Metric distance across full triangle');
+      end;
+    end;
+    Check((Comp.VertexCount=12) and (Comp.TriangleCount=6),'Verge uses original mesh');
+  finally S.Free;Model.Free;Comp.Free end;
+end;
+
 begin
   CheckTag('concrete',pmConcrete);
   CheckTag('concrete:plates',pmConcrete);
@@ -179,8 +273,14 @@ begin
   CheckCachedSurface('asphalt junction',ROAD_SURFACE_ASPHALT,10,GROUND_MAT_ROAD_FOOTWAY,True,False,True,True);
   CheckCachedSurface('concrete junction',ROAD_SURFACE_CONCRETE,12,GROUND_MAT_ROAD_MINOR,True,True,True,True);
   CheckMaterialCache;
+  CheckPageCandidateSelection;
   CheckUnpavedTags;
   CheckAdjacentLand;
+  CheckPavedBorders(GROUND_MAT_ROAD_MINOR,False);
+  CheckPavedBorders(GROUND_MAT_ROAD_MINOR,True);
+  CheckPavedBorders(GROUND_MAT_ASPHALT,False);
+  CheckPavedBorders(GROUND_MAT_GRAVEL,False);
+  Writeln('PASS exposed asphalt, hard kerb, bridge, paved area and outer gravel verge');
   CheckCachedSurface('soil',ROAD_SURFACE_DIRT,6,GROUND_MAT_ROAD_DIRT,True,False);
   CheckCachedSurface('gravel',ROAD_SURFACE_GRAVEL,6,GROUND_MAT_ROAD_DIRT,True,False);
   CheckCachedSurface('compacted',ROAD_SURFACE_COMPACTED,6,GROUND_MAT_ROAD_DIRT,True,False);

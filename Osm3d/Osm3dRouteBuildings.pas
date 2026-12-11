@@ -14,12 +14,14 @@ function RouteNeedsTurnarounds(const Centers: TRouteLatLonArray): Boolean;
 { Derived riding polyline. Original FIT points and 1:1 snap diagnostics stay
   intact. Open routes are prepared once, then mirrored without duplicating
   either endpoint. Their turnaround indices are 0 and Length(Ride) div 2.
-  Only the preparation worker calls this, never the riding loop. }
+  Recorded fixes and way IDs let the worker identify a false reversal at
+  a junction when the recording already follows the outgoing road. }
 procedure PrepareBuildingSafeRoute(const Centers: TRouteLatLonArray;
   const Widths: TRouteWidthArray; Projection: TLocalProjection;
   Obstacles: TBuildingObstacleIndex; out Ride: TRouteLatLonArray;
   out RideWidths: TRouteWidthArray; out Detours: Integer;
-  SourceIndices: PRouteSourceArray = nil);
+  SourceIndices: PRouteSourceArray = nil; const Recorded: TRouteLatLonArray = nil;
+  const Ways: TRouteWayIdArray = nil);
 
 implementation
 
@@ -33,7 +35,8 @@ procedure PrepareBuildingSafeRoute(const Centers: TRouteLatLonArray;
   const Widths: TRouteWidthArray; Projection: TLocalProjection;
   Obstacles: TBuildingObstacleIndex; out Ride: TRouteLatLonArray;
   out RideWidths: TRouteWidthArray; out Detours: Integer;
-  SourceIndices: PRouteSourceArray);
+  SourceIndices: PRouteSourceArray; const Recorded: TRouteLatLonArray;
+  const Ways: TRouteWayIdArray);
 var
   I,J,K,N,Count,Steps,WorkCount,LastEdge,LastTarget: Integer;
   OutAndBack: Boolean;
@@ -46,6 +49,64 @@ var
   WorkSource, RideSource: TRouteSourceArray;
   SourceA,SourceB,DetourLength,Along: Double;
   Previous: TVector3;
+  Skip: array of Boolean;
+
+  procedure MarkJunctionDrift;
+  const ClusterM = 1.75;
+  var ExitIndex, First, K: Integer;
+    EndPos, P, EntryDir, ExitDir, RawStart, RawDelta: TVector3;
+    Along, Furthest, RawFurthest, Travel: Single;
+    Reversed: Boolean;
+  begin
+    if (Length(Recorded)<>N) or (Length(Ways)<>N) or (Length(Widths)<>N) then Exit;
+    for ExitIndex:=2 to N-3 do
+    begin
+      if (Ways[ExitIndex]=0) or (Ways[ExitIndex+1]=0) or
+         (Ways[ExitIndex]=Ways[ExitIndex+1]) or (Ways[ExitIndex+1]<>Ways[ExitIndex+2]) or
+         (Widths[ExitIndex]<=0) or (Widths[ExitIndex+1]<=0) then Continue;
+      EndPos:=Projection.Project(Centers[ExitIndex]);
+      First:=ExitIndex;
+      while (First>1) and (Ways[First-1]=Ways[ExitIndex]) and
+        (Widths[First-1]=Widths[ExitIndex]) and
+        ((Projection.Project(Centers[First-1])-EndPos).LengthSqr<=Sqr(ClusterM)) do Dec(First);
+      if (ExitIndex-First<2) or (Ways[First-1]<>Ways[First]) then Continue;
+      EntryDir:=Projection.Project(Centers[First])-Projection.Project(Centers[First-1]);
+      ExitDir:=Projection.Project(Centers[ExitIndex+2])-Projection.Project(Centers[ExitIndex+1]);
+      if (EntryDir.LengthSqr<0.25) or (ExitDir.LengthSqr<0.25) then Continue;
+      EntryDir:=EntryDir.Normalize; ExitDir:=ExitDir.Normalize;
+      { Projections lingering on the incoming street can reverse by centimetres
+        while the recorded rider is already travelling down the outgoing street.
+        A genuine U-turn on the same arm must retain its vertices. }
+      RawStart:=Projection.Project(Recorded[First]);
+      RawDelta:=Projection.Project(Recorded[ExitIndex])-RawStart;
+      Travel:=RawDelta.Length;
+      if (Travel<4) or (TVector3.DotProduct(RawDelta,ExitDir)<0.8*Travel) or
+         (Abs(TVector3.DotProduct(RawDelta,EntryDir))>0.4*Travel) then Continue;
+      Furthest:=-1e30; RawFurthest:=0; Reversed:=False;
+      for K:=First to ExitIndex do
+      begin
+        P:=Projection.Project(Centers[K])-EndPos;
+        Along:=TVector3.DotProduct(P,EntryDir);
+        if Furthest-Along>0.15 then Reversed:=True;
+        Furthest:=Max(Furthest,Along);
+        { A recorded excursion followed by a turn can have the same net
+          displacement. Require continuous progress along the outgoing arm,
+          allowing for stationary GPS jitter. }
+        P:=Projection.Project(Recorded[K])-RawStart;
+        Along:=TVector3.DotProduct(P,ExitDir);
+        if (RawFurthest-Along>ClusterM) or
+           (Abs(P.X*ExitDir.Z-P.Z*ExitDir.X)>Max(ClusterM,Travel*0.30)) then
+        begin
+          Reversed:=False;
+          Break;
+        end;
+        RawFurthest:=Max(RawFurthest,Along);
+      end;
+      if not Reversed then Continue;
+      if Length(Skip)=0 then SetLength(Skip,N);
+      for K:=First to ExitIndex-1 do Skip[K]:=True;
+    end;
+  end;
 
   procedure Append(const P: TVector3; Width: Single; Source: Double);
   var Previous: TVector3;
@@ -84,11 +145,15 @@ begin
   { Bound each local search even for sparse GPX tracks. A closing edge is
     allowed only for nearby endpoints, never for the out-and-back route. }
   Work:=nil; WorkWidths:=nil; WorkCount:=0;
+  MarkJunctionDrift;
   LastEdge:=N-1;
   if OutAndBack then Dec(LastEdge);
   for I:=0 to LastEdge do
   begin
-    C:=Projection.Project(Centers[I]); D:=Projection.Project(Centers[(I+1) mod N]);
+    if (Length(Skip)>0) and Skip[I] then Continue;
+    K:=I+1;
+    if Length(Skip)>0 then while (K<N) and Skip[K] do Inc(K);
+    C:=Projection.Project(Centers[I]); D:=Projection.Project(Centers[K mod N]);
     Steps:=Max(1,Ceil((D-C).Length/80));
     if WorkCount+Steps>Length(Work) then
     begin
@@ -99,7 +164,7 @@ begin
     for J:=0 to Steps-1 do
     begin
       A:=C+(D-C)*(J/Steps); Work[WorkCount]:=Projection.Unproject(A.X,A.Z);
-      WorkSource[WorkCount]:=I+J/Steps;
+      WorkSource[WorkCount]:=I+(K-I)*J/Steps;
       if I<Length(Widths) then WorkWidths[WorkCount]:=Widths[I] else WorkWidths[WorkCount]:=0;
       Inc(WorkCount);
     end;

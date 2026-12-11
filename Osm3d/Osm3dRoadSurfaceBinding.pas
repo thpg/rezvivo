@@ -41,6 +41,7 @@ type
     Seed: Single;
     MatId: Integer;
     FirstSegment:Integer;
+    Bridge:Boolean;
   end;
 
 // Old carve caches kept metric UVs but lost the road ID. Recover one owner
@@ -75,16 +76,17 @@ begin
   if L<J then SortLand(Samples,L,J);if I<R then SortLand(Samples,I,R);
 end;
 
-function LandAt(const Samples:TLandSamples; Way:Int64; Side:Integer; Station:Single):Integer;
+function LandAt(const Samples:TLandSamples; Way:Int64; Side:Integer; Station:Single;
+  Missing:Integer=GROUND_MAT_TERRAIN; MaxGap:Single=1e30):Integer;
 var L,H,M,I:Integer; Key:TLandSample; Best,D:Single;
 begin
-  Result:=GROUND_MAT_TERRAIN;L:=0;H:=Length(Samples);
+  Result:=Missing;L:=0;H:=Length(Samples);
   Key:=Default(TLandSample);Key.Way:=Way;Key.Side:=Side;Key.Station:=Station;
   while L<H do begin
     M:=(L+H) div 2;
     if LandCompare(Samples[M],Key)<0 then L:=M+1 else H:=M;
   end;
-  Best:=1e30;
+  Best:=MaxGap;
   for I:=Max(0,L-1) to Min(High(Samples),L) do
     if (Samples[I].Way=Way) and (Samples[I].Side=Side) then begin
       D:=Abs(Samples[I].Station-Station);
@@ -92,33 +94,48 @@ begin
     end;
 end;
 
+function IsLooseLand(M:Integer):Boolean; inline;
+begin
+  Result:=(M>=0) and (M in [0..9,GROUND_MAT_GRAVEL,GROUND_MAT_CONSTRUCTION,GROUND_MAT_SANDY_SOIL]);
+end;
+
+{$I osm3d_pavement_borders.inc}
+
 { Carved land/road edges share XZ. Ignore the tiny layer-height bias and
   normals. Collect adjacent materials once, not by searching terrain per frame.
   Samples along each side let a way cross meadow, forest and sand without a
   hard-coded green border or a new serialized field in photo-authored tiles. }
 function EdgeLandSamples(Composite:TGroundCompositeMesh; const Owners:TRoadOwnerArray;
   const GeometryOffset:TVector3):TLandSamples;
-var AtPosition:specialize TDictionary<QWord,Integer>;I,M,N:Integer;P:TVector3;K:QWord;UV:TVector2;
+type TContact=record Material,Priority:Integer;Y:Single end;
+var AtPosition:specialize TDictionary<QWord,TContact>;I,M,N:Integer;P:TVector3;K:QWord;UV:TVector2;
+  Hit,Previous:TContact;
   function PositionKey(const V:TVector3):QWord;
   begin Result:=(QWord(LongWord(Int64(Round(V.X*100)))) shl 32) or LongWord(Int64(Round(V.Z*100))) end;
 begin
-  Result:=nil;N:=0;AtPosition:=specialize TDictionary<QWord,Integer>.Create;
+  Result:=nil;N:=0;AtPosition:=specialize TDictionary<QWord,TContact>.Create;
   try
     for I:=0 to Composite.VertexCount-1 do begin
       M:=Composite.MatIdOf(I);
+      if Composite.OsmIdOf(I)=ROAD_CURB_OWNER then M:=GROUND_MAT_PAVEMENT;
       if (M>22) or (M=20) then Continue;
-      K:=PositionKey(Composite.PositionOf(I)+GeometryOffset);AtPosition.AddOrSetValue(K,M);
+      P:=Composite.PositionOf(I)+GeometryOffset;K:=PositionKey(P);
+      Hit.Material:=M;Hit.Y:=P.Y;
+      if not IsLooseLand(M) then Hit.Priority:=2
+      else if M=GROUND_MAT_GRAVEL then Hit.Priority:=1 else Hit.Priority:=0;
+      if AtPosition.TryGetValue(K,Previous) and (Previous.Priority>Hit.Priority) then Continue;
+      AtPosition.AddOrSetValue(K,Hit);
     end;
     SetLength(Result,64);
     for I:=0 to Composite.VertexCount-1 do begin
       if not IsRibbonMaterial(Composite.MatIdOf(I)) or (Owners[I]=0) then Continue;
       P:=Composite.PositionOf(I)+GeometryOffset;K:=PositionKey(P);
-      if not AtPosition.TryGetValue(K,M) then Continue;
+      if not AtPosition.TryGetValue(K,Hit) or (Abs(Hit.Y-P.Y)>0.16) then Continue;
       UV:=Composite.UVOf(I);
       if UV.X<ROAD_JUNCTION_UV_SHIFT*0.5 then Continue;
       if N=Length(Result) then SetLength(Result,Max(64,N*2));
       Result[N].Way:=Owners[I];Result[N].Side:=Ord(UV.X>0.5);
-      Result[N].Station:=UV.Y;Result[N].Material:=M;Inc(N);
+      Result[N].Station:=UV.Y;Result[N].Material:=Hit.Material;Inc(N);
     end;
     SetLength(Result,N);if N>1 then SortLand(Result,0,N-1);
   finally AtPosition.Free end;
@@ -213,7 +230,7 @@ function PrepareRoadSurface(Composite:TGroundCompositeMesh;Model:TTileModel;
 var
   Owners: TRoadOwnerArray;
   LandSamples:TLandSamples;
-  HasUnpaved:Boolean;
+  HasRibbonBorders,HasArea,HasGravel:Boolean;
   Unpaved:Integer;
   Ways: specialize TDictionary<Int64,TWayInfo>;
   RequestsByKey: specialize TDictionary<QWord,Integer>;
@@ -260,7 +277,7 @@ begin
   RequestCount:=0;
   Owners:=SurfaceOwners(Composite,Model,TileOrigin,GeometryOffset,EastScale);
   Indices:=Composite.Indices;
-  HasUnpaved:=False;
+  HasRibbonBorders:=False;HasArea:=False;HasGravel:=False;
   Ways:=specialize TDictionary<Int64,TWayInfo>.Create;
   RequestsByKey:=specialize TDictionary<QWord,Integer>.Create;
   Puddles:=TRoadPuddleCollector.Create;
@@ -271,12 +288,13 @@ begin
       begin
         Seg:=Model.RoadSegs[I];
         if Ways.TryGetValue(Seg.WayId,W) then begin
-          NextSegment[I]:=W.FirstSegment;W.FirstSegment:=I;Ways[Seg.WayId]:=W;Continue;
+          NextSegment[I]:=W.FirstSegment;W.FirstSegment:=I;W.Bridge:=W.Bridge or Seg.IsBridge;
+          Ways[Seg.WayId]:=W;Continue;
         end;
         W:=Default(TWayInfo);
         W.Width:=Seg.Width;
         W.MinUV:=1e20; W.MaxUV:=-1e20;
-        W.Surface:=Seg.Surface;W.FirstSegment:=I;NextSegment[I]:=-1;
+        W.Surface:=Seg.Surface;W.FirstSegment:=I;W.Bridge:=Seg.IsBridge;NextSegment[I]:=-1;
         if (Seg.Surface.WidthStart>0) and (Seg.Surface.Layout.Count>0) then begin
           W.Width:=2*Seg.Surface.Layout.Edge;
           for K:=0 to Seg.Surface.Layout.Count-1 do W.Width+=Seg.Surface.Layout.Widths[K];
@@ -286,12 +304,14 @@ begin
     for I:=0 to Composite.VertexCount-1 do
     begin
       M:=Composite.MatIdOf(I);
+      if M=GROUND_MAT_ASPHALT then HasArea:=True;
+      if M=GROUND_MAT_GRAVEL then HasGravel:=True;
       if not IsRibbonMaterial(M) or (Composite.OsmIdOf(I)=ROAD_CURB_OWNER) then Continue;
       Id:=Owners[I];
       if Id=0 then Continue;
       if not Ways.TryGetValue(Id,W) then
       begin
-        W:=Default(TWayInfo); W.Width:=6;
+        W:=Default(TWayInfo); W.Width:=6;W.FirstSegment:=-1;
         W.MinUV:=1e20; W.MaxUV:=-1e20;
       end;
       UV:=Composite.UVOf(I);
@@ -363,7 +383,9 @@ begin
       N:=0;
       if W.MatId<=27 then N:=W.Surface.ForwardLanes+W.Surface.BackwardLanes;
       Unpaved:=RoadUnpavedKind(W.Surface.Asphalt);
-      if Unpaved>0 then begin HasUnpaved:=True;N:=0;W.Surface.Marked:=0 end;
+      if Unpaved>0 then begin N:=0;W.Surface.Marked:=0 end;
+      if (Unpaved>0) or (W.Surface.Asphalt in [ROAD_SURFACE_UNKNOWN,ROAD_SURFACE_ASPHALT]) then
+        HasRibbonBorders:=True;
       if W.Surface.Asphalt<>ROAD_SURFACE_OTHER then
         W.Handle:=RoadMaterialRegister(Id,W.Width,N,W.Surface.Layout,W.Seed,
           W.Surface.Condition,W.Surface.Asphalt=ROAD_SURFACE_CONCRETE,Unpaved);
@@ -372,7 +394,7 @@ begin
 
     SetLength(Coord,Composite.VertexCount*4);
     SetLength(Style,Composite.VertexCount*4);
-    if HasUnpaved then LandSamples:=EdgeLandSamples(Composite,Owners,GeometryOffset);
+    if HasRibbonBorders then LandSamples:=EdgeLandSamples(Composite,Owners,GeometryOffset);
     for I:=0 to Composite.VertexCount-1 do
     begin
       M:=Composite.MatIdOf(I);P:=Composite.PositionOf(I)+GeometryOffset;
@@ -436,6 +458,15 @@ begin
       if W.Surface.Asphalt=ROAD_SURFACE_CONCRETE then
         Style[I*4+2]:=Style[I*4+2]+ROAD_STYLE_CONCRETE;
       Unpaved:=RoadUnpavedKind(W.Surface.Asphalt);
+      if (Unpaved=0) and (W.Surface.Asphalt<>ROAD_SURFACE_CONCRETE) and not Junction and
+         ((M<>GROUND_MAT_ROAD_FOOTWAY) or ((W.Surface.Marked and ROAD_STYLE_EDGE_ONLY)<>0)) and
+         not W.Bridge then
+        for K:=0 to 1 do begin
+          { Fractions below 0.5 carry the actual verge on each side.
+            The public lane counts and the GPU material page keys stay integral. }
+          RI:=LandAt(LandSamples,Id,K,UV.Y,-1,24/Max(0.01,W.Surface.UVScale));
+          if IsLooseLand(RI) then Style[I*4+K]+=(RI+1)/64;
+        end;
       if Unpaved>0 then begin
         { On unpaved surfaces X/Y are the adjacent land materials, not lanes. }
         Style[I*4]:=LandAt(LandSamples,Id,0,UV.Y);
@@ -445,6 +476,8 @@ begin
       end;
       Style[I*4+3]:=W.Seed;
     end;
+    if HasArea then PrepareAreaBorders(Composite,GROUND_MAT_ASPHALT,Style);
+    if HasGravel then PrepareAreaBorders(Composite,GROUND_MAT_GRAVEL,Style);
     // Cover every page intersected by a triangle, including pages with no
     // original vertex inside. Clip its edges in s so priority bounds follow
     // the actual page footprint, even on long triangles.

@@ -11,6 +11,7 @@ type
     FRestoreNeeded,FAccountHeld:Boolean;
     FLoad:TTrainingLoad;
     FFile:String;
+    FRideTime:Double;
     FElapsed,FDistance,FWork,FPowerSeconds,FHeight,FGain,FLastRawDistance:Double;
     FHeightValid,FLastRawDistanceValid:Boolean;
     FLastSave:QWord;
@@ -21,6 +22,8 @@ type
     procedure BeginRide(const Title,Route,World:String);
     procedure SetWorkout(const Title,Url:String);
     procedure RebaseDistance(Distance:Double);
+    procedure AdvanceRideTime(Seconds:Double);
+    property RideTime:Double read FRideTime;
     procedure Step(Seconds,Distance,Height,Watts,Ftp:Double;Active,Valid:Boolean);
     procedure Finish;
     function CanResume(Activity:TJSONObject):Boolean;
@@ -63,7 +66,7 @@ begin
 end;
 
 procedure TRideHistory.BeginRide(const Title,Route,World:String);
-var Id,Journal:String;Resume,Rider:TJSONData;Guard:TFileStream;
+var Id,Journal:String;Resume,Rider:TJSONData;Guard:TFileStream;SavedActive:Double;
 begin
   Finish;
   BeginRideAccount(FRiderIndex);FAccountHeld:=True;
@@ -81,9 +84,13 @@ begin
     try
     if not CanResume(FPending)then raise EReadError.Create('Saved ride is no longer available');
     FCurrent:=FPending;FPending:=nil;FRestoreNeeded:=True;
+    SavedActive:=FCurrent.Get('seconds',0.0);
     RecoverJournalTail(FCurrent,TSensorLog.LoadSession(Journal,True));
     FFile:=RiderDataDir(FRiderIndex)+'activities'+PathDelim+FCurrent.Get('id','')+'.json';
     FElapsed:=FCurrent.Get('seconds',0.0);FDistance:=FCurrent.Get('distance_m',0.0);
+    { Older saves contain active ride seconds. Recover any confirmed activity
+      beyond the checkpoint without adding the time the game was closed. }
+    FRideTime:=FCurrent.Get('ride_time_seconds',SavedActive)+Max(0.0,FElapsed-SavedActive);
     FWork:=FCurrent.Get('work_j',0.0);FPowerSeconds:=FCurrent.Get('power_seconds',0.0);
     FGain:=FCurrent.Get('gain_m',0.0);FHeight:=FCurrent.Get('height',0.0);FHeightValid:=False;
     FLastRawDistance:=FCurrent.Get('last_raw_distance',0.0);
@@ -108,12 +115,18 @@ begin
   FFile:=RiderDataDir(FRiderIndex)+'activities'+PathDelim+Id+'.json';
   FCurrent:=TJSONObject.Create(['id',Id,'title',Title,'route',Route,'world',World,
     'date',FormatDateTime('yyyy-mm-dd hh:nn',Now),'complete',False,'account',FOwnerDir,'rider_key',LocalRider(FRiderIndex).Key]);
-  FElapsed:=0;FDistance:=0;FWork:=0;FPowerSeconds:=0;FGain:=0;
+  FRideTime:=0;FElapsed:=0;FDistance:=0;FWork:=0;FPowerSeconds:=0;FGain:=0;
   FHeightValid:=False;FLastRawDistance:=0;FLastRawDistanceValid:=False;
   FLoad.Reset;FLastSave:=GetTickCount64;
   except
     EndRideAccount(FRiderIndex);FAccountHeld:=False;raise;
   end;
+end;
+
+procedure TRideHistory.AdvanceRideTime(Seconds:Double);
+begin
+  if (FCurrent<>nil) and not FRestoreNeeded and (Seconds>0) and
+    not IsNan(Seconds) and not IsInfinite(Seconds) then FRideTime:=FRideTime+Seconds;
 end;
 
 procedure TRideHistory.SetWorkout(const Title,Url:String);
@@ -157,6 +170,7 @@ var Target:String;
 begin
   if FCurrent=nil then Exit;
   FCurrent.Booleans['complete']:=Completed;
+  FCurrent.Floats['ride_time_seconds']:=FRideTime;
   FCurrent.Floats['seconds']:=FElapsed;FCurrent.Floats['distance_m']:=FDistance;
   FCurrent.Floats['gain_m']:=FGain;FCurrent.Floats['work_j']:=FWork;
   FCurrent.Floats['tss']:=FLoad.TSS;FCurrent.Booleans['has_power']:=FPowerSeconds>0;

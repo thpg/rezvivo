@@ -37,7 +37,7 @@ unit RiderTripo;
 
 interface
 
-uses CharacterRender, CharacterModelLibrary, AvatarGait, RiderDynamics, RiderShaderSharing, RiderScreenLighting, RiderLod, RiderBodyParameters, RiderBodyMorph, RiderCorrectiveData, RiderHandGrip, RiderClothShader, RiderFabricShader, RiderSkinShader, RiderFace, RiderHair, RiderHairPhysics, RiderOcclusion, RiderHeadAppearance,
+uses RiderFrameWorkers, RiderPosePreparation, CharacterRender, CharacterModelLibrary, AvatarGait, RiderDynamics, RiderShaderSharing, RiderScreenLighting, RiderLod, RiderBodyParameters, RiderBodyMorph, RiderCorrectiveData, RiderHandGrip, RiderClothShader, RiderFabricShader, RiderSkinShader, RiderFace, RiderHair, RiderHairPhysics, RiderOcclusion, RiderHeadAppearance,
   Classes, SysUtils, Types, Math, fpjson, jsonparser,
   CastleUtils, CastleVectors, CastleQuaternions, CastleScene, CastleTransform, X3DNodes,
   X3DFields, CastleBoxes, CastleImages, CastleRenderOptions, TripoRig,
@@ -317,6 +317,11 @@ type
   strict private
     FGaitPhase: Single;
     FGpuLocomotionUpdate:Boolean;
+    FGaitTask:TRiderFrameTask;
+    FGaitJobJoints:TPreparedGaitJoints;
+    FGaitJobFrame:TGaitFrame;
+    FGaitJobSpeed,FGaitJobBlend,FGaitJobSlope:Single;
+    FGaitJobPrepareJoints:Boolean;
     FGaitDynamics: TGaitDynamicsState;
     FGaitFrame: TGaitFrame;
     FScene: TCastleScene;                 { owned, пока не MountInto }
@@ -531,6 +536,8 @@ type
     FDyeShAppBuf: array of TAppearanceNode;
     FDyeShBusy: Boolean;
     FSharedBindingsSealed: Boolean;
+    procedure PrepareGaitJob;
+    procedure CalculateGaitJob;
     procedure GrabDyeAppearance(Node: TX3DNode);
     function  DyeLabelOfShape(Sh: TShapeNode): string;
     function  SlotOfLiveShape(Sh: TShapeNode; out Slot: TClothSlot): Boolean;
@@ -660,6 +667,8 @@ type
     procedure RestoreFit(const State:TCharacterFitState);
     procedure PublishFit(const Fit:TCharacterFitState);
     procedure CaptureSimulation(State:TCharacterSimulationState);
+    procedure CaptureMotionState(State:TCharacterSimulationState);
+    procedure CaptureAppearanceState(State:TCharacterSimulationState);
     procedure RestoreSimulation(const State:TCharacterSimulationState);
     { A same-phase CPU pose query must publish GPU scalar history without
       snapping the limb spring or trusting baseline field-send caches. }
@@ -675,7 +684,7 @@ type
     procedure CopyLocomotionFrom(Source: TCharacterInstance);
     procedure AnimateLocomotion(Dt, Speed, Facing, GroundSlope, PhaseOverride: Single;
       DetailRequired: Boolean; var BreathPhase: Double; var BreathLoad: Single;
-      Modifier:TCharacterGaitModifier=nil; PreparedPose:TCharacterGaitModifier=nil);
+      Modifier:TCharacterGaitModifier=nil; PreparedPose:TCharacterGaitModifier=nil;PreparedJoints:TPreparedGaitJoints=nil);
     function SupportsGpuLocomotion:Boolean;
     procedure AnimateGpuLocomotion(Dt,Speed,Facing,GroundSlope,PhaseOverride:Single;
       var BreathPhase:Double;var BreathLoad:Single;out Prepared:TGaitPrepared);
@@ -733,7 +742,8 @@ type
 
     { Pose API. Delta is a rotation in the joint's OWN (rest-oriented) frame;
       a zero/identity delta leaves the joint in its bind orientation. }
-    procedure SyncProceduralPose(ShoulderRight:Single=0;ShoulderLeft:Single=0);
+    procedure BindGaitRest(Joints:TPreparedGaitJoints);
+    procedure SyncProceduralPose(ShoulderRight:Single=0;ShoulderLeft:Single=0;Prepared:TPreparedGaitJoints=nil);
     procedure ResetPose;
     { Re-send rest rotations so TSkinNode rebuilds joint matrices even when
       the values are unchanged (CGE skips Changed on assign-equal). }
@@ -872,6 +882,7 @@ type
     procedure SetRiderFillIntensity(const V: Single);
     property RiderFillIntensity: Single read GetRiderFillIntensity write SetRiderFillIntensity;
     { Punctual sunlight in world space, independent of heading and shadow mode. }
+    function WorldSunField:TSFVec3f;
     procedure SetWorldSunDirection(const RayDirection: TVector3);
     { ДИАГ: все света поддерева райдера одной строкой (имя:класс=интензивность). }
     { Smoothed building/tree coverage sampled under the front wheel. }
@@ -1615,6 +1626,18 @@ begin
   EndCharacterCpu(ccAppearanceAddon,Stamp);
   FAppearanceEffort:=Effort;FAppearancePhase:=PedalPhase;
   BeginCharacterCpu(Stamp);
+  if FHair<>nil then begin
+    if FHairStyle in [rhsLongBraid,rhsDoubleBraids,rhsDreadlocks]then begin
+      Query:=FOcclusionJointQuery;if not Assigned(Query)then Query:=@PosedJointParent;
+      if Query('Spine02',TorsoA)and Query('Waist',TorsoB)then
+        FHair.SetTorso(FScene,TorsoA,TorsoB,0.19*FBodyParameters.HeightCm/180);
+    end;
+    if FHasEvaluationParentWorld then FHair.BeginUpdate(FScene,Dt,Speed,@FEvaluationParentWorld)
+    else FHair.BeginUpdate(FScene,Dt,Speed);
+  end;
+  EndCharacterCpu(ccAppearanceHair,Stamp);
+  try
+  BeginCharacterCpu(Stamp);
   if not FGpuLocomotionUpdate and (FSelfOcclusion<>nil) and (FEnvLight<>nil) and FEnvLight.FdOn.Value and
     FScene.RenderOptions.Lighting and FScene.RenderOptions.ReceiveSceneLights then
   begin
@@ -1648,21 +1671,20 @@ begin
   if FSurfaceSkin<>nil then FSurfaceSkin.Update(Dt,FaceStrain,BreathPhase,BreathLoad,FaceDetail,Effort);
   EndCharacterCpu(ccAppearanceFace,Stamp);
   BeginCharacterCpu(Stamp);
-  if FHair<>nil then begin
-    if FHairStyle in [rhsLongBraid,rhsDoubleBraids,rhsDreadlocks]then begin
-      Query:=FOcclusionJointQuery;if not Assigned(Query)then Query:=@PosedJointParent;
-      if Query('Spine02',TorsoA)and Query('Waist',TorsoB)then
-        FHair.SetTorso(FScene,TorsoA,TorsoB,0.19*FBodyParameters.HeightCm/180);
-    end;
-    if FHasEvaluationParentWorld then FHair.Update(FScene,Dt,Speed,@FEvaluationParentWorld)
-    else FHair.Update(FScene,Dt,Speed);
-  end;
-  EndCharacterCpu(ccAppearanceHair,Stamp);
-  BeginCharacterCpu(Stamp);
   if (FHeadAppearance<>nil)and(FFace<>nil)then FHeadAppearance.UpdateFace(FFace);
   if not FGpuLocomotionUpdate and Assigned(FPrepareGpuPose)then FPrepareGpuPose(Self);
+  except
+    if FHair<>nil then FHair.FinishUpdate;
+    raise;
+  end;
+  { A shared evaluator captures the completed hair before releasing its owner.
+    Skin synchronization and the rest of this update can run concurrently. }
+  if (FHair<>nil)and not(FSharedBindingsSealed and FHasEvaluationParentWorld) then FHair.FinishUpdate;
   if (FSurfaceOverride=nil)and Assigned(RiderSurfaceFactory)then FSurfaceOverride:=RiderSurfaceFactory(Self);
-  if FSurfaceOverride<>nil then FSurfaceOverride.Update(Dt,Effort,PedalPhase,BreathPhase);
+  if FSurfaceOverride<>nil then begin
+    if FHair<>nil then FHair.FinishUpdate;
+    FSurfaceOverride.Update(Dt,Effort,PedalPhase,BreathPhase);
+  end;
   EndCharacterCpu(ccAppearancePrepare,Stamp);
 end;
 
@@ -1739,6 +1761,7 @@ end;
 destructor TCharacterInstance.Destroy;
 var i: Integer;
 begin
+  FreeAndNil(FGaitTask);FreeAndNil(FGaitJobJoints);
   FreeAndNil(FSurfaceOverride);
   FreeAndNil(FLod);
   FreeAndNil(FAppearanceAddon);
@@ -1777,6 +1800,20 @@ begin
   FGaitDynamics := Default(TGaitDynamicsState);
 end;
 
+procedure TCharacterInstance.PrepareGaitJob;
+begin
+  if FGaitJobJoints=nil then FGaitJobJoints:=TPreparedGaitJoints.Create(FRig);
+  BindGaitRest(FGaitJobJoints);
+  if FGaitTask=nil then FGaitTask:=TRiderFrameTask.Create;
+end;
+
+procedure TCharacterInstance.CalculateGaitJob;
+begin
+  PoseAvatarGait(FRig,FGaitPhase,FGaitJobSpeed,FGaitJobSpeed>2.5,
+    FGaitJobFrame,FGaitJobBlend,FGaitJobSlope);
+  if FGaitJobPrepareJoints then FGaitJobJoints.CalculateFromPose;
+end;
+
 procedure TCharacterInstance.CopyLocomotionFrom(Source: TCharacterInstance);
 begin
   if Source=nil then begin ResetLocomotion; Exit end;
@@ -1787,7 +1824,7 @@ end;
 
 procedure TCharacterInstance.AnimateLocomotion(Dt, Speed, Facing, GroundSlope,
   PhaseOverride: Single; DetailRequired: Boolean; var BreathPhase: Double; var BreathLoad: Single;
-  Modifier,PreparedPose:TCharacterGaitModifier);
+  Modifier,PreparedPose:TCharacterGaitModifier;PreparedJoints:TPreparedGaitJoints);
 var Frame: TGaitFrame; Scale, Yaw, Direction, Effort, RunBlend: Single; Offset: TVector3;
   Stamp:TCharacterCpuStamp;
 begin
@@ -1797,8 +1834,8 @@ begin
   Scale:=AvatarGaitScale(FRig);
   RunBlend:=EnsureRange((Speed/Max(Scale,0.1)-2.0)/1.1,0,1);
   RunBlend:=RunBlend*RunBlend*(3-2*RunBlend);
-  FGaitPhase:=AdvanceGaitPhase(FGaitPhase,Dt,Direction*Speed,Scale,RunBlend);
-  if PhaseOverride>=0 then FGaitPhase:=Frac(PhaseOverride);
+  if PhaseOverride>=0 then FGaitPhase:=Frac(PhaseOverride)
+  else FGaitPhase:=AdvanceGaitPhase(FGaitPhase,Dt,Direction*Speed,Scale,RunBlend);
   if FGaitPhase<0 then FGaitPhase:=FGaitPhase+1;
   Effort:=EnsureRange(0.15+Speed*0.18,0.15,1.2);
   if not DetailRequired then begin
@@ -1808,11 +1845,21 @@ begin
   end;
   BeginCharacterCpu(Stamp);
   if Assigned(PreparedPose) then PreparedPose(FRig,Frame)
-  else PoseAvatarGait(FRig,FGaitPhase,Speed,Speed>2.5,Frame,RunBlend,GroundSlope);
+  else begin
+    PrepareGaitJob;
+    FGaitJobSpeed:=Speed;FGaitJobBlend:=RunBlend;FGaitJobSlope:=GroundSlope;
+    FGaitJobPrepareJoints:=not Assigned(Modifier);
+    FGaitTask.Submit(fwGait,@CalculateGaitJob);
+    try
+      if FGaitJobPrepareJoints then AdvanceRiderBreathing(BreathLoad,BreathPhase,Dt,Effort);
+    finally FGaitTask.Finish end;
+    Frame:=FGaitJobFrame;
+    if FGaitJobPrepareJoints then PreparedJoints:=FGaitJobJoints;
+  end;
   if Assigned(Modifier)then Modifier(FRig,Frame);
   Frame.VerticalVelocity:=Frame.VerticalVelocity*Direction;
   FGaitFrame:=Frame;
-  SyncProceduralPose(Frame.ShoulderProtraction[1],Frame.ShoulderProtraction[0]);
+  SyncProceduralPose(Frame.ShoulderProtraction[1],Frame.ShoulderProtraction[0],PreparedJoints);
   EndCharacterCpu(ccGaitPose,Stamp);
   Yaw:=ArcTan2(Frame.Forward.X,Frame.Forward.Z)-Facing;
   Offset:=RotatePointAroundAxis(Vector4(0,1,0,-Yaw),
@@ -1824,7 +1871,8 @@ begin
   if (FCorrectives<>nil)and(FCorrectives.Body<>nil)then
     FCorrectives.Body.SetDynamicsFrame(FGaitDynamics.Frame,
       TMatrix4.Identity,TVector3.Zero,Default(TSeatSurface),0);
-  AdvanceRiderBreathing(BreathLoad,BreathPhase,Dt,Effort);
+  if Assigned(PreparedPose) or Assigned(Modifier) then
+    AdvanceRiderBreathing(BreathLoad,BreathPhase,Dt,Effort);
   BeginCharacterCpu(Stamp);
   UpdateAppearance(Dt,Speed,Effort,FGaitPhase,BreathPhase,BreathLoad);
   EndCharacterCpu(ccGaitAppearance,Stamp);
@@ -1848,8 +1896,8 @@ begin
   Dt:=EnsureRange(Dt,0,0.1);Direction:=1;if Speed<0 then Direction:=-1;
   Speed:=EnsureRange(Abs(Speed),0,8);Scale:=AvatarGaitScale(FRig);
   Blend:=EnsureRange((Speed/Max(Scale,0.1)-2)/1.1,0,1);Blend:=Blend*Blend*(3-2*Blend);
-  FGaitPhase:=AdvanceGaitPhase(FGaitPhase,Dt,Direction*Speed,Scale,Blend);
-  if PhaseOverride>=0 then FGaitPhase:=Frac(PhaseOverride);
+  if PhaseOverride>=0 then FGaitPhase:=Frac(PhaseOverride)
+  else FGaitPhase:=AdvanceGaitPhase(FGaitPhase,Dt,Direction*Speed,Scale,Blend);
   if FGaitPhase<0 then FGaitPhase:=FGaitPhase+1;
   PrepareAvatarGaitSetup(FRig,Speed,Speed>2.5,Prepared,Blend,GroundSlope);
   CalculateGaitBodyFrame(Prepared,FGaitPhase,Speed,Blend,GroundSlope,Frame);
@@ -2019,7 +2067,7 @@ begin
     FGroundShadeEffect.UniformMissing := umIgnore; { omitted by depth-only pass }
     FGroundShadeUniform := TSFFloat.Create(FGroundShadeEffect,True,'riderGroundShade',V);
     FGroundShadeEffect.AddCustomField(FGroundShadeUniform);
-    AttachRiderScreenSun(FGroundShadeEffect);
+    AttachRiderScreenSun(FGroundShadeEffect,FScene);
     Part := TEffectPartNode.Create; Part.FdType.Value := 'FRAGMENT';
     Part.Contents := RIDER_SCREEN_SUN_GLSL + 'uniform float riderGroundShade;' + #10 +
       'void PLUG_light_scale(inout float scale, const vec3 N, const vec3 L) {' + #10 +
@@ -6581,6 +6629,7 @@ begin
   APrep.Root := nil;
   if APrep.Rig <> nil then
   begin
+    FreeAndNil(FGaitJobJoints);
     FRig.Free;
     FRig := APrep.Rig;
     APrep.Rig := nil;
@@ -6752,10 +6801,10 @@ begin
     '  vec2 ab=vec2(-1.04,1.04)*a004+r.zw;' + #10 +
     '  vec3 spec=max(f0*ab.x+ab.y,vec3(0.0))*radiance;' + #10 +
     '  vec3 diff=diffuseColor*irradiance/3.14159265;' + #10 +
-    // Cloth must use the same fibre/base mixture for the sky and the sun.
-    // Full-strength hard-surface GGX here otherwise dominates dark fabric in
-    // shade, painting bright horizon bands across recesses and reversing the
-    // perceived relief. Material hooks run before indirect occlusion and tone.
+    // Each appearance supplies its response to the broad sky hemisphere.
+    // Textile shaders bound the fibre sheen by their illuminated dye colour;
+    // they still receive direct sunlight through the punctual light shader.
+    // Apply indirect occlusion after the material has selected its response.
     '  /* PLUG: rider_environment_surface (diff,spec,diffuseColor,N,V,irradiance) */' + #10 +
     // Appearance effects can suppress sky reflection without suppressing
     // diffuse sky light, occlusion or the rider's shadow reception.
@@ -6770,6 +6819,11 @@ begin
     FSelfOcclusion:=TRiderOcclusion.Create(Effect);
   end else Effect.SetParts([Part]);ShareRiderEffect(Effect);
   Result.FdEffects.Add(Effect);
+end;
+
+function TCharacterInstance.WorldSunField:TSFVec3f;
+begin
+  if FRiderKeyLight<>nil then Result:=FRiderKeyLight.FdDirection else Result:=nil;
 end;
 
 procedure TCharacterInstance.SetWorldSunDirection(const RayDirection: TVector3);
@@ -7864,6 +7918,7 @@ end;
 procedure TCharacterInstance.ApplyHelmetSkinMatrix(const S: TMatrix4);
 var
   SQ: TQuaternion;
+  Q: TTripoVec4;
   M, RestNow, Rel: TTripoMat4;
   c, r: Integer;
   BindT: TVector3;
@@ -7887,27 +7942,43 @@ begin
     P := Mat4MulPoint(Rel, V3(BindT.X, BindT.Y, BindT.Z));
     BindT := Vector3(P.X, P.Y, P.Z);
   end;
-  for c := 0 to 3 do for r := 0 to 3 do M[c * 4 + r] := S.Data[c, r];
   Inc(FHelmetApplies);
-  SQ := Quaternion(Vector4(Mat4ToQuat(M).X, Mat4ToQuat(M).Y, Mat4ToQuat(M).Z, Mat4ToQuat(M).W));
+  Q := Mat4ToQuat(M);
+  SQ := Quaternion(Vector4(Q.X, Q.Y, Q.Z, Q.W));
   FHelmetNode.Rotation := (SQ * HelmetBindWithPitch).ToAxisAngle;
   FHelmetNode.Translation :=
     SQ.Rotate(BindT) + Vector3(S.Data[3, 0], S.Data[3, 1], S.Data[3, 2]);
 end;
 
-procedure TCharacterInstance.SyncProceduralPose(ShoulderRight:Single;ShoulderLeft:Single);
-var J: Integer; Q: TTripoVec4;
+procedure TCharacterInstance.BindGaitRest(Joints:TPreparedGaitJoints);
+begin Joints.SetRest(FRestRot) end;
+
+procedure TCharacterInstance.SyncProceduralPose(ShoulderRight:Single;ShoulderLeft:Single;Prepared:TPreparedGaitJoints);
+var J:Integer;Q:TTripoVec4;Angles:TSingleList;
 begin
   if FRig=nil then Exit;
   FShoulderRoundDeg:=0;
   FScapulaProtraction[0]:=ShoulderRight;FScapulaProtraction[1]:=ShoulderLeft;
-  FRig.ComputePose;
-  for J:=0 to FRig.JointCount-1 do begin
-    Q:=FRig.DeltaQuat(J);SetJointDelta(J,Quaternion(Vector4(Q.X,Q.Y,Q.Z,Q.W)));
+  Angles:=nil;
+  if (Prepared=nil)or not Prepared.Matches(FRig,FRestRot) then begin
+    PrepareGaitJob;
+    FGaitTask.Submit(fwGait,@FGaitJobJoints.Calculate);
+    FGaitTask.Finish;
+    Prepared:=FGaitJobJoints;
+  end;
+  if Prepared.Prepared then begin
+    if Prepared<>FGaitJobJoints then Prepared.CopyMatricesTo(FRig);
+    for J:=0 to FRig.JointCount-1 do SetJointLocalRotation(J,Prepared.LocalRotations[J]);
+    Angles:=Prepared.Angles;
+  end else begin
+    FRig.ComputePose;
+    for J:=0 to FRig.JointCount-1 do begin
+      Q:=FRig.DeltaQuat(J);SetJointDelta(J,Quaternion(Vector4(Q.X,Q.Y,Q.Z,Q.W)));
+    end;
   end;
   { Native skinning and pose correctives must consume the same gait frame.
     Otherwise a knee retains the last cycling bend while its bones straighten. }
-  if FCorrectives<>nil then FCorrectives.UpdateCpuPose;
+  if FCorrectives<>nil then FCorrectives.UpdateCpuPose(Angles);
   ApplyHelmetFollow;
 end;
 
@@ -9740,6 +9811,12 @@ begin
 end;
 
 procedure TCharacterInstance.CaptureSimulation(State:TCharacterSimulationState);
+begin
+  CaptureMotionState(State);
+  CaptureAppearanceState(State);
+end;
+
+procedure TCharacterInstance.CaptureMotionState(State:TCharacterSimulationState);
 var I:Integer;
 begin
   if State=nil then raise EArgumentException.Create('Missing character simulation state');
@@ -9780,14 +9857,18 @@ begin
   State.DyeActive:=FDyeActive;
   State.DyeMode:=FDyeMode;
   if FRig<>nil then FRig.CaptureSimulation(State.Rig);
-  if FFabric<>nil then FFabric.CaptureSimulation(State.Fabric);
   if FSurfaceSkin<>nil then FSurfaceSkin.CaptureSimulation(State.Skin);
   if FFace<>nil then FFace.CaptureSimulation(State.Face);
   if FHair<>nil then FHair.CaptureSimulation(State.Hair);
   if FSelfOcclusion<>nil then FSelfOcclusion.CaptureSimulation(State.Occlusion);
-  if FCorrectives<>nil then FCorrectives.CaptureSimulation(State.Correctives);
   SetLength(State.FileClipBlendFrom,Length(FFileClipBlendFrom));
   for I:=0 to High(FFileClipBlendFrom)do State.FileClipBlendFrom[I]:=FFileClipBlendFrom[I];
+end;
+
+procedure TCharacterInstance.CaptureAppearanceState(State:TCharacterSimulationState);
+begin
+  if FFabric<>nil then FFabric.CaptureSimulation(State.Fabric);
+  if FCorrectives<>nil then FCorrectives.CaptureSimulation(State.Correctives);
   if FAppearanceAddon<>nil then FAppearanceAddon.CaptureSimulation(State.Addon);
 end;
 procedure TCharacterInstance.RepublishGpuAppearance(const State:TCharacterSimulationState);
@@ -9879,7 +9960,10 @@ end;
 procedure TCharacterInstance.SetEvaluationParentWorld(const Value:TMatrix4);
 begin FEvaluationParentWorld:=Value;FHasEvaluationParentWorld:=True end;
 procedure TCharacterInstance.ClearEvaluationParentWorld;
-begin FHasEvaluationParentWorld:=False end;
+begin
+  FHasEvaluationParentWorld:=False;
+  if FHair<>nil then FHair.FinishUpdate;
+end;
 function TCharacterInstance.AppearanceWorldTransform:TMatrix4;
 begin
   if FHasEvaluationParentWorld then Result:=FEvaluationParentWorld*FScene.Transform

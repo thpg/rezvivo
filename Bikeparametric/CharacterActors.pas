@@ -5,7 +5,7 @@ unit CharacterActors;
   simulation state and immutable render packets, not a scene or rig clone.
   Evaluation is serial on the scene thread. Rendering never runs evaluation. }
 interface
-uses Classes,SysUtils,CastleVectors,CharacterRender,CharacterArchetypes,RiderTripo,
+uses Classes,SysUtils,CastleVectors,RiderPosePreparation,CharacterRender,CharacterArchetypes,RiderTripo,
   CharacterStateExtension,CharacterProfileGeometry,RiderBodyParameters,CharacterGpuLocomotion,
   RiderOcclusion,CharacterGpuController,AvatarGait;
 type
@@ -74,7 +74,9 @@ type
     FBreathPhase:Double;
     FBreathLoad:Single;
     FHasWorldSun:Boolean;
-    FWorldSun:TVector3;
+    FWorldSun,FPublishedCyclingSun:TVector3;
+    FCyclingSunParent:TMatrix4;
+    FCyclingSunPublication:QWord;
     FOcclusionJointQuery:TRiderJointQuery;
     FClothingSkinQuery:TRiderSkinQuery;
     FGaitModifier:TCharacterGaitModifier;
@@ -105,8 +107,10 @@ type
     procedure CancelEvaluation;
     procedure SetBodyParameters(const Body:TRiderBodyParameters);
     procedure SetWorldSunDirection(const SunDirection:TVector3);
+    procedure RefreshCyclingSun;
+    function CyclingTransitionPose(out Pose:TRiderPose):Boolean;
     procedure AnimateLocomotion(Dt,Speed,Facing,Slope:Single;
-      Phase:Single=-1;Detail:Boolean=True;PreparedPose:TCharacterGaitModifier=nil);
+      Phase:Single=-1;Detail:Boolean=True;PreparedPose:TCharacterGaitModifier=nil;PreparedJoints:TPreparedGaitJoints=nil);
     { Unseen seated cycling advances numeric state without restoring the rig. }
     function TryAdvanceHiddenCyclingPose(Dt:Single;const Current:TRiderPose;
       out Pose:TRiderPose):Boolean;
@@ -392,22 +396,44 @@ begin
 end;
 procedure TCharacterActor.EndEvaluation;
 var D:TCharacterDefinition; Previous:TCharacterSimulationState;OldExtension:TObject;
-  Completed:Boolean;Stamp:TCharacterCpuStamp;
+  Completed,SkinReady,ApplyCyclingSun:Boolean;Stamp:TCharacterCpuStamp;
+  SunParent:TMatrix4;
 begin
   if not FEvaluating then raise EInvalidOperation.Create('Character evaluation has not started');
   D:=FDefinition.Definition;Completed:=False;
   try
     if FWriteEvaluation then begin
       CountRiderWork(rwActorPublish);
-      BeginCharacterCpu(Stamp);D.Evaluator.EnsureNativeSkinReady;EndCharacterCpu(ccEnsureSkin,Stamp);
-      if(D.Extension<>nil)and not FGpuEvaluation then begin
-        BeginCharacterCpu(Stamp);D.Extension.PrepareForPublication;EndCharacterCpu(ccFinalizePose,Stamp);
+      ApplyCyclingSun:=(Activity=caCycling) and FHasWorldSun;
+      if ApplyCyclingSun then begin
+        if HasWorldTransform then SunParent:=WorldTransform else SunParent:=Transform;
+        D.Evaluator.SetEvaluationParentWorld(SunParent);
+        D.Evaluator.SetWorldSunDirection(FWorldSun);
       end;
-      BeginCharacterCpu(Stamp);D.Evaluator.CaptureSimulation(FPendingSimulation);EndCharacterCpu(ccCaptureSimulation,Stamp);
+      if(D.Extension<>nil)and not FGpuEvaluation then begin
+        BeginCharacterCpu(Stamp);SkinReady:=D.Extension.BeginPublication;EndCharacterCpu(ccFinalizePose,Stamp);
+        try
+          if not SkinReady then begin
+            BeginCharacterCpu(Stamp);D.Evaluator.EnsureNativeSkinReady;EndCharacterCpu(ccEnsureSkin,Stamp);
+          end;
+          BeginCharacterCpu(Stamp);D.Evaluator.CaptureMotionState(FPendingSimulation);EndCharacterCpu(ccCaptureSimulation,Stamp);
+        finally
+          BeginCharacterCpu(Stamp);D.Extension.PrepareForPublication;EndCharacterCpu(ccFinalizePose,Stamp);
+        end;
+        BeginCharacterCpu(Stamp);D.Evaluator.CaptureAppearanceState(FPendingSimulation);EndCharacterCpu(ccCaptureSimulation,Stamp);
+      end else begin
+        BeginCharacterCpu(Stamp);D.Evaluator.EnsureNativeSkinReady;EndCharacterCpu(ccEnsureSkin,Stamp);
+        BeginCharacterCpu(Stamp);D.Evaluator.CaptureSimulation(FPendingSimulation);EndCharacterCpu(ccCaptureSimulation,Stamp);
+      end;
       if D.Extension<>nil then begin
         BeginCharacterCpu(Stamp);D.Extension.CaptureState(FPendingExtension);EndCharacterCpu(ccCaptureExtension,Stamp);
       end;
       BeginCharacterCpu(Stamp);Publish;EndCharacterCpu(ccPublish,Stamp);
+      if ApplyCyclingSun then begin
+        FPublishedCyclingSun:=FWorldSun;
+        FCyclingSunParent:=SunParent;
+        FCyclingSunPublication:=PublishedFrames;
+      end;
       Previous:=FSimulation;FSimulation:=FPendingSimulation;FPendingSimulation:=Previous;
       OldExtension:=FExtensionState;FExtensionState:=FPendingExtension;FPendingExtension:=OldExtension;
     end else CountRiderWork(rwActorReadClose);
@@ -422,10 +448,13 @@ begin
   if not FEvaluating then Exit;
   FDefinition.Definition.Evaluator.OcclusionJointQuery:=nil;
   FDefinition.Definition.Evaluator.ClothingSkinQuery:=nil;
-  FDefinition.Definition.Evaluator.ClearEvaluationParentWorld;
-  FDefinition.Definition.FResidentActor:=nil;
-  FDefinition.Definition.FEvaluating:=nil;FEvaluating:=False;FWriteEvaluation:=False;
-  PendingActors.Remove(Self);
+  try
+    FDefinition.Definition.Evaluator.ClearEvaluationParentWorld;
+  finally
+    FDefinition.Definition.FResidentActor:=nil;
+    FDefinition.Definition.FEvaluating:=nil;FEvaluating:=False;FWriteEvaluation:=False;
+    PendingActors.Remove(Self);
+  end;
 end;
 procedure TCharacterActor.CommitIfEvaluating;
 begin if FEvaluating then EndEvaluation end;
@@ -471,6 +500,50 @@ end;
 procedure TCharacterActor.SetWorldSunDirection(const SunDirection:TVector3);
 begin
   FWorldSun:=SunDirection;FHasWorldSun:=SunDirection.LengthSqr>1e-12;
+  if not FHasWorldSun then FCyclingSunPublication:=0;
+end;
+
+procedure TCharacterActor.RefreshCyclingSun;
+var ParentMatrix,ModelWorld,Inverse:TMatrix4;LocalRay:TVector3;D:TCharacterDefinition;
+  PriorPublication:QWord;
+begin
+  if not FHasWorldSun or (FEvaluating and FWriteEvaluation) then Exit;
+  if HasWorldTransform then ParentMatrix:=WorldTransform else ParentMatrix:=Transform;
+  { A directional light depends on the linear transform. Translation alone
+    does not invalidate the light in the current immutable packet. }
+  if (FCyclingSunPublication<>0) and (FCyclingSunPublication=PublishedFrames) and
+     TVector3.PerfectlyEquals(FWorldSun,FPublishedCyclingSun) and
+     CompareMem(@ParentMatrix.Data[0,0],@FCyclingSunParent.Data[0,0],3*SizeOf(TVector4)) then Exit;
+  D:=FDefinition.Definition;
+  if (FCyclingSunPublication<>0) and not D.Evaluator.Scene.RenderOptions.ReceiveGlobalLights then begin
+    ModelWorld:=ParentMatrix*InstanceModelTransform;
+    if not ModelWorld.TryInverse(Inverse) then Exit;
+    LocalRay:=Inverse.MultDirection(FWorldSun);
+    if LocalRay.LengthSqr<1e-12 then Exit;
+    if FEvaluating then CommitIfEvaluating;
+    PriorPublication:=PublishedFrames;
+    if PublishLightDirection(D.Evaluator.WorldSunField,LocalRay.Normalize) then begin
+      FPublishedCyclingSun:=FWorldSun;
+      FCyclingSunParent:=ParentMatrix;
+      FCyclingSunPublication:=PublishedFrames;
+      if (PublishedFrames<>PriorPublication) and (D.FResidentActor=Self) then D.FResidentActor:=nil;
+      Exit;
+    end;
+  end;
+  AcquireEvaluation;
+end;
+
+function TCharacterActor.CyclingTransitionPose(out Pose:TRiderPose):Boolean;
+var C:TCharacterInstance;
+begin
+  C:=ActiveEvaluation;
+  if C<>nil then begin
+    Result:=C.PoseAnimating;
+    if Result then Pose:=C.CurrentPose;
+  end else begin
+    Result:=FSimulation.PoseAnimating;
+    if Result then Pose:=FSimulation.Pose;
+  end;
 end;
 
 function TCharacterActor.TryAdvanceHiddenCyclingPose(Dt:Single;const Current:TRiderPose;
@@ -494,7 +567,7 @@ begin
   Result:=True;
 end;
 
-procedure TCharacterActor.AnimateLocomotion(Dt,Speed,Facing,Slope:Single;Phase:Single;Detail:Boolean;PreparedPose:TCharacterGaitModifier);
+procedure TCharacterActor.AnimateLocomotion(Dt,Speed,Facing,Slope:Single;Phase:Single;Detail:Boolean;PreparedPose:TCharacterGaitModifier;PreparedJoints:TPreparedGaitJoints);
 var C:TCharacterInstance;D:TCharacterDefinition;
   L:TInstanceParameterLayout;Reason:string;UseGpu,EligibleGpu:Boolean;
   ParentWorld:TMatrix4;
@@ -512,8 +585,8 @@ begin
     Speed:=EnsureRange(Abs(Speed),0,8);
     RunBlend:=EnsureRange((Speed/Max(FProfile.GaitScale,0.1)-2.0)/1.1,0,1);
     RunBlend:=RunBlend*RunBlend*(3-2*RunBlend);
-    FSimulation.GaitPhase:=AdvanceGaitPhase(FSimulation.GaitPhase,Dt,TravelDirection*Speed,FProfile.GaitScale,RunBlend);
-    if Phase>=0 then FSimulation.GaitPhase:=Frac(Phase);
+    if Phase>=0 then FSimulation.GaitPhase:=Frac(Phase)
+    else FSimulation.GaitPhase:=AdvanceGaitPhase(FSimulation.GaitPhase,Dt,TravelDirection*Speed,FProfile.GaitScale,RunBlend);
     if FSimulation.GaitPhase<0 then FSimulation.GaitPhase:=FSimulation.GaitPhase+1;
     Effort:=EnsureRange(0.15+Speed*0.18,0.15,1.2);
     AdvanceRiderBreathing(FBreathLoad,FBreathPhase,Dt,Effort);
@@ -550,7 +623,7 @@ begin
       if D.Extension<>nil then D.Extension.SetNativePose(True);
       if EligibleGpu then EligibleGpu:=C.SupportsGpuLocomotion;
       SetGpuPublication(nil,nil,EligibleGpu);
-      C.AnimateLocomotion(Dt,Speed,Facing,Slope,Phase,Detail,FBreathPhase,FBreathLoad,FGaitModifier,PreparedPose);
+      C.AnimateLocomotion(Dt,Speed,Facing,Slope,Phase,Detail,FBreathPhase,FBreathLoad,FGaitModifier,PreparedPose,PreparedJoints);
       Inc(CharacterCpuEvaluations);
       FLastGaitSpeed:=Speed;FLastGaitFacing:=Facing;FLastGaitSlope:=Slope;
       { Update lighting inside this same evaluation. Acquiring an evaluator

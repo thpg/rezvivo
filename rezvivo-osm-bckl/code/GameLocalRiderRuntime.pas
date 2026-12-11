@@ -14,6 +14,7 @@ type
     FIndex:Integer;
     FEnded:Boolean;
     FSimAccountedUntil:Double;
+    FLastRideTick:QWord;
     FLiveRecorder:TLiveRideRecorder;
     FSteering:Single;
     procedure FinishClick(Sender:TObject);
@@ -219,14 +220,19 @@ function TLocalRiderRuntime.History:TRideHistory;
 begin Result:=RideHistoryForRider(FIndex) end;
 
 procedure TLocalRiderRuntime.BeforePhysics(Ready,Manual:Boolean;Mode:TTravelMode;Animate:Boolean);
+var Power:TMeasuredPower;
 begin
   if(Agent=nil)or(Hud=nil)or FEnded then Exit;
+  Agent.State.BrakeEnergyInputValid:=False;
   if(Mode=travelBicycle)and not Manual then begin
-    Hud.UpdateBLETelemetry(Agent);
+    Power:=Hud.ReadMeasuredPower;
+    Agent.State.AppliedPowerWatts:=Power.Watts;
+    Agent.State.BrakeEnergyInputValid:=Ready and Power.Valid and not History.RestoreNeeded;
     Controller.SetDesiredPower(Agent.State.AppliedPowerWatts);
-    if Ready and Hud.ReadMeasuredPower.Valid and(Agent.State.AppliedPowerWatts>0)then
+    if Ready and Power.Valid and(Power.Watts>0)then
       Controller.SetAutoMove(True);
   end;
+  if not Agent.State.BrakeEnergyInputValid then Agent.State.BrakeEnergy.AssistWatts:=0;
   if not Ready then begin Controller.SetAutoMove(False);Agent.State.AutoMove:=False end;
   Agent.Actor.RiderOwnsLean:=(Mode=travelBicycle)and(Bike<>nil)and
     Animate and Bike.BodyDynamicsEnabled and Bike.HasTripoRider;
@@ -292,7 +298,7 @@ end;
 procedure TLocalRiderRuntime.BeginRide(const Title,Route,WorldId:String;CopyWorkout:Boolean);
 var Reference:Double;
 begin
-    FEnded:=False;FSimAccountedUntil:=0;RoomRetryAt:=0;FLiveRecorder.Reset;Devices.ResetSession;
+  FEnded:=False;FSimAccountedUntil:=0;FLastRideTick:=0;RoomRetryAt:=0;FLiveRecorder.Reset;Devices.ResetSession;
   if CopyWorkout and(FIndex<>0)then begin
     Workout.Stop;
     if WorkoutPlayer.Plan<>nil then begin
@@ -307,32 +313,52 @@ begin
     end;
   end;
   History.BeginRide(Title,Route,WorldId);
-  if Agent<>nil then History.RebaseDistance(Agent.State.CumulativeDistance);
+  if Agent<>nil then begin
+    Agent.State.BrakeEnergy.Joules:=0;Agent.State.BrakeEnergy.AssistWatts:=0;
+    Agent.State.BrakeEnergy.WasLimited:=False;
+    History.RebaseDistance(Agent.State.CumulativeDistance);
+  end;
   if Workout.Plan<>nil then History.SetWorkout(Workout.Plan.Name,Workout.Plan.Url);
 end;
 
 procedure TLocalRiderRuntime.FinishFrame(Seconds,WallSeconds:Single;
   Ready,Manual,ShowWorkout:Boolean;Mode:TTravelMode;UpdateLabels:Boolean);
 var Accounting:TActivityAccounting;Paused:Boolean;Cur,Total:Integer;D:TTrainerDataRecord;
-  MetricsSeconds,Distance:Double;Journal:TSensorLog;
+  MetricsSeconds,Distance:Double;Journal:TSensorLog;Tick:QWord;Simulation:Boolean;
 begin
   if(Agent=nil)or(Hud=nil)or FEnded then Exit;
-  MetricsSeconds:=Seconds;
-  if Devices.IsSimulationActive then begin
+  if Metrics<>nil then Metrics.SetBrakeEnergy(Agent.State.BrakeEnergy.Joules,
+    Agent.State.BrakeEnergy.AssistWatts,Mode=travelBicycle);
+  MetricsSeconds:=Seconds;Tick:=GetTickCount64;Simulation:=Devices.IsSimulationActive;
+  if Simulation then begin
     MetricsSeconds:=Min(Seconds,Max(0,Devices.SimPositionSec-FSimAccountedUntil));
     FSimAccountedUntil:=Max(FSimAccountedUntil,Devices.SimPositionSec);
   end;
+  if Ready and (Mode=travelBicycle) and not History.RestoreNeeded and
+    not (Workout.State in [wsReady,wsPaused]) and
+    (Agent.State.AutoMove or (Workout.State=wsRunning)) then begin
+    if Simulation and not Manual then begin
+      FLastRideTick:=0;
+      History.AdvanceRideTime(MetricsSeconds);
+    end else begin
+      { CGE caps the physics step on slow frames. The live stopwatch measures
+        real time, including coasting and keyboard riding. }
+      if (FLastRideTick<>0) and (WallSeconds>0) then
+        History.AdvanceRideTime((Tick-FLastRideTick)/1000.0);
+      FLastRideTick:=Tick;
+    end;
+  end else FLastRideTick:=0;
   Journal:=SensorLogForRider(FIndex);
   Journal.RecordingEnabled:=(Mode=travelBicycle)and not Manual and
-    (not Devices.IsSimulationActive or(Devices.SimPositionSec>=FSimAccountedUntil));
+    (not Simulation or(Devices.SimPositionSec>=FSimAccountedUntil));
   Journal.UseActivityClock;
-  if not Devices.IsSimulationActive then begin
+  if not Simulation then begin
     Distance:=Agent.State.CumulativeDistance;
     FLiveRecorder.RecordFrame(FIndex,Devices,Hud,WorkoutHud,nil,
       Ready and (Mode=travelBicycle) and not Manual and not History.RestoreNeeded,
       ShowWorkout and (Mode=travelBicycle),False,Agent.State.CurrentSpeed,
       Agent.State.WorldPosition.Y,SlopeDegToGradePct(Agent.State.CurrentSlopeAngle),
-      Distance,GetTickCount64);
+      Distance,Tick);
     if UpdateLabels then Hud.UpdateInfoLabels(Agent,nil);
     Exit;
   end;
@@ -340,7 +366,7 @@ begin
   if(WorkoutHud<>nil)and(Mode=travelBicycle)then
     WorkoutHud.Step(MetricsSeconds,Ready and not Manual,ShowWorkout);
   Paused:=False;
-  if Devices.IsSimulationActive then Devices.SimPlayerInfo(Paused,Cur,Total);
+  Devices.SimPlayerInfo(Paused,Cur,Total);
   Accounting:=ActivityAccounting(Ready and(Mode=travelBicycle)and not Manual and
     not History.RestoreNeeded,Paused,Workout.State in[wsReady,wsRunning,wsPaused],
     Workout.State=wsRunning,Agent.State.CurrentSpeed,Hud.ReadMeasuredPower);
@@ -399,7 +425,7 @@ begin
   if Devices.HasControlDevice then
     try Devices.StopTrainer;except on E:Exception do Logger.Warning('[Trainer] '+E.Message) end;
   if Controller<>nil then begin Controller.SetDesiredPower(0);Controller.SetAutoMove(False) end;
-  if Agent<>nil then Agent.StopMoving;
+  if Agent<>nil then begin Agent.State.BrakeEnergyInputValid:=False;Agent.StopMoving end;
   { A filesystem/upload error for one participant must not leave the other
     trainers running or prevent cleanup of the shared world. Failed journals
     retain their recovery checkpoint and are not re-attributed to an account. }

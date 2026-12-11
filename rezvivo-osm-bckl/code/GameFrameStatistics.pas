@@ -8,7 +8,7 @@ const FrameSampleCapacity = 8192;
 
 type
   TFrameSummary = record
-    Count: Integer;
+    Count,Over33Ms,Over50Ms: Integer;
     Seen, Rejected: QWord;
     MeanMs, MedianMs, P95Ms, P99Ms, MaxMs, FPS, Low1FPS: Double;
   end;
@@ -60,7 +60,11 @@ begin
   Result.Count:=FCount;Result.Seen:=FSeen;Result.Rejected:=FRejected;
   if FCount=0 then Exit;
   SetLength(A,FCount);Sum:=0;
-  for I:=0 to FCount-1 do begin A[I]:=FValues[I];Sum:=Sum+A[I];end;
+  for I:=0 to FCount-1 do begin
+    A[I]:=FValues[I];Sum:=Sum+A[I];
+    if A[I]>1000/30 then Inc(Result.Over33Ms);
+    if A[I]>50 then Inc(Result.Over50Ms);
+  end;
   Sort(0,FCount-1);
   Result.MeanMs:=Sum/FCount;Result.FPS:=1000/Result.MeanMs;
   Result.MedianMs:=(A[(FCount-1) div 2]+A[FCount div 2])*0.5;

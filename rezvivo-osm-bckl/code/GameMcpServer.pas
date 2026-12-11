@@ -981,6 +981,9 @@ begin
   AResult.Add('lane_external',Ag.State.LaneOffsetExternal);
   AResult.Add('road_width',Ag.Path.RoadWidthAt(Ag.Path.Position));
   AResult.Add('steering_speed_limit',Ag.Path.SteeringSpeedLimit);
+  AResult.Add('brake_energy_j',Ag.State.BrakeEnergy.Joules);
+  AResult.Add('brake_assist_w',Ag.State.BrakeEnergy.AssistWatts);
+  AResult.Add('brake_energy_input_valid',Ag.State.BrakeEnergyInputValid);
   AResult.Add('traffic_speed_limit',Ag.State.TrafficSpeedLimit);
   AResult.Add('auto_move',Ag.State.AutoMove);
   if AParams.Get('traffic',False)then begin
@@ -2117,7 +2120,7 @@ begin
   if AParams.Find('procedural_trees')<>nil then
     ProceduralVegetationActive:=AParams.Get('procedural_trees',True);
   if AParams.Find('tree_season')<>nil then
-    ProceduralVegetationSeason:=WrapTreeSeason(AParams.Get('tree_season',0.25));
+    SetWorldSeason(AParams.Get('tree_season',0.25));
   if AParams.Find('vegetation')<>nil then ViewPlay.SetPerfWorldLayer(wrlTrees,AParams.Get('vegetation',True));
   if AParams.Find('grass')<>nil then ViewPlay.SetPerfWorldLayer(wrlGrass,AParams.Get('grass',True));
   if AParams.Find('buildings')<>nil then ViewPlay.SetPerfWorldLayer(wrlBuildings,AParams.Get('buildings',True));
@@ -2481,6 +2484,7 @@ begin
   if not Assigned(ViewPlay) or not ViewPlay.SessionAlive or
      not Assigned(ViewPlay.ScreenFX) then raise Exception.Create('Start a ride first');
   FX:=ViewPlay.ScreenFX;
+  if AParams.Find('fixed_lamp_limit')<>nil then FX.ProbeLampLimit:=EnsureRange(AParams.Get('fixed_lamp_limit',12),0,12);
   if AParams.Find('enabled')<>nil then FX.Enabled:=AParams.Get('enabled',True);
   if AParams.Find('softening')<>nil then FX.SofteningLevel:=AParams.Get('softening',0);
   if AParams.Find('fog')<>nil then FX.FogEnabled:=AParams.Get('fog',False);
@@ -2494,6 +2498,7 @@ begin
   AResult.Add('tone',FX.ToneEnabled);AResult.Add('kuwahara',FX.KuwaharaEnabled);
   AResult.Add('posterize',FX.PosterizeEnabled);AResult.Add('hatch',FX.HatchEnabled);
   AResult.Add('active_passes',FX.ActivePassCount);
+  AResult.Add('ride_lighting',FX.RideLightingDiagnostics);
   AResult.Add('depth_near',FX.FogDepthNear);AResult.Add('depth_far',FX.FogDepthFar);
 end;
 
@@ -3283,7 +3288,7 @@ begin
     '{"type":"object","properties":{"geometry":{"type":"boolean"},"reflection_diagnostics":{"type":"boolean"}}}',
     @CmdPerfState);
   RegisterMcpCommand('fx.configure','Inspect or temporarily compare screen effects in the active ride. Does not save settings.',
-    '{"type":"object","properties":{"enabled":{"type":"boolean"},"softening":{"type":"integer","minimum":0,"maximum":2},"fog":{"type":"boolean"},"bloom":{"type":"boolean"},"tone":{"type":"boolean"},"kuwahara":{"type":"boolean"},"posterize":{"type":"boolean"},"hatch":{"type":"boolean"}}}',@CmdScreenFX);
+    '{"type":"object","properties":{"enabled":{"type":"boolean"},"fixed_lamp_limit":{"type":"integer","minimum":0,"maximum":12},"softening":{"type":"integer","minimum":0,"maximum":2},"fog":{"type":"boolean"},"bloom":{"type":"boolean"},"tone":{"type":"boolean"},"kuwahara":{"type":"boolean"},"posterize":{"type":"boolean"},"hatch":{"type":"boolean"}}}',@CmdScreenFX);
   RegisterMcpCommand('perf.render_stability',
     'Bounded consecutive viewport frames for flicker diagnostics. Readback affects timing; not an FPS benchmark.',
     '{"type":"object","properties":{"frames":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer"},"height":{"type":"integer"},"raw_path":{"type":"string"},"shadow_depth":{"type":"boolean"}}}',@CmdRenderStability);

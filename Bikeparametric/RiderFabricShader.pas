@@ -399,12 +399,10 @@ const
     '  if(rfRegion>4.5)return;' + #10 +
     '  float strength=rfFibreStrength();' + #10 +
     '  float dg=rfCharlieIntegral(max(dot(N,V),0.0),rfProfile.z);' + #10 +
-    '  vec3 fibre=rfFibreColor(diffuseColor);' + #10 +
-    // The broad fibre lobe sees the diffuse sky hemisphere, not a hard-surface
-    // reflection of its horizon. Irradiance/pi is its mean incident radiance.
-    // The base GGX and dyed fibre share energy, exactly as for direct light.
+    // A broad sky illuminates the dyed weave. Bound its grazing response
+    // relative to the lit dye so dark panels cannot acquire a silver rim.
     '  diff*=1.0-0.04*strength;' + #10 +
-    '  spec=spec*(1.0-strength)+fibre*(0.45*strength*dg)*irradiance/3.14159265;' + #10 +
+    '  spec=diff*(0.12*strength*dg);' + #10 +
     '}' + #10 +
     // Charlie NDF (Estevez/Kulla 2017), Neubelt visibility; see Filament cloth model.
     // A modest fiber lobe suits cycling synthetics, rather than velvet.
@@ -483,7 +481,13 @@ begin
     SetLength(FBreathFields,Length(FBreathFields)+1);FBreathFields[High(FBreathFields)]:=Breath;
     AddGarmentFields(Eff,True);
     V:=TEffectPartNode.Create;V.ShaderType:=stVertex;V.Contents:='#define RIDER_SURFACE_RESPIRATION'+#10+GarmentStateGLSL+GarmentShapeVS+RiderSurfaceMotionVS;
-    Eff.SetParts([V]);ShareRiderEffect(Eff);App.FdEffects.Add(Eff);
+    if Pos('zipper hardware',Nm)>0 then Eff.SetParts([V])
+    else begin
+      F:=TEffectPartNode.Create;F.ShaderType:=stFragment;
+      F.Contents:='void PLUG_rider_environment_specular(inout vec3 spec){spec=vec3(0.0);}';
+      Eff.SetParts([V,F]);
+    end;
+    ShareRiderEffect(Eff);App.FdEffects.Add(Eff);
     Exit;
   end;
   { The broad reflection remains visible after yarn detail is filtered out.

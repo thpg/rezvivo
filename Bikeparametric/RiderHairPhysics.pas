@@ -4,6 +4,7 @@ interface
 uses CastleVectors, RiderHairData;
 type
   THairPoints = array[0..HairPointCount-1]of TVector3;
+  PHairPoints = ^THairPoints;
   THairMotionState = record
     Valid:Boolean;
     Time, Remainder, PendingTime:Double;
@@ -33,6 +34,8 @@ type
     FProxy:array[0..2,0..HairGuideCount-1]of Integer;
     FTorsoA,FTorsoB:TVector3;
     FTorsoRadius:Single;
+    function RenderFraction:Single; inline;
+    function InterpolatedPoint(Index:Integer;Fraction:Single):TVector3; inline;
     procedure CollideTorso(var P:TVector3);
     procedure Step(const Dt:Single;const Gravity,Wind,Acceleration:TVector3);
   public
@@ -44,6 +47,7 @@ type
     procedure SetDetail(Level:Integer);
     procedure Advance(Dt:Single;const Frame:TMatrix4;const Gravity,Wind,Travel:TVector3;Speed:Single);
     function RenderPoint(Index:Integer):TVector3;
+    procedure RenderPoints(out Points:THairPoints);
     procedure Restore(const Value:THairMotionState);
     property State:THairMotionState read FState;
     function MaxDisplacement:Single;
@@ -270,11 +274,26 @@ begin
     FState.Remainder:=FState.Remainder-FixedStep;Inc(Steps);
   end;
 end;
-function TRiderHairPhysics.RenderPoint(Index:Integer):TVector3;
-var T:Single;
+function TRiderHairPhysics.RenderFraction:Single;
 begin
-  T:=EnsureRange(FState.Remainder/Max(FState.StepSeconds,1/120),0.0,1.0);
-  Result:=FState.Previous[Index]*(1-T)+FState.Position[Index]*T;
+  Result:=EnsureRange(FState.Remainder/Max(FState.StepSeconds,1/120),0.0,1.0);
+end;
+
+procedure TRiderHairPhysics.RenderPoints(out Points:THairPoints);
+var I:Integer;Fraction:Single;
+begin
+  Fraction:=RenderFraction;
+  for I:=Low(Points) to High(Points) do Points[I]:=InterpolatedPoint(I,Fraction);
+end;
+
+function TRiderHairPhysics.RenderPoint(Index:Integer):TVector3;
+begin
+  Result:=InterpolatedPoint(Index,RenderFraction);
+end;
+
+function TRiderHairPhysics.InterpolatedPoint(Index:Integer;Fraction:Single):TVector3;
+begin
+  Result:=FState.Previous[Index]*(1-Fraction)+FState.Position[Index]*Fraction;
   if not FPinned[Index]and(FRest[Index].Y< -0.10)then CollideTorso(Result);
 end;
 function TRiderHairPhysics.MaxDisplacement:Single;

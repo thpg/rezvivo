@@ -321,7 +321,7 @@ uses AppRuntimePaths, UiTranslations, GameFilePicker,
   Osm3dGeomMesh,          { TMesh, TMeshVertexArray — вершины тайла }
   Osm3dSceneMaterials,    { TSceneMaterialKind (smk*) — фильтр ground-мешей }
   Osm3dStreamingMap,      { методы карты сессии (BeginRouteSnap и др.) }
-  GpxFile,               { NewRouteParserForFile: .fit/.gpx по расширению }
+  GameRideStart, GpxFile, { NewRouteParserForFile: .fit/.gpx по расширению }
   VeloSiteAPI, DebugLog, GameRouteLibraryData, GameViewMenu, GameViewPlay, AppSettings, GameUserData,GameReadyRoutes;
 
 type
@@ -1873,6 +1873,7 @@ var
   Cfg: TRideEstimatorConfig;
   Est: TRideEstimate;
   Pts: TRidePointResultArray;
+  Ride: TPreparedRideRoute;
   Route: TRouteLatLonArray;
   I, N: Integer;
   Ascent, Descent, DistKm, DurSec: Double;
@@ -1920,9 +1921,8 @@ begin
       Exit;
     end;
 
-    SetLength(Route, Length(Fit.RouteLatLon));
-    for I := 0 to High(Route) do
-      Route[I] := Fit.RouteLatLon[I];
+    Ride := PrepareRideRoute(Fit);
+    Route := Ride.Route;
 
     Samples := Fit.ToRideSamples;
     N := Length(Samples);
@@ -1960,7 +1960,11 @@ begin
     LogOsm(Format('оценка параметров: %d мс (%d сэмплов, ok=%d)',
       [GetTickCount64 - TL, N, Ord(FFitEstOk)]));
     FFitEst := Est;
-    FFitPts := Copy(Pts, 0, Length(Pts));   { для эмуляции в полной статистике }
+    if Length(Pts) = N then
+    begin
+      SetLength(FFitPts, Length(Ride.Points));
+      for I := 0 to High(Ride.Points) do FFitPts[I] := Pts[Ride.Points[I].SourceIndex];
+    end;
     if FFitEstOk then
       FFitReport := FormatRideEstimate(Est)
     else
@@ -1990,19 +1994,21 @@ begin
     FAnalyzedUrl := AFitUrl;
     end;
     { Копия сэмплов — для второго прогона на DEM-высоте (придёт позже). }
-    FDemSamples := Copy(Samples, 0, Length(Samples));
+    SetLength(FDemSamples, Length(Ride.Points));
+    for I := 0 to High(Ride.Points) do FDemSamples[I] := Samples[Ride.Points[I].SourceIndex];
 
     { Копии маршрута/высот/одометрии в поля страницы — Fit сейчас
       умрёт, а сверка высот случится позже, когда прогрев доедет
       (см. FDemPending в Update). }
     FDemRoute := Copy(Route, 0, Length(Route));
-    FDemStartUTC := Fit.RouteStartUTC;   { для warm-сессии полной статистики }
-    SetLength(FDemFitAlt, Length(Fit.RouteAltM));
-    for I := 0 to High(Fit.RouteAltM) do
-      FDemFitAlt[I] := Fit.RouteAltM[I];
-    SetLength(FDemDist, Length(Samples));
-    for I := 0 to High(Samples) do
-      FDemDist[I] := Samples[I].DistanceM;
+    FDemStartUTC := Ride.StartUTC;
+    SetLength(FDemFitAlt, Length(Ride.Points));
+    SetLength(FDemDist, Length(Ride.Points));
+    for I := 0 to High(Ride.Points) do
+    begin
+      FDemFitAlt[I] := Ride.Points[I].AltM;
+      FDemDist[I] := Ride.Points[I].DistanceM;
+    end;
     DisplayRoute(Route, FLoadedUrl <> AFitUrl);
     FLoadedUrl := AFitUrl;
     CheckOffline;

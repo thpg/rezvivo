@@ -1,7 +1,7 @@
 unit GameLocalBots;
 {$mode objfpc}{$H+}
 interface
-uses Classes, SysUtils, CastleVectors, CastleTransform, CastleScene, CastleViewport,
+uses Classes, SysUtils, SceneDaylight, CastleVectors, CastleTransform, CastleScene, CastleViewport,
   BikeParametric, GamePhysicalAgent, GameAgentControllers, GamePhysicsCommon,
   GameWorld, GamePath, GameLocalBotProfile, GameBotEffort, GameBotCompanyMotion, GameBotRouteExcursion, GameBotSocial,
   GameRiderPoseControl, Osm3dRouteSnapper, fpjson, RiderTripo, GameBotShadow, GameRiderShaderWarmup;
@@ -135,6 +135,7 @@ type
     function AnimationStep(Index:Integer;Dt:Single):Single;
     procedure InvalidateShadowPose(Index:Integer);
     property RoadUsers:TCastleTransform read FRoadUsers;
+    function CollectHeadlights(out Beams:TBotHeadlights):Integer;
     procedure AppendShadowCasters(List:TCastleTransformList;UseRtx:Boolean=False);
     procedure SetRenderEnabled(Value:Boolean);
     procedure SetAnimationEnabled(Value:Boolean);
@@ -575,6 +576,25 @@ var Visual:Integer;
 begin
   Visual:=Index;if Index=LocalBotCount then Visual:=FCrossVisual;
   if(Visual>=0)and(Visual<LocalBotCount)then FShadowPoseDirty[Visual]:=True;
+end;
+
+function TLocalBots.CollectHeadlights(out Beams:TBotHeadlights):Integer;
+var I:Integer;A:TLocalBotAgent;B:TBikeInstance;P,D,U,Camera:TVector3;T:Single;
+begin
+  Result:=0;
+  if not FRenderEnabled or (FViewport.Camera=nil) then Exit;
+  Camera:=FViewport.Camera.WorldTranslation;
+  for I:=0 to FBikes.Count-1 do begin
+    A:=GetAgent(I);if (A=nil)or not A.Visible then Continue;
+    B:=TBikeInstance(FBikes[I]);
+    if (B=nil)or B.OnFoot or not B.Group.ExistsInRoot or not B.Group.Visible then Continue;
+    A.Actor.Transform.GetWorldView(P,D,U);
+    T:=EnsureRange((Sqr(110.0)-(P-Camera).LengthSqr)/(Sqr(110.0)-Sqr(75.0)),0.0,1.0);
+    if T<=0 then Continue;
+    Beams[Result]:=BicycleHeadlight(P,D,U);
+    Beams[Result].Power:=Beams[Result].Power*T*T*(3-2*T);
+    Inc(Result);if Result=Length(Beams)then Break;
+  end;
 end;
 
 procedure TLocalBots.AppendShadowCasters(List:TCastleTransformList;UseRtx:Boolean);

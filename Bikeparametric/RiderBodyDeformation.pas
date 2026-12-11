@@ -81,6 +81,7 @@ type
       FPrepareRevision:QWord;
       FGarmentSupport:TRiderGarmentSupport;
       FOnGarmentStrain:TGarmentStrainEvent;
+      FCalculatedStrain:TGarmentPanelStretch;
     procedure RefreshGarmentSupport;
     procedure SendConstants;
     procedure RefreshSurfaceGradients;
@@ -105,6 +106,8 @@ type
     property UseDynamics:Boolean read FUseDynamics write FUseDynamics;
     procedure SendActiveFrame;
     procedure AddPreparedUniforms(Effect:TEffectNode);
+    procedure CalculatePose(const Joints:TMatrix4List;JointRotations:TVector4List=nil);
+    procedure PublishPose;
     procedure PreparePose(const Joints:TMatrix4List);
     property PrepareRevision:QWord read FPrepareRevision;
     procedure AttachGarment(const OnStrain:TGarmentStrainEvent);
@@ -113,7 +116,7 @@ type
     function ShaderSource(const JointFunction:string;const Prepared:Boolean=False):string;
   end;
 implementation
-uses GltfCore, RiderCorrectiveData, RiderRuntimeAudit;
+uses GltfCore, RiderCorrectiveData, RiderRuntimeAudit, RiderShaderSharing;
 
 procedure TRiderBodyDeformation.ExportComputeProfile(out Data:TBodyComputeProfile);
 begin
@@ -587,15 +590,27 @@ begin
 end;
 
 procedure TRiderBodyDeformation.PreparePose(const Joints:TMatrix4List);
-var I:Integer;Changed:Boolean;
+begin
+  CalculatePose(Joints);
+  PublishPose;
+end;
+
+procedure TRiderBodyDeformation.CalculatePose(const Joints:TMatrix4List;JointRotations:TVector4List);
 begin
   if(FGarmentSupport<>nil)and Assigned(FOnGarmentStrain)then
-    FOnGarmentStrain(FGarmentSupport.Evaluate(Joints));
+    FCalculatedStrain:=FGarmentSupport.Evaluate(Joints,JointRotations);
   if FPreparedField=nil then Exit;
   { Pure numeric preparation, no JSON parsing, inverse bind matrices, events or
     GL calls. All immutable pivots/response data is refreshed with the bind. }
   RiderPoseBody(Joints,FMuscles,FPreparedThighs,FProfile,FFrame,FDynamicValues,
     FBellyCentre,FBellyRadii,FThighRadius,FPreparedScratch);
+end;
+
+procedure TRiderBodyDeformation.PublishPose;
+var I:Integer;Changed:Boolean;
+begin
+  if(FGarmentSupport<>nil)and Assigned(FOnGarmentStrain)then FOnGarmentStrain(FCalculatedStrain);
+  if FPreparedField=nil then Exit;
   Changed:=not FPreparedValid;
   for I:=0 to FPreparedValues.Count-1 do
     if not TVector4.Equals(FPreparedValues[I],FPreparedScratch[I])then Changed:=True;
@@ -619,7 +634,8 @@ var S:TStringList;I:Integer;A:TJSONArray;BroadCondition:string;
 begin
   S:=TStringList.Create;
   try
-    S.Add('attribute vec4 riderCentre; attribute vec4 riderTissue;attribute vec4 riderContactRest;');
+    S.Add(RiderTissueAttributeGLSL);
+    S.Add('attribute vec4 riderCentre;attribute vec4 riderContactRest;');
     if Prepared then begin
       S.Add('#define BODY_POSE_PREPARED');
       S.Add('uniform vec4 uBodyPrepared['+IntToStr(Length(FMuscles)*2+2+ArrOf(FInfo,'thighs').Count*2)+'];');
@@ -628,7 +644,8 @@ begin
     S.Add('#ifdef BODY_NORMAL_GRADIENTS');
     S.Add('attribute vec4 riderGradient0,riderGradient1,riderGradient2;');
     S.Add('#endif');
-    S.Add('uniform vec4 uBodyProfile; uniform vec2 uBodyFrame;uniform vec2 uBodyGirth;uniform vec4 uBodyDynamics['+IntToStr(8+SeatSurfaceCount)+'];');
+    S.Add(RiderBodyProfileGLSL);
+    S.Add('uniform vec2 uBodyFrame;uniform vec2 uBodyGirth;uniform vec4 uBodyDynamics['+IntToStr(8+SeatSurfaceCount)+'];');
     S.Add('uniform float uMuscleRestLength['+IntToStr(Length(FMuscles))+'];');
     S.Add('uniform vec4 uMuscleA['+IntToStr(Length(FMuscles))+'];uniform vec4 uMuscleB['+IntToStr(Length(FMuscles))+'];');
     S.Add('uniform vec4 uMuscleResponse['+IntToStr(Length(FMuscles))+'];');

@@ -25,11 +25,13 @@ type
     Valid,Manual:Boolean;
     Visibility:Single;
     Requested:TVector3;
+    RequestedGaze:TVector2;
   end;
   TFaceSimulationState = record
     View:TRiderFaceViewState;
     OverrideExpression,WasActive,Suspended,Gpu:Boolean;
     Requested,Controls,EyeControls:TVector3;
+    RequestedGaze:TVector2;
     Revision:QWord;
     Matrices:array[0..RiderFaceJointCount-1]of TMatrix4;
     MatrixCount:Integer;
@@ -50,6 +52,7 @@ type
     FHeadDelta:TMatrix4;
     FValid,FGpu,FOverride,FWasActive,FSuspended:Boolean;
     FRequested,FControls,FEyeControls:TVector3;
+    FRequestedGaze:TVector2;
     FMatrices:TMatrix4List;
     FPalette:TMFMatrix4f;
     FActive:TSFFloat;
@@ -75,7 +78,7 @@ type
     procedure DetachGpu;
     function ShaderSource:String;
     function PreparedDelta(Joint:Integer):TMatrix4;
-    procedure SetExpression(Manual:Boolean;Jaw,Smile,Strain:Single);
+    procedure SetExpression(Manual:Boolean;Jaw,Smile,Strain:Single;GazeYaw:Single=0;GazePitch:Single=0);
     function CaptureReplay:TRiderFaceReplay;
     procedure RestoreReplay(const Saved:TRiderFaceReplay);
     procedure DebugJson(Result:TJSONObject);
@@ -179,6 +182,10 @@ begin TRiderFace(Source).RestoreView(State) end;
 function TRiderFace.FilterShape(const Shape:TAbstractShapeNode;const Params:TRenderParams):Boolean;
 var V:TObject;Saved:TRiderFaceViewState;
 begin
+  if Assigned(FPreviousFilter) and not FPreviousFilter(Shape,Params) then Exit(False);
+  if not FValid or (Params.RenderingCamera.Target in [rtShadowMap,rtVarianceShadowMap]) then Exit(True);
+  if (Shape<>FHeadShape) and (Pos('Face_OralCavity',Shape.X3DName)<>1) and
+     ((FHeadShape<>nil) or (Pos('Head_Neck',Shape.X3DName)=0)) then Exit(True);
   V:=ResolveInstanceValue(Params.InstanceValues,Self);
   if V=Self then Exit(FilterShapeCore(Shape,Params));
   if not(V is TRiderFaceView)then raise EInvalidOperation.Create('Invalid character face view');
@@ -189,8 +196,7 @@ end;
 function TRiderFace.FilterShapeCore(const Shape:TAbstractShapeNode;const Params:TRenderParams):Boolean;
 var M:TMatrix4;P,F:TVector3;Clip:TVector4;
 begin
-  Result:=True;if Assigned(FPreviousFilter)then Result:=FPreviousFilter(Shape,Params);
-  if not Result or not FValid or(Params.RenderingCamera.Target in [rtShadowMap,rtVarianceShadowMap])then Exit;
+  Result:=True;
   if Pos('Face_OralCavity',Shape.X3DName)=1 then Exit(FVisibility>0);
   if FHeadShape=nil then begin
     if Pos('Head_Neck',Shape.X3DName)=0 then Exit;FHeadShape:=Shape;
@@ -335,7 +341,7 @@ begin
   Target:=Target*FVisibility;
   EyeTarget:=TVector3.Zero;
   if GeometricEyes then EyeTarget:=Vector3(RiderFaceBlink(FaceTime),
-    0.035*Sin(FaceTime*0.31)*Sin(FaceTime*0.73),0.012*Sin(FaceTime*0.43))*FVisibility;
+    FRequestedGaze.X+0.035*Sin(FaceTime*0.31)*Sin(FaceTime*0.73),FRequestedGaze.Y+0.012*Sin(FaceTime*0.43))*FVisibility;
   if not Reactivated and((Target-FControls).LengthSqr<1e-12)and((EyeTarget-FEyeControls).LengthSqr<1e-12)then begin
     { CPU body posing resets joint nodes each frame. Reapply a held facial
       expression there; the GPU palette can remain unchanged. }
@@ -344,16 +350,19 @@ begin
   end;
   FControls:=Target;FEyeControls:=EyeTarget;Evaluate;
 end;
-procedure TRiderFace.SetExpression(Manual:Boolean;Jaw,Smile,Strain:Single);
-begin FOverride:=Manual;FRequested:=Vector3(EnsureRange(Jaw,0,1),EnsureRange(Smile,0,1),EnsureRange(Strain,0,1)) end;
+procedure TRiderFace.SetExpression(Manual:Boolean;Jaw,Smile,Strain:Single;GazeYaw:Single;GazePitch:Single);
+begin
+  FOverride:=Manual;FRequested:=Vector3(EnsureRange(Jaw,0,1),EnsureRange(Smile,0,1),EnsureRange(Strain,0,1));
+  FRequestedGaze:=Vector2(EnsureRange(GazeYaw,-0.33,0.33),EnsureRange(GazePitch,-0.22,0.32));
+end;
 function TRiderFace.CaptureReplay:TRiderFaceReplay;
 begin
-  Result.Valid:=FValid;Result.Manual:=FOverride;Result.Visibility:=FVisibility;Result.Requested:=FRequested;
+  Result.Valid:=FValid;Result.Manual:=FOverride;Result.Visibility:=FVisibility;Result.Requested:=FRequested;Result.RequestedGaze:=FRequestedGaze;
 end;
 procedure TRiderFace.RestoreReplay(const Saved:TRiderFaceReplay);
 begin
   if not Saved.Valid then Exit;
-  FOverride:=Saved.Manual;FRequested:=Saved.Requested;
+  FOverride:=Saved.Manual;FRequested:=Saved.Requested;FRequestedGaze:=Saved.RequestedGaze;
   FVisibility:=Saved.Visibility;FTargetVisibility:=Saved.Visibility;FLastSeen:=GetTickCount64;
 end;
 procedure TRiderFace.DebugJson(Result:TJSONObject);
@@ -379,7 +388,7 @@ begin
   State.OverrideExpression:=FOverride;
   State.WasActive:=FWasActive;
   State.Suspended:=FSuspended;
-  State.Requested:=FRequested;
+  State.Requested:=FRequested;State.RequestedGaze:=FRequestedGaze;
   State.Controls:=FControls;
   State.EyeControls:=FEyeControls;
   State.Revision:=FRevision;
@@ -396,7 +405,7 @@ begin
   FOverride:=State.OverrideExpression;
   FWasActive:=State.WasActive;
   FSuspended:=State.Suspended;
-  FRequested:=State.Requested;
+  FRequested:=State.Requested;FRequestedGaze:=State.RequestedGaze;
   FControls:=State.Controls;
   FEyeControls:=State.EyeControls;
   FRevision:=State.Revision;

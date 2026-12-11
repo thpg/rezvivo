@@ -29,7 +29,7 @@ function BuildGroundBlendEffect(GR, GG, GB, FR, FG, FB, NearM, FarM: Single): TE
 implementation
 
 uses
-  SysUtils, X3DFields, CastleVectors, CastleRenderOptions, CastleEffectSharing;
+  SysUtils, X3DFields, CastleVectors, CastleRenderOptions, CastleEffectSharing, Osm3dSceneLighting;
 
 {$IFDEF IAM_LIVE}
 uses
@@ -68,12 +68,14 @@ begin
     'void PLUG_vertex_eye_space(const in vec4 vertex_eye, const in vec3 normal_eye)' + LineEnding +
     '{ osm3dBlendEye = vertex_eye.xyz; }' + LineEnding;
   FSrc := 'varying vec3 osm3dBlendEye;' + LineEnding +
+    'uniform vec4 rz_surface;' + LineEnding +
     'uniform vec3 osm3dBlendNearColor, osm3dBlendFarColor;' + LineEnding +
     'uniform float osm3dBlendNear, osm3dBlendFar;' + LineEnding +
     'void PLUG_fragment_modify(inout vec4 fragment_color)' + LineEnding +
     '{' + LineEnding +
     '  float t = clamp((length(osm3dBlendEye) - osm3dBlendNear) / max(0.001, osm3dBlendFar - osm3dBlendNear), 0.0, 1.0);' + LineEnding +
     '  fragment_color.rgb = mix(osm3dBlendNearColor, osm3dBlendFarColor, t);' + LineEnding +
+    '  fragment_color.rgb=mix(fragment_color.rgb,mix(vec3(.78,.82,.85),vec3(.70,.76,.82),t),rz_surface.w);' + LineEnding +
     '  fragment_color.a = 1.0;' + LineEnding +
     '}' + LineEnding;
   PV := TEffectPartNode.Create; PV.ShaderType := stVertex;   PV.Contents := VS;
@@ -83,6 +85,7 @@ begin
   Eff.AddCustomField(TSFVec3f.Create(Eff, True, 'osm3dBlendFarColor', Vector3(FR, FG, FB)));
   Eff.AddCustomField(TSFFloat.Create(Eff, True, 'osm3dBlendNear', NearM));
   Eff.AddCustomField(TSFFloat.Create(Eff, True, 'osm3dBlendFar', FarM));
+  AttachSceneLighting(Eff,False,True);
   ShareEffectProgram(Eff);
   Result := Eff;
 end;

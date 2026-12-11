@@ -61,8 +61,10 @@ procedure TEngineRigidBodyPhysics.FixedStep(const FixedDelta: Single);
 var
   Accel, TargetSpeed, MoveDist: Single;
   MoveDir: TVector3;
-  Vel: TVector3;
+  Vel,Movement,Destination: TVector3;
+  TrafficStop:Boolean;
 begin
+  if FixedDelta<=0 then Exit;
   if not Assigned(FActor) then Exit;
   if not Assigned(FActor.Transform) then Exit;
   if not Assigned(FState) then Exit;
@@ -89,8 +91,9 @@ begin
   end;
 
   { Направление — морковка на палке, как в kinematic }
-  MoveDir := FPath.GetSmartRouteDirection(FState.WorldPosition, FState.CurrentSpeed, FixedDelta);
-  SmoothRotateToDirection(MoveDir, FixedDelta);
+  MoveDir := FPath.GetSmartRouteDirection(FState.WorldPosition, FState.CurrentSpeed, FixedDelta,
+    FState.LaneOffset, False, FState.TrafficLookAhead);
+  SmoothRotateToDirection(MoveDir, FixedDelta, True);
   if Assigned(FProfiler) then FProfiler.Mark('dir');
 
   Accel := CalculateAcceleration(FixedDelta);
@@ -100,9 +103,20 @@ begin
   if FState.CurrentSpeed > MaxSpeed then
     FState.CurrentSpeed := MaxSpeed;
 
-  TargetSpeed := FState.CurrentSpeed;
-  Vel := FState.ForwardDir * TargetSpeed;
-  MoveDist := TargetSpeed * FixedDelta;
+  FState.CurrentSpeed := Min(FState.CurrentSpeed, FPath.SteeringSpeedLimit);
+  TrafficStop:=Assigned(FState.TrafficMoveConstraint) and (FState.TrafficSpeedLimit<=0);
+  if Assigned(FState.TrafficMoveConstraint) then
+    FState.CurrentSpeed:=Min(FState.CurrentSpeed,FState.TrafficSpeedLimit);
+  Movement:=FState.ForwardDir*(FState.CurrentSpeed*FixedDelta);
+  if Assigned(FState.TrafficMoveConstraint) then Movement:=FState.TrafficMoveConstraint(
+    FState.TrafficTag,FState.WorldPosition,Movement,True);
+  Destination:=FState.WorldPosition+Movement;
+  if FState.ConstrainBodyMove(FState.WorldPosition,Destination) then Movement:=Destination-FState.WorldPosition;
+  MoveDist:=Movement.Length;
+  TargetSpeed:=Min(FState.CurrentSpeed,MoveDist/FixedDelta);
+  FState.CurrentSpeed:=TargetSpeed;
+  AccountDriveWork(FixedDelta,TargetSpeed,TrafficStop);
+  Vel:=Movement/FixedDelta;
 
   if Assigned(FActor.RigidBody) then
   begin

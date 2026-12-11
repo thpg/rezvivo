@@ -128,6 +128,7 @@ type
     procedure DistributeForearmTwist(const Side: string);
     function FingerDelta(J: Integer; Grip: Single): TTripoMat4;
     procedure ApplyHandGrip(GripR, GripL: Single);
+    procedure PoseFingers(const Prefix:string;Thumb,Index,Middle,Ring,Little:Single);
     procedure ClosedHandMatrices(out Matrices: array of TTripoMat4);
     procedure BuildNameIndex;   { перестроить FNameKeys/FNameVals (из LoadFromFile) }
     procedure ResetPose;
@@ -880,6 +881,19 @@ begin
       else Delta[J] := FingerDelta(J, GripL);
     end;
   ComputePose;
+end;
+
+procedure TTripoRig.PoseFingers(const Prefix:string;Thumb,Index,Middle,Ring,Little:Single);
+const Names:array[0..4] of string=('Thumb','Index','Middle','Ring','Little');
+var Amount:array[0..4] of Single;Finger,Segment,J,Hand:Integer;
+begin
+  Hand:=JointIndexByName(Prefix+'Hand');if Hand<0 then Exit;
+  Amount[0]:=Thumb;Amount[1]:=Index;Amount[2]:=Middle;Amount[3]:=Ring;Amount[4]:=Little;
+  for Finger:=0 to 4 do for Segment:=1 to 3 do begin
+    J:=JointIndexByName(Prefix+Names[Finger]+Chr(Ord('0')+Segment));
+    if J>=0 then Delta[J]:=FingerDelta(J,Amount[Finger]);
+  end;
+  ComputePoseFrom(Hand);
 end;
 
 procedure TTripoRig.ClosedHandMatrices(out Matrices: array of TTripoMat4);

@@ -422,7 +422,7 @@ begin
           usUploading:SyncText:=UiText('Syncing…');usDone:SyncText:=UiText('Synced');
           usFailedQuota,usFailedClient,usFailedServer:SyncText:=UiText('Sync needs attention');
         end;
-      if not FileExists(Journal)and FileExists(ChangeFileExt(Journal,'.fit'))then SyncText:=UiText('Synced');
+      if RideUploadConfirmed(Journal)then SyncText:=UiText('Synced');
       Text(SyncText,16);
     end;
     if RideHistoryForRider(FProfileIndex).CanResume(O)then begin

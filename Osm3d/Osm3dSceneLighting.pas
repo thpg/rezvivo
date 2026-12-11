@@ -10,12 +10,15 @@ type
     RoadDetail, WaterSpread, WaterReflection:Single;
   end;
 const
+  SNOW_SURFACE_GLSL = {$I shaders/snow_surface.glsl.inc};
   SCENE_LIGHTING_GLSL = {$I shaders/scene_lighting.glsl.inc};
+procedure SetWorldSeason(Phase: Single);
+function WorldSnowCover: Single;
 function SceneLighting: TSceneLighting;
 procedure SetSceneLighting(const Value: TSceneLighting);
 procedure AttachSceneLighting(Effect: TEffectNode; Lighting:Boolean=True; Surface:Boolean=False);
 implementation
-uses Math;
+uses Math, Osm3dStudioSettings, TreeSeason;
 type
   TBinding = class
     Owner:TEffectNode;
@@ -23,7 +26,7 @@ type
     procedure Gone(const Node: TX3DNode);
     procedure Update;
   end;
-var Bindings: TList; Guard: TRTLCriticalSection; Current: TSceneLighting;
+var Bindings: TList; Guard: TRTLCriticalSection; Current: TSceneLighting; Snow: Single;
 procedure TBinding.Gone(const Node: TX3DNode);
 begin
   EnterCriticalSection(Guard);
@@ -32,9 +35,26 @@ begin
 end;
 procedure TBinding.Update;
 begin
-  if Params<>nil then Params.Send(Vector4(Ord(Current.Enabled), Current.Tone, Current.Exposure, 0));
+  if Params<>nil then Params.Send(Vector4(Ord(Current.Enabled), Current.Tone, Current.Exposure, Snow));
   if Light<>nil then Light.Send(Vector4(Current.Sun, Current.Sky, Current.Ground, 0));
-  if Surface<>nil then Surface.Send(Vector4(Current.RoadDetail,Current.WaterSpread,Current.WaterReflection,0));
+  if Surface<>nil then Surface.Send(Vector4(Current.RoadDetail,Current.WaterSpread,Current.WaterReflection,Snow));
+end;
+function WorldSnowCover: Single;
+begin
+  Result:=Snow;
+end;
+procedure SetWorldSeason(Phase: Single);
+var I: Integer; NewSnow: Single;
+begin
+  Phase:=WrapTreeSeason(Phase);
+  NewSnow:=WinterSnowCover(Phase);
+  EnterCriticalSection(Guard);
+  try
+    ProceduralVegetationSeason:=Phase;
+    if Snow=NewSnow then Exit;
+    Snow:=NewSnow;
+    for I:=0 to Bindings.Count-1 do TBinding(Bindings[I]).Update;
+  finally LeaveCriticalSection(Guard); end;
 end;
 function SceneLighting: TSceneLighting;
 begin
@@ -68,14 +88,14 @@ begin
     B.Owner:=Effect;
     if Lighting then begin
     B.Params := TSFVec4f.Create(Effect, True, 'rz_scene',
-      Vector4(Ord(Current.Enabled), Current.Tone, Current.Exposure, 0));
+      Vector4(Ord(Current.Enabled), Current.Tone, Current.Exposure, Snow));
     B.Light := TSFVec4f.Create(Effect, True, 'rz_light',
       Vector4(Current.Sun, Current.Sky, Current.Ground, 0));
     Effect.AddCustomField(B.Params); Effect.AddCustomField(B.Light);
     end;
     if Surface then begin
       B.Surface:=TSFVec4f.Create(Effect,True,'rz_surface',
-        Vector4(Current.RoadDetail,Current.WaterSpread,Current.WaterReflection,0));
+        Vector4(Current.RoadDetail,Current.WaterSpread,Current.WaterReflection,Snow));
       Effect.AddCustomField(B.Surface);
     end;
     Effect.AddDestructionNotification(@B.Gone); Bindings.Add(B);

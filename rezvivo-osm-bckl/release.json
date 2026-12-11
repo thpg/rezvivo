@@ -1,8 +1,8 @@
 {
-  "version": "0.6.0-alpha.1",
-  "build": 27,
-  "file_version": "0.6.0.27",
+  "version": "0.7.0-alpha.1",
+  "build": 28,
+  "file_version": "0.7.0.28",
   "channel": "alpha",
   "neural_riders": false,
-  "notes": "Rides with crowds and traffic render more smoothly. Spectators cheer with more varied gestures, and some dance beside the road. Graphics controls have illustrated buttons and fewer quality levels. When the main map services are unavailable, the game tries a backup tile service."
+  "notes": "Choose the time of day, ride on wintry roads and see different asphalt repairs and gravel shoulders. Riders anticipate traffic, a ride timer tracks elapsed time, and CSV and FIT recordings can keep readings from two power meters."
 }

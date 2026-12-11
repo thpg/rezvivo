@@ -1,7 +1,7 @@
 unit GameVehicleTraffic;
 {$mode objfpc}{$H+}{$Q-}{$R-}
 interface
-uses Classes,CastleVectors,CastleScene,CastleTransform,CastleViewport,X3DNodes,X3DFields,
+uses SceneDaylight,Classes,CastleVectors,CastleScene,CastleTransform,CastleViewport,X3DNodes,X3DFields,
   GamePhysicsCommon,GameMotorRoads,Osm3dTravelRoads,Osm3dVehicleData,Osm3dVehicleRender,
   GameVehicleVisual,GameVehicleAudioState,GameRiderShaderWarmup,GameVehiclePlanner,fpjson;
 const
@@ -21,7 +21,10 @@ type
     PathRevision:QWord;
     Path:TMotorPath;
     Distance,Speed,Width,StopWait,Offset,TargetOffset:Single;
+    CyclePass:TMotorCyclePass;
     NextPlan,NextExtend:Double;
+    TerminalWait:Single;
+    ExtensionFailed:Boolean;
     Direction:TVector3;
     Gate,PassedStop:Integer;
     Flow,SpawnFocus:Integer; { 0 following, 1 oncoming, 2 crossing/local }
@@ -33,8 +36,12 @@ type
     Paint:TSFVec4f;
     Visual:TVehicleVisual;
     VisualModel:Integer;
+    Dimensions:TVector3;
+    CullRadiusSquared:Single;
     FrameTravel,FrameYaw:Single;
   end;
+  TBeamCars=array[1..3] of TMovingVehicle;
+  TBeamDistances=array[1..3] of Single;
   TVehicleTraffic=class
   private
     FOwner:TComponent;
@@ -56,17 +63,24 @@ type
     FRoadQuery:TVehicleRoadQuery;
     FParkedQuery:TVehicleParkedQuery;
     FGroundQuery:TGroundQueryFunc;
+    FVisibleBeams:TRideBeams;
+    FBeamCars:TBeamCars;
+    FBeamIds:array[1..3] of QWord;
+    FBeamTick:QWord;
     FClock,FRefresh,FNextSpawn,FContactsRefresh:Double;
     FSeed,FSpawned,FRemoved,FSpawnAttempt:LongWord;
     FSpawnFocus:Integer;
     FRecentModels:array[0..5]of LongWord;
     FRecentCount:Integer;
-    FEnabled:Boolean;
+    FEnabled,FInitialPlacement:Boolean;
+    FStartDeadline:QWord;
     FWarmup:TRiderShaderWarmup;
     FWarmActor:TCastleTransform;
     FWarmScene:TCastleScene;
     FWarmModel:Integer;
     FWarmInvalidated:Boolean;
+    procedure UpdateHeadlights(const Cars:TBeamCars;const Distances:TBeamDistances;Enabled:Boolean);
+    procedure FinishInitialPlacement;
     function GetResourcesReady:Boolean;
     procedure WarmupContextClose(Sender:TObject);
     procedure RefreshRoads;
@@ -89,6 +103,7 @@ type
     constructor Create(Owner:TComponent;Viewport:TCastleViewport;Lanes:TLaneManager);
     destructor Destroy;override;
     procedure Reset;
+    function PrepareRideStart(const Position,Direction:TVector3):Boolean;
     procedure BeforePhysics(Dt:Single;const Foci:TVehicleFoci;Enabled:Boolean;
       const Directions:TVehicleFoci=nil);
     procedure UpdatePhysics(Dt:Single);
@@ -98,6 +113,7 @@ type
     function IsPreparedScene(Scene:TCastleScene):Boolean;
     function Diagnostics:TJSONObject;
     procedure RefreshRenderQuality;
+    property VisibleBeams:TRideBeams read FVisibleBeams;
     function ProbeSpawn:Boolean;
     procedure PrepareNext;
     procedure InvalidateResources;
@@ -200,10 +216,10 @@ begin
     FWarmScene.RenderOptions.ShareSourceGeometry:=True;
     FreezeDiagSetLocation('Vehicle warmup: template '+IntToStr(FWarmModel));
     Root:=TX3DRootNode.Create;Root.AddChildren(CreateVehicleToneEffect(0));
-    { Moving and parked materials share the GLSL source; vehicle_live is
-      numerical. This representative also opts in to the parked batch variant.
-      The two ordinary passes of Step still prepare the live car path. }
+    { Prepare the parked instancing path and the moving optical surfaces
+      before the ride seals its shader library. }
     Root.AddChildren(FCatalogue.Template(FWarmModel,0,False));
+    Root.AddChildren(FCatalogue.Template(FWarmModel,0,True));
     FreezeDiagSetLocation('Vehicle warmup: scene load '+IntToStr(FWarmModel));
     FWarmScene.Load(Root,True);FWarmScene.Collides:=False;FWarmScene.Pickable:=False;
     FWarmActor.Add(FWarmScene);
@@ -355,6 +371,7 @@ procedure TVehicleTraffic.ExtendPath(Car:TMovingVehicle);
 var Job:TMotorPlanJob;I:Integer;Base:Single;
 begin
   if(Length(FRoads)=0)or(FClock<Car.NextExtend)or FPlanner.Busy then Exit;
+  if Car.Path[High(Car.Path)].ResumeA=0 then Exit;
   Base:=Car.Path[High(Car.Path)].Distance;
   if Base-Car.Distance>Max(120,Car.Speed*10+30)then Exit;
   Job:=TMotorPlanJob.Create;Job.Kind:=mpExtend;
@@ -371,7 +388,9 @@ end;
 procedure TVehicleTraffic.AcceptExtension(Car:TMovingVehicle;const Extra:TMotorPath);
 var Joined:TMotorPath;I,Cut,Keep:Integer;Base:Single;
 begin
-  if(Length(Extra)<2)or(Extra[High(Extra)].Distance<0.5)then Exit;
+  Car.ExtensionFailed:=(Length(Extra)<2)or(Extra[High(Extra)].Distance<0.5);
+  if Car.ExtensionFailed then Exit;
+  Car.TerminalWait:=0;
   Base:=Car.Path[High(Car.Path)].Distance;
   { Keep absolute travelled distance, current segment and any held junction.
     Drop consumed points so hours of circulation cannot grow the path buffer. }
@@ -393,9 +412,9 @@ procedure TVehicleTraffic.UpdateGate(Car:TMovingVehicle);
 var D:Single;Red:Boolean;G:TMotorPathPoint;
 begin
   while(Car.Gate<Length(Car.Path))and((Car.Path[Car.Gate].Junction=0)or
-    (Car.Path[Car.Gate].Distance<Car.Distance-Max(18,VehicleDimensions(Car.Placement.ModelId).Z+10)))do Inc(Car.Gate);
+    (Car.Path[Car.Gate].Distance<Car.Distance-Max(18,Car.Dimensions.Z+10)))do Inc(Car.Gate);
   if Car.Gate>=Length(Car.Path)then begin FLanes.SetJunction(Car.Handle,0,0,False);Exit end;
-  G:=Car.Path[Car.Gate];D:=G.Distance-Car.Distance-VehicleDimensions(Car.Placement.ModelId).Z*0.5-0.5;
+  G:=Car.Path[Car.Gate];D:=G.Distance-Car.Distance-Car.Dimensions.Z*0.5-0.5;
   if D>45 then begin FLanes.SetJunction(Car.Handle,0,0,False);Exit end;
   Red:=False;
   if G.Signal and(D>=-0.25)then begin
@@ -409,16 +428,17 @@ procedure TVehicleTraffic.PublishIntent(Car:TMovingVehicle);
 var Intent:TTrafficIntent;I,K,Vertex:Integer;S,V,W,D,BaseY,Offset,Lo,Hi,Span,NextS,EndS,StepS:Single;
   P,Dir,BeforeDir,AfterDir:TVector3;G:TMotorPathPoint;
 begin
-  Intent:=Default(TTrafficIntent);Intent.Ready:=True;
+  Intent:=Default(TTrafficIntent);
   Intent.PlannedOffset:=Car.TargetOffset;
   SampleMotorPath(Car.Path,Car.Distance,P,Dir,V,W);BaseY:=Car.Placement.Position.Y-P.Y;
-  Intent.DesiredSpeed:=V;Span:=Max(75,Max(Car.Speed,V)*10+15);
+  Intent.Ready:=Car.TerminalWait=0;
+  Intent.DesiredSpeed:=Min(V,Car.CyclePass.SpeedLimit);Span:=Max(75,Max(Car.Speed,V)*10+15);
   if Car.Gate<Length(Car.Path)then begin
-    G:=Car.Path[Car.Gate];D:=G.Distance-Car.Distance-VehicleDimensions(Car.Placement.ModelId).Z*0.5-0.5;
+    G:=Car.Path[Car.Gate];D:=G.Distance-Car.Distance-Car.Dimensions.Z*0.5-0.5;
     Intent.ApproachDirection:=G.Approach;Intent.Priority:=G.Priority;
     Intent.SignalControlled:=G.Signal;
     if(D>=-0.25)and(D<45)then
-      Intent.Ready:=not(G.Signal and not TrafficSignalAllows(G.Approach))and
+      Intent.Ready:=Intent.Ready and not(G.Signal and not TrafficSignalAllows(G.Approach))and
         not(G.Stop and(Car.PassedStop<>Car.Gate));
   end;
   S:=Max(0,Car.Distance-15);EndS:=Min(Car.Distance+Span,Car.Path[High(Car.Path)].Distance);
@@ -427,6 +447,8 @@ begin
     if I>0 then begin
       NextS:=Min(EndS,S+StepS);
       if(S<Car.Distance)and(NextS>Car.Distance)then NextS:=Car.Distance;
+      if(Car.CyclePass.Phase=cpPassing)and(S<Car.CyclePass.ReturnAt)then
+        NextS:=Min(NextS,Car.CyclePass.ReturnAt);
       while(Vertex<High(Car.Path))and(Car.Path[Vertex].Distance<=S+0.01)do Inc(Vertex);
       K:=Vertex;
       while(K<High(Car.Path))and(Car.Path[K].Distance<NextS-0.01)do begin
@@ -443,8 +465,11 @@ begin
     end;
     if(Intent.Count>0)and(S-Car.Distance<=Intent.Points[Intent.Count-1].Distance+0.01)then Continue;
     SampleMotorGeometry(Car.Path,S,P,Dir,Intent.Points[Intent.Count].RoadCenter,
-      Intent.Points[Intent.Count].RoadHalfWidth,Lo,Hi);
-    Offset:=MotorOffsetAfterTravel(Car.Offset,EnsureRange(Car.TargetOffset,Lo,Hi),S-Car.Distance,Car.Speed);
+      Intent.Points[Intent.Count].RoadHalfWidth,Lo,Hi,Car.CyclePass.Borrowing);
+    if(Car.CyclePass.Phase=cpPassing)and(S>Car.CyclePass.ReturnAt)then begin
+      Offset:=MotorOffsetAfterTravel(Car.Offset,Car.TargetOffset,Car.CyclePass.ReturnAt-Car.Distance,Car.Speed);
+      Offset:=MotorOffsetAfterTravel(Offset,EnsureRange(0.0,Lo,Hi),S-Car.CyclePass.ReturnAt,Car.Speed);
+    end else Offset:=MotorOffsetAfterTravel(Car.Offset,EnsureRange(Car.TargetOffset,Lo,Hi),S-Car.Distance,Car.Speed);
     Intent.Points[Intent.Count].Position:=P+TrafficRight(Dir)*Offset+Vector3(0,BaseY,0);
     Intent.Points[Intent.Count].RoadCenter.Y:=Intent.Points[Intent.Count].RoadCenter.Y+BaseY;
     Intent.Points[Intent.Count].Distance:=S-Car.Distance;Inc(Intent.Count);
@@ -462,12 +487,58 @@ begin
   FRoads:=nil;
   FLanes.SetTrafficRoads(nil);
   FClock:=0;FRefresh:=0;FNextSpawn:=0;FContactsRefresh:=0;FSeed:=$71AC92;FSpawnFocus:=0;FSpawnAttempt:=0;
-  FRecentCount:=0;
+  FRecentCount:=0;FInitialPlacement:=False;FStartDeadline:=0;
+  FBeamTick:=0;FBeamCars:=Default(TBeamCars);FVisibleBeams:=Default(TRideBeams);
+end;
+
+procedure TVehicleTraffic.UpdateHeadlights(const Cars:TBeamCars;const Distances:TBeamDistances;Enabled:Boolean);
+var Targets:array[1..3] of Single;Matched:array[1..3] of Boolean;
+  I,J:Integer;Car:TMovingVehicle;Tick:QWord;Dt,T:Single;
+  function Target(Index:Integer):Single;
+  var Gain:Single;
+  begin
+    Gain:=EnsureRange((Sqr(130.0)-Distances[Index])/(Sqr(130.0)-Sqr(80.0)),0.0,1.0);
+    Result:=VehicleHeadlightPower*Gain*Gain*(3-2*Gain);
+  end;
+begin
+  if not Enabled then begin
+    if FBeamTick<>0 then begin
+      FBeamTick:=0;FBeamCars:=Default(TBeamCars);FVisibleBeams:=Default(TRideBeams);
+    end;
+    Exit;
+  end;
+  Tick:=GetTickCount64;Dt:=0;
+  if FBeamTick<>0 then Dt:=Min(0.12,(Tick-FBeamTick)*0.001);
+  FBeamTick:=Tick;
+  FillChar(Targets,SizeOf(Targets),0);FillChar(Matched,SizeOf(Matched),0);
+  { Keep the same source while two cars exchange distance rank. A recycled
+    traffic slot represents a new car and must enter with its own fade. }
+  for I:=1 to High(Cars) do if Cars[I]<>nil then
+    for J:=1 to High(FBeamCars) do if (FBeamCars[J]=Cars[I])and(FBeamIds[J]=Cars[I].AudioId) then begin
+      Targets[J]:=Target(I);Matched[I]:=True;Break;
+    end;
+  for I:=1 to High(Cars) do if (Cars[I]<>nil)and not Matched[I] then
+    for J:=1 to High(FBeamCars) do if FBeamCars[J]=nil then begin
+      FBeamCars[J]:=Cars[I];FBeamIds[J]:=Cars[I].AudioId;Targets[J]:=Target(I);Break;
+    end;
+  for J:=1 to High(FBeamCars) do begin
+    Car:=FBeamCars[J];if Car=nil then Continue;
+    if Car.Active and(Car.AudioId=FBeamIds[J])and(Car.Switch.WhichChoice>=0) then begin
+      FVisibleBeams[J].Origin:=Car.Placement.Position+Car.Direction*(Car.Dimensions.Z*0.48)
+        +Vector3(0,Min(1.1,Car.Dimensions.Y*0.46),0);
+      FVisibleBeams[J].Direction:=Car.Direction;
+    end;
+    T:=FVisibleBeams[J].Power;
+    if Targets[J]>T then T:=Min(Targets[J],T+1.8*Dt) else T:=Max(Targets[J],T-3.0*Dt);
+    FVisibleBeams[J].Power:=T;
+    if (T=0)and(Targets[J]=0)then FBeamCars[J]:=nil;
+  end;
 end;
 
 procedure TVehicleTraffic.RefreshRenderQuality;
-var I,Choice:Integer;Visible,AnyVisible,CameraReady:Boolean;
-  Limit,WheelPixels,Radius:Single;P,CameraPosition,CameraUp,Dim,Q:TVector3;
+var I,Choice,J,K:Integer;Visible,AnyVisible,CameraReady:Boolean;
+  BeamDistances:TBeamDistances;Selected:TBeamCars;DistanceSq:Single;NightBeams:Boolean;
+  Limit,WheelPixels,LimitSquared:Single;P,CameraPosition,CameraUp,Dim,Q:TVector3;
   Car:TMovingVehicle;ViewProjection:TMatrix4;ClipA,ClipB:TVector4;
   Projection:TProjection;ViewRect:TRectangle;Frustum:TFrustum;
   ProfileStarted,FlushStarted:TTimerResult;
@@ -478,12 +549,16 @@ begin
     already selected; reflection/shadow passes use precisely the same set.
     A car outside the frame deliberately contributes neither of those. }
   AnyVisible:=False;
+  Selected:=Default(TBeamCars);
+  NightBeams:=VehicleHeadlightPower>0.001;
+  for J:=1 to High(BeamDistances) do BeamDistances[J]:=Sqr(130.0);
   Limit:=WorldLayerRenderDistance(wrlVehicles);
   CameraReady:=(FViewport<>nil)and(FViewport.Camera<>nil);
   if CameraReady then begin
     ViewRect:=FViewport.RenderRect.Round;
     CameraReady:=(ViewRect.Width>0)and(ViewRect.Height>0);
   end;
+  LimitSquared:=Sqr(Limit+6);
   CameraPosition:=TVector3.Zero;
   if CameraReady then begin
     { Camera.Frustum/ProjectionMatrix still describe the preceding draw.
@@ -502,15 +577,17 @@ begin
     CameraUp:=FViewport.Camera.Up;
   end;
   for I:=0 to High(FCars)do if FCars[I].Active then begin
-    Car:=FCars[I];P:=Car.Placement.Position;Dim:=VehicleDimensions(Car.Placement.ModelId);
-    Visible:=FEnabled and WorldLayerVisible(wrlVehicles)and
-      ((Limit<=0)or((P-CameraPosition).LengthSqr<Sqr(Limit+6)));
+    Car:=FCars[I];P:=Car.Placement.Position;Dim:=Car.Dimensions;
+    Visible:=FEnabled and WorldLayerVisible(wrlVehicles);
+    if Visible and (Limit>0) then begin
+      DistanceSq:=(P-CameraPosition).LengthSqr;
+      Visible:=DistanceSq<LimitSquared;
+    end;
     if Visible and CameraReady then begin
       { Bounds include the complete body, wheels and suspension, rather than
         testing the centre or using the 12 m spawn exclusion sphere. }
-      Radius:=Dim.Length*0.5+0.35;
       Visible:=Frustum.SphereCollisionPossibleSimple(
-        P+Vector3(0,Dim.Y*0.5,0),Sqr(Radius));
+        P+Vector3(0,Dim.Y*0.5,0),Car.CullRadiusSquared);
     end;
     Visible:=Visible and FLanes.RecoveryModelVisible(Car.Handle);
     WheelPixels:=0;
@@ -530,10 +607,21 @@ begin
     Choice:=-1;
     if Visible then begin
       AnyVisible:=True;Choice:=0;
+      if NightBeams and CameraReady then begin
+        if Limit<=0 then DistanceSq:=(P-CameraPosition).LengthSqr;
+        for J:=1 to 3 do if DistanceSq<BeamDistances[J] then begin
+          for K:=3 downto J+1 do begin
+            BeamDistances[K]:=BeamDistances[K-1];Selected[K]:=Selected[K-1];
+          end;
+          BeamDistances[J]:=DistanceSq;Selected[J]:=Car;
+          Break;
+        end;
+      end;
       Car.Visual.PublishPlacement(P,Car.Placement.Yaw);
     end;
     if Car.Switch.WhichChoice<>Choice then Car.Switch.WhichChoice:=Choice;
   end;
+  UpdateHeadlights(Selected,BeamDistances,NightBeams and CameraReady and FEnabled and WorldLayerVisible(wrlVehicles));
   FScene.Visible:=AnyVisible;
   { Items.Update ran before physics/camera. Flush current poses once, before
     any pass reads bounds/matrices, including a paused camera-only switch. }
@@ -554,6 +642,7 @@ procedure TVehicleTraffic.BeforePhysics(Dt:Single;const Foci:TVehicleFoci;Enable
   const Directions:TVehicleFoci);
 var I,Active:Integer;Car:TMovingVehicle;Distance,Lo,Hi,V,W:Single;Retired:Boolean;P,Dir:TVector3;
 begin
+  if FInitialPlacement then FinishInitialPlacement;
   FFoci:=Foci;FFocusDirections:=Directions;FEnabled:=Enabled and(Length(FFoci)>0);FScene.Exists:=FEnabled;
   if not FEnabled then begin
     if FPlanner.Busy then begin FPlanner.Cancel;Inc(FPlannerGeneration)end;
@@ -573,6 +662,19 @@ begin
       not VisibleToCamera(Car.Placement.Position)and
       not ApproachingFocus(Car.Placement.Position,Car.Direction))then begin Remove(Car);Retired:=True;Continue end;
     ExtendPath(Car);
+    { At a genuine end of trip a stationary car has no forward intent.
+      Give an extension time to arrive. Retire unseen trips first and bound
+      the dwell even when a rider is watching the dead end. Queues upstream
+      of a signal or another vehicle never qualify as arrivals. }
+    if (Car.Path[High(Car.Path)].Distance-Car.Distance<=0.15) and
+       (Car.Speed<0.5) then
+      Car.TerminalWait:=Car.TerminalWait+Max(0,Dt)
+    else Car.TerminalWait:=0;
+    if (Car.TerminalWait>=3) and
+       ((Car.Path[High(Car.Path)].ResumeA=0) or Car.ExtensionFailed) and
+       ((Car.TerminalWait>=12) or not VisibleToCamera(Car.Placement.Position)) then begin
+      Remove(Car);Retired:=True;Continue;
+    end;
     if(Car.Distance>=Car.Path[High(Car.Path)].Distance-3.0)and
       (Car.Speed<0.5)and(Distance>TrafficSpawnNear)and not VisibleToCamera(Car.Placement.Position)then begin Remove(Car);Retired:=True;Continue end;
     Inc(Active);FLanes.SetRiderPose(Car.Handle,Car.Placement.Position,Car.Direction,Car.Width,Car.Offset,Car.Speed);
@@ -581,8 +683,11 @@ begin
       the scheduler while the vehicle was trying to take a free adjacent lane. }
     if FClock>=Car.NextPlan then begin
       SampleMotorPath(Car.Path,Car.Distance,P,Dir,V,W);
-      MotorPathBounds(Car.Path,Car.Distance,Lo,Hi);
-      Car.TargetOffset:=FLanes.MotorOffsetOnPath(Car.Handle,Lo,Hi,Car.Offset,Dir);
+      if not FLanes.PlanCyclePass(Car.Handle,Car.Path,Car.Distance,P.Y,V,
+        MotorAcceleration(Car.Dimensions.Z),Car.CyclePass,Car.TargetOffset)then begin
+        MotorPathBounds(Car.Path,Car.Distance,Lo,Hi);
+        Car.TargetOffset:=FLanes.MotorOffsetOnPath(Car.Handle,Lo,Hi,Car.Offset,Dir);
+      end;
       Car.NextPlan:=FClock+0.25;
     end;
     UpdateGate(Car);PublishIntent(Car);
@@ -605,11 +710,12 @@ begin
   for J:=1 to Steps do for I:=0 to High(FCars)do begin
     Car:=FCars[I];if not Car.Active then Continue;
     SampleMotorPath(Car.Path,Car.Distance,P,Dir,Desired,Width);
-    MotorPathBounds(Car.Path,Car.Distance,Lo,Hi);
+    MotorPathBounds(Car.Path,Car.Distance,Lo,Hi,Car.CyclePass.Borrowing);
     Target:=EnsureRange(Car.TargetOffset,Lo,Hi);
+    Desired:=Min(Desired,Car.CyclePass.SpeedLimit);
     Desired:=Min(Desired,FLanes.TrafficLimit(Car.Handle,Abs(Target-Car.Offset)>0.12));
     if Car.Gate<Length(Car.Path)then begin
-      G:=Car.Path[Car.Gate];D:=G.Distance-Car.Distance-VehicleDimensions(Car.Placement.ModelId).Z*0.5-0.5;
+      G:=Car.Path[Car.Gate];D:=G.Distance-Car.Distance-Car.Dimensions.Z*0.5-0.5;
       if(D<45)and(D>=-0.25)then begin
         Red:=False;
         if G.Signal then begin
@@ -625,7 +731,7 @@ begin
         if Red then Desired:=Min(Desired,Sqrt(4*Max(0,StopDistance)));
       end;
     end;
-    Acceleration:=2.2;if VehicleDimensions(Car.Placement.ModelId).Z>6 then Acceleration:=1.3;
+    Acceleration:=MotorAcceleration(Car.Dimensions.Z);
     if Desired>Car.Speed then Car.Speed:=Min(Desired,Car.Speed+Acceleration*StepDt)
     else Car.Speed:=Max(Desired,Car.Speed-4.5*StepDt);
     Travel:=Car.Speed*StepDt;OffsetSpeed:=Car.Speed;
@@ -636,11 +742,16 @@ begin
     { Steering a stopped car changes its wheels, not the whole body yaw.
       In particular a waiting car at a path vertex must not pivot in place
       towards the tangent of the following junction segment. }
-    if Move.Length<0.00001 then begin Car.Speed:=0;Continue end;
+    if Move.Length<0.00001 then begin
+      { The first fraction of a millimetre can round to the same world
+        coordinate. Let acceleration build until a sweep is representable. }
+      if Car.Distance>=Car.Path[High(Car.Path)].Distance then Car.Speed:=0;
+      Continue;
+    end;
     { Advance the body and rear-axle heading as one rigid motion. A blocked
       prefix changes BOTH position and yaw; no rotate-first side swing. }
     Allowed:=FLanes.ConstrainMotorMotion(Car,Car.Placement.Position,Car.Direction,
-      Move,VehicleDimensions(Car.Placement.ModelId).Z*0.31,Heading);
+      Move,Car.Dimensions.Z*0.31,Heading);
     Dir:=Heading;
     Fraction:=1;if Move.Length>0.0001 then Fraction:=EnsureRange(Allowed.Length/Move.Length,0,1);
     if Fraction<0.999 then begin
@@ -688,7 +799,7 @@ begin
     Car:=FCars[I];if not Car.Active then Continue;
     Frame[I].Id:=Car.AudioId;Frame[I].ModelId:=Car.Placement.ModelId;
     Frame[I].Seed:=Car.Placement.Seed;Frame[I].Speed:=Car.Speed;
-    Dim:=VehicleDimensions(Car.Placement.ModelId);
+    Dim:=Car.Dimensions;
     Frame[I].Position:=Car.Placement.Position+Vector3(0,Min(1.2,Dim.Y*0.4),0);
   end;
 end;
@@ -725,12 +836,13 @@ begin
     R.Add('flow_way',FCars[I].FlowWay);
     R.Add('flow_focus_x',FCars[I].FlowFocus.X);R.Add('flow_focus_z',FCars[I].FlowFocus.Z);
     R.Add('flow_dir_x',FCars[I].FlowDirection.X);R.Add('flow_dir_z',FCars[I].FlowDirection.Z);
-    R.Add('yaw',FCars[I].Placement.Yaw);R.Add('width',VehicleDimensions(FCars[I].Placement.ModelId).X);
-    R.Add('length',VehicleDimensions(FCars[I].Placement.ModelId).Z);R.Add('height',VehicleDimensions(FCars[I].Placement.ModelId).Y);
+    R.Add('yaw',FCars[I].Placement.Yaw);R.Add('width',FCars[I].Dimensions.X);
+    R.Add('length',FCars[I].Dimensions.Z);R.Add('height',FCars[I].Dimensions.Y);
     R.Add('speed',FCars[I].Speed);R.Add('distance',FCars[I].Distance);
     R.Add('path_length',FCars[I].Path[High(FCars[I].Path)].Distance);R.Add('path_points',Length(FCars[I].Path));R.Add('gate',FCars[I].Gate);
     SampleMotorPath(FCars[I].Path,FCars[I].Distance,P,D,V,W);
     R.Add('path_speed',V);R.Add('remaining_m',FCars[I].Path[High(FCars[I].Path)].Distance-FCars[I].Distance);
+    R.Add('terminal_wait_s',FCars[I].TerminalWait);
     R.Add('recovering',FLanes.IsRecovering(FCars[I].Handle));
     R.Add('offset',FCars[I].Offset);R.Add('target_offset',FCars[I].TargetOffset);
     R.Add('heading_rejected',Int64(FCars[I].HeadingRejected));R.Add('movement_rejected',Int64(FCars[I].MovementRejected));

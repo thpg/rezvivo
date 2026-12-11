@@ -88,12 +88,12 @@ begin if(Node.Translation-Value).LengthSqr>1e-12 then Node.Translation:=Value en
 procedure Rotate(Node:TTransformNode;const Value:TVector4);inline;
 begin if(Node.Rotation-Value).LengthSqr>1e-12 then Node.Rotation:=Value end;
 
-function RoadPoint(const P:TVector3;Pitch,Roll:Single):TVector3;
-var C,S:Single;Q:TVector3;
+function RoadPoint(const P:TVector3;SinPitch,CosPitch,SinRoll,CosRoll:Single):TVector3;
+var Q:TVector3;
 begin
   { Same Euler order as VehicleRotation, yaw is supplied by the parent. }
-  SinCos(Roll,S,C);Q:=Vector3(C*P.X-S*P.Y,S*P.X+C*P.Y,P.Z);
-  SinCos(Pitch,S,C);Result:=Vector3(Q.X,C*Q.Y-S*Q.Z,S*Q.Y+C*Q.Z);
+  Q:=Vector3(CosRoll*P.X-SinRoll*P.Y,SinRoll*P.X+CosRoll*P.Y,P.Z);
+  Result:=Vector3(Q.X,CosPitch*Q.Y-SinPitch*Q.Z,SinPitch*Q.Y+CosPitch*Q.Z);
 end;
 
 constructor TVehicleVisual.Create(Parent:TTransformNode;Source:TGroupNode;
@@ -282,6 +282,7 @@ procedure TVehicleVisual.SampleGround(const Position,Direction:TVector3;Query:TG
 var I,N:Integer;Right,P,Local:TVector3;Y,MeanX,MeanZ,MeanH,XX,ZZ,XZ,XH,ZH,
   X,Z,H,Det,SlopeX,SlopeZ,FrontH,RearH,Intercept:Single;
   Probe:array[0..MaxVehicleWheels-1]of TVector3;
+  SinPitch,CosPitch,SinRoll,CosRoll:Single;
 begin
   if not Assigned(Query)then Exit;
   { Local +X of the GLB, not TrafficRight (OSM's handed lane convention). }
@@ -298,10 +299,12 @@ begin
       (FrontH-RearH)*(-FDefinition.RearZ/FDefinition.Wheelbase),-0.25,0.25);
     Exit;
   end;
+  SinCos(FPitch,SinPitch,CosPitch);
+  SinCos(FRoll,SinRoll,CosRoll);
   MeanX:=0;MeanZ:=0;MeanH:=0;N:=0;
   for I:=0 to FDefinition.Count-1 do begin
     Local:=FDefinition.Wheels[I].Pivot;Local.Y:=0;
-    Local:=RoadPoint(Local,FPitch,FRoll);
+    Local:=RoadPoint(Local,SinPitch,CosPitch,SinRoll,CosRoll);
     P:=Position+Right*Local.X+Direction*Local.Z;Inc(FQueries);
     FSampleValid[I]:=Query(P.X,P.Z,Position.Y,Y)and(Abs(Y-Position.Y)<3);
     if not FSampleValid[I]then Continue;

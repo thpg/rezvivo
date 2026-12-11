@@ -26,6 +26,8 @@ type
     HasLocalTimestamp:Boolean;
     ElapsedSec:       Double;
     Power:            Word;       { Вт }
+    HasSecondaryPower:Boolean;
+    SecondaryPower:   Word;
     Cadence:          Word;       { об/мин }
     HeartRate:        Byte;       { уд/мин }
     SpeedKmh:         Single;
@@ -74,14 +76,14 @@ type
     FClockElapsed:Double;
     FHasFrameData:Boolean;
     FFrameData:TTrainerDataRecord;
+    FFrameSecondaryPower,FLastSecondaryPower:Word;
     FFrameSlope:Single;
     FSourceFlags,FLastSourceFlags:Byte;
     procedure SetRecordingEnabled(Value:Boolean);
     function GetError:String;
     function GetElapsed:Double;
     procedure OpenFile;
-    procedure WriteHeader;
-    procedure WriteData(const Data:TTrainerDataRecord;ASlope:Single;Force:Boolean);
+    procedure WriteData(const Data:TTrainerDataRecord;ASlope:Single;Force:Boolean;SecondaryPower:Word);
     procedure FlushFrame;
     class function ReadSession(const AFileName:string;TailOnly,StrictRead:Boolean):TSensorSessionRecordArray;
   public
@@ -90,13 +92,13 @@ type
 
     { Log one sensor data record. Opens file on first call.
       ASlope is game route slope in percent (not from sensor). }
-    procedure LogData(const Data: TTrainerDataRecord; ASlope: Single);
+    procedure LogData(const Data: TTrainerDataRecord; ASlope: Single; SecondaryPower:Word=$FFFF);
     { The ride owns elapsed time. Wall Timestamp and writer durability still
       use real time. LogFrame integrates precisely the same interval and power
       snapshot as activity/daily accounting, including slow/fast simulation. }
     procedure UseActivityClock;
     procedure LogFrame(const Data:TTrainerDataRecord;ASlope:Single;Seconds:Double;
-      SourceFlags:Byte=ActivitySourceUnknown);
+      SourceFlags:Byte=ActivitySourceUnknown;SecondaryPower:Word=$FFFF);
 
     { Flush buffered data to disk immediately. }
     procedure Flush;
@@ -145,10 +147,13 @@ implementation
 
 
 uses
-  GameUserData, AppRuntimePaths, SysUtils, DateUtils, Math, DebugLog;
+  GameUserData, AppRuntimePaths, SysUtils, StrUtils, StreamEx, DateUtils, Math, DebugLog;
 
 const
   CSVSep = ',';
+  JournalHeader = 'Timestamp,ElapsedSec,Power_W,AvgPower_W,Cadence_rpm,AvgCadence_rpm,'+
+    'Speed_kmh,HeartRate_bpm,Distance_m,Slope_pct,Calories,ResistanceLevel,ElapsedTime_s,'+
+    'IsMoving,TimerActive,Lap,TargetWatts,SourceFlags,SecondaryPower_W';
 
 var
   GSensorLog: TSensorLog = nil;
@@ -263,38 +268,19 @@ begin
   FFileName := Dir + PathDelim +
     'session_' + FormatDateTime('yyyy-mm-dd_hh-nn-ss', FStartTime) + '.csv';
   Base:=ChangeFileExt(FFileName,'');N:=0;
-  while FileExists(FFileName)or FileExists(ChangeFileExt(FFileName,'.fit'))do begin
+  while FileExists(FFileName)or FileExists(ChangeFileExt(FFileName,'.fit'))or
+    FileExists(FFileName+RideSyncReceiptExt) do begin
     Inc(N);FFileName:=Base+'-'+IntToStr(N)+'.csv';
   end;
 
   try
     FOpened := True;
-    WriteHeader;FLocalError:='';
+    FWriter:=TJournalWriter.Create(FFileName,JournalHeader,False,FOwnerKey);FLocalError:='';
     Logger.Info('[SensorLog] ' + 'Started: ' + FFileName);
   except
     on E: Exception do
     begin FLocalError:=E.Message;FOpened:=False;Logger.Warning('[SensorLog] Cannot open file: '+E.Message);end;
   end;
-end;
-
-procedure TSensorLog.WriteHeader;
-begin
-  if not FOpened then Exit;
-  FWriter:=TJournalWriter.Create(FFileName,
-    'Timestamp' + CSVSep +
-    'ElapsedSec' + CSVSep +
-    'Power_W' + CSVSep +
-    'AvgPower_W' + CSVSep +
-    'Cadence_rpm' + CSVSep +
-    'AvgCadence_rpm' + CSVSep +
-    'Speed_kmh' + CSVSep +
-    'HeartRate_bpm' + CSVSep +
-    'Distance_m' + CSVSep +
-    'Slope_pct' + CSVSep +
-    'Calories' + CSVSep +
-    'ResistanceLevel' + CSVSep +
-    'ElapsedTime_s' + CSVSep +
-    'IsMoving,TimerActive,Lap,TargetWatts,SourceFlags',False,FOwnerKey);
 end;
 
 function TSensorLog.GetError:String;
@@ -331,12 +317,14 @@ begin
     the full multi-hour telemetry journal. A torn last line is not durable. }
   Rows:=ReadSession(Journal,True,True);
   FResumeElapsed:=Elapsed;FActivityClock:=True;FHasFrameData:=False;
+  FFrameSecondaryPower:=$FFFF;
   FSourceFlags:=ActivitySourceUnknown;
   if Length(Rows)>0 then begin
     Last:=Rows[High(Rows)];FResumeElapsed:=Max(Elapsed,Last.ElapsedSec);
     FSourceFlags:=Last.SourceFlags;
     FFrameData:=Default(TTrainerDataRecord);
     FFrameData.InstantPower:=Last.Power;FFrameData.InstantCadence:=Last.Cadence;
+    if Last.HasSecondaryPower then FFrameSecondaryPower:=Last.SecondaryPower;
     FFrameData.HeartRate:=Last.HeartRate;FFrameData.InstantSpeed:=Last.SpeedKmh;
     FFrameData.Distance:=Last.DistanceM;FFrameSlope:=Last.SlopePct;FHasFrameData:=True;
     FLap:=Last.Lap;FTarget:=Last.TargetWatts;
@@ -345,15 +333,18 @@ begin
   FClockElapsed:=FResumeElapsed;FStartTick:=GetTickCount64;
   FHasLast:=False;FLastWriteTick:=0;
   WriterGuard:=Guard;Guard:=nil;
-  FWriter:=TJournalWriter.Create(Journal,'',True,FOwnerKey,WriterGuard);
+  FWriter:=TJournalWriter.Create(Journal,JournalHeader,True,FOwnerKey,WriterGuard);
   FOpened:=True;FLocalError:='';
   { A checkpoint may be slightly newer than the last CSV row. Stop at the
     durable endpoint before crossing that gap; never extend stale power. }
   FTimerActive:=False;FRecordingEnabled:=True;
   if FHasFrameData then begin
-    FClockElapsed:=Last.ElapsedSec;WriteData(FFrameData,FFrameSlope,True);
+    FClockElapsed:=Last.ElapsedSec;WriteData(FFrameData,FFrameSlope,True,FFrameSecondaryPower);
     FClockElapsed:=FResumeElapsed;
-    if FClockElapsed>Last.ElapsedSec then WriteData(FFrameData,FFrameSlope,True);
+    if FClockElapsed>Last.ElapsedSec then begin
+      FFrameSecondaryPower:=$FFFF;
+      WriteData(FFrameData,FFrameSlope,True,FFrameSecondaryPower);
+    end;
   end;
 end;
 
@@ -363,8 +354,8 @@ begin
   Changed:=(FTimerActive<>TimerActive)or(FLap<>Lap)or(FTarget<>TargetWatts);
   FTimerActive:=TimerActive;FLap:=Lap;FTarget:=TargetWatts;
   if Changed and FOpened and not FRecordingResumePending then begin
-    if FActivityClock and FHasFrameData then LogData(FFrameData,FFrameSlope)
-    else if FHasLast then LogData(FLastData,FLastSlope);
+    if FActivityClock and FHasFrameData then LogData(FFrameData,FFrameSlope,FFrameSecondaryPower)
+    else if FHasLast then LogData(FLastData,FLastSlope,FLastSecondaryPower);
   end;
 end;
 
@@ -383,16 +374,16 @@ begin
   if FWriter<>nil then FWriter.Snapshot(Path,Json);
 end;
 
-procedure TSensorLog.LogData(const Data: TTrainerDataRecord; ASlope: Single);
+procedure TSensorLog.LogData(const Data: TTrainerDataRecord; ASlope: Single; SecondaryPower:Word);
 begin
   if not FActivityClock then begin
     if not FOpened then OpenFile;
     FSourceFlags:=FSourceFlags or ActivitySourceUnknown;
   end;
-  WriteData(Data,ASlope,False);
+  WriteData(Data,ASlope,False,SecondaryPower);
 end;
 
-procedure TSensorLog.LogFrame(const Data:TTrainerDataRecord;ASlope:Single;Seconds:Double;SourceFlags:Byte);
+procedure TSensorLog.LogFrame(const Data:TTrainerDataRecord;ASlope:Single;Seconds:Double;SourceFlags:Byte;SecondaryPower:Word);
 var StartData:TTrainerDataRecord;WasActive:Boolean;
 begin
   UseActivityClock;
@@ -406,7 +397,7 @@ begin
         StartData:=Data;
         if FHasFrameData then StartData.Distance:=FFrameData.Distance;
         WasActive:=FTimerActive;FTimerActive:=False;
-        WriteData(StartData,ASlope,True);
+        WriteData(StartData,ASlope,True,SecondaryPower);
         FTimerActive:=WasActive;
         FFrameData:=StartData;FFrameSlope:=ASlope;FHasFrameData:=True;
         FRecordingResumePending:=False;
@@ -418,29 +409,29 @@ begin
         agrees with activity/daily even on power loss and pause boundaries. }
       StartData:=Data;
       if FHasFrameData then StartData.Distance:=FFrameData.Distance else StartData.Distance:=0;
-      WriteData(StartData,ASlope,False);
+      WriteData(StartData,ASlope,False,SecondaryPower);
       FClockElapsed:=FClockElapsed+Seconds;
-      WriteData(Data,ASlope,False);
+      WriteData(Data,ASlope,False,SecondaryPower);
     end;
   end else if FRecordingEnabled then begin
     { Replayed/zero-duration motion establishes a baseline only. In
       particular it must not become FIT distance on the next active row. }
     SetSessionState(False,FLap,FTarget);
-    WriteData(Data,ASlope,False);
+    WriteData(Data,ASlope,False,SecondaryPower);
   end;
-  FFrameData:=Data;FFrameSlope:=ASlope;FHasFrameData:=True;
+  FFrameData:=Data;FFrameSecondaryPower:=SecondaryPower;FFrameSlope:=ASlope;FHasFrameData:=True;
 end;
 
 procedure TSensorLog.FlushFrame;
 begin
   if FOpened and FActivityClock and FHasFrameData and FRecordingEnabled then
-    WriteData(FFrameData,FFrameSlope,FLastElapsed<FClockElapsed);
+    WriteData(FFrameData,FFrameSlope,FLastElapsed<FClockElapsed,FFrameSecondaryPower);
 end;
 
-procedure TSensorLog.WriteData(const Data:TTrainerDataRecord;ASlope:Single;Force:Boolean);
+procedure TSensorLog.WriteData(const Data:TTrainerDataRecord;ASlope:Single;Force:Boolean;SecondaryPower:Word);
 var
   ElapsedSec: Double;
-  Moving: string;
+  Moving,SecondaryText: string;
   IsZero: Boolean;
   NowT: TDateTime;
   Changed: Boolean;
@@ -454,7 +445,7 @@ begin
   { Don't open file until real data arrives }
   if not FOpened then
   begin
-    if IsZero then Exit;
+    if IsZero and (SecondaryPower=$FFFF) then Exit;
     OpenFile;
   end;
   if not FOpened then Exit;
@@ -479,6 +470,7 @@ begin
   begin
     Changed :=
       (Data.InstantPower    <> FLastPower)    or
+      (SecondaryPower       <> FLastSecondaryPower) or
       (Data.InstantCadence  <> FLastCadence)  or
       (Abs(Data.InstantSpeed - FLastSpeed) > 0.05) or
       (Data.HeartRate       <> FLastHR)       or
@@ -490,6 +482,7 @@ begin
   end;
 
   if Data.IsMoving then Moving := '1' else Moving := '0';
+  if SecondaryPower=$FFFF then SecondaryText:='' else SecondaryText:=IntToStr(SecondaryPower);
   FS := DefaultFormatSettings;
   FS.DecimalSeparator := '.';
   FS.ThousandSeparator := #0;
@@ -509,7 +502,8 @@ begin
       IntToStr(Data.TotalEnergy) + CSVSep +
       FormatFloat('0.0', Data.ResistanceLevel, FS) + CSVSep +
       IntToStr(Data.ElapsedTime) + CSVSep +
-      Moving+CSVSep+IntToStr(Ord(FTimerActive))+CSVSep+IntToStr(FLap)+CSVSep+IntToStr(FTarget)+CSVSep+IntToStr(FSourceFlags));
+      Moving+CSVSep+IntToStr(Ord(FTimerActive))+CSVSep+IntToStr(FLap)+CSVSep+IntToStr(FTarget)+CSVSep+
+      IntToStr(FSourceFlags)+CSVSep+SecondaryText);
     FLocalError:='';
 
     Inc(FTotalLines);
@@ -517,6 +511,7 @@ begin
 
     FHasLast       := True;
     FLastPower     := Data.InstantPower;
+    FLastSecondaryPower:=SecondaryPower;
     FLastCadence   := Data.InstantCadence;
     FLastSpeed     := Data.InstantSpeed;
     FLastHR        := Data.HeartRate;
@@ -642,13 +637,14 @@ var
   Rec: TSensorSessionRecord;
   Elapsed:Double;
   Speed, Slope: Single;
-  Power, Cadence, Distance: Integer;
+  Power, SecondaryPower, Cadence, Distance: Integer;
   HR: Integer;
   FS: TFormatSettings;
   Input:TFileStream;
   TailOffset:Int64;
   TailByte:Byte;
-  CompleteEnd:Boolean;
+  CompleteEnd,HasSecondaryColumn:Boolean;
+  HeaderReader:TStreamReader;
 
   procedure SplitCsv(const ALine: string);
   var
@@ -716,6 +712,9 @@ begin
     try
       Input:=TFileStream.Create(AFileName,fmOpenRead or fmShareDenyNone);
       try
+        HeaderReader:=TStreamReader.Create(Input,512,False);
+        try HasSecondaryColumn:=EndsStr(',SecondaryPower_W',HeaderReader.ReadLine);
+        finally HeaderReader.Free end;
         CompleteEnd:=True;
         if Input.Size>0 then begin
           Input.Position:=Input.Size-1;Input.ReadBuffer(TailByte,1);CompleteEnd:=TailByte=10;
@@ -739,7 +738,7 @@ begin
 
     if Lines.Count < 2 then Exit;     { только заголовок или пусто }
 
-    { Колонки CSV (фиксированы в WriteHeader):
+    { Колонки CSV (фиксированы в JournalHeader):
         0  Timestamp
         1  ElapsedSec
         2  Power_W
@@ -753,7 +752,8 @@ begin
         10 Calories
         11 ResistanceLevel
         12 ElapsedTime_s
-        13 IsMoving }
+        13 IsMoving, 14 TimerActive, 15 Lap, 16 TargetWatts, 17 SourceFlags,
+        18 SecondaryPower_W (пусто, если измерения нет) }
     FieldCount := 14;
 
     Capacity := Lines.Count - 1;
@@ -767,7 +767,8 @@ begin
       SplitCsv(Line);
       { Older locale-dependent writers could split decimal numbers into
         extra columns. Do not silently import these shifted records. }
-      if (Length(Parts)<>FieldCount)and(Length(Parts)<>17)and(Length(Parts)<>18)then Continue;
+      if (Length(Parts)<>FieldCount)and(Length(Parts)<>17)and(Length(Parts)<>18)and
+        not ((Length(Parts)=19)and HasSecondaryColumn) then Continue;
       Rec:=Default(TSensorSessionRecord);
 
       Elapsed  := PartFloat(1, 0);
@@ -790,6 +791,9 @@ begin
       if Power < 0 then Power := 0;
       if Power > 65535 then Power := 65535;
       Rec.Power := Power;
+      SecondaryPower:=PartInt(18,-1);
+      Rec.HasSecondaryPower:=(SecondaryPower>=0) and (SecondaryPower<$FFFF);
+      if Rec.HasSecondaryPower then Rec.SecondaryPower:=SecondaryPower;
       if Cadence < 0 then Cadence := 0;
       if Cadence > 65535 then Cadence := 65535;
       Rec.Cadence := Cadence;
@@ -800,7 +804,7 @@ begin
       if Distance < 0 then Distance := 0;
       Rec.DistanceM := Distance;
       Rec.SlopePct  := Slope;
-      Rec.HasSessionState:=Length(Parts)>=17;
+      Rec.HasSessionState:=(Length(Parts)>=17) and (Parts[14]<>'');
       Rec.SourceFlags:=EnsureRange(PartInt(17,ActivitySourceUnknown),0,255);
       Rec.TimerActive:=not Rec.HasSessionState or(PartInt(14,0)<>0);
       Rec.Lap:=PartInt(15,0);Rec.TargetWatts:=EnsureRange(PartInt(16,0),0,65535);

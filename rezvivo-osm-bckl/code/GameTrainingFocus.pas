@@ -5,7 +5,8 @@ uses Classes,CastleControls,CastleUIControls,GameTrainingWindow;
 type
   TTrainingFocusPanel=class(TCastleRectangleControl)
   private
-    FPower,FCadence,FHeart,FWork,FHint:TCastleLabel;
+    FPower,FCadence,FHeart,FWork,FHint,FTime:TCastleLabel;
+    FShownSecond:Int64;
     FOnTop:TCastleCheckbox;
     FWindow:TTrainingWindow;
     FRefresh:Single;
@@ -19,7 +20,7 @@ type
   end;
 implementation
 uses Math,SysUtils,CastleVectors,GameMenuTheme,UiTranslations,GameDeviceService,
-  GameDailyTraining,GameSensorLog,AppSettings;
+  GameDailyTraining,GameSensorLog,AppSettings,GameRideMetricsHud;
 constructor TTrainingFocusPanel.Create(AOwner:TComponent);
   function Metric(const N:String):TCastleLabel;
   begin Result:=TMenuLabel.Create(Self);Result.Name:=N;InsertFront(Result);end;
@@ -27,6 +28,7 @@ begin
   inherited;FullSize:=True;Color:=MenuBackground;
   FWindow:=TTrainingWindow.Create;
   FWindow.SetOnTop(Settings.GetTrainingFocusOnTop);
+  FTime:=Metric('FocusRideTime');FTime.Caption:='00:00';BindUiText(FTime,'Duration','Tooltip');
   FPower:=Metric('FocusPower');FPower.CustomFont:=MenuFont(True);
   FCadence:=Metric('FocusCadence');FHeart:=Metric('FocusHeart');FWork:=Metric('FocusWork');
   FHint:=Metric('FocusHint');FHint.Color:=MenuMuted;
@@ -48,6 +50,7 @@ begin
   inherited;if FOnTop=nil then Exit;S:=TrainingFocusScale(UIScale);W:=EffectiveWidth*S;
   FOnTop.FontSize:=14/S;FOnTop.Anchor(hpLeft,16/S);FOnTop.Anchor(vpTop,-54/S);
   FOnTop.CheckboxSize:=18/S;FOnTop.CaptionMargin:=8/S;
+  FTime.FontSize:=16/S;FTime.Anchor(hpRight,-20/S);FTime.Anchor(vpTop,-54/S);
   FPower.FontSize:=48/S;FPower.Anchor(hpMiddle);FPower.Anchor(vpTop,-84/S);
   FCadence.FontSize:=22/S;FCadence.Anchor(hpLeft,20/S);FCadence.Anchor(vpTop,-148/S);
   FHeart.FontSize:=22/S;FHeart.Anchor(hpRight,-20/S);FHeart.Anchor(vpTop,-148/S);
@@ -58,6 +61,7 @@ procedure TTrainingFocusPanel.Update(const SecondsPassed:Single;var HandleInput:
 var P,C,H:String;Fmt:TFormatSettings;
 begin
   inherited;FRefresh:=FRefresh-SecondsPassed;if FRefresh>0 then Exit;FRefresh:=0.1;
+  RefreshRideTimeLabel(FTime,0,FShownSecond);
   P:='—';C:='—';H:='—';
   if DeviceService<>nil then begin
     if(DeviceService.Power<>nil)and DeviceService.Power.HasData and(DeviceService.Power.DataAgeSec<3)then P:=IntToStr(Round(DeviceService.Power.Instant));

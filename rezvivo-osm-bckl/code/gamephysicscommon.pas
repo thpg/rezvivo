@@ -6,7 +6,7 @@ uses
   Classes,
   CastleVectors, CastleTransform, CastleViewport, CastleScene,
   CastleThirdPersonNavigation, CastleShapes, RiderGroundTurn, RiderDrift, GameObstacleSteering,
-  Osm3dTravelRoads;
+  Osm3dTravelRoads, GameMotorRoads, GameBrakeEnergy;
 
 type
   TRiderMoveConstraint = function(Tag: Pointer; const Position, Movement: TVector3;
@@ -98,7 +98,7 @@ type
   TPhysicsReplayState = record
     ObstacleSteering:TObstacleSteeringState;
     GroundTurn: TGroundTurnState;
-    TrafficSteeringActive:Boolean;
+    TrafficSteeringActive,TrafficBacking:Boolean;
     TrafficSteeringTarget:TVector3;
     AutoMove, FreeTravel: Boolean;
     WorldPosition: TVector3;
@@ -112,6 +112,7 @@ type
     TrajectorySampleIndex: Integer;
     SimulationTime: Single;
     AppliedPowerWatts: Single;
+    BrakeEnergy: TBrakeEnergy;
     CurrentSpeed: Single;
     CurrentSlopeAngle: Single;
     CurrentGroundPitch: Single;
@@ -174,7 +175,7 @@ type
     TravelRoadSpeedLimit:Single;
     GroundTurn: TGroundTurnState;
     PositionConstraint: TPositionConstraint;
-    TrafficSteeringActive:Boolean;
+    TrafficSteeringActive,TrafficBacking:Boolean;
     TrafficSteeringTarget:TVector3;
     ObstacleSteering:TObstacleSteeringState;
     CollisionHalfWidth, CollisionBodyHeight: Single;
@@ -192,6 +193,8 @@ type
     SimulationTime: Single;
 
     AppliedPowerWatts: Single;
+    BrakeEnergy: TBrakeEnergy;
+    BrakeEnergyInputValid: Boolean; { set only by the local measured power source }
     AvatarMass: Single;
     DragCoefficient: Single;
     FrontalArea: Single;
@@ -393,13 +396,16 @@ type
     Position:TVector3;
     Distance:Single; { signed metres from the current body centre }
     RoadCenter:TVector3;
+    BendSpeedSquared:Single; { 0: no guided bicycle speed profile }
     RoadHalfWidth:Single; { 0: unknown; never infer a road from actor width }
   end;
   TTrafficIntent=record
     Count:Integer;
-    Ready:Boolean;
+    Ready,BackOut:Boolean; { first leg is a checked backwards roll }
     DesiredSpeed:Single; { prediction only; never replaces sensor power/physics }
     PlannedOffset:Single;
+    RouteKey:QWord; { same directed, guided bicycle route }
+    RouteStation:Single;
     ApproachDirection:TVector3; { fixed incoming road, zero: derive from path }
     Priority:Integer; { -1 yield/stop, 0 equal roads, +1 signed main road }
     SignalControlled:Boolean;
@@ -456,8 +462,11 @@ type
     SteeringAxis: Single;
     CompanyLine:Boolean;
     CompanyOffset:Single;
+    YieldUntil:Double; { refreshed by a following motor on this road }
+    YieldBlend:Boolean;
     PassingTime:Single; { keep the agreed right side until the entire pair clears }
-    PassingOffset:Single;
+    PassingOffset,PassingBlendRate:Single;
+    PassingPeer:Integer; { handle of the agreed oncoming partner while PassingTime > 0 }
     Pedestrian:Boolean;
     FootOffset,FootSmoothOffset:Single; { metres, including a validated shoulder }
     BypassActive,BypassReturning:Boolean;
@@ -476,16 +485,21 @@ type
 
   TTrafficForecast=record
     Valid:Boolean;
-    BaseOffset,ActualOffset,SpeedLimit:Single;
+    BaseOffset,ReservedOffset,ActualOffset,Speed,BaseShiftDistance,SpeedLimit:Single;
     Origin,MinPosition,MaxPosition:TVector3;
     Positions,Directions:array[0..20]of TVector3; { 10 seconds, 0.5 s intervals }
     Distances:array[0..20]of Single;
+    ContactTimes: array of Single; { times from this snapshot to contacts with lower handles }
     LaneTestCount:Integer;
     LaneTargets:array[0..23]of Single;
     LaneClear:array[0..23]of Boolean;
   end;
 
   TLaneReplayState = array of TLaneRider;
+  TCyclePassBike=record
+    Handle:Integer;
+    Gap,Offset:Single;
+  end;
 
   {$M+}
   TLaneManager = class
@@ -500,10 +514,17 @@ type
     FTrafficRoads:TTravelRoads;
     FJamNextProbe,FJamSince,FJamNextLog:Double;
     FForecast:array of TTrafficForecast;
+    FPassBikes:array of TCyclePassBike; { reused by the 4 Hz motor planner }
     FForecastNext,FForecastTime,FRecoveryNext:Double;
+    FPreviewStep:Single;
+    FForecastLimitsDirty:Boolean;
     FRecoveryCount:Integer;
     procedure UpdateForecast;
-    function ForecastConflict(A,B:Integer;ShiftA:Single):Single;
+    procedure ReserveRiderLine(A:Integer);
+    function PassingRiderLines(A,B:Integer;Target:Single;out Separated:Boolean):Boolean;
+    procedure UpdateForecastLimits;
+    function ForecastConflict(A,B:Integer;ShiftA:Single;ShiftB:Single=0):Single;
+    function ContactTimeLeft(A,B:Integer):Single;
     function ForecastLaneClear(A:Integer;Offset:Single):Boolean;
     function RecoveryPair(A,B:Integer):Boolean;
     procedure ClearRecovery(A:Integer);
@@ -536,6 +557,7 @@ type
     function OffsetForWidth(ALane, ARoadWidth: Single): Single;
     function LaneForOffset(Offset, RoadWidth:Single):Single;
     function TargetOffset(AHandle:Integer):Single;
+    function YieldToMotor(A:Integer):Boolean;
     procedure PlanOncoming(const Dt:Single);
     function LaneClear(AHandle: Integer; ALane, Clearance: Single): Boolean;
   public
@@ -572,6 +594,8 @@ type
     function MotorOffset(AHandle:Integer;Minimum,Maximum,Current:Single):Single;
     function MotorOffsetOnPath(AHandle:Integer;Minimum,Maximum,Current:Single;
       const PathDirection:TVector3):Single;
+    function PlanCyclePass(A:Integer;const Path:TMotorPath;Station,RoadY,Cruise,Acceleration:Single;
+      var Pass:TMotorCyclePass;out Line:Single):Boolean;
     function PairLongClearance(A,B:Integer):Single;
     function PairSideClearance(A,B:Integer):Single;
     procedure SetRiderPose(AHandle: TLaneRiderHandle; const Position, Direction: TVector3;
@@ -678,7 +702,7 @@ function ComputeCyclingAcceleration(
   Power, Speed, Mass, Cd, Area, Crr, SlopeDeg, DeltaTime: Single;
   Curvature: Single = 0;
   TurnSpeedLim: Single = MaxSpeed;
-  BrakeForceN: Single = 0): Single;
+  BrakeForceN: Single = 0; EnergyStep: PBrakeEnergyStep = nil): Single;
 
 { CurrentSlopeAngle / CurrentGroundPitch — ГРАДУСЫ (atan2 Δh/L).
   Тренажёр, FIT grade, позы — ПРОЦЕНТЫ: tan(°)×100.
@@ -702,7 +726,7 @@ procedure PlaceOnGroundSmooth(AItems: TCastleAbstractRootTransform;
 implementation
 
 uses
-  SysUtils, Math, GameTrafficCollision, GameMotorMotion, Osm3dVehicleData, CastleLog,
+  SysUtils, Math, GamePath, GameTrafficCollision, GameMotorMotion, Osm3dVehicleData, CastleLog,
   GameMath;     { WrapDistance — replaces former nested WrapFwd helper }
 
 function SlopeDegToGradePct(AngleDeg: Single): Single;
@@ -722,7 +746,7 @@ end;
 function ComputeCyclingAcceleration(
   Power, Speed, Mass, Cd, Area, Crr, SlopeDeg, DeltaTime: Single;
   Curvature: Single;
-  TurnSpeedLim, BrakeForceN: Single): Single;
+  TurnSpeedLim, BrakeForceN: Single; EnergyStep: PBrakeEnergyStep): Single;
 var
   V0,H,P,InvMass,SlopeRad,RollingSlopeFactor:Double;
   ConstantResistance,QuadraticResistance,Lo,Hi,Mid,NextSpeed:Double;
@@ -745,6 +769,7 @@ var
 
 begin
   Result:=0;
+  if EnergyStep<>nil then EnergyStep^:=Default(TBrakeEnergyStep);
   if(DeltaTime<=0)or(Mass<=0)or(Speed<0)or(Cd<0)or(Area<0)or(Crr<0)or(BrakeForceN<0)or
     IsNan(DeltaTime)or IsInfinite(DeltaTime)or IsNan(Mass)or IsInfinite(Mass)or
     IsNan(Speed)or IsInfinite(Speed)or IsNan(Power)or IsInfinite(Power)or
@@ -775,6 +800,12 @@ begin
     NextSpeed:=(Lo+Hi)*0.5;
   end;
   Result:=(NextSpeed-V0)/H;
+  if EnergyStep<>nil then begin
+    EnergyStep^.StartSpeed:=V0; EnergyStep^.PredictedSpeed:=NextSpeed;
+    EnergyStep^.PassiveForce:=ConstantResistance-BrakeForceN;
+    EnergyStep^.Drag:=QuadraticResistance;
+    EnergyStep^.Braking:=(BrakeForceN>0) or (NextSpeed>TurnSpeedLim+0.00001);
+  end;
   if Result>4.5 then Result:=4.5 else if Result< -6 then Result:=-6;
 end;
 
@@ -825,6 +856,7 @@ begin
   Result.FreeTravel:=FreeTravel;
   Result.GroundTurn:=GroundTurn;
   Result.TrafficSteeringActive:=TrafficSteeringActive;
+  Result.TrafficBacking:=TrafficBacking;
   Result.TrafficSteeringTarget:=TrafficSteeringTarget;
   Result.WorldPosition:=WorldPosition;
   Result.MovementVelocity:=MovementVelocity;
@@ -837,6 +869,7 @@ begin
   Result.TrajectorySampleIndex:=TrajectorySampleIndex;
   Result.SimulationTime:=SimulationTime;
   Result.AppliedPowerWatts:=AppliedPowerWatts;
+  Result.BrakeEnergy:=BrakeEnergy;
   Result.CurrentSpeed:=CurrentSpeed;
   Result.CurrentSlopeAngle:=CurrentSlopeAngle;
   Result.CurrentGroundPitch:=CurrentGroundPitch;
@@ -877,6 +910,7 @@ begin
   FreeTravel:=Saved.FreeTravel;
   GroundTurn:=Saved.GroundTurn;
   TrafficSteeringActive:=Saved.TrafficSteeringActive;
+  TrafficBacking:=Saved.TrafficBacking;
   TrafficSteeringTarget:=Saved.TrafficSteeringTarget;
   WorldPosition:=Saved.WorldPosition;
   MovementVelocity:=Saved.MovementVelocity;
@@ -889,6 +923,7 @@ begin
   TrajectorySampleIndex:=Saved.TrajectorySampleIndex;
   SimulationTime:=Saved.SimulationTime;
   AppliedPowerWatts:=Saved.AppliedPowerWatts;
+  BrakeEnergy:=Saved.BrakeEnergy;
   CurrentSpeed:=Saved.CurrentSpeed;
   CurrentSlopeAngle:=Saved.CurrentSlopeAngle;
   CurrentGroundPitch:=Saved.CurrentGroundPitch;
@@ -927,6 +962,8 @@ begin
 
   AvatarMass := DefaultMass;
   AppliedPowerWatts := DefaultPower;
+  BrakeEnergy:=Default(TBrakeEnergy);
+  BrakeEnergyInputValid:=False;
   DragCoefficient := DefaultDragCoefficient;
   FrontalArea := DefaultFrontalArea;
   RollingResistance := DefaultRollingResistance;
@@ -977,7 +1014,7 @@ begin Result:=ObstacleWaitSeconds>=0.2 end;
 
 procedure TPhysicsState.ResetDynamic;
 begin
-  TrafficSteeringActive:=False;TrafficSteeringTarget:=Vector3(0,0,0);
+  TrafficSteeringActive:=False;TrafficBacking:=False;TrafficSteeringTarget:=Vector3(0,0,0);
   GroundTurn:=Default(TGroundTurnState);
   ObstacleSteering:=Default(TObstacleSteeringState);
   ObstacleWaitSeconds:=0;
@@ -1310,6 +1347,7 @@ begin
       ClearCrossings(AHandle);
       FRiders[AHandle].PassageKey:=0;FRiders[AHandle].PassageAge:=0;
       FRiders[AHandle].PassingTime:=0;
+      FRiders[AHandle].YieldUntil:=0;FRiders[AHandle].YieldBlend:=False;
     end;
   end;
 end;
@@ -1349,6 +1387,7 @@ end;
 
 {$I GameTrafficCrossings.inc}
 {$I GameTrafficArbitration.inc}
+{$I GameCyclePassing.inc}
 {$I GameLaneManager.inc}
 {$I GameTrafficMotorMotion.inc}
 {$I GameTrafficBypass.inc}

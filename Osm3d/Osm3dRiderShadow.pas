@@ -331,7 +331,7 @@ const
 
 implementation
 
-uses CastleEffectSharing, Osm3dWind, SysUtils, Math, CastleBoxes, CastleRectangles, CastleTimeUtils, CastleApplicationProperties,
+uses Classes, CastleLog, CastleEffectSharing, Osm3dWind, SysUtils, Math, CastleBoxes, CastleRectangles, CastleTimeUtils, CastleApplicationProperties,
   CastleSceneCore, CastleInternalRenderer, {$ifdef OpenGLES}CastleGLES, RenderGLES{$else}CastleGL{$endif}, Osm3dRenderInstanced, Osm3dStudioSettings,
   CastleRendererInternalShader, CastleRendererInternalTextureEnv, Osm3dProceduralVegetation, Osm3dRtxScreenState,
   Osm3dRtxMaterials;
@@ -578,15 +578,49 @@ end;
 { Caller holds RegistryLock. Source/sampler changes may rebuild a scene, so
   those must finish before its first shadow or normal PrepareResources. }
 procedure SyncGroundRiderShadowEffects(const AllowBindingChanges: Boolean);
-var E: TRiderShadowGroundEffect;
+var
+  E: TRiderShadowGroundEffect;
+  Scene: TCastleSceneCore;
+  ChangedScenes: TList;
+  I: Integer;
+  HasMap: Boolean;
 begin
-  E := Effects;
-  while E <> nil do
-  begin
-    if (E.FMap.Value <> nil) or
-       ((E.Scene is TCastleSceneCore) and TCastleSceneCore(E.Scene).Exists) then
-      E.Sync(AllowBindingChanges);
-    E := E.FNext;
+  ChangedScenes := nil;
+  HasMap := CurrentMap <> nil;
+  try
+    E := Effects;
+    while E <> nil do
+    begin
+      if (E.FMap.Value <> nil) or
+         ((E.Scene is TCastleSceneCore) and TCastleSceneCore(E.Scene).Exists) then
+      begin
+        { Adding the sampler or changing the effect source can rebuild the
+          scene. Collect these structural notifications for a newly mounted
+          tile and process them once after all its receivers are connected. }
+        if AllowBindingChanges and (E.Scene is TCastleSceneCore) and
+          (((E.FMap.Value <> nil) <> HasMap) or
+           ((E.FFragment <> nil) and ((E.FEnabled <> HasMap) or
+            (HasMap and (E.FAtlasSource <> CurrentAtlas))))) then
+        begin
+          Scene := TCastleSceneCore(E.Scene);
+          if ChangedScenes = nil then ChangedScenes := TList.Create;
+          if ChangedScenes.IndexOf(Scene) < 0 then
+          begin
+            ChangedScenes.Add(Scene);
+            Scene.BeginChangesSchedule;
+          end;
+        end;
+        E.Sync(AllowBindingChanges);
+      end;
+      E := E.FNext;
+    end;
+  finally
+    if ChangedScenes <> nil then
+    begin
+      for I := ChangedScenes.Count - 1 downto 0 do
+        TCastleSceneCore(ChangedScenes[I]).EndChangesSchedule;
+      ChangedScenes.Free;
+    end;
   end;
 end;
 
@@ -1215,7 +1249,12 @@ begin
   EnterCriticalSection(RegistryLock);
   try SyncGroundRiderShadowEffects(False);
   finally LeaveCriticalSection(RegistryLock) end;
-  if FMeasureStages then FStageCpuMS[8]:=TimerSeconds(Timer,StageStarted)*1000;
+  if FMeasureStages then begin
+    FStageCpuMS[8]:=TimerSeconds(Timer,StageStarted)*1000;
+    if TimerSeconds(Timer,StartTime)>0.2 then
+      WritelnLog('Shadow stages',Format('bounds=%.1f texture=%.1f receivers=%.1f prepare=%.1f zones=%.1f world=%.1f actors=%.1f finish=%.1f',
+        [FStageCpuMS[0],FStageCpuMS[1],FStageCpuMS[2],FStageCpuMS[3],FStageCpuMS[4],FStageCpuMS[6],FStageCpuMS[7],FStageCpuMS[8]]));
+  end;
   FSubmitMilliseconds := TimerSeconds(Timer, StartTime) * 1000;
   if TemporalShadowMeasure then FShadowTimer.EndSample;
   Inc(FRenderSerial);

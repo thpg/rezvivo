@@ -11,6 +11,7 @@ type
     { Shared evaluators publish one final deformation after all pose, face and
       cloth inputs are ready. This hook must not advance simulation time. }
     procedure SetDeferredPublication(Value:Boolean);virtual;
+    function BeginPublication:Boolean;virtual;
     procedure PrepareForPublication;virtual;
     procedure PrepareProfile;virtual;
     procedure CaptureProfile(var State:TObject);virtual;
@@ -21,6 +22,9 @@ type
 implementation
 procedure TCharacterStateExtension.SetDeferredPublication(Value:Boolean);
 begin end;
+{ True when the native scene transforms were flushed while taking the inputs. }
+function TCharacterStateExtension.BeginPublication:Boolean;
+begin Result:=False end;
 procedure TCharacterStateExtension.PrepareForPublication;
 begin end;
 procedure TCharacterStateExtension.PrepareProfile;

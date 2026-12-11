@@ -51,7 +51,7 @@ type
     UniProjectionMatrix:   GLint;
     UniViewMatrix:         GLint;
     UniModelMatrix:        GLint;
-    UniLightDir:           GLint;
+    UniWinterSnow, UniLightDir:           GLint;
     UniDepthOnly:          GLint;
     UniCameraWorldPos:     GLint;
     UniLodNearBase:        GLint;
@@ -336,7 +336,7 @@ function CameraWorldPosFromView(const ViewMat: TMatrix4): TVector3;
 
 implementation
 
-uses TreeShaderSource,
+uses Osm3dSceneLighting, TreeShaderSource,
   CastleLog, CastleUriUtils, Math, Generics.Collections,
   Osm3dGlslLib, Osm3dVegetationBranchMesh, Osm3dRtxMaterials;
 
@@ -650,6 +650,7 @@ begin
   Shared.UniProjectionMatrix := glGetUniformLocation(Shared.Program_, 'projectionMatrix');
   Shared.UniViewMatrix       := glGetUniformLocation(Shared.Program_, 'viewMatrix');
   Shared.UniModelMatrix      := glGetUniformLocation(Shared.Program_, 'modelMatrix');
+  Shared.UniWinterSnow:=glGetUniformLocation(Shared.Program_, 'uWinterSnow');
   Shared.UniLightDir         := glGetUniformLocation(Shared.Program_, 'lightDir');
   Shared.UniDepthOnly        := glGetUniformLocation(Shared.Program_, 'depthOnly');
   Shared.UniDetailPass       := glGetUniformLocation(Shared.Program_, 'branchDetailPass');
@@ -1140,6 +1141,7 @@ begin
     glUniformMatrix4fv(S^.UniProjectionMatrix, 1, GL_FALSE, @ProjMat);
     glUniformMatrix4fv(S^.UniViewMatrix,       1, GL_FALSE, @ViewMat);
     glUniformMatrix4fv(S^.UniModelMatrix,      1, GL_FALSE, @ModelMat);
+    glUniform1f(S^.UniWinterSnow,WorldSnowCover);
     glUniform3fv(S^.UniLightDir, 1, @LightDir);
 
     if S^.UniCameraWorldPos >= 0 then
@@ -1365,6 +1367,7 @@ LineEnding +
 LineEnding +
 'uniform sampler2DArray tMap;' + LineEnding +
 'uniform sampler2D tVolumeNormal;' + LineEnding +
+'uniform float uWinterSnow;' + LineEnding +
 'uniform vec3  lightDir;' + LineEnding +
 'uniform int depthOnly;' + LineEnding +
 BRANCH_FRAGMENT_GLSL +
@@ -1479,6 +1482,13 @@ LineEnding +
 '    vec3 B  = cross(Nf, T);                          // ~ world up (bitangent)' + LineEnding +
 '    vec3 N  = normalize(T * nTex.x + B * nTex.y + Nf * nTex.z);' + LineEnding +
 '    // abs(): cards are seen from both sides (no cull) -> no black backs.' + LineEnding +
+'    if(uWinterSnow>0.){' + LineEnding +
+'        vec2 cap=vUv*vec2(7.,12.);' + LineEnding +
+'        float fade=1.-smoothstep(.08,.40,max(length(dFdx(cap)),length(dFdy(cap))));' + LineEnding +
+'        float cover=uWinterSnow*smoothstep(.08,.82,vUv.y)*(.36+.64*smoothstep(-.1,.65,N.y));' + LineEnding +
+'        albedoLin=mix(albedoLin,vec3(.72,.80,.85),cover);' + LineEnding +
+'        N=normalize(N+vec3(cos(cap.x*6.2831853),0.,sin(cap.y*6.2831853))*(.12*cover*fade));' + LineEnding +
+'    }' + LineEnding +
 '    float NdotL = abs(dot(N, normalize(-lightDir)));' + LineEnding +
 '    // Procedural leaf twinkle on top of the mapped shading.' + LineEnding +
 '    NdotL *= 1.0 + RUSTLE_GLINT * leaf' + LineEnding +
@@ -1935,6 +1945,7 @@ LineEnding +
 'uniform sampler2D tDiffuse;' + LineEnding +
 'uniform sampler2D tNormal;' + LineEnding +
 'uniform int       uHasNormal;' + LineEnding +
+'uniform float uWinterSnow;' + LineEnding +
 'uniform vec3  lightDir;' + LineEnding +
 'uniform int depthOnly;' + LineEnding +
 BRANCH_FRAGMENT_GLSL +
@@ -1992,6 +2003,13 @@ LineEnding +
 '    }' + LineEnding +
 '    vec3 albedoLin = srgbToLin(c.rgb);' + LineEnding +
 '    // Crossed billboard cards are lit from both faces (abs), no black backs.' + LineEnding +
+'    if(uWinterSnow>0.){' + LineEnding +
+'        vec2 cap=vUv*vec2(7.,12.);' + LineEnding +
+'        float fade=1.-smoothstep(.08,.40,max(length(dFdx(cap)),length(dFdy(cap))));' + LineEnding +
+'        float cover=uWinterSnow*smoothstep(.08,.82,vUv.y)*(.36+.64*smoothstep(-.1,.65,N.y));' + LineEnding +
+'        albedoLin=mix(albedoLin,vec3(.72,.80,.85),cover);' + LineEnding +
+'        N=normalize(N+vec3(cos(cap.x*6.2831853),0.,sin(cap.y*6.2831853))*(.12*cover*fade));' + LineEnding +
+'    }' + LineEnding +
 '    float NdotL = abs(dot(N, normalize(-lightDir)));' + LineEnding +
 '    vec3 colorLin = albedoLin * (SUN_COLOR * (SUN_INTENSITY / PI) * NdotL' + LineEnding +
 '                               + vec3(AMBIENT_FACTOR));' + LineEnding +

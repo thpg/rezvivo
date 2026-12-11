@@ -295,12 +295,12 @@ begin
 end;
 
 procedure TViewTrainingOnly.StepRider(Index:Integer;Seconds:Single);
-var Dt,Speed:Double;Accounting:TActivityAccounting;Data:TTrainerDataRecord;
+var Dt,Speed,WorkoutElapsed:Double;Accounting:TActivityAccounting;Data:TTrainerDataRecord;
   Paused,Simulation:Boolean;Cur,Total:Integer;Snapshot:TJSONObject;
   Devices:TGameDeviceService;Player:TWorkoutPlayer;
 begin
   Devices:=nil;if DeviceService<>nil then Devices:=DeviceService.ForRider(Index);
-  Player:=WorkoutPlayerForRider(Index);Dt:=Seconds;Paused:=False;
+  Player:=WorkoutPlayerForRider(Index);WorkoutElapsed:=Player.Elapsed;Dt:=Seconds;Paused:=False;
   if FParticipantCount>1 then begin
     FLocals[Index].Hud.Color:=RiderPanelPalette(Index).DarkSurface;
     ApplyRiderButtonPalette(FSelectors[Index],Index,Index=FFocusedIndex);
@@ -347,6 +347,7 @@ begin
       Accounting:=ActivityAccounting(True,False,Player.State in[wsReady,wsRunning,wsPaused],
         Player.State=wsRunning,Speed,Telemetry.ReadMeasuredPower);
     end;
+    RideHistoryForRider(Index).AdvanceRideTime(Player.Elapsed-WorkoutElapsed);
     if Metrics<>nil then begin
       Metrics.Labels.LabelRiderName.Caption:=LocalRider(Index).DisplayName;
       if Accounting.Power.Valid then Metrics.Labels.LabelPower.Caption:=IntToStr(Round(Data.InstantPower))

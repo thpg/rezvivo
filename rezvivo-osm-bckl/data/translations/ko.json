@@ -404,5 +404,15 @@
   "Screen shadows use the current render resolution.": "화면 공간 그림자는 현재 렌더링 해상도를 사용합니다.",
   "People": "인물",
   "Shadows": "그림자",
-  "Procedural vegetation and detailed materials with dynamic shadows off.": "절차적 식생과 세밀한 재질을 사용합니다. 동적 그림자는 꺼집니다."
+  "Procedural vegetation and detailed materials with dynamic shadows off.": "절차적 식생과 세밀한 재질을 사용합니다. 동적 그림자는 꺼집니다.",
+  "Stored pedal energy · %d J": "저장된 페달링 에너지 · %d J",
+  "Time of day": "시간대",
+  "Noon 12:00": "정오 12:00",
+  "Afternoon 16:30": "오후 16:30",
+  "Sunset 18:00": "일몰 18:00",
+  "Dusk 19:30": "황혼 19:30",
+  "Night 23:00": "밤 23:00",
+  "Predawn 04:45": "동트기 전 04:45",
+  "Dawn 06:00": "일출 06:00",
+  "Morning 08:00": "아침 08:00"
 }

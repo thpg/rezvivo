@@ -403,5 +403,15 @@
   "Screen shadows use the current render resolution.": "螢幕空間陰影使用目前的彩現解析度。",
   "People": "人物",
   "Shadows": "陰影",
-  "Procedural vegetation and detailed materials with dynamic shadows off.": "使用程序化植被與精細材質，關閉動態陰影。"
+  "Procedural vegetation and detailed materials with dynamic shadows off.": "使用程序化植被與精細材質，關閉動態陰影。",
+  "Stored pedal energy · %d J": "已儲存的踩踏能量 · %d J",
+  "Time of day": "時段",
+  "Noon 12:00": "正午 12:00",
+  "Afternoon 16:30": "午後 16:30",
+  "Sunset 18:00": "日落 18:00",
+  "Dusk 19:30": "暮光 19:30",
+  "Night 23:00": "夜晚 23:00",
+  "Predawn 04:45": "黎明前 04:45",
+  "Dawn 06:00": "黎明 06:00",
+  "Morning 08:00": "早晨 08:00"
 }

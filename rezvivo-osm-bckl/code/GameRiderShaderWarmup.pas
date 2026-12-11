@@ -21,7 +21,7 @@ type
     FCamera: TRenderingCamera;
     FPass: Integer;
     FCompute:TCharacterProgramPreparation;
-    FShapeCursor:Integer;
+    FShapeCursor,FSliceSize:Integer;
     FPacketKey:string;
     FWarmedPackets:TStringList;
     FSteps, FDraws: Integer;
@@ -147,7 +147,7 @@ var
   OldModelVisible, OldModelExists, OldActorVisible, OldActorExists,TemporaryAttach:Boolean;
   OldInstancing:Boolean;
   OldShapeFilter: TRenderShapeFilter;
-  Started: QWord;
+  Started,SliceStart: QWord;
   WarmStats: TResourceWarmupStats;
   OldProgram,OldVAO,OldBuffer,OldActive:GLint;
   OldTextures,OldArrays:array[0..7]of GLint;
@@ -166,7 +166,7 @@ begin
   begin
     FModel := Model;
     FPass := 0;
-    FShapeCursor:=0;FPacketKey:='';
+    FShapeCursor:=0;FSliceSize:=16;FPacketKey:='';
     FFallbackKeys.Clear;
     FSelection.Clear;
     FSelection.Add(Model);
@@ -260,8 +260,9 @@ begin
         { The sliced traversal includes native LOD children and prepares the
           selected geometry and textures before drawing it. This applies to
           ordinary local models as well as shared instance packets. }
+        SliceStart:=GetTickCount64;
         BeginResourceWarmup(IntToStr(FPass)+':ms'+IntToStr(Target.MultiSampling),
-          NewVariantsPerStep,FFallbackKeys,FShapeCursor,1);
+          NewVariantsPerStep,FFallbackKeys,FShapeCursor,FSliceSize,3);
         try
           { Slice BEFORE collection/compilation. The draw budget is checked
             after linking and cannot bound an entire cold packet by itself.
@@ -273,9 +274,14 @@ begin
         Inc(FDraws,WarmStats.Draws);Inc(FConsidered,WarmStats.Considered);
         Inc(FReused,WarmStats.Reused);Inc(FDeferred,WarmStats.Deferred);
         if WarmStats.Draws>0 then glFlush;
-        if WarmStats.Invalidated<>0 then begin FShapeCursor:=0;FPass:=0;Break end;
-        if WarmStats.Deferred<>0 then Break;
-        Inc(FShapeCursor);
+        if WarmStats.Invalidated<>0 then begin FShapeCursor:=0;FSliceSize:=1;FPass:=0;Break end;
+        if WarmStats.Deferred<>0 then begin
+          { Revisit unfinished shapes. Completed GPU variants retain their
+            existing per-context keys even when the time budget expires. }
+          FSliceSize:=Max(1,FSliceSize div 2);Break;
+        end;
+        Inc(FShapeCursor,FSliceSize);
+        if GetTickCount64-SliceStart<2 then FSliceSize:=Min(64,FSliceSize*2);
         if Cardinal(FShapeCursor)>=WarmStats.SceneShapeCount then begin
           FShapeCursor:=0;Inc(FPass);Break;
         end;

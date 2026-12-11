@@ -26,6 +26,8 @@ begin
         { Remove redundant samples, not bends or elevation changes. Keep the
           signed arc-distance mapping too: the stop line must not move. }
         if(T>0)and(T<1)and(Error.LengthSqr<=1e-8)and(RoadError.LengthSqr<=1e-8)and
+          (Abs(Reduced.Points[N-1].BendSpeedSquared-(Reduced.Points[N-2].BendSpeedSquared+
+           (Intent.Points[I].BendSpeedSquared-Reduced.Points[N-2].BendSpeedSquared)*T))<0.001)and
           (Abs(Reduced.Points[N-1].RoadHalfWidth-(Reduced.Points[N-2].RoadHalfWidth+
            (Intent.Points[I].RoadHalfWidth-Reduced.Points[N-2].RoadHalfWidth)*T))<0.001)and
           (Abs(Reduced.Points[N-1].Distance-(Reduced.Points[N-2].Distance+
@@ -50,6 +52,7 @@ procedure TLaneManager.ClearCrossings(AHandle:Integer);
 var I:Integer;C:PTrafficCrossing;
 begin
   if(AHandle<0)or(AHandle>=FCount)then Exit;
+  FForecastNext:=0;
   FRiders[AHandle].Intent.Count:=0;FRiders[AHandle].CrossingTicket:=0;
   ClearRecovery(AHandle);
   FRiders[AHandle].CrossingSeen:=False;
@@ -60,6 +63,7 @@ begin
   FRiders[AHandle].BypassQueryIn:=0;FRiders[AHandle].BypassBlocker:=-1;
   FRiders[AHandle].BypassPath.Count:=0;FRiders[AHandle].BypassProgress:=0;
   for I:=0 to FCount-1 do begin
+    if (FRiders[I].PassingTime>0) and (FRiders[I].PassingPeer=AHandle) then FRiders[I].PassingTime:=0;
     C:=PairCrossing(AHandle,I);if C<>nil then C^.Active:=False;
   end;
 end;

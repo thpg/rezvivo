@@ -4,12 +4,13 @@ interface
 uses fpjson;
 procedure SnapshotCharacterResources(Dest:TJSONObject);
 implementation
-uses CharacterModelLibrary, CharacterAssetLibrary, CharacterMorphLibrary,
+uses RiderBodyMorph, CharacterModelLibrary, CharacterAssetLibrary, CharacterMorphLibrary,
   CastleInternalSharedGeometry;
 procedure SnapshotCharacterResources(Dest:TJSONObject);
 var M:TCharacterModelStats;A:TCharacterAssetStats;G:TSharedGeometryStats;
   B:TCharacterMorphStats;O:TJSONObject;
 begin
+  Dest.Add('fitted_mesh',TJSONObject.Create(['calls',Int64(MeshFitCount),'apply_ms',Int64(MeshFitApplyMs)]));
   M:=CharacterModelStatistics;A:=CharacterAssetStatistics;G:=SharedGeometryStatistics;
   O:=TJSONObject.Create;Dest.Add('models',O);
   O.Add('requests',Int64(M.Requests));O.Add('hits',Int64(M.Hits));

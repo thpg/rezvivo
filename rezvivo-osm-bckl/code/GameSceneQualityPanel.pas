@@ -5,7 +5,8 @@ uses Classes, CastleUIControls, CastleControls, CastleImages, CastleKeysMouse, G
 type
   TSceneElement=(seGround,seBuildings,seOther,seTrees,seGrass,seRiders,seCars);
   TSceneGlyph=(sgGround,sgBuildings,sgOther,sgTrees,sgGrass,sgRiders,sgCars,sgFog,sgBloom,sgTone,sgPoster,
-    sgKuwa,sgHatch,sgAnim,sgShadow,sgPath,sgWorldShadow,sgOcclusion,sgTreeModel,sgSeason,sgVideo);
+    sgKuwa,sgHatch,sgAnim,sgShadow,sgPath,sgWorldShadow,sgOcclusion,sgTreeModel,sgSeason,sgTimeOfDay,sgVideo);
+  TSceneToolSection=(stsMain,stsAdvanced);
   TSceneQualityChange=procedure(Element:TSceneElement;Level:Integer)of object;
   TQualityTile=class(TMenuButton)
   private
@@ -46,8 +47,8 @@ type
     OnLayoutChanged:TNotifyEvent;
     constructor Create(AOwner:TComponent);override;
     procedure AttachAdvanced(Control,Diagnostics:TCastleUserInterface);
-    procedure ShowTool(Tile:TQualityTile;Show:Boolean);
-    function AddTool(Glyph:TSceneGlyph;const ControlName,Title:string;Click:TNotifyEvent):TQualityTile;
+    function AddTool(Glyph:TSceneGlyph;const ControlName,Title:string;Click:TNotifyEvent;
+      Section:TSceneToolSection=stsAdvanced):TQualityTile;
     procedure Place(ViewWidth,ViewHeight,ALeft,ATop,ButtonWidth,ButtonHeight:Single);
     procedure SetLevel(Element:TSceneElement;Value:Integer);
     function Level(Element:TSceneElement):Integer;
@@ -222,6 +223,14 @@ begin
           if Disk(0.67,0.62,0.13) then Paint(0.82,0.30,0.23);
           if Disk(0.67,0.62,0.057) then Paint(1,0.92,0.76);
         end;
+        sgTimeOfDay:begin
+          if Disk(0.50,0.53,0.33) then Paint(0.20,0.28,0.47);
+          if Disk(0.50,0.53,0.27) then Paint(0.51,0.44,0.54);
+          if Disk(0.53,0.51,0.17) then Paint(1,0.76,0.40);
+          if (Y<0.50) and Disk(0.50,0.53,0.27) then Paint(0.24,0.36,0.48);
+          if Line(0.15,0.49,0.85,0.49,0.018) then Paint(0.94,0.67,0.40);
+          if Disk(0.31,0.72,0.024) or Disk(0.70,0.66,0.017) then Paint(0.92,0.96,1);
+        end;
         sgTreeModel,sgSeason:begin
           if Box(0.43,0.20,0.54,0.65) then Paint(0.44,0.32,0.23);
           if Disk(0.35,0.56,0.18) or Disk(0.49,0.71,0.21) or Disk(0.65,0.57,0.17) then begin
@@ -360,17 +369,14 @@ begin
   FContent.InsertFront(Control);Control.Exists:=False;Arrange;
 end;
 
-procedure TSceneQualityPanel.ShowTool(Tile:TQualityTile;Show:Boolean);
-begin
-  if Tile.Exists<>Show then begin Tile.Exists:=Show;Arrange end;
-end;
-
-function TSceneQualityPanel.AddTool(Glyph:TSceneGlyph;const ControlName,Title:string;Click:TNotifyEvent):TQualityTile;
+function TSceneQualityPanel.AddTool(Glyph:TSceneGlyph;const ControlName,Title:string;Click:TNotifyEvent;
+  Section:TSceneToolSection):TQualityTile;
 begin
   Result:=TQualityTile.Create(Self);
   Result.InitializeTool(Glyph,ControlName,Title);Result.OnClick:=Click;
   SetLength(FTools,Length(FTools)+1);FTools[High(FTools)]:=Result;
-  FAdvanced.InsertFront(Result);Arrange;
+  if Section=stsMain then FContent.InsertFront(Result) else FAdvanced.InsertFront(Result);
+  Arrange;
 end;
 
 procedure TSceneQualityPanel.PanelPress(const Sender:TCastleUserInterface;
@@ -413,22 +419,28 @@ end;
 
 procedure TSceneQualityPanel.Arrange;
 var Cols,Rows,I,N:Integer;W,H,X,Y,Tile,GridHeight:Single;E:TSceneElement;
+
+  procedure PlaceTile(Button:TQualityTile);
+  begin
+    if not Button.Exists then Exit;
+    Button.Width:=Tile;Button.Height:=Tile;
+    Button.Anchor(hpLeft,(N mod Cols)*(Tile+6));
+    Button.Anchor(vpTop,-(N div Cols)*(Tile+6));Inc(N);
+  end;
+
 begin
   if FViewWidth<=0 then Exit;
   FToggle.Width:=FButtonWidth;FToggle.Height:=FButtonHeight;FToggle.FontSize:=12;
   FToggle.Anchor(hpLeft,FLeft);FToggle.Anchor(vpTop,-FTop);
   W:=Min(412,Max(180,FViewWidth-2*FLeft));Cols:=Max(2,Min(4,Floor((W-22)/94)));
   Tile:=(W-22-(Cols-1)*6)/Cols;N:=0;
-  for E:=Low(E) to High(E) do if FTiles[E].Exists then Inc(N);
+  for I:=0 to High(FTools) do if FTools[I].Parent=FContent then PlaceTile(FTools[I]);
+  for E:=Low(E) to High(E) do PlaceTile(FTiles[E]);
   Rows:=(N+Cols-1) div Cols;
   GridHeight:=Rows*(Tile+6);H:=44+GridHeight+40;
   if FAdvanced<>nil then begin
     N:=0;
-    for I:=0 to High(FTools) do if FTools[I].Exists then begin
-      FTools[I].Width:=Tile;FTools[I].Height:=Tile;
-      FTools[I].Anchor(hpLeft,(N mod Cols)*(Tile+6));FTools[I].Anchor(vpTop,-(N div Cols)*(Tile+6));
-      Inc(N);
-    end;
+    for I:=0 to High(FTools) do if FTools[I].Parent=FAdvanced then PlaceTile(FTools[I]);
     FAdvanced.Width:=W-22;FAdvanced.Height:=((N+Cols-1) div Cols)*(Tile+6);
     if FDiagnosticPanel<>nil then begin
       FDiagnosticPanel.Anchor(hpLeft,0);FDiagnosticPanel.Anchor(vpTop,-FAdvanced.Height);
@@ -444,12 +456,6 @@ begin
   end;
   FPanel.Width:=W;FPanel.Height:=H;FPanel.Anchor(hpLeft,X);FPanel.Anchor(vpTop,-Y);
   FScroll.Width:=W-16;FScroll.Height:=H-52;
-  N:=0;
-  for E:=Low(E)to High(E)do if FTiles[E].Exists then begin
-    FTiles[E].Width:=Tile;FTiles[E].Height:=Tile;
-    FTiles[E].Anchor(hpLeft,(N mod Cols)*(Tile+6));
-    FTiles[E].Anchor(vpTop,-(N div Cols)*(Tile+6));Inc(N);
-  end;
   FAdvancedButton.Width:=W-22;FAdvancedButton.Anchor(hpLeft,0);FAdvancedButton.Anchor(vpTop,-GridHeight);
   if FAdvanced<>nil then begin
     FAdvanced.Exists:=FAdvancedOpen;FAdvanced.Anchor(hpLeft,0);FAdvanced.Anchor(vpTop,-GridHeight-34);

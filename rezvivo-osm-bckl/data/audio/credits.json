@@ -1,5 +1,15 @@
 [
   {
+    "file": "crickets.ogg",
+    "author": "syncopika",
+    "source": "https://opengameart.org/content/cricket-sounds",
+    "downloads": [
+      "https://opengameart.org/sites/default/files/cricketsounds090613.wav"
+    ],
+    "license": "CC0-1.0",
+    "changes": "Trimmed, resampled, filtered, level adjusted and crossfaded for seamless looping."
+  },
+  {
     "file": "forest.ogg",
     "author": "isaiah658",
     "source": "https://opengameart.org/content/ambient-bird-sounds",

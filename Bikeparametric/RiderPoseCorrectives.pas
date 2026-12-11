@@ -30,6 +30,8 @@ type
     FCpuEffect: TEffectNode;
     FAngles: TMFFloat;
     FAngleList: TSingleList;
+    FAngleSource:array of TTripoMat4;
+    FAngleSourceValid:Boolean;
     FWeightsSource: string;
     FWidth, FHeight: Integer;
     FComputeControlCount:Integer;
@@ -66,11 +68,14 @@ type
     property ComputeFaceShape:TVector4 read FFaceValue;
     function ShaderSource(const Prepared:Boolean=False): string;
     procedure AddPreparedUniforms(Effect:TEffectNode);
+    procedure CalculatePose(const Angles:TVector3List);
+    procedure PublishPose;
     procedure PreparePose(const Angles:TVector3List);
     procedure AddUniforms(Effect: TEffectNode);
     procedure SetGpuActive(Enabled: Boolean);
     procedure SetNativeSkinActive(Enabled: Boolean);
-    procedure UpdateCpuPose;
+    procedure UpdateCpuPose(PreparedAngles:TSingleList=nil);
+    function CopyCurrentAngles(const Dest:TVector3List):Boolean;
     procedure SetBodyParameters(const Value: TRiderBodyParameters);
     procedure SetFaceControls(const Controls: TVector3; Blink: Single);
     procedure DetachGpu;
@@ -167,6 +172,7 @@ begin
       length also changes for harmless JSON, contact and helmet edits. }
     FWidth := Root.Get('width', 0); FHeight := Root.Get('height', 0);
     if (FWidth < 1) or (FWidth > 8192) or (FHeight < 1) or (FHeight > 8192) then Exit;
+    FAngleSourceValid:=False;
     FRig := Rig;
     FSkin := Skin;
     Contact := ObjOf(Root, 'bodyContact');
@@ -453,13 +459,25 @@ begin
 end;
 
 procedure TRiderPoseCorrectives.PreparePose(const Angles:TVector3List);
-var J,K:Integer;Changed:Boolean;
+begin
+  CalculatePose(Angles);
+  PublishPose;
+end;
+
+procedure TRiderPoseCorrectives.CalculatePose(const Angles:TVector3List);
+var J,K:Integer;
 begin
   if(FPreparedExpressions=nil)or(FPreparedField=nil)then Exit;
   for J:=0 to Angles.Count-1 do for K:=0 to 2 do FPrepareInputs[J*3+K]:=Angles[J].Data[K];
-  for K:=0 to 3 do FPrepareInputs[FRig.JointCount*3+K]:=FFaceValue.Data[K];
-  for K:=0 to 2 do FPrepareInputs[FRig.JointCount*3+4+K]:=FContact.Data[K];
+  for K:=0 to 3 do FPrepareInputs[Angles.Count*3+K]:=FFaceValue.Data[K];
+  for K:=0 to 2 do FPrepareInputs[Angles.Count*3+4+K]:=FContact.Data[K];
   FPreparedExpressions.Evaluate(FPrepareInputs,FPrepareScratch,FPrepareWeights);
+end;
+
+procedure TRiderPoseCorrectives.PublishPose;
+var J:Integer;Changed:Boolean;
+begin
+  if(FPreparedExpressions=nil)or(FPreparedField=nil)then Exit;
   Changed:=not FPreparedValid;
   for J:=0 to High(FPrepareWeights)do begin
     if FPreparedList[J]<>FPrepareWeights[J]then Changed:=True;
@@ -537,10 +555,12 @@ begin
   if FBody<>nil then FBody.SendActiveFrame;
 end;
 
-procedure TRiderPoseCorrectives.UpdateCpuPose;
+procedure TRiderPoseCorrectives.UpdateCpuPose(PreparedAngles:TSingleList);
 var J: Integer;
 begin
   if not FReady then Exit;
+  if PreparedAngles<>nil then FAngleList.Assign(PreparedAngles)
+  else begin
   FAngleList.Clear;
   for J := 0 to FRig.JointCount - 1 do
   begin
@@ -548,10 +568,25 @@ begin
     FAngleList.Add(ArcTan2(-FRig.Delta[J][2], Sqrt(Sqr(FRig.Delta[J][0])+Sqr(FRig.Delta[J][1]))));
     FAngleList.Add(ArcTan2(FRig.Delta[J][1], FRig.Delta[J][0]));
   end;
+  end;
+  SetLength(FAngleSource,FRig.JointCount);
+  if FRig.JointCount>0 then Move(FRig.Delta[0],FAngleSource[0],FRig.JointCount*SizeOf(TTripoMat4));
+  FAngleSourceValid:=True;
   FAngles.Send(FAngleList);
   if FBody<>nil then FBody.PrepareNativeGarment;
 end;
 
+
+function TRiderPoseCorrectives.CopyCurrentAngles(const Dest:TVector3List):Boolean;
+var N:Integer;
+begin
+  if not FReady or not FAngleSourceValid or (FRig=nil) then Exit(False);
+  N:=FRig.JointCount;
+  Result:=(N>0) and (Length(FAngleSource)=N) and
+    (Dest.Count=N) and (FAngleList.Count=3*N) and (SizeOf(TVector3)=3*SizeOf(Single)) and
+    CompareMem(@FRig.Delta[0],@FAngleSource[0],N*SizeOf(TTripoMat4));
+  if Result then Move(FAngleList.L^,Dest.L^,N*SizeOf(TVector3));
+end;
 
 procedure TRiderPoseCorrectives.CaptureSimulation(var State:TCorrectiveSimulationState);
 var I:Integer;
@@ -566,6 +601,7 @@ procedure TRiderPoseCorrectives.RestoreSimulation(const State:TCorrectiveSimulat
 var I:Integer;
 begin
   FFaceValue:=State.FaceValue;
+  FAngleSourceValid:=False;
   FAngleList.Count:=Length(State.AngleValues);
   for I:=0 to FAngleList.Count-1 do FAngleList[I]:=State.AngleValues[I];
   FPreparedValid:=False;

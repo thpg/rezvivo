@@ -66,6 +66,7 @@ type
     FOcclusionCulling: Boolean;
     FTrainingFocusOnTop: Boolean;
     FProceduralTrees: Boolean;
+    FRideDayPhase:Integer;
     FTreeSeason: Single;
     { Локально выбранный язык интерфейса игры. Пустая строка означает
       «не выбрано» — в этом случае GameLocalization берёт язык из профиля
@@ -167,6 +168,8 @@ type
     procedure SetOcclusionCulling(AEnabled: Boolean);
     function GetProceduralTrees: Boolean;
     procedure SetProceduralTrees(AEnabled: Boolean);
+    function GetRideDayPhase:Integer;
+    procedure SetRideDayPhase(Value:Integer);
     function GetTreeSeason: Single;
     procedure SetTreeSeason(AValue: Single);
 
@@ -298,7 +301,7 @@ implementation
 
 uses
   BikeFamilies, fpjson, jsonparser, CastleFilesUtils, CastleURIUtils, Osm3dRenderProfile, Osm3dGpuGround,
-  RenderComplexity, TreeRenderer, GrassRenderer, DebugLog, Osm3dStudioSettings, TreeSeason, PBRTextureUnit, Osm3dVegetationQuality,RiderHair;
+  RenderComplexity, TreeRenderer, GrassRenderer, DebugLog, Osm3dStudioSettings, Osm3dSceneLighting, TreeSeason, PBRTextureUnit, Osm3dVegetationQuality,RiderHair;
 
 const
   SETTINGS_FILE = 'settings.json';
@@ -390,7 +393,7 @@ begin
   FAudio := AudioDefaults;
   FOcclusionCulling := True;
   FTrainingFocusOnTop := True;
-  FProceduralTrees := True; FTreeSeason := 0.25;
+  FProceduralTrees := True; FTreeSeason := 0.25; FRideDayPhase:=0;
   FLanguage := '';
   FGender := 'male';
   FSelectedBikeJson := BikeFamilyId(bfRoad);
@@ -438,7 +441,7 @@ begin
   if UniversalRenderer then GpuGroundMode:=ggCpu;
   FStorageInitialized := True;
   ApplyGraphicsGlobals;
-  ProceduralVegetationSeason := FTreeSeason;
+  SetWorldSeason(FTreeSeason);
 end;
 
 destructor TAppSettings.Destroy;
@@ -562,6 +565,7 @@ begin
           FTrainingFocusOnTop := TJSONObject(UiObj).Get('training_focus_on_top', True);
           FProceduralTrees := TJSONObject(UiObj).Get('procedural_trees', True);
           if not FProceduralTrees then FGraphics[goTrees] := 0;
+          FRideDayPhase:=EnsureRange(TJSONObject(UiObj).Get('ride_day_phase',0),0,7);
           FTreeSeason := WrapTreeSeason(TJSONObject(UiObj).Get('tree_season', 0.25));
           FLanguage       := TJSONObject(UiObj).Get('language', '');
           FGender         := TJSONObject(UiObj).Get('gender', '');
@@ -700,6 +704,7 @@ begin
     else
       UiJson.Add('procedural_trees', FProceduralTrees);
     UiJson.Add('tree_season', FTreeSeason);
+    UiJson.Add('ride_day_phase',FRideDayPhase);
     UiJson.Add('language', FLanguage);
     UiJson.Add('gender', FGender);
     UiJson.Add('selected_bike_json', FSelectedBikeJson);
@@ -1160,6 +1165,17 @@ begin
     FTrainingFocusOnTop:=AEnabled; SaveToFile;
   finally FLock.Leave; end;
 end;
+function TAppSettings.GetRideDayPhase:Integer;
+begin FLock.Enter;try Result:=FRideDayPhase finally FLock.Leave end end;
+procedure TAppSettings.SetRideDayPhase(Value:Integer);
+begin
+  FLock.Enter;
+  try
+    Value:=EnsureRange(Value,0,7);
+    if FRideDayPhase=Value then Exit;
+    FRideDayPhase:=Value;SaveToFile;
+  finally FLock.Leave end;
+end;
 function TAppSettings.GetTreeSeason: Single;
 begin FLock.Enter;try Result:=FTreeSeason;finally FLock.Leave;end;end;
 procedure TAppSettings.SetProceduralTrees(AEnabled: Boolean);
@@ -1173,7 +1189,7 @@ procedure TAppSettings.SetTreeSeason(AValue: Single);
 begin
   FLock.Enter;
   try
-    AValue:=WrapTreeSeason(AValue);if not FLocalAppearance then ProceduralVegetationSeason:=AValue;
+    AValue:=WrapTreeSeason(AValue);if not FLocalAppearance then SetWorldSeason(AValue);
     if FTreeSeason=AValue then Exit;
     FTreeSeason:=AValue;SaveToFile;
   finally FLock.Leave;end;

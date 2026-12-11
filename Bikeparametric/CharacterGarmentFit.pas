@@ -84,7 +84,7 @@ begin
       The eased surface at each vertex supplies the contact constraint below.
       Applying it to the most prominent point of an entire horizontal section
       would print a rigid ledge across the chest for every body profile. }
-    for K:=1 to 2 do begin
+    for K:=1 to 3 do begin
       Next:=Support;
       for I:=1 to Sections-2 do for J:=0 to Planes-1 do
         Next[I,J]:=(Support[Max(0,I-2),J]+4*Support[I-1,J]+6*Support[I,J]
@@ -121,7 +121,16 @@ begin
           garment ease on top of it. Here a protrusion may take up ease.
           Leave at least 2 mm between the panel and its anatomical source. }
         Ease:=Scale*CharacterTopEase(Kind,Y);
-        D:=Max(0.002*Scale-Ease,D-0.38*Ease);
+        D:=Max(0.002*Scale-Ease,D-0.68*Ease);
+        if (Z>0.38) and (Abs(Bind.X)<0.165*Scale) then begin
+          { Measure the finished garment radius against the smoothed support.
+            Its original normal offset contains a full imprint of the skin. }
+          Ease:=Smooth(1.19,1.25,Y)*(1-Smooth(1.345,1.39,Y))*Smooth(0.38,0.72,Z);
+          D:=D*(1-Ease)+(Limit+0.005*Scale-(Points[I].X*X+(Points[I].Z-CenterZ)*Z))*Ease;
+        end;
+        { A sleeve spans the axillary hollow until its seam takes tension. }
+        if Kind>=3 then D:=D+Scale*0.008*Smooth(0.095,0.15,Abs(Bind.X)/Scale)
+          *Smooth(1.22,1.29,Y)*(1-Smooth(1.33,1.39,Y));
       end;
       D:=D*Blend;
       Points[I].X:=Points[I].X+X*D;Points[I].Z:=Points[I].Z+Z*D;

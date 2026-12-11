@@ -713,7 +713,7 @@ type
       WorldInverseTransform, and push it to the shader when it changed. Must
       run per frame — the agent turns along the route under a FIXED world
       sun, so the LOCAL light direction rotates continuously. }
-    procedure ApplyWorldSunToShadow;
+    procedure ApplyWorldSunToShadow(DeferCyclingLight:Boolean=False);
     { bsmCGE: выставить камеру теневой карты (projectionLocation/near/far)
       из текущего FShadowSunDir — камера должна стоять против направления
       света, иначе байк вне фрустума карты и тень пустая. Вызывать при
@@ -1289,7 +1289,7 @@ var
 
 implementation
 
-uses CastleEffectSharing, RiderGarmentState, RiderRuntimeAudit, BikeSeatSurface, BikeFramePaint,
+uses SceneDaylight, CastleEffectSharing, RiderGarmentState, RiderRuntimeAudit, BikeSeatSurface, BikeFramePaint,
   CastleRenderOptions, RiderPoseCatalog, TripoRig,
   CastleShapes,
   CastleSceneCore,  { SceneLifecycleLog — сборка/освобождение составной сцены райдера }
@@ -2431,9 +2431,37 @@ begin
   ARoot.AddChildren(VP);
 end;
 
+procedure AttachBikeLamp(Parent:TTransformNode;const Center:TVector3;Front:Boolean);
+var Mount:TTransformNode;Lens:TShapeNode;Glass:TSphereNode;App:TAppearanceNode;
+    Mat:TMaterialNode;Effect:TEffectNode;Part:TEffectPartNode;Color:TVector3;
+begin
+  Mount:=TTransformNode.Create;Mount.Translation:=Center;
+  if Front then begin
+    Mount.X3DName:='HeadlampLens';Mount.Scale:=Vector3(0.029,0.024,0.029);
+    Color:=Vector3(1,0.93,0.75);
+  end else begin
+    Mount.X3DName:='TailLampLens';Mount.Scale:=Vector3(0.019,0.022,0.033);
+    Color:=Vector3(1,0.048,0.012);
+  end;
+  Parent.AddChildren(Mount);
+  Lens:=TShapeNode.Create;Mount.AddChildren(Lens);
+  Glass:=TSphereNode.Create;Glass.Radius:=1;Lens.Geometry:=Glass;
+  App:=TAppearanceNode.Create;Lens.Appearance:=App;
+  Mat:=TMaterialNode.Create;Mat.DiffuseColor:=Color*0.28;App.Material:=Mat;
+  Effect:=TEffectNode.Create;Effect.Language:=slGLSL;App.FdEffects.Add(Effect);
+  Effect.AddCustomField(TSFVec3f.Create(Effect,True,'lamp_color',Color));BindDaylight(Effect);
+  Part:=TEffectPartNode.Create;Part.ShaderType:=stFragment;
+  Part.Contents:='uniform vec3 lamp_color; uniform vec4 rz_daylight; uniform bool castle_ScreenEmission;'+#10+
+    'void PLUG_fragment_end(inout vec4 c){'+#10+
+    '  c.rgb=mix(c.rgb,lamp_color,rz_daylight.z);'+#10+
+    '  if(castle_ScreenEmission)c.a=1.-rz_daylight.z;'+#10+
+    '}';
+  Effect.SetParts([Part]);ShareEffectProgram(Effect);
+end;
+
 function TBikeBuilder.Build: TX3DRootNode;
 var
-    BikeRoot: TTransformNode; Ctx: TBikeBuildContext;
+    BikeRoot: TTransformNode; Ctx: TBikeBuildContext; LampPos:TVector3;
     I, ChildBefore: Integer; CenterX: Single;
     CompName: string;
     IsDisabled: Boolean;
@@ -2461,7 +2489,16 @@ begin
       ChildBefore := BikeRoot.FdChildren.Count;
 
       if not IsDisabled then
+      begin
         FComponents[I].BuildGeometry(Ctx);
+        { One lamp pair belongs to the frame, including in split LOD builds. }
+        if CompName='Frame' then begin
+          if FSkeleton.TryGetBone('stem_end',LampPos) then
+            AttachBikeLamp(Ctx.SteerRoot,Ctx.O(LampPos)+Vector3(0.048,0.026,0.036),True);
+          if FSkeleton.TryGetBone('seatpost_top',LampPos) then
+            AttachBikeLamp(BikeRoot,Ctx.O(LampPos)+Vector3(-0.045,-0.040,0),False);
+        end;
+      end;
 
       { Yield after each component — releases FPC heap lock so other
         threads (including main thread for rendering) can allocate. }
@@ -2888,7 +2925,9 @@ begin
   LogGeometry  := False;
   { Единая сцена: один корень, по именованному Transform-подграфу на часть.
     Графы частей строятся в FSubGroup[i] (см. Build/BuildWithLOD/RebuildSub). }
-  FBikeScene := TCastleScene.Create(AOwner);
+  { Transform membership does not own components. Release private scenes with the bike,
+    including the original scene after a rider graph replaces it. }
+  FBikeScene := TCastleScene.Create(FGroup);
   FBikeScene.RenderOptions.ShareSourceGeometry := True;
   { MountBikeIntoRider reparents the bike graph into the rider TCastleScene.
     CGE forbids one TX3DNode in two scenes unless InternalNodeSharing;
@@ -2952,7 +2991,7 @@ begin
     байк/райдер при этом остаются на мировом освещении). Кастеры карты —
     весь вьюпорт, от сцены приёмника не зависят. Свет scoped: светит только
     на sibling'ов под rig'ом = catcher. }
-  FShadowRigScene := TCastleScene.Create(AOwner);
+  FShadowRigScene := TCastleScene.Create(FGroup);
   FShadowRigScene.InternalNodeSharing := True;
   FShadowRigScene.ProcessEvents := True;
   FShadowRigScene.CastShadows := False;   { сам catcher в карту не попадает }
@@ -3287,7 +3326,7 @@ begin
   if (FBuildDepth > 0) or FOnFoot then Exit;
   CountRiderWork(rwBikeFrame);
   if FVisualDetailRequired then
-    ApplyWorldSunToShadow;   { the agent may have turned since the last frame }
+    ApplyWorldSunToShadow(FAnimationEnabled);
   if not FAnimationEnabled then Exit;
   { ── GPU-анимация, этап 1: фаза крутки на CPU (несколько float-операций
     на кадр). Пока GpuAnim=False потребителей у FPhase/FWheelPhase нет —
@@ -3307,9 +3346,7 @@ begin
   RequestedRate := 0;
   if (CrankIntv > 0.01) and (CrankIntv < 1000) then RequestedRate := 1 / CrankIntv;
   if FCharacterActor<>nil then begin
-    FCharacterActor.CommitIfEvaluating;
-    if FCharacterActor.Simulation.PoseAnimating then P:=FCharacterActor.Simulation.Pose
-    else P:=BuildRiderPose('');
+    if not FCharacterActor.CyclingTransitionPose(P) then P:=BuildRiderPose('');
   end else if (FTripoRider <> nil) and FTripoRider.PoseAnimating then
     P := FTripoRider.CurrentPose
   else P := BuildRiderPose('');
@@ -5930,22 +5967,26 @@ begin
         FGpuSkinPrimed := True;
         StartupLog('[gpu-skin] primed: разовый UpdatePose — skin-чанк движка включён');
       end;
-      FGpuSkin.SendFrame(Phase, FTripoRider.Scene.InverseTransform,
+      FGpuSkin.BeginCyclingFrame(Phase, FTripoRider.Scene.InverseTransform,
         O(BB), CrankR, CrankL, QZ, FTripoPedalDir, GripR, GripL,
         O(LivePose.LegFreeRPos), O(LivePose.LegFreeLPos), LivePose);
     end;
-    { этап 4: колёса/шатуны/педали — вращение в шейдере из тех же фаз }
-    if FGpuSpin = nil then
-    begin
-      FGpuSpin := TGpuBikeSpin.Create(FTripoPedalDir);
-      if (FBikeScene = nil) or (FBikeScene.RootNode = nil)
-         or (not FGpuSpin.Build(FBikeScene.RootNode, FBikeScene, nil)) then
-        FreeAndNil(FGpuSpin)
-      else
-        FBikeScene.ProcessEvents := True;   { Send() uniform'ов до GPU }
+    try
+      { этап 4: колёса/шатуны/педали — вращение в шейдере из тех же фаз }
+      if FGpuSpin = nil then
+      begin
+        FGpuSpin := TGpuBikeSpin.Create(FTripoPedalDir);
+        if (FBikeScene = nil) or (FBikeScene.RootNode = nil)
+           or (not FGpuSpin.Build(FBikeScene.RootNode, FBikeScene, nil)) then
+          FreeAndNil(FGpuSpin)
+        else
+          FBikeScene.ProcessEvents := True;   { Send() uniform'ов до GPU }
+      end;
+      if FGpuSpin <> nil then
+        FGpuSpin.SendFrame(Phase, FWheelPhase, LivePose.AnkleFlex, 1 - freeR, 1 - freeL);
+    finally
+      if FGpuSkin<>nil then FGpuSkin.FinishCyclingFrame;
     end;
-    if FGpuSpin <> nil then
-      FGpuSpin.SendFrame(Phase, FWheelPhase, LivePose.AnkleFlex, 1 - freeR, 1 - freeL);
     T1u := Timer;
     FDiagGpuSend := FDiagGpuSend * 0.95 + TimerSeconds(T1u, T0u) * 1000 * 0.05;
     UpdateContactDebug(PedalR, PedalL, GripR, GripL,
@@ -6065,7 +6106,7 @@ begin
     FContactDbgXf[8] := Ball(Vector3(1.00, 0.50, 0.05), DBG_CLEAT); { palm R — orange }
     FContactDbgXf[9] := Ball(Vector3(1.00, 0.70, 0.30), DBG_CLEAT); { palm L — peach }
     for k := 0 to High(FContactDbgXf) do Root.AddChildren(FContactDbgXf[k]);
-    FContactDbgScene := TCastleScene.Create(FOwner);
+    FContactDbgScene := TCastleScene.Create(FGroup);
     FContactDbgScene.ProcessEvents := True;   { allow live FdTranslation.Send updates }
     FContactDbgScene.Load(Root, True);
     FGroup.Add(FContactDbgScene);
@@ -6487,16 +6528,17 @@ begin
   FShadowMapLight.FdProjectionFar.Value := MaxD - MinD + 2 * DEPTH_PAD;
 end;
 
-procedure TBikeInstance.ApplyWorldSunToShadow;
+procedure TBikeInstance.ApplyWorldSunToShadow(DeferCyclingLight:Boolean);
 var
   L: TVector3;
 begin
   if not FShadowSunUseWorld then Exit;
   { Lighting must follow heading even with rider shadows or animation off.
     The rider scene has its own mounting transform, distinct from FGroup. }
-  if FOnFoot and(FCharacterActor<>nil)then
-    FCharacterActor.SetWorldSunDirection(FShadowSunWorld)
-  else if FTripoRider <> nil then FTripoRider.SetWorldSunDirection(FShadowSunWorld);
+  if FCharacterActor<>nil then begin
+    FCharacterActor.SetWorldSunDirection(FShadowSunWorld);
+    if not FOnFoot and not DeferCyclingLight then FCharacterActor.RefreshCyclingSun;
+  end else if FTripoRider <> nil then FTripoRider.SetWorldSunDirection(FShadowSunWorld);
   if (FBikeKey<>nil)and(FBikeKey.Intensity>0)and FBikeScene.HasWorldTransform then begin
     L:=FBikeScene.WorldInverseTransform.MultDirection(FShadowSunWorld);
     if L.Length>1e-6 then begin
@@ -6576,6 +6618,26 @@ begin
   end;
 end;
 
+{ Both shadow receivers keep the same four vertices as the bicycle turns
+  or the ground tilts. Update their VBOs and bounds without restarting
+  camera resource preparation for every change in road slope. }
+procedure UpdateShadowQuadPoints(const Coord:TCoordinateNode;const Corners:array of TVector3);
+var Points:TMFVec3f;I:Integer;Moved:Boolean;
+begin
+  Points:=Coord.FdPoint;
+  if Points.Count<>Length(Corners) then begin
+    Points.Send(Corners);
+    Exit;
+  end;
+  Moved:=False;
+  for I:=0 to High(Corners) do
+    if not TVector3.PerfectlyEquals(Points.Items[I],Corners[I]) then begin
+      Points.Items[I]:=Corners[I];
+      Moved:=True;
+    end;
+  if Moved then Points.InternalChangedAnimationValues;
+end;
+
 procedure TBikeInstance.SizeShadowCatcher;
 var
   C: TVector3;
@@ -6618,7 +6680,7 @@ begin
     if P[I].Z - C.Z - SZ >  4 then P[I].Z := C.Z + SZ + 4;
     if P[I].Z - C.Z - SZ < -4 then P[I].Z := C.Z + SZ - 4;
   end;
-  FShadowCatchCoord.FdPoint.Send([P[0], P[1], P[2], P[3]]);
+  UpdateShadowQuadPoints(FShadowCatchCoord,P);
 end;
 
 { ── MCP-обёртки света райдера (published-свойства) ── }
@@ -6958,7 +7020,7 @@ begin
   GyL := FShadowQGy + LIFT * invNy + BikeShadowQuadLift;   { +ДИАГ-подъём }
   { corners span the cached XZ extents; Y follows the (lifted) tilted plane so
     the quad floats just above the ground slope the shader projects onto }
-  FShadowCoord.FdPoint.Send([
+  UpdateShadowQuadPoints(FShadowCoord,[
     Vector3(FShadowQMinX, CornerY(FShadowQMinX, FShadowQMinZ), FShadowQMinZ),
     Vector3(FShadowQMaxX, CornerY(FShadowQMaxX, FShadowQMinZ), FShadowQMinZ),
     Vector3(FShadowQMaxX, CornerY(FShadowQMaxX, FShadowQMaxZ), FShadowQMaxZ),
@@ -7166,7 +7228,7 @@ begin
   Root := TX3DRootNode.Create;
   Root.AddChildren(Shape);
 
-  FShadowScene := TCastleScene.Create(FOwner);
+  FShadowScene := TCastleScene.Create(FGroup);
   FShadowScene.ProcessEvents := True;       { live uniform / coord updates }
   FShadowScene.Pickable := False;
   FShadowScene.Load(Root, True);
@@ -7210,7 +7272,7 @@ begin
   Shape.Appearance := App;
   Root := TX3DRootNode.Create;
   Root.AddChildren(Shape);
-  FMapDbgScene := TCastleScene.Create(FOwner);
+  FMapDbgScene := TCastleScene.Create(FGroup);
   FMapDbgScene.ProcessEvents := True;
   FMapDbgScene.Pickable := False;
   FMapDbgScene.CastShadows := False;
@@ -7429,7 +7491,7 @@ begin
     ground mesh / z-fight into invisibility. Drop back to Gy once confirmed. }
   if FShadowCatchCoord <> nil then
   begin
-    FShadowCatchCoord.FdPoint.Send([
+    UpdateShadowQuadPoints(FShadowCatchCoord,[
       Vector3(MinX - MARGIN, Gy + 0.05, MinZ - MARGIN),
       Vector3(MaxX + MARGIN, Gy + 0.05, MinZ - MARGIN),
       Vector3(MaxX + MARGIN, Gy + 0.05, MaxZ + MARGIN),

@@ -404,5 +404,15 @@
   "Screen shadows use the current render resolution.": "تستخدم ظلال الشاشة دقة التصيير الحالية.",
   "People": "الأشخاص",
   "Shadows": "الظلال",
-  "Procedural vegetation and detailed materials with dynamic shadows off.": "نباتات مولّدة إجرائياً وخامات مفصّلة مع إيقاف الظلال الديناميكية."
+  "Procedural vegetation and detailed materials with dynamic shadows off.": "نباتات مولّدة إجرائياً وخامات مفصّلة مع إيقاف الظلال الديناميكية.",
+  "Stored pedal energy · %d J": "طاقة الدوس المخزنة · %d جول",
+  "Time of day": "وقت اليوم",
+  "Noon 12:00": "الظهر 12:00",
+  "Afternoon 16:30": "بعد الظهر 16:30",
+  "Sunset 18:00": "الغروب 18:00",
+  "Dusk 19:30": "الشفق 19:30",
+  "Night 23:00": "الليل 23:00",
+  "Predawn 04:45": "قبل الفجر 04:45",
+  "Dawn 06:00": "الفجر 06:00",
+  "Morning 08:00": "الصباح 08:00"
 }

@@ -1,0 +1,12 @@
+National flag artwork comes from the country-flags project and its contributors.
+https://github.com/hampusborgos/country-flags/tree/c09927e63705529bbf59ca6684cd9b23225dddad
+
+The UCI flag uses the short colour mark of the Union Cycliste Internationale.
+UCI Jerseys Visual Guidelines, version 5.3, April 2025, page 7.
+https://downloads.ctfassets.net/761l7gh5x5an/4LXQmaBRcTBbKNfeeMoSCL/8f6316bf2f267d9479abb477636a9efb/2025_UCI_JERSEY_guidelines_5.3-light.pdf
+The UCI name, logo and flag belong to the Union Cycliste Internationale.
+
+The offline location lookup uses Natural Earth public-domain map units, disputed
+areas, disputed boundary lines and administrative regions at 1:10m scale.
+https://www.naturalearthdata.com/downloads/10m-cultural-vectors/10m-admin-0-breakaway-disputed-areas/
+The build tool records the source files and checksums in tools/build-ride-flags.py.

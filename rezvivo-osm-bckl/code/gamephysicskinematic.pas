@@ -89,6 +89,7 @@ begin
   if not FState.AutoMove then begin FState.UpdateObstacleWait(Dt,False);Exit end;
   Blocked:=False;
   if Assigned(FState.GroundQuery) and not GroundPlacementValid then begin
+    AccountDriveWork(Dt,0,True);
     FState.CurrentSpeed:=0;FState.MovementVelocity:=Vector3(0,0,0);FState.UpdateObstacleWait(Dt,False);Exit;
   end;
   CaptureCameraRelativeState;
@@ -148,16 +149,19 @@ begin
   end;
   BeforeTraffic:=Safe.Length;
   Dir:=FState.WorldPosition+Safe;
-  if FState.ConstrainBodyMove(FState.WorldPosition,Dir) then
-    FState.CurrentSpeed:=FState.CurrentSpeed*
-      Min(1,(Dir-FState.WorldPosition).Length/Max(1e-6,Safe.Length));
-  Safe:=Dir-FState.WorldPosition;
+  if FState.ConstrainBodyMove(FState.WorldPosition,Dir) then begin
+    Safe:=Dir-FState.WorldPosition;
+    FState.CurrentSpeed:=FState.CurrentSpeed*Min(1,Safe.Length/Max(1e-6,BeforeTraffic));
+  end;
   Blocked:=Blocked or((BeforeTraffic>1e-7)and(Safe.Length<BeforeTraffic*0.05));
   FState.UpdateObstacleWait(Dt,Blocked and(FState.TravelBrake<=0));
   FState.MovementVelocity:=Safe/Dt;
   FState.WorldPosition:=Dir;
-  if LengthBefore>1e-7 then FState.CumulativeDistance:=FState.CumulativeDistance+
-    StepDistance*Min(1,Safe.Length/LengthBefore);
+  if LengthBefore>1e-7 then StepDistance:=StepDistance*Min(1,Safe.Length/LengthBefore)
+  else StepDistance:=0;
+  FState.CumulativeDistance:=FState.CumulativeDistance+StepDistance;
+  AccountDriveWork(Dt,Min(FState.CurrentSpeed,StepDistance/Dt),
+    FState.GroundTurn.Frame.Active or (Blocked and (StepDistance<=1e-7)));
   UpdateTrajectoryFromRealVelocity(Dt);
   FActor.Transform.Translation:=Vector3(Dir.X,FActor.Transform.Translation.Y,Dir.Z);
   RestoreCameraRelativeState;
@@ -165,6 +169,7 @@ end;
 
 procedure TKinematicActorPhysics.FixedStep(const FixedDelta: Single);
 var
+  PreviousHeading:TVector3;
   Accel, MoveDist, TanFull, TanXZ, MoveScale: Single;
   SpeedBeforeStep, GroundMoveLength: Single;
   Cursor: TPathPosition;
@@ -172,7 +177,7 @@ var
   MoveDir, PathTan, WantedMove, SafeMove, NextPosition: TVector3;
   Log: Boolean;
   LOD: TPhysicsLOD;
-  DiagOn,Blocked: Boolean;
+  DiagOn,Blocked,Backing: Boolean;
 begin
   { Разовая диагностика первых кадров — почему велосипедист стоит. }
   DiagOn := FDiagFrames < 8;
@@ -230,6 +235,7 @@ begin
   if Assigned(FState.GroundQuery) and (FState.PhysicsLOD <> plMinimal) and
      not GroundPlacementValid then
   begin
+    AccountDriveWork(FixedDelta,0,True);
     FState.CurrentSpeed := 0;
     FState.MovementVelocity := Vector3(0,0,0);
     FState.UpdateObstacleWait(FixedDelta,False);
@@ -290,13 +296,16 @@ begin
   end;
 
   { 1. Direction — carrot offset by lane }
-  if FState.TrafficSteeringActive then begin
+  Backing:=FState.TrafficSteeringActive and FState.TrafficBacking;
+  if Backing then MoveDir:=FState.ForwardDir
+  else if FState.TrafficSteeringActive then begin
     MoveDir:=FState.TrafficSteeringTarget-FState.WorldPosition;MoveDir.Y:=0;
     if MoveDir.LengthSqr>0.000001 then MoveDir:=MoveDir.Normalize else MoveDir:=FState.ForwardDir;
   end else MoveDir := FPath.GetSmartRouteDirection(
     FState.WorldPosition, FState.CurrentSpeed, FixedDelta,
     FState.LaneOffset,False,FState.TrafficLookAhead);
-  SmoothRotateToDirection(MoveDir, FixedDelta);
+  PreviousHeading:=FState.ForwardDir;
+  SmoothRotateToDirection(MoveDir, FixedDelta, True);
   if Assigned(FProfiler) then FProfiler.Mark('dir');
 
   { 2. Speed — same acceleration formula at all LODs }
@@ -314,10 +323,19 @@ begin
   if Assigned(FState.TrafficMoveConstraint) then
     FState.CurrentSpeed:=Min(FState.CurrentSpeed,FState.TrafficSpeedLimit);
   if FState.TrafficSteeringActive then begin
-    FState.CurrentSpeed:=Min(FState.CurrentSpeed,2.5);
+    if Backing then begin
+      if FState.AppliedPowerWatts<=0 then FState.CurrentSpeed:=0;
+      FState.CurrentSpeed:=Min(FState.CurrentSpeed,Min(0.7,
+        Max(0,TVector3.DotProduct(FState.WorldPosition-FState.TrafficSteeringTarget,FState.ForwardDir))/FixedDelta));
+    end else FState.CurrentSpeed:=Min(FState.CurrentSpeed,2.5);
     { Near a stopped nose, turn the actual collision-tested body first.
       Forward creep during that turn would hit it before reaching the path. }
-    if TVector3.DotProduct(FState.ForwardDir,MoveDir)<0.98 then FState.CurrentSpeed:=0;
+    if TVector3.DotProduct(FState.ForwardDir,MoveDir)<0.98 then begin
+      FState.CurrentSpeed:=0;
+      { A collision-blocked pivot must age the wait just like a rejected
+        forward step, otherwise the unreachable bypass is never replanned. }
+      Blocked:=Blocked or ((PreviousHeading-FState.ForwardDir).LengthSqr<1e-10);
+    end;
   end;
 
   { 3. Movement — MoveDist is 3D road distance; project onto XZ using path slope }
@@ -333,6 +351,7 @@ begin
   if Assigned(FState.GroundQuery) then
     TanXZ := Cos(DegToRad(FState.CurrentGroundPitch));
   FState.MovementVelocity := FState.ForwardDir * (FState.CurrentSpeed * TanXZ);
+  if Backing then FState.MovementVelocity:=-FState.MovementVelocity;
   WantedMove := FState.MovementVelocity * FixedDelta;
   SafeMove := ConstrainGroundMovement(FState.WorldPosition, WantedMove);
   GroundMoveLength := SafeMove.Length;
@@ -377,6 +396,9 @@ begin
 
   { Progress is the local projection of the new physical position, not a
     comparison between arc length and the chord to an old carrot. }
+  if Backing then MoveDist:=0; { backing out does not earn course distance }
+  AccountDriveWork(FixedDelta,Min(FState.CurrentSpeed,MoveDist/FixedDelta),
+    Backing or (Blocked and (MoveDist<=1e-7)));
   Cursor := FPath.Position;
   FPath.AdvanceFollow(Cursor, MoveDist);
   FPath.Position := FPath.ProjectFollow(FState.WorldPosition, Cursor,

@@ -5,6 +5,8 @@ uses SysUtils,CastleVectors,GameMotorRoads,Osm3dTravelRoads,Osm3dVehicleData
   {$ifndef CASTLE_WEBGL},Classes,SyncObjs{$endif};
 const
   TrafficSpawnNear=90;TrafficSpawnFar=750;TrafficRetireFar=800;
+  TrafficStartClearance=30;TrafficInitialCars=8;
+  TrafficFollowingHeadway=8.0;TrafficOpposingHeadway=3.0;
 type
   TMotorFoci=array of TVector3;
   TMotorSpawnCar=record
@@ -23,7 +25,7 @@ type
     State:TMotorSpawnState;
     RecentModels:array[0..5]of LongWord;
     RecentCount:Integer;
-    AllowVisible:Boolean;
+    AllowVisible,InitialPlacement:Boolean;
   end;
   TMotorSpawnCandidate=record
     Path:TMotorPath;
@@ -87,42 +89,55 @@ function PlanMotorSpawn(const FRoads:TTravelRoads;FNetwork:TMotorRoadNetwork;
 var I,J,K,Index,FocusIndex,Count,BestCount,FocusRoad,Flow,Category,TryFocus,Chosen,Repeats:Integer;
   Counts,Targets:array[0..2]of Integer;
   Tried:array[0..15]of Integer;
-  Rev,FocusReverse,ForwardLegal,ReverseLegal,WasTried:Boolean;
+  Rev,FocusReverse,ForwardLegal,ReverseLegal,WasTried,OverlapsArrival:Boolean;
   P,Dir,Dim,FocusPoint,FocusDir,Q,Hint,Anchor:TVector3;
   Dist,Speed,Width,NearDistance,T,FocusT,StartT,Len,EntryDistance,Score,BestScore:Single;
   Candidate:TMotorSpawnCandidate;Path:TMotorPath;ModelId:LongWord;N:Integer;
+  Arrivals:array of record Flow:Integer;Seconds:Single end;
+  CandidateTimes:array[0..7]of Single;
+  ArrivalCount:Integer;Arrival,Gap,Clearance:Single;
   function NearestFocus(const P:TVector3):Single;
   var A:Integer;
   begin
     Result:=1e30;for A:=0 to High(Request.Foci)do Result:=Min(Result,RoadDistanceSq(P,Request.Foci[A]));
     Result:=Sqrt(Result);
   end;
-  function StreamAtFocus(const Candidate:TMotorPath;FromDistance:Single):Integer;
-  var A:Integer;V,C:TVector3;U,L2,Error,Best,Along,AtDistance:Single;
+  function StreamAtFocus(const Candidate:TMotorPath;FromDistance:Single;out Seconds:Single):Integer;
+  var A:Integer;V,C:TVector3;U,L2,Error,Best,Along,AtDistance,Station,Lo,Hi,Span:Single;
   begin
-    Result:=2;Best:=Sqr(Max(8,FRoads[FocusRoad].Width*0.5+3));Along:=0;
+    Result:=2;Seconds:=0;Station:=0;Best:=Sqr(Max(8,FRoads[FocusRoad].Width*0.5+3));Along:=0;
     for A:=0 to High(Candidate)-1 do begin
       if Candidate[A+1].Distance<FromDistance-80 then Continue;
       V:=Candidate[A+1].Position-Candidate[A].Position;V.Y:=0;L2:=V.LengthSqr;
       if L2<0.01 then Continue;
       U:=EnsureRange(TVector3.DotProduct(FocusPoint-Candidate[A].Position,V)/L2,0,1);
-      C:=Candidate[A].Position+V*U;Error:=RoadDistanceSq(FocusPoint,C);
+      C:=Candidate[A].Position+(Candidate[A+1].Position-Candidate[A].Position)*U;Error:=RoadDistanceSq(FocusPoint,C);
       AtDistance:=Candidate[A].Distance+(Candidate[A+1].Distance-Candidate[A].Distance)*U;
       if(Error<Best)and(AtDistance>=FromDistance-80)and
-        (AtDistance>=40)and(Candidate[High(Candidate)].Distance-AtDistance>=60)and
+        (AtDistance>=TrafficStartClearance)and(Candidate[High(Candidate)].Distance-AtDistance>=60)and
         (Abs(C.Y-FocusPoint.Y)<3)then begin
-        Best:=Error;Along:=TVector3.DotProduct(V/Sqrt(L2),FocusDir);
+        Best:=Error;Station:=AtDistance;Along:=TVector3.DotProduct(V/Sqrt(L2),FocusDir);
         if Along>0.55 then Result:=0 else if Along< -0.55 then Result:=1 else Result:=2;
       end;
     end;
+    if Result=2 then Exit;
+    { Free-flow time along the actual lane, including slower turns. A car
+      just past the focus has a negative time and still protects its gap. }
+    Lo:=Min(FromDistance,Station);Hi:=Max(FromDistance,Station);
+    for A:=0 to High(Candidate)-1 do begin
+      if Candidate[A].Distance>=Hi then Break;
+      Span:=Min(Hi,Candidate[A+1].Distance)-Max(Lo,Candidate[A].Distance);
+      if Span>0 then Seconds:=Seconds+Span/Max(2.5,Candidate[A].Speed);
+    end;
+    if Station<FromDistance then Seconds:=-Seconds;
   end;
   function ServesThroughRoad:Boolean;
-  var Probe:TMotorPath;R:Integer;
+  var Probe:TMotorPath;R:Integer;Seconds:Single;
   begin
     Result:=False;
     for R:=0 to 1 do begin
       Probe:=FNetwork.BuildApproach(FocusRoad,R<>0,FocusT,120,Request.State.Seed,0);
-      if(Length(Probe)>1)and(StreamAtFocus(Probe,0)<2)and
+      if(Length(Probe)>1)and(StreamAtFocus(Probe,0,Seconds)<2)and
         (NearestFocus(Probe[High(Probe)].Position)>=TrafficSpawnNear)then Exit(True);
     end;
   end;
@@ -173,9 +188,17 @@ begin
   ForwardLegal:=MotorRoadUsable(FRoads[FocusRoad],FocusReverse);
   ReverseLegal:=MotorRoadUsable(FRoads[FocusRoad],not FocusReverse);
   Counts[0]:=0;Counts[1]:=0;Counts[2]:=0;
+  ArrivalCount:=0;SetLength(Arrivals,Length(Request.Cars));
+  if Request.InitialPlacement then Clearance:=TrafficStartClearance else Clearance:=TrafficSpawnNear;
   for I:=0 to High(Request.Cars)do if Request.Cars[I].Active and
     (RoadDistanceSq(Request.Cars[I].Placement.Position,FocusPoint)<Sqr(TrafficRetireFar))then
-      Inc(Counts[StreamAtFocus(Request.Cars[I].Path,Request.Cars[I].Distance)]);
+    begin
+      Flow:=StreamAtFocus(Request.Cars[I].Path,Request.Cars[I].Distance,Arrival);
+      Inc(Counts[Flow]);
+      if (Flow<2)and(Arrival> -TrafficFollowingHeadway)then begin
+        Arrivals[ArrivalCount].Flow:=Flow;Arrivals[ArrivalCount].Seconds:=Arrival;Inc(ArrivalCount);
+      end;
+    end;
   Targets[0]:=8;Targets[1]:=8;Targets[2]:=4;
   if not ForwardLegal then begin Targets[0]:=0;Targets[1]:=16 end;
   if not ReverseLegal then begin Targets[1]:=0;Targets[0]:=16 end;
@@ -184,6 +207,7 @@ begin
     directional budget to the legal stream, not to cross traffic. }
   Inc(Result.State.Attempt);Category:=Integer(Result.State.Attempt mod 5);
   if Category=4 then Category:=2 else Category:=Category mod 2;
+  if Request.InitialPlacement then Category:=Integer(Result.State.Attempt mod 2);
   if Counts[Category]>=Targets[Category]then begin
     Category:=-1;BestScore:=-1;
     for I:=0 to 2 do if(Targets[I]>0)and(Counts[I]<Targets[I])then begin
@@ -208,7 +232,10 @@ begin
       { Shorter entries behind/outside the frustum, progressively farther
         entries for a straight visible oncoming road. Build the whole legal
         connected path through the focus, not a random disconnected way. }
-      EntryDistance:=TrafficSpawnNear+30+(Result.State.Seed shr 10)mod 600;
+      if Request.InitialPlacement and(K<32)then
+        EntryDistance:=EnsureRange((4+BestCount*9+((Result.State.Seed shr 10)mod 400)*0.01)*
+          FRoads[FocusRoad].Traffic.SpeedLimit,TrafficStartClearance+6,TrafficSpawnFar-30)
+      else EntryDistance:=TrafficSpawnNear+30+(Result.State.Seed shr 10)mod 600;
       Path:=FNetwork.BuildApproach(FocusRoad,Rev,FocusT,EntryDistance,Result.State.Seed,ModelId);
     end else begin
       Index:=Result.State.Seed mod LongWord(Length(FRoads));Rev:=(Result.State.Seed and 256)<>0;
@@ -222,20 +249,59 @@ begin
     end;
     if(Length(Path)<2)or(Path[High(Path)].Distance<90)then Continue;
     if not Request.AllowVisible and(NearestFocus(Path[High(Path)].Position)<TrafficSpawnNear)then Continue;
-    Flow:=StreamAtFocus(Path,0);
+    Flow:=StreamAtFocus(Path,0,Arrival);
     if not Request.AllowVisible and((Flow<>Category)or(Counts[Flow]>=Targets[Flow]))then Continue;
     SampleMotorPath(Path,0,P,Dir,Speed,Width);Dist:=NearestFocus(P);
-    if not Request.AllowVisible and((Dist<TrafficSpawnNear)or
+    if not Request.AllowVisible and((Dist<Clearance)or
       (RoadDistanceSq(P,FocusPoint)>Sqr(TrafficSpawnFar)))then Continue;
+    if not Request.AllowVisible and(Flow<2)then begin
+      OverlapsArrival:=False;
+      for J:=0 to ArrivalCount-1 do begin
+        if Flow=Arrivals[J].Flow then Gap:=TrafficFollowingHeadway else Gap:=TrafficOpposingHeadway;
+        if Abs(Arrival-Arrivals[J].Seconds)<Gap then begin OverlapsArrival:=True;Break end;
+      end;
+      if OverlapsArrival then Continue;
+    end;
     Candidate:=Default(TMotorSpawnCandidate);Candidate.Path:=Path;
     Candidate.ModelId:=ModelId;Candidate.Seed:=Result.State.Seed;Candidate.Flow:=Flow;
     Candidate.FocusIndex:=FocusIndex;Candidate.FocusPoint:=FocusPoint;
     Candidate.FocusDirection:=FocusDir;Candidate.FlowWay:=FRoads[FocusRoad].WayId;
-    N:=Length(Result.Candidates);SetLength(Result.Candidates,N+1);Result.Candidates[N]:=Candidate;
+    N:=Length(Result.Candidates);SetLength(Result.Candidates,N+1);J:=N;
+    { Offer the earliest available arrival first. Keep alternatives for a
+      camera or lane-occupancy rejection when the result is committed. }
+    if not Request.AllowVisible and(Flow<2)then
+      while(J>0)and(CandidateTimes[J-1]>Arrival)do begin
+        Result.Candidates[J]:=Result.Candidates[J-1];CandidateTimes[J]:=CandidateTimes[J-1];Dec(J);
+      end;
+    Result.Candidates[J]:=Candidate;CandidateTimes[J]:=Arrival;
     { A bounded batch lets the main thread reject occupied/currently visible
       entries without asking the planner to rebuild the same approaches. }
     if N>=7 then Exit;
   end;
+end;
+
+function PlanInitialTraffic(const Roads:TTravelRoads;Network:TMotorRoadNetwork;
+  const Initial:TMotorSpawnRequest):TMotorSpawnResult;
+var Request:TMotorSpawnRequest;Plan:TMotorSpawnResult;Car:TMotorSpawnCar;
+  C:TMotorSpawnCandidate;Attempt,N,I:Integer;
+begin
+  Result:=Default(TMotorSpawnResult);Request:=Initial;
+  Request.Cars:=Copy(Initial.Cars);
+  for Attempt:=1 to TrafficInitialCars*3 do begin
+    Plan:=PlanMotorSpawn(Roads,Network,Request);Request.State:=Plan.State;
+    if Length(Plan.Candidates)=0 then Continue;
+    C:=Plan.Candidates[0];
+    N:=Length(Result.Candidates);SetLength(Result.Candidates,N+1);Result.Candidates[N]:=C;
+    if N+1=TrafficInitialCars then Break;
+    { Reserve each planned arrival before choosing the next. The live lane
+      manager still validates all placements while the loading screen is up. }
+    Car:=Default(TMotorSpawnCar);Car.Active:=True;Car.Path:=C.Path;
+    Car.Placement.Position:=C.Path[0].Position;
+    I:=Length(Request.Cars);SetLength(Request.Cars,I+1);Request.Cars[I]:=Car;
+    for I:=High(Request.RecentModels)downto 1 do Request.RecentModels[I]:=Request.RecentModels[I-1];
+    Request.RecentModels[0]:=C.ModelId;Request.RecentCount:=Min(Length(Request.RecentModels),Request.RecentCount+1);
+  end;
+  Result.State:=Request.State;
 end;
 
 constructor TMotorPlanWorker.Create;
@@ -302,8 +368,10 @@ begin
       FreeAndNil(FNetwork);FNetwork:=TMotorRoadNetwork.Create(Job.Roads);
       FNetworkRevision:=Job.RoadRevision;
     end;
-    if Job.Kind=mpSpawn then Job.SpawnResult:=PlanMotorSpawn(Job.Roads,FNetwork,Job.Spawn)
-    else Job.Extension:=FNetwork.ContinuePath(Job.Path,Job.Seed,Job.ModelId);
+    if Job.Kind=mpSpawn then begin
+      if Job.Spawn.InitialPlacement then Job.SpawnResult:=PlanInitialTraffic(Job.Roads,FNetwork,Job.Spawn)
+      else Job.SpawnResult:=PlanMotorSpawn(Job.Roads,FNetwork,Job.Spawn);
+    end else Job.Extension:=FNetwork.ContinuePath(Job.Path,Job.Seed,Job.ModelId);
   except on E:Exception do Job.ErrorText:=E.ClassName+': '+E.Message end;
   Job.ElapsedMs:=Started.ElapsedTime*1000;
 end;

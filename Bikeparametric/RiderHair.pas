@@ -1,7 +1,7 @@
 unit RiderHair;
 {$mode objfpc}{$H+}
 interface
-uses Classes, RiderShaderSharing, X3DNodes, X3DFields, CastleVectors, CastleScene, CastleTransform,
+uses Classes, RiderFrameWorkers, RiderShaderSharing, X3DNodes, X3DFields, CastleVectors, CastleScene, CastleTransform,
   RiderHairData, RiderHairPhysics, RiderHairComputeGL, AvatarGaitCompute, fpjson, CastleRenderInstance, CharacterRenderView;
 type
   TRiderWindSampler=function(const WorldPosition:TVector3):TVector3;
@@ -92,12 +92,20 @@ type
     FScale:Single;
     FHelmet,FCovered,FScalpAttached:Boolean;
     FMaskPath:String;
+    FPhysicsTask:TRiderFrameTask;
+    FStepFrame:TMatrix4;
+    FStepGravity,FStepWind,FStepTravel:TVector3;
+    FStepDt,FStepSpeed:Single;
+    FStepUpload,FStepReady:Boolean;
+    FStepPoints:THairPoints;
+
     FData:TRiderHairData;
     FPhysics:TRiderHairPhysics;
     FLod:Integer;
     FShadowLod:Integer;
     FScreenPixels,FShadowPixels:Single;
     FDetail,FTickAccum:Single;
+    procedure CalculateStep;
     procedure AttachScalp(Node:TX3DNode);
     procedure EnsureStyle(Value:TRiderHairStyle);
     procedure SetStyle(Value:TRiderHairStyle);
@@ -121,6 +129,8 @@ type
     procedure Follow(const Matrix:TMatrix4);
     procedure InstallScalp(Root:TX3DNode;const MaskPath:String);
     procedure BindScene(Scene:TCastleScene);
+    procedure BeginUpdate(Scene:TCastleScene;Dt,Speed:Single;ParentWorld:PMatrix4=nil);
+    procedure FinishUpdate;
     procedure Update(Scene:TCastleScene;Dt,Speed:Single;ParentWorld:PMatrix4=nil);
     procedure SetTorso(Scene:TCastleScene;const A,B:TVector3;Radius:Single);
     function CaptureReplay:THairMotionState;
@@ -207,7 +217,7 @@ destructor TRiderHair.Destroy;
 begin
   if(FScene<>nil)and(TMethod(FScene.OnRenderShapeFilter).Data=Pointer(Self))then
     FScene.OnRenderShapeFilter:=FPreviousFilter;
-  FPoints.Free;FPhysics.Free;
+  FPhysicsTask.Free;FPoints.Free;FPhysics.Free;
   { The scene owns its geometry, materials and effects. The process cache owns
     only packed, immutable vertices and guides, never scene-bound nodes. }
   inherited;
@@ -316,7 +326,7 @@ begin
       for J:=0 to 2 do Used[Geo.FdIndex.Items[I*3+J]]:=True;
   for I:=0 to Coord.FdPoint.Count-1 do if Used[I]then begin
     Map[I]:=CapCoord.FdPoint.Count;P:=(Coord.FdPoint.Items[I]-FHead)*(1/FScale);N:=Normals.FdVector.Items[I];
-    CapCoord.FdPoint.Items.Add(P+N*0.0012);CapNormals.FdVector.Items.Add(N);CapUV.FdPoint.Items.Add(UV.FdPoint.Items[I]);
+    CapCoord.FdPoint.Items.Add(P+N*(0.0016+0.0009*EnsureRange(-P.Z/0.065,0,1)));CapNormals.FdVector.Items.Add(N);CapUV.FdPoint.Items.Add(UV.FdPoint.Items[I]);
     Flow:=Vector3(0,-1,0)+N*N.Y;
     if Flow.LengthSqr<0.001 then Flow:=Vector3(0,0,-1);Flow:=Flow.Normalize;
     B.FdValue.Items.Add(-1);B.FdValue.Items.Add(0);B.FdValue.Items.Add(0);B.FdValue.Items.Add(0);
@@ -393,6 +403,8 @@ begin TRiderHair(Source).RestoreView(State) end;
 function TRiderHair.FilterShape(const Shape:TAbstractShapeNode;const Params:TRenderParams):Boolean;
 var V:TObject;Saved:TRiderHairViewState;
 begin
+  if Assigned(FPreviousFilter) and not FPreviousFilter(Shape,Params) then Exit(False);
+  if not (Shape is TRiderHairShape) or (TRiderHairShape(Shape).Hair<>Self) then Exit(True);
   V:=ResolveInstanceValue(Params.InstanceValues,Self);
   if V=Self then Exit(FilterShapeCore(Shape,Params,FRoot.Matrix));
   if not(V is TRiderHairView)then raise EInvalidOperation.Create('Invalid character hair view');
@@ -405,10 +417,7 @@ function TRiderHair.FilterShapeCore(const Shape:TAbstractShapeNode;const Params:
 const QualityScale:array[0..3]of Single=(0.40,0.65,1.0,1.5);
 var M:TMatrix4;P:TVector3;Clip:TVector4;Pixels,Scale:Single;Lod,Quality:Integer;
 begin
-  Result:=True;
-  if Assigned(FPreviousFilter)then Result:=FPreviousFilter(Shape,Params);
-  if not Result or not(Shape is TRiderHairShape)then Exit;
-  if TRiderHairShape(Shape).Hair<>Self then Exit;
+
   if FStyle=rhsBald then Exit(False);
   M:=Params.Transformation^.Transform*HairMatrix;
   Scale:=Max(M.MultDirection(Vector3(1,0,0)).Length,
@@ -438,15 +447,15 @@ begin
   FRoot.Matrix:=Matrix*TranslationMatrix(FHead)*ScalingMatrix(Vector3(FScale,FScale,FScale));
 end;
 procedure TRiderHair.SendPhysics;
-var I:Integer;
 begin
   if not RiderHairProbeUpload then Exit;
-  for I:=0 to HairPointCount-1 do FPoints[I]:=FPhysics.RenderPoint(I);
+  FPhysics.RenderPoints(PHairPoints(FPoints.L)^);
   FPointsField.Send(FPoints);
 end;
 procedure TRiderHair.SetStyle(Value:TRiderHairStyle);
 var I:Integer;
 begin
+  FinishUpdate;
   Value:=CanonicalHairStyle(Value);
   if(FStyle=Value)and(FChoices.WhichChoice=Ord(Value))and FPhysics.State.Valid then Exit;
   if not(Value in [rhsLongBraid,rhsDoubleBraids,rhsDreadlocks])then
@@ -463,6 +472,7 @@ end;
 procedure TRiderHair.SetHelmet(Value:Boolean);
 var I:Integer;
 begin
+  FinishUpdate;
   if FHelmet=Value then Exit;
   FHelmet:=Value;FHelmetField.Send(Ord(Value));FTickAccum:=0;
   if FData<>nil then begin
@@ -493,6 +503,7 @@ begin FPhysics.Free;inherited end;
 function TRiderHair.CreateDetachedController:TRiderHairDetachedController;
 var I:Integer;
 begin
+  FinishUpdate;
   Result:=TRiderHairDetachedController.Create;
   try
     Result.FStyle:=FStyle;Result.FHead:=FHead;Result.FScale:=FScale;
@@ -607,8 +618,10 @@ begin
   Result:=CreateHairGpuInput(FGpuState,Rows);FGpuAuthoritative:=True;
 end;
 procedure TRiderHairDetachedController.RenderPoints(out Points:THairPoints);
-var I:Integer;
-begin PullGpuState;for I:=0 to HairPointCount-1 do Points[I]:=FPhysics.RenderPoint(I) end;
+begin
+  PullGpuState;
+  FPhysics.RenderPoints(Points);
+end;
 procedure TRiderHairDetachedController.SyncState(var State:THairSimulationState);
 begin PullGpuState;Capture(State)end;
 procedure TRiderHairDetachedController.Capture(out State:THairSimulationState);
@@ -628,11 +641,35 @@ begin
   FGpuAuthoritative:=False;
 end;
 
+procedure TRiderHair.CalculateStep;
+begin
+  FPhysics.Advance(FStepDt,FStepFrame,FStepGravity,FStepWind,FStepTravel,FStepSpeed);
+  if FStepUpload then FPhysics.RenderPoints(FStepPoints);
+end;
+
+procedure TRiderHair.FinishUpdate;
+begin
+  if not FStepReady then Exit;
+  FStepReady:=False;
+  FPhysicsTask.Finish;
+  if FStepUpload then begin
+    Move(FStepPoints[0],FPoints.L^,SizeOf(FStepPoints));
+    FPointsField.Send(FPoints);
+  end;
+end;
+
 procedure TRiderHair.Update(Scene:TCastleScene;Dt,Speed:Single;ParentWorld:PMatrix4);
+begin
+  BeginUpdate(Scene,Dt,Speed,ParentWorld);
+  FinishUpdate;
+end;
+
+procedure TRiderHair.BeginUpdate(Scene:TCastleScene;Dt,Speed:Single;ParentWorld:PMatrix4);
 const QualityScale:array[0..3]of Single=(0.40,0.65,1.0,1.5);
 var Frame,WorldFrame,WorldInverse,ToParent:TMatrix4;Wind,Gravity,Forward:TVector3;
   Pixels,NewDetail:Single;Quality:Integer;
 begin
+  FinishUpdate;
   if(FData=nil)or(FStyle=rhsBald)or(Scene=nil)then Exit;
   if FBundlesAppearance<>nil then FBundlesAppearance.AlphaToCoverage:=RiderHairProbeCoverage;
   Frame:=Scene.Transform*FRoot.Matrix;
@@ -667,12 +704,17 @@ begin
   Wind:=Wind-Forward*Max(Speed,0);
   Wind:=ToParent.MultDirection(Wind);
   Gravity:=ToParent.MultDirection(Vector3(0,-9.81,0));
-  FPhysics.Advance(FTickAccum,Frame,Gravity,Wind,ToParent.MultDirection(Forward),Speed);
-  FTickAccum:=0;SendPhysics;
+  FStepDt:=FTickAccum;FStepFrame:=Frame;FStepSpeed:=Speed;
+  FStepGravity:=Gravity;FStepWind:=Wind;FStepTravel:=ToParent.MultDirection(Forward);
+  FStepUpload:=RiderHairProbeUpload;
+  if FPhysicsTask=nil then FPhysicsTask:=TRiderFrameTask.Create;
+  FPhysicsTask.Submit(fwHair,@CalculateStep);
+  FStepReady:=True;FTickAccum:=0;
 end;
 procedure TRiderHair.SetTorso(Scene:TCastleScene;const A,B:TVector3;Radius:Single);
 var Inv,Frame:TMatrix4;Scale:Single;
 begin
+  FinishUpdate;
   if Scene=nil then Exit;
   Frame:=Scene.Transform*FRoot.Matrix;
   if not Frame.TryInverse(Inv)then Exit;
@@ -681,17 +723,20 @@ begin
 end;
 function TRiderHair.CaptureReplay:THairMotionState;
 begin
+  FinishUpdate;
   Result:=FPhysics.State;Result.PendingTime:=FTickAccum;
   Result.DetailLevel:=FLod;Result.ShaderDetail:=FDetail;
 end;
 procedure TRiderHair.RestoreReplay(const Value:THairMotionState);
 begin
+  FinishUpdate;
   FPhysics.Restore(Value);FTickAccum:=Value.PendingTime;
   FLod:=EnsureRange(Value.DetailLevel,0,HairLodCount-1);
   FDetail:=EnsureRange(Value.ShaderDetail,0,1);FDetailField.Send(FDetail);SendPhysics;
 end;
 procedure TRiderHair.DebugJson(Result:TJSONObject);
 begin
+  FinishUpdate;
   Result.Add('style',HairIds[FStyle]);Result.Add('triangles',TriangleCount);Result.Add('lod',FLod);
   Result.Add('screen_pixels',FScreenPixels);Result.Add('shadow_pixels',FShadowPixels);
   Result.Add('shadow_lod',FShadowLod);Result.Add('shadow_triangles',LodTriangleCount(FShadowLod));
@@ -704,6 +749,7 @@ end;
 
 procedure TRiderHair.CaptureSimulation(var State:THairSimulationState);
 begin
+  FinishUpdate;
   State.Color:=FColor;State.Helmet:=FHelmet;State.Covered:=FCovered;
   State.Detail:=FDetail;
   State.TickAccum:=FTickAccum;
@@ -712,6 +758,7 @@ end;
 
 procedure TRiderHair.RestoreSimulation(const State:THairSimulationState);
 begin
+  FinishUpdate;
   { Restore static guide selection before restoring the actor's independent
     integration state. SetStyle/Helmet may reset the solver. }
   SetStyle(State.View.Style);SetHelmet(State.Helmet);SetCovered(State.Covered);

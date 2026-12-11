@@ -10,7 +10,7 @@ function VehicleTone(ColorId:LongWord):TVector4;
 function CreateVehicleToneEffect(ColorId:LongWord):TEffectNode;
 
 implementation
-uses SysUtils,Math,X3DFields,CastleRenderOptions,Osm3dRtxMaterials,CastleEffectSharing;
+uses SysUtils,Math,CastleBoxes,SceneDaylight,X3DFields,CastleRenderOptions,Osm3dRtxMaterials,CastleEffectSharing;
 
 function VehicleTone(ColorId:LongWord):TVector4;
 const Hue:array[0..11]of Single=(0,62,133,196,262,318,30,110,225,285,0,0);
@@ -35,6 +35,9 @@ end;
 const VehicleFragment =
   RTX_MATERIAL_GLSL+#10+
   'vec3 direction_eye_to_world_space(vec3 d);'#10+
+  '#ifdef RZ_VEHICLE_LENS'#10+
+  'varying float lamp_end; uniform vec4 rz_daylight; uniform bool castle_ScreenEmission;'#10+
+  '#endif'#10+
   'uniform float vehicle_live;'#10+
   'uniform float vehicle_paint;'#10+
   'uniform vec4 vehicle_tone;'#10+
@@ -81,16 +84,72 @@ const VehicleFragment =
   ' color.rgb+=vehicleAlbedo*(0.96*(1.0-vehicleMetal))*diffuse+fresnel*reflected;'#10+
   '}'#10+
   { Keep normal/depth data out of gamma conversion, fog and tone mapping. }
-  'void PLUG_fragment_end(inout vec4 color){if(rz_capture>0.5)color=vehicleRequest;}'#10;
+  'void PLUG_fragment_end(inout vec4 color){'#10+
+  ' if(rz_capture>0.5){color=vehicleRequest;return;}'#10+
+  '#ifdef RZ_VEHICLE_LENS'#10+
+  ' float lampPower=lamp_end>0.?1.:rz_daylight.z;'#10+
+  ' if(lampPower>.001){'#10+
+  '  vec3 glass=pow(max(vehicleAlbedo,vec3(0.)),vec3(1./2.2));'#10+
+  '  float peak=max(glass.r,max(glass.g,glass.b));'#10+
+  '  vec3 lamp=lamp_end>0.?vec3(1.,.94,.76):vec3(1.,.038,.008);'#10+
+  '#ifdef RZ_LENS_COVER'#10+
+  '  color.a*=1.-.96*smoothstep(.80,.98,abs(lamp_end))*lampPower;'#10+
+  '#else'#10+
+  '  color.rgb=mix(color.rgb,lamp*(.85+.15*min(1.,peak)),lampPower);'#10+
+  '  if(castle_ScreenEmission)color.a=1.-lampPower;'#10+
+  '#endif'#10+
+  ' }'#10+
+  '#endif'#10+
+  '}'#10;
 
 type
   TVehicleMaterialVisitor=class
-    Dynamic,Repaint:Boolean;
+    Dynamic,Repaint,CoverPass:Boolean;
+    LensBounds:array[Boolean,Boolean] of TBox3D;
+    function MarkLamp(Node:TX3DNode;Stack:TX3DGraphTraverseStateStack;
+      ParentInfo:PTraversingInfo;var IntoChildren:Boolean):Pointer;
     procedure Visit(Node:TX3DNode);
   end;
 
+function TVehicleMaterialVisitor.MarkLamp(Node:TX3DNode;Stack:TX3DGraphTraverseStateStack;
+  ParentInfo:PTraversingInfo;var IntoChildren:Boolean):Pointer;
+var S:TShapeNode;App:TAppearanceNode;G:TAbstractGeometryNode;Positions:TMFVec3f;
+    Name:string;Values:array of Single;I:Integer;P:TVector3;Front,Right,HasLamp:Boolean;Attribute:TFloatVertexAttributeNode;Attributes:TMFNode;
+begin
+  Result:=nil;S:=TShapeNode(Node);
+  if not (S.Appearance is TAppearanceNode) or (S.Geometry=nil) then Exit;
+  App:=TAppearanceNode(S.Appearance);if not (App.Material is TPhysicalMaterialNode) then Exit;
+  Name:=LowerCase(App.X3DName+' '+App.Material.X3DName+' '+S.X3DName);
+  if CoverPass then begin
+    if Pos('glass',Name)=0 then Exit;
+  end else if (Pos('optic',Name)=0) and (Pos('headlight',Name)=0) and (Pos('taillight',Name)=0) then Exit;
+  G:=S.Geometry;
+  if not (G.Field('attrib') is TMFNode) or not G.InternalCoord(Stack.Top,Positions) or (Positions=nil) then Exit;
+  Attributes:=TMFNode(G.Field('attrib'));
+  for I:=0 to Attributes.Count-1 do
+    if (Attributes[I] is TFloatVertexAttributeNode) and
+       (TFloatVertexAttributeNode(Attributes[I]).NameField='lampLongitudinal') then Exit;
+  { Catalogue roots are normalized to +Z forward. Preserve that coordinate
+    on the real lens mesh before individual car poses and wheel rigs use it. }
+  SetLength(Values,Positions.Count);HasLamp:=False;
+  for I:=0 to High(Values) do begin
+    P:=Stack.Top.Transformation.Transform.MultPoint(Positions.Items[I]);
+    Front:=P.Z>=0;Right:=P.X>=0;
+    if CoverPass then begin
+      if LensBounds[Front,Right].IsEmpty or not LensBounds[Front,Right].Contains(P) then Continue;
+    end else LensBounds[Front,Right].Include(P);
+    if Front then Values[I]:=1 else Values[I]:=-1;
+    HasLamp:=True;
+  end;
+  if not HasLamp then Exit;
+  App.MetadataBoolean['rezvivo.liveLens']:=True;
+  App.MetadataBoolean['rezvivo.lensCover']:=CoverPass;
+  Attribute:=TFloatVertexAttributeNode.Create;Attribute.NameField:='lampLongitudinal';
+  Attribute.NumComponents:=1;Attribute.SetValue(Values);Attributes.Add(Attribute);
+end;
+
 procedure TVehicleMaterialVisitor.Visit(Node:TX3DNode);
-var App:TAppearanceNode;Effect:TEffectNode;Part:TEffectPartNode;I:Integer;Name:string;
+var App:TAppearanceNode;Effect:TEffectNode;Part,Vertex:TEffectPartNode;I:Integer;Name:string;
 begin
   App:=TAppearanceNode(Node);
   { Generic renderer diagnostic tag, also on non-PBR vehicle parts. }
@@ -116,17 +175,36 @@ begin
   Effect.SetShaderLibraries(['castle-shader:/EyeWorldSpace.glsl']);
   AttachRtxMaterial(Effect);
   Part:=TEffectPartNode.Create;Part.ShaderType:=stFragment;
-  Part.Contents:=VehicleFragment;Effect.SetParts([Part]);
+  if Dynamic and App.MetadataBoolean['rezvivo.liveLens'] then begin
+    BindDaylight(Effect);
+    Vertex:=TEffectPartNode.Create;Vertex.ShaderType:=stVertex;
+    Vertex.Contents:='attribute float lampLongitudinal; varying float lamp_end;'+#10+
+      'void PLUG_vertex_object_space(const vec4 p,const vec3 n){lamp_end=lampLongitudinal;}';
+    Part.Contents:='#define RZ_VEHICLE_LENS'+#10+VehicleFragment;
+    if App.MetadataBoolean['rezvivo.lensCover'] then Part.Contents:='#define RZ_LENS_COVER'+#10+Part.Contents;
+    Effect.SetParts([Vertex,Part]);
+  end else begin Part.Contents:=VehicleFragment;Effect.SetParts([Part]) end;
   ShareEffectProgram(Effect);
 end;
 
 procedure PrepareVehicleMaterials(Root:TX3DNode;Dynamic:Boolean;Repaint:Boolean);
-var Visitor:TVehicleMaterialVisitor;
+var Visitor:TVehicleMaterialVisitor;F,R:Boolean;
 begin
   if Root=nil then Exit;
   Visitor:=TVehicleMaterialVisitor.Create;
   Visitor.Dynamic:=Dynamic;Visitor.Repaint:=Repaint;
-  try Root.EnumerateNodes(TAppearanceNode,@Visitor.Visit,False);
+  try
+    if Dynamic then begin
+      for F:=False to True do for R:=False to True do Visitor.LensBounds[F,R]:=TBox3D.Empty;
+      Root.Traverse(TShapeNode,@Visitor.MarkLamp);
+      { Some vehicles place smoked transparent covers ahead of the optics.
+        Restrict their night transmission change to the actual lamp bounds. }
+      for F:=False to True do for R:=False to True do
+        if not Visitor.LensBounds[F,R].IsEmpty then
+          Visitor.LensBounds[F,R].ExpandMe(Vector3(0.15,0.12,0.28));
+      Visitor.CoverPass:=True;Root.Traverse(TShapeNode,@Visitor.MarkLamp);
+    end;
+    Root.EnumerateNodes(TAppearanceNode,@Visitor.Visit,False);
   finally Visitor.Free end;
 end;
 end.

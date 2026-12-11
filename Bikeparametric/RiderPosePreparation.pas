@@ -6,8 +6,27 @@ unit RiderPosePreparation;
   thread. Expressions are compiled from the same GLSL metadata as the legacy
   vertex path, with shared subexpressions instead of a second authored model. }
 interface
-uses Classes, SysUtils, Math, CastleVectors;
+uses Classes, SysUtils, Math, CastleVectors, CastleUtils, TripoRig;
 type
+  TGaitJointRotations=array of TVector4;
+  { Owned by a prepared gait job. The skeleton is its private numeric clone. }
+  TPreparedGaitJoints=class
+  private
+    FRig:TTripoRig;
+    FRest,FLocal:TGaitJointRotations;
+    FPrepared:Boolean;
+  public
+    Angles:TSingleList;
+    constructor Create(Rig:TTripoRig);
+    destructor Destroy;override;
+    procedure SetRest(const Rest:array of TVector4);
+    procedure Calculate;
+    procedure CalculateFromPose;
+    function Matches(Rig:TTripoRig;const Rest:array of TVector4):Boolean;
+    procedure CopyMatricesTo(Rig:TTripoRig);
+    property LocalRotations:TGaitJointRotations read FLocal;
+    property Prepared:Boolean read FPrepared;
+  end;
   TRiderPoseJointInput=record
     Routing,Parent:Integer;
     Rest,HandRest,Face,BindRotation:TMatrix4;
@@ -68,7 +87,73 @@ procedure RiderPoseJoints(const Inputs:array of TRiderPoseJointInput;const Palet
   const Grip:TVector2;const Matrices,Deltas:TMatrix4List;const Quaternions:TVector4List;
   const Angles:TVector3List);
 implementation
-uses TripoRig;
+uses CastleQuaternions;
+
+constructor TPreparedGaitJoints.Create(Rig:TTripoRig);
+begin
+  inherited Create;
+  FRig:=Rig;Angles:=TSingleList.Create;
+end;
+
+destructor TPreparedGaitJoints.Destroy;
+begin Angles.Free;inherited end;
+
+procedure TPreparedGaitJoints.SetRest(const Rest:array of TVector4);
+begin
+  FPrepared:=False;
+  SetLength(FRest,Length(Rest));SetLength(FLocal,Length(Rest));
+  if Length(Rest)>0 then Move(Rest[0],FRest[0],Length(Rest)*SizeOf(TVector4));
+end;
+
+procedure TPreparedGaitJoints.Calculate;
+begin
+  if (FRig.JointCount>0) and (Length(FRest)=FRig.JointCount) then FRig.ComputePose;
+  CalculateFromPose;
+end;
+
+procedure TPreparedGaitJoints.CalculateFromPose;
+var J:Integer;D:TTripoMat4;Q:TTripoVec4;R:TQuaternion;
+begin
+  FPrepared:=False;
+  if (FRig.JointCount=0)or(Length(FRest)<>FRig.JointCount)then Exit;
+  Angles.Count:=3*FRig.JointCount;
+  for J:=0 to FRig.JointCount-1 do begin
+    Q:=FRig.DeltaQuat(J);
+    R:=CastleQuaternions.QuatFromAxisAngle(FRest[J])*Quaternion(Vector4(Q.X,Q.Y,Q.Z,Q.W));
+    FLocal[J]:=R.ToAxisAngle;
+    D:=FRig.Delta[J];
+    Angles[3*J]:=ArcTan2(D[6],D[10]);
+    Angles[3*J+1]:=ArcTan2(-D[2],Sqrt(Sqr(D[0])+Sqr(D[1])));
+    Angles[3*J+2]:=ArcTan2(D[1],D[0]);
+  end;
+  FPrepared:=True;
+end;
+
+function TPreparedGaitJoints.Matches(Rig:TTripoRig;const Rest:array of TVector4):Boolean;
+var Bytes:SizeUInt;
+begin
+  Result:=FPrepared and(Rig.JointCount=FRig.JointCount)and(Length(Rest)=Length(FRest));
+  if not Result then Exit;
+  Bytes:=SizeUInt(Rig.JointCount)*SizeOf(TTripoMat4);
+  Result:=CompareMem(@FRest[0],@Rest[0],Length(Rest)*SizeOf(TVector4)) and
+    CompareMem(@FRig.Delta[0],@Rig.Delta[0],Bytes) and
+    CompareMem(@FRig.BindLocal[0],@Rig.BindLocal[0],Bytes) and
+    CompareMem(@FRig.InvBind[0],@Rig.InvBind[0],Bytes) and
+    CompareMem(@FRig.JointParent[0],@Rig.JointParent[0],Rig.JointCount*SizeOf(Rig.JointParent[0]));
+end;
+
+procedure TPreparedGaitJoints.CopyMatricesTo(Rig:TTripoRig);
+var Bytes:SizeUInt;
+begin
+  Bytes:=SizeUInt(Rig.JointCount)*SizeOf(TTripoMat4);
+  { An external pose callback usually applied both arrays before a modifier
+    ran. Repair only derived matrices that still differ after the modifier. }
+  if not CompareMem(@FRig.WorldPose[0],@Rig.WorldPose[0],Bytes) then
+    Move(FRig.WorldPose[0],Rig.WorldPose[0],Bytes);
+  if not CompareMem(@FRig.SkinMatrix[0],@Rig.SkinMatrix[0],Bytes) then
+    Move(FRig.SkinMatrix[0],Rig.SkinMatrix[0],Bytes);
+end;
+
 procedure RiderPoseJoint(const Input:TRiderPoseJointInput;const Palette:TMatrix4List;
   const Grip:TVector2;out Matrix,Delta:TMatrix4);
 var Code,Kind,Part,Slot,HandSlot,Side,C,R:Integer;D,Hand,M:TMatrix4;

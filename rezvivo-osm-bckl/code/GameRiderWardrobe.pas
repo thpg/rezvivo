@@ -4,12 +4,15 @@ interface
 uses Classes, SysUtils, fpjson, RiderTripo, RiderHeadAppearance,
   CastleUIControls, CastleControls, CastleVectors, GameMenuTheme;
 const
+  WardrobeBuildRevision='wardrobe-v23';
   WardrobeSlots:array[0..4]of string=('top','bottom','outer','feet','head');
 type TWardrobePresets=array[0..4]of string;
 { Finite material schemas for loading-time preparation. No user preference
   writes. Outer garments hide tops, so both groups must be represented. }
 function WardrobeShaderVariantCount:Integer;
 function WardrobeShaderVariant(Index:Integer):TWardrobePresets;
+{ Offline asset builder, always uses the current wardrobe generator. }
+function GenerateAuthoredWardrobe(const Path:string):string;
 function WardrobeSelection(Slot:Integer;RiderIndex:Integer=0):string;
 procedure SelectWardrobe(const Slot,Preset:string;RiderIndex:Integer=0);
 function WardrobeRiderPath(const BasePath:string;RiderIndex:Integer=0):string;
@@ -42,7 +45,7 @@ implementation
 uses Math, SyncObjs, md5, jsonparser, UiTranslations, GameUserData,
   GameRouteLibraryData, GltfCore, AvatarGlbIO, AvatarWardrobe, AvatarWardrobeGeometry, AvatarClothMotion, X3DNodes,
   RiderHair, RiderOcclusion, RiderBodyParameters, RiderBodyMorph, RiderGarmentState, RiderRuntimeAudit,
-  GameWardrobeLod;
+  GameWardrobeLod,GameWardrobePrebake;
 const
   SlotTitles:array[0..4]of string=('Top','Bottom','Outer layer','Footwear','Headwear');
   OptionCount:array[0..4]of Integer=(5,5,5,4,4);
@@ -122,7 +125,8 @@ begin
     end;
     if((A.Count=0)and not BareHands)or(BasePath='')then Exit;
     if BareHands then O.Add('bareHands',True);
-    O.Add('base',BasePath);Key:='wardrobe-v22|'+O.AsJSON;
+    O.Add('base',BasePath);Key:=WardrobeBuildRevision+'|'+O.AsJSON;
+    if BareHands then Key:=Key+'|'+BarePalmRevision;
     if FindFirst(BasePath,faAnyFile,Info)=0 then begin
       Key:=Key+'|'+IntToStr(Info.Time)+'|'+IntToStr(Info.Size);FindClose(Info);
     end;
@@ -132,7 +136,7 @@ begin
   finally O.Free end;
 end;
 
-function PrepareWardrobe(const Path:string):string;
+function PrepareWardrobeCore(const Path:string;AllowBundled:Boolean):string;
 var Doc:TGlbDoc;O,Item,P:TJSONObject;Items,Existing:TJSONArray;I:Integer;Temp:string;
   HasOuter:Boolean;
 begin
@@ -143,8 +147,14 @@ begin
   BuildLock.Enter;
   try
     if FileExists(Result)then Exit;
+    Temp:=Result+'.'+IntToHex(GetProcessID,8)+'.tmp';
     O:=ReadAccountJSON(Path);Doc:=TGlbDoc.Create;
     try
+      if AllowBundled and RestorePrebakedWardrobe(O,WardrobeBuildRevision,Temp) then begin
+        if not RenameFile(Temp,Result) and not FileExists(Result) then
+          raise EWriteError.Create('Cannot store prepared clothing');
+        Exit;
+      end;
       if(O=nil)or not Doc.LoadFromFile(O.Get('base',''))then raise EReadError.Create('Cannot load clothing base');
       Existing:=WardrobeItems(Doc);
       for I:=0 to CountOf(Existing)-1 do begin
@@ -171,14 +181,21 @@ begin
         try ChangeWardrobe(Doc,P) finally P.Free end;
       end;
       AttachWardrobeLod(Doc);
-      Temp:=Result+'.tmp';
-      try
-        Doc.SaveToFile(Temp);
-        if not RenameFile(Temp,Result)then raise EWriteError.Create('Cannot store clothing cache');
-      finally if FileExists(Temp)then DeleteFile(Temp) end;
-    finally Doc.Free;O.Free end;
+      Doc.SaveToFile(Temp);
+      if not RenameFile(Temp,Result) and not FileExists(Result) then
+        raise EWriteError.Create('Cannot store clothing cache');
+    finally
+      Doc.Free;O.Free;
+      if FileExists(Temp) then DeleteFile(Temp);
+    end;
   finally BuildLock.Leave end;
 end;
+
+function PrepareWardrobe(const Path:string):string;
+begin Result:=PrepareWardrobeCore(Path,True) end;
+
+function GenerateAuthoredWardrobe(const Path:string):string;
+begin Result:=PrepareWardrobeCore(Path,False) end;
 
 type
   TWardrobeTint=record

@@ -23,7 +23,7 @@ interface
 uses
   RiderShaderSharing, CharacterStateExtension, Classes, SysUtils, Math,
   CastleUtils, CastleVectors, CastleScene, X3DNodes, X3DFields,
-  TripoRig, RiderTripo, RiderHandGrip, RiderMotion, RiderPosePreparation;
+  TripoRig, RiderTripo, RiderHandGrip, RiderMotion, RiderPosePreparation, RiderFrameWorkers;
 
 type
   { ── этап 5: захваченные bind-константы для аналитической тени ── }
@@ -112,6 +112,17 @@ type
     FPreparedSourceRevision,FPreparedRevision,FPreparedFaceRevision,FPreparedBodyRevision:QWord;
     FJointRouting:array of Integer;
     FPreparedInputs:array of TRiderPoseJointInput;
+    FNativeDelta:array of TTripoMat4;
+    FJobHasNativeAngles:Boolean;
+    FJobGrip:TVector2;
+    FJobFaceRevision,FJobBodyRevision:QWord;
+    FPoseTask,FCyclingTask:TRiderFrameTask;
+    FCyclingPending,FShInParametric,FHasHelmetMatrix:Boolean;
+    FShInLeanAxis:TVector3;
+    FShInModel,FHelmetMatrix:TMatrix4;
+    FShInFootYawDegrees,FShInTwistDegrees:Single;
+    FCyclingChanges:record Scalars,Transform,Vectors,Palette:Boolean end;
+    FJobActive:Boolean;
     FFinalList,FJointDeltaList,FPreparedBindRot:TMatrix4List;
     FQuatList:TVector4List;
     FAngleList:TVector3List;
@@ -174,14 +185,21 @@ type
     procedure UpdateShadowLimbs;
     procedure SetPoseMatrix(Index: Integer; const Q: TTripoVec4;
       const P: TTripoVec3; const BindQ: TTripoVec4; const BindP: TTripoVec3);
-    procedure UploadPosePalette;
+    procedure CalculatePosePalette;
+    procedure CalculateCyclingFrame;
+    procedure CalculateCyclingInputs(const Phase: Single; const InvP: TMatrix4;
+  const OBB, CrankR, CrankL: TVector3; StanceZ, PedalDir: Single;
+  const GripR, GripL: TVector3; const FreePosR, FreePosL: TVector3;
+  const Pose: TRiderPose);
     function GarmentJointMatrix(Index:Integer):TMatrix4;
     procedure PreparePoseFrame(Sender:TObject);
     procedure ComputePreparedPose;
-    procedure PrepareNativePose;
+    procedure CopyPoseInputs;
+    procedure CalculatePose;
   public
     procedure SetNativePose(Value:Boolean);override;
     procedure SetDeferredPublication(Value:Boolean);override;
+    function BeginPublication:Boolean;override;
     procedure PrepareForPublication;override;
     procedure PrepareProfile;override;
     procedure CaptureProfile(var State:TObject);override;
@@ -197,6 +215,11 @@ type
     { Покадровая отправка: фаза, обратный трансформ сцены райдера
       (bike->rig), посадочные параметры байка (O-центрированные), хваты
       (bike-фрейм, resolved), free-позиции ног (O-центрированные) и поза. }
+    procedure BeginCyclingFrame(const Phase: Single; const InvP: TMatrix4;
+  const OBB, CrankR, CrankL: TVector3; StanceZ, PedalDir: Single;
+  const GripR, GripL: TVector3; const FreePosR, FreePosL: TVector3;
+  const Pose: TRiderPose);
+    procedure FinishCyclingFrame;
     procedure SendFrame(const Phase: Single; const InvP: TMatrix4;
       const OBB, CrankR, CrankL: TVector3; StanceZ, PedalDir: Single;
       const GripR, GripL: TVector3; const FreePosR, FreePosL: TVector3;
@@ -328,6 +351,7 @@ end;
 
 destructor TGpuRiderSkin.Destroy;
 begin
+  FCyclingTask.Free;FPoseTask.Free;
   if(FRider<>nil)and(FRider.Lod<>nil)then FRider.Lod.SetBatchActive(False);
   if(FRider<>nil)and(TMethod(FRider.PrepareGpuPose).Data=Pointer(Self))then FRider.PrepareGpuPose:=nil;
   if(FRider<>nil)and(TMethod(FRider.NeuralJointQuery).Data=Pointer(Self))then FRider.NeuralJointQuery:=nil;
@@ -1658,7 +1682,7 @@ begin
   { стартовое заполнение — bind (суставы вне процедурных цепей: таз, пальцы…);
     делается здесь, а не в UpdateShadowLimbs: конечности перезаписывают свои
     слоты при ленивом пересчёте, а bind-заполнение обязано быть свежим кадра }
-  CountRiderWork(rwSpineFK);
+  FHasHelmetMatrix:=False;
   for I := 0 to GPU_SHJ_COUNT - 1 do FShRigPts[I] := FShBind[I];
 
   { ── спина: FK-цепь, зеркало gskSpineRP ── }
@@ -1692,7 +1716,7 @@ begin
     Mh := Mat4FromTRS(V3Sub(FShPS[FShHeadAnc], QuatRotateV3(dq, FShSpine[FShHeadAnc].PP)),
       dq, V3(1, 1, 1));
     for ci := 0 to 3 do for ri := 0 to 3 do SM.Data[ci, ri] := Mh[ci * 4 + ri];
-    FRider.ApplyHelmetSkinMatrix(SM);
+    FHelmetMatrix:=SM;FHasHelmetMatrix:=True;
   end;
 end;
 
@@ -1707,7 +1731,7 @@ begin
     V3Sub(P, QuatRotateV3(DQ, BindP)), DQ, V3(1,1,1)));
 end;
 
-procedure TGpuRiderSkin.UploadPosePalette;
+procedure TGpuRiderSkin.CalculatePosePalette;
 var I, Slot: Integer;
 begin
   Inc(FPreparedSourceRevision);
@@ -1719,12 +1743,7 @@ begin
     end;
   UpdateShadowLimbs;
   FShDirty := False; { contacts, helmet and AO reuse this frame's pose }
-  if FUsePosePalette then FUPose.Send(FPoseList);
-  { Fabric integrates the strain of this frame before UpdateAppearance.
-    The compact garment query uses only its support joints; defer the full
-    render palette until face and cloth inputs have also been updated. }
-  if FPrepareGarment and (not FUsePreparedPose or FDeferredPublication) then
-    FRider.Correctives.Body.PrepareGarment(@GarmentJointMatrix);
+
 end;
 
 function TGpuRiderSkin.GarmentJointMatrix(Index:Integer):TMatrix4;
@@ -1747,49 +1766,103 @@ begin
   if not FDeferredPublication then ComputePreparedPose;
 end;
 
-procedure TGpuRiderSkin.ComputePreparedPose;
-var I,Code,HandSlot:Integer;M,Previous:TMatrix4;Grip:TVector2;
-  FaceRevision,BodyRevision:QWord;Changed:Boolean;
+function TGpuRiderSkin.BeginPublication:Boolean;
+var Skin:TSkinNode;
 begin
-  if FNativePose then begin PrepareNativePose;Exit end;
-  if not FUsePreparedPose or not FReady or not Active or not FLastValid then Exit;
-  FaceRevision:=0;BodyRevision:=0;
-  if FRider.Face<>nil then FaceRevision:=FRider.Face.Revision;
-  if(FRider.Correctives<>nil)and(FRider.Correctives.Body<>nil)then
-    BodyRevision:=FRider.Correctives.Body.PrepareRevision;
-  if FPreparedValid and(FPreparedRevision=FPreparedSourceRevision)and
-    (FPreparedFaceRevision=FaceRevision)and(FPreparedBodyRevision=BodyRevision)then Exit;
-  CountRiderWork(rwPreparedPose);
-  { Snapshot numeric inputs before computation. No worker can observe changing
-    rig nodes or X3D fields; the pure kernel only sees these owned values. }
-  if Length(FPreparedInputs)<>FRestCount then SetLength(FPreparedInputs,FRestCount);
-  for I:=0 to FRestCount-1 do begin
-    FPreparedInputs[I].Routing:=FJointRouting[I];FPreparedInputs[I].Rest:=FRestList[I];
-    FPreparedInputs[I].BindRotation:=FPreparedBindRot[I];FPreparedInputs[I].Parent:=FRider.Rig.JointParent[I];
-    FPreparedInputs[I].NeedAngles:=(FRider.Correctives<>nil)and FRider.Correctives.NeededJoints[I];
-    Code:=FJointRouting[I];HandSlot:=Code div 64;FPreparedInputs[I].HandRest:=FUHandRest.Items[HandSlot];
-    FPreparedInputs[I].Face:=TMatrix4.Identity;
-    if FRider.Face<>nil then FPreparedInputs[I].Face:=FRider.Face.PreparedDelta(I);
+  Result:=False;
+  if FJobActive then Exit(FNativePose);
+  if FNativePose then begin
+    if not FReady or not Active then Exit;
+    CountRiderWork(rwNativePalette);
+    FRider.EnsureNativeSkinReady;Result:=True;
+    Skin:=FRider.SkinNode;
+    if (Skin=nil)or(Skin.InternalJointMatrix.Count<>FFinalList.Count)then
+      raise EInvalidOperation.Create('Character native palette layout changed');
+    FFinalList.Assign(Skin.InternalJointMatrix);
+    FJobHasNativeAngles:=(FRider.Correctives<>nil) and FRider.Correctives.CopyCurrentAngles(FAngleList);
+    if not FJobHasNativeAngles then begin
+      SetLength(FNativeDelta,FRider.Rig.JointCount);
+      if Length(FNativeDelta)>0 then
+        Move(FRider.Rig.Delta[0],FNativeDelta[0],Length(FNativeDelta)*SizeOf(TTripoMat4));
+    end;
+  end else begin
+    if not FUsePreparedPose or not FReady or not Active or not FLastValid then Exit;
+    FJobFaceRevision:=0;FJobBodyRevision:=0;
+    if FRider.Face<>nil then FJobFaceRevision:=FRider.Face.Revision;
+    if(FRider.Correctives<>nil)and(FRider.Correctives.Body<>nil)then
+      FJobBodyRevision:=FRider.Correctives.Body.PrepareRevision;
+    if FPreparedValid and(FPreparedRevision=FPreparedSourceRevision)and
+      (FPreparedFaceRevision=FJobFaceRevision)and(FPreparedBodyRevision=FJobBodyRevision)then Exit;
+    CountRiderWork(rwPreparedPose);
+    { Snapshot numeric inputs before computation. No worker can observe changing
+      rig nodes or X3D fields; the pure kernel only sees these owned values. }
+    if Length(FPreparedInputs)<>FRestCount then SetLength(FPreparedInputs,FRestCount);
+    { Copy only live evaluator values here. The topology and profile arrays
+      stay owned by this evaluator until PrepareForPublication joins. }
+    CopyPoseInputs;
+    FJobGrip:=Vector2(FUScalars.Items[33],FUScalars.Items[34]);
   end;
-  Grip:=Vector2(FUScalars.Items[33],FUScalars.Items[34]);
-  RiderPoseJoints(FPreparedInputs,FPoseList,Grip,FFinalList,FJointDeltaList,FQuatList,FAngleList);
-  { Unsupported CPU expressions deliberately retain the GLSL evaluator.
-    That fallback needs current local angles too, not the cycling solver's
-    last input bank when this actor is walking or running. }
+  if FPoseTask=nil then FPoseTask:=TRiderFrameTask.Create;
+  FPoseTask.Submit(fwPose,@CalculatePose);
+  FJobActive:=True;
+end;
+
+procedure TGpuRiderSkin.CopyPoseInputs;
+var I,HandSlot:Integer;
+begin
+  for I:=0 to FRestCount-1 do begin
+    HandSlot:=FJointRouting[I] div 64;
+    FPreparedInputs[I].HandRest:=FUHandRest.Items[HandSlot];
+    if FRider.Face<>nil then FPreparedInputs[I].Face:=FRider.Face.PreparedDelta(I)
+    else FPreparedInputs[I].Face:=TMatrix4.Identity;
+  end;
+end;
+
+procedure TGpuRiderSkin.CalculatePose;
+var J:Integer;D:TTripoMat4;
+begin
+  if FNativePose then begin
+    if not FJobHasNativeAngles then for J:=0 to High(FNativeDelta) do begin
+      D:=FNativeDelta[J];
+      FAngleList[J]:=Vector3(ArcTan2(D[6],D[10]),
+        ArcTan2(-D[2],Sqrt(Sqr(D[0])+Sqr(D[1]))),ArcTan2(D[1],D[0]));
+    end;
+    for J:=0 to FFinalList.Count-1 do FQuatList[J]:=RiderPoseQuaternion(FFinalList[J]);
+  end else begin
+    for J:=0 to High(FPreparedInputs) do begin
+      FPreparedInputs[J].Routing:=FJointRouting[J];
+      FPreparedInputs[J].Rest:=FRestList[J];
+      FPreparedInputs[J].BindRotation:=FPreparedBindRot[J];
+      FPreparedInputs[J].Parent:=FRider.Rig.JointParent[J];
+      FPreparedInputs[J].NeedAngles:=(FRider.Correctives<>nil)and FRider.Correctives.NeededJoints[J];
+    end;
+    RiderPoseJoints(FPreparedInputs,FPoseList,FJobGrip,FFinalList,FJointDeltaList,FQuatList,FAngleList);
+  end;
+  if FRider.Correctives<>nil then begin
+    FRider.Correctives.CalculatePose(FAngleList);
+    if FRider.Correctives.Body<>nil then FRider.Correctives.Body.CalculatePose(FFinalList,FQuatList);
+  end;
+end;
+
+procedure TGpuRiderSkin.ComputePreparedPose;
+var Changed:Boolean;
+begin
+  if not FJobActive then BeginPublication;
+  if not FJobActive then Exit;
+  try FPoseTask.Finish finally FJobActive:=False end;
   FUAngles.Send(FAngleList);
   if FRider.Correctives<>nil then begin
-    FRider.Correctives.PreparePose(FAngleList);
-    if FRider.Correctives.Body<>nil then FRider.Correctives.Body.PreparePose(FFinalList);
+    FRider.Correctives.PublishPose;
+    if FRider.Correctives.Body<>nil then FRider.Correctives.Body.PublishPose;
   end;
-  Changed:=not FPreparedValid;
-  if not Changed then for I:=0 to FRestCount-1 do begin
-    M:=FFinalList[I];Previous:=FUFinal.Items[I];if not CompareMem(@M,@Previous,SizeOf(M))then begin Changed:=True;Break end;
+  Changed:=FNativePose or not FPreparedValid or (FFinalList.Count<>FUFinal.Items.Count);
+  if not Changed and(FFinalList.Count>0) then
+    Changed:=not CompareMem(FFinalList.L,FUFinal.Items.L,SizeUInt(FFinalList.Count)*SizeOf(TMatrix4));
+  if Changed then begin FUFinal.Send(FFinalList);FUQuats.Send(FQuatList) end;
+  if not FNativePose then begin
+    FPreparedRevision:=FPreparedSourceRevision;FPreparedFaceRevision:=FJobFaceRevision;
+    FPreparedBodyRevision:=FJobBodyRevision;FPreparedValid:=True;
   end;
-  { Publication alone touches X3D. Same-frame results are visible to the first
-    TF/depth/shadow consumer after current face/cloth/dynamics inputs. }
-  if Changed then begin FUFinal.Send(FFinalList);FUQuats.Send(FQuatList)end;
-  FPreparedRevision:=FPreparedSourceRevision;FPreparedFaceRevision:=FaceRevision;
-  FPreparedBodyRevision:=BodyRevision;FPreparedValid:=True;
 end;
 
 procedure TGpuRiderSkin.SetNativePose(Value:Boolean);
@@ -1806,36 +1879,9 @@ begin
   if FRider.Face<>nil then FRider.Face.Gpu:=not Value;
 end;
 
-procedure TGpuRiderSkin.PrepareNativePose;
-var J:Integer;D:TTripoMat4;Skin:TSkinNode;
-begin
-  if not FReady or not Active then Exit;
-  CountRiderWork(rwNativePalette);
-  for J:=0 to FRider.Rig.JointCount-1 do begin
-    D:=FRider.Rig.Delta[J];
-    FAngleList[J]:=Vector3(ArcTan2(D[6],D[10]),
-      ArcTan2(-D[2],Sqrt(Sqr(D[0])+Sqr(D[1]))),ArcTan2(D[1],D[0]));
-  end;
-  FUAngles.Send(FAngleList);
-  { Includes facial joints after UpdateAppearance. Use the same CGE palette
-    as the native oracle, including its fitted bind and mesh-space basis. }
-  FRider.EnsureNativeSkinReady;Skin:=FRider.SkinNode;
-  if (Skin=nil) or (Skin.InternalJointMatrix.Count<>FFinalList.Count) then
-    raise EInvalidOperation.Create('Character native palette layout changed');
-  for J:=0 to FFinalList.Count-1 do begin
-    FFinalList[J]:=Skin.InternalJointMatrix[J];
-    FQuatList[J]:=RiderPoseQuaternion(FFinalList[J]);
-  end;
-  if FRider.Correctives<>nil then begin
-    FRider.Correctives.PreparePose(FAngleList);
-    if FRider.Correctives.Body<>nil then FRider.Correctives.Body.PreparePose(FFinalList);
-  end;
-  FUFinal.Send(FFinalList);FUQuats.Send(FQuatList);
-end;
-
 procedure TGpuRiderSkin.UpdateShadowLimbs;
 var
-  GripFrame:TRiderGripFrame;
+  GripWeight:Single;
   M: TMatrix4;
   I, Side, Pass: Integer;
   Crk, Pedal, TgtV, GripV: TVector3;
@@ -1847,7 +1893,6 @@ var
   pM, pCl, pSh, Pb, HandPos, RequestedAim: TTripoVec3;
   qU, qU0, qM, qE, qMpre, qEnat, qCl, Rb, FootTurn: TTripoVec4;
 begin
-  CountRiderWork(rwLimbIK);
   AngRad := FShInPedalDir * FShInPhase * 2 * Pi;
   Ca := Cos(AngRad);  Sa := Sin(AngRad);
 
@@ -1926,7 +1971,7 @@ begin
         FShRigPts[SHJ_CALF_R + Side] := pM;
         FShRigPts[SHJ_FOOT_R + Side] := Aim;
         Sv := V3Add(Aim, QuatRotateV3(qE, CT));
-        FShContacts[Side] := FRider.Scene.Transform.MultPoint(Vector3(Sv.X, Sv.Y, Sv.Z));
+        FShContacts[Side] := FShInModel.MultPoint(Vector3(Sv.X, Sv.Y, Sv.Z));
       end;
 
   { ── руки: зеркало gskArmBase* + EmitArmSolve ── }
@@ -1958,8 +2003,8 @@ begin
             FShBind[SHJ_UPARM_R+1])),Side,FShInPose.ElbowDown[Side]);
         if Side = 0 then Pron := FShInPose.ArmPronationR
         else Pron := FShInPose.ArmPronationL;
-        if Side=0 then GripFrame:=FShInPose.HandFrameR else GripFrame:=FShInPose.HandFrameL;
-        GripFrame:=TransformGripFrame(GripFrame,FShInInvP);
+        if Side=0 then GripWeight:=FShInPose.HandFrameR.Weight
+        else GripWeight:=FShInPose.HandFrameL.Weight;
         Root := pSh;  Aim := Tgt;  Reach := L1 + L2;
         pM := V3(0, 0, 0);
         for Pass := 0 to 7 do
@@ -1977,7 +2022,7 @@ begin
           qM := QuatMul(QuatFromTo(QuatRotateV3(qMpre, AXE), MDir), qMpre);
           qEnat := QuatMul(qM, QuatMul(QuatConj(MR), ER));
           FoAxis := V3Norm(V3Sub(Aim, pM));
-          qE:=RiderGripPoseOrientation(qEnat,FShGripTarget[Side],FoAxis,HandForward,GripFrame.Weight,
+          qE:=RiderGripPoseOrientation(qEnat,FShGripTarget[Side],FoAxis,HandForward,GripWeight,
             Pron,FShInPose.HandLevel,Side);
           HandPos := V3Add(pM, V3Scale(MDir, L2));
           NewAim := V3Sub(Tgt, QuatRotateV3(qE, CT));
@@ -2012,11 +2057,11 @@ begin
         end;
         FShHandTwist[Side]:=RadToDeg(2*ArcTan2(V3Dot(V3(qEnat.X,qEnat.Y,qEnat.Z),FoAxis),qEnat.W));
         Sv := V3Add(HandPos, QuatRotateV3(qE, CT));
-        FShContacts[2 + Side] := FRider.Scene.Transform.MultPoint(Vector3(Sv.X, Sv.Y, Sv.Z));
+        FShContacts[2 + Side] := FShInModel.MultPoint(Vector3(Sv.X, Sv.Y, Sv.Z));
       end;
 
   { ── rig frame -> кадр байка (тот же Transform, что PosedJointParent) ── }
-  M := FRider.Scene.Transform;
+  M := FShInModel;
   for I := 0 to GPU_SHJ_COUNT - 1 do
     FShPts[I] := M.MultPoint(Vector3(FShRigPts[I].X, FShRigPts[I].Y, FShRigPts[I].Z));
   FShValid := True;
@@ -2058,6 +2103,8 @@ begin
     по первому запросу теневой точки; дальше в кадре — готовые FShPts }
   if FShDirty then
   begin
+    CountRiderWork(rwLimbIK);
+    FShInModel:=FRider.Scene.Transform;
     UpdateShadowLimbs;
     FShDirty := False;
   end;
@@ -2134,17 +2181,20 @@ procedure TGpuRiderSkin.SendFrame(const Phase: Single; const InvP: TMatrix4;
   const OBB, CrankR, CrankL: TVector3; StanceZ, PedalDir: Single;
   const GripR, GripL: TVector3; const FreePosR, FreePosL: TVector3;
   const Pose: TRiderPose);
-var
-  I, ci, ri: Integer;
-  Ang: TSpineAngles;
-  ChS, ChM, ChV: Boolean;
-  FootYaw: TTripoVec4;
-  GripFrame:TRiderGripFrame;
+begin
+  BeginCyclingFrame(Phase,InvP,OBB,CrankR,CrankL,StanceZ,PedalDir,GripR,GripL,FreePosR,FreePosL,Pose);
+  FinishCyclingFrame;
+end;
 
+procedure TGpuRiderSkin.BeginCyclingFrame(const Phase: Single; const InvP: TMatrix4;
+  const OBB, CrankR, CrankL: TVector3; StanceZ, PedalDir: Single;
+  const GripR, GripL: TVector3; const FreePosR, FreePosL: TVector3;
+  const Pose: TRiderPose);
   function FV(const V: TVector3): string;
   begin Result := Format('(%.5f,%.5f,%.5f)', [V.X, V.Y, V.Z]); end;
 
 begin
+  if FCyclingPending then raise EInvalidOperation.Create('Cycling frame still pending');
   if not FReady then Exit;
   CountRiderWork(rwGpuFrame);
   { TEMP-DIAG (этап 2 отладка): первые 2 кадра — дамп входов для численной
@@ -2162,6 +2212,38 @@ begin
        InvP.Data[2,0], InvP.Data[2,1], InvP.Data[2,2], InvP.Data[2,3],
        InvP.Data[3,0], InvP.Data[3,1], InvP.Data[3,2], InvP.Data[3,3]]));
   end;
+  FShInPhase := Phase; FShInInvP := InvP;
+  FShInOBB := OBB; FShInCrankR := CrankR; FShInCrankL := CrankL;
+  FShInStanceZ := StanceZ; FShInPedalDir := PedalDir;
+  FShInGripR := GripR; FShInGripL := GripL;
+  FShInFreeR := FreePosR; FShInFreeL := FreePosL;
+  FShInPose := Pose;
+  FShInModel:=FRider.Scene.Transform;
+  FShInLeanAxis:=FRider.LeanAxis;FShInParametric:=FRider.HasParametricBody;
+  FShInFootYawDegrees:=FRider.FootYawDeg;FShInTwistDegrees:=FRider.ShoulderTwistDeg;
+  if FCyclingTask=nil then FCyclingTask:=TRiderFrameTask.Create;
+  FCyclingTask.Submit(fwCycling,@CalculateCyclingFrame);
+  FCyclingPending:=True;
+end;
+
+procedure TGpuRiderSkin.CalculateCyclingFrame;
+begin
+  CalculateCyclingInputs(FShInPhase,FShInInvP,FShInOBB,FShInCrankR,FShInCrankL,
+    FShInStanceZ,FShInPedalDir,FShInGripR,FShInGripL,FShInFreeR,FShInFreeL,FShInPose);
+end;
+
+procedure TGpuRiderSkin.CalculateCyclingInputs(const Phase: Single; const InvP: TMatrix4;
+  const OBB, CrankR, CrankL: TVector3; StanceZ, PedalDir: Single;
+  const GripR, GripL: TVector3; const FreePosR, FreePosL: TVector3;
+  const Pose: TRiderPose);
+var
+  I, ci, ri: Integer;
+  Ang: TSpineAngles;
+  ChS, ChM, ChV: Boolean;
+  FootYaw: TTripoVec4;
+  GripFrame:TRiderGripFrame;
+
+begin
   { скаляры одним MF (порядок = #define-алиасы в шейдере) }
   FScalarsList.Clear;
   FScalarsList.Add(Phase);
@@ -2186,8 +2268,8 @@ begin
     SpineAutoLeanDeg(Pose.TorsoLeanDeg, Pose.SpineCurve, FSpineIdx, Ang);
   end;
   for I := 0 to RiderSpineChainCount-1 do
-    FShDelta[I] := RiderSpineChainDelta(FRider.LeanAxis,
-      Ang, Pose.SpineYaw, Pose.SpineRoll, FSpineIdx,I,FRider.HasParametricBody);
+    FShDelta[I] := RiderSpineChainDelta(FShInLeanAxis,
+      Ang, Pose.SpineYaw, Pose.SpineRoll, FSpineIdx,I,FShInParametric);
   { This FK was already necessary every frame for the external helmet. Share
     its rotations with the shader instead of evaluating the same chain twice. }
   UpdateShadowSpine;
@@ -2196,14 +2278,14 @@ begin
     FScalarsList.Add(FShRS[I].X); FScalarsList.Add(FShRS[I].Y);
     FScalarsList.Add(FShRS[I].Z); FScalarsList.Add(FShRS[I].W);
   end;
-  FootYaw := RiderFootYawRotation(InvP, FRider.FootYawDeg);
+  FootYaw := RiderFootYawRotation(InvP, FShInFootYawDegrees);
   FScalarsList.Add(FootYaw.W);
   FScalarsList.Add(Ord(Pose.HandPosR > 0)*(1-EnsureRange(Pose.HandRelax[0],0.0,1.0)));
   FScalarsList.Add(Ord(Pose.HandPosL > 0)*(1-EnsureRange(Pose.HandRelax[1],0.0,1.0)));
   for I:=0 to 1 do begin
-    FShClavicleDelta[I]:=RiderScapulaDelta(FRider.LeanAxis,
+    FShClavicleDelta[I]:=RiderScapulaDelta(FShInLeanAxis,
       Pose.ShoulderRoundDeg+Pose.ScapulaProtraction[I],
-      FRider.ShoulderTwistDeg,Pose.ScapulaElevation[I],I);
+      FShInTwistDegrees,Pose.ScapulaElevation[I],I);
     FScalarsList.Add(FShClavicleDelta[I].X);FScalarsList.Add(FShClavicleDelta[I].Y);
     FScalarsList.Add(FShClavicleDelta[I].Z);FScalarsList.Add(FShClavicleDelta[I].W);
   end;
@@ -2236,11 +2318,6 @@ begin
   if not ChS then
     for I := 0 to FScalarsList.Count - 1 do
       if Abs(FScalarsList[I] - FLastScalars[I]) > 1e-6 then begin ChS := True; Break; end;
-  if ChS then
-  begin
-    FUScalars.Send(FScalarsList);
-    for I := 0 to FScalarsList.Count - 1 do FLastScalars[I] := FScalarsList[I];
-  end;
   ChM := not FLastValid;
   if not ChM then
     for ci := 0 to 3 do
@@ -2250,11 +2327,6 @@ begin
         begin ChM := True; Break; end;
       if ChM then Break;
     end;
-  if ChM then
-  begin
-    FUInvP.Send(InvP);
-    FLastInvP := InvP;
-  end;
   ChV := not FLastValid;
   if not ChV then
     for I := 0 to FVecsList.Count - 1 do
@@ -2262,26 +2334,36 @@ begin
          or (Abs(FVecsList[I].Y - FLastVecs[I].Y) > 1e-6)
          or (Abs(FVecsList[I].Z - FLastVecs[I].Z) > 1e-6) then
       begin ChV := True; Break; end;
-  if ChV then
-  begin
-    FUVecs.Send(FVecsList);
-    for I := 0 to FVecsList.Count - 1 do FLastVecs[I] := FVecsList[I];
+  FShInFootYaw:=FootYaw;
+  FCyclingChanges.Scalars:=ChS;FCyclingChanges.Transform:=ChM;FCyclingChanges.Vectors:=ChV;
+  FCyclingChanges.Palette:=(FUsePosePalette or FPrepareGarment) and (ChS or ChM or ChV);
+  FShDirty:=True;
+  if FCyclingChanges.Palette then CalculatePosePalette;
+end;
+
+procedure TGpuRiderSkin.FinishCyclingFrame;
+var I:Integer;
+begin
+  if not FCyclingPending then Exit;
+  try FCyclingTask.Finish finally FCyclingPending:=False end;
+  CountRiderWork(rwSpineFK);
+  if FHasHelmetMatrix then FRider.ApplyHelmetSkinMatrix(FHelmetMatrix);
+  if FCyclingChanges.Scalars then begin
+    FUScalars.Send(FScalarsList);
+    for I:=0 to FScalarsList.Count-1 do FLastScalars[I]:=FScalarsList[I];
   end;
-  FLastValid := True;
-  { этап 5: позиции суставов для капсульной тени — ЛЕНИВО. Спина/голова/шлем
-    считаются сразу той же математикой, что шейдер (Ang — те же углы спины,
-    что отправлены выше; шлем обязан следовать за головой каждый кадр), а
-    тяжёлый IK конечностей + перенос в кадр байка — при первом ShadowJoint
-    кадра (UpdateShadowDynamic; без капсульной тени не считается вообще). }
-  FShInPhase := Phase; FShInInvP := InvP;
-  FShInOBB := OBB; FShInCrankR := CrankR; FShInCrankL := CrankL;
-  FShInStanceZ := StanceZ; FShInPedalDir := PedalDir;
-  FShInGripR := GripR; FShInGripL := GripL;
-  FShInFreeR := FreePosR; FShInFreeL := FreePosL;
-  FShInPose := Pose;
-  FShInFootYaw := FootYaw;
-  FShDirty := True;
-  if (FUsePosePalette or FPrepareGarment) and (ChS or ChM or ChV) then UploadPosePalette;
+  if FCyclingChanges.Transform then begin FUInvP.Send(FShInInvP);FLastInvP:=FShInInvP end;
+  if FCyclingChanges.Vectors then begin
+    FUVecs.Send(FVecsList);
+    for I:=0 to FVecsList.Count-1 do FLastVecs[I]:=FVecsList[I];
+  end;
+  FLastValid:=True;
+  if FCyclingChanges.Palette then begin
+    CountRiderWork(rwLimbIK);
+    if FUsePosePalette then FUPose.Send(FPoseList);
+    if FPrepareGarment and (not FUsePreparedPose or FDeferredPublication) then
+      FRider.Correctives.Body.PrepareGarment(@GarmentJointMatrix);
+  end;
   { Private scenes may be rendered directly after their first SendFrame.
     Shared actors always finalize once at their publication boundary, including
     frames whose distant appearance update is intentionally skipped. }

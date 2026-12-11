@@ -18,13 +18,14 @@ and ride records.
 [Report an issue on the website](https://rezvivo.com/feedback) or
 [GitHub Issues](https://github.com/thpg/rezvivo/issues) · [License](LICENSE)
 
-## What's new in 0.6.0-alpha.1
+## What's new in 0.7.0-alpha.1
 
-- Busy roads render more smoothly. Riders and spectators share animation work, and parked vehicles hidden behind terrain take less rendering time.
-- Passenger cars and service vehicles have distinct models and engine sounds. Spectators wave with more natural arm movements, and some dance by the roadside.
-- The in-ride graphics panel has illustrated controls and fewer quality levels. Distant scenery now renders directly, removing flashes along its outlines.
-- Bicycles use REZVIVO frame geometries. A backup map service supplies tiles when the primary services are unavailable.
-- Ride time and work are preserved when a frame stalls. One rider can finish their own workout while the rest of a local group continues.
+- Choose the season and time of day from the ride panel. Windows, street lamps, headlights and bicycle lights illuminate the evening. Crickets accompany night rides under the moon and stars. In winter, snow settles on roofs, trees and the ground, and water turns to ice.
+- Rectangular asphalt repairs show different paving mixes. Patches of sand and gravel blend the shoulder into the road, including on Krylatskoye Island.
+- Cyclists anticipate passing traffic and move right for faster cars. Cars can overtake when there is room. Route preparation trims stationary or wandering GPS points at the start of a recorded ride.
+- The ride panel shows elapsed time. When the simulator has to slow the rider for traffic or steering, it can save unused pedalling energy and return it gradually once the way is clear.
+- CSV and FIT exports can include both power meters. The main power stream stays available to training apps, with the second meter recorded separately.
+- Spectators and pedestrians share a wider range of movements. Some check a phone or wave a flag. Character preparation reuses more work between rides. Automatic and manual camera changes work again on rides affected by the bicycle shadow.
 
 ## Features
 

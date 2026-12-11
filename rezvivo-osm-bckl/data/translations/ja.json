@@ -415,5 +415,15 @@
   "Screen shadows use the current render resolution.": "スクリーンシャドウは現在のレンダリング解像度を使用します。",
   "People": "人物",
   "Shadows": "影",
-  "Procedural vegetation and detailed materials with dynamic shadows off.": "プロシージャル植生と高精細なマテリアルを使用します。動的な影はオフです。"
+  "Procedural vegetation and detailed materials with dynamic shadows off.": "プロシージャル植生と高精細なマテリアルを使用します。動的な影はオフです。",
+  "Stored pedal energy · %d J": "蓄えたペダリングエネルギー · %d J",
+  "Time of day": "時間帯",
+  "Noon 12:00": "正午 12:00",
+  "Afternoon 16:30": "午後 16:30",
+  "Sunset 18:00": "夕日 18:00",
+  "Dusk 19:30": "薄暮 19:30",
+  "Night 23:00": "夜 23:00",
+  "Predawn 04:45": "夜明け前 04:45",
+  "Dawn 06:00": "夜明け 06:00",
+  "Morning 08:00": "朝 08:00"
 }

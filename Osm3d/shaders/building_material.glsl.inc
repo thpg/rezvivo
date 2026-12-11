@@ -14,7 +14,10 @@
   'uniform float u_bld_tint_amount[U_BLD_MAT_COUNT];' + #10 +
   'uniform vec3 u_bld_photo_tints[32];' + #10 +
   'uniform vec4 u_bld_window_patterns[8];' + #10 +
+  '#ifndef GC_SUN_DIR_UNIFORM' + #10 +
+  '#define GC_SUN_DIR_UNIFORM' + #10 +
   'uniform vec3 gc_SunDirToward;' + #10 +
+  '#endif' + #10 +
   'uniform vec3 u_sky_zenith;' + #10 +
   'uniform vec3 u_sky_horizon;' + #10 +
   'uniform vec3 u_sky_ground;' + #10 +
@@ -25,6 +28,7 @@
   'varying vec3 vBldNormalOS;' + #10 +
   'varying vec3 vBldShadowPosition;' + #10 +
   'varying vec2 vBldMetric;' + #10 +
+  'varying vec2 vBldSnowXZ;' + #10 +
   'flat varying vec2 vBldSeed;' + #10 +
   'vec4 position_eye_to_world_space(vec4 p);' + #10 +
   'vec3 direction_world_to_eye_space(vec3 d);' + #10 +
@@ -35,6 +39,9 @@
   'float bldRoughness=1.0, bldMetallic=0.0, bldCavity=1.0;' + #10 +
   'vec4 rzBldRequest=vec4(0);' + #10 +
   '' + #10 +
+  'uniform vec4 rz_daylight;' + #10 +
+  'uniform bool castle_ScreenEmission;' + #10 +
+  'vec3 bldWindowLight=vec3(0.), bldEntryLight=vec3(0.);' + #10 +
   'float bldHash(vec2 p)' + #10 +
   '{' + #10 +
   '    vec3 h = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));' + #10 +
@@ -116,6 +123,29 @@
   '    return mix(average,nearRoom,detail);' + #10 +
   '}' + #10 +
   '' + #10 +
+  'vec3 roomLight(vec2 id,vec3 interior,float pane){' + #10 +
+  '    float occupant=bldHash(id+vec2(8.31,2.77));' + #10 +
+  '    float on=smoothstep(.93-0.56*rz_daylight.z,.98-0.56*rz_daylight.z,occupant);' + #10 +
+  '    vec3 lamp=mix(vec3(1.,.59,.24),vec3(1.,.88,.64),bldHash(id+4.7));' + #10 +
+  '    return lamp*pane*on*rz_daylight.z*(.64+.32*clamp(dot(interior,vec3(.6,1.4,.4)),0.,1.));' + #10 +
+  '}' + #10 +
+  '// Only upward-facing opaque surfaces retain snow. Facades and glass keep their finish.' + #10 +
+  'float bldSnowPixel=0.0,bldSpark=0.0;' + #10 +
+  'void bldSnow(inout vec3 paint,float up)' + #10 +
+  '{' + #10 +
+  '    float cover=rz_scene.w*smoothstep(.26,.83,up);' + #10 +
+  '    float grain=dot(paint,vec3(.21,.72,.07));' + #10 +
+  '    paint=mix(paint,vec3(.86,.90,.94)*(.94+.08*grain),cover);' + #10 +
+  '    bldRoughness=mix(bldRoughness,.94,cover);' + #10 +
+  '    bldMetallic*=1.-cover;' + #10 +
+  '    if(cover<=.04 || bldSnowPixel>=.45)return;' + #10 +
+  '    vec3 base=normalize(vBldNormalOS);' + #10 +
+  '    vec3 n=snowNormal(base,snowRelief(vBldSnowXZ,bldSnowPixel,0.,false,snowDriftField(vBldSnowXZ)).xy);' + #10 +
+  '    bldNormal=normalize(mix(bldNormal,n,cover));' + #10 +
+  '    vec3 light=normalize(gc_SunDirToward);' + #10 +
+  '    float daylight=(1.-smoothstep(.01,.14,rz_daylight.y))*smoothstep(.055,.19,light.y);' + #10 +
+  '    bldSpark=cover*snowGlint(vBldSnowXZ,bldSnowPixel,n,light,bldView,daylight);' + #10 +
+  '}' + #10 +
   'void bldEvaluate(const vec3 toCamera)' + #10 +
   '{' + #10 +
   '#ifdef RZ_LEGACY_BUILDING_CAPTURE' + #10 +
@@ -123,6 +153,7 @@
   '#else' + #10 +
   '    bool capture = rz_capture > .5;' + #10 +
   '#endif' + #10 +
+  '    if(rz_scene.w>0. && !capture)bldSnowPixel=max(length(dFdx(vBldSnowXZ)),length(dFdy(vBldSnowXZ)));' + #10 +
   '    if (vBldSeed.y <= -1000000.0) {' + #10 +
   '        // Authored components share this material and all its shadow/reflection' + #10 +
   '        // hooks. No atlas lookups and no procedural windows painted over them.' + #10 +
@@ -141,6 +172,7 @@
   '                rzBldRequest=vec4(N*.5+.5,1.0);' + #10 +
   '            return; // opaque geometry still writes its exact depth' + #10 +
   '        }' + #10 +
+  '        if(surface>4.5 && surface<5.5) bldEntryLight=vec3(1.,.85,.56)*rz_daylight.z;' + #10 +
   '        if (surface<0.5) {' + #10 +
   '            // This is an integer identity carried in an otherwise continuous' + #10 +
   '            // UV varying. Perspective interpolation can perturb a constant by' + #10 +
@@ -186,6 +218,8 @@
   '            paint=mix(paint*(1.0+variation),paint*.62+vec3(.13),mortar*.72);' + #10 +
   '            bldCavity=1.0-.20*mortar;' + #10 +
   '        }' + #10 +
+  '        if(rz_scene.w>0. && (surface<.5 || (surface>1.5 && surface<3.5)))' + #10 +
+  '            bldSnow(paint,normalize(vBldNormalOS).y);' + #10 +
   '        bldAlbedo=gc_SRGBtoLINEAR(paint);' + #10 +
   '        if ((surface>0.5 && surface<1.5) || (surface>3.5 && surface<4.5)) {' + #10 +
   '            vec3 reflected=reflect(-bldView,N);' + #10 +
@@ -206,6 +240,7 @@
   '                interior=bldRoom(clamp(vBldMetric,vec2(0),vec2(1)),ray,' + #10 +
   '                    bldHash(vec2(floor(vBldUV.x+0.5),13.7))*233.0,detail);' + #10 +
   '            }' + #10 +
+  '            if(surface<1.5 && abs(N.y)<.65) bldWindowLight=roomLight(vec2(floor(vBldUV.x+.5),13.7),interior,1.);' + #10 +
   '            bldEnvironment=rzEnvironment(gc_SRGBtoLINEAR(sky))*fresnel*u_bld_reflect_strength+' + #10 +
   '                interior*(1.0-fresnel);' + #10 +
   '            bldAlbedo*=.035;bldMetallic=0.0;' + #10 +
@@ -443,6 +478,13 @@
   '            paint = mix(paint,vec3(0.60,0.61,0.58),handle*detail);' + #10 +
   '            color = mix(color,bldFrameColor(houseSeed),door);' + #10 +
   '            color = mix(color,paint,innerDoor);' + #10 +
+  '            // Wall-mounted porch light beside the jamb, below the canopy.' + #10 +
+  '            vec2 lp=doorUV-vec2(halfWidth+.20,doorHeight-.18);' + #10 +
+  '            float housing=bldRectangle(lp,vec2(-.123,-.155),vec2(.123,.155),doorAA);' + #10 +
+  '            float diffuser=bldRectangle(lp,vec2(-.092,-.115),vec2(.092,.102),doorAA);' + #10 +
+  '            color=mix(color,vec3(.10,.12,.13),housing);' + #10 +
+  '            color=mix(color,vec3(.69,.70,.64),diffuser);' + #10 +
+  '            bldEntryLight=vec3(1.,.85,.56)*diffuser*rz_daylight.z;' + #10 +
   '            // Remove the old pane''s reflection and mullion normals as well as' + #10 +
   '            // its color; otherwise the window remains visible through the door.' + #10 +
   '            ns = mix(ns,vec3(0,0,1),door);' + #10 +
@@ -468,8 +510,9 @@
   '' + #10 +
   '    bldNormal=N;' + #10 +
   '    if (!capture) {' + #10 +
-  '        bldAlbedo = gc_SRGBtoLINEAR(clamp(color,vec3(0.01),vec3(1)));' + #10 +
   '        bldNormal = normalize(T*ns.x+B*ns.y+N*max(0.1,ns.z));' + #10 +
+  '        if(!wall && rz_scene.w>0.)bldSnow(color,normalize(vBldNormalOS).y);' + #10 +
+  '        bldAlbedo = gc_SRGBtoLINEAR(clamp(color,vec3(0.01),vec3(1)));' + #10 +
   '    }' + #10 +
   '    if (glass>0.01) {' + #10 +
   '        vec2 cellId = floor(baseUV)+faceSeed;' + #10 +
@@ -488,6 +531,7 @@
   '        // Correct the ray for the non-square window (metres, not square UVs).' + #10 +
   '        ray.xy /= max(vec2(moduleWidth,length(rawB))*(paneHi-paneLo),vec2(0.1));' + #10 +
   '        vec3 room = bldRoom(pane,ray,roomSeed,detail);' + #10 +
+  '        bldWindowLight=roomLight(cellId,room,glass);' + #10 +
   '        bldEnvironment = glass*(rzEnvironment(gc_SRGBtoLINEAR(sky))*fresnel*u_bld_reflect_strength +' + #10 +
   '                                      room*(1.0-fresnel)*bldCavity);' + #10 +
   '        bldAlbedo *= 1.0-glass*0.97;' + #10 +
@@ -498,7 +542,13 @@
   '' + #10 +
   'void PLUG_fragment_end(inout vec4 color) {' + #10 +
   '    if(bldSceneValid)color.rgb=rzSceneDisplay(bldSceneLinear);' + #10 +
-  '    if(rz_capture>.5) color=rzBldRequest;' + #10 +
+  '    color.rgb=mix(color.rgb,max(color.rgb,bldWindowLight),smoothstep(.02,.3,bldWindowLight.r));' + #10 +
+  '    color.rgb=max(color.rgb,bldEntryLight);' + #10 +
+  '    if (rz_capture>.5) { color=rzBldRequest; return; }' + #10 +
+  '    if (castle_ScreenEmission) {' + #10 +
+  '        float lamp=max(bldEntryLight.r,bldWindowLight.r*smoothstep(.02,.3,bldWindowLight.r));' + #10 +
+  '        color.a=1.-clamp(lamp/max(color.r,.001),0.,1.);' + #10 +
+  '    }' + #10 +
   '}' + #10 +
   '' + #10 +
   'void PLUG_fragment_eye_space(const vec4 vertex_eye, inout vec3 normal_eye)' + #10 +
@@ -530,7 +580,7 @@
   '    vec3 F = specularReflection(f0,vec3(1.0),vh);' + #10 +
   '    vec3 diffuse = bldAlbedo*(1.0-bldMetallic)/3.141592653589793;' + #10 +
   '    vec3 specular = F*visibilityOcclusion(alpha,nl,nv)*microfacetDistribution(alpha,nh);' + #10 +
-  '    vec3 sun = ((vec3(1)-F)*diffuse+specular)*nl*vec3(1.0,0.97,0.92)*8.0;' + #10 +
+  '    vec3 sun = ((vec3(1)-F)*diffuse+specular+vec3(bldSpark*.9))*nl*vec3(1.0,0.97,0.92)*8.0;' + #10 +
   '    // The shared world atlas blocks sunlight, not skylight or room emission.' + #10 +
   '    sun *= 1.0-clamp(gc_sampleRiderShadow(),0.0,1.0);' + #10 +
   '    vec3 hemi = mix(vec3(0.31,0.29,0.25),vec3(0.49,0.55,0.63),N.y*0.5+0.5);' + #10 +

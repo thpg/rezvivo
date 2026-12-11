@@ -20,7 +20,7 @@ uniform int uLODSeasonParts;
 uniform int uLODFruitLayer;
 uniform float uFruitAmount;
 uniform int uFruitMembers;
-uniform float uSeasonLeaf;
+uniform float uSeasonLeaf, uWinterSnow;
 uniform float uNeedleDetail;
 uniform vec3 uLeafRatio;
 uniform sampler2DArray uLODTexture, uLODNormal, uLeafSprays;
@@ -103,6 +103,10 @@ vec3 foliageLighting(vec3 albedo,vec3 normal,float spread) {
     glint*=glint;glint*=glint;glint*=glint;glint*=glint;
     return lit+vec3(.038,.044,.025)*glint*(1.0-spread);
 }
+vec3 snowyBranch(vec3 pigment,float up,float shelter){
+    float cover=uWinterSnow*smoothstep(-.04,.76,up)*clamp(shelter,.25,1.);
+    return mix(pigment,vec3(.76,.83,.88),cover);
+}
 vec3 relightLOD(vec3 albedo,float layer,bool leaf){
     float other=vLODViewBlend.x+layer-vLODLayer;
     vec4 sampleN;
@@ -113,6 +117,7 @@ vec3 relightLOD(vec3 albedo,float layer,bool leaf){
     vec3 moment=sampleN.rgb/max(sampleN.a,.0001);
     moment/=max(1.0,length(moment));
     float spread=max(0.0,1.0-min(1.0,length(moment)));
+    if(uWinterSnow>0.)albedo=snowyBranch(albedo,moment.y+.32*spread,leaf?.96:.80);
     if(leaf)return foliageLighting(albedo,moment,spread);
     float projected=dot(moment,normalize(uSunDirection));
     float front=max(0.0,projected)+.25*spread;
@@ -338,6 +343,7 @@ void main() {
             baked=((leafRGB*leafCoverage+baked*woodCoverage*(1.0-leafCoverage))*(1.0-fruitCoverage)+
                 fruitRGB*fruitCoverage)/max(coverage,.0001);
         } else baked*=uLeafRatio;
+        if(uWinterSnow>0. && uLODRelight==0)baked=snowyBranch(baked,vUV.y*.7,.64);
         float variant=float((vTreeCode>>20u)&255u)/255.0;
         baked*=mix(vec3(1),vec3(.90+variant*.19,1.0,.90+variant*.16),step(.001,variant));
         if(uDebug==1) baked=vec3(.25,.55,1);
@@ -686,6 +692,15 @@ void main() {
     if(uDepthOnly==1) { fragColor=vec4(1); return; }
     if(uBakeMode==2){fragColor=vec4(color*ao,1);return;}
     if(uBakeMode==3){fragColor=vec4(n*.5+.5,1);return;}
+    if(uWinterSnow>0.){
+        // Break up close snow caps along each branch; distant foliage retains its baked normal moment.
+        float cover=uWinterSnow*smoothstep(-.04,.76,n.y)*ao;
+        color=snowyBranch(color,n.y,ao);
+        vec2 uv=vUV*vec2(5.,11.);
+        float fade=1.-smoothstep(.08,.40,max(length(foliageDx*vec2(5.,11.)),length(foliageDy*vec2(5.,11.))));
+        vec2 slope=vec2(cos(6.2831853*(uv.x+.18*uv.y)+vPhase),sin(6.2831853*uv.y+vPhase));
+        n=normalize(n+vec3(slope.x,0.,slope.y)*(.12*cover*fade));
+    }
     vec3 sun=normalize(uSunDirection);
     // The pine shoot integrates differently oriented needles, not one shiny
     // camera-facing cylinder. Match their measured normal moment; the far

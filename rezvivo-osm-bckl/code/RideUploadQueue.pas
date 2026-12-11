@@ -2,9 +2,8 @@
 
   Пайплайн (полностью офлайн-first):
     1. На запуске + по требованию сканит TSensorLog.SessionDir на
-       session_*.csv. Каждый найденный CSV считается ожидающим
-       загрузки. Сессии без CSV (только с .fit рядом) — уже загружены,
-       в очередь не попадают.
+       session_*.csv. Завершённые журналы без подтверждения загрузки
+       попадают в очередь.
     2. В фоновом потоке берёт первый ожидающий CSV, делает
        TSensorLog.LoadSession + TFitFileWriter.SaveToFile в соседний
        <name>.fit, выводит TVeloSiteRideUpload и POST через
@@ -12,9 +11,9 @@
     3. Idempotency-Key — детерминированный UUIDv5-подобный хеш от
        имени файла. Это значит: сервер вернёт уже существующий
        ride_id если CSV грузится повторно.
-    4. После успешной загрузки CSV удаляется, FIT остаётся как
-       локальная копия. При следующем Scan'е этот CSV уже не
-       найдётся → сессия не попадёт в очередь повторно.
+    4. После подтверждения сервером у заездов с двумя мощемерами
+       сохраняются FIT и исходный CSV с отметкой .synced. Для остальных
+       заездов локальной копией служит FIT.
     5. Стратегия retry — встроена в VeloSiteAPI (401-refresh) +
        exponential backoff поверх для 5xx/сетевых сбоев. CSV до
        успеха остаётся на диске.
@@ -108,6 +107,7 @@ type
   end;
 
 function RideUploadQueueForRider(Index:Integer=0):TRideUploadQueue;
+function RideUploadConfirmed(const CsvPath:String):Boolean;
 var
   UploadQueue: TRideUploadQueue;
 
@@ -120,15 +120,21 @@ uses
 const
   UPLOAD_NAMESPACE = 'velosite.ride.v1:';
 
+function RideUploadConfirmed(const CsvPath:String):Boolean;
+begin
+  Result:=(CsvPath<>'') and (FileExists(CsvPath+RideSyncReceiptExt) or
+    (not FileExists(CsvPath) and FileExists(ChangeFileExt(CsvPath,'.fit'))));
+end;
+
 function JournalMayUpload(const CsvPath,ExpectedOwner:String):Boolean;
 var Guard:TFileStream;
 begin
   Result:=False;
-  if FileExists(CsvPath+'.active')then Exit;
+  if FileExists(CsvPath+'.active') or FileExists(CsvPath+RideSyncReceiptExt) then Exit;
   try
     Guard:=LockRideJournal(CsvPath);
     try
-      Result:=FileExists(CsvPath)and not FileExists(CsvPath+'.active')and
+      Result:=FileExists(CsvPath)and not FileExists(CsvPath+'.active')and not FileExists(CsvPath+RideSyncReceiptExt) and
         RideJournalOwnerMatches(CsvPath,ExpectedOwner);
     finally Guard.Free;end;
   except
@@ -333,6 +339,8 @@ var
   Result: TVeloSiteRideUploadResult;
   I:Integer;
   Lease:QWord;
+  KeepCsv:Boolean;
+  Guard:TFileStream;
 begin
   if not FApi.IsAuthorized or (FApi.CachedProfile.Id<>FUserId) or not JournalMayUpload(AItem.CsvPath,FOwnerKey)then
   begin AItem.Status:=usPending;Exit;end;
@@ -367,8 +375,11 @@ begin
   Meta.UploadType    := 'free';
   Meta.Kind          := 'fit';
   Meta.UploadIntervals:=TSensorLog.CanUploadIntervals(Records);
-  for I:=0 to High(Records)do
-    if Records[I].Lap>0 then begin Meta.UploadType:='workout';Break;end;
+  KeepCsv:=False;
+  for I:=0 to High(Records)do begin
+    if Records[I].Lap>0 then Meta.UploadType:='workout';
+    if Records[I].HasSecondaryPower then KeepCsv:=True;
+  end;
   Meta.StartedAtUnix := Records[0].TimestampUtcUnix;
 
   try
@@ -382,10 +393,11 @@ begin
       Result := FApi.UploadRide(AItem.IdemKey, AItem.FitPath, Meta);
     finally EndAccountChange(Lease);end;
 
-    { Успех: удаляем CSV, оставляем рядом FIT. Для следующего
-      Scan'а это значит «уже загружено» — pending выбираются только
-      по наличию CSV. Маркер-файл *.uploaded больше не используется. }
-    if FileExists(AItem.CsvPath) then DeleteFile(AItem.CsvPath);
+    Guard:=LockRideJournal(AItem.CsvPath);
+    try
+      if KeepCsv then AtomicSnapshot(AItem.CsvPath+RideSyncReceiptExt,IntToStr(Result.RideId))
+      else if FileExists(AItem.CsvPath) and not DeleteFile(AItem.CsvPath) then RaiseLastOSError;
+    finally Guard.Free end;
 
     AItem.Status := usDone;
     Logger.Info('[UploadQueue] ' + Format('Uploaded %s → ride_id=%d (%s)',
@@ -527,9 +539,7 @@ begin
   NewDir:=Dir;LegacyDir:=IncludeTrailingPathDelimiter(TSensorLog.SessionDir);
 
   Items := nil;
-  { Сканируем только CSV-файлы. После успешной загрузки CSV удаляется
-    и остаётся только .fit — такие сессии в очередь не попадают,
-    потому что мы их уже загрузили. }
+  { JournalMayUpload excludes active journals and acknowledged exports. }
   for Pass:=0 to 1 do begin
     if Pass=0 then Dir:=NewDir
     else begin

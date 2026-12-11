@@ -24,7 +24,7 @@ uses CastleEffectSharing, Classes,fpjson,GameRideMap,GameRidePanel,GameRiderBadg
   CastleTimeUtils,
   GameRemoteRiders, GameBLEHud, GameCameraControl, PBRTextureUnit,
   GameCinematicCamera, GameCameraWarmup, GameRiderShaderWarmup, GameWorldShaderCatalog, GameCharacterShaderCatalog, CastleShaderPreparation, CharacterGpuProgramPreparation, Osm3dCameraPrefetch, GameCameraTracking, GameCameraEncounters, GameFreeCamera, GameWalkingCamera, GameScreenFX, GameSimClock, GameSimReplay, GameSimCameraTrack,
-  GameOsmStreaming, FitFile, GpxFile, GamePath,
+  GameOsmStreaming, FitFile, GpxFile, GameRideStart, GamePath,
   Osm3dRoadMaterial, Osm3dStudioSettings, Osm3dWorldVisibility, GameTouchControls, GameSceneQualityPanel,
   GameRiderPoseControl, GameLocalRiderRuntime, GameLocalRiderCamera, WorkoutFile, VeloSiteAPI,
   FreezeDiagLog, Osm3dRiderShadow, GameRideMetricsHud, Osm3dDreamWorld, GameDreamWorldScene;
@@ -54,6 +54,9 @@ type
       pcmThirdPerson — ручной вид от третьего лица (следование за аватаром);
       pcmFree        — свободная облётная камера (WASD+EQ / стрелки / мышь). }
   TPlayCameraMode = (pcmCinematic, pcmThirdPerson, pcmFree);
+
+  TRidePreparationStage=(rpPlayerModel,rpPlayerWarm,rpBots,rpBotsWarm,
+    rpWalkers,rpSpectators,rpPeopleWarm,rpVehicles,rpWorldPrograms,rpWorldCatalog);
 
   TViewPlay = class(TCastleView)
   published
@@ -153,6 +156,8 @@ type
     FCharacterShaderCatalog:TCharacterShaderCatalog;
     FShaderLibraryReady,FWorldProgramsPrepared:Boolean;
     FShaderLibraryEpoch:QWord;
+    FPreparationMs:array[TRidePreparationStage] of Double;
+    procedure RecordPreparation(Stage:TRidePreparationStage;const Started:TTimerResult);
     procedure InvalidateShaderLibrary(const Reason:string);
     function LocalRiderResourcesReady:Boolean;
     procedure PrepareLocalRiderResources;
@@ -350,7 +355,6 @@ type
     FProfileLog: TStringList;
     FProfileFrameNum: Integer;
     FProfileDisplayAt: QWord;
-    FProfileLogFile: string;
 
     { FREEZE-DIAG — heart-beat timer. Logged at most every 500 ms from
       TViewPlay.Update; if these lines stop arriving in trainer.log,
@@ -368,7 +372,7 @@ type
       effect (fog / bloom / tonemap / posterize / kuwahara / hatch) }
     FFxBtnFog, FFxBtnBloom, FFxBtnTone, FFxBtnPoster, FFxBtnKuwa, FFxBtnHatch: TQualityTile;
     FFxBtnAnim, FFxBtnShad, FFxBtnWorldShad, FFxBtnOcclusion: TQualityTile;
-    FFxBtnTrees, FFxBtnTreeSeason, FFxBtnVideo, FFxBtnPath: TQualityTile;
+    FFxBtnTrees, FFxBtnTreeSeason, FFxBtnTime, FFxBtnVideo, FFxBtnPath: TQualityTile;
     FFxPanel: TCastleRectangleControl;
     FSceneQualityPanel:TSceneQualityPanel;
     FMenuButton, FAssistantButton: TCastleButton;
@@ -397,7 +401,12 @@ type
     FDreamWorld,FNextDreamWorld:TDreamWorld;
     FDreamVisual,FNextDreamVisual:TDreamWorldVisual;
     FDefaultSky,FCoastalSky:TCastleBackground;
+    FDayPhase:Integer;
+    FClockFrom,FClockTo:Single;
+    FClockStart:QWord;
     FCoastalSkyActive:Boolean;
+    function NoonSun(out Sun:TVector3):Boolean;
+    procedure UpdateRideLighting;
     procedure SetCoastalSky(Enabled:Boolean);
     procedure UpdateRideAudio(const Seconds:Single;const Advancing:Boolean);
     procedure ResetRideWorld(const AFitPath:String;AWorld:TDreamWorld;AVisual:TDreamWorldVisual);
@@ -410,7 +419,7 @@ type
     procedure ApplyTerrainTextureByIndex(AIndex: Integer);
     procedure ProfileLogLine(const S: string);
     procedure ProfileLogFrameDetail;
-    procedure ProfileSaveAndShow;
+    procedure WriteSessionProfileToLog;
 
     procedure ChangePower(Sender: TObject);
 
@@ -418,6 +427,7 @@ type
     procedure PlayShootSound;
     procedure CreateLocalBotCompany;
     procedure CreateVehicleTraffic;
+    function PeopleFlagGeo(const Position:TVector3;out Lat,Lon:Double):Boolean;
     function NearbyPeopleRoads(const Position:TVector3;Radius:Single):TTravelRoads;
     function NearbyParkedVehicles(const Position:TVector3;Radius:Single):TTileVehicles;
     procedure PrepareVehicleTraffic(Dt:Single);
@@ -509,6 +519,7 @@ type
     property GroundShadeDiag: String read GetGroundShadeDiag;
   private
     procedure UpdateRiderGroundShade(const Dt: Single);
+    procedure ReleaseWorldShadows;
     procedure UpdateGroundRiderShadow;
     procedure UpdateBotShadowLOD;
     { Авто-позы ботов (как FPoseManager у аватара): только <100 м и видимы. }
@@ -723,9 +734,9 @@ implementation
 
 uses CharacterActors, AppRuntimePaths, RiderRuntimeAudit, UiTranslations, GameRiderTraffic,GameRideRooms,GameAccountChange,GameClientUpdate,GameActivitySource,
   GameRiderVisibility, CastleFrustum, CastleGLUtils, GameVectorMap,
-  SysUtils, Math, jsonparser, CastleSoundEngine, CastleBoxes, CastleURIUtils, GameAudio, Osm3dSoundscape, {$IFDEF MSWINDOWS} Windows, ShellApi, MMSystem, {$ENDIF}
+  SysUtils, Math, jsonparser, CastleSoundEngine, CastleBoxes, CastleURIUtils, GameAudio, Osm3dSoundscape, {$IFDEF MSWINDOWS} Windows, MMSystem, {$ENDIF}
   GameVideoCapture, GameActivityAccounting, GameMenuTheme, GameRiderPalette, GameViewMenu, GameAssistantUI, GameDeviceService, BikeJSON, BikeParametric_Animation, GameSensorLog, DebugLog, RideUploadQueue, GameUserData, GameWorkoutPlayer, GameRideHistory, GameRideRecovery, GameDailyTraining,GameRideCommands,
-  Osm3dProfiler, GameMcpServer, AppSettings, GameGraphicsOptions, GameCoastalSky, Osm3dVegetationBudget, Osm3dWind, Osm3dCompositeShader, RiderHair,
+  Osm3dProfiler, GameMcpServer, AppSettings, GameGraphicsOptions, GameCoastalSky, SceneDaylight, Osm3dVegetationBudget, Osm3dWind, Osm3dCompositeShader, RiderHair,
   Osm3dImpostorCache,Osm3dRtxMaterials,Osm3dSunSky,Osm3dStreamingMap,GameRideLayout,
   EliteSterzoProtocol,GameHudZones,RenderComplexity,TreeRenderer,GrassRenderer;
 
@@ -1938,13 +1949,7 @@ begin
     Logger.Info('[Profile] ' + Line);
 end;
 
-procedure TViewPlay.ProfileSaveAndShow;
-{$IFDEF MSWINDOWS}
-var
-  ClipText: string;
-  HGlob: THandle;
-  P: PChar;
-{$ENDIF}
+procedure TViewPlay.WriteSessionProfileToLog;
 begin
   if not Assigned(FProfileLog) then Exit;
   if FProfileLog.Count = 0 then Exit;
@@ -1952,28 +1957,6 @@ begin
   Logger.Info('[Profile] session dump (' + IntToStr(FProfileLog.Count) + ' lines)');
   if GLogEnabled then
     Logger.Info('[Profile]' + LineEnding + FProfileLog.Text);
-
-  {$IFDEF MSWINDOWS}
-  ClipText := FProfileLog.Text;
-  if OpenClipboard(0) then
-  begin
-    EmptyClipboard;
-    HGlob := GlobalAlloc(GMEM_MOVEABLE or GMEM_ZEROINIT, Length(ClipText) + 1);
-    if HGlob <> 0 then
-    begin
-      P := GlobalLock(HGlob);
-      if P <> nil then
-      begin
-        Move(ClipText[1], P^, Length(ClipText));
-        GlobalUnlock(HGlob);
-        SetClipboardData(CF_TEXT, HGlob);
-      end;
-    end;
-    CloseClipboard;
-  end;
-
-  // ShellExecute(0, 'open', 'notepad.exe', PChar(FProfileLogFile), nil, SW_SHOWNORMAL);
-  {$ENDIF}
 end;
 
 const
@@ -2363,6 +2346,7 @@ procedure TViewPlay.ApplyCustomTerrainScene;
 var
   FitPath: String;
   Fit: TFitFile;
+  Ride: TPreparedRideRoute;
 begin
   SetCoastalSky(False);
   if FDreamWorld<>nil then begin
@@ -2428,7 +2412,12 @@ begin
       строится в Create сессии, его сигнатура и имя FIT входят в gen-hash.
       РОВНО эти же аргументы передаёт «Полная статистика» страницы
       «Маршруты» — только так её прогрев попадает в кэш игры. }
-    if not FOsmStreaming.StartFromFit(Fit.RouteLatLon, Fit.RouteStartUTC,
+    Ride := PrepareRideRoute(Fit);
+    if Ride.FirstFix > 0 then
+      Logger.Info(Format('[RideStart] %s: skipped %d GPS fixes, %.0f s; start %.6f, %.6f',
+        [ExtractFileName(FitPath), Ride.FirstFix, Ride.Points[0].TimeSec,
+         Ride.Route[0].Lat, Ride.Route[0].Lon]));
+    if not FOsmStreaming.StartFromFit(Ride.Route, Ride.StartUTC,
       MainViewport, '',
       ExtractFilePath(FitPath), ExtractFileName(FitPath)) then
     begin
@@ -2439,7 +2428,7 @@ begin
 
     { Trainer/ride load follows this FIT's distance/elevation independently
       of OSM surface heights; all riders receive the same prepared profile. }
-    FOsmStreaming.SetFitLoadReference(Fit);
+    if Fit.HasAltitude then FOsmStreaming.SetFitLoadReference(Ride.Points);
     { Привязка маршрута к дорожной сети OSM — асинхронно (как студия/оверлей). }
     FOsmStreaming.BeginRouteSnap;
 
@@ -2544,6 +2533,7 @@ begin
     end;
   end;
   Context:=PrepareRiderVisibility(Frustum,CameraValid,ShadowsActive,Sun,RayLength,Cone);
+  if FAmbientPeople<>nil then FAmbientPeople.BeginVisibility(Context,FPerfRiders and not FFocusMode);
   Apply(FBikeInstance,FActiveAvatarAgent);
   for I:=1 to High(FLocalRiders)do Apply(FLocalRiders[I].Bike,FLocalRiders[I].Agent);
   if FBotBikes<>nil then for I:=0 to FBotBikes.Count-1 do begin
@@ -2863,11 +2853,43 @@ begin
   end;
 end;
 
-function TViewPlay.CurrentSun(out Sun:TVector3):Boolean;
+function TViewPlay.NoonSun(out Sun:TVector3):Boolean;
 begin
   { CurrentSun returns the ray direction, while the package stores toward sun. }
   if FDreamWorld<>nil then begin Sun:=-FDreamWorld.Sun;Exit(True);end;
   Result:=Assigned(FOsmStreaming)and FOsmStreaming.Active and FOsmStreaming.SunWorldDir(Sun);
+end;
+
+function TViewPlay.CurrentSun(out Sun:TVector3):Boolean;
+begin
+  Result:=NoonSun(Sun);
+  if Result then Sun:=-KeyLightDirection(-Sun);
+end;
+
+procedure TViewPlay.UpdateRideLighting;
+var Beams:TRideBeams;Bots:TBotHeadlights;BotCount:Integer;P,D,U:TVector3;T,H:Single;
+begin
+  if FClockStart<>0 then begin
+    T:=Math.Min(1.0,(GetTickCount64-FClockStart)/1800.0);
+    H:=FClockFrom+(FClockTo-FClockFrom)*T*T*(3-2*T);
+    { Quantize the short crossfade to two minutes of world time to avoid
+      publishing identical light values to every loaded tile every frame. }
+    if T<1 then H:=Round(H*30)/30 else begin H:=RideHours[FDayPhase];FClockStart:=0 end;
+    SetDaylightHour(H,FClockStart<>0);
+  end;
+  if FScreenFX=nil then Exit;
+  Beams:=Default(TRideBeams);BotCount:=0;
+  if FVehicleTraffic<>nil then Beams:=FVehicleTraffic.VisibleBeams;
+  if DaylightPalette.Z>0.001 then begin
+    if FPerfRiders and(FLocalBots<>nil)then
+      BotCount:=FLocalBots.CollectHeadlights(Bots);
+    if FPerfRiders and (FBikeInstance<>nil) and not FBikeInstance.OnFoot and
+       (FTravelMode<>travelFlight) and (AvatarTransform<>nil) then begin
+      AvatarTransform.GetWorldView(P,D,U);
+      Beams[0]:=BicycleHeadlight(P,D,U);
+    end;
+  end;
+  FScreenFX.UpdateDaylight(Beams,Bots,BotCount);
 end;
 
 function TViewPlay.UseSharedRiderShadows: Boolean;
@@ -2922,13 +2944,15 @@ begin
   end else TOsmImpostorViewport(MainViewport).WorldRoot:=nil;
   TOsmImpostorViewport(MainViewport).WorldRevision(Revision);
   if FVehicleTraffic<>nil then FVehicleTraffic.RefreshRenderQuality;
+  UpdateRideLighting;
   if FVehicleTraffic<>nil then
     TOsmImpostorViewport(MainViewport).ExtraReflectionRoot:=FVehicleTraffic.ReflectionRoot
   else TOsmImpostorViewport(MainViewport).ExtraReflectionRoot:=nil;
   { All bicycles share the existing receiver capture; no per-rider texture
     or scene render. The shape filter selects only reflective bike finishes. }
   TOsmImpostorViewport(MainViewport).BeginReflectionActors;
-  if FPerfRiders then begin
+  if FPerfRiders and (Settings.GetGraphicsOption(Ord(goWorldShadows)) in [2,3]) and
+     (Settings.GetGraphicsOption(Ord(goRtxReflections))<>0) then begin
     AddReflectingBike(FBikeInstance);
     for I:=1 to High(FLocalRiders)do AddReflectingBike(FLocalRiders[I].Bike);
     if FBotBikes<>nil then for I:=0 to FBotBikes.Count-1 do
@@ -2939,7 +2963,8 @@ begin
       AddReflectingBike(TBikeInstance(FShadowTestBikes[I]));
   end;
   TOsmImpostorViewport(MainViewport).EndReflectionActors;
-  if CurrentSun(Sun) then SetSkySun(Sun) else SetSkySun(Vector3(0,1,0),False);
+  if not NoonSun(Sun) then Sun:=Vector3(-0.40,-0.72,0.55);
+  SetSkySun(-SolarDirection(-Sun));
   if not (Settings.GetGraphicsOption(Ord(goWorldShadows)) in [2,3]) then SetRtxMaterialPass(False,0,Vector4(0,0,1,1));
   if HasActiveState then FActiveAvatarAgent.TracePosition(mtRenderBegin);
   FreezeDiagSetLocation('TViewPlay.Render: GPU ground');
@@ -3043,8 +3068,13 @@ begin
   FreezeDiagSetLocation('TViewPlay.Render: returned / viewport children');
 end;
 
+procedure TViewPlay.RecordPreparation(Stage:TRidePreparationStage;const Started:TTimerResult);
+begin
+  FPreparationMs[Stage]:=FPreparationMs[Stage]+TimerSeconds(Timer,Started)*1000;
+end;
+
 procedure TViewPlay.RenderOverChildren;
-var ActorsReady:Boolean;CacheDir:string;
+var ActorsReady:Boolean;CacheDir:string;Started:TTimerResult;
 begin
   FreezeDiagSetLocation('TViewPlay.RenderOverChildren: begin');
   inherited;
@@ -3052,7 +3082,7 @@ begin
     It may contain cold arrays outside the initial rear camera frustum. }
   if not LocalRiderResourcesReady then begin
     FreezeDiagSetLocation('TViewPlay.RenderOverChildren: local rider resources');
-    PrepareLocalRiderResources;
+    Started:=Timer;PrepareLocalRiderResources;RecordPreparation(rpPlayerWarm,Started);
   end;
   { Executable preparation is a loading stage, independent of camera mode.
     Camera look-ahead during a ride may upload data, never create programs. }
@@ -3060,6 +3090,7 @@ begin
   if not FShaderLibraryReady and not FOsmPrepHold and
     (Container.FrontView=Self)and(Container.PendingFrontView=Self)then begin
     if not FWorldProgramsPrepared then begin
+      Started:=Timer;
       PreparePrimitive2D;
       TCastleRenderUnlitMesh.PreparePrograms;
       PrepareVectorMapPrograms;
@@ -3078,34 +3109,42 @@ begin
       if FLocalBots<>nil then FLocalBots.InvalidateResources;
       if FAmbientPeople<>nil then FAmbientPeople.InvalidateResources;
       if FVehicleTraffic<>nil then FVehicleTraffic.InvalidateResources;
+      if FCharacterShaderCatalog=nil then FCharacterShaderCatalog:=TCharacterShaderCatalog.Create(DefaultCacheRoot);
+      FCharacterShaderCatalog.BeginLocalObservation;
+      RecordPreparation(rpWorldPrograms,Started);
       FWorldProgramsPrepared:=True;ActorsReady:=False;
     end;
     ActorsReady:=LocalRiderResourcesReady;
     if ActorsReady and LocalBotsParticipate then begin
       FreezeDiagSetLocation('TViewPlay.RenderOverChildren: bot resources');
-      ActorsReady:=(FLocalBots=nil)or FLocalBots.WarmResources;
+      Started:=Timer;ActorsReady:=(FLocalBots=nil)or FLocalBots.WarmResources;
+      RecordPreparation(rpBotsWarm,Started);
     end;
     if ActorsReady then begin
       FreezeDiagSetLocation('TViewPlay.RenderOverChildren: pedestrian resources');
-      ActorsReady:=(FAmbientPeople=nil)or FAmbientPeople.WarmResources;
+      Started:=Timer;ActorsReady:=(FAmbientPeople=nil)or FAmbientPeople.WarmResources;
+      RecordPreparation(rpPeopleWarm,Started);
     end;
     { The existing character preparation remains the sole owner of its
       queue. Cars use the same bounded shader warmup without moving traffic. }
     if(FVehicleTraffic<>nil)and not FVehicleTraffic.ResourcesReady then begin
       FreezeDiagSetLocation('TViewPlay.RenderOverChildren: vehicle resources');
-      if ActorsReady then FVehicleTraffic.PrepareNext;
+      if ActorsReady then begin
+        Started:=Timer;FVehicleTraffic.PrepareNext;RecordPreparation(rpVehicles,Started);
+      end;
       ActorsReady:=False;
     end;
     if ActorsReady and(FDreamVisual<>nil)then
       ActorsReady:=FDreamVisual.WarmPrograms(MainViewport);
     if ActorsReady then begin
       if FCharacterShaderCatalog=nil then
-        FCharacterShaderCatalog:=TCharacterShaderCatalog.Create;
+        FCharacterShaderCatalog:=TCharacterShaderCatalog.Create(DefaultCacheRoot);
       if UseSharedRiderShadows then
         ActorsReady:=FCharacterShaderCatalog.Step(MainViewport,bsmNone)
       else ActorsReady:=FCharacterShaderCatalog.Step(MainViewport,bsmCGE);
     end;
     if ActorsReady then begin
+      Started:=Timer;
       if FShaderCatalog=nil then begin
         if(FOsmStreaming<>nil)and(FOsmStreaming.Session<>nil)then
           CacheDir:=FOsmStreaming.Session.CacheRoot
@@ -3119,6 +3158,7 @@ begin
         FShaderLibraryReady:=True;
         Logger.Info('[Shaders] Scene library ready; runtime compilation disabled');
       end;
+      RecordPreparation(rpWorldCatalog,Started);
     end;
   end;
   if(FCameraWarmup<>nil)and(FCameraMode=pcmCinematic)and not WalkingCameraActive and
@@ -3133,7 +3173,10 @@ begin
 end;
 
 function TViewPlay.CameraWarmupDiagnostics:TJSONObject;
-var S:TShaderPreparationStatistics;J:TJSONObject;
+const StageNames:array[TRidePreparationStage] of string=('player_model','player_warm',
+  'bots_prepare','bots_warm','walkers_prepare','spectators_prepare','people_warm',
+  'vehicles_prepare','world_programs','world_catalog');
+var S:TShaderPreparationStatistics;J,Times:TJSONObject;Stage:TRidePreparationStage;
 begin
   if FCameraWarmup<>nil then Result:=FCameraWarmup.Diagnostics else Result:=TJSONObject.Create;
   S:=ShaderPreparationStatistics;
@@ -3142,6 +3185,9 @@ begin
     'binary_loads',Int64(S.BinaryCalls),'pipeline_creations',Int64(S.PipelineCalls),
     'pipeline_attempts',Int64(S.PipelineAttempts),'runtime_violations',Int64(S.ActiveViolations),
     'last_operation',S.LastOperation,'phase',S.Reason]);
+  Times:=TJSONObject.Create;J.Add('preparation_main_ms',Times);
+  for Stage:=Low(Stage) to High(Stage) do Times.Add(StageNames[Stage],FPreparationMs[Stage]);
+  if FCharacterShaderCatalog<>nil then J.Add('character_catalog',FCharacterShaderCatalog.Diagnostics);
   Result.Add('shader_library',J);
 end;
 
@@ -3169,6 +3215,14 @@ begin
   end;
   if FKeyboard<>nil then FKeyboard.Clear;
   FAdminLayoutValid:=False;UpdateAdminPanels;
+end;
+
+procedure TViewPlay.ReleaseWorldShadows;
+begin
+  { The atlas holds borrowed caster transforms from the current route. }
+  TOsmImpostorViewport(MainViewport).Rtx:=nil;
+  TOsmImpostorViewport(MainViewport).WorldRoot:=nil;
+  FreeAndNil(FShadowAtlas);
 end;
 
 procedure TViewPlay.UpdateGroundRiderShadow;
@@ -3308,7 +3362,9 @@ var
   FogDistM: Single;
   FogClearM: Single;
   I: Integer;
+  ModelStarted:TTimerResult;
 begin
+  FillChar(FPreparationMs,SizeOf(FPreparationMs),0);
   for I:=0 to LocalRiderCount-1 do if AccountChangePending(I)then
     raise EInvalidOperation.Create(UiText('Account change in progress. Please wait.'));
   inherited;
@@ -3327,6 +3383,7 @@ begin
     + 'SNAP_SWAP=OFF fit-stream');
 
   FOsmStreaming := nil;
+  FDayPhase:=Settings.GetRideDayPhase;FClockStart:=0;SetDaylightHour(RideHours[FDayPhase]);
   FDefaultSky:=MainViewport.Background;FCoastalSky:=nil;FCoastalSkyActive:=False;
   if FDefaultSky<>nil then FDefaultSky.SetEffects([CreateSunSkyEffect]);
   FDreamWorld:=FNextDreamWorld;FNextDreamWorld:=nil;FDreamVisual:=FNextDreamVisual;FNextDreamVisual:=nil;
@@ -3380,7 +3437,6 @@ begin
   FProfileLog := TStringList.Create;
   FProfileFrameNum := 0;
   FProfileDisplayAt := 0;
-  FProfileLogFile := GetLogFileName;
   ProfileLogLine('=== Session started ===');
 
   { FREEZE-DIAG anchors — see TViewPlay.Update. Heart-beat is throttled
@@ -3624,7 +3680,9 @@ begin
     Logger.Info('[ViewPlay] ' + 'Loading AVATAR with LOD (BikeFit selection)');
     try
       { Байкфит: SelectedBikeJson + SelectedRiderGlb из AppSettings }
+      ModelStarted:=Timer;
       FBikeInstance := LoadActiveBikeInstance(FreeAtStop,15,40,80,0,True,FTravelMode=travelWalk);
+      RecordPreparation(rpPlayerModel,ModelStarted);
     except
       on E: Exception do
       begin
@@ -3861,6 +3919,8 @@ begin
   FSceneQualityPanel.OnQualityChange:=@SceneQualityChanged;
   FSceneQualityPanel.OnLayoutChanged:=@SceneQualityLayout;
   FSceneQualityPanel.AttachAdvanced(FFxPanel,FBotPanel);
+  FFxBtnTreeSeason:=FSceneQualityPanel.AddTool(sgSeason,'FxSeason','Season',@OnFxToggleClick,stsMain);
+  FFxBtnTime:=FSceneQualityPanel.AddTool(sgTimeOfDay,'FxTimeOfDay','Time of day',@OnFxToggleClick,stsMain);
   FFxBtnFog:=FSceneQualityPanel.AddTool(sgFog,'FxFog','Fog',@OnFxToggleClick);
   FFxBtnBloom:=FSceneQualityPanel.AddTool(sgBloom,'FxBloom','Bloom',@OnFxToggleClick);
   FFxBtnTone:=FSceneQualityPanel.AddTool(sgTone,'FxTone','Tone',@OnFxToggleClick);
@@ -3873,7 +3933,6 @@ begin
   FFxBtnWorldShad:=FSceneQualityPanel.AddTool(sgWorldShadow,'FxWorldShadow','Dynamic world',@OnFxToggleClick);
   FFxBtnOcclusion:=FSceneQualityPanel.AddTool(sgOcclusion,'FxCulling','Culling',@OnFxToggleClick);
   FFxBtnTrees:=FSceneQualityPanel.AddTool(sgTreeModel,'FxTreeModel','Trees',@OnFxToggleClick);
-  FFxBtnTreeSeason:=FSceneQualityPanel.AddTool(sgSeason,'FxSeason','Season',@OnFxToggleClick);
   {$ifndef ANDROID}
   FFxBtnVideo:=FSceneQualityPanel.AddTool(sgVideo,'RecordVideo','Record video',@ClickRecordVideo);
   FFxBtnVideo.ToolState(True,'30 FPS');
@@ -4093,9 +4152,7 @@ begin
     менеджеров ниже — иначе в реестре останутся висячие указатели. }
   McpUnregisterPlayObjects;
   SetShadowTestRiders(0, False);
-  TOsmImpostorViewport(MainViewport).Rtx:=nil;
-  TOsmImpostorViewport(MainViewport).WorldRoot:=nil;
-  FreeAndNil(FShadowAtlas);
+  ReleaseWorldShadows;
 
   { Останавливаем симулятор сразу при выходе из активной игры,
     чтобы он не крутился вхолостую в меню. }
@@ -4124,7 +4181,7 @@ begin
   FBotPoseManagers:=nil;FBotBikes:=nil;FBotAgents:=nil;FLocalBotLoading:=nil;
 
   ProfileLogLine('=== Session ending ===');
-  ProfileSaveAndShow;
+  WriteSessionProfileToLog;
   FreeAndNil(FProfileLog);
 
   if Length(FLocalRiders)>0 then begin
@@ -4211,6 +4268,7 @@ begin
   LabelTransmission:=nil;
   LabelWork:=nil; LabelWorkTSS:=nil;
   SceneLifecycleLog('=== TViewPlay.Stop END ===');
+  SetDaylightHour(12);
   FreezeDiagWrite('TViewPlay.Stop: END (clean exit completed)');
 end;
 
@@ -4329,6 +4387,7 @@ begin
   FLocalBots.SetRenderEnabled(FPerfRiders);FLocalBots.SetAnimationEnabled(FPerfAnim);
   FAmbientPeople:=TAmbientPeople.Create(FreeAtStop,MainViewport,SceneLevel,
     FOfflineAvatar,FLocalBots,Cardinal(GetTickCount64));
+  FAmbientPeople.FlagGeoQuery:=@PeopleFlagGeo;
   FAmbientPeople.OnReady:=@AmbientCharacterPrepared;FAmbientPeople.RoadQuery:=@NearbyPeopleRoads;
   FLocalBotLoading:=TCastleLabel.Create(FreeAtStop);
   FLocalBotLoading.FontSize:=20;FLocalBotLoading.Anchor(hpMiddle);FLocalBotLoading.Anchor(vpMiddle);
@@ -4428,7 +4487,9 @@ begin
   if(LocalBike<>nil)and(LocalAgent<>nil)and(LocalAgent.Actor<>nil)then
   begin
     if not FLocalResourceWarmup.PrepareCompute(LocalBike.ReadRider) then Exit;
-    if not FLocalResourceWarmup.Step(MainViewport,LocalAgent.Actor.Transform,LocalBike.Group,LocalBike.RiderScene)then Exit;
+    if FWorldProgramsPrepared and (FLocalWarmIndex=0) and (FCharacterShaderCatalog<>nil) then begin
+      if not FCharacterShaderCatalog.WarmLocal(FLocalResourceWarmup,MainViewport,LocalAgent.Actor.Transform,LocalBike)then Exit;
+    end else if not FLocalResourceWarmup.Step(MainViewport,LocalAgent.Actor.Transform,LocalBike.Group,LocalBike.RiderScene)then Exit;
   end;
   Inc(FLocalWarmIndex);
   if LocalRiderResourcesReady then FLocalResourceWarmup.Finish;
@@ -4499,6 +4560,13 @@ begin
     SetOcclusionCulling(not MainViewport.OcclusionCulling)
   else if Sender = FFxBtnTrees then
     Settings.SetProceduralTrees(not ProceduralVegetationActive)
+  else if Sender=FFxBtnTime then begin
+    FDayPhase:=(FDayPhase+1) mod Length(RideHours);Settings.SetRideDayPhase(FDayPhase);
+    FClockFrom:=DaylightHour;FClockTo:=RideHours[FDayPhase];
+    if FClockTo-FClockFrom < -12 then FClockTo:=FClockTo+24
+    else if FClockTo-FClockFrom > 12 then FClockTo:=FClockTo-24;
+    FClockStart:=GetTickCount64;
+  end
   else if Sender = FFxBtnTreeSeason then
     Settings.SetTreeSeason((Round(ProceduralVegetationSeason * 4) + 1) mod 4 * 0.25)
   else if Sender = FFxBtnWorldShad then
@@ -4565,12 +4633,21 @@ begin
   Paint(FFxBtnWorldShad, FAtlasWorldShadows);
   if ProceduralVegetationActive then FFxBtnTrees.ToolState(True,'3D')
   else FFxBtnTrees.ToolState(True,'Textured');
-  FSceneQualityPanel.ShowTool(FFxBtnTreeSeason,ProceduralVegetationActive);
+  case FDayPhase of
+    0:FFxBtnTime.ToolState(True,'Noon 12:00');
+    1:FFxBtnTime.ToolState(True,'Afternoon 16:30');
+    2:FFxBtnTime.ToolState(True,'Sunset 18:00');
+    3:FFxBtnTime.ToolState(True,'Dusk 19:30');
+    4:FFxBtnTime.ToolState(True,'Night 23:00');
+    5:FFxBtnTime.ToolState(True,'Predawn 04:45');
+    6:FFxBtnTime.ToolState(True,'Dawn 06:00');
+    7:FFxBtnTime.ToolState(True,'Morning 08:00');
+  end;
   case Round(ProceduralVegetationSeason*4) mod 4 of
-    0:FFxBtnTreeSeason.ToolState(ProceduralVegetationActive,'Spring');
-    1:FFxBtnTreeSeason.ToolState(ProceduralVegetationActive,'Summer');
-    2:FFxBtnTreeSeason.ToolState(ProceduralVegetationActive,'Autumn');
-    3:FFxBtnTreeSeason.ToolState(ProceduralVegetationActive,'Winter');
+    0:FFxBtnTreeSeason.ToolState(True,'Spring');
+    1:FFxBtnTreeSeason.ToolState(True,'Summer');
+    2:FFxBtnTreeSeason.ToolState(True,'Autumn');
+    3:FFxBtnTreeSeason.ToolState(True,'Winter');
   end;
   Paint(FFxBtnPath,
     Assigned(FOsmStreaming) and FOsmStreaming.Active
@@ -4875,6 +4952,13 @@ end;
 procedure TViewPlay.RideMapLayout(Sender:TObject);
 begin FAdminLayoutValid:=False;UpdateAdminPanels end;
 
+function TViewPlay.PeopleFlagGeo(const Position:TVector3;out Lat,Lon:Double):Boolean;
+var Geo:TLatLon;
+begin
+  Result:=(FDreamWorld=nil) and (FOsmStreaming<>nil) and FOsmStreaming.Active and (FOsmStreaming.Session<>nil);
+  if Result then begin Geo:=FOsmStreaming.Session.CameraGeo(Position.X,Position.Z);Lat:=Geo.Lat;Lon:=Geo.Lon end;
+end;
+
 function TViewPlay.MapGeo(const P:TVector3):TLatLon;
 begin
   if (FOsmStreaming<>nil)and FOsmStreaming.Active and(FOsmStreaming.Session<>nil) then
@@ -5145,6 +5229,7 @@ var
     Agent.State.SlopeQuery := nil;
   end;
 begin
+  InvalidateShaderLibrary('load next ride');
   ClearSimReplay;
   RideHistory.Finish;
   if SensorLog.IsOpen then SensorLog.Close;
@@ -5164,6 +5249,7 @@ begin
   { Движение и мощность — в ноль: райдер стоит на старте нового маршрута,
     пока юзер не нажмёт Play (как в Start). }
   StopMoving;
+  ReleaseWorldShadows;
   { Release motor contacts before replacing the world or lane manager. }
   FreeAndNil(FVehicleTraffic);
   if Assigned(FActivePlayerController) then
@@ -5573,6 +5659,7 @@ procedure TViewPlay.Update(const SecondsPassed: Single; var HandleInput: Boolean
 const
   ProfileBlend = 0.05;
 var
+  PreparationStage:TRidePreparationStage;PreparationStarted:TTimerResult;
   T0, T1, T2, T3, T4, T5, T5a: TTimerResult;
   T4a, T4b, T4c, T4d, T4e: TTimerResult;   { TEMP-DIAG: этапы секции Pose }
   DtWorld, DtBLE, DtRelay, DtPose, DtLabels, DtTotal: Double;
@@ -5597,6 +5684,7 @@ var
   Accounting:TActivityAccounting;
   AccountingPaused:Boolean;AccountingCurSec,AccountingTotalSec:Integer;
   WuRelease: Boolean;             { холд подготовки маршрута можно снимать }
+  StartTrafficPosition,StartTrafficDirection:TVector3;
   WuGroundY: Single;              { высота земли под стартом (RouteStartGroundY) }
   WuPlaceErr: string;             { '' либо текст ошибки постановки на старт }
   FocusRemove:TRemoveType;
@@ -5645,9 +5733,17 @@ begin
     FActiveAvatarAgent.TracePosition(mtBegin);
   end;
   if not LocalRiderResourcesReady then begin { advanced in RenderOverChildren with the GL context } end
-  else if LocalBotsParticipate and(FLocalBots<>nil)and not FLocalBots.Ready then
-    FLocalBots.PrepareNext
-  else if (FAmbientPeople<>nil)and not FAmbientPeople.Ready then FAmbientPeople.PrepareNext;
+  else if LocalBotsParticipate and(FLocalBots<>nil)and not FLocalBots.Ready then begin
+    PreparationStarted:=Timer;
+    FLocalBots.PrepareNext;
+    RecordPreparation(rpBots,PreparationStarted);
+  end else if (FAmbientPeople<>nil)and not FAmbientPeople.Ready then begin
+    if FAmbientPeople.PreparedCount<AmbientModelCount then PreparationStage:=rpWalkers
+    else PreparationStage:=rpSpectators;
+    PreparationStarted:=Timer;
+    FAmbientPeople.PrepareNext;
+    RecordPreparation(PreparationStage,PreparationStarted);
+  end;
   if FLocalBotLoading<>nil then begin
     FLocalBotLoading.Exists:=RidePreparationHeld and not FOsmPrepHold;
     if not FShaderLibraryReady and LocalRiderResourcesReady and
@@ -5768,6 +5864,16 @@ begin
             Logger.Info('[ViewPlay] StreamingMap: старт ожидает землю после таймаута');
           end;
         end;
+      end;
+      if WuRelease and RenderPOIActive and (FVehicleTraffic<>nil) and
+         (FTravelMode<>travelFlight) and (FOsmStreaming.Session<>nil) and
+         (Length(FOsmStreaming.Session.Map.RideRoute)>0) then begin
+        StartTrafficPosition:=FOsmStreaming.Session.GeoToLocal(FOsmStreaming.Session.Map.RideRoute[0]);
+        if Length(FOsmStreaming.Session.Map.RideRoute)>1 then
+          StartTrafficDirection:=FOsmStreaming.Session.GeoToLocal(FOsmStreaming.Session.Map.RideRoute[1])-StartTrafficPosition
+        else StartTrafficDirection:=TVector3.Zero;
+        StartTrafficPosition.Y:=WuGroundY;
+        WuRelease:=FVehicleTraffic.PrepareRideStart(StartTrafficPosition,StartTrafficDirection);
       end;
       if WuRelease then
       begin
@@ -6126,6 +6232,7 @@ begin
   end;
 
   UpdateRiderVisibility(PhysDt);
+  if FAmbientPeople<>nil then FAmbientPeople.BeginAnimation(PhysDt,FPerfAnim and FPerfRiders and not FFocusMode);
 
   { HUD and cached map are bounded by wall time, including unlimited FPS. }
   if GetTickCount64>=FNextRideHud then begin

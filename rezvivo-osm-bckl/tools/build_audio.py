@@ -18,6 +18,8 @@ ROOT = Path(__file__).resolve().parents[1] / 'data/audio'
 CACHE = Path(tempfile.gettempdir()) / 'rezvivo-audio-source'
 RATE = 32000
 SOURCES = {
+    'crickets': ('syncopika', 'https://opengameart.org/content/cricket-sounds',
+                 ['https://opengameart.org/sites/default/files/cricketsounds090613.wav']),
     'forest': ('isaiah658', 'https://opengameart.org/content/ambient-bird-sounds',
                ['https://opengameart.org/sites/default/files/birds-isaiah658_0.ogg']),
     'sea': ('jasinski / qubodup', 'https://opengameart.org/content/beach-ocean-waves',

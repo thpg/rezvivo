@@ -73,6 +73,7 @@
 '    vec2 stretch=vec2(0.78)+mineral.xy*0.70;' + #10 +
 '    float radial=max(length(v1*stretch),0.0001);' + #10 +
 '    float radius=mix(0.26,0.76,sqrt(key.z));' + #10 +
+'    if(exposure>=0.)radius*=mix(.64,1.08,exposure); // fine binder to exposed coarse crowns' + #10 +
 '    if(exposure < -1.5)radius=mix(0.16,0.46,key.z); // separate gravel chips in a fines matrix' + #10 +
 '    float rim=radius-radial;' + #10 +
 '    if(rim<edge){edge=rim;dg=v1*stretch*stretch/radial;}' + #10 +
@@ -281,25 +282,46 @@
 '    vec4 damage=rp_damageProfile(condition);' + #10 +
 '    vec2 salt=vec2(mod(seed,251.0),floor(seed/251.0));' + #10 +
 '    uint materialSeed=uint(seed)^0x436bf8adu;' + #10 +
-'    vec3 ageNoise=rp_gritGradient(p*0.027,materialSeed);' + #10 +
-'    vec3 mottleNoise=rp_gritGradient(p*0.24,materialSeed^0x91e10da5u);' + #10 +
-'    float age=ageNoise.x, mottling=mottleNoise.x;' + #10 +
-'    // Different mixes and weathering form broad continuous regions, while' + #10 +
-'    // fine dust and binder stains follow smaller irregular patches. These' + #10 +
-'    // fields are baked into existing pages; neither page nor tile is a seed.' + #10 +
-'    // Integer hashes keep the same distribution on roads far from the start.' + #10 +
-'    float batch=rp_gritGradient(p*vec2(0.042,0.090)+' + #10 +
-'        vec2(mottling*0.8,age*0.6),materialSeed^0xd1b54a35u).x;' + #10 +
+'    // The paver changes mix at transverse construction joints. Their station' + #10 +
+'    // varies within each contract, independently of the 16 m cache pages.' + #10 +
 '    float wear=condition<0.5 ? 0.45 : clamp((condition-1.0)*0.25,0.0,1.0);' + #10 +
-'    float binder=smoothstep(0.49,0.82,batch);' + #10 +
-'    float weathered=smoothstep(0.42,0.78,age)*(1.0-0.65*binder);' + #10 +
-'    float stain=smoothstep(0.60,0.79,mottling+0.20*(batch-0.5))*(0.24+0.76*wear);' + #10 +
-'    float dust=smoothstep(0.61,0.84,1.0-mottling+0.12*(age-0.5))*weathered*(0.15+0.85*wear);' + #10 +
-'    float tone=0.265+0.038*age+0.022*(mottling-0.5)' + #10 +
-'        +0.042*weathered-0.029*binder-0.045*stain+0.016*dust;' + #10 +
-'    float height=0.0007*(mottling-0.5), cavity=0.0, repair=0.0;' + #10 +
-'    heightGradient=0.0007*0.24*mottleNoise.yz;' + #10 +
-'    float rough=0.865+0.042*weathered-0.070*binder-0.042*stain+0.030*dust;' + #10 +
+'    float station=p.x+mod(seed,53.);' + #10 +
+'    int cellId=int(floor(station/62.)); float local=mod(station,62.);' + #10 +
+'    vec3 contract=rp_stoneKey(ivec2(cellId,0),materialSeed);' + #10 +
+'    if(local<8.+45.*contract.x)cellId-=1;' + #10 +
+'    vec3 mixKey=rp_stoneKey(ivec2(cellId,1),materialSeed);' + #10 +
+'    float grade=mixKey.x<.24 ? .22 : mixKey.x<.70 ? .59 : .89;' + #10 +
+'    grade=mix(.48,grade,.63+.37*wear);' + #10 +
+'    // One optional, road-aligned relaying pass. The free margins and length' + #10 +
+'    // vary; most of the roadway stays uninterrupted between interventions.' + #10 +
+'    float block=floor(station/29.);' + #10 +
+'    int strip=int(floor((p.y+road.x*.5)/6.5));' + #10 +
+'    vec3 pass=rp_stoneKey(ivec2(int(block),strip),materialSeed^0x7438a42bu);' + #10 +
+'    float age=.35+.48*mixKey.y;' + #10 +
+'    float aa=clamp(footprint,.006,.22);' + #10 +
+'    float seam=0., repaired=0.;' + #10 +
+'    if(pass.x<.38+.54*wear && condition!=1.) {' + #10 +
+'        vec3 cut=rp_stoneKey(ivec2(int(block),strip),materialSeed^0xf13632b1u);' + #10 +
+'        float section=min(road.x,6.5);' + #10 +
+'        float fullWidth=mix(.85,section*.87,cut.z);' + #10 +
+'        float lateral=mod(p.y+road.x*.5,6.5);' + #10 +
+'        float start=.05+max(0.,section-fullWidth-.10)*cut.y;' + #10 +
+'        float lengthM=3.+18.*pass.y;' + #10 +
+'        float from=(27.8-lengthM)*pass.z+.4;' + #10 +
+'        vec2 outside=abs(vec2(mod(station,29.)-from-.5*lengthM,lateral-start-.5*fullWidth))' + #10 +
+'            -.5*vec2(lengthM,fullWidth);' + #10 +
+'        float edge=max(outside.x,outside.y);' + #10 +
+'        float coverage=1.-smoothstep(-aa,aa,edge);' + #10 +
+'        float patchGrade=cut.x<.55 ? .09 : cut.x<.79 ? .43 : .95;' + #10 +
+'        grade=mix(grade,patchGrade,coverage);' + #10 +
+'        seam=rp_smoothCover(edge,.009+.008*pass.y,aa)*(.52+.48*cut.y);' + #10 +
+'        repaired=coverage*step(.62,cut.x);' + #10 +
+'    }' + #10 +
+'    float tone=mix(.226,.346,grade)+.009*(mixKey.z-.5);' + #10 +
+'    float rough=mix(.748,.918,grade);' + #10 +
+'    float height=-seam*.0018, cavity=seam*.10, repair=repaired;' + #10 +
+'    heightGradient=vec2(0.);' + #10 +
+'    tone-=.026*seam;' + #10 +
 '    // One bounded, jittered feature per 6-meter cell. Inspect neighbours so' + #10 +
 '    // features continue through cell/page boundaries; no repeated tile motif.' + #10 +
 '    vec2 cell=floor(p/6.0);' + #10 +
@@ -313,17 +335,10 @@
 '        vec2 q=p-center;' + #10 +
 '        // Sparse patches, with their size and orientation fixed in meters.' + #10 +
 '        if (h < damage.x) {' + #10 +
-'            float angle=(h2-0.5)*0.55;' + #10 +
-'            float sn=sin(angle), cs=cos(angle);' + #10 +
-'            vec2 r=mat2(cs,-sn,sn,cs)*q;' + #10 +
-'            vec2 halfSize=vec2(0.35+1.5*h2,0.3+1.15*rp_hash(c+salt+5.2));' + #10 +
-'            vec2 box=abs(r)-halfSize;' + #10 +
+'            vec2 halfSize=vec2(.4+1.65*h2,.25+.72*rp_hash(c+salt+5.2));' + #10 +
+'            vec2 box=abs(q)-halfSize;' + #10 +
 '            float edge=max(box.x,box.y);' + #10 +
-'            vec2 eg=box.x>box.y ? vec2(sign(r.x),0) : vec2(0,sign(r.y));' + #10 +
-'            float sx=sin(r.x*8.0+h*60.0), sy=sin(r.y*7.0+h2*20.0);' + #10 +
-'            edge+=0.055*sx*sy;' + #10 +
-'            eg+=0.055*vec2(8.0*cos(r.x*8.0+h*60.0)*sy,7.0*sx*cos(r.y*7.0+h2*20.0));' + #10 +
-'            eg=vec2(cs*eg.x-sn*eg.y,sn*eg.x+cs*eg.y);' + #10 +
+'            vec2 eg=box.x>box.y ? vec2(sign(q.x),0) : vec2(0,sign(q.y));' + #10 +
 '            float t=clamp((edge+footprint)/(2.0*footprint+0.015),0.0,1.0);' + #10 +
 '            float cover=1.0-t*t*(3.0-2.0*t);' + #10 +
 '            float seam=rp_smoothCover(edge,0.026,footprint);' + #10 +
@@ -332,13 +347,13 @@
 '            float raised=1.0-ht*ht*(3.0-2.0*ht);' + #10 +
 '            vec2 raisedGradient=-6.0*ht*(1.0-ht)/(2.0*bevel)*eg;' + #10 +
 '            vec3 joint=rp_cavityGradient(edge,0.045,footprint,eg,vec2(0));' + #10 +
-'            float patchTone=0.206+0.052*h2+0.016*(mottling-0.5);' + #10 +
+'            float patchTone=.218+.067*h2;' + #10 +
 '            tone=mix(tone,patchTone,cover);' + #10 +
 '            tone-=seam*0.033;' + #10 +
 '            // Denser repair asphalt has a broader sheen, varied per patch.' + #10 +
 '            rough=mix(rough,0.72+0.04*h2,cover);' + #10 +
-'            height+=(raised*(0.010+0.006*h2)-joint.x*0.0035)*damage.w;' + #10 +
-'            heightGradient+=(raisedGradient*(0.010+0.006*h2)-joint.yz*0.0035)*damage.w;' + #10 +
+'            height+=(raised*(0.002+0.002*h2)-joint.x*0.0018)*damage.w;' + #10 +
+'            heightGradient+=(raisedGradient*(0.002+0.002*h2)-joint.yz*0.0018)*damage.w;' + #10 +
 '            cavity=max(cavity,joint.x*0.30);' + #10 +
 '            // Alternate old repaired/repainted and newer unpainted repairs.' + #10 +
 '            repair=max(repair,cover*step(0.11,h));' + #10 +
@@ -356,12 +371,12 @@
 '            tone-=crack.x*0.13+crack.y*0.025;' + #10 +
 '            height-=(crack.x*(0.012+0.010*age)+crack.y*0.003)*damage.w;' + #10 +
 '            vec2 slope=crackGradient.xy*(0.012+0.010*age)+crackGradient.zw*0.003;' + #10 +
-'            heightGradient-=(dir*slope.x+side*slope.y+crack.x*0.010*0.027*ageNoise.yz)*damage.w;' + #10 +
+'            heightGradient-=(dir*slope.x+side*slope.y)*damage.w;' + #10 +
 '            cavity=max(cavity,crack.x*0.65+crack.y*0.10);' + #10 +
 '        }' + #10 +
 '    }' + #10 +
-'    vec3 tint=vec3(1.015,1.0,0.985)+weathered*vec3(0.014,0.006,-0.008);' + #10 +
-'    colorRough=vec4(vec3(clamp(tone,0.12,0.5))*tint+dust*vec3(0.021,0.014,0.005),rough);' + #10 +
+'    vec3 tint=mix(vec3(.981,.994,1.014),vec3(1.032,1.009,.979),grade);' + #10 +
+'    colorRough=vec4(vec3(clamp(tone,.12,.5))*tint,rough);' + #10 +
 '    relief=vec3(height,cavity,repair);' + #10 +
 '}' + #10 +
 '// Poured road concrete: cement paste, slab joints and occasional fractures.' + #10 +
@@ -525,7 +540,7 @@
 '        }' + #10 +
 '    }' + #10 +
 '    float lateral=p.y+width*0.5;' + #10 +
-'    float dirt=rp_tireDirt(p,width,style,footprint,lane);' + #10 +
+'    float dirt=rp_tireDirt(p,width,style,footprint,lane)*mix(.43,1.,marked);' + #10 +
 '    colorRough.rgb*=1.0-dirt;' + #10 +
 '    // Wheel polishing follows the existing irregular tyre accumulation.' + #10 +
 '    colorRough.a=clamp(colorRough.a-dirt*1.6,0.55,0.99);' + #10 +

@@ -14,6 +14,7 @@ begin
     'segment',S.Path.Position.Segment,'t',S.Path.Position.T,'turnaround',S.Path.TurnaroundIndex,
     'x',S.Physics.WorldPosition.X,'y',S.Physics.WorldPosition.Y,'z',S.Physics.WorldPosition.Z,
     'yaw',S.Physics.CurrentYawRad,'distance',S.Physics.CumulativeDistance,
+    'brake_energy_j',S.Physics.BrakeEnergy.Joules,
     'forward_x',S.Physics.ForwardDir.X,'forward_y',S.Physics.ForwardDir.Y,'forward_z',S.Physics.ForwardDir.Z,
     'ground_y',S.Ground.SmoothedGroundY,'pitch',S.Physics.CurrentModelPitch]);
 end;
@@ -32,6 +33,11 @@ begin
   S.Physics.ForwardDir:=Vector3(O.Get('forward_x',0.0),O.Get('forward_y',0.0),O.Get('forward_z',-1.0));
   S.Path.SmoothedRouteDir:=S.Physics.ForwardDir;
   S.Physics.CurrentYawRad:=Yaw;S.Physics.CumulativeDistance:=Max(0,O.Get('distance',0.0));
+  S.Physics.BrakeEnergy.Joules:=O.Get('brake_energy_j',0.0);
+  if IsNan(S.Physics.BrakeEnergy.Joules) or IsInfinite(S.Physics.BrakeEnergy.Joules) or
+     (S.Physics.BrakeEnergy.Joules<0) then S.Physics.BrakeEnergy.Joules:=0;
+  S.Physics.BrakeEnergy.AssistWatts:=0;
+  S.Physics.BrakeEnergy.WasLimited:=False;
   S.Physics.CurrentSpeed:=0;S.Physics.MovementVelocity:=Vector3(0,0,0);S.Physics.RealVelocity:=Vector3(0,0,0);
   S.Physics.TrajectorySampleCount:=0;S.Physics.TrajectorySampleIndex:=0;S.Physics.AppliedPowerWatts:=0;
   S.Physics.FrontGroundPointValid:=False;S.Physics.RearGroundPointValid:=False;

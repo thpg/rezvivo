@@ -10,6 +10,8 @@ type
     FClock: TActivityFrameClock;
     FSensors: array[TActivityMetric] of TDeviceSensor;
     FSessions: array[TActivityMetric] of TTransportSession;
+    FSecondarySensor: TDeviceSensor;
+    FSecondarySession: TTransportSession;
     FLastDistance: Double;
   public
     procedure Reset;
@@ -30,6 +32,8 @@ begin
   FClock.Reset;
   FillChar(FSensors,SizeOf(FSensors),0);
   FillChar(FSessions,SizeOf(FSessions),0);
+  FSecondarySensor:=nil;
+  FSecondarySession:=nil;
 end;
 
 procedure TLiveRideRecorder.RecordFrame(Index: Integer; Devices: TGameDeviceService;
@@ -40,6 +44,8 @@ const
   Kinds: array[TActivityMetric] of TSensorKind = (skPower,skCadence,skSpeed,skHeartRate);
 var
   Sources: array[TActivityMetric] of TTransportSession;
+  SecondarySource: TTransportSession;
+  SecondaryWatts: Word;
   Values: array[TActivityMetric] of TActivityValue;
   M: TActivityMetric;
   Sensor: TDeviceSensor;
@@ -57,6 +63,26 @@ var
   LocalEnd: TDateTime;
   Flags: Byte;
 
+  function SessionForInterval(Current:TDeviceSensor; var Previous:TDeviceSensor;
+    var Session:TTransportSession):TTransportSession;
+  begin
+    Result:=Session;
+    if (Current=Previous) and ((Current=nil) or (Session<>nil)) then Exit;
+    Previous:=Current;
+    Session:=nil;
+    if (Current<>nil) and (Devices.Manager<>nil) then
+      Session:=Devices.Manager.GetSession(Current.DeviceAddress);
+  end;
+
+  function PowerAt(Source:TTransportSession; AtTick:QWord; var UntilTick:QWord):Word;
+  var Reading:TActivityValue;
+  begin
+    Result:=$FFFF;
+    if Source=nil then Exit;
+    Reading:=Source.ActivityValueAt(tmPower,AtTick,UntilTick);
+    if Reading.Valid then Result:=Round(Reading.Value);
+  end;
+
   procedure RecordSeconds(Duration: Double; Active: Boolean);
   begin
     if Duration<=0 then Exit;
@@ -69,7 +95,7 @@ var
     Accounting.Power:=Power;
     Data.Distance:=Round(Max(0.0,Distance));
     Journal.SetSessionState(Active,Lap,Target);
-    Journal.LogFrame(Data,Grade,Duration,Flags);
+    Journal.LogFrame(Data,Grade,Duration,Flags,SecondaryWatts);
     History.Step(Duration,Distance,Height,Power.Watts,Ftp,Active,Power.Valid);
     Hud.UpdatePowerMetrics(Duration,Accounting,Duration,LocalEnd-(FrameSeconds-Consumed)/86400);
     if ZonePower<>nil then ZonePower.Step(Power.Watts,Duration,Active,Power.Valid);
@@ -86,16 +112,13 @@ begin
     A UI reassignment starts the new source at this boundary. Its earlier
     readings may have belonged to a different local participant. }
   for M:=Low(TActivityMetric) to High(TActivityMetric) do begin
-    Sources[M]:=FSessions[M];
     Sensor:=nil;
     if Devices<>nil then Sensor:=Devices.Sensor(Kinds[M]);
-    if (Sensor<>FSensors[M]) or ((Sensor<>nil) and (FSessions[M]=nil)) then begin
-      FSensors[M]:=Sensor;
-      FSessions[M]:=nil;
-      if (Sensor<>nil) and (Devices.Manager<>nil) then
-        FSessions[M]:=Devices.Manager.GetSession(Sensor.DeviceAddress);
-    end;
+    Sources[M]:=SessionForInterval(Sensor,FSensors[M],FSessions[M]);
   end;
+  Sensor:=nil;
+  if Devices<>nil then Sensor:=Devices.ComparisonPowerSensor(0);
+  SecondarySource:=SessionForInterval(Sensor,FSecondarySensor,FSecondarySession);
   StartDistance:=FLastDistance;
   EndDistance:=Distance;
   if FrameStart=EndTick then begin
@@ -108,7 +131,10 @@ begin
       if Ready then begin
         Data:=Hud.BLEData;
         Data.Distance:=Round(Max(0.0,Distance));
-        Journal.LogFrame(Data,Grade,0,0);
+        NextChange:=EndTick;
+        if (FSessions[tmPower]<>nil) or (FSecondarySession<>nil) then
+          Data.InstantPower:=PowerAt(FSessions[tmPower],EndTick,NextChange);
+        Journal.LogFrame(Data,Grade,0,0,PowerAt(FSecondarySession,EndTick,NextChange));
       end;
     end;
     if WorkoutHud<>nil then WorkoutHud.Refresh(Ready,ShowWorkout,WasDone);
@@ -125,6 +151,7 @@ begin
   Consumed:=0;
   while Tick<EndTick do begin
     NextChange:=EndTick;
+    SecondaryWatts:=PowerAt(SecondarySource,Tick,NextChange);
     for M:=Low(TActivityMetric) to High(TActivityMetric) do begin
       Values[M]:=Default(TActivityValue);
       if Sources[M]<>nil then

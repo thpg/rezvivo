@@ -51,7 +51,7 @@ unit GameScreenFX;
 interface
 
 uses
-  Classes, SysUtils,
+  Osm3dFixedLights,SceneDaylight, Classes, SysUtils, fpjson,
   CastleViewport, CastleVectors, CastleProjection, X3DNodes, X3DFields, CastleRenderOptions;
 
 type
@@ -60,11 +60,24 @@ type
   TScreenFX = class
   private
     FViewport: TCastleViewport;
+    FDaylight:TSFVec4f;
+    FBeamOrigins,FBeamDirections,FInverseProjection:TSFMatrix4f;
+    FBotOrigins,FBotDirections:array[0..1] of TSFMatrix4f;
+    FBotCount:TSFFloat;
+    FNeedDaylight:Boolean;
+    FFixedGroups:array[0..2] of TSFMatrix4f;
+    FFixedPoints:TFixedLampSelection;
+    FFixedCount:TSFFloat;
+    FFixedIntensity:TSFMatrix4f;
+    FFixedFaults:array[0..MaxRideFixedLights-1] of Cardinal;
+    FNextFixedQuery:QWord;
+    FProbeLampLimit:Integer;
     FBloomH, FBloomV, FKuwahara, FStylize, FSoftening: TScreenEffectNode;
     FSofteningLevel: Integer;
     FUniSoftStrength, FUniSoftRadius, FUniDepthNear, FUniDepthFar,
       FUniDepthOrtho: TSFFloat;
     FPreviousProjection: TProjectionEvent;
+    FPreviousScreenEmission: Boolean;
     { uniform handles (threshold/strength live in both bloom passes) }
     FUniThresholdH, FUniThresholdV: TSFFloat;
     FUniStrengthH, FUniStrengthV: TSFFloat;
@@ -115,9 +128,12 @@ type
     destructor Destroy; override;
 
     { Master switch for all passes (default True). }
+    property ProbeLampLimit:Integer read FProbeLampLimit write FProbeLampLimit;
     property Enabled: Boolean read FEnabled write SetEnabled;
     { 0 off, 1 subtle, 2 stronger. No change to colour/exposure or to the UI. }
     property SofteningLevel: Integer read FSofteningLevel write SetSofteningLevel;
+    procedure UpdateDaylight(const Beams:TRideBeams;const Bots:TBotHeadlights;BotCount:Integer);
+    function RideLightingDiagnostics:TJSONObject;
     function ActivePassCount: Integer;
     { ── individual effect switches ── }
     property FogEnabled: Boolean read FFogEnabled write SetFogEnabled;             { default True }
@@ -225,6 +241,47 @@ const
     Only the exact clear-depth value is sky: a raw-depth epsilon wrongly
     classifies distant geometry because perspective depth is nonlinear. }
   BloomFragH: String =
+'uniform vec4 fx_daylight;'+#10+
+'uniform mat4 fx_beam_origins,fx_beam_dirs,fx_inverse_projection;'+#10+
+'uniform mat4 fx_bot_origins0,fx_bot_dirs0,fx_bot_origins1,fx_bot_dirs1;'+#10+
+'uniform float fx_bot_count;'+#10+
+'uniform mat4 fx_fixed0,fx_fixed1,fx_fixed2,fx_fixed_intensity;'+#10+
+'uniform float fx_fixed_count;'+#10+
+'vec3 fixedLamp(vec3 eye,vec3 ray,vec3 n,vec3 up,vec4 source,float power,bool sky,inout float glow,inout float dimming){'+#10+
+'    // Project the finite diffuser onto the view ray. Depth hides it behind walls.'+#10+
+'    float along=dot(source.xyz,ray); vec3 off=source.xyz-along*ray; float radial2=dot(off,off);'+#10+
+'    float r=abs(source.w),radius=max(source.w<0. ? .12 : .17,along*.0009),halo2=10.*radius*radius;'+#10+
+'    if(radial2>=max(r*r,halo2))return vec3(0.);'+#10+
+'    if(radial2<halo2 && along>0. && (sky || along<=dot(eye,ray)+.22)){'+#10+
+'        float core=1.-smoothstep(.25,1.,radial2/(radius*radius));'+#10+
+'        float halo=1.-smoothstep(.4,10.,radial2/(radius*radius));'+#10+
+'        glow=max(glow,(core+.21*halo*halo)*power);dimming=max(dimming,core*(1.-power));'+#10+
+'    }'+#10+
+'    vec3 toLamp=source.xyz-eye;'+#10+
+'    float d2=dot(toLamp,toLamp);'+#10+
+'    if(sky || d2>=r*r)return vec3(0.);'+#10+
+'    vec3 dir=toLamp*inversesqrt(max(d2,.01));'+#10+
+'    float reach=1.-smoothstep(.035,1.,d2/(r*r));'+#10+
+'    float drop=dot(dir,up);'+#10+
+'    float cone=source.w<0. ? .55+.45*smoothstep(-.65,.85,drop) : smoothstep(-.08,.77,drop);'+#10+
+'    float diffuse=.24+.76*max(0.,dot(n,dir));'+#10+
+'    vec3 tint=source.w<0.?vec3(1.,.67,.35):vec3(1.,.84,.61);'+#10+
+'    return tint*(reach*cone*diffuse*power);'+#10+
+'}'+#10+
+'vec3 fx_headlight(vec3 eye,vec4 source,vec3 forward,vec3 up,float spread){'+#10+
+'    if(source.w<=0.)return vec3(0.);'+#10+
+'    vec3 q=eye-source.xyz;'+#10+
+'    float z=dot(q,forward);'+#10+
+'    if(z<.35 || z>37.)return vec3(0.);'+#10+
+'    vec3 right=normalize(cross(forward,up));'+#10+
+'    float width=.28+z*spread;'+#10+
+'    float x=dot(q,right)/width, y=dot(q,normalize(cross(right,forward)));'+#10+
+'    float side=exp(-1.85*x*x);'+#10+
+'    float dip=1.-smoothstep(-.025*z,.022*z+.04,y);'+#10+
+'    float ground=smoothstep(-.64*z-.25,-.18*z,y);'+#10+
+'    float range=(1.-smoothstep(19.,37.,z))*smoothstep(.35,2.2,z);'+#10+
+'    return vec3(1.,.89,.69)*source.w*range*dip*ground*side/(1.+.0018*z*z);'+#10+
+'}'+#10+
     'uniform float bloom_threshold;' + LineEnding +
     'uniform float bloom_strength;' + LineEnding +
     'uniform vec3  fog_color;' + LineEnding +
@@ -242,7 +299,8 @@ const
     'void main (void)' + LineEnding +
     '{' + LineEnding +
     '  ivec2 p = screen_position();' + LineEnding +
-    '  vec3 col = screen_get_color(p).rgb;' + LineEnding +
+    '  vec4 surface = screen_get_color(p);' + LineEnding +
+    '  vec3 col = surface.rgb;' + LineEnding +
     '  float f = 1.0;  /* fog transmittance of THIS pixel: 1 = clear */' + LineEnding +
     '  if (fog_range > 0.0) {' + LineEnding +
     '    float raw_depth = screen_get_depth_fast(p);' + LineEnding +
@@ -257,6 +315,44 @@ const
     '      col = mix(fog_color, col, f);' + LineEnding +
     '    }' + LineEnding +
     '  }' + LineEnding +
+'if(fx_daylight.x+fx_daylight.y>.0001){'+#10+
+'    float depth=screen_get_depth_fast(p);'+#10+
+'    vec3 original=col;'+#10+
+'    bool sky=depth>=1.;'+#10+
+'    vec4 h=fx_inverse_projection*vec4(screenf_01_position*2.-1.,sky?0.:depth*2.-1.,1.);'+#10+
+'    vec3 eye=h.xyz/h.w,up=vec3(fx_beam_dirs[0].w,fx_beam_dirs[1].w,fx_beam_dirs[2].w);'+#10+
+'    if(depth<1.){'+#10+
+'      col*=mix(vec3(1.),vec3(1.03,.81,.70),fx_daylight.x);'+#10+
+'      float y=dot(col,vec3(.2126,.7152,.0722));'+#10+
+'      vec3 moonlit=mix(vec3(y),col,.65)*vec3(.195,.255,.40);'+#10+
+'      col=mix(col,moonlit,fx_daylight.y);'+#10+
+'      // Opaque materials supply emission coverage before the fog and daylight pass.'+#10+
+'      col=mix(original,col,surface.a);'+#10+
+'      if(fx_beam_origins[0].w+fx_beam_origins[1].w+fx_beam_origins[2].w+fx_beam_origins[3].w+fx_bot_count>0.){'+#10+
+'        vec3 lighting=vec3(0.);'+#10+
+'        for(int i=0;i<4;i++)lighting+=fx_headlight(eye,fx_beam_origins[i],fx_beam_dirs[i].xyz,up,i==0?.20:.27);'+#10+
+'        if(fx_bot_count>.5)for(int i=0;i<4;i++){'+#10+
+'          if(float(i)<fx_bot_count)lighting+=fx_headlight(eye,fx_bot_origins0[i],fx_bot_dirs0[i].xyz,up,.20);'+#10+
+'          if(float(i+4)<fx_bot_count)lighting+=fx_headlight(eye,fx_bot_origins1[i],fx_bot_dirs1[i].xyz,up,.20);'+#10+
+'        }'+#10+
+'        col+=(original*.76+vec3(.23,.22,.19))*min(lighting,vec3(1.35));'+#10+
+'      }'+#10+
+'    }'+#10+
+'    if(fx_fixed_count>.5 && fx_daylight.z>.001){'+#10+
+'      vec3 ray=normalize(eye);'+#10+
+'      vec3 normal=cross(dFdx(eye),dFdy(eye));normal*=inversesqrt(max(dot(normal,normal),1.e-15));'+#10+
+'      if(dot(normal,-eye)<0.)normal=-normal;'+#10+
+'      vec3 spill=vec3(0.);float glow=0.,dimming=0.;'+#10+
+'      for(int k=0;k<4;k++){'+#10+
+'        if(float(k)<fx_fixed_count)spill+=fixedLamp(eye,ray,normal,up,fx_fixed0[k],fx_fixed_intensity[0][k],sky,glow,dimming);'+#10+
+'        if(float(k+4)<fx_fixed_count)spill+=fixedLamp(eye,ray,normal,up,fx_fixed1[k],fx_fixed_intensity[1][k],sky,glow,dimming);'+#10+
+'        if(float(k+8)<fx_fixed_count)spill+=fixedLamp(eye,ray,normal,up,fx_fixed2[k],fx_fixed_intensity[2][k],sky,glow,dimming);'+#10+
+'      }'+#10+
+'      col*=1.-dimming*fx_daylight.z;'+#10+
+'      col+=(original*.64+vec3(.32,.29,.25))*min(spill,vec3(1.5))*fx_daylight.z;'+#10+
+'      col=mix(col,max(col,vec3(1.,.87,.62)),min(glow,1.)*fx_daylight.z);'+#10+
+'    }'+#10+
+'  }'+#10+
     '  float k0 = 0.227; float k1 = 0.194; float k2 = 0.121; float k3 = 0.054; float k4 = 0.016;' + LineEnding +
     '  vec3 glow = vec3(0.0);' + LineEnding +
     '  if (bloom_strength > 0.0) {  /* uniform branch = free; skips 9 taps when bloom is off */' + LineEnding +
@@ -404,12 +500,14 @@ begin
 end;
 
 constructor TScreenFX.Create(AViewport: TCastleViewport);
-var
+var I:Integer;
   U: TSFFloatArray;
   Sh: TComposedShaderNode;
 begin
   inherited Create;
+  FProbeLampLimit:=MaxRideFixedLights;
   FViewport := AViewport;
+  if Assigned(FViewport) then FPreviousScreenEmission := FViewport.ScreenEffectEmission;
   FEnabled := True;
   { individual defaults: ТОЛЬКО туман. Остальное — выключено.
     Причина: Enabled — ОБЩИЙ выключатель пассов, и включение тумана
@@ -463,6 +561,22 @@ begin
   { the one non-float uniform — the fog color }
   FUniFogColor := TSFVec3f.Create(Sh, true, 'fog_color', FFogColor);
   Sh.AddCustomField(FUniFogColor);
+  FDaylight:=TSFVec4f.Create(Sh,True,'fx_daylight',Vector4(0,0,0,0));Sh.AddCustomField(FDaylight);
+  FBeamOrigins:=TSFMatrix4f.Create(Sh,True,'fx_beam_origins',TMatrix4.Zero);Sh.AddCustomField(FBeamOrigins);
+  FBeamDirections:=TSFMatrix4f.Create(Sh,True,'fx_beam_dirs',TMatrix4.Zero);Sh.AddCustomField(FBeamDirections);
+  FBotCount:=TSFFloat.Create(Sh,True,'fx_bot_count',0);Sh.AddCustomField(FBotCount);
+  for I:=0 to High(FBotOrigins) do begin
+    FBotOrigins[I]:=TSFMatrix4f.Create(Sh,True,'fx_bot_origins'+IntToStr(I),TMatrix4.Zero);
+    FBotDirections[I]:=TSFMatrix4f.Create(Sh,True,'fx_bot_dirs'+IntToStr(I),TMatrix4.Zero);
+    Sh.AddCustomField(FBotOrigins[I]);Sh.AddCustomField(FBotDirections[I]);
+  end;
+  FInverseProjection:=TSFMatrix4f.Create(Sh,True,'fx_inverse_projection',TMatrix4.Identity);Sh.AddCustomField(FInverseProjection);
+  FFixedIntensity:=TSFMatrix4f.Create(Sh,True,'fx_fixed_intensity',TMatrix4.Zero);Sh.AddCustomField(FFixedIntensity);
+  FFixedCount:=TSFFloat.Create(Sh,True,'fx_fixed_count',0);Sh.AddCustomField(FFixedCount);
+  for I:=0 to High(FFixedGroups) do begin
+    FFixedGroups[I]:=TSFMatrix4f.Create(Sh,True,'fx_fixed'+IntToStr(I),TMatrix4.Zero);
+    Sh.AddCustomField(FFixedGroups[I]);
+  end;
 
   FBloomV := MakeEffect(BloomFragV,
     ['bloom_threshold', 'bloom_strength', 'tone_exposure', 'tone_mix'],
@@ -511,6 +625,7 @@ begin
   begin
     if TMethod(FViewport.OnProjection).Data=Pointer(Self) then
       FViewport.OnProjection:=FPreviousProjection;
+    FViewport.ScreenEffectEmission := FPreviousScreenEmission;
     FViewport.RemoveScreenEffect(FBloomH);
     FViewport.RemoveScreenEffect(FBloomV);
     FViewport.RemoveScreenEffect(FKuwahara);
@@ -532,11 +647,11 @@ begin
   { effective uniforms: a disabled effect sends its "off" sentinel, so
     effects sharing a pass switch independently }
   if Assigned(FUniFogRange) then
-    FUniFogRange.Send(Pick(FFogEnabled, FFogRange, 0));
+    FUniFogRange.Send(Pick(FEnabled and FFogEnabled, FFogRange, 0));
   if Assigned(FUniStrengthH) then
-    FUniStrengthH.Send(Pick(FBloomEnabled, FBloomStrength, 0));
+    FUniStrengthH.Send(Pick(FEnabled and FBloomEnabled, FBloomStrength, 0));
   if Assigned(FUniStrengthV) then
-    FUniStrengthV.Send(Pick(FBloomEnabled, FBloomStrength, 0));
+    FUniStrengthV.Send(Pick(FEnabled and FBloomEnabled, FBloomStrength, 0));
   if Assigned(FUniToneMix) then
     FUniToneMix.Send(Pick(FToneEnabled, FToneMix, 0));
   if Assigned(FUniPosterLevels) then
@@ -544,9 +659,11 @@ begin
   if Assigned(FUniHatchStrength) then
     FUniHatchStrength.Send(Pick(FHatchEnabled, FHatchStrength, 0));
 
+  if Assigned(FViewport) then
+    FViewport.ScreenEffectEmission := FPreviousScreenEmission or FNeedDaylight;
   { a pass with every effect off is disabled entirely — costs nothing }
   if Assigned(FBloomH) then
-    FBloomH.Enabled := FEnabled and (FFogEnabled or FBloomEnabled);
+    FBloomH.Enabled := FNeedDaylight or (FEnabled and (FFogEnabled or FBloomEnabled));
   if Assigned(FBloomV) then
     FBloomV.Enabled := FEnabled and (FBloomEnabled or FToneEnabled);
   if Assigned(FKuwahara) then
@@ -581,6 +698,103 @@ begin
   begin FUniSoftStrength.Send(0.98); FUniSoftRadius.Send(3.0) end
   else begin FUniSoftStrength.Send(0.90); FUniSoftRadius.Send(2.0) end;
   ApplyState;
+end;
+
+procedure TScreenFX.UpdateDaylight(const Beams:TRideBeams;const Bots:TBotHeadlights;BotCount:Integer);
+var Palette:TVector4;Active:Boolean;I:Integer;Origins,Directions,InverseP,M:TMatrix4;
+    P,D,Up:TVector3;PackedLights,Intensity:TMatrix4;V:TVector4;J,Count:Integer;NowTick:QWord;
+begin
+  Palette:=DaylightPalette;
+  if (FDaylight.Value-Palette).LengthSqr>0.0000000001 then FDaylight.Send(Palette);
+  Active:=Palette.X+Palette.Y>0.0001;
+  if Active<>FNeedDaylight then begin FNeedDaylight:=Active;ApplyState end;
+  if (Palette.Z<=0.001)and(VehicleHeadlightPower<=0.001) then begin
+    if not TMatrix4.PerfectlyEquals(FBeamOrigins.Value,TMatrix4.Zero)then FBeamOrigins.Send(TMatrix4.Zero);
+    if FBotCount.Value<>0 then FBotCount.Send(0);
+    if FFixedCount.Value<>0 then FFixedCount.Send(0);
+    Exit;
+  end;
+  if FViewport.Camera=nil then Exit;
+  M:=FViewport.Camera.Matrix;
+  if not FViewport.Camera.ProjectionMatrix.TryInverse(InverseP) then Exit;
+  Origins:=TMatrix4.Zero;Directions:=TMatrix4.Zero;
+  for I:=0 to High(Beams) do if Beams[I].Power>0 then begin
+    P:=M.MultPoint(Beams[I].Origin);D:=M.MultDirection(Beams[I].Direction).Normalize;
+    Origins.Columns[I]:=Vector4(P.X,P.Y,P.Z,Beams[I].Power);
+    Directions.Columns[I]:=Vector4(D.X,D.Y,D.Z,0);
+  end;
+  Up:=M.MultDirection(Vector3(0,1,0));
+  Directions.Data[0,3]:=Up.X;Directions.Data[1,3]:=Up.Y;Directions.Data[2,3]:=Up.Z;
+  if not TMatrix4.PerfectlyEquals(FBeamOrigins.Value,Origins) then FBeamOrigins.Send(Origins);
+  if not TMatrix4.PerfectlyEquals(FBeamDirections.Value,Directions) then FBeamDirections.Send(Directions);
+  if not TMatrix4.PerfectlyEquals(FInverseProjection.Value,InverseP) then FInverseProjection.Send(InverseP);
+  if FBotCount.Value<>BotCount then FBotCount.Send(BotCount);
+  for I:=0 to High(FBotOrigins) do begin
+    if I*4>=BotCount then Break;
+    Origins:=TMatrix4.Zero;Directions:=TMatrix4.Zero;
+    for J:=0 to 3 do begin
+      Count:=I*4+J;if Count>=BotCount then Break;
+      P:=M.MultPoint(Bots[Count].Origin);D:=M.MultDirection(Bots[Count].Direction).Normalize;
+      Origins.Columns[J]:=Vector4(P.X,P.Y,P.Z,Bots[Count].Power);
+      Directions.Columns[J]:=Vector4(D.X,D.Y,D.Z,0);
+    end;
+    if not TMatrix4.PerfectlyEquals(FBotOrigins[I].Value,Origins)then FBotOrigins[I].Send(Origins);
+    if not TMatrix4.PerfectlyEquals(FBotDirections[I].Value,Directions)then FBotDirections[I].Send(Directions);
+  end;
+  if Palette.Z<=0.001 then begin
+    if FFixedCount.Value<>0 then FFixedCount.Send(0);
+    Exit;
+  end;
+  NowTick:=GetTickCount64;
+  if NowTick>=FNextFixedQuery then begin
+    SelectFixedLamps(FViewport.Items,FViewport.Camera.WorldTranslation,FViewport.Camera.WorldDirection,FFixedPoints);
+    for I:=0 to High(FFixedPoints) do FFixedFaults[I]:=FixedLampFault(FFixedPoints[I]);
+    FNextFixedQuery:=NowTick+200;
+  end;
+  Count:=0;Intensity:=TMatrix4.Zero;
+  for I:=0 to High(FFixedGroups) do begin
+    PackedLights:=TMatrix4.Zero;
+    for J:=0 to 3 do begin
+      if I*4+J>=FProbeLampLimit then Break;
+      V:=FFixedPoints[I*4+J];if V.W=0 then Break;
+      Intensity.Data[I,J]:=FixedLampBrightness(FFixedFaults[I*4+J],NowTick);
+      P:=M.MultPoint(Vector3(V.X,V.Y,V.Z));PackedLights.Columns[J]:=Vector4(P.X,P.Y,P.Z,V.W);Inc(Count);
+    end;
+    if not TMatrix4.PerfectlyEquals(FFixedGroups[I].Value,PackedLights) then FFixedGroups[I].Send(PackedLights);
+  end;
+  if not TMatrix4.PerfectlyEquals(FFixedIntensity.Value,Intensity) then FFixedIntensity.Send(Intensity);
+  if FFixedCount.Value<>Count then FFixedCount.Send(Count);
+end;
+
+function TScreenFX.RideLightingDiagnostics:TJSONObject;
+var I,J:Integer;Kind:string;Rows:TJSONArray;V,W:TVector4;P,D:TVector3;InverseView:TMatrix4;
+begin
+  Result:=TJSONObject.Create(['hour',DaylightHour,'lamp_power',DaylightPalette.Z]);
+  Result.Add('vehicle_lamp_power',VehicleHeadlightPower);
+  if DaylightPalette.Z>0.001 then Result.Add('fixed_draw_count',Round(FFixedCount.Value))else Result.Add('fixed_draw_count',0);
+  Rows:=TJSONArray.Create;Result.Add('fixed_lamps',Rows);
+  if DaylightPalette.Z>0 then for I:=0 to High(FFixedPoints) do begin
+    V:=FFixedPoints[I];if V.W=0 then Break;
+    Rows.Add(TJSONObject.Create(['x',V.X,'y',V.Y,'z',V.Z,'range',Abs(V.W),'porch',V.W<0,
+      'faulty',FFixedFaults[I]<>0,'intensity',FFixedIntensity.Value.Data[I div 4,I mod 4]]));
+  end;
+  Rows:=TJSONArray.Create;Result.Add('beams',Rows);
+  if (VehicleHeadlightPower<=0.001)and(DaylightPalette.Z<=0.001) or (FViewport.Camera=nil) then Exit;
+  if not FViewport.Camera.Matrix.TryInverse(InverseView) then Exit;
+  for I:=0 to High(TRideBeams)+Round(FBotCount.Value) do begin
+    if I<Length(TRideBeams)then begin
+      V:=FBeamOrigins.Value.Columns[I];W:=FBeamDirections.Value.Columns[I];
+      if I=0 then Kind:='player' else Kind:='vehicle';
+    end else begin
+      J:=I-Length(TRideBeams);Kind:='bot';
+      V:=FBotOrigins[J div 4].Value.Columns[J mod 4];W:=FBotDirections[J div 4].Value.Columns[J mod 4];
+    end;
+    if V.W<=0 then Continue;
+    P:=InverseView.MultPoint(Vector3(V.X,V.Y,V.Z));
+    D:=InverseView.MultDirection(Vector3(W.X,W.Y,W.Z));
+    Rows.Add(TJSONObject.Create(['slot',I,'kind',Kind,'power',V.W,'x',P.X,'y',P.Y,'z',P.Z,
+      'dx',D.X,'dy',D.Y,'dz',D.Z]));
+  end;
 end;
 
 function TScreenFX.ActivePassCount: Integer;

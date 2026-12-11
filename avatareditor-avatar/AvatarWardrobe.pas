@@ -10,6 +10,7 @@ function WardrobeItems(Doc: TGlbDoc): TJSONArray;
 function WardrobeItem(Doc: TGlbDoc; const Id: string): TJSONObject;
 procedure ChangeWardrobe(Doc: TGlbDoc; Params: TJSONObject);
 function WardrobeColor(const Hex: string): TVec3;
+procedure RebuildGarmentNormals(Doc:TGlbDoc;Mesh:TJSONObject);
 
 implementation
 uses GltfCore, RiderEquipment, AvatarWardrobeGeometry;
@@ -191,6 +192,7 @@ begin
   if Pos('kitlogo',N)>0 then Exit('logo');
   if Pos('cycling shoes',N)>0 then Exit('feet');
   if N='fingerless gloves' then Exit('gloves');
+  if Pos('hands - articulated',N)=1 then Exit('digits');
   if Pos('head_neck',N)>0 then Exit('head');
   Result:='';
 end;
@@ -299,7 +301,9 @@ begin
   for I:=0 to CountOf(Base)-1 do begin
     O:=ObjAt(Base,I);MeshI:=O.Get('mesh',-1);Region:=BaseRegion(Doc,MeshI);
     if Region='' then Continue;
+    if (Region='digits') and (ArrOf(O,'bareDigits')=nil) then Continue;
     Mesh:=ObjAt(ArrOf(Doc.Root,'meshes'),MeshI);Prims:=ArrOf(O,'primitives');
+    if (Region='digits') and BareHands then Prims:=ArrOf(O,'bareDigits');
     Visible:=TJSONArray.Create;
     for J:=0 to CountOf(Prims)-1 do begin
       P:=ObjAt(Prims,J);Hide:=False;
@@ -399,7 +403,9 @@ begin
         end;
       end;
     if OutPrims.Count=0 then raise EReadError.Create('Bare hands need the palm donor surface');
-    ShapeBareHandPalms(Doc,M);RebuildGarmentNormals(Doc,M);
+    for I:=0 to CountOf(Base)-1 do if BaseRegion(Doc,ObjAt(Base,I).Get('mesh',-1))='digits' then
+      Put(ObjAt(Base,I),'bareDigits',BareDigitPrimitives(Doc,ArrOf(ObjAt(Base,I),'primitives')));
+    FitBareSkinJoins(Doc);ShapeBareHandPalms(Doc,M);
     Item:=MakeItem(Doc,'Bare hands','hands','bare_hands',M,Mats);M:=nil;Mats:=nil;
     Item.Add('sourceShapes',Origins);Origins:=nil;
     Item.Add('tintMaterials',TJSONArray.Create);
@@ -509,6 +515,18 @@ var Meta,Prim,Attr,OutAttr,Q:TJSONObject;P,N,J,W,UV,Idx,OutP,OutN,OutJ,OutW,OutU
         OutP[Result*3]:=S*X*Blend;OutP[Result*3+2]:=S*(Z*Blend-0.032);
       end;
     end;
+    if not Top and (Y>GarmentHem-0.050) then begin
+      { Hide the anatomical overlap inside each cuff. The template and the
+        cycling donor have distinct thigh sections, especially forward of
+        the centre line; a shared skin colour cannot conceal penetration. }
+      Blend:=EnsureRange((Y-(GarmentHem-0.050))/0.069,0,1);
+      Blend:=Blend*Blend*(3-2*Blend);
+      X:=OutP[Result*3]/S;Z:=OutP[Result*3+2]/S;
+      Radius:=0.110;if X<0 then Radius:=-Radius;
+      OutP[Result*3]:=(Radius+(X-Radius)*(1-0.34*Blend))*S;
+      OutP[Result*3+2]:=(-0.018+(Z+0.018)*(1-0.44*Blend)-0.014*Blend)*S;
+      OutP[Result*3+1]:=Min(Y,GarmentHem+0.026)*S;
+    end;
     for H:=0 to 3 do begin OutJ[Result*4+H]:=J[Source*4+H];OutW[Result*4+H]:=W[Source*4+H]end;
     for H:=0 to 1 do OutUV[Result*2+H]:=UV[Source*2+H];
   end;
@@ -519,6 +537,7 @@ begin
   Top:=(Preset='crop_top')or(Preset='tank_top')or(Preset='tshirt')or(Preset='sweatshirt');
   if not Top and(Meta.Get('coverage','')='upper')then Exit;
   GarmentHem:=1.005;
+  if not Top then begin if Preset='shorts' then GarmentHem:=0.77 else GarmentHem:=0.725 end;
   if Preset='tank_top'then GarmentHem:=1.025 else if Preset='crop_top'then GarmentHem:=1.15;
   P:=ReadAcc(Doc,IntOf(Attr,'POSITION',-1),C);N:=ReadAcc(Doc,IntOf(Attr,'NORMAL',-1),C);
   J:=ReadAcc(Doc,IntOf(Attr,'JOINTS_0',-1),C);W:=ReadAcc(Doc,IntOf(Attr,'WEIGHTS_0',-1),C);
@@ -534,7 +553,7 @@ begin
       if Top then Keep:=Keep or((Point.Y>0.925*S)and
         ((GarmentCutMask(Preset,Point,Frame)<0.020)or
          (Point.Y<(GarmentHem+0.065)*S)))
-      else Keep:=Keep or(Point.Y<0.875*S);
+      else Keep:=Keep or(Point.Y<(GarmentHem+0.019)*S);
     end;
     { Do not let a torso triangle crossing the selection plane reintroduce
       the other clothing slot or its hidden geometry. }

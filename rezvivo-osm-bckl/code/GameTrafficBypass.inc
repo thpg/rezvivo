@@ -25,6 +25,7 @@ begin
   R:=@FRiders[AHandle];if not R^.BypassActive or(R^.BypassPath.Count<2)then Exit;
   P:=R^.WorldPosition;Best:=1e30;S:=R^.BypassProgress;
   for I:=1 to R^.BypassPath.Count-1 do begin
+    if R^.BypassPath.BackOut and (I>1) and (S<R^.BypassPath.Points[1].Distance-0.04) then Break;
     if(R^.BypassPath.Points[I].Distance<S-0.2)or
       (R^.BypassPath.Points[I-1].Distance>S+6)then Continue;
     Q:=R^.BypassPath.Points[I-1].Position;V:=R^.BypassPath.Points[I].Position-Q;V.Y:=0;L:=V.LengthSqr;
@@ -43,7 +44,9 @@ begin
     SetBypassOffset(AHandle,False,0);R^.BypassReturning:=False;Exit;
   end;
   Look:=EnsureRange(R^.Speed*0.4,0.6,1.3);
-  if not TrafficIntentAt(R^.BypassPath,Min(R^.BypassPath.Points[N].Distance,S+Look),Target,Dir)then Exit;
+  Intent.BackOut:=R^.BypassPath.BackOut and (S<R^.BypassPath.Points[1].Distance-0.04);
+  if Intent.BackOut then Target:=R^.BypassPath.Points[1].Position
+  else if not TrafficIntentAt(R^.BypassPath,Min(R^.BypassPath.Points[N].Distance,S+Look),Target,Dir)then Exit;
   { The same validated polyline drives the bike and junction admission.
     Do not reinterpret its metre offset as a separate distant carrot. }
   Intent.Ready:=True;Intent.Count:=2;
@@ -88,6 +91,12 @@ begin
   end;
   { Keep an in-progress checked return path even when its original blocker
     has departed. Completion or explicit invalidation releases it. }
+  { At a junction the actual bicycle can be facing across its lane. Use
+    its physical swept footprint for a stalled replan as well. }
+  if (Blocker<0) and Replan then begin
+    Blocker:=StoppedBlocker(AHandle);
+    if Blocker>=0 then Best:=0;
+  end;
   if Blocker<0 then begin
     if not FRiders[AHandle].BypassActive then SetBypassOffset(AHandle,False,0);
     Exit;

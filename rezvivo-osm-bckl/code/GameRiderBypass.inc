@@ -5,12 +5,17 @@ const Extra:array[0..5]of Single=(0.8,1.6,3,5,9,15);
 var Horizon,Offset,HalfRoad,Target,Entry,ReturnAt,Finish,T,Y,SideY,ReferenceY,Step:Single;
   Center,Dir,Right,Previous,P,Edge,Requested,Allowed,Move,StartCenter,Correction,HalfSize:TVector3;
   Cursor:TPathPosition;K,Side,Variant:Integer;Found:Boolean;Plan:TTrafficIntent;
-  function CheckSegment(const Destination:TVector3):Boolean;
+  function CheckSegment(const Destination:TVector3;FromContact:Boolean=False):Boolean;
   var N,J,Fore,Across:Integer;Start,Sample,SideDir:TVector3;Distance:Single;
   begin
     Result:=False;Start:=Previous;Move:=Destination-Start;Move.Y:=0;Distance:=Move.Length;
     if Distance<0.001 then Exit(True);
-    Dir:=Move/Distance;SideDir:=Vector3(-Dir.Z,0,Dir.X);N:=Ceil(Distance/0.5);
+    Dir:=Move/Distance;
+    if (Plan.Count=1) and not Plan.BackOut and Assigned(A.State.TrafficHeadingConstraint) then begin
+      Allowed:=A.State.TrafficHeadingConstraint(A.State.TrafficTag,Start,A.State.ForwardDir,Dir,False);
+      if (Allowed-Dir).LengthSqr>0.00001 then Exit;
+    end;
+    SideDir:=Vector3(-Dir.Z,0,Dir.X);N:=Ceil(Distance/0.5);
     for J:=1 to N do begin
       Sample:=Start+(Destination-Start)*(J/N);
       if not A.State.TraversableGroundQuery(Sample.X,Sample.Z,ReferenceY,Y)then Exit;
@@ -23,7 +28,10 @@ var Horizon,Offset,HalfRoad,Target,Entry,ReturnAt,Finish,T,Y,SideY,ReferenceY,St
       end;
       Requested:=Sample;A.State.PositionConstraint(Previous,Dir,HalfSize,Requested);
       if(Requested-Sample).LengthSqr>0.0001 then Exit;
-      if not Manager.CanOccupy(Handle,Sample,Dir)then Exit;
+      { The optional passing margin can already contain a neighbour at the
+        start of an escape. Sweep the real bodies throughout, then require
+        the full margin again at its endpoint. }
+      if (not FromContact or (J=N)) and not Manager.CanOccupy(Handle,Sample,Dir)then Exit;
       Move:=Sample-Previous;
       if Assigned(A.State.TrafficMoveConstraint)then begin
         Allowed:=A.State.TrafficMoveConstraint(A.State.TrafficTag,Previous,Move,False);
@@ -46,6 +54,40 @@ var Horizon,Offset,HalfRoad,Target,Entry,ReturnAt,Finish,T,Y,SideY,ReferenceY,St
     Plan.Points[N].RoadCenter:=Center;Plan.Points[N].RoadCenter.Y:=Previous.Y;
     Plan.Points[N].RoadHalfWidth:=Max(0,A.Path.RoadWidthAt(Cursor)*0.5);
     Inc(Plan.Count);Result:=True;
+  end;
+  function TryBackOut:Boolean;
+  const Retreat:array[0..2] of Single=(0.8,1.3,1.9);
+  var I:Integer;Origin,Forward,RoadDir,Pivot,ExitPoint,ExitDir:TVector3;
+  begin
+    Result:=False;
+    if (A.State.ObstacleWaitSeconds<0.45) or (A.State.CurrentSpeed>0.14) or
+       (A.State.AppliedPowerWatts<=0) or (A.State.TrafficSpeedLimit<0.3) or
+       not Assigned(A.State.TrafficMoveConstraint) or not Assigned(A.State.TrafficHeadingConstraint) then Exit;
+    Origin:=A.State.WorldPosition;Forward:=A.State.ForwardDir;
+    Allowed:=A.State.TrafficMoveConstraint(A.State.TrafficTag,Origin,Forward*0.4,False);
+    if Allowed.Length>0.12 then Exit;
+    RoadDir:=A.Path.FollowDirectionXZ(A.Path.Position);
+    ExitPoint:=StartCenter+RoadDir*4;ExitPoint.Y:=Origin.Y;
+    for I:=0 to High(Retreat) do begin
+      Plan:=Default(TTrafficIntent);Plan.Count:=1;Plan.Ready:=True;Plan.BackOut:=True;
+      Plan.Points[0].Position:=Origin;Plan.Points[0].RoadCenter:=StartCenter;
+      Plan.Points[0].RoadHalfWidth:=HalfRoad;
+      Previous:=Origin;ReferenceY:=Origin.Y;
+      if not CheckSegment(Origin-Forward*Retreat[I],True) then Continue;
+      Pivot:=Previous;ExitDir:=ExitPoint-Pivot;ExitDir.Y:=0;
+      if ExitDir.LengthSqr<0.01 then Continue;
+      ExitDir:=ExitDir.Normalize;
+      Allowed:=A.State.TrafficHeadingConstraint(A.State.TrafficTag,Pivot,Forward,ExitDir,False);
+      if (Allowed-ExitDir).LengthSqr>0.00001 then Continue;
+      Plan.Count:=2;Plan.Points[1]:=Plan.Points[0];Plan.Points[1].Position:=Pivot;
+      Plan.Points[1].Distance:=(Pivot-Origin).Length;
+      if not CheckSegment(ExitPoint) then Continue;
+      Plan.Count:=3;Plan.Points[2]:=Plan.Points[0];Plan.Points[2].Position:=Previous;
+      Plan.Points[2].RoadCenter:=ExitPoint;
+      Plan.Points[2].Distance:=Plan.Points[1].Distance+(Previous-Pivot).Length;
+      Manager.SetBypassTrajectory(Handle,Plan,0);
+      Exit(True);
+    end;
   end;
   function ClearPath(Candidate,EntryLength:Single):Boolean;
   var N,J:Integer;
@@ -73,13 +115,14 @@ begin
   { A pending retry must not erase the currently checked steering corridor.
     Otherwise every frame between the half-second probes falls back to the
     obstructed centreline and re-blocks the whole crossing. }
-  if not Manager.BypassProbe(Handle,Dt,Horizon,A.State.ObstacleWaitSeconds>1.2)then Exit;
+  if not Manager.BypassProbe(Handle,Dt,Horizon,A.State.ObstacleWaitSeconds>=0.45)then Exit;
   if not Assigned(A.State.TraversableGroundQuery)or not Assigned(A.State.PositionConstraint)then Exit;
   HalfSize:=A.State.CollisionHalfSize;
   Cursor:=A.Path.Position;StartCenter:=A.Path.RoadCenterAt(Cursor);Dir:=A.Path.FollowDirectionXZ(Cursor);
   Right:=Vector3(-Dir.Z,0,Dir.X);Offset:=TVector3.DotProduct(A.State.WorldPosition-StartCenter,Right);
   Correction:=A.State.WorldPosition-StartCenter-Right*Offset;Correction.Y:=0;
-  HalfRoad:=A.Path.RoadWidthAt(Cursor)*0.5;Found:=False;Target:=0;
+  HalfRoad:=A.Path.RoadWidthAt(Cursor)*0.5;
+  Found:=False;Target:=0;
   for K:=-2 to High(Extra)do begin
     if Found then Break;
     for Side:=0 to 1 do begin
@@ -95,5 +138,6 @@ begin
       if Found then Break;
     end;
   end;
-  if Found then Manager.SetBypassTrajectory(Handle,Plan,Target);
+  if Found then Manager.SetBypassTrajectory(Handle,Plan,Target)
+  else TryBackOut;
 end;

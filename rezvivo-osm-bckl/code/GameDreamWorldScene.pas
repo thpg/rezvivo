@@ -65,7 +65,7 @@ type
     function TakeVisual:TDreamWorldVisual;
   end;
 implementation
-uses CastleEffectSharing,CastleApplicationProperties,SysUtils,Math,Generics.Collections,CastleVectors,CastleRenderOptions,CastleURIUtils,CastleImages,X3DLoad,X3DFields,CastleInternalRenderer,
+uses Osm3dSceneLighting,Osm3dFixedLights,SceneDaylight,CastleEffectSharing,CastleApplicationProperties,SysUtils,Math,Generics.Collections,CastleVectors,CastleRenderOptions,CastleURIUtils,CastleImages,X3DLoad,X3DFields,CastleInternalRenderer,
   Osm3dTileX3D,Osm3dSceneAssembler,Osm3dRiderShadow,Osm3dGeomMesh,
   Osm3dGroundComposite,Osm3dRoadSurfaceBinding,Osm3dGeomVegetation,Osm3dStudioSettings,Osm3dImageCodecLock,GameCoastalSky,
   Osm3dBuildingComposite,Osm3dFenceComposite,Osm3dWorldVisibility;
@@ -130,12 +130,17 @@ begin
   if not Done then Exit(nil);Result:=FVisual;FVisual:=nil;
 end;
 
-procedure AttachShadow(App:TAppearanceNode;const Material:TDreamMaterial);
+procedure AttachShadow(App:TAppearanceNode;const Material:TDreamMaterial;const SurfaceName:string);
 var Shadow:TRiderShadowGroundEffect;P:TEffectPartNode;
 begin
   Shadow:=TRiderShadowGroundEffect.Create;Shadow.Language:=slGLSL;
   App.FdEffects.Add(Shadow);
   Shadow.SetShaderLibraries(['castle-shader:/EyeWorldSpace.glsl']);
+  AttachSceneLighting(Shadow,False,True);
+  Shadow.AddCustomField(TSFFloat.Create(Shadow,True,'dream_receives_snow',
+    Ord((TPhysicalMaterialNode(App.Material).Transparency<0.01) and
+        (TPhysicalMaterialNode(App.Material).EmissiveColor.LengthSqr<0.001) and
+        (SurfaceName<>'road_lights') and (Pos('lighthouse_lamp',SurfaceName)=0) and (Pos('fresnel',SurfaceName)=0))));
   Shadow.AddCustomField(TSFVec3f.Create(Shadow,True,'dream_base',Material.Color));
   Shadow.AddCustomField(TSFFloat.Create(Shadow,True,'dream_metal',Material.Metallic));
   Shadow.AddCustomField(TSFFloat.Create(Shadow,True,'dream_rough',Material.Roughness));
@@ -144,8 +149,13 @@ begin
     'vec4 position_eye_to_world_space(vec4 p);'+#10+
     'vec3 direction_eye_to_world_space(vec3 d);'+#10+
     'uniform vec3 dream_base; uniform float dream_metal, dream_rough;'+#10+
+    '#ifndef RZ_SURFACE_UNIFORM'+#10+'#define RZ_SURFACE_UNIFORM'+#10+'uniform vec4 rz_surface;'+#10+'#endif'+#10+
+    'uniform float dream_receives_snow; float dream_snow=0.;'+#10+
     'vec3 dream_normal, dream_view, dream_albedo;'+#10+
     'void PLUG_main_texture_apply(inout vec4 color,const vec3 normal) {'+#10+
+    ' if(rz_surface.w>0. && dream_receives_snow>.5){'+#10+
+    '   dream_snow=rz_surface.w*smoothstep(.31,.80,normalize(direction_eye_to_world_space(normal)).y);'+#10+
+    '   color.rgb=mix(color.rgb,vec3(.75,.82,.88),dream_snow); }'+#10+
     ' dream_albedo=color.rgb;'+#10+'}'+#10+
     'void PLUG_fragment_eye_space(const vec4 p,inout vec3 n) {'+#10+
     ' dream_normal=normalize(direction_eye_to_world_space(n));'+#10+
@@ -157,14 +167,51 @@ begin
       directional lights alone leave directions and metal reflections black.
       Evaluated in world space, independent of camera rotation and still
       attenuated by the shared shadow receiver in fragment_modify. }
+    'void PLUG_material_metallic_roughness(inout float metallic,inout float rough){'+#10+
+    ' metallic*=1.-dream_snow; rough=mix(rough,.94,dream_snow); }'+#10+
     'void PLUG_material_occlusion(inout vec4 color) {'+#10+
     ' vec3 sky=vec3(0.20,0.24,0.30), ground=vec3(0.095,0.085,0.065);'+#10+
     ' vec3 diffuse=mix(ground,sky,dream_normal.y*0.5+0.5);'+#10+
     ' vec3 reflected=reflect(-dream_view,dream_normal);'+#10+
     ' float h=mix(smoothstep(-0.3,0.6,reflected.y),0.5,dream_rough*dream_rough);'+#10+
     ' vec3 environment=mix(ground,sky,h);'+#10+
-    ' color.rgb+=dream_albedo*diffuse*(1.0-dream_metal)'+#10+
-    '   +mix(vec3(0.04),dream_albedo,dream_metal)*environment;'+#10+'}';
+    ' float metal=dream_metal*(1.-dream_snow);'+#10+
+    ' color.rgb+=dream_albedo*diffuse*(1.0-metal)'+#10+
+    '   +mix(vec3(0.04),dream_albedo,metal)*environment;'+#10+'}';
+  if (Pos('window',SurfaceName)>0) or (Pos('glass_',SurfaceName)=1) or
+     (Pos('lighthouse_lamp',SurfaceName)>0) or (Pos('fresnel',SurfaceName)>0) then begin
+    BindDaylight(Shadow);
+    Shadow.AddCustomField(TSFFloat.Create(Shadow,True,'dream_glass_wall',Ord(Pos('glass_',SurfaceName)=1)));
+    P.Contents:=P.Contents+#10+'uniform vec4 rz_daylight;'+#10+
+'uniform float dream_glass_wall; uniform bool castle_ScreenEmission;'+#10+
+'float dreamRoomHash(vec2 p){'+#10+
+'    vec3 h=fract(p.xyx*vec3(.1031,.1030,.0973));'+#10+
+'    h+=dot(h,h.yzx+33.33);'+#10+
+'    return fract((h.x+h.y)*h.z);'+#10+
+'}'+#10+
+'void PLUG_fragment_end(inout vec4 c){'+#10+
+'    if(rz_daylight.z<.001 || (dream_glass_wall>.5 && abs(dream_normal.y)>.60))return;'+#10+
+'    vec3 p=gc_riderPosition;'+#10+
+'    bool side=abs(dream_normal.x)>abs(dream_normal.z);'+#10+
+'    vec2 grid=vec2((side?p.z:p.x)/2.8,p.y/3.15);'+#10+
+'    vec2 uv=fract(grid),border=min(uv,1.-uv);'+#10+
+'    float frame=smoothstep(.025,.09,min(border.x,border.y));'+#10+
+'    float wall=floor((side?p.x:p.z)*.47);'+#10+
+'    vec2 id=floor(grid)+vec2(wall,wall*.7);'+#10+
+'    float occupant=dreamRoomHash(id),floorLife=dreamRoomHash(vec2(wall,floor(grid.y)));'+#10+
+'    float occupied=smoothstep(1.05-(.19+.26*floorLife)*rz_daylight.z,1.08-(.19+.26*floorLife)*rz_daylight.z,occupant);'+#10+
+'    float blind=dreamRoomHash(id+17.);'+#10+
+'    float falloff=.62+.32*(1.-length((uv-vec2(.3+.4*blind,.72))*vec2(.78,1.1)));'+#10+
+'    float curtain=mix(1.,.61,smoothstep(blind*.42+.12,blind*.42+.18,uv.x)*(1.-step(.54,blind)));'+#10+
+'    float distant=smoothstep(.14,.65,max(fwidth(grid.x),fwidth(grid.y)));'+#10+
+'    float power=mix(frame*occupied*falloff*curtain*(.70+.30*dreamRoomHash(id+8.)),.21,distant);'+#10+
+'    power=mix(.92,power,dream_glass_wall);'+#10+
+'    vec3 lamp=mix(vec3(1.,.62,.34),vec3(.97,.90,.74),dreamRoomHash(id+3.8));'+#10+
+'    float emission=rz_daylight.z*power;'+#10+
+'    c.rgb=mix(c.rgb,lamp,emission);'+#10+
+'    if(castle_ScreenEmission)c.a=1.-emission;'+#10+
+'}';
+  end;
   Shadow.SetParts([P]);Shadow.SetGroundFragment(P);
 end;
 
@@ -174,6 +221,21 @@ begin
   Result:=TMesh.Create('dream_grass');V:=Source.Vertices;Idx:=Source.Indices;
   for I:=0 to High(V)do begin P:=V[I];P.Position:=P.Position+Offset;Result.AddVertex(P);end;
   for I:=0 to Source.TriangleCount-1 do Result.AddTriangle(Idx[I*3],Idx[I*3+1],Idx[I*3+2]);
+end;
+
+procedure AttachRoadLights(Shape:TShapeNode;Mesh:TMesh);
+var I,Count:Integer;Points:TFixedLampPoints;P,Last:TVector3;
+begin
+  { Baked strips repeat vertices at face seams. One source per short
+    section also illuminates the road between consecutive segments. }
+  Count:=0;Last:=Vector3(1e8,1e8,1e8);
+  for I:=0 to Mesh.VertexCount-1 do begin
+    P:=Mesh.VertexAt[I].Position;
+    if (P-Last).LengthSqr<36 then Continue;
+    AppendFixedLamp(Points,Count,P,4.8);Last:=P;
+  end;
+  SetLength(Points,Count);RegisterFixedLamps(Shape,Points);
+  BindLampEmission(Shape,Vector3(1,0.84,0.64));
 end;
 
 procedure TDreamWorldVisual.PrepareModelShape(Node:TX3DNode);
@@ -189,7 +251,7 @@ begin
     silhouette. Opaque imported meshes join the same caster contract as tiles. }
   if App.ShadowCaster and (Mat.Transparency < 0.5) then
     MarkWorldShadowCaster(TShapeNode(Node));
-  AttachShadow(App,M);
+  AttachShadow(App,M,LowerCase(App.X3DName+Mat.X3DName));
 end;
 
 procedure TDreamWorldVisual.QueueChunks(Root:TX3DRootNode;Parent:TCastleScene);
@@ -258,6 +320,29 @@ var Root,CasterRoot:TX3DRootNode;Group,CastGroup:TTransformNode;Shape:TShapeNode
   end;
   procedure Mark(const Name:string);
   begin FTimings.Add(Name,GetTickCount64-Tick);Tick:=GetTickCount64;end;
+  procedure MatchVergeTextureScales(Comp:TGroundCompositeMesh;Effect:TX3DNode;const Origin:TVector3);
+  var Scales:TMFFloat;Checked:set of Byte;Indices:TMeshIndexArray;
+    T,A,B,M:Integer;P,Q,D:TVector3;UV,DU,Phase:TVector2;Scale:Single;
+  begin
+    { Authored planar UVs can have a different repeat from streamed ground.
+      Read it once so the shoulder samples the same stones as the adjacent mesh. }
+    Scales:=TMFFloat(Effect.Field('u_ground_uv_scale',False));
+    if Scales=nil then Exit;
+    Checked:=[];Indices:=Comp.Indices;
+    for T:=0 to Comp.TriangleCount-1 do begin
+      A:=Indices[3*T];M:=Comp.MatIdOf(A);
+      if not (M in [3..7,11,21,22]) or (M in Checked) then Continue;
+      B:=Indices[3*T+1];UV:=Comp.UVOf(A);DU:=Comp.UVOf(B)-UV;
+      if DU.LengthSqr<0.000001 then Continue;
+      P:=Comp.PositionOf(A)+Origin;Q:=Comp.PositionOf(B)+Origin;D:=Q-P;
+      Scale:=(D.X*DU.X+D.Z*DU.Y)/DU.LengthSqr;
+      if (Scale<0.1) or (Scale>100) then Continue;
+      if (Abs(D.X-Scale*DU.X)+Abs(D.Z-Scale*DU.Y))>0.003 then Continue;
+      Phase:=Vector2(P.X,P.Z)/Scale-UV;
+      if (Abs(Phase.X-Round(Phase.X))+Abs(Phase.Y-Round(Phase.Y)))>0.005 then Continue;
+      Scales.Items[M]:=Scale;Include(Checked,M);
+    end;
+  end;
   procedure AddGround(B:TGroundCompositeBuilder;Parent:TTransformNode;Casts:Boolean);
   var Comp:TGroundCompositeMesh;S:TShapeNode;Effect:TEffectNode;Part:TEffectPartNode;N:Integer;
   begin
@@ -266,6 +351,7 @@ var Root,CasterRoot:TX3DRootNode;Group,CastGroup:TTransformNode;Shape:TShapeNode
       if Comp.TriangleCount=0 then Exit;
       S:=TGroundCompositeShape.CreateShapeTiled(Comp,World.GroundAtlas,World.Sun,
         nil,nil,nil,nil,nil,GROUND_COMPOSITE_VS,GROUND_COMPOSITE_FS,True,True);
+      MatchVergeTextureScales(Comp,TAppearanceNode(S.Appearance).FdEffects[0],World.Tiles[I].Offset);
       Parent.AddChildren(S);
       if Casts then S.X3DName:='DreamGroundCaster' else S.X3DName:='DreamGround';
       if Casts then MarkWorldShadowCaster(S);
@@ -342,6 +428,7 @@ begin
           Mat.Roughness:=M.Roughness;Mat.Metallic:=M.Metallic;
           App:=TAppearanceNode.Create;App.Material:=Mat;App.ShadowCaster:=M.CastShadow;
           Shape.Appearance:=App;
+          if R.Name='road_lights' then AttachRoadLights(Shape,R.Mesh);
           if M.Water then begin
             FWater.ApplyToShape(Shape);
             SetLength(Values,R.Mesh.VertexCount);
@@ -356,8 +443,9 @@ begin
             AttachWaterScale(Shape,R,R.Mesh.VertexCount,World.Tiles[I].Offset.X,World.Tiles[I].Offset.Z,1);
             E:=TEffectNode.Create;E.Language:=slGLSL;
             P:=TEffectPartNode.Create;P.ShaderType:=stFragment;P.Contents:='// Dream World sunlight';E.SetParts([P]);
-            E.AddCustomField(TSFVec3f.Create(E,True,'gc_SunDirToward',World.Sun));ShareEffectProgram(E);App.FdEffects.Add(E);
-          end else AttachShadow(App,M);
+            E.AddCustomField(TSFVec3f.Create(E,True,'gc_SunDirToward',World.Sun));
+            BindSolarDirection(E,TSFVec3f(E.Field('gc_SunDirToward')));ShareEffectProgram(E);App.FdEffects.Add(E);
+          end else AttachShadow(App,M,LowerCase(R.Name));
         end;
         AddGround(Builder,Group,False);
         AddGround(CastBuilder,CastGroup,True);

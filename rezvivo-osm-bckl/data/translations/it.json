@@ -404,5 +404,15 @@
   "Screen shadows use the current render resolution.": "Le ombre su schermo usano la risoluzione di rendering corrente.",
   "People": "Persone",
   "Shadows": "Ombre",
-  "Procedural vegetation and detailed materials with dynamic shadows off.": "Vegetazione procedurale e materiali dettagliati. Ombre dinamiche disattivate."
+  "Procedural vegetation and detailed materials with dynamic shadows off.": "Vegetazione procedurale e materiali dettagliati. Ombre dinamiche disattivate.",
+  "Stored pedal energy · %d J": "Energia di pedalata accumulata · %d J",
+  "Time of day": "Ora del giorno",
+  "Noon 12:00": "Mezzogiorno 12:00",
+  "Afternoon 16:30": "Pomeriggio 16:30",
+  "Sunset 18:00": "Tramonto 18:00",
+  "Dusk 19:30": "Crepuscolo 19:30",
+  "Night 23:00": "Notte 23:00",
+  "Predawn 04:45": "Prealba 04:45",
+  "Dawn 06:00": "Alba 06:00",
+  "Morning 08:00": "Mattina 08:00"
 }

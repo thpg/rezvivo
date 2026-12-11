@@ -27,6 +27,13 @@ type
     Wheel: TCastleZoneWheel;
   end;
 
+  TRideBrakeEnergyGauge = class(TCastleUserInterfaceFont)
+  public
+    Joules:Double;
+    Releasing:Boolean;
+    procedure Render; override;
+  end;
+
   { Presentation only. TBLEHudUpdater remains the sole telemetry/accounting
     source, and the existing zone-wheel widget retains its signal/animation rules. }
   TRideMetricsHud = class(TCastleUserInterface)
@@ -38,7 +45,12 @@ type
     FRiderNumber:TCastleLabel;
     FRegularFont, FBoldFont: TCastleFont;
     FMetrics: array[0..2] of TRideHudMetric;
-    FSpeedIcon, FWorkIcon, FGradeIcon: TCastleImageControl;
+    FBrakeEnergy:TRideBrakeEnergyGauge;
+    FNextEnergyHint:QWord;
+    FShownEnergy:Int64;
+    FSpeedIcon, FTimeIcon, FWorkIcon, FGradeIcon: TCastleImageControl;
+    FTimeValue: TRideHudValue;
+    FShownSecond: Int64;
     FSpeedTitle, FSpeedUnits, FWorkTitle, FWorkUnits, FTSSTitle,
       FGradeTitle: TCastleLabel;
     FGearDown,FGearUp:TCastleButton;
@@ -58,16 +70,19 @@ type
     procedure Update(const SecondsPassed:Single;var HandleInput:Boolean); override;
     procedure Render; override;
     procedure SetGridSlot(Index,Count:Integer);
+    procedure SetBrakeEnergy(const Joules:Double;const AssistWatts:Single;const ShowGauge:Boolean);
     property ProfileIndex:Integer read FProfileIndex write SetProfileIndex;
     { Logical distance from the parent top to the bottom of all HUD rows. }
     property GridBottom:Single read FGridBottom;
     property Labels: THudLabels read FLabels;
   end;
 
+procedure RefreshRideTimeLabel(Value:TCastleLabel; ProfileIndex:Integer; var ShownSecond:Int64);
+
 implementation
 
 uses SysUtils, Math, CastleVectors, CastleRectangles, CastleImages,
-  CastleGLUtils, GameMenuTheme, GameRideLayout, UiTranslations,GameVirtualGearing,GameUserData,GameRiderPalette;
+  CastleGLUtils, GameMenuTheme, GameRideLayout, UiTranslations,GameVirtualGearing,GameUserData,GameRiderPalette,GameRideHistory,WorkoutFile;
 
 const
   HudWidth = 1000;
@@ -80,7 +95,16 @@ const
   HudEdge: TCastleColor = (X:0.77; Y:0.866; Z:0.925; W:1);
 
 type
-  THudIconKind = (hiPower, hiHeart, hiCadence, hiSpeed, hiWork, hiGrade);
+  THudIconKind = (hiPower, hiHeart, hiCadence, hiSpeed, hiWork, hiGrade, hiTime);
+
+procedure RefreshRideTimeLabel(Value:TCastleLabel; ProfileIndex:Integer; var ShownSecond:Int64);
+var Second:Int64;
+begin
+  Second:=Trunc(RideHistoryForRider(ProfileIndex).RideTime);
+  if Second=ShownSecond then Exit;
+  ShownSecond:=Second;
+  Value.Caption:=FormatWorkoutDuration(Second);
+end;
 
 function HudIconImage(const Kind: THudIconKind): TRGBAlphaImage;
 const
@@ -148,6 +172,13 @@ var X,Y,SX,SY,Coverage: Integer;
               0.5+0.28*Cos(A),0.43+0.28*Sin(A),
               0.5+0.345*Cos(A),0.43+0.345*Sin(A),0.025);
           end;
+        end;
+      hiTime:
+        begin
+          D:=Sqr(X-0.5)+Sqr(Y-0.47);
+          Result:=((D>=Sqr(0.32)) and (D<=Sqr(0.405))) or
+            Segment(X,Y,0.5,0.47,0.5,0.68,0.038) or
+            Segment(X,Y,0.5,0.47,0.66,0.39,0.038);
         end;
       hiWork:
         for K:=0 to 3 do
@@ -235,6 +266,37 @@ begin
   InsertFront(Result);
 end;
 
+procedure TRideBrakeEnergyGauge.Render;
+var R:TFloatRectangle; Fill,Radius:Single;Color:TCastleColor;
+begin
+  inherited;
+  R:=RenderRect;
+  if (R.Width<=0) or (R.Height<=0) then Exit;
+  Radius:=R.Width*0.5;
+  DrawMenuPanel(R,Radius,HudEdge);
+  if Joules<=0 then Exit;
+  { Half height at 1 kJ. Large reserves stay distinguishable without a
+    capacity limit; the tooltip gives the exact amount. }
+  Fill:=Min(R.Height,Max(1.0,R.Height*(Joules/(1000.0+Joules))));
+  if Releasing then Color:=Vector4(0.02,0.49,0.36,1) else Color:=HudBlue;
+  DrawMenuPanel(FloatRectangle(R.Left,R.Bottom,R.Width,Fill),Min(Radius,Fill*0.5),Color);
+end;
+
+procedure TRideMetricsHud.SetBrakeEnergy(const Joules:Double;const AssistWatts:Single;const ShowGauge:Boolean);
+var Amount:Int64;NowTick:QWord;
+begin
+  FBrakeEnergy.Exists:=ShowGauge;
+  FBrakeEnergy.Joules:=Joules;
+  FBrakeEnergy.Releasing:=AssistWatts>0.01;
+  if not ShowGauge then Exit;
+  Amount:=Round(Joules);
+  if FShownEnergy=Amount then Exit;
+  NowTick:=GetTickCount64;
+  if NowTick<FNextEnergyHint then Exit;
+  FNextEnergyHint:=NowTick+200;FShownEnergy:=Amount;
+  FBrakeEnergy.Tooltip:=Format(UiText('Stored pedal energy · %d J'),[Amount]);
+end;
+
 constructor TRideMetricsHud.Create(AOwner: TComponent);
 const
   ValueNames: array[0..2] of String = ('LabelPower','LabelHeart','LabelCadence');
@@ -270,6 +332,9 @@ begin
     FMetrics[I].Wheel.FrameBackground:=HudSurface;
     FMetrics[I].Root.InsertFront(FMetrics[I].Wheel);
   end;
+  FBrakeEnergy:=TRideBrakeEnergyGauge.Create(Self);
+  FBrakeEnergy.Name:='BrakeEnergyGauge';FBrakeEnergy.Exists:=False;
+  FMetrics[0].Root.InsertFront(FBrakeEnergy);FShownEnergy:=-1;
   FLabels.LabelRiderName:=NewValue('LabelRiderName');
   FLabels.LabelRiderName.CustomFont:=FRegularFont;FLabels.LabelRiderName.Alignment:=hpLeft;
   FLabels.LabelRiderName.Exists:=False;
@@ -281,6 +346,8 @@ begin
   FLabels.LabelHeart:=FMetrics[1].Value; FLabels.WheelHeart:=FMetrics[1].Wheel;
   FLabels.LabelCadence:=FMetrics[2].Value; FLabels.WheelCadence:=FMetrics[2].Wheel;
   FLabels.LabelSpeed:=NewValue('LabelSpeed');
+  FTimeValue:=NewValue('LabelRideTime');FTimeValue.Caption:='00:00';
+  BindUiText(FTimeValue,'Duration','Tooltip');
   FLabels.LabelWork:=NewValue('LabelWork');
   FLabels.LabelWorkTSS:=NewValue('LabelWorkTSS');
   FLabels.LabelSlope:=NewValue('LabelSlope');
@@ -306,6 +373,8 @@ begin
   FTSSTitle:=NewLabel('LabelTSSTitle','TSS',False);
   FGradeTitle:=NewLabel('LabelSlopeName','Gradient',False);
   FSpeedIcon:=AddIcon(Self,Self,hiSpeed,HudInk);
+  FTimeIcon:=AddIcon(Self,Self,hiTime,HudInk);FTimeIcon.Name:='RideTimeIcon';
+  BindUiText(FTimeIcon,'Duration','Tooltip');
   FWorkIcon:=AddIcon(Self,Self,hiWork,HudBlue);
   FGradeIcon:=AddIcon(Self,Self,hiGrade,HudInk);
   BindUiText(FLabels.LabelWork,'Work today. Resets at 00:00 local time.','Tooltip');
@@ -317,6 +386,7 @@ end;
 
 procedure TRideMetricsHud.LanguageChanged(Sender: TObject);
 begin
+  FShownEnergy:=-1;FNextEnergyHint:=0;
   Resize;
 end;
 function TRideMetricsHud.RiderDevices:TGameDeviceService;
@@ -359,6 +429,7 @@ end;
 procedure TRideMetricsHud.Update(const SecondsPassed:Single;var HandleInput:Boolean);
 begin
   inherited;
+  RefreshRideTimeLabel(FTimeValue,FProfileIndex,FShownSecond);
   if (ComparisonRows<>FComparisonRows)or((Parent<>nil) and ((Abs(Parent.EffectiveWidth-FParentWidth)>0.1) or
     (Abs(Parent.EffectiveHeight-FParentHeight)>0.1) or
     (Abs(UIScale-FParentScale)>0.001))) then Resize;
@@ -450,7 +521,8 @@ begin
     FLabels.LabelWorkTSS.Exists:=not FDenseLayout;FLabels.LabelCorr.Exists:=not FDenseLayout;
     if FDenseLayout then begin
       Text(FRiderNumber,5,-21,18,20,12);
-      Text(FLabels.LabelRiderName,23,-21,152,20,12);
+      Text(FLabels.LabelRiderName,23,-21,81,20,12);
+      Place(FTimeIcon,108,-16,11,11);Text(FTimeValue,121,-21,55,20,12);
       Place(FSpeedIcon,4,5,11,11);Text(FLabels.LabelSpeed,17,0,34,22,14);
       Text(FSpeedUnits,52,1,21,20,9);
       Place(FGradeIcon,76,5,10,11);Text(FLabels.LabelSlope,87,0,35,22,12);
@@ -465,6 +537,7 @@ begin
         Place(FMetrics[I].Wheel,4,41,52,10);FMetrics[I].Wheel.FontSize:=10*S;
       end;
       Text(FLabels.LabelPowerComparison,5,76,170,FooterHeight,11);
+      Place(FBrakeEnergy,57,2,2.5,32);
       Exit;
     end;
     if FCompactLayout then begin
@@ -475,11 +548,12 @@ begin
       Place(FWorkIcon,124,9,16,16);Text(FLabels.LabelWork,144,4,70,26,18);
       Text(FWorkUnits,218,6,23,24,11);
       Text(FTSSTitle,256,6,28,24,11);Text(FLabels.LabelWorkTSS,287,4,64,26,18);
-      Place(FGradeIcon,8,44,16,16);Text(FLabels.LabelSlope,27,38,62,28,18);
-      Text(FLabels.LabelCorr,94,39,50,26,11);
-      Place(FGearDown,182,35,40,32);FGearDown.FontSize:=18*S;
-      Text(FLabels.LabelTransmission,226,35,78,32,18);
-      Place(FGearUp,308,35,40,32);FGearUp.FontSize:=18*S;
+      Place(FGradeIcon,8,44,15,16);Text(FLabels.LabelSlope,25,38,48,28,17);
+      Text(FLabels.LabelCorr,76,39,33,26,10);
+      Place(FTimeIcon,115,44,16,16);Text(FTimeValue,134,38,68,28,17);
+      Place(FGearDown,209,35,35,32);FGearDown.FontSize:=18*S;
+      Text(FLabels.LabelTransmission,247,35,64,32,18);
+      Place(FGearUp,314,35,35,32);FGearUp.FontSize:=18*S;
       for I:=0 to 2 do begin
         Place(FMetrics[I].Root,I*120,72,120,84);
         Place(FMetrics[I].Icon,8,18,20,20);
@@ -488,6 +562,7 @@ begin
         Text(FMetrics[I].Units,80,37,32,18,11);
         Place(FMetrics[I].Wheel,8,60,104,17);FMetrics[I].Wheel.FontSize:=12*S;
       end;
+      Place(FBrakeEnergy,114,7,4,41);
       Exit;
     end;
     for I:=0 to 2 do
@@ -503,19 +578,21 @@ begin
       Place(FMetrics[I].Wheel,(HudWidth/3-238)/2,73,238,24);
       FMetrics[I].Wheel.FontSize:=18*S;
     end;
-    Place(FSpeedIcon,12,11,20,20);
-    Text(FSpeedTitle,38,7,53,28,13);
-    Text(FLabels.LabelSpeed,92,4,68,32,25);
-    Text(FSpeedUnits,165,7,40,28,13);
-    Place(FWorkIcon,218,11,20,20);
-    Text(FWorkTitle,244,7,54,28,13);
-    Text(FLabels.LabelWork,300,4,99,32,25);
-    Text(FWorkUnits,403,7,25,28,13);
-    Text(FTSSTitle,440,7,30,28,13);
-    Text(FLabels.LabelWorkTSS,472,4,74,32,25);
-    Place(FGradeIcon,562,11,20,20);
-    Text(FGradeTitle,589,7,65,28,13);
-    Text(FLabels.LabelSlope,656,4,86,32,25);
+    Place(FBrakeEnergy,300,12,7,49);
+    Place(FSpeedIcon,10,11,20,20);
+    Text(FSpeedTitle,34,7,57,28,13);
+    Text(FLabels.LabelSpeed,93,4,52,32,23);
+    Text(FSpeedUnits,148,7,35,28,12);
+    Place(FTimeIcon,196,11,20,20);Text(FTimeValue,219,4,96,32,22);
+    Place(FWorkIcon,329,11,20,20);
+    Text(FWorkTitle,352,7,53,28,13);
+    Text(FLabels.LabelWork,407,4,65,32,23);
+    Text(FWorkUnits,475,7,24,28,12);
+    Text(FTSSTitle,511,7,28,28,12);
+    Text(FLabels.LabelWorkTSS,541,4,52,32,23);
+    Place(FGradeIcon,605,11,20,20);
+    Text(FGradeTitle,628,7,57,28,12);
+    Text(FLabels.LabelSlope,687,4,59,32,23);
     Place(FGearDown,760,5,28,32);FGearDown.FontSize:=16*S;
     Text(FLabels.LabelTransmission,793,5,102,32,22);
     Place(FGearUp,900,5,28,32);FGearUp.FontSize:=16*S;
@@ -528,7 +605,7 @@ end;
 procedure TRideMetricsHud.Render;
 var R: TFloatRectangle; S, LineWidth: Single; I: Integer;
   Surface,Edge:TCastleColor;P:TRiderPanelPalette;
-const HeaderDividers: array[0..3] of Single = (210,430,554,750);
+const HeaderDividers: array[0..4] of Single = (188,322,504,599,752);
 begin
   inherited;
   FLabels.LabelRiderName.Exists:=FGridCount>1;FRiderNumber.Exists:=FGridCount>1;

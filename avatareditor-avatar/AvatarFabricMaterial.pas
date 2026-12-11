@@ -21,7 +21,7 @@ const
     'float afHash(vec2 p){vec3 q=fract(vec3(p.xyx)*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}'+#10+
     'float afNoise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.0-2.0*f);'+#10+
     'return mix(mix(afHash(i),afHash(i+vec2(1,0)),f.x),mix(afHash(i+vec2(0,1)),afHash(i+vec2(1,1)),f.x),f.y)*2.0-1.0;}'+#10+
-    'float afWave(float q){float f=fwidth(q);return cos(6.2831853*q)*exp2(-8.0*f*f);}'+#10+
+    'float afWave(float q){float f=fwidth(q);if(f>1.34)return 0.0;return cos(6.2831853*q)*exp2(-8.0*f*f);}'+#10+
     'void PLUG_fragment_eye_space(const vec4 p,inout vec3 n){'+#10+
     ' if(rz_complexity<.5)return;'+#10+
     ' if(afCut.z>0.0){'+#10+
@@ -44,7 +44,7 @@ const
     ' else afThread=(warp+weft)*.4+warp*weft*.2;'+#10+
     ' afYarn=.6*afWave(q.x/4.7)+.4*afWave((q.y+q.x*.17)/5.9);'+#10+
     ' vec2 grain=afUV/afFinish.x;float footprint=max(fwidth(grain.x),fwidth(grain.y));'+#10+
-    ' afFleck=afNoise(grain)*exp2(-3.0*footprint*footprint);'+#10+
+    ' if(footprint<2.17)afFleck=afNoise(grain)*exp2(-3.0*footprint*footprint);'+#10+
     // Reinforcement threads remain only in ripstop, at their physical scale.
     ' if(afProfile.w>2.5){float x=.5+.5*afWave(afUV.x/.006),y=.5+.5*afWave(afUV.y/.006);'+#10+
     ' afYarn=(x*x*x*x+y*y*y*y-.55)*.7;}'+#10+
@@ -64,6 +64,10 @@ const
     '   float slack=smoothstep(.008,.050,y)*(1.0-smoothstep(.12,.26,y));'+#10+
     '   float phase=(y+side*.38*afRest.x+.13*afRest.z+1.7*ax*ax)/.051;'+#10+
     '   h+=.0028*flank*slack*(.30+.7*abs(shear))*mix(1.0,.65,afCut.y)*afWave(phase);'+#10+
+    '   float shoulder=smoothstep(.063,.128,ax)*(1.0-smoothstep(.183,.265,ax));'+#10+
+    '   shoulder*=smoothstep(1.17,1.29,afRest.y)*(1.0-smoothstep(1.37,1.49,afRest.y));'+#10+
+    '   float gather=clamp(abs(shear)*1.7,0.0,1.0),slope=(afRest.y-side*.57*afRest.x+.23*afRest.z)/.069;'+#10+
+    '   h+=.0036*shoulder*gather*afWave(slope);'+#10+
     ' }'+#10+
     ' vec3 r1=cross(dy,N),r2=cross(N,dx);float det=dot(dx,r1);'+#10+
     ' if(det*det>1e-12*dot(dx,dx)*dot(dy,dy)){'+#10+
@@ -74,6 +78,13 @@ const
     '}'+#10+
     'void PLUG_material_metallic_roughness(inout float m,inout float r){'+#10+
     ' m=0.0;r=clamp(afProfile.z+.035*afThread+.025*afYarn+.03*afFleck,.38,.98);'+#10+
+    '}'+#10+
+    // Keep the dyed diffuse hemisphere on cloth. The coated rain fabric
+    // retains a small broad response; hardware has its own appearance.
+    'void PLUG_rider_environment_surface(inout vec3 diff,inout vec3 spec,const vec3 dye,const vec3 N,const vec3 V,const vec3 irradiance){'+#10+
+    ' float grazing=1.0-clamp(dot(N,V),0.0,1.0);'+#10+
+    ' float coating=1.0-smoothstep(.49,.68,afProfile.z);'+#10+
+    ' spec=diff*((.025+.075*coating)*grazing*grazing);'+#10+
     '}';
 
 function FabricProfile(const Preset:string;out Profile,Finish:TVector4):Boolean;

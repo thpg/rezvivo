@@ -14,7 +14,7 @@ interface
 
 uses Classes, SysUtils, CastleVectors, CastleBoxes, CastleScene, CastleTransform,
   CastleShapes, CastleSceneInternalShape, CastleRenderInstance, X3DNodes,
-  X3DFields, CharacterRenderView, CharacterProfileGeometry, CastleInstanceParameters;
+  X3DFields, CharacterRenderView, CharacterProfileGeometry, CastleInstanceParameters, RiderFrameWorkers;
 
 type
   TCharacterRenderAsset = class;
@@ -43,7 +43,13 @@ type
     FViewClasses: array of TCharacterRenderViewClass;
     FSealed: Boolean;
     FParameterLayout:TInstanceParameterLayout;
-    FParameterValueIndices:array of Integer;
+    FFieldIndices,FGeometryIndices,FOtherIndices:array of Integer;
+    FEvaluatorInputs:array of record
+      Index:Integer;
+      Kind:(eiField,eiMatrices,eiTexture);
+    end;
+    FParameterValueIndices,FOwnedParameterEntries:array of Integer;
+    FOwnedParameter:array of Boolean;
     FParameterErrorLogged:Boolean;
     FSelectedTemplates:array of TCastleInstanceTemplate;
     procedure SealBindings;
@@ -69,10 +75,6 @@ type
     property ParameterLayout:TInstanceParameterLayout read FParameterLayout;
   end;
 
-  TCharacterRenderShape = record
-    Shape: TGLShape;
-    Transform: TMatrix4;
-  end;
   TCharacterShapeValue=class
     Transform:TMatrix4;
   end;
@@ -88,7 +90,7 @@ type
     FValueActive:array of Boolean;
     FPaletteIndices,FViewIndices:array of Integer;
     FPaletteDirty,FPaletteReplace:array of Boolean;
-    FShapes: array of TCharacterRenderShape;
+    FShapes: array of TGLShape;
     FModelTransform: TMatrix4;
     FModelTranslation,FModelScale:TVector3;
     FModelRotation:TVector4;
@@ -109,6 +111,15 @@ type
     FCompact:Boolean;
     FBaseKeep:ICastleRenderInstance;
     FBase:TCharacterRenderFrame;
+    FParameterTask,FCompareTask:TRiderFrameTask;
+    FChangedFields:array of Integer;
+    FChangeCount:Integer;
+
+    FOwnedPacked,FPackWithCache:Boolean;
+    function ViewAt(Index:Integer):TCharacterRenderView;
+    procedure CompareFields;
+    procedure PackOwnedParameters;
+    procedure ScheduleParameters;
     procedure PackParameters;
     procedure MarkParameterPatch(Index:Integer);
     procedure MaterializeParameters;
@@ -186,6 +197,10 @@ type
       FPendingCompactSlot:Integer;
       FSelectedTemplateScratch:array of TGLShape;
     function GetGpuRenderReady:Boolean;
+    function BeginCompactFrame(const Base:TCharacterRenderFrame;
+      const Producer:ICastleInstanceGpuProducer;const Input:IInterface;
+      const Model:TMatrix4;const ModelTranslation:TVector3;const ModelRotation:TVector4):TCharacterRenderFrame;
+    procedure CommitCompactFrame;
   protected
     procedure LocalRender(const Params: TRenderParams); override;
   public
@@ -210,6 +225,7 @@ type
       const Producer:ICastleInstanceGpuProducer;const Input:IInterface;
       const Model:TMatrix4;const ModelTranslation:TVector3;const ModelRotation:TVector4):TCharacterRenderFrame;
     procedure CommitGpuFrame;
+    function PublishLightDirection(Source:TSFVec3f;const LocalDirection:TVector3):Boolean;
     procedure SetGpuPublication(const Producer:ICastleInstanceGpuProducer;const Input:IInterface;
       const BootstrapRequested:Boolean=False);
     procedure PrepareResources(const Options: TPrepareResourcesOptions;
@@ -324,16 +340,34 @@ begin
 end;
 
 procedure TCharacterRenderAsset.SealBindings;
-var I,Capacity:Integer;Slot,Address:PtrUInt;
+var I,Capacity,N,G:Integer;Slot,Address:PtrUInt;S:TObject;
 begin
   if FSealed then Exit;
   Capacity:=8;while Capacity<Length(FSources)*2 do Capacity:=Capacity*2;
   SetLength(FSourceLookup,Capacity);FSourceMask:=Capacity-1;
+  SetLength(FEvaluatorInputs,Length(FSources));N:=0;
   for I:=0 to High(FSources)do begin
     Address:=PtrUInt(FSources[I]);Slot:=((Address shr 4)xor(Address shr 16))and FSourceMask;
     while FSourceLookup[Slot]<>0 do Slot:=(Slot+1)and FSourceMask;
     FSourceLookup[Slot]:=I+1;
+    S:=FSources[I];
+    if S is TX3DField then FEvaluatorInputs[N].Kind:=eiField
+    else if S is TMatrix4List then FEvaluatorInputs[N].Kind:=eiMatrices
+    else if S is TPixelTextureNode then FEvaluatorInputs[N].Kind:=eiTexture
+    else Continue;
+    FEvaluatorInputs[N].Index:=I;Inc(N);
   end;
+  SetLength(FEvaluatorInputs,N);
+  SetLength(FFieldIndices,Length(FSources));SetLength(FOtherIndices,Length(FSources));
+  SetLength(FGeometryIndices,Length(FSources));
+  N:=0;G:=0;Slot:=0;
+  for I:=0 to High(FSources)do
+    if FSources[I] is TX3DField then begin FFieldIndices[N]:=I;Inc(N) end
+    else if (FSources[I] is TShape) or (FSources[I] is TMatrix4List) then begin
+      FGeometryIndices[G]:=I;Inc(G);
+    end else begin FOtherIndices[Slot]:=I;Inc(Slot) end;
+  SetLength(FGeometryIndices,G);
+  SetLength(FFieldIndices,N);SetLength(FOtherIndices,Slot);
   FSealed:=True;
 end;
 
@@ -372,7 +406,7 @@ begin
   if E.InterfaceDeclarations=nil then Exit;
   for I:=0 to E.InterfaceDeclarations.Count-1 do begin
     F:=E.InterfaceDeclarations[I].Field;
-    if F=nil then Continue;
+    if (F=nil) or F.InternalRenderPassUniform then Continue;
     if F is TSFNode then begin
       N:=TSFNode(F).Value;
       { Generated floating palettes (hem etc.) are dynamic. Authored image
@@ -487,8 +521,30 @@ begin
   end;
 end;
 
+procedure TCharacterRenderFrame.PackOwnedParameters;
+var A:TCharacterRenderAsset;L:TInstanceParameterLayout;I,E,K:Integer;
+begin
+  A:=FAsset.Asset;L:=A.FParameterLayout;
+  FOwnedPacked:=False;
+  for I:=0 to High(A.FOwnedParameterEntries) do begin
+    E:=A.FOwnedParameterEntries[I];K:=A.FParameterValueIndices[E];
+    if FPackWithCache and FHasPackedParameters and not FParameterDirty[K] then Continue;
+    if not L.PackInto(E,FValues[K],@FParameters[0],Length(FParameters)) then Exit;
+  end;
+  FOwnedPacked:=True;
+end;
+
+procedure TCharacterRenderFrame.ScheduleParameters;
+begin
+  if not RiderFrameWorkersEnabled or not FHasPackedParameters or FCompact or
+     (Length(FAsset.Asset.FOwnedParameterEntries)=0) then Exit;
+  if FParameterTask=nil then FParameterTask:=TRiderFrameTask.Create;
+  FPackWithCache:=UseCharacterParameterCache;
+  FParameterTask.Submit(fwParameters,@PackOwnedParameters);
+end;
+
 procedure TCharacterRenderFrame.PackParameters;
-var I,K:Integer;L:TInstanceParameterLayout;V:TObject;E:TInstanceParameterEntry;
+var I,K,N:Integer;L:TInstanceParameterLayout;V:TObject;E:TInstanceParameterEntry;
 begin
   FParametersPrepared:=True;FParametersValid:=False;L:=FAsset.Asset.FParameterLayout;
   if L=nil then begin
@@ -496,12 +552,24 @@ begin
     FAsset.Asset.FParameterLayout:=L;
     for I:=0 to High(FAsset.Asset.FParameterSources) do L.AddSource(FAsset.Asset.FParameterSources[I]);
     SetLength(FAsset.Asset.FParameterValueIndices,L.Count);
-    for I:=0 to L.Count-1 do
-      FAsset.Asset.FParameterValueIndices[I]:=FAsset.Asset.SourceIndex(L.Entries[I].Source);
+    SetLength(FAsset.Asset.FOwnedParameter,L.Count);
+    SetLength(FAsset.Asset.FOwnedParameterEntries,L.Count);
+    N:=0;
+    for I:=0 to L.Count-1 do begin
+      V:=L.Entries[I].Source;K:=FAsset.Asset.SourceIndex(V);
+      FAsset.Asset.FParameterValueIndices[I]:=K;
+      if (K>=0) and ((V is TX3DField) or (V is TMatrix4List)) then begin
+        FAsset.Asset.FOwnedParameter[I]:=True;
+        FAsset.Asset.FOwnedParameterEntries[N]:=I;Inc(N);
+      end;
+    end;
+    SetLength(FAsset.Asset.FOwnedParameterEntries,N);
   end;
   if L.Stride=0 then Exit;
+  if FParameterTask<>nil then FParameterTask.Finish;
   SetLength(FParameters,L.Stride);
   for I:=0 to L.Count-1 do begin
+    if FOwnedPacked and FAsset.Asset.FOwnedParameter[I] then Continue;
     K:=FAsset.Asset.FParameterValueIndices[I];
     { A reusable CPU packet keeps its own packed values. Capture marks exact
       changes against that same packet, not against the last displayed actor.
@@ -534,11 +602,17 @@ end;
 function TCharacterRenderFrame.ParameterValues:PVector4;
 begin
   if not FParametersPrepared then PackParameters;
+  if FCompact and (FGpuProducer=nil) and (FPatchCount=0) and (FBase<>nil) then
+    Exit(FBase.ParameterValues);
   if FCompact and FParametersValid and not FParametersMaterialized then MaterializeParameters;
   if FParametersValid and(Length(FParameters)>0)then Result:=@FParameters[0] else Result:=nil;
 end;
 function TCharacterRenderFrame.ParameterTemplate:ICastleInstanceParameters;
-begin if FCompact and(FBase<>nil)then Result:=FBase else Result:=nil end;
+begin
+  { The GPU animation cache retains templates between draws. A change of
+    world light must not give it ownership of a frozen actor's geometry. }
+  if FCompact and(FGpuProducer<>nil)and(FBase<>nil) then Result:=FBase else Result:=nil;
+end;
 function TCharacterRenderFrame.ParameterPatches(out Count:Integer):PInstanceParameterPatch;
 begin
   Count:=FPatchCount;
@@ -589,6 +663,7 @@ begin Result:=FGpuBootstrapRequested end;
 destructor TCharacterRenderFrame.Destroy;
 var I: Integer;
 begin
+  FCompareTask.Free;FParameterTask.Free;
   for I:=0 to High(FValues) do
     if FValues[I] is TPixelTextureNode then begin
       TTextureResources.Unprepare(TPixelTextureNode(FValues[I]));
@@ -608,37 +683,74 @@ begin
   if Source.Count<>0 then Move(Source.L^,Dest.L^,PtrUInt(Source.Count)*SizeOf(TMatrix4));
 end;
 
+procedure TCharacterRenderFrame.CompareFields;
+var A:TCharacterRenderAsset;J,I:Integer;
+begin
+  A:=FAsset.Asset;FChangeCount:=0;
+  for J:=0 to High(A.FFieldIndices) do begin
+    I:=A.FFieldIndices[J];
+    if (FRevision=0) or not SharedUniformValuesEqual(TX3DField(FValues[I]),TX3DField(A.FSources[I])) then begin
+      FChangedFields[FChangeCount]:=I;Inc(FChangeCount);
+    end;
+  end;
+end;
+
 procedure TCharacterRenderFrame.Capture(Previous: TCharacterRenderFrame);
-var A: TCharacterRenderAsset; I: Integer; S,D: TObject;
+var A: TCharacterRenderAsset; I,J: Integer; S,D: TObject;
   SourceImage, DestImage: TCastleImage; P: TPixelTextureNode;
   SameLayout: Boolean;
   Shapes: TShapeList; Shape: TShape;Stamp,PaletteStamp:TCharacterCpuStamp;
 begin
+  if FParameterTask<>nil then FParameterTask.Finish;
+  FOwnedPacked:=False;
   FInstancedSkin:=False;FOrdinarySkin:=False;
   A:=FAsset.Asset;
   BeginCharacterCpu(Stamp);A.Scene.InternalFlushTransformations;EndCharacterCpu(ccCaptureFlush,Stamp);
+  { The evaluator is exclusively acquired. Resolve the traversal before
+    opening the read-only interval. During comparison the caller only copies
+    already-flushed transforms. No event, texture callback or field write
+    runs until the job has joined. }
+  Shapes:=A.Scene.Shapes.TraverseList(True,True,False);
+  SetLength(FChangedFields,Length(A.FFieldIndices));
+  if FCompareTask=nil then FCompareTask:=TRiderFrameTask.Create;
+  FCompareTask.Submit(fwCapture,@CompareFields);
+  try
+    BeginCharacterCpu(Stamp);
+    FModelTransform:=A.Scene.Transform;
+    FModelTranslation:=A.Scene.Translation;FModelScale:=A.Scene.Scale;
+    FModelRotation:=A.Scene.Rotation;
+    SetLength(FShapes,Shapes.Count);
+    for I:=0 to Shapes.Count-1 do begin
+      Shape:=Shapes[I];
+      FShapes[I]:=TGLShape(Shape);
+    end;
+    for J:=0 to High(A.FGeometryIndices) do begin
+      I:=A.FGeometryIndices[J];S:=A.FSources[I];D:=FValues[I];
+      if D is TCharacterShapeValue then
+        TCharacterShapeValue(D).Transform:=TShape(S).State.Transformation.Transform
+      else if D is TMatrix4List then begin
+        if(TMatrix4List(D).Count<>TMatrix4List(S).Count)or
+          ((TMatrix4List(S).Count>0)and not CompareMem(TMatrix4List(D).L,
+            TMatrix4List(S).L,PtrUInt(TMatrix4List(S).Count)*SizeOf(TMatrix4)))then begin
+          CopyCharacterMatrixList(TMatrix4List(D),TMatrix4List(S));
+          FParameterDirty[I]:=True;
+        end;
+      end;
+    end;
+    EndCharacterCpu(ccCaptureShapes,Stamp);
+  finally
+    FCompareTask.Finish;
+  end;
   BeginCharacterCpu(Stamp);
-  for I:=0 to High(FValues) do begin
-    S:=A.FSources[I]; D:=FValues[I];
-    if D is TX3DField then begin
-      if(FRevision=0)or not SharedUniformValuesEqual(TX3DField(D),TX3DField(S))then begin
-        TX3DField(D).AssignValue(TX3DField(S));
-        FParameterDirty[I]:=True;
-      end;
-    end
-    else if D is TCharacterShapeValue then
-      TCharacterShapeValue(D).Transform:=TShape(S).State.Transformation.Transform
-    else if D is TMatrix4List then begin
-      if(TMatrix4List(D).Count<>TMatrix4List(S).Count)or
-        ((TMatrix4List(S).Count>0)and not CompareMem(TMatrix4List(D).L,
-          TMatrix4List(S).L,PtrUInt(TMatrix4List(S).Count)*SizeOf(TMatrix4)))then begin
-        CopyCharacterMatrixList(TMatrix4List(D),TMatrix4List(S));
-        FParameterDirty[I]:=True;
-      end;
-    end
-    else if D is TCharacterRenderView then begin
+  for J:=0 to FChangeCount-1 do begin
+    I:=FChangedFields[J];TX3DField(FValues[I]).AssignValue(TX3DField(A.FSources[I]));
+    FParameterDirty[I]:=True;
+  end;
+  for J:=0 to High(A.FOtherIndices) do begin
+    I:=A.FOtherIndices[J];S:=A.FSources[I];D:=FValues[I];
+    if D is TCharacterRenderView then begin
       if Previous<>nil then
-        TCharacterRenderView(D).InheritHistory(TCharacterRenderView(Previous.FValues[I]));
+        TCharacterRenderView(D).InheritHistory(Previous.ViewAt(I));
       TCharacterRenderView(D).CapturePose(S);
     end else if D is TPixelTextureNode then begin
       BeginCharacterCpu(PaletteStamp);
@@ -668,18 +780,6 @@ begin
     end;
   end;
   EndCharacterCpu(ccCaptureValues,Stamp);
-  BeginCharacterCpu(Stamp);
-  FModelTransform:=A.Scene.Transform;
-  FModelTranslation:=A.Scene.Translation;FModelScale:=A.Scene.Scale;
-  FModelRotation:=A.Scene.Rotation;
-  Shapes:=A.Scene.Shapes.TraverseList(True,True,False);
-  SetLength(FShapes,Shapes.Count);
-  for I:=0 to Shapes.Count-1 do begin
-    Shape:=Shapes[I];
-    FShapes[I].Shape:=TGLShape(Shape);
-    FShapes[I].Transform:=Shape.State.Transformation.Transform;
-  end;
-  EndCharacterCpu(ccCaptureShapes,Stamp);
   Inc(FRevision);
   FUniformRevision:=NextRenderInstanceUniformRevision;
 end;
@@ -721,8 +821,7 @@ begin
   I:=FAsset.Asset.SourceIndex(Source);
   if(I>=0)and(FValues[I]<>nil)and(not FCompact or FValueActive[I]or(FValues[I] is TCharacterRenderView))then Result:=FValues[I]
   else if FBase<>nil then Exit(FBase.ResolveValue(Source)) else Result:=Source;
-  if Result is TCharacterRenderView then
-    Result:=TCharacterRenderView(Result).RenderValue;
+  if Result is TCharacterRenderView then Result:=ViewAt(I).RenderValue;
 end;
 
 function TCharacterRenderFrame.ShapeTransform(const Source:TObject;const Default:TMatrix4):TMatrix4;
@@ -739,7 +838,7 @@ function TCharacterRenderFrame.StaticShapeTransform(const Source:TObject;out Loc
 var I:Integer;
 begin
   Result:=False;
-  if not FCompact or(FBase=nil)or not(Source is TShape)then Exit;
+  if not FCompact or(FGpuProducer=nil)or(FBase=nil)or not(Source is TShape)then Exit;
   I:=FAsset.Asset.SourceIndex(Source);
   if(I<0)or FValueActive[I]then Exit;
   { The retained appearance frame is immutable. A head/hair transform override
@@ -752,25 +851,28 @@ procedure TCharacterRenderFrame.ApplyViewFeedback;
 var I: Integer;
 begin
   for I:=0 to High(FViewIndices) do
-    TCharacterRenderView(FValues[FViewIndices[I]]).ApplyFeedback(
+    ViewAt(FViewIndices[I]).ApplyFeedback(
       FAsset.Asset.FSources[FViewIndices[I]]);
 end;
 
 procedure TCharacterRenderFrame.RestoreEvaluator;
-var I:Integer;S,D:TObject;Image,Target:TCastleImage;Scene:TCastleScene;Stamp:TCharacterCpuStamp;
+var I,J:Integer;A:TCharacterRenderAsset;S,D:TObject;Image,Target:TCastleImage;Scene:TCastleScene;Stamp:TCharacterCpuStamp;
 begin
   if FBase<>nil then FBase.RestoreEvaluator;
   Scene:=FAsset.Asset.Scene;
   Scene.BeginChangesSchedule;
   try
   BeginCharacterCpu(Stamp);
-  for I:=0 to High(FValues)do begin
-    S:=FValues[I];D:=FAsset.Asset.FSources[I];
+  A:=FAsset.Asset;
+  for J:=0 to High(A.FEvaluatorInputs)do begin
+    I:=A.FEvaluatorInputs[J].Index;
     if FCompact and not FValueActive[I]then Continue;
-    if S is TX3DField then begin
-      if not SharedUniformValuesEqual(TX3DField(D),TX3DField(S))then TX3DField(D).Send(TX3DField(S));
-    end else if S is TMatrix4List then CopyCharacterMatrixList(TMatrix4List(D),TMatrix4List(S))
-    else if S is TPixelTextureNode then begin
+    S:=FValues[I];if S=nil then Continue;
+    D:=A.FSources[I];
+    case A.FEvaluatorInputs[J].Kind of
+    eiField:if not SharedUniformValuesEqual(TX3DField(D),TX3DField(S))then TX3DField(D).Send(TX3DField(S));
+    eiMatrices:CopyCharacterMatrixList(TMatrix4List(D),TMatrix4List(S));
+    eiTexture:begin
       { A skipped appearance tick still owns its previous hem/skin palette.
         Restore CPU pixels as well as controller state. Only packet textures
         are rendered, so the evaluator never needs a GPU upload here. }
@@ -780,6 +882,7 @@ begin
         (Image.Width=Target.Width)and(Image.Height=Target.Height)then
         Move(Image.RawPixels^,Target.RawPixels^,Image.Size)
       else if Image<>nil then TPixelTextureNode(D).FdImage.Value:=Image.MakeCopy;
+    end;
     end;
   end;
   FAsset.Asset.Scene.Translation:=FModelTranslation;
@@ -795,6 +898,10 @@ procedure TCharacterRenderFrame.PrepareOrdinaryRender;
 var I,J:Integer;P:TPixelTextureNode;Pixels:TCastleImage;
   CachedImage:TEncodedImage;Resource:TTextureResource;
 begin
+  if FCompact and(FGpuProducer=nil)and(FBase<>nil) then begin
+    FBase.PrepareOrdinaryRender;
+    Exit;
+  end;
   for I:=0 to High(FPaletteIndices)do begin
     J:=FPaletteIndices[I];P:=TPixelTextureNode(FValues[J]);
     if FPaletteDirty[J]then begin
@@ -819,11 +926,20 @@ begin
   PrepareViews;
 end;
 
+function TCharacterRenderFrame.ViewAt(Index:Integer):TCharacterRenderView;
+begin
+  { A lighting-only packet retains the complete frozen pose, including the
+    face, hair and their LOD feedback. GPU poses own their animated views. }
+  if FCompact and(FGpuProducer=nil)and(FBase<>nil) then
+    Result:=TCharacterRenderView(FBase.FValues[Index])
+  else Result:=TCharacterRenderView(FValues[Index]);
+end;
+
 procedure TCharacterRenderFrame.PrepareViews;
 var I:Integer;
 begin
   for I:=0 to High(FViewIndices) do
-    TCharacterRenderView(FValues[FViewIndices[I]]).PrepareRender(FAsset.Asset.Scene.RenderOptions);
+    ViewAt(FViewIndices[I]).PrepareRender(FAsset.Asset.Scene.RenderOptions);
 end;
 
 constructor TCharacterRenderInstance.Create(AOwner: TComponent);
@@ -862,7 +978,7 @@ begin if FAsset=nil then Result:=nil else Result:=FAsset.Asset.Scene end;
 function TCharacterRenderInstance.InstanceShapeCount:Integer;
 begin if FFrame=nil then Result:=0 else Result:=Length(FFrame.FShapes) end;
 function TCharacterRenderInstance.InstanceShape(Index:Integer):TObject;
-begin Result:=FFrame.FShapes[Index].Shape end;
+begin Result:=FFrame.FShapes[Index] end;
 function TCharacterRenderInstance.InstanceModelTransform:TMatrix4;
 begin if FFrame=nil then Result:=TMatrix4.Identity else Result:=FFrame.FModelTransform end;
 
@@ -941,18 +1057,26 @@ begin
   if FPendingGpuProducer=nil then FLastCpuFrame:=FCurrent;
   Inc(FPublishes);
   FFrame.FRevision:=FPublishes;
+  FFrame.ScheduleParameters;
   VisibleChangeHere([vcVisibleGeometry]);
 end;
 
 function TCharacterRenderInstance.BeginGpuFrame(const Base:TCharacterRenderFrame;
   const Producer:ICastleInstanceGpuProducer;const Input:IInterface;
   const Model:TMatrix4;const ModelTranslation:TVector3;const ModelRotation:TVector4):TCharacterRenderFrame;
-var I,J,K:Integer;L:TInstanceParameterLayout;P:TCharacterRenderFrame;
 begin
   if(Base=nil)or Base.FCompact or(Producer=nil)or(Input=nil)then
     raise EArgumentException.Create('A GPU frame requires a sealed CPU appearance packet and numeric input');
+  Result:=BeginCompactFrame(Base,Producer,Input,Model,ModelTranslation,ModelRotation);
+end;
+
+function TCharacterRenderInstance.BeginCompactFrame(const Base:TCharacterRenderFrame;
+  const Producer:ICastleInstanceGpuProducer;const Input:IInterface;
+  const Model:TMatrix4;const ModelTranslation:TVector3;const ModelRotation:TVector4):TCharacterRenderFrame;
+var I,J,K:Integer;L:TInstanceParameterLayout;P:TCharacterRenderFrame;
+begin
   L:=Base.ParameterLayout;
-  if(L=nil)or(Base.FAsset<>FAsset)then raise EInvalidOperation.Create('GPU frame asset/layout mismatch');
+  if(L=nil)or(Base.FAsset<>FAsset)then raise EInvalidOperation.Create('Compact frame asset/layout mismatch');
   I:=0;
   while(I<Length(FFrames))and((FFrames[I].Frame.RefCount<>1)or not FFrames[I].Frame.FCompact)do Inc(I);
   if I=Length(FFrames)then begin
@@ -974,10 +1098,10 @@ begin
   P.FModelRotation:=ModelRotation;P.FModelScale:=Vector3(1,1,1);
   P.FInstancedSkin:=False;P.FOrdinarySkin:=False;
   P.FGpuProducer:=Producer;P.FGpuInput:=Input;P.FGpuBootstrapRequested:=False;
-  P.FCpuFallback:=Base;
-  for J:=0 to High(P.FViewIndices)do begin
+  if Producer<>nil then P.FCpuFallback:=Base else P.FCpuFallback:=nil;
+  if Producer<>nil then for J:=0 to High(P.FViewIndices)do begin
     K:=P.FViewIndices[J];
-    if FFrame<>nil then TCharacterRenderView(P.FValues[K]).InheritHistory(TCharacterRenderView(FFrame.FValues[K]))
+    if FFrame<>nil then TCharacterRenderView(P.FValues[K]).InheritHistory(FFrame.ViewAt(K))
     else TCharacterRenderView(P.FValues[K]).InheritHistory(TCharacterRenderView(Base.FValues[K]));
   end;
   SetLength(P.FParameters,L.Stride);
@@ -998,18 +1122,48 @@ begin
   Result:=P;
 end;
 
+function TCharacterRenderInstance.PublishLightDirection(Source:TSFVec3f;const LocalDirection:TVector3):Boolean;
+var Base,P:TCharacterRenderFrame;Prior:TObject;I:Integer;
+begin
+  Result:=False;
+  if (FFrame=nil) or (Source=nil) or (FFrame.FGpuProducer<>nil) or
+     (FFrame.FOverrideGeneration<>FOverrideGeneration) then Exit;
+  for I:=0 to High(FOverrides) do
+    if FAsset.Asset.FSources[FOverrides[I].Index]=Source then Exit(True);
+  Base:=FFrame;
+  if Base.FCompact then Base:=Base.FBase;
+  if (Base=nil) or (Base.ParameterLayout=nil) then Exit;
+  Prior:=FFrame.ResolveValue(Source);
+  if (Prior=Source) or not (Prior is TSFVec3f) then Exit;
+  if (TSFVec3f(Prior).Value-LocalDirection).LengthSqr>1e-8 then begin
+    P:=BeginCompactFrame(Base,nil,nil,Base.FModelTransform,Base.FModelTranslation,Base.FModelRotation);
+    P.FModelScale:=Base.FModelScale;
+    P.SetVector(Source,Vector4(LocalDirection,0));
+    CommitCompactFrame;
+  end;
+  Result:=True;
+end;
+
 procedure TCharacterRenderInstance.CommitGpuFrame;
 begin
-  if FPendingCompactSlot<0 then raise EInvalidOperation.Create('No numeric GPU publication');
+  CommitCompactFrame;
+end;
+
+procedure TCharacterRenderInstance.CommitCompactFrame;
+begin
+  if FPendingCompactSlot<0 then raise EInvalidOperation.Create('No compact frame to publish');
   FFrame:=FFrames[FPendingCompactSlot].Frame;FCurrent:=FFrames[FPendingCompactSlot].Keep;
   FPendingCompactSlot:=-1;Inc(FPublishes);
-  FFrame.FRevision:=FPublishes;FFrame.FUniformRevision:=NextRenderInstanceUniformRevision;
+  if FFrame.FGpuProducer=nil then FFrame.FRevision:=FFrame.FBase.FRevision
+  else FFrame.FRevision:=FPublishes;
+  FFrame.FUniformRevision:=NextRenderInstanceUniformRevision;
   VisibleChangeHere([vcVisibleGeometry]);
 end;
 
 procedure TCharacterRenderFrame.SetVector(const Source:TObject;const Value:TVector4);
 var I,K:Integer;F:TX3DField;L:TInstanceParameterLayout;
 begin
+  if (FParameterTask<>nil) and FParameterTask.Pending then ParameterLayout;
   I:=FAsset.Asset.SourceIndex(Source);if I<0 then Exit;
   if not(Source is TX3DField)then raise EArgumentException.Create('Numeric packet source is not a field');
   if FValues[I]=nil then FValues[I]:=TX3DFieldClass(Source.ClassType).CreateUndefined(nil,False,TX3DField(Source).X3DName);
@@ -1029,6 +1183,7 @@ end;
 procedure TCharacterRenderFrame.SetVectors(const Source:TObject;const Values:array of TVector4);
 var I,J,K:Integer;F:TX3DField;L:TInstanceParameterLayout;
 begin
+  if (FParameterTask<>nil) and FParameterTask.Pending then ParameterLayout;
   I:=FAsset.Asset.SourceIndex(Source);if I<0 then Exit;
   if FValues[I]=nil then FValues[I]:=TX3DFieldClass(Source.ClassType).CreateUndefined(nil,False,TX3DField(Source).X3DName);
   F:=TX3DField(FValues[I]);
@@ -1061,7 +1216,7 @@ var I,J:Integer;
 begin
   for I:=0 to High(FViewIndices)do begin
     J:=FViewIndices[I];
-    if FValues[J].InheritsFrom(ViewClass)then Exit(TCharacterRenderView(FValues[J]));
+    if FValues[J].InheritsFrom(ViewClass)then Exit(ViewAt(J));
   end;
   Result:=nil;
 end;
@@ -1084,6 +1239,7 @@ function TCharacterRenderInstance.LocalBoundingBox: TBox3D;
 begin
   if FFrame=nil then Exit(TBox3D.Empty);
   Result:=FAsset.Asset.Bounds.Transform(FFrame.FModelTransform);
+  if Count<>0 then Result.Include(inherited LocalBoundingBox);
 end;
 
 procedure TCharacterRenderInstance.PrepareResources(const Options: TPrepareResourcesOptions;
@@ -1132,7 +1288,7 @@ begin
   if ResourceWarmupActive then ResourceWarmupShapeRange(Length(FFrame.FShapes),FirstShape,PastLastShape);
   BeginCharacterCpu(CollectStamp);
   for I:=FirstShape to PastLastShape-1 do begin
-    S:=FFrame.FShapes[I].Shape;
+    S:=FFrame.FShapes[I];
     if not Scene.InternalInstanceShapeVisible(S,Params) then Continue;
     if(S.State.Skin<>nil)and(S.State.Skin.FdJoints.Count>1)then begin
       Found:=True;

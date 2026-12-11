@@ -790,7 +790,7 @@ function BuildPoiBatchNode(Mdl: TTileModel; AKx: Double;
 
 implementation
 
-uses CastleEffectSharing, RenderComplexity, Osm3dShadowSample, Osm3dGeoTileBlock, Osm3dRtxMaterials,
+uses CastleBoxes,Osm3dFixedLights,SceneDaylight, CastleEffectSharing, RenderComplexity, Osm3dShadowSample, Osm3dGeoTileBlock, Osm3dRtxMaterials,
   Osm3dGenerationProgress;
 
 { Off by default: per-texture load tracing (see TCachedAssemblyResources.LogTex)
@@ -1217,15 +1217,38 @@ begin
   Result := Grp;
 end;
 
-function BuildStreetLampNode(Kind: TPOIKindExt): TAbstractChildNode;
-var G:TGroupNode; M:TMesh; S:TShapeNode;
+procedure AddStreetLightPoints(const Kind:TPOIKindExt;Lens:TMesh;const Origin:TVector3;
+  Rotation,VerticalScale:Single;var Points:TFixedLampPoints;var Count:Integer);
+var Bounds:array[0..1] of TBox3D;I,J:Integer;P,WorldP:TVector3;S,C:Single;
 begin
-  G:=TGroupNode.Create;
+  if Lens=nil then Exit;
+  Bounds[0]:=TBox3D.Empty;Bounds[1]:=TBox3D.Empty;
+  for I:=0 to Lens.VertexCount-1 do begin
+    P:=Lens.VertexAt[I].Position;J:=Ord((Kind=pkxLampDouble) and (P.Z<0));Bounds[J].Include(P);
+  end;
+  SinCos(Rotation,S,C);
+  for J:=0 to 1 do if not Bounds[J].IsEmpty then begin
+    P:=Bounds[J].Center;
+    WorldP:=Origin+Vector3(C*P.X+S*P.Z,P.Y*VerticalScale,-S*P.X+C*P.Z);
+    AppendFixedLamp(Points,Count,WorldP,EnsureRange(P.Y*VerticalScale*1.65+1,2.8,22.0));
+  end;
+end;
+
+function BuildStreetLampNode(Kind: TPOIKindExt): TAbstractChildNode;
+var G:TGroupNode; M:TMesh; S:TShapeNode;Points:TFixedLampPoints;Count:Integer;
+begin
+  G:=TGroupNode.Create;Count:=0;
   try
     M:=TPOIBuilderExt.BuildKindMesh(Kind);
     try S:=TMeshToX3D.CreateShape(M,smkStreetLamp,True);if S<>nil then G.AddChildren(S) finally M.Free end;
     M:=TPOIBuilderExt.BuildLampLens(Kind);
-    try S:=TMeshToX3D.CreateShape(M,smkLampLens,True);if S<>nil then G.AddChildren(S) finally M.Free end;
+    try
+      S:=TMeshToX3D.CreateShape(M,smkLampLens,True);
+      if S<>nil then begin
+        AddStreetLightPoints(Kind,M,TVector3.Zero,0,1,Points,Count);SetLength(Points,Count);
+        RegisterFixedLamps(S,Points);BindLampEmission(S,Vector3(1,0.83,0.59));G.AddChildren(S);
+      end;
+    finally M.Free end;
     Result:=G;
   except G.Free;raise end;
 end;
@@ -1240,14 +1263,15 @@ var
   Grp: TGroupNode;
   Shape: TShapeNode;
   Kind: TPOIKindExt;
-  I: Integer;
+  I,LampCount: Integer;
+  LampPoints:TFixedLampPoints;
   Poi: TTilePOIRec;
   Position: TVector3;
   Cells: TVector4;
 begin
   Result := nil;
   APhase := nil;
-  InstanceCount := 0;
+  InstanceCount := 0;LampCount:=0;
   if Mdl.POICount = 0 then Exit;
   for Kind := Low(TPOIKindExt) to High(TPOIKindExt) do begin Templates[Kind] := nil;Lenses[Kind]:=nil end;
   SignalTemplate := nil; SignalBatch := nil;
@@ -1283,6 +1307,7 @@ begin
         between latitude bands, preserving the model's dimensions and yaw. }
       Position := Vector3(Poi.Position.X * AKx, Poi.Position.Y, Poi.Position.Z);
       if TPOIBuilderExt.IsLamp(Kind) then begin
+        AddStreetLightPoints(Kind,Lenses[Kind],Position,Poi.Rotation,TPOIBuilderExt.LampScale(Kind,Poi.Height),LampPoints,LampCount);
         TPOIBuilderExt.AppendInstance(Lamps,Templates[Kind],Position,Poi.Rotation,TPOIBuilderExt.LampScale(Kind,Poi.Height));
         TPOIBuilderExt.AppendInstance(LampLenses,Lenses[Kind],Position,Poi.Rotation,TPOIBuilderExt.LampScale(Kind,Poi.Height));
       end else TPOIBuilderExt.AppendInstance(Plain, Templates[Kind], Position, Poi.Rotation);
@@ -1302,7 +1327,10 @@ begin
     Shape:=TMeshToX3D.CreateShape(Lamps,smkStreetLamp,True);
     if Shape<>nil then begin Shape.X3DName:='OsmStreetLampBatch';Grp.AddChildren(Shape) end;
     Shape:=TMeshToX3D.CreateShape(LampLenses,smkLampLens,True);
-    if Shape<>nil then begin Shape.X3DName:='OsmLampLensBatch';Grp.AddChildren(Shape) end;
+    if Shape<>nil then begin
+      Shape.X3DName:='OsmLampLensBatch';SetLength(LampPoints,LampCount);RegisterFixedLamps(Shape,LampPoints);
+      BindLampEmission(Shape,Vector3(1,0.83,0.59));Grp.AddChildren(Shape);
+    end;
     if SignalBatch <> nil then
     begin
       Shape := TrafficSignalShape(Atlas, SignalBatch, APhase);
@@ -2310,6 +2338,7 @@ begin
   Effect.AddCustomField(TSFFloat.Create(Effect, True, 'u_ground_spec_boost',      1.0));
   Effect.AddCustomField(TSFFloat.Create(Effect, True, 'u_ground_ambient',         0.18));
   AttachSceneLighting(Effect,True,True);
+  BindDaylight(Effect);
   Effect.AddCustomField(TSFFloat.Create(Effect, True, 'u_ground_exposure',        1.0));
 
   { Per-material hash randomizer params (vec3: x=block-in-tiles, y=shift,
@@ -2630,6 +2659,7 @@ begin
       SunDirToward := DEFAULT_SUN_TOWARD;
     SunDirField := TSFVec3f.Create(Effect, True, 'gc_SunDirToward', SunDirToward);
     Effect.AddCustomField(SunDirField);
+    BindSolarDirection(Effect,SunDirField);
 
     { LOD uniforms — values come from GlobalLODConfig.
  The TSFFloat is exposedField (3rd arg True) so a runtime
@@ -3334,6 +3364,7 @@ begin
     [SunDirToward.X, SunDirToward.Y, SunDirToward.Z]));
   SunDirField := TSFVec3f.Create(Result, True, 'gc_SunDirToward', SunDirToward);
   Result.AddCustomField(SunDirField);
+    BindSolarDirection(Result,SunDirField);
 
   LodNearField := TSFFloat.Create(Result, True, 'u_lod_near_base',
                                   GlobalLODConfig.GroundNearMeters);
@@ -3531,6 +3562,7 @@ begin
   Sun.Color            := Vector3(1.00, 0.97, 0.90);
   Sun.Global           := True;
   if CastShadows then Sun.Shadows := True;
+  BindOutdoorLight(Sun,True);
   Root.AddChildren(Sun);
 
   SkyA := TDirectionalLightNode.Create;
@@ -3538,6 +3570,7 @@ begin
   SkyA.Intensity := 0.45;
   SkyA.Color     := Vector3(0.65, 0.79, 1.00);
   SkyA.Global    := True;
+  BindOutdoorLight(SkyA,False);
   Root.AddChildren(SkyA);
 
   SkyB := TDirectionalLightNode.Create;
@@ -3545,6 +3578,7 @@ begin
   SkyB.Intensity := 0.35;
   SkyB.Color     := Vector3(0.68, 0.80, 1.00);
   SkyB.Global    := True;
+  BindOutdoorLight(SkyB,False);
   Root.AddChildren(SkyB);
 
   Ground := TDirectionalLightNode.Create;
@@ -3552,6 +3586,7 @@ begin
   Ground.Intensity := 0.18;
   Ground.Color     := Vector3(0.88, 0.84, 0.70);
   Ground.Global    := True;
+  BindOutdoorLight(Ground,False);
   Root.AddChildren(Ground);
 
   { Horizontal sky-fill — two opposed near-horizontal lights aimed
@@ -3567,6 +3602,7 @@ begin
   SkyA.Intensity := 0.40;
   SkyA.Color     := Vector3(0.66, 0.79, 1.00);
   SkyA.Global    := True;
+  BindOutdoorLight(SkyA,False);
   Root.AddChildren(SkyA);
 
   SkyB := TDirectionalLightNode.Create;
@@ -3574,6 +3610,7 @@ begin
   SkyB.Intensity := 0.40;
   SkyB.Color     := Vector3(0.66, 0.79, 1.00);
   SkyB.Global    := True;
+  BindOutdoorLight(SkyB,False);
   Root.AddChildren(SkyB);
 end;
 

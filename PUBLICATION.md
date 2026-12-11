@@ -17,7 +17,7 @@ old asphalt textures and third-party workout libraries. Bicycles use REZVIVO fra
 
 Anatomy editor source trees, editor applications, training/export tools and
 intermediate anatomy datasets are excluded. Only modules directly used by the
-game are included. The Windows 0.6.0 release disables experimental neural rider
+game are included. The Windows 0.7.0 release disables experimental neural rider
 inference at compile time and excludes its model files from the installer.
 Ordinary rider geometry and animation remain available. The optional neural
 code is retained for development, but cannot be enabled in this Windows binary

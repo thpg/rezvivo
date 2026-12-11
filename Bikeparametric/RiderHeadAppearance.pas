@@ -263,7 +263,8 @@ begin
       'uniform vec3 haColor;varying vec3 haRest;'+#10+
       'void PLUG_main_texture_apply(inout vec4 c,const vec3 n){vec2 uv=haRest.xy*1100.0;'+#10+
       ' float aa=exp2(-3.0*dot(fwidth(uv),fwidth(uv)));'+#10+
-      ' c.rgb=haColor*(0.92+0.06*sin(uv.x*6.283)*sin(uv.y*6.283)*aa);}';
+      ' c.rgb=haColor*(0.92+0.06*sin(uv.x*6.283)*sin(uv.y*6.283)*aa);}'+#10+
+      'void PLUG_rider_environment_specular(inout vec3 spec){spec=vec3(0.0);}';
   end else begin
     FHairAppearance:=App;App.AlphaMode:=amMask;App.AlphaCutoff:=0.12;App.AlphaToCoverage:=True;
     Color:=TSFVec3f.Create(E,True,'rhColor',LinearColor(FHairColor));E.AddCustomField(Color);

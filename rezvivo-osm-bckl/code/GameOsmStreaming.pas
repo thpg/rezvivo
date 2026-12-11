@@ -106,7 +106,7 @@ type
       const ASelectedFit: string = ''): Boolean;
     function StartAtLocation(const Geo: TLatLon; AViewport: TCastleViewport): Boolean;
     procedure BeginExploreTeleport(const Geo:TLatLon);
-    procedure SetFitLoadReference(Fit: TFitFile);
+    procedure SetFitLoadReference(const Points: TFitGeoAltArray);
 
     { Запустить асинхронную привязку маршрута к дорожной сети OSM.
       Безопасно звать сразу после StartFromFit; результат публикуется
@@ -824,12 +824,10 @@ begin
     [Source, Result, LocalPts[0].ToString]));
 end;
 
-procedure TGameOsmStreaming.SetFitLoadReference(Fit: TFitFile);
-var Points:TFitGeoAltArray; Closing:Double;Layer:TFitHeightLayer;
+procedure TGameOsmStreaming.SetFitLoadReference(const Points: TFitGeoAltArray);
+var Closing:Double;Layer:TFitHeightLayer;
 begin
   FFitLoad:=Default(TFitLoadProfile);
-  if (Fit=nil) or not Fit.HasAltitude then Exit;
-  Points:=Fit.ToGeoAltPoints;
   if (Length(Points)<2) or (Length(Points)<>Length(FRoute)) then Exit;
   Layer:=nil;
   if (FSession<>nil) and (FSession.Map<>nil) then Layer:=FSession.Map.FitPhysLayer;

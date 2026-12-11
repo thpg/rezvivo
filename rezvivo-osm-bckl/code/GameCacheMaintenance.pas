@@ -41,7 +41,7 @@ function CacheDataDirectory(const Name: string): Boolean;
 var S: string;
 begin
   S := LowerCase(Name);
-  Result := (S = 'o3dt') or (S = 'atlas') or
+  Result := (S = 'o3dt') or (S = 'atlas') or (S = 'character-warmup') or
     ((Length(S) = 2) and (S[1] in ['0'..'9', 'a'..'f']) and
       (S[2] in ['0'..'9', 'a'..'f']));
 end;

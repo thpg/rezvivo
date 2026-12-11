@@ -88,6 +88,8 @@ type
     FFreshDepthReady,FUseFreshDepth,FUseReflectionPreflight:Boolean;
     FForceDepthRedraw,FUseSharedActorPoses:Boolean;
     FScreenRiders:TCastleTransformList;
+    FRiderCollector:TShapesCollector;
+    FRidersCollected:Boolean;
     FDepthReuseFrames: QWord;
     FLightingMode: Integer;
     FNear, FMiddle, FFar: Single;
@@ -101,8 +103,8 @@ type
     FMeasureStart, FMeasureLast: TTimerResult;
     FFrameSamples, FSubmitSamples, FGPUSamples: TFrameSamples;
     FGPUTimer: TAsyncGpuTimer;
-    FStageTimers:array[0..8]of TAsyncGpuTimer;
-    FStageSamples:array[0..8]of TFrameSamples;
+    FStageTimers:array[0..15]of TAsyncGpuTimer;
+    FStageSamples:array[0..15]of TFrameSamples;
     FResetOcclusionFrames:Integer;
     FWorldRevision: QWord;
     FProbeActive: Boolean;
@@ -138,6 +140,7 @@ type
     function BeyondMultisampledLayer(const Group:TStaticOcclusionGroup;const SceneTransform:TMatrix4):Boolean;
     function SlabShape(const Shape:TShape):Boolean;
     function LiveParkedGroup(const Group:TStaticOcclusionGroup):Boolean;
+    procedure SampleViewportPass(const Index: Integer; const Starting: Boolean);
     procedure ResetParking;
     function SlabGroup(const Group:TStaticOcclusionGroup;const SceneTransform:TMatrix4):Boolean;
     function ParkedGroup(const Group:TStaticOcclusionGroup;const SceneTransform:TMatrix4):Boolean;
@@ -453,6 +456,7 @@ begin
   FRtxCache:=True;FShadowCapture:=-1;
   FCollector:=TShapesCollector.Create(True);
   FDeferredBlending:=TShapesCollector.Create(True);
+  FRiderCollector:=TShapesCollector.Create(True);
   FScreenRiders:=TCastleTransformList.Create(False);
   FParkedScenes:=TCastleTransformList.Create(False);
   FHiddenParking:=specialize TDictionary<Int64,Byte>.Create;
@@ -484,6 +488,7 @@ begin
   for I:=0 to High(FStageTimers) do begin FStageTimers[I].Free;FStageSamples[I].Free end;
   FCaptureCamera.Free;FFiltered.Free;FCollector.Free;FRenderer.Free;
   FDeferredBlending.Free;
+  FRiderCollector.Free;
   FScreenRiders.Free;
   FParkedScenes.Free;
   FHiddenParking.Free;
@@ -1078,25 +1083,35 @@ procedure TOsmImpostorViewport.DrawTransforms(const Params:TRenderParams;
   One:TCastleTransform;Many:TCastleTransformList);
 var SavedCollector,SavedRenderer:TObject;SavedTransform:PTransformation;
     SavedFrustum:PFrustum;SavedVolumes:Boolean;T:TTransformation;Frustum:TFrustum;
-    Pass:TRenderOnePassParams;I,Count:Integer;Node:TCastleTransform;
+    Pass:TRenderOnePassParams;I,Count:Integer;Node:TCastleTransform;Collector:TShapesCollector;
 begin
   SavedCollector:=Params.Collector;SavedRenderer:=Params.RendererToPrepareShapes;
   SavedTransform:=Params.Transformation;SavedFrustum:=Params.Frustum;
   SavedVolumes:=Params.UsingShadowVolumes;
   try
-    FCollector.Clear;Params.Collector:=FCollector;Params.RendererToPrepareShapes:=FRenderer.Renderer;
+    Collector:=FCollector;
+    if Many=FScreenRiders then Collector:=FRiderCollector;
     Params.UsingShadowVolumes:=False;
-    Count:=1;if Many<>nil then Count:=Many.Count;
-    for I:=0 to Count-1 do begin
-      Node:=One;if Many<>nil then Node:=Many[I];
-      if (Node=nil) or not Node.ExistsInRoot or not Node.HasWorldTransform then Continue;
-      T.Init;if Node.Parent<>nil then T.MultiplyMatrix(Node.Parent.WorldTransform);
-      Frustum:=Params.RenderingCamera.Frustum.TransformByInverse(T.Transform);
-      Params.Transformation:=@T;Params.Frustum:=@Frustum;
-      Node.Render(Params);
+    if (Collector<>FRiderCollector) or not FRidersCollected then begin
+      Collector.Clear;Params.Collector:=Collector;Params.RendererToPrepareShapes:=FRenderer.Renderer;
+      Count:=1;if Many<>nil then Count:=Many.Count;
+      for I:=0 to Count-1 do begin
+        Node:=One;if Many<>nil then Node:=Many[I];
+        if (Node=nil) or not Node.ExistsInRoot or not Node.HasWorldTransform then Continue;
+        T.Init;if Node.Parent<>nil then T.MultiplyMatrix(Node.Parent.WorldTransform);
+        Frustum:=Params.RenderingCamera.Frustum.TransformByInverse(T.Transform);
+        Params.Transformation:=@T;Params.Frustum:=@Frustum;
+        Node.Render(Params);
+      end;
+      if Collector=FRiderCollector then FRidersCollected:=True;
     end;
+    { Renderers read collected world transforms. Params must describe the
+      caller's view equally on the first and the reused traversal. }
+    Params.Collector:=Collector;
+    Params.RendererToPrepareShapes:=FRenderer.Renderer;
+    Params.Transformation:=SavedTransform;Params.Frustum:=SavedFrustum;
     Pass.Init;Pass.UsingBlending:=False;
-    FFiltered.Clear;FFiltered.AddFiltered(FCollector,[False],[False,True]);
+    FFiltered.Clear;FFiltered.AddFiltered(Collector,[False],[False,True]);
     FRenderer.Render(FFiltered,Params,Pass);
     { Reflection capture stores a surface normal and its own depth. Blending
       glass into the body normal creates invalid rays and uses the depth of
@@ -1106,7 +1121,7 @@ begin
       RenderContext.BlendingDisable;RenderContext.DepthBufferUpdate:=True;
       glDisable(GL_BLEND);glDepthMask(GL_TRUE);
     end;
-    FFiltered.Clear;FFiltered.AddFiltered(FCollector,[True],[False,True]);
+    FFiltered.Clear;FFiltered.AddFiltered(Collector,[True],[False,True]);
     { The live actor pass also draws translucent gates / markers in front of
       riders. Their original collected transforms survive the RTX depth pass;
       no second scene traversal or double alpha blend is needed. }
@@ -1185,8 +1200,9 @@ end;
 
 procedure TOsmImpostorViewport.CaptureLayer(Index:Integer;const Params:TRenderParams;
   const BaseProjection:TMatrix4);
-var P:TMatrix4;N,F,ScaleX,ScaleY:Single;SavedCamera:TRenderingCamera;SavedRtxView:TVector4;
+var P:TMatrix4;N,F,ScaleX,ScaleY:Single;SavedCamera:TRenderingCamera;SavedRtxView:TVector4;SavedScreenEmission:Boolean;
 begin
+  SavedScreenEmission:=RenderContext.ScreenEmissionTarget;
   P:=BaseProjection;LayerRange(Index,P,N,F);
   FLayers[Index].ShadowValid:=False;
   P.Data[2,2]:=-(F+N)/(F-N);P.Data[3,2]:=-2*F*N/(F-N);
@@ -1201,6 +1217,7 @@ begin
   SavedRtxView:=RtxMaterialViewport;
   if FMeasuring then FStageTimers[Index].BeginSample;
   try
+    RenderContext.ScreenEmissionTarget:=False; { Cached layers use alpha for ordinary coverage. }
     if (Index=0) and (FNearFbo<>0) then glBindFramebuffer(GL_DRAW_FRAMEBUFFER,FNearFbo)
     else glBindFramebuffer(GL_DRAW_FRAMEBUFFER,FLayers[Index].Fbo);
     RenderContext.Viewport:=Rectangle(0,0,FLayers[Index].Width,FLayers[Index].Height);
@@ -1237,6 +1254,7 @@ begin
       Captured:=Timer;Valid:=True;Inc(Captures);
     end;
   finally
+    RenderContext.ScreenEmissionTarget:=SavedScreenEmission;
     if FMeasuring then FStageTimers[Index].EndSample;
     Params.RenderingCamera:=SavedCamera;
     SetRtxMaterialViewport(SavedRtxView);
@@ -1705,6 +1723,7 @@ begin
   try
     if Screen then begin
       FFrameCacheUsed:=False;FFreshDepthReady:=False;FGridReady:=False;FPendingGrid:=nil;
+      FRidersCollected:=False;
       FScreenRiders.Clear;
       FDeferredBlending.Clear;
       FShadowCapture:=-1;
@@ -1774,7 +1793,10 @@ begin
     if Screen then DrawScreenRiders(Params);
   finally
     RtxScreenExclusive:=SavedExclusive;RestorePosePolicy;
-    if Screen then begin ClearRtxScreenShadow;SyncScreenShadowReceivers;end;
+    if Screen then begin
+      FRidersCollected:=False;FRiderCollector.Clear;
+      ClearRtxScreenShadow;SyncScreenShadowReceivers;
+    end;
     OcclusionCulling:=SavedOcclusion;
     if Screen and (FStabilityRemaining>0) then SampleStability;
     if FMeasuring and Screen then begin
@@ -1934,6 +1956,14 @@ begin
   else Dest.Add('near_msaa_bytes',0);
 end;
 
+procedure TOsmImpostorViewport.SampleViewportPass(const Index: Integer; const Starting: Boolean);
+var Stage: Integer;
+begin
+  Stage := 10 + Index;
+  if (Stage < 9) or (Stage > High(FStageTimers)) then Exit;
+  if Starting then FStageTimers[Stage].BeginSample else FStageTimers[Stage].EndSample;
+end;
+
 procedure TOsmImpostorViewport.Measure(Start:Boolean;Dest:TJSONObject);
   procedure Add(const Key:string;Samples:TFrameSamples);
   var S:TFrameSummary;O:TJSONObject;
@@ -1947,11 +1977,13 @@ begin
   if Start then begin
     FFrameSamples.Clear;FSubmitSamples.Clear;FGPUSamples.Clear;
     for I:=0 to High(FStageTimers) do begin FStageTimers[I].Reset;FStageSamples[I].Clear end;
+    InternalPassSample:=@SampleViewportPass;
     FGPUTimer.Reset;FMeasureStart:=Timer;FHaveLast:=False;FMeasuring:=True;
   end else begin
     while FGPUTimer.ReadSample(Ns)do FGPUSamples.Add(Ns/1000000);
     for I:=0 to High(FStageTimers) do
       while FStageTimers[I].ReadSample(Ns)do FStageSamples[I].Add(Ns/1000000);
+    InternalPassSample:=nil;
     FMeasuring:=False;
     Add('frame',FFrameSamples);Add('submit',FSubmitSamples);Add('gpu',FGPUSamples);
     for I:=0 to High(FLayers) do Add('capture_gpu_'+IntToStr(I),FStageSamples[I]);
@@ -1959,6 +1991,9 @@ begin
     Add('world_color_inclusive_gpu',FStageSamples[6]);
     Add('world_depth_inclusive_gpu',FStageSamples[7]);
     Add('reflector_capture_gpu',FStageSamples[8]);
+    Add('background_gpu',FStageSamples[9]);
+    for I:=10 to High(FStageSamples) do
+      Add('screen_effect_gpu_'+IntToStr(I-10),FStageSamples[I]);
     Dest.Add('gpu_stages_nested',True);
     Dest.Add('seconds',TimerSeconds(Timer,FMeasureStart));
   end;

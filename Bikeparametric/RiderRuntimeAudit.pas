@@ -38,7 +38,7 @@ procedure SnapshotRiderRuntimeAudit(Dest: TJSONObject; Reset: Boolean);
 
 implementation
 
-uses CharacterResourceDiagnostics;
+uses CharacterResourceDiagnostics,RiderFrameWorkers;
 
 const
   WorkNames: array[TRiderWork] of string = ('view_update','rider_list',
@@ -81,6 +81,7 @@ end;
 
 procedure ResetRiderRuntimeAudit;
 begin
+  ResetRiderFrameStats(RiderRuntimeAuditActive);
   FillChar(Counts, SizeOf(Counts), 0);
   FillChar(CpuCalls,SizeOf(CpuCalls),0);
   FillChar(CpuSeconds,SizeOf(CpuSeconds),0);
@@ -88,8 +89,18 @@ begin
 end;
 
 procedure SnapshotRiderRuntimeAudit(Dest: TJSONObject; Reset: Boolean);
-var Work: TRiderWork; Cpu:TCharacterCpuWork;Resources,Timings,Item:TJSONObject;
+const Names:array[TRiderFrameWorkKind]of string=('spectator','hair','pose','parameters','visibility','capture','cycling','gait');
+var Work:TRiderWork;Cpu:TCharacterCpuWork;Kind:TRiderFrameWorkKind;Stats:TRiderFrameWorkStats;
+  Resources,Timings,Waiting,Duration,Item:TJSONObject;
 begin
+  Stats:=ReadRiderFrameStats;
+  Resources:=TJSONObject.Create;Dest.Add('worker_jobs',Resources);
+  Waiting:=TJSONObject.Create;Dest.Add('worker_wait_ms',Waiting);
+  Duration:=TJSONObject.Create;Dest.Add('worker_compute_ms',Duration);
+  for Kind:=Low(Kind) to High(Kind) do begin
+    Resources.Add(Names[Kind],Int64(Stats.Jobs[Kind]));
+    Waiting.Add(Names[Kind],Stats.WaitMs[Kind]);Duration.Add(Names[Kind],Stats.WorkMs[Kind]);
+  end;
   Resources:=TJSONObject.Create;Dest.Add('character_resources',Resources);
   SnapshotCharacterResources(Resources);
   for Work := Low(TRiderWork) to High(TRiderWork) do

@@ -17,7 +17,7 @@ uses Classes, SysUtils, Math, fpjson, CastleVectors, Osm3dGeoMath, Osm3dGeomMesh
   Osm3dArchitectureVoids, Osm3dArchitectureAtlas;
 const
   ARCHITECTURE_TAG = 'rezvivo:architecture';
-  ARCHITECTURE_GENERATOR = 10;
+  ARCHITECTURE_GENERATOR = 11;
   ARCHITECTURE_UV_MARKER = -1000000;
 type
   TArchProfile = array of TVector2; { height fraction, projection fraction }
@@ -972,6 +972,11 @@ begin
   E.UV:=ArchitectureUV(R.PaneColor,0.13,0,1);if not R.Glazed then E.UV:=ArchitectureUV(R.PaneColor,0.6,0);
   E.Panel(P,-R.Recess,True);
   if R.Door then begin
+    X:=R.X+R.W*0.5+R.FrameWidth+0.19;Y:=R.Y+Min(R.H-0.18,2.40);
+    E.UV:=ArchitectureUV($353a3c,0.62,0.18);
+    E.Box(X-0.12,Y-0.15,X+0.12,Y+0.15,0.008,0.10);
+    E.UV:=ArchitectureUV($cdcbb8,0.42,0,5); { luminous porch diffuser }
+    E.Box(X-0.093,Y-0.116,X+0.093,Y+0.105,0.10,0.15);
     E.UV:=ArchitectureUV($92948f,0.4,0.6);
     X:=R.X+R.W*0.34;if R.MullionsX>0 then X:=R.X+0.07;
     E.Box(X-0.018,R.Y+R.H*0.44,X+0.018,R.Y+R.H*0.56,-R.Recess+0.018,-R.Recess+0.07);

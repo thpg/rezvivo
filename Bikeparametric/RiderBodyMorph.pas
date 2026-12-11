@@ -28,9 +28,10 @@ type
         Normal: TNormalNode;
         First: Integer;
         Position, Normals: TVectors;
+        FaceRegion:Boolean;
         TopBodyOffset: TVectors;
         DeltaP, DeltaN: TRiderMorphFields;
-        SurfaceNormals:Boolean;
+        RestSurfaceNormals:TVectors;
         TopKind:Integer;
         TopScale:Single;
       end;
@@ -66,6 +67,8 @@ type
     function SeatedSupport(out Point:TVector3):Boolean;
     property Revision: Cardinal read FRevision;
   end;
+
+var MeshFitCount,MeshFitApplyMs:QWord;
 
 implementation
 
@@ -168,6 +171,8 @@ begin
     if (P^.Coord.FdPoint.Count<>Count) or (P^.Normal.FdVector.Count<>Count) then
       raise EReadError.Create('Rider body vertex count mismatch');
     P^.First := Source.Shapes[I].First;
+    P^.FaceRegion:=(Pos('head',LowerCase(Source.Shapes[I].Name))>0)
+      or (Pos('face',LowerCase(Source.Shapes[I].Name))>0);
     { These results belong to the instance. Authored delta fields are shared
       immutable references; never modify them while fitting or animating. }
     SetLength(P^.Position,Count); SetLength(P^.Normals,Count);
@@ -225,6 +230,19 @@ begin
   end;
 end;
 
+function SurfaceNormals(const Triangles:TIndexedTriangleSetNode;const Coord:TCoordinateNode):TRiderMorphVectors;
+var I,A,B,C:Integer;N:TVector3;
+begin
+  Result:=nil;SetLength(Result,Coord.FdPoint.Count);
+  for I:=0 to Triangles.FdIndex.Count div 3-1 do begin
+    A:=Triangles.FdIndex.Items[I*3];B:=Triangles.FdIndex.Items[I*3+1];C:=Triangles.FdIndex.Items[I*3+2];
+    N:=TVector3.CrossProduct(Coord.FdPoint.Items[B]-Coord.FdPoint.Items[A],Coord.FdPoint.Items[C]-Coord.FdPoint.Items[A]);
+    Result[A]:=Result[A]+N;Result[B]:=Result[B]+N;Result[C]:=Result[C]+N;
+  end;
+  for I:=0 to High(Result)do if Result[I].LengthSqr>1e-16 then Result[I]:=Result[I].Normalize
+    else Result[I]:=TVector3.Zero;
+end;
+
 procedure TRiderBodyMorph.BindGarmentSurface(Garment:TAbstractComposedGeometryNode;
   RigFirst:Integer;Rig:TTripoRig;BareBody:Boolean;
   const TemplatePositions:TRiderMorphVectors;const TemplateMap:TRiderMorphVectors;
@@ -242,8 +260,9 @@ begin
   Dest:=Length(FShapes);SetLength(FShapes,Dest+1);
   FShapes[Dest].TopKind:=TopKind;FShapes[Dest].TopScale:=TopScale;
   with FShapes[Dest]do begin
-    SurfaceNormals:=BareBody;
     Geometry:=Garment;Coord:=TCoordinateNode(Garment.Coord);Normal:=TNormalNode(Garment.Normal);First:=RigFirst;
+    if BareBody and (Garment is TIndexedTriangleSetNode) then
+      RestSurfaceNormals:=SurfaceNormals(TIndexedTriangleSetNode(Garment),Coord);
     SetLength(Position,Count);SetLength(Normals,Count);
     for V:=0 to Count-1 do begin
       Position[V]:=Coord.FdPoint.Items[V]; Normals[V]:=Normal.FdVector.Items[V];
@@ -323,44 +342,108 @@ begin
 end;
 
 procedure TRiderBodyMorph.Measure(Rig:TTripoRig;out Height,Inseam:Single);
-var M:array of TTripoMat4; P,Q:TTripoVec3;
-  V,J,K:Integer; Bottom,Top,Crotch:Single;
+var M:array of TTripoMat4;
+  V,J:Integer; Bottom,Top,Crotch,Y:Single;
+
+  function FittedHeight(Vertex:Integer;const P:TTripoVec3):Single;inline;
+  var K:Integer;Joint:^TTripoMat4;Component,Weighted:Single;
+  begin
+    Result:=0;
+    for K:=0 to 3 do begin
+      Joint:=@M[Rig.Joints[Vertex][K]];
+      Component:=Joint^[1]*P.X+Joint^[5]*P.Y+Joint^[9]*P.Z+Joint^[13];
+      Weighted:=Component*Rig.Weights[Vertex][K];
+      Result:=Result+Weighted;
+    end;
+  end;
 begin
   SetLength(M,Rig.JointCount);
   for J:=0 to Rig.JointCount-1 do M[J]:=Mat4Mul(Rig.BindWorld[J],Rig.InvBind[J]);
   Bottom:=1E10;Top:=-1E10;Crotch:=0;
-  { Hats and shoes must not change the wearer's measured height or inseam. }
+  { Height and inseam only use the vertical component of skinned body points. }
   for V:=0 to FBodyVertexCount-1 do begin
-    P:=V3(0,0,0);
-    for K:=0 to 3 do begin
-      Q:=Mat4MulPoint(M[Rig.Joints[V][K]],Rig.Positions[V]);
-      P:=V3Add(P,V3Scale(Q,Rig.Weights[V][K]));
-    end;
-    Bottom:=Min(Bottom,P.Y);Top:=Max(Top,P.Y);
-    if V=FInseamVertex then begin
-      if FHasInseamPoint then begin
-        { Garment padding is outside the body. Keep anatomical measurements
-          independent of its thickness, using the same fitted bind frame. }
-        P:=V3(0,0,0);
-        for K:=0 to 3 do begin
-          Q:=Mat4MulPoint(M[Rig.Joints[V][K]],V3(FInseamFitted.X,FInseamFitted.Y,FInseamFitted.Z));
-          P:=V3Add(P,V3Scale(Q,Rig.Weights[V][K]));
-        end;
-      end;
-      Crotch:=P.Y;
-    end;
+    Y:=FittedHeight(V,Rig.Positions[V]);
+    Bottom:=Min(Bottom,Y);Top:=Max(Top,Y);
+    if V=FInseamVertex then Crotch:=Y;
   end;
+  if FHasInseamPoint and (FInseamVertex>=0) and (FInseamVertex<FBodyVertexCount) then
+    Crotch:=FittedHeight(FInseamVertex,V3(FInseamFitted.X,FInseamFitted.Y,FInseamFitted.Z));
   Height:=Top-Bottom;Inseam:=Crotch-Bottom;
 end;
 
 function TRiderBodyMorph.Apply(const Value: TRiderBodyParameters; Rig:TTripoRig):Boolean;
 var P:TRiderBodyParameters; C:TRiderBodyCoefficients;
-  I,V,K,R,A,B,D:Integer; Position,Normal,U,W:TVector3; S:^TShape;
-  SmoothNormals,FittedPoints:TVectors;Triangles:TIndexedTriangleSetNode;
+  Started:QWord;
+  Active:array[0..RiderBodyTargetCount-1]of Integer;
+  ActiveCount,TargetIndex,I,V,K,R:Integer; Position,Normal,Axis,Rest,Fitted:TVector3; S:^TShape;
+  SmoothNormals,FittedPoints:TVectors;Cosine,FaceScale:Single;
+  LE,RE,UpperLip,LowerLip:Integer;Eye,Mouth:TTripoVec3;Identity:Boolean;
+  LipCenterY,LipCenterZ,LipScale:Single;
+  { Warp the facial features in bind space. The rest-space Jacobian
+    also transforms the normal, retaining the scan's pores and lip edges. }
+  procedure FitFace(const Bind:TVector3;var Pos,N:TVector3);
+  var X,Y,Z,Cheek,Jaw,Nose,Lip,LipY,LipZ,Width,WX,WY,WZ,ZX,ZY,ZZ:Single;
+    Q,Angle,Ax,Ay,Az,DeltaX,DeltaY:Single;
+    Side:Integer;
+    ColumnX,ColumnY,ColumnZ:TVector3;
+  begin
+    X:=(Bind.X-Eye.X)/FaceScale;Y:=(Bind.Y-Eye.Y)/FaceScale;Z:=(Bind.Z-Eye.Z)/FaceScale;
+    if (Y< -0.133) or (Y>0.032) or (Z< -0.12) then Exit;
+    Cheek:=0.105*P.CheekBreadth*Exp(-Sqr((Y+0.030)/0.022)-Sqr((Z+0.012)/0.056));
+    Jaw:=0.135*P.JawBreadth*Exp(-Sqr((Y+0.076)/0.021)-Sqr((Z+0.017)/0.064));
+    Nose:=0.0056*P.NoseProjection*Exp(-Sqr(X/0.014)-Sqr((Y+0.021)/0.016)-Sqr((Z-0.030)/0.026));
+    Width:=Cheek+Jaw;WX:=1+Width;
+    WY:=-2*X*(Cheek*(Y+0.030)/Sqr(0.022)+Jaw*(Y+0.076)/Sqr(0.021));
+    WZ:=-2*X*(Cheek*(Z+0.012)/Sqr(0.056)+Jaw*(Z+0.017)/Sqr(0.064));
+    ZX:=-2*Nose*X/Sqr(0.014);ZY:=-2*Nose*(Y+0.021)/Sqr(0.016);
+    ZZ:=1-2*Nose*(Z-0.030)/Sqr(0.026);
+    LipY:=Y-LipCenterY;LipZ:=Z-LipCenterZ;
+    Lip:=LipScale*Exp(-Sqr(X/0.024)-Sqr(LipY/0.0075)-Sqr(LipZ/0.014));
+    ColumnX:=Vector3(WX,0,ZX-2*Lip*X/Sqr(0.024));
+    ColumnY:=Vector3(WY,1,ZY-2*Lip*LipY/Sqr(0.0075));
+    ColumnZ:=Vector3(WZ,0,ZZ-2*Lip*LipZ/Sqr(0.014));
+    DeltaX:=0;DeltaY:=0;
+    { Tilt the lids and adjoining surface around each eye centre. The
+      eyeball centre and the gap between the closed lids stay registered. }
+    for Side:=-1 to 1 do if Side<>0 then begin
+      Q:=X-Side*0.030;
+      Angle:=Side*0.085*P.EyeTilt*Exp(-Sqr(Q/0.019)-Sqr(Y/0.014)-Sqr(Z/0.022));
+      Ax:=-2*Angle*Q/Sqr(0.019);Ay:=-2*Angle*Y/Sqr(0.014);Az:=-2*Angle*Z/Sqr(0.022);
+      DeltaX:=DeltaX-Y*Angle;DeltaY:=DeltaY+Q*Angle;
+      ColumnX:=ColumnX+Vector3(-Y*Ax,Angle+Q*Ax,0);
+      ColumnY:=ColumnY+Vector3(-Angle-Y*Ay,Q*Ay,0);
+      ColumnZ:=ColumnZ+Vector3(-Y*Az,Q*Az,0);
+    end;
+    N:=TVector3.CrossProduct(ColumnY,ColumnZ)*N.X+TVector3.CrossProduct(ColumnZ,ColumnX)*N.Y
+      +TVector3.CrossProduct(ColumnX,ColumnY)*N.Z;
+    Pos:=Pos+Vector3(X*Width+DeltaX,DeltaY,Nose+Lip)*FaceScale;
+  end;
 begin
   Result:=False; P:=NormalizeRiderBody(Value);
   if FApplied and SameRiderBody(P,FLast) then Exit;
+  Started:=GetTickCount64;
   RiderBodyCoefficients(P,C);
+  LipScale:=0;LipCenterY:=0;LipCenterZ:=0;
+  Identity:=Abs(P.CheekBreadth)+Abs(P.JawBreadth)+Abs(P.NoseProjection)
+    +Abs(P.LipFullness)+Abs(P.EyeTilt)>0.0001;
+  if Identity then begin
+    LE:=Rig.JointIndexByName('Face_EyeL');RE:=Rig.JointIndexByName('Face_EyeR');Identity:=(LE>=0) and (RE>=0);
+    if Identity then begin
+      Eye:=V3Scale(V3Add(Rig.JointBindPos(LE),Rig.JointBindPos(RE)),0.5);
+      FaceScale:=V3Len(V3Sub(Rig.JointBindPos(LE),Rig.JointBindPos(RE)))/0.060;
+      Identity:=FaceScale>1e-5;
+      UpperLip:=Rig.JointIndexByName('Face_LipUpper');LowerLip:=Rig.JointIndexByName('Face_LipLower');
+      if Identity and (UpperLip>=0) and (LowerLip>=0) then begin
+        Mouth:=V3Scale(V3Add(Rig.JointBindPos(UpperLip),Rig.JointBindPos(LowerLip)),0.5);
+        LipCenterY:=(Mouth.Y-Eye.Y)/FaceScale;LipCenterZ:=(Mouth.Z-Eye.Z)/FaceScale;
+        LipScale:=0.0022*P.LipFullness;
+      end;
+    end;
+  end;
+  ActiveCount:=0;
+  for K:=0 to FTargetCount-1 do if C[K]<>0 then begin
+    Active[ActiveCount]:=K;Inc(ActiveCount);
+  end;
   if FHasInseamPoint then begin
     FInseamFitted:=FInseamPoint;
     for K:=0 to FTargetCount-1 do FInseamFitted:=FInseamFitted+FInseamDelta[K]*C[K];
@@ -375,11 +458,13 @@ begin
     for V:=0 to High(S^.Position) do
     begin
       Position:=S^.Position[V]; Normal:=S^.Normals[V];
-      for K:=0 to FTargetCount-1 do
+      for TargetIndex:=0 to ActiveCount-1 do
       begin
+        K:=Active[TargetIndex];
         Position:=Position+S^.DeltaP[K][V]*C[K];
         if Length(S^.DeltaN[K])<>0 then Normal:=Normal+S^.DeltaN[K][V]*C[K];
       end;
+      if Identity and S^.FaceRegion then FitFace(S^.Position[V],Position,Normal);
       Normal:=Normal.Normalize;
       S^.Coord.FdPoint.Items[V]:=Position;
       S^.Normal.FdVector.Items[V]:=Normal;
@@ -403,19 +488,27 @@ begin
         Rig.Positions[S^.First+V]:=V3(Position.X,Position.Y,Position.Z);
       end;
     end;
-    if S^.SurfaceNormals and(S^.Geometry is TIndexedTriangleSetNode)then begin
-      { Bare anatomy has its own smooth surface, not the jersey's normal
-        corrections. Recompute only on a cold body-profile change. }
-      SmoothNormals:=nil;SetLength(SmoothNormals,Length(S^.Position));
-      Triangles:=TIndexedTriangleSetNode(S^.Geometry);
-      for V:=0 to Triangles.FdIndex.Count div 3-1 do begin
-        A:=Triangles.FdIndex.Items[V*3];B:=Triangles.FdIndex.Items[V*3+1];D:=Triangles.FdIndex.Items[V*3+2];
-        U:=S^.Coord.FdPoint.Items[B]-S^.Coord.FdPoint.Items[A];W:=S^.Coord.FdPoint.Items[D]-S^.Coord.FdPoint.Items[A];
-        Normal:=Vector3(U.Y*W.Z-U.Z*W.Y,U.Z*W.X-U.X*W.Z,U.X*W.Y-U.Y*W.X);
-        SmoothNormals[A]:=SmoothNormals[A]+Normal;SmoothNormals[B]:=SmoothNormals[B]+Normal;SmoothNormals[D]:=SmoothNormals[D]+Normal;
-      end;
-      for V:=0 to High(SmoothNormals)do if SmoothNormals[V].LengthSqr>1e-16 then begin
-        Normal:=SmoothNormals[V].Normalize;S^.Normal.FdVector.Items[V]:=Normal;
+    if Length(S^.RestSurfaceNormals)>0 then begin
+      { A cut edge has only half its adjoining triangles. Preserve the
+        authored skin tangent there and rotate it by the change in the
+        surface normal from the neutral to the fitted body. }
+      SmoothNormals:=SurfaceNormals(TIndexedTriangleSetNode(S^.Geometry),S^.Coord);
+      for V:=0 to High(SmoothNormals)do begin
+        Rest:=S^.RestSurfaceNormals[V];Fitted:=SmoothNormals[V];
+        if (Rest.LengthSqr<0.5)or(Fitted.LengthSqr<0.5)then Continue;
+        Cosine:=TVector3.DotProduct(Rest,Fitted);
+        if Cosine< -0.999 then Continue;
+        Axis:=TVector3.CrossProduct(Rest,Fitted);Normal:=S^.Normals[V];
+        Normal:=(Normal*Cosine+TVector3.CrossProduct(Axis,Normal)+Axis*(TVector3.DotProduct(Axis,Normal)/(1+Cosine))).Normalize;
+        S^.Normal.FdVector.Items[V]:=Normal;
+        if S^.TopKind>0 then begin
+          { The donor normal still contains skin landmarks. For a fabric
+            panel keep the new surface normal away from the turned edges. }
+          if (S^.Position[V].Y>S^.TopScale*1.18) and (S^.Position[V].Y<S^.TopScale*1.40)
+            and (Abs(S^.Position[V].X)<S^.TopScale*0.195) then
+            Normal:=(Normal*0.16+Fitted*0.84).Normalize;
+          S^.Normal.FdVector.Items[V]:=Normal;
+        end;
         if S^.Geometry.InternalOriginalNormals<>nil then S^.Geometry.InternalOriginalNormals[V]:=Normal;
         Rig.Normals[S^.First+V]:=V3(Normal.X,Normal.Y,Normal.Z);
       end;
@@ -423,6 +516,7 @@ begin
     S^.Coord.FdPoint.Changed;
     S^.Normal.FdVector.Changed;
   end;
+  Inc(MeshFitCount);Inc(MeshFitApplyMs,GetTickCount64-Started);
   FLast:=P; FApplied:=True; Inc(FRevision); Result:=True;
 end;
 

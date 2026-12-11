@@ -5,11 +5,16 @@ uses CastleVectors;
 { Body centre is midway between the axles. RearArm is half the wheelbase.
   The rear axle rolls along its heading; yaw follows travelled distance,
   never elapsed time or a separate rotation around a stationary centre. }
+function MotorAcceleration(Length:Single):Single;
 function MotorBodyHeading(const Previous,Movement:TVector3;RearArm:Single):TVector3;
 function MotorSteeringFeasible(const Heading,Movement:TVector3):Boolean;
 function MotorOffsetAfterTravel(Current,Target,Travel,Speed:Single):Single;
 implementation
 uses Math;
+function MotorAcceleration(Length:Single):Single;
+begin
+  if Length>6 then Result:=1.3 else Result:=2.2;
+end;
 function MotorOffsetAfterTravel(Current,Target,Travel,Speed:Single):Single;
 var Reach:Single;
 begin

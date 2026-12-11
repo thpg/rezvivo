@@ -2,13 +2,13 @@ unit GameSpectatorPoses;
 {$mode objfpc}{$H+}
 interface
 
-uses Classes, SysUtils, SyncObjs, TripoRig, AvatarGait, CharacterCheer;
+uses Classes, SysUtils, CastleVectors, GameHandFlagGeometry, GameHandFlagClips, RiderPosePreparation, RiderFrameWorkers, TripoRig, AvatarGait, CharacterCheer;
 
 type
   TJointMatrices = array of TTripoMat4;
   TSpectatorBasePose = record
     Valid: Boolean;
-    Speed, Phase, Blend: Single;
+    Speed, Phase, Blend, Slope: Single;
     Frame: TGaitFrame;
     Delta, World, Skin: TJointMatrices;
   end;
@@ -23,7 +23,7 @@ type
   public
     constructor Create;
     destructor Destroy; override;
-    function BasePose(Rig: TTripoRig; Speed, Phase, Blend: Single;
+    function BasePose(Rig: TTripoRig; Speed, Phase, Blend, Slope: Single;
       out Frame: TGaitFrame): Boolean;
   end;
 
@@ -33,8 +33,15 @@ type
     FCache: TSpectatorPoseCache;
     FFrame: TGaitFrame;
   public
-    Speed, Phase, Blend: Single;
+    Joints:TPreparedGaitJoints;
+    Speed, Phase, Blend, Slope: Single;
     Gesture: TCharacterCheer;
+    Socket:THandSocket;
+    FlagPlayer:TFlagClipPlayer;
+    ReadFlagClip:Boolean;
+    FlagDt,FlagWidth:Single;
+    FlagParent,FlagModel:TMatrix4;
+    FlagWind:TVector3;
     HasGesture, CacheHit: Boolean;
     constructor Create(Rig: TTripoRig; Cache: TSpectatorPoseCache);
     destructor Destroy; override;
@@ -42,17 +49,9 @@ type
     procedure Apply(Rig: TTripoRig; var Frame: TGaitFrame);
   end;
 
-  TSpectatorPoseWorker = class(TThread)
-  private
-    FWake, FDone: TEvent;
-    FJob: TSpectatorPoseJob;
-    FError: string;
-  protected
-    procedure Execute; override;
+  TSpectatorPoseWorker = class(TRiderFrameTask)
   public
-    constructor Create;
-    destructor Destroy; override;
-    procedure Submit(Job: TSpectatorPoseJob);
+    procedure Submit(Job: TSpectatorPoseJob); reintroduce;
     procedure Collect;
   end;
 
@@ -85,31 +84,31 @@ begin
   inherited;
 end;
 
-function TSpectatorPoseCache.BasePose(Rig: TTripoRig; Speed, Phase, Blend: Single;
+function TSpectatorPoseCache.BasePose(Rig: TTripoRig; Speed, Phase, Blend, Slope: Single;
   out Frame: TGaitFrame): Boolean;
 var I: Integer;
 begin
   if not SpectatorCacheEnabled then begin
-    PoseAvatarGait(Rig,Phase,Speed,Speed>2.5,Frame,Blend,0);
+    PoseAvatarGait(Rig,Phase,Speed,Speed>2.5,Frame,Blend,Slope);
     Exit(False);
   end;
   EnterCriticalSection(FLock);
   try
     for I:=0 to High(FEntries) do
       if FEntries[I].Valid and (FEntries[I].Speed=Speed) and (FEntries[I].Phase=Phase) and
-        (FEntries[I].Blend=Blend) then begin
+        (FEntries[I].Blend=Blend) and (FEntries[I].Slope=Slope) then begin
         RestoreMatrices(FEntries[I].Delta,Rig.Delta);
         RestoreMatrices(FEntries[I].World,Rig.WorldPose);
         RestoreMatrices(FEntries[I].Skin,Rig.SkinMatrix);
         Frame:=FEntries[I].Frame;
         Exit(True);
       end;
-    PoseAvatarGait(Rig,Phase,Speed,Speed>2.5,Frame,Blend,0);
+    PoseAvatarGait(Rig,Phase,Speed,Speed>2.5,Frame,Blend,Slope);
     FEntries[FNext].Valid:=False;
     FEntries[FNext].Frame:=Frame;
     FEntries[FNext].Speed:=Speed;
     FEntries[FNext].Phase:=Phase;
-    FEntries[FNext].Blend:=Blend;
+    FEntries[FNext].Blend:=Blend;FEntries[FNext].Slope:=Slope;
     CopyMatrices(Rig.Delta,FEntries[FNext].Delta);
     CopyMatrices(Rig.WorldPose,FEntries[FNext].World);
     CopyMatrices(Rig.SkinMatrix,FEntries[FNext].Skin);
@@ -123,27 +122,44 @@ constructor TSpectatorPoseJob.Create(Rig: TTripoRig; Cache: TSpectatorPoseCache)
 begin
   inherited Create;
   FRig:=Rig.ClonePoseSkeleton;
+  Joints:=TPreparedGaitJoints.Create(FRig);
   FCache:=Cache;
 end;
 
 destructor TSpectatorPoseJob.Destroy;
 begin
-  FRig.Free;
+  FlagPlayer.Free;Joints.Free;FRig.Free;
   inherited;
 end;
 
 procedure TSpectatorPoseJob.Calculate;
+var Local, World:TFlagGrip;
+  function V(const P:TTripoVec3):TVector3;inline;
+  begin Result:=Vector3(P.X,P.Y,P.Z) end;
 begin
-  CacheHit:=FCache.BasePose(FRig,Speed,Phase,Blend,FFrame);
-  if HasGesture then PoseCharacterCheer(FRig,FFrame,Gesture);
+  CacheHit:=FCache.BasePose(FRig,Speed,Phase,Blend,Slope,FFrame);
+  Socket.Valid:=False;
+  if HasGesture then begin
+    PoseCharacterCheer(FRig,FFrame,Gesture);
+    if HandItemFor(Gesture.WaitingPose)<>hiNone then Socket:=HandSocket(FRig,Gesture);
+  end;
+  if ReadFlagClip and Socket.Valid then begin
+    Local:=FlagGrip(FlagModel.MultPoint(V(Socket.Position)),FlagModel.MultDirection(V(Socket.Up)),
+      FlagModel.MultDirection(V(Socket.Front)));
+    World:=FlagGrip(FlagParent.MultPoint(Local.Origin),FlagParent.MultDirection(Local.Up),
+      FlagParent.MultDirection(Local.Front));
+    FlagPlayer.Advance(World,FlagWind,FlagDt,FlagWidth,Gesture.Wave);
+  end;
+  Joints.CalculateFromPose;
 end;
 
 procedure TSpectatorPoseJob.Apply(Rig: TTripoRig; var Frame: TGaitFrame);
 var Ref: TGaitFrame;
 begin
   if SpectatorVerifyPoses then begin
-    PoseAvatarGait(Rig,Phase,Speed,Speed>2.5,Ref,Blend,0);
+    PoseAvatarGait(Rig,Phase,Speed,Speed>2.5,Ref,Blend,Slope);
     if HasGesture then PoseCharacterCheer(Rig,Ref,Gesture);
+    if Joints.Prepared then Rig.ComputePose;
     if (Rig.JointCount<>FRig.JointCount) or
       not CompareMem(@Ref,@FFrame,SizeOf(Ref)) or
       not CompareMem(@Rig.Delta[0],@FRig.Delta[0],Rig.JointCount*SizeOf(TTripoMat4)) or
@@ -159,53 +175,19 @@ begin
   Frame:=FFrame;
 end;
 
-constructor TSpectatorPoseWorker.Create;
-begin
-  inherited Create(True);
-  FWake:=TEvent.Create(nil,False,False,'');
-  FDone:=TEvent.Create(nil,False,False,'');
-  Start;
-end;
-
-destructor TSpectatorPoseWorker.Destroy;
-begin
-  Terminate;
-  if FWake<>nil then FWake.SetEvent;
-  inherited;
-  FDone.Free;
-  FWake.Free;
-end;
-
-procedure TSpectatorPoseWorker.Execute;
-begin
-  while True do begin
-    FWake.WaitFor(INFINITE);
-    if Terminated then Exit;
-    try
-      try FJob.Calculate
-      except
-        on E:Exception do FError:=E.ClassName+': '+E.Message;
-        else FError:='Unexpected exception in spectator pose worker';
-      end;
-    finally FDone.SetEvent end;
-  end;
-end;
-
 procedure TSpectatorPoseWorker.Submit(Job: TSpectatorPoseJob);
 begin
-  FError:=''; FJob:=Job; FWake.SetEvent;
+  inherited Submit(fwSpectator,@Job.Calculate);
 end;
 
 procedure TSpectatorPoseWorker.Collect;
 begin
-  FDone.WaitFor(INFINITE);
-  FJob:=nil;
-  if FError<>'' then raise EInvalidOperation.Create(FError);
+  Finish;
 end;
 
 initialization
   SpectatorCacheEnabled:=GetEnvironmentVariable('REZVIVO_SPECTATOR_POSE_CACHE')<>'0';
-  SpectatorWorkersEnabled:=(TThread.ProcessorCount>1) and
+  SpectatorWorkersEnabled:=RiderFrameWorkersEnabled and
     (GetEnvironmentVariable('REZVIVO_SPECTATOR_WORKERS')<>'0');
   SpectatorVerifyPoses:=GetEnvironmentVariable('REZVIVO_VERIFY_SPECTATOR_POSES')='1';
 end.

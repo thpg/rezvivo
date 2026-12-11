@@ -13,6 +13,7 @@ libraries, datasets or assets. Existing notices inside source files remain intac
 | Audio ambiences | CC0; original sources and authors in data/audio/credits.json | Original REZVIVO cues use the project license. |
 | Menu fonts | Their adjacent font license files | Keep those notices with redistributed fonts. |
 | MakeHuman head assets | CC0-1.0 asset data; no application code | The adapted head is part of the shared rider. Preserve data/licenses/makehuman/NOTICE.txt. |
+| Spectator flags and geographic lookup | National flag artwork from country-flags, UCI mark owned by the Union Cycliste Internationale, Natural Earth public-domain map data | See rezvivo-osm-bckl/data/licenses/SpectatorFlags.txt. |
 | Original Tripo models | Project-owned output, as confirmed by the owner | REZVIVO license; Tripo is a generation service, not a runtime library. |
 | Lighthouse credit | CC BY 4.0 notice already supplied in data/license.txt | Preserve the credit; it does not license every model in the project. |
 | Traffic models | Passenger and civil service packs by Comrade1280, CC BY 4.0 | Each pack includes its source, license and modifications in ATTRIBUTION.txt. |

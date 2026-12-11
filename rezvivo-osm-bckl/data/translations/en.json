@@ -1765,5 +1765,15 @@
   "Screen shadows use the current render resolution.": "Screen shadows use the current render resolution.",
   "People": "People",
   "Shadows": "Shadows",
-  "Procedural vegetation and detailed materials with dynamic shadows off.": "Procedural vegetation and detailed materials with dynamic shadows off."
+  "Procedural vegetation and detailed materials with dynamic shadows off.": "Procedural vegetation and detailed materials with dynamic shadows off.",
+  "Stored pedal energy · %d J": "Stored pedal energy · %d J",
+  "Time of day": "Time of day",
+  "Noon 12:00": "Noon 12:00",
+  "Afternoon 16:30": "Afternoon 16:30",
+  "Sunset 18:00": "Sunset 18:00",
+  "Dusk 19:30": "Dusk 19:30",
+  "Night 23:00": "Night 23:00",
+  "Predawn 04:45": "Predawn 04:45",
+  "Dawn 06:00": "Dawn 06:00",
+  "Morning 08:00": "Morning 08:00"
 }

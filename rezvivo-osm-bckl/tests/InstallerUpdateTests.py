@@ -79,6 +79,11 @@ def compile_full_and_delta(nsis):
         root=pathlib.Path(td); stage=root/'stage'; out=root/'out'; stage.mkdir(); out.mkdir()
         (stage/'data/branding').mkdir(parents=True)
         shutil.copy2(tools.parent/'data/branding/rezvivo.ico',stage/'data/branding/rezvivo.ico')
+        from installer_assets import overview_assets, ready_route_assets
+        for source in ready_route_assets(tools.parent) + overview_assets(tools.parent):
+            target = stage/source.relative_to(tools.parent)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
         (stage/'data/world.bin').write_bytes(os.urandom(65536))
         (stage/'REZVIVO.exe').write_bytes(b'new-test-executable')
         (stage/'release.json').write_text(json.dumps(dict(build=2,version='0.0.0-test',file_version='0.0.0.2')),encoding='utf-8')

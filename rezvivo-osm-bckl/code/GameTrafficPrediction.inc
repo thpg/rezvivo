@@ -8,15 +8,39 @@ begin
   FRiders[AHandle].FreeMotion:=Enabled;
 end;
 
+{ The physical controller slows before a bend and accelerates out of it.
+  Take the minimum of the published speed profile across the half-second
+  step so a slower apex between its endpoints is included. }
+function ForecastBendSpeed(const Intent:TTrafficIntent;FromS,ToS:Single;var Segment:Integer):Single;
+var I:Integer;Limit:Single;
+  function AtDistance(I:Integer;S:Single):Single;
+  var F,LengthM:Single;
+  begin
+    LengthM:=Intent.Points[I].Distance-Intent.Points[I-1].Distance;
+    if LengthM<=0 then Exit(Intent.Points[I].BendSpeedSquared);
+    F:=EnsureRange((S-Intent.Points[I-1].Distance)/LengthM,0,1);
+    Result:=Intent.Points[I-1].BendSpeedSquared+
+      F*(Intent.Points[I].BendSpeedSquared-Intent.Points[I-1].BendSpeedSquared);
+  end;
+begin
+  while (Segment<Intent.Count-1) and (Intent.Points[Segment].Distance<FromS) do Inc(Segment);
+  I:=Segment;Limit:=AtDistance(I,FromS);
+  while (I<Intent.Count-1) and (Intent.Points[I].Distance<ToS) do begin
+    Limit:=Min(Limit,Intent.Points[I].BendSpeedSquared);Inc(I);
+  end;
+  Result:=Sqrt(Max(0.0,Min(Limit,AtDistance(I,ToS))));
+end;
+
 procedure TLaneManager.UpdateForecast;
-var I,J,K:Integer;S,V,NextV,Desired,Acceleration,EndS,Radius,T,Alignment,PreviewLimit,PreviewDt:Single;
-    P,D,Base,Correction:TVector3;HavePath:Boolean;
+var I,J,K,SpeedSegment:Integer;S,V,NextV,Desired,Acceleration,EndS,Radius:Single;
+    P,D,Base,Correction:TVector3;HavePath,HaveBendSpeeds:Boolean;
 begin
   if Length(FForecast)<Length(FRiders)then begin
     SetLength(FForecast,Length(FRiders));FForecastNext:=0;
   end;
   if FCrossingClock<FForecastNext then Exit;
-  PreviewDt:=EnsureRange(FCrossingClock-FForecastTime,0,0.3);
+  FForecastLimitsDirty:=True;
+  FPreviewStep:=EnsureRange(FCrossingClock-FForecastTime,0,0.3);
   FForecastTime:=FCrossingClock;
   FForecastNext:=FCrossingClock+0.2;
   for I:=0 to FCount-1 do begin
@@ -25,6 +49,9 @@ begin
     FForecast[I].Origin:=FRiders[I].WorldPosition;
     FForecast[I].BaseOffset:=FRiders[I].Intent.PlannedOffset;
     FForecast[I].ActualOffset:=FRiders[I].ActualOffset;
+    FForecast[I].ReservedOffset:=FForecast[I].BaseOffset;
+    FForecast[I].Speed:=FRiders[I].Speed;
+    FForecast[I].BaseShiftDistance:=0;
     FForecast[I].SpeedLimit:=MaxSpeed;
     FForecast[I].LaneTestCount:=0;
     V:=FRiders[I].Speed;S:=0;D:=FRiders[I].CollisionDir;
@@ -36,14 +63,21 @@ begin
     HavePath:=not FRiders[I].FreeMotion and
       TrafficIntentAt(FRiders[I].Intent,0,Base,D);
     if HavePath then begin
+      if FRiders[I].Kind=tpkRider then
+        FForecast[I].BaseShiftDistance:=RiderLaneChangeDistance(
+          FForecast[I].BaseOffset-FForecast[I].ActualOffset,FForecast[I].Speed);
       Correction:=FRiders[I].WorldPosition-Base;
       EndS:=Max(0,FRiders[I].Intent.Points[FRiders[I].Intent.Count-1].Distance);
     end else begin Correction:=Vector3(0,0,0);EndS:=1e30 end;
+    HaveBendSpeeds:=HavePath and (FRiders[I].Intent.Points[0].BendSpeedSquared>0);
+    SpeedSegment:=1;
     FForecast[I].MinPosition:=FRiders[I].WorldPosition;
     FForecast[I].MaxPosition:=FRiders[I].WorldPosition;
     for K:=0 to 20 do begin
       if K>0 then begin
         NextV:=V+EnsureRange(Desired-V,-1.0,Acceleration*0.5);
+        if HaveBendSpeeds then NextV:=Min(NextV,ForecastBendSpeed(FRiders[I].Intent,
+          S,Min(EndS,S+(V+NextV)*0.25),SpeedSegment));
         S:=Min(EndS,S+(V+NextV)*0.25);V:=NextV;
       end;
       if HavePath and TrafficIntentAt(FRiders[I].Intent,S,P,D)then
@@ -66,11 +100,94 @@ begin
     FForecast[I].MinPosition:=FForecast[I].MinPosition-Vector3(Radius,0,Radius);
     FForecast[I].MaxPosition:=FForecast[I].MaxPosition+Vector3(Radius,0,Radius);
   end;
+  { A zero-shift intersection is symmetric. Share one result per pair
+    between advance braking, passing and steering until the next snapshot. }
+  for I:=0 to FCount-1 do if FForecast[I].Valid then
+  begin
+    if Length(FForecast[I].ContactTimes)<I then SetLength(FForecast[I].ContactTimes,I);
+    for J:=0 to I-1 do if FForecast[J].Valid then
+    begin
+      if (FRiders[I].Speed<=0.05) and not FRiders[I].Intent.Ready and
+         (FRiders[J].Speed<=0.05) and not FRiders[J].Intent.Ready then
+        FForecast[I].ContactTimes[J]:=-1
+      else FForecast[I].ContactTimes[J]:=ForecastConflict(I,J,0);
+    end;
+  end;
+end;
+
+procedure TLaneManager.ReserveRiderLine(A:Integer);
+var B:Integer;Offset,T:Single;
+begin
+  if not FForecast[A].Valid or (FRiders[A].Kind<>tpkRider) or
+     FRiders[A].ExternalLine or FRiders[A].FreeMotion or FRiders[A].BypassActive or
+     not FRiders[A].Intent.Ready or (FRiders[A].Intent.Count<2) then Exit;
+  Offset:=TargetOffset(A);
+  if Abs(Offset-FForecast[A].ReservedOffset)<0.005 then Exit;
+  FForecast[A].ReservedOffset:=Offset;
+  { A later cyclist choosing a line must see this commitment immediately.
+    Update only pairs involving the changed rider. ContactTimes are relative
+    to the snapshot, whereas ForecastConflict samples from the current pose. }
+  for B:=0 to FCount-1 do if (B<>A) and FForecast[B].Valid then begin
+    FForecast[B].LaneTestCount:=0;
+    T:=ForecastConflict(A,B,Offset-FForecast[A].BaseOffset,
+      FForecast[B].ReservedOffset-FForecast[B].BaseOffset);
+    if (T>=0) or (FForecast[Max(A,B)].ContactTimes[Min(A,B)]>=0) then FForecastLimitsDirty:=True;
+    if T>=0 then T:=T+(FCrossingClock-FForecastTime);
+    FForecast[Max(A,B)].ContactTimes[Min(A,B)]:=T;
+  end;
+end;
+
+function TLaneManager.PassingRiderLines(A,B:Integer;Target:Single;out Separated:Boolean):Boolean;
+var Gap,Closing,Margin,PeerTarget,Side:Single;
+begin
+  Result:=False;Separated:=False;
+  if (FRiders[A].Kind<>tpkRider) or (FRiders[B].Kind<>tpkRider) or
+     (FRiders[A].Intent.RouteKey=0) or (FRiders[A].Intent.RouteKey<>FRiders[B].Intent.RouteKey) or
+     (A>=Length(FForecast)) or (B>=Length(FForecast)) or
+     not FForecast[A].Valid or not FForecast[B].Valid or
+     not FRiders[A].Intent.Ready or not FRiders[B].Intent.Ready or
+     FRiders[A].FreeMotion or FRiders[B].FreeMotion or FRiders[A].ExternalLine or FRiders[B].ExternalLine or
+     FRiders[A].BypassActive or FRiders[B].BypassActive or
+     (FRiders[A].PassageKey<>0) or (FRiders[B].PassageKey<>0) or
+     (Min(FRiders[A].Speed,FRiders[B].Speed)<0.8) then Exit;
+  { Signed distance along the shared road also orders the bikes when one
+    is already around the corner and their current headings differ. }
+  Gap:=FRiders[B].Intent.RouteStation-FRiders[A].Intent.RouteStation;
+  Closing:=Sign(Gap)*(FRiders[A].Speed-FRiders[B].Speed);
+  Closing:=Max(Closing,Sign(Gap)*(FRiders[A].Intent.DesiredSpeed-FRiders[B].Intent.DesiredSpeed));
+  if Abs(Gap)>FRiders[A].HalfLength+FRiders[B].HalfLength+Max(1.0,Min(18.0,Closing*5)) then Exit;
+  Margin:=FRiders[A].HalfWidth+FRiders[B].HalfWidth+0.20;
+  Side:=FRiders[A].ActualOffset-FRiders[B].ActualOffset;
+  PeerTarget:=FForecast[B].ReservedOffset;
+  if Abs(Side)<Margin then begin
+    { Bodies can cut the inside of a corner. Keep the established ordering
+      until they clear it, while the swept forecast checks their actual paths. }
+    Side:=FForecast[A].ReservedOffset-PeerTarget;
+    if Abs(Side)<Margin then Exit;
+    Separated:=(Target-PeerTarget)*Sign(Side)>=Margin;
+    Exit(True);
+  end;
+  { Require disjoint lateral ranges throughout the pass, even if one rider
+    slows for the turn sooner than the other. Rejoining opens as the gap grows. }
+  if Side>0 then
+    Separated:=Min(FRiders[A].ActualOffset,Target)-Max(FRiders[B].ActualOffset,PeerTarget)>=Margin
+  else
+    Separated:=Min(FRiders[B].ActualOffset,PeerTarget)-Max(FRiders[A].ActualOffset,Target)>=Margin;
+  Result:=True;
+end;
+
+procedure TLaneManager.UpdateForecastLimits;
+var I,J,Last:Integer;T,Alignment,PreviewLimit:Single;D,Correction:TVector3;
+begin
+  if not FForecastLimitsDirty then Exit;
+  FForecastLimitsDirty:=False;
+  Last:=Min(FCount,Length(FForecast))-1;
+  for I:=0 to Last do if FForecast[I].Valid then FForecast[I].SpeedLimit:=MaxSpeed;
   { Gentle advance braking when the future occupied envelopes meet. The
     normal following/junction solver still owns the final stopping distance. }
-  for I:=0 to FCount-1 do if FForecast[I].Valid and(FRiders[I].Speed>0.5)then
-    for J:=0 to FCount-1 do if(J<>I)and FForecast[J].Valid then begin
-      T:=ForecastConflict(I,J,0);if(T<0.5)or(T>10)then Continue;
+  for I:=0 to Last do if FForecast[I].Valid and(FForecast[I].Speed>0.5)then
+    for J:=0 to Last do if(J<>I)and FForecast[J].Valid then begin
+      T:=ContactTimeLeft(I,J);if(T<0.5)or(T>10)then Continue;
       Alignment:=TVector3.DotProduct(FRiders[I].CollisionDir,FRiders[J].CollisionDir);
       Correction:=FRiders[J].WorldPosition-FRiders[I].WorldPosition;
       if(Alignment>0.5)and(TVector3.DotProduct(Correction,FRiders[I].CollisionDir)<0)then Continue;
@@ -84,33 +201,53 @@ begin
       { Apply advance braking as a bounded acceleration over elapsed preview
         time, not an instantaneous percentage loss at every replan. Close
         physical gaps still have the ordinary stopping-distance limit. }
-      PreviewLimit:=Max(0,FRiders[I].Speed-Min(2.0,FRiders[I].Speed/(T+1.5))*PreviewDt);
+      PreviewLimit:=Max(0,FForecast[I].Speed-Min(2.0,FForecast[I].Speed/(T+1.5))*FPreviewStep);
       { Forecasting acceleration toward the road speed must not repeatedly
         brake a convoy below its leader's speed. Matching the leader already
         prevents that future catch; the ordinary gap solver still brakes
         harder whenever the actual following distance requires it. }
-      if Alignment>0.5 then PreviewLimit:=Max(PreviewLimit,FRiders[J].Speed*Alignment);
+      if Alignment>0.5 then PreviewLimit:=Max(PreviewLimit,FForecast[J].Speed*Alignment);
       FForecast[I].SpeedLimit:=Min(FForecast[I].SpeedLimit,PreviewLimit);
     end;
 end;
 
-function TLaneManager.ForecastConflict(A,B:Integer;ShiftA:Single):Single;
+function TLaneManager.ForecastConflict(A,B:Integer;ShiftA:Single;ShiftB:Single):Single;
 var K:Integer;P0,P1,Q0,Q1,D0,D1,DA,DB,CA,CB:TVector3;
-    EnterAt,LeaveAt,T0,T1,ShiftTime:Single;
-  function Shifted(K:Integer):TVector3;
-  var Blend,Lateral,S,Speed:Single;Dir:TVector3;
+    EnterAt,LeaveAt,T0,T1,Reach,TransitionA,TransitionB:Single;
+  function Transition(I:Integer;Shift:Single):Single;
   begin
-    Blend:=EnsureRange(K*0.5/ShiftTime,0,1);Blend:=Blend*Blend*(3-2*Blend);
-    S:=FForecast[A].Distances[K];
-    if Abs(ShiftA)>0.001 then Blend:=Min(Blend,S*0.35/Abs(ShiftA));
-    Lateral:=ShiftA*Blend;
-    if(FRiders[A].Kind=tpkVehicle)and(K>0)then begin
-      Speed:=S/(K*0.5);
-      Lateral:=MotorOffsetAfterTravel(FForecast[A].ActualOffset,FForecast[A].BaseOffset+ShiftA,S,Speed)-
-        MotorOffsetAfterTravel(FForecast[A].ActualOffset,FForecast[A].BaseOffset,S,Speed);
+    if Abs(Shift)<0.001 then Exit(0);
+    if FForecast[I].BaseShiftDistance>0 then
+      Result:=RiderLaneChangeDistance(FForecast[I].BaseOffset+Shift-FForecast[I].ActualOffset,
+        FForecast[I].Speed)
+    else begin
+      Result:=Max(1.5,Abs(Shift)/0.8);
+      if FRiders[I].Kind=tpkRider then Result:=Max(Result,RiderLaneChangeSeconds(Shift));
     end;
-    Dir:=FForecast[A].Directions[K];
-    Result:=FForecast[A].Positions[K]+CA+Vector3(-Dir.Z,0,Dir.X)*Lateral;
+  end;
+  function Blend(Distance,Span:Single):Single;
+  begin
+    Result:=EnsureRange(Distance/Span,0,1);
+    Result:=Result*Result*(3-2*Result);
+  end;
+  function Shifted(I,Sample:Integer;Shift,Span:Single;const Correction:TVector3):TVector3;
+  var Lateral,S,Speed,OldShift:Single;Dir:TVector3;
+  begin
+    Result:=FForecast[I].Positions[Sample]+Correction;
+    if (Span=0) or (Sample=0) then Exit;
+    S:=FForecast[I].Distances[Sample];
+    if FForecast[I].BaseShiftDistance>0 then begin
+      { Replace the transition already baked into the intent. Simply adding
+        another full lane change predicts the wrong arc when cancelling one. }
+      OldShift:=FForecast[I].BaseOffset-FForecast[I].ActualOffset;
+      Lateral:=(OldShift+Shift)*Blend(S,Span)-OldShift*Blend(S,FForecast[I].BaseShiftDistance);
+    end else if FRiders[I].Kind=tpkVehicle then begin
+      Speed:=S/(Sample*0.5);
+      Lateral:=MotorOffsetAfterTravel(FForecast[I].ActualOffset,FForecast[I].BaseOffset+Shift,S,Speed)-
+        MotorOffsetAfterTravel(FForecast[I].ActualOffset,FForecast[I].BaseOffset,S,Speed);
+    end else Lateral:=Shift*Min(Blend(Sample*0.5,Span),S*0.35/Abs(Shift));
+    Dir:=FForecast[I].Directions[Sample];
+    Result:=Result+Vector3(-Dir.Z,0,Dir.X)*Lateral;
   end;
   function AxisClear(const Axis:TVector3):Boolean;
   var X,V,R,Lo,Hi,Swap,C,S:Single;
@@ -137,14 +274,17 @@ begin
     not FForecast[A].Valid or not FForecast[B].Valid or RecoveryPair(A,B)then Exit;
   CA:=FRiders[A].WorldPosition-FForecast[A].Origin;
   CB:=FRiders[B].WorldPosition-FForecast[B].Origin;
-  if(FForecast[A].MinPosition.X+CA.X-Abs(ShiftA)>FForecast[B].MaxPosition.X+CB.X)or
-    (FForecast[B].MinPosition.X+CB.X>FForecast[A].MaxPosition.X+CA.X+Abs(ShiftA))or
-    (FForecast[A].MinPosition.Z+CA.Z-Abs(ShiftA)>FForecast[B].MaxPosition.Z+CB.Z)or
-    (FForecast[B].MinPosition.Z+CB.Z>FForecast[A].MaxPosition.Z+CA.Z+Abs(ShiftA))then Exit;
-  ShiftTime:=Max(1.5,Abs(ShiftA)/0.8);
+  Reach:=Abs(ShiftA)+Abs(ShiftB);
+  if(FForecast[A].MinPosition.X+CA.X-Reach>FForecast[B].MaxPosition.X+CB.X)or
+    (FForecast[B].MinPosition.X+CB.X>FForecast[A].MaxPosition.X+CA.X+Reach)or
+    (FForecast[A].MinPosition.Z+CA.Z-Reach>FForecast[B].MaxPosition.Z+CB.Z)or
+    (FForecast[B].MinPosition.Z+CB.Z>FForecast[A].MaxPosition.Z+CA.Z+Reach)then Exit;
+  TransitionA:=Transition(A,ShiftA);TransitionB:=Transition(B,ShiftB);
+  P1:=FForecast[A].Positions[0]+CA;Q1:=FForecast[B].Positions[0]+CB;
   for K:=0 to 19 do begin
-    P0:=Shifted(K);P1:=Shifted(K+1);
-    Q0:=FForecast[B].Positions[K]+CB;Q1:=FForecast[B].Positions[K+1]+CB;
+    P0:=P1;Q0:=Q1;
+    P1:=Shifted(A,K+1,ShiftA,TransitionA,CA);
+    Q1:=Shifted(B,K+1,ShiftB,TransitionB,CB);
     if HeightSeparated(A,B,Q0.Y-P0.Y)and HeightSeparated(A,B,Q1.Y-P1.Y)and
       ((Q0.Y-P0.Y)*(Q1.Y-P1.Y)>0)then Continue;
     D0:=Q0-P0;D1:=Q1-P1;D0.Y:=0;D1.Y:=0;
@@ -157,6 +297,17 @@ begin
   end;
 end;
 
+function TLaneManager.ContactTimeLeft(A,B:Integer):Single;
+var Hi,Lo:Integer;
+begin
+  Result:=-1;
+  Hi:=Max(A,B);Lo:=Min(A,B);
+  if (Lo<0) or (Hi>=Length(FForecast)) or not FForecast[Hi].Valid or
+     not FForecast[Lo].Valid or (Lo>=Length(FForecast[Hi].ContactTimes)) then Exit;
+  Result:=FForecast[Hi].ContactTimes[Lo];
+  if Result>=0 then Result:=Max(0.0,Result-(FCrossingClock-FForecastTime));
+end;
+
 function TLaneManager.PredictionConflictTime(A,B:Integer):Single;
 begin
   UpdateForecast;
@@ -164,18 +315,27 @@ begin
 end;
 
 function TLaneManager.ForecastLaneClear(A:Integer;Offset:Single):Boolean;
-var B,K:Integer;T:Single;
+var B,K:Integer;T,Existing,Across,Move:Single;Right:TVector3;
 begin
   Result:=True;
   if(A<0)or(A>=Length(FForecast))or not FForecast[A].Valid then Exit;
   for K:=0 to FForecast[A].LaneTestCount-1 do
     if Abs(Offset-FForecast[A].LaneTargets[K])<0.005 then Exit(FForecast[A].LaneClear[K]);
   for B:=0 to FCount-1 do if(B<>A)and FRiders[B].Active and FRiders[B].PoseValid then begin
-    T:=ForecastConflict(A,B,Offset-FForecast[A].BaseOffset);
+    T:=ForecastConflict(A,B,Offset-FForecast[A].BaseOffset,
+      FForecast[B].ReservedOffset-FForecast[B].BaseOffset);
     if T<0 then Continue;
     { Moving away from a present contact must remain possible. The exact
       per-step sweep guards the initial envelope; future contacts do not. }
-    if(T<0.6)and(Abs(Offset-FRiders[A].ActualOffset)>0.005)then Continue;
+    Move:=Offset-FRiders[A].ActualOffset;
+    if (T<0.6) and (Abs(Move)>0.005) then begin
+      if (FRiders[A].Kind<>tpkRider) or (FRiders[B].Kind<>tpkRider) or
+         (TVector3.DotProduct(FRiders[A].ForwardDir,FRiders[B].ForwardDir)<0.5) then Continue;
+      Existing:=ContactTimeLeft(A,B);
+      Right:=Vector3(-FRiders[A].ForwardDir.Z,0,FRiders[A].ForwardDir.X);
+      Across:=TVector3.DotProduct(FRiders[B].WorldPosition-FRiders[A].WorldPosition,Right);
+      if (Move*Across<=0) and ((T<=0.001) or ((Existing>=0) and (Existing<0.6))) then Continue;
+    end;
     Result:=False;Break;
   end;
   K:=FForecast[A].LaneTestCount;
@@ -327,6 +487,10 @@ begin
     B:=StoppedBlocker(A);
     if(B<0)or FRiders[B].RecoveryActive or
       (FCrossingClock-FRiders[B].StallSince<8)or not RecoveryQueueAllowed(A)then Continue;
+    { Cars travelling in the same direction are a queue. Passing through a
+      stationary leader just stacks two bodies at the same stopping point. }
+    if (FRiders[A].Kind=tpkVehicle) and (FRiders[B].Kind=tpkVehicle) and
+       (TVector3.DotProduct(FRiders[A].CollisionDir,FRiders[B].CollisionDir)>0.7) then Continue;
     { One release per local queue, keeping third participants solid. A
       model stays exempt only from its named peer until both bodies clear. }
     NearbyRecovery:=False;

@@ -20,12 +20,28 @@ type
     function Sample(X,Y,Z:Single):TEnvironmentMix;
   end;
 procedure MergeEnvironment(var Dest:TEnvironmentMix;const Source:TEnvironmentMix);
+procedure NatureLevels(const Mix:TEnvironmentMix;Hour:Single;out Birds,Crickets:Single);
 implementation
 uses Math,Osm3dSceneMaterials,Osm3dGroundComposite;
 
 procedure MergeEnvironment(var Dest:TEnvironmentMix;const Source:TEnvironmentMix);
 var K:TEnvironmentSound;
 begin for K:=Low(K)to High(K)do Dest[K]:=Max(Dest[K],Source[K]);end;
+
+procedure NatureLevels(const Mix:TEnvironmentMix;Hour:Single;out Birds,Crickets:Single);
+const Hours:array[0..8]of Single=(0,4,6,9,15,18,20,23,24);
+  BirdSong:array[0..8]of Single=(0,0,1,0.85,0.78,0.48,0.06,0,0);
+  Insects:array[0..8]of Single=(0.48,0.34,0.04,0,0,0.22,0.82,0.54,0.48);
+var I:Integer;T,Habitat:Single;
+begin
+  Hour:=Hour-Floor(Hour/24)*24;
+  I:=0;while(I<High(Hours)-1)and(Hour>Hours[I+1])do Inc(I);
+  T:=(Hour-Hours[I])/(Hours[I+1]-Hours[I]);T:=T*T*(3-2*T);
+  Birds:=Mix[esForest]*(1-0.35*Mix[esCity])*(BirdSong[I]+T*(BirdSong[I+1]-BirdSong[I]));
+  Habitat:=(0.18+0.82*Mix[esForest])*(1-0.9*Mix[esCity])*
+    (1-Mix[esSea])*(1-0.7*Mix[esHighway]);
+  Crickets:=Habitat*(Insects[I]+T*(Insects[I+1]-Insects[I]));
+end;
 
 procedure TSoundscapeField.Deposit(X,Z:Single;Kind:TEnvironmentSound;Amount:Integer;Y:Single);
 var CX,CZ,I:Integer;

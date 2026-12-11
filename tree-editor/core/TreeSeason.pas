@@ -6,7 +6,7 @@ type
   { Environment input, independent of the packed identity and geometry cache.
     0 = spring, .25 = summer, .5 = autumn, .75 = winter; periodic. }
   TTreeSeasonState = record
-    LeafAmount,Spring,Autumn: Single;
+    LeafAmount,Spring,Autumn,Snow: Single;
     LeafColor: TTreeVec3;
   end;
 const TREE_SUMMER = 0.25;
@@ -14,6 +14,7 @@ function WrapTreeSeason(Phase: Single): Single;
 function AdvanceTreeSeason(Current,Target,MaxStep: Single): Single;
 function TreeEvergreen(Species: TTreeSpecies): Boolean;
 function EvaluateTreeSeason(Species: TTreeSpecies; const SummerColor: TTreeVec3; Phase: Single): TTreeSeasonState;
+function WinterSnowCover(Phase: Single): Single;
 function TreeFruitAmount(Species:TTreeSpecies;Phase:Single):Single;
 implementation
 uses Math,SysUtils;
@@ -34,6 +35,10 @@ begin Result:=Species in [tsPine,tsMountainPine,tsSpruce,tsJuniper,
   tsBamboo,tsPalm,tsFanPalm,tsCactus,tsPricklyPear,tsEucalyptus,tsAcacia]; end;
 function Smooth(A,B,X: Single): Single;
 begin Result:=Clamp((X-A)/(B-A),0,1); Result:=Result*Result*(3-2*Result); end;
+function WinterSnowCover(Phase: Single): Single;
+begin
+  Result:=1.0-Smooth(0.05,0.23,Abs(WrapTreeSeason(Phase)-0.75));
+end;
 function TreeFruitAmount(Species:TTreeSpecies;Phase:Single):Single;
 begin
   if IsConifer(Species) then Exit(1);
@@ -55,6 +60,7 @@ begin
   else P:=WrapTreeSeason(Phase);
   if P>0.80 then P:=P-1;
   Rise:=Smooth(-0.065,0.12,P); FallAmount:=Smooth(0.49,0.665,P);
+  Result.Snow:=WinterSnowCover(Phase);
   Result.Spring:=(1-Smooth(0.015,0.19,P))*Rise;
   Result.Autumn:=Smooth(0.345,0.51,P);
   Result.LeafAmount:=Rise*(1-FallAmount);

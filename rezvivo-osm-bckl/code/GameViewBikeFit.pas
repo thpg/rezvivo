@@ -192,6 +192,7 @@ type
     FFitSex,FFitArmCm,FFitHead:Single;
     FFitDimensions:array[0..4]of Single;
     FFitShoulderSlope:Single;
+    FFaceDimensions:array[0..4] of Single;
     FDimensionDown,FDimensionUp:array[0..4]of TCastleButton;
     FDimensionLabels:array[0..4]of TCastleLabel;
     FBodyRows:TCastleScrollView;
@@ -3522,6 +3523,8 @@ begin
   Result.ArmLengthCm:=FFitArmCm;Result.HeadShape:=FFitHead;
   Result.PelvisWidth:=FFitDimensions[0];Result.ShoulderWidth:=FFitDimensions[1];
   Result.ShoulderSlope:=FFitShoulderSlope;
+  Result.CheekBreadth:=FFaceDimensions[0];Result.JawBreadth:=FFaceDimensions[1];Result.NoseProjection:=FFaceDimensions[2];
+  Result.LipFullness:=FFaceDimensions[3];Result.EyeTilt:=FFaceDimensions[4];
   Result.WaistSize:=FFitDimensions[2];Result.ThighSize:=FFitDimensions[3];Result.CalfSize:=FFitDimensions[4];
   Result:=NormalizeRiderBody(Result);
 end;
@@ -3535,6 +3538,8 @@ begin
   FFitArmCm:=P.ArmLengthCm;FFitHead:=P.HeadShape;
   FFitDimensions[0]:=P.PelvisWidth;FFitDimensions[1]:=P.ShoulderWidth;
   FFitShoulderSlope:=P.ShoulderSlope;
+  FFaceDimensions[0]:=P.CheekBreadth;FFaceDimensions[1]:=P.JawBreadth;FFaceDimensions[2]:=P.NoseProjection;
+  FFaceDimensions[3]:=P.LipFullness;FFaceDimensions[4]:=P.EyeTilt;
   FFitDimensions[2]:=P.WaistSize;FFitDimensions[3]:=P.ThighSize;FFitDimensions[4]:=P.CalfSize;
 end;
 

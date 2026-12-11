@@ -33,6 +33,16 @@ type TSpectatorPhysique=record
   CatalogIndex:Integer;
   Weight,Composition,Waist:Single;
 end;
+type TBuild=record Inseam,Reach,Pelvis,Thigh,Calf:Single end;
+const Builds:array[0..7] of TBuild=(
+  (Inseam:0.446;Reach:0.326;Pelvis:0.036;Thigh:0.041;Calf:0.022),
+  (Inseam:0.473;Reach:0.319;Pelvis:-0.023;Thigh:-0.032;Calf:0.008),
+  (Inseam:0.457;Reach:0.314;Pelvis:0.058;Thigh:0.035;Calf:-0.019),
+  (Inseam:0.469;Reach:0.335;Pelvis:0.012;Thigh:0.013;Calf:0.040),
+  (Inseam:0.451;Reach:0.317;Pelvis:-0.034;Thigh:-0.024;Calf:-0.033),
+  (Inseam:0.481;Reach:0.330;Pelvis:-0.011;Thigh:0.019;Calf:0.007),
+  (Inseam:0.463;Reach:0.322;Pelvis:0.031;Thigh:-0.015;Calf:-0.024),
+  (Inseam:0.453;Reach:0.334;Pelvis:0.009;Thigh:0.045;Calf:0.035));
 type TShoulderShape=record Width,Slope:Single end;
 const
   { Authored individual proportions, independent of sex, weight and outfit.
@@ -115,6 +125,13 @@ const
     (CatalogIndex:28;Weight:56;Composition:0.74;Waist:-0.060), { Leila }
     (CatalogIndex:31;Weight:62;Composition:0.80;Waist:-0.035)  { Isabel }
   );
+  { The independent head morph moves the facial surface, lids and teeth
+    together. Keep each person's proportions across changes of activity. }
+  HeadShapes:array[0..AmbientCatalogCount-1]of Single=(
+    0.81,0.24,0.04,0.58,0.96,0.36,0.17,0.73,
+    0.67,0.09,0.28,0.88,0.76,0.46,0.12,0.57,
+    0.94,0.34,0.05,0.80,0.65,0.41,0.20,0.98,
+    0.71,0.14,0.38,0.84,0.61,0.02,0.31,0.91);
   Cloth:array[0..7]of TVector3=(
     (X:0.19;Y:0.43;Z:0.48),(X:0.70;Y:0.29;Z:0.17),(X:0.46;Y:0.37;Z:0.55),
     (X:0.69;Y:0.65;Z:0.43),(X:0.24;Y:0.35;Z:0.25),(X:0.72;Y:0.72;Z:0.67),
@@ -131,9 +148,19 @@ begin
   E:=Catalog[Index];Result:=Default(TAmbientProfile);Result.CatalogIndex:=Index;
   Result.Name:=E.Name;Result.Kind:=TAmbientKind(Index mod 2);
   Result.Body:=DefaultRiderBody(E.Sex);Result.Body.HeightCm:=E.Height;
-  Result.Body.WeightKg:=E.Weight;Result.Body.Composition:=E.Composition;Result.Body.HeadShape:=E.Sex;
+  Result.Body.WeightKg:=E.Weight;Result.Body.Composition:=E.Composition;Result.Body.HeadShape:=HeadShapes[Index];
   Result.Body.ShoulderWidth:=Shoulders[Index].Width;
   Result.Body.ShoulderSlope:=Shoulders[Index].Slope;
+  Result.Body.CheekBreadth:=(((Index*7+2) mod 11)-5)/5;
+  Result.Body.JawBreadth:=(((Index*3+Index div 4) mod 9)-4)/4;
+  Result.Body.NoseProjection:=(((Index*5+1) mod 13)-6)/6;
+  Result.Body.LipFullness:=(((Index*11+3) mod 17)-8)/8;
+  Result.Body.EyeTilt:=(((Index*5+Index div 3) mod 11)-5)/5;
+  with Builds[(Index*3+Index div 4) mod Length(Builds)] do begin
+    Result.Body.InseamCm:=Result.Body.HeightCm*Inseam;
+    Result.Body.ArmLengthCm:=Result.Body.HeightCm*Reach;
+    Result.Body.PelvisWidth:=Pelvis;Result.Body.ThighSize:=Thigh;Result.Body.CalfSize:=Calf;
+  end;
   Result.Hair:=E.Hair;Result.Headwear:=rhwNone;Result.Beard:=rbNone;
   Result.Colors[csSkin]:=Skin[E.Skin];Result.Colors[csHair]:=Hair[E.HairColor];
   Result.Colors[csJersey]:=Cloth[E.Clothes];
@@ -181,6 +208,11 @@ begin
   Result:=AmbientProfile((Integer(Seed mod 8)xor(((Slot div 4)*2)mod 8))*4+Slot mod 4);
 end;
 function SpectatorProfileFor(const Base:TAmbientProfile;Seed:Cardinal):TAmbientProfile;
+const Tops:array[0..10,0..2] of Single=((0.54,0.25,0.18),(0.25,0.41,0.55),(0.64,0.57,0.43),
+  (0.18,0.36,0.30),(0.48,0.24,0.36),(0.75,0.73,0.66),(0.28,0.32,0.41),(0.46,0.53,0.46),
+  (0.73,0.48,0.25),(0.40,0.52,0.60),(0.25,0.24,0.26));
+  Bottoms:array[0..5,0..2] of Single=((0.15,0.20,0.27),(0.29,0.27,0.23),(0.22,0.27,0.24),
+  (0.25,0.28,0.33),(0.34,0.31,0.28),(0.19,0.17,0.21));
 var Choices:array[0..AmbientCatalogCount-1]of Integer;I,J,N:Integer;P:TAmbientProfile;Match:Boolean;
 begin
   N:=0;
@@ -192,6 +224,9 @@ begin
   Result:=Base;
   if N=0 then Exit;
   Result:=AmbientProfile(Choices[Seed mod Cardinal(N)]);
+  I:=Seed mod Length(Tops);J:=(Seed div 2+Seed mod 3) mod Length(Bottoms);
+  Result.Colors[csJersey]:=Vector3(Tops[I,0],Tops[I,1],Tops[I,2]);
+  Result.Colors[csShorts]:=Vector3(Bottoms[J,0],Bottoms[J,1],Bottoms[J,2]);
   if Result.Body.Sex<0.5 then Exit;
   for I:=0 to High(FemaleSpectatorPhysiques)do
     if FemaleSpectatorPhysiques[I].CatalogIndex=Result.CatalogIndex then begin

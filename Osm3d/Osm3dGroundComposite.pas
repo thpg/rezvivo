@@ -996,7 +996,9 @@ end;
 function GROUND_COMPOSITE_FS: string;
 begin
   Result :=
-    SCENE_LIGHTING_GLSL +
+    SCENE_LIGHTING_GLSL + SNOW_SURFACE_GLSL +
+    'uniform vec4 rz_daylight;' + #10 +
+    'float gc_snowRelight=0.0,gc_snowSpark=0.0;' + #10 +
     'vec3 gc_scene_direct=vec3(0),gc_scene_indirect=vec3(0); bool gc_scene_valid=false;' + #10 +
     'bool gc_grass_display_active=false; vec3 gc_grass_display;' + #10 +
     StringReplace(RIDER_SHADOW_GLSL,'PLUG_fragment_modify','gc_grass_applyShadow',[rfReplaceAll]) +
@@ -1133,7 +1135,15 @@ begin
     '    vec3 lit=albedoLin*(vec3(0.55,0.64,0.50)' + #10 +
     '        +vec3(1.0,0.96,0.9)*(2.55*0.68))*0.55;' + #10 +
     '    vec2 phase=mod(mod(gc_ground_origin.xz,256.0)+gc_ground_origin_low.xz,256.0);' + #10 +
-    '    return gc_LINEARtoSRGB(lit/(lit+vec3(1.0)))*gcGrassSurface(localXZ+phase,footprint);' + #10 +
+    '    vec3 displayColor=gc_LINEARtoSRGB(lit/(lit+vec3(1.0)));' + #10 +
+    '    if(rz_scene.w>0.){' + #10 +
+    '        // Summer moisture patches colour the blades and soil, never the snow on top.' + #10 +
+    '        float grain=1.;' + #10 +
+    '        if(footprint<.45)grain+=.035*(gcGrassNoise((localXZ+phase)*4.,1023u)-.5)*(1.-smoothstep(.10,.45,footprint));' + #10 +
+    '        if(rz_scene.w>=1.)return displayColor*grain;' + #10 +
+    '        return displayColor*mix(gcGrassSurface(localXZ+phase,footprint),vec3(grain),rz_scene.w);' + #10 +
+    '    }' + #10 +
+    '    return displayColor*gcGrassSurface(localXZ+phase,footprint);' + #10 +
     '}' + #10 +
     '' + #10 +
     '/* streets-gl/shading.frag:99 — Fresnel-Schlick. */' + #10 +
@@ -1235,8 +1245,8 @@ begin
     '{' + #10 +
     '    float gp_pixel=max(length(dFdx(vRoadCoord.xy)),length(dFdy(vRoadCoord.xy)));' + #10 +
     '    gp_pixel*=rz_ground_capture>.5 ? .5 : 1.0;' + #10 +
-    '    if((gp_available>.5 || rz_ground_capture>.5) && vRoadStyle.z<1024.){' + #10 +
-    '        gp_mask=gpPuddleMask(vRoadCoord,vRoadStyle,gp_pixel)*(smoothstep(.985,.998,normalize(vGroundNormalOS).y));' + #10 +
+    '    if(rz_scene.w<1. && (gp_available>.5 || rz_ground_capture>.5) && vRoadStyle.z<1024.){' + #10 +
+    '        gp_mask=(1.-rz_scene.w)*gpPuddleMask(vRoadCoord,vRoadStyle,gp_pixel)*(smoothstep(.985,.998,normalize(vGroundNormalOS).y));' + #10 +
     '        if(gp_mask>.001){gp_normal=gpWaterFilmNormal(vRoadCoord.xy,gp_pixel,normalize(vGroundNormalOS));gp_request=vec4(gp_normal*.5+.5,1);}' + #10 +
     '    }' + #10 +
     '    if(rz_ground_capture>.5){fragment_color=gp_request;return;}' + #10 +
@@ -1607,20 +1617,38 @@ begin
     '    vec3 albedoLin  = gc_SRGBtoLINEAR(diffSample.rgb);' + #10 +
     '    float landBlend=0.;vec3 landAlbedo=vec3(0),landNormal=vec3(.5,.5,1);vec4 landMask=vec4(1);' + #10 +
     '    bool landGrass=false;' + #10 +
+    '    float vergePixel=max(length(rndLocalDx),length(rndLocalDy));' + #10 +
+    '    int land=-1;vec3 deposit=vec3(0.);float depositAmount=0.;' + #10 +
     '    if(proceduralRoad && vRoadStyle.z>=1024.){' + #10 +
-    '      float pixel=max(length(rndLocalDx),length(rndLocalDy));' + #10 +
     '      vec2 phase=mod(mod(gc_ground_origin.xz,256.)+gc_ground_origin_low.xz,256.);' + #10 +
-    '      landBlend=1.-rp_unpavedCoverage(vRoadCoord,vRoadStyle,vGroundLocalPos.xz+phase,pixel);' + #10 +
-    '      if(landBlend>0.){' + #10 +
-    '        int land=int(clamp(floor((vRoadCoord.y<0. ? vRoadStyle.x : vRoadStyle.y)+.5),0.,22.));' + #10 +
+    '      landBlend=1.-rp_unpavedCoverage(vRoadCoord,vRoadStyle,vGroundLocalPos.xz+phase,vergePixel);' + #10 +
+    '      land=int(clamp(floor((vRoadCoord.y<0. ? vRoadStyle.x : vRoadStyle.y)+.5),0.,22.));' + #10 +
+    '    }else if(proceduralRoad || matId==11){' + #10 +
+    '      float edge=100.;' + #10 +
+    '      if(matId==13 || matId==11){' + #10 +
+    '        vec2 ids=floor((vRoadStyle.zw-floor(vRoadStyle.zw+.5))*64.+.5)-1.;' + #10 +
+    '        vec2 d=mix(vec2(100.),vRoadStyle.xy,step(vec2(0.),ids));' + #10 +
+    '        bool first=d.x<d.y;edge=min(d.x,d.y);land=int(first ? ids.x : ids.y);' + #10 +
+    '      }else if(vRoadCoord.w>.5){' + #10 +
+    '        edge=vRoadCoord.z*.5-abs(vRoadCoord.y);' + #10 +
+    '        float lanes=vRoadCoord.y<0. ? vRoadStyle.x : vRoadStyle.y;' + #10 +
+    '        land=int(floor((lanes-floor(lanes+.5))*64.+.5))-1;' + #10 +
+    '      }' + #10 +
+    '      if(land>=0 && land<=22 && edge<.65){' + #10 +
+    '        vec2 cover=gcPavementVerge(rockPosition.xz,max(0.,edge),vergePixel,matId==11,deposit);' + #10 +
+    '        landBlend=cover.x;depositAmount=cover.y*(1.-landBlend);' + #10 +
+    '        albedoLin=mix(albedoLin,gc_SRGBtoLINEAR(deposit),depositAmount);' + #10 +
+    '        roadColor.a=mix(roadColor.a,.94,depositAmount);' + #10 +
+    '      }' + #10 +
+    '    }' + #10 +
+    '    if(landBlend>0.){' + #10 +
     '        landGrass=land==0 || land==1 || land==2 || land==8 || land==9;' + #10 +
     '        gcRoadLand(land,vGroundLocalPos.xz,rndLocalDx,rndLocalDy,landAlbedo,landNormal,landMask);' + #10 +
     '        landAlbedo=gc_SRGBtoLINEAR(landAlbedo);' + #10 +
     '        landAlbedo=mix(landAlbedo,gc_SRGBtoLINEAR(u_ground_fallback_rgb[land]),clamp(u_ground_tint_amount,0.,1.));' + #10 +
     '        if(land!=20 && land!=19 && (land<15 || land>18)){' + #10 +
     '          float halo=sampleRoadHaloFactor(vGroundObjPos);if(halo>.001)landAlbedo=mix(landAlbedo,sampleSandySoilAlbedoLinear(vGroundObjPos),halo);}' + #10 +
-    '        if(landGrass)gc_road_land_display=vec4(gcGrassDisplayColor(landAlbedo,vGroundLocalPos.xz,pixel),landBlend);' + #10 +
-    '      }' + #10 +
+    '        if(landGrass)gc_road_land_display.a=landBlend;' + #10 +
     '    }' + #10 +
     '#ifdef DIAG_NRMSAMPLE' + #10 +
     '    fragment_color = vec4(textureGrad(u_ground_normal_atlas, atlasUV, gradX, gradY).rgb, 1.0); return;' + #10 +
@@ -1669,7 +1697,44 @@ begin
     '    }' + #10 +
     '    float grassFootprint=max(length(rndLocalDx),length(rndLocalDy));' + #10 +
     '    if(landBlend>0. && !landGrass)albedoLin=mix(albedoLin,landAlbedo,landBlend);' + #10 +
+    '    float snow=0.;' + #10 +
+    '    vec3 snowAlbedo=vec3(0.);' + #10 +
+    '    if(rz_scene.w>0.){' + #10 +
+    '        // Broad drifts follow metres on the map, including across tile boundaries.' + #10 +
+    '        vec3 field=snowDriftField(rockPosition.xz);' + #10 +
+    '        float drift=.5+.5*field.x;' + #10 +
+    '        snowAlbedo=mix(vec3(.69,.76,.82),vec3(.86,.90,.94),drift);' + #10 +
+    '        snow=rz_scene.w*smoothstep(.23,.77,Ngeo.y);' + #10 +
+    '        if(isRoadOriented || proceduralRoad){' + #10 +
+    '            float shoulder=vRoadCoord.z>.05 && vRoadCoord.w>=0. ?' + #10 +
+    '                smoothstep(.66,.98,2.*abs(vRoadCoord.y)/max(.05,vRoadCoord.z)) : 0.;' + #10 +
+    '            snow*=max(landBlend,mix(.035,.92,shoulder));' + #10 +
+    '        }' + #10 +
+    '        if(matId==20)snowAlbedo=vec3(.36,.56,.66);' + #10 +
+    '        else if(snow>.04 && grassFootprint<.45){' + #10 +
+    '            float depth=smoothstep(.54,.92,snow*(.76+.24*drift));' + #10 +
+    '            vec3 shape=snowRelief(rockPosition.xz,grassFootprint,depth,true,field);' + #10 +
+    '            vec3 n=snowNormal(Ngeo,shape.xy);' + #10 +
+    '            snowAlbedo*=vec3(1.)-shape.z*vec3(1.,.88,.72);' + #10 +
+    '            vec3 light=normalize(gc_SunDirToward);' + #10 +
+    '            // The key light becomes the moon at night. The palette disambiguates it.' + #10 +
+    '            float daylight=(1.-smoothstep(.01,.14,rz_daylight.y))*smoothstep(.055,.19,light.y);' + #10 +
+    '            gc_snowRelight=snow*daylight*(max(dot(n,light),0.)-max(dot(Ngeo,light),0.));' + #10 +
+    '            gc_snowSpark=snow*snowGlint(rockPosition.xz,grassFootprint,n,light,normalize(gLodToCamera),daylight);' + #10 +
+    '        }' + #10 +
+    '        albedoLin=mix(albedoLin,snowAlbedo,snow);' + #10 +
+    '        if(gc_road_land_display.a>0.)gc_road_land_display.rgb=gcGrassDisplayColor(' + #10 +
+    '            mix(landAlbedo,snowAlbedo,rz_scene.w),vGroundLocalPos.xz,grassFootprint);' + #10 +
+    '    }' + #10 +
+    '    if(gc_road_land_display.a>0. && rz_scene.w==0.)gc_road_land_display.rgb=gcGrassDisplayColor(landAlbedo,vGroundLocalPos.xz,grassFootprint);' + #10 +
+    '#ifdef GC_GRASS_NATIVE_LIGHTING' + #10 +
+    '    // Native lighting applies the surface response in its shadowed sun pass.' + #10 +
+    '    if(snow>.04)gc_road_land_display.a=0.;' + #10 +
+    '#endif' + #10 +
     '    if (flatGrass) {' + #10 +
+    '#ifdef GC_GRASS_NATIVE_LIGHTING' + #10 +
+    '        if(snow>.04){fragment_color=vec4(albedoLin,1.);return;}' + #10 +
+    '#endif' + #10 +
     '        fragment_color=vec4(gcGrassDisplayColor(albedoLin,vGroundLocalPos.xz,grassFootprint),1.0);' + #10 +
     '        gc_grass_display=fragment_color.rgb;' + #10 +
     '        // Shadow collection and display-space output still use the usual hooks.' + #10 +
@@ -1733,7 +1798,7 @@ begin
     '    if(landBlend>0. && !landGrass){' + #10 +
     '      vec3 landN=landNormal*2.-1.;landN.xy*=u_ground_normal_strength;' + #10 +
     '      vec3 landT=normalize(vec3(Ngeo.y,-Ngeo.x,0.));' + #10 +
-    '      landN=useNormalMap ? normalize(mat3(landT,cross(landT,Ngeo),Ngeo)*landN) : Ngeo;' + #10 +
+    '      landN=useNormalMap ? normalize(mat3(landT,cross(Ngeo,landT),Ngeo)*landN) : Ngeo;' + #10 +
     '      worldN=normalize(mix(worldN,landN,landBlend));maskSample=mix(maskSample,landMask,landBlend);' + #10 +
     '    }' + #10 +
     '    if (rockWeight>0.001) {' + #10 +
@@ -1741,11 +1806,11 @@ begin
     '        gcRockMaterial(rockPosition,Ngeo,normalize(gLodToCamera),rockFootprint,' + #10 +
     '            length(gLodToCamera),dp1,dp2,rockAlbedo,rockNormal,rockSurface);' + #10 +
     '        float blendRock=isGrassBase ? 1.0 : rockWeight;' + #10 +
-    '        albedoLin=mix(albedoLin,gc_SRGBtoLINEAR(rockAlbedo),blendRock);' + #10 +
+    '        albedoLin=mix(albedoLin,mix(gc_SRGBtoLINEAR(rockAlbedo),snowAlbedo,snow),blendRock);' + #10 +
     '        worldN=normalize(mix(worldN,rockNormal,blendRock));' + #10 +
     '        maskSample=mix(maskSample,vec4(rockSurface.x,0.0,rockSurface.y,1.0),blendRock);' + #10 +
     '    }' + #10 +
-    '    float perceptualRoughness = clamp(maskSample.r, 0.04, 1.0);' + #10 +
+    '    float perceptualRoughness = mix(clamp(maskSample.r, 0.04, 1.0),.94,snow);' + #10 +
     '#ifdef DIAG_ROUGH' + #10 +
     '    fragment_color = vec4(vec3(perceptualRoughness), 1.0); return;' + #10 +
     '#endif' + #10 +
@@ -1803,6 +1868,9 @@ begin
     '    if(rz_scene.x>.5 && !gc_grass_display_active && matId!=20){' + #10 +
     '      gc_scene_direct=directLight*(rzSceneSun()/(SUN_COLOR*SUN_INTENSITY));' + #10 +
     '      gc_scene_indirect=diffuseColor*rzSceneSky(worldN)*ao;gc_scene_valid=true;' + #10 +
+    '#ifdef GC_GRASS_NATIVE_LIGHTING' + #10 +
+    '      if(snow>.04)gc_scene_valid=false;' + #10 +
+    '#endif' + #10 +
     '    }' + #10 +
     '' + #10 +
     '    /* Reinhard tone map. */' + #10 +
@@ -1810,7 +1878,11 @@ begin
     '' + #10 +
     '    /* Linear → sRGB. */' + #10 +
     '    fragment_color.rgb = gc_LINEARtoSRGB(colorTM);' + #10 +
-    '    if (isGrassBase) {' + #10 +
+    '    if (isGrassBase' + #10 +
+    '#ifdef GC_GRASS_NATIVE_LIGHTING' + #10 +
+    '        && snow<=.04' + #10 +
+    '#endif' + #10 +
+    '    ) {' + #10 +
     '        vec3 grassRGB=gcGrassDisplayColor(grassAlbedoLin,vGroundLocalPos.xz,grassFootprint);' + #10 +
     '        fragment_color.rgb=mix(grassRGB,fragment_color.rgb,rockWeight);' + #10 +
     '    }' + #10 +
@@ -1829,13 +1901,30 @@ begin
     '        color.rgb=gc_grass_display; gc_grass_applyShadow(color);' + #10 +
     '    }' + #10 +
     '    // All coverage collectors have run now; keep indirect light in shadow.' + #10 +
-    '    if(gc_scene_valid)color.rgb=rzSceneDisplay(gc_scene_direct*(1.-gc_shadowCoverage())+gc_scene_indirect);' + #10 +
+    '    float sunVisibility=1.;' + #10 +
+    '    if(gc_scene_valid || gc_snowRelight!=0. || gc_snowSpark>0.)sunVisibility-=gc_shadowCoverage();' + #10 +
+    '    if(gc_scene_valid)color.rgb=rzSceneDisplay(gc_scene_direct*sunVisibility+gc_scene_indirect);' + #10 +
     '    if(gc_road_land_display.a>0.){' + #10 +
     '      vec4 land=vec4(gc_road_land_display.rgb,1.);gc_grass_applyShadow(land);' + #10 +
     '      color.rgb=mix(color.rgb,land.rgb,gc_road_land_display.a);' + #10 +
     '    }' + #10 +
+    '#ifndef GC_GRASS_NATIVE_LIGHTING' + #10 +
+    '    if(gc_snowRelight!=0. || gc_snowSpark>0.){' + #10 +
+    '        float sun=sunVisibility*clamp(rz_light.x*.25,0.,1.);' + #10 +
+    '        color.rgb*=1.+gc_snowRelight*sun*.86;' + #10 +
+    '        color.rgb=mix(color.rgb,vec3(1.,.985,.95),min(.86,gc_snowSpark*2.4)*sun);' + #10 +
+    '    }' + #10 +
+    '#endif' + #10 +
     '    if(gp_mask>.001)color.rgb=mix(color.rgb,gpWaterFilm(color.rgb,gp_normal,normalize(gLodToCamera),normalize(gc_SunDirToward)),gp_mask);' + #10 +
     '}' + #10;
+  Result:=Result+#10+
+    '#ifdef GC_GRASS_NATIVE_LIGHTING' + #10 +
+    'vec3 direction_world_to_eye_space(vec3 d);' + #10 +
+    'void PLUG_light_scale(inout float scale,const in vec3 normal_eye,const in vec3 light_dir){' + #10 +
+    '    float sun=smoothstep(.985,.998,dot(normalize(light_dir),normalize(direction_world_to_eye_space(gc_SunDirToward))));' + #10 +
+    '    scale*=1.+sun*(gc_snowRelight+gc_snowSpark*3.);' + #10 +
+    '}' + #10 +
+    '#endif' + #10;
   if GetEnvironmentVariable('REZVIVO_LEGACY_ZERO_WEIGHTS')='1' then
     Result := '#define GC_SKIP_ZERO 0'+#10+Result
   else Result := '#define GC_SKIP_ZERO 1'+#10+Result;

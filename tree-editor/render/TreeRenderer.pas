@@ -93,7 +93,7 @@ type
     end;
     FBakeOutput: Integer;
     FBakePart: Integer; { 0 complete, 1 wood, 2 foliage, 3 fruit }
-    USeasonLeaf,ULeafRatio,ULODSeasonParts: GLint;
+    UWinterSnow,USeasonLeaf,ULeafRatio,ULODSeasonParts: GLint;
     UFruitAmount,UFruitMembers,ULODFruitLayer:GLint;
     FBakeMode,FUseBakedLOD: Boolean;
     UBakeMode,UUseBakedLOD,ULODTexture,ULODFrames,ULODNormal,ULODRelight: GLint;
@@ -269,6 +269,7 @@ begin
       ULODNormal:=FShared.ULODNormal;
       ULODRelight:=FShared.ULODRelight;
       ULODFrames:=FShared.ULODFrames;
+      UWinterSnow:=FShared.UWinterSnow;
       USeasonLeaf:=FShared.USeasonLeaf;
       ULeafRatio:=FShared.ULeafRatio;
       ULODSeasonParts:=FShared.ULODSeasonParts;
@@ -315,6 +316,7 @@ begin
     ULODTexture:=glGetUniformLocation(FProgram,'uLODTexture');
     ULODNormal:=glGetUniformLocation(FProgram,'uLODNormal');ULODRelight:=glGetUniformLocation(FProgram,'uLODRelight');
     ULODFrames:=glGetUniformLocation(FProgram,'uLODFrames[0]');
+    UWinterSnow:=glGetUniformLocation(FProgram,'uWinterSnow');
     USeasonLeaf:=glGetUniformLocation(FProgram,'uSeasonLeaf'); ULeafRatio:=glGetUniformLocation(FProgram,'uLeafRatio');
     ULODSeasonParts:=glGetUniformLocation(FProgram,'uLODSeasonParts');
     USunDirection:=glGetUniformLocation(FProgram,'uSunDirection');
@@ -1181,6 +1183,7 @@ begin
       if DirectBranches then NeedleDetail:=0;
     end;
     Resources.Uniform1f(UNeedleDetail,NeedleDetail);
+    Resources.Uniform1f(UWinterSnow,SeasonState.Snow);
     Resources.Uniform1f(USeasonLeaf,SeasonState.LeafAmount);
     Resources.Uniform3f(ULeafRatio,SeasonState.LeafColor.X/Max(0.0001,P.LeafColor.X),
       SeasonState.LeafColor.Y/Max(0.0001,P.LeafColor.Y),SeasonState.LeafColor.Z/Max(0.0001,P.LeafColor.Z));

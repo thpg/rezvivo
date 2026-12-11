@@ -1,7 +1,7 @@
 {
-  "version": "0.6.0-alpha.1",
-  "build": 29,
+  "version": "0.7.0-alpha.1",
+  "build": 30,
   "platform": "android",
   "channel": "alpha",
-  "notes": "Rides with crowds and traffic render more smoothly. Spectators cheer with more varied gestures, and some dance beside the road. Graphics controls have illustrated buttons and fewer quality levels. When the main map services are unavailable, the game tries a backup tile service. Android remains experimental."
+  "notes": "Choose the time of day, ride on wintry roads and see different asphalt repairs and gravel shoulders. Riders anticipate traffic, a ride timer tracks elapsed time, and CSV and FIT recordings can keep readings from two power meters. Android remains experimental."
 }

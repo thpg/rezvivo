@@ -17,6 +17,7 @@ type
       Zero preserves old profiles. Breadths affect skeletal spacing; girths
       change soft-tissue envelopes without changing height or limb length. }
     PelvisWidth, ShoulderWidth, WaistSize, ThighSize, CalfSize: Single;
+    CheekBreadth,JawBreadth,NoseProjection,LipFullness,EyeTilt:Single;
     { Downward shoulder-girdle rotation from the authored neutral, degrees.
       Independent of breadth and muscle mass. Zero preserves saved riders. }
     ShoulderSlope: Single;
@@ -58,6 +59,11 @@ begin
   Result.InseamCm := 0;
   Result.ArmLengthCm := 0;
   Result.HeadShape := Result.Sex;
+  Result.NoseProjection:=0;
+  Result.EyeTilt:=0;
+  Result.LipFullness:=0;
+  Result.JawBreadth:=0;
+  Result.CheekBreadth:=0;
   Result.PelvisWidth:=0;Result.ShoulderWidth:=0;
   Result.ShoulderSlope:=0;
   Result.WaistSize:=0;Result.ThighSize:=0;Result.CalfSize:=0;
@@ -71,6 +77,11 @@ begin
   Result.WeightKg := SafeValue(Value.WeightKg, 35, 180, 75);
   Result.Composition := SafeValue(Value.Composition, 0, 1, 0.5);
   Result.HeadShape := SafeValue(Value.HeadShape, 0, 1, Result.Sex);
+  Result.NoseProjection:=SafeValue(Value.NoseProjection,-1,1,0);
+  Result.EyeTilt:=SafeValue(Value.EyeTilt,-1,1,0);
+  Result.LipFullness:=SafeValue(Value.LipFullness,-1,1,0);
+  Result.JawBreadth:=SafeValue(Value.JawBreadth,-1,1,0);
+  Result.CheekBreadth:=SafeValue(Value.CheekBreadth,-1,1,0);
   Result.PelvisWidth:=SafeValue(Value.PelvisWidth,-0.18,0.18,0);
   Result.ShoulderWidth:=SafeValue(Value.ShoulderWidth,-0.14,0.14,0);
   Result.ShoulderSlope:=SafeValue(Value.ShoulderSlope,-4,16,0);
@@ -94,6 +105,11 @@ begin
     (Abs(A.Composition-B.Composition)<0.00001) and
     (Abs(A.InseamCm-B.InseamCm)<0.001) and (Abs(A.ArmLengthCm-B.ArmLengthCm)<0.001) and
     (Abs(A.HeadShape-B.HeadShape)<0.00001) and
+    (Abs(A.NoseProjection-B.NoseProjection)<0.00001) and
+    (Abs(A.EyeTilt-B.EyeTilt)<0.00001) and
+    (Abs(A.LipFullness-B.LipFullness)<0.00001) and
+    (Abs(A.JawBreadth-B.JawBreadth)<0.00001) and
+    (Abs(A.CheekBreadth-B.CheekBreadth)<0.00001) and
     (Abs(A.PelvisWidth-B.PelvisWidth)<0.00001) and
     (Abs(A.ShoulderWidth-B.ShoulderWidth)<0.00001) and
     (Abs(A.ShoulderSlope-B.ShoulderSlope)<0.00001) and
@@ -115,6 +131,11 @@ begin
     Result.InseamCm := O.Get('inseamCm', Double(Result.InseamCm));
     Result.ArmLengthCm := O.Get('armLengthCm', Double(Result.ArmLengthCm));
     Result.HeadShape := O.Get('headShape', Double(Result.HeadShape));
+    Result.NoseProjection:=O.Get('noseProjection',Double(Result.NoseProjection));
+    Result.EyeTilt:=O.Get('eyeTilt',Double(Result.EyeTilt));
+    Result.LipFullness:=O.Get('lipFullness',Double(Result.LipFullness));
+    Result.JawBreadth:=O.Get('jawBreadth',Double(Result.JawBreadth));
+    Result.CheekBreadth:=O.Get('cheekBreadth',Double(Result.CheekBreadth));
     Result.PelvisWidth:=O.Get('pelvisWidth',Double(Result.PelvisWidth));
     Result.ShoulderWidth:=O.Get('shoulderWidth',Double(Result.ShoulderWidth));
     Result.ShoulderSlope:=O.Get('shoulderSlope',Double(Result.ShoulderSlope));
@@ -138,6 +159,11 @@ begin
   Result.Add('inseamCm', Double(P.InseamCm));
   Result.Add('armLengthCm', Double(P.ArmLengthCm));
   Result.Add('headShape', Double(P.HeadShape));
+  Result.Add('noseProjection',Double(P.NoseProjection));
+  Result.Add('eyeTilt',Double(P.EyeTilt));
+  Result.Add('lipFullness',Double(P.LipFullness));
+  Result.Add('jawBreadth',Double(P.JawBreadth));
+  Result.Add('cheekBreadth',Double(P.CheekBreadth));
   Result.Add('pelvisWidth',Double(P.PelvisWidth));
   Result.Add('shoulderWidth',Double(P.ShoulderWidth));
   Result.Add('shoulderSlope',Double(P.ShoulderSlope));

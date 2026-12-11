@@ -1,0 +1,181 @@
+unit SceneDaylight;
+{$mode objfpc}{$H+}
+interface
+uses CastleVectors, X3DNodes, X3DFields;
+const
+  RideHours:array[0..7] of Single=(12,16.5,18,19.5,23,4.75,6,8);
+type
+  TRideBeam=record
+    Origin,Direction:TVector3;
+    Power:Single;
+  end;
+  TRideBeams=array[0..3] of TRideBeam; { player, then three traffic sources }
+  TBotHeadlights=array[0..7] of TRideBeam;
+function VehicleHeadlightPower:Single;
+function BicycleHeadlight(const Position,Direction,Up:TVector3):TRideBeam;
+function DaylightHour:Single;
+function DaylightTransitionActive:Boolean;
+{ Warm sunlight, blue hour / night, lamp output, departure from midday. }
+function DaylightPalette:TVector4;
+function SolarDirection(const NoonToward:TVector3):TVector3;
+function KeyLightDirection(const NoonToward:TVector3):TVector3;
+procedure SetDaylightHour(Hour:Single; Transitioning:Boolean=False);
+procedure BindDaylight(Effect:TEffectNode);
+procedure BindSolarDirection(Owner:TX3DNode;Field:TSFVec3f);
+procedure BindOutdoorLight(Light:TDirectionalLightNode;Key:Boolean);
+procedure BindLampEmission(Shape:TShapeNode;const Tint:TVector3);
+implementation
+uses Classes,Math,CastleEffectSharing,CastleRenderOptions;
+type
+  TBinding=class
+    Owner:TX3DNode;
+    Palette:TSFVec4f;
+    Direction:TSFVec3f;
+    Light:TDirectionalLightNode;
+    OriginalDirection,OriginalColor,EmissionTint:TVector3;
+    OriginalIntensity:Single;
+    Emission:TSFColor;
+    IsKey:Boolean;
+    procedure Update;
+    procedure Gone(const Node:TX3DNode);
+  end;
+var Bindings:TList;Guard:TRTLCriticalSection;
+    Interpolating:Boolean=False;
+    HourNow:Single=12;CarLightNow:Single=0; PaletteNow:TVector4;
+
+function Ramp(A,B,X:Single):Single;
+begin Result:=EnsureRange((X-A)/(B-A),0,1);Result:=Result*Result*(3-2*Result) end;
+function DaylightTransitionActive:Boolean;begin Result:=Interpolating end;
+function DaylightHour:Single;begin Result:=HourNow end;
+function DaylightPalette:TVector4;begin Result:=PaletteNow end;
+
+function VehicleHeadlightPower:Single;
+begin Result:=CarLightNow end;
+
+function BicycleHeadlight(const Position,Direction,Up:TVector3):TRideBeam;
+begin
+  Result.Origin:=Position+Direction*0.49+Up*0.95;
+  Result.Direction:=Direction;Result.Power:=0.79*PaletteNow.Z;
+end;
+
+function SolarDirection(const NoonToward:TVector3):TVector3;
+var Base,East:TVector3;Angle,S,C:Single;
+begin
+  Base:=NoonToward;
+  if Base.LengthSqr<0.01 then Base:=Vector3(0.40,0.72,-0.55);
+  Base:=Base.Normalize;East:=Vector3(-Base.Z,0,Base.X);
+  if East.LengthSqr<0.001 then East:=Vector3(1,0,0) else East:=East.Normalize;
+  Angle:=(HourNow-12)*Pi/12;SinCos(Angle,S,C);
+  Result:=(Base*C+East*S).Normalize;
+end;
+
+function KeyLightDirection(const NoonToward:TVector3):TVector3;
+var Sun,Moon:TVector3;Weight:Single;
+begin
+  Sun:=SolarDirection(NoonToward);
+  Moon:=Vector3(-Sun.X*0.78+0.28,0.38+0.35*Abs(Sun.Y),-Sun.Z*0.78+0.16).Normalize;
+  Weight:=Ramp(0.0,0.22,-Sun.Y);
+  Result:=(Vector3(Sun.X,Max(0.055,Sun.Y),Sun.Z)*(1-Weight)+Moon*Weight).Normalize;
+end;
+
+procedure TBinding.Update;
+var KeyTint:TVector3;D:Single;
+begin
+  if Palette<>nil then Palette.Send(PaletteNow);
+  if Direction<>nil then Direction.Send(KeyLightDirection(OriginalDirection));
+  if Emission<>nil then Emission.Send(OriginalColor*(1-PaletteNow.Z)+EmissionTint*PaletteNow.Z);
+  if Light=nil then Exit;
+  D:=PaletteNow.Y;
+  if IsKey then begin
+    Light.Direction:=-KeyLightDirection(-OriginalDirection);
+    KeyTint:=OriginalColor*(1-PaletteNow.X)+Vector3(1,0.52,0.24)*PaletteNow.X;
+    Light.Color:=KeyTint*(1-D)+Vector3(0.47,0.62,0.95)*D;
+    Light.Intensity:=OriginalIntensity*(1-0.88*D);
+  end else begin
+    Light.Color:=OriginalColor*(1-D)+Vector3(0.43,0.55,0.83)*D;
+    Light.Intensity:=OriginalIntensity*(1-0.80*D);
+  end;
+end;
+
+procedure TBinding.Gone(const Node:TX3DNode);
+begin
+  EnterCriticalSection(Guard);
+  try Bindings.Remove(Self) finally LeaveCriticalSection(Guard) end;
+  Free;
+end;
+procedure RegisterBinding(B:TBinding;Owner:TX3DNode);
+begin
+  B.Owner:=Owner;Owner.AddDestructionNotification(@B.Gone);
+  Bindings.Add(B); B.Update;
+end;
+procedure BindDaylight(Effect:TEffectNode);
+var B:TBinding;
+begin
+  EnterCriticalSection(Guard);
+  try
+    B:=TBinding.Create;B.Palette:=TSFVec4f.Create(Effect,True,'rz_daylight',PaletteNow);
+    Effect.AddCustomField(B.Palette);RegisterBinding(B,Effect);
+  finally LeaveCriticalSection(Guard) end;
+end;
+procedure BindSolarDirection(Owner:TX3DNode;Field:TSFVec3f);
+var B:TBinding;
+begin
+  EnterCriticalSection(Guard);
+  try B:=TBinding.Create;B.Direction:=Field;B.OriginalDirection:=Field.Value;
+    RegisterBinding(B,Owner);
+  finally LeaveCriticalSection(Guard) end;
+end;
+procedure BindLampEmission(Shape:TShapeNode;const Tint:TVector3);
+var B:TBinding;Mat:TX3DNode;Effect:TEffectNode;Part:TEffectPartNode;
+begin
+  if (Shape=nil) or not (Shape.Appearance is TAppearanceNode) then Exit;
+  Mat:=TAppearanceNode(Shape.Appearance).Material;
+  if (Mat=nil) or not (Mat.Field('emissiveColor') is TSFColor) then Exit;
+  Effect:=TEffectNode.Create;Effect.Language:=slGLSL;
+  TAppearanceNode(Shape.Appearance).FdEffects.Add(Effect);
+  BindDaylight(Effect);
+  Part:=TEffectPartNode.Create;Part.ShaderType:=stFragment;
+  Part.Contents:='uniform vec4 rz_daylight; uniform bool castle_ScreenEmission;'+#10+
+    'void PLUG_fragment_end(inout vec4 c){if(castle_ScreenEmission)c.a=1.-rz_daylight.z;}';
+  Effect.SetParts([Part]);ShareEffectProgram(Effect);
+  EnterCriticalSection(Guard);
+  try B:=TBinding.Create;B.Emission:=TSFColor(Mat.Field('emissiveColor'));
+    B.OriginalColor:=B.Emission.Value;B.EmissionTint:=Tint;RegisterBinding(B,Mat);
+  finally LeaveCriticalSection(Guard) end;
+end;
+procedure BindOutdoorLight(Light:TDirectionalLightNode;Key:Boolean);
+var B:TBinding;
+begin
+  EnterCriticalSection(Guard);
+  try B:=TBinding.Create;B.Light:=Light;B.IsKey:=Key;B.OriginalDirection:=Light.Direction;
+    B.OriginalIntensity:=Light.Intensity;B.OriginalColor:=Light.Color;RegisterBinding(B,Light);
+  finally LeaveCriticalSection(Guard) end;
+end;
+procedure SetDaylightHour(Hour:Single; Transitioning:Boolean);
+var I:Integer;Distance,Warm,Night,Lamps:Single;
+begin
+  Hour:=Hour-Floor(Hour/24)*24;
+  EnterCriticalSection(Guard);
+  try
+    Interpolating:=Transitioning;
+    if Abs(HourNow-Hour)<0.0001 then Exit;
+    HourNow:=Hour;Distance:=Abs(Hour-12);
+    Warm:=Ramp(2.6,5.7,Distance)*(1-Ramp(5.95,7.65,Distance));
+    CarLightNow:=Ramp(4.25,7.25,Distance);
+    Night:=Ramp(5.3,8.55,Distance); Lamps:=Ramp(5.45,7.30,Distance);
+    PaletteNow:=Vector4(Warm,Night,Lamps,Ramp(1,5,Distance));
+    for I:=0 to Bindings.Count-1 do TBinding(Bindings[I]).Update;
+  finally LeaveCriticalSection(Guard) end;
+end;
+procedure ReleaseDaylight;
+var B:TBinding;
+begin
+  while Bindings.Count>0 do begin
+    B:=TBinding(Bindings[Bindings.Count-1]);Bindings.Delete(Bindings.Count-1);
+    B.Owner.RemoveDestructionNotification(@B.Gone);B.Free;
+  end;
+  Bindings.Free;DoneCriticalSection(Guard);
+end;
+initialization InitCriticalSection(Guard);Bindings:=TList.Create;PaletteNow:=Vector4(0,0,0,0);
+finalization ReleaseDaylight;
+end.

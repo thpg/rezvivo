@@ -58,9 +58,11 @@ type
     FFitLoadStations: TFitLoadValues;
     FFitLoadReversed: Boolean;
     FPassageDistances: array of Single;
+    FDirectedRouteKey:QWord;
     FPassages: array of TPathPassageSpan;
     FSteeringCorners: array of Boolean;
     FCornerDistance: array of Single;
+    FBendSpeedSquared: array of Single;
     FPreparedBuildingRoute: Boolean;
     FOutAndBack: Boolean;
     FTurnaroundIndex: Integer;
@@ -76,6 +78,7 @@ type
     FWobblePhase: Single;     { seconds into periodic test sine }
     function GetFollowPointWorld(Index: Integer): TVector3;
     procedure BuildNarrowPassages;
+    procedure BakeSteeringProfile;
     function GetPointCount: Integer;
   public
     function CaptureReplay: TPathReplayState;
@@ -95,7 +98,7 @@ type
     { Y offset applied to carrot position — half model height so the
       look-ahead target sits at the rider's center rather than on the ground. }
     CarrotYOffset: Single;
-    { Speed cap from the baked distance to the next mandatory corner. }
+    { Speed cap from the baked curvature and braking distance ahead. }
     SteeringSpeedLimit: Single;
 
     { Enable small random lateral wobble on the carrot for lifelike movement }
@@ -185,6 +188,8 @@ type
       точки сегмента; 0 = участок мимо дорог (полосное смещение не
       применяется, райдер едет по осевой точке). }
     function RoadWidthAt(const Pos: TPathPosition): Single;
+    function BendSpeedSquaredAt(const Pos:TPathPosition):Single;
+    function TrafficStation(const Pos:TPathPosition;out RouteKey:QWord):Single;
     { Prepared once with the world points. A physical corridor has the same
       key for independently copied/reversed routes; no agent pointers. }
     function NarrowPassageAt(const Pos: TPathPosition; LookAhead: Single;
@@ -218,6 +223,7 @@ type
   end;
 
 const
+  RouteComfortLateralAccel = 2.3; { m/s squared, automatic bicycle steering }
   MinLookAhead = 5.0;
   LookAheadPerSpeed = 0.4;
   DirectionSmoothTime = 0.5;
@@ -229,6 +235,9 @@ const
   RouteAverageFarDist = 12.0;
   RouteAverageSamples = 16;
   RouteDirectionSmoothness = 5.0;
+
+function RiderLaneChangeSeconds(ShiftM: Single): Single;
+function RiderLaneChangeDistance(ShiftM,Speed:Single):Single;
 
 { Test harness: large periodic left/right carrot sway so lean + steer
   are obvious on camera.chase / thirdperson. Live globals — MCP and CLI
@@ -254,6 +263,11 @@ implementation
 uses
   CastleURIUtils, DebugLog, IniFiles, GameMath, CastleLog;
 
+const
+  BendSampleDistance = 6.0; { metres on either side of a route vertex }
+  BendPlanLateralAccel = 0.8 * RouteComfortLateralAccel; { leave steering authority for tracking the lane }
+  BendBrakingAccel = 3.0; { m/s² }
+
 var
   PathTestWobbleEnabled: Boolean = False;
   PathTestWobbleAmplitudeM: Single = 2.0;   { meters each side of centre line }
@@ -263,6 +277,18 @@ var
     FindPath fullscan still default ON (helps re-ride teleport; not the yaw root). }
   GPathRoadPriorityPull: Boolean = False;
   GPathFindFullRescan: Boolean = True;
+
+function RiderLaneChangeSeconds(ShiftM: Single): Single;
+begin
+  { Smoothstep reaches a peak lateral acceleration of 6*shift/time^2.
+    Allow time for the lane target and the bicycle heading to follow. }
+  Result:=0.8+Sqrt(6.0*Abs(ShiftM)/RouteComfortLateralAccel);
+end;
+
+function RiderLaneChangeDistance(ShiftM,Speed:Single):Single;
+begin
+  Result:=Max(3.0,Max(Abs(ShiftM)*2.5+Speed*0.35,Speed*RiderLaneChangeSeconds(ShiftM)));
+end;
 
 procedure PathTestWobbleConfigure(AEnabled: Boolean;
   AAmplitudeM: Single; APeriodS: Single);
@@ -367,7 +393,7 @@ begin
   SetLength(FPointCenters, 0);
   SetLength(FWorldPoints, 0);
   FFitLoad:=Default(TFitLoadProfile);FFitLoadStations:=nil;FFitLoadReversed:=False;
-  FSteeringCorners:=nil; FCornerDistance:=nil;
+  FSteeringCorners:=nil; FCornerDistance:=nil; FBendSpeedSquared:=nil;
   FPassages:=nil; FPassageDistances:=nil;
   FPreparedBuildingRoute:=False;
   FOutAndBack:=False;
@@ -711,9 +737,7 @@ end;
 
 procedure TGamePath.BakeWorldPoints;
 var
-  I, C, J, K: Integer;
-  CornerDist: Single;
-  Incoming, Outgoing: TVector3;
+  I, C: Integer;
 begin
   C := Length(FPoints);
   SetLength(FWorldPoints, C);
@@ -731,16 +755,64 @@ begin
     else
       FWorldCenters[I] := FPointCenters[I];
   FWorldPointsBaked := true;
+  BuildNarrowPassages; { also builds the cumulative distances along the followed polyline }
+  BakeSteeringProfile;
+  Logger.Info('[GamePath] ' + 'BakeWorldPoints: ' + IntToStr(C) + ' points baked');
+end;
+
+procedure TGamePath.BakeSteeringProfile;
+var
+  C,I,J,K,BehindSegment,AheadSegment: Integer;
+  RouteLength,SampleDistance,CornerDist,InM,OutM,Turn,LengthM: Single;
+  Center,Incoming,Outgoing: TVector3;
+
+  { Each sampling cursor moves forward once around the route, including runs
+    of repeated points. All geometry work happens in the bake. }
+  function SampleAt(Station: Single; var Segment: Integer): TVector3;
+  var Pos: TPathPosition; Span: Single;
+  begin
+    if Station<0 then Station:=Station+RouteLength
+    else if Station>=RouteLength then Station:=Station-RouteLength;
+    if Station<FPassageDistances[Segment] then Segment:=0;
+    while (Segment<C-1) and (FPassageDistances[Segment+1]<=Station) do Inc(Segment);
+    Span:=FPassageDistances[Segment+1]-FPassageDistances[Segment];
+    Pos.Segment:=Segment;
+    if Span>0 then Pos.T:=(Station-FPassageDistances[Segment])/Span else Pos.T:=0;
+    Result:=RoadCenterAt(Pos);
+  end;
+
+begin
+  C:=PointCount;
+  RouteLength:=FPassageDistances[C];
+  SampleDistance:=Min(BendSampleDistance,RouteLength*0.25);
+  BehindSegment:=0;
+  AheadSegment:=0;
   SetLength(FSteeringCorners,C);
+  SetLength(FBendSpeedSquared,C);
   for I:=0 to C-1 do
   begin
-    Incoming:=GetFollowPointWorld(I)-GetFollowPointWorld((I+C-1) mod C);
-    Outgoing:=GetFollowPointWorld((I+1) mod C)-GetFollowPointWorld(I);
+    Center:=GetFollowPointWorld(I);
+    Incoming:=Center-GetFollowPointWorld((I+C-1) mod C);
+    Outgoing:=GetFollowPointWorld((I+1) mod C)-Center;
     Incoming.Y:=0; Outgoing.Y:=0;
-    FSteeringCorners[I]:=FPreparedBuildingRoute and (Incoming.Length>0.01) and (Outgoing.Length>0.01) and
+    InM:=Incoming.Length; OutM:=Outgoing.Length;
+    FSteeringCorners[I]:=FPreparedBuildingRoute and (InM>0.01) and (OutM>0.01) and
       (((PointWidth(I)=0) and
-        (TVector3.DotProduct(Incoming,Outgoing)<0.8660254*Incoming.Length*Outgoing.Length)) or
-       (TVector3.DotProduct(Incoming,Outgoing)<-0.5*Incoming.Length*Outgoing.Length));
+        (TVector3.DotProduct(Incoming,Outgoing)<0.8660254*InM*OutM)) or
+       (TVector3.DotProduct(Incoming,Outgoing)<-0.5*InM*OutM));
+
+    FBendSpeedSquared[I]:=1e30;
+    if SampleDistance<=0.001 then Continue;
+    Incoming:=Center-SampleAt(FPassageDistances[I]-SampleDistance,BehindSegment);
+    Outgoing:=SampleAt(FPassageDistances[I]+SampleDistance,AheadSegment)-Center;
+    Incoming.Y:=0; Outgoing.Y:=0;
+    InM:=Incoming.Length; OutM:=Outgoing.Length;
+    if (InM<=0.001) or (OutM<=0.001) then Continue;
+    { For a circular arc the change in unit chord direction is chord/radius.
+      Measuring over metres also captures bends made up of many tiny turns. }
+    Turn:=(Outgoing/OutM-Incoming/InM).Length;
+    if Turn>0.00001 then
+      FBendSpeedSquared[I]:=Max(4.0,BendPlanLateralAccel*0.5*(InM+OutM)/Turn);
   end;
   { Two reverse passes cover the closed route without per-frame searches. }
   SetLength(FCornerDistance,C); CornerDist:=1e30;
@@ -748,22 +820,30 @@ begin
   begin
     J:=I mod C; K:=(J+1) mod C;
     if FSteeringCorners[K] then CornerDist:=0;
-    CornerDist:=CornerDist+(GetFollowPointWorld(K)-GetFollowPointWorld(J)).Length;
+    LengthM:=FPassageDistances[J+1]-FPassageDistances[J];
+    CornerDist:=CornerDist+LengthM;
+    { v^2 = v_exit^2 + 2*a*d, with the same 3 m/s^2 braking as for mandatory bends. }
+    FBendSpeedSquared[J]:=Min(FBendSpeedSquared[J],FBendSpeedSquared[K]+2*BendBrakingAccel*LengthM);
     FCornerDistance[J]:=CornerDist;
   end;
-  BuildNarrowPassages;
-  Logger.Info('[GamePath] ' + 'BakeWorldPoints: ' + IntToStr(C) + ' points baked');
 end;
 
 procedure TGamePath.BuildNarrowPassages;
 var I,J,N,C,Turn:Integer; W0,W1,A,B,L,D:Single; P:TPathPosition;
-    Q:array[0..5]of Int64; T:Int64; H:QWord;
+    Q:array[0..5]of Int64; T:Int64; H:QWord; Point:TVector3;
 begin
   C:=PointCount;FPassages:=nil;SetLength(FPassageDistances,C+1);
-  FPassageDistances[0]:=0;
+  FPassageDistances[0]:=0;FDirectedRouteKey:=0;
   if C<2 then Exit;
+  { Independent copies of the same oriented route share a station system.
+    Hash once during the existing geometry bake, including the order of points. }
+  FDirectedRouteKey:=14695981039346656037;
   for I:=0 to C-1 do begin
-    L:=(GetFollowPointWorld(I+1)-GetFollowPointWorld(I)).Length;
+    Point:=GetFollowPointWorld(I);
+    {$push}{$Q-}{$R-}
+    for J:=0 to 2 do FDirectedRouteKey:=(FDirectedRouteKey xor QWord(Round(Point[J]*100)))*1099511628211;
+    {$pop}
+    L:=(GetFollowPointWorld(I+1)-Point).Length;
     D:=FPassageDistances[I];FPassageDistances[I+1]:=D+L;
     W0:=PointWidth(I);W1:=PointWidth(Min(I+1,C-1));
     if (L<0.001)or((W0>=TrafficPassingWidth)and(W1>=TrafficPassingWidth))then Continue;
@@ -815,6 +895,35 @@ begin
     {$pop}
     if H=0 then H:=1;FPassages[I].Key:=H;
   end;
+end;
+
+function TGamePath.BendSpeedSquaredAt(const Pos:TPathPosition):Single;
+var I,J:Integer; SegmentLength,Along:Single;
+begin
+  if PointCount<2 then Exit(1e30);
+  if not FWorldPointsBaked then BakeWorldPoints;
+  I:=Pos.Segment; J:=(I+1) mod PointCount;
+  SegmentLength:=FPassageDistances[I+1]-FPassageDistances[I];
+  Along:=Pos.T*SegmentLength;
+  if SegmentLength<=2*BendSampleDistance then
+    Result:=FBendSpeedSquared[I]+Pos.T*(FBendSpeedSquared[J]-FBendSpeedSquared[I])
+  else begin
+    { A long straight between two slow corners can be ridden at full power. }
+    Result:=FBendSpeedSquared[J]+2*BendBrakingAccel*(SegmentLength-Along);
+    if (Along<BendSampleDistance) and (FBendSpeedSquared[I]<Result) then
+      Result:=FBendSpeedSquared[I]+(Result-FBendSpeedSquared[I])*(Along/BendSampleDistance);
+  end;
+  Result:=Min(Result,4.0+2*BendBrakingAccel*Max(0.0,FCornerDistance[I]-Along-2.0));
+end;
+
+function TGamePath.TrafficStation(const Pos:TPathPosition;out RouteKey:QWord):Single;
+begin
+  RouteKey:=0;Result:=0;
+  if PointCount<2 then Exit;
+  if not FWorldPointsBaked then BakeWorldPoints;
+  if (Pos.Segment<0) or (Pos.Segment+1>=Length(FPassageDistances)) then Exit;
+  RouteKey:=FDirectedRouteKey;
+  Result:=FPassageDistances[Pos.Segment]+Pos.T*(FPassageDistances[Pos.Segment+1]-FPassageDistances[Pos.Segment]);
 end;
 
 function TGamePath.NarrowPassageAt(const Pos:TPathPosition;LookAhead:Single;
@@ -1229,11 +1338,65 @@ var
   LookAhead: Single;
   CarrotPos: TPathPosition;
   CarrotWorld, RawDir, OldSmoothed, PathDir, PathTangent, RightVec: TVector3;
-  Blend, SpeedBlend: Single;
-  WobbleBlend, Remaining, Span: Single;
+  Blend, SpeedBlend, ChordLength: Single;
+  WobbleBlend, Remaining, Span, EdgeRoom: Single;
   NextCorner, Guard: Integer;
   KeepCorner, AllowLateral: Boolean;
   LaneShift: Single;
+
+  procedure FollowInsideCorner;
+  var
+    ExitPos, Closest: TPathPosition;
+    Along, Extra, Available, Len, BestSq, Sq: Single;
+    Leg, Separation: TVector3;
+    I, NextIndex: Integer;
+  begin
+    { The inside lane reaches the outgoing street before the centreline does.
+      A target just past the vertex on the centreline can be behind the bike
+      on its own lane and command a full turn around the target. }
+    if (not FPreparedBuildingRoute) or KeepCorner or
+       (CarrotPos.Segment=FPosition.Segment) or (Abs(LaneShift)<0.15) then Exit;
+    if TVector3.DotProduct(FollowDirectionXZ(FPosition),PathDir)>0.5 then Exit;
+    Along:=TVector3.DotProduct(CarrotWorld-WorldPosition,PathDir);
+    Extra:=Min(3.0,LookAhead*0.5)-Along;
+    if Extra<=0 then Exit;
+    Extra:=Min(Abs(LaneShift)*2+LookAhead,Extra);
+    ExitPos:=CarrotPos; Closest:=FPosition;
+    Separation:=WorldPosition-RoadCenterAt(FPosition); Separation.Y:=0;
+    BestSq:=Separation.LengthSqr;
+    for I:=1 to PointCount do
+    begin
+      NextIndex:=(ExitPos.Segment+1) mod PointCount;
+      if (PointWidth(ExitPos.Segment)<=0) or (PointWidth(NextIndex)<=0) then Break;
+      Leg:=FollowTangent(ExitPos); Leg.Y:=0; Len:=Leg.Length;
+      if Len>0.001 then begin
+        if TVector3.DotProduct(Leg,PathDir)<0.94*Len then Break;
+        Available:=(1-ExitPos.T)*Len;
+        { The usual projection only searches one physics step around its
+          previous station. An inside lane can pass several metres from the
+          centreline vertex. Advance the cursor when the bike is already
+          alongside this verified outgoing leg, or it will turn back. }
+        Separation:=WorldPosition-RoadCenterAt(ExitPos); Separation.Y:=0;
+        Along:=TVector3.DotProduct(Separation,Leg)/Len;
+        if (Along>=0) and (Along<=Min(Available,Extra)) then begin
+          Separation:=Separation-Leg*(Along/Len); Sq:=Separation.LengthSqr;
+          if Sq+0.25<BestSq then begin
+            BestSq:=Sq; Closest:=ExitPos; Closest.T:=ExitPos.T+Along/Len;
+          end;
+        end;
+        if Extra<=Available then begin ExitPos.T:=ExitPos.T+Extra/Len; Break end;
+        Extra:=Extra-Available;
+      end;
+      ExitPos.T:=1;
+      if FSteeringCorners[NextIndex] then Break;
+      ExitPos.Segment:=NextIndex; ExitPos.T:=0;
+    end;
+    { Keep the outgoing lane normal on its straight approach to the next
+      bend, including an exact segment endpoint. }
+    FPosition:=Closest;
+    CarrotWorld:=RoadCenterAt(ExitPos)+RightVec*LaneShift;
+  end;
+
 begin
   if PointCount < 2 then begin Result := FSmoothedRouteDir; Exit; end;
   if ResetDirection then ResetTurnaround;
@@ -1242,10 +1405,17 @@ begin
   if not FWorldPointsBaked then BakeWorldPoints;
 
   FPosition:=ClampPathPosition(FPosition);
-  SteeringSpeedLimit:=Sqrt(4.0+6.0*Max(0.0,
-    FCornerDistance[FPosition.Segment]-FPosition.T*FollowTangent(FPosition).Length-2.0));
+  SteeringSpeedLimit:=Sqrt(BendSpeedSquaredAt(FPosition));
   LookAhead := MinLookAhead + CurrentSpeed * LookAheadPerSpeed;
-  if TrafficLookAhead>0 then LookAhead:=Min(LookAhead,TrafficLookAhead);
+  if TrafficLookAhead>0 then LookAhead:=Min(LookAhead,TrafficLookAhead)
+  else begin
+    { A chord cuts inside a bend by roughly L²/(8R). Limit this to a
+      quarter of the remaining pavement so the bicycle can track its lane
+      even when successive bends turn in opposite directions. }
+    EdgeRoom:=RoadWidthAt(FPosition)*0.5-Abs(ALaneOffset);
+    if EdgeRoom>0 then LookAhead:=Min(LookAhead,
+      Max(2.5,SteeringSpeedLimit*Sqrt(2.0*EdgeRoom/BendPlanLateralAccel)));
+  end;
   CarrotPos := FPosition;
   { Prepared detours contain mandatory bends. Do not aim through the next
     wall by skipping a bend with the ordinary speed-dependent look-ahead.
@@ -1292,8 +1462,10 @@ begin
   LaneShift:=ALaneOffset;
   if not AllowLateral then LaneShift:=0;
   LastLaneOffsetM:=LaneShift;
-  if Abs(LaneShift)>0.001 then
+  if Abs(LaneShift)>0.001 then begin
     CarrotWorld:=CarrotWorld+RightVec*LaneShift;
+    FollowInsideCorner;
+  end;
 
   LastWobbleOffsetM := 0;
   { Test periodic L/R sway (meters) — overrides micro-wobble while on.
@@ -1333,8 +1505,9 @@ begin
     LastCarrotWorld.Y := LastCarrotWorld.Y + CarrotYOffset;
 
   RawDir := Vector3(CarrotWorld.X - WorldPosition.X, 0, CarrotWorld.Z - WorldPosition.Z);
-  if RawDir.Length > 0.001 then
-    RawDir := RawDir.Normalize
+  ChordLength:=RawDir.Length;
+  if ChordLength > 0.001 then
+    RawDir := RawDir/ChordLength
   else
     RawDir := FollowDirectionXZ(FPosition);
 
@@ -1356,7 +1529,14 @@ begin
   OldSmoothed := FSmoothedRouteDir;
 
   Blend := DeltaTime / DirectionSmoothTime;
-  if TrafficLookAhead>0 then Blend:=DeltaTime/Min(0.15,DirectionSmoothTime);
+  if TrafficLookAhead>0 then Blend:=DeltaTime/Min(0.15,DirectionSmoothTime)
+  else if (CurrentSpeed>LowSpeedThreshold) and not KeepCorner and (ChordLength>1) then
+  begin
+    { Pure pursuit turns at 2*v*sin(heading error)/chord. Scaling the heading
+      blend by travel distance keeps a bicycle on its lane through a curve. }
+    SpeedBlend:=Min(1.0,(CurrentSpeed-LowSpeedThreshold)/LowSpeedThreshold);
+    Blend:=Blend+SpeedBlend*(2*CurrentSpeed*DeltaTime/ChordLength-Blend);
+  end;
   if Blend > 1.0 then Blend := 1.0;
   if ResetDirection then FSmoothedRouteDir := RawDir
   else FSmoothedRouteDir := LerpDirXZ(FSmoothedRouteDir, RawDir, Blend);

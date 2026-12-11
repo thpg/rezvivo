@@ -1,0 +1,238 @@
+--- a/src/base_rendering/castlecomputeprogramcache.pas
++++ b/src/base_rendering/castlecomputeprogramcache.pas
+@@ -7,4 +7,5 @@
+ 
+ interface
++uses Classes;
+ 
+ { The GL context owns the returned program. Callers own only their independent
+@@ -16,11 +17,13 @@
+ function PrepareComputeProgram(const Source, Owner: AnsiString): Boolean;
+ 
++procedure CollectReadyComputeKeys(Destination:TStrings);
+ implementation
+ 
+-uses Classes, SysUtils, CastleApplicationProperties, CastleRenderContext, CastleShaderPreparation
++uses {$ifdef FPC}MD5,{$endif} SysUtils, CastleApplicationProperties, CastleRenderContext, CastleShaderPreparation
+   {$ifndef NO_DESKTOP_COMPUTE}, CastleGL{$endif};
+ 
+ type
+   TComputeEntry = record
++    Digest:AnsiString;
+     Source: AnsiString;
+     Context: TObject;
+@@ -160,4 +163,16 @@
+ end;
+ 
++procedure CollectReadyComputeKeys(Destination:TStrings);
++var I:Integer;
++begin
++  {$ifdef FPC}
++  for I:=0 to High(Cache.Entries) do
++    with Cache.Entries[I] do if (Context=RenderContext) and (ProgramId<>0) and (PendingShader=0) then begin
++      if Digest='' then Digest:='compute|'+MD5Print(MD5String(Source));
++      Destination.Add(Digest);
++    end;
++  {$endif}
++end;
++
+ initialization
+   Cache := TComputeProgramCache.Create;
+--- a/src/scene/castleinternalrenderer.pas
++++ b/src/scene/castleinternalrenderer.pas
+@@ -201,5 +201,5 @@
+ 
+ 
+-uses Math,
++uses Math, {$ifdef FPC} MD5, {$endif}
+   CastleStringUtils, CastleGLVersion, CastleLog, CastleInternalGLCubeMaps,
+   X3DCameraUtils, CastleProjection, CastleRectangles, CastleTriangles,
+--- a/src/scene/castleinternalrenderer_cache.inc
++++ b/src/scene/castleinternalrenderer_cache.inc
+@@ -49,4 +49,5 @@
+     ShapeCaches: array [{ DisableSharedCache } Boolean] of TShapeCacheList;
+     ProgramCaches: TShaderProgramCacheList;
++    FCustomWarmups:TList;
+ 
+     procedure CloseProgramLibrary(Sender: TObject);
+@@ -152,4 +153,8 @@
+     destructor Destroy; override;
+ 
++    { Only currently resident programs and layouts actually submitted in this
++      context can certify a representative from an earlier loading pass. }
++    procedure CollectResidentWarmupKeys(Destination:TStrings);
++
+     { Shape cache. We return TShapeCache, either taking an existing
+       instance from cache or creating and adding a new one.
+@@ -200,4 +205,5 @@
+     ShapeCaches[B] := TShapeCacheList.Create;
+   ProgramCaches := TShaderProgramCacheList.Create;
++  FCustomWarmups:=TList.Create;
+   ApplicationProperties.OnGLContextCloseObject.Add({$ifdef FPC}@{$endif}CloseProgramLibrary);
+ end;
+@@ -219,4 +225,5 @@
+ begin
+   ApplicationProperties.OnGLContextCloseObject.Remove({$ifdef FPC}@{$endif}CloseProgramLibrary);
++  FreeAndNil(FCustomWarmups);
+   if TextureImageCaches <> nil then
+   begin
+@@ -1060,8 +1067,31 @@
+ begin
+   ShaderPreparationContextClosed;
++  for I:=0 to FCustomWarmups.Count-1 do begin
++    TCustomShaders(FCustomWarmups[I]).WarmKeys[False].Clear;
++    TCustomShaders(FCustomWarmups[I]).WarmKeys[True].Clear;
++  end;
+   for I := ProgramCaches.Count - 1 downto 0 do
+   begin
+     ProgramCaches[I].Resident := False;
+     if ProgramCaches[I].References = 0 then ProgramCaches.Delete(I);
++  end;
++end;
++
++procedure TRendererCache.CollectResidentWarmupKeys(Destination:TStrings);
++var I,J:Integer;Entry:TShaderProgramCache;Prefix:String;Custom:TCustomShaders;Alpha:Boolean;
++begin
++  if ProgramCaches=nil then Exit;
++  for I:=0 to FCustomWarmups.Count-1 do begin
++    Custom:=TCustomShaders(FCustomWarmups[I]);
++    for Alpha:=False to True do if Custom.SourceKey[Alpha]<>'' then
++      for J:=0 to Custom.WarmKeys[Alpha].Count-1 do
++        Destination.Add(Custom.SourceKey[Alpha]+Custom.WarmKeys[Alpha][J]);
++  end;
++  for I:=0 to ProgramCaches.Count-1 do begin
++    Entry:=ProgramCaches[I];
++    if Entry.WarmLayouts=nil then Continue;
++    Prefix:=Entry.WarmupKeyPrefix;
++    if Prefix<>'' then for J:=0 to Entry.WarmLayouts.Count-1 do
++      Destination.Add(Prefix+Entry.WarmLayouts[J]);
+   end;
+ end;
+--- a/src/scene/castleinternalrenderer_cache_types.inc
++++ b/src/scene/castleinternalrenderer_cache_types.inc
+@@ -228,4 +228,5 @@
+ 
+     function MatchesHash(const Value: TShaderCodeHash): Boolean;
++    function WarmupKeyPrefix: String;
+     procedure AddHashAlias(const Value: TShaderCodeHash);
+     destructor Destroy; override;
+@@ -802,4 +803,14 @@
+ end;
+ 
++function TShaderProgramCache.WarmupKeyPrefix:String;
++begin
++  Result:='';
++  if Resident and (ShaderProgram<>nil) and (ShaderProgram.WarmupSourceKey<>'') then
++    if ResidentSourceKey<>'' then
++      { Native depth lookup accepts an identical final source across provisional hashes. }
++      Result:='depth|'+ShaderProgram.WarmupSourceKey+'|'
++    else Result:=ShaderProgram.WarmupSourceKey+'|'+Hash.ToString+'|';
++end;
++
+ destructor TShaderProgramCache.Destroy;
+ begin
+--- a/src/scene/castleinternalrenderer_custom_shaders.inc
++++ b/src/scene/castleinternalrenderer_custom_shaders.inc
+@@ -21,4 +21,6 @@
+   TCustomShaders = class
+     Shader: array [{ alpha test} Boolean] of TX3DShaderProgramBase;
++    WarmKeys: array[Boolean] of TStringList;
++    SourceKey: array[Boolean] of String;
+     constructor Create(const VertexCode, FragmentCode: String);
+     destructor Destroy; override;
+@@ -42,4 +44,8 @@
+     Shader[true].AttachFragmentShader('#define ALPHA_TEST' + NL + FragmentCode);
+     Shader[true].Link;
++    {$ifdef FPC}
++    SourceKey[False]:='custom|'+MD5Print(MD5String(VertexCode))+'|'+MD5Print(MD5String(FragmentCode))+'|0|';
++    SourceKey[True]:='custom|'+MD5Print(MD5String(VertexCode))+'|'+MD5Print(MD5String(FragmentCode))+'|1|';
++    {$endif}
+   end;
+ 
+@@ -59,8 +65,12 @@
+     end;
+   end;
++  WarmKeys[False]:=NewResourceWarmupKeys;WarmKeys[True]:=NewResourceWarmupKeys;
++  if RendererCache<>nil then RendererCache.FCustomWarmups.Add(Self);
+ end;
+ 
+ destructor TCustomShaders.Destroy;
+ begin
++  if (RendererCache<>nil)and(RendererCache.FCustomWarmups<>nil)then RendererCache.FCustomWarmups.Remove(Self);
++  FreeAndNil(WarmKeys[False]);FreeAndNil(WarmKeys[True]);
+   FreeAndNil(Shader[false]);
+   FreeAndNil(Shader[true]);
+--- a/src/scene/castleinternalrenderer_meshrenderer.inc
++++ b/src/scene/castleinternalrenderer_meshrenderer.inc
+@@ -713,5 +713,5 @@
+   WarmProgram: TShaderProgramCache;
+   WarmKeys: TStringList;
+-  WarmKey: String;
++  WarmKey,ProgramKey: String;
+   {$ifdef REZVIVO_STARTUP_TIMING}
+   TimingStart: QWord;
+@@ -741,4 +741,18 @@
+         end;
+         WarmKey:=WarmLayoutKey;
++        ProgramKey:='';
++        if WarmKeys<>nil then ProgramKey:=WarmProgram.WarmupKeyPrefix
++        {$ifndef OpenGLES}
++        else if (CustomShaders<>nil)and(CurrentMeshShader=CustomShaders.Shader[Shader.AlphaTest])then begin
++          { The shadow override owns both the executable and its drawn layouts.
++            Reusing its depth layouts avoids one dummy draw per character. }
++          WarmKeys:=CustomShaders.WarmKeys[Shader.AlphaTest];
++          ProgramKey:=CustomShaders.SourceKey[Shader.AlphaTest];
++        end{$endif};
++        if ResourceWarmupCapture<>nil then begin
++          if (ProgramKey='') and (CurrentMeshShader<>nil) then
++            ProgramKey:='!unsupported-'+CurrentMeshShader.ClassName+'|';
++          CaptureWarmupVariant(ProgramKey,WarmKey);
++        end;
+         if WarmKeys=nil then
+           { Custom/fixed-function fallback is scoped to this loading model.
+--- a/src/scene/castleinternalresourcewarmup.pas
++++ b/src/scene/castleinternalresourcewarmup.pas
+@@ -19,4 +19,7 @@
+   ResourceWarmupSliced: Boolean = False;
+   ResourceWarmupUniqueResources: Boolean = False;
++  { Optional GL-thread observer owned by the active loading catalogue.
++    Records considered draws, including draws reused by the normal warmup. }
++  ResourceWarmupCapture: TStrings = nil;
+ procedure BeginResourceWarmup(const Target: string; Budget: Cardinal;
+   Fallback: TStringList; ShapeStart: Cardinal = 0; ShapeCount: Cardinal = 0;
+@@ -31,4 +34,5 @@
+ procedure ResourceWarmupDrawn(Known: TStringList; const Variant: string);
+ function NewResourceWarmupKeys: TStringList;
++procedure CaptureWarmupVariant(const ProgramKey,Variant:String);
+ implementation
+ var
+@@ -40,4 +44,10 @@
+   CurrentStarted: Boolean;
+   CurrentStartTime: QWord;
++
++procedure CaptureWarmupVariant(const ProgramKey,Variant:String);
++begin
++  if ProgramKey='' then ResourceWarmupCapture.Add('!')
++  else ResourceWarmupCapture.Add(ProgramKey+CurrentTarget+'|'+Variant);
++end;
+ 
+ function NewResourceWarmupKeys: TStringList;
+--- a/src/scene/castlerendererinternalshader.pas
++++ b/src/scene/castlerendererinternalshader.pas
+@@ -186,4 +186,7 @@
+   public
+     { Depth variants only observe uniforms that survived shader linking. }
++    { Final source and pre-link bindings of this executable. An empty key
++      disables cross-load certification on unsupported backends. }
++    WarmupSourceKey: String;
+     ActiveUniformsOnly: Boolean;
+     CachedDeformation: Boolean;
+@@ -2907,4 +2910,8 @@
+         CacheKey := CacheKey + ':' + MD5Print(MD5String(Source[ShaderType][CachePart]));
+     end;
++    AProgram.WarmupSourceKey:=MD5Print(MD5String(CacheKey+
++      ':batch'+IntToStr(Ord(AProgram.InstanceBatchProgram))+
++      ':capture'+IntToStr(Ord(AProgram.CachedDeformation and not AProgram.CachedDeformationReady and not AProgram.CachedDeformationFused))+
++      ':padded'+IntToStr(Ord(InstanceBindingKey<>''))));
+     {$endif}
+     LoadedBinary := AProgram.TryLoadBinaryCache(CacheKey);

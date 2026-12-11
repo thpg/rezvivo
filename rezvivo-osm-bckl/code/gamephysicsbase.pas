@@ -6,7 +6,7 @@ uses Classes, Math,
   CastleVectors, CastleTransform, CastleViewport, CastleScene,
   CastleThirdPersonNavigation, CastleUIControls, CastleControls,
   CastleShapes,
-  GamePhysicsCommon, GamePath, GameAgentControl, GameProfiler;
+  GamePhysicsCommon, GamePath, GameAgentControl, GameProfiler, GameBrakeEnergy;
 
 type
   TGroundTrackingReplay = record
@@ -48,6 +48,8 @@ type
     FGroundLeaseLimitedSteps: QWord;
     FGroundLeaseRejectedMeters: Double;
     FGroundWaitSec: Single;
+    FDriveEnergyStep: TBrakeEnergyStep;
+    FOfferedAssist: Single;
 
     { Состояние оценки кривизны траектории (см. UpdateTrajectoryFromRealVelocity).
       Кривизна берётся из приращения рысканья, а не из разности мировых
@@ -112,7 +114,8 @@ type
     procedure UpdateModelRoll(DeltaTime: Single);
     procedure ApplyModelRotation;
     function CalculateAcceleration(const DeltaTime:Single): Single;
-    procedure SmoothRotateToDirection(const TargetDir: TVector3; DeltaTime: Single);
+    procedure AccountDriveWork(const Dt, AcceptedSpeed:Single; const Held:Boolean=False);
+    procedure SmoothRotateToDirection(const TargetDir: TVector3; DeltaTime: Single; RouteSteering: Boolean = False);
     function UpdateRouteTurnaround(const DeltaTime: Single): Boolean;
   public
     function CaptureReplay: TGroundTrackingReplay;
@@ -1586,6 +1589,7 @@ var
   SpeedLim: Single;
   BrakeForceN: Single;
   SurfaceResistance:Single;
+  EnergyStep:PBrakeEnergyStep;
 begin
   if not Assigned(FState) then begin Result := 0; Exit; end;
   { Preserve the road-scale grade with or without FIT. Contact pitch is
@@ -1610,8 +1614,14 @@ begin
   if FState.FreeTravel then BrakeForceN:=Max(BrakeForceN,FState.TravelBrake*FState.AvatarMass);
   SurfaceResistance:=1;
   if FState.FreeTravel and FState.TravelOffRoad then SurfaceResistance:=1.10;
+  EnergyStep:=nil;
+  FOfferedAssist:=0;
+  if FState.BrakeEnergyInputValid and not FState.Walking then begin
+    EnergyStep:=@FDriveEnergyStep;
+    if BrakeForceN<=0 then FOfferedAssist:=FState.BrakeEnergy.Offer(DeltaTime);
+  end;
   Result := ComputeCyclingAcceleration(
-    FState.AppliedPowerWatts,
+    FState.AppliedPowerWatts+FOfferedAssist,
     FState.CurrentSpeed,
     FState.AvatarMass,
     FState.DragCoefficient*SurfaceResistance,
@@ -1621,7 +1631,15 @@ begin
     DeltaTime,
     Curv,
     SpeedLim,
-    BrakeForceN);
+    BrakeForceN,EnergyStep);
+end;
+
+procedure TCustomActorPhysics.AccountDriveWork(const Dt,AcceptedSpeed:Single;const Held:Boolean);
+begin
+  if not FState.BrakeEnergyInputValid or FState.Walking then Exit;
+  if Held then FState.BrakeEnergy.Hold(FState.AppliedPowerWatts,Dt)
+  else FState.BrakeEnergy.Settle(FDriveEnergyStep,FState.AppliedPowerWatts,
+    FOfferedAssist,FState.AvatarMass,AcceptedSpeed,Dt);
 end;
 
 function TCustomActorPhysics.UpdateRouteTurnaround(const DeltaTime: Single): Boolean;
@@ -1629,6 +1647,7 @@ var TargetDir: TVector3;
 begin
   Result:=FPath.TryTurnaround(FState.WorldPosition,FState.ForwardDir,TargetDir);
   if not Result then Exit;
+  AccountDriveWork(DeltaTime,0,True);
   FState.CurrentSpeed:=0;
   FState.MovementVelocity:=Vector3(0,0,0);
   FState.LaneOffset:=0;
@@ -1640,7 +1659,7 @@ begin
   UpdateTrajectoryFromRealVelocity(DeltaTime);
 end;
 
-procedure TCustomActorPhysics.SmoothRotateToDirection(const TargetDir: TVector3; DeltaTime: Single);
+procedure TCustomActorPhysics.SmoothRotateToDirection(const TargetDir: TVector3; DeltaTime: Single; RouteSteering: Boolean);
 var
   CurrentAngle, TargetAngle, DeltaAngle, StepAngle, NewAngle: Single;
   NewDirection: TVector3;
@@ -1654,6 +1673,12 @@ begin
   DeltaAngle := NormalizeAngleRad(TargetAngle - CurrentAngle);
 
   StepAngle := MaxTurnSpeed * DeltaTime;
+  { Limit actual curvature when joining a lane or recovering the route.
+    At walking speed there is room to pivot. Close collision avoidance
+    keeps the full swept steering range. }
+  if RouteSteering and not FState.Walking and not FState.FreeTravel and
+     (FState.TrafficLookAhead <= 0) and (FState.CurrentSpeed > 0.1) then
+    StepAngle := Min(StepAngle, RouteComfortLateralAccel * DeltaTime / FState.CurrentSpeed);
   if DeltaAngle > StepAngle then
     DeltaAngle := StepAngle
   else if DeltaAngle < -StepAngle then

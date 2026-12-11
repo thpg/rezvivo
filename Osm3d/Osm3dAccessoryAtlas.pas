@@ -61,6 +61,17 @@ const
     '  castle_TexCoord0 = vec4(u, signalBaseUV.y, 0.0, 1.0);' + #10 +
     '}';
 
+  { This dedicated emissive texture contains an illuminated lens on a dark housing.
+    Its active texels carry the intensity, including the pale center of each lens. }
+  TRAFFIC_SIGNAL_EMISSION_FS =
+    'uniform bool castle_ScreenEmission;' + #10 +
+    'void PLUG_fragment_end(inout vec4 color) {' + #10 +
+    '  if (castle_ScreenEmission) {' + #10 +
+    '    float peak = max(color.r, max(color.g, color.b));' + #10 +
+    '    color.a = 1.0 - smoothstep(0.36, 0.75, peak);' + #10 +
+    '  }' + #10 +
+    '}';
+
 type
   TAccessoryAtlas = class(TCompositeAtlasBase)
   protected
@@ -161,7 +172,7 @@ procedure AttachTrafficSignalUV(Geometry: TIndexedFaceSetNode;
   Appearance: TAppearanceNode; out Phase: TSFVec4f);
 var
   Effect: TEffectNode;
-  VertexPart: TEffectPartNode;
+  VertexPart, FragmentPart: TEffectPartNode;
   Attribute: TFloatVertexAttributeNode;
   UV: TTextureCoordinateNode;
   Values: array of Single;
@@ -186,13 +197,16 @@ begin
   Effect := TEffectNode.Create;
   Effect.Language := slGLSL;
   Effect.UniformMissing := umIgnore; { depth-only programs need no sprite UV }
-  Effect.InternalSharedCodeKey := 'osm-traffic-signal-uv-v1';
+  Effect.InternalSharedCodeKey := 'osm-traffic-signal-uv-emission-v2';
   Phase := TSFVec4f.Create(Effect, True, 'signalCells', TrafficSignalCells(0));
   Effect.AddCustomField(Phase); { chNone: appearance animation, no new geometry }
   VertexPart := TEffectPartNode.Create;
   VertexPart.ShaderType := stVertex;
   VertexPart.Contents := TRAFFIC_SIGNAL_UV_VS;
-  Effect.SetParts([VertexPart]);
+  FragmentPart := TEffectPartNode.Create;
+  FragmentPart.ShaderType := stFragment;
+  FragmentPart.Contents := TRAFFIC_SIGNAL_EMISSION_FS;
+  Effect.SetParts([VertexPart, FragmentPart]);
   Appearance.FdEffects.Add(Effect);
 end;
 

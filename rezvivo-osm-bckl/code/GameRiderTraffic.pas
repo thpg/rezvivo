@@ -55,7 +55,7 @@ begin
   Agent.State.TrafficHeadingConstraint:=nil;
   Agent.State.TrafficSpeedLimit:=MaxSpeed;
   Agent.State.TrafficLookAhead:=0;Agent.State.ObstacleWaitSeconds:=0;
-  Agent.State.TrafficSteeringActive:=False;
+  Agent.State.TrafficSteeringActive:=False;Agent.State.TrafficBacking:=False;
 end;
 
 procedure PlaceTrafficStartSlot(Manager:TLaneManager;Agent:TPhysicalAgent;Slot:Integer);
@@ -139,7 +139,9 @@ begin
     Offset:=TVector3.DotProduct(A.State.WorldPosition-Center,Vector3(-Dir.Z,0,Dir.X));
     Target:=Manager.PlannedOffset(Handle);
     Intent.PlannedOffset:=Target;
-    Transition:=Max(3.0,Abs(Target-Offset)*2.5+A.State.CurrentSpeed*0.35);
+    if not A.State.Walking then Intent.RouteStation:=A.Path.TrafficStation(Cursor,Intent.RouteKey);
+    if A.State.Walking then Transition:=Max(3.0,Abs(Target-Offset)*2.5+A.State.CurrentSpeed*0.35)
+    else Transition:=RiderLaneChangeDistance(Target-Offset,A.State.CurrentSpeed);
     BaseY:=A.State.WorldPosition.Y-Center.Y;
     Correction:=A.State.WorldPosition-Center-Vector3(-Dir.Z,0,Dir.X)*Offset;Correction.Y:=0;
     PreviousS:=-15;
@@ -156,6 +158,8 @@ begin
       end;
       Intent.Points[Intent.Count].Position:=P;Intent.Points[Intent.Count].Distance:=S;
       Intent.Points[Intent.Count].RoadCenter:=Center+Vector3(0,BaseY,0);
+      if not A.State.Walking then
+        Intent.Points[Intent.Count].BendSpeedSquared:=Min(Sqr(MaxSpeed),A.Path.BendSpeedSquaredAt(Cursor));
       Intent.Points[Intent.Count].RoadHalfWidth:=Max(0,A.Path.RoadWidthAt(Cursor)*0.5);
       Inc(Intent.Count);Prev:=P;PreviousS:=S;
     end;
@@ -196,6 +200,7 @@ begin
       PlanRiderShoulder(Manager,I,A,Dt);
       A.State.TrafficSteeringActive:=not A.State.FreeTravel and
         Manager.BypassTrajectory(I,LocalIntent,A.State.TrafficSteeringTarget);
+      A.State.TrafficBacking:=A.State.TrafficSteeringActive and LocalIntent.BackOut;
       if A.State.TrafficSteeringActive then begin
         LocalIntent.Ready:=A.State.AutoMove and((A.State.CurrentSpeed>0.15)or(A.State.AppliedPowerWatts>0));
         Manager.SetTrafficIntent(I,LocalIntent);

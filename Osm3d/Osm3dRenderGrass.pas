@@ -25,7 +25,7 @@ type
     PatchTexture,RootBuffer,HeadBuffer:Cardinal;
     RootFirst,RootCount,StableCount,HeadFirst,HeadCount,WeedCount:Integer;
     Accepted:Boolean;
-    First,Count,Kind,Order:Integer;
+    First,Count,Kind,Order,Signature:Integer;
     Depth,Distance:Single;
     Distant:Boolean;
   end;
@@ -99,7 +99,7 @@ function PrepareGrassTileSource(Mesh:TMesh;const MatIds:array of Integer;
   OffX,OffZ:Single;ScaleX:Double;const Rules:TGrassSourceRules;
   LegacyMaterial:Integer):TPreparedGrassSource;
 implementation
-uses Osm3dRtxMaterials,CastleUriUtils,CastleLog,CastleApplicationProperties,Osm3dGroundComposite,Osm3dGlslLib,Osm3dWind,
+uses Osm3dSceneLighting, Osm3dRtxMaterials,CastleUriUtils,CastleLog,CastleApplicationProperties,Osm3dGroundComposite,Osm3dGlslLib,Osm3dWind,
   Osm3dGpuAccount,Osm3dRenderInstanced,Osm3dStudioSettings,Osm3dVegetationQuality,TreeMath,CastleTimeUtils,VegetationRenderOptions,GrassRoots
   {$ifndef OpenGLES},GL,GLExt{$endif}
   {$IFDEF TILE_MEM_PROFILE},Osm3dMemCensus{$ENDIF};
@@ -995,7 +995,7 @@ begin Result:='grass: global 1m cells, roots clipped to source triangles';end;
 procedure TGrassRenderer.LocalRender(const Params:TRenderParams);
 begin
   FDrawn:=0;FDrawCalls:=0;FDrawRunCount:=0;
-  if RtxReflectionCaptureActive or not CheckVisible or not RenderGrassActive then Exit;
+  if RtxReflectionCaptureActive or not CheckVisible or not RenderGrassActive or (WorldSnowCover>=0.95) then Exit;
   if Params.RenderingCamera.Target in [rtShadowMap,rtVarianceShadowMap] then Exit;
   { LocalRender collects the world's shapes; their ground pixels do not exist
     yet. Draw at the start of the blending stage, after all opaque geometry
@@ -1075,7 +1075,7 @@ begin
 begin
   Result:=True;FollowReady:=Request.HasFollow;
   FFutureWanted:=0;FFutureReady:=0;
-  if not ExistsInRoot or not RenderGrassActive or(World=nil)or
+  if not ExistsInRoot or not RenderGrassActive or (WorldSnowCover>=0.95) or(World=nil)or
     (PtrUInt(World.MainCamera)<>Request.Owner)or(FSources.Count=0)then Exit;
   FHaveFuture:=True;FFuture:=Request;
   EnsureRenderer;Profiles:=FRenderer.Profiles;
@@ -1122,6 +1122,31 @@ var Camera,WorldCamera,Sun,HalfSize,ViewCenter:TVector3;Projection,View,Model,Vi
     until A>B;
     if L<B then SortRuns(L,B);if A<R then SortRuns(A,R);
   end;
+  procedure MergeAccepted;
+  var Src,Dst:Integer;A,B:^TGrassDrawRun;
+  begin
+    Dst:=-1;
+    for Src:=0 to FDrawRunCount-1 do begin
+      B:=@FDrawRuns[Src];
+      if B^.Accepted and (Dst>=0) then begin
+        A:=@FDrawRuns[Dst];
+        if A^.Accepted and (A^.Signature=B^.Signature) and (A^.Kind=B^.Kind) and
+           (A^.PatchTexture=B^.PatchTexture) and (A^.RootBuffer=B^.RootBuffer) and
+           (A^.HeadBuffer=B^.HeadBuffer) and
+           ((A^.RootCount=0) or (B^.RootCount=0) or (A^.RootFirst+A^.RootCount=B^.RootFirst)) and
+           ((A^.HeadCount=0) or (B^.HeadCount=0) or (A^.HeadFirst+A^.HeadCount=B^.HeadFirst)) then begin
+          if A^.RootCount=0 then A^.RootFirst:=B^.RootFirst;
+          if A^.HeadCount=0 then A^.HeadFirst:=B^.HeadFirst;
+          Inc(A^.RootCount,B^.RootCount);Inc(A^.HeadCount,B^.HeadCount);
+          A^.StableCount:=A^.RootCount;A^.WeedCount:=A^.HeadCount;
+          Continue;
+        end;
+      end;
+      Inc(Dst);
+      if Src<>Dst then FDrawRuns[Dst]:=B^;
+    end;
+    FDrawRunCount:=Dst+1;
+  end;
   procedure Queue(var Run:TDrawRun;Distant:Boolean;Depth,Distance:Single);
   var Signature:Integer;
   begin
@@ -1138,6 +1163,11 @@ var Camera,WorldCamera,Sun,HalfSize,ViewCenter:TVector3;Projection,View,Model,Vi
         RootFirst:=S.Cells[C].RootFirst;RootCount:=S.Cells[C].RootCount;StableCount:=S.Cells[C].StableCount;
         HeadFirst:=S.Cells[C].HeadFirst;HeadCount:=S.Cells[C].HeadCount;
         WeedCount:=S.Cells[C].WeedCount;
+      end;
+      FDrawRuns[FDrawRunCount].Signature:=Signature;
+      with FDrawRuns[FDrawRunCount] do begin
+        if (Signature div 15) mod 2<>0 then RootCount:=StableCount;
+        if Signature mod 5=1 then begin RootCount:=0;HeadCount:=WeedCount end;
       end;
       FDrawRuns[FDrawRunCount].Depth:=Depth;FDrawRuns[FDrawRunCount].Distance:=Distance;
       Inc(FDrawRunCount);Exit;
@@ -1222,6 +1252,7 @@ begin
     end;
      { Sort already coalesced ranges, never split them into per-patch draws. }
      if VegetationDepthOrder and (FDrawRunCount>1) then SortRuns(0,FDrawRunCount-1);
+     if VegetationAcceptedRoots and (FDrawRunCount>1) then MergeAccepted;
      for I:=0 to FDrawRunCount-1 do with FDrawRuns[I] do begin
        if Accepted then begin
          Inc(FDrawCalls,FRenderer.DrawAccepted(PatchTexture,RootBuffer,HeadBuffer,1024,RootFirst,RootCount,StableCount,HeadFirst,HeadCount,WeedCount,Kind,Depth,Distance));

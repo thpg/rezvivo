@@ -28,7 +28,7 @@ var App:TAppearanceNode;Geo:TAbstractComposedGeometryNode;Coord:TCoordinateNode;
     Result:=Vector3(Axis.X,Axis.Y,Axis.Z);
   end;
 begin
-  if not((Preset='tshirt')or(Preset='sweatshirt')or(Preset='tank_top')or(Preset='crop_top'))then Exit;
+  if not((Preset='tshirt')or(Preset='sweatshirt')or(Preset='tank_top')or(Preset='crop_top')or(Preset='shorts'))then Exit;
   if(Rig=nil)or not(Shape.Appearance is TAppearanceNode)or
     not(Shape.Geometry is TAbstractComposedGeometryNode)then Exit;
   App:=TAppearanceNode(Shape.Appearance);Geo:=TAbstractComposedGeometryNode(Shape.Geometry);
@@ -48,6 +48,7 @@ begin
   if Preset='crop_top'then begin Hem:=1.15;Ease:=0.70 end;
   if Preset='tank_top'then Ease:=0.72;
   if Preset='tshirt'then Hem:=0.981;
+  if Preset='shorts' then begin Hem:=0.77;Ease:=-1 end;
   if Preset='sweatshirt'then begin Hem:=0.979;Ease:=1.25 end;
   Eff:=TEffectNode.Create('AvatarGarmentDrape');Eff.Language:=slGLSL;Eff.UniformMissing:=umIgnore;
   Eff.InternalCacheVertexAnimation:=True;
@@ -55,11 +56,17 @@ begin
   Eff.AddCustomField(TSFVec3f.Create(Eff,True,'agArmL',MaterialAxis(L,ElbowL)));
   Eff.AddCustomField(TSFVec3f.Create(Eff,True,'agArmR',MaterialAxis(R,ElbowR)));
   VS:=TEffectPartNode.Create;VS.ShaderType:=stVertex;
-  VS.Contents:='attribute vec3 agRest;uniform vec3 agStyle,agArmL,agArmR;uniform vec4 uBodyProfile;mat4 bodyJoint(int j);'+#10+
+  VS.Contents:=RiderBodyProfileGLSL+
+    'attribute vec3 agRest;uniform vec3 agStyle,agArmL,agArmR;mat4 bodyJoint(int j);'+#10+
     '#ifndef GL_ES'+#10+'mat4 skinMatrix;'+#10+'#endif'+#10+DrapeBasis+
     'void PLUG_vertex_object_space(inout vec4 p,inout vec3 n){'+#10+
     ' vec3 r=agRest;float side=r.x<0.0?-1.0:1.0;int arm='+IntToStr(L)+';if(side<0.0)arm='+IntToStr(R)+';'+#10+
     ' mat3 chest=mat3(bodyJoint('+IntToStr(Chest)+')),pelvis=mat3(bodyJoint('+IntToStr(Hip)+'));'+#10+
+    ' if(agStyle.z<0.){mat3 leg=mat3(skinMatrix);vec3 axis=normalize(leg*vec3(0,1,0));'+#10+
+    ' float bend=clamp(dot(axis,normalize(pelvis*vec3(0,0,1))),-.8,.8);vec2 cuff=agRamp(.765,.85,r.y);'+#10+
+    ' float a=side*r.x*45.+r.z*29.+bend*2.2;float h=(.0033+.0028*abs(bend))*(.55+.45*sin(a));'+#10+
+    ' vec3 grad=leg*(vec3(side*45.,0.,29.)*(.45*(.0033+.0028*abs(bend))*cos(a)*(1.-cuff.x))-vec3(0.,h*cuff.y,0.));'+#10+
+    ' p.xyz+=agStyle.x*(n*h*(1.-cuff.x)+axis*(.007*bend*(1.-cuff.x)));n=normalize(n-grad+n*dot(n,grad));return;}'+#10+
     ' vec3 up=normalize(chest*vec3(0,1,0)),front=normalize(pelvis*vec3(0,0,1));'+#10+
     ' float bend=clamp(dot(up,front),-.5,.9);'+#10+
     ' vec3 armAxis=normalize(mat3(bodyJoint(arm))*(side>0.0?agArmL:agArmR));'+#10+
@@ -80,10 +87,21 @@ begin
     ' agFold(r,vec3(side*.108,agStyle.y+.081+.013*phase,.005),vec3(12,13,6),'+#10+
     '   vec3(side*(27.0+23.0*lift),91,12),.8*side+phase,(.008+.006*compression)*slack*seam,h,g);'+#10+
     ' agFold(r,vec3(side*.139,1.258+.019*phase,-.035),vec3(13,9,7),'+#10+
-    '   vec3(-side*62,60,side*17),1.1-side*.45+phase,(.004+.007*lift)*agStyle.z*seam,h,g);'+#10+
+    '   vec3(-side*52.0,54.0,side*17.0),1.1-side*.45+phase,(.004+.010*lift)*agStyle.z*seam,h,g);'+#10+
+    { Raising one arm takes up the shoulder ease diagonally. This longer
+      fold remains legible on the coarse upper panel, including sleeveless tops. }
+    ' agFold(r,vec3(side*.124,1.329+.016*phase,.052),vec3(10,15,9),'+#10+
+    '   vec3(-side*40.0,57.0,15.0),.7+phase,(.002+.010*lift)*agStyle.z*seam,h,g);'+#10+
     ' agFold(r,vec3(0,agStyle.y+.056,.085),vec3(12,21,12),vec3(18,103,9),'+#10+
     '   .9+phase,(.0035+.008*compression)*slack,h,g);'+#10+
-    ' vec3 grad=frame*g;p.xyz+=n*h*agStyle.x;n=normalize(n-grad+n*dot(grad,n));'+#10+'}';
+    ' vec3 grad=frame*g;p.xyz+=n*h*agStyle.x;n=normalize(n-grad+n*dot(grad,n));'+#10+
+    { On a relaxed short sleeve the front panel bridges the fold between
+      the chest and the shoulder. Limit the transferred skin crease here;
+      the inner sleeve, back and freely raised arm retain their own normals. }
+    ' float bridge=sleeved*(1.0-lift)*smoothstep(.10,.15,ax)*(1.0-smoothstep(.20,.245,ax));'+#10+
+    ' bridge*=smoothstep(1.215,1.28,r.y)*(1.0-smoothstep(1.36,1.42,r.y))*smoothstep(-.016,.045,r.z);'+#10+
+    ' vec3 panel=normalize(chest*vec3(side*.55,.12,1));float crease=1.0-smoothstep(.12,.78,dot(n,panel));'+#10+
+    ' n=normalize(mix(n,panel,.54*bridge*crease));p.xyz+=panel*(.004*agStyle.x*bridge*crease);'+#10+'}';
   Eff.SetParts([VS]);ShareRiderEffect(Eff);App.FdEffects.Add(Eff);
 end;
 end.

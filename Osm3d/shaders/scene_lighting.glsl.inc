@@ -1,5 +1,5 @@
 '// Scene-linear lighting. All custom world surfaces share these parameters.' + #10 +
-'uniform vec4 rz_scene; // enabled, display transform, exposure, reserved' + #10 +
+'uniform vec4 rz_scene; // enabled, display transform, exposure, winter snow cover' + #10 +
 'uniform vec4 rz_light; // sunlight, sky irradiance/pi, ground irradiance/pi' + #10 +
 'vec3 rzSceneSky(vec3 n) {' + #10 +
 '    return mix(vec3(.96,.91,.83)*rz_light.z,' + #10 +

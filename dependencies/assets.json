@@ -2014,10 +2014,18 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/audio/credits.json",
-    "bytes": 2982,
-    "sha256": "d6b325e5259985a6995fddbb78ce77ca718299994d4d79ee3a6cfdb8c4f11935",
+    "bytes": 3347,
+    "sha256": "2f610eac1d18034ae954bf193759682069b699499abc26f30ec94c5cd554489a",
     "license": "SEE-CREDITS",
     "source": "rezvivo-osm-bckl/data/audio/credits.json"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/audio/crickets.ogg",
+    "license": "CC0-1.0",
+    "source": "syncopika, OpenGameArt",
+    "evidence": "data/audio/credits.json",
+    "bytes": 484922,
+    "sha256": "368c45c43f589f22b5e010009758fb9e5df10eb80ed8cdd14dd07c001807439c"
   },
   {
     "path": "rezvivo-osm-bckl/data/audio/forest.ogg",
@@ -2142,8 +2150,8 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/avatars/RIDER.glb",
-    "bytes": 20995280,
-    "sha256": "3e8243a69252dbeb2c6b737735d364474122ed8c8e1ec56855d98973b635ff6e",
+    "bytes": 21085036,
+    "sha256": "c19d543894ea630bedcdcee3a0e756547263a662d1794a5bb9bc9d2072846c4c",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO; MakeHuman CC0 head asset data",
     "evidence": "Project-created rider with adapted CC0 head; data/licenses/makehuman/NOTICE.txt"
@@ -2159,7 +2167,7 @@
   {
     "path": "rezvivo-osm-bckl/data/avatars/hair/FEM-groom.hair",
     "bytes": 9974144,
-    "sha256": "203f01feccc895318602f42e28bcd6c1f16b8e7afc1c68ab76f2d6beef03c7b3",
+    "sha256": "c428ce3494096efb5e5a3acfc0bd4a8b8ba0da0364117aa8e44a6eb741cf4a4c",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created rider data and rendered hairstyle previews"
@@ -2199,7 +2207,7 @@
   {
     "path": "rezvivo-osm-bckl/data/avatars/hair/MEN-groom.hair",
     "bytes": 9973676,
-    "sha256": "c3769f795c81e27682e5b4d0ac0fc837f6f3b758460198798e53adce6177b564",
+    "sha256": "8f5d9f66a3a9ce22afbc7191108340987572b87b5ba1914ada5b0fb4771d3dca",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created rider data and rendered hairstyle previews"
@@ -2257,16 +2265,16 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 1420264,
-    "sha256": "dcd1d47745a1c221a82b6918e15de109f57b27ee656f189399ab1a91abe4cc65"
+    "bytes": 1881648,
+    "sha256": "64fb538f1a2e5ee0610c7456e08224799433be3cd38af68057aa02512f105087"
   },
   {
     "path": "rezvivo-osm-bckl/data/avatars/wardrobe-lod.json",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 31608,
-    "sha256": "4ccc2c2fd4c429e6256fbd4b14f629e4a2deddfb9e76c1c48331f4fde016dee5"
+    "bytes": 38813,
+    "sha256": "5050ca6671d38c33c42016c6ffc51287cc78499d983e6c636a23167ad88bb76a"
   },
   {
     "path": "rezvivo-osm-bckl/data/bike/cranks/crank_l.glb",
@@ -2337,6 +2345,142 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/character-samples/0.glb",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO; MakeHuman CC0 head asset data",
+    "evidence": "Packaged character derived from RIDER.glb; data/licenses/makehuman/NOTICE.txt",
+    "bytes": 1206192,
+    "sha256": "d62c57e2c8048bb0ffe71c2be0f152902cd001f3d42bea271d4481565b0681af"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/character-samples/1.glb",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO; MakeHuman CC0 head asset data",
+    "evidence": "Packaged character derived from RIDER.glb; data/licenses/makehuman/NOTICE.txt",
+    "bytes": 2834520,
+    "sha256": "498240f2b6e0b10804da34bc5da2421ac749797b2ed0dc68dccccd91ad38bae1"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/character-samples/1.wardrobe",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 4,
+    "sha256": "e3566b3a06430868d71e9287dfd6c6c520a3da027aabea01951d407ee131dc2f"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/character-samples/2.glb",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO; MakeHuman CC0 head asset data",
+    "evidence": "Packaged character derived from RIDER.glb; data/licenses/makehuman/NOTICE.txt",
+    "bytes": 2843848,
+    "sha256": "b4eafd81bc816eec6d37a6b1587dfaf09ef6fd0fd0a4f1153110154ce6cf7877"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/character-samples/2.wardrobe",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 4,
+    "sha256": "e3566b3a06430868d71e9287dfd6c6c520a3da027aabea01951d407ee131dc2f"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/character-samples/3.glb",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO; MakeHuman CC0 head asset data",
+    "evidence": "Packaged character derived from RIDER.glb; data/licenses/makehuman/NOTICE.txt",
+    "bytes": 2844296,
+    "sha256": "0a4e042f61f886b8372aa004e061e74e853a4bddcc838216d64807e80e948027"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/character-samples/3.wardrobe",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 4,
+    "sha256": "e3566b3a06430868d71e9287dfd6c6c520a3da027aabea01951d407ee131dc2f"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/character-samples/4.glb",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO; MakeHuman CC0 head asset data",
+    "evidence": "Packaged character derived from RIDER.glb; data/licenses/makehuman/NOTICE.txt",
+    "bytes": 2844428,
+    "sha256": "30a3d36a4becdb4da63e5f421b9f4c7c703823bdfdf911cac9e49c61b81a4f83"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/character-samples/4.wardrobe",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 4,
+    "sha256": "e3566b3a06430868d71e9287dfd6c6c520a3da027aabea01951d407ee131dc2f"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/character-samples/5.glb",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO; MakeHuman CC0 head asset data",
+    "evidence": "Packaged character derived from RIDER.glb; data/licenses/makehuman/NOTICE.txt",
+    "bytes": 2852864,
+    "sha256": "7f683edc8c17f211415ebdce71ccbc3ed9ad38b18bafd89d43fab81f8077512a"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/character-samples/5.wardrobe",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 4,
+    "sha256": "e3566b3a06430868d71e9287dfd6c6c520a3da027aabea01951d407ee131dc2f"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/character-samples/6.glb",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO; MakeHuman CC0 head asset data",
+    "evidence": "Packaged character derived from RIDER.glb; data/licenses/makehuman/NOTICE.txt",
+    "bytes": 2858932,
+    "sha256": "aab868d68b0a1248f4783021ddffb6735c3bf2a19b1003b4e3afbe42cc93baf8"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/character-samples/6.wardrobe",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 4,
+    "sha256": "e3566b3a06430868d71e9287dfd6c6c520a3da027aabea01951d407ee131dc2f"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/character-samples/7.glb",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO; MakeHuman CC0 head asset data",
+    "evidence": "Packaged character derived from RIDER.glb; data/licenses/makehuman/NOTICE.txt",
+    "bytes": 2859172,
+    "sha256": "9a8ef854df968c53d7f80ea2d321ac7da0716b5d5d107f16a1dc5dc0f12367a4"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/character-samples/7.wardrobe",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 4,
+    "sha256": "e3566b3a06430868d71e9287dfd6c6c520a3da027aabea01951d407ee131dc2f"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/character-samples/8.glb",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO; MakeHuman CC0 head asset data",
+    "evidence": "Packaged character derived from RIDER.glb; data/licenses/makehuman/NOTICE.txt",
+    "bytes": 2862576,
+    "sha256": "9fdea1aa38b0dee662e3ba0e426f2d7ab4d7af279f860b3fab15e8a58d93c61c"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/character-samples/8.wardrobe",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 4,
+    "sha256": "e3566b3a06430868d71e9287dfd6c6c520a3da027aabea01951d407ee131dc2f"
   },
   {
     "path": "rezvivo-osm-bckl/data/clouds1/clouds1_down.bmp",
@@ -2585,8 +2729,8 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created procedural Dream World; route geometry from bundled public ready route",
-    "bytes": 9850382,
-    "sha256": "02535b137a4f6c12cf4dd9aad1ffd295ba7c32896dfee76c755bdadb33a0926b"
+    "bytes": 9769873,
+    "sha256": "f461b5d7be10587e418d000fb696fc3c33353671a185038c9685da289fc68162"
   },
   {
     "path": "rezvivo-osm-bckl/data/dream-worlds/krylatskoye-island/preview.png",
@@ -2602,7 +2746,7 @@
     "source": "REZVIVO",
     "evidence": "Project-created procedural Dream World; route geometry from bundled public ready route",
     "bytes": 691257,
-    "sha256": "a5bc98793694c1bbce5c8b8a519d1e6d17581362c4c2cf356ed72655f6a28138"
+    "sha256": "d664a74dd93ff5f60dd6e8a9217a354a2ae7a185ae0606e4d5cd4635c4fbb680"
   },
   {
     "path": "rezvivo-osm-bckl/data/dream-worlds/lighthouse-island/island.x3d",
@@ -2810,6 +2954,14 @@
     "evidence": "Natural Earth public-domain geographic data; see data/licenses/NaturalEarth.txt",
     "bytes": 645,
     "sha256": "f1186242708381ef37a6b455bb4f7b7517fc50bee74b02e3d95eb66c1ee8e0e7"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/licenses/SpectatorFlags.txt",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 873,
+    "sha256": "f80ddfa3185b6039e2109a56032a29ed484a548a240a2b422b6ea12e7cdc10df"
   },
   {
     "path": "rezvivo-osm-bckl/data/licenses/khronos-tonemapping/LICENSE.txt",
@@ -4882,8 +5034,8 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/shaders/tree.frag",
-    "bytes": 38108,
-    "sha256": "a38c41e34897035f4c0d354b8af7c0f1ccf5fb0a9e24fd12435335a6a44332b3",
+    "bytes": 39020,
+    "sha256": "816ee28b6f58efc886c72c7f8a6a59e500d278a5fe555c7804b5ef06b4d90e56",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4895,6 +5047,54 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/props/HandFlag.vs",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 1439,
+    "sha256": "0435c2421a3123e36f36416ac6a5bb8727d2a9c8a63cb04d7171f55a0e285b26"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/props/HandFlag.x3d",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 8602,
+    "sha256": "319d38fd824e7008c80e24876320927976c142d792b2aa99321a883850082c56"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/props/HandPhone.x3d",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 4165,
+    "sha256": "fb85dbe34b091bb2e35bdafd14efb58bbaa7488fba79882d2c5bd946b0065494"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/props/flag-cloth.bin",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 838664,
+    "sha256": "7ae27b5da7969a04257550ee4f458a12fc861f6ece9b6b7868135c89ec0cbfa2"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/props/ride-countries.bin",
+    "license": "Public domain (Natural Earth data)",
+    "source": "Natural Earth and REZVIVO",
+    "evidence": "data/licenses/SpectatorFlags.txt",
+    "bytes": 2060372,
+    "sha256": "1779d3e8561232ada35d5d641de2c81110d3b11c65139578500d3659314f2c5b"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/props/ride-flags.png",
+    "license": "National flag artwork and UCI mark, see notice",
+    "source": "country-flags contributors and Union Cycliste Internationale",
+    "evidence": "data/licenses/SpectatorFlags.txt",
+    "bytes": 801639,
+    "sha256": "1ccfb16c89149c2ba09b41ce4f49bffa886367950099cdef53ac9f0cbe565956"
   },
   {
     "path": "rezvivo-osm-bckl/data/ready-routes/catalog.json",
@@ -5220,99 +5420,259 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/ar.json",
-    "bytes": 30791,
-    "sha256": "f994eba531d54c7fdcb7cfe9d2288f026e9c0489e0ca4f97a86deaf9b7b7c1f4",
+    "bytes": 31233,
+    "sha256": "59eb5e3fb6d5a00351abee1d75351cb2c3e3fad548c5dbb7bd2034ef65d4f11b",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/de.json",
-    "bytes": 25554,
-    "sha256": "4d5c2ed782ce1d57ef7b53b8678e171ee2e1dca8e98651f9da68e306465388f2",
+    "bytes": 25939,
+    "sha256": "d5ad0de920914cf443574fc407aa43ed8afde27c6e7a16f6fcf13e29ac7372ec",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/en.json",
-    "bytes": 100103,
-    "sha256": "24495ff2f6ed7ac7b8f776720fbac5127a3d3581268b958d6b24a705a57a8b24",
+    "bytes": 100467,
+    "sha256": "5afe10676ae51f81ef3e11083abfdbd8f24abf31dd3827080436d28dad8fdb56",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/es.json",
-    "bytes": 25612,
-    "sha256": "d45153b5351527a0606ee85c7358d2bce2384a68a83e587b9832fe3e12de6617",
+    "bytes": 25997,
+    "sha256": "1515a262df5ffe613ba1c4b4bddb6bfef050ed6f0462b12e822db204f7205f43",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/fr.json",
-    "bytes": 26397,
-    "sha256": "f9c0306d439a139f5926ebf94f4c5fadf66440161d635d174ad4ffa4664e2d7f",
+    "bytes": 26785,
+    "sha256": "3f5373d37db3ca81b4e88791e13d527f18c980cf5223c42dc4ce0ad84e46772f",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/it.json",
-    "bytes": 25345,
-    "sha256": "04bb98f190e98023f5d6c8103f51f104163475ecaa219bc79942ac5cce90ed26",
+    "bytes": 25739,
+    "sha256": "343de63e311796cd046011cef4ed76664b25f96ba55a831345eaa61a1c08f3e2",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/ja.json",
-    "bytes": 29030,
-    "sha256": "5bbd7d9e57071581ffb41b4eda729ac095bdf1c579cb04c6b6bfd037e51fbfcc",
+    "bytes": 29417,
+    "sha256": "43db004ea1c54b41e74f77252ebf8a6cda21c03fb7d20d5c6c38f06203075e69",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/ko.json",
-    "bytes": 26722,
-    "sha256": "b85f5d1846243bcb2a1eef405381d732cfb64b8d77af9f36943fce47d886d05b",
+    "bytes": 27100,
+    "sha256": "4465071f3ffe0fbdfa8ce45dc9f33b9a8f1ad11f620a3088ec064a7f8a76b791",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/pt.json",
-    "bytes": 25177,
-    "sha256": "c2960fc011607b0822befa2997d7870c52d3ecd7bc79071d0523765ad1f8a03b",
+    "bytes": 25569,
+    "sha256": "d5a2917b02e56ff90b3aeedd4d8cf38697e5ee685682c3bd22c72e088b54fb87",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/ru.json",
-    "bytes": 157192,
-    "sha256": "78ae65f5febdd4ee3b99c8e382cc642dd62e55d7dc839b65da71da76aa559a89",
+    "bytes": 157654,
+    "sha256": "3185546787e90e673f83f8af23c9d28c14b4a4c8b27710ea4e61c0275ad324fb",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/zh-Hans.json",
-    "bytes": 23597,
-    "sha256": "f022f41b3db777e06a39022f1b3358bc458c5e75d9e5ebf678c65b2a9ec44b41",
+    "bytes": 23966,
+    "sha256": "14b166b011e7fa1974dcd2dfa42116dd1016486553ccccdf94ef60fd7d82e222",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/zh-Hant.json",
-    "bytes": 23420,
-    "sha256": "4ed31ebecbdc9c2088ea018a4347e6c36f57727915c48a3cb06a532ab553ddea",
+    "bytes": 23789,
+    "sha256": "2d30d6ed5d67da2b865d7b501cffeabd42d7cfbe91cf3d2e5367925282ab2342",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/0612d901d00fb7295876f16df71ab0db.rwz",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 741492,
+    "sha256": "e9a59b74e17ca7945f589e48a35792c0d4bc4e28f3dc82fd0b6a2407bc79bbfa"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/0b7df223e89eb106a0db6eea70f35fe7.rwz",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 749509,
+    "sha256": "ea77d8a88712d37f542e17dcfda253bd0efc5bd8e6eb4e06dd3861e916f2d2db"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/10d050c25d5fcde6ca14189a6b763254.rwz",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 792840,
+    "sha256": "c28b17f356db432837353191465049efd5ebf7902f6a6fbfd54e134902d30911"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/16bad6b682d97493870c6dbb0ab5b374.rwz",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 681455,
+    "sha256": "5a3f80e9337058a5dda67dde20690f401b2f86777567f43baefb8e395887f01e"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/17740741510ffd0b9fbf9436888ddc20.rwz",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 635266,
+    "sha256": "d09a7edcb763d4539fd2b4b49a8663104a38efff8633f3bd911cca45b0846c86"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/287c53f06a3f1a9dc873f16fdb550f26.rwz",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 645619,
+    "sha256": "5ea2b1ec58c299ecb9ab36181ca879dcf1b881dd680342b848f8121d1bd981a1"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/39ded632b8042709258109ee2933581c.rwz",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 769540,
+    "sha256": "c8a9c36b8f9b7767d6e1e4f99e153d306e83a7603c409ad526c4fc5c962fa7f4"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/480cae32acb48382f2640d4482a418f0.rwz",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 697591,
+    "sha256": "85eb715f499176e3d51efe8005a01cfdd874812b628f567f690011214be6db0d"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/5a845ab30356e9465cac451e79241232.rwz",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 757694,
+    "sha256": "92c568b082dfc462623849dcf0180494adb1383071d74bb415fe18119f894837"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/6a674be2aafd83dcaffe329d3ef6e0e7.rwz",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 773567,
+    "sha256": "6bfa5da14e0765e36b29e3063b332ccf63b7db0eb6b43f80f77db10d581f929e"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/6ba1327df673728fd18d7c417c47e9f3.rwz",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 630450,
+    "sha256": "d640214e8c382c5878451924d9b2c7f62a45aea0f221529a96d2c68f1431273d"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/74382fb8d83186cd4790ffdf8b4a22eb.rwz",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 802303,
+    "sha256": "ea9d5bbf3c61c265f8bc40c19a59ea4bd23cbe9a0f88ae7192bffa384eb668e5"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/7f99bd07817668c9de89df7027daa5ec.rwz",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 791743,
+    "sha256": "5c4939372d51cadfd0197c72a17cec7aa9b05603ddbcb3015594b7b67e60fba3"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/a1d047068eac5f06389348f5b62e8270.rwz",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 674415,
+    "sha256": "c1a6f8323362a3d9fce89a18d4593e893692ab240613d0d3e51fe4cd2ade45a6"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/ab89f5e027b733b37f0d9c9956aacd04.rwz",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 729128,
+    "sha256": "79811e1c8a81471780e94c1eb7dd2464b0ecb2f5179c451db20de175a6fb9f57"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/ea3d3dbb2d4071246d9180b489442fe7.rwz",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 639728,
+    "sha256": "b1a581170a8578994bad8cf8d48581a4a2dd5161a0bc12423ed84849d4edfabe"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/f2511dd846faa993e513aca861062989.rwz",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 827960,
+    "sha256": "76d9d0d8af41d438067458dcf26b75bd3d02685e176047a72fde8c42896e7eed"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/f2eba50c6e39a5bfc7fbcffbc9704769.rwz",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 793783,
+    "sha256": "ad662897cb3449d6ce16e24e4389bddfed853376c3b024336bfa29baa5b216b0"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/f8c85b5a0938b27ab8af94e8fc88ff75.rwz",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 769544,
+    "sha256": "502f56366ebb2fe0e94802524de3a1d6d2b6cdfdc9c5e32900955081e84c119c"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/fc23875e93bc17a919b775497f93932d.rwz",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 635191,
+    "sha256": "576eb135a11616adff7bb4b4e19dc34fc6f0640a80f6f51089425edd362f9d65"
   },
   {
     "path": "rezvivo-osm-bckl/data/workouts/rezvivo/Cadence/cadence-35.zwo",

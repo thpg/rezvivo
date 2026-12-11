@@ -25,7 +25,7 @@ type
       const Packet: ICastleRenderInstance; const ModelTransform: TMatrix4);
   end;
 implementation
-uses RiderShaderSharing;
+uses RiderShaderSharing, RiderScreenLighting;
 
 procedure TCharacterAttachmentLights.Bind(Source, Target: TX3DField);
 var I: Integer;
@@ -94,12 +94,13 @@ begin
           SE:=TEffectNode(S.FdEffects[J]); DE:=TEffectNode(D.FdEffects[J]);
           DE.UniformMissing:=SE.UniformMissing;
           DE.InternalCacheVertexAnimation:=SE.InternalCacheVertexAnimation;
+          RegisterCopiedRiderScreenSun(DE,Target);
           ShareRiderEffect(DE);
           if SE.InterfaceDeclarations=nil then Continue;
           for K:=0 to SE.InterfaceDeclarations.Count-1 do begin
             SF:=SE.InterfaceDeclarations[K].Field;
             DF:=DE.InterfaceDeclarations[K].Field;
-            if (SF<>nil) and not(SF is TSFNode) and not(SF is TMFNode) then Bind(SF,DF);
+            if (SF<>nil) and not SF.InternalRenderPassUniform and not(SF is TSFNode) and not(SF is TMFNode) then Bind(SF,DF);
           end;
         end;
       end;
