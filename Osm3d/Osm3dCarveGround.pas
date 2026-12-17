@@ -2266,11 +2266,17 @@ var
       begin
         t2 := Int64(LZ[iz]) * 2 + 1 - Int64(A0.Z) * 2;
         numX := Int64(A0.X) * dz2 + (Int64(B0.X) - A0.X) * t2;
-        lo2 := 0; hi2 := NXL - 1; col := 0;
+        { SegCell assigns a segment on a vertical grid line to the
+          column on its left. Sampling the column to its right ON the
+          same line would fill that entire untouched cell with the road.
+          Sample the interior of each column instead. Only cells without
+          arcs consume this winding. Keep the comparison exact for both
+          signs of dz2, which is always even. }
+        lo2 := 0; hi2 := CellsX - 1; col := 0;
         while lo2 <= hi2 do
         begin
           mid2 := (lo2 + hi2) div 2;
-          lhs := Int64(LX[mid2]) * dz2;
+          lhs := (Int64(LX[mid2]) + LX[mid2+1]) * (dz2 div 2);
           if ((dz2 > 0) and (lhs <= numX)) or
              ((dz2 < 0) and (lhs >= numX)) then
           begin

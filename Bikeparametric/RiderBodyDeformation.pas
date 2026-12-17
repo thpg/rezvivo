@@ -54,6 +54,7 @@ type
       end;
     var
       FShapes: array of TShape;
+      FFemurFit:Boolean;
       FMuscles: array of TRiderPoseMuscle;
       FPreparedThighs:array of TRiderPoseThigh;
       FBellyCentre,FBellyRadii:TVector3;
@@ -116,7 +117,7 @@ type
     function ShaderSource(const JointFunction:string;const Prepared:Boolean=False):string;
   end;
 implementation
-uses GltfCore, RiderCorrectiveData, RiderRuntimeAudit, RiderShaderSharing;
+uses GltfCore, RiderCorrectiveData, RiderRuntimeAudit, RiderShaderSharing, RiderKneeFit;
 
 procedure TRiderBodyDeformation.ExportComputeProfile(out Data:TBodyComputeProfile);
 begin
@@ -177,6 +178,7 @@ begin
   if D=nil then Exit;
   try
     if not(FInfo.Get('version',0)in[1,2])then raise EReadError.Create('Unsupported rider deformation version');
+    FFemurFit:=FInfo.Get('femurFit',0)=1;
     FRig:=Rig;S:=ArrOf(FInfo,'shapes');M:=ArrOf(FInfo,'muscles');
     { Explicit diagnostic comparison, read once at model load. }
     FSurfaceGradients:=GetEnvironmentVariable('REZVIVO_RIDER_NORMAL_GRADIENTS')<>'0';
@@ -246,8 +248,9 @@ begin
         for K:=0 to 3 do A.FdValue.Items.Add(T.Data[K]);
       end;
       G.FdAttrib.Add(A);
-      { xy: neutral contact, zw: surface derivatives of the muscle envelope.
-        Reuse the attribute slot; no extra mesh data or animated CPU work. }
+      { zw holds the muscle envelope gradient. xy normally holds the two
+        neutral thigh contacts. Skin using only the belly (x) or no contact
+        can use y for the change in femur length without another attribute. }
       A:=TFloatVertexAttributeNode.Create;A.FdName.Value:='riderContactRest';A.NumComponents:=4;
       for V:=0 to N*4-1 do A.FdValue.Items.Add(0);
       G.FdAttrib.Add(A);FShapes[I].ContactAttr:=A;
@@ -316,7 +319,10 @@ procedure TRiderBodyDeformation.RefreshBind;
 var I,J,K,V,Index,Side,BellyJ:Integer;A,B,P,Q,C,R,G:TTripoVec3;M,BellyInv:TTripoMat4;
   Palette:array of TTripoMat4;ThighA,ThighB:array[0..1]of TTripoVec3;
   Thighs:TJSONArray;D,L,H,Radius,Depth:Single;
+  Fit:array[0..1]of TFemurFit;
   Metric:TFloatVertexAttributeNode;
+  function RestPoint(const V:TVector3):TTripoVec3;inline;
+  begin Result:=V3(V.X,V.Y,V.Z) end;
 begin
   FLengths.Clear;
   SetLength(Palette,FRig.JointCount);
@@ -347,6 +353,9 @@ begin
     J:=Thighs.Arrays[Side].Integers[1];M:=Mat4Inverse(FRig.NativeInvBind[J]);
     FPreparedThighs[Side].JB:=J;FPreparedThighs[Side].B:=Vector3(M[12],M[13],M[14]);
     ThighB[Side]:=Mat4MulPoint(Palette[J],V3(M[12],M[13],M[14]));
+    if FFemurFit then
+      Fit[Side]:=FemurFit(RestPoint(FPreparedThighs[Side].A),RestPoint(FPreparedThighs[Side].B),
+        V3Len(V3Sub(ThighB[Side],ThighA[Side])),J);
   end;
   { Only a profile/bind edit computes neutral proxy overlap. Animation uploads
     two scalars and evaluates the same contact field entirely on the GPU. }
@@ -357,6 +366,13 @@ begin
         (TFloatVertexAttributeNode(FShapes[I].Geometry.FdAttrib[K]).NameField='riderFabricMetric')then
         Metric:=TFloatVertexAttributeNode(FShapes[I].Geometry.FdAttrib[K]);
     for V:=0 to High(FShapes[I].Centre)do begin
+      if FFemurFit and (FShapes[I].Tissue[V].Z<0.0001) and (FShapes[I].Centre[V].W>0) then begin
+        Index:=FShapes[I].First+V;
+        P:=FRig.Positions[Index];
+        Side:=Ord(P.X<0);
+        FShapes[I].ContactAttr.FdValue.Items[V*4+1]:=FemurFraction(Fit[Side],P,
+          FRig.Joints[Index],FRig.Weights[Index]);
+      end;
       if(Metric=nil)and(Abs(FShapes[I].Tissue[V].Z)<0.0001)then Continue;
       Index:=FShapes[I].First+V;P:=V3(0,0,0);
       for K:=0 to 3 do if FRig.Weights[Index][K]>0 then
@@ -375,12 +391,19 @@ begin
           Depth:=Max(0,Radius-V3Len(V3Sub(P,V3Add(A,V3Scale(B,H)))));
         end;
         FShapes[I].ContactAttr.FdValue.Items[V*4+Side]:=Depth;
+        if FFemurFit and (FShapes[I].Tissue[V].Z<0) then Break;
       end;
     end;
     FShapes[I].ContactAttr.FdValue.Changed;
     if Metric<>nil then Metric.FdValue.Changed;
   end;
   if FSurfaceGradients then RefreshSurfaceGradients;
+  { Changing a FloatVertexAttribute value only requests a redraw in CGE.
+    Invalidate the owning geometry once after the fitted contact and gradient
+    data are complete, otherwise a native rider can retain the previous
+    profile's attribute buffer until the next activity switch. }
+  for I:=0 to High(FShapes) do
+    FShapes[I].Geometry.FdAttrib.Changed;
   RefreshGarmentSupport;
   SendConstants;
 end;
@@ -432,9 +455,51 @@ type TGradient=record
 end;
 var C:array of TTripoVec3; Tissue:array of TVector4;
   Acc:array of TGradient; AliasIndex:array of Integer;
-  Keys:TStringList;Key:string;I,J,K,V,N,A,B,D,Corner,Slot,Root:Integer;
+  I,J,K,V,N,A,B,D,Corner,Slot,Root:Integer;
   Tri:array[0..2]of Integer; E1,E2,Cross,G1,G2,DC1,DC2,T,U,Normal,Grad:TTripoVec3;
   Area,Den,W0,W1,W2:Single; Values:array[0..11]of Single;
+  procedure GroupVertices;
+  type
+    TPositionKey=record X,Y,Z:Int64 end;
+  var
+    Heads,Next:array of Integer;
+    Positions:array of TPositionKey;
+    V,J,K,Slot:Integer;
+    Hash:Cardinal;
+    P:TTripoVec3;
+    Key:TPositionKey;
+    procedure Mix(const Value: Int64); inline;
+    begin
+      Hash:=Cardinal((QWord(Hash xor Cardinal(Value and $FFFFFFFF))*16777619) and $FFFFFFFF);
+    end;
+  begin
+    { Only equality matters here. Keep the same micrometre rounding and
+      ordered four-joint tuple. A collision never merges different vertices.
+      Triangle and corner order still determine every floating-point sum. }
+    SetLength(Heads,N);SetLength(Next,N);SetLength(Positions,N);
+    for V:=0 to N-1 do
+    begin
+      P:=FRig.Positions[V];
+      Key.X:=Round(P.X*1E6);Key.Y:=Round(P.Y*1E6);Key.Z:=Round(P.Z*1E6);
+      Hash:=2166136261;
+      Mix(Key.X);Mix(Key.Y);Mix(Key.Z);
+      for K:=0 to 3 do Mix(FRig.Joints[V][K]);
+      Slot:=Hash mod Cardinal(N);
+      J:=Heads[Slot]-1;
+      while J>=0 do
+      begin
+        if (Positions[J].X=Key.X) and (Positions[J].Y=Key.Y) and
+           (Positions[J].Z=Key.Z) and (FRig.Joints[V][0]=FRig.Joints[J][0]) and
+           (FRig.Joints[V][1]=FRig.Joints[J][1]) and (FRig.Joints[V][2]=FRig.Joints[J][2]) and
+           (FRig.Joints[V][3]=FRig.Joints[J][3]) then Break;
+        J:=Next[J]-1;
+      end;
+      if J<0 then begin
+        Positions[V]:=Key;Next[V]:=Heads[Slot];Heads[Slot]:=V+1;J:=V;
+      end;
+      AliasIndex[V]:=J;
+    end;
+  end;
   function WeightAt(Vertex,Joint:Integer):Single;
   var L:Integer;
   begin
@@ -454,72 +519,56 @@ begin
     C[J]:=V3(FShapes[I].Attr.FdValue.Items[K],FShapes[I].Attr.FdValue.Items[K+1],FShapes[I].Attr.FdValue.Items[K+2]);
     Tissue[J]:=FShapes[I].Tissue[V];
   end;
-  Keys:=TStringList.Create;
-  try
-    { Append then sort once. Sorted insertion shifts an O(N) pointer array
-      for every vertex and made body-profile edits unnecessarily expensive. }
-    for V:=0 to N-1 do begin
-      T:=FRig.Positions[V];
-      Key:=IntToStr(Round(T.X*1E6))+','+IntToStr(Round(T.Y*1E6))+','+IntToStr(Round(T.Z*1E6));
-      for K:=0 to 3 do Key:=Key+','+IntToStr(FRig.Joints[V][K]);
-      Keys.AddObject(Key,TObject(PtrUInt(V+1)));
-    end;
-    Keys.Sort;Key:='';Root:=-1;
-    for I:=0 to Keys.Count-1 do begin
-      V:=PtrUInt(Keys.Objects[I])-1;
-      if(I=0)or(Keys[I]<>Key)then begin Root:=V;Key:=Keys[I] end;
-      AliasIndex[V]:=Root;
-    end;
-    for I:=0 to Length(FRig.Indices)div 3-1 do begin
-      for K:=0 to 2 do Tri[K]:=FRig.Indices[I*3+K];
-      A:=Tri[0];B:=Tri[1];D:=Tri[2];
-      { Appended garments must not contribute to body-normal gradients, even
-        when a sewn edge shares its position and skin weights with the body. }
-      if(A>=N)or(B>=N)or(D>=N)then Continue;
-      E1:=V3Sub(FRig.Positions[B],FRig.Positions[A]);E2:=V3Sub(FRig.Positions[D],FRig.Positions[A]);
-      Cross:=V3Cross(E1,E2);Den:=V3Dot(Cross,Cross);if Den<1E-18 then Continue;
-      Area:=Sqrt(Den);G1:=V3Scale(V3Cross(E2,Cross),1/Den);G2:=V3Scale(V3Cross(Cross,E1),1/Den);
-      DC1:=V3Sub(C[B],C[A]);DC2:=V3Sub(C[D],C[A]);
-      for Corner:=0 to 2 do begin
-        V:=Tri[Corner];Root:=AliasIndex[V];Acc[Root].Area:=Acc[Root].Area+Area;
-        { Different muscles have different local maps. Estimate an envelope
-          within its own connected patch, not across an unrelated tendon. }
-        if(Tissue[A].X>=0)and(Tissue[A].X=Tissue[B].X)and(Tissue[A].X=Tissue[D].X)then begin
-          Grad:=V3Add(V3Scale(G1,Tissue[B].Y-Tissue[A].Y),V3Scale(G2,Tissue[D].Y-Tissue[A].Y));
-          Acc[Root].Muscle:=V3Add(Acc[Root].Muscle,V3Scale(Grad,Area));
-          Acc[Root].MuscleArea:=Acc[Root].MuscleArea+Area;
-        end;
-        for Slot:=0 to 2 do begin
-          J:=FRig.Joints[V][Slot];W0:=WeightAt(A,J);W1:=WeightAt(B,J);W2:=WeightAt(D,J);
-          Grad:=V3Add(V3Scale(G1,W1-W0),V3Scale(G2,W2-W0));
-          Acc[Root].Weight[Slot]:=V3Add(Acc[Root].Weight[Slot],V3Scale(Grad,Area));
-          Grad:=V3Add(V3Scale(G1,Component(DC1,Slot)),V3Scale(G2,Component(DC2,Slot)));
-          Acc[Root].Centre[Slot]:=V3Add(Acc[Root].Centre[Slot],V3Scale(Grad,Area));
-        end;
+  GroupVertices;
+  for I:=0 to Length(FRig.Indices)div 3-1 do begin
+    for K:=0 to 2 do Tri[K]:=FRig.Indices[I*3+K];
+    A:=Tri[0];B:=Tri[1];D:=Tri[2];
+    { Appended garments must not contribute to body-normal gradients, even
+      when a sewn edge shares its position and skin weights with the body. }
+    if(A>=N)or(B>=N)or(D>=N)then Continue;
+    E1:=V3Sub(FRig.Positions[B],FRig.Positions[A]);E2:=V3Sub(FRig.Positions[D],FRig.Positions[A]);
+    Cross:=V3Cross(E1,E2);Den:=V3Dot(Cross,Cross);if Den<1E-18 then Continue;
+    Area:=Sqrt(Den);G1:=V3Scale(V3Cross(E2,Cross),1/Den);G2:=V3Scale(V3Cross(Cross,E1),1/Den);
+    DC1:=V3Sub(C[B],C[A]);DC2:=V3Sub(C[D],C[A]);
+    for Corner:=0 to 2 do begin
+      V:=Tri[Corner];Root:=AliasIndex[V];Acc[Root].Area:=Acc[Root].Area+Area;
+      { Different muscles have different local maps. Estimate an envelope
+        within its own connected patch, not across an unrelated tendon. }
+      if(Tissue[A].X>=0)and(Tissue[A].X=Tissue[B].X)and(Tissue[A].X=Tissue[D].X)then begin
+        Grad:=V3Add(V3Scale(G1,Tissue[B].Y-Tissue[A].Y),V3Scale(G2,Tissue[D].Y-Tissue[A].Y));
+        Acc[Root].Muscle:=V3Add(Acc[Root].Muscle,V3Scale(Grad,Area));
+        Acc[Root].MuscleArea:=Acc[Root].MuscleArea+Area;
+      end;
+      for Slot:=0 to 2 do begin
+        J:=FRig.Joints[V][Slot];W0:=WeightAt(A,J);W1:=WeightAt(B,J);W2:=WeightAt(D,J);
+        Grad:=V3Add(V3Scale(G1,W1-W0),V3Scale(G2,W2-W0));
+        Acc[Root].Weight[Slot]:=V3Add(Acc[Root].Weight[Slot],V3Scale(Grad,Area));
+        Grad:=V3Add(V3Scale(G1,Component(DC1,Slot)),V3Scale(G2,Component(DC2,Slot)));
+        Acc[Root].Centre[Slot]:=V3Add(Acc[Root].Centre[Slot],V3Scale(Grad,Area));
       end;
     end;
-    for I:=0 to High(FShapes)do begin
-      for V:=0 to High(FShapes[I].Centre)do begin
-        J:=FShapes[I].First+V;Root:=AliasIndex[J];Area:=Max(Acc[Root].Area,1E-12);
-        Normal:=V3Norm(FRig.Normals[J]);
-        if Abs(Normal.Y)<0.9 then T:=V3Norm(V3Cross(Normal,V3(0,1,0)))
-        else T:=V3Norm(V3Cross(Normal,V3(1,0,0)));
-        U:=V3Cross(Normal,T);
-        for K:=0 to 2 do begin
-          Values[K]:=V3Dot(Acc[Root].Weight[K],T)/Area;
-          Values[3+K]:=V3Dot(Acc[Root].Weight[K],U)/Area;
-          Values[6+K]:=V3Dot(Acc[Root].Centre[K],T)/Area;
-          Values[9+K]:=V3Dot(Acc[Root].Centre[K],U)/Area;
-        end;
-        for K:=0 to 11 do FShapes[I].Gradient[K div 4].FdValue.Items[V*4+K mod 4]:=Values[K];
-        Den:=Max(Acc[Root].MuscleArea,1E-12);
-        FShapes[I].ContactAttr.FdValue.Items[V*4+2]:=V3Dot(Acc[Root].Muscle,T)/Den;
-        FShapes[I].ContactAttr.FdValue.Items[V*4+3]:=V3Dot(Acc[Root].Muscle,U)/Den;
+  end;
+  for I:=0 to High(FShapes)do begin
+    for V:=0 to High(FShapes[I].Centre)do begin
+      J:=FShapes[I].First+V;Root:=AliasIndex[J];Area:=Max(Acc[Root].Area,1E-12);
+      Normal:=V3Norm(FRig.Normals[J]);
+      if Abs(Normal.Y)<0.9 then T:=V3Norm(V3Cross(Normal,V3(0,1,0)))
+      else T:=V3Norm(V3Cross(Normal,V3(1,0,0)));
+      U:=V3Cross(Normal,T);
+      for K:=0 to 2 do begin
+        Values[K]:=V3Dot(Acc[Root].Weight[K],T)/Area;
+        Values[3+K]:=V3Dot(Acc[Root].Weight[K],U)/Area;
+        Values[6+K]:=V3Dot(Acc[Root].Centre[K],T)/Area;
+        Values[9+K]:=V3Dot(Acc[Root].Centre[K],U)/Area;
       end;
-      for K:=0 to 2 do FShapes[I].Gradient[K].FdValue.Changed;
-      FShapes[I].ContactAttr.FdValue.Changed;
+      for K:=0 to 11 do FShapes[I].Gradient[K div 4].FdValue.Items[V*4+K mod 4]:=Values[K];
+      Den:=Max(Acc[Root].MuscleArea,1E-12);
+      FShapes[I].ContactAttr.FdValue.Items[V*4+2]:=V3Dot(Acc[Root].Muscle,T)/Den;
+      FShapes[I].ContactAttr.FdValue.Items[V*4+3]:=V3Dot(Acc[Root].Muscle,U)/Den;
     end;
-  finally Keys.Free end;
+    for K:=0 to 2 do FShapes[I].Gradient[K].FdValue.Changed;
+    FShapes[I].ContactAttr.FdValue.Changed;
+  end;
 end;
 procedure TRiderBodyDeformation.Update(const Effort:Single;const Phase:Double);
 begin
@@ -775,6 +824,25 @@ begin
     S.Add('#endif');
     S.Add(' vec3 centre=riderCentre.xyz;float blend=riderCentre.w;vec3 linear=(m*vec4(p,1.0)).xyz;');
     S.Add(' resultP=mix(linear,bodyRotate(q,p-centre)+(m*vec4(centre,1.0)).xyz,blend);');
+    if FFemurFit then begin
+      { Profile changes set the signed fraction once. The normal ride reuses
+        the posed segment from the worker. Native playback uses the same
+        endpoints in the native palette. The order in the atlas is L,R. }
+      S.Add(' if(riderTissue.z<.0001 && riderContactRest.y!=0.0){');
+      A:=ArrOf(FInfo,'thighs');
+      for I:=0 to 1 do begin
+        if I=0 then S.Add(' if(p.x>=0.0){') else S.Add(' else{');
+        if Prepared then
+          S.Add(' resultP+=uBodyPrepared['+IntToStr(Length(FMuscles)*2+3+I*2)+'].xyz*riderContactRest.y;')
+        else begin
+          S.Add(' vec3 a=(bodyJoint('+IntToStr(A.Arrays[I].Integers[0])+')*vec4('+Pivot(A.Arrays[I].Integers[0])+',1.0)).xyz;');
+          S.Add(' vec3 b=(bodyJoint('+IntToStr(A.Arrays[I].Integers[1])+')*vec4('+Pivot(A.Arrays[I].Integers[1])+',1.0)).xyz;');
+          S.Add(' resultP+=(b-a)*riderContactRest.y;');
+        end;
+        S.Add(' }');
+      end;
+      S.Add(' }');
+    end;
     S.Add(' resultN=normalize(mix(mat3(m)*n,bodyRotate(q,n),blend));');
     S.Add(' vec3 envelopeGradient=vec3(0.0);');
     { Differentiate the same CoR map used for positions. No extra IK calls or

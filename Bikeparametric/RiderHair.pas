@@ -19,6 +19,25 @@ type
     procedure InheritHistory(Previous:TCharacterRenderView);override;
     procedure ApplyFeedback(Source:TObject);override;
   end;
+  { Bound to one actor, never to its shared scene evaluator. }
+  TFutureHair=class
+  private
+    Task:TRiderFrameTask;
+    Solver:TRiderHairPhysics;
+    Points:THairPoints;
+    Frame:TMatrix4;
+    Gravity,Wind,Travel:TVector3;
+    Dt,Speed:Single;
+    FromTime:Double;
+    Style:TRiderHairStyle;
+    Helmet,Valid:Boolean;
+    procedure Calculate;
+  public
+    constructor Create;
+    destructor Destroy;override;
+    procedure Invalidate;
+  end;
+
   THairSimulationState = record
     Motion:THairMotionState;
     Color:TVector3;
@@ -120,6 +139,7 @@ type
     procedure RestoreView(const S:TRiderHairViewState);
     function LodTriangleCount(Lod:Integer):Integer;
   public
+    Future:TFutureHair;
     function CreateDetachedController:TRiderHairDetachedController;
     procedure CaptureSimulation(var State:THairSimulationState);
     procedure RestoreSimulation(const State:THairSimulationState);
@@ -160,7 +180,7 @@ var RiderWindWorld:TVector3=(X:1.2;Y:0;Z:0.35);
     RiderHairProbeFollow:Boolean=True;
     RiderHairProbeCoverage:Boolean=True;
 implementation
-uses SysUtils,Math,CastleRenderOptions,CastleRenderContext,RiderHairMaterial;
+uses SysUtils,Math,CastleTimeUtils,CastleRenderOptions,CastleRenderContext,RiderHairMaterial;
 type
   TRiderHairShape=class(TShapeNode)
   public
@@ -247,6 +267,9 @@ begin
       for I:=0 to HairLodCount-1 do begin
         Sh:=TRiderHairShape.Create('RiderHairScalp_'+IntToStr(I));
         Sh.Hair:=Self;Sh.Lod:=I;Sh.Appearance:=FBundlesAppearance;
+        { A few mm above the opaque head, this cap uses a clipped hairline.
+          The head supplies its occlusion where alpha tests are unavailable. }
+        Sh.MetadataInteger['rezvivo.rayTriangles']:=-1;
         Sh.Geometry:=FData.ScalpGeometry(I);FScalps[I]:=Sh;FScalpGroup.AddChildren(Sh);
       end;
     end;
@@ -278,6 +301,9 @@ begin
   for J:=0 to HairLodCount-1 do begin
     Sh:=TRiderHairShape.Create('RiderHair_'+HairIds[Value]+'_'+IntToStr(J));
     Sh.Hair:=Self;Sh.Lod:=J;
+    if FData.Styles[I].Mesh[J].OpaqueTriangles>0 then
+      Sh.MetadataInteger['rezvivo.rayTriangles']:=FData.Styles[I].Mesh[J].OpaqueTriangles
+    else Sh.MetadataInteger['rezvivo.rayTriangles']:=-1;
     Sh.Appearance:=App;Sh.Geometry:=FData.Geometry(I,J);Shapes[J]:=Sh;
   end;
   { Build all choices before publishing the graph. Adding geometry later would
@@ -641,6 +667,24 @@ begin
   FGpuAuthoritative:=False;
 end;
 
+constructor TFutureHair.Create;
+begin
+  inherited;
+  Task:=TRiderFrameTask.Create;Solver:=TRiderHairPhysics.Create;
+end;
+
+destructor TFutureHair.Destroy;
+begin Task.Free;Solver.Free;inherited end;
+
+procedure TFutureHair.Invalidate;
+begin Valid:=False end;
+
+procedure TFutureHair.Calculate;
+begin
+  Solver.Advance(Dt,Frame,Gravity,Wind,Travel,Speed);
+  Solver.RenderPoints(Points);
+end;
+
 procedure TRiderHair.CalculateStep;
 begin
   FPhysics.Advance(FStepDt,FStepFrame,FStepGravity,FStepWind,FStepTravel,FStepSpeed);
@@ -651,7 +695,7 @@ procedure TRiderHair.FinishUpdate;
 begin
   if not FStepReady then Exit;
   FStepReady:=False;
-  FPhysicsTask.Finish;
+  if FPhysicsTask<>nil then FPhysicsTask.Finish;
   if FStepUpload then begin
     Move(FStepPoints[0],FPoints.L^,SizeOf(FStepPoints));
     FPointsField.Send(FPoints);
@@ -707,8 +751,35 @@ begin
   FStepDt:=FTickAccum;FStepFrame:=Frame;FStepSpeed:=Speed;
   FStepGravity:=Gravity;FStepWind:=Wind;FStepTravel:=ToParent.MultDirection(Forward);
   FStepUpload:=RiderHairProbeUpload;
-  if FPhysicsTask=nil then FPhysicsTask:=TRiderFrameTask.Create;
-  FPhysicsTask.Submit(fwHair,@CalculateStep);
+  if RideVisualUpdate and (Future<>nil) then begin
+    { Keep rendering the last points in head-local space. The same evaluator
+      can switch between different actors while this copy integrates. }
+    if Future.Task.Pending then begin
+      if not Future.Task.TryTake(TFramesPerSecond.RenderFrameId) then Exit;
+      if Future.Valid and not Future.Task.Failed and (Future.Style=FStyle) and
+         (Future.Helmet=FHelmet) and (Future.FromTime=FPhysics.State.Time) and
+         (FTickAccum<=0.25) then begin
+        FPhysics.Restore(Future.Solver.State);
+        if FStepUpload then begin
+          Move(Future.Points[0],FPoints.L^,SizeOf(Future.Points));
+          FPointsField.Send(FPoints);
+        end;
+      end else RejectFrameResult;
+    end;
+    Future.Solver.ImportProfile(FPhysics.ExportProfile);
+    Future.Solver.Restore(FPhysics.State);Future.Solver.SetDetail(FLod);
+    Future.FromTime:=FPhysics.State.Time;Future.Frame:=Frame;
+    Future.Style:=FStyle;Future.Helmet:=FHelmet;Future.Valid:=True;
+    Future.Dt:=Min(0.1,FTickAccum);Future.Speed:=Speed;
+    Future.Gravity:=Gravity;Future.Wind:=Wind;Future.Travel:=FStepTravel;
+    if Future.Task.TrySubmit(fwHair,TFramesPerSecond.RenderFrameId,@Future.Calculate) then FTickAccum:=0;
+    Exit;
+  end;
+  if Future<>nil then Future.Invalidate;
+  if FutureFramesEnabled then CalculateStep else begin
+    if FPhysicsTask=nil then FPhysicsTask:=TRiderFrameTask.Create;
+    FPhysicsTask.Submit(fwHair,@CalculateStep);
+  end;
   FStepReady:=True;FTickAccum:=0;
 end;
 procedure TRiderHair.SetTorso(Scene:TCastleScene;const A,B:TVector3;Radius:Single);

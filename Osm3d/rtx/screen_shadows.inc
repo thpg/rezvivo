@@ -66,7 +66,12 @@ void Context::prepareSolar(Frame& f,const ReflectionCamera& camera){
         }
     }
     auto& out=*static_cast<ScreenCamera*>(f.views.mapped);out.camera=camera;
-    memcpy(out.solarU,solarData.solarU,sizeof(ScreenCamera)-sizeof(ReflectionCamera));
+    out.camera.sun[3]=parkedRange;
+    memcpy(out.solarU,solarData.solarU,offsetof(ScreenCamera,surfaceRefs)-offsetof(ScreenCamera,solarU));
+    // f.scene retains exactly this TLAS and its material table until the
+    // fence retires. Dynamic instances are appended after its static prefix.
+    out.surfaceRefs=f.scene->surfaceRefs.address;
+    out.staticCount=uint32_t(f.scene->rayInstances.size());out.reserved=0;
 }
 bool Context::screenTrace(const ReflectionCamera* camera,uint64_t expectedScene) {
     if(!active || active->id!=expectedScene || !screenPipeline || !screenFilterPipeline)return false;

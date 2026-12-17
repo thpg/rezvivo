@@ -1,6 +1,6 @@
 unit GameGraphicsUI;
 
-{$mode objfpc}{$H+}
+{$I castleconf.inc}
 
 interface
 
@@ -139,7 +139,7 @@ begin
 end;
 
 procedure TGraphicsPreview.Update(const SecondsPassed:Single;var HandleInput:Boolean);
-var Values:TGraphicsValues;O:TGraphicsOption;
+var Values:TGraphicsValues;
 begin
   inherited;
   if FSuspended then Exit;
@@ -154,7 +154,7 @@ begin
   end;
   FScene.Border.Top:=52;FScene.Border.Bottom:=FHint.EffectiveHeight+10;
   if FRevision<>Settings.GraphicsRevision then begin
-    for O:=Low(O) to High(O) do Values[O]:=Settings.GetGraphicsOption(Ord(O));
+    Values:=Settings.GraphicsSnapshot;
     FScene.ApplyProfile(Values);FRevision:=Settings.GraphicsRevision;
   end;
 end;
@@ -365,7 +365,7 @@ begin
   if FUpscaleSmoothing.Exists then
     FHints[goAntialiasing].Caption := FHints[goAntialiasing].Caption + #10 +
       UiText(GraphicsHints[goUpscaleSmoothing]);
-  for O:=Low(O) to High(O) do Values[O]:=Settings.GetGraphicsOption(Ord(O));
+  Values:=Settings.GraphicsSnapshot;
   Selected:=MatchingGraphicsPreset(Values);
   for P:=Low(P) to High(P) do begin
     { The previous Light profile remains identifiable in existing settings. }

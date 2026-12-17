@@ -470,7 +470,8 @@ begin
   end;
   if FRiders[AHandle].RecoveryActive then begin
     if not FRiders[AHandle].RecoveryLeader and
-      (FCrossingClock-FRiders[AHandle].RecoverySince<1.5)then Exit(0);
+      (FRiders[AHandle].RecoveryFollow or
+       (FCrossingClock-FRiders[AHandle].RecoverySince<1.5))then Exit(0);
     Result:=Min(Result,2.0);
   end;
   Right:=Vector3(-FRiders[AHandle].ForwardDir.Z,0,FRiders[AHandle].ForwardDir.X);

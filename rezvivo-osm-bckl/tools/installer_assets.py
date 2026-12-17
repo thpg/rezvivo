@@ -122,7 +122,8 @@ def redundant_assets(root):
     def constant(name):
         return int(re.search(r'\b'+name+r'\s*=\s*(\d+)\s*;', model)[1])
     size = constant('GRASS_BAKE_SIZE')
-    layers = constant('GRASS_SPECIES_COUNT') * constant('GRASS_ATLAS_VIEWS')
+    layers = (constant('GRASS_SPECIES_COUNT') * constant('GRASS_ATLAS_VIEWS')
+              + constant('GRASS_DETAIL_LAYERS'))
     cache = folder/'grass.rgba'
     with cache.open('rb') as stream:
         header = struct.unpack('<5I', stream.read(20))

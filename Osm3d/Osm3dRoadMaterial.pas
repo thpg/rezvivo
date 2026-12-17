@@ -135,6 +135,7 @@ end;
 function RoadMaterialSamplingGLSL: string;
 begin
   Result := '#define RP_LIVE_FINISH' + #10 + '#ifndef RZ_SURFACE_UNIFORM' + #10 + '#define RZ_SURFACE_UNIFORM' + #10 + 'uniform vec4 rz_surface;' + #10 + '#endif' + #10 + RoadMaterialGLSL +
+    ({$I shaders/roadside_atlas.glsl.inc}) +
     'uniform float rp_mode;' + #10 +
     '#ifndef RZ_WORLD_COMPLEXITY_UNIFORM' + #10 +
     '#define RZ_WORLD_COMPLEXITY_UNIFORM' + #10 +
@@ -168,6 +169,7 @@ begin
     '  int address=area ? int(condition)*4096+int(mod(row,64.0))*64+int(mod(block,64.0)) : 24576+int(coord.w)*64+int(mod(block,64.0));' + #10 +
     '  vec4 entry=vec4(0); if(rp_mode>1.5 && (area || coord.w>0.5)) entry=texelFetch(rp_table,ivec2(address%1024,address/1024),0);' + #10 +
     '  bool cached=rp_mode>1.5 && (area || coord.w>0.5) && entry.x>0.5 && abs(entry.y-block)<0.1 && abs(entry.w-condition)<0.1 && (!area || abs(entry.z-row)<0.1);' + #10 +
+    '  if(unpaved>.5 && abs(p.y)>width*.5)cached=false;' + #10 +
     '  float surfaceHeight=0.0;' + #10 +
     '  vec2 detailP=p;' + #10 +
     '  float refine=cached ? 1.0-smoothstep(0.012,0.04,max(footprint.x,footprint.y)) : 1.0;' + #10 +
@@ -208,7 +210,10 @@ begin
     '    normalData.zw=mix(normalData.zw,vec2(1.0-relief.y,relief.z),refine);' + #10 +
     '  }' + #10 +
     '  if(rz_complexity<0.5)normalData.xy=vec2(0.5);' + #10 +
-    '  if(unpaved<0.5)rp_finish(p,width,style,footprint,rp_laneLayout(coord,style),color,normalData);' + #10 +
+    '  if(unpaved<0.5) {' + #10 +
+    '    if(mod(style.z,256.)<128.)raAsphalt(detailP,dx,dy,style.w,max(footprint.x,footprint.y),color);' + #10 +
+    '    rp_finish(p,width,style,footprint,rp_laneLayout(coord,style),color,normalData);' + #10 +
+    '  }' + #10 +
     '  else {' + #10 +
     '    float fineFade=1.-smoothstep(.006,.045,max(footprint.x,footprint.y));' + #10 +
     '    if(fineFade>0.)color.rgb*=1.+(rp_gritGradient(p*65.,uint(style.w)^0xf5127u).x-.5)*.12*fineFade;' + #10 +

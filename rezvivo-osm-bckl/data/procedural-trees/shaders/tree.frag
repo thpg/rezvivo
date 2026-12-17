@@ -39,7 +39,7 @@ flat in vec4 vProfile;
 flat in float vPhase;
 flat in int vSpecies;
 flat in uint vTreeCode;
-flat in float vMaturity;
+in vec2 vCrownLight;
 flat in float vIrregularity;
 flat in float vSeasonVisible;
 flat in float vNeedleCoverage;
@@ -84,6 +84,32 @@ vec4 rotatedMoment(float layer,float rotation) {
     float c=cos(rotation),s=sin(rotation);
     moment.xz=mat2(c,-s,s,c)*moment.xz;
     return vec4(moment,texel.a);
+}
+// A depth-writing twig enlarged to a pixel must not carry a full
+// pixel of dark wood. Estimate the missing area from the surrounding
+// diffuse light, as a function of sky exposure and snow on the ground.
+// Horizon fog and time-of-day grading remain in the world pass.
+vec3 fineWood(vec3 base,float exposed) {
+    vec3 ray=vWorld-uEye;
+    float sky=smoothstep(-.075,.23,ray.y*inversesqrt(max(dot(ray,ray),.001)));
+    vec3 land=mix(vec3(.092,.092,.074),vec3(.236,.252,.285),uWinterSnow);
+    return mix(base,mix(land,vec3(.259,.335,.423),sky),exposed);
+}
+// The leaf normal alone cannot tell an exposed twig from one inside
+// the crown. The coarse term is shared with the relit far views. Its
+// lower fill is cooler and its upper sun-facing leaves are warmer.
+vec3 canopyLight() {
+    float height=smoothstep(-.07,1.05,vCrownLight.x);
+    float exposed=smoothstep(-.84,.93,vCrownLight.y);
+    vec3 fill=mix(vec3(.48,.58,.70),vec3(.86,.88,.95),height);
+    vec3 sunlit=mix(vec3(.77,.85,.85),vec3(1.48,1.31,1.08),height);
+    if(vSpecies==6){
+        float open=smoothstep(.09,.79,vCrownLight.x+.16*vCrownLight.y);
+        vec3 inner=mix(vec3(.27,.40,.48),vec3(.78,.93,.95),open);
+        vec3 outer=mix(vec3(.84,.99,.96),vec3(1.90,1.82,1.31),open);
+        return mix(mix(inner,outer,exposed),vec3(1.),.78*uWinterSnow);
+    }
+    return mix(mix(fill,sunlit,exposed),vec3(1.),.78*uWinterSnow);
 }
 // Thin-leaf transmission is strongest with the sun behind the leaf. Share the
 // same angular response with the prefiltered normal moments of the far atlas.
@@ -148,6 +174,18 @@ float surfaceThreshold(vec3 position,float footprint,uint seed) {
 }
 // Many independent twig phases already provide stratification under MSAA.
 // Keep the spatial two-scale hash for large far cards and single-sample targets.
+// On a one-sample target the almost transparent border of a filtered
+// spray or atlas produces full black isolated pixels against the sky.
+// Limit only this tail; keep its weight in the denser adjacent parts.
+// This is a coverage test, not a rescaling of premultiplied colours.
+float clusteredCoverage(float alpha,float thin) {
+#ifdef TREE_SAMPLE_MASK
+    if(uCoverageSamples>1)return alpha;
+#endif
+    float edge=mix(.19,.105,thin);
+    float mid=mix(.17,.115,thin);
+    return alpha*smoothstep(.018,edge,alpha)*(1.+mid*(1.-alpha));
+}
 float leafThreshold(vec3 position,float footprint,uint seed) {
 #ifdef TREE_SAMPLE_MASK
     if(uCoverageSamples>1 && uKind!=3)return clamp(vPhase,.000001,.999999);
@@ -198,6 +236,28 @@ void main() {
         }
         float physicalAspect=aspect*extent.x/extent.y;
         vec4 bakedSpray=vec4(0);
+        if(vSpecies==6){
+            // A small shrub is often silhouetted against a light wall.
+            // Keep a connected shoot in the existing grouped layer:
+            // a leader, two lateral sprigs and a tip. Dimensions are
+            // relative to the generated branch, including its petiole.
+            vec2 pos=(vUV-.5)*vec2(aspect,1.)*extent*4.;
+            for(int j=0;j<4;j++){
+                float angle=j==0?0.:(j==1?-.472:(j==2?.451:.16));
+                float size=j==0?1.:(j==1?.86:(j==2?.91:.94));
+                float foot=j==0?-.98:(j==1?-.62:(j==2?-.22:.38));
+                vec2 q=pos-vec2(0.,foot);
+                float cs=cos(angle),sn=sin(angle);
+                q=vec2(cs*q.x+sn*q.y,-sn*q.x+cs*q.y)/size-vec2(0.,.98);
+                vec2 uv=.5+q/(3.4*vec2(aspect,1.));
+                if(any(greaterThan(abs(uv-.5),vec2(.5))))continue;
+                vec4 leaf=textureLod(uLeafSprays,vec3(uv,vShoot.z+2.*float(j)+1.),0.);
+                vec2 tilt=leaf.gb-.5*leaf.a;
+                leaf.gb=vec2(cs*tilt.x-sn*tilt.y,sn*tilt.x+cs*tilt.y)+.5*leaf.a;
+                bakedSpray=leaf+bakedSpray*(1.-leaf.a);
+            }
+            fragColor=bakedSpray;return;
+        }
         for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++) {
             vec2 cell=base+vec2(x,y), key=mod(cell,4.0)+float(vSpecies)*vec2(13,37);
             float r=hash(key+vec2(7,3)), r2=hash(key+vec2(41,17));
@@ -323,8 +383,21 @@ void main() {
         // Independent instance masks are essential: shared thresholds
         // leave the same holes through every tree in a dense forest.
         vec2 coverageCell=floor(vUV*512.0);
-        if(coverage<=.003)discard;
-        foliageCoverage(coverage,uDepthOnly==1 ? hash(coverageCell+vec2(197,83)+vPhase*vec2(971,613)) :
+        float visible=clusteredCoverage(coverage,1.-uSeasonLeaf), subpixel=0.;
+        if(uDepthOnly==0 && uCoverageSamples<=1 && uSeasonLeaf<.6 && uLODSeasonParts==1){
+            // Preserve branch connectivity in a single-sample depth buffer.
+            // Mip filtering makes the stem ever fainter as it gets smaller.
+            float perPixel=max(length(foliageDx),length(foliageDy));
+            float lod=smoothstep(.0025,.046,perPixel);
+            float level=mix(.285,.155,lod);
+            float width=mix(.113,.072,lod);
+            float whole=smoothstep(level-width,level+width,coverage);
+            float weight=(1.-smoothstep(.01,.60,uSeasonLeaf))*(1.-smoothstep(.039,.112,perPixel));
+            visible=mix(visible,whole,weight*.93);
+            subpixel=weight*(1.-smoothstep(.06,.68,coverage));
+        }
+        if(visible<=.003)discard;
+        foliageCoverage(visible,uDepthOnly==1 ? hash(coverageCell+vec2(197,83)+vPhase*vec2(971,613)) :
             leafThreshold(vObject,footprint,uint(vPhase*65535.0)),uint(vPhase*65535.0),false);
         if(uDepthOnly==1) { fragColor=vec4(1); return; }
         vec3 baked=texel.rgb/max(texel.a,.0001);
@@ -340,12 +413,14 @@ void main() {
                 if(uFragmentWorkReuse==0 || leafCoverage>0.0)
                     leafRGB=relightLOD(leafRGB,vLODLayer+12.,true);
                 if(fruitCoverage>0.)fruitRGB=relightLOD(fruitRGB,vLODLayer+24.,false); }
+            leafRGB*=canopyLight();
             baked=((leafRGB*leafCoverage+baked*woodCoverage*(1.0-leafCoverage))*(1.0-fruitCoverage)+
                 fruitRGB*fruitCoverage)/max(coverage,.0001);
         } else baked*=uLeafRatio;
         if(uWinterSnow>0. && uLODRelight==0)baked=snowyBranch(baked,vUV.y*.7,.64);
         float variant=float((vTreeCode>>20u)&255u)/255.0;
         baked*=mix(vec3(1),vec3(.90+variant*.19,1.0,.90+variant*.16),step(.001,variant));
+        if(subpixel>0.)baked=fineWood(baked,subpixel*.49);
         if(uDebug==1) baked=vec3(.25,.55,1);
         if(uFogDensity!=0.0) {
             float fog=1.0-exp(-length(vWorld-uEye)*uFogDensity);
@@ -361,40 +436,67 @@ void main() {
         // Wood is opaque: shadow passes need neither colour nor normal maps.
         if(uDepthOnly==1){fragColor=vec4(1);return;}
         color=uBark;
-        if((vSpecies<14 || vSpecies>=19) && vObject.x<.012 && vSpecies!=1 && vSpecies!=13 && vSpecies!=19)color=uBark*.42;
+        if((vSpecies<14 || vSpecies>=19) && vObject.x<.012 && vSpecies!=1 && vSpecies!=6 && vSpecies!=13 && vSpecies!=19)color=uBark*.42;
         else if(vSpecies<14 || vSpecies>=19) {
             int family=0;vec2 metres=vec2(1,2);
             if(vSpecies==2 || vSpecies==4 || vSpecies==5 || vSpecies==7 || vSpecies==12){family=1;metres=vec2(2);}
             else if(vSpecies==3){family=2;metres=vec2(1);}
-            else if(vSpecies==6 || vSpecies>=8){family=3;metres=vec2(1.8);}
+            else if(vSpecies==6){family=3;metres=vec2(.136,.214);}
+            else if(vSpecies>=8){family=3;metres=vec2(1.8);}
             float circumference=6.2831853*vObject.y;
             // Integer wraps close the seam. Small twigs smoothly lose old bark,
             // so large trunk cracks never get squeezed onto a 2 mm shoot.
             vec2 barkUV=vec2(vUV.x*max(1.0,floor(circumference/metres.x+.5)),vUV.y/metres.y);
             barkUV+=vec2(vPhase,vPhase*.731);
-            vec3 scan=texture(uLeafSprays,vec3(barkUV,float(family))).rgb;
+            if(vSpecies==1) {
+                // A whole wrap around the branch, with a different slip
+                // and paper width per stem. Height is in metres.
+                // vPhase comes from the immutable branch ID. Offsets and
+                // scale should be independent even for adjacent seeds.
+                vec2 slip=fract(vPhase*vec2(57.177,113.31));
+                barkUV.y*=1.18+.46*fract(vPhase*13.7);
+                barkUV+=slip+vec2(.035*sin(vUV.y*2.7+vPhase*7.),0.);
+            }
+            vec4 wood=texture(uLeafSprays,vec3(barkUV,float(family)));
+            vec3 scan=wood.rgb;
             vec3 detail=texture(uLeafSprays,vec3(barkUV,float(family+4))).rgb*2.0-1.0;
             float aged=smoothstep(.012,.095,vObject.x);
+            if(vSpecies==6)aged=smoothstep(.003,.019,vObject.x);
             color=mix(uBark*.42,scan*uBarkTint,aged);
             float strength=aged*.85;
             if(vSpecies==1) {
-                // White papery bark with narrow horizontal lenticels, not
-                // rectangular black camouflage. Mature bases become fissured.
-                vec2 markUV=vec2(vUV.x*max(1.0,floor(circumference/.28+.5)),vUV.y*22.0);
-                float row=floor(markUV.y);
-                float markID=floor(markUV.x+hash(vec2(row,vPhase)));
-                float variation=hash(vec2(row+7.0,markID)+vPhase*151.0);
-                vec2 q=vec2(fract(markUV.x+hash(vec2(row,vPhase)))-.5,
-                    fract(markUV.y)-.25-.5*hash(vec2(row,markID)+vPhase*17.0));
-                q.y+=sin(q.x*13.0+row)*.035;
-                float halfLength=.04+.30*variation*variation;
-                float lenticel=(1.0-smoothstep(halfLength,halfLength+.03,abs(q.x)))*
-                    (1.0-smoothstep(.025,.065,abs(q.y)));
-                float base=smoothstep(.06,.20,vObject.x)*(1.0-smoothstep(.1,1.7,vUV.y))*(1.0-step(.5,vObject.z));
-                vec3 white=uBark*(.73+.55*scan.r);
-                white=mix(white,vec3(.09,.085,.075)*uBarkTint,lenticel*.85);
-                color=mix(mix(vec3(.13,.085,.05)*uBarkTint,white,smoothstep(.012,.04,vObject.x)),scan*uBarkTint,base*.9);
-                strength=mix(.08,.8,base);
+                // Paper reflectance shares layer zero with the rough bark.
+                // Blend two azimuths to avoid repeating the same large scars.
+                float y=vUV.y;
+                float w=vPhase*13.+vUV.x*6.2831853;
+                float t=sin(y*2.4+vPhase*19.+.84*sin(w*2.+1.4*y));
+                float overlap=smoothstep(-.51,.49,t);
+                vec2 secondary=vec2(.543-barkUV.x,barkUV.y*.763+.367)+fract(vPhase*vec2(19.73,31.12));
+                float other=texture(uLeafSprays,vec3(secondary,0.)).a;
+                float value=mix(wood.a,other,overlap);
+                float fissure=1.-smoothstep(.20,.729,value);
+                float reflectance=clamp(1.37*value-.205,.08,1.08);
+                vec3 paper=uBark*vec3(1.,.959,.977)*reflectance*reflectance;
+                vec3 cork=mix(scan*uBarkTint,vec3(.074,.06,.053)*uBarkTint,.42);
+                paper=mix(paper,cork,.47*fissure);
+                float chipped=.65-scan.r+.21*detail.x+.25*detail.y;
+                float trunk=(1.-step(.5,vObject.z))*smoothstep(.045,.157,vObject.x);
+                float torn=y+chipped*.52+.203*sin(w*4.+y*4.)+.096*sin(w*9.+y*7.);
+                float base=trunk*(1.-smoothstep(.44,1.62,torn+value*.24));
+                float flake=trunk*(1.-smoothstep(.024,.20,abs(torn-1.11)));
+                vec3 root=mix(cork,scan*uBarkTint,.69);
+                float moss=trunk*(1.-smoothstep(.18,.67,torn+.22*chipped));
+                root=mix(root,root*vec3(.56,.94,.33)+vec3(.053,.102,.016),moss*.73);
+                paper=mix(paper,root,clamp(base+.35*flake,0.,1.));
+                color=mix(vec3(.13,.085,.05)*uBarkTint,paper,smoothstep(.011,.042,vObject.x));
+                strength=mix(.156,.84,clamp(base+.55*fissure,0.,1.));
+            }
+            if(vSpecies==6) {
+                // The young stems retain their smoother, paler surface.
+                float scale=clamp(.65+1.6*(scan.r-.275)+.19*vPhase,.47,1.30);
+                vec3 young=uBark*vec3(1.11,1.07,.91)*scale;
+                color=mix(young,color*mix(vec3(.80,.86,.92),vec3(1.48,1.46,1.38),scale),aged);
+                strength=mix(.14,1.06,aged);
             }
             if(vSpecies==13 || vSpecies==19) {
                 // Rowan and eucalyptus have much smoother, lighter young bark.
@@ -430,14 +532,21 @@ void main() {
         float groupBlend=smoothstep(1.0,2.0,vShoot.w);
         vec4 spray=vec4(0);
         if(groupBlend<1.0) {
-            vec2 sprayUV=.5+(fract(vUV)-.5)*vSprayCrop;
+            vec2 sprig=vSpecies==6 ? clamp(vUV,.001,.999) : fract(vUV);
+            vec2 sprayUV=.5+(sprig-.5)*vSprayCrop;
             spray=textureGrad(uLeafSprays,vec3(sprayUV,vShoot.z+floor(vPhase*8.0)),
                 foliageDx*vSprayCrop,foliageDy*vSprayCrop);
         }
         if(groupBlend>0.0) {
             vec2 patchUV=vUV*.25+fract(vPhase*vec2(17.13,31.71));
+            vec2 delta=vec2(.25);
+            if(vSpecies==6){
+                delta=vec2(vPhase<.5?-.5:.5,.5);
+                patchUV=.5+(vUV-.5)*delta;
+            }
             vec4 groupSpray=textureGrad(uLeafSprays,
-                vec3(patchUV,80.0+vShoot.z*.125),foliageDx*.25,foliageDy*.25);
+                vec3(patchUV,80.0+vShoot.z*.125),foliageDx*delta,foliageDy*delta);
+            if(vSpecies==6 && delta.x<0.)groupSpray.g=groupSpray.a-groupSpray.g;
             spray=mix(spray,groupSpray,groupBlend);
         }
         float alpha=spray.a*vNeedleCoverage;
@@ -446,7 +555,15 @@ void main() {
         // coherent when a memory-limited card covers more than one sprig.
         vec2 groupUV=(vUV-.5)*2.0/max(1.0,vShoot.w);
         float edge=1.0-smoothstep(.35,1.0,dot(groupUV,groupUV));
-        alpha*=mix(1.0,edge,smoothstep(2.0,4.0,vShoot.w));
+        if(vSpecies!=6)alpha*=mix(1.0,edge,smoothstep(2.0,4.0,vShoot.w));
+        if(uBakeMode==0)alpha=clusteredCoverage(alpha,0.);
+        if(vSpecies==6 && groupBlend<1.){
+            // Full-size blades have a resolved edge. Restrict stochastic
+            // coverage to the minified range where subpixel holes matter.
+            float px=256.*max(length(foliageDx*vSprayCrop),length(foliageDy*vSprayCrop));
+            float fine=(1.-smoothstep(.85,3.8,px))*(1.-groupBlend);
+            alpha=mix(alpha,smoothstep(.24,.62,alpha),fine*step(.997,vNeedleCoverage));
+        }
         if(alpha<=.003)discard;
         if(alpha<.999) {
             vec2 cell=floor(vUV*128.0)+vPhase*vec2(971,613);
@@ -463,6 +580,12 @@ void main() {
         float shade=spray.r/max(spray.a,.0001);
         if(vShoot.x<=1.0)shade*=1.333333333; // compound-leaf bake has 25% highlight headroom
         color=shade<.48 ? uBark*.72 : color*shade;
+        if(vSpecies==6 && shade>=.48){
+            color*=mix(vec3(.61,.86,1.28),vec3(1.48,1.35,.93),vPhase);
+            // Give the upward sides more direct sky light across the
+            // different inclinations of a twig. Keep the two-sided normal.
+            n=normalize(n+vec3(0.,gl_FrontFacing?.18:-.18,0.));
+        }
         if(!gl_FrontFacing) {
             if(vSpecies==3){float gray=dot(color,vec3(.2126,.7152,.0722));color=mix(color,vec3(gray)*1.22,.34);}
             else if(vSpecies==0)color*=vec3(.92,1.04,1.25);
@@ -485,30 +608,41 @@ void main() {
             // Alternate blades on a short twig. Dimensions are in twig-space
             // metres, not screen pixels; no distance-dependent leaf growth.
             vec2 point=vec2(p.x*vShoot.y,p.y)*1.7;
-            float stemX=.025*sin(point.y*4.0+vPhase*6.28);
-            if(uKind==9 && abs(point.x-stemX)<.006 && abs(point.y)<.98) {
+            float root=vSpecies==6 ? .025*sin(-.98*4.+vPhase*6.28) : 0.;
+            float stemX=.025*sin(point.y*4.0+vPhase*6.28)-root;
+            float stem=vSpecies==6 ? mix(.018,.006,smoothstep(-.98,.96,point.y)) : .006;
+            if(uKind==9 && abs(point.x-stemX)<stem && abs(point.y)<.98) {
                 fragColor=vec4(.33,.5,.5,1);return;
             }
             float side=point.x<0.0 ? -1.0 : 1.0;
             float row=floor((point.y+1.0)*rows);
             float best=1e9;
+            vec2 leafTurn=vec2(0.);
             for(int neighbor=-1;neighbor<=1;neighbor++) {
                 float slot=clamp(row+float(neighbor),0.0,rows*2.0-1.0);
                 float r=hash(vec2(slot,side)+vPhase*317.0);
                 float r2=hash(vec2(slot+37.0,side*3.0)+vPhase*113.0);
                 float y=-1.0+(slot+.5+(r-.5)*.35)/rows;
                 float angle=side*(.78+r2*.60);
+                if(vSpecies==6)angle=side*(.57+r2*.895);
                 vec2 along=vec2(sin(angle),cos(angle));
                 vec2 across=vec2(along.y,-along.x);
                 float size=(.84+.24*r)/rows;
-                vec2 center=vec2(.025*sin(y*4.0+vPhase*6.28),y)+along*size*.82;
+                vec2 center=vec2(.025*sin(y*4.0+vPhase*6.28)-root,y)+along*size*.82;
                 vec2 delta=point-center;
                 vec2 blade=vec2(dot(delta,across)/vShoot.y,dot(delta,along))/size;
                 float score=dot(blade,blade);
-                if(score<best){best=score;p=blade;leafPhase=r;}
+                if(score<best){
+                    best=score;p=blade;leafPhase=r;
+                    if(vSpecies==6){
+                        vec2 cupping=across*(.59*blade.x+.13*side)+along*(.36*blade.y);
+                        leafTurn=cupping+vec2(.52*(r2-.43),.78*(r-.5));
+                    }
+                }
             }
             vec3 along=normalize(vNeedleAxis), across=normalize(cross(along,n));
-            n=normalize(n+across*((leafPhase-.5)*.75+p.x*.16)+along*(p.y*.10));
+            if(vSpecies==6)n=normalize(n+across*leafTurn.x+along*leafTurn.y);
+            else n=normalize(n+across*((leafPhase-.5)*.75+p.x*.16)+along*(p.y*.10));
         }
 #endif
         float edge=1.0-p.y*p.y;
@@ -526,6 +660,14 @@ void main() {
             if(abs(p.x)>width) discard;
             float lateral=abs(fract((p.y-abs(p.x)*.52)*3.5+.5)-.5);
             vein=max(vein,(1.0-smoothstep(.012,.045,lateral))*.4);
+        } else if(vSpecies==6) {
+            float s=abs(p.x);
+            float margin=pow(max(0.,edge),.657)*(.942-.181*p.y);
+            margin*=.94+.045*sin(p.y*38.+leafPhase*9.)+.012*sin(p.y*72.);
+            if(s>margin)discard;
+            float secondary=abs(fract((p.y-s*.561)*3.21+.53)-.5);
+            vein=max(vein,.57*(1.-smoothstep(.007,.072,secondary)));
+            leafPhase=clamp(.70*leafPhase+.398*vein+.25*p.y+.34*s+.086*cos(p.y*8.+s*9.),0.,1.);
         } else if(vSpecies==8) {
             // Five palmate pointed lobes, with deep sinuses and radial veins.
             if(!mapleBlade(p)) discard;
@@ -553,6 +695,7 @@ void main() {
             // Packed linear albedo multiplier and tangent-space normal XY.
             // Alpha remains coverage through ordinary mip filtering.
             float shade=(.80+leafPhase*.16)*(1.0+vein*.08);
+            if(vSpecies==6)shade=(.535+leafPhase*.44)*(1.+vein*.184);
             if(rows<=1.0)shade=.75*(.80+leafPhase*.36)*(1.0+vein*.11);
             fragColor=vec4(shade,n.xy*.5+.5,1);return;
         }
@@ -694,8 +837,14 @@ void main() {
     if(uBakeMode==3){fragColor=vec4(n*.5+.5,1);return;}
     if(uWinterSnow>0.){
         // Break up close snow caps along each branch; distant foliage retains its baked normal moment.
-        float cover=uWinterSnow*smoothstep(-.04,.76,n.y)*ao;
-        color=snowyBranch(color,n.y,ao);
+        // The small flared bases of basal shoots sit below other
+        // branches. Their steep normal alone should not create a white
+        // cone extending from the snow to the branch junction.
+        float up=n.y;
+        if(uKind==0 && vSpecies==6 && vObject.z<.5)
+            up*=mix(.12,1.,smoothstep(.0,.125,vUV.y));
+        float cover=uWinterSnow*smoothstep(-.04,.76,up)*ao;
+        color=snowyBranch(color,up,ao);
         vec2 uv=vUV*vec2(5.,11.);
         float fade=1.-smoothstep(.08,.40,max(length(foliageDx*vec2(5.,11.)),length(foliageDy*vec2(5.,11.))));
         vec2 slope=vec2(cos(6.2831853*(uv.x+.18*uv.y)+vPhase),sin(6.2831853*uv.y+vPhase));
@@ -708,6 +857,8 @@ void main() {
     if(uKind==6 && vSpecies==2)color=foliageLighting(color,n*.45,.55)*ao;
     else if(uKind==1 || uKind==5 || uKind==6)color=foliageLighting(color,n,0.0)*ao;
     else color*=(.38+.58*max(0.0,dot(n,sun)))*ao;
+    if(uKind==0 && vCrownLight.y>.001)color=fineWood(color,vCrownLight.y*.69);
+    if(uBakeMode==0 && (uKind==1 || uKind==5 || uKind==6))color*=canopyLight();
     if(uKind==7 && vFruit.w>=0.0 && vFruit.w!=12.0 && uBakeMode==0) {
         vec3 halfDirection=normalize(sun+normalize(uEye-vWorld));
         color+=vec3(.7,.65,.5)*pow(max(0.0,dot(n,halfDirection)),30.0)*.16;

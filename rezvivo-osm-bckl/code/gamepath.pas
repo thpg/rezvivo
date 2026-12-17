@@ -802,7 +802,9 @@ begin
        (TVector3.DotProduct(Incoming,Outgoing)<-0.5*InM*OutM));
 
     FBendSpeedSquared[I]:=1e30;
-    if SampleDistance<=0.001 then Continue;
+    { An unprepared two-point path is a single straight. Its cursor
+      wraps for indexing only. The reversed segment is not a real bend. }
+    if (SampleDistance<=0.001)or((C=2)and not FPreparedBuildingRoute)then Continue;
     Incoming:=Center-SampleAt(FPassageDistances[I]-SampleDistance,BehindSegment);
     Outgoing:=SampleAt(FPassageDistances[I]+SampleDistance,AheadSegment)-Center;
     Incoming.Y:=0; Outgoing.Y:=0;

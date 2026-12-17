@@ -330,6 +330,44 @@ begin
   finally F.Free end;
 end;
 
+procedure RiderRestartsIntoGap;
+var F:TFixture; Mode,Order,R,C,I:Integer; Distance,CarV:Single;
+begin
+  { A bicycle has stopped at the edge of a four-metre road. A car on
+    its right has priority, but may be many seconds from the crossing. }
+  for Order:=0 to 1 do for Mode:=0 to 5 do
+  begin
+    F:=TFixture.Create;
+    try
+      R:=Order;C:=1-R;
+      Distance:=108;CarV:=7;
+      if Mode=1 then Distance:=16;
+      if Mode=2 then CarV:=22;
+      for I:=0 to 1 do
+        if I=R then F.Add(Vector3(-4,0,0),Vector3(1,0,0),tpkRider,0)
+        else F.Add(Vector3(0,0,Distance),Vector3(0,0,-1),tpkVehicle,CarV);
+      F.Actors[R].DesiredSpeed:=6;
+      if Mode=3 then F.Actors[R].SignalControlled:=True;
+      if Mode=4 then F.Actors[R].DesiredSpeed:=0.3;
+      if Mode=5 then F.Add(Vector3(3.9,0,0),Vector3(1,0,0),tpkParkedVehicle,0);
+      F.Tick(0.05);
+      if Mode=0 then
+      begin
+        Check(F.Manager.JunctionLimit(F.Actors[R].Handle)>6,'distant car kept stopped rider at empty crossing');
+        for I:=1 to 5*30 do
+        begin
+          if Order=0 then Drive(F,[6.0,7.0],1/30) else Drive(F,[7.0,6.0],1/30);
+          Check(F.Actors[C].Speed>6.98,'early restart forced distant car to brake');
+        end;
+        Check(F.Actors[R].Travel>10,'bicycle failed to leave the empty crossing');
+      end else
+        Check(F.Manager.JunctionLimit(F.Actors[R].Handle)<0.2,
+          'released into unsafe, signal-controlled or blocked crossing mode='+IntToStr(Mode));
+    finally F.Free end;
+  end;
+  Writeln('PASS restart gap, near car, fast car, signal, slow rider and blocked exit in both orders');
+end;
+
 procedure FreeCarCruise;
 var F: TFixture; I: Integer;
 begin
@@ -395,6 +433,92 @@ begin
     Check(F.Attempt(1,0.2,False).Length<0.02,'same-lane cars lost their physical separation');
     F.Manager.UnregisterRider(F.Actors[0].Handle);
     Check(F.Attempt(1,0.2,False).Length>0.199,'follower still blocked after the lead car departed');
+  finally F.Free end;
+end;
+
+procedure AngledRiderQueue(ReverseOrder: Boolean);
+var F: TFixture; I,J: Integer; D,Axis,Move: TVector3; L: Single;
+begin
+  F:=TFixture.Create;
+  try
+    { Two following riders at the exit from the gap. A last steering
+      correction left their bodies 38.5 degrees apart on the same road. }
+    Axis:=Vector3(-0.37431467,0,-0.92730182);
+    for I:=0 to 3 do
+    begin
+      if ReverseOrder then J:=3-I else J:=I;
+      case J of
+        0: F.Add(Vector3(3765.9753,174.15,6058.8457),Vector3(-0.370844,0,-0.928695),tpkRider,0);
+        1: F.Add(Vector3(3766.9399,174.15,6061.1519),Vector3(-0.395365,0,-0.918524),tpkRider,0);
+        2: F.Add(Vector3(3767.8911,174.15,6063.4634),Vector3(-0.423298,0,-0.905990),tpkRider,0);
+        3: F.Add(Vector3(3769.2512,174.15,6065.6099),Vector3(-0.895091,0,-0.445884),tpkRider,0);
+      end;
+      F.Actors[I].LaneDirection:=Axis;
+    end;
+    F.Wait(50);
+    Check(F.Manager.RecoveryCount=0,'steered queue treated as opposing traffic at the 12 second timeout');
+    for I:=0 to 3 do F.Actors[I].Direction:=Axis;
+    for J:=1 to 400 do
+    begin
+      F.Tick(0.05);
+      for I:=0 to 3 do
+      begin
+        L:=Min(1.0,F.Manager.TrafficLimit(F.Actors[I].Handle));
+        Move:=F.Attempt(I,L*0.05,True);
+        F.Actors[I].Speed:=Move.Length/0.05;
+      end;
+      for I:=1 to 3 do
+      begin
+        D:=F.Actors[I-1].Position-F.Actors[I].Position;
+        if ReverseOrder then D:=-D;
+        Check(TVector3.DotProduct(D,Axis)>2.10,'riders merged while restarting a queue');
+      end;
+    end;
+    for I:=0 to 3 do Check(F.Actors[I].Travel>5,'steered queue never restarted');
+    Writeln('PASS angled rider queue reverse=',ReverseOrder);
+  finally F.Free end;
+end;
+
+procedure RecordedRiderQueue(ReverseOrder,Overlapping:Boolean);
+var F:TFixture; I,J,Front,Back:Integer; Axis,Delta,Move:TVector3; Limit:Single;
+begin
+  F:=TFixture.Create;
+  try
+    if ReverseOrder then Front:=1 else Front:=0;
+    Back:=1-Front;
+    { Waiting at a crossing just beyond a narrow exit. Both riders want
+      to continue. Only the front one has to yield to crossing traffic. }
+    for I:=0 to 1 do
+      if I=Front then
+        F.Add(Vector3(3765.97,174.15,6058.85),Vector3(-0.370,0,-0.929),tpkRider,0)
+      else
+        F.Add(Vector3(3766.93,174.25,6061.16),Vector3(-0.375,0,-0.927),tpkRider,0);
+    Axis:=F.Actors[Front].Direction;
+    if Overlapping then F.Actors[Back].Position:=F.Actors[Front].Position-Axis*0.4;
+    F.Wait(20);
+    if not Overlapping then
+    begin
+      Check(F.Manager.RecoveryCount=0,'parallel waiting riders incorrectly released as an opposing jam');
+      Check(F.Attempt(Back,1,False).Length<0.5,'follower could pass through the waiting leader');
+    end;
+    for J:=1 to 400 do
+    begin
+      for I:=0 to 1 do
+      begin
+        Limit:=Min(1.0,F.Manager.TrafficLimit(F.Actors[I].Handle));
+        Move:=F.Attempt(I,Limit*0.05,True);
+        F.Actors[I].Speed:=Move.Length/0.05;
+      end;
+      F.Tick(0.05);
+      Delta:=F.Actors[Front].Position-F.Actors[Back].Position;
+      Check(TVector3.DotProduct(Delta,Axis)>0,'rear rider overtook through leader');
+      if not Overlapping then Check(Delta.Length>2.16,'physical queue separation collapsed');
+      if F.Actors[Back].Travel>5 then Break;
+    end;
+    Check(F.Actors[Back].Travel>5,'rider queue never restarted');
+    Check((Delta.Length>2.16)and not F.Manager.IsRecovering(F.Actors[Back].Handle),
+      'two riders remained coupled at identical speed');
+    Writeln('PASS rider queue reverse=',ReverseOrder,' overlap=',Overlapping);
   finally F.Free end;
 end;
 
@@ -915,9 +1039,16 @@ begin
     MovingPairDoesNotGhost;
     FasterFollowerConvoy;
     TimeSeparatedCrossingArrivals;
+    RiderRestartsIntoGap;
     FreeCarCruise;
     StoppedCarQueue;
     SameDirectionQueue;
+    AngledRiderQueue(False);
+    AngledRiderQueue(True);
+    RecordedRiderQueue(False,False);
+    RecordedRiderQueue(True,False);
+    RecordedRiderQueue(False,True);
+    RecordedRiderQueue(True,True);
     RedQueueDoesNotGhost;
     ExclusiveQueueWaitsForMovingOwner;
     ThirdParticipantRemainsSolid;

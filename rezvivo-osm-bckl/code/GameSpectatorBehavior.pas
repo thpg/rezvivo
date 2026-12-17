@@ -10,20 +10,33 @@ type
     Id:QWord;Position,Forward:TVector3;Speed:Single;
   end;
   TSpectatorPassers=array of TSpectatorPasser;
-  TStanceTurn=record
+TStanceTurn=record
     Foot:array[0..1] of Single;
     StepFrom,StepTo,Center:TVector2;
     Anchor:array[0..1] of TVector2;
-    Gaze,Progress,StartYaw,EndYaw:Single;
-    Swing,LastSwing:ShortInt;
-    Initialized:Boolean;
+    Gaze,GazeRate,Progress,StartYaw,EndYaw:Single;
+    { A persistent direction can warrant a new stance. Changes in gaze
+      during the swing never move the landing spot. }
+    Intent,Goal,Duration,Delay,Twist,LiftScale,TwistRate:Single;
+    HeelYaw:array[0..1] of Single;
+    HeelStart,Balance,BalanceRate,ReleaseTime:Single;
+    Swing,RearSide:ShortInt;
+    Initialized,Adjusting,Closing,Pivot:Boolean;
   end;
+  TSpectatorPeer=record
+    Time,Yaw,Pitch:Single;
+    First,ShowRider:Boolean;
+  end;
+  PSpectatorPeer=^TSpectatorPeer;
   TSpectatorState=record
     Turn:TStanceTurn;
     WatchId:QWord;
     Action:TSpectatorAction;
     Elapsed,Duration,Travel,Speed,Clock,JumpHeight:Single;
     Reaction:Integer;
+    RestPosture:TRestPosture;
+    PostureProgress,SeatSupport,ReactionDelay:Single;
+    Rising,ReturningToRest:Boolean;
     Braking:Boolean;
     Gesture:TCharacterCheer;
   end;
@@ -40,14 +53,20 @@ function SelectPassingRider(const Passers:TSpectatorPassers;const Home:TVector3;
   Seed:Cardinal;Previous:QWord):Integer;
 function SpectatorShoulderOffset(const Site:TSpectatorSite;Member:Integer):Single;
 procedure FacePasser(var State:TSpectatorState;Seed:Cardinal;Dt,TargetYaw,HomeYaw:Single;
-  Moving:Boolean;var BodyYaw:Single);
+  Moving:Boolean;var BodyYaw:Single;Forecast:Single=0);
+function PassingYawChange(const Rider:TSpectatorPasser;const Observer:TVector3):Single;
+procedure OrientSpectatorGround(var Cue:TCharacterCheer;Travel,Yaw,GradeX,GradeZ:Single);
 function BuildSpectatorSites(Path:TGamePath;Seed:Cardinal):TSpectatorSites;
 function SpectatorHome(Path:TGamePath;const Site:TSpectatorSite;Member:Integer;
-  out Position:TPathPosition;out Side:Single):TVector3;
+  out Position:TPathPosition;out Side:Single;AlongOffset:Single=0):TVector3;
 procedure StepSpectator(var State:TSpectatorState;Seed:Cardinal;
   Dt,RiderDistance,RiderSpeed:Single;CanRun:Boolean;
-  StartArea:Boolean=False;HasCompany:Boolean=False;Dances:Boolean=False;CanWalk:Boolean=False);
+  StartArea:Boolean=False;HasCompany:Boolean=False;Dances:Boolean=False;CanWalk:Boolean=False;
+  Peer:PSpectatorPeer=nil;SnowCovered:Boolean=False);
 function WaitingGesture(Seed:Cardinal;Clock:Single):TCharacterCheer;
+function SpectatorRestPosture(Seed:Cardinal;Terminal:Boolean):TRestPosture;
+function SpectatorPoseInterval(const Cue:TCharacterCheer;Distance,Speed:Single):Single;
+procedure StartSpectatorRest(var State:TSpectatorState;Posture:TRestPosture);
 function PersonRoleName(Action:TSpectatorAction):string;
 function WaitingPoseName(Pose:TWaitingPose):string;
 function PersonIsWalking(Action:TSpectatorAction):Boolean;
@@ -96,7 +115,7 @@ begin
   if not Loop then Add(Max(15,Total-8),8,True);
 end;
 function SpectatorHome(Path:TGamePath;const Site:TSpectatorSite;Member:Integer;
-  out Position:TPathPosition;out Side:Single):TVector3;
+  out Position:TPathPosition;out Side:Single;AlongOffset:Single):TVector3;
 const Along:array[0..7] of Single=(0,1.75,0.95,2.84,4.72,6.52,5.81,3.98);
 var F,R:TVector3;W,Distance:Single;
 begin
@@ -116,7 +135,7 @@ begin
     Distance:=Distance+0.055*((Site.LayoutSeed shr ((Member mod 5)+1)) mod 5);
   end;
   Position:=Site.Position;
-  Path.AdvanceFollow(Position,Distance);
+  Path.AdvanceFollow(Position,Distance+AlongOffset);
   F:=Path.FollowDirectionXZ(Position);R:=Vector3(-F.Z,0,F.X);
   W:=Path.RoadWidthAt(Position);
   Result:=Path.RoadCenterAt(Position)+R*(Side*(W*0.5+SpectatorShoulderOffset(Site,Member)));
@@ -148,21 +167,300 @@ begin
   while Result< -Pi do Result:=Result+2*Pi;
 end;
 
-procedure FacePasser(var State:TSpectatorState;Seed:Cardinal;Dt,TargetYaw,HomeYaw:Single;
-  Moving:Boolean;var BodyYaw:Single);
-var Error,Spacing,Threshold,NewHeading,T,P,Lift,Attention,Desired,LookError:Single;I:Integer;
+function PassingYawChange(const Rider:TSpectatorPasser;const Observer:TVector3):Single;
+const Horizon=0.76;
+var X,Z,D2,Travel:Single;
 begin
+  { Only the feet need a forecast: the rider can cross the spectator's
+    view during the time it takes to commit and make a single step. }
+  X:=Rider.Position.X-Observer.X;Z:=Rider.Position.Z-Observer.Z;
+  D2:=X*X+Z*Z;
+  if (Rider.Speed<0.35) or (D2<0.1) then Exit(0);
+  Travel:=Horizon*Min(Rider.Speed,22);
+  Result:=ArcTan2(Travel*(Rider.Forward.X*Z-Rider.Forward.Z*X),
+    D2+Travel*(Rider.Forward.X*X+Rider.Forward.Z*Z));
+end;
+
+function ReleasePhase(Pivot:Boolean):Single;inline;
+begin
+  if Pivot then Result:=0.12 else Result:=0.21;
+end;
+
+procedure SettleTurnValue(var X,V:Single;Goal,Rate,Dt:Single);
+var Decay,Error,Start:Single;
+begin
+  { Exact critically damped response for a constant goal. }
+  if (X=Goal) and (V=0) then Exit;
+  Decay:=Exp(-Rate*Dt);
+  Error:=X-Goal;
+  Start:=V+Rate*Error;
+  X:=Goal+(Error+Start*Dt)*Decay;
+  V:=(V-Rate*Start*Dt)*Decay;
+  if Abs(X-Goal)+Abs(V)<0.00005 then begin X:=Goal;V:=0 end;
+end;
+
+function Ease(T:Single):Single;inline;
+begin
+  T:=EnsureRange(T,0,1);
+  Result:=T*T*(3-2*T);
+end;
+
+procedure OrientSpectatorGround(var Cue:TCharacterCheer;Travel,Yaw,GradeX,GradeZ:Single);
+const SampleDistance=0.35;
+var Weight,Sn,Cs:Single;
+begin
+  { The two grade probes describe the patch at the resting spot only.
+    Fade the contact plane across that patch in both directions. }
+  Cue.GroundX:=0;Cue.GroundZ:=0;
+  if Travel>=SampleDistance then Exit;
+  Weight:=1-Ease(Travel/SampleDistance);
+  SinCos(Yaw,Sn,Cs);
+  Cue.GroundX:=(GradeX*Cs-GradeZ*Sn)*Weight;
+  Cue.GroundZ:=(GradeX*Sn+GradeZ*Cs)*Weight;
+end;
+
+function TurnMean(const Turn:TStanceTurn):Single;inline;
+begin
+  Result:=Turn.Foot[0]+0.5*AngleDelta(Turn.Foot[1],Turn.Foot[0]);
+end;
+
+procedure LookToward(var Turn:TStanceTurn;Target,Dt:Single);
+var Gap,Rate:Single;
+begin
+  { The eyes acquire the target before the neck. Brake the head on
+    approach, with bounded acceleration if a different rider wins. }
+  Gap:=AngleDelta(Target,Turn.Gaze);
+  Rate:=EnsureRange(Gap*10.6,-3.15,3.15);
+  Turn.GazeRate:=Turn.GazeRate+EnsureRange(Rate-Turn.GazeRate,-21*Dt,21*Dt);
+  Rate:=Turn.GazeRate*Dt;
+  if (Gap*Rate>=0) and (Abs(Rate)>=Abs(Gap)) then begin
+    Turn.Gaze:=Turn.Gaze+Gap;Turn.GazeRate:=0;
+  end else Turn.Gaze:=Turn.Gaze+Rate;
+end;
+
+procedure PlanStance(var Turn:TStanceTurn;Seed:Cardinal;
+  Dt,Desired,HomeYaw,Peer,Forecast:Single;Returning:Boolean);
+var Mid,Delta,GazeDelta,Threshold,Trigger,Gap,A,B,Split,Travel,Heading,Reach,Lead,Reserve:Single;
+    I,Opening:Integer;
+begin
+  with Turn do begin
+    Delay:=Max(0.0,Delay-Dt);
+    Mid:=TurnMean(Turn);
+    Delta:=AngleDelta(Desired,Mid);
+    GazeDelta:=AngleDelta(Gaze,Mid);
+    { An approaching rider can take strain OFF the stance. Do not start
+      toward a future bearing which has not yet been seen. }
+    if Forecast*Delta<0 then begin
+      Delta:=Sign(Delta)*Max(0.0,Abs(Delta)-Abs(Forecast));
+      Desired:=Mid+Delta;
+    end;
+    if Returning then begin
+      Goal:=Mid+AngleDelta(HomeYaw,Mid);Adjusting:=True;Intent:=0;
+    end else begin
+      { The gaze must actually reach the edge of comfortable tracking
+        and stay on that side. A glance or two riders crossing do not
+        accumulate two halves of a request. }
+      { A very large turn merits carrying the pelvis further round.
+        Keep some rotation in reserve for the shoulders and neck. }
+      Reserve:=0.94+0.021*(Seed mod 4)-0.25*Peer-
+        0.173*Ease((Abs(AngleDelta(Desired,HomeYaw))-1.61)/0.38);
+      if Adjusting then begin
+        Gap:=AngleDelta(Goal,Mid);
+        if (Delta*Gap<0) or (Abs(Delta)<0.70) then begin
+          Adjusting:=False;
+          { A new target can cancel loading the support leg, but not
+            change the landing point once a shoe is off the ground. }
+          if (Swing>=0) and (Progress<=ReleasePhase(Pivot)) then Swing:=-1;
+        end
+        else if Abs(Delta)>Abs(Gap)+Reserve+0.055 then
+          Goal:=Mid+Delta-Sign(Delta)*Reserve;
+      end;
+      Threshold:=1.337+0.026*(Seed mod 7)-0.30*Peer;
+      Trigger:=0.33+0.031*((Seed div 3) mod 6);
+      if (not Adjusting) and (Abs(Delta)>Threshold) and (GazeDelta*Delta>0)
+         and (Abs(GazeDelta)>0.42) then begin
+        { The threshold was crossed between two samples. Charge half
+          of that first interval, especially at a low simulation rate. }
+        if Intent*Delta<=0 then Intent:=Sign(Delta)*(0.5*Dt)
+        else Intent:=Intent+Sign(Delta)*Dt;
+        if (Abs(Intent)>=Trigger) and (Abs(GazeDelta)>Threshold-0.16) then begin
+          Goal:=Mid+Delta-Sign(Delta)*Reserve;
+          Adjusting:=True;Intent:=0;
+        end;
+      end else Intent:=0;
+    end;
+    if (Swing>=0) or (Delay>0) or not Adjusting then Exit;
+    Gap:=AngleDelta(Goal,Mid);
+    Split:=AngleDelta(Foot[0],Foot[1]);
+    A:=Gap-0.5*Split;B:=Gap+0.5*Split;
+    if Returning then begin
+      if Max(Abs(A),Abs(B))<0.0001 then begin Adjusting:=False;Exit end;
+    end else begin
+      { An open stance is a valid resting pose. Never square the feet
+        solely because one of them has moved. }
+      if (Abs(Gap)<0.236) or ((Abs(Gap)<0.397) and (Split>0.26)
+        and (Abs(Delta)<1.15-0.13*Peer)) then begin Adjusting:=False;Delay:=0.54;Exit end;
+    end;
+    { +X is the model's left. Open on the side of the turn, then
+      transfer only as far as necessary onto that new support. }
+    if Gap>=0 then Opening:=0 else Opening:=1;
+    I:=Opening;
+    if Split>0.20 then I:=1-Opening;
+    if Returning and (Abs(A-B)>0.001) and (A*B<=0.0) then
+      if Abs(A)>Abs(B) then I:=0 else I:=1;
+    if (I=0) and (Abs(A)<0.001) then I:=1
+    else if (I=1) and (Abs(B)<0.001) then I:=0;
+    Closing:=I<>Opening;
+    Lead:=0;
+    if not Returning then Lead:=(1-2*I)*(0.067+0.012*(Seed mod 4));
+    Heading:=Mid+Gap+Lead;
+    Gap:=Heading-Foot[1-I];
+    if I=0 then Travel:=EnsureRange(Gap,0,0.596)
+    else Travel:=EnsureRange(Gap,-0.596,0);
+    StartYaw:=Foot[I];
+    EndYaw:=StartYaw+AngleDelta(Foot[1-I]+Travel,StartYaw);
+    Travel:=Abs(EndYaw-StartYaw);
+    if (Travel<0.0001) or ((not Returning) and (Travel<0.125)) then begin
+      Adjusting:=False;Delay:=0.34;Exit;
+    end;
+    Swing:=I;Progress:=0;
+    StepFrom:=Anchor[I];HeelStart:=HeelYaw[I];
+    { A small trailing correction can roll on the heel. Bound the total
+      rotation about the same contact until a step plants a new heel. }
+    Pivot:=Closing and not Returning and (Abs(AngleDelta(EndYaw,HomeYaw))>0.14)
+      and (Abs(HeelStart-(EndYaw-StartYaw))<0.608);
+    Gap:=Abs(AngleDelta(EndYaw,HomeYaw));
+    Reach:=(0.152+0.004*((Seed div 2) mod 4))*Ease(Gap/0.59)*
+      (1-0.19*Ease((Gap-1.83)/1.07));
+    StepTo:=Vector2(Reach*(Sin(EndYaw)-Sin(HomeYaw)),
+                    Reach*(Cos(EndYaw)-Cos(HomeYaw)));
+    if Pivot then StepTo:=StepFrom;
+    Duration:=0.405+0.17*Travel+0.013*(Seed mod 5);
+    LiftScale:=Min(0.62,0.16+0.65*Travel);
+    if Closing then begin
+      Duration:=Duration*1.05;LiftScale:=LiftScale*0.48;
+    end;
+  end;
+end;
+
+procedure StepStance(var Turn:TStanceTurn;var Cue:TCharacterCheer;Dt:Single);
+var U,R,Support,Roll:Single;I:Integer;
+begin
+  Cue.StepLift[0]:=0;Cue.StepLift[1]:=0;
+  Cue.StepRoll[0]:=0;Cue.StepRoll[1]:=0;
+  Support:=0;
+  with Turn do begin
+    if Swing>=0 then begin
+      I:=Swing;
+      Progress:=Min(1.0,Progress+Dt/Duration);
+      { Shift weight before unloading a foot. Seat its heel before
+        passing the weight on to the next support. }
+      U:=Progress-ReleasePhase(Pivot);
+      if Pivot then U:=EnsureRange(U/0.78,0,1)
+      else U:=EnsureRange(U/0.65,0,1);
+      R:=Ease(U);
+      Foot[I]:=StartYaw+(EndYaw-StartYaw)*R;
+      Anchor[I]:=StepFrom+(StepTo-StepFrom)*R;
+      Support:=(2*I-1)*Ease((0.89-Progress)/0.43);
+      if Pivot then begin
+        HeelYaw[I]:=HeelStart-(Foot[I]-StartYaw);
+        Cue.StepRoll[I]:=-0.058*Ease(U/0.32)*Ease((1-U)/0.34);
+        Support:=Support*0.54;
+      end else begin
+        HeelYaw[I]:=HeelStart*(1-R);
+        Cue.StepLift[I]:=LiftScale*16*Sqr(U*(1-U));
+        Roll:=0.093*Ease(U/0.29)*Ease((0.69-U)/0.40)
+             -0.045*Ease((U-0.56)/0.22)*Ease((1-U)/0.22);
+        Cue.StepRoll[I]:=Roll*(0.6+LiftScale);
+      end;
+      if Progress>=1 then begin
+        Foot[I]:=EndYaw;Anchor[I]:=StepTo;Swing:=-1;
+        Delay:=0.058+0.09*LiftScale;
+      end;
+    end;
+    { Critical damping keeps the centre of mass moving continuously
+      across contacts, even if a greeting interrupts the turn. }
+    SettleTurnValue(Balance,BalanceRate,Support,15.0,Dt);
+    Cue.StepWeight:=Balance;
+    for I:=0 to 1 do Cue.HeelYaw[I]:=HeelYaw[I];
+  end;
+end;
+
+procedure SettleStance(var Turn:TStanceTurn;var Cue:TCharacterCheer;
+  Dt:Single;Fixed,Returning:Boolean;var BodyYaw:Single);
+var Mid,Delta,Want,MaxTwist,Sn,Cs:Single;I:Integer;
+begin
+  with Turn do begin
+    Mid:=TurnMean(Turn);
+    Delta:=AngleDelta(Gaze,Mid);
+    { The pelvis can follow the chest while the soles stay fixed.
+      Reduce this allowance as the stance opens to protect both knees. }
+    MaxTwist:=Max(0.0,0.310-0.5*Abs(AngleDelta(Foot[0],Foot[1])));
+    Want:=Sign(Delta)*Min(0.235,Max(0.0,Abs(Delta)-0.25)*0.245);
+    if Fixed or Returning then Want:=0
+    else if Adjusting and Closing then Want:=0.08*Want;
+    if Fixed then begin Twist:=0;TwistRate:=0 end
+    else SettleTurnValue(Twist,TwistRate,Want,10.5,Dt);
+    BodyYaw:=Mid+Twist*(MaxTwist/0.310);
+    Center:=(Anchor[0]+Anchor[1])*0.5;
+    SinCos(BodyYaw,Sn,Cs);
+    for I:=0 to 1 do begin
+      Cue.StepX[I]:=(Anchor[I].X-Center.X)*Cs-(Anchor[I].Y-Center.Y)*Sn;
+      Cue.StepZ[I]:=(Anchor[I].X-Center.X)*Sn+(Anchor[I].Y-Center.Y)*Cs;
+      Cue.FootYaw[I]:=AngleDelta(Foot[I],BodyYaw);
+    end;
+    Cue.Turning:=(Swing>=0) or (Abs(Balance)>0.03) or (Abs(GazeRate)>0.42) or (Abs(Twist-Want)>0.025);
+  end;
+end;
+
+procedure BeginWalking(var Turn:TStanceTurn;var Cue:TCharacterCheer;
+  Dt,TargetYaw:Single;var BodyYaw:Single);
+const Transfer=0.46;
+var I:Integer;Weight,Last:Single;
+begin
+  with Turn do begin
+    if Initialized then begin
+      Initialized:=False;ReleaseTime:=Transfer;
+      if (Swing>=0) and (Progress<=ReleasePhase(Pivot)) then Swing:=-1;
+    end;
+    BodyYaw:=BodyYaw+EnsureRange(AngleDelta(TargetYaw,BodyYaw),-2.4*Dt,2.4*Dt);
+    if ReleaseTime<=0 then Exit;
+    { Keep the momentum of a lifted shoe. Fade the old placement as
+      walking takes over. The gait can start while looking over a shoulder. }
+    ReleaseTime:=Max(0.0,ReleaseTime-Dt);
+    Weight:=Ease(ReleaseTime/Transfer);
+    LookToward(Turn,TargetYaw,Dt);
+    StepStance(Turn,Cue,Dt);
+    SettleStance(Turn,Cue,Dt,False,True,Last);
+    Center:=Center*Weight;
+    Cue.LookYaw:=Weight*EnsureRange(AngleDelta(Gaze,BodyYaw),-1.27,1.27);
+    Cue.EyeYaw:=Weight*EnsureRange(AngleDelta(TargetYaw,Gaze)+0.15*Cue.LookYaw,-0.30,0.30);
+    Cue.StepWeight:=Cue.StepWeight*Weight;
+    for I:=0 to 1 do begin
+      Cue.StepX[I]:=Cue.StepX[I]*Weight;Cue.StepZ[I]:=Cue.StepZ[I]*Weight;
+      Cue.FootYaw[I]:=Cue.FootYaw[I]*Weight;Cue.HeelYaw[I]:=Cue.HeelYaw[I]*Weight;
+      Cue.StepLift[I]:=Cue.StepLift[I]*Weight;Cue.StepRoll[I]:=Cue.StepRoll[I]*Weight;
+    end;
+    if ReleaseTime=0 then Swing:=-1;
+  end;
+end;
+
+procedure FacePasser(var State:TSpectatorState;Seed:Cardinal;Dt,TargetYaw,HomeYaw:Single;
+  Moving:Boolean;var BodyYaw:Single;Forecast:Single);
+var Error,P,Attention,Desired:Single;Fixed:Boolean;
+begin
+  if (Dt<=0) and (State.Turn.Initialized or (State.Turn.ReleaseTime>0)) then Exit;
   with State.Turn do begin
     if Moving then begin
-      BodyYaw:=BodyYaw+EnsureRange(AngleDelta(TargetYaw,BodyYaw),-2.4*Dt,2.4*Dt);
-      Initialized:=False;
-      Center:=Center*Max(0.0,1-8*Dt);
-      for I:=0 to 1 do begin Anchor[I]:=Center;State.Gesture.StepX[I]:=0;State.Gesture.StepZ[I]:=0 end;
+      BeginWalking(State.Turn,State.Gesture,Dt,TargetYaw,BodyYaw);
       Exit;
     end;
     if not Initialized then begin
       Foot[0]:=BodyYaw;Foot[1]:=BodyYaw;Gaze:=BodyYaw;
+      Anchor[0]:=Center;Anchor[1]:=Center;ReleaseTime:=0;
       Swing:=-1;Initialized:=True;
+      Intent:=0;GazeRate:=0;Twist:=0;TwistRate:=0;Delay:=0;Adjusting:=False;Closing:=False;Pivot:=False;
+      HeelYaw[0]:=0;HeelYaw[1]:=0;Balance:=0;BalanceRate:=0;RearSide:=0;
     end;
     Attention:=1;
     if State.Action in [saIdle,saCooldown] then begin
@@ -170,47 +468,41 @@ begin
       else Attention:=0.63+(Seed mod 4)*0.09;
       Attention:=Attention*(1-0.72*State.Gesture.Conversation);
     end;
-    Desired:=HomeYaw+Attention*AngleDelta(TargetYaw,HomeYaw);
-    LookError:=AngleDelta(Desired,Gaze);
-    Gaze:=Gaze+EnsureRange(LookError,-2.75*Dt,2.75*Dt);
-    Error:=AngleDelta(Gaze,BodyYaw);
-    Spacing:=AngleDelta(Foot[0],Foot[1]);
-    Threshold:=0.60+0.045*(Seed mod 5);
-    if (Swing<0) and (Dt>0) and (State.Gesture.Jump<0.01) and (State.Gesture.Dance<0.20) then begin
-      if Abs(Spacing)>0.12 then begin
-        { Close the trailing foot even when the rider stops halfway through a turn. }
-        if LastSwing=0 then Swing:=1 else Swing:=0;
-        NewHeading:=Foot[1-Swing];
-      end else if Abs(Error)>Threshold then begin
-        if Error>0 then Swing:=1 else Swing:=0;
-        NewHeading:=BodyYaw+EnsureRange(Error*0.74,-0.60,0.60);
-      end;
-      if Swing>=0 then begin
-        StartYaw:=Foot[Swing];EndYaw:=StartYaw+AngleDelta(NewHeading,StartYaw);
-        StepFrom:=Anchor[Swing];
-        StepTo:=Vector2(0.135*(Sin(NewHeading)-Sin(HomeYaw)),
-          0.135*(Cos(NewHeading)-Cos(HomeYaw)));
-        Progress:=0;LastSwing:=Swing;
-      end;
+    { An almost directly rearward bearing alternates between -pi and
+      +pi. Choose a shoulder before attenuating the gaze of an idle
+      observer. Release the choice once the target is to the side. }
+    P:=AngleDelta(TargetYaw,HomeYaw);
+    if Abs(P)<2.47 then RearSide:=0
+    else begin
+      if RearSide=0 then RearSide:=Sign(P);
+      P:=RearSide*Min(Abs(P),2.84);
     end;
-    Lift:=0;
-    if Swing>=0 then begin
-      Progress:=Min(1.0,Progress+Dt/(0.28+0.018*(Seed mod 5)));
-      P:=Progress;T:=P*P*(3-2*P);
-      Foot[Swing]:=StartYaw+(EndYaw-StartYaw)*T;
-      Anchor[Swing]:=StepFrom+(StepTo-StepFrom)*T;
-      Lift:=Sqr(Sin(Pi*P));
-      if Progress>=1 then begin Foot[Swing]:=EndYaw;Swing:=-1;Lift:=0 end;
+    Desired:=HomeYaw+Attention*P;
+    if State.ReturningToRest then Desired:=HomeYaw
+    else if (State.Gesture.Conversation>0) and (Abs(State.Gesture.PeerYaw)>0.001) then begin
+      { A companion along the road can be over a quarter turn away.
+        Share that turn with a step. Keep the feet still when seated. }
+      P:=AngleDelta(BodyYaw,HomeYaw)+State.Gesture.PeerYaw;
+      P:=Sign(P)*EnsureRange(Abs(P)-0.58,0.0,1.34);
+      Desired:=Desired+AngleDelta(HomeYaw+P,Desired)*State.Gesture.Conversation;
     end;
-    BodyYaw:=Foot[0]+0.5*AngleDelta(Foot[1],Foot[0]);
-    Center:=(Anchor[0]+Anchor[1])*0.5;
-    for I:=0 to 1 do begin
-      State.Gesture.StepX[I]:=(Anchor[I].X-Center.X)*Cos(BodyYaw)-(Anchor[I].Y-Center.Y)*Sin(BodyYaw);
-      State.Gesture.StepZ[I]:=(Anchor[I].X-Center.X)*Sin(BodyYaw)+(Anchor[I].Y-Center.Y)*Cos(BodyYaw);
-      State.Gesture.FootYaw[I]:=AngleDelta(Foot[I],BodyYaw);
-      if I=Swing then State.Gesture.StepLift[I]:=Lift else State.Gesture.StepLift[I]:=0;
+    Dt:=EnsureRange(Dt,0,0.1);
+    LookToward(State.Turn,Desired,Dt);
+    Fixed:=State.PostureProgress>0;
+    if not Fixed and (State.Gesture.Jump<0.01) and (State.Gesture.Dance<0.20)
+      and not (State.Action in [saWalk,saWalkBack,saRun]) and (Dt>0) then
+      PlanStance(State.Turn,Seed,Dt,Desired,HomeYaw,State.Gesture.Conversation,
+        Forecast*Attention*(1-State.Gesture.Conversation),State.ReturningToRest)
+    else if Dt>0 then begin Intent:=0;Adjusting:=False end;
+    StepStance(State.Turn,State.Gesture,Dt);
+    SettleStance(State.Turn,State.Gesture,Dt,Fixed,State.ReturningToRest,BodyYaw);
+    if State.Gesture.FollowPoint>0 then begin
+      { Switching the tracked rider must not whip the pointing arm across the chest. }
+      Error:=EnsureRange(AngleDelta(TargetYaw,BodyYaw),-1.2,1.2);
+      State.Gesture.RiderYaw:=State.Gesture.RiderYaw+
+        EnsureRange(Error-State.Gesture.RiderYaw,-2.3*Dt,2.3*Dt);
     end;
-    State.Gesture.LookYaw:=EnsureRange(AngleDelta(Gaze,BodyYaw),-1.12,1.12);
+    State.Gesture.LookYaw:=EnsureRange(AngleDelta(Gaze,BodyYaw),-1.27,1.27);
     State.Gesture.EyeYaw:=EnsureRange(AngleDelta(Desired,Gaze)+0.15*State.Gesture.LookYaw,-0.30,0.30);
   end;
 end;
@@ -258,15 +550,91 @@ end;
 
 function WaitingGesture(Seed:Cardinal;Clock:Single):TCharacterCheer;
 const Poses:array[0..7] of TWaitingPose=(wpClasp,wpPhone,wpHip,wpEasy,wpFlag,wpFold,wpFlag,wpLookout);
+var H:Cardinal;
 begin
-  Result:=Default(TCharacterCheer);
-  Result.WaitingPose:=Poses[Seed and 7];Result.WaveStyle:=TWaveStyle((Seed div 3) mod 3);
+  Result:=Default(TCharacterCheer);H:=Noise(Noise(Seed));
+  Result.WaitingPose:=Poses[Seed and 7];
+  Result.WaveStyle:=TWaveStyle((H shr 13) and 3);
   Result.Side:=1;if Odd(Seed xor (Seed shr 3)) then Result.Side:=-1;
-  Result.Stagger:=(Integer(((Seed and 7)*5) and 7)-3.5)*0.014;
-  Result.StanceWidth:=0.006+(Seed mod 5)*0.006;
+  Result.Stagger:=(Integer((H shr 8) and 15)-7.5)*0.012;
+  Result.StanceWidth:=0.023+((H shr 23) and 7)*0.008;
   Result.SupportSide:=(Integer(((Seed and 7)*3) and 7)-3.5)/3.5;
-  Result.Phase:=Clock*(0.9+(Seed mod 7)*0.08)+(Seed mod 19)*0.12;
+  Result.Phase:=Clock*(0.82+((H shr 16) and 7)*0.043)+(Seed mod 19)*0.41;
+  Result.Tempo:=0.87+((H shr 20) and 15)*0.021;
+  Result.Vigor:=0.62+((H shr 1) and 15)*0.025;
   Result.Rest:=1;
+end;
+
+function SpectatorPoseInterval(const Cue:TCharacterCheer;Distance,Speed:Single):Single;
+var Active:Boolean;
+begin
+  Active:=Cue.Turning or (Abs(Speed)>0.01) or
+    (Cue.Wave+Cue.Lean+Cue.Clap+Cue.Dance+Cue.StepLift[0]+Cue.StepLift[1]+Cue.CheckWrist+Cue.Point>0.001) or
+    ((Cue.GroundHand>0) and (Cue.GroundHand<1)) or ((Cue.FreeHands>0) and (Cue.FreeHands<1)) or
+    ((Cue.Squat>0) and (Cue.Squat<1)) or ((Cue.Seat>0) and (Cue.Seat<1)) or
+    ((Distance<14) and (Max(Cue.Speaker,Cue.Nod)>0.001));
+  { Keep the budget for moving hands, foot plants and getting up. An
+    observer who is only breathing or shifting weight hardly changes at
+    all over 100 ms. A flag, tapping fingers and a face in conversation
+    still need intermediate poses while the rest of the body is quiet. }
+  if Active then begin
+    if Distance<8 then Exit(1/36);
+    if Distance<17 then Exit(1/30);
+    if Distance<33 then Exit(1/24);
+    if Distance<65 then Exit(1/12);
+  end;
+  if (Cue.Conversation>0.001) or (Cue.WaitingPose in [wpPhone,wpFlag,wpLookout]) then begin
+    if Distance<9 then Exit(1/16);
+    if Distance<25 then Exit(1/12);
+    if Distance<38 then Exit(1/9);
+  end;
+  if Distance<5 then Exit(1/12);
+  if Distance<14 then Exit(1/10);
+  if Distance<35 then Exit(1/8);
+  Result:=0.25;
+end;
+
+function SpectatorRestPosture(Seed:Cardinal;Terminal:Boolean):TRestPosture;
+var H:Cardinal;
+begin
+  Result:=rpStanding;
+  { Reserve unencumbered, less excitable spectators. Most groups have no
+    more than one low pose. Isolated passersby are much less likely to sit. }
+  H:=Noise(Noise(Seed));
+  if (not Terminal) and ((H shr 15) and 3<>0) then Exit;
+  case Seed and 7 of
+    5:if (H shr 18) and 3<>0 then Result:=rpSeated;
+    2:if (H shr 17) and 3<>0 then Result:=rpSquatting;
+  end;
+end;
+
+procedure ApplyRestPosture(var State:TSpectatorState);
+var P:Single;
+begin
+  if State.RestPosture=rpStanding then Exit;
+  P:=State.PostureProgress;
+  with State.Gesture do begin
+    { Feet stay at these anchors even after rising. A sitter first folds
+      at the knees, then sits back and eases a heel out. Reverse to stand. }
+    StanceWidth:=0.092+0.022*Abs(SupportSide);Stagger:=Side*0.037;
+    if State.RestPosture=rpSeated then begin
+      { Draw the heels in first. Load a hand on the ground beside the
+        hip before lifting the pelvis. The same contacts work in reverse. }
+      HeelDraw:=Ease((P-0.57)/0.35);
+      GroundHand:=Ease((1-P)/0.212)*Ease((P-0.46)/0.25);
+      Squat:=Ease(P/0.54);
+      Seat:=Ease((P-0.435)/0.383);
+    end else Squat:=Ease(P);
+  end;
+end;
+
+procedure StartSpectatorRest(var State:TSpectatorState;Posture:TRestPosture);
+begin
+  if (Posture=rpStanding) or (State.Action<>saIdle) or
+     (State.Reaction<>0) or (State.Travel>0) then Exit;
+  State.RestPosture:=Posture;
+  State.PostureProgress:=1;
+  ApplyRestPosture(State);
 end;
 
 function PersonIsWalking(Action:TSpectatorAction):Boolean;
@@ -315,97 +683,249 @@ begin
   end;
 end;
 
+procedure ShiftSeatedWeight(var State:TSpectatorState;Seed:Cardinal;Dt:Single);
+var T,Period,Goal:Single;
+begin
+  { A long wait is a chance to lean on the free hand for a few seconds.
+    Use the already verified support position. An approaching rider can
+    interrupt at any point, including halfway through reaching down. }
+  if State.RestPosture<>rpSeated then Exit;
+  Goal:=0;
+  if (State.PostureProgress>=1) and not State.Rising then begin
+    if State.Action=saIdle then begin
+      Period:=20+((Seed shr 4) and 7);
+      T:=Frac((State.Elapsed+0.38*((Seed shr 3) and 7))/Period)*Period;
+      if (T>=5.6) and (T<9.3+0.44*((Seed shr 6) and 7)) then Goal:=1;
+    end else if (State.Action=saWave) and (State.SeatSupport>0.5) then Goal:=1;
+  end else if State.Rising and (State.SeatSupport>0) then begin
+    { Once the rise has taken the load, its own motor releases the palm. }
+    if State.PostureProgress>0.78 then Goal:=1 else State.SeatSupport:=0;
+  end;
+  State.SeatSupport:=State.SeatSupport+EnsureRange(Goal-State.SeatSupport,-Dt/0.75,Dt/0.94);
+  State.Gesture.GroundHand:=Max(State.Gesture.GroundHand,Ease(State.SeatSupport));
+end;
+
+procedure TalkToPeer(var State:TSpectatorState;const Old:TCharacterCheer;
+  Peer:PSpectatorPeer;Seed:Cardinal;Dt:Single;HasCompany:Boolean);
+var T,Goal,Voice,Pointing,Watch,NodAmount,PeerSide,Yaw,Pitch:Single;First:Boolean;
+  function Window(A,B,InTime,OutTime:Single):Single;inline;
+  begin Result:=Ease(Min((T-A)/InTime,(B-T)/OutTime)) end;
+  function Move(V,Target,Rate:Single):Single;inline;
+  begin Result:=V+EnsureRange(Target-V,-Rate*Dt,Rate*Dt) end;
+begin
+  if not HasCompany and (Old.Conversation<=0) then Exit;
+  Goal:=0;NodAmount:=0;
+  PeerSide:=Old.ConversationSide;Yaw:=Old.PeerYaw;Pitch:=Old.PeerPitch;
+  { Keep the shape of the outgoing gesture during an interruption.
+    Its strength is already fading with the conversation envelope.
+    Fading each factor independently yanks the hand back four times as fast. }
+  Voice:=Old.Speaker;Pointing:=Old.Point;Watch:=Old.FollowPoint;
+  if HasCompany and (State.Action in [saIdle,saCooldown]) and
+     not ((State.PostureProgress>0) and (State.PostureProgress<1)) then begin
+    if Peer<>nil then begin
+      T:=Peer^.Time;First:=Peer^.First;
+      if Old.Conversation<0.001 then PeerSide:=Sign(Peer^.Yaw);
+      { Keep a stable side even when one member pivots or leaves the pair. }
+      Yaw:=PeerSide*Min(2.42,Abs(Peer^.Yaw));Pitch:=Peer^.Pitch;
+    end else begin
+      T:=Frac((State.Clock+(Seed mod 13)*0.83)/(12+(Seed mod 5)))*(12+(Seed mod 5));
+      First:=(Seed and 1)=0;
+    end;
+    Goal:=Window(0,5.75,1.05,1.14);
+    Watch:=0;Pointing:=0;
+    if First then begin
+      Voice:=Window(0.57,3.35,0.65,0.72);
+      NodAmount:=Window(4.14,4.76,0.23,0.39);
+    end else begin
+      Voice:=Window(3.12,5.52,0.72,0.75);
+      NodAmount:=Window(2.46,3.12,0.24,0.42);
+    end;
+    if (Peer<>nil) and Peer^.ShowRider then begin
+      if First then begin
+        Pointing:=Window(1.12,3.25,0.68,0.73);
+        Watch:=Window(0.91,3.43,0.76,0.81);
+      end else Watch:=Window(1.55,3.81,0.82,0.73);
+    end;
+  end;
+  with State.Gesture do begin
+    Conversation:=Old.Conversation+EnsureRange(Goal-Old.Conversation,-2.4*Dt,1.3*Dt);
+    if Conversation<=0 then Exit;
+    ConversationSide:=PeerSide;PeerYaw:=Yaw;PeerPitch:=Pitch;
+    { Keep the road-side arm available for indicating the rider, without
+      switching hands during the gesture if either person turns. }
+    ConversationHand:=Old.ConversationHand;
+    if ConversationHand=0 then begin
+      ConversationHand:=PeerSide;
+      if (Peer<>nil) and Peer^.First and Peer^.ShowRider then ConversationHand:=-PeerSide;
+    end;
+    Speaker:=Move(Old.Speaker,Voice,2.4);Point:=Move(Old.Point,Pointing,2.5);
+    FollowPoint:=Move(Old.FollowPoint,Watch,2.15);
+    RiderYaw:=Old.RiderYaw;
+    Nod:=Move(Old.Nod,NodAmount,5.6);
+  end;
+end;
+
 procedure StepSpectator(var State:TSpectatorState;Seed:Cardinal;
   Dt,RiderDistance,RiderSpeed:Single;CanRun:Boolean;
-  StartArea:Boolean;HasCompany:Boolean;Dances:Boolean;CanWalk:Boolean);
-var H:Cardinal;Envelope,P,Cycle,T,EnvelopeV,EnvelopeA,EnvelopeRate,Y,V,A:Single;
-  Waiting,Interested:Boolean;PreviousSpeed,ReactDistance:Single;
+  StartArea:Boolean;HasCompany:Boolean;Dances:Boolean;CanWalk:Boolean;Peer:PSpectatorPeer;SnowCovered:Boolean);
+var H:Cardinal;Envelope,P,Cycle,T,Y,V,A,Talk,OldWrist,Goal,Rise,Release:Single;
+  Old:TCharacterCheer;
+  Waiting,Interested,StaySeated:Boolean;PreviousSpeed,ReactDistance:Single;
   procedure Change(Action:TSpectatorAction;Duration:Single);
-  begin State.Action:=Action;State.Elapsed:=0;State.Duration:=Duration;State.Braking:=False end;
+  begin
+    State.Action:=Action;State.Elapsed:=0;State.Duration:=Duration;State.Braking:=False;
+  end;
+  procedure Greet(Action:TSpectatorAction;Duration:Single);
+  begin
+    { Stagger the start. Give a conversational hand time to settle before
+      taking it up into another gesture. Only the replay clock advances it. }
+    State.ReactionDelay:=0.06+((H shr 16) and 15)*0.044;
+    State.ReactionDelay:=Max(State.ReactionDelay,0.44*Max(State.Gesture.Conversation,
+      State.Gesture.CheckWrist)+0.045);
+    if Action=saClap then
+      State.ReactionDelay:=Max(State.ReactionDelay,0.75*State.SeatSupport);
+    Change(Action,Duration+State.ReactionDelay);
+  end;
 begin
   if Dt<=0 then Exit;
   Dt:=Min(Dt,0.1);State.Clock:=State.Clock+Dt;State.Elapsed:=State.Elapsed+Dt;
+  Old:=State.Gesture;Talk:=Old.Conversation;
+  OldWrist:=Old.CheckWrist;
   PreviousSpeed:=Abs(State.Speed);State.Speed:=0;State.JumpHeight:=0;State.Gesture:=WaitingGesture(Seed,State.Clock);
   Waiting:=StartArea and(RiderSpeed<0.45)and(RiderDistance<25);
-  Interested:=not (StartArea or HasCompany) or not ((Seed and 7) in [2,5]);
+  SnowCovered:=SnowCovered and (State.RestPosture=rpSeated);
+  StaySeated:=(State.RestPosture=rpSeated) and ((Seed shr 3) and 1=0) and
+    (State.PostureProgress>=1) and not State.Rising;
+  if SnowCovered and (State.Action in [saIdle,saCooldown]) then begin
+    StaySeated:=False;State.Rising:=True;
+  end;
+  if State.RestPosture<>rpStanding then begin
+    if not StaySeated and (RiderSpeed>0.45) and (RiderDistance<Min(38.0,14+RiderSpeed*2.7)) then State.Rising:=True;
+    if not SnowCovered and (RiderDistance>36) and (State.Action=saIdle) and (State.PostureProgress<=0) then State.Rising:=False;
+    { Return both supports to the patch that was tested before sitting. }
+    State.ReturningToRest:=(State.Action=saIdle) and not State.Rising and
+      (RiderDistance>36) and (State.Elapsed>4.5) and (State.PostureProgress<=0);
+    if State.Rising or (State.Action<>saIdle) or (State.Travel>0) then begin
+      if not StaySeated then begin
+        if State.RestPosture=rpSeated then Rise:=2.18 else Rise:=1.13;
+        State.PostureProgress:=Max(0.0,State.PostureProgress-Dt/Rise);
+      end;
+    end else if (State.PostureProgress<1) and ((State.PostureProgress>0) or
+      ((State.Elapsed>6) and (RiderDistance>36) and
+       ((not State.Turn.Initialized) or ((State.Turn.Swing<0) and
+        (State.Turn.Center.LengthSqr<0.000025) and
+        (Abs(State.Turn.HeelYaw[0])+Abs(State.Turn.HeelYaw[1])<0.002) and
+        (Abs(State.Turn.Twist)+Abs(State.Turn.Balance)<0.02))))) then begin
+      { Finish sitting if a slow rider stops just inside the entry distance.
+        A renewed approach still overrides this with a rise above. }
+      if State.RestPosture=rpSeated then Rise:=2.36 else Rise:=1.30;
+      State.PostureProgress:=Min(1.0,State.PostureProgress+Dt/Rise);
+    end;
+    ApplyRestPosture(State);
+    ShiftSeatedWeight(State,Seed,Dt);
+    { Keep the hands loose between pushing off and greeting. Folding
+      both arms again for a fraction of a second looks like a false start. }
+    if State.Rising and (State.Action<>saCooldown) and (RiderDistance<33) then
+      State.Gesture.FreeHands:=Min(1.0,Old.FreeHands+Dt*2.35)
+    else State.Gesture.FreeHands:=Max(0.0,Old.FreeHands-Dt*1.25);
+    CanWalk:=False;CanRun:=False;
+  end;
+  Interested:=(State.RestPosture<>rpStanding) or not (StartArea or HasCompany) or not ((Seed and 7) in [2,5]);
   ReactDistance:=10.0+1.65*(((Seed and 7)*3) and 7);
   if not (StartArea or HasCompany) then ReactDistance:=24;
-  { The start crowd greets a rider who has just been placed on the grid.
-    Locomotion still requires real forward movement. Idle conversation uses
-    the replay clock, so pausing/seeking and offline recording remain exact. }
-  if HasCompany and(State.Action in[saIdle,saCooldown])then begin
-    T:=Frac((State.Clock+(Seed mod 13)*0.83)/(12+(Seed mod 5)))*(12+(Seed mod 5));
-    P:=EnsureRange(Min(T/1.2,(5.5-T)/1.2),0,1);
-    State.Gesture.Conversation:=P*P*(3-2*P);
+  TalkToPeer(State,Old,Peer,Seed,Dt,HasCompany);
+  if (State.RestPosture=rpStanding) and
+     (State.Gesture.WaitingPose in [wpClasp,wpFold,wpHip]) then begin
+    { On interruption keep the hands available for cheering. Do not
+      fold them against the chest between pointing and a greeting. }
+    if (State.Action in [saWave,saLean,saClap,saDance,saJump]) and
+       ((Talk*Old.Speaker>0.15) or (Old.FreeHands>0)) then
+      State.Gesture.FreeHands:=Min(1.0,Old.FreeHands+Dt*2.35)
+    else State.Gesture.FreeHands:=Max(0.0,Old.FreeHands-Dt*1.25);
   end;
+  Goal:=0;
+  if (State.Action in [saIdle,saCooldown]) and (State.RestPosture=rpStanding) and
+     (State.Gesture.WaitingPose in [wpEasy,wpHip]) and (Talk<0.01) then begin
+    T:=Frac((State.Clock+(Seed mod 17)*1.23)/21)*21;
+    Goal:=Ease(Min((T-5)/0.85,(7.7-T)/0.80));
+  end;
+  State.Gesture.CheckWrist:=OldWrist+EnsureRange(Goal-OldWrist,-2.4*Dt,1.6*Dt);
   case State.Action of
     saIdle:if CanWalk and (RiderDistance>30) and (State.Elapsed>9+(Seed mod 7)) then begin
       if State.Travel>1 then Change(saWalkBack,0) else Change(saWalk,0);
-    end else if Interested and (RiderDistance<ReactDistance) and ((RiderSpeed>0.45) or
+    end else if Interested and ((State.PostureProgress<=0) or StaySeated) and
+      (RiderDistance<ReactDistance) and ((RiderSpeed>0.45) or
       (Waiting and ((Seed and 7) in [3,4]) and (State.Elapsed>=0.6+(Seed mod 5)*0.83))) then begin
       { A potential accompanying runner waits for the rider to come level.
         Starting a wave at 25 m would put them in cooldown before that. }
       if not Waiting and not Dances and CanRun and(Seed mod 4=0)and(RiderSpeed<12)and(RiderDistance>=11)then Exit;
-      Inc(State.Reaction);H:=Noise(Seed+Cardinal(State.Reaction*173));
-      if Dances then
-        Change(saDance,4.3+(H mod 12)*0.1)
-      else if not Waiting and CanRun and(Seed mod 4=0)and(RiderDistance<11)and(RiderSpeed<12)then Change(saRun,2.5+(H mod 16)*0.1)
-      else if (HandItemFor(State.Gesture.WaitingPose)=hiNone) and ((Seed and 7) in [0,3,7]) then
-        Change(saClap,2.9+(H mod 15)*0.14)
-      else if Waiting or (HandItemFor(State.Gesture.WaitingPose)<>hiNone) then Change(saWave,3.1+(H mod 16)*0.15)
-      else case (H shr 9) mod 4 of
-        0:Change(saJump,3.2);
-        1:Change(saLean,2.8);
-        else Change(saWave,3.5+(H mod 18)*0.1);
+      Inc(State.Reaction);H:=Noise(Noise(Seed+Cardinal(State.Reaction*173)));
+      if StaySeated then begin
+        if Odd(State.Reaction) then Greet(saWave,3.8) else Greet(saClap,3.25);
+      end else if Dances and (HandItemFor(State.Gesture.WaitingPose)=hiNone) then
+        Greet(saDance,4.3+(H mod 12)*0.1)
+      else if not Waiting and CanRun and(Seed mod 4=0)and(RiderDistance<11)and(RiderSpeed<12)then Change(saRun,3.1+(H mod 11)*0.1)
+      else if HandItemFor(State.Gesture.WaitingPose)<>hiNone then Greet(saWave,3.65+(H mod 15)*0.11)
+      else if ((Seed and 7) in [0,3]) and (State.Reaction=1) then Greet(saClap,3.7+(H mod 12)*0.10)
+      else if Waiting then Greet(saWave,3.45+(H mod 13)*0.12)
+      else case (H shr 10) mod 8 of
+        0:Greet(saJump,3.2);
+        1,2:Greet(saLean,2.9+(H mod 6)*0.13);
+        3,4:Greet(saClap,3.6+(H mod 10)*0.12);
+        else Greet(saWave,3.5+(H mod 15)*0.1);
       end;
     end;
     saWave,saJump,saLean,saDance,saClap:begin
-      P:=EnsureRange(State.Elapsed/Max(0.1,State.Duration),0,1);
-      T:=State.Elapsed/0.55;EnvelopeRate:=1/0.55;
-      if(State.Duration-State.Elapsed)/0.65<T then begin
-        T:=(State.Duration-State.Elapsed)/0.65;EnvelopeRate:=-1/0.65;
-      end;
-      if(T<=0)or(T>=1)then begin EnvelopeV:=0;EnvelopeA:=0 end
-      else begin
-        EnvelopeV:=30*Sqr(T)*Sqr(T-1)*EnvelopeRate;
-        EnvelopeA:=60*T*(2*T*T-3*T+1)*Sqr(EnvelopeRate);
-      end;
-      T:=EnsureRange(T,0,1);Envelope:=T*T*T*(10+T*(-15+6*T));
+      P:=Max(0.0,State.Elapsed-State.ReactionDelay);
+      State.Gesture.ActionTime:=P;
+      State.Gesture.ActionLength:=State.Duration-State.ReactionDelay;
+      Rise:=0.66/State.Gesture.Tempo;Release:=0.84/State.Gesture.Tempo;
+      T:=EnsureRange(Min(P/Rise,(State.Duration-State.Elapsed)/Release),0,1);
+      Envelope:=EnsureRange(T*T*T*(10+T*(-15+6*T)),0,1);
       if State.Action=saClap then State.Gesture.Clap:=Envelope
       else if State.Action=saDance then State.Gesture.Dance:=Envelope
-      else if State.Action=saLean then begin State.Gesture.Lean:=Envelope;State.Gesture.Wave:=Envelope*0.30 end
+      else if State.Action=saLean then begin State.Gesture.Lean:=Envelope;State.Gesture.Wave:=Envelope end
       else State.Gesture.Wave:=Envelope;
       if State.Action=saJump then begin
-        { A single C2 curve replaces independent root/crouch oscillators. }
-        Cycle:=Frac(State.Elapsed/1.10)*1.10;
+        { One complete takeoff and landing inside the hold, without scaling
+          ballistic acceleration or repeating a cut-off partial bounce. }
+        Cycle:=EnsureRange(P-0.93,0,1.10);
         State.Gesture.Jump:=Envelope;
-        SpectatorJumpMotion(Cycle,Y,V,A);
-        State.JumpHeight:=Envelope*Max(0,Y);
-        State.Gesture.Crouch:=Envelope*Max(0,-Y)/0.065;
-        State.Gesture.VerticalVelocity:=Envelope*V+EnvelopeV*Y;
-        State.Gesture.VerticalAcceleration:=Envelope*A+2*EnvelopeV*V+EnvelopeA*Y;
-        State.Gesture.Airborne:=(Cycle>=0.32)and(Cycle<0.70);
-        if(Cycle>=0.20)and(Cycle<0.32)then
-          State.Gesture.ToeRoll:=Envelope*Sin((Cycle-0.20)/0.12*Pi/2)
-        else if State.Gesture.Airborne then begin
-          T:=(Cycle-0.32)/0.38;
-          State.Gesture.Flight:=Envelope*Max(0.0001,Sin(Pi*T));
-          State.Gesture.ToeRoll:=Envelope*(1-T);
+        if (Cycle>0) and (Cycle<1.10) then begin
+          SpectatorJumpMotion(Cycle,Y,V,A);
+          State.JumpHeight:=Max(0,Y);
+          State.Gesture.Crouch:=Max(0,-Y)/0.065;
+          State.Gesture.VerticalVelocity:=V;
+          State.Gesture.VerticalAcceleration:=A;
+          State.Gesture.Airborne:=(Cycle>=0.32)and(Cycle<0.70);
+          if(Cycle>=0.20)and(Cycle<0.32)then
+            State.Gesture.ToeRoll:=Sin((Cycle-0.20)/0.12*Pi/2)
+          else if State.Gesture.Airborne then begin
+            T:=(Cycle-0.32)/0.38;
+            State.Gesture.Flight:=Max(0.0001,Sin(Pi*T));
+            State.Gesture.ToeRoll:=1-T;
+          end;
         end;
       end;
       if State.Elapsed>=State.Duration then Change(saCooldown,10+(Seed mod 7));
     end;
     saRun:begin
-      State.Gesture.Rest:=0;
       if not CanRun then begin Change(saReturn,12);Exit end;
-      State.Speed:=Min(3.4,Max(2.4,RiderSpeed*0.85))*Min(1,State.Elapsed/0.7);
+      T:=Ease((State.Elapsed-0.24)/0.79)*Ease((State.Duration-State.Elapsed)/0.72);
+      State.Speed:=Min(3.4,Max(2.4,RiderSpeed*0.85))*T;
+      State.Gesture.Rest:=1-Ease(State.Speed/1.08);
       State.Travel:=Min(14,State.Travel+State.Speed*Dt);
       if(State.Elapsed>=State.Duration)or(State.Travel>=14)or(RiderDistance>32)then Change(saReturn,12);
     end;
     saReturn:begin
-      State.Gesture.Rest:=0;
-      State.Speed:=-1.4;State.Travel:=Max(0,State.Travel-1.4*Dt);
-      if State.Travel<=0 then begin State.Speed:=0;Change(saCooldown,15+(Seed mod 8))end;
+      { Let the gaze and feet turn before heading back down the shoulder. }
+      T:=Min(Ease((State.Elapsed-0.86)/0.74),Sqrt(Max(0.0,State.Travel/0.60)));
+      State.Speed:=-1.52*Min(1.0,T);
+      State.Gesture.Rest:=1-Ease(Abs(State.Speed)/1.08);
+      State.Travel:=Max(0,State.Travel+State.Speed*Dt);
+      if State.Travel<0.002 then begin
+        State.Travel:=0;State.Speed:=0;Change(saCooldown,15+(Seed mod 8));
+      end;
     end;
     saWalk,saWalkBack:begin
       if State.Action=saWalk then P:=14-State.Travel else P:=State.Travel;
@@ -416,7 +936,7 @@ begin
       T:=Min(1.0,State.Speed/0.85);
       if State.Action=saWalkBack then State.Speed:=-State.Speed;
       State.Travel:=EnsureRange(State.Travel+State.Speed*Dt,0,14);
-      State.Gesture.Rest:=Sqr(1-T);
+      State.Gesture.Rest:=1-Ease(T);
       if (P<0.02) or (State.Braking and (Abs(State.Speed)<0.01)) then Change(saIdle,0);
     end;
     saCooldown:if CanWalk and (State.Elapsed>2.5+Seed mod 4) and

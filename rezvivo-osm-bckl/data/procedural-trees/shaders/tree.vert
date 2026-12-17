@@ -46,7 +46,8 @@ flat out vec4 vProfile;
 flat out float vPhase;
 flat out int vSpecies;
 flat out uint vTreeCode;
-flat out float vMaturity;
+float vMaturity;
+out vec2 vCrownLight;
 flat out float vIrregularity;
 flat out float vSeasonVisible;
 flat out float vNeedleCoverage;
@@ -143,6 +144,7 @@ void main() {
     vSprayCrop=vec2(1);
     vFruit=vec4(0);
     vTransitionCoord=vec3(0,0,1);vTransitionFootprint=1.0;
+    vCrownLight=vec2(.5,0.);
     vProfile=uProfile; vNeedleAxis=vec3(0,1,0);vObject=vec3(0);
     vUV=vec2(corners[gl_VertexID%6]); vLODLayer=0.0;vLODRotation=0.0;vLODViewBlend=vec2(0);
     // Detailed trees are skipped on the CPU. Far instances share a buffer;
@@ -229,7 +231,23 @@ void main() {
             radius*=.94+.06*cos(s*12.0*PI);
         }
         if(vSpecies==14) radius*=1.0+.07*pow(max(0.0,cos(t*length(c.xyz-a.xyz)*17.0)),16.0);
-        p=curve(a.xyz,b.xyz,c.xyz,t)+radial*radius*growth;
+        vec3 axisPoint=curve(a.xyz,b.xyz,c.xyz,t);
+        float drawRadius=radius;
+        if(uDepthOnly==0 && uBakeMode==0 && uSeasonLeaf<.75 && c.w>.5) {
+            // The final few centimetres of a bare twig can be much thinner
+            // than a pixel. Widen it only across the axis, keeping the tip
+            // and branch joints attached to the original 3D curve.
+            float eyeDepth=max(.05,-(uView*uModel*vec4(axisPoint,1.)).z);
+            float pixel=2.*(abs(uProjection[3][3]-1.)<.001?1.:eyeDepth)/
+                max(.001,abs(uProjection[1][1])*uViewportHeight);
+            pixel/=max(.05,length(uModel[0].xyz));
+            float target=max(radius,min(pixel*.61,radius*5.25));
+            drawRadius=mix(radius,target,1.-smoothstep(.0,.75,uSeasonLeaf));
+            // Wood has no leaf lighting. Reuse its spare component to keep
+            // the contrast of subpixel twigs close to their real diameter.
+            vCrownLight.y=clamp(1.-radius/max(.000001,drawRadius),0.,1.);
+        }
+        p=axisPoint+radial*drawRadius*growth;
         if(uDepthOnly==0 && c.w>.5 && d.w>0.0 && structural) {
             vec2 oct=vec2(floor(d.z/256.0),mod(d.z,256.0))/255.0*2.0-1.0;
             vec3 parent=vec3(oct,1.0-abs(oct.x)-abs(oct.y));
@@ -263,6 +281,12 @@ void main() {
             float roll=(d.x-.5)*.70*smoothstep(1.0,2.0,uLeafBudget.z);
             side=side*cos(roll)+cross(axis,side)*sin(roll);
         }
+        if(vSpecies==6){
+            // Leaves on one short shoot share a plane. Give neighbouring
+            // shoots different angles while preserving their attachment.
+            float roll=(random1(171.19*d.x)-.5)*2.64;
+            side=side*cos(roll)+cross(axis,side)*sin(roll);
+        }
         vShoot=uLeafSpray;
         // Stable nested prefix: a narrow band of twigs fades instead of
         // dropping a complete card each time the rounded draw count changes.
@@ -282,10 +306,17 @@ void main() {
             extent.y=min(1.7,1.0-.325/rows+blade*(.584+sqrt(.506+aspect*aspect))+.025);
             vSprayCrop=extent/1.7;
         }
-        vUV=.5+.5*uv*uLeafSpray.w;
-        p=a.xyz+(axis*uv.y*a.w*extent.y+side*uv.x*a.w*b.w*extent.x)*sqrt(vSeasonVisible)*uLeafSpray.w;
+        float span=vSpecies==6 ? min(2.,uLeafSpray.w) : uLeafSpray.w;
+        vUV=.5+.5*uv*span;
+        float expansion=sqrt(vSeasonVisible);
+        p=a.xyz+(axis*uv.y*a.w*extent.y+side*uv.x*a.w*b.w*extent.x)*expansion*span;
+        // A shrinking shoot still starts on its parent branch.
+        if(vSpecies==6)p-=axis*(.98*a.w*(1.-expansion));
         vObject=p;
-        if(uComplexity>=3)p.y+=sin(uTime*3.0+d.x*37.0)*uWind*min(.025,a.w*.15)*uv.y;
+        if(uComplexity>=3){
+            float flutter=vSpecies==6 ? smoothstep(-.98,1.,uv.y*extent.y*span) : uv.y;
+            p.y+=sin(uTime*3.0+d.x*37.0)*uWind*min(.025,a.w*.15)*flutter;
+        }
         n=normalize(cross(side,axis));
     } else if (uKind==8) {
         // Opuntia cladodes: thick closed pads, using the existing leaf buffer.
@@ -399,6 +430,15 @@ void main() {
                 vUV=tight?uEnvelopePoints[envelopeIndex(gl_VertexID)]:fullEnvelopeUV(gl_VertexID);
             }
             p=farRoot+right*(vUV.x-.5)*b.x*frame.x+vec3(0,mix(frame.y,frame.z,vUV.y)*b.x,0);
+            // Evaluate large-scale exposure in the physical bounds of the
+            // crown. Atlas frames include different amounts of clear border.
+            if(uDepthOnly==0) {
+                float height=mix(frame.y,frame.z,vUV.y);
+                vec3 sunLocal=normalize(transpose(mat3(uModel))*uSunDirection);
+                float y=(height-b.w)/max(.25,1.-b.w);
+                float x=(vUV.x-.5)*frame.x/max(.14,b.z*.56);
+                vCrownLight=vec2(y,x*dot(right,sunLocal)+(2.*y-1.)*sunLocal.y);
+            }
             vec3 toEye=uDepthOnly==1 ? uSunDirection : uEye-(uModel*vec4(farRoot,1)).xyz;
             float azimuth=atan(toEye.x,toEye.z)/(2.0*PI);
             // Seed selects a stable quarter turn; each age has four actual views.
@@ -488,6 +528,15 @@ void main() {
         vec3 right=cross(sun,abs(sun.y)>.95 ? vec3(1,0,0) : vec3(0,1,0));
         right=normalize(right);
         vShadowMask=vec2(dot(relative,right),dot(relative,cross(sun,right)));
+    }
+    // Anchor canopy shading to the undeformed model and leave the
+    // albedo / normal capture passes independent of the current sun.
+    if(uDepthOnly==0 && uBakeMode==0 && (uKind==1 || uKind==5 || uKind==6)) {
+        vec3 local=p/max(.05,uProfile.x);
+        float y=(local.y-uProfile.w)/max(.25,1.-uProfile.w);
+        vec2 lateral=local.xz/max(.14,uProfile.z*.56);
+        vec3 sunLocal=normalize(transpose(mat3(uModel))*uSunDirection);
+        vCrownLight=vec2(y,dot(lateral,sunLocal.xz)+(2.*y-1.)*sunLocal.y);
     }
     // Coverage belongs to the undeformed surface, never to the screen.
     if(uKind!=0 && uKind!=1 && uKind!=5)vObject=p;

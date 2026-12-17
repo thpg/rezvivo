@@ -63,8 +63,20 @@ begin
   B:=M.VertexCount;
   if Lens then
   begin
-    for I:=0 to 7 do M.AddVertex(Vector3(Xs[I]*0.83,Y-0.032,Z+Sign*Zs[I]*0.87),Vector3(0,-1,0));
-    for I:=1 to 6 do M.AddTriangle(B,B+I+1,B+I);
+    { A shallow projecting diffuser. A flat, recessed plane disappears at
+      street-level viewing angles even when the light reaches the road. }
+    for I:=0 to 7 do begin
+      A:=Vector3(Xs[I]*0.83,Y-0.032,Z+Sign*Zs[I]*0.87);
+      C:=Vector3(Xs[I]*0.64,Y-0.137,Z+Sign*Zs[I]*0.74);
+      N:=VecNormalize(Vector3(Xs[I]*2.1,-0.13,Sign*Zs[I]));
+      M.AddVertex(A,N);
+      M.AddVertex(C,VecNormalize(N+Vector3(0,-1.7,0)));
+    end;
+    for I:=0 to 7 do begin
+      J:=(I+1) mod 8;
+      M.AddQuad(B+2*I,B+2*J,B+2*J+1,B+2*I+1);
+    end;
+    for I:=1 to 6 do M.AddTriangle(B+1,B+2*(I+1)+1,B+2*I+1);
   end else
   begin
     for I:=0 to 7 do M.AddVertex(Vector3(Xs[I],Y+0.04,Z+Sign*Zs[I]),Vector3(0,1,0));

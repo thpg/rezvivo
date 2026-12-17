@@ -301,6 +301,9 @@ var Root,CasterRoot:TX3DRootNode;Group,CastGroup:TTransformNode;Shape:TShapeNode
   Builder,CastBuilder,BuildingBuilder,FenceBuilder:TGroundCompositeBuilder;Grass:TMesh;
   SampleComposite:TGroundCompositeMesh;
   GrassMats:array of Integer;Tr:TTileTreeRec;
+  FirstGroundTri:array of Integer;
+  GroundCount:array[Boolean] of Integer;
+  GrassRules:TGrassSourceRules;
   ModelRoots:specialize TDictionary<string,TX3DRootNode>;ModelRoot:TX3DRootNode;
   ModelGroups:specialize TDictionary<string,TTransformNode>;ModelGroup:TTransformNode;
   Instance:TTileModelInstance;Placement:TTransformNode;FileName:string;
@@ -345,6 +348,9 @@ var Root,CasterRoot:TX3DRootNode;Group,CastGroup:TTransformNode;Shape:TShapeNode
   end;
   procedure AddGround(B:TGroundCompositeBuilder;Parent:TTransformNode;Casts:Boolean);
   var Comp:TGroundCompositeMesh;S:TShapeNode;Effect:TEffectNode;Part:TEffectPartNode;N:Integer;
+      Prepared:TPreparedRoadSurface;Source:TPreparedGrassSource;Dist:TVergeDistances;
+      SubMesh:TTileMeshRec;Desc:TDreamMaterial;L,Kind,Start:Integer;
+      CompositeIndices,MeshIndices:TMeshIndexArray;
   begin
     Comp:=B.Finalize;
     try
@@ -359,7 +365,37 @@ var Root,CasterRoot:TX3DRootNode;Group,CastGroup:TTransformNode;Shape:TShapeNode
       { Page priorities use world space; CGE geometry remains tile-local. }
       for N:=0 to Comp.Pool.Count-1 do
         Comp.Pool.SetPosition(N,Comp.Pool.PositionOf(N)+World.Tiles[I].Offset);
-      AttachRoadSurface(TIndexedFaceSetNode(S.Geometry),Comp,World.Tiles[I].Model,World.Tiles[I].Offset,1,World.RoadCondition);
+      Prepared:=PrepareRoadSurface(Comp,World.Tiles[I].Model,World.Tiles[I].Offset,TVector3.Zero,1,World.RoadCondition);
+      try
+        Prepared.Attach(TIndexedFaceSetNode(S.Geometry));
+        { Builder.Append preserves triangle order through its vertex weld.
+          Transfer the exact distance field back to each authored grass
+          species. No world-space proximity search or second grass mesh. }
+        CompositeIndices:=Comp.Indices;
+        for L:=0 to High(FirstGroundTri) do begin
+          if FirstGroundTri[L]<0 then Continue;
+          SubMesh:=World.Tiles[I].Model.Meshes[L];Desc:=World.Material(SubMesh.Name);
+          if (Desc.CastShadow<>Casts) or (SubMesh.Mesh.TriangleCount=0) then Continue;
+          if Desc.GrassKind>=0 then Kind:=GROUND_MAT_COUNT+Desc.GrassKind else Kind:=Desc.GrassMaterial;
+          Dist:=nil;
+          if Length(Prepared.Verges)>0 then begin
+            Start:=FirstGroundTri[L]*3;MeshIndices:=SubMesh.Mesh.Indices;
+            SetLength(Dist,SubMesh.Mesh.VertexCount);
+            for N:=0 to SubMesh.Mesh.TriangleCount*3-1 do
+              Dist[MeshIndices[N]]:=Prepared.Verges[CompositeIndices[Start+N]];
+          end;
+          Source:=PrepareGrassTileSource(SubMesh.Mesh,[],World.Tiles[I].Offset.X,
+            World.Tiles[I].Offset.Z,1,GrassRules,Kind,Dist);
+          if World.Tiles[I].Offset.Y<>0 then begin
+            for N:=0 to High(Source.Triangles) do with Source.Triangles[N] do begin
+              A.Y+=World.Tiles[I].Offset.Y;B.Y+=World.Tiles[I].Offset.Y;C.Y+=World.Tiles[I].Offset.Y;
+            end;
+            if Length(Source.Triangles)>0 then
+              Source.Bounds:=Source.Bounds.Translate(Vector3(0,World.Tiles[I].Offset.Y,0));
+          end;
+          FGrass.AdoptSource(Source,World.Tiles[I].Offset.X+L*0.01,World.Tiles[I].Offset.Z);
+        end;
+      finally Prepared.Free end;
       Effect:=TEffectNode.Create;Effect.Language:=slGLSL;
       Part:=TEffectPartNode.Create;Part.ShaderType:=stVertex;Part.Contents:='// Dream ground local origin';Effect.SetParts([Part]);
       Effect.AddCustomField(TSFVec3f.Create(Effect,True,'gc_ground_origin',World.Tiles[I].Offset));
@@ -376,6 +412,7 @@ begin
     CheckCancelled;
     FGrass.SunRayDirection:=-World.Sun;
     FProcedural.SunRayDirection:=-World.Sun;
+    GrassRules:=CaptureGrassSourceRules;
     Mark('vegetation_setup_ms');
     for I:=0 to High(World.Tiles)do begin
       CheckCancelled;
@@ -401,9 +438,12 @@ begin
       Builder:=TGroundCompositeBuilder.Create;CastBuilder:=TGroundCompositeBuilder.Create;
       BuildingBuilder:=TGroundCompositeBuilder.Create;FenceBuilder:=TGroundCompositeBuilder.Create;
       try
+        SetLength(FirstGroundTri,World.Tiles[I].Model.MeshCount);
+        GroundCount[False]:=0;GroundCount[True]:=0;
         for J:=0 to World.Tiles[I].Model.MeshCount-1 do begin
+          FirstGroundTri[J]:=-1;
           CheckCancelled;R:=World.Tiles[I].Model.Meshes[J];M:=World.Material(R.Name);
-          if(M.GrassMaterial>=0)or(M.GrassKind>=0)then begin
+          if ((M.GrassMaterial>=0)or(M.GrassKind>=0)) and (M.GroundMaterial<0) then begin
             Grass:=GrassCopy(R.Mesh,World.Tiles[I].Offset);
             SetLength(GrassMats,Grass.TriangleCount);
             for K:=0 to High(GrassMats)do
@@ -414,6 +454,8 @@ begin
           if M.BuildingMaterial>=0 then begin BuildingBuilder.Append(R.Mesh,M.BuildingMaterial);Continue;end;
           if M.FenceMaterial>=0 then begin FenceBuilder.Append(R.Mesh,M.FenceMaterial);Continue;end;
           if M.GroundMaterial>=0 then begin
+            if (M.GrassMaterial>=0)or(M.GrassKind>=0) then FirstGroundTri[J]:=GroundCount[M.CastShadow];
+            Inc(GroundCount[M.CastShadow],R.Mesh.TriangleCount);
             if M.CastShadow then CastBuilder.Append(R.Mesh,M.GroundMaterial)
             else Builder.Append(R.Mesh,M.GroundMaterial);
             Continue;
@@ -562,7 +604,7 @@ begin
           Chunk.Collides:=False;Chunk.CastShadows:=False;Chunk.ReceiveShadowVolumes:=False;
           ChunkRoot:=TX3DRootNode(FChunkRoots[FUploaded]);FChunkRoots[FUploaded]:=nil;
           Chunk.Load(ChunkRoot,True);
-          if WorldGeometryHidden then ApplyWorldVisibility(Chunk.RootNode);
+          if WorldGeometryHidden then ApplyMountedVisibility(Chunk);
           FChunkTextures.Clear;FTextureStep:=0;
           Chunk.RootNode.EnumerateNodes(TAbstractTextureNode,@CollectChunkTexture,False);
           { Not mounted yet. Allow the main-thread atlas registry to bind the
@@ -604,7 +646,7 @@ var I:Integer;Chunk:TCastleScene;
 begin
   for I:=0 to FChunks.Count-1 do begin
     Chunk:=TCastleScene(FChunks[I]);
-    if Chunk<>nil then ApplyWorldVisibility(Chunk.RootNode);
+    if Chunk<>nil then ApplyMountedVisibility(Chunk);
   end;
 end;
 procedure TDreamWorldVisual.AppendShadowCasters(List:TCastleTransformList);

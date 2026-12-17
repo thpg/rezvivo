@@ -4,7 +4,7 @@ procedure PlanRiderShoulder(Manager:TLaneManager;Handle:Integer;A:TPhysicalAgent
 const Extra:array[0..5]of Single=(0.8,1.6,3,5,9,15);
 var Horizon,Offset,HalfRoad,Target,Entry,ReturnAt,Finish,T,Y,SideY,ReferenceY,Step:Single;
   Center,Dir,Right,Previous,P,Edge,Requested,Allowed,Move,StartCenter,Correction,HalfSize:TVector3;
-  Cursor:TPathPosition;K,Side,Variant:Integer;Found:Boolean;Plan:TTrafficIntent;
+  Cursor:TPathPosition;K,Side,Variant:Integer;Found,KeepRight:Boolean;Plan:TTrafficIntent;
   function CheckSegment(const Destination:TVector3;FromContact:Boolean=False):Boolean;
   var N,J,Fore,Across:Integer;Start,Sample,SideDir:TVector3;Distance:Single;
   begin
@@ -115,7 +115,7 @@ begin
   { A pending retry must not erase the currently checked steering corridor.
     Otherwise every frame between the half-second probes falls back to the
     obstructed centreline and re-blocks the whole crossing. }
-  if not Manager.BypassProbe(Handle,Dt,Horizon,A.State.ObstacleWaitSeconds>=0.45)then Exit;
+  if not Manager.BypassProbe(Handle,Dt,Horizon,KeepRight,A.State.ObstacleWaitSeconds>=0.45)then Exit;
   if not Assigned(A.State.TraversableGroundQuery)or not Assigned(A.State.PositionConstraint)then Exit;
   HalfSize:=A.State.CollisionHalfSize;
   Cursor:=A.Path.Position;StartCenter:=A.Path.RoadCenterAt(Cursor);Dir:=A.Path.FollowDirectionXZ(Cursor);
@@ -124,12 +124,15 @@ begin
   HalfRoad:=A.Path.RoadWidthAt(Cursor)*0.5;
   Found:=False;Target:=0;
   for K:=-2 to High(Extra)do begin
-    if Found then Break;
+    { Check the near verge before leaving a two-way street. Wait
+      behind a motor queue if the right edge has no safe support. }
+    if Found or (KeepRight and (K>1)) then Break;
     for Side:=0 to 1 do begin
+      if KeepRight and (Side<>0) then Break;
       if K=-2 then Target:=HalfRoad*0.66
       else if K=-1 then Target:=Max(0,HalfRoad-HalfSize.X-0.2)
       else Target:=HalfRoad+Extra[K];
-      if(Offset<0)xor(Side=1)then Target:=-Target;
+      if not KeepRight and ((Offset<0)xor(Side=1))then Target:=-Target;
       for Variant:=0 to 2 do begin
         Entry:=Max(3,Abs(Target-Offset)*2);
         if Variant=1 then Entry:=1.0 else if Variant=2 then Entry:=0.2;

@@ -23,7 +23,7 @@ procedure PrepareCharacterGpuPrograms(Character: TCharacterInstance);
 
 implementation
 
-uses AvatarGaitCompute, AvatarGaitComputeGL, CharacterGpuPoseBinding,
+uses CastleTimeUtils, AvatarGaitCompute, AvatarGaitComputeGL, CharacterGpuPoseBinding,
   CharacterPoseComputePost, CastleComputeProgramCache, RiderHairComputeGL,
   CharacterMotionComputeGL, CastleInstanceMatrixCompute, CastleInstanceParameterCompute;
 
@@ -43,6 +43,7 @@ end;
 
 function TCharacterProgramPreparation.Advance(Character:TCharacterInstance; Wait:Boolean):Boolean;
 var Reason,Psd:String;PsdCount:Integer;Ready:Boolean;
+  Started:TTimerResult;
   Matrices: TInstanceMatrixCompute;
   Parameters: TInstanceParameterCompute;
 begin
@@ -51,33 +52,36 @@ begin
   if (FStage=0) and not TAvatarGaitComputeGL.Supported(Reason) then begin
     FStage:=7;Exit(True);
   end;
-  Ready:=False;
-  case FStage of
-    0..2:begin
-      if FSource='' then
-        case FStage of
-          0:FSource:=AvatarGaitComputeShaderSource;
-          1:FSource:=CharacterPoseScatterShaderSource;
-          2:begin
-            Psd:=Character.Correctives.ComputeWeightsSource(PsdCount);
-            FSource:=CharacterPosePostShaderSource(Psd);
+  Started:=Timer;
+  repeat
+    Ready:=False;
+    case FStage of
+      0..2:begin
+        if FSource='' then
+          case FStage of
+            0:FSource:=AvatarGaitComputeShaderSource;
+            1:FSource:=CharacterPoseScatterShaderSource;
+            2:begin
+              Psd:=Character.Correctives.ComputeWeightsSource(PsdCount);
+              FSource:=CharacterPosePostShaderSource(Psd);
+            end;
           end;
-        end;
-      if Wait then Ready:=AcquireComputeProgram(FSource,StageName)<>0
-      else Ready:=PrepareComputeProgram(FSource,StageName);
+        if Wait then Ready:=AcquireComputeProgram(FSource,StageName)<>0
+        else Ready:=PrepareComputeProgram(FSource,StageName);
+      end;
+      3:Ready:=PrepareHairGpuProgram(Wait);
+      4:Ready:=PrepareMotionGpuProgram(Wait);
+      5:begin
+        Matrices:=TInstanceMatrixCompute.Create;
+        try Ready:=Matrices.PrepareProgram(Wait) finally Matrices.Free end;
+      end;
+      6:begin
+        Parameters:=TInstanceParameterCompute.Create;
+        try Ready:=Parameters.PrepareProgram(Wait) finally Parameters.Free end;
+      end;
     end;
-    3:Ready:=PrepareHairGpuProgram(Wait);
-    4:Ready:=PrepareMotionGpuProgram(Wait);
-    5:begin
-      Matrices:=TInstanceMatrixCompute.Create;
-      try Ready:=Matrices.PrepareProgram(Wait) finally Matrices.Free end;
-    end;
-    6:begin
-      Parameters:=TInstanceParameterCompute.Create;
-      try Ready:=Parameters.PrepareProgram(Wait) finally Parameters.Free end;
-    end;
-  end;
-  if Ready then begin Inc(FStage);FSource:='' end;
+    if Ready then begin Inc(FStage);FSource:='' end;
+  until not Ready or (FStage=7) or (TimerSeconds(Timer,Started)>=0.004);
   Result:=FStage=7;
 end;
 

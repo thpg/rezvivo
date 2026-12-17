@@ -35,7 +35,7 @@ interface
 uses
   Classes, SysUtils, fpjson,
   CastleVectors, CastleViewport, CastleUIControls,
-  Osm3dGeoMath, Osm3dMapUtils, Osm3dStudioSettings, Osm3dStreamingLauncher,
+  Osm3dGeoMath, Osm3dWheelProfile, Osm3dMapUtils, Osm3dStudioSettings, Osm3dStreamingLauncher,
   FitFile, GamePath, GameFitLoadProfile;
 
 type
@@ -111,7 +111,7 @@ type
     { Запустить асинхронную привязку маршрута к дорожной сети OSM.
       Безопасно звать сразу после StartFromFit; результат публикуется
       позже (см. SnapReady / LoadAvatarPath с ASnapped=True). }
-    procedure BeginRouteSnap;
+    procedure BeginRouteSnap(RecoverDeparture: Boolean = False);
 
     { True, когда асинхронная привязка маршрута завершена и снапнутый
       трек доступен. Игра опрашивает это в Update и, когда True,
@@ -166,6 +166,9 @@ type
       из рельефного меша тайла. }
     function GroundShadowAt(WorldX, WorldZ: Single): Single;
     function GroundNearYAt(WorldX,WorldZ,ReferenceY:Single; out AY:Single):Boolean;
+    function WheelSurface:TWheelSurface;
+    function WheelSurfaceEpoch:QWord;
+    function CollectWheelSurface(var Patch:TWheelPatch):Boolean;
     function GroundNearYAtCpu(WorldX,WorldZ,ReferenceY:Single;out AY:Single):Boolean;
     function TraversableGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;out AY:Single):Boolean;
     function GroundNearYCorrAt(WorldX,WorldZ,ReferenceY:Single; out AY:Single):Boolean;
@@ -456,11 +459,11 @@ begin
   FSession.Map.BeginPointWarmup(Geo);
 end;
 
-procedure TGameOsmStreaming.BeginRouteSnap;
+procedure TGameOsmStreaming.BeginRouteSnap(RecoverDeparture: Boolean);
 begin
   if not FActive then Exit;
   if FSession = nil then Exit;
-  FSession.Map.BeginRouteSnap;
+  FSession.Map.BeginRouteSnap(RecoverDeparture);
 end;
 
 procedure TGameOsmStreaming.RaiseWarmupToFront(AHost: TCastleUserInterface);
@@ -594,6 +597,26 @@ begin
   AY:=0; Result:=False;
   if not FActive or (FSession=nil) or (FSession.Map=nil) then Exit;
   Result:=FSession.Map.GroundNearYAt(WorldX,WorldZ,ReferenceY,AY);
+end;
+
+function TGameOsmStreaming.WheelSurface:TWheelSurface;
+begin
+  Result:=Default(TWheelSurface);
+  Result.Epoch:=@WheelSurfaceEpoch;
+  Result.Collect:=@CollectWheelSurface;
+end;
+
+function TGameOsmStreaming.WheelSurfaceEpoch:QWord;
+begin
+  Result:=0;
+  if FActive and(FSession<>nil)and(FSession.Map<>nil)then
+    Result:=FSession.Map.WheelSurfaceEpoch xor QWord(PtrUInt(FSession.Map));
+end;
+
+function TGameOsmStreaming.CollectWheelSurface(var Patch:TWheelPatch):Boolean;
+begin
+  Result:=FActive and(FSession<>nil)and(FSession.Map<>nil)
+    and FSession.Map.CollectWheelSurface(Patch);
 end;
 
 function TGameOsmStreaming.GroundNearYAtCpu(WorldX,WorldZ,ReferenceY:Single;
@@ -748,7 +771,7 @@ begin
     and 1:1 snap arrays in the map for height correction and diagnostics. }
   APath.LoadFromMemory(LocalCenters,Widths);
   APath.UsePreparedCornerHints(
-    RouteNeedsTurnarounds(FSession.Map.SnappedRouteCenters));
+    FSession.Map.RideOutAndBack);
   ApplyFitLoad(APath,True);
   Result:=Length(Centers);
   WritelnLog('Osm3d',Format('ApplySnappedWidths: prepared building-safe path, %d points',[Result]));
@@ -814,7 +837,7 @@ begin
   APath.LoadFromMemory(LocalPts, LocalWidths);
   if ASnapped and SnapReady then
     APath.UsePreparedCornerHints(
-      RouteNeedsTurnarounds(FSession.Map.SnappedRouteCenters));
+      FSession.Map.RideOutAndBack);
   ApplyFitLoad(APath,ASnapped and SnapReady);
   Result := APath.PointCount;
 

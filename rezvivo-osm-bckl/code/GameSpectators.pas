@@ -1,14 +1,19 @@
 unit GameSpectators;
 {$mode objfpc}{$H+}
 interface
-uses Classes,SysUtils,CastleVectors,CastleTransform,CastleViewport,
+uses GameLocalLightShadows, Classes,SysUtils,CastleVectors,CastleTransform,CastleViewport,
   RiderFrameWorkers,GamePhysicalAgent,GamePath,GameRiderVisibility,GameAmbientPeopleProfile,
   CastleScene,CastleBoxes,GamePedestrianAnimation,GameSpectatorBehavior,CharacterActors,CharacterCheer,RiderPosePreparation,AvatarGait,TripoRig,fpjson,GameRiderShaderWarmup;
 type
+  TSpectatorSurfaceQuery=function(X,Z,ReferenceY:Single;out Y:Single):Boolean of object;
   TSpectatorSaved=record
-    Site,Member,GroundStage,FootGroundStage:Integer;
+    Site,Member,GroundStage,FootGroundStage,SupportChecks:Integer;
+    LowCandidate:TRestPosture;
+    RestTrial:Integer;
+    PoseRemainder:Single;
     HomePosition:TPathPosition;
-    Home,Position,Forward,WatchPosition:TVector3;
+    Home,ReservedHome,Position,Forward,WatchPosition:TVector3;
+    HomeFacing:TVector2;
     Corridor:array[0..SpectatorCorridorSteps-1]of TVector3;
     Side,Yaw,HomeYaw,Phase,Debt,RoadY,GroundX,GroundZ:Single;
     Active,GroundReady,CanRun,RoadGroundReady:Boolean;
@@ -16,6 +21,7 @@ type
   end;
   TSpectatorReplay=record
     Clock,StreamDebt:Single;
+    GroundCursor,AnimationCursor:Integer;
     StreamAnchor:TVector3;
     HasStreamAnchor:Boolean;
     Slots:array[0..SpectatorCapacity-1]of TSpectatorSaved;
@@ -38,11 +44,13 @@ type
     Actor:TCharacterActor;
     Root:TCastleTransform;
     Saved:TSpectatorSaved;
-    Detailed:Boolean;
+    Detailed,FarBody:Boolean;
     Profile:TAmbientProfile;
     GaitScale:Single;
     Animation:TPedestrianAnimator;
     function CurrentGesture:TCharacterCheer;
+    function InGroup(Quality:Integer):Boolean;inline;
+    function EyeHeight:Single;inline;
     destructor Destroy;override;
   end;
   TSpectators=class
@@ -52,6 +60,7 @@ type
     FViewport:TCastleViewport;
     FAvatar:TPhysicalAgent;
     FSeed:Cardinal;
+    FRestSurface:TSpectatorSurfaceQuery;
     FSlots:array[0..SpectatorCapacity-1]of TSpectatorSlot;
     FSites:TSpectatorSites;
     FPopulation:TSpectatorPopulation;
@@ -60,7 +69,6 @@ type
     FAnimationSlots:array[0..MaxPoseJobs-1] of TSpectatorSlot;
     FAnimationCount:Integer;
     FWorkerJobs,FPreparedPoses,FBaseHits:QWord;
-    FVisibilityTask:TRiderFrameTask;
     FVisibilityContext:TRiderVisibilityContext;
     FVisibilityPositions:array[0..SpectatorCapacity-1]of TVector3;
     FDetailMask:array[0..SpectatorCapacity-1]of Boolean;
@@ -75,7 +83,9 @@ type
     procedure Hide(Index:Integer);
     procedure Stream;
     procedure PrepareGround(Index:Integer);
-    procedure Place(Index:Integer;Dt:Single=0);
+    procedure SetHome(S:TSpectatorSlot;AlongOffset:Single;Back:Single=0);
+    procedure NextRestSite(Index:Integer);
+    procedure Place(Index:Integer;Dt:Single=0;Forecast:Single=0);
 
   public
     constructor Create(Owner:TComponent;Viewport:TCastleViewport;Avatar:TPhysicalAgent;Seed:Cardinal;Models:TPedestrianModels);
@@ -83,6 +93,7 @@ type
     procedure PrepareNext(const Definition:ICharacterDefinition;const Profile:TAmbientProfile);
     procedure InvalidateResources;
     function WarmResources:Boolean;
+    property RestSurface:TSpectatorSurfaceQuery read FRestSurface write FRestSurface;
     procedure Reset(Avatar:TPhysicalAgent);
     procedure SetRenderEnabled(Enabled:Boolean);
     procedure Update(Dt:Single;Enabled:Boolean;const Passers:TSpectatorPassers);
@@ -91,6 +102,7 @@ type
     procedure BeginVisibility(const Context:TRiderVisibilityContext;Enabled:Boolean);
     procedure ApplyVisibility;
     procedure AppendShadowCasters(List:TCastleTransformList);
+    procedure OfferLocalShadows(Shadows:TLocalLightShadows);
     procedure SetSun(const Sun:TVector3);
     function CaptureReplay:TSpectatorReplay;
     procedure RestoreReplay(const Value:TSpectatorReplay);
@@ -98,7 +110,7 @@ type
     property PreparedCount:Integer read FPrepared;
   end;
 implementation
-uses Math,RiderTripo,RiderHeadAppearance,CharacterArchetypes,RenderComplexity;
+uses Math,RiderTripo,RiderHeadAppearance,CharacterArchetypes,RenderComplexity,Osm3dSceneLighting;
 function DistanceXZSquared(const A,B:TVector3):Single;
 begin Result:=Sqr(A.X-B.X)+Sqr(A.Z-B.Z)end;
 constructor TSpectatorPopulation.Create(AOwner:TComponent);
@@ -133,13 +145,22 @@ begin
   if Exists then Result:=FMembers.BoundingBox else Result:=TBox3D.Empty;
 end;
 
+function TSpectatorSlot.InGroup(Quality:Integer):Boolean;
+const CrowdOrder:array[0..7] of Integer=(0,2,1,3,3,0,2,1);
+begin
+  Result:=(Root<>nil) and Saved.Active and Saved.GroundReady and
+    (CrowdOrder[(Saved.Member+Saved.Site) and 7]<Quality);
+end;
+
+function TSpectatorSlot.EyeHeight:Single;
+begin
+  Result:=(1.56-0.51*Saved.State.Gesture.Squat-0.27*Saved.State.Gesture.Seat)*GaitScale;
+end;
+
 function TSpectatorSlot.CurrentGesture:TCharacterCheer;
 begin
   Result:=Saved.State.Gesture;
-  if Saved.State.Travel<0.01 then begin
-    Result.GroundX:=Saved.GroundX*Cos(Saved.Yaw)-Saved.GroundZ*Sin(Saved.Yaw);
-    Result.GroundZ:=Saved.GroundX*Sin(Saved.Yaw)+Saved.GroundZ*Cos(Saved.Yaw);
-  end;
+  OrientSpectatorGround(Result,Saved.State.Travel,Saved.Yaw,Saved.GroundX,Saved.GroundZ);
 end;
 
 destructor TSpectatorSlot.Destroy;
@@ -160,7 +181,6 @@ end;
 destructor TSpectators.Destroy;
 var I:Integer;
 begin
-  FVisibilityTask.Free;
   FWarmup.Free;
   for I:=0 to High(FSlots) do if FSlots[I]<>nil then begin Hide(I);FSlots[I].Free end;
   FPopulation.Free;
@@ -184,10 +204,11 @@ begin
     end;
     C:=S.Actor.AcquireEvaluation;
     try
+      ApplyAmbientPortrait(C,Palette);
       C.HairStyle:=Palette.Hair;C.SetHeadAppearance(Palette.Headwear,Palette.Beard,rmNone);
       C.SetHeadwearColor(Palette.Colors[csJersey]);
       for Slot:=Low(TClothSlot)to High(TClothSlot)do C.SetClothColor(Slot,Palette.Colors[Slot]);
-      S.Animation:=TPedestrianAnimator.Create(S.Actor,C,FModels);
+      S.Animation:=TPedestrianAnimator.Create(S.Actor,C,FModels,Palette);
       S.GaitScale:=S.Animation.GaitScale;
       S.Actor.EndEvaluation;
     finally S.Actor.CancelEvaluation end;
@@ -222,17 +243,72 @@ var S:TSpectatorSlot;
 begin
   S:=FSlots[Index];if S.Root<>nil then begin FPlacement.Remove(S.Root);S.Root.Visible:=False end;
   if S.Animation<>nil then S.Animation.Reset;
-  S.Saved.Active:=False;S.Saved.Site:=-1;S.Saved.GroundReady:=False;S.Detailed:=False;
+  S.Saved.Active:=False;S.Saved.Site:=-1;S.Saved.GroundReady:=False;S.Detailed:=False;S.FarBody:=False;
 end;
 procedure TSpectators.Reset(Avatar:TPhysicalAgent);
 var I:Integer;
 begin
   for I:=0 to SpectatorCapacity-1 do Hide(I);
   FAvatar:=Avatar;FClock:=0;FStreamDebt:=0;FHasStreamAnchor:=False;FSites:=nil;
+  FGroundCursor:=0;FAnimationCursor:=0;FAnimationCount:=0;
   if(Avatar<>nil)and not Avatar.State.FreeTravel then FSites:=BuildSpectatorSites(Avatar.Path,FSeed);
 end;
+procedure TSpectators.SetHome(S:TSpectatorSlot;AlongOffset,Back:Single);
+var F:TVector3;
+begin
+  with S.Saved do begin
+    Home:=SpectatorHome(FAvatar.Path,FSites[Site],Member,HomePosition,Side,AlongOffset);
+    F:=FAvatar.Path.FollowDirectionXZ(HomePosition);
+    Home:=Home+Vector3(-F.Z,0,F.X)*(Side*Back);
+    Home.Y:=FAvatar.State.WorldPosition.Y;
+    if RestTrial=0 then ReservedHome:=Home;
+    Position:=Home;Forward:=F;
+    HomeYaw:=ArcTan2(Side*F.Z,-Side*F.X)+Side*(0.35-0.12*((Site*3+Member*5) mod 7));
+    Yaw:=HomeYaw;
+    HomeFacing:=Vector2(Sin(Yaw),Cos(Yaw));
+    GroundStage:=0;FootGroundStage:=0;RoadGroundReady:=False;
+    GroundX:=0;GroundZ:=0;
+    if LowCandidate=rpStanding then SupportChecks:=2 else SupportChecks:=6;
+  end;
+end;
+
+procedure TSpectators.NextRestSite(Index:Integer);
+const
+  Along:array[1..8] of Single=(1.95,-1.95,0.0,3.55,-3.55,5.25,-5.25,6.60);
+  Back:array[1..8] of Single=(0,0,1.65,2.80,2.80,1.5,1.5,0);
+var S:TSpectatorSlot;J:Integer;Clear:Boolean;
+begin
+  { Before the first presentation, try the same side of the road a little
+    further along. Never relocate a visible spectator or block a neighbour. }
+  S:=FSlots[Index];
+  while S.Saved.RestTrial<High(Along) do begin
+    Inc(S.Saved.RestTrial);
+    SetHome(S,Along[S.Saved.RestTrial],Back[S.Saved.RestTrial]);
+    Clear:=DistanceXZSquared(S.Saved.Home,FSites[S.Saved.Site].Center)<Sqr(19);
+    for J:=0 to High(FSlots) do
+      if (J<>Index) and FSlots[J].Saved.Active and
+         ((DistanceXZSquared(S.Saved.Home,FSlots[J].Saved.Home)<Sqr(1.11)) or
+          { A neighbour still trying out low seats may return to the
+            original spot. Keep it free until their first presentation. }
+          ((FSlots[J].Saved.RestTrial>0) and not FSlots[J].Saved.GroundReady and
+           (DistanceXZSquared(S.Saved.Home,FSlots[J].Saved.ReservedHome)<Sqr(1.11)))) then begin
+        Clear:=False;Break;
+      end;
+    if Clear then Exit;
+  end;
+  S.Saved.LowCandidate:=rpStanding;
+  SetHome(S,0);
+end;
+
+function CanFoldLegs(const Profile:TAmbientProfile):Boolean;
+begin
+  Result:=((Profile.Outfit[1]='jeans') or (Profile.Outfit[1]='trousers') or
+           (Profile.Outfit[1]='shorts')) and (Profile.Outfit[2]='');
+end;
+
 procedure TSpectators.Stream;
 var I,J,K,FreeSlot:Integer;D:Single;S:TSpectatorSlot;Taken,Woman:Boolean;
+  Candidate:TRestPosture;
 begin
   for I:=0 to SpectatorCapacity-1 do begin
     S:=FSlots[I];if not S.Saved.Active then Continue;
@@ -245,34 +321,47 @@ begin
       { Alternating road sides must not segregate the two sexes. WMMW gives
         equal numbers on each shoulder as well as in the whole start group. }
       Taken:=False;FreeSlot:=-1;Woman:=((I+J)mod 4)in[0,3];
+      Candidate:=SpectatorRestPosture(FSeed+Cardinal(I*13+J),FSites[I].Terminal);
+      if (Candidate=rpSeated) and (WorldSnowCover>0.18) then Candidate:=rpStanding;
       for K:=0 to SpectatorCapacity-1 do begin
         S:=FSlots[K];
         if S.Saved.Active then begin
           if(S.Saved.Site=I)and(S.Saved.Member=J)then Taken:=True;
-        end else if(S.Actor<>nil)and(FreeSlot<0)and((S.Profile.Body.Sex>=0.5)=Woman)then FreeSlot:=K;
+        end else if (S.Actor<>nil) and ((S.Profile.Body.Sex>=0.5)=Woman) then
+          if (FreeSlot<0) or ((Candidate<>rpStanding) and
+             not CanFoldLegs(FSlots[FreeSlot].Profile) and CanFoldLegs(S.Profile)) then FreeSlot:=K;
       end;
       if Taken or(FreeSlot<0)then Continue;
       S:=FSlots[FreeSlot];S.Saved:=Default(TSpectatorSaved);
       S.Saved.Active:=True;S.Saved.Site:=I;S.Saved.Member:=J;
-      S.Saved.Home:=SpectatorHome(FAvatar.Path,FSites[I],J,S.Saved.HomePosition,S.Saved.Side);
-      S.Saved.Home.Y:=FAvatar.State.WorldPosition.Y;S.Saved.WatchPosition:=FAvatar.State.WorldPosition;
-      S.Saved.Position:=S.Saved.Home;S.Saved.Forward:=FSites[I].Forward;
+      if (Candidate<>rpStanding) and CanFoldLegs(S.Profile) then S.Saved.LowCandidate:=Candidate;
+      SetHome(S,0);
+      S.Saved.WatchPosition:=FAvatar.State.WorldPosition;
       S.Saved.State.Clock:=(J*0.713+I*0.37);
       S.Saved.State.Gesture:=WaitingGesture(FSeed+Cardinal(I*13+J),S.Saved.State.Clock);
-      S.Saved.HomeYaw:=ArcTan2(S.Saved.Side*FSites[I].Forward.Z,-S.Saved.Side*FSites[I].Forward.X)
-        +S.Saved.Side*(0.35-0.12*((I*3+J*5) mod 7));
-      S.Saved.Yaw:=S.Saved.HomeYaw;
       S.Saved.Debt:=0.2;S.Root.Visible:=False;
     end;
   end;
 end;
 procedure TSpectators.PrepareGround(Index:Integer);
 var S:TSpectatorSlot;P,Q,Center,F:TVector3;Pos:TPathPosition;Y,Width,D,T:Single;K,J:Integer;Other,Along:TVector3;
+  function Probe(const At:TVector3;Reference:Single):Boolean;
+  begin
+    if (S.Saved.LowCandidate<>rpStanding) and Assigned(FRestSurface) then
+      Result:=FRestSurface(At.X,At.Z,Reference,Y)
+    else Result:=FAvatar.State.GroundQuery(At.X,At.Z,Reference,Y);
+  end;
+  procedure PublishHome;
+  begin
+    S.Saved.GroundReady:=True;
+    S.Root.Translation:=S.Saved.Home;S.Root.Visible:=True;S.Detailed:=True;FPlacement.Add(S.Root);
+    Place(Index);
+  end;
 begin
   S:=FSlots[Index];if not S.Saved.Active or
-    ((S.Saved.GroundStage<0)and(S.Saved.FootGroundStage>=2))then Exit;
+    ((S.Saved.GroundStage<0)and(S.Saved.FootGroundStage>=S.Saved.SupportChecks))then Exit;
   if not Assigned(FAvatar.State.GroundQuery)then Exit;
-  if not S.Saved.GroundReady then begin
+  if S.Saved.GroundStage=0 then begin
     P:=S.Saved.Home;
     Center:=FAvatar.Path.RoadCenterAt(S.Saved.HomePosition);
     { Route centres supply XZ only on streamed maps. Query both surfaces
@@ -284,15 +373,20 @@ begin
       Exit;
     end;
     Center.Y:=S.Saved.RoadY;
-    if not FAvatar.State.GroundQuery(P.X,P.Z,Center.Y,Y)then Exit;
-    if Abs(Y-Center.Y)>0.7 then begin S.Saved.GroundStage:=-1;Exit end;
+    if not Probe(P,Center.Y) then begin
+      if S.Saved.LowCandidate<>rpStanding then NextRestSite(Index);
+      Exit;
+    end;
     P.Y:=Y;Q:=P;
-    if FAvatar.State.ConstrainBodyMove(Center,Q)then begin S.Saved.GroundStage:=-1;Exit end;
+    if (Abs(Y-Center.Y)>0.7) or FAvatar.State.ConstrainBodyMove(Center,Q) then begin
+      if S.Saved.LowCandidate<>rpStanding then NextRestSite(Index)
+      else S.Saved.GroundStage:=-1;
+      Exit;
+    end;
     S.Saved.Home:=P;S.Saved.Position:=P;S.Saved.Corridor[0]:=P;
-    S.Saved.GroundReady:=True;S.Saved.GroundStage:=1;
-    S.Saved.RoadGroundReady:=False;
-    S.Root.Translation:=P;S.Root.Visible:=True;S.Detailed:=True;FPlacement.Add(S.Root);
-    Place(Index);
+    S.Saved.GroundStage:=1;S.Saved.RoadGroundReady:=False;
+    if S.Saved.LowCandidate<>rpStanding then Exit;
+    PublishHome;
     { Only a small subset attempts a run. The corridor is probed once,
       asynchronously, with fixed positions. Standing people do no queries. }
     if ((Cardinal(S.Saved.Site*13+S.Saved.Member)+FSeed)mod 4<>0) and
@@ -302,18 +396,51 @@ begin
     if FSites[S.Saved.Site].Terminal and(FSites[S.Saved.Site].Distance>20)then S.Saved.GroundStage:=-1;
     Exit;
   end;
-  { Two cached support-plane samples per standing site, never a ray test
-    from the pose/render loop. Replay keeps the resulting plane. }
-  if S.Saved.FootGroundStage<2 then begin
-    P:=S.Saved.Home;
-    if S.Saved.FootGroundStage=0 then P.X:=P.X+0.35 else P.Z:=P.Z+0.35;
-    if FAvatar.State.GroundQuery(P.X,P.Z,P.Y,Y)then begin
-      if Abs(Y-P.Y)<0.18 then begin
-        if S.Saved.FootGroundStage=0 then S.Saved.GroundX:=(Y-P.Y)/0.35
-        else S.Saved.GroundZ:=(Y-P.Y)/0.35;
+  { Two samples for all feet. Only low poses need the four extra contacts.
+    Check them once in the same round-robin budget as the corridor. }
+  if S.Saved.FootGroundStage<S.Saved.SupportChecks then begin
+    P:=S.Saved.Home;K:=S.Saved.FootGroundStage;
+    case K of
+      0:P.X:=P.X+0.35;
+      1:P.Z:=P.Z+0.35;
+      2..5:begin
+        F:=Vector3(Sin(S.Saved.HomeYaw),0,Cos(S.Saved.HomeYaw));
+        D:=Max(0.8,S.GaitScale);
+        case K of
+          2:P:=P-F*(0.54*D);
+          3:P:=P+F*(0.53*D);
+          4:P:=P+Vector3(F.Z,0,-F.X)*(0.33*D);
+          5:P:=P-Vector3(F.Z,0,-F.X)*(0.33*D);
+        end;
+        P.Y:=P.Y+(P.X-S.Saved.Home.X)*S.Saved.GroundX+(P.Z-S.Saved.Home.Z)*S.Saved.GroundZ;
       end;
-      Inc(S.Saved.FootGroundStage);
     end;
+    if not Probe(P,P.Y) then begin
+      if S.Saved.LowCandidate<>rpStanding then NextRestSite(Index);
+      Exit;
+    end;
+    if K<2 then begin
+      if Abs(Y-P.Y)<0.18 then begin
+        if K=0 then S.Saved.GroundX:=(Y-P.Y)/0.35
+        else S.Saved.GroundZ:=(Y-P.Y)/0.35;
+      end else if S.Saved.LowCandidate<>rpStanding then begin NextRestSite(Index);Exit end;
+      if (K=1) and (S.Saved.LowCandidate<>rpStanding) and
+        ((Sqr(S.Saved.GroundX)+Sqr(S.Saved.GroundZ)>Sqr(0.115)) or
+        (SpectatorShoulderOffset(FSites[S.Saved.Site],S.Saved.Member)<0.76*Max(1.0,S.GaitScale))) then begin
+        NextRestSite(Index);Exit;
+      end;
+    end else begin
+      Q:=P;Q.Y:=Y;
+      if (Abs(Y-P.Y)>0.038) or FAvatar.State.ConstrainBodyMove(S.Saved.Home,Q) then begin
+        NextRestSite(Index);Exit;
+      end;
+      if K=5 then begin
+        StartSpectatorRest(S.Saved.State,S.Saved.LowCandidate);
+        S.Saved.GroundStage:=-1;
+        PublishHome;
+      end;
+    end;
+    Inc(S.Saved.FootGroundStage);
     Exit;
   end;
   K:=S.Saved.GroundStage;if(K<0)or(K>=SpectatorCorridorSteps)then Exit;
@@ -333,20 +460,22 @@ begin
   if(Abs(P.Y-Center.Y)>0.55)or(Abs(P.Y-S.Saved.Corridor[K-1].Y)>1.3)or
     FAvatar.State.ConstrainBodyMove(S.Saved.Corridor[K-1],Q)then begin S.Saved.GroundStage:=-1;Exit end;
   Along:=P-S.Saved.Corridor[K-1];Along.Y:=0;D:=Along.LengthSqr;
-  if D>0.001 then for J:=0 to FSites[S.Saved.Site].Count-1 do if J<>S.Saved.Member then begin
-    Other:=SpectatorHome(FAvatar.Path,FSites[S.Saved.Site],J,Pos,T)-S.Saved.Corridor[K-1];
-    if T<>S.Saved.Side then Continue;
+  if D>0.001 then for J:=0 to High(FSlots) do begin
+    if (J=Index) or not FSlots[J].Saved.Active or (FSlots[J].Saved.Site<>S.Saved.Site) or
+      (FSlots[J].Saved.Side<>S.Saved.Side) then Continue;
+    Other:=FSlots[J].Saved.Home-S.Saved.Corridor[K-1];
     Other.Y:=0;T:=EnsureRange(TVector3.DotProduct(Other,Along)/D,0,1);
     if (Other-Along*T).LengthSqr<Sqr(0.72) then begin S.Saved.GroundStage:=-1;Exit end;
   end;
   S.Saved.Corridor[K]:=P;Inc(S.Saved.GroundStage);S.Saved.RoadGroundReady:=False;
   S.Saved.CanRun:=S.Saved.GroundStage=SpectatorCorridorSteps;
 end;
-procedure TSpectators.Place(Index:Integer;Dt:Single);
+procedure TSpectators.Place(Index:Integer;Dt,Forecast:Single);
 var S:TSpectatorSlot;P,F:TVector3;K:Integer;T,Yaw:Single;Moving:Boolean;
 begin
   S:=FSlots[Index];P:=S.Saved.Home;
-  if S.Saved.CanRun and(S.Saved.State.Travel>0)then begin
+  if S.Saved.CanRun and ((S.Saved.State.Travel>0) or
+    (S.Saved.State.Action in [saRun,saWalk])) then begin
     T:=EnsureRange(S.Saved.State.Travel/SpectatorCorridorStep,0,SpectatorCorridorSteps-1.001);
     K:=Trunc(T);T:=Frac(T);P:=S.Saved.Corridor[K]*(1-T)+S.Saved.Corridor[K+1]*T;
     F:=S.Saved.Corridor[K+1]-S.Saved.Corridor[K];
@@ -357,15 +486,17 @@ begin
   if F.LengthSqr>0.1 then S.Saved.Forward:=F.Normalize;
   Yaw:=ArcTan2(S.Saved.Forward.X,S.Saved.Forward.Z);
   Moving:=(S.Saved.State.Action in [saRun,saReturn,saWalk,saWalkBack]) and (Abs(S.Saved.State.Speed)>0.12);
-  FacePasser(S.Saved.State,FSeed+Cardinal(S.Saved.Site*13+S.Saved.Member),Dt,Yaw,S.Saved.HomeYaw,Moving,S.Saved.Yaw);
+  if S.Saved.State.Action in [saWalk,saWalkBack,saRun,saReturn] then Forecast:=0;
+  FacePasser(S.Saved.State,FSeed+Cardinal(S.Saved.Site*13+S.Saved.Member),Dt,Yaw,
+    S.Saved.HomeYaw,Moving,S.Saved.Yaw,Forecast);
   with S.Saved.State.Turn do begin
     P.X:=P.X+Center.X*S.GaitScale;P.Z:=P.Z+Center.Y*S.GaitScale;
     P.Y:=P.Y+(Center.X*S.Saved.GroundX+Center.Y*S.Saved.GroundZ)*S.GaitScale;
   end;
-  if not Moving then S.Saved.State.Gesture.LookPitch:=EnsureRange(ArcTan2(P.Y+1.56*S.GaitScale-
+  if not Moving then S.Saved.State.Gesture.LookPitch:=EnsureRange(ArcTan2(P.Y+S.EyeHeight-
     (S.Saved.WatchPosition.Y+1.25),Max(1.0,Sqrt(DistanceXZSquared(P,S.Saved.WatchPosition)))),-0.20,0.22);
   S.Saved.Position:=P;P.Y:=P.Y+S.Saved.State.JumpHeight*Max(0.6,S.GaitScale);
-  S.Root.Translation:=P;S.Root.Rotation:=Vector4(0,1,0,S.Saved.Yaw);
+  S.Animation.Place(S.Root,S.Root,P,S.Saved.Yaw,S.Detailed and not Moving);
 end;
 procedure TSpectators.SetRenderEnabled(Enabled:Boolean);
 var I:Integer;
@@ -374,9 +505,66 @@ begin
   for I:=0 to SpectatorCapacity-1 do
     if FSlots[I].Root<>nil then FSlots[I].Root.Exists:=Enabled;
 end;
+type TCompanions=array[0..SpectatorCapacity-1] of Integer;
+
+procedure PairSpectators(const Slots:array of TSpectatorSlot;Quality:Integer;out Pairs:TCompanions);
+var I,J,Best:Integer;A,B:TSpectatorSlot;D,BestD:Single;
+  function CanFace(Listener,Other:TSpectatorSlot):Boolean;inline;
+  var V:TVector3;Dot:Single;
+  begin
+    V:=Other.Saved.Home-Listener.Saved.Home;
+    Dot:=V.X*Listener.Saved.HomeFacing.X+V.Z*Listener.Saved.HomeFacing.Y;
+    { A standing listener can step towards a neighbour. Someone on
+      the ground can only turn the upper body. Reject partners behind. }
+    if Dot>=0 then Exit(True);
+    if Listener.Saved.State.RestPosture<>rpStanding then Result:=Sqr(Dot)<D*0.048
+    else Result:=Sqr(Dot)<D*0.49;
+  end;
+begin
+  { Pairs are reciprocal and depend only on the group that is rendered at
+    the chosen detail. Looking away must not interrupt a conversation. }
+  for I:=0 to High(Slots) do begin
+    A:=Slots[I];
+    if A.InGroup(Quality) and (A.Saved.State.Travel<0.01) and
+      (A.Saved.State.Action in [saIdle,saCooldown]) then Pairs[I]:=-1 else Pairs[I]:=-2;
+  end;
+  for I:=0 to High(Slots)-1 do if Pairs[I]=-1 then begin
+    A:=Slots[I];Best:=-1;BestD:=Sqr(3.6);
+    for J:=I+1 to High(Slots) do if Pairs[J]=-1 then begin
+      B:=Slots[J];
+      if (A.Saved.Site<>B.Saved.Site) or (A.Saved.Side<>B.Saved.Side) then Continue;
+      D:=DistanceXZSquared(A.Saved.Home,B.Saved.Home);
+      if (D<BestD) and CanFace(A,B) and CanFace(B,A) then begin BestD:=D;Best:=J end;
+    end;
+    if Best>=0 then begin Pairs[I]:=Best;Pairs[Best]:=I end;
+  end;
+end;
+
+function ConversationCue(A,B:TSpectatorSlot;Clock:Single;Seed:Cardinal):TSpectatorPeer;
+var D:TVector3;Sn,Cs,T,Period:Single;First,Second:Integer;
+  function CanPoint(S:TSpectatorSlot):Boolean;inline;
+  begin
+    Result:=(S.Saved.State.PostureProgress<=0) and
+      (S.Saved.State.Gesture.WaitingPose in [wpEasy,wpHip,wpClasp,wpFold]);
+  end;
+begin
+  First:=Min(A.Saved.Member,B.Saved.Member);Second:=Max(A.Saved.Member,B.Saved.Member);
+  Period:=14+((First+Second+Integer(Seed and 7)) mod 5);
+  T:=Clock+0.71*((First*3+Second+Integer((Seed shr 8) and 7)) mod 18);
+  Result.Time:=Frac(T/Period)*Period;
+  if CanPoint(A)<>CanPoint(B) then Result.First:=CanPoint(A)
+  else Result.First:=(A.Saved.Member=First) xor Odd(Trunc(T/Period));
+  Result.ShowRider:=CanPoint(A) or CanPoint(B);
+  D:=B.Saved.Home-A.Saved.Home;
+  SinCos(A.Saved.Yaw,Sn,Cs);
+  Result.Yaw:=ArcTan2(Cs*D.X-Sn*D.Z,Sn*D.X+Cs*D.Z);
+  Result.Pitch:=EnsureRange(ArcTan2(A.EyeHeight-B.EyeHeight-D.Y,
+    Max(0.65,Sqrt(Sqr(D.X)+Sqr(D.Z)))),-0.43,0.43);
+end;
+
 procedure TSpectators.Update(Dt:Single;Enabled:Boolean;const Passers:TSpectatorPassers);
-var I,J,K,Runner,Companion:Integer;S:TSpectatorSlot;D,Best,Side,Speed:Single;
-  CanRun:Boolean;ToFriend,Right:TVector3;
+var I,K,Runner,Quality:Integer;S:TSpectatorSlot;D,Speed,Forecast:Single;
+  CanRun:Boolean;Pairs:TCompanions;Peer:PSpectatorPeer;Cue:TSpectatorPeer;
 begin
   if not Enabled then begin for I:=0 to SpectatorCapacity-1 do Hide(I);Exit end;
   if(FAvatar=nil)or(FPrepared<SpectatorCapacity)then Exit;
@@ -391,13 +579,15 @@ begin
   for K:=0 to SpectatorCapacity-1 do begin
     I:=FGroundCursor;FGroundCursor:=(FGroundCursor+1)mod SpectatorCapacity;S:=FSlots[I];
     if S.Saved.Active and(((S.Saved.GroundStage>=0)and(S.Saved.GroundStage<SpectatorCorridorSteps))or
-      (S.Saved.GroundReady and(S.Saved.FootGroundStage<2)))then begin PrepareGround(I);Break end;
+      (S.Saved.GroundReady and(S.Saved.FootGroundStage<S.Saved.SupportChecks)))then begin PrepareGround(I);Break end;
   end;
   { Loading/paused FIT playback still renders the start area. Finish its
     asynchronous ground placement without advancing the reaction clock. }
   if Dt<=0 then Exit;
+  Quality:=GetRenderComplexity(rdRider)+1;
+  PairSpectators(FSlots,Quality,Pairs);
   Runner:=-1;
-  for I:=0 to SpectatorCapacity-1 do if FSlots[I].Saved.Active and
+  for I:=0 to SpectatorCapacity-1 do if FSlots[I].InGroup(Quality) and
     (FSlots[I].Saved.State.Action in[saRun,saReturn,saWalk,saWalkBack])then Runner:=I;
   for I:=0 to SpectatorCapacity-1 do begin
     S:=FSlots[I];if not S.Saved.Active or not S.Saved.GroundReady then Continue;
@@ -408,45 +598,60 @@ begin
       S.Saved.State.WatchId:=0;S.Saved.WatchPosition:=FAvatar.State.WorldPosition;Speed:=0;
     end;
     D:=(S.Saved.WatchPosition-S.Saved.Position).Length;
-    CanRun:=S.Saved.CanRun and((Runner<0)or(Runner=I))and(D>1.5);
-    Companion:=-1;Best:=Sqr(3.6);
-    for J:=0 to SpectatorCapacity-1 do
-      if(J<>I)and FSlots[J].Saved.Active and FSlots[J].Saved.GroundReady and
-        (FSlots[J].Saved.Site=S.Saved.Site)and(FSlots[J].Saved.Side=S.Saved.Side)and
-        (FSlots[J].Saved.State.Travel<0.01)then begin
-        Side:=DistanceXZSquared(S.Saved.Home,FSlots[J].Saved.Home);
-        if Side<Best then begin Best:=Side;Companion:=J end;
-      end;
+    CanRun:=S.InGroup(Quality) and S.Saved.CanRun and ((Runner<0) or (Runner=I)) and (D>1.5);
+    Peer:=nil;
+    if Pairs[I]>=0 then begin
+      Cue:=ConversationCue(S,FSlots[Pairs[I]],FClock,FSites[S.Saved.Site].LayoutSeed);
+      Peer:=@Cue;
+    end;
     StepSpectator(S.Saved.State,FSeed+Cardinal(S.Saved.Site*13+S.Saved.Member),Dt,D,
-      Speed,CanRun,FSites[S.Saved.Site].Terminal,Companion>=0,
+      Speed,CanRun,FSites[S.Saved.Site].Terminal,Peer<>nil,
       SpectatorDances(FSeed+Cardinal(S.Saved.Site*13),(S.Saved.Member+S.Saved.Site) and 7,
         FSites[S.Saved.Site].Terminal),
-      CanRun and (S.Saved.Member=FSites[S.Saved.Site].Count-1));
-    if Companion>=0 then begin
-      ToFriend:=FSlots[Companion].Saved.Home-S.Saved.Home;
-      Right:=Vector3(Cos(S.Saved.Yaw),0,-Sin(S.Saved.Yaw));
-      S.Saved.State.Gesture.ConversationSide:=Sign(TVector3.DotProduct(ToFriend,Right));
-    end;
-    if S.Saved.State.Action in[saRun,saReturn,saWalk,saWalkBack]then Runner:=I;
-    S.Saved.Debt:=Min(0.3,S.Saved.Debt+Dt);Place(I,Dt);
+      CanRun and (S.Saved.Member=FSites[S.Saved.Site].Count-1),Peer,WorldSnowCover>0.18);
+    if not S.Animation.WearsWatch then S.Saved.State.Gesture.CheckWrist:=0;
+    if S.InGroup(Quality) and (S.Saved.State.Action in [saRun,saReturn,saWalk,saWalkBack]) then Runner:=I;
+    Forecast:=0;
+    if K>=0 then Forecast:=PassingYawChange(Passers[K],S.Saved.Position);
+    S.Saved.Debt:=Min(0.3,S.Saved.Debt+Dt);Place(I,Dt,Forecast);
   end;
 end;
 procedure TSpectators.BeginAnimation(Dt:Single;Enabled:Boolean);
-var K,I:Integer;S:TSpectatorSlot;Distance,Interval,Speed:Single;Cue:TCharacterCheer;
+var K,I:Integer;S:TSpectatorSlot;Distance,Interval,Speed,Step:Single;Cue:TCharacterCheer;
 begin
   FAnimationCount:=0;
-  if not Enabled or (Dt<=0) then Exit;
+  if not Enabled then Exit;
+  { Poll every visible slot, even when it is not due for another request.
+    Selection for the next update must never delay an already finished result. }
+  for I:=0 to High(FSlots) do begin
+    S:=FSlots[I];
+    if not S.Detailed or not S.Saved.Active or (S.Animation=nil) then Continue;
+    if S.Animation.Poll then begin
+      Inc(FPreparedPoses);
+      if S.Animation.CacheHit then Inc(FBaseHits);
+      S.Saved.Phase:=S.Actor.Simulation.GaitPhase;
+    end;
+  end;
   for K:=0 to SpectatorCapacity-1 do begin
     I:=FAnimationCursor;FAnimationCursor:=(FAnimationCursor+1) mod SpectatorCapacity;S:=FSlots[I];
     if not S.Saved.Active or not S.Saved.GroundReady or not S.Detailed then Continue;
     Distance:=(S.Saved.Position-FViewport.Camera.Translation).Length;
-    Cue:=S.CurrentGesture;
-    if (Distance<35) or (S.Saved.State.Speed<>0) or
-      ((Distance<65) and (Cue.Wave+Cue.Lean+Cue.Conversation+Cue.Dance+Cue.Clap>0.001)) then Interval:=0.05 else Interval:=0.25;
-    if S.Saved.Debt<Interval then Continue;
+    if Dt<=0 then begin
+      Cue:=S.CurrentGesture;
+      if not S.Animation.NeedsStill(Cue,Distance) then Continue;
+      Step:=0;
+    end else begin
+      Interval:=SpectatorPoseInterval(S.Saved.State.Gesture,Distance,S.Saved.State.Speed);
+      if S.Saved.Debt+S.Saved.PoseRemainder<Interval then Continue;
+      Cue:=S.CurrentGesture;
+      { Retain the cadence overshoot separately. Give the gait, face and
+        cloth exactly the time since their last request, never the residue. }
+      S.Saved.PoseRemainder:=EnsureRange(S.Saved.Debt+S.Saved.PoseRemainder-Interval,0,Interval*0.75);
+      Step:=S.Saved.Debt;
+    end;
     Speed:=Abs(S.Saved.State.Speed);
     if Cue.WaitingPose=wpFlag then S.Animation.LocateFlag(FSeed+Cardinal(S.Saved.Site*13+S.Saved.Member),S.Saved.Position);
-    S.Animation.Prepare(Cue,S.Saved.Debt,Speed,0,0,-1,Distance,True,S.Saved.Phase);
+    S.Animation.Prepare(Cue,Step,Speed,0,0,-1,Distance,True,S.Saved.Phase,Dt<=0);
     if S.Animation.Queued then Inc(FWorkerJobs);
     FAnimationSlots[FAnimationCount]:=S;Inc(FAnimationCount);
     if FAnimationCount=MaxPoseJobs then Break;
@@ -458,12 +663,12 @@ var N:Integer;S:TSpectatorSlot;
 begin
   for N:=0 to FAnimationCount-1 do begin
     S:=FAnimationSlots[N];
-    if not Enabled or (Dt<=0) then begin S.Animation.Reset;Continue end;
+    if not Enabled then begin S.Animation.Reset;Continue end;
     if FHasSun then S.Actor.SetWorldSunDirection(FSun);
     S.Animation.Apply;
     if S.Animation.Prepared then Inc(FPreparedPoses);
     if S.Animation.CacheHit then Inc(FBaseHits);
-    S.Saved.Phase:=S.Actor.Simulation.GaitPhase;S.Saved.Debt:=0;
+    if Dt>0 then begin S.Saved.Phase:=S.Actor.Simulation.GaitPhase;S.Saved.Debt:=0 end;
   end;
   FAnimationCount:=0;
 end;
@@ -476,38 +681,52 @@ begin
 end;
 
 procedure TSpectators.BeginVisibility(const Context:TRiderVisibilityContext;Enabled:Boolean);
-const CrowdOrder:array[0..7] of Integer=(0,2,1,3,3,0,2,1);
 var I,Quality:Integer;S:TSpectatorSlot;HaveCandidates:Boolean;
 begin
-  if FVisibilityTask<>nil then FVisibilityTask.Finish;
   FVisibilityContext:=Context;
   Quality:=GetRenderComplexity(rdRider)+1;
   HaveCandidates:=False;
   for I:=0 to High(FSlots) do begin
     S:=FSlots[I];
-    FDetailMask[I]:=Enabled and (S.Root<>nil) and S.Saved.Active and S.Saved.GroundReady
-      and (CrowdOrder[(S.Saved.Member+S.Saved.Site) and 7]<Quality);
+    FDetailMask[I]:=Enabled and S.InGroup(Quality);
     if FDetailMask[I] then begin FVisibilityPositions[I]:=S.Saved.Position;HaveCandidates:=True end;
   end;
-  if HaveCandidates and RiderVisibilityEnabled then begin
-    if FVisibilityTask=nil then FVisibilityTask:=TRiderFrameTask.Create;
-    FVisibilityTask.Submit(fwVisibility,@CalculateVisibility);
-  end;
+  { A few frustum dot products are cheaper than dispatching and waiting.
+    Use the current camera even on a paused or abruptly turned view. }
+  if HaveCandidates and RiderVisibilityEnabled then CalculateVisibility;
 end;
 
 procedure TSpectators.ApplyVisibility;
 var I:Integer;S:TSpectatorSlot;
 begin
-  if FVisibilityTask<>nil then FVisibilityTask.Finish;
   for I:=0 to High(FSlots) do begin
     S:=FSlots[I];if S.Root=nil then Continue;
-    if S.Detailed and not FDetailMask[I] then S.Animation.InvalidateFlagClip;
-    S.Detailed:=FDetailMask[I];S.Root.Visible:=S.Detailed;
+    S.FarBody:=FDetailMask[I] and FModels.Crowd.SelectFar(
+      S.Root.Translation,S.Profile.Body.HeightCm*0.01,S.FarBody);
+    if S.FarBody then begin
+      with S.Saved do begin
+        if Abs(State.Speed)>0.08 then
+          Phase:=Frac(Phase+Min(Debt,0.25)*Abs(State.Speed)/(1.46*Max(S.GaitScale,0.65)));
+        FModels.Crowd.AddBody(S.Root.Translation,Yaw,Phase,State.Speed,State.Gesture,S.Profile);
+        Debt:=0;PoseRemainder:=0;
+      end;
+    end;
+    if S.Detailed and (not FDetailMask[I] or S.FarBody) then S.Animation.Invalidate;
+    if not S.Detailed and FDetailMask[I] and not S.FarBody then S.Saved.Debt:=0.25;
+    S.Detailed:=FDetailMask[I] and not S.FarBody;S.Root.Visible:=S.Detailed;
   end;
 end;
 procedure TSpectators.AppendShadowCasters(List:TCastleTransformList);
 var I:Integer;
 begin for I:=0 to SpectatorCapacity-1 do if(FSlots[I].Root<>nil)and FSlots[I].Root.Exists and FSlots[I].Root.Visible and FSlots[I].Saved.Active then List.Add(FSlots[I].Root)end;
+procedure TSpectators.OfferLocalShadows(Shadows:TLocalLightShadows);
+var S:TSpectatorSlot;
+begin
+  for S in FSlots do
+    if S.Detailed and S.Saved.Active and (S.Root<>nil) and S.Root.Exists and
+       S.Root.Visible and (S.Animation<>nil) then S.Animation.OfferLocalShadow(Shadows);
+end;
+
 procedure TSpectators.SetSun(const Sun:TVector3);
 begin FSun:=Sun;FHasSun:=True end;
 function TSpectators.CaptureReplay:TSpectatorReplay;
@@ -515,6 +734,7 @@ var I:Integer;
 begin
   Result:=Default(TSpectatorReplay);Result.Clock:=FClock;Result.StreamDebt:=FStreamDebt;
   Result.StreamAnchor:=FStreamAnchor;Result.HasStreamAnchor:=FHasStreamAnchor;
+  Result.GroundCursor:=FGroundCursor;Result.AnimationCursor:=FAnimationCursor;
   for I:=0 to SpectatorCapacity-1 do Result.Slots[I]:=FSlots[I].Saved;
 end;
 procedure TSpectators.RestoreReplay(const Value:TSpectatorReplay);
@@ -522,12 +742,13 @@ var I:Integer;S:TSpectatorSlot;
 begin
   FClock:=Value.Clock;FStreamDebt:=Value.StreamDebt;
   FStreamAnchor:=Value.StreamAnchor;FHasStreamAnchor:=Value.HasStreamAnchor;
+  FGroundCursor:=Value.GroundCursor;FAnimationCursor:=Value.AnimationCursor;FAnimationCount:=0;
   for I:=0 to SpectatorCapacity-1 do begin
     Hide(I);S:=FSlots[I];S.Saved:=Value.Slots[I];
     if not S.Saved.Active or(S.Actor=nil)or not S.Saved.GroundReady then Continue;
     S.Root.Visible:=True;S.Detailed:=True;FPlacement.Add(S.Root);
-    S.Root.Translation:=S.Saved.Position+Vector3(0,S.Saved.State.JumpHeight*Max(0.6,S.GaitScale),0);
-    S.Root.Rotation:=Vector4(0,1,0,S.Saved.Yaw);
+    S.Animation.Place(S.Root,S.Root,S.Saved.Position+Vector3(0,S.Saved.State.JumpHeight*Max(0.6,S.GaitScale),0),
+      S.Saved.Yaw,Abs(S.Saved.State.Speed)<=0.12);
     if S.Saved.State.Gesture.WaitingPose=wpFlag then S.Animation.LocateFlag(FSeed+Cardinal(S.Saved.Site*13+S.Saved.Member),S.Saved.Position);
     S.Animation.Prepare(S.CurrentGesture,0,Abs(S.Saved.State.Speed),0,0,S.Saved.Phase,
       (S.Saved.Position-FViewport.Camera.Translation).Length,True);
@@ -547,13 +768,22 @@ begin
       'watch_id',IntToStr(S.Saved.State.WatchId),'body_yaw',S.Saved.Yaw,'look_yaw',S.Saved.State.Gesture.LookYaw,
       'left_lift',S.Saved.State.Gesture.StepLift[0],'right_lift',S.Saved.State.Gesture.StepLift[1],
       'left_yaw',S.Saved.State.Gesture.FootYaw[0],'right_yaw',S.Saved.State.Gesture.FootYaw[1],
+      'rest_trials',S.Saved.RestTrial,'rest_kind',Ord(S.Saved.State.RestPosture),
+      'squat',S.Saved.State.Gesture.Squat,'seat',S.Saved.State.Gesture.Seat,
+      'hand_support',S.Saved.State.Gesture.GroundHand,
+      'dance',S.Saved.State.Gesture.Dance,'lean',S.Saved.State.Gesture.Lean,
+      'conversation',S.Saved.State.Gesture.Conversation,'wrist',S.Saved.State.Gesture.CheckWrist,
+      'peer_yaw',S.Saved.State.Gesture.PeerYaw,'rider_yaw',S.Saved.State.Gesture.RiderYaw,
+      'speaking',S.Saved.State.Gesture.Speaker,'point',S.Saved.State.Gesture.Point,
+      'follow_point',S.Saved.State.Gesture.FollowPoint,'nod',S.Saved.State.Gesture.Nod,
       'clap',S.Saved.State.Gesture.Clap,'shirt_r',S.Profile.Colors[csJersey].X,
       'shirt_g',S.Profile.Colors[csJersey].Y,'shirt_b',S.Profile.Colors[csJersey].Z,
-      'visible',S.Detailed,'shared_render',S.Actor<>nil,
+      'visible',S.Detailed or S.FarBody,'distant',S.FarBody,'shared_render',S.Actor<>nil,
       'role',PersonRoleName(S.Saved.State.Action),'waiting_pose',WaitingPoseName(S.Saved.State.Gesture.WaitingPose),
       'greeting',S.Saved.State.Gesture.Wave,'item_visible',S.Detailed and S.Animation.ItemVisible,
       'catalog_index',S.Profile.CatalogIndex,'name',S.Profile.Name,'sex',S.Profile.Body.Sex,
       'top',S.Profile.Outfit[0],'bottom',S.Profile.Outfit[1],'outer',S.Profile.Outfit[2]]);
+    if S.Detailed and (S.Animation<>nil) then S.Animation.DescribeFace(O);
     if S.Saved.State.Gesture.WaitingPose=wpFlag then S.Animation.DescribeFlag(O);
     Rows.Add(O);
   end;

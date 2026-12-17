@@ -739,6 +739,7 @@ begin
   H.Endian := $01020304; H.Count := Model.MeshCount+7; H.Directory := 32;
   if Length(Model.FacadeLayouts)>0 then Inc(H.Count);
   if Length(Model.BuildingTints)>0 then Inc(H.Count);
+  if Model.BridgeSurfacesBaked then Inc(H.Count);
   if HasRoadWidths(Model) then Inc(H.Count);
   if HasTraffic(Model)then Inc(H.Count);
   if Length(Model.Vehicles)>0 then Inc(H.Count);
@@ -750,6 +751,8 @@ begin
     try
       F.WriteBuffer(H, SizeOf(H)); F.WriteBuffer(Entries[0], Length(Entries)*40);
       WriteMeta(S, Model); Emit('META');
+      { Optional marker. Older cached tiles still need the legacy seam pass. }
+      if Model.BridgeSurfacesBaked then begin WriteU(S,1); Emit('BRDG') end;
       for I := 0 to Model.MeshCount-1 do begin WriteMesh(S, Model.Meshes[I]); Emit('MESH') end;
       WriteTrees(S, Model); Emit('TREE'); WritePOIs(S, Model); Emit('POIS');
       WriteRoads(S, Model); Emit('ROAD');
@@ -782,7 +785,7 @@ begin
         if(K='TRAF')and(tblRoads in Layers)then begin
           Require(TrafficChunk<0,'duplicate TRAF');TrafficChunk:=I;Continue;
         end;
-        Wanted := ((K='CARS')and(tblVehicles in Layers)) or (K = 'META') or ((K = 'MESH') and (tblMeshes in Layers)) or
+        Wanted := ((K='BRDG') and (tblMeshes in Layers)) or ((K='CARS')and(tblVehicles in Layers)) or (K = 'META') or ((K = 'MESH') and (tblMeshes in Layers)) or
           ((K = 'TREE') and (tblTrees in Layers)) or ((K = 'POIS') and (tblPOIs in Layers)) or
           ((K = 'ROAD') and (tblRoads in Layers)) or ((K = 'BULD') and (tblBuildings in Layers)) or
           ((K = 'MODL') and (tblModels in Layers)) or ((K = 'MHOL') and (tblManholes in Layers)) or
@@ -793,6 +796,7 @@ begin
           case K of
             'META': ReadMeta(S, Result); 'MESH': ReadMesh(S, Result);
             'TREE': ReadTrees(S, Result); 'POIS': ReadPOIs(S, Result);
+            'BRDG': Result.BridgeSurfacesBaked := ReadU(S) = 1;
             'CARS': ReadVehicles(S,Result);
             'ROAD': ReadRoads(S, Result); 'BULD': ReadBuildings(S, Result);
             'MODL': ReadModels(S, Result); 'MHOL': ReadManholes(S, Result);

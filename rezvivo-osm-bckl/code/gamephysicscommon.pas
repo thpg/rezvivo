@@ -6,7 +6,7 @@ uses
   Classes,
   CastleVectors, CastleTransform, CastleViewport, CastleScene,
   CastleThirdPersonNavigation, CastleShapes, RiderGroundTurn, RiderDrift, GameObstacleSteering,
-  Osm3dTravelRoads, GameMotorRoads, GameBrakeEnergy;
+  Osm3dTravelRoads, Osm3dWheelProfile, GameMotorRoads, GameBrakeEnergy;
 
 type
   TRiderMoveConstraint = function(Tag: Pointer; const Position, Movement: TVector3;
@@ -95,8 +95,19 @@ type
     constructor Create;
   end;
 
+  { Local to one bicycle. Only actual, traffic-approved attempts at the
+    same wall may arm a pass. Kept in rewind snapshots, never shared
+    through PositionConstraint (also used by pedestrians and cameras). }
+  TRiderBuildingPass = record
+    Anchor: TVector3;
+    BlockedSeconds, ClearSeconds: Single;
+    Active: Boolean;
+    Count: Cardinal;
+  end;
+
   TPhysicsReplayState = record
     ObstacleSteering:TObstacleSteeringState;
+    BuildingPass: TRiderBuildingPass;
     GroundTurn: TGroundTurnState;
     TrafficSteeringActive,TrafficBacking:Boolean;
     TrafficSteeringTarget:TVector3;
@@ -178,6 +189,7 @@ type
     TrafficSteeringActive,TrafficBacking:Boolean;
     TrafficSteeringTarget:TVector3;
     ObstacleSteering:TObstacleSteeringState;
+    BuildingPass: TRiderBuildingPass;
     CollisionHalfWidth, CollisionBodyHeight: Single;
     function CollisionHalfSize:TVector3;
     function ConstrainBodyMove(const From:TVector3; var Target:TVector3):Boolean;
@@ -279,6 +291,7 @@ type
       Когда назначен, FindGroundHeightAt берёт высоту из него вместо
       raycast-а. nil = обычный raycast по сцене. }
     GroundQuery: TGroundQueryFunc;
+    WheelSurface: TWheelSurface; { optional resident strips, no borrowed tile data }
     TraversableGroundQuery:TGroundQueryFunc; { resident dry ground, not water/unknown }
 
     { Отдельный провайдер высоты для УКЛОНА (CurrentSlopeAngle → гравитация
@@ -294,7 +307,7 @@ type
       samples toward the shadow. World frame, faces up. Used to tilt the contact
       shadow so it follows the terrain slope. ShadowGroundNormalValid = False
       until the first successful capture (e.g. tiles not yet loaded). }
-    FrontGroundPoint: TVector3; { same front-wheel sample used for placement }
+    FrontGroundPoint: TVector3; { actual tyre support including step edges }
     FrontGroundPointValid: Boolean;
     RearGroundPoint: TVector3;
     RearGroundPointValid: Boolean;
@@ -478,6 +491,7 @@ type
     StallAnchor:TVector3;
     StallSince:Double;
     RecoveryActive,RecoveryLeader:Boolean;
+    RecoveryFollow:Boolean; { overlapping convoy: hold the rear until the front clears }
     RecoveryPeer:Integer;
     RecoveryOrigin:TVector3;
     RecoverySince:Double;
@@ -587,7 +601,7 @@ type
     function PlannedOffset(AHandle:Integer):Single;
     procedure ResolveCrossings;
     function BypassProbe(AHandle:Integer;Dt:Single;out Horizon:Single;
-      Replan:Boolean=False):Boolean;
+      out KeepRight:Boolean;Replan:Boolean=False):Boolean;
     procedure SetBypassOffset(AHandle:Integer;Enabled:Boolean;Offset:Single);
     procedure SetBypassTrajectory(AHandle:Integer;const Path:TTrafficIntent;Offset:Single);
     function BypassTrajectory(AHandle:Integer;out Intent:TTrafficIntent;out Target:TVector3):Boolean;
@@ -853,6 +867,7 @@ function TPhysicsState.CaptureReplay: TPhysicsReplayState;
 begin
   Result.AutoMove:=AutoMove;
   Result.ObstacleSteering:=ObstacleSteering;
+  Result.BuildingPass:=BuildingPass;
   Result.FreeTravel:=FreeTravel;
   Result.GroundTurn:=GroundTurn;
   Result.TrafficSteeringActive:=TrafficSteeringActive;
@@ -907,6 +922,7 @@ begin
   ObstacleWaitSeconds:=0; { restored contacts must confirm a new wait }
   AutoMove:=Saved.AutoMove;
   ObstacleSteering:=Saved.ObstacleSteering;
+  BuildingPass:=Saved.BuildingPass;
   FreeTravel:=Saved.FreeTravel;
   GroundTurn:=Saved.GroundTurn;
   TrafficSteeringActive:=Saved.TrafficSteeringActive;
@@ -1017,6 +1033,7 @@ begin
   TrafficSteeringActive:=False;TrafficBacking:=False;TrafficSteeringTarget:=Vector3(0,0,0);
   GroundTurn:=Default(TGroundTurnState);
   ObstacleSteering:=Default(TObstacleSteeringState);
+  BuildingPass:=Default(TRiderBuildingPass);
   ObstacleWaitSeconds:=0;
   TrafficLookAhead:=0;
   AutoMove := false;

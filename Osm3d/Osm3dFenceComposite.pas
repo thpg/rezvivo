@@ -165,6 +165,12 @@ const
     '' + #10 +
     'void PLUG_main_texture_apply(inout vec4 fragment_color, const in vec3 normal)' + #10 +
     '{' + #10 +
+    '    // Derivatives must be captured before the first cutout (adjacent' + #10 +
+    '    // fragments in the same quad can be on opposite sides of a bar).' + #10 +
+    '    vec3 dp1 = -dFdx(gFncToCamera);' + #10 +
+    '    vec3 dp2 = -dFdy(gFncToCamera);' + #10 +
+    '    vec2 du1 = dFdx(vFncUV);' + #10 +
+    '    vec2 du2 = dFdy(vFncUV);' + #10 +
     '    int matId = int(floor(vFncMatId + 0.5));' + #10 +
     '    if (matId < 0) matId = 0;' + #10 +
     '    if (matId >= U_FNC_MAT_COUNT) matId = 0;' + #10 +
@@ -214,10 +220,6 @@ const
     '' + #10 +
     '    /* Tangent-space normal mapping from screen-space derivatives' + #10 +
     '       (no tangent attribute) — same maths as the building FS. */' + #10 +
-    '    vec3 dp1 = -dFdx(gFncToCamera);' + #10 +
-    '    vec3 dp2 = -dFdy(gFncToCamera);' + #10 +
-    '    vec2 du1 = dFdx(vFncUV);' + #10 +
-    '    vec2 du2 = dFdy(vFncUV);' + #10 +
     '    vec3 N = normalize(vFncNormalOS);' + #10 +
     GLSL_COTANGENT_FRAME +
     '' + #10 +
@@ -230,6 +232,17 @@ const
     '    /* Cook-Torrance GGX directional sun (same maths as building FS). */' + #10 +
     GLSL_COOK_TORRANCE_SUN +
     '' + #10 +
+    '    // Black enamel on wrought iron has a dielectric surface. Even when' + #10 +
+    '    // the sun misses the narrow highlight the enamel reflects the open sky.' + #10 +
+    '    // Use the reflected elevation for a rough two-hemisphere environment.' + #10 +
+    '    if (matId==2 || matId==1) {' + #10 +
+    '        float elevation=reflect(-V,worldN).y;' + #10 +
+    '        vec3 env=mix(vec3(.112,.111,.089),vec3(.39,.46,.54),' + #10 +
+    '                     smoothstep(-.68,.78,elevation));' + #10 +
+    '        float rim=1.-NdotV; rim*=rim; rim*=rim;' + #10 +
+    '        vec3 fresnel=mix(F0,vec3(.32),rim*(1.-perceptualRoughness));' + #10 +
+    '        colorLin+=env*fresnel*(matId==2 ? 1.15 : .74);' + #10 +
+    '    }' + #10 +
     '    colorLin *= FNC_EXPOSURE;' + #10 +
     '    vec3 colorTM = colorLin / (colorLin + vec3(1.0));' + #10 +
     '    fragment_color.rgb = gc_LINEARtoSRGB(colorTM);' + #10 +
@@ -263,9 +276,9 @@ const
     (X:0.28; Y:0.40; Z:0.20),   { hedge     — foliage green }
     (X:0.66; Y:0.62; Z:0.55));  { stone     — grey-tan }
 
-  { chain-link + metal read metallic (galvanised steel); the rest dielectric. }
+  { Galvanised wire, black painted railing and non-metallic solids. }
   FENCE_METALLIC: array[0..FENCE_MAT_COUNT - 1] of Single =
-    (0.0, 0.55, 0.70, 0.0, 0.0, 0.0);
+    (0.0, 0.55, 0.0, 0.0, 0.0, 0.0);
 
   { Per-material roughness baked into maskless cells (the FS reads mask.r). }
   FENCE_ROUGHNESS: array[0..FENCE_MAT_COUNT - 1] of Single =

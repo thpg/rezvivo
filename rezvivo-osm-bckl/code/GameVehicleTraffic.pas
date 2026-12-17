@@ -3,7 +3,7 @@ unit GameVehicleTraffic;
 interface
 uses SceneDaylight,Classes,CastleVectors,CastleScene,CastleTransform,CastleViewport,X3DNodes,X3DFields,
   GamePhysicsCommon,GameMotorRoads,Osm3dTravelRoads,Osm3dVehicleData,Osm3dVehicleRender,
-  GameVehicleVisual,GameVehicleAudioState,GameRiderShaderWarmup,GameVehiclePlanner,fpjson;
+  GameVehicleVisual,GameVehicleShadows,Osm3dWheelProfile,GameVehicleAudioState,GameRiderShaderWarmup,GameVehiclePlanner,fpjson;
 const
   MaxTrafficVehicles=VehicleAudioInputCount;MaxParkedContacts=192;
   TrafficRetireUnseen=420;TrafficRoadRadius=900;
@@ -63,7 +63,10 @@ type
     FRoadQuery:TVehicleRoadQuery;
     FParkedQuery:TVehicleParkedQuery;
     FGroundQuery:TGroundQueryFunc;
+    FWheelSurface:TWheelSurface;
     FVisibleBeams:TRideBeams;
+    FShadows:TVehicleShadows;
+    FProjected:Boolean;
     FBeamCars:TBeamCars;
     FBeamIds:array[1..3] of QWord;
     FBeamTick:QWord;
@@ -114,12 +117,15 @@ type
     function Diagnostics:TJSONObject;
     procedure RefreshRenderQuality;
     property VisibleBeams:TRideBeams read FVisibleBeams;
+    property Shadows:TVehicleShadows read FShadows;
+    property ProjectedShadows:Boolean read FProjected write FProjected;
     function ProbeSpawn:Boolean;
     procedure PrepareNext;
     procedure InvalidateResources;
     property ResourcesReady:Boolean read GetResourcesReady;
     property RoadQuery:TVehicleRoadQuery read FRoadQuery write FRoadQuery;
     property ParkedQuery:TVehicleParkedQuery read FParkedQuery write FParkedQuery;
+    property WheelSurface:TWheelSurface read FWheelSurface write FWheelSurface;
     property GroundQuery:TGroundQueryFunc read FGroundQuery write FGroundQuery;
   end;
 var
@@ -161,8 +167,11 @@ begin
     FCars[I].Visual.SealModels;
   end;
   for I:=0 to High(FParked)do begin FParked[I]:=TVehicleContact.Create;FParked[I].Handle:=-1 end;
-  FScene:=TCastleScene.Create(Owner);FScene.Name:='MotorTraffic';FScene.RenderOptions.ShareSourceGeometry:=True;FScene.CastShadows:=False;
-  FScene.ReceiveShadowVolumes:=False;FScene.Load(FRoot,True);
+  FScene:=TCastleScene.Create(Owner);FScene.Name:='MotorTraffic';FScene.RenderOptions.ShareSourceGeometry:=True;
+  { The one traffic scene is an explicit shadow caster. Its switches have
+    already removed invisible cars and inactive model choices before the
+    shadow collector runs. ReceiveShadowVolumes is independent of it. }
+  FScene.CastShadows:=True;FScene.ReceiveShadowVolumes:=False;FScene.Load(FRoot,True);
   FScene.Collides:=False;FScene.Pickable:=False;FViewport.Items.Add(FScene);
   if ApplicationProperties.IsGLContextOpen then FViewport.PrepareResources(FScene,[prRenderSelf]);
   FPlanner:=TMotorPlanWorker.Create;
@@ -198,7 +207,7 @@ begin
 end;
 
 procedure TVehicleTraffic.PrepareNext;
-var Root:TX3DRootNode;SavedPreparing,Done:Boolean;
+var Root:TX3DRootNode;SavedPreparing,Done:Boolean;Parked:TShapeNode;
 begin
   if not ApplicationProperties.IsGLContextOpen then Exit;
   if FWarmInvalidated then begin
@@ -219,6 +228,13 @@ begin
     { Prepare the parked instancing path and the moving optical surfaces
       before the ride seals its shader library. }
     Root.AddChildren(FCatalogue.Template(FWarmModel,0,False));
+    { All distant models have identical shader inputs. Submit one actual
+      representative here, independent of the current ride camera, so the
+      optional rigid program is available after the library is sealed. }
+    if FWarmModel=0 then begin
+      Parked:=FCatalogue.ParkedShell(0);
+      if Parked<>nil then Root.AddChildren(Parked);
+    end;
     Root.AddChildren(FCatalogue.Template(FWarmModel,0,True));
     FreezeDiagSetLocation('Vehicle warmup: scene load '+IntToStr(FWarmModel));
     FWarmScene.Load(Root,True);FWarmScene.Collides:=False;FWarmScene.Pickable:=False;
@@ -483,6 +499,7 @@ var I:Integer;
 begin
   FPlanner.Cancel;Inc(FPlannerGeneration);Inc(FNetworkRevision);
   for I:=0 to High(FCars)do if FCars[I].Active then Remove(FCars[I]);
+  FShadows.Clear;FProjected:=False;
   FEnabled:=False;FFoci:=nil;FFocusDirections:=nil;FScene.Exists:=False;RefreshContacts;
   FRoads:=nil;
   FLanes.SetTrafficRoads(nil);
@@ -549,6 +566,7 @@ begin
     already selected; reflection/shadow passes use precisely the same set.
     A car outside the frame deliberately contributes neither of those. }
   AnyVisible:=False;
+  FShadows.Clear;
   Selected:=Default(TBeamCars);
   NightBeams:=VehicleHeadlightPower>0.001;
   for J:=1 to High(BeamDistances) do BeamDistances[J]:=Sqr(130.0);
@@ -599,6 +617,7 @@ begin
         WheelPixels:=Abs(ClipB.Y/ClipB.W-ClipA.Y/ClipA.W)*FViewport.RenderRect.Height*0.5;
     end;
     if Car.Visual<>nil then begin
+      if Visible then Car.Visual.WheelSurface:=FWheelSurface;
       Car.Visual.UpdatePose(P,Car.Direction,FGroundQuery,WheelPixels,Visible);
       if Visible then begin
         Car.Placement.Pitch:=Car.Visual.Pitch;Car.Placement.Roll:=Car.Visual.Roll;
@@ -618,6 +637,7 @@ begin
         end;
       end;
       Car.Visual.PublishPlacement(P,Car.Placement.Yaw);
+      if CameraReady then Car.Visual.AppendShadow(FShadows,CameraPosition,P,Car.Direction,Dim);
     end;
     if Car.Switch.WhichChoice<>Choice then Car.Switch.WhichChoice:=Choice;
   end;
@@ -807,6 +827,10 @@ end;
 procedure TVehicleTraffic.AppendShadowCasters(List:TCastleTransformList);
 var Root:TCastleTransform;
 begin
+  { In a normal ride the outdoor lighting pass resolves the vehicle
+    footprint, so its full CGE geometry must not be sent to the dynamic
+    BLAS as well. Other viewports can use the regular atlas. }
+  if FProjected then Exit;
   Root:=ReflectionRoot;if Root<>nil then List.Add(Root);
 end;
 

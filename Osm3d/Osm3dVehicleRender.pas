@@ -1,7 +1,7 @@
 unit Osm3dVehicleRender;
 {$mode objfpc}{$H+}
 interface
-uses CastleVectors,X3DNodes,Osm3dVehicleData,Osm3dVehicleRig;
+uses CastleVectors,X3DNodes,Osm3dVehicleData,Osm3dVehicleRig,Osm3dParkedLod;
 type
   { The authored scene graph is parsed once. Each render scene owns a private
     template, shared by its instances; no file is opened when a car spawns. }
@@ -9,11 +9,13 @@ type
   private
     FRoot:TGroupNode;
     FTemplates:array[0..VEHICLE_MODEL_COUNT-1]of TGroupNode;
+    FParked:TParkedMeshes;
     FRigs:array[0..VEHICLE_MODEL_COUNT-1]of TVehicleRigDefinition;
   public
     constructor Create;
     destructor Destroy;override;
     function Template(ModelId,ColorId:LongWord;Dynamic:Boolean=False):TGroupNode;
+    function ParkedShell(ModelId:LongWord):TShapeNode;
     function Rig(ModelId:LongWord):TVehicleRigDefinition;
   end;
 function AcquireVehicleCatalogue:TVehicleCatalogue;
@@ -21,7 +23,7 @@ procedure ReleaseVehicleCatalogue(var Catalogue:TVehicleCatalogue);
 function BuildVehicleBatch(const Cars:TTileVehicles;EastScale:Single):TAbstractChildNode;
 function VehicleRotation(const Car:TTileVehicle):TVector4;
 implementation
-uses SysUtils,Math,X3DLoad,Osm3dVehicleMaterial;
+uses SysUtils,Math,Generics.Collections,X3DLoad,Osm3dVehicleMaterial;
 var SharedCatalogue:TVehicleCatalogue;SharedUsers:Integer;CatalogueLock:TRTLCriticalSection;
 function AcquireVehicleCatalogue:TVehicleCatalogue;
 begin
@@ -44,6 +46,7 @@ constructor TVehicleCatalogue.Create;
 var I:Integer;
 begin
   inherited Create;FRoot:=TGroupNode.Create;FRoot.KeepExistingBegin;
+  LoadParkedMeshes(FParked);
   for I:=0 to VEHICLE_MODEL_COUNT-1 do begin
     FTemplates[I]:=TGroupNode.Create;FRoot.AddChildren(FTemplates[I]);
     { Preserve original winding, tangents, UV channels, glass and wheel
@@ -66,6 +69,11 @@ begin
   Result:=FTemplates[ModelId mod VEHICLE_MODEL_COUNT].DeepCopy as TGroupNode;
   PrepareVehicleMaterials(Result,Dynamic,(ModelId mod VEHICLE_MODEL_COUNT)<VEHICLE_PASSENGER_COUNT);
 end;
+function TVehicleCatalogue.ParkedShell(ModelId:LongWord):TShapeNode;
+begin
+  if ModelId>=VEHICLE_PASSENGER_COUNT then Exit(nil);
+  Result:=BuildParkedShell(FParked[ModelId]);
+end;
 function TVehicleCatalogue.Rig(ModelId:LongWord):TVehicleRigDefinition;
 begin Result:=FRigs[ModelId mod VEHICLE_MODEL_COUNT] end;
 function VehicleRotation(const Car:TTileVehicle):TVector4;
@@ -77,38 +85,141 @@ begin
   L:=Sqrt(X*X+Y*Y+Z*Z);if L<1e-6 then Result:=Vector4(0,1,0,0)
   else Result:=Vector4(X/L,Y/L,Z/L,2*ArcTan2(L,W));
 end;
+type
+  TParkedCellKey = packed record
+    X, Y, Z: Integer;
+  end;
+  TParkedCell = record
+    Lo, Hi: TVector3;
+    Level: TLODNode;
+    Detail: TGroupNode;
+    Distant: TTransformNode;
+  end;
+  TParkedIndex = specialize TDictionary<TParkedCellKey, Integer>;
+
 function BuildVehicleBatch(const Cars:TTileVehicles;EastScale:Single):TAbstractChildNode;
-var Catalogue:TVehicleCatalogue;Templates:array[0..VEHICLE_MODEL_COUNT-1]of TGroupNode;
-  Tones:array[0..VEHICLE_COLOR_COUNT-1]of TEffectNode;
-  I,M:Integer;Car:TTileVehicle;G:TGroupNode;X:TTransformNode;
+const
+  ParkedCellWidth = 36.0;
+  ParkedCellHeight = 12.0;
+var
+  Catalogue: TVehicleCatalogue;
+  Details: array[0..VEHICLE_MODEL_COUNT-1] of TGroupNode;
+  Shells: array[0..VEHICLE_MODEL_COUNT-1] of TShapeNode;
+  Tones: array[0..VEHICLE_COLOR_COUNT-1] of TEffectNode;
+  Index: TParkedIndex;
+  Cells: array of TParkedCell;
+  G, Parent: TGroupNode;
+  X, Proxy: TTransformNode;
+  Car: TTileVehicle;
+  I, M, Color, CellIndex: Integer;
+  Center: TVector3;
+
+  function CellFor(const P: TVector3): Integer;
+  var
+    Key: TParkedCellKey;
+  begin
+    Key.X := Floor(P.X / ParkedCellWidth);
+    Key.Y := Floor(P.Y / ParkedCellHeight);
+    Key.Z := Floor(P.Z / ParkedCellWidth);
+    if not Index.TryGetValue(Key,Result) then
+    begin
+      Result := Index.Count;
+      Index.Add(Key,Result);
+      with Cells[Result] do
+      begin
+        Lo := P;
+        Hi := P;
+        Level := TLODNode.Create;
+        G.AddChildren(Level);
+        { Ray tracing and vehicle queries use only the detailed branch.
+          The distant branch has no second set of parked model identities. }
+        Detail := TGroupNode.Create;
+        Level.AddChildren(Detail);
+        Distant := TTransformNode.Create;
+        Level.AddChildren(Distant);
+        Distant.MetadataBoolean['castle.occlusionWholeObject'] := True;
+        Distant.MetadataString['castle.occlusionCategory'] := 'parked_vehicle';
+      end;
+    end else
+      with Cells[Result] do
+      begin
+        Lo := Vector3(Min(Lo.X,P.X),Min(Lo.Y,P.Y),Min(Lo.Z,P.Z));
+        Hi := Vector3(Max(Hi.X,P.X),Max(Hi.Y,P.Y),Max(Hi.Z,P.Z));
+      end;
+  end;
+
 begin
-  Result:=nil;if Length(Cars)=0 then Exit;Catalogue:=AcquireVehicleCatalogue;G:=nil;
-  FillChar(Templates,SizeOf(Templates),0);
-  FillChar(Tones,SizeOf(Tones),0);
+  Result := nil;
+  if Length(Cars)=0 then Exit;
+  Catalogue := AcquireVehicleCatalogue;
+  Index := nil;
+  G := nil;
   try
-    G:=TGroupNode.Create;
-    for I:=0 to High(Cars)do begin
-      Car:=Cars[I];if Car.ModelId>=VEHICLE_MODEL_COUNT then Continue;
-      M:=Car.ModelId;Car.Position.X:=Car.Position.X*EastScale;
-      X:=TTransformNode.Create;X.Translation:=Car.Position;X.Rotation:=VehicleRotation(Car);
-      { One parked vehicle is one visibility object, even though its shared
-        model contains many independent wheel/body/glass/light meshes. }
-      X.MetadataBoolean['castle.occlusionWholeObject']:=True;
-      X.MetadataBoolean['castle.occlusionWholeObjectCluster']:=True;
-      X.MetadataString['castle.occlusionCategory']:='parked_vehicle';
-      X.MetadataInteger['rezvivo.parkedModel']:=M+1;
-      X.MetadataInteger['rezvivo.parkedColor']:=Car.ColorId mod VEHICLE_COLOR_COUNT;
-      G.AddChildren(X);
-      if Tones[Car.ColorId mod VEHICLE_COLOR_COUNT]=nil then
-        Tones[Car.ColorId mod VEHICLE_COLOR_COUNT]:=CreateVehicleToneEffect(Car.ColorId);
-      X.AddChildren(Tones[Car.ColorId mod VEHICLE_COLOR_COUNT]);
-      { Parking lots store transforms rather than full copies of every car's
-        vertices, retaining individual bounds for frustum culling. }
-      if Templates[M]=nil then Templates[M]:=Catalogue.Template(M,Car.ColorId);
-      X.AddChildren(Templates[M]);
+    FillChar(Details,SizeOf(Details),0);
+    FillChar(Shells,SizeOf(Shells),0);
+    FillChar(Tones,SizeOf(Tones),0);
+    G := TGroupNode.Create;
+    Index := TParkedIndex.Create;
+    SetLength(Cells,Length(Cars));
+    for I := 0 to High(Cars) do
+    begin
+      Car := Cars[I];
+      if Car.ModelId>=VEHICLE_MODEL_COUNT then Continue;
+      M := Car.ModelId;
+      Color := Car.ColorId mod VEHICLE_COLOR_COUNT;
+      Car.Position.X := Car.Position.X*EastScale;
+      Parent := G;
+      if Details[M]=nil then
+      begin
+        Details[M] := Catalogue.Template(M,Color);
+        Shells[M] := Catalogue.ParkedShell(M);
+      end;
+      if Tones[Color]=nil then Tones[Color] := CreateVehicleToneEffect(Color);
+      if Shells[M]<>nil then
+      begin
+        CellIndex := CellFor(Car.Position);
+        Parent := Cells[CellIndex].Detail;
+      end;
+      X := TTransformNode.Create;
+      Parent.AddChildren(X);
+      X.Translation := Car.Position;
+      X.Rotation := VehicleRotation(Car);
+      X.MetadataBoolean['castle.occlusionWholeObject'] := True;
+      X.MetadataBoolean['castle.occlusionWholeObjectCluster'] := True;
+      X.MetadataString['castle.occlusionCategory'] := 'parked_vehicle';
+      X.MetadataInteger['rezvivo.parkedModel'] := M+1;
+      X.MetadataInteger['rezvivo.parkedColor'] := Color;
+      X.AddChildren(Tones[Color]);
+      X.AddChildren(Details[M]);
+      if Shells[M]<>nil then
+      begin
+        { A single shell per model in the tile. The rigid batcher streams
+          only the transform and the tone, with one occlusion query per
+          visible cell instead of a separate query per distant car. }
+        Proxy := TTransformNode.Create;
+        Cells[CellIndex].Distant.AddChildren(Proxy);
+        Proxy.Translation := X.Translation;
+        Proxy.Rotation := X.Rotation;
+        Proxy.AddChildren(Tones[Color]);
+        Proxy.AddChildren(Shells[M]);
+      end;
     end;
-    Result:=G;G:=nil;
-  finally G.Free;ReleaseVehicleCatalogue(Catalogue)end;
+    for I := 0 to Index.Count-1 do
+      with Cells[I] do
+      begin
+        { Local cell bounds already include east scaling and elevation.
+          Keep full detail while the closest car could be in range. }
+        Center := (Lo+Hi)*0.5;
+        Level.FdCenter.Send(Center+Vector3(0,0.75,0));
+        Level.FdRange.Send([ParkedDetailDistance+(Hi-Center).Length]);
+      end;
+    Result := G;
+    G := nil;
+  finally
+    Index.Free;
+    G.Free;
+    ReleaseVehicleCatalogue(Catalogue);
+  end;
 end;
 initialization
   InitCriticalSection(CatalogueLock);

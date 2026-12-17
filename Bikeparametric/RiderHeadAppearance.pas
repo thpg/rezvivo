@@ -70,7 +70,7 @@ function MustacheId(V:TRiderMustache):String;
 function MustacheCaption(V:TRiderMustache):String;
 function ParseMustache(const S:String):TRiderMustache;
 implementation
-uses SysUtils,Math,ZStream,X3DLoad,CastleURIUtils,CastleRenderOptions,CastleRenderContext,RiderHairMaterial;
+uses SysUtils,Math,CharacterAssetLibrary,CharacterModelLibrary,CastleURIUtils,CastleRenderOptions,CastleRenderContext,RiderHairMaterial;
 const
   HeadIds:array[TRiderHeadwear]of String=('none','helmet','bandana','cap');
   HeadNames:array[TRiderHeadwear]of String=('No headwear','Helmet','Bandana','Cycling cap');
@@ -103,7 +103,7 @@ end;
 
 constructor TRiderHeadAppearance.Create(Parent:TAbstractGroupingNode;
   const Path:String;const Head:TVector3;Scale:Single);
-var H:TRiderHeadwear;B:TRiderBeard;M:TRiderMustache;N:TX3DNode;Stream:TFileStream;FitPath:String;Z:TDecompressionStream;Magic:array[0..3]of Char;Version:LongWord;
+var H:TRiderHeadwear;B:TRiderBeard;M:TRiderMustache;N:TX3DNode;FitPath:String;
   function Find(const Name:String):TTransformNode;
   var Node:TX3DNode;
   begin
@@ -117,7 +117,7 @@ begin
   FHairColor:=Vector3(0.26,0.17,0.105);FClothColor:=Vector3(1,1,1);
   FMouth:=Vector3(0,-0.023,0.125);FJaw:=Vector3(0,0.008,-0.001);
   if FileExists(Path)then begin
-    FParts:=LoadNode(FilenameToUriSafe(Path));FRoot.AddChildren(FParts);
+    AcquireCharacterRoot(Path,FParts);FRoot.AddChildren(FParts);
     N:=Find('HeadMouth');if N<>nil then FMouth:=TTransformNode(N).Translation;
     N:=Find('HeadJawPivot');if N<>nil then FJaw:=TTransformNode(N).Translation;
     for H:=rhwBandana to High(H)do begin
@@ -140,16 +140,10 @@ begin
     end;
     FitPath:=ChangeFileExt(Path,'.fit.bin');
     if FileExists(FitPath)then begin
-      Stream:=TFileStream.Create(FitPath,fmOpenRead or fmShareDenyWrite);
+      FFitData:=CharacterHeadFitReader(FitPath);
       try
-        Stream.ReadBuffer(Magic,SizeOf(Magic));Stream.ReadBuffer(Version,SizeOf(Version));
-        if (Magic<>'RZHF')or(Version<>2)then raise Exception.Create('Unsupported head binding format');
-        Z:=TDecompressionStream.Create(Stream);FFitData:=TMemoryStream.Create;
-        try
-          FFitData.CopyFrom(Z,0);
-          FParts.EnumerateNodes(TShapeNode,@AttachFit,False);
-        finally FreeAndNil(FFitData);Z.Free end;
-      finally Stream.Free end;
+        FParts.EnumerateNodes(TShapeNode,@AttachFit,False);
+      finally FreeAndNil(FFitData) end;
     end;
   end;
   Select(rhwHelmet,rbNone,rmNone);Follow(TMatrix4.Identity);Parent.AddChildren(FRoot);
@@ -283,7 +277,7 @@ begin
       'void PLUG_vertex_eye_space(const vec4 v,const vec3 n){rhFlow=castle_NormalMatrix*haFlow;rhUV=haUV;rhSeed=haSeed;}';
     F.Contents:=
       'uniform sampler2D rhAtlas;uniform vec3 rhColor;varying vec2 rhUV;varying vec3 rhFlow;varying float rhSeed;'+#10+
-      'vec3 rhTangent,rhAlbedo;float rhDetail=1.0;'+#10+
+      'vec3 rhTangent,rhAlbedo;float rhDetail=1.0,rhDensity=1.0;'+#10+
       'void PLUG_fragment_eye_space(const vec4 v,inout vec3 n){vec3 dx=dFdx(v.xyz),dy=dFdy(v.xyz);'+#10+
       ' vec3 g=cross(dx,dy);if(dot(g,g)>1e-18)n=normalize(g)*sign(dot(g,n));'+#10+
       ' vec3 t=dy*dFdx(rhUV.x)-dx*dFdy(rhUV.x);'+#10+

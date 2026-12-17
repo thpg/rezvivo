@@ -269,7 +269,8 @@ function ForestToTileTrees(
 
 implementation
 
-uses Generics.Collections, Osm3dProceduralTreeData, Osm3dVegetationLayout;
+uses Generics.Collections, Osm3dProceduralTreeData, Osm3dVegetationLayout,
+  Osm3dResidentialPlanting;
 
 { Lookup tables (exact port from streets-gl utils.ts) }
 
@@ -1455,6 +1456,58 @@ begin
   TreesCount := OldLen + Added;
 end;
 
+procedure AppendResidentialPlants(Dataset:TOSMDataset; const Options:TForestBuildOptions;
+  HeightCtx:THeightSamplerCtx; Roads:TRoadExclusionMask;
+  var Trees,Shrubs:TTreeInstanceArray; var TreeCount,ShrubCount:Integer);
+var Layout:TResidentialPlanting; Plants:TResidentialPlants;
+    I:Integer; P:TResidentialPlant; V:TVector3; LL:TLatLon; H:Double;
+    One:TTreeInstanceArray; Tags:TOSMTags;
+begin
+  if Options.SkipTrees and Options.SkipShrubs then Exit;
+  Layout:=TResidentialPlanting.Create(Dataset,HeightCtx.Projection,
+    not Options.SkipTrees,not Options.SkipShrubs);
+  try
+    if Layout.ProposalCount=0 then Exit;
+    { Keep the widest end of a tapered interval. The road builder has
+      already added its shoulder margin. Existing vegetation wins. }
+    for I:=0 to Roads.FCount-1 do with Roads.FSegs[I] do
+      Layout.ExcludeSegment(X0,Z0,X0+DX,Z0+DZ,HalfW+0.9,HalfW);
+    for I:=0 to TreeCount-1 do
+      Layout.ExcludePoint(Trees[I].X,Trees[I].Z,6.8,3.0);
+    for I:=0 to ShrubCount-1 do
+      Layout.ExcludePoint(Shrubs[I].X,Shrubs[I].Z,3.2,1.8);
+    Plants:=Layout.Accepted;
+  finally Layout.Free end;
+  if Length(Plants)=0 then Exit;
+  SetLength(One,1);
+  Tags:=TOSMTags.Create;
+  try
+    for I:=0 to High(Plants) do begin
+      P:=Plants[I];
+      H:=HeightCtx.HeightAt(P.X,P.Z);
+      if IsNan(H) or IsInfinite(H) then Continue;
+      V:=Vector3(P.X,H,P.Z);
+      LL:=HeightCtx.Projection.Unproject(P.X,P.Z);
+      One[0]:=MakeSingleTreeInstance(P.Seed,V,Tags);
+      if P.Shrub then begin
+        One[0].Scale:=P.Height;
+        One[0].SeedAsTexId:=0;
+      end else
+        One[0].Scale:=P.Height*GetTreeTextureScaling(Round(One[0].SeedAsTexId));
+      { Select species by the existing location-aware classifier and fit
+        the usual packed growth stage. No additional tile payload. }
+      { Synthetic street planting uses the regional broadleaf mix. Keep
+        tagged trees, shrubs and existing forest/garden choices intact. }
+      if P.StreetTree then
+        One[0].Procedural:=ClassifyTreeTag('{"leaf_type":"broadleaved"}',LL,False,True,H,P.Height)
+      else
+        One[0].Procedural:=ClassifyTreeTag('{}',LL,P.Shrub,not P.Shrub,H,P.Height);
+      if P.Shrub then AppendInstances(Shrubs,ShrubCount,One)
+      else AppendInstances(Trees,TreeCount,One);
+    end;
+  finally Tags.Free end;
+end;
+
 class function TForestInstanceBuilder.BuildAll(Dataset: TOSMDataset;
   HM: THeightmap; Projection: TLocalProjection;
   const Options: TForestBuildOptions;
@@ -1620,6 +1673,8 @@ begin
 
     if not EffectiveOptions.SkipTrees then
       AppendSingleTreeNodes(Dataset, HeightCtx, Result.Trees, TreesCount);
+    AppendResidentialPlants(Dataset,EffectiveOptions,HeightCtx,RoadMask,
+      Result.Trees,Result.Shrubs,TreesCount,ShrubsCount);
 
     { ёмкость → фактический размер результата }
     SetLength(Result.Trees, TreesCount);

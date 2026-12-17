@@ -1,8 +1,8 @@
 { GameScreenFX — screen-space post-processing, each effect individually
   switchable:
 
-    Pass 1  (fog + bloom H)   — depth-based distance fog; horizontal half of
-                                the bloom blur
+    Pass 1  (outdoor lighting) — aerial perspective or distance fog, edge
+                                resolve, local lights and horizontal bloom
     Pass 2  (bloom V + tone)  — vertical bloom half; ACES filmic tone map
     Pass 3  (Kuwahara)        — painterly smoothing that keeps edges
                                 (oil-paint look); OFF by default, expensive
@@ -15,11 +15,10 @@
   Individual switches: FogEnabled, BloomEnabled, ToneEnabled,
   PosterizeEnabled, KuwaharaEnabled, HatchEnabled, SofteningLevel — plus
   the master Enabled.
-  By default ONLY the fog is on: Enabled is a shared master for all passes,
-  so switching the fog on must not silently bring bloom/tone along.
-  Effects sharing a pass are gated by uniforms (a uniform branch is free on
-  the GPU); a pass whose every effect is off gets its NODE disabled, so it
-  costs nothing at all.
+  On outdoor rides the first pass also handles perspective through clear
+  air. The optional fog replaces it. At dusk and night the same pass applies
+  the time of day and local lighting even with optional effects disabled.
+  Each other pass only runs when one of its effects is enabled.
 
   All five nodes stay attached to the viewport. CGE prepares even disabled
   screen effects on its first BeforeRender during loading and retains their
@@ -51,7 +50,7 @@ unit GameScreenFX;
 interface
 
 uses
-  Osm3dFixedLights,SceneDaylight, Classes, SysUtils, fpjson,
+  GameWheelContacts, GameVehicleShadows, GameLocalLightShadows, GameStreetLighting, Osm3dFixedLights,SceneDaylight, Classes, SysUtils, fpjson,
   CastleViewport, CastleVectors, CastleProjection, X3DNodes, X3DFields, CastleRenderOptions;
 
 type
@@ -60,17 +59,25 @@ type
   TScreenFX = class
   private
     FViewport: TCastleViewport;
-    FDaylight:TSFVec4f;
+    FDaylight, FViewSun:TSFVec4f;
+    FOutdoor:Boolean;
+    FWheelContacts:TWheelContacts;
+    FVehicleShadows:TVehicleShadows;
+    FCarPose:TMFVec4f;
+    FCarData:TVehicleShadowData;
+    FWheelCenters,FWheelAxes:TSFMatrix4f;
+    FTowardSun:TVector3;
+    FLocalShadows:TLocalLightShadows;
     FBeamOrigins,FBeamDirections,FInverseProjection:TSFMatrix4f;
     FBotOrigins,FBotDirections:array[0..1] of TSFMatrix4f;
     FBotCount:TSFFloat;
     FNeedDaylight:Boolean;
-    FFixedGroups:array[0..2] of TSFMatrix4f;
+    FStreet:TStreetLighting;
+    FFixedGroups,FFixedBases:array[0..2] of TSFMatrix4f;
     FFixedPoints:TFixedLampSelection;
     FFixedCount:TSFFloat;
     FFixedIntensity:TSFMatrix4f;
     FFixedFaults:array[0..MaxRideFixedLights-1] of Cardinal;
-    FNextFixedQuery:QWord;
     FProbeLampLimit:Integer;
     FBloomH, FBloomV, FKuwahara, FStylize, FSoftening: TScreenEffectNode;
     FSofteningLevel: Integer;
@@ -128,10 +135,18 @@ type
     destructor Destroy; override;
 
     { Master switch for all passes (default True). }
+    property LocalShadows:TLocalLightShadows read FLocalShadows;
     property ProbeLampLimit:Integer read FProbeLampLimit write FProbeLampLimit;
+    property WheelContacts:TWheelContacts read FWheelContacts write FWheelContacts;
+    property VehicleShadows:TVehicleShadows read FVehicleShadows write FVehicleShadows;
     property Enabled: Boolean read FEnabled write SetEnabled;
     { 0 off, 1 subtle, 2 stronger. No change to colour/exposure or to the UI. }
     property SofteningLevel: Integer read FSofteningLevel write SetSofteningLevel;
+    procedure BeginLocalShadows(AEnabled,World:Boolean;const Beams:TRideBeams;
+      const Bots:TBotHeadlights;BotCount:Integer);
+    { Called for the ride viewport only. The direction is towards the visible
+      sun, not the artificial key light left in the sky during the night. }
+    procedure SetWorldSun(const Toward:TVector3; Outdoor:Boolean);
     procedure UpdateDaylight(const Beams:TRideBeams;const Bots:TBotHeadlights;BotCount:Integer);
     function RideLightingDiagnostics:TJSONObject;
     function ActivePassCount: Integer;
@@ -186,7 +201,7 @@ type
 
 implementation
 
-uses Math;
+uses Math, Osm3dSunSky, Osm3dSceneLighting;
 
 const
   { A normalized gather, with a fixed footprint per resolution and mode. Its
@@ -241,34 +256,33 @@ const
     Only the exact clear-depth value is sky: a raw-depth epsilon wrongly
     classifies distant geometry because perspective depth is nonlinear. }
   BloomFragH: String =
-'uniform vec4 fx_daylight;'+#10+
+    SKY_AIR_GLSL+
+'uniform vec4 fx_daylight,fx_view_sun;'+#10+
 'uniform mat4 fx_beam_origins,fx_beam_dirs,fx_inverse_projection;'+#10+
 'uniform mat4 fx_bot_origins0,fx_bot_dirs0,fx_bot_origins1,fx_bot_dirs1;'+#10+
 'uniform float fx_bot_count;'+#10+
 'uniform mat4 fx_fixed0,fx_fixed1,fx_fixed2,fx_fixed_intensity;'+#10+
 'uniform float fx_fixed_count;'+#10+
-'vec3 fixedLamp(vec3 eye,vec3 ray,vec3 n,vec3 up,vec4 source,float power,bool sky,inout float glow,inout float dimming){'+#10+
-'    // Project the finite diffuser onto the view ray. Depth hides it behind walls.'+#10+
-'    float along=dot(source.xyz,ray); vec3 off=source.xyz-along*ray; float radial2=dot(off,off);'+#10+
-'    float r=abs(source.w),radius=max(source.w<0. ? .12 : .17,along*.0009),halo2=10.*radius*radius;'+#10+
-'    if(radial2>=max(r*r,halo2))return vec3(0.);'+#10+
-'    if(radial2<halo2 && along>0. && (sky || along<=dot(eye,ray)+.22)){'+#10+
-'        float core=1.-smoothstep(.25,1.,radial2/(radius*radius));'+#10+
-'        float halo=1.-smoothstep(.4,10.,radial2/(radius*radius));'+#10+
-'        glow=max(glow,(core+.21*halo*halo)*power);dimming=max(dimming,core*(1.-power));'+#10+
-'    }'+#10+
-'    vec3 toLamp=source.xyz-eye;'+#10+
-'    float d2=dot(toLamp,toLamp);'+#10+
-'    if(sky || d2>=r*r)return vec3(0.);'+#10+
-'    vec3 dir=toLamp*inversesqrt(max(d2,.01));'+#10+
-'    float reach=1.-smoothstep(.035,1.,d2/(r*r));'+#10+
-'    float drop=dot(dir,up);'+#10+
-'    float cone=source.w<0. ? .55+.45*smoothstep(-.65,.85,drop) : smoothstep(-.08,.77,drop);'+#10+
-'    float diffuse=.24+.76*max(0.,dot(n,dir));'+#10+
-'    vec3 tint=source.w<0.?vec3(1.,.67,.35):vec3(1.,.84,.61);'+#10+
-'    return tint*(reach*cone*diffuse*power);'+#10+
+'uniform mat4 fx_wheel_centers,fx_wheel_axes;'+#10+
+'// Distances in view-space metres. The two support points follow the slope.'+#10+
+'float fx_wheel_occlusion(vec3 p){'+#10+
+'  float shade=0.;'+#10+
+'  for(int i=0;i<4;i++){'+#10+
+'    vec4 c=fx_wheel_centers[i];if(c.w<=0.)break;'+#10+
+'    vec3 d=p-c.xyz;float d2=dot(d,d);if(d2>1.72)continue;'+#10+
+'    vec4 axis=fx_wheel_axes[i];float along=abs(dot(d,axis.xyz));'+#10+
+'    float side2=max(0.,d2-along*along),offset=along-axis.w;'+#10+
+'    float nearRubber=.65*exp2(-side2*810.-offset*offset*138.);'+#10+
+'    float penumbra=.21*exp2(-side2*133.-offset*offset*23.);'+#10+
+'    float between=.065*exp2(-side2*49.-along*along*4.);'+#10+
+'    shade=max(shade,c.w*(nearRubber+penumbra+between));'+#10+
+'  }'+#10+
+'  return min(.77,shade);'+#10+
 '}'+#10+
-'vec3 fx_headlight(vec3 eye,vec4 source,vec3 forward,vec3 up,float spread){'+#10+
+    {$I GameLocalLightShadows.glsl.inc} +
+    {$I GameVehicleShadows.glsl.inc} +
+    ROAD_SCREEN_GLSL + {$I GameStreetLighting.glsl.inc} +
+'vec3 fx_headlight(vec3 eye,vec3 n,vec4 source,vec3 forward,vec3 up,float spread){'+#10+
 '    if(source.w<=0.)return vec3(0.);'+#10+
 '    vec3 q=eye-source.xyz;'+#10+
 '    float z=dot(q,forward);'+#10+
@@ -280,7 +294,8 @@ const
 '    float dip=1.-smoothstep(-.025*z,.022*z+.04,y);'+#10+
 '    float ground=smoothstep(-.64*z-.25,-.18*z,y);'+#10+
 '    float range=(1.-smoothstep(19.,37.,z))*smoothstep(.35,2.2,z);'+#10+
-'    return vec3(1.,.89,.69)*source.w*range*dip*ground*side/(1.+.0018*z*z);'+#10+
+'    float energy=source.w*range*dip*ground*side/(1.+.0018*z*z);'+#10+
+'    return vec3(1.,.89,.69)*energy*fx_visibility(eye,n,source.xyz,energy,.048,1.21,vec4(0.),up);'+#10+
 '}'+#10+
     'uniform float bloom_threshold;' + LineEnding +
     'uniform float bloom_strength;' + LineEnding +
@@ -290,6 +305,26 @@ const
     'uniform float fog_near;' + LineEnding +
     'uniform float fog_far;' + LineEnding +
     'float fx_lum(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }' + LineEnding +
+'#ifndef MULTI_SAMPLING'+#10+
+'// Single-sample foliage, fence rails and roof edges: let an isolated'+#10+
+'// sample share coverage with its immediate neighbours. A clean step'+#10+
+'// along either axis has one different neighbour and passes unchanged.'+#10+
+'vec3 fx_resolve(ivec2 p,vec4 center){'+#10+
+'    ivec2 last=ivec2(screen_width-1,screen_height-1);'+#10+
+'    vec4 a=screen_get_color(max(p-ivec2(1,0),ivec2(0)));'+#10+
+'    vec4 b=screen_get_color(min(p+ivec2(1,0),last));'+#10+
+'    vec4 c=screen_get_color(max(p-ivec2(0,1),ivec2(0)));'+#10+
+'    vec4 d=screen_get_color(min(p+ivec2(0,1),last));'+#10+
+'    vec4 dl=abs(vec4(fx_lum(a.rgb),fx_lum(b.rgb),fx_lum(c.rgb),fx_lum(d.rgb))-fx_lum(center.rgb));'+#10+
+'    float high=max(max(dl.x,dl.y),max(dl.z,dl.w));'+#10+
+'    float support=dot(dl,vec4(1.))/max(.001,high);'+#10+
+'    float weight=.54*smoothstep(.045,.157,high)*smoothstep(1.12,2.7,support);'+#10+
+'    // Keep windows, vehicle and bicycle lamps out of the coverage filter.'+#10+
+'    if(fx_daylight.y+fx_daylight.x>.0001)'+#10+
+'        weight*=min(center.a,min(min(a.a,b.a),min(c.a,d.a)));'+#10+
+'    return mix(center.rgb,(a.rgb+b.rgb+c.rgb+d.rgb)*.25,weight);'+#10+
+'}'+#10+
+'#endif'+#10+
     'vec3 fx_bright(ivec2 p)' + LineEnding +
     '{' + LineEnding +
     '  vec3 c = screen_get_color(p).rgb;' + LineEnding +
@@ -301,9 +336,13 @@ const
     '  ivec2 p = screen_position();' + LineEnding +
     '  vec4 surface = screen_get_color(p);' + LineEnding +
     '  vec3 col = surface.rgb;' + LineEnding +
+'#ifndef MULTI_SAMPLING'+#10+
+'    if(fx_view_sun.w>.5)col=fx_resolve(p,surface);'+#10+
+'#endif'+#10+
+'    float depth=screen_get_depth_fast(p);'+#10+
     '  float f = 1.0;  /* fog transmittance of THIS pixel: 1 = clear */' + LineEnding +
     '  if (fog_range > 0.0) {' + LineEnding +
-    '    float raw_depth = screen_get_depth_fast(p);' + LineEnding +
+    '    float raw_depth = depth;' + LineEnding +
     '    float inv_far = fog_far > 0.0 ? fog_near/fog_far : 0.0;' + LineEnding +
     '    float dist = fog_near / max(1.0-raw_depth*(1.0-inv_far),1e-7);' + LineEnding +
     '    if (raw_depth < 1.0) { /* clear-depth sky; no arbitrary distance cutoff */' + LineEnding +
@@ -315,44 +354,70 @@ const
     '      col = mix(fog_color, col, f);' + LineEnding +
     '    }' + LineEnding +
     '  }' + LineEnding +
-'if(fx_daylight.x+fx_daylight.y>.0001){'+#10+
-'    float depth=screen_get_depth_fast(p);'+#10+
-'    vec3 original=col;'+#10+
-'    bool sky=depth>=1.;'+#10+
-'    vec4 h=fx_inverse_projection*vec4(screenf_01_position*2.-1.,sky?0.:depth*2.-1.,1.);'+#10+
-'    vec3 eye=h.xyz/h.w,up=vec3(fx_beam_dirs[0].w,fx_beam_dirs[1].w,fx_beam_dirs[2].w);'+#10+
-'    if(depth<1.){'+#10+
-'      col*=mix(vec3(1.),vec3(1.03,.81,.70),fx_daylight.x);'+#10+
-'      float y=dot(col,vec3(.2126,.7152,.0722));'+#10+
-'      vec3 moonlit=mix(vec3(y),col,.65)*vec3(.195,.255,.40);'+#10+
-'      col=mix(col,moonlit,fx_daylight.y);'+#10+
-'      // Opaque materials supply emission coverage before the fog and daylight pass.'+#10+
-'      col=mix(original,col,surface.a);'+#10+
-'      if(fx_beam_origins[0].w+fx_beam_origins[1].w+fx_beam_origins[2].w+fx_beam_origins[3].w+fx_bot_count>0.){'+#10+
-'        vec3 lighting=vec3(0.);'+#10+
-'        for(int i=0;i<4;i++)lighting+=fx_headlight(eye,fx_beam_origins[i],fx_beam_dirs[i].xyz,up,i==0?.20:.27);'+#10+
-'        if(fx_bot_count>.5)for(int i=0;i<4;i++){'+#10+
-'          if(float(i)<fx_bot_count)lighting+=fx_headlight(eye,fx_bot_origins0[i],fx_bot_dirs0[i].xyz,up,.20);'+#10+
-'          if(float(i+4)<fx_bot_count)lighting+=fx_headlight(eye,fx_bot_origins1[i],fx_bot_dirs1[i].xyz,up,.20);'+#10+
+'    bool daylight=fx_daylight.x+fx_daylight.y>.0001;'+#10+
+'    bool aerial=fx_view_sun.w>.5 && fog_range<=0.;'+#10+
+'    bool contacts=fx_view_sun.w>.5 && fx_wheel_centers[0].w>0.;'+#10+
+'    bool motors=fx_view_sun.w>.5 && fx_car_pose[0].w>0.;'+#10+
+'    if(daylight || aerial || contacts || motors){'+#10+
+'      vec3 original=col;'+#10+
+'      bool sky=depth>=1.;'+#10+
+'      vec4 h=fx_inverse_projection*vec4(screenf_01_position*2.-1.,sky?0.:fx_world_ndc(depth),1.);'+#10+
+'      vec3 eye=h.xyz/max(h.w,1.e-7),up=vec3(fx_beam_dirs[0].w,fx_beam_dirs[1].w,fx_beam_dirs[2].w);'+#10+
+'      if(daylight){'+#10+
+'        vec3 normal=cross(dFdx(eye),dFdy(eye));normal*=inversesqrt(max(dot(normal,normal),1.e-15));'+#10+
+'        if(dot(normal,-eye)<0.)normal=-normal;'+#10+
+'        float pavement=-1.;'+#10+
+'        if(!sky && fx_daylight.z>.001 && dot(normal,up)>.62 && dot(eye,up)<.06)'+#10+
+'          pavement=rzReadRoad(surface.a);'+#10+
+'        if(depth<1.){'+#10+
+'          col*=mix(vec3(1.),vec3(1.03,.81,.70),fx_daylight.x);'+#10+
+'          float y=dot(col,vec3(.2126,.7152,.0722));'+#10+
+'          vec3 moonlit=mix(vec3(y),col,.65)*vec3(.185,.222,.318);'+#10+
+'          col=mix(col,moonlit,fx_daylight.y);'+#10+
+'          // Opaque materials supply emission coverage before the fog and daylight pass.'+#10+
+'          if(pavement<0.)col=mix(original,col,surface.a);'+#10+
+'          if(fx_beam_origins[0].w+fx_beam_origins[1].w+fx_beam_origins[2].w+fx_beam_origins[3].w+fx_bot_count>0.){'+#10+
+'            vec3 lighting=vec3(0.);'+#10+
+'            for(int i=0;i<4;i++)lighting+=fx_headlight(eye,normal,fx_beam_origins[i],fx_beam_dirs[i].xyz,up,i==0?.20:.27);'+#10+
+'            if(fx_bot_count>.5)for(int i=0;i<4;i++){'+#10+
+'              if(float(i)<fx_bot_count)lighting+=fx_headlight(eye,normal,fx_bot_origins0[i],fx_bot_dirs0[i].xyz,up,.20);'+#10+
+'              if(float(i+4)<fx_bot_count)lighting+=fx_headlight(eye,normal,fx_bot_origins1[i],fx_bot_dirs1[i].xyz,up,.20);'+#10+
+'            }'+#10+
+'            col+=(original*.76+vec3(.23,.22,.19))*min(lighting,vec3(1.35));'+#10+
+'          }'+#10+
 '        }'+#10+
-'        col+=(original*.76+vec3(.23,.22,.19))*min(lighting,vec3(1.35));'+#10+
+'        if((fx_fixed_count>.5 || fx_grid_view[3].w>0.) && fx_daylight.z>.001){'+#10+
+'          vec3 ray=normalize(eye);'+#10+
+'          vec3 spill=sky?vec3(0.):fx_street_spill(eye,ray,normal,up,pavement);float glow=0.,dimming=0.;'+#10+
+'          for(int k=0;k<4;k++){'+#10+
+'            if(float(k)<fx_fixed_count)spill+=fixedLamp(eye,ray,normal,up,pavement,fx_fixed0[k],fx_foot0[k],fx_fixed_intensity[0][k],sky,glow,dimming);'+#10+
+'            if(float(k+4)<fx_fixed_count)spill+=fixedLamp(eye,ray,normal,up,pavement,fx_fixed1[k],fx_foot1[k],fx_fixed_intensity[1][k],sky,glow,dimming);'+#10+
+'            if(float(k+8)<fx_fixed_count)spill+=fixedLamp(eye,ray,normal,up,pavement,fx_fixed2[k],fx_foot2[k],fx_fixed_intensity[2][k],sky,glow,dimming);'+#10+
+'          }'+#10+
+'          col*=1.-dimming*fx_daylight.z;'+#10+
+'          // Preserve the diffuse calibration on non-road surfaces. The asphalt'+#10+
+'          // response uses a stronger contribution from the surface colour.'+#10+
+'          vec3 bounce=original*.64+vec3(.32,.29,.25);'+#10+
+'          if(pavement>=0.)bounce=original*.83+vec3(.177,.163,.147);'+#10+
+'          col+=bounce*min(spill,vec3(1.85))*fx_daylight.z;'+#10+
+'          vec3 lamp=mix(vec3(1.,.77,.46),vec3(1.,.985,.92),smoothstep(.55,1.,glow));'+#10+
+'          col=mix(col,max(col,lamp),min(glow,1.)*fx_daylight.z);'+#10+
+'        }'+#10+
+'      }'+#10+
+'      if(contacts && !sky && dot(eye,eye)<289.) col*=1.-fx_wheel_occlusion(eye);'+#10+
+'      if(motors && !sky && dot(eye,eye)<10000.) col*=1.-vec3(1.,.945,.854)*fxCarShade(eye,fx_view_sun.xyz,col);'+#10+
+'      // All depth writers, including raw GL foliage and the streaming ring,'+#10+
+'      // use the same path length. The explicit custom fog replaces clear air.'+#10+
+'      if(aerial && !sky){'+#10+
+'        float dist=length(eye);'+#10+
+'        float k=max(0.,dist-32.)*.00029;'+#10+
+'        float air=1.-exp(-k*(1.04+.48*k));'+#10+
+'        air=mix(air,1.,smoothstep(4600.,8000.,dist));'+#10+
+'        vec3 horizon=rzHorizon(dot(eye,fx_view_sun.xyz)/max(dist,.001),fx_daylight);'+#10+
+'        vec3 scatter=horizon*mix(vec3(.83,.90,.99),vec3(1.),air);'+#10+
+'        col=mix(col,scatter,air);'+#10+
 '      }'+#10+
 '    }'+#10+
-'    if(fx_fixed_count>.5 && fx_daylight.z>.001){'+#10+
-'      vec3 ray=normalize(eye);'+#10+
-'      vec3 normal=cross(dFdx(eye),dFdy(eye));normal*=inversesqrt(max(dot(normal,normal),1.e-15));'+#10+
-'      if(dot(normal,-eye)<0.)normal=-normal;'+#10+
-'      vec3 spill=vec3(0.);float glow=0.,dimming=0.;'+#10+
-'      for(int k=0;k<4;k++){'+#10+
-'        if(float(k)<fx_fixed_count)spill+=fixedLamp(eye,ray,normal,up,fx_fixed0[k],fx_fixed_intensity[0][k],sky,glow,dimming);'+#10+
-'        if(float(k+4)<fx_fixed_count)spill+=fixedLamp(eye,ray,normal,up,fx_fixed1[k],fx_fixed_intensity[1][k],sky,glow,dimming);'+#10+
-'        if(float(k+8)<fx_fixed_count)spill+=fixedLamp(eye,ray,normal,up,fx_fixed2[k],fx_fixed_intensity[2][k],sky,glow,dimming);'+#10+
-'      }'+#10+
-'      col*=1.-dimming*fx_daylight.z;'+#10+
-'      col+=(original*.64+vec3(.32,.29,.25))*min(spill,vec3(1.5))*fx_daylight.z;'+#10+
-'      col=mix(col,max(col,vec3(1.,.87,.62)),min(glow,1.)*fx_daylight.z);'+#10+
-'    }'+#10+
-'  }'+#10+
     '  float k0 = 0.227; float k1 = 0.194; float k2 = 0.121; float k3 = 0.054; float k4 = 0.016;' + LineEnding +
     '  vec3 glow = vec3(0.0);' + LineEnding +
     '  if (bloom_strength > 0.0) {  /* uniform branch = free; skips 9 taps when bloom is off */' + LineEnding +
@@ -500,7 +565,7 @@ begin
 end;
 
 constructor TScreenFX.Create(AViewport: TCastleViewport);
-var I:Integer;
+var I,ShadowRows:Integer;
   U: TSFFloatArray;
   Sh: TComposedShaderNode;
 begin
@@ -546,7 +611,8 @@ begin
       FFogDepthFar := FViewport.Camera.ProjectionFar;
   end;
 
-  FBloomH := MakeEffect(BloomFragH,
+  ShadowRows:=LocalShadowRows;
+  FBloomH := MakeEffect(LocalShadowDefines(ShadowRows)+BloomFragH,
     ['bloom_threshold', 'bloom_strength', 'fog_range', 'fog_clear',
      'fog_near', 'fog_far'],
     [FBloomThreshold, FBloomStrength, FFogRange, FFogClearZone,
@@ -561,6 +627,12 @@ begin
   { the one non-float uniform — the fog color }
   FUniFogColor := TSFVec3f.Create(Sh, true, 'fog_color', FFogColor);
   Sh.AddCustomField(FUniFogColor);
+  FLocalShadows:=TLocalLightShadows.Create(Sh,ShadowRows);
+  FStreet:=TStreetLighting.Create(Sh);
+  FCarPose:=TMFVec4f.Create(Sh,True,'fx_car_pose',FCarData);Sh.AddCustomField(FCarPose);
+  FWheelCenters:=TSFMatrix4f.Create(Sh,True,'fx_wheel_centers',TMatrix4.Zero);Sh.AddCustomField(FWheelCenters);
+  FWheelAxes:=TSFMatrix4f.Create(Sh,True,'fx_wheel_axes',TMatrix4.Zero);Sh.AddCustomField(FWheelAxes);
+  FViewSun:=TSFVec4f.Create(Sh,True,'fx_view_sun',Vector4(0,0,0,0));Sh.AddCustomField(FViewSun);
   FDaylight:=TSFVec4f.Create(Sh,True,'fx_daylight',Vector4(0,0,0,0));Sh.AddCustomField(FDaylight);
   FBeamOrigins:=TSFMatrix4f.Create(Sh,True,'fx_beam_origins',TMatrix4.Zero);Sh.AddCustomField(FBeamOrigins);
   FBeamDirections:=TSFMatrix4f.Create(Sh,True,'fx_beam_dirs',TMatrix4.Zero);Sh.AddCustomField(FBeamDirections);
@@ -576,6 +648,8 @@ begin
   for I:=0 to High(FFixedGroups) do begin
     FFixedGroups[I]:=TSFMatrix4f.Create(Sh,True,'fx_fixed'+IntToStr(I),TMatrix4.Zero);
     Sh.AddCustomField(FFixedGroups[I]);
+    FFixedBases[I]:=TSFMatrix4f.Create(Sh,True,'fx_foot'+IntToStr(I),TMatrix4.Zero);
+    Sh.AddCustomField(FFixedBases[I]);
   end;
 
   FBloomV := MakeEffect(BloomFragV,
@@ -618,6 +692,8 @@ end;
 
 destructor TScreenFX.Destroy;
 begin
+  FreeAndNil(FStreet);
+  FreeAndNil(FLocalShadows);
   { RemoveScreenEffect drops the viewport's reference; the nodes are
     refcounted X3D nodes and get freed with that last reference — do NOT
     free them manually here. }
@@ -659,11 +735,13 @@ begin
   if Assigned(FUniHatchStrength) then
     FUniHatchStrength.Send(Pick(FHatchEnabled, FHatchStrength, 0));
 
+  if Assigned(FViewSun) and (FViewSun.Value.W<>Ord(FEnabled and FOutdoor)) then
+    FViewSun.Send(Vector4(FViewSun.Value.X,FViewSun.Value.Y,FViewSun.Value.Z,Ord(FEnabled and FOutdoor)));
   if Assigned(FViewport) then
     FViewport.ScreenEffectEmission := FPreviousScreenEmission or FNeedDaylight;
   { a pass with every effect off is disabled entirely — costs nothing }
   if Assigned(FBloomH) then
-    FBloomH.Enabled := FNeedDaylight or (FEnabled and (FFogEnabled or FBloomEnabled));
+    FBloomH.Enabled := FNeedDaylight or (FEnabled and (FOutdoor or FFogEnabled or FBloomEnabled));
   if Assigned(FBloomV) then
     FBloomV.Enabled := FEnabled and (FBloomEnabled or FToneEnabled);
   if Assigned(FKuwahara) then
@@ -700,23 +778,52 @@ begin
   ApplyState;
 end;
 
+procedure TScreenFX.SetWorldSun(const Toward:TVector3; Outdoor:Boolean);
+begin
+  FTowardSun:=Toward;
+  if Outdoor=FOutdoor then Exit;
+  FOutdoor:=Outdoor;
+  ApplyState;
+end;
+
 procedure TScreenFX.UpdateDaylight(const Beams:TRideBeams;const Bots:TBotHeadlights;BotCount:Integer);
 var Palette:TVector4;Active:Boolean;I:Integer;Origins,Directions,InverseP,M:TMatrix4;
-    P,D,Up:TVector3;PackedLights,Intensity:TMatrix4;V:TVector4;J,Count:Integer;NowTick:QWord;
+    P,D,Up:TVector3;PackedLights,PackedBases,Intensity:TMatrix4;
+    V:TVector4;J,Count:Integer;NowTick:QWord;Bases:TFixedLampSelection;
+    VehicleData:TVehicleShadowData;
 begin
   Palette:=DaylightPalette;
   if (FDaylight.Value-Palette).LengthSqr>0.0000000001 then FDaylight.Send(Palette);
   Active:=Palette.X+Palette.Y>0.0001;
   if Active<>FNeedDaylight then begin FNeedDaylight:=Active;ApplyState end;
-  if (Palette.Z<=0.001)and(VehicleHeadlightPower<=0.001) then begin
+  if FViewport.Camera=nil then Exit;
+  if Active or (FOutdoor and FEnabled) then begin
+    M:=FViewport.Camera.Matrix;
+    if not FViewport.Camera.ProjectionMatrix.TryInverse(InverseP) then Exit;
+    if not TMatrix4.PerfectlyEquals(FInverseProjection.Value,InverseP) then
+      FInverseProjection.Send(InverseP);
+    if FOutdoor and FEnabled then begin
+      D:=M.MultDirection(FTowardSun);
+      V:=Vector4(D.X,D.Y,D.Z,1);
+      if not TVector4.PerfectlyEquals(FViewSun.Value,V) then FViewSun.Send(V);
+      if (FVehicleShadows.Count>0)or(FCarData[0].W>0)then begin
+        FVehicleShadows.Pack(M,VehicleData);
+        if not CompareMem(@VehicleData,@FCarData,SizeOf(VehicleData))then begin
+          FCarData:=VehicleData;
+          FCarPose.Send(FCarData);
+        end;
+      end;
+      FWheelContacts.Pack(M,Origins,Directions);
+      if not TMatrix4.PerfectlyEquals(FWheelCenters.Value,Origins) then FWheelCenters.Send(Origins);
+      if not TMatrix4.PerfectlyEquals(FWheelAxes.Value,Directions) then FWheelAxes.Send(Directions);
+    end;
+  end;
+  if not Active or ((Palette.Z<=0.001)and(VehicleHeadlightPower<=0.001)) then begin
     if not TMatrix4.PerfectlyEquals(FBeamOrigins.Value,TMatrix4.Zero)then FBeamOrigins.Send(TMatrix4.Zero);
     if FBotCount.Value<>0 then FBotCount.Send(0);
     if FFixedCount.Value<>0 then FFixedCount.Send(0);
     Exit;
   end;
-  if FViewport.Camera=nil then Exit;
-  M:=FViewport.Camera.Matrix;
-  if not FViewport.Camera.ProjectionMatrix.TryInverse(InverseP) then Exit;
   Origins:=TMatrix4.Zero;Directions:=TMatrix4.Zero;
   for I:=0 to High(Beams) do if Beams[I].Power>0 then begin
     P:=M.MultPoint(Beams[I].Origin);D:=M.MultDirection(Beams[I].Direction).Normalize;
@@ -727,7 +834,6 @@ begin
   Directions.Data[0,3]:=Up.X;Directions.Data[1,3]:=Up.Y;Directions.Data[2,3]:=Up.Z;
   if not TMatrix4.PerfectlyEquals(FBeamOrigins.Value,Origins) then FBeamOrigins.Send(Origins);
   if not TMatrix4.PerfectlyEquals(FBeamDirections.Value,Directions) then FBeamDirections.Send(Directions);
-  if not TMatrix4.PerfectlyEquals(FInverseProjection.Value,InverseP) then FInverseProjection.Send(InverseP);
   if FBotCount.Value<>BotCount then FBotCount.Send(BotCount);
   for I:=0 to High(FBotOrigins) do begin
     if I*4>=BotCount then Break;
@@ -746,32 +852,58 @@ begin
     Exit;
   end;
   NowTick:=GetTickCount64;
-  if NowTick>=FNextFixedQuery then begin
-    SelectFixedLamps(FViewport.Items,FViewport.Camera.WorldTranslation,FViewport.Camera.WorldDirection,FFixedPoints);
+  if FStreet.Update(FViewport.Items,FViewport.Camera.WorldTranslation,
+      FViewport.Camera.WorldDirection,M,NowTick,FProbeLampLimit=MaxRideFixedLights,
+      FFixedPoints,Bases) then
     for I:=0 to High(FFixedPoints) do FFixedFaults[I]:=FixedLampFault(FFixedPoints[I]);
-    FNextFixedQuery:=NowTick+200;
-  end;
   Count:=0;Intensity:=TMatrix4.Zero;
   for I:=0 to High(FFixedGroups) do begin
-    PackedLights:=TMatrix4.Zero;
+    PackedLights:=TMatrix4.Zero;PackedBases:=TMatrix4.Zero;
     for J:=0 to 3 do begin
       if I*4+J>=FProbeLampLimit then Break;
       V:=FFixedPoints[I*4+J];if V.W=0 then Break;
       Intensity.Data[I,J]:=FixedLampBrightness(FFixedFaults[I*4+J],NowTick);
       P:=M.MultPoint(Vector3(V.X,V.Y,V.Z));PackedLights.Columns[J]:=Vector4(P.X,P.Y,P.Z,V.W);Inc(Count);
+      V:=Bases[I*4+J];
+      if V.W>0 then begin
+        P:=M.MultPoint(Vector3(V.X,V.Y,V.Z));PackedBases.Columns[J]:=Vector4(P.X,P.Y,P.Z,V.W);
+      end;
     end;
     if not TMatrix4.PerfectlyEquals(FFixedGroups[I].Value,PackedLights) then FFixedGroups[I].Send(PackedLights);
+    if not TMatrix4.PerfectlyEquals(FFixedBases[I].Value,PackedBases) then FFixedBases[I].Send(PackedBases);
   end;
   if not TMatrix4.PerfectlyEquals(FFixedIntensity.Value,Intensity) then FFixedIntensity.Send(Intensity);
   if FFixedCount.Value<>Count then FFixedCount.Send(Count);
+end;
+
+procedure TScreenFX.BeginLocalShadows(AEnabled,World:Boolean;const Beams:TRideBeams;
+  const Bots:TBotHeadlights;BotCount:Integer);
+begin
+  if AEnabled and (FViewport.Camera<>nil) and FNeedDaylight then
+    FLocalShadows.BeginFrame(True,World,FViewport.Camera.Matrix,FViewport.Camera.ProjectionMatrix,
+      FFixedPoints,Round(FFixedCount.Value),Beams,Bots,BotCount)
+  else
+    FLocalShadows.BeginFrame(False,False,TMatrix4.Identity,TMatrix4.Identity,
+      FFixedPoints,0,Beams,Bots,0);
 end;
 
 function TScreenFX.RideLightingDiagnostics:TJSONObject;
 var I,J:Integer;Kind:string;Rows:TJSONArray;V,W:TVector4;P,D:TVector3;InverseView:TMatrix4;
 begin
   Result:=TJSONObject.Create(['hour',DaylightHour,'lamp_power',DaylightPalette.Z]);
+  Result.Add('aerial',FOutdoor and FEnabled and not FFogEnabled);
+  Result.Add('wheel_contacts',FWheelContacts.Count);
+  Result.Add('vehicle_shadows',FVehicleShadows.Count);
   Result.Add('vehicle_lamp_power',VehicleHeadlightPower);
+  Result.Add('local_shadows',FLocalShadows.Enabled);
+  Result.Add('local_shadow_depth',FLocalShadows.World);
+  Result.Add('local_shadow_poses',FLocalShadows.RiderCount);
+  Result.Add('local_shadow_people',FLocalShadows.PersonCount);
+  Result.Add('sun_shadow_weight',SunShadowWeight);
   if DaylightPalette.Z>0.001 then Result.Add('fixed_draw_count',Round(FFixedCount.Value))else Result.Add('fixed_draw_count',0);
+  Result.Add('street_lamps',FStreet.Count);
+  Result.Add('street_grid',Int64(FStreet.Serial));
+  Result.Add('street_pending',FStreet.Pending);
   Rows:=TJSONArray.Create;Result.Add('fixed_lamps',Rows);
   if DaylightPalette.Z>0 then for I:=0 to High(FFixedPoints) do begin
     V:=FFixedPoints[I];if V.W=0 then Break;

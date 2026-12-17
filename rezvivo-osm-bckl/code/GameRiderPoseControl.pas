@@ -219,6 +219,7 @@ begin
   FStopTimer := 0;
   { The waiting rider starts with support, even while the simulation is paused. }
   ApplyIndex(StoppedIndex, 0);
+  if Assigned(FBike) then FBike.PrepareStandingStart;
 end;
 
 destructor TRiderPoseManager.Destroy;

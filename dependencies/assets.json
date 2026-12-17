@@ -777,64 +777,64 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/Osm3d/resources/textures/surfaces/procedural-grass/blue-flowers-top.png",
-    "bytes": 428854,
-    "sha256": "24407a6207c5a8c731611a3b1b66e5e1c3f8945753be91d55f5e534c9b22c1ad",
+    "bytes": 447897,
+    "sha256": "ea7f850c6932cbda9ef767304595de11d3a5641ca0abc0a27b79b72831bc3dbc",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-generated model, texture or configuration"
   },
   {
     "path": "rezvivo-osm-bckl/data/Osm3d/resources/textures/surfaces/procedural-grass/broadleaf-top.png",
-    "bytes": 556309,
-    "sha256": "0747c51f00c0903d6642543cbfac47a5290d3ba833f422c3d5a16e5171c72959",
+    "bytes": 584829,
+    "sha256": "8d7224bb713cdb37f04efcbde91ffc4375f23cbb35c953e0c3e3b96b83800b70",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-generated model, texture or configuration"
   },
   {
     "path": "rezvivo-osm-bckl/data/Osm3d/resources/textures/surfaces/procedural-grass/dry-tall-top.png",
-    "bytes": 408092,
-    "sha256": "930038b8aea427ff8ab07c2dc535da5694f122835c2ae29e4955a973a49fab69",
+    "bytes": 488067,
+    "sha256": "f7af194cdb778d95cc1a379f5de353709dd09deb5096589eab1a55e97c73be39",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-generated model, texture or configuration"
   },
   {
     "path": "rezvivo-osm-bckl/data/Osm3d/resources/textures/surfaces/procedural-grass/dry-top.png",
-    "bytes": 478666,
-    "sha256": "018ba575089d6540c1c60810567a88ec21b60ea5f8a668ee19cb083c948f0e59",
+    "bytes": 531459,
+    "sha256": "e1fb3918a7254203485107e83cf315b1762035e581d7faefb7f6912013068b7e",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-generated model, texture or configuration"
   },
   {
     "path": "rezvivo-osm-bckl/data/Osm3d/resources/textures/surfaces/procedural-grass/lawn-top.png",
-    "bytes": 350098,
-    "sha256": "887b5b5e6f74e0e1539d6a08923f187e5eee8a66a181bc68d05a764dabfb23a8",
+    "bytes": 403097,
+    "sha256": "5ac8f2dd08ed80fd7c0e840c4b2264bb6610a9a944414b4591af762732e07e8c",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-generated model, texture or configuration"
   },
   {
     "path": "rezvivo-osm-bckl/data/Osm3d/resources/textures/surfaces/procedural-grass/meadow-top.png",
-    "bytes": 421004,
-    "sha256": "b56e37d62f74d607e33f1e3450476ebcdceab9e791d3d8ea3dca51e784f8a0d6",
+    "bytes": 470792,
+    "sha256": "ce98aa1cc19c15c613b60c75bd33083e793f2118df6a63ed1848f7da790a267c",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-generated model, texture or configuration"
   },
   {
     "path": "rezvivo-osm-bckl/data/Osm3d/resources/textures/surfaces/procedural-grass/pink-flowers-top.png",
-    "bytes": 445500,
-    "sha256": "71fa60e0bb04877e5062e03856c3786aadcb518d56599a5144e52726afec4f66",
+    "bytes": 470016,
+    "sha256": "3b4fd1a4233c2e42e6620f962df7fc2905a4f51d015a97fede649014abfac18e",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-generated model, texture or configuration"
   },
   {
     "path": "rezvivo-osm-bckl/data/Osm3d/resources/textures/surfaces/procedural-grass/short-top.png",
-    "bytes": 351128,
-    "sha256": "871a4edc45301d1d68a4d49918604347d7971e34fb4782363eef193911ed35c9",
+    "bytes": 399877,
+    "sha256": "93061d86817e5042bd3ead8d365401005b6f0cf0400ec1077af4811d9f43c867",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-generated model, texture or configuration"
@@ -865,6 +865,14 @@
     "source": "https://github.com/StrandedKitty/streets-gl",
     "upstream_path": "src/resources/textures/surfaces/railway_normal.png",
     "evidence": "byte-identical upstream file"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/textures/surfaces/roadside_atlas.png",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Packed roadside material and small surface details made for REZVIVO",
+    "bytes": 4868959,
+    "sha256": "a395c96128c6c1d00c7ae01851c6014f29055febe453a0aa55945d60056bd311"
   },
   {
     "path": "rezvivo-osm-bckl/data/Osm3d/resources/textures/surfaces/rock_diffuse.png",
@@ -1532,8 +1540,8 @@
     "license": "CC-BY-4.0",
     "source": "Comrade1280; see passenger_pack/ATTRIBUTION.txt",
     "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
-    "bytes": 1232,
-    "sha256": "09715562031ff77a0c3f5be73e60078fcd7e2f17eb266fe6544b03efa176920c"
+    "bytes": 1511,
+    "sha256": "5e474f050384d55c43846cf351ed52d1d8f949ae79a42772c9f63754bacbb76c"
   },
   {
     "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/compact.glb",
@@ -1614,6 +1622,14 @@
     "evidence": "Original pack attribution and REZVIVO modifications documented alongside the models.",
     "bytes": 1093,
     "sha256": "8d924a204cc9d8e4a8546d5a230a3b79d0e89fde99a8359efa916b906800b9e0"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/parked.lod.bin",
+    "license": "CC-BY-4.0",
+    "source": "Comrade1280, generic passenger car pack",
+    "evidence": "Simplified meshes for parked cars. See data/Osm3d/resources/vehicles/passenger_pack/ATTRIBUTION.txt",
+    "bytes": 89452,
+    "sha256": "721effd124e7ec58daeb77ae3e730efdbf52c599ea8f1aab3b6504cdfa30e010"
   },
   {
     "path": "rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/pickup.glb",
@@ -2150,8 +2166,8 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/avatars/RIDER.glb",
-    "bytes": 21085036,
-    "sha256": "c19d543894ea630bedcdcee3a0e756547263a662d1794a5bb9bc9d2072846c4c",
+    "bytes": 21644916,
+    "sha256": "dbe787a0efbc11dbc0f77eb86a4e5bf5c4f0f6239385535a0f1f7cf68856d2ae",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO; MakeHuman CC0 head asset data",
     "evidence": "Project-created rider with adapted CC0 head; data/licenses/makehuman/NOTICE.txt"
@@ -2166,8 +2182,8 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/avatars/hair/FEM-groom.hair",
-    "bytes": 9974144,
-    "sha256": "c428ce3494096efb5e5a3acfc0bd4a8b8ba0da0364117aa8e44a6eb741cf4a4c",
+    "bytes": 10158968,
+    "sha256": "33dfabc64e6531fb6eef5c7f39a29fe76146707306e4c9f0b92d99a79a94ed36",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created rider data and rendered hairstyle previews"
@@ -2206,8 +2222,8 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/avatars/hair/MEN-groom.hair",
-    "bytes": 9973676,
-    "sha256": "8f5d9f66a3a9ce22afbc7191108340987572b87b5ba1914ada5b0fb4771d3dca",
+    "bytes": 10158752,
+    "sha256": "ead67066fe74c3b3f6cb8d1244fb1134f0d362f74ce99f5e25cbc82cb90eaa86",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created rider data and rendered hairstyle previews"
@@ -2246,8 +2262,8 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/avatars/helmets/road.glb",
-    "bytes": 197540,
-    "sha256": "943332bcffba1e38548c0121167b382249b5762a0c75d2878553f474928f2018",
+    "bytes": 212120,
+    "sha256": "76ca5370a8c89e27bf2fb323e8f0c34e694d7bf47b5dd7c9c996b4951ff27d6f",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO; models created in Tripo",
     "evidence": "project owner confirmed rider and helmet authorship on 2026-09-27"
@@ -2265,16 +2281,16 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 1881648,
-    "sha256": "64fb538f1a2e5ee0610c7456e08224799433be3cd38af68057aa02512f105087"
+    "bytes": 2751272,
+    "sha256": "552e3ae3e5a888388ea77c50d3f8798dd240939804e90eace725e49895cb5cb3"
   },
   {
     "path": "rezvivo-osm-bckl/data/avatars/wardrobe-lod.json",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 38813,
-    "sha256": "5050ca6671d38c33c42016c6ffc51287cc78499d983e6c636a23167ad88bb76a"
+    "bytes": 46309,
+    "sha256": "4102bd89d4b9262372a090dcf357d33e22577e92af8ee5beb0d3838e68869198"
   },
   {
     "path": "rezvivo-osm-bckl/data/bike/cranks/crank_l.glb",
@@ -2351,16 +2367,16 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO; MakeHuman CC0 head asset data",
     "evidence": "Packaged character derived from RIDER.glb; data/licenses/makehuman/NOTICE.txt",
-    "bytes": 1206192,
-    "sha256": "d62c57e2c8048bb0ffe71c2be0f152902cd001f3d42bea271d4481565b0681af"
+    "bytes": 1534664,
+    "sha256": "b3f88b98fe6adbea6d7da1bd41b2eb95b13eb2678e09a64b9830876c45199f2f"
   },
   {
     "path": "rezvivo-osm-bckl/data/character-samples/1.glb",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO; MakeHuman CC0 head asset data",
     "evidence": "Packaged character derived from RIDER.glb; data/licenses/makehuman/NOTICE.txt",
-    "bytes": 2834520,
-    "sha256": "498240f2b6e0b10804da34bc5da2421ac749797b2ed0dc68dccccd91ad38bae1"
+    "bytes": 3186848,
+    "sha256": "407543e9f28cabcfd9c063f2966789410a3a2a1d91823973673fa239d6b6f7b0"
   },
   {
     "path": "rezvivo-osm-bckl/data/character-samples/1.wardrobe",
@@ -2375,8 +2391,8 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO; MakeHuman CC0 head asset data",
     "evidence": "Packaged character derived from RIDER.glb; data/licenses/makehuman/NOTICE.txt",
-    "bytes": 2843848,
-    "sha256": "b4eafd81bc816eec6d37a6b1587dfaf09ef6fd0fd0a4f1153110154ce6cf7877"
+    "bytes": 3206944,
+    "sha256": "d0df7408d09283d1747e7e146fd77a770ca39ddc0771e06994821172501e7eb1"
   },
   {
     "path": "rezvivo-osm-bckl/data/character-samples/2.wardrobe",
@@ -2391,8 +2407,8 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO; MakeHuman CC0 head asset data",
     "evidence": "Packaged character derived from RIDER.glb; data/licenses/makehuman/NOTICE.txt",
-    "bytes": 2844296,
-    "sha256": "0a4e042f61f886b8372aa004e061e74e853a4bddcc838216d64807e80e948027"
+    "bytes": 3198740,
+    "sha256": "382c554ffb15af1252f646f982b921dee109aa7df555d4f27f9acd9f8a5e5b02"
   },
   {
     "path": "rezvivo-osm-bckl/data/character-samples/3.wardrobe",
@@ -2407,8 +2423,8 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO; MakeHuman CC0 head asset data",
     "evidence": "Packaged character derived from RIDER.glb; data/licenses/makehuman/NOTICE.txt",
-    "bytes": 2844428,
-    "sha256": "30a3d36a4becdb4da63e5f421b9f4c7c703823bdfdf911cac9e49c61b81a4f83"
+    "bytes": 3188332,
+    "sha256": "ac9b3e3f4b1770a405c4b3841a277cbdbc5c0a7832118fc4dcbe63169d87da78"
   },
   {
     "path": "rezvivo-osm-bckl/data/character-samples/4.wardrobe",
@@ -2423,8 +2439,8 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO; MakeHuman CC0 head asset data",
     "evidence": "Packaged character derived from RIDER.glb; data/licenses/makehuman/NOTICE.txt",
-    "bytes": 2852864,
-    "sha256": "7f683edc8c17f211415ebdce71ccbc3ed9ad38b18bafd89d43fab81f8077512a"
+    "bytes": 3205400,
+    "sha256": "b0e98049c58f87b3d2172883c8d285172eba74d45418689a2788779165618c19"
   },
   {
     "path": "rezvivo-osm-bckl/data/character-samples/5.wardrobe",
@@ -2439,8 +2455,8 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO; MakeHuman CC0 head asset data",
     "evidence": "Packaged character derived from RIDER.glb; data/licenses/makehuman/NOTICE.txt",
-    "bytes": 2858932,
-    "sha256": "aab868d68b0a1248f4783021ddffb6735c3bf2a19b1003b4e3afbe42cc93baf8"
+    "bytes": 3222240,
+    "sha256": "1a2cac934c7598cd2489980d7b98cea3809420b11f7b73865087ec5126013b8b"
   },
   {
     "path": "rezvivo-osm-bckl/data/character-samples/6.wardrobe",
@@ -2455,8 +2471,8 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO; MakeHuman CC0 head asset data",
     "evidence": "Packaged character derived from RIDER.glb; data/licenses/makehuman/NOTICE.txt",
-    "bytes": 2859172,
-    "sha256": "9a8ef854df968c53d7f80ea2d321ac7da0716b5d5d107f16a1dc5dc0f12367a4"
+    "bytes": 3213460,
+    "sha256": "28d24477cd45eb02742547b5907c5a55f6a2198edd67789969d7fbcd14fbbca4"
   },
   {
     "path": "rezvivo-osm-bckl/data/character-samples/7.wardrobe",
@@ -2471,8 +2487,8 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO; MakeHuman CC0 head asset data",
     "evidence": "Packaged character derived from RIDER.glb; data/licenses/makehuman/NOTICE.txt",
-    "bytes": 2862576,
-    "sha256": "9fdea1aa38b0dee662e3ba0e426f2d7ab4d7af279f860b3fab15e8a58d93c61c"
+    "bytes": 3206684,
+    "sha256": "d5ac5fca08b52e23304cc835b844fcc13b1861aa00d76185158a3b7a28e1c3f8"
   },
   {
     "path": "rezvivo-osm-bckl/data/character-samples/8.wardrobe",
@@ -2481,6 +2497,14 @@
     "evidence": "Project-created runtime asset or procedural output",
     "bytes": 4,
     "sha256": "e3566b3a06430868d71e9287dfd6c6c520a3da027aabea01951d407ee131dc2f"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/character-samples/checksums.json",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 698,
+    "sha256": "0b9f260501ca524a0115e73c28bdd2848235e43e6b91131657f82c623842df22"
   },
   {
     "path": "rezvivo-osm-bckl/data/clouds1/clouds1_down.bmp",
@@ -4017,6 +4041,14 @@
     "sha256": "666e5f175a010f12577687dd8029125bff99110e6a97958afb295b34266437db"
   },
   {
+    "path": "rezvivo-osm-bckl/data/procedural-trees/bark/silver-birch.r8",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Single-channel repeating birch bark texture made for REZVIVO",
+    "bytes": 1048576,
+    "sha256": "268cd187a89c54d05d51e50b0abdd47bc429f87c06fc4f43a04c9f39e1df5a32"
+  },
+  {
     "path": "rezvivo-osm-bckl/data/procedural-trees/bark/sources.json",
     "license": "CC0-1.0",
     "source": "rezvivo-osm-bckl/data/procedural-trees/bark/sources.json",
@@ -4042,8 +4074,8 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/grass-atlases/grass.rgba",
-    "bytes": 33554452,
-    "sha256": "4bf201f6fb9ea72dfb7128de3412afff90ac9455b5e1274c2b0276d22bde4581",
+    "bytes": 34603028,
+    "sha256": "13e78c46bc6742358199c6d19bd43103b941eb922b2186f24996219b11aeed46",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4051,7 +4083,7 @@
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/grass-atlases/profiles.json",
     "bytes": 8235,
-    "sha256": "834b809f8bd768962bd210f5a56c5b7d93cb350b44ae16ec2c239801bdaaca58",
+    "sha256": "ec476e120b5acb3f223b5fa123d6717d8812d2f06f781e99591e7753ca57a960",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4149,13 +4181,13 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 221529,
-    "sha256": "5c1b0ea24629c4f8840dccb1611c5c78098b3bcd05df123a80bfbb8215e32628"
+    "bytes": 221480,
+    "sha256": "727cb710835c8e1ddc61933965e6671be335118c069df06e9457fca8309af815"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/birch-foliage.png",
-    "bytes": 327713,
-    "sha256": "949969ccc5c89701b7c141cc2c1e648d4addc157adabaacd29295c36331ea10b",
+    "bytes": 328600,
+    "sha256": "2b5d21bd02c498aed0a282f522a2bc8d3eb5e81d4353fedcf418096ab267837a",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4165,21 +4197,21 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 159094,
-    "sha256": "72f458f553e1a308dcd1451273acc2bb720db7e5cfa9b3b7f92a8714f675f8f5"
+    "bytes": 73669,
+    "sha256": "11d0f7fab47fbb9df0552ac744271d06619831b022071e8adeab967875227411"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/birch-wood.png",
-    "bytes": 252923,
-    "sha256": "0c6c6a7fb1021938c78f4f523b0e8302aba8fe3ac83f80b9e920c054df7bcb0f",
+    "bytes": 106585,
+    "sha256": "96a97da6bfb620bdf7a1f4c264c0fa41b3e5d549987dd40b7f551163a084adc1",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/birch.json",
-    "bytes": 14547,
-    "sha256": "807d1cd855e7245038a3baad7282e5180df00a0ba851aaccb6d5f8880f5fcd27",
+    "bytes": 14720,
+    "sha256": "af8f131caad7ca3c84d1e49a6c52a61307112f70b26c7ae10ebba73f561657cb",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4189,13 +4221,13 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 196258,
-    "sha256": "5eba41d1ca202faa9292cadc2e65d586c71dde7f6dde16d7178b30e7463d6464"
+    "bytes": 196227,
+    "sha256": "49f5a16ef535de95ce4d292c03eeb1bfb836645dd7099b73fd0e3e94198bf9a9"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/broadleaf-foliage.png",
-    "bytes": 278077,
-    "sha256": "326403231e789656ef44b7b2e078f561ab802b03c788d1424403025a7873438f",
+    "bytes": 276112,
+    "sha256": "17d8d3d50fafee9e1803c7c3d51c77bc87e39d4771ce5225f3ef3f099306a281",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4205,21 +4237,21 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 144806,
-    "sha256": "6b4f8a805938db6c35bf5b7ed809a8f0719ae2f7e71b903336cd2503486a8ccf"
+    "bytes": 77122,
+    "sha256": "7fdcd6e36ccf5ac066f0df0a0f986bde52f5578ad022ed644f0c6c0ad1bb94ab"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/broadleaf-wood.png",
-    "bytes": 218485,
-    "sha256": "a9cf447629606d3e8a7990ed7f6c4dd1d82e9daa87e2fcd51a42a3d47bc45ab6",
+    "bytes": 112413,
+    "sha256": "263d6856c92534c840bec5c2ed0bb5886444f6f60128a478432d54f882d30ce6",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/broadleaf.json",
-    "bytes": 14539,
-    "sha256": "aa2219ef4d06ea7c59d658cbd96398db9290bca88a29218512dc8933cc988147",
+    "bytes": 14712,
+    "sha256": "495dd373ebf7a4609deb6d0ad2a2cbdd06beb936d78c1c7bbfce55fe30f30102",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4269,13 +4301,13 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 233465,
-    "sha256": "3e4403093e0f6be7d9609df0035a03c6e4883a408b34acb30feb308cff3a47b3"
+    "bytes": 232059,
+    "sha256": "845c71c916352a047c7c464264261821ad6629ea4bb2cd2a763190037048abfd"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/columnar-foliage.png",
-    "bytes": 330920,
-    "sha256": "033c5f967800fe3b420e63202b85f37f2f13a9cac83a8a06d6db594e40af4ad2",
+    "bytes": 323645,
+    "sha256": "f1daaf996ab6ffd5edb5c5863cf0970313189c18696fccd48ca4d6144ef1ebfb",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4285,21 +4317,21 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 149181,
-    "sha256": "d9c682bcc3f8e918fb592747a55ea897131ce6472eca5433ae2db3caa817fc76"
+    "bytes": 80383,
+    "sha256": "5316edd2749b06bc6bd8d6cf4adc6c86ea8795c30ead63b028d136867d88a363"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/columnar-wood.png",
-    "bytes": 256844,
-    "sha256": "7c20c3275febc1c8166ef81b8af889d517d163f23524bb883f319720cecd31d2",
+    "bytes": 138281,
+    "sha256": "26e170d15da3ec03414d21fac9ac672c248e2b65b4fd0610b87fa8d61b79a1d5",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/columnar.json",
-    "bytes": 14554,
-    "sha256": "60eca809ffba7ee94ce2f9e56b8a5194ccea84e2ee5dbf31f145bfb854912f66",
+    "bytes": 14727,
+    "sha256": "59f996d08bf99c02b2c12235fb14a2a202f466abc374988cceb8c038f89c964a",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4389,13 +4421,13 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 202972,
-    "sha256": "76d064cf5b47b1c6d9c2a2dd8087596e3f30a5f1eb97bf9c44da384f33d7d4fe"
+    "bytes": 202573,
+    "sha256": "83c112250e85ecda729a4465a99c968b74bc36f88b19f552e423b985b051b8a7"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/fruit-foliage.png",
-    "bytes": 301423,
-    "sha256": "d807e1832ae2dddb10b76d2ea4a4bbd26d72232941b216d55efd954419da1a0f",
+    "bytes": 300677,
+    "sha256": "4b70e60bdcf1a2f1bd772b1d3a0b1d67ce27b8e2d373f4f13cd8ff9405b795dd",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4405,13 +4437,13 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 12741,
-    "sha256": "25d37a443906f614057501de21ba600fe4731af8def7b8e6db5895e64d201b8f"
+    "bytes": 12413,
+    "sha256": "a57c9e6a99c26d0295c28b2d0f4358dbad52d96579117d8498ec124ef7c03609"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/fruit-fruit.png",
-    "bytes": 16700,
-    "sha256": "86be3a17408230111584aa6aa26e01eb3cd40e61d591c3ad87f4460432ee4351",
+    "bytes": 16341,
+    "sha256": "9b150a159ea52a05cf4b47e26b56e84634749cd9cdcc9bdb61b10a477f923a7c",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4421,21 +4453,21 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 136435,
-    "sha256": "38cd57dde40cf84803e6590de919f80fe3d602268e9608731ce17c7ce3412dd2"
+    "bytes": 65711,
+    "sha256": "99d53c56c76573e968486ea6ec6cae3d6697fc916dc2060930c38123e45b2154"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/fruit-wood.png",
-    "bytes": 176433,
-    "sha256": "ed749435ca67a4360caf154f2cb80c5b7657de77c5e71958b9f7e2c73046708a",
+    "bytes": 86971,
+    "sha256": "f8d57cdfd7ce995adced12db9729a73ed32839265f5ef17f56eb5cfeeae6fb2c",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/fruit.json",
-    "bytes": 15025,
-    "sha256": "f1980b9e742ba0df2e847dae31841ea4bbab077c25a32a97f05aa102bea654bb",
+    "bytes": 15198,
+    "sha256": "07d203681d2505254dc719e5cf956fe99e80ebe7f374bd5f2cc8b28900d3a13e",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4501,13 +4533,13 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 157604,
-    "sha256": "756129c82f175fe911121264f48af154d4b18faf31e214528caf939226d40a7b"
+    "bytes": 157173,
+    "sha256": "addb1cf7ef2a9a51812f00cc9bb8897cf16411efd40114c4a0312132bee0dfc3"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/larch-foliage.png",
-    "bytes": 374718,
-    "sha256": "2564f846de39c0932ebc7e1688d31e9de4fab838178db83f5817e0a30e5d1a70",
+    "bytes": 375504,
+    "sha256": "807e6178fd7ca5a47f1821487f69e4305d5a3764d7d371db7889a3aed7847aa4",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4517,13 +4549,13 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 5837,
-    "sha256": "cc887b982e3684b7ec911a95753c5eaa8cf1f27ea31f1abb8625cc7df830f61c"
+    "bytes": 5692,
+    "sha256": "4813cd0532f02bf7c1c9c37381c62ae2af2559d9480043b32279078dda8aec6b"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/larch-fruit.png",
-    "bytes": 6243,
-    "sha256": "cf361079cca92fba37bc8619b4a26d1a47a1ea18667a860b3f4ee4622cde087e",
+    "bytes": 6129,
+    "sha256": "b94e4c126e09a334b0c98e0f209646a8e35687487f5ca985ebe0a414fa986907",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4533,21 +4565,21 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 144258,
-    "sha256": "263bdd2b072a4c1040a6e3a65df7fb370e20898e7384e0f358acb6a6a79337d8"
+    "bytes": 75176,
+    "sha256": "273e3eb90d10432e04841aeb2b86159ef254245197fd92cadffda217ed9d3828"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/larch-wood.png",
-    "bytes": 156404,
-    "sha256": "9742ee9ec1856568b29e90cdae2e5ade33264f48ab183e3a36c49ef9668cd75c",
+    "bytes": 77233,
+    "sha256": "4901845e791179d208cdf26be4c8127c654d82ff695a6a0fe60f4c4aff109631",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/larch.json",
-    "bytes": 15025,
-    "sha256": "2e1be84882076ce0765856c1b1e857c717d0ab34275873a8996a24451fb749fd",
+    "bytes": 15198,
+    "sha256": "5161252cfe8b640c058f7703d3fe9c0e0ed46d4ebee60cac7d2ee5ab8f0f98c7",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4557,13 +4589,13 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 176172,
-    "sha256": "ed209bc0a8b4b2b16b49bebc51ce755b8e4450d81e83c98cc4a52e007e98a3ea"
+    "bytes": 176320,
+    "sha256": "837c6f002e99668139c61c1b6dfb184fc80d880b66c3e608a5cfbaf2f16784e4"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/maple-foliage.png",
-    "bytes": 239136,
-    "sha256": "261cf5f21495981c04d63c1099bbc6228abf3b3b0cdd78ee761d27511a85880c",
+    "bytes": 238221,
+    "sha256": "a9ddbf61286fac79f5c0636d6efe2345d221804da5a9b3de8a25cf5afa9f91b0",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4573,21 +4605,21 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 119092,
-    "sha256": "bc15055c83044f6a75932cad32bab3e7f6bd3492579c9aca69b15e4bc93a325d"
+    "bytes": 64318,
+    "sha256": "74ed9aea7e5f33267262c955cf087be8e9009037b9bd64a8d43253ff7ef33bf0"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/maple-wood.png",
-    "bytes": 176465,
-    "sha256": "6975280b9a712c9e5204ecddd9d5701d68e67b6efdaca16ce7ba4056019fe7ca",
+    "bytes": 88014,
+    "sha256": "2f6d5631fff1f71a757e4c8795fcf71425951d62e0c7dd164f7b9458ff25ef73",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/maple.json",
-    "bytes": 14531,
-    "sha256": "467a2267fedf23f5598a3d896be0b39ac89f7cb8e9f43200b4546cf1b54bb23d",
+    "bytes": 14704,
+    "sha256": "07dc8b3ec5d91e0f24064ea36e542f43390aba0fa17078938b951da1f0ceef8c",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4653,13 +4685,13 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 199544,
-    "sha256": "cf27c1ba059811bfcc9aac6b1910e695645989abe126aadef8f5659b850b7fe8"
+    "bytes": 199744,
+    "sha256": "b9e066407234338ab07f9ae675106271100d3e2cdfef66414e8469c258974197"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/oak-foliage.png",
-    "bytes": 339278,
-    "sha256": "0c45f40238740b20976fbdf75dfa16b7de2af09cea5663d20bf28573fa0dc1fd",
+    "bytes": 338562,
+    "sha256": "0dbbce94cf72c9b2233400a7d02280162bc69a5e19344b9b0f93a3ac080f0656",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4669,21 +4701,21 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 153662,
-    "sha256": "54013474332220b6df7d3dad7245e195fd77e2c17c9ac78f3987e968070d646b"
+    "bytes": 74099,
+    "sha256": "920a7cee261413f891d9c12eb5a43c78815afad2bec0dd3ebe857f09655629bf"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/oak-wood.png",
-    "bytes": 236020,
-    "sha256": "4bf6bec12b8f594c5b6f0fa181b0ae672d8e48a60aa95c0e6506daf43fa8be88",
+    "bytes": 110398,
+    "sha256": "2892e0ddf6e7b67888776717059c715e681bc420f7b162c94d98d9270c9a163c",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/oak.json",
-    "bytes": 14559,
-    "sha256": "10c793566f0938eca6c9576dba6f417d9c8a36272b18005f703c18f77aaf3390",
+    "bytes": 14732,
+    "sha256": "5e56a6d573e7467e9871a60ea9ed84bf0e5ca42f708d673fba292b0510b49024",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4845,13 +4877,13 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 52436,
-    "sha256": "2f213c2f8fe8f4ad1bf1568ce94910831fbafcff55c9791f14bb999ed5d089be"
+    "bytes": 52348,
+    "sha256": "4d3553a0bcaaa8bfa061f9ecc90b7eec5cf8f71dff199839c25e95d5a601c094"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/rowan-fruit.png",
-    "bytes": 52170,
-    "sha256": "01a971241a85f5fffacdbac67d3e2f7eee4a929ac244f8687388f559ac3c2227",
+    "bytes": 52083,
+    "sha256": "70e5eb4530f083df175bc00753ee0496c3115b613954aa2f704f2de849948612",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4861,21 +4893,21 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 139326,
-    "sha256": "03012816bd932fd26edfe8660a2d6c7f2b94008d160d15d00f9b54dd00402d14"
+    "bytes": 62667,
+    "sha256": "e653a7a0c9a0999e80d65e3f80da9d063220ed22db6a7460075926d3b317138d"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/rowan-wood.png",
-    "bytes": 137069,
-    "sha256": "6303ae9165a87a269625d3cbd444cbb271e605185b4721fc89567caf8a78a16b",
+    "bytes": 60929,
+    "sha256": "b73d985b3ef5f26559641f4040be1d8e3b9d8510e3c3a3bcbc31e20fd3a75be7",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/rowan.json",
-    "bytes": 15033,
-    "sha256": "4e9083c8accf703cef89456d8e3a83d7d0434f5a1c8b2baeae18bb1c0180a783",
+    "bytes": 15206,
+    "sha256": "55994c17afc3000ff3e3c31bda92c3d3cdcdaa7f2c3f15bc1bd8caf52fde343e",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4885,13 +4917,13 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 170917,
-    "sha256": "88e7b06fd455aad02f0ee4b991ba8c36264df0ca701c3577ad7604787dcfe8c5"
+    "bytes": 152628,
+    "sha256": "c93173c4bc7d5c97e2bd589485891619456f5881dd89eaf5da0cb00185e9f980"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/shrub-foliage.png",
-    "bytes": 238830,
-    "sha256": "480de4178b97d5ad9330b24164e786fa3eaa9e834b7270e3da4e2c7f6ade3988",
+    "bytes": 373439,
+    "sha256": "5b47cd2cab96f1fb4651629282929886276715f034e6044be0bb25034980069d",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4901,21 +4933,21 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 93091,
-    "sha256": "6bb11279ab858c0178a2f7e3fee3c82e6ee7e32abd3f0646ee35c1fb164c4ff1"
+    "bytes": 40892,
+    "sha256": "f4ab29a258056382339432090aa9e7a619e5e6007edb36046495a2f641a72676"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/shrub-wood.png",
-    "bytes": 89552,
-    "sha256": "9c5671e4bba186e8c1b0055c28c5913bc7ced8f672fe83fdaac41cb4243eb3e5",
+    "bytes": 51372,
+    "sha256": "f05c7c3068c808c47dc59685a2d866d73f78598c9c29999b9f683883adc337dd",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/shrub.json",
-    "bytes": 14491,
-    "sha256": "e36bf20ff8487ede67e454bf19ee0388d1535a7823656edff89a5b646f5a203b",
+    "bytes": 14656,
+    "sha256": "dc69d9e68f138a79f5141f50195be5a3bd998a1ab2cf48b1124105f3166508b6",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4981,13 +5013,13 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 182785,
-    "sha256": "69b6864c3de570332c33988c110d3d031f942c21fe075982f87c61a8fa8fde8e"
+    "bytes": 182535,
+    "sha256": "a2b484547c60dcce6aa5acaa1a40a9e71174d67d8d4ea50bea878d58167ef311"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/willow-foliage.png",
-    "bytes": 389215,
-    "sha256": "a839dcbf9f4bd72afa94821ea8fd3ce8a5f7b91476fa962c2eec13e42aff58bb",
+    "bytes": 391598,
+    "sha256": "2a55dcc88e3613a4c3289a3e22c14d6f6e009e922176ffc1e57ed96acc46b3ef",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4997,53 +5029,53 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 119636,
-    "sha256": "b1e19150c06719f31d01fdc518951db2d312ddfbd91bda5948fe609691a0daba"
+    "bytes": 67870,
+    "sha256": "dd5c527a8ebd1cba7bb9762564afdd8a3a07f414df590ba2d7c0229d770955f6"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/willow-wood.png",
-    "bytes": 167865,
-    "sha256": "dc564fea40d4cb187fa92c57bd84fd57c7ec2f83b70f8a8edd93bf2096708b91",
+    "bytes": 89070,
+    "sha256": "87e209f60ffc7369c77f1158de786bd67f07ba5ba6d12816e0e6b64eb6e07d85",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/willow.json",
-    "bytes": 14525,
-    "sha256": "69805664de557c97db65ec199f96c16f3f398ee6ebbaf6608920b5b4db6b5f57",
+    "bytes": 14698,
+    "sha256": "9a9743b847cd7019f1f7a2407d6e880a13c1e0a48d1da5baeae4392d76ed4c1f",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/shaders/grass.frag",
-    "bytes": 8351,
-    "sha256": "76af2302821e3bafdec5b035112157db900c5c8f7bfc2225d2e8fabe96e13778",
+    "bytes": 19288,
+    "sha256": "73f6a93a3b70b34dc7ff92eae8df86b6c28e0301ea7bc4293c37f5d9bb545b8c",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/shaders/grass.vert",
-    "bytes": 23706,
-    "sha256": "22c37cdfe0d30892e1350be298bf99fd6965a95be376226ee959b2edf7aab778",
+    "bytes": 29681,
+    "sha256": "72955cac7049c88c1f49080e83d96ba2536dfe744049841a4f4c496da32969e1",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/shaders/tree.frag",
-    "bytes": 39020,
-    "sha256": "816ee28b6f58efc886c72c7f8a6a59e500d278a5fe555c7804b5ef06b4d90e56",
+    "bytes": 47634,
+    "sha256": "22d7d73e8dc7ada8757b0ab25efd7801cfd85f0e2bc5a6b70649c4439f4c01e7",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/shaders/tree.vert",
-    "bytes": 27892,
-    "sha256": "2d00e2fec03618b3094b9c8bd492c851951ffefdb482b639f45fa9992e305a57",
+    "bytes": 30667,
+    "sha256": "62e36c1f2eea860c1405ac9993033999de00f9e20dc9c5b3a5fa9d2e12a35370",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -5065,12 +5097,20 @@
     "sha256": "319d38fd824e7008c80e24876320927976c142d792b2aa99321a883850082c56"
   },
   {
+    "path": "rezvivo-osm-bckl/data/props/HandPhone.fs",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO",
+    "evidence": "Project-created runtime asset or procedural output",
+    "bytes": 3160,
+    "sha256": "5ca477d7c63f10e006c80ead098526236c9e4612f0a3b64398b4b7393ad97992"
+  },
+  {
     "path": "rezvivo-osm-bckl/data/props/HandPhone.x3d",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 4165,
-    "sha256": "fb85dbe34b091bb2e35bdafd14efb58bbaa7488fba79882d2c5bd946b0065494"
+    "bytes": 9956,
+    "sha256": "7ad40983ec1926cca3499f0cc7bc3c9d98a0aadb3264622605d46eb489874135"
   },
   {
     "path": "rezvivo-osm-bckl/data/props/flag-cloth.bin",
@@ -5122,8 +5162,8 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/shaders/rtx/reflection.spv",
-    "bytes": 15156,
-    "sha256": "142f17b2d930b9437c7b0a87c0c27d8d114847a0783145445188106b166c719b",
+    "bytes": 17160,
+    "sha256": "4707957a7e809d09addb1edec4fc28561e8268ebc6ad619230b38d0a316b1350",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Compiled from Osm3d/rtx/*.comp with Osm3d/rtx/build.ps1"
@@ -5133,21 +5173,21 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 34584,
-    "sha256": "1936d6a3eb86fde11c6b22b37898042676da0ab03207cceb1e7393417d103aa4"
+    "bytes": 50040,
+    "sha256": "33cf16155c0a784dde20fb82e473c266dcdd5d1ca1e97dc41ab6ebef48899ec8"
   },
   {
     "path": "rezvivo-osm-bckl/data/shaders/rtx/screen_shadow_filter.spv",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 17004,
-    "sha256": "3874b33eab8b14a9593e6db2166d34a3a7df3eaca9f3363dae6b860362c8efe4"
+    "bytes": 19904,
+    "sha256": "341e849aed8204bffcf07d31c0ac9e9fa6d5762aacd7b1319b028c1642b85dc1"
   },
   {
     "path": "rezvivo-osm-bckl/data/shaders/rtx/shadow.spv",
-    "bytes": 4252,
-    "sha256": "ff3e226293b935f46d189d5b002df031fd2f57353763618569ac20233d9570ce",
+    "bytes": 4268,
+    "sha256": "e261ded82de2aac81b5d08b1513e8e665b0cca157aad332e0ffb0760c7f8e02b",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Compiled from Osm3d/rtx/*.comp with Osm3d/rtx/build.ps1"
@@ -5515,164 +5555,164 @@
     "evidence": "project-created assets / procedural output"
   },
   {
-    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/0612d901d00fb7295876f16df71ab0db.rwz",
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/06c3778055b8e9dd4b40b37fadcf660b.rwz",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
-    "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 741492,
-    "sha256": "e9a59b74e17ca7945f589e48a35792c0d4bc4e28f3dc82fd0b6a2407bc79bbfa"
+    "evidence": "Compressed wardrobe generated for the current rider and spectator catalogue",
+    "bytes": 714635,
+    "sha256": "eb0d2a240b9a9e55536ec9c60f66c37372a2837ef8cb51714931e335ff8b8c54"
   },
   {
-    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/0b7df223e89eb106a0db6eea70f35fe7.rwz",
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/075d1ab18dd8e14d01051de521923aa8.rwz",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
-    "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 749509,
-    "sha256": "ea77d8a88712d37f542e17dcfda253bd0efc5bd8e6eb4e06dd3861e916f2d2db"
+    "evidence": "Compressed wardrobe generated for the current rider and spectator catalogue",
+    "bytes": 700727,
+    "sha256": "c1db1b8c68485f356664c611decea8eebfbd2169df6447aa9db23a8b1868ea45"
   },
   {
-    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/10d050c25d5fcde6ca14189a6b763254.rwz",
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/0d70cb4a5947e0047d740470e277fd52.rwz",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
-    "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 792840,
-    "sha256": "c28b17f356db432837353191465049efd5ebf7902f6a6fbfd54e134902d30911"
+    "evidence": "Compressed wardrobe generated for the current rider and spectator catalogue",
+    "bytes": 679163,
+    "sha256": "9e8ba65bf403677d96076b5cb1503873e3fd5deb263a497945114c30e53272d8"
   },
   {
-    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/16bad6b682d97493870c6dbb0ab5b374.rwz",
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/10485bb4027f61ea11c6fed088a4ae5f.rwz",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
-    "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 681455,
-    "sha256": "5a3f80e9337058a5dda67dde20690f401b2f86777567f43baefb8e395887f01e"
+    "evidence": "Compressed wardrobe generated for the current rider and spectator catalogue",
+    "bytes": 754710,
+    "sha256": "2bc5f226d06ac7392104c5eacccb7f571ded47e23f6a0bb10211681d714ac63a"
   },
   {
-    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/17740741510ffd0b9fbf9436888ddc20.rwz",
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/1f0d39168dfe3e0852cb9e9ec0e94403.rwz",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
-    "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 635266,
-    "sha256": "d09a7edcb763d4539fd2b4b49a8663104a38efff8633f3bd911cca45b0846c86"
+    "evidence": "Compressed wardrobe generated for the current rider and spectator catalogue",
+    "bytes": 590446,
+    "sha256": "fc37b5b5c05727e9e41c0db9ceaac51d660ec8b911a0fc1ae523bd83f855753e"
   },
   {
-    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/287c53f06a3f1a9dc873f16fdb550f26.rwz",
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/2bb9bdb23c0d7c1c32db12d5bd14313b.rwz",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
-    "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 645619,
-    "sha256": "5ea2b1ec58c299ecb9ab36181ca879dcf1b881dd680342b848f8121d1bd981a1"
+    "evidence": "Compressed wardrobe generated for the current rider and spectator catalogue",
+    "bytes": 703511,
+    "sha256": "46c90b88c17e4e5d915965509b70e8d331d29019f0974a709dfc161b719bcd16"
   },
   {
-    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/39ded632b8042709258109ee2933581c.rwz",
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/3278cc161e3f0c202d4d3393a73febf2.rwz",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
-    "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 769540,
-    "sha256": "c8a9c36b8f9b7767d6e1e4f99e153d306e83a7603c409ad526c4fc5c962fa7f4"
+    "evidence": "Compressed wardrobe generated for the current rider and spectator catalogue",
+    "bytes": 679973,
+    "sha256": "6caf2a5ff6e23b339d8dd5049c0a322307793a9d5bb2ee808ba4597869ff52f1"
   },
   {
-    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/480cae32acb48382f2640d4482a418f0.rwz",
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/331b6108150223c2e858f9b1856555f6.rwz",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
-    "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 697591,
-    "sha256": "85eb715f499176e3d51efe8005a01cfdd874812b628f567f690011214be6db0d"
+    "evidence": "Compressed wardrobe generated for the current rider and spectator catalogue",
+    "bytes": 583545,
+    "sha256": "54026174cfbb68a4f7d8df730ad6cfa71789856bbcfad8b3722d5c4144502736"
   },
   {
-    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/5a845ab30356e9465cac451e79241232.rwz",
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/44fb1539d16f81b48e7e2b75fb3b8c4c.rwz",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
-    "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 757694,
-    "sha256": "92c568b082dfc462623849dcf0180494adb1383071d74bb415fe18119f894837"
+    "evidence": "Compressed wardrobe generated for the current rider and spectator catalogue",
+    "bytes": 709516,
+    "sha256": "63e672c0e31790eb791fe20312f3e347da128a60307045dd6920f9fe9a4c3f1e"
   },
   {
-    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/6a674be2aafd83dcaffe329d3ef6e0e7.rwz",
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/4c9b7ab4a65b876c2ff6f7ca669c90fa.rwz",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
-    "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 773567,
-    "sha256": "6bfa5da14e0765e36b29e3063b332ccf63b7db0eb6b43f80f77db10d581f929e"
+    "evidence": "Compressed wardrobe generated for the current rider and spectator catalogue",
+    "bytes": 686205,
+    "sha256": "3f4be2c7f5593860324c6a92a4f6e6c27503ebabf1df6cb2e8fe13ec5551b9c4"
   },
   {
-    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/6ba1327df673728fd18d7c417c47e9f3.rwz",
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/5ae9bf18f2c371e7028ee07ea1c5ecd5.rwz",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
-    "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 630450,
-    "sha256": "d640214e8c382c5878451924d9b2c7f62a45aea0f221529a96d2c68f1431273d"
+    "evidence": "Compressed wardrobe generated for the current rider and spectator catalogue",
+    "bytes": 702839,
+    "sha256": "59bfb4c5635d9b452a40b379757e3da0723d9c55b0e453770bc9785449406706"
   },
   {
-    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/74382fb8d83186cd4790ffdf8b4a22eb.rwz",
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/66cbf66b7a516768b8bb0b71cffa7dd9.rwz",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
-    "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 802303,
-    "sha256": "ea9d5bbf3c61c265f8bc40c19a59ea4bd23cbe9a0f88ae7192bffa384eb668e5"
+    "evidence": "Compressed wardrobe generated for the current rider and spectator catalogue",
+    "bytes": 695206,
+    "sha256": "c19879f9d8d29b2ae09453c2262ef373f234fd14ca7c15e2c115e68fc28141f8"
   },
   {
-    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/7f99bd07817668c9de89df7027daa5ec.rwz",
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/90f1d2ec3f8cc68b55fde3000aabae2e.rwz",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
-    "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 791743,
-    "sha256": "5c4939372d51cadfd0197c72a17cec7aa9b05603ddbcb3015594b7b67e60fba3"
+    "evidence": "Compressed wardrobe generated for the current rider and spectator catalogue",
+    "bytes": 744873,
+    "sha256": "d518855b83125d523a14b127ba24a0a4f3680ddd3b9368679c7cb3905e51e69c"
   },
   {
-    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/a1d047068eac5f06389348f5b62e8270.rwz",
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/95294b7cccace8d526a214eb5e913b72.rwz",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
-    "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 674415,
-    "sha256": "c1a6f8323362a3d9fce89a18d4593e893692ab240613d0d3e51fe4cd2ade45a6"
+    "evidence": "Compressed wardrobe generated for the current rider and spectator catalogue",
+    "bytes": 674224,
+    "sha256": "74e7b1c058ce4df35a4eeda172d6cfe8db3dacb52b2fe859c874a2a3d5d08035"
   },
   {
-    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/ab89f5e027b733b37f0d9c9956aacd04.rwz",
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/a35f46a7ecf449e644ed7af223c1a033.rwz",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
-    "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 729128,
-    "sha256": "79811e1c8a81471780e94c1eb7dd2464b0ecb2f5179c451db20de175a6fb9f57"
+    "evidence": "Compressed wardrobe generated for the current rider and spectator catalogue",
+    "bytes": 671447,
+    "sha256": "b01776b0ee835ba4a7091931c45725de6d2354145455b932cfaa3921b9b8501e"
   },
   {
-    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/ea3d3dbb2d4071246d9180b489442fe7.rwz",
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/ad18266f7a2c99d1465e0f5dbeef6deb.rwz",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
-    "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 639728,
-    "sha256": "b1a581170a8578994bad8cf8d48581a4a2dd5161a0bc12423ed84849d4edfabe"
+    "evidence": "Compressed wardrobe generated for the current rider and spectator catalogue",
+    "bytes": 747863,
+    "sha256": "16c190fdeb3ac0228631fcdda044f486ce31bb814a12e7708f504c92cc9fdc51"
   },
   {
-    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/f2511dd846faa993e513aca861062989.rwz",
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/c0fe16baeaed211b769bab3aeb7a4b9b.rwz",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
-    "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 827960,
-    "sha256": "76d9d0d8af41d438067458dcf26b75bd3d02685e176047a72fde8c42896e7eed"
+    "evidence": "Compressed wardrobe generated for the current rider and spectator catalogue",
+    "bytes": 727591,
+    "sha256": "1ce7b7be88c283792717636714880cfee7c70cb4ead57238816f284017d00619"
   },
   {
-    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/f2eba50c6e39a5bfc7fbcffbc9704769.rwz",
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/e06d7576b67aafd9c60e2ededc1afbcd.rwz",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
-    "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 793783,
-    "sha256": "ad662897cb3449d6ce16e24e4389bddfed853376c3b024336bfa29baa5b216b0"
+    "evidence": "Compressed wardrobe generated for the current rider and spectator catalogue",
+    "bytes": 752543,
+    "sha256": "6af99567f842080d0cc1e8e7b10f60db1cc470f70e0de86c3b49d512cc18227b"
   },
   {
-    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/f8c85b5a0938b27ab8af94e8fc88ff75.rwz",
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/f65086a1d6dc24007a7d9a1fbdc255e9.rwz",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
-    "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 769544,
-    "sha256": "502f56366ebb2fe0e94802524de3a1d6d2b6cdfdc9c5e32900955081e84c119c"
+    "evidence": "Compressed wardrobe generated for the current rider and spectator catalogue",
+    "bytes": 694018,
+    "sha256": "260a9f3fbe02ab4152f8c039464f50dd39fade7d166c2cad0cadf3a19e2f76a6"
   },
   {
-    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/fc23875e93bc17a919b775497f93932d.rwz",
+    "path": "rezvivo-osm-bckl/data/wardrobe-warmup/fc8ae2122d4767987c684ef289294c2b.rwz",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
-    "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 635191,
-    "sha256": "576eb135a11616adff7bb4b4e19dc34fc6f0640a80f6f51089425edd362f9d65"
+    "evidence": "Compressed wardrobe generated for the current rider and spectator catalogue",
+    "bytes": 733605,
+    "sha256": "f5908f58f94767ff441afeb4d910d317795fa4a058f83f49926cbb57d85f102a"
   },
   {
     "path": "rezvivo-osm-bckl/data/workouts/rezvivo/Cadence/cadence-35.zwo",

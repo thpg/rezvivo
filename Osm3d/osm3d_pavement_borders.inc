@@ -1,57 +1,76 @@
-{ Asphalt areas and authored gravel shoulders have no across-road UV.
+{ Asphalt, concrete and gravel areas have no across-road UV.
   Find shared physical edges once during tile preparation. Distances to
   opposite-facing boundaries are interpolated separately, so a triangle
   spanning a whole strip does not fill its centre with shoulder material. }
 procedure PrepareAreaBorders(Comp:TGroundCompositeMesh; Target:Integer; var Style:TRoadSurfaceFloats);
 const CellSize=8; FarEdge=16;
 type
-  TContact=record Id,Mat:Integer; Y:Single end;
   TEdge=record A,B:TVector3; Material,Side:Integer; Internal,TouchesLand:Boolean end;
   TLink=record Edge,Next:Integer end;
 var
-  Contacts:specialize TDictionary<QWord,TContact>;
+  Points:TBorderPoints;
+  Matches:array of Integer;
   ByEnds,Grid:specialize TDictionary<QWord,Integer>;
   Edges:array of TEdge;Links:array of TLink;
   Indices:TMeshIndexArray; EdgeCount,LinkCount,I,J,Tri,Mat,A,B,C,E,K,Steps,X,Z,Side:Integer;
-  First,Last,AtVertex:TContact; Edge:TEdge; P,Q,R,D:TVector3;
+  First,Last,S,Count:Integer; Edge:TEdge; P,Q,R,D:TVector3;
   Dist:array[0..1] of Single; Land:array[0..1] of Integer;
   Key,Previous:QWord; Along,Squared,Cross:Single;
   function PairKey(X,Y:Integer):QWord; inline;
   begin Result:=(QWord(LongWord(X)) shl 32) or LongWord(Y) end;
-  function PositionKey(const V:TVector3):QWord; inline;
-  begin Result:=PairKey(Round(V.X*100),Round(V.Z*100)) end;
   function EndKey(U,V:Integer):QWord; inline;
   begin if U<V then Result:=PairKey(U,V) else Result:=PairKey(V,U) end;
   function IsSource(M:Integer):Boolean; inline;
   begin Result:=IsLooseLand(M) and (M<>Target) end;
-  function Contact(const V:TVector3;out Hit:TContact):Boolean; inline;
-  begin Result:=Contacts.TryGetValue(PositionKey(V),Hit) and (Abs(V.Y-Hit.Y)<0.16) end;
 begin
-  Contacts:=specialize TDictionary<QWord,TContact>.Create;
+  Count:=0;
+  for I:=0 to Comp.VertexCount-1 do
+    if Comp.MatIdOf(I)=Target then Inc(Count);
+  if Count=0 then Exit;
+  AllocateBorderPoints(Points,Count);
+  SetLength(Matches,Comp.VertexCount);
+  for I:=0 to Comp.VertexCount-1 do
+    if Comp.MatIdOf(I)=Target then
+      Matches[I]:=ReserveBorderPoint(Points,Comp.PositionOf(I))+1;
+  Count:=0;
+  for I:=0 to Comp.VertexCount-1 do begin
+    Mat:=Comp.MatIdOf(I);
+    if not IsSource(Mat) then Continue;
+    P:=Comp.PositionOf(I);S:=BorderSlot(Points,BorderKey(P));
+    if not Points[S].Active then Continue;
+    Matches[I]:=S+1;
+    { Keep the first height at equal priority, favour gravel at shared points. }
+    if Points[S].Priority>=Ord(Mat=GROUND_MAT_GRAVEL) then Continue;
+    Inc(Count);
+    Points[S].Priority:=Ord(Mat=GROUND_MAT_GRAVEL);
+    Points[S].Material:=Mat;
+    Points[S].Y:=P.Y;
+  end;
+  if Count=0 then Exit;
+  { Cache both hits and misses per vertex. A vertex can occur in many
+    source triangles and has exactly one final height test. }
+  for I:=0 to Comp.VertexCount-1 do
+    if Matches[I]<>0 then begin
+      S:=Matches[I]-1;
+      if (Points[S].Priority<0) or (Abs(Comp.PositionOf(I).Y-Points[S].Y)>=0.16) then
+        Matches[I]:=0;
+    end;
   ByEnds:=specialize TDictionary<QWord,Integer>.Create;
   Grid:=specialize TDictionary<QWord,Integer>.Create;
   try
-    for I:=0 to Comp.VertexCount-1 do begin
-      Mat:=Comp.MatIdOf(I);if not IsSource(Mat) then Continue;
-      P:=Comp.PositionOf(I);Key:=PositionKey(P);
-      if Contacts.TryGetValue(Key,AtVertex) then begin
-        if (Mat<>GROUND_MAT_GRAVEL) or (AtVertex.Mat=Mat) then Continue;
-      end else AtVertex.Id:=Contacts.Count;
-      AtVertex.Mat:=Mat;AtVertex.Y:=P.Y;Contacts.AddOrSetValue(Key,AtVertex);
-    end;
-    if Contacts.Count=0 then Exit;
     Indices:=Comp.Indices;EdgeCount:=0;LinkCount:=0;
     for Tri:=0 to Comp.TriangleCount-1 do begin
       if Comp.MatIdOf(Indices[Tri*3])<>Target then Continue;
       for J:=0 to 2 do begin
         A:=Indices[Tri*3+J];B:=Indices[Tri*3+(J+1) mod 3];C:=Indices[Tri*3+(J+2) mod 3];
-        P:=Comp.PositionOf(A);Q:=Comp.PositionOf(B);
-        if not Contact(P,First) or not Contact(Q,Last) or (First.Id=Last.Id) then Continue;
-        Key:=EndKey(First.Id,Last.Id);
+        First:=Matches[A];Last:=Matches[B];
+        if (First=0) or (Last=0) or (First=Last) then Continue;
+        Key:=EndKey(First,Last);
         if ByEnds.TryGetValue(Key,E) then begin Edges[E].Internal:=True;Continue end;
         if EdgeCount=Length(Edges) then SetLength(Edges,Max(64,EdgeCount*2));
         E:=EdgeCount;Inc(EdgeCount);ByEnds.Add(Key,E);
-        Edges[E].A:=P;Edges[E].B:=Q;Edges[E].Material:=First.Mat;
+        P:=Comp.PositionOf(A);Q:=Comp.PositionOf(B);
+        Edges[E].A:=P;Edges[E].B:=Q;Edges[E].Material:=Points[First-1].Material;
         R:=Comp.PositionOf(C)-P;D:=Q-P;Cross:=D.X*R.Z-D.Z*R.X;
         Edges[E].Side:=Ord((D.Z-0.43*D.X)*Cross>=0);
       end;
@@ -62,9 +81,9 @@ begin
     for Tri:=0 to Comp.TriangleCount-1 do begin
       Mat:=Comp.MatIdOf(Indices[Tri*3]);if not IsSource(Mat) then Continue;
       for J:=0 to 2 do begin
-        P:=Comp.PositionOf(Indices[Tri*3+J]);Q:=Comp.PositionOf(Indices[Tri*3+(J+1) mod 3]);
-        if not Contact(P,First) or not Contact(Q,Last) then Continue;
-        if ByEnds.TryGetValue(EndKey(First.Id,Last.Id),E) and not Edges[E].Internal then begin
+        First:=Matches[Indices[Tri*3+J]];if First=0 then Continue;
+        Last:=Matches[Indices[Tri*3+(J+1) mod 3]];if Last=0 then Continue;
+        if ByEnds.TryGetValue(EndKey(First,Last),E) and not Edges[E].Internal then begin
           Edges[E].Material:=Mat;Edges[E].TouchesLand:=True;
         end;
       end;
@@ -103,5 +122,5 @@ begin
         Style[I*4+2+Side]+=(Land[Side]+1)/64;
       end;
     end;
-  finally Grid.Free;ByEnds.Free;Contacts.Free end;
+  finally Grid.Free;ByEnds.Free end;
 end;

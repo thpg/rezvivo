@@ -52,6 +52,7 @@ type
     procedure ComputeArc(M: Single);
     function  ArcOffset(U: Single): TVector3;
     procedure BuildSteererStem(Ctx: TBikeBuildContext; const StemE: TVector3; StemDia, M: Single);
+    procedure BuildClassicCables(Ctx:TBikeBuildContext;const StemEnd:TVector3;ImportedBar:Boolean);
     procedure BuildClassicStem(Ctx:TBikeBuildContext;const StemE:TVector3;ImportedBar:Boolean);
     function  TryLoadModel: TX3DRootNode;
     function  ReadModelBones(out AForkStock, APlaceR, APlaceL: TVector3): Boolean;
@@ -109,7 +110,7 @@ type
 implementation
 
 uses
-  CastleURIUtils, SyncObjs, X3DFields, BikeMeshDetail, BikeSurfaceMaterial;
+  CastleURIUtils, SyncObjs, X3DFields, BikeMeshDetail, BikeSurfaceMaterial, BikeBarSurface;
 
 const
   { defaults — единый источник для Create и fallback'ов ComputeBones }
@@ -838,6 +839,47 @@ begin
   Result := Data.BonesOK;
 end;
 
+{ The two short housing loops belong to the cockpit. Both ends are on
+  SteerRoot, so steering never opens a gap or draws a line through the frame.
+  Use the actual grip landmarks, including the fitted stem position. }
+procedure TDropBarComponent.BuildClassicCables(Ctx:TBikeBuildContext;
+  const StemEnd:TVector3;ImportedBar:Boolean);
+const Grip:array[0..1]of string=('hood_base_l','hood_base_r');
+var Side,K,Steps:Integer;Sign,Angle,Scale:Single;
+    A,B,C,D,H,Color,Spec:TVector3;
+    Points:array of TVector3;
+begin
+  if (Ctx.DetailLevel=0) or not FShowHoods then Exit;
+  Color:=Vector3(0.028,0.030,0.034);
+  Spec:=Vector3(0.14,0.15,0.16);
+  Steps:=8+4*Ctx.DetailLevel;
+  SetLength(Points,Steps+1);
+  Angle:=DegToRad(HoodAngle-45);
+  Scale:=HoodLength*Ctx.Skeleton.MM/DEF_HOOD_LENGTH;
+  for Side:=0 to 1 do begin
+    Sign:=2*Side-1;
+    H:=Ctx.O(Ctx.Skeleton[Grip[Side]]);
+    if ImportedBar then
+      A:=H+RotateXYZ(Vector3(0.050,0.016,0),FModelRotX,FModelRotY,FModelRotZ)*FModelScale
+    else
+      A:=HoodPt(H,Cos(Angle),Sin(Angle),Scale,80,10);
+    { Return both housings to the clamp inside the lamp bracket. The
+      first part of the bend stays near the center until above the lens. }
+    D:=StemEnd+Vector3(0.012,0.005,Sign*0.007);
+    B:=A+Vector3(0.016,0.128,-Sign*0.014);
+    C:=D+Vector3(0.080,0.118,-Sign*0.007);
+    for K:=0 to Steps do Points[K]:=BikeBezier(A,B,C,D,K/Steps);
+    BikeDetailTube(Ctx,Points,[Vector2(0.00225,0.00225)],Vector3(1,0,0),
+      Color,Spec,0.24,6);
+    if Ctx.DetailLevel>=2 then begin
+      Ctx.Finish:=bsfChrome;
+      Ctx.Add(Ctx.MakeCylinder(D,BikeBezier(A,B,C,D,0.969),0.0036,
+        Ctx.Colors.Chrome,Ctx.Colors.ChromeSpec,0.72));
+      Ctx.Finish:=bsfPlain;
+    end;
+  end;
+end;
+
 procedure TDropBarComponent.BuildClassicStem(Ctx:TBikeBuildContext;
   const StemE:TVector3;ImportedBar:Boolean);
 var Up,Base,Head,P,Q,Metal,Spec:TVector3;Side:Integer;Z:Single;
@@ -883,6 +925,7 @@ begin
     end;
   end;
   Ctx.Finish:=bsfPlain;
+  BuildClassicCables(Ctx,StemE,ImportedBar);
   if Ctx.DetailLevel>=1 then begin
     { The bolt sockets and clamp split remain dark, not chrome paint. }
     P:=Base+Up*0.014;
@@ -916,6 +959,7 @@ var S: TBikeSkeleton; M: Single; DL, NArc, I, Si: Integer;
     BoneLocal: TVector3;
     TPos, RxNode, RyNode, RzNode: TTransformNode;
     Fit:TModelStemFit;
+    WrapShift:TVector3;
 begin
   if AeroBars then begin BuildAeroGeometry(Ctx);Exit end;
   S := Ctx.Skeleton; M := S.MM; DL := Ctx.DetailLevel;
@@ -947,6 +991,7 @@ begin
         if BoneNode <> nil then BoneLocal := BoneNode.Translation
         else StartupLog('[DropBar] steerer bone not found: ' + FSteererBoneName);
       end;
+      WrapShift:=TVector3.Zero;
       if FModelHasStem and(FModelStemReference.X>0.04)and(FModelScale>0)then begin
         Fit:=TModelStemFit.Create;Fit.Seen:=TList.Create;
         try
@@ -960,8 +1005,10 @@ begin
           Fit.Origin:=RotateXYZ(BoneLocal,FModelRotX,FModelRotY,FModelRotZ)*FModelScale;
           Fit.StemX:=FModelStemReference.X;Fit.Delta:=FModelStemShift;
           ModelRoot.Traverse(TAbstractGeometryNode,@Fit.Visit);
+          WrapShift:=Fit.InverseModelMatrix.MultDirection(Fit.Delta);
         finally Fit.Seen.Free;Fit.Free end;
       end;
+      FinishDropBar(ModelRoot,FModelURL,WrapShift);
       { orient (X then Y then Z) via nested transforms }
       RxNode := TTransformNode.Create; RxNode.Rotation := Vector4(1, 0, 0, DegToRad(FModelRotX));
       RyNode := TTransformNode.Create; RyNode.Rotation := Vector4(0, 1, 0, DegToRad(FModelRotY));

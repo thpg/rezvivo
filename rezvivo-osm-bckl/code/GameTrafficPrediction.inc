@@ -427,8 +427,30 @@ begin
 end;
 
 procedure TLaneManager.ResolveStoppedTraffic;
-var A,B,J:Integer;D:TVector3;Clearance,Direct,Reverse,Stalled:Double;
-    NearbyRecovery,BodiesClear,SafelySeparated:Boolean;
+var A,B,J:Integer;D,QueueAxis:TVector3;Clearance,Direct,Reverse,Stalled:Double;
+    NearbyRecovery,BodiesClear,SafelySeparated,Convoy:Boolean;
+
+  procedure MeasurePair;
+  begin
+    D:=FRiders[A].WorldPosition-FRiders[B].WorldPosition;
+    Clearance:=TrafficBoxClearance(D.X,D.Z,
+      ArcTan2(FRiders[A].CollisionDir.Z,FRiders[A].CollisionDir.X),
+      ArcTan2(FRiders[B].CollisionDir.Z,FRiders[B].CollisionDir.X),
+      FRiders[A].HalfLength,FRiders[A].HalfWidth,FRiders[B].HalfLength,FRiders[B].HalfWidth);
+    BodiesClear:=Clearance>=0;
+    SafelySeparated:=Clearance>0.4;
+    if not FRiders[A].ExternalLine and not FRiders[B].ExternalLine then begin
+      TrafficPairClearance(D.X,D.Z,
+        ArcTan2(FRiders[A].CollisionDir.Z,FRiders[A].CollisionDir.X),
+        ArcTan2(FRiders[B].CollisionDir.Z,FRiders[B].CollisionDir.X),Direct,Reverse,
+        FRiders[A].HalfLength,FRiders[A].HalfWidth,FRiders[B].HalfLength,FRiders[B].HalfWidth);
+      BodiesClear:=(Direct>=0)and(Reverse>=0);
+      { Squared normalized ellipse clearance: 0.1 leaves about 5% of
+        the relevant radius as skin, without waiting for empty box corners. }
+      SafelySeparated:=(Direct>0.1)and(Reverse>0.1);
+    end;
+  end;
+
 begin
   if FCrossingClock<FRecoveryNext then Exit;
   FRecoveryNext:=FCrossingClock+0.2;
@@ -441,23 +463,7 @@ begin
         FRiders[A].StallAnchor:=FRiders[A].WorldPosition;
         FRiders[A].StallSince:=FCrossingClock;
       end;
-      D:=FRiders[A].WorldPosition-FRiders[B].WorldPosition;
-      Clearance:=TrafficBoxClearance(D.X,D.Z,
-        ArcTan2(FRiders[A].CollisionDir.Z,FRiders[A].CollisionDir.X),
-        ArcTan2(FRiders[B].CollisionDir.Z,FRiders[B].CollisionDir.X),
-        FRiders[A].HalfLength,FRiders[A].HalfWidth,FRiders[B].HalfLength,FRiders[B].HalfWidth);
-      BodiesClear:=Clearance>=0;
-      SafelySeparated:=Clearance>0.4;
-      if not FRiders[A].ExternalLine and not FRiders[B].ExternalLine then begin
-        TrafficPairClearance(D.X,D.Z,
-          ArcTan2(FRiders[A].CollisionDir.Z,FRiders[A].CollisionDir.X),
-          ArcTan2(FRiders[B].CollisionDir.Z,FRiders[B].CollisionDir.X),Direct,Reverse,
-          FRiders[A].HalfLength,FRiders[A].HalfWidth,FRiders[B].HalfLength,FRiders[B].HalfWidth);
-        BodiesClear:=(Direct>=0)and(Reverse>=0);
-        { Squared normalized ellipse clearance: 0.1 leaves about 5% of
-          the relevant radius as skin, without waiting for empty box corners. }
-        SafelySeparated:=(Direct>0.1)and(Reverse>0.1);
-      end;
+      MeasurePair;
       { A pause or newly red signal cancels a not-yet-started release. Keep
         the pair exemption during actual overlap only, so the moving body
         can finish clearing it instead of becoming stuck inside the other. }
@@ -491,6 +497,19 @@ begin
       stationary leader just stacks two bodies at the same stopping point. }
     if (FRiders[A].Kind=tpkVehicle) and (FRiders[B].Kind=tpkVehicle) and
        (TVector3.DotProduct(FRiders[A].CollisionDir,FRiders[B].CollisionDir)>0.7) then Continue;
+    { A crossing can hold several riders for longer than the jam timer.
+      Do not release a follower through a stationary bicycle ahead of it.
+      A follower may have stopped mid-steer. Compare each bicycle to
+      the common road direction, not to the other's steering angle. }
+    QueueAxis:=FRiders[A].ForwardDir+FRiders[B].ForwardDir;
+    Convoy:=(FRiders[A].Kind=tpkRider) and (FRiders[B].Kind=tpkRider) and
+      (TVector3.DotProduct(FRiders[A].ForwardDir,FRiders[B].ForwardDir)>0.8) and
+      (TVector3.DotProduct(FRiders[A].CollisionDir,QueueAxis)>0) and
+      (TVector3.DotProduct(FRiders[B].CollisionDir,QueueAxis)>0);
+    if Convoy then begin
+      MeasurePair;
+      if BodiesClear then Continue;
+    end;
     { One release per local queue, keeping third participants solid. A
       model stays exempt only from its named peer until both bodies clear. }
     NearbyRecovery:=False;
@@ -502,10 +521,14 @@ begin
     if NearbyRecovery then Continue;
     FRiders[A].RecoveryActive:=True;FRiders[B].RecoveryActive:=True;
     FRiders[A].RecoveryPeer:=B;FRiders[B].RecoveryPeer:=A;
-    FRiders[A].RecoveryLeader:=True;FRiders[B].RecoveryLeader:=False;
-    if FRiders[B].FreeMotion and not FRiders[A].FreeMotion then begin
-      FRiders[A].RecoveryLeader:=False;FRiders[B].RecoveryLeader:=True;
-    end;
+    FRiders[A].RecoveryFollow:=Convoy; FRiders[B].RecoveryFollow:=Convoy;
+    if Convoy then
+      { Already overlapping, e.g. after a tight squeeze. Choose by
+        physical position independently of registration order. }
+      FRiders[A].RecoveryLeader:=TVector3.DotProduct(D,QueueAxis)>=0
+    else
+      FRiders[A].RecoveryLeader:=FRiders[A].FreeMotion or not FRiders[B].FreeMotion;
+    FRiders[B].RecoveryLeader:=not FRiders[A].RecoveryLeader;
     FRiders[A].RecoveryOrigin:=FRiders[A].WorldPosition;
     FRiders[B].RecoveryOrigin:=FRiders[B].WorldPosition;
     FRiders[A].RecoverySince:=FCrossingClock;FRiders[B].RecoverySince:=FCrossingClock;

@@ -1,18 +1,11 @@
 unit GameViewPlay;
 
-{ ВНИМАНИЕ: файл собран из снапшота проекта. В нём ещё присутствуют ветки
-  дефолтного X3D-террейна (текстуры/road-модель). Изменения относительно
-  снапшота:
-    • CurrentMapJsonUrl → CurrentFitPath (свойство/поле переименованы);
-    • ResolveMapPaths упрощён;
-    • ApplyCustomTerrainScene грузит FIT напрямую и запускает стриминг,
-      как студийный btnGenerateClick (без map.json).
-  Если в твоей локальной версии дефолтный террейн уже удалён — сделай diff
-  и перенеси только эти три правки, ветки текстур/road-модели не возвращай. }
+{ The view owns the ride and schedules its visual update. GameRideRenderer
+  prepares the passes consumed by the child viewport on the GL thread. }
 
 interface
 
-uses CastleEffectSharing, Classes,fpjson,GameRideMap,GameRidePanel,GameRiderBadge,GameTravel,Osm3dGeoMath,RiderGroundTurn,GameRoadGuidance,GameRouteReturn,Osm3dTravelRoads,
+uses GameRideRenderer, GameWheelContacts, GameVehicleShadows, Osm3dWheelProfile, CastleEffectSharing, Classes,fpjson,GameRideMap,GameRidePanel,GameRiderBadge,GameTravel,Osm3dGeoMath,RiderGroundTurn,GameRoadGuidance,GameRouteReturn,Osm3dTravelRoads,
   CastleComponentSerialize, CastleUIControls, CastleControls,
   CastleKeysMouse, CastleViewport, CastleScene, CastleVectors, CastleCameras,
   CastleTransform, CastleInputs, CastleThirdPersonNavigation, CastleDebugTransform,
@@ -23,7 +16,7 @@ uses CastleEffectSharing, Classes,fpjson,GameRideMap,GameRidePanel,GameRiderBadg
   TrainerData, GameRideClient, BikeParametric, GameBikeAvatar, RiderTripo,
   CastleTimeUtils,
   GameRemoteRiders, GameBLEHud, GameCameraControl, PBRTextureUnit,
-  GameCinematicCamera, GameCameraWarmup, GameRiderShaderWarmup, GameWorldShaderCatalog, GameCharacterShaderCatalog, CastleShaderPreparation, CharacterGpuProgramPreparation, Osm3dCameraPrefetch, GameCameraTracking, GameCameraEncounters, GameFreeCamera, GameWalkingCamera, GameScreenFX, GameSimClock, GameSimReplay, GameSimCameraTrack,
+  GameCinematicCamera, GameCameraWarmup, GameRidePreparation, CastleShaderPreparation, CharacterGpuProgramPreparation, Osm3dCameraPrefetch, GameCameraTracking, GameCameraEncounters, GameFreeCamera, GameWalkingCamera, GameScreenFX, GameSimClock, GameSimReplay, GameSimCameraTrack,
   GameOsmStreaming, FitFile, GpxFile, GameRideStart, GamePath,
   Osm3dRoadMaterial, Osm3dStudioSettings, Osm3dWorldVisibility, GameTouchControls, GameSceneQualityPanel,
   GameRiderPoseControl, GameLocalRiderRuntime, GameLocalRiderCamera, WorkoutFile, VeloSiteAPI,
@@ -54,9 +47,6 @@ type
       pcmThirdPerson — ручной вид от третьего лица (следование за аватаром);
       pcmFree        — свободная облётная камера (WASD+EQ / стрелки / мышь). }
   TPlayCameraMode = (pcmCinematic, pcmThirdPerson, pcmFree);
-
-  TRidePreparationStage=(rpPlayerModel,rpPlayerWarm,rpBots,rpBotsWarm,
-    rpWalkers,rpSpectators,rpPeopleWarm,rpVehicles,rpWorldPrograms,rpWorldCatalog);
 
   TViewPlay = class(TCastleView)
   published
@@ -150,17 +140,11 @@ type
     FAmbientPeople: TAmbientPeople;
     FVehicleTraffic:TVehicleTraffic;
     FCameraWarmup:TCameraWarmup;
-    FLocalResourceWarmup:TRiderShaderWarmup;
-    FLocalWarmIndex:Integer;
-    FShaderCatalog:TWorldShaderCatalog;
-    FCharacterShaderCatalog:TCharacterShaderCatalog;
-    FShaderLibraryReady,FWorldProgramsPrepared:Boolean;
-    FShaderLibraryEpoch:QWord;
-    FPreparationMs:array[TRidePreparationStage] of Double;
-    procedure RecordPreparation(Stage:TRidePreparationStage;const Started:TTimerResult);
+    FPrograms:TRidePreparation;
+    function CanPrepareRide:Boolean;
+    function RenderSources:TRideSceneSources;
     procedure InvalidateShaderLibrary(const Reason:string);
     function LocalRiderResourcesReady:Boolean;
-    procedure PrepareLocalRiderResources;
     procedure LocalWarmContextClose(Sender:TObject);
     function LocalBotsParticipate:Boolean;
   private
@@ -331,7 +315,7 @@ type
     FProf_BLE: Double;
     FProf_Relay: Double;
     FProf_Pose: Double;
-    { TEMP-DIAG: разложение секции Pose (T4..T5a) по этапам }
+
     FProf_PoseCam: Double;      { камера (cinematic/thirdperson clamp) }
     FProf_PoseCull: Double;     { distance culling + rider list (каждые 15/30 кадров) }
     FProf_PoseAnimAv: Double;   { FBikeInstance.AnimateFrame (аватар) }
@@ -404,9 +388,12 @@ type
     FDayPhase:Integer;
     FClockFrom,FClockTo:Single;
     FClockStart:QWord;
+    FVisual:TRideVisualState;
+    FVisualValid:Boolean;
     FCoastalSkyActive:Boolean;
+    procedure CaptureVisualState;
     function NoonSun(out Sun:TVector3):Boolean;
-    procedure UpdateRideLighting;
+    procedure UpdateRideLighting(const Scene:TRideSceneSources);
     procedure SetCoastalSky(Enabled:Boolean);
     procedure UpdateRideAudio(const Seconds:Single;const Advancing:Boolean);
     procedure ResetRideWorld(const AFitPath:String;AWorld:TDreamWorld;AVisual:TDreamWorldVisual);
@@ -428,6 +415,7 @@ type
     procedure CreateLocalBotCompany;
     procedure CreateVehicleTraffic;
     function PeopleFlagGeo(const Position:TVector3;out Lat,Lon:Double):Boolean;
+    function SpectatorRestSurface(X,Z,ReferenceY:Single;out Y:Single):Boolean;
     function NearbyPeopleRoads(const Position:TVector3;Radius:Single):TTravelRoads;
     function NearbyParkedVehicles(const Position:TVector3;Radius:Single):TTileVehicles;
     procedure PrepareVehicleTraffic(Dt:Single);
@@ -553,7 +541,7 @@ type
     procedure CycleCameraMode;
     { Согласованно настроить кинематик-камеру, follow-навигацию и свободную
       камеру под текущий FCameraMode. }
-    procedure ApplyCameraMode;
+    procedure ApplyCameraMode(KeepTouch:Boolean=False);
     { MCP chase: place MainViewport.Camera behind avatar this frame. }
     procedure UpdateShadowTestRiders(const SecondsPassed: Single);
     function UseSharedRiderShadows: Boolean;
@@ -599,6 +587,7 @@ type
       на выходе). }
     property World: TGameWorld read FOfflineWorld;
     property Bike: TBikeInstance read FBikeInstance;
+    procedure SetBikeGpuAnimation(const Enabled:Boolean);
     property RiderPoseManager: TRiderPoseManager read FPoseManager;
     property MenuButton: TCastleButton read FMenuButton;
     property ScreenFX: TScreenFX read FScreenFX;
@@ -732,11 +721,11 @@ function CreateGameFpsControl(AOwner:TComponent):TCastleUserInterface;
 implementation
 
 
-uses CharacterActors, AppRuntimePaths, RiderRuntimeAudit, UiTranslations, GameRiderTraffic,GameRideRooms,GameAccountChange,GameClientUpdate,GameActivitySource,
+uses CharacterActors, AppRuntimePaths, RiderRuntimeAudit, RiderFrameWorkers, UiTranslations, GameRiderTraffic,GameRideRooms,GameAccountChange,GameClientUpdate,GameActivitySource,
   GameRiderVisibility, CastleFrustum, CastleGLUtils, GameVectorMap,
   SysUtils, Math, jsonparser, CastleSoundEngine, CastleBoxes, CastleURIUtils, GameAudio, Osm3dSoundscape, {$IFDEF MSWINDOWS} Windows, MMSystem, {$ENDIF}
   GameVideoCapture, GameActivityAccounting, GameMenuTheme, GameRiderPalette, GameViewMenu, GameAssistantUI, GameDeviceService, BikeJSON, BikeParametric_Animation, GameSensorLog, DebugLog, RideUploadQueue, GameUserData, GameWorkoutPlayer, GameRideHistory, GameRideRecovery, GameDailyTraining,GameRideCommands,
-  Osm3dProfiler, GameMcpServer, AppSettings, GameGraphicsOptions, GameCoastalSky, SceneDaylight, Osm3dVegetationBudget, Osm3dWind, Osm3dCompositeShader, RiderHair,
+  Osm3dProfiler, GameMcpServer, AppSettings, GameGraphicsOptions, GameCoastalSky, SceneDaylight, Osm3dSceneLighting, Osm3dVegetationBudget, Osm3dWind, Osm3dCompositeShader, RiderHair,
   Osm3dImpostorCache,Osm3dRtxMaterials,Osm3dSunSky,Osm3dStreamingMap,GameRideLayout,
   EliteSterzoProtocol,GameHudZones,RenderComplexity,TreeRenderer,GrassRenderer;
 
@@ -762,7 +751,7 @@ type
 
   TFpsSwapApplier = class(TCastleUserInterface)
   private
-    procedure GraphicsChanged(Sender: TObject; Option: TGraphicsOption);
+    procedure GraphicsChanged(Sender: TObject; Changed: TGraphicsOptions);
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
@@ -904,25 +893,26 @@ begin
   inherited;
 end;
 
-procedure TFpsSwapApplier.GraphicsChanged(Sender: TObject; Option: TGraphicsOption);
+procedure TFpsSwapApplier.GraphicsChanged(Sender: TObject; Changed: TGraphicsOptions);
 begin
   { These live values change uniforms, visibility or atlas dimensions.
     ApplyShadowSettings separately prepares the shadow on/off transition. }
-  if not (Option in [goFrameLimit,goShadowSize,goShadowFilter,goShadowDistance,
+  if ((Changed - [goFrameLimit,goShadowSize,goShadowFilter,goShadowDistance,
     goWorldComplexity,goRiderComplexity,goVegetationComplexity,
-    goHair,goSoftening,goTextures]) and (ViewPlay<>nil) then begin
+    goHair,goSoftening,goTextures])<>[]) and (ViewPlay<>nil) then begin
     if ViewPlay.HasActiveState then ViewPlay.InvalidateShaderLibrary('graphics settings changed');
     if ViewPlay.FCameraWarmup<>nil then ViewPlay.FCameraWarmup.InvalidateResources;
   end;
-  if Option = goFrameLimit then
+  if ViewPlay<>nil then ViewPlay.FVisualValid:=False;
+  if goFrameLimit in Changed then
   begin
     GFpsMode := flmConfigured;
     ApplyGameFpsMode;
   end;
-  if (Option in [goShadowSize, goShadowFilter, goShadowDistance, goWorldShadows]) and
+  if ((Changed * [goShadowSize, goShadowFilter, goShadowDistance, goWorldShadows])<>[]) and
      (ViewPlay <> nil) and ViewPlay.HasActiveState then
     ViewPlay.ApplyShadowSettings;
-  if (Option=goSoftening) and (ViewPlay<>nil) and Assigned(ViewPlay.ScreenFX) then
+  if (goSoftening in Changed) and (ViewPlay<>nil) and Assigned(ViewPlay.ScreenFX) then
   begin
     ViewPlay.ScreenFX.SofteningLevel:=Settings.GetGraphicsOption(Ord(goSoftening));
     ViewPlay.ScreenFX.Enabled:=True;
@@ -1344,6 +1334,14 @@ begin
     FTouchControls.Configure(FTravelMode,CanInput,
       (FCameraMode=pcmFree) or not (Sensor and not Simulated),FCameraMode=pcmFree);
     Look:=FTouchControls.TakeLook;
+    if CanInput and FSimCameraReplaying and
+      (((FCameraMode=pcmFree)and(FTouchControls.Movement.LengthSqr>0)) or
+       ((FCameraMode in [pcmFree,pcmThirdPerson])and(Look.LengthSqr>0))) then begin
+      { Keep the finger that took over the camera captured. }
+      FSimCameraReplaying:=False;
+      FChaseCamActive:=False;
+      ApplyCameraMode(True);
+    end;
     if CanInput and (Look.LengthSqr>0) then begin
       if (FCameraMode=pcmFree) and (FFreeCam<>nil) then
         FFreeCam.MouseDragRotate(Look.X,Look.Y)
@@ -1715,6 +1713,7 @@ begin
   if not Assigned(AAgent) then Exit;
   if not Assigned(AAgent.State) then Exit;
   AAgent.State.GroundQuery := nil;
+  AAgent.State.WheelSurface:=Default(TWheelSurface);
   AAgent.State.TraversableGroundQuery := nil;
   AAgent.State.PositionConstraint := nil;
   AAgent.State.SlopeQuery := nil;
@@ -1727,6 +1726,7 @@ begin
 
   AAgent.State.PositionConstraint := {$ifdef FPC}@{$endif} FOsmStreaming.BuildingBodyMove;
   AAgent.State.TraversableGroundQuery:=@FOsmStreaming.TraversableGroundNearYAt;
+  AAgent.State.WheelSurface:=FOsmStreaming.WheelSurface;
   AAgent.State.GroundQuery :=
     {$ifdef FPC}@{$endif} FOsmStreaming.GroundNearYAt;
   { Уклон для ускорений/FTMS — с поправкой FIT-слоя (мосты/настил/
@@ -2430,7 +2430,7 @@ begin
       of OSM surface heights; all riders receive the same prepared profile. }
     if Fit.HasAltitude then FOsmStreaming.SetFitLoadReference(Ride.Points);
     { Привязка маршрута к дорожной сети OSM — асинхронно (как студия/оверлей). }
-    FOsmStreaming.BeginRouteSnap;
+    FOsmStreaming.BeginRouteSnap(Ride.RecoverDeparture);
 
     { Холд старта заезда: прогрев тайлов маршрута + снап обязаны
       завершиться ДО движения. Update каждый кадр гасит AutoMove, пока
@@ -2480,8 +2480,8 @@ procedure TViewPlay.UpdateRiderVisibility(const PhysicsDt: Single);
 var
   Frustum:TFrustum;
   Context:TRiderVisibilityContext;
-  Sun,ToSun:TVector3;
-  RayLength,Cone:Single;
+  Sun:TVector3;
+  Screen:TRiderScreenRay;
   CameraValid,ShadowsActive:Boolean;
   I:Integer;
   procedure Apply(Bike:TBikeInstance;LocalAgent:TPhysicalAgent=nil);
@@ -2506,33 +2506,33 @@ var
           Bike.AnimateOnFoot(0,LocalAgent.State.CurrentSpeed,Pi/2,
             Tan(DegToRad(EnsureRange(LocalAgent.State.CurrentGroundPitch,-45,45))));
       end
-      else Bike.AnimateFrame(Single(0));
-    end;
-  end;
-begin
-  Frustum:=Default(TFrustum);
-  CameraValid:=(MainViewport is TOsmImpostorViewport)and
-    TOsmImpostorViewport(MainViewport).TryCurrentFrustum(Frustum);
-  ShadowsActive:=FPerfShadows;
-  Sun:=TVector3.Zero;
-  RayLength:=RIDER_VISIBILITY_SHADOW_RAY;
-  Cone:=RIDER_VISIBILITY_SHADOW_CONE;
-  if ShadowsActive and UseSharedRiderShadows then begin
-    { The selected backend may still be preparing, disabled by world-shadow
-      settings, or have fallen back to raster. Raster visibility always has
-      the current world sun; a missing RTX ray must not disable all culling. }
-    CurrentSun(Sun);
-    if Settings.GetGraphicsOption(Ord(goWorldShadows))=3 then begin
-      if (FShadowAtlas<>nil)and FShadowAtlas.TryGetScreenCasterRay(ToSun,RayLength,Cone) then begin
-        Sun:=-ToSun;
-        { A new sun direction has not yet been prepared for this frame. Keep
-          the actors until that happens rather than cull against stale rays. }
-        if CurrentSun(ToSun)and((ToSun.Normalize-Sun).Length>0.00001)then
-          Sun:=TVector3.Zero;
+      else begin
+        PrepareRiderFooting(Bike,LocalAgent);
+        Bike.AnimateFrame(Single(0));
       end;
     end;
   end;
-  Context:=PrepareRiderVisibility(Frustum,CameraValid,ShadowsActive,Sun,RayLength,Cone);
+begin
+  { Parent existence participates in ExistsInRoot. Establish it before
+    deciding visibility, including re-entry while simulation is paused. }
+  for I:=1 to High(FLocalRiders) do
+    with FLocalRiders[I] do
+      Bike.Group.Exists:=LocalRiderPresent(FPerfRiders and not FFocusMode and
+        (FTravelMode<>travelFlight),Agent.State.WorldPosition,FVisual.CameraPosition);
+  Frustum:=Default(TFrustum);
+  CameraValid:=(MainViewport is TOsmImpostorViewport)and
+    TOsmImpostorViewport(MainViewport).TryCurrentFrustum(Frustum);
+  ShadowsActive:=FPerfShadows and (SunShadowWeight>0);
+  Sun:=TVector3.Zero;
+  Screen:=Default(TRiderScreenRay);
+  if ShadowsActive and UseSharedRiderShadows then begin
+    if FVisual.HaveSun then Sun:=FVisual.Sun;
+    if (FVisual.Values[goWorldShadows]=3) and FAtlasWorldShadows and
+       not FOsmPrepHold and (FShadowAtlas<>nil) then
+      Screen.Available:=FShadowAtlas.TryGetScreenCasterRay(Screen.ToSun,
+        Screen.MaxDistance,Screen.ConeTangent);
+  end;
+  Context:=PrepareFrameVisibility(Frustum,CameraValid,ShadowsActive,Sun,Screen);
   if FAmbientPeople<>nil then FAmbientPeople.BeginVisibility(Context,FPerfRiders and not FFocusMode);
   Apply(FBikeInstance,FActiveAvatarAgent);
   for I:=1 to High(FLocalRiders)do Apply(FLocalRiders[I].Bike,FLocalRiders[I].Agent);
@@ -2543,7 +2543,7 @@ begin
   end;
   if FAmbientPeople<>nil then begin
     FAmbientPeople.UpdateVisibility(Context,FPerfRiders and not FFocusMode,PhysicsDt);
-    if CurrentSun(Sun)then FAmbientPeople.SetSun(Sun);
+    if FVisual.HaveSun then FAmbientPeople.SetSun(FVisual.Sun);
   end;
   if FRemoteRiders<>nil then for I:=0 to FRemoteRiders.RemoteVisualCount-1 do
     Apply(FRemoteRiders.BikeAtIndex(I),FRemoteRiders.AgentAtIndex(I));
@@ -2579,6 +2579,7 @@ begin
     begin
       Ag := TPhysicalAgent(FBotAgents[I]);
       ApplySteerFromPhysics(BotBike, Ag);
+      PrepareRiderFooting(BotBike,Ag);
     end;
     FLocalBots.PrepareSocialContact(I,FBikeInstance);
     BotBike.AnimateFrame(BotDt);
@@ -2737,7 +2738,7 @@ begin
       FGroundShadePoint := P;
     end;
   end;
-  if not (FPerfShadows and FPerfTerrain and FPerfRiders and FAtlasWorldShadows) or
+  if (SunShadowWeight<=0) or not (FPerfShadows and FPerfTerrain and FPerfRiders and FAtlasWorldShadows) or
     FOsmPrepHold or not UseSharedRiderShadows then
   begin
     if FShadowAtlas <> nil then FShadowAtlas.SetGroundProbe(Vector3(0, 0, 0), False);
@@ -2866,9 +2867,10 @@ begin
   if Result then Sun:=-KeyLightDirection(-Sun);
 end;
 
-procedure TViewPlay.UpdateRideLighting;
-var Beams:TRideBeams;Bots:TBotHeadlights;BotCount:Integer;P,D,U:TVector3;T,H:Single;
+procedure TViewPlay.CaptureVisualState;
+var T,H:Single;Noon:TVector3;
 begin
+  UpdateWorldSeason(GetTickCount64);
   if FClockStart<>0 then begin
     T:=Math.Min(1.0,(GetTickCount64-FClockStart)/1800.0);
     H:=FClockFrom+(FClockTo-FClockFrom)*T*T*(3-2*T);
@@ -2877,6 +2879,20 @@ begin
     if T<1 then H:=Round(H*30)/30 else begin H:=RideHours[FDayPhase];FClockStart:=0 end;
     SetDaylightHour(H,FClockStart<>0);
   end;
+  FVisual.Values:=Settings.GraphicsSnapshot(FVisual.Revision);
+  FVisual.CameraPosition:=TVector3.Zero;
+  if MainViewport.Camera<>nil then FVisual.CameraPosition:=MainViewport.Camera.WorldTranslation;
+  FVisual.HaveSun:=NoonSun(Noon);
+  if not FVisual.HaveSun then Noon:=Vector3(-0.40,-0.72,0.55);
+  FVisual.Sun:=-KeyLightDirection(-Noon);
+  FVisual.SkySun:=-SolarDirection(-Noon);
+  FVisualValid:=True;
+end;
+
+procedure TViewPlay.UpdateRideLighting(const Scene:TRideSceneSources);
+var Beams:TRideBeams;Bots:TBotHeadlights;BotCount,I:Integer;P,D,U:TVector3;
+    UseShadows:Boolean;
+begin
   if FScreenFX=nil then Exit;
   Beams:=Default(TRideBeams);BotCount:=0;
   if FVehicleTraffic<>nil then Beams:=FVehicleTraffic.VisibleBeams;
@@ -2889,7 +2905,34 @@ begin
       Beams[0]:=BicycleHeadlight(P,D,U);
     end;
   end;
+  FScreenFX.SetWorldSun(-FVisual.SkySun,Scene.Terrain and Scene.WorldReady);
+  UseShadows:=Scene.Shadows and Scene.Terrain and Scene.WorldReady and
+    not Scene.FocusOnly and not CliFlag('noshadow');
+  if UseShadows and FScreenFX.Enabled and (FTravelMode<>travelFlight) then
+    FScreenFX.WheelContacts:=RideWheelContacts(FVisual,Scene,FLocalRiders)
+  else
+    FScreenFX.WheelContacts:=Default(TWheelContacts);
+  if FVehicleTraffic<>nil then
+    FVehicleTraffic.ProjectedShadows:=UseShadows and FScreenFX.Enabled;
+  if (FVehicleTraffic<>nil)and FVehicleTraffic.ProjectedShadows then
+    FScreenFX.VehicleShadows:=FVehicleTraffic.Shadows
+  else
+    FScreenFX.VehicleShadows:=Default(TVehicleShadows);
   FScreenFX.UpdateDaylight(Beams,Bots,BotCount);
+  FScreenFX.BeginLocalShadows(UseShadows,Scene.WorldShadows,Beams,Bots,BotCount);
+  if FScreenFX.LocalShadows.Enabled and Scene.Riders then begin
+    FScreenFX.LocalShadows.Consider(Scene.Bike);
+    for I:=1 to High(FLocalRiders) do FScreenFX.LocalShadows.Consider(FLocalRiders[I].Bike);
+    if Scene.BotBikes<>nil then
+      for I:=0 to Scene.BotBikes.Count-1 do
+        FScreenFX.LocalShadows.Consider(TBikeInstance(Scene.BotBikes[I]));
+    if Scene.Remote<>nil then
+      for I:=0 to Scene.Remote.RemoteVisualCount-1 do
+        FScreenFX.LocalShadows.Consider(Scene.Remote.BikeAtIndex(I));
+    if FScreenFX.LocalShadows.World and (Scene.People<>nil) then
+      Scene.People.OfferLocalShadows(FScreenFX.LocalShadows);
+  end;
+  FScreenFX.LocalShadows.Publish;
 end;
 
 function TViewPlay.UseSharedRiderShadows: Boolean;
@@ -2914,252 +2957,71 @@ begin
     FShadowAtlas.RtxSnapshot(Result);
   end;
 end;
-procedure TViewPlay.Render;
-var I: Integer; Focus, Sun: TVector3;
-    B:TCacheBatch;T:TCacheTile;Revision:QWord;
-  procedure AddReflectingBike(Bike:TBikeInstance);
-  begin
-    if (Bike<>nil)and not Bike.OnFoot and(Bike.Scene<>nil)and
-       Bike.Group.Visible and Bike.Scene.ExistsInRoot and Bike.Scene.Visible then
-      TOsmImpostorViewport(MainViewport).AddReflectionActor(Bike.Scene);
+function TViewPlay.RenderSources:TRideSceneSources;
+begin
+  Result:=Default(TRideSceneSources);
+  Result.View:=TOsmImpostorViewport(MainViewport);
+  Result.Dream:=FDreamVisual;
+  if (FOsmStreaming<>nil) and (FOsmStreaming.Session<>nil) then
+    Result.Map:=FOsmStreaming.Session.Map;
+  Result.WorldReady:=(FDreamWorld<>nil) or ((FOsmStreaming<>nil) and FOsmStreaming.Active);
+  Result.Bike:=FBikeInstance;
+  Result.LocalBots:=FLocalBots;
+  Result.BotBikes:=FBotBikes;
+  Result.TestBikes:=FShadowTestBikes;
+  Result.Remote:=FRemoteRiders;
+  Result.People:=FAmbientPeople;
+  Result.Traffic:=FVehicleTraffic;
+  Result.Terrain:=FPerfTerrain;
+  Result.Riders:=FPerfRiders;
+  Result.FocusOnly:=FFocusMode;
+  Result.SharedShadows:=UseSharedRiderShadows;
+  Result.Shadows:=FPerfShadows;
+  Result.PreparingPrograms:=not FPrograms.Ready;
+  Result.WorldShadows:=FAtlasWorldShadows and not FOsmPrepHold;
+  if HasActiveState then begin
+    Result.FrontValid:=FActiveAvatarAgent.State.FrontGroundPointValid;
+    Result.RearValid:=FActiveAvatarAgent.State.RearGroundPointValid;
+    Result.Front:=FActiveAvatarAgent.State.FrontGroundPoint;
+    Result.Rear:=FActiveAvatarAgent.State.RearGroundPoint;
   end;
+end;
+
+procedure TViewPlay.Render;
+var Scene:TRideSceneSources;
 begin
   FreezeDiagSetLocation('TViewPlay.Render: begin');
-  MainViewport.ResolutionScale := GraphicsResolutionScale(Settings.GraphicsMSAA);
-  MainViewport.ResolutionSmoothing := Settings.GraphicsUpscaleSmoothing <> 0;
-  TOsmImpostorViewport(MainViewport).Rtx:=nil;
-  TOsmImpostorViewport(MainViewport).ImpostorCache:=Settings.GetGraphicsOption(Ord(goWorldCache))<>0;
-  { Cache only scenery. Bikes, riders, interval gates and markers stay in
-    the ordinary live viewport, including the RTX receiver-depth pass. }
-  Revision:=Settings.GraphicsRevision;
-  if FDreamVisual<>nil then begin
-    TOsmImpostorViewport(MainViewport).WorldRoot:=FDreamVisual.RenderRoot;
-    Revision:=Revision xor (QWord(FDreamVisual.RenderRevision) shl 32);
-  end else if Assigned(FOsmStreaming) and Assigned(FOsmStreaming.Session) then begin
-    TOsmImpostorViewport(MainViewport).WorldRoot:=FOsmStreaming.Session.Map;
-    if TOsmImpostorViewport(MainViewport).ImpostorCache then
-      for B in FOsmStreaming.Session.Map.RootBlocks do
-        for T in B.Tiles do
-          if T.Active then Revision:=(Revision xor T.MountGen)*16777619;
-  end else TOsmImpostorViewport(MainViewport).WorldRoot:=nil;
-  TOsmImpostorViewport(MainViewport).WorldRevision(Revision);
-  if FVehicleTraffic<>nil then FVehicleTraffic.RefreshRenderQuality;
-  UpdateRideLighting;
-  if FVehicleTraffic<>nil then
-    TOsmImpostorViewport(MainViewport).ExtraReflectionRoot:=FVehicleTraffic.ReflectionRoot
-  else TOsmImpostorViewport(MainViewport).ExtraReflectionRoot:=nil;
-  { All bicycles share the existing receiver capture; no per-rider texture
-    or scene render. The shape filter selects only reflective bike finishes. }
-  TOsmImpostorViewport(MainViewport).BeginReflectionActors;
-  if FPerfRiders and (Settings.GetGraphicsOption(Ord(goWorldShadows)) in [2,3]) and
-     (Settings.GetGraphicsOption(Ord(goRtxReflections))<>0) then begin
-    AddReflectingBike(FBikeInstance);
-    for I:=1 to High(FLocalRiders)do AddReflectingBike(FLocalRiders[I].Bike);
-    if FBotBikes<>nil then for I:=0 to FBotBikes.Count-1 do
-      AddReflectingBike(TBikeInstance(FBotBikes[I]));
-    if FRemoteRiders<>nil then for I:=0 to FRemoteRiders.RemoteVisualCount-1 do
-      AddReflectingBike(FRemoteRiders.BikeAtIndex(I));
-    if FShadowTestBikes<>nil then for I:=0 to FShadowTestBikes.Count-1 do
-      AddReflectingBike(TBikeInstance(FShadowTestBikes[I]));
-  end;
-  TOsmImpostorViewport(MainViewport).EndReflectionActors;
-  if not NoonSun(Sun) then Sun:=Vector3(-0.40,-0.72,0.55);
-  SetSkySun(-SolarDirection(-Sun));
-  if not (Settings.GetGraphicsOption(Ord(goWorldShadows)) in [2,3]) then SetRtxMaterialPass(False,0,Vector4(0,0,1,1));
+  if not FVisualValid then CaptureVisualState;
+  Scene:=RenderSources;
+  {$if defined(MSWINDOWS) and not defined(OpenGLES)}
+  if not LocalRiderResourcesReady then FPrograms.StartLocalCompute(Scene.Bike);
+  {$endif}
   if HasActiveState then FActiveAvatarAgent.TracePosition(mtRenderBegin);
-  FreezeDiagSetLocation('TViewPlay.Render: GPU ground');
-  if Assigned(FOsmStreaming)and Assigned(FOsmStreaming.Session)and
-     Assigned(FOsmStreaming.Session.Map) then FOsmStreaming.Session.Map.RenderGpuGround;
-  if FFocusMode then begin
-    { Wheel contacts remain available; all visual passes and viewport are hidden. }
-    MotionTrace.EndFrame;inherited;
-    FreezeDiagSetLocation('TViewPlay.Render: focus returned');Exit;
-  end;
-  FreezeDiagSetLocation('TViewPlay.Render: road materials and shadow setup');
-  if FPerfTerrain and ((FDreamWorld<>nil)or(Assigned(FOsmStreaming)and FOsmStreaming.Active))
-     and Assigned(MainViewport.Camera) then
-    RoadMaterialRender(MainViewport.Camera.WorldTransform.MultPoint(TVector3.Zero));
-  if UseSharedRiderShadows and FPerfShadows and FPerfTerrain and
-     Assigned(FBikeInstance) and Assigned(MainViewport.Camera) and
-     ((FDreamWorld<>nil)or(Assigned(FOsmStreaming)and FOsmStreaming.Active)) then
-  begin
-    if CurrentSun(Sun) then
-    begin
-      if FShadowAtlas = nil then
-      begin
-        FShadowAtlas := TRiderShadowAtlas.Create;
-        FShadowAtlas.Configure(Settings.GetGraphicsOption(Ord(goShadowSize)),
-          Settings.GetGraphicsOption(Ord(goShadowFilter)),
-          Settings.GetGraphicsOption(Ord(goShadowDistance)));
-      end;
-      FShadowAtlas.Casters.Clear;
-      FShadowAtlas.RtxRequested:=Settings.GetGraphicsOption(Ord(goWorldShadows))<>0;
-      FShadowAtlas.RtxRasterComparison:=Settings.GetGraphicsOption(Ord(goWorldShadows))=1;
-      FShadowAtlas.RtxScreenShadows:=Settings.GetGraphicsOption(Ord(goWorldShadows))=3;
-      FShadowAtlas.RtxReflections:=(Settings.GetGraphicsOption(Ord(goWorldShadows)) in [2,3]) and
-        (Settings.GetGraphicsOption(Ord(goRtxReflections))<>0);
-      Revision:=2166136261;
-      if FShadowAtlas.RtxRequested and (FDreamWorld=nil) and
-         Assigned(FOsmStreaming.Session) then
-        for B in FOsmStreaming.Session.Map.RootBlocks do
-          for T in B.Tiles do
-            if T.Active then Revision:=(Revision xor T.MountGen)*16777619;
-      FShadowAtlas.RtxRevision:=Revision xor QWord(Ord(RenderTreesActive)) xor
-        (QWord(Ord(ProceduralVegetationActive)) shl 1) xor
-        (QWord(Round(ProceduralVegetationSeason*12)) shl 2) xor
-        (QWord(Ord(WorldLayerVisible(wrlBuildings))) shl 6) xor
-        (QWord(Ord(WorldLayerVisible(wrlOther))) shl 7) xor
-        (QWord(Ord(WorldLayerVisible(wrlGround))) shl 8) xor
-        (QWord(WorldLayerQuality(wrlBuildings)) shl 9) xor
-        (QWord(WorldLayerQuality(wrlOther)) shl 12) xor
-        (QWord(WorldLayerQuality(wrlVehicles)) shl 15);
-      FShadowAtlas.WorldCasters.Clear;
-      { Bot/model warm-up holds ride physics, not the already visible world. }
-      FShadowAtlas.WorldShadows := FAtlasWorldShadows and not FOsmPrepHold;
-      if FShadowAtlas.WorldShadows then begin
-        if FDreamWorld<>nil then FDreamVisual.AppendShadowCasters(FShadowAtlas.WorldCasters)
-        else if FOsmStreaming.Session<>nil then FOsmStreaming.Session.Map.AppendWorldShadowCasters(FShadowAtlas.WorldCasters);
-        if (FDreamWorld<>nil) and (FShadowAtlas.RtxReflections or FShadowAtlas.RtxScreenShadows) then
-          FDreamVisual.AppendReflectionSurfaces(FShadowAtlas.WorldCasters);
-      end;
-      { Hiding actors must not disable the world's shadows and reflections. }
-      if FPerfRiders then begin
-        if FBikeInstance.Group.Visible then FShadowAtlas.Casters.Add(FBikeInstance.Group);
-        for I:=1 to High(FLocalRiders)do
-          if(FLocalRiders[I].Bike<>nil)and FLocalRiders[I].Bike.Group.Exists and
-             FLocalRiders[I].Bike.Group.Visible then
-            FShadowAtlas.Casters.Add(FLocalRiders[I].Bike.Group);
-        if FLocalBots<>nil then FLocalBots.AppendShadowCasters(FShadowAtlas.Casters,
-          FShadowAtlas.RtxRequested and not FShadowAtlas.RtxRasterComparison);
-        if FAmbientPeople<>nil then FAmbientPeople.AppendShadowCasters(FShadowAtlas.Casters,
-          FShadowAtlas.RtxRequested and not FShadowAtlas.RtxRasterComparison);
-        if Assigned(FRemoteRiders) then FRemoteRiders.AppendShadowCasters(FShadowAtlas.Casters);
-        if Assigned(FShadowTestBikes) then
-          for I := 0 to FShadowTestBikes.Count - 1 do
-            FShadowAtlas.Casters.Add(TBikeInstance(FShadowTestBikes[I]).Group);
-      end;
-      if FVehicleTraffic<>nil then FVehicleTraffic.AppendShadowCasters(FShadowAtlas.Casters);
-      { The avatar's receiver follows the bike, even when a cinematic camera
-        flies high or looks elsewhere. World zones use the viewport frustum. }
-      Focus := FBikeInstance.Group.WorldTransform.MultPoint(TVector3.Zero);
-      if HasActiveState and FActiveAvatarAgent.State.FrontGroundPointValid then begin
-        Focus := FActiveAvatarAgent.State.FrontGroundPoint;
-        if FActiveAvatarAgent.State.RearGroundPointValid then
-          Focus := (Focus+FActiveAvatarAgent.State.RearGroundPoint)*0.5;
-      end;
-      FShadowAtlas.AvatarReceiver := FPerfRiders and FBikeInstance.Group.Visible;
-      if Assigned(FActiveAvatarAgent) and Assigned(FActiveAvatarAgent.State) then
-        FShadowAtlas.SetGroundProbe(FActiveAvatarAgent.State.FrontGroundPoint,
-          FShadowAtlas.WorldShadows and FPerfRiders and FBikeInstance.Group.Visible and
-          FActiveAvatarAgent.State.FrontGroundPointValid, False)
-      else FShadowAtlas.SetGroundProbe(Focus, False);
-      FlushCharacterParameters;
-      FreezeDiagSetLocation('TViewPlay.Render: shadow atlas');
-      FShadowAtlas.Render(MainViewport, Focus, Sun, FBikeInstance.ShadowStrength);
-      FreezeDiagSetLocation('TViewPlay.Render: shadow atlas returned');
-      TOsmImpostorViewport(MainViewport).Rtx:=FShadowAtlas.RtxBackend;
-    end else HideGroundRiderShadow;
-  end;
-  if HasActiveState then FActiveAvatarAgent.TracePosition(mtRenderReady);
+  if FVehicleTraffic<>nil then FVehicleTraffic.RefreshRenderQuality;
+  UpdateRideLighting(Scene);
+  PrepareRideFrame(FVisual,Scene,FLocalRiders,FShadowAtlas);
+  if HasActiveState and not FFocusMode then FActiveAvatarAgent.TracePosition(mtRenderReady);
   MotionTrace.EndFrame;
-  FreezeDiagSetLocation('TViewPlay.Render: character parameters');
-  FlushCharacterParameters;
   inherited;
   FreezeDiagSetLocation('TViewPlay.Render: returned / viewport children');
 end;
 
-procedure TViewPlay.RecordPreparation(Stage:TRidePreparationStage;const Started:TTimerResult);
+function TViewPlay.CanPrepareRide:Boolean;
 begin
-  FPreparationMs[Stage]:=FPreparationMs[Stage]+TimerSeconds(Timer,Started)*1000;
+  Result:=not FOsmPrepHold and (Container.FrontView=Self) and (Container.PendingFrontView=Self);
 end;
 
 procedure TViewPlay.RenderOverChildren;
-var ActorsReady:Boolean;CacheDir:string;Started:TTimerResult;
+var CacheRoot:string;
 begin
   FreezeDiagSetLocation('TViewPlay.RenderOverChildren: begin');
   inherited;
-  { Prepare the entire local bicycle before releasing the loading hold.
-    It may contain cold arrays outside the initial rear camera frustum. }
-  if not LocalRiderResourcesReady then begin
-    FreezeDiagSetLocation('TViewPlay.RenderOverChildren: local rider resources');
-    Started:=Timer;PrepareLocalRiderResources;RecordPreparation(rpPlayerWarm,Started);
-  end;
-  { Executable preparation is a loading stage, independent of camera mode.
-    Camera look-ahead during a ride may upload data, never create programs. }
-  ActorsReady:=LocalRiderResourcesReady;
-  if not FShaderLibraryReady and not FOsmPrepHold and
-    (Container.FrontView=Self)and(Container.PendingFrontView=Self)then begin
-    if not FWorldProgramsPrepared then begin
-      Started:=Timer;
-      PreparePrimitive2D;
-      TCastleRenderUnlitMesh.PreparePrograms;
-      PrepareVectorMapPrograms;
-      { The public capability query prepares the optional SSAO program
-        without enabling the effect or changing the selected quality. }
-      MainViewport.ScreenSpaceAmbientOcclusionAvailable;
-      if FShadowAtlas<>nil then FShadowAtlas.PreparePrograms;
-      TOsmImpostorViewport(MainViewport).PreparePrograms;
-      if(FOsmStreaming<>nil)and(FOsmStreaming.Session<>nil)then
-        FOsmStreaming.Session.Map.PrepareGpuPrograms;
-      if FDreamVisual<>nil then FDreamVisual.InvalidatePrograms;
-      { Shadow bindings become final only after the starting world is ready.
-        Revisit all actor schemas with these actual bindings before sealing. }
-      FLocalWarmIndex:=0;
-      if FLocalResourceWarmup<>nil then FLocalResourceWarmup.Finish;
-      if FLocalBots<>nil then FLocalBots.InvalidateResources;
-      if FAmbientPeople<>nil then FAmbientPeople.InvalidateResources;
-      if FVehicleTraffic<>nil then FVehicleTraffic.InvalidateResources;
-      if FCharacterShaderCatalog=nil then FCharacterShaderCatalog:=TCharacterShaderCatalog.Create(DefaultCacheRoot);
-      FCharacterShaderCatalog.BeginLocalObservation;
-      RecordPreparation(rpWorldPrograms,Started);
-      FWorldProgramsPrepared:=True;ActorsReady:=False;
-    end;
-    ActorsReady:=LocalRiderResourcesReady;
-    if ActorsReady and LocalBotsParticipate then begin
-      FreezeDiagSetLocation('TViewPlay.RenderOverChildren: bot resources');
-      Started:=Timer;ActorsReady:=(FLocalBots=nil)or FLocalBots.WarmResources;
-      RecordPreparation(rpBotsWarm,Started);
-    end;
-    if ActorsReady then begin
-      FreezeDiagSetLocation('TViewPlay.RenderOverChildren: pedestrian resources');
-      Started:=Timer;ActorsReady:=(FAmbientPeople=nil)or FAmbientPeople.WarmResources;
-      RecordPreparation(rpPeopleWarm,Started);
-    end;
-    { The existing character preparation remains the sole owner of its
-      queue. Cars use the same bounded shader warmup without moving traffic. }
-    if(FVehicleTraffic<>nil)and not FVehicleTraffic.ResourcesReady then begin
-      FreezeDiagSetLocation('TViewPlay.RenderOverChildren: vehicle resources');
-      if ActorsReady then begin
-        Started:=Timer;FVehicleTraffic.PrepareNext;RecordPreparation(rpVehicles,Started);
-      end;
-      ActorsReady:=False;
-    end;
-    if ActorsReady and(FDreamVisual<>nil)then
-      ActorsReady:=FDreamVisual.WarmPrograms(MainViewport);
-    if ActorsReady then begin
-      if FCharacterShaderCatalog=nil then
-        FCharacterShaderCatalog:=TCharacterShaderCatalog.Create(DefaultCacheRoot);
-      if UseSharedRiderShadows then
-        ActorsReady:=FCharacterShaderCatalog.Step(MainViewport,bsmNone)
-      else ActorsReady:=FCharacterShaderCatalog.Step(MainViewport,bsmCGE);
-    end;
-    if ActorsReady then begin
-      Started:=Timer;
-      if FShaderCatalog=nil then begin
-        if(FOsmStreaming<>nil)and(FOsmStreaming.Session<>nil)then
-          CacheDir:=FOsmStreaming.Session.CacheRoot
-        else CacheDir:=DefaultCacheRoot;
-        FShaderCatalog:=TWorldShaderCatalog.Create(IncludeTrailingPathDelimiter(CacheDir)+'atlas');
-      end;
-      if FShaderCatalog.Step(MainViewport)and
-        (Container.FrontView=Self)and(Container.PendingFrontView=Self)then begin
-        SealShaderPreparation;
-        FShaderLibraryEpoch:=ShaderPreparationStatistics.Epoch;
-        FShaderLibraryReady:=True;
-        Logger.Info('[Shaders] Scene library ready; runtime compilation disabled');
-      end;
-      RecordPreparation(rpWorldCatalog,Started);
-    end;
+  if not FPrograms.Ready or not LocalRiderResourcesReady then begin
+    if (FOsmStreaming<>nil) and (FOsmStreaming.Session<>nil) then
+      CacheRoot:=FOsmStreaming.Session.CacheRoot
+    else CacheRoot:=DefaultCacheRoot;
+    FPrograms.Step(RenderSources,FActiveAvatarAgent,FLocalRiders,FShadowAtlas,
+      CacheRoot,LocalBotsParticipate,@CanPrepareRide);
   end;
   if(FCameraWarmup<>nil)and(FCameraMode=pcmCinematic)and not WalkingCameraActive and
     not FFocusMode and not RidePreparationHeld then begin
@@ -3173,22 +3035,9 @@ begin
 end;
 
 function TViewPlay.CameraWarmupDiagnostics:TJSONObject;
-const StageNames:array[TRidePreparationStage] of string=('player_model','player_warm',
-  'bots_prepare','bots_warm','walkers_prepare','spectators_prepare','people_warm',
-  'vehicles_prepare','world_programs','world_catalog');
-var S:TShaderPreparationStatistics;J,Times:TJSONObject;Stage:TRidePreparationStage;
 begin
   if FCameraWarmup<>nil then Result:=FCameraWarmup.Diagnostics else Result:=TJSONObject.Create;
-  S:=ShaderPreparationStatistics;
-  J:=TJSONObject.Create(['ready',FShaderLibraryReady,'sealed',S.Sealed,
-    'epoch',Int64(S.Epoch),'compiles',Int64(S.CompileCalls),'links',Int64(S.LinkCalls),
-    'binary_loads',Int64(S.BinaryCalls),'pipeline_creations',Int64(S.PipelineCalls),
-    'pipeline_attempts',Int64(S.PipelineAttempts),'runtime_violations',Int64(S.ActiveViolations),
-    'last_operation',S.LastOperation,'phase',S.Reason]);
-  Times:=TJSONObject.Create;J.Add('preparation_main_ms',Times);
-  for Stage:=Low(Stage) to High(Stage) do Times.Add(StageNames[Stage],FPreparationMs[Stage]);
-  if FCharacterShaderCatalog<>nil then J.Add('character_catalog',FCharacterShaderCatalog.Diagnostics);
-  Result.Add('shader_library',J);
+  Result.Add('shader_library',FPrograms.Diagnostics);
 end;
 
 function TViewPlay.PreviewPress(const Event:TInputPressRelease):Boolean;
@@ -3219,10 +3068,9 @@ end;
 
 procedure TViewPlay.ReleaseWorldShadows;
 begin
-  { The atlas holds borrowed caster transforms from the current route. }
-  TOsmImpostorViewport(MainViewport).Rtx:=nil;
-  TOsmImpostorViewport(MainViewport).WorldRoot:=nil;
-  FreeAndNil(FShadowAtlas);
+  FVisualValid:=False;
+  FPrograms.WorldReleased;
+  ReleaseRideRenderer(TOsmImpostorViewport(MainViewport),FShadowAtlas);
 end;
 
 procedure TViewPlay.UpdateGroundRiderShadow;
@@ -3364,12 +3212,10 @@ var
   I: Integer;
   ModelStarted:TTimerResult;
 begin
-  FillChar(FPreparationMs,SizeOf(FPreparationMs),0);
   for I:=0 to LocalRiderCount-1 do if AccountChangePending(I)then
     raise EInvalidOperation.Create(UiText('Account change in progress. Please wait.'));
   inherited;
-  BeginShaderPreparation('load ride');
-  FShaderLibraryReady:=False;FWorldProgramsPrepared:=False;FShaderLibraryEpoch:=0;
+  FPrograms.Start;
   LocalizeDesignedUi(Self);
   RiderWindSampler:=@WindVelocityAt;
   SceneLifecycleLog(Format('=== TViewPlay.Start BEGIN (old bike inst=$%p) ===',
@@ -3383,6 +3229,7 @@ begin
     + 'SNAP_SWAP=OFF fit-stream');
 
   FOsmStreaming := nil;
+  FVisualValid:=False;
   FDayPhase:=Settings.GetRideDayPhase;FClockStart:=0;SetDaylightHour(RideHours[FDayPhase]);
   FDefaultSky:=MainViewport.Background;FCoastalSky:=nil;FCoastalSkyActive:=False;
   if FDefaultSky<>nil then FDefaultSky.SetEffects([CreateSunSkyEffect]);
@@ -3682,7 +3529,7 @@ begin
       { Байкфит: SelectedBikeJson + SelectedRiderGlb из AppSettings }
       ModelStarted:=Timer;
       FBikeInstance := LoadActiveBikeInstance(FreeAtStop,15,40,80,0,True,FTravelMode=travelWalk);
-      RecordPreparation(rpPlayerModel,ModelStarted);
+      FPrograms.RecordTime(rpPlayerModel,ModelStarted);
     except
       on E: Exception do
       begin
@@ -3714,7 +3561,7 @@ begin
         bbox включает теневой catcher/rig, и пробы улетали на метры вперёд/
         назад от колёс (эффект «подвески» и провалы под текстуру дороги). }
       if Assigned(FOfflineAvatar) and Assigned(FOfflineAvatar.Physics) then
-        FOfflineAvatar.Physics.SetWheelProbeHalfSpan(FBikeInstance.AxleHalfSpanM);
+        FOfflineAvatar.Physics.SetWheelProbeHalfSpan(FBikeInstance.AxleHalfSpanM,FBikeInstance.WheelRadiusM);
       ApplyWheelProbeFromBike;
 
       { Общее солнце сессии -> контактная тень аватара. Стриминговая карта
@@ -4006,7 +3853,7 @@ begin
   FCameraWarmup:=TCameraWarmup.Create;
   FCameraWarmup.ScenePrepared:=@CameraScenePrepared;
   FCameraWarmup.ResourcesInvalidated:=@CameraResourcesInvalidated;
-  FLocalResourceWarmup:=TRiderShaderWarmup.Create;FLocalWarmIndex:=0;
+  FPrograms.AttachLocal;
   ApplicationProperties.OnGLContextCloseObject.Add(@LocalWarmContextClose);
   FCinematicCam.WarmupReady:=@FCameraWarmup.Ready;
   FLocalCamera:=TLocalRiderCamera.Create;FCameraLocalIndex:=0;
@@ -4121,10 +3968,7 @@ procedure TViewPlay.Stop;
 var
   I: Integer;
 begin
-  BeginShaderPreparation('leave ride');
-  FShaderLibraryReady:=False;
-  FreeAndNil(FShaderCatalog);
-  FreeAndNil(FCharacterShaderCatalog);
+  FPrograms.Stop;
   StopGameVideo;
   RideRooms.EndAutomatic;
   FreeAndNil(FRouteReturn);FreeAndNil(FRoadGuidance);
@@ -4211,7 +4055,7 @@ begin
   FreeAndNil(FCinematicCam);
   FreeAndNil(FCameraWarmup);
   ApplicationProperties.OnGLContextCloseObject.Remove(@LocalWarmContextClose);
-  FreeAndNil(FLocalResourceWarmup);
+  FPrograms.DetachLocal;
   FreeAndNil(FLocalCamera);
   FreeAndNil(FFreeCam);
   FreeAndNil(FWalkingCam);
@@ -4389,6 +4233,7 @@ begin
     FOfflineAvatar,FLocalBots,Cardinal(GetTickCount64));
   FAmbientPeople.FlagGeoQuery:=@PeopleFlagGeo;
   FAmbientPeople.OnReady:=@AmbientCharacterPrepared;FAmbientPeople.RoadQuery:=@NearbyPeopleRoads;
+  FAmbientPeople.SetRestSurface(@SpectatorRestSurface);
   FLocalBotLoading:=TCastleLabel.Create(FreeAtStop);
   FLocalBotLoading.FontSize:=20;FLocalBotLoading.Anchor(hpMiddle);FLocalBotLoading.Anchor(vpMiddle);
   FLocalBotLoading.Color:=Vector4(1,1,1,1);InsertFront(FLocalBotLoading);
@@ -4403,6 +4248,7 @@ begin
   FVehicleTraffic:=TVehicleTraffic.Create(FreeAtStop,MainViewport,FLaneManager);
   FVehicleTraffic.RoadQuery:=@NearbyPeopleRoads;FVehicleTraffic.ParkedQuery:=@NearbyParkedVehicles;
   FVehicleTraffic.GroundQuery:=@VehicleGround;
+  if (FOsmStreaming<>nil)and FOsmStreaming.Active then FVehicleTraffic.WheelSurface:=FOsmStreaming.WheelSurface;
 end;
 
 procedure TViewPlay.LocalBotPrepared(Bike:TBikeInstance;Agent:TPhysicalAgent);
@@ -4426,7 +4272,7 @@ function TViewPlay.RidePreparationHeld:Boolean;
 begin
   Result:=FOsmPrepHold or (LocalBotsParticipate and(FLocalBots<>nil)and not FLocalBots.Ready)
     or ((FAmbientPeople<>nil)and not FAmbientPeople.Ready)or not LocalRiderResourcesReady
-    or not FShaderLibraryReady;
+    or not FPrograms.Ready;
 end;
 
 function TViewPlay.LocalBotsParticipate:Boolean;
@@ -4436,63 +4282,38 @@ end;
 
 procedure TViewPlay.LocalWarmContextClose(Sender:TObject);
 begin
-  FLocalWarmIndex:=0;
-  FShaderLibraryReady:=False;FWorldProgramsPrepared:=False;
+  FPrograms.ContextClosed;
+  FVisualValid:=False;
+end;
+
+procedure TViewPlay.SetBikeGpuAnimation(const Enabled:Boolean);
+begin
+  if (FBikeInstance=nil) or (FBikeInstance.GpuAnim=Enabled) then Exit;
+  FPrograms.InvalidateLocal('change rider skinning');
+  FBikeInstance.GpuAnim:=Enabled;
 end;
 
 procedure TViewPlay.InvalidateShaderLibrary(const Reason:string);
 begin
-  BeginShaderPreparation(Reason);
-  FShaderLibraryReady:=False;FWorldProgramsPrepared:=False;
-  FreeAndNil(FShaderCatalog);
-  if FCharacterShaderCatalog<>nil then FCharacterShaderCatalog.Invalidate;
-  FLocalWarmIndex:=0;
-  if FLocalResourceWarmup<>nil then FLocalResourceWarmup.Finish;
-  if FLocalBots<>nil then FLocalBots.InvalidateResources;
-  if FAmbientPeople<>nil then FAmbientPeople.InvalidateResources;
-  if FVehicleTraffic<>nil then FVehicleTraffic.InvalidateResources;
+  FPrograms.Invalidate(Reason);
 end;
 
 procedure TViewPlay.Pause;
 begin
-  BeginShaderPreparation('menu');
-  FShaderLibraryReady:=False;
+  FPrograms.Pause;
   inherited;
 end;
 
 procedure TViewPlay.Resume;
 begin
   inherited;
-  if ShaderPreparationStatistics.Epoch<>FShaderLibraryEpoch then begin
-    { The avatar/wardrobe preview may have changed the active packet while
-      the menu was open. Revisit actors with the ride's lights and depth
-      pass even when no graphics option changed. Existing programs persist. }
-    FShaderLibraryReady:=False;
-    FWorldProgramsPrepared:=False;FLocalWarmIndex:=0;
-    if FLocalResourceWarmup<>nil then FLocalResourceWarmup.Finish;
-  end;
+  FVisualValid:=False;
+  FPrograms.Resume;
 end;
 
 function TViewPlay.LocalRiderResourcesReady:Boolean;
 begin
-  Result:=(FLocalResourceWarmup=nil)or(FLocalWarmIndex>=Max(1,Length(FLocalRiders)));
-end;
-
-procedure TViewPlay.PrepareLocalRiderResources;
-var LocalBike:TBikeInstance;LocalAgent:TPhysicalAgent;
-begin
-  if LocalRiderResourcesReady then Exit;
-  if FLocalWarmIndex=0 then begin LocalBike:=FBikeInstance;LocalAgent:=FActiveAvatarAgent end
-  else begin LocalBike:=FLocalRiders[FLocalWarmIndex].Bike;LocalAgent:=FLocalRiders[FLocalWarmIndex].Agent end;
-  if(LocalBike<>nil)and(LocalAgent<>nil)and(LocalAgent.Actor<>nil)then
-  begin
-    if not FLocalResourceWarmup.PrepareCompute(LocalBike.ReadRider) then Exit;
-    if FWorldProgramsPrepared and (FLocalWarmIndex=0) and (FCharacterShaderCatalog<>nil) then begin
-      if not FCharacterShaderCatalog.WarmLocal(FLocalResourceWarmup,MainViewport,LocalAgent.Actor.Transform,LocalBike)then Exit;
-    end else if not FLocalResourceWarmup.Step(MainViewport,LocalAgent.Actor.Transform,LocalBike.Group,LocalBike.RiderScene)then Exit;
-  end;
-  Inc(FLocalWarmIndex);
-  if LocalRiderResourcesReady then FLocalResourceWarmup.Finish;
+  Result:=FPrograms.LocalReady(Length(FLocalRiders));
 end;
 
 procedure TViewPlay.SpawnBotOffline(APower: Single);
@@ -4538,11 +4359,16 @@ begin
       seGround:SetRenderComplexity(rdWorld,Settings.GetGraphicsOption(Ord(goWorldComplexity)));
       seTrees:if ProceduralVegetationActive and (Quality>0) then TreeRenderComplexity:=Quality-1;
     end;
-    if Assigned(FOsmStreaming)and(FOsmStreaming.Session<>nil)then
-      FOsmStreaming.Session.Map.RefreshRenderVisibility
-    else if FDreamVisual<>nil then FDreamVisual.RefreshRenderVisibility
-    else if SceneLevel<>nil then ApplyWorldVisibility(SceneLevel.RootNode);
-    if FVehicleTraffic<>nil then FVehicleTraffic.RefreshRenderQuality;
+    { Grass and procedural trees use separate renderers. They have no
+      shape nodes in the ground, architecture or vehicle layer lists. }
+    if not (Layers[Element] in [wrlTrees,wrlGrass]) then begin
+      if Assigned(FOsmStreaming)and(FOsmStreaming.Session<>nil)then
+        FOsmStreaming.Session.Map.RefreshRenderVisibility
+      else if FDreamVisual<>nil then FDreamVisual.RefreshRenderVisibility
+      else if SceneLevel<>nil then ApplyMountedVisibility(SceneLevel);
+    end;
+    if (Layers[Element]=wrlVehicles)and(FVehicleTraffic<>nil)then
+      FVehicleTraffic.RefreshRenderQuality;
   end;
   { All shader families are prepared at start. A quality change only updates
     uniforms, existing geometry budgets and numeric visibility distances. }
@@ -4946,7 +4772,7 @@ procedure TViewPlay.ApplyWheelProbeFromBike;
 begin
   if Assigned(FBikeInstance) and Assigned(FActiveAvatarAgent)
      and Assigned(FActiveAvatarAgent.Physics) then
-    FActiveAvatarAgent.Physics.SetWheelProbeHalfSpan(FBikeInstance.AxleHalfSpanM);
+    FActiveAvatarAgent.Physics.SetWheelProbeHalfSpan(FBikeInstance.AxleHalfSpanM,FBikeInstance.WheelRadiusM);
 end;
 
 procedure TViewPlay.RideMapLayout(Sender:TObject);
@@ -5225,6 +5051,8 @@ var
   begin
     if (Agent = nil) or (Agent.State = nil) then Exit;
     Agent.State.GroundQuery := nil;
+    Agent.State.TraversableGroundQuery:=nil;
+    Agent.State.WheelSurface:=Default(TWheelSurface);
     Agent.State.PositionConstraint := nil;
     Agent.State.SlopeQuery := nil;
   end;
@@ -5498,6 +5326,8 @@ end;
 procedure TViewPlay.SetAtlasWorldShadows(AOn: Boolean);
 begin
   if FAtlasWorldShadows = AOn then Exit;
+  if AOn and FPerfShadows and UseSharedRiderShadows and FPrograms.Ready and
+     not FPrograms.SharedShadowsPrepared then InvalidateShaderLibrary('first world shadow pass');
   FAtlasWorldShadows := AOn;
   { The next complete atlas render publishes the new caster set.
     Disabling world casters leaves rider shadows only; CPU masks stay off. }
@@ -5514,11 +5344,8 @@ end;
 
 procedure TViewPlay.ApplyShadowSettings;
 begin
-  if FShadowAtlas <> nil then
-    FShadowAtlas.Configure(Settings.GetGraphicsOption(Ord(goShadowSize)),
-      Settings.GetGraphicsOption(Ord(goShadowFilter)),
-      Settings.GetGraphicsOption(Ord(goShadowDistance)));
-  SetPerfShadows((Settings.GetGraphicsOption(Ord(goShadowSize)) <> 0) and not CliFlag('noshadow'));
+  FVisualValid:=False;
+  SetPerfShadows((Settings.GraphicsShadowSize<>0) and not CliFlag('noshadow'));
 end;
 
 procedure TViewPlay.SetPerfShadows(AOn: Boolean);
@@ -5526,7 +5353,11 @@ var
   I: Integer;
   BotBike: TBikeInstance;
 begin
-  if(FPerfShadows<>AOn)and FShaderLibraryReady then
+  { Shared shadows do not change the actors' materials or their shadow
+    mode. Reuse the prepared pass on a live toggle. A first activation
+    still needs the atlas programs, as do legacy per-bike shadow maps. }
+  if (FPerfShadows<>AOn) and FPrograms.Ready and
+     (not UseSharedRiderShadows or (AOn and not FPrograms.SharedShadowsPrepared)) then
     InvalidateShaderLibrary('shadow settings');
   FPerfShadows := AOn;
   if Assigned(FBikeInstance) and (FBikeInstance.ShowShadow <> AOn) then
@@ -5571,7 +5402,7 @@ begin
     else if FDreamVisual <> nil then
       FDreamVisual.RefreshRenderVisibility
     else if SceneLevel <> nil then
-      ApplyWorldVisibility(SceneLevel.RootNode);
+      ApplyMountedVisibility(SceneLevel);
   end;
   { Cached world images must not keep geometry that was just hidden. }
   TOsmImpostorViewport(MainViewport).Invalidate;
@@ -5627,6 +5458,16 @@ end;
 
 function TViewPlay.CameraScenePrepared(Scene:TCastleScene):Boolean;
 begin
+  { Streaming tiles use the production material catalogue sealed by
+    TRidePreparation. The map pins both camera corridors and checks their
+    publication in PrepareFutureCamera. Warming every mesh in every tile
+    again here can outlive every requested shot. Keep non-map scenes,
+    including child scenes and the staged ground preview, independent. }
+  if (Scene is TProfiledScene) and FPrograms.Ready and
+     (FOsmStreaming<>nil) and FOsmStreaming.Active and
+     (FOsmStreaming.Session<>nil) and (FOsmStreaming.Session.Map<>nil) and
+     (Scene.Owner=FOsmStreaming.Session.Map) then
+    Exit(TProfiledScene(Scene).MountReadyForRender);
   Result:=(FVehicleTraffic<>nil)and FVehicleTraffic.IsPreparedScene(Scene);
 end;
 
@@ -5661,7 +5502,7 @@ const
 var
   PreparationStage:TRidePreparationStage;PreparationStarted:TTimerResult;
   T0, T1, T2, T3, T4, T5, T5a: TTimerResult;
-  T4a, T4b, T4c, T4d, T4e: TTimerResult;   { TEMP-DIAG: этапы секции Pose }
+  T4a, T4b, T4c, T4d, T4e: TTimerResult;
   DtWorld, DtBLE, DtRelay, DtPose, DtLabels, DtTotal: Double;
   DtPoseCam, DtPoseCull, DtPoseAnimAv, DtPoseAnimBots, DtPoseMgr, DtPoseAnimRem: Double;
   SceneCount, TotalShapes, ViewportItems, BarrierCount, LevelShapes: Integer;
@@ -5732,21 +5573,25 @@ begin
     MotionTrace.BeginFrame(SecondsPassed);
     FActiveAvatarAgent.TracePosition(mtBegin);
   end;
-  if not LocalRiderResourcesReady then begin { advanced in RenderOverChildren with the GL context } end
-  else if LocalBotsParticipate and(FLocalBots<>nil)and not FLocalBots.Ready then begin
-    PreparationStarted:=Timer;
-    FLocalBots.PrepareNext;
-    RecordPreparation(rpBots,PreparationStarted);
-  end else if (FAmbientPeople<>nil)and not FAmbientPeople.Ready then begin
-    if FAmbientPeople.PreparedCount<AmbientModelCount then PreparationStage:=rpWalkers
-    else PreparationStage:=rpSpectators;
-    PreparationStarted:=Timer;
-    FAmbientPeople.PrepareNext;
-    RecordPreparation(PreparationStage,PreparationStarted);
+  { While the driver links local programs, advance one normal actor
+    preparation step using the already initialized world and lights.
+    Sealing still waits for the local rider and every other actor. }
+  if LocalRiderResourcesReady or FPrograms.CanPrepareOtherActors then begin
+    if LocalBotsParticipate and(FLocalBots<>nil)and not FLocalBots.Ready then begin
+      PreparationStarted:=Timer;
+      FLocalBots.PrepareNext;
+      FPrograms.RecordTime(rpBots,PreparationStarted);
+    end else if (FAmbientPeople<>nil)and not FAmbientPeople.Ready then begin
+      if FAmbientPeople.PreparedCount<AmbientModelCount then PreparationStage:=rpWalkers
+      else PreparationStage:=rpSpectators;
+      PreparationStarted:=Timer;
+      FAmbientPeople.PrepareNext;
+      FPrograms.RecordTime(PreparationStage,PreparationStarted);
+    end;
   end;
   if FLocalBotLoading<>nil then begin
     FLocalBotLoading.Exists:=RidePreparationHeld and not FOsmPrepHold;
-    if not FShaderLibraryReady and LocalRiderResourcesReady and
+    if not FPrograms.Ready and LocalRiderResourcesReady and
       ((not LocalBotsParticipate)or(FLocalBots=nil)or FLocalBots.Ready)and
       ((FAmbientPeople=nil)or FAmbientPeople.Ready)then
       FLocalBotLoading.Caption:=UiText('Preparing graphics')
@@ -6193,7 +6038,8 @@ begin
       end;
       FCinematicCam.PuddleReflections:=(FShadowAtlas<>nil) and FShadowAtlas.RtxReflections
         and RtxReflectionsAvailable;
-      if CameraDt>0 then FCinematicCam.Update(CameraDt);
+      if CameraDt>0 then FCinematicCam.Update(CameraDt)
+      else FCinematicCam.PresentManualShot;
     end
     else if ThirdPersonNavigation.Avatar = nil then
     begin
@@ -6222,7 +6068,7 @@ begin
   CaptureSimCamera;
   if HasActiveState then FActiveAvatarAgent.TracePosition(mtCamera);
 
-  T4a := Timer;   { TEMP-DIAG: конец этапа камеры }
+  T4a := Timer;
 
   { 3b. Distance culling — every 15 frames }
   if (FProfileFrameNum mod 15 = 0) then
@@ -6231,6 +6077,9 @@ begin
     FRemoteRiders.UpdateDistanceCulling;
   end;
 
+  CaptureVisualState;
+  RideVisualUpdate:=FutureFramesEnabled;
+  try
   UpdateRiderVisibility(PhysDt);
   if FAmbientPeople<>nil then FAmbientPeople.BeginAnimation(PhysDt,FPerfAnim and FPerfRiders and not FFocusMode);
 
@@ -6243,7 +6092,7 @@ begin
     end;
   end;
 
-  T4b := Timer;   { TEMP-DIAG: конец culling/riderlist }
+  T4b := Timer;
 
   { 3d. Per-frame rider bone animation (legs/arms/torso via CPU FK/IK).
     Runs alongside the pedal/crank animation (X3D-route driven by the
@@ -6293,8 +6142,6 @@ begin
   end;
   for I:=1 to High(FLocalRiders)do begin
     with FLocalRiders[I]do begin
-      Bike.Group.Exists:=FPerfRiders and not FFocusMode and(FTravelMode<>travelFlight)and
-        ((Agent.State.WorldPosition-MainViewport.Camera.WorldTranslation).LengthSqr<250000);
       if Bike.Group.Exists and FPerfAnim and(LocalRiderSeconds(I,PhysDt,SecondsPassed)>0)then begin
         if FTravelMode=travelWalk then Bike.AnimateOnFoot(LocalRiderSeconds(I,PhysDt,SecondsPassed),Agent.State.CurrentSpeed,Pi/2,
           Tan(DegToRad(EnsureRange(Agent.State.CurrentGroundPitch,-45,45))))
@@ -6318,7 +6165,7 @@ begin
   if not FFocusMode and (PhysDt>0) and not FPerfAnim and Assigned(FBikeInstance) then
     FBikeInstance.AnimateFrame(Single(0));
 
-  T4c := Timer;   { TEMP-DIAG: конец AnimateFrame аватара }
+  T4c := Timer;
 
   { Боты на общем пайплайне: без AnimateFrame их Tripo-райдер не позируется. }
   if (not FFreeExplore or FRouteExcursion) and not FFocusMode and (PhysDt>0) then
@@ -6335,7 +6182,7 @@ begin
   { Shadow LOD ботов: тень (bsmCGE — свой теневой проход) только ближе 50 м. }
   if not FFocusMode then UpdateBotShadowLOD;
 
-  T4d := Timer;   { TEMP-DIAG: конец AnimateBotBikes }
+  T4d := Timer;
 
 
 
@@ -6345,7 +6192,7 @@ begin
     UpdateRiderGroundShade(PhysDt);
   end;
 
-  T4e := Timer;   { TEMP-DIAG: конец FPoseManager.Update (+ bots) }
+  T4e := Timer;
 
   if not FFocusMode and (CameraDt>0) then
     FRemoteRiders.AnimateAllRiders(CameraDt);
@@ -6368,6 +6215,7 @@ begin
     FLocalRiders[I].Checkpoint(not RidePreparationHeld,False,False);
   CaptureSimCheckpoint;
   FinishMotionTrace;
+  finally RideVisualUpdate:=False end;
   { 4. Labels }
   T5a := Timer;
   { Labels are updated by each participant with its accounting. }
@@ -6382,7 +6230,7 @@ begin
   DtTotal := TimerSeconds(T5, T0) * 1000;
   FFrameLastCoreUpdateMs := DtTotal;
 
-  { TEMP-DIAG: этапы секции Pose }
+
   DtPoseCam      := TimerSeconds(T4a, T4) * 1000;
   DtPoseCull     := TimerSeconds(T4b, T4a) * 1000;
   DtPoseAnimAv   := TimerSeconds(T4c, T4b) * 1000;
@@ -6490,11 +6338,11 @@ begin
   end;
 end;
 
-procedure TViewPlay.ApplyCameraMode;
+procedure TViewPlay.ApplyCameraMode(KeepTouch:Boolean);
 var P,D,U:TVector3;
 begin
   FCameraDragging:=False;
-  if FTouchControls<>nil then FTouchControls.Reset;
+  if (FTouchControls<>nil)and not KeepTouch then FTouchControls.Reset;
   if FFreeCam<>nil then FFreeCam.ResetMovement;
   ThirdPersonNavigation.MouseLook:=False;
   if FTravelMode=travelFlight then FCameraMode:=pcmFree;
@@ -6550,29 +6398,28 @@ begin
     Exit;
   end;
   case FCameraMode of
-    pcmCinematic:   FCameraMode := pcmThirdPerson;
-    pcmThirdPerson: FCameraMode := pcmFree;
-    pcmFree:        FCameraMode := pcmCinematic;
+    pcmCinematic:   SetCameraMode(pcmThirdPerson);
+    pcmThirdPerson: SetCameraMode(pcmFree);
+    pcmFree:        SetCameraMode(pcmCinematic);
   end;
-  ApplyCameraMode;
 end;
 
 procedure TViewPlay.SetCameraMode(const AMode: TPlayCameraMode);
 begin
-  { Any ring-mode switch drops MCP chase override. }
-  FChaseCamActive := False;
-  if FCameraMode = AMode then
-  begin
-    ApplyCameraMode;
-    Exit;
-  end;
-  FCameraMode := AMode;
+  { An explicit camera choice takes over at the displayed frame, even
+    when reselecting free view. FinishSimCameraReplay would jump to the
+    recording end and restore a future shot and random seed. Keep the
+    track intact so the next seek can still replay the original view. }
+  FSimCameraReplaying:=False;
+  FChaseCamActive:=False;
+  FCameraMode:=AMode;
   ApplyCameraMode;
 end;
 
 procedure TViewPlay.SetChaseCamera(AActive: Boolean;
   ADistance: Single; AHeight: Single; ASide: Single; AAimHeight: Single);
 begin
+  FSimCameraReplaying:=False;
   { 0 = top-down over avatar centre (see ApplyChaseCameraFrame). }
   if ADistance < 0 then ADistance := 0;
   if ADistance > 200 then ADistance := 200;
@@ -6836,6 +6683,17 @@ begin
     if ExecuteRideCommand(Command)then Exit(True);
   end;
 
+  if FSimCameraReplaying and (Container.ForceCaptureInput=nil) then
+  begin
+    if (FCameraMode=pcmFree) and
+      (Event.IsMouseButton(buttonLeft) or (Event.MouseWheel<>mwNone) or
+       ((Event.EventType=itKey)and(Event.Key in [keyW,keyA,keyS,keyD,keyQ,keyE,
+         keyArrowLeft,keyArrowRight,keyArrowUp,keyArrowDown]))) then
+      SetCameraMode(pcmFree)
+    else if Event.IsMouseButton(buttonRight) and
+      (FCameraMode in [pcmFree,pcmThirdPerson]) then SetCameraMode(FCameraMode);
+  end;
+
   if Event.IsMouseButton(buttonLeft) then
   begin
     if FCameraMode = pcmFree then
@@ -6902,6 +6760,8 @@ begin
     цикл режимов FPS (vsync → uncapped → cap 30), как V в Osm3dStudio. }
   if Event.IsKey(keyV) then
   begin
+    if FSimCameraReplaying and (FCameraMode=pcmCinematic) then
+      SetCameraMode(pcmCinematic);
     if Assigned(FCinematicCam) and FCinematicCam.Enabled then
       FCinematicCam.NextMode
     else

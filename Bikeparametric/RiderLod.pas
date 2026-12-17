@@ -180,7 +180,11 @@ begin
   if D.InternalOriginalCoords<>nil then D.InternalOriginalCoords.Assign(C.FdPoint.Items);
   if D.InternalOriginalNormals<>nil then D.InternalOriginalNormals.Assign(N.FdVector.Items);
   if(T<>nil)and(D.InternalOriginalTangents<>nil)then D.InternalOriginalTangents.Assign(T.FdVector.Items);
-  if not CreateNodes then begin C.FdPoint.Changed;N.FdVector.Changed end;
+  if not CreateNodes then begin
+    C.FdPoint.Changed;N.FdVector.Changed;
+    { A refit changes the reduced custom streams as well as coordinates. }
+    if K>0 then D.FdAttrib.Changed;
+  end;
 end;
 
 constructor TRiderLod.Create(Scene:TCastleScene;Skin:TSkinNode;const Path:string);

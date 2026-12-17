@@ -9,6 +9,7 @@
 #include <cmath>
 #include <algorithm>
 #include <stdexcept>
+struct TestSurface {float n[4],color[4],uv[12];};
 struct Camera {float p[16],v[16],sun[4],h[4],z[4],range[4];};
 struct Zone {float o[4],u[4],v[4],r[4];};
 struct Actor {uint32_t firstVertex,vertexCount,firstIndex,indexCount;uint64_t topology;float transform[12];};
@@ -23,6 +24,7 @@ int wmain(int argc,wchar_t** argv){
  SetPixelFormat(dc,ChoosePixelFormat(dc,&pf),&pf);HGLRC rc=wglCreateContext(dc);wglMakeCurrent(dc,rc);
  HMODULE lib=LoadLibraryW(argv[1]);if(!lib)return 3;
 #define FN(n,ret,...) auto n=reinterpret_cast<ret(__cdecl*)(__VA_ARGS__)>(GetProcAddress(lib,#n));if(!n)return 4
+ FN(rzrt_scene_materials,int,void*,const float*,uint32_t,const void*,uint32_t,uint64_t,const TestSurface*);
  FN(rzrt_create,void*,const wchar_t*,uint32_t,uint32_t,uint32_t);FN(rzrt_destroy,void,void*);FN(rzrt_error,const char*);
  FN(rzrt_scene,int,void*,const float*,uint32_t,const void*,uint32_t,uint64_t);FN(rzrt_trace,int,void*,const Zone*,uint64_t);
  FN(rzrt_screen_size,int,void*,const wchar_t*,uint32_t,uint32_t);FN(rzrt_screen_texture,GLuint,void*,int);
@@ -39,6 +41,94 @@ int wmain(int argc,wchar_t** argv){
  try{
   auto check=[&](bool okay){if(!okay)throw std::runtime_error(rzrt_error());};
   std::vector<std::vector<unsigned char>> reference;
+  // On the left a separate wall casts a normal shadow. On the right
+  // the ray immediately goes back into the facade, whose base material
+  // has already lost direct light. The screen pass must preserve its sky.
+  for(bool textured : {false,true}){
+   context=rzrt_create(argv[2],128,16,4);
+   check(context!=nullptr);
+   const float walls[]={
+    -2,-2,.30f, 2,-2,.30f, 2,2,.30f, -2,-2,.30f, 2,2,.30f,-2,2,.30f,
+     0,-2,0,    2,-2,0,    2,2,0,     0,-2,0,    2,2,0,    0,2,0,
+    -.06f,-2,-.01f, -.06f,2,-.01f, -.06f,2,.08f,
+    -.06f,-2,-.01f, -.06f,2,.08f, -.06f,-2,.08f,
+    .925f,-2,-.05f, 2,-2,-.05f, 2,2,-.05f,
+    .925f,-2,-.05f, 2,2,-.05f, .925f,2,-.05f
+   };
+   // A narrow projected separation can still belong to a perpendicular
+   // blocker. Use the same triangle records as the game, including the
+   // one-based wall material index and the two triangles of each plane.
+   std::array<TestSurface,8> surfaces{};
+   for(size_t i=0;i<surfaces.size();++i){
+    surfaces[i].n[i==4 || i==5 ? 0 : 2]=1.f;
+    surfaces[i].n[3]=1.f;
+   }
+   if(textured)check(rzrt_scene_materials(context,walls,8,nullptr,0,1,surfaces.data())>0);
+   else check(rzrt_scene(context,walls,8,nullptr,0,1)>0);
+   std::array<Zone,4> zones{};
+   for(auto& z:zones){z.u[0]=2;z.v[1]=2;z.r[2]=1;z.r[3]=10;}
+   bool ready=false;
+   for(int i=0;i<2000&&!ready;++i){
+    int status=rzrt_trace(context,zones.data(),1);
+    check(status>=0);
+    ready=status>0;
+    glFlush();Sleep(1);
+   }
+   check(ready);
+   constexpr int width=64,height=48;
+   check(rzrt_screen_size(context,argv[3],width,height)>0);
+   Camera camera{};
+   for(int i=0;i<4;++i){camera.p[i*5]=1;camera.v[i*5]=1;}
+   camera.p[10]=2;camera.p[14]=2;camera.v[14]=-1;
+   camera.sun[0]=.6f;camera.sun[2]=.8f;
+   camera.z[1]=10;camera.z[2]=8;
+   camera.range[0]=.1f;camera.range[1]=.9f;
+   std::vector<float> depth(width*height,.5f);
+   std::vector<unsigned char> samples(width*height);
+   for(int pass=0;pass<(textured?10:8);++pass){
+    if(pass==2){ camera.sun[0]=.99955f;camera.sun[2]=.03f; }
+    if(pass==4){
+     // An off-axis view of the same plane. A pixel subtends less than
+     // one square millimetre. Replacing the normal with -eye falsely
+     // puts this whole area in shadow at grazing incidence.
+     camera.p[0]=camera.p[5]=.015f;
+     camera.p[12]=-.5f;camera.v[12]=.9f;
+    }
+    if(pass==6){
+     // A short projecting ledge shadows a flat, sun-facing piece of
+     // wall. Widening the terminator everywhere lightens this shadow.
+     camera.p[0]=camera.p[5]=.015f;
+     camera.p[12]=0.f;camera.v[12]=.84f;
+     camera.sun[0]=.9539392f;camera.sun[2]=-.3f;
+    }
+    if(pass==8){
+     // A 3 mm offset takes nearly half a metre to reach the wall
+     // again. The left side still sees the independent narrow blocker.
+     camera.p[0]=camera.p[5]=1.f;
+     camera.v[12]=0.f;
+     camera.sun[0]=.999979f;camera.sun[2]=.0065f;
+    }
+    camera.z[0]=(pass&1)==0?0.f:.00463f;
+    glBindTexture(GL_TEXTURE_2D,rzrt_screen_texture(context,0));
+    glTexSubImage2D(GL_TEXTURE_2D,0,0,0,width,height,GL_DEPTH_COMPONENT,GL_FLOAT,depth.data());
+    check(rzrt_screen_trace(context,&camera,1)>0);
+    glPixelStorei(GL_PACK_ALIGNMENT,1);
+    glBindTexture(GL_TEXTURE_2D,rzrt_screen_texture(context,1));
+    glGetTexImage(GL_TEXTURE_2D,0,GL_RED,GL_UNSIGNED_BYTE,samples.data());
+    const int row=height/2*width;
+    printf("facade textured=%d pass=%d cast=%d self=%d\n",int(textured),pass,samples[row+16],samples[row+48]);
+    for(int y=4;y<height-4;++y)for(int x=4;x<width-4;++x){
+     const unsigned char coverage=samples[y*width+x];
+     // The left blocker is >30 cm away. At grazing incidence
+     // its separation projected on the receiver normal is just 1 cm.
+     if(pass>=8 ? ((x<23 && coverage<253) || (x>=38 && x<49 && coverage>53)) :
+        pass>=6 ? coverage<253 :
+        pass>=4 ? coverage>53 : ((x<(pass<2?26:18)&&coverage<253)||(x>=38&&coverage>53)))
+      throw std::runtime_error("facade self shadow regression");
+    }
+   }
+   rzrt_destroy(context);context=nullptr;
+  }
   // Compare each independent switch against the complete new path.
   const wchar_t* controls[]={nullptr,L"REZVIVO_RTX_FILTER_SHARED",L"REZVIVO_RTX_HARD_DIRECT",L"REZVIVO_RTX_SKIP_ZERO_STORE",L"REZVIVO_RTX_SOLAR_CONSTANTS",L"REZVIVO_RTX_PASS_RESOURCES",L"REZVIVO_RTX_RETAIN_ATLASES",L"REZVIVO_RTX_DESCRIPTOR_CACHE"};
   for(int variant=0;variant<8;++variant){

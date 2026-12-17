@@ -99,6 +99,14 @@ begin
   else if FOsmStreaming<>nil then Result:=FOsmStreaming.GroundNearYAtCpu(X,Z,ReferenceY,Y);
 end;
 
+function TViewPlay.SpectatorRestSurface(X,Z,ReferenceY:Single;out Y:Single):Boolean;
+begin
+  Y:=0;
+  if (FOsmStreaming<>nil) and (FOsmStreaming.Session<>nil) and (FOsmStreaming.Session.Map<>nil) then
+    Exit(FOsmStreaming.Session.Map.NaturalGroundNearYAt(X,Z,ReferenceY,Y));
+  Result:=(FDreamWorld<>nil) and FDreamWorld.GroundNearYAt(X,Z,ReferenceY,Y);
+end;
+
 function TViewPlay.NearbyPeopleRoads(const Position:TVector3;Radius:Single):TTravelRoads;
 var I,N,Count:Integer;Q:TVector3;T:Single;R:TTravelRoad;RoadPos:TPathPosition;
 begin

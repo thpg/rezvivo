@@ -130,6 +130,8 @@ begin
     C.FdPoint.Changed;Normal.FdVector.Changed;
     if D.Tangent<>nil then D.Tangent.FdVector.Changed;
     for J:=0 to D.FdAttrib.Count-1 do TFloatVertexAttributeNode(D.FdAttrib[J]).FdValue.Changed;
+    { The merged attributes also need a new GPU buffer after refitting. }
+    if D.FdAttrib.Count>0 then D.FdAttrib.Changed;
     { Indices, UV and weights are unchanged by profile fitting. }
   end else Destination.Geometry:=D;
 end;

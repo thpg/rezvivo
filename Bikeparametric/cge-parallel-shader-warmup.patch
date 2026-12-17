@@ -1,0 +1,613 @@
+--- a/src/scene/castleinstanceparameters.pas
++++ b/src/scene/castleinstanceparameters.pas
+@@ -564,15 +564,28 @@
+   I,J,K,L,N,First,NameStart,NameEnd,TypeIndex: Integer;
+   HelperAt,LinePos,EndLine:Integer;
+   HasMapped,ArrayDeclarator: Boolean;
++  NameHeads:array[0..255]of Integer;
++  NextName:array of Integer;
+   E: TInstanceParameterEntry; Helpers,Body,S,Fn,Fetch,Kept,UniformPrefix,TextLine,OffsetInit: String;
+ 
+   function Fail(const Msg: String): Boolean;
+   begin Error:=Msg; Result:=False end;
++  { A complete material can have dozens of parameters. Looking up every
++    token via Entries used to copy an entire managed record per comparison.
++    The chains only store indices. Keep exact case-sensitive name matching. }
++  function Bucket(const Name: String): Integer; inline;
++  begin
++    Result := (Length(Name) xor Ord(Name[1]) xor (Ord(Name[Length(Name)]) shl 2)) and 255;
++  end;
+   function FindName(const Name: String): Integer;
+-  var Q: Integer;
+   begin
+-    for Q:=0 to Layout.Count-1 do if (Layout.Entries[Q].Name<>'') and
+-      (Layout.Entries[Q].Name=Name) then Exit(Q); Result:=-1;
++    if Name='' then Exit(-1);
++    Result:=NameHeads[Bucket(Name)];
++    while Result>=0 do
++    begin
++      if Layout.FEntries[Result].Name=Name then Exit;
++      Result:=NextName[Result];
++    end;
+   end;
+   function Getter(Q: Integer): String;
+   begin Result:=HelperPrefix+IntToStr(Q) end;
+@@ -741,9 +754,16 @@
+       for I:=2 to Length(DescriptorFunction)do if not IsIdent(DescriptorFunction[I])then
+         Exit(Fail('Invalid descriptor function'));
+     end;
+-    for I:=0 to Layout.Count-1 do if Layout.Entries[I].Name<>'' then
+-      for J:=0 to I-1 do if Layout.Entries[J].Name=Layout.Entries[I].Name then
++    FillChar(NameHeads,SizeOf(NameHeads),$FF);
++    SetLength(NextName, Layout.Count);
++    for I:=0 to Layout.Count-1 do if Layout.FEntries[I].Name<>'' then
++    begin
++      if FindName(Layout.FEntries[I].Name)>=0 then
+         Exit(Fail('Ambiguous layout names; supply shader-local bindings'));
++      J:=Bucket(Layout.FEntries[I].Name);
++      NextName[I]:=NameHeads[J];
++      NameHeads[J]:=I;
++    end;
+     Tokenize(Shader,T); if Length(T)=0 then Exit(True);
+     SetLength(Removed,Length(T)); SetLength(RemoveEnd,Length(T));
+     SetLength(DeclarationReplacement,Length(T));
+--- a/src/base_rendering/castleglshaders.pas
++++ b/src/base_rendering/castleglshaders.pas
+@@ -276,6 +276,9 @@
+     ProgramId: TGLprogram;
+     ShaderIds: TGLShaderList;
+     FSaveBinaryRequested: Boolean;
++    FLinkSubmitted: Boolean;
++    FLinkSubmittedAt: QWord;
++    FCubeSamplerKnown, FUsesCubeSampler: Boolean;
+     {$ifndef CASTLE_WEBGL}
+     type
+       TUniformValueEntry = record
+@@ -394,6 +397,13 @@
+       const Parts: TStrings); overload;
+ 
+     procedure DetachAllShaders;
++    { Loading only. A submitted program still needs Link for status, errors
++      and descendant initialization. Never bind a pending program. }
++    function SubmitWarmupLink: Boolean;
++    function WarmupLinkReady: Boolean;
++    { Only used to filter unrelated texture bindings from warmup keys. }
++    function WarmupUsesCubeSampler: Boolean;
++    property LinkSubmitted: Boolean read FLinkSubmitted;
+ 
+     { Finalize a successfully linked, immutable library program. Call only
+       after derived Link initialization and optional binary-cache saving.
+@@ -2338,6 +2348,7 @@
+   end;
+ 
+   ShaderIds.Count := 0;
++  FLinkSubmitted := false;
+ 
+   for ShaderType := Low(TShaderType) to High(TShaderType) do
+   begin
+@@ -2373,6 +2384,88 @@
+     raise EGLSLProgramLinkError.Create('Cannot finalize an unlinked shader program: ' + Name);
+   DetachAllShaders;
+   FLinkedProgramFinalized := True;
++end;
++
++function TGLSLProgram.SubmitWarmupLink: Boolean;
++begin
++  Result:=false;
++  {$if defined(FPC) and defined(MSWINDOWS) and not defined(OpenGLES)}
++  if FLinkSubmitted or FSaveBinaryRequested or (ShaderIds.Count=0) or
++     not GL_ARB_parallel_shader_compile or not HasStage[stVertex] or
++     (FragmentShaderRequired and not HasStage[stFragment]) then Exit;
++  CheckLinkMutable;
++  InvalidateUniformValues;
++  ShaderLinkRequested(Name);
++  glLinkProgram(ProgramId);
++  FLinkSubmittedAt:=GetTickCount64;
++  FLinkSubmitted:=true;
++  Result:=true;
++  {$endif}
++end;
++
++function TGLSLProgram.WarmupUsesCubeSampler: Boolean;
++{$if defined(FPC) and defined(MSWINDOWS) and not defined(OpenGLES)}
++var I, Count, UniformSize: TGLint;
++  Kind: TGLenum;
++  NameLength: TGLsizei;
++  FirstChar: AnsiChar;
++{$endif}
++begin
++  Result:=true;
++  {$if defined(FPC) and defined(MSWINDOWS) and not defined(OpenGLES)}
++  if FCubeSamplerKnown then Exit(FUsesCubeSampler);
++  if FLinkSubmitted or not Assigned(glGetActiveUniform) then Exit;
++  { OpenGL retains independent 2D and cube map bindings on each unit.
++    A cube left by the sky is irrelevant to a program without a cube
++    sampler. Keep all bindings if the driver cannot tell us the type. }
++  Count:=-1;
++  glGetProgramiv(ProgramId,GL_ACTIVE_UNIFORMS,@Count);
++  if Count<0 then Exit;
++  for I:=0 to Count-1 do
++  begin
++    Kind:=0;
++    glGetActiveUniform(ProgramId,I,1,
++      {$ifndef USE_DGL}@{$endif}NameLength,
++      {$ifndef USE_DGL}@{$endif}UniformSize,
++      {$ifndef USE_DGL}@{$endif}Kind,@FirstChar);
++    case Kind of
++      0: Exit;
++      GL_SAMPLER_CUBE, GL_SAMPLER_CUBE_SHADOW, GL_INT_SAMPLER_CUBE,
++      GL_UNSIGNED_INT_SAMPLER_CUBE:
++        begin
++          FUsesCubeSampler:=true;
++          FCubeSamplerKnown:=true;
++          Exit;
++        end;
++    end;
++  end;
++  FUsesCubeSampler:=false;
++  FCubeSamplerKnown:=true;
++  Result:=false;
++  {$endif}
++end;
++
++function TGLSLProgram.WarmupLinkReady: Boolean;
++{$if defined(FPC) and defined(MSWINDOWS) and not defined(OpenGLES)}
++var Status: TGLuint;
++{$endif}
++begin
++  Result:=true;
++  {$if defined(FPC) and defined(MSWINDOWS) and not defined(OpenGLES)}
++  if FLinkSubmitted then
++  begin
++    Status:=0;
++    glGetProgramiv(ProgramId,GL_COMPLETION_STATUS_ARB,@Status);
++    Result:=Status<>0;
++    { A runtime that fails to signal asynchronous completion must still
++      finish through the normal, synchronous status check while loading. }
++    if (not Result) and (GetTickCount64-FLinkSubmittedAt>=5000) then
++    begin
++      glGetProgramiv(ProgramId,GL_LINK_STATUS,@Status);
++      Result:=true;
++    end;
++  end;
++  {$endif}
+ end;
+ 
+ procedure TGLSLProgram.Link;
+@@ -2429,6 +2522,7 @@
+   {$endif}
+ begin
+   CheckLinkMutable;
++  FCubeSamplerKnown:=false;
+   InvalidateUniformValues;
+   if GLFeatures.Shaders then
+   begin
+@@ -2457,8 +2551,11 @@
+       glProgramParameteri(ProgramId, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+     {$endif}
+     PrepareTick := GetTickCount64;
+-    ShaderLinkRequested(Name);
+-    glLinkProgram(ProgramId);
++    if FLinkSubmitted then FLinkSubmitted:=false
++    else begin
++      ShaderLinkRequested(Name);
++      glLinkProgram(ProgramId);
++    end;
+ 
+     {$ifdef CASTLE_WEBGL}
+     Linked := glGetProgramParameter(ProgramId, GL_LINK_STATUS);
+--- a/src/scene/castlerendererinternalshader.pas
++++ b/src/scene/castlerendererinternalshader.pas
+@@ -567,7 +567,7 @@
+     { Add fragment and vertex shader code, link.
+       @raises EGLSLError In case of troubles with linking. }
+     procedure LinkProgram(AProgram: TX3DShaderProgram;
+-      const ShapeNiceName: String; const FindResident: TFindResidentShaderProgram = nil);
++      const ShapeNiceName: String; const FindResident: TFindResidentShaderProgram = nil; AllowDeferredLink:Boolean=false);
+ 
+     { Add a fallback vertex + fragment shader code and link.
+       Use this when normal LinkProgram failed, but you want to have
+@@ -2097,7 +2097,7 @@
+ end;
+ 
+ procedure TShader.LinkProgram(AProgram: TX3DShaderProgram;
+-  const ShapeNiceName: String; const FindResident: TFindResidentShaderProgram);
++  const ShapeNiceName: String; const FindResident: TFindResidentShaderProgram; AllowDeferredLink:Boolean);
+ var
+   TextureApply, TextureColorDeclare, TextureCoordInitialize, TextureCoordMatrix,
+     TextureAttributeDeclare, TextureVaryingDeclareVertex,
+@@ -2755,7 +2755,7 @@
+ 
+ var
+   ShaderType: TShaderType;
+-  CacheKey, ProbePath: String;
++  CacheKey, ProbePath, SubmittedKey: String;
+   LoadedBinary: Boolean;
+   PrepareTick, PrepareMs: QWord;
+   SurfacePart: Integer;
+@@ -2932,12 +2932,22 @@
+       for CachePart := 0 to Source[ShaderType].Count - 1 do
+         CacheKey := CacheKey + ':' + MD5Print(MD5String(Source[ShaderType][CachePart]));
+     end;
++    SubmittedKey:=AProgram.WarmupSourceKey;
+     AProgram.WarmupSourceKey:=MD5Print(MD5String(CacheKey+
+       ':batch'+IntToStr(Ord(AProgram.InstanceBatchProgram))+
+       ':capture'+IntToStr(Ord(AProgram.CachedDeformation and not AProgram.CachedDeformationReady and not AProgram.CachedDeformationFused))+
+       ':padded'+IntToStr(Ord(InstanceBindingKey<>''))));
+     {$endif}
+-    LoadedBinary := AProgram.TryLoadBinaryCache(CacheKey);
++    { Recompose with this draw's live uniform sources. A pending GL
++      executable owns no shape pointers. Guard against different final GLSL
++      under a fast key before reusing its attached sources and feedback. }
++    if AProgram.LinkSubmitted and (SubmittedKey<>AProgram.WarmupSourceKey) then
++    begin
++      WritelnLog('ResourcePrepare','Rebuilding changed warmup source: %s',[AProgram.Name]);
++      AProgram.DetachAllShaders;
++      AllowDeferredLink:=false;
++    end;
++    LoadedBinary := not AProgram.LinkSubmitted and AProgram.TryLoadBinaryCache(CacheKey);
+     {$if defined(FPC) and not defined(OpenGLES)}
+     ProbePath := GetEnvironmentVariable('REZVIVO_SHADER_DUMP');
+     if (ProbePath <> '') and ForceDirectories(ProbePath) then
+@@ -2949,7 +2959,7 @@
+         [ExtractFileName(ProbePath), BoolToStr(LoadedBinary, True), AProgram.Name]);
+     end;
+     {$endif}
+-    if not LoadedBinary then
++    if not LoadedBinary and not AProgram.LinkSubmitted then
+     begin
+       for ShaderType := Low(ShaderType) to High(ShaderType) do
+       begin
+@@ -2968,6 +2978,10 @@
+         else AProgram.SetTransformFeedbackVaryings([
+             'castle_CachedPosition', 'castle_CachedNormal', 'castle_CachedTangent']);
+       {$endif}
++      { Keep aliasable native depth programs synchronous. Two distinct
++        shape hashes can collapse to one resident final depth source. }
++      if AllowDeferredLink and (ResidentSourceKey='') and ProgramIndependentOfNodes and
++         AProgram.SubmitWarmupLink and not AProgram.WarmupLinkReady then Exit;
+     end;
+     PrepareTick := GetTickCount64;
+     AProgram.Link; { includes renderer uniform/attribute initialization on a cache hit }
+--- a/src/scene/castleinternalresourcewarmup.pas
++++ b/src/scene/castleinternalresourcewarmup.pas
+@@ -12,22 +12,25 @@
+   TResourceWarmupStats = record
+     Considered, Draws, Reused, Deferred: Cardinal;
+     SceneShapeCount, Prepared, Rendered, Invalidated: Cardinal;
++    PendingLinks: Cardinal;
+     BudgetExpired: Boolean;
+   end;
+ var
+   ResourceWarmupActive: Boolean = False;
+   ResourceWarmupSliced: Boolean = False;
+   ResourceWarmupUniqueResources: Boolean = False;
++  ResourceWarmupParallelLinks: Boolean = False;
+   { Optional GL-thread observer owned by the active loading catalogue.
+     Records considered draws, including draws reused by the normal warmup. }
+   ResourceWarmupCapture: TStrings = nil;
+ procedure BeginResourceWarmup(const Target: string; Budget: Cardinal;
+   Fallback: TStringList; ShapeStart: Cardinal = 0; ShapeCount: Cardinal = 0;
+-  TimeBudgetMS: Cardinal = 0; UniqueResources: Boolean = False);
++  TimeBudgetMS: Cardinal = 0; UniqueResources: Boolean = False; ParallelLinks: Boolean = False);
+ function EndResourceWarmup: TResourceWarmupStats;
+ function ResourceWarmupSelectShape(Index, Total: Cardinal): Boolean;
+ procedure ResourceWarmupShapeRange(Total: Integer; out First, PastLast: Integer);
+ procedure ResourceWarmupInvalidated;
++procedure ResourceWarmupLinkPending;
+ function ResourceWarmupPrepareAllowed: Boolean;
+ function ResourceWarmupRenderAllowed: Boolean;
+ function ResourceWarmupAllows(Known: TStringList; const Variant: string): Boolean;
+@@ -35,6 +38,7 @@
+ function NewResourceWarmupKeys: TStringList;
+ procedure CaptureWarmupVariant(const ProgramKey,Variant:String);
+ implementation
++uses CastleTimeUtils;
+ var
+   CurrentTarget: string;
+   CurrentBudget: Cardinal;
+@@ -42,7 +46,7 @@
+   CurrentStats: TResourceWarmupStats;
+   CurrentShapeStart, CurrentShapeCount, CurrentTimeBudget: Cardinal;
+   CurrentStarted: Boolean;
+-  CurrentStartTime: QWord;
++  CurrentStartTime: TTimerResult;
+ 
+ procedure CaptureWarmupVariant(const ProgramKey,Variant:String);
+ begin
+@@ -60,7 +64,7 @@
+ 
+ procedure BeginResourceWarmup(const Target: string; Budget: Cardinal;
+   Fallback: TStringList; ShapeStart, ShapeCount, TimeBudgetMS: Cardinal;
+-  UniqueResources: Boolean);
++  UniqueResources, ParallelLinks: Boolean);
+ begin
+   if ResourceWarmupActive then raise EInvalidOp.Create('Nested resource warmup');
+   if (Budget=0) or (Fallback=nil) then raise EArgumentException.Create('Invalid resource warmup scope');
+@@ -70,6 +74,7 @@
+   CurrentTimeBudget:=TimeBudgetMS;CurrentStarted:=False;
+   ResourceWarmupSliced:=ShapeCount<>0;
+   ResourceWarmupUniqueResources:=UniqueResources;
++  ResourceWarmupParallelLinks:=ParallelLinks;
+   ResourceWarmupActive:=True;
+ end;
+ 
+@@ -79,6 +84,7 @@
+   ResourceWarmupActive:=False;
+   ResourceWarmupSliced:=False;
+   ResourceWarmupUniqueResources:=False;
++  ResourceWarmupParallelLinks:=False;
+   CurrentFallback:=nil;CurrentTarget:='';
+ end;
+ 
+@@ -109,6 +115,13 @@
+   begin Inc(CurrentStats.Deferred);Inc(CurrentStats.Invalidated) end;
+ end;
+ 
++procedure ResourceWarmupLinkPending;
++begin
++  Assert(ResourceWarmupActive and ResourceWarmupParallelLinks);
++  Inc(CurrentStats.Deferred);
++  Inc(CurrentStats.PendingLinks);
++end;
++
+ function AdmitWork(var Admitted: Cardinal): Boolean;
+ begin
+   Result:=True;
+@@ -119,10 +132,10 @@
+       progress; a one-shape slice is the indivisible fallback, including all
+       of its passes. The caller shrinks an over-budget slice down to one. }
+     if not CurrentStarted then begin
+-      CurrentStarted:=True;CurrentStartTime:=GetTickCount64;
++      CurrentStarted:=True;CurrentStartTime:=Timer;
+     end;
+     if (CurrentShapeCount<>1) and (Admitted<>0) and
+-       (GetTickCount64-CurrentStartTime>=CurrentTimeBudget) then begin
++       (TimerSeconds(Timer,CurrentStartTime)*1000>=CurrentTimeBudget) then begin
+       CurrentStats.BudgetExpired:=True;Inc(CurrentStats.Deferred);Exit(False);
+     end;
+   end;
+--- a/src/scene/castleinternalrenderer_cache.inc
++++ b/src/scene/castleinternalrenderer_cache.inc
+@@ -174,6 +174,11 @@
+       Shader: TShader; const ShapeNiceName: string): TShaderProgramCache;
+ 
+     procedure Program_DecReference(var ProgramCache: TShaderProgramCache);
++    { Poll before sealing the program library, with the GL context current. }
++    function FinishWarmupLinks: Boolean;
++    { A sweep waiting only for driver links can poll instead of submitting
++      its already visited geometry until a program can be finalized. }
++    function WarmupLinksRunning: Boolean;
+ 
+     { Free (and Self <> nil) when the cache will be empty (maybe immediately,
+       maybe later).
+@@ -1106,18 +1111,81 @@
+       Exit(Entry.ShaderProgram);
+ end;
+ 
++function TRendererCache.WarmupLinksRunning: Boolean;
++var Entry: TShaderProgramCache;
++begin
++  Result := false;
++  if ProgramCaches = nil then Exit;
++  { Inspect live cache entries. Never keep raw program IDs or scene pointers
++    between loading frames. Any completed or empty queue resumes traversal. }
++  for Entry in ProgramCaches do
++    if (Entry.ShaderProgram <> nil) and Entry.ShaderProgram.LinkSubmitted then
++    begin
++      if Entry.ShaderProgram.WarmupLinkReady then Exit(false);
++      Result := true;
++    end;
++end;
++
++function TRendererCache.FinishWarmupLinks: Boolean;
++var
++  I: Integer;
++  Entry: TShaderProgramCache;
++begin
++  Result := true;
++  if ProgramCaches = nil then Exit;
++  { A cancelled traversal can leave an unclaimed executable. It has no
++    borrowers or draw keys. Finish the GPU work before sealing and discard
++    the wrapper without admitting it as a prepared program. }
++  for I := ProgramCaches.Count - 1 downto 0 do
++  begin
++    Entry := ProgramCaches[I];
++    if (Entry.ShaderProgram <> nil) and Entry.ShaderProgram.LinkSubmitted then
++    begin
++      Assert(Entry.References = 0);
++      if not Entry.ShaderProgram.WarmupLinkReady then Exit(false);
++      ProgramCaches.Delete(I);
++    end;
++  end;
++end;
++
+ function TRendererCache.Program_IncReference(
+   Shader: TShader; const ShapeNiceName: string): TShaderProgramCache;
+ var
+   I: Integer;
+-  Reused: TShaderProgramCache;
++  Reused, Submitted: TShaderProgramCache;
+   PrepareTick, PrepareMs: QWord;
+-begin
++
++  function CanQueue: Boolean;
++  const MaxPending = 16;
++  var Entry: TShaderProgramCache; Count: Integer;
++  begin
++    if not ResourceWarmupParallelLinks or (Submitted <> nil) then Exit(false);
++    Count := 0;
++    for Entry in ProgramCaches do
++      if (Entry.ShaderProgram <> nil) and Entry.ShaderProgram.LinkSubmitted then
++      begin
++        Inc(Count);
++        if Count >= MaxPending then Exit(false);
++      end;
++    Result := true;
++  end;
++begin
++  Submitted := nil;
+   for I := 0 to ProgramCaches.Count - 1 do
+   begin
+     Result := ProgramCaches[I];
+     if Result.MatchesHash(Shader.CodeHash) then
+     begin
++      { An in-flight link has no reference owned by a shape. Only the
++        warmup traversal may defer its draw. Other callers complete Link
++        normally before receiving the program. }
++      if (Result.ShaderProgram <> nil) and Result.ShaderProgram.LinkSubmitted then
++      begin
++        if ResourceWarmupParallelLinks and not Result.ShaderProgram.WarmupLinkReady then
++          Exit(nil);
++        Submitted := Result;
++        Break;
++      end;
+       Inc(Result.References);
+       if LogRendererCache then
+         WritelnLog('++', 'Shader program (hash %s): %d', [Result.Hash.ToString, Result.References]);
+@@ -1130,17 +1198,27 @@
+     Decline it before requesting any compile, link or binary load. }
+   if Shader.OptionalRigidInstance and ShaderPreparationStatistics.Sealed then
+     raise EInstanceBatchUnsupported.Create('Rigid instance program is outside the prepared library');
+-  Result := TShaderProgramCache.Create;
+-  ProgramCaches.Add(Result);
++  if Submitted <> nil then Result := Submitted else
++  begin
++    Result := TShaderProgramCache.Create;
++    ProgramCaches.Add(Result);
++    Result.Hash := Shader.CodeHash;
++  end;
+   Result.References := 1;
+-  Result.Hash := Shader.CodeHash;
+ 
+   { REZVIVO: the fast shared-program cache hit above does not read a timer.
+     This includes shader composition and optional program-binary disk load. }
+   PrepareTick := GetTickCount64;
+   try
+-    Result.ShaderProgram := TX3DGLSLProgram.Create;
+-    Shader.LinkProgram(Result.ShaderProgram, ShapeNiceName, @FindResidentProgram);
++    if Submitted = nil then Result.ShaderProgram := TX3DGLSLProgram.Create;
++    Shader.LinkProgram(Result.ShaderProgram, ShapeNiceName, @FindResidentProgram, CanQueue);
++    { An alias hit takes precedence even if this candidate had a link
++      pending. The accepted program already owns its validated bindings. }
++    if (Shader.ReusedResidentProgram = nil) and Result.ShaderProgram.LinkSubmitted then
++    begin
++      Result.References := 0;
++      Exit(nil);
++    end;
+     if Shader.ReusedResidentProgram <> nil then
+     begin
+       Reused := nil;
+--- a/src/scene/castleinternalrenderer_meshrenderer.inc
++++ b/src/scene/castleinternalrenderer_meshrenderer.inc
+@@ -95,6 +95,7 @@
+     ProfileData:TCastleRenderVertexData;
+     ProfileStreams:TShapeProfileStreams;
+     DeformationUniformsSkipped: Boolean;
++    WarmupLinkPending: Boolean;
+     CameraDepthProgram: Boolean;
+     ReadyDepthVbo: TGLBuffer;
+     UniformTextureBase: Cardinal;
+@@ -702,7 +703,9 @@
+         TRenderer.ActiveTexture(UnitIndex);
+         Result:=Result+'|tex'+IntToStr(UnitIndex);
+         TextureKind(GL_TEXTURE_BINDING_2D,GL_TEXTURE_2D);
+-        TextureKind(GL_TEXTURE_BINDING_CUBE_MAP,GL_TEXTURE_CUBE_MAP_POSITIVE_X);
++        if (CurrentMeshShader=nil) or CurrentMeshShader.WarmupUsesCubeSampler then
++          TextureKind(GL_TEXTURE_BINDING_CUBE_MAP,GL_TEXTURE_CUBE_MAP_POSITIVE_X)
++        else Result:=Result+',0';
+         {$ifndef OpenGLES}
+         TextureKind(GL_TEXTURE_BINDING_3D,GL_TEXTURE_3D);
+         {$endif}
+@@ -769,7 +772,9 @@
+ 
+   if ProfileSharedEffects then ProfileStarted := Timer;
+   try
+-  RenderCoordinateBegin;
++    WarmupLinkPending := false;
++    RenderCoordinateBegin;
++    if WarmupLinkPending then Exit;
+   if ProfileSharedEffects then begin
+     MeshBeginSeconds := MeshBeginSeconds + TimerSeconds(Timer, ProfileStarted);
+     ProfileStarted := Timer;
+@@ -1813,6 +1818,12 @@
+             { Link first: an unsupported batch must leave all old owners intact. }
+             if NextProgramCache=nil then
+               NextProgramCache:=RendererCache.Program_IncReference(Shader,Shape.NiceName);
++            if NextProgramCache = nil then
++            begin
++              WarmupLinkPending := true;
++              ResourceWarmupLinkPending;
++              Exit;
++            end;
+             if Shape.ProgramCache[Pass]<>nil then begin
+               VariantIndex:=High(Shape.ProgramCacheVariants[Pass]);
+               if Shape.ProgramCacheVariants[Pass][VariantIndex]<>nil then
+@@ -1823,9 +1834,16 @@
+             end;
+             Shape.ProgramCache[Pass]:=NextProgramCache;
+           end else begin
++            NextProgramCache:=RendererCache.Program_IncReference(Shader,Shape.NiceName);
++            if NextProgramCache = nil then
++            begin
++              WarmupLinkPending := true;
++              ResourceWarmupLinkPending;
++              Exit;
++            end;
+             if Shape.ProgramCache[Pass]<>nil then
+               RendererCache.Program_DecReference(Shape.ProgramCache[Pass]);
+-            Shape.ProgramCache[Pass]:=RendererCache.Program_IncReference(Shader,Shape.NiceName);
++            Shape.ProgramCache[Pass]:=NextProgramCache;
+           end;
+         end;
+ 
+--- a/src/scene/load/x3dload.pas
++++ b/src/scene/load/x3dload.pas
+@@ -82,7 +82,7 @@
+ interface
+ 
+ uses SysUtils, Classes, Generics.Collections,
+-  CastleUtils, CastleVectors, X3DNodes, CastleStringUtils, CastleClassUtils;
++  CastleUtils, CastleVectors, X3DNodes, CastleStringUtils, CastleClassUtils, CastleImages;
+ 
+ type
+   { Optional model load options. Models are typically loaded using @link(LoadNode)
+@@ -108,6 +108,12 @@
+   TCastleSceneLoadOptions = class(TCastleComponent)
+   strict private
+     FGltfPhongMaterials: Boolean;
++  public
++    { Optional per-load decoder for embedded glTF images. The loader owns
++      the returned image and may flip or change pixels. The borrowed stream
++      is positioned at the start of the encoded image. }
++    GltfDecodeImage: function(const Stream: TMemoryStream;
++      const MimeType: String): TCastleImage of object;
+   published
+     { Makes model loaded from glTF use Phong materials (TMaterialNode) instead of
+       Physically-Based Rendering materials (TPhysicalMaterialNode).
+@@ -406,7 +412,7 @@
+ implementation
+ 
+ uses
+-  CastleImages, CastleUriUtils, CastleInternalNodeInterpolator, CastleDownload
++  CastleUriUtils, CastleInternalNodeInterpolator, CastleDownload
+   {$IFNDEF CASTLE_GEO_SUPPORT_DISABLE}, X3DLoadInternalGEO {$ENDIF}
+   {$IFNDEF CASTLE_3DS_SUPPORT_DISABLE}, X3DLoadInternal3DS {$ENDIF}
+   {$IFNDEF CASTLE_OBJ_SUPPORT_DISABLE}, X3DLoadInternalOBJ {$ENDIF}
+--- a/src/scene/load/x3dloadinternalgltf.pas
++++ b/src/scene/load/x3dloadinternalgltf.pas
+@@ -1273,8 +1273,12 @@
+ 
+               Texture := TPixelTextureNode.Create;
+               try
+-                TPixelTextureNode(Texture).FdImage.Value :=
+-                  LoadImage(Stream, GltfImage.MimeType, []);
++                if (LoadOptions <> nil) and Assigned(LoadOptions.GltfDecodeImage) then
++                  TPixelTextureNode(Texture).FdImage.Value :=
++                    LoadOptions.GltfDecodeImage(Stream, GltfImage.MimeType)
++                else
++                  TPixelTextureNode(Texture).FdImage.Value :=
++                    LoadImage(Stream, GltfImage.MimeType, []);
+               except
+                 on E: Exception do
+                   WritelnWarning('glTF', 'Cannot load the texture from glTF binary buffer with mime type %s: %s',

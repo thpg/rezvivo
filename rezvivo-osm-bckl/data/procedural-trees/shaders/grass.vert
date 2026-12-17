@@ -176,6 +176,9 @@ void main(){
   } else {
     if(uVertexCache==0 && uBake!=2 && (uBake!=1 || aSurface.w<=0.0))vBladeGain=canopyViewGain();
     int headStart=uGrid*uGrid*7;bool head=vertexID>=headStart;
+    // The top decal and the ground surface are visible under live flowers.
+    // Bake crowns and tall herbs only into the three upright views.
+    if(head && uBake==1 && uSlice<0){gl_Position=vec4(2,2,2,1);return;}
     int row=uVertexCache!=0?vertexTemplate.y:(head?(vertexID-headStart)/30:(vertexID/7)/uGrid);
     // Reuse two existing flower slots for whole plants. Admission remains
     // identical to GrassRoots: species/size do not alter roots or counts.
@@ -218,17 +221,37 @@ void main(){
         // branching seed stalks or tapered flower racemes, not tinted balls.
         float a=yaw+float(section)*1.5707963;
         vec2 side=vec2(cos(a),sin(a));
-        float width=species==6?0.25:(species==3?0.18:(species==5?0.18:0.10));
-        off=side*((uv.x-0.5)*h*width)+lean*uv.y;
-        y=h*uv.y;vBlade=vec2(uv.y,uv.x*2.0-1.0);vForm=6;
-        if(species==2 || species==7)vForm=7;
-        else if(species==3)vForm=8;
+        float width=species==6?.23:(species==3?.18:(species==5?.122:.093));
+        float stem=uv.y*(species==1?.960:1.);
+        off=side*((uv.x-0.5)*h*width)+lean*stem;
+        y=h*stem;vBlade=vec2(uv.y,uv.x*2.0-1.0);vForm=7;
+        if(species==3)vForm=8;
         else if(species==4)vForm=9;
         else if(species==5)vForm=10;
         else if(species==6)vForm=11;
         else if(species==8)vForm=16;
+        vUV=vec2(wr.x,wr.y+float(section)*.37);
         normal=vec3(-side.y,0.5,side.x);albedo*=vec3(0.86,0.98,1.15);
         if(species==6)albedo=mix(albedo,vec3(0.28,0.23,0.09),0.45+uGrowth[vKind].w*0.45);
+      }else if(species==1 && section==4){
+        // Use the last leaf slot for a round flower head. Two crossed
+        // stems stop inside it. The disc carries the orientation of a
+        // sphere, so the florets stay in plant space as the camera moves.
+        vec2 axis=root+lean*.965;
+        vec3 centre=aBase.xyz+vec3(axis.x,dot(aSurface.xy,axis)+h*.965-.002,axis.y);
+        vec3 eye=uCamera-centre;
+        if(uBake==1)eye=vec3(0.,0.,1.);
+        float radius=h*(.031+.007*wr.x);
+        vec3 front=normalize(eye+vec3(.000001,0.,.000001));
+        vec3 right=normalize(vec3(front.z,0.,-front.x)+vec3(1e-7,0.,0.));
+        vec3 up=cross(front,right);
+        vBlade=uv*2.-1.;vForm=6;vUV=wr.xy;
+        // Put the proxy just in front of the centre, covering the stem
+        // tip from the bottom as well as from above.
+        vec3 delta=(right*vBlade.x+up*vBlade.y+.52*front)*radius;
+        off=lean*.965+delta.xz;
+        y=h*.965+delta.y-dot(aSurface.xy,delta.xz);
+        normal=front;
       }else if((species==2 || species==3) && section==4){
         // A real inclined flower surface reads from above as well as from
         // the riding camera. Yarrow is a broad, flat cluster; daisy a disk.
@@ -247,20 +270,53 @@ void main(){
         float length=h*(burdock?0.85:(species==8?0.30:0.26))*mix(0.8,1.1,fract(wr.x+float(section)*0.37));
         float halfWidth=length*(burdock?0.39:(species==7?0.33:(species==4 || species==6?0.09:0.23)));
         float t=uv.y,s=uv.x*2.0-1.0;
-        float attachment=burdock?0.26:(species==8?0.10+float(section-2)*0.09:0.22+float(section-2)*0.18);
-        off=along*(length*t)+side*(halfWidth*s)+lean*attachment;
-        y=h*(attachment+0.16*t-0.10*abs(s));
+        float attachment=species==8?0.10+float(section-2)*0.09:0.22+float(section-2)*0.18;
+        if(species==1){
+          // A narrow upper leaf cups the lower side of the inflorescence.
+          attachment=section==2?.664:.901;
+          if(section==3){length*=.409;halfWidth*=.46;}
+          else{length*=.78;halfWidth*=.71;}
+        }
+        if(burdock){
+          // Use the shared diagonal as an arch. Root and tip are the two
+          // opposite vertices. Even the reduced index set contains whole
+          // leaves, each anchored to the slope at the same rosette centre.
+          float left=uv.x-uv.y;
+          t=.5*(uv.x+uv.y);
+          s=left;
+          float age=fract(wr.x+.382*float(section));
+          float arch=.30+.21*age;
+          float rise=.079+.22*fract(wr.z+.618*float(section));
+          float lift=mix(rise*t,arch+.058*left,abs(left));
+          off=along*length*t+side*(halfWidth*left)+lean*lift;
+          y=h*lift;
+        }else{
+          off=along*(length*t)+side*(halfWidth*s)+lean*attachment;
+          y=h*(attachment+(species==1 && section==3?.056:.12)*t);
+        }
+        if(species==1)y+=h*(.027*abs(s)-.018*t*s-.041*t*t);
+        if(species==1 && section==3)y-=h*.007*t;
         vBlade=vec2(t,s);vForm=burdock?4:5;
+        vUV=vec2(wr.x,wr.y+float(section)*.37);
         if(species==2 || species==4 || species==6)vForm=13;
         else if(species==3)vForm=18;
         else if(species==5)vForm=19;
         else if(species==7)vForm=12;
         else if(species==8)vForm=17;
         normal=vec3(-along.x,1.5,-along.y);
-        albedo*=burdock?vec3(0.72,0.93,1.26):vec3(0.90,0.96,1.24);
+        if(burdock){
+          vec2 bend=along*(2.1*t-1.)-.21*side;
+          normal=vec3(bend.x,1.16,bend.y);
+          albedo*=mix(vec3(.75,.85,.66),vec3(1.32,1.44,.83),fract(wr.x+.382*float(section)));
+        }else albedo*=vec3(0.90,0.96,1.24);
         if(species==8)albedo=mix(albedo,vec3(0.22,0.27,0.17),0.6);
       }
-      vRoot=root+off;p=aBase.xyz+vec3(vRoot.x,dot(aSurface.xy,vRoot)+y-0.002,vRoot.y);
+      // Admit the entire living plant at its root. A leaf or a leaning
+      // stem may cross an internal triangle or a shoulder boundary. Keep
+      // the original surface coordinates when clipping the atlas slices.
+      vec2 here=root+off;
+      vRoot=uBake==0?root:here;
+      p=aBase.xyz+vec3(here.x,dot(aSurface.xy,here)+y-0.002,here.y);
     }else{
     // One candidate per row, scattered across the patch. Using column zero
     // for every flower created metre-spaced stripes even in the live blades.
@@ -268,7 +324,7 @@ void main(){
     int flowerColumn=int(uVertexCache!=0?(columnBits&uint(uGrid-1)):(columnBits%uint(uGrid)));
     int blade=head?row*uGrid+flowerColumn:(uVertexCache!=0?vertexTemplate.x:vertexID/7);
     ivec2 cell=uVertexCache!=0?ivec2(head?flowerColumn:vertexTemplate.z,row):ivec2(blade%uGrid,blade/uGrid);
-    int part=head?1+((vertexID-headStart)%30)/15:0;int vertex=head?(vertexID-headStart)%15:0;
+    int part=head?1:0;
     // One stable subset becomes the middle canopy. Its roots, tip and wind
     // never change; removed blades fade before the CPU skips their indices.
     float thinning=uBake==0?smoothstep(uDensityDistances.x,uDensityDistances.y,d):0.0;
@@ -295,70 +351,131 @@ void main(){
     root=mix(root,plantRoot,(form==0?0.28:0.78)*variation);
     if(rnd.w>profile.z || !inside(root) || (uSlice>=0 && int(floor((root.y+0.5)*3.0))!=uSlice)){gl_Position=vec4(2,2,2,1);return;}
     // Extra canopy layers add leaves, not another full population of flowers.
-    bool candidate=cell.x==flowerColumn && (uBake==0 || aSurface.w<=1.0);
+    bool candidate=cell.x==flowerColumn && (row>=2 || uWeeds[vKind].x<=0.) && (uBake==0 || aSurface.w<=1.0);
     bool flower=candidate && rnd.z<profile.w*float(uGrid);
     float headChoice=float(hash(bits^0xb5297a4du)&65535u)/65535.0;
     bool seedHead=candidate && !flower && headChoice<growth.z*mix(0.65,1.35,community);
     if(part>0 && !flower && !seedHead){gl_Position=vec4(2,2,2,1);return;}
     if(flower || seedHead)form=0;
-    float yaw=rnd.z*6.2831853;
+    float yaw=(flower || seedHead?fract(headChoice+.48*rnd.x):rnd.z)*6.2831853;
     if(form!=0)yaw=float(cell.x%3+(cell.y%3)*3)*2.399963+float(groupBits&255u)*0.02464;
     vec2 bend=vec2(cos(yaw),sin(yaw));vec2 side=vec2(-bend.y,bend.x);
     float h=profile.x*mix(mix(0.72,0.42,variation),1.0,rnd.y);
-    if(form==1)h*=0.66;else if(form==2)h*=0.38;else if(form==3)h*=0.80;
+    if(form==1)h*=.50+.22*rnd.z;else if(form==2)h*=.23+.14*rnd.z;else if(form==3)h*=0.80;
     // Broad gusts and quiet leaf motion. World phase is bounded for long rides.
     float phase=dot(mod(aBase.xz,256.0),vec2(0.17180585,0.12271846))+uTime*0.75;
     vec2 wind=vec2(1,0.35)*(sin(phase)+(uComplexity>=3 ? 0.22*sin(phase*2.0+root.y) : 0.0))*h*(uComplexity==0 ? 0.0 : uWind)*0.055;
-    float spread=form==0?mix(0.16,0.55,rnd.w):(form==2?1.25:0.72);
+    float spread=form==0?mix(.13,.61,rnd.w):(form==2?1.12:1.04);
     vec2 lean=bend*h*spread+wind;
     p=aBase.xyz+vec3(root.x,dot(aSurface.xy,root)-0.002,root.y);
     float t,s;
-    if(part==0){int j=vertexID%7;t=j==6?1.0:float(j/2)/3.0;s=j==6?0.0:float(j%2)*2.0-1.0;
-      // The coarse leaf triangle needs a broad lower pair, not the narrow
-      // petiole. Its omitted root is already covered by the ground carpet.
-      if(form!=0 && uGeometryDetail==2 && j!=6)t=0.20;
-      float outline=1.0-t;
-      if(form!=0)outline=(0.10+1.35*sin(t*3.14159265))*(1.0-0.30*t);
+    if(part==0){
+      int j=vertexID%7;
+      t=j==6?1.0:float(j/2)/3.0;s=j==6?0.0:float(j%2)*2.0-1.0;
+      // Even at maximum thinning every flower retains its own stem below.
+      // Its ordinary blade is a separate, much shorter leaf at the same root.
+      if(flower || seedHead)h*=.49;
+      if(uBake==0 && form==0 && !(flower || seedHead) && profile.x<.165){
+        // Ground-cover grasses share local tussock vigour, independent
+        // direction and a common wind. No change to root admission.
+        float vigor=float((groupBits>>16u)&255u)/255.;
+        float shade=1.-smoothstep(.115,.165,profile.x);
+        h*=mix(1.,.675+.45*vigor,shade);
+        lean*=mix(1.,1.02+.77*rnd.x,shade);
+        albedo*=mix(vec3(1.),mix(vec3(.68,.75,.85),vec3(1.62,1.34,.83),vigor),shade);
+      }
+      if(form!=0 && uGeometryDetail==2 && j!=6)t=.20;
+      float outline=1.-t;
+      if(form!=0)outline=(.092+1.38*sin(t*3.14159265))*(1.-.23*t);
       if(form!=0 && uGeometryDetail==2 && j!=6)outline=max(outline,1.20);
-      float leafWidth=form==0?1.0:(form==2?2.8:(form==3?3.5:3.0));
-      float width=profile.y*((flower || seedHead)?0.16:leafWidth)*mix(0.7,1.15,rnd.w)*outline*mix(1.0,2.0,thinning);
+      bool tuft=form==0 && d<5.4 && uGeometryDetail==0 && uBake==0;
+      float leafWidth=form==0?1.0:(form==2?3.45:(form==3?3.16:2.30));
+      float width=profile.y*leafWidth*mix(.57,1.15,rnd.w)*outline*mix(1.,2.,thinning);
+      // Resolve short leaves on the two lower pairs of an existing
+      // blade. Keep the centre line and tip fixed as the sides contract.
+      float layer=tuft ? (1.-smoothstep(1.25,5.4,d))*(1.-smoothstep(.325,.67,t)) : 0.;
+      float spreadWidth=1.+layer*(1.+3.7*smoothstep(.0,.32,t));
       float forward=form==0?t*t:t;
-      vec2 off=side*s*width+lean*forward;
-      float rise=form==0?t-0.08*t*t:(form==2?sin(t*1.7):t-0.34*t*t);
+      float twist=(rnd.x-.5)*t;
+      vec2 edgeAxis=side*(1.-.53*twist*twist)+bend*twist;
+      vec2 off=edgeAxis*(s*width*spreadWidth)+lean*forward;
+      float rise=form==0?t-(.025+.30*rnd.x)*t*t:(form==2?sin(t*2.16)*.79:t-(.35+.32*rnd.z)*t*t);
+      if(form!=0)rise+=.057*(1.-s*s)*t;
+      if(form==0 && profile.x<.165 && uBake==0){
+        float curve=(1.-smoothstep(.115,.165,profile.x))*t*t;
+        off+=side*curve*(rnd.y-.5)*h*.56;
+        rise-=curve*(.044+.257*rnd.w);
+      }
+      if(form!=0){
+        off+=side*(rnd.z-.5)*h*.44*t*t;
+        rise+=.085*t*s*(rnd.x-.5)+.055*t*(rnd.z-.5);
+      }
       p+=vec3(off.x,h*rise+dot(aSurface.xy,off),off.y);
-      normal=vec3(bend.x,form==0?0.5+t:1.4,bend.y);vBlade=vec2(t,s);vForm=form;
-      albedo*=mix(0.78,1.16,rnd.x);
-      // Dry stems occur inside green tufts; herbs carry cooler, broader leaves.
-      float dry=smoothstep(1.0-growth.w-0.12,1.0-growth.w+0.12,headChoice);
-      if(form==0)albedo=mix(albedo,albedo*vec3(1.55,0.97,1.32),dry);
-      else albedo*=form==2?vec3(0.80,1.00,1.26):vec3(0.86,0.97,1.14);
+      normal=vec3(bend.x,form==0?.23+t*(.74+rnd.y):1.24,bend.y);
+      vBlade=vec2(t,s);vForm=tuft?23:form;
+      vUV=vec2(1./spreadWidth,rnd.y);
+      albedo*=mix(.67,1.22,rnd.z);
+      float dry=smoothstep(1.-growth.w-.12,1.-growth.w+.12,headChoice);
+      if(form==0)albedo=mix(albedo,albedo*vec3(1.81,1.07,1.33),dry);
+      else albedo*=form==2?vec3(.69,.94,1.36):vec3(.82,.92,1.19);
     }else{
+      // The medium and near index buffers expose five quads. The far one
+      // exposes only slots 1 and 4. Keep a complete plant on this subset.
       int hv=(vertexID-headStart)%30;
-      int petal=hv/6;int corner=hv%6;
-      const int diamond[6]=int[6](0,1,2,0,2,3);
-      int point=diamond[corner];
-      if(seedHead){
-        float level=h*float(petal)*0.035;
-        float halfWidth=profile.x*(vKind==5?0.034:0.022);
-        vec2 sideOffset=side*(point==1?-halfWidth:(point==3?halfWidth:0.0));
-        float y=h*0.77+level+(point==2?h*0.075:0.0);
-        p+=vec3(lean.x+sideOffset.x,y+dot(aSurface.xy,lean+sideOffset),lean.y+sideOffset.y);
-        normal=vec3(bend.x,0.6,bend.y);albedo=uColors[vKind]*vec3(1.55,1.04,1.60);
+      int slot=hv/6;
+      vec2 uv=quad[hv%6];
+      float lift=h*(seedHead?1.12:.945);
+      vec2 tip=lean*(seedHead?.65:.52);
+      float turn=6.2831853*headChoice;
+      vec2 tangent=vec2(cos(turn),sin(turn));
+      vec2 across=vec2(-tangent.y,tangent.x);
+      float radius=clamp(profile.x*(.041+.029*rnd.x),.007,.029);
+      float palette=float((groupBits>>8u)&255u)/255.;
+      float size=mix(.81,1.12,rnd.w);
+      if(slot<2){
+        float w=clamp(radius*.042,.00082,.00146);
+        if(uGeometryDetail==2)w*=1.35;
+        vec2 axis=slot==0?tangent:across;
+        vec2 off=tip*uv.y+axis*(uv.x*2.-1.)*w*(1.21-.29*uv.y);
+        p+=vec3(off.x,lift*uv.y+dot(aSurface.xy,off),off.y);
+        normal=vec3(-axis.y,.34,axis.x);
+        vBlade=vec2(uv.y,uv.x*2.-1.);
+        vForm=20;
+        albedo=mix(uColors[vKind],vec3(.19,.28,.043),.55);
+      }else if(seedHead){
+        // An open ear with staggered spikelets, aligned with the last
+        // segment of the culm. The outer two planes fan out near the tip.
+        vec2 axis=slot==4?tangent:(slot==3?across:normalize(across+tangent));
+        float w=clamp(.035*h,.003,.022)*size;
+        float t0=.832+uv.y*.181;
+        vec2 off=tip*t0+axis*(uv.x*2.-1.)*w;
+        p+=vec3(off.x,lift*t0+dot(aSurface.xy,off),off.y);
+        normal=vec3(-axis.y,.45,axis.x);
+        vBlade=vec2(uv.y,uv.x*2.-1.);vForm=21;
+        vUV=vec2(rnd.y,float(slot)*.37);
+        albedo=mix(uColors[vKind]*vec3(1.6,1.02,1.47),vec3(.52,.349,.096),.44+.40*rnd.x);
       }else{
-        float a=float(petal)*6.2831853/5.0+yaw;
-        float r=profile.x*mix(0.060,0.090,rnd.x);
-        vec2 along=vec2(cos(a),sin(a)),across=vec2(-along.y,along.x);
-        vec2 petalOffset=point==0?vec2(0):(point==2?along*r:along*r*0.55+across*r*(point==1?-0.34:0.34));
-        p+=vec3(lean.x+petalOffset.x,h*0.92+dot(aSurface.xy,lean+petalOffset)+(point==2?r*0.18:0.0),lean.y+petalOffset.y);
-        normal=vec3(0,1,0);
-        float palette=float((groupBits>>8u)&255u)/255.0;
-        albedo=vKind==7?vec3(0.48,0.10,0.23):vec3(0.12,0.19,0.52);
-        if(palette<0.28)albedo=vec3(0.53,0.52,0.40);
-        else if(palette<0.45)albedo=vec3(0.53,0.36,0.055);
-        if(point==0)albedo=vec3(0.38,0.22,0.025);
+        // A single lower whorl is always present. Two inclined half discs
+        // meet above its centre, giving an open cup even at grazing angles.
+        vec2 st=uv*2.-1.;
+        bool inner=slot!=4;
+        if(inner)st.x=uv.x*(slot==2?-1.:1.);
+        float slope=.46*(rnd.w-.5);
+        float cup=inner?.255+.23*rnd.x:0.;
+        float r=radius*(inner?.87:1.);
+        vec2 off=tip+(across*st.x+tangent*st.y)*r;
+        float rise=lift+r*(slope*st.y+(inner?.032:0.)+cup*abs(st.x));
+        p+=vec3(off.x,rise+dot(aSurface.xy,off),off.y);
+        vec2 grad=tangent*slope+across*(slot==2?-cup:cup);
+        normal=vec3(-grad.x,1.,-grad.y);
+        vBlade=st;vForm=22;
+        vUV=vec2(palette,inner?1.:0.);
+        albedo=vKind==7?vec3(.81,.184,.39):vec3(.148,.224,.68);
+        if(palette<.28)albedo=vec3(.83,.82,.68);
+        else if(palette<.45)albedo=vec3(.86,.526,.043);
       }
     }
-    vRoot=root;vUV=vec2(0);
+    vRoot=root;
     }
   }
   // Do this patch-constant work only for vertices that survived density,
@@ -371,12 +488,21 @@ void main(){
   if(uBake==0) vSlopeUp=aSurface.w==0.0 && aC.z==0.0 && aC.w==0.0
       ? inversesqrt(1.0+dot(aSurface.xy,aSurface.xy))
       : aSurface.w+dot(aC.zw,vRoot);
+  // The worker repurposes normal-up on gentle roadside triangles. Shorten
+  // blades at their root before projection, including the simplified LOD.
+  if(vSlopeUp < -1. && uMode==0 && uBake==0){
+    float clearance=-2.-vSlopeUp;
+    if(clearance < -.002){gl_Position=vec4(2,2,2,1);return;}
+    float h=clamp(clearance*1.7,0.,1.);
+    p.y=mix(aBase.y+dot(aSurface.xy,vRoot)-.002,p.y,.39+.61*h);
+  }
   // Evaluate root shading after interpolation. Computing it at vertices made
   // the 1/3/5-triangle levels have different mean brightness.
   float sun=0.68;
   if(uBake==0 && uMode==0 && (uVertexCache==0 || d<3.0)) sun=mix(sun,abs(dot(normalize(mat3(uModel)*normal),normalize(-uSun))),0.25*(1.0-smoothstep(1.0,3.0,d)));
   vec3 light=(vec3(0.55,0.64,0.50)+vec3(1,0.96,0.9)*(2.55*sun))*0.55;
   vec3 lit=albedo*light;vColor=pow(lit/(lit+vec3(1)),vec3(1.0/2.2));
+  if(vForm==6)vColor=mat3(uModel)*normal;
   // Use the real surface position, before the decal's depth-only bias.
   // Relative shadow matrices retain precision far from the map origin.
   vShadowRelative=mat3(uModel)*(p-uCamera);

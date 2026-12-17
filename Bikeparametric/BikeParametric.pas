@@ -30,9 +30,9 @@ uses
   X3DNodes, X3DFields, Generics.Collections,
   fpjson,
   CharacterActors, CharacterArchetypes, CharacterResourceIdentity, CharacterAttachmentLights,
-  RiderMotion, RiderDynamics, RiderAttention, RiderHandGrip, AvatarGait, RiderGroundTurn, RiderDrift,
+  RiderMotion, RiderDynamics, RiderAttention, RiderHandGrip, AvatarGait, RiderGroundTurn, RiderDrift, RiderFootSupport,
   RiderTripo, RiderBodyParameters, RiderCorrectiveData, GltfCore,   { authored Tripo rig + CGE native skinning (TTripoRiderScene) }
-  BikeGpuSkin,  { GPU-скин райдера: процедурная поза в вершинном шейдере (этап 2) }
+  RiderFrameWorkers, BikeGpuSkin,  { GPU-скин райдера: процедурная поза в вершинном шейдере (этап 2) }
   BikeGpuSpin, BikeFamilies, BikeSurfaceMaterial; { GPU вращение и материалы велосипеда }
 
 { ═══════════════════════════════════════════════════════════════════
@@ -382,6 +382,7 @@ type
     AnimElapsed: Double;
     TripoPrevElapsed: Double;
     GroundTurn: TGroundTurnFrame;
+    StopFooting:TStopFooting;
     Drift: TRiderDriftState;
     Phase: Single;
     WheelPhase: Single;
@@ -418,6 +419,8 @@ type
   private
     FOnFoot, FOnFootSavedGpu: Boolean;
     FGroundTurn: TGroundTurnFrame;
+    FStopFooting:TStopFooting;
+    FFootPatch:array[0..1]of TFootPatch;
     FOwner: TComponent;
     FGroup: TCastleTransform;
     { ЕДИНАЯ сцена байка: весь байк (рама/колёса/шатун/райдер) + райдер GLB +
@@ -452,6 +455,7 @@ type
       requested class list, reused across rebuilds so animation state on
       each component (shader uniform refs, per-frame caches) survives. }
     FComponents: array of TBikeComponent;
+    FDrive: TBikeComponent; { borrowed from FComponents until the next replacement }
     { Captured from the most recent Build / BuildWithLOD / RebuildSub so
       AnimateFrame can reproduce the call without the caller re-passing
       them. FDisabled is a reference; caller guarantees its lifetime. }
@@ -524,6 +528,7 @@ type
       AnimateFrame can read pedal/grip/saddle positions without a builder. }
     FRiderEvaluator: TTripoRiderScene;
     FCharacterActor:TCharacterActor;
+    FCycleForecast:TCyclingForecast;
     FCharacterLights:TCharacterAttachmentLights;
     FCharacterDefinition:ICharacterDefinition;
     FCharacterProfileKey:string;
@@ -691,6 +696,7 @@ type
     procedure SetShadowStrength(const V: Single);
     procedure SetShadowCatchGain(const V: Single);
     function GetAxleHalfSpanM: Single;
+    function GetWheelRadiusM: Single;
     function GetRiderStanceHalf: Single;
     procedure SetShadowSunDir(const V: TVector3);
     procedure SetShadowSunIntensity(const V: Single);
@@ -758,6 +764,7 @@ type
     procedure CaptureSkeleton(ASkel: TBikeSkeleton; RebuildShadow: Boolean = True);
     procedure EnsureAnimationAnchors;
     function ResolveAnimationGrip(const Side: string; Idx: Integer): TVector3;
+    procedure ApplyStopFooting(var Pose:TRiderPose);
     procedure UpdateTripoRider(ElapsedSec: Double);
     { Переворот единой сцены: переносит байк-части в сцену загруженного
       райдера (FBikeContainer) и делает её рендер-сценой в FGroup. }
@@ -832,6 +839,9 @@ type
     property OnFootFrame: TGaitFrame read GetOnFootFrame;
     property OnFootPhase: Single read GetOnFootPhase;
     property GroundTurn: TGroundTurnFrame read FGroundTurn write FGroundTurn;
+    function NeedsFooting:Boolean;inline;
+    procedure PrepareStandingStart;
+    procedure PrepareStopFooting(const Query:TFootHeightQuery;Epoch:QWord);
     procedure SetRiderEffort(Intensity: Single);
     procedure SetRiderAttention(const Value: TRiderAttentionFrame);
     function RiderBackContact(const HelperWorld:TVector3;out Point:TVector3;
@@ -1228,6 +1238,7 @@ type
       0 — скелет/кости недоступны. НЕ из bbox: bbox модели раздут
       теневым catcher'ом/rig'ом и давал пробы в метрах от колёс. }
     property AxleHalfSpanM: Single read GetAxleHalfSpanM;
+    property WheelRadiusM: Single read GetWheelRadiusM;
     property SteerAngleDeg: Single read FSteerAngleDeg write SetSteerAngleDeg;
   end;
   {$M-}
@@ -1289,7 +1300,7 @@ var
 
 implementation
 
-uses SceneDaylight, CastleEffectSharing, RiderGarmentState, RiderRuntimeAudit, BikeSeatSurface, BikeFramePaint,
+uses BikeLamps, CastleEffectSharing, RiderGarmentState, RiderRuntimeAudit, BikeSeatSurface, BikeFramePaint,
   CastleRenderOptions, RiderPoseCatalog, TripoRig,
   CastleShapes,
   CastleSceneCore,  { SceneLifecycleLog — сборка/освобождение составной сцены райдера }
@@ -1910,8 +1921,10 @@ begin
       NJ := (J + 1) mod TubeSegments;
       A := I * TubeSegments + J; B := I * TubeSegments + NJ;
       C := NI * TubeSegments + NJ; D := NI * TubeSegments + J;
-      IFS.FdCoordIndex.Items.Add(A); IFS.FdCoordIndex.Items.Add(B);
-      IFS.FdCoordIndex.Items.Add(C); IFS.FdCoordIndex.Items.Add(D);
+      { Increasing wheel angle crossed with increasing tube angle gives
+        the exterior normal, including on the inner bead. }
+      IFS.FdCoordIndex.Items.Add(A); IFS.FdCoordIndex.Items.Add(D);
+      IFS.FdCoordIndex.Items.Add(C); IFS.FdCoordIndex.Items.Add(B);
       IFS.FdCoordIndex.Items.Add(-1);
     end;
   end;
@@ -2431,37 +2444,9 @@ begin
   ARoot.AddChildren(VP);
 end;
 
-procedure AttachBikeLamp(Parent:TTransformNode;const Center:TVector3;Front:Boolean);
-var Mount:TTransformNode;Lens:TShapeNode;Glass:TSphereNode;App:TAppearanceNode;
-    Mat:TMaterialNode;Effect:TEffectNode;Part:TEffectPartNode;Color:TVector3;
-begin
-  Mount:=TTransformNode.Create;Mount.Translation:=Center;
-  if Front then begin
-    Mount.X3DName:='HeadlampLens';Mount.Scale:=Vector3(0.029,0.024,0.029);
-    Color:=Vector3(1,0.93,0.75);
-  end else begin
-    Mount.X3DName:='TailLampLens';Mount.Scale:=Vector3(0.019,0.022,0.033);
-    Color:=Vector3(1,0.048,0.012);
-  end;
-  Parent.AddChildren(Mount);
-  Lens:=TShapeNode.Create;Mount.AddChildren(Lens);
-  Glass:=TSphereNode.Create;Glass.Radius:=1;Lens.Geometry:=Glass;
-  App:=TAppearanceNode.Create;Lens.Appearance:=App;
-  Mat:=TMaterialNode.Create;Mat.DiffuseColor:=Color*0.28;App.Material:=Mat;
-  Effect:=TEffectNode.Create;Effect.Language:=slGLSL;App.FdEffects.Add(Effect);
-  Effect.AddCustomField(TSFVec3f.Create(Effect,True,'lamp_color',Color));BindDaylight(Effect);
-  Part:=TEffectPartNode.Create;Part.ShaderType:=stFragment;
-  Part.Contents:='uniform vec3 lamp_color; uniform vec4 rz_daylight; uniform bool castle_ScreenEmission;'+#10+
-    'void PLUG_fragment_end(inout vec4 c){'+#10+
-    '  c.rgb=mix(c.rgb,lamp_color,rz_daylight.z);'+#10+
-    '  if(castle_ScreenEmission)c.a=1.-rz_daylight.z;'+#10+
-    '}';
-  Effect.SetParts([Part]);ShareEffectProgram(Effect);
-end;
-
 function TBikeBuilder.Build: TX3DRootNode;
 var
-    BikeRoot: TTransformNode; Ctx: TBikeBuildContext; LampPos:TVector3;
+    BikeRoot: TTransformNode; Ctx: TBikeBuildContext; LampPos,PostBase:TVector3;
     I, ChildBefore: Integer; CenterX: Single;
     CompName: string;
     IsDisabled: Boolean;
@@ -2494,9 +2479,10 @@ begin
         { One lamp pair belongs to the frame, including in split LOD builds. }
         if CompName='Frame' then begin
           if FSkeleton.TryGetBone('stem_end',LampPos) then
-            AttachBikeLamp(Ctx.SteerRoot,Ctx.O(LampPos)+Vector3(0.048,0.026,0.036),True);
-          if FSkeleton.TryGetBone('seatpost_top',LampPos) then
-            AttachBikeLamp(BikeRoot,Ctx.O(LampPos)+Vector3(-0.045,-0.040,0),False);
+            AddBarLight(Ctx.SteerRoot,Ctx.O(LampPos),Ctx.DetailLevel);
+          if FSkeleton.TryGetBone('seatpost_clamp',LampPos) and
+             FSkeleton.TryGetBone('seat_tube_top',PostBase) then
+            AddSeatpostLight(BikeRoot,Ctx.O(LampPos),Ctx.O(PostBase),Ctx.DetailLevel);
         end;
       end;
 
@@ -2659,6 +2645,7 @@ begin
   Result.AnimElapsed:=FAnimElapsed;
   Result.TripoPrevElapsed:=FTripoPrevElapsed;
   Result.GroundTurn:=FGroundTurn;
+  Result.StopFooting:=FStopFooting;
   Result.Drift:=FDrift;
   Result.Phase:=FPhase;
   Result.WheelPhase:=FWheelPhase;
@@ -2699,6 +2686,7 @@ end;
 
 procedure TBikeInstance.RestoreReplay(const Saved: TBikePlaybackState);
 begin
+  if FCycleForecast<>nil then FCycleForecast.Invalidate;
   FAttention:=Saved.Attention;FPartnerContact:=Saved.PartnerContact;
   ApplyRiderPose(Saved.Pose,0);
   FSteerAngleDeg:=Saved.SteerAngleDeg;
@@ -2709,6 +2697,8 @@ begin
   FAnimElapsed:=Saved.AnimElapsed;
   FTripoPrevElapsed:=Saved.TripoPrevElapsed;
   FGroundTurn:=Saved.GroundTurn;
+  FStopFooting:=Saved.StopFooting;
+  FFootPatch[0].Clear;FFootPatch[1].Clear;
   FDrift:=Saved.Drift;
   FPhase:=Saved.Phase;
   FWheelPhase:=Saved.WheelPhase;
@@ -2810,6 +2800,10 @@ begin
     if FGroup.HasWorldTransform then C.SetEvaluationParentWorld(FGroup.WorldTransform)
     else C.SetEvaluationParentWorld(FGroup.Transform);
     ApplyTripoBodyShape;UpdateTripoRider(0);
+    { A detached rider no longer receives the actor's lighting state.
+      Select its local solar key before warmup, while the parent transform
+      is still known. The first sampled pose must keep that light layout. }
+    if FShadowSunUseWorld then C.SetWorldSunDirection(FShadowSunWorld);
     C.ClearEvaluationParentWorld;
     FGroup.Add(C.Scene);
   except
@@ -2900,6 +2894,10 @@ begin
     FBase*Cycle с билда. Флаг GpuAnim по умолчанию ВКЛючён (этап 5 закрыт —
     аналитическая тень есть); False — старый CPU-путь (A/B и фолбэк). }
   FPhase := 0; FWheelPhase := 0; FAccumTime := 0;
+  if FutureFramesEnabled then begin
+    PrepareFrameWorkers;
+    FCycleForecast:=TCyclingForecast.Create;
+  end;
   FPhasePrevElapsed := 0; FPhaseStarted := False; FPhaseSynced := False;
   FCrankIntervalCur := -1; FWheelIntervalCur := -1;
   FGpuAnim := True;
@@ -3073,6 +3071,7 @@ end;
 destructor TBikeInstance.Destroy;
 var I: Integer;
 begin
+  FreeAndNil(FCycleForecast);
   if SceneLifecycleLogEnabled then SceneLifecycleLog(Format(
     'BIKE-FREE begin inst=$%p group=$%p bikescene=$%p rigscene=$%p tripomounted=%s',
     [Pointer(Self), Pointer(FGroup), Pointer(FBikeScene), Pointer(FShadowRigScene),
@@ -3132,6 +3131,7 @@ begin
   SetLength(FComponents, Length(AClasses));
   for I := 0 to High(AClasses) do
     FComponents[I] := AClasses[I].Create;
+  FDrive:=Component(TDrivetrainComponent);
 end;
 
 procedure TBikeInstance.NotifyBuildBegin(SubIdx: Integer; PreserveAnim: Boolean);
@@ -3240,6 +3240,8 @@ begin
     FGpuSkin.UsesPreparedPose;
   if not CommonPose then EnsureEditableCharacter;
   FOnFoot:=Value;ResetPartnerContact;
+  FStopFooting:=Default(TStopFooting);
+  FFootPatch[0].Clear;FFootPatch[1].Clear;
   FGroundTurn:=Default(TGroundTurnFrame);
   FDrift:=Default(TRiderDriftState);
   if FTripoRider<>nil then FTripoRider.ResetLocomotion;
@@ -3849,6 +3851,10 @@ begin
       выполняет шейдер; на CPU-пути следующий DriveSpinNodesCPU сам перепишет. }
     if FSpinNodesValid then
     begin
+      if FPedNodesValid then begin
+        if FPedFootR<>nil then FPedFootR.FdRotation.Send(Vector4(0,0,1,0));
+        if FPedFootL<>nil then FPedFootL.FdRotation.Send(Vector4(0,0,1,0));
+      end;
       for I := 0 to FSpinCranks.Count - 1 do TTransformNode(FSpinCranks[I]).FdRotation.Send(Vector4(0, 0, 1, 0));
       for I := 0 to FSpinPedalR.Count - 1 do TTransformNode(FSpinPedalR[I]).FdRotation.Send(Vector4(0, 0, 1, 0));
       for I := 0 to FSpinPedalL.Count - 1 do TTransformNode(FSpinPedalL[I]).FdRotation.Send(Vector4(0, 0, 1, 0));
@@ -3933,18 +3939,14 @@ begin
 end;
 
 function TBikeInstance.DriveMetresPerCrankRevolution: Single;
-var W: TWheelComponent; C: TCranksetComponent; D: TDrivetrainComponent;
-  RadiusM: Single;
+var C: TCranksetComponent; D: TDrivetrainComponent;
 begin
   Result := 5.5; { preview development for bicycles with selectable gears }
   if not IsFixedGear then Exit;
   C := TCranksetComponent(Component(TCranksetComponent));
   D := TDrivetrainComponent(Component(TDrivetrainComponent));
   if (C = nil) or (C.ChainringTeeth < 1) or (D.CassetteTeeth[0] < 1) then Exit;
-  W := TWheelComponent(Component(TWheelComponent));
-  RadiusM := WHEEL_RADIUS_FALLBACK_M;
-  if (W <> nil) and (W.WheelRadius > 1) then RadiusM := W.WheelRadius / 1000;
-  Result := 2 * Pi * RadiusM * C.ChainringTeeth / D.CassetteTeeth[0];
+  Result := 2 * Pi * WheelRadiusM * C.ChainringTeeth / D.CassetteTeeth[0];
 end;
 
 function TBikeInstance.VisualCadence(SensorCadence, SpeedMps: Single): Single;
@@ -3957,8 +3959,7 @@ end;
 
 procedure TBikeInstance.SetWheelSpeedMps(SpeedMps: Single);
 var
-  W: TWheelComponent;
-  radiusM, circumM: Single;
+  circumM: Single;
 begin
   FForwardSpeedMps:=Max(SpeedMps,0);
   { То же для колёс: период одного оборота = длина окружности / скорость.
@@ -3972,12 +3973,7 @@ begin
     Exit;
   end;
 
-  radiusM := WHEEL_RADIUS_FALLBACK_M;      { ~700c fallback if no wheel component found }
-  W := TWheelComponent(Component(TWheelComponent));
-  if (W <> nil) and (W.WheelRadius > 1.0) then
-    radiusM := W.WheelRadius / 1000.0;   { mm -> m }
-
-  circumM := 2.0 * Pi * radiusM;
+  circumM := 2.0 * Pi * WheelRadiusM;
   if circumM < 1E-3 then Exit;
   FWheelIntervalCur := circumM / SpeedMps;           { seconds per revolution }
   if FGpuAnim then Exit;
@@ -4306,12 +4302,22 @@ begin
 end;
 
 function TBikeInstance.ResolveAnimationGrip(const Side: string; Idx: Integer): TVector3;
-var P: TVector3;
+var P: TVector3; Bar:TDropBarComponent;
 begin
   if not FBikeSkeleton.TryGetBone('place_' + Side + '_' + IntToStr(Idx), P) then
     if not FBikeSkeleton.TryGetBone('place_' + Side + '_1', P) then
       Exit(GripBoneFallback(FBikeSkeleton, Side, FAnimCenterX, FAnimBB));
   Result := Vector3(P.X - FAnimCenterX, P.Y, P.Z);
+  if (Idx<>1) or (BarType=btFlat) then Exit;
+  Bar:=TDropBarComponent(Component(TDropBarComponent));
+  if (Bar=nil) or (not Bar.ShowHoods) or
+    not (SameText(Bar.ModelURL,'bike/dropbar.glb') or
+         SameText(Bar.ModelURL,'bike/dropbar-classic.glb')) then Exit;
+  { Place1 is on the rubber surface, the hand marker is in the palm.
+    The two stock locators are asymmetric. Fit each one once in bar
+    space so steering and interrupted transfers move the contact too. }
+  if Side='r' then Result:=Result+Vector3(0.0015,0.0128,-0.0015)
+  else Result:=Result+Vector3(0.0009,0.0118,-0.0069);
 end;
 
 procedure TBikeInstance.EnsureAnimationAnchors;
@@ -4818,12 +4824,10 @@ begin
   FTripoRider.ApplyGlossCorrection(FTripoRoughness, FTripoMetallic); { PBR: roughness/metallic multipliers, 1 = as authored }
   ApplyHelmetTint;
   FTripoRider.HelmetPitchXDeg := FHelmetPitchX;
-  if FGpuAnim then
-  begin
-    FTripoRider.EnsureNativeSkinReady;
-    if FGpuSkin <> nil then
-      FGpuSkin.RefreshBind;
-  end;
+  if FGpuAnim then FTripoRider.EnsureNativeSkinReady;
+  { A disabled skin survives a CPU preview. It must see the new spine
+    and limb lengths before switching the same rider back to GPU posing. }
+  if FGpuSkin <> nil then FGpuSkin.RefreshBind;
 end;
 
 { BicycleAnkleFlexCurve (анклинг) живёт в BikeGfxUtil — единый источник
@@ -4881,6 +4885,87 @@ begin
   SyncV(P.LegFreeLPos, FTripoLegFreeLPos);
 end;
 
+procedure TBikeInstance.PrepareStandingStart;
+var Phase:Single;
+begin
+  { Run only when the game first creates a waiting rider. Later stops,
+    transfers and replay restores retain the recorded crank angle. }
+  if not NeedsFooting or IsFixedGear or (FAccumTime>0)or
+    (FForwardSpeedMps>0.01)or(FBikeSkeleton=nil)then Exit;
+  EnsureAnimationAnchors;
+  if FAnimAnchorsHaveBB and LaunchCrankPhase(FAnimCrankR,FAnimCrankL,
+    FTripoLegFreeR,FTripoLegFreeL,FTripoPedalDir,Phase)then
+  begin
+    FPhase:=Phase;
+    FPhaseSynced:=True;
+  end;
+end;
+
+function TBikeInstance.NeedsFooting:Boolean;
+begin
+  Result:=FBaseRiderPose.Grounded and not FBaseRiderPose.Special and
+    not FOnFoot and not FGroundTurn.Active and not FDrift.Frame.Active and
+    ((FTripoLegFreeR>0.001)or(FTripoLegFreeL>0.001));
+end;
+
+procedure TBikeInstance.PrepareStopFooting(const Query:TFootHeightQuery;Epoch:QWord);
+var M:TMatrix4;X,Y,Z:TVector3;Center:Single;Both:Boolean;
+  procedure Plant(I:Integer;const Anchor:TVector3;Weight:Single);
+  var A,Base,D:TVector3;
+  begin
+    if(Weight<0.001)or(Abs(Anchor.Y)>0.001)then Exit;
+    A:=Anchor;
+    A.X:=A.X-Center;
+    Base:=A;
+    { Keep the foot just outside the pedal and avoid locking the knee
+      behind the hip. The wider two-foot stance straddles the frame. }
+    if Both then A.Z:=EnsureRange(A.Z,-0.262,0.262)
+    else begin
+      A.X:=A.X+0.048;
+      if Abs(A.Z)<0.232 then A.Z:=(1-2*I)*0.232;
+    end;
+    if not FFootPatch[I].Fit(M.MultPoint(A),X,Y,Z,Query,Epoch,D)then Exit;
+    FStopFooting[I].Shift:=A-Base+D;
+    FStopFooting[I].Valid:=True;
+  end;
+begin
+  FStopFooting:=Default(TStopFooting);
+  if not NeedsFooting or not Assigned(Query)or (FBikeSkeleton=nil)or
+    (FGroup=nil)or not FGroup.HasWorldTransform then Exit;
+  Center:=BikeCenterX(FBikeSkeleton);
+  M:=FGroup.WorldTransform;
+  X:=M.MultDirection(Vector3(1,0,0));Y:=M.MultDirection(Vector3(0,1,0));
+  Z:=M.MultDirection(Vector3(0,0,1));
+  Both:=(FTripoLegFreeR>0.99)and(FTripoLegFreeL>0.99);
+  Plant(0,FTripoLegFreeRPos,FTripoLegFreeR);
+  Plant(1,FTripoLegFreeLPos,FTripoLegFreeL);
+end;
+
+procedure TBikeInstance.ApplyStopFooting(var Pose:TRiderPose);
+var D,Weight,Both:Single;
+  procedure Adjust(I:Integer;var P:TVector3;Free:Single);
+  begin
+    if(Free<=0.001) or not FStopFooting[I].Valid then Exit;
+    { Keep the original lift arc. The animation already multiplies
+      this endpoint by the transfer weight when leaving the pedal. }
+    P:=P+FStopFooting[I].Shift;
+    D:=Min(D,FStopFooting[I].Shift.Y);
+    Weight:=Max(Weight,Free);
+  end;
+begin
+  if FGroundTurn.Active or FDrift.Frame.Active or FOnFoot or Pose.Special then Exit;
+  Weight:=0;D:=0.025;
+  Adjust(0,Pose.LegFreeRPos,Pose.LegFreeR);
+  Adjust(1,Pose.LegFreeLPos,Pose.LegFreeL);
+  if Weight=0 then Exit;
+  Both:=Min(Pose.LegFreeR,Pose.LegFreeL);
+  { When the crank is high over a drop the pelvis must come down too.
+    On a raised stone the support knee bends. Do not lift the rider
+    by the full kerb height or release the opposite pedal. }
+  Pose.OffsetY:=Pose.OffsetY+Weight*(Max(-0.175,D)-0.011-0.007*Both);
+  Pose.OffsetZ:=Pose.OffsetZ*(1-Both);
+end;
+
 procedure TBikeInstance.SetRiderEffort(Intensity: Single);
 begin
   FRiderEffortTarget := EnsureRange(Intensity, 0.0, 3.0);
@@ -4928,7 +5013,7 @@ begin
     (FBodyParameters.WeightKg-75)*0.0004,0.07,0.12);
   Point:=Upper*0.6+Lower*0.4+Normal*Thickness+Side*(NearSide*0.145);
   Point:=FGroup.WorldTransform.MultPoint(Point);
-  Frame.Forward:=Up;Frame.Palm:=-Normal;Frame.Weight:=1;
+  Frame.Forward:=Up;Frame.Palm:=-Normal;Frame.Weight:=1;Frame.Hood:=0;
   Frame:=TransformGripFrame(Frame,FGroup.WorldTransform);
   Result:=True;
 end;
@@ -5019,6 +5104,11 @@ begin
   UpdateTripoRider(FTripoPrevElapsed);
   if FTripoRider<>nil then FTripoRider.UpdateAppearance(0,FForwardSpeedMps,
     FRiderEffort,FRiderCrankPhase,FBreathPhase,FBreathLoad);
+  { RestoreReplay published the initial pose. This second, settled sample
+    also has to reach the actor before a paused view or a joint readback
+    can see it. Use the same steering and publication order as AnimateFrame. }
+  if FVisualDetailRequired and not BikeDebugDisableSteer then DriveSteerNodes;
+  CommitCharacter;
 end;
 
 function TBikeInstance.BodyDynamicsDebugJson:TJSONObject;
@@ -5444,6 +5534,8 @@ begin
     GPU-путь — шейдер из того же FPhase (см. ветку FGpuAnim ниже). }
   if FVisualDetailRequired and not FGpuAnim then
     DriveSpinNodesCPU(Phase, FWheelPhase);
+  if FVisualDetailRequired and (FDrive<>nil) then
+    TDrivetrainComponent(FDrive).DriveChain(Phase,FTripoPedalDir);
 
   { Sway/Bob amplitudes come from the live (animated) pose — evaluated AFTER LivePose
     is resolved below, otherwise they read a zeroed pose and nothing moves. }
@@ -5532,6 +5624,10 @@ begin
     TurnPose.HandFreeRPos:=TurnGrip;
     LivePose:=LerpRiderPose(LivePose,TurnPose,FGroundTurn.Blend);
   end;
+  if (LivePose.LegFreeR>0.001)or(LivePose.LegFreeL>0.001) then
+    ApplyStopFooting(LivePose)
+  else if FStopFooting[0].Valid or FStopFooting[1].Valid then
+    FStopFooting:=Default(TStopFooting);
   LiveOffset := Vector3(LivePose.OffsetX, LivePose.OffsetY, LivePose.OffsetZ);
   { An interrupted support gesture retracts using the last local target;
     it never chases a departed peer or swaps hands half-way through. }
@@ -5779,7 +5875,7 @@ begin
     TurnBar.Y:=TurnBar.Y+FGroundTurn.BikeLift;
     GripL:=GripL*(1-FGroundTurn.Blend)+TurnBar*FGroundTurn.Blend;
     FromFrameR.Forward:=Vector3(0,0,-1);FromFrameR.Palm:=Vector3(0,1,0);
-    FromFrameR.Weight:=1;
+    FromFrameR.Weight:=1;FromFrameR.Hood:=0;
     LivePose.HandFrameR:=BlendGripFrame(LivePose.HandFrameR,FromFrameR,FGroundTurn.Blend);
     LivePose.HandFrameL:=BlendGripFrame(LivePose.HandFrameL,GripFrame(1,1),FGroundTurn.Blend);
   end;
@@ -5813,7 +5909,7 @@ begin
       { Fingers follow the forearm back into the side hem. A purely
         vertical hand asks for more wrist bend than the anatomical limit;
         the coupled contact solve then oscillates around the target. }
-      FromFrameL.Forward:=Vector3(-1,0,0);FromFrameL.Palm:=Vector3(0,0,1);FromFrameL.Weight:=1;
+      FromFrameL.Forward:=Vector3(-1,0,0);FromFrameL.Palm:=Vector3(0,0,1);FromFrameL.Weight:=1;FromFrameL.Hood:=0;
       LivePose.HandFrameL:=BlendGripFrame(LivePose.HandFrameL,FromFrameL,Alpha);
       { Contact constrains the palm at either end. During transfer the hand
         follows its forearm, rather than trying to satisfy two opposing
@@ -5916,6 +6012,8 @@ begin
     FootPitchR := AnklingFootPitch(CrankR, Ang, LivePose.AnkleFlex) * (1 - freeR);
     FootPitchL := AnklingFootPitch(CrankL, Ang, LivePose.AnkleFlex) * (1 - freeL);
   end;
+  FootPitchR:=FootPitchR+SupportedPedalPitch(freeR,freeL);
+  FootPitchL:=FootPitchL+SupportedPedalPitch(freeL,freeR);
   FTripoRider.FootPitchR := FootPitchR;   { roll the foot bone by the same angle }
   FTripoRider.FootPitchL := FootPitchL;
   FTripoRider.FootYawDeg := FTripoFootYawDeg*(1-FGroundTurn.Blend);
@@ -5936,11 +6034,8 @@ begin
   FTripoRider.ShoulderTwistDeg := 0;
   FFrameContacts[0] := AnkleR; FFrameContacts[1] := AnkleL;
 
-  { ── GPU-аним (этап 2): вся процедурная поза (ноги/спина/руки, LBS) считается
-    в вершинном шейдере из uPhase. CPU шлёт только uniform'ы; UpdatePose и всё,
-    что читает posed-позу рига (платформенные педали, Posed*-маркеры),
-    пропускаем. Платформенные педали (PedalRightFoot/LeftFoot roll) под GpuAnim
-    пока не обновляются — вернутся в этапе 4 вместе с байком в шейдере. ── }
+  { The pose worker calculates the final sole axes alongside the leg IK.
+    Link the spin effects while it runs, then send all spin fields together. }
   if FGpuAnim then
   begin
     PrepareCharacterPoseDriver;
@@ -5969,7 +6064,7 @@ begin
       end;
       FGpuSkin.BeginCyclingFrame(Phase, FTripoRider.Scene.InverseTransform,
         O(BB), CrankR, CrankL, QZ, FTripoPedalDir, GripR, GripL,
-        O(LivePose.LegFreeRPos), O(LivePose.LegFreeLPos), LivePose);
+        O(LivePose.LegFreeRPos), O(LivePose.LegFreeLPos), LivePose,FCycleForecast);
     end;
     try
       { этап 4: колёса/шатуны/педали — вращение в шейдере из тех же фаз }
@@ -5982,10 +6077,13 @@ begin
         else
           FBikeScene.ProcessEvents := True;   { Send() uniform'ов до GPU }
       end;
-      if FGpuSpin <> nil then
-        FGpuSpin.SendFrame(Phase, FWheelPhase, LivePose.AnkleFlex, 1 - freeR, 1 - freeL);
     finally
       if FGpuSkin<>nil then FGpuSkin.FinishCyclingFrame;
+    end;
+    if FGpuSpin<>nil then begin
+      if FGpuSkin<>nil then
+        FGpuSpin.SendFrame(Phase,FWheelPhase,FGpuSkin.PedalAxis(0),FGpuSkin.PedalAxis(1))
+      else FGpuSpin.SendFrame(Phase,FWheelPhase,Vector2(1,0),Vector2(1,0));
     end;
     T1u := Timer;
     FDiagGpuSend := FDiagGpuSend * 0.95 + TimerSeconds(T1u, T0u) * 1000 * 0.05;
@@ -6370,6 +6468,14 @@ begin
   if V > 45 then FSteerAngleDeg := 45
   else if V < -45 then FSteerAngleDeg := -45
   else FSteerAngleDeg := V;
+end;
+
+function TBikeInstance.GetWheelRadiusM: Single;
+var W:TWheelComponent;
+begin
+  Result:=WHEEL_RADIUS_FALLBACK_M;
+  W:=TWheelComponent(Component(TWheelComponent));
+  if (W<>nil) and (W.WheelRadius>1) then Result:=W.WheelRadius*0.001;
 end;
 
 function TBikeInstance.GetAxleHalfSpanM: Single;

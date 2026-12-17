@@ -11,6 +11,7 @@ const
   TREE_FRUIT_GEOMETRY_VERSION = 1;
   TREE_ROWAN_GEOMETRY_VERSION = 2; { open pinnate foliage and terminal bunches }
   TREE_REGIONAL_GEOMETRY_VERSION = 1;
+  TREE_SHRUB_GEOMETRY_VERSION = 2; { basal stems and attached leafy shoots }
   TREE_IDENTITY_VERSION = 1; { preserve position/type identity across profile upgrades }
   TREE_MAX_AGE = 4095;
   TREE_MAX_PRIMARY_BRANCHES = 48;
@@ -533,6 +534,15 @@ var Data: TTreeData; BC,LC,CC,NC,I,J,N,First,Last,Dep,ParentIndex: Integer;
     Bend:=Vec((HashUnit(ID,12)-0.5)*P.Irregularity*LengthM*0.55,
       LengthM*0.16, (HashUnit(ID,13)-0.5)*P.Irregularity*LengthM*0.55);
     Result.Control:=Add(Mix(Start,Result.Tip,0.5),Bend);
+    if (P.Species=tsShrub) and (Depth>0) then begin
+      { New leaders turn toward the sky, old side branches bend outward.
+        Anchor all descendants on the resulting curve. }
+      Result.Control:=Add(Result.Control,
+        Vec((HashUnit(ID,8811)-0.5)*LengthM*0.25,
+            (HashUnit(ID,8812)-0.86)*LengthM*0.26,
+            (HashUnit(ID,8813)-0.5)*LengthM*0.25));
+      Result.Control.Y:=Max(Min(0.06,P.Height*0.035),Result.Control.Y);
+    end;
     if (P.Species=tsOak) and (Depth>0) then begin
       { Heavy crooked scaffold limbs; the curvature is inherited by finer wood. }
       Result.Control:=Add(Result.Control,Vec((HashUnit(ID,18)-0.5)*LengthM*P.Irregularity*0.65,
@@ -586,6 +596,11 @@ begin
     T:=HashUnit(P.Seed,8601);
     if T<0.10 then StemCount:=3 else if T<0.30 then StemCount:=2;
   end;
+  { A broadleaf bush renews itself with several basal shoots. The same
+    seed carries its growth habit through every season and detail level.
+    Retain the primary branch budget instead of duplicating the bush. }
+  if P.Species=tsShrub then
+    StemCount:=2+Min(2,Trunc(3*HashUnit(P.Seed,8820)));
   for StemIndex:=0 to StemCount-1 do begin
   Seed:=Hash32(P.Seed);
   if StemIndex>0 then Seed:=HashChild(Seed,TREE_MAX_PRIMARY_BRANCHES+StemIndex);
@@ -607,7 +622,20 @@ begin
   if IsShrub(P.Species) then begin
     B.Tip:=Scale(B.Tip,0.22); B.Control:=Scale(B.Control,0.22);
   end;
-  if StemCount>1 then begin
+  if P.Species=tsShrub then begin
+    A:=BendAngle+StemIndex*Pi*2/StemCount+(HashUnit(Seed,8821)-0.5)*0.46;
+    R:=Min(P.Height*0.068,P.TrunkRadius*(0.68+HashUnit(Seed,8822)*1.48));
+    B.Start:=Vec(Cos(A)*R,0,Sin(A)*R);
+    B.Radius:=P.TrunkRadius*(0.86+HashUnit(Seed,8823)*0.27)/Sqrt(StemCount);
+    Len:=P.Height*(0.14+HashUnit(Seed,8824)*0.24);
+    R:=R+Len*(0.17+HashUnit(Seed,8825)*0.53);
+    B.Tip:=Vec(Cos(A)*R,Len,Sin(A)*R);
+    B.Control:=Mix(B.Start,B.Tip,0.30);
+    B.Control.Y:=Len*0.61;
+    Tw:=(HashUnit(Seed,8828)-0.5)*Len*0.57;
+    B.Control.X:=B.Control.X-Sin(A)*Tw;
+    B.Control.Z:=B.Control.Z+Cos(A)*Tw;
+  end else if StemCount>1 then begin
     A:=BendAngle+StemIndex*Pi*2/StemCount+(HashUnit(Seed,8602)-0.5)*0.25;
     Len:=P.Height;
     if StemIndex>0 then Len:=Len*(0.80+HashUnit(Seed,8603)*0.15);
@@ -646,9 +674,13 @@ begin
     end;
     if P.Species=tsMaple then
       T:=P.CrownStart+(0.94-P.CrownStart)*(I div 2+0.5)/((P.PrimaryBranches+1) div 2);
-    if IsShrub(P.Species) then T:=0.06+HashUnit(Seed,16)*0.40;
+    if P.Species=tsJuniper then T:=0.06+HashUnit(Seed,16)*0.40;
     A:=BranchIndex*2.39996323+ParentIndex*Pi*2/StemCount+(HashUnit(Seed,1)-0.5)*P.Irregularity*1.5;
     if P.Species=tsBirch then A:=A+BendAngle;
+    if P.Species=tsShrub then begin
+      T:=0.08+HashUnit(Seed,16)*0.52;
+      A:=A+BendAngle;
+    end;
     if P.Species=tsMaple then A:=(I div 2)*1.57079633+(I mod 2)*Pi+(HashUnit(Seed,1)-0.5)*0.32;
     Pitch:=DegToRad(P.BranchAngle)*(0.85+HashUnit(Seed,2)*0.3);
     Envelope:=Power(Max(0.06,Sin(Pi*0.85*(T-CrownBase)/(1-CrownBase)+0.35)),0.7);
@@ -694,6 +726,13 @@ begin
     if IsShrub(P.Species) then begin
       Len:=P.Height*(0.58+HashUnit(Seed,3)*0.28);
       Pitch:=DegToRad(P.BranchAngle)*(0.6+HashUnit(Seed,2)*0.6);
+    end;
+    if P.Species=tsShrub then begin
+      { Upright young shoots mixed with older spreading wood. Vary the
+        inclination of the whole clump and break its radial symmetry. }
+      Pitch:=Clamp(Pitch+(HashUnit(P.Seed,8826)-0.5)*0.50+
+        Cos(A-BendAngle)*0.19,0.18,1.34);
+      Len:=Len*(0.74+0.29*HashUnit(Seed,8827));
     end;
     Dir:=Normalize(Vec(Cos(A)*Sin(Pitch),Cos(Pitch),Sin(A)*Sin(Pitch)));
     if IsShrub(P.Species) then begin
@@ -831,8 +870,45 @@ begin
     N:=Round(P.LeafDensity*22);
     if P.Species=tsRowan then N:=Round(P.LeafDensity*16);
     if B.Depth<P.MaxDepth then N:=N div 2;
+    if P.Species=tsShrub then begin
+      { One shader card already describes six pairs of leaves. Distribute
+        shoots along the usable curve, with fewer on older interior wood.
+        Bound the count by the established per-branch density budget. }
+      Len:=Magnitude(Sub(B.Control,B.Start))+Magnitude(Sub(B.Tip,B.Control));
+      Len:=(Len+Magnitude(Sub(B.Tip,B.Start)))*0.5;
+      BranchVigor:=0.97+0.44*HashUnit(B.ID,8830);
+      if B.Depth<P.MaxDepth then BranchVigor:=BranchVigor*0.565;
+      N:=Min(N,Round(BranchVigor*P.LeafDensity*Len/Max(0.02,P.LeafSize)));
+    end;
     for J:=0 to N-1 do begin
       Seed:=HashChild(B.ID,100+J); T:=0.20+HashUnit(Seed,1)*0.8;
+      if P.Species=tsShrub then begin
+        { Attach the petiole at the origin of the spray (-.98 in its axial
+          coordinate). Paired branches diverge around a common parent axis. }
+        T:=0.15+(J+0.24+0.52*HashUnit(Seed,1))/N*0.84;
+        Center:=Curve(B.Start,B.Control,B.Tip,T);
+        Dir:=Tangent(B.Start,B.Control,B.Tip,T);
+        if Abs(Dir.Y)<0.95 then Side:=Normalize(Cross(Dir,Vec(0,1,0)))
+        else Side:=Normalize(Cross(Dir,Vec(1,0,0)));
+        Up:=Cross(Side,Dir);
+        A:=HashUnit(B.ID,8831)*2*Pi+J*2.39996323+(HashUnit(Seed,3)-0.5)*0.66;
+        Tw:=0.52+HashUnit(Seed,4)*0.49;
+        Leaf.Axis:=Normalize(Add(Add(Scale(Dir,0.54+0.52*T),Vec(0,0.42,0)),
+          Add(Scale(Side,Tw*Cos(A)),Scale(Up,Tw*Sin(A)))));
+        Size:=P.LeafSize*(0.81+HashUnit(Seed,2)*0.50);
+        { Low shoots turn upward before the tip would enter the ground. }
+        if Center.Y<Size*0.52 then begin
+          Leaf.Axis.Y:=Max(Leaf.Axis.Y,0.42);
+          Leaf.Axis:=Normalize(Leaf.Axis);
+        end else if Leaf.Axis.Y < -Center.Y/(2.75*Size) then begin
+          Leaf.Axis.Y:=0.08;
+          Leaf.Axis:=Normalize(Leaf.Axis);
+        end;
+        Leaf.Center:=Add(Center,Scale(Leaf.Axis,Size*0.98));
+        Leaf.Size:=Size;Leaf.Aspect:=0.60;
+        Leaf.Phase:=HashUnit(Seed,9);AddLeaf(Leaf);
+        Continue;
+      end;
       if P.Species=tsRowan then begin
         { Alternate compound leaves attached by their petiole. Keep the end
           of each fruiting shoot open instead of hiding berries in leaf clouds. }

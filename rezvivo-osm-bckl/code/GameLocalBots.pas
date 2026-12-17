@@ -365,7 +365,7 @@ begin
           B.SetPaintDesignLive(FProfiles[I].Frame,FProfiles[I].FrameAccent,True,FProfiles[I].PaintPattern);
           B.SetRimColorLive(FProfiles[I].Rim);
           FPoses[I]:=TRiderPoseManager.Create(B,FProfiles[I].EffortSeed);
-          A.Physics.SetWheelProbeHalfSpan(B.AxleHalfSpanM);
+          A.Physics.SetWheelProbeHalfSpan(B.AxleHalfSpanM,B.WheelRadiusM);
           B.AnimateFrame(Single(0));
           B.RiderScene.RenderOptions.CachedAnimationRevision:=1;
           FShadows[I]:=TBotShadow.Create(FOwner);B.Group.Add(FShadows[I]);
@@ -1043,7 +1043,7 @@ begin
     FCrossAgent.State.CurrentSpeed:=6;
     GetAgent(VisualIndex).Actor.Scene.Remove(B.Group);S.Add(B.Group);
     FAgents.Add(FCrossAgent);FBikes.Add(B);FPoses.Add(TRiderPoseManager.Create(B));
-    FCrossAgent.Physics.SetWheelProbeHalfSpan(B.AxleHalfSpanM);
+    FCrossAgent.Physics.SetWheelProbeHalfSpan(B.AxleHalfSpanM,B.WheelRadiusM);
     SetVisible(LocalBotCount,True);
   except
     { A missing tile must skip this optional event, never stop the ride. }

@@ -17,6 +17,12 @@ const
   BUILDING_DETAIL_CELL = 512.0;
   BUILDING_DETAIL_NEAR = 45.0;
   BUILDING_DETAIL_FAR = 70.0;
+  { Existing detail color.w stream: signed roughness within [-1,1]
+    (negative for lamps), a mouth with normalized UV in color.rg,
+    or the drain tag plus metres from the outlet.
+    The shader applies the same material along a whole compact drain. }
+  BUILDING_DETAIL_DRAIN_MOUTH = 1.5;
+  BUILDING_DETAIL_DRAIN = 2.0;
 
 type
   TBuildingFloats = array of Single;
@@ -84,6 +90,9 @@ type
     Seed: Single;
     DetailTriangles: Integer;
     DetailBudget, PrimaryFace: Integer;
+    DrainCount, BestDrain: Integer;
+    WallHead, EaveHead: Integer;
+    DrainSpan: Single;
     Entrance: Boolean;
     EntranceFace: Integer;
     EntranceRise: Single;
@@ -166,6 +175,8 @@ constructor TBuildingFacadeData.Create(Mesh: TGroundCompositeMesh; BuildDetails:
 var
   Houses: THouses;
   FacadeScale: array of Single;
+  Drained:array of Boolean;
+  WallNext:array of Integer;
   Ids: TIdMap;
   Faces: TFaceMap;
   VertexHouse, VertexFace: array of Integer;
@@ -335,6 +346,18 @@ var
     Info[Index*4+3] := FaceSeed;
   end;
 
+  procedure ReserveDetail(VertexCount,TriangleCount:Integer);
+  begin
+    if DV+VertexCount>DVCapacity then begin
+      DVCapacity:=Max(DV+VertexCount,Max(256,DVCapacity*2));
+      SetLength(DetailVertices,DVCapacity);
+    end;
+    if DI+TriangleCount*4>DICapacity then begin
+      DICapacity:=Max(DI+TriangleCount*4,Max(512,DICapacity*2));
+      SetLength(DetailIndices,DICapacity);
+    end;
+  end;
+
   procedure Box(const Facade: TBuildingFacadeFrame;
     X0, Y0, X1, Y1, Z0, Z1: Single; const Col: TVector3; Rough: Single;
     Permanent:Boolean);
@@ -369,16 +392,7 @@ var
     H := Facade.House;
     if (DI div 4 + 12 > BUILDING_DETAIL_MAX_TRIANGLES) or
        (Houses[H].DetailTriangles+12 > Houses[H].DetailBudget) then Exit;
-    if DV+24 > DVCapacity then
-    begin
-      DVCapacity := Max(DV+24, Max(256, DVCapacity*2));
-      SetLength(DetailVertices, DVCapacity);
-    end;
-    if DI+48 > DICapacity then
-    begin
-      DICapacity := Max(DI+48, Max(512, DICapacity*2));
-      SetLength(DetailIndices, DICapacity);
-    end;
+    ReserveDetail(24,12);
     NX := Facade.U.Normalize; NY := Vector3(0,1,0); NZ := Facade.Normal;
     for L := 0 to 7 do
       Points[L] := Facade.Origin + NX * (X0+(X1-X0)*(L and 1)) +
@@ -417,12 +431,7 @@ var
       is exhausted. Existing per-house and per-tile limits are unchanged. }
     if (Houses[Facade.House].DetailTriangles+T>Houses[Facade.House].DetailBudget) or
        (DI div 4+T>BUILDING_DETAIL_MAX_TRIANGLES) then Exit;
-    if DV+AtlasMesh.VertexCount>DVCapacity then begin
-      DVCapacity:=Max(DV+AtlasMesh.VertexCount,Max(256,DVCapacity*2));SetLength(DetailVertices,DVCapacity);
-    end;
-    if DI+T*4>DICapacity then begin
-      DICapacity:=Max(DI+T*4,Max(512,DICapacity*2));SetLength(DetailIndices,DICapacity);
-    end;
+    ReserveDetail(AtlasMesh.VertexCount,T);
     Anchor:=Facade.Origin+Facade.U.Normalize*Part.X+Vector3(0,Part.Y+Part.H*0.5,0);
     Axis:=Facade.U.Normalize;if Part.H>Part.W then Axis:=Vector3(0,1,0);
     Base:=DV;
@@ -441,6 +450,8 @@ var
     AddDetailSpan(Base,AtlasMesh.VertexCount,DI-T*4,T*4,Anchor,Permanent);
     Inc(Houses[Facade.House].DetailTriangles,T);Result:=True;
   end;
+
+  {$I osm3d_facade_drainage.inc}
 
   procedure EntranceSteps(const Facade:TBuildingFacadeFrame);
   var Lo,Hi:TVector2; Sample,Front:TVector3; GroundY,FrontY,Rise,Run,StepH:Single;
@@ -522,6 +533,11 @@ begin
         Ids.Add(Id,H);
       end else H:=Ids.Data[J];
       VertexHouse[I]:=H; P:=Mesh.PositionOf(I);
+      { A small roof fitting must not change the height threshold used
+        below to choose the number of window bays in the whole house. }
+      UV0:=Mesh.UVOf(I);
+      if IsArchitectureUV(UV0) and
+         (Trunc((-UV0.Y+ARCHITECTURE_UV_MARKER+0.25)/65536)=ARCH_ROOF_VENT) then Continue;
       if not IsWall(Mesh.MatIdOf(I)) and (Mesh.NormalOf(I).Y>0.1) then
         Houses[H].RoofBaseY:=Min(Houses[H].RoofBaseY,P.Y);
       for K:=0 to 2 do
@@ -531,6 +547,9 @@ begin
       end;
     end;
     SetLength(Houses,HouseCount);
+    { Intrusive 1-based lists in the worker. Include untextured foundations
+      and the sloped wall strip below the roof even on existing meshes. }
+    if BuildDetails and (Ground<>nil) then SetLength(WallNext,Mesh.TriangleCount);
     for I:=0 to Mesh.TriangleCount-1 do
     begin
       A:=Mesh.Indices[I*3]; B:=Mesh.Indices[I*3+1]; C:=Mesh.Indices[I*3+2];
@@ -543,6 +562,14 @@ begin
       NN:=TVector3.CrossProduct(E1,E2);
       if NN.Length<0.0001 then Continue;
       NN:=NN.Normalize;
+      if Length(WallNext)>0 then
+        if Abs(NN.Y)<=0.02 then begin
+          WallNext[I]:=Houses[H].WallHead;
+          Houses[H].WallHead:=I+1;
+        end else begin
+          WallNext[I]:=Houses[H].EaveHead;
+          Houses[H].EaveHead:=I+1;
+        end;
       if Abs(NN.Y)>0.02 then Continue;
       UV0:=Mesh.UVOf(A); UV1:=Mesh.UVOf(B); UV2:=Mesh.UVOf(C);
       D1:=UV1-UV0; D2:=UV2-UV0; Det:=D1.X*D2.Y-D2.X*D1.Y;
@@ -690,6 +717,7 @@ begin
     end;
     if HasAuthoredGlass then PrepareAuthoredPanes;
     if not BuildDetails then Exit;
+    SetLength(Drained,Length(Frames));
     { Dense city tiles can contain thousands of houses. Allocate before emitting
       anything: the first few houses must not exhaust the entire tile budget.
       Small tiles keep full trim; dense ones retain a few larger silhouette cues. }
@@ -748,20 +776,7 @@ begin
         Box(Frame,DoorHi.X+0.07,MinY+0.06,MaxX,MinY+0.26,0.006,0.075,Vector3(0.40,0.39,0.36),0.93);
       end else
         Box(Frame,MinX,MinY+0.06,MaxX,MinY+0.26,0.006,0.075,Vector3(0.40,0.39,0.36),0.93);
-      { The primary elevation gets the shared bent pipe with wall brackets.
-        Short/secondary walls retain the cheap fallback; the detail budget
-        must not be consumed by pipes at the expense of all window trim. }
-      if MaxX-MinX>4 then begin
-        AtlasPart:=Default(TArchComponent);AtlasPart.Kind:=acDownpipe;
-        AtlasPart.X:=MinX+0.16;AtlasPart.Y:=MinY+0.16;AtlasPart.Z:=0.01;
-        AtlasPart.W:=0.08;AtlasPart.H:=Height-0.30;AtlasPart.D:=0.22;
-        AtlasPart.Count:=1;AtlasPart.Segments:=6;AtlasPart.Color:=$626962;AtlasPart.Roughness:=0.56;
-        AtlasPart.Style:=Trunc(Houses[H].Seed) mod 2;
-        if (Houses[H].PrimaryFace<>F) or
-          (Houses[H].DetailBudget-Houses[H].DetailTriangles<300) then
-          Box(Frame,MinX+0.10,MinY+0.16,MinX+0.18,MaxY-0.12,0.03,0.11,Vector3(0.31,0.32,0.31),0.56)
-        else AddAtlasPart(Frame,AtlasPart);
-      end;
+      WallDrain(F);
       { No sill across the entrance. Reserve both jambs, lintel and canopy
         together; dense tiles can use just the material's complete doorway. }
       if HasDoor and (Houses[H].DetailTriangles+48<=Houses[H].DetailBudget) and
@@ -810,6 +825,7 @@ begin
       end;
       if DI div 4+12>BUILDING_DETAIL_MAX_TRIANGLES then Break;
     end;
+    FinishDrainage;
     SetLength(DetailVertices,DV); SetLength(DetailIndices,DI);
     SetLength(FDetailSpans,FDetailSpanCount);
   finally

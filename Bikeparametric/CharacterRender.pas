@@ -536,7 +536,10 @@ end;
 
 procedure TCharacterRenderFrame.ScheduleParameters;
 begin
-  if not RiderFrameWorkersEnabled or not FHasPackedParameters or FCompact or
+  { A sealed snapshot may be used immediately by shadows. Its changed fields
+    are already known here. PackParameters writes them in the existing pass
+    without issuing a worker that would have to be joined by the first draw. }
+  if FutureFramesEnabled or not RiderFrameWorkersEnabled or not FHasPackedParameters or FCompact or
      (Length(FAsset.Asset.FOwnedParameterEntries)=0) then Exit;
   if FParameterTask=nil then FParameterTask:=TRiderFrameTask.Create;
   FPackWithCache:=UseCharacterParameterCache;
@@ -712,8 +715,11 @@ begin
     runs until the job has joined. }
   Shapes:=A.Scene.Shapes.TraverseList(True,True,False);
   SetLength(FChangedFields,Length(A.FFieldIndices));
-  if FCompareTask=nil then FCompareTask:=TRiderFrameTask.Create;
-  FCompareTask.Submit(fwCapture,@CompareFields);
+  if FutureFramesEnabled then CompareFields
+  else begin
+    if FCompareTask=nil then FCompareTask:=TRiderFrameTask.Create;
+    FCompareTask.Submit(fwCapture,@CompareFields);
+  end;
   try
     BeginCharacterCpu(Stamp);
     FModelTransform:=A.Scene.Transform;
@@ -739,7 +745,7 @@ begin
     end;
     EndCharacterCpu(ccCaptureShapes,Stamp);
   finally
-    FCompareTask.Finish;
+    if FCompareTask<>nil then FCompareTask.Finish;
   end;
   BeginCharacterCpu(Stamp);
   for J:=0 to FChangeCount-1 do begin

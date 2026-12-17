@@ -64,6 +64,14 @@ begin
     ' mat3 chest=mat3(bodyJoint('+IntToStr(Chest)+')),pelvis=mat3(bodyJoint('+IntToStr(Hip)+'));'+#10+
     ' if(agStyle.z<0.){mat3 leg=mat3(skinMatrix);vec3 axis=normalize(leg*vec3(0,1,0));'+#10+
     ' float bend=clamp(dot(axis,normalize(pelvis*vec3(0,0,1))),-.8,.8);vec2 cuff=agRamp(.765,.85,r.y);'+#10+
+    { In deep flexion the bare thigh and the cut panel use different
+      deformation maps. Keep the hem on the thigh and allow a little
+      extra room above the kneecap, without moving the joined seat. }
+    ' float flex=1.-smoothstep(.17,.79,dot(axis,normalize(pelvis*vec3(0,1,0))));'+#10+
+    ' float sleeve=flex*(1.-smoothstep(.778,.902,r.y))*smoothstep(.0001,.019,abs(r.x));'+#10+
+    ' float frontPanel=smoothstep(-.082,.071,r.z);'+#10+
+    ' vec3 fit=vec3(.13*(side*.118-r.x)+.008*side,-.060-.014*frontPanel,.006+.20*(.10-r.z));'+#10+
+    ' p.xyz+=agStyle.x*sleeve*(leg*fit);'+#10+
     ' float a=side*r.x*45.+r.z*29.+bend*2.2;float h=(.0033+.0028*abs(bend))*(.55+.45*sin(a));'+#10+
     ' vec3 grad=leg*(vec3(side*45.,0.,29.)*(.45*(.0033+.0028*abs(bend))*cos(a)*(1.-cuff.x))-vec3(0.,h*cuff.y,0.));'+#10+
     ' p.xyz+=agStyle.x*(n*h*(1.-cuff.x)+axis*(.007*bend*(1.-cuff.x)));n=normalize(n-grad+n*dot(n,grad));return;}'+#10+

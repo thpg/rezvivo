@@ -61,7 +61,7 @@ procedure TEngineRigidBodyPhysics.FixedStep(const FixedDelta: Single);
 var
   Accel, TargetSpeed, MoveDist: Single;
   MoveDir: TVector3;
-  Vel,Movement,Destination: TVector3;
+  Vel,Movement,Destination,Origin: TVector3;
   TrafficStop:Boolean;
 begin
   if FixedDelta<=0 then Exit;
@@ -110,8 +110,9 @@ begin
   Movement:=FState.ForwardDir*(FState.CurrentSpeed*FixedDelta);
   if Assigned(FState.TrafficMoveConstraint) then Movement:=FState.TrafficMoveConstraint(
     FState.TrafficTag,FState.WorldPosition,Movement,True);
-  Destination:=FState.WorldPosition+Movement;
-  if FState.ConstrainBodyMove(FState.WorldPosition,Destination) then Movement:=Destination-FState.WorldPosition;
+  Origin:=FState.WorldPosition;
+  Destination:=Origin+Movement;
+  if ConstrainRouteBodyMove(FixedDelta,Movement,Destination) then Movement:=Destination-FState.WorldPosition;
   MoveDist:=Movement.Length;
   TargetSpeed:=Min(FState.CurrentSpeed,MoveDist/FixedDelta);
   FState.CurrentSpeed:=TargetSpeed;
@@ -131,11 +132,12 @@ begin
 
   FActor.Transform.Direction := FState.ForwardDir;
 
-  { Путь — только морковку двигаем вперёд (без SyncPathPositionToWorldFast) }
-  FPath.AdvancePathPosition(MoveDist);
-  if Assigned(FProfiler) then FProfiler.Mark('move');
-
   SyncFromWorld;
+  if FPath.PreparedBuildingRoute then
+    CommitFollowDistance(Min(TargetSpeed*FixedDelta,(FState.WorldPosition-Origin).Length))
+  else
+    FPath.AdvancePathPosition(MoveDist);
+  if Assigned(FProfiler) then FProfiler.Mark('move');
   UpdateTrajectoryFromRealVelocity(FixedDelta);
 
   RestoreCameraRelativeState;

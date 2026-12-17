@@ -132,7 +132,7 @@ begin if FActorCount>0 then Result:=@FActorRevisions[0] else Result:=nil end;
 
 procedure TRtxDynamicMeshes.CollectNode(const Node:TCastleTransform;const Params:TRenderParams);
 var Scene:TCastleScene;Shapes:TShapeList;Shape:TX3DRendererShape;HasPose:Boolean;
-  I,J,K,L,ShapeCount:Integer;Mesh:TRtxDynamicMesh;M,Local,GroupMatrix:TMatrix4;V,W:Double;
+  I,J,K,L,ShapeCount,RayTriangles:Integer;Mesh:TRtxDynamicMesh;M,Local,GroupMatrix:TMatrix4;V,W:Double;
   SavedTransform:PTransformation;SceneTransform:TTransformation;
   Source:ICastleRenderInstanceSource;Packet,SavedPacket:ICastleRenderInstance;Lease:IInterface;
 begin
@@ -140,7 +140,9 @@ begin
   Source:=nil;Packet:=nil;Scene:=nil;Shapes:=nil;ShapeCount:=0;
   if Supports(Node,ICastleRenderInstanceSource,Source) then begin
     Packet:=Source.InstancePacket;
-    if(Packet<>nil)and(Source.InstanceScene is TCastleScene)then begin
+    { The shape list is authoritative. Rigid shared props have no
+      instance fields. An unprepared animated source exposes zero shapes. }
+    if Source.InstanceScene is TCastleScene then begin
       Scene:=TCastleScene(Source.InstanceScene);ShapeCount:=Source.InstanceShapeCount;
       M:=Node.WorldTransform*Source.InstanceModelTransform;
     end;
@@ -169,6 +171,12 @@ begin
       if ((Packet=nil)and(Shape.Node<>nil)and not Shape.Node.Visible) or
          (Assigned(Scene.OnRenderShapeFilter) and not Scene.OnRenderShapeFilter(Shape.Node,Params)) then
       begin Inc(FFiltered);Continue;end;
+      { Optional opaque prefix for alpha-tested geometry. A missing key
+        means all triangles, a negative count means no opaque core. }
+      RayTriangles:=0;
+      if (Shape.Node<>nil) and (Shape.Node.FdMetadata.Value<>nil) then
+        RayTriangles:=Shape.Node.MetadataInteger['rezvivo.rayTriangles'];
+      if RayTriangles<0 then begin Inc(FFiltered);Continue end;
       if not Shape.DeformedQueryRange(Mesh.Coordinates,Mesh.Indices,Mesh.Stride,Mesh.VertexCount,
         Mesh.Count,Mesh.SourceVertex,Mesh.NormalFloat,HasPose,Lease,Packet) then begin Inc(FSkipped);Continue end;
       if Lease<>nil then begin
@@ -179,6 +187,8 @@ begin
       Mesh.GeometryId:=Shape.DeformedQueryGeometry(Packet);
       Mesh.Stride:=Mesh.Stride div SizeOf(Single);if HasPose then Inc(FPosed);
       Mesh.Count:=(Mesh.Count div 3)*3;if Mesh.Count=0 then Continue;
+      if (RayTriangles>0) and (Cardinal(RayTriangles)<Mesh.Count div 3) then
+        Mesh.Count:=Cardinal(RayTriangles)*3;
       if Packet<>nil then begin Inc(FInstanceShapes);if HasPose then Inc(FInstancePosed) end;
       Local:=ResolveInstanceTransform(Packet,Shape,Shape.State.Transform);Mesh.Transform:=M*Local;
       for J:=0 to 2 do begin

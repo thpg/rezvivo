@@ -299,6 +299,9 @@ void Context::sceneBegin(bool reuseStatic){
     poll();if(pending)throw std::runtime_error("A BVH scene is already pending");
     uploading.reset();uploadingModel=-1;
     auto s=std::make_shared<Scene>();s->c=this;QueryPerformanceCounter(&s->start);
+    // Capture the structural choice once. The UI can switch modes again
+    // while this snapshot is being uploaded or is pending on the GPU.
+    s->skipParked=parkedFilter&&parkedRange<0;
     if(reuseStatic&&active){
         s->parts.assign(active->parts.begin(),active->parts.begin()+active->staticCount);++staticReuses;
     }
@@ -353,7 +356,10 @@ void Context::buildTop(const std::shared_ptr<Scene>& s){
             memcpy(ref.pad,car->tone.data()+2,sizeof(ref.pad));
             ref.pad[0]|=0x80000000u;
         }else inst.transform.matrix[0][0]=inst.transform.matrix[1][1]=inst.transform.matrix[2][2]=1;
-        inst.mask=ground?2:1;
+        // Keep the custom index intact for surface references. Ray queries
+        // read this tag without an SBT or another per-instance GPU buffer.
+        inst.instanceShaderBindingTableRecordOffset=car?1u:(part.cardCount?2u:0u);
+        inst.mask=car&&parkedFilter?8u:(ground?2u:1u);
         inst.flags=VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR|
             (part.cardCount?VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR:VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR);
         inst.instanceCustomIndex=static_cast<uint32_t>(refs.size());
@@ -367,6 +373,7 @@ void Context::buildTop(const std::shared_ptr<Scene>& s){
         s->triangles+=p->triangles;s->groundCount+=p->groundCount;s->opaqueCount+=p->opaqueCount;
         place(*p,false,nullptr);
         place(*p,true,nullptr);
+        if(s->skipParked)continue;
         for(const auto& car:p->parked){
             const Scene& model=*parkedModels[car.model];
             const auto bit=uint32_t(1)<<car.model;
@@ -379,7 +386,8 @@ void Context::buildTop(const std::shared_ptr<Scene>& s){
     }
     if(refs.size()>65535)throw std::runtime_error("RTX scene has too many mesh chunks");
     const uint32_t n=static_cast<uint32_t>(s->rayInstances.size());
-    s->surfaceRefs=buffer(refs.size()*sizeof(SurfaceReference),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,true);
+    s->surfaceRefs=buffer(refs.size()*sizeof(SurfaceReference),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,true);
     memcpy(s->surfaceRefs.mapped,refs.data(),refs.size()*sizeof(SurfaceReference));
     s->instances=buffer(VkDeviceSize(n)*sizeof(VkAccelerationStructureInstanceKHR),VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR|VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,true);
     memcpy(s->instances.mapped,s->rayInstances.data(),size_t(s->instances.size));

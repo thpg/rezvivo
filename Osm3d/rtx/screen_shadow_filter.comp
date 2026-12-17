@@ -1,34 +1,51 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 layout(constant_id=0) const bool sharedFilter=true;
-shared vec2 localSamples[256];
-shared float localDepth[256];
+// An 8x8 workgroup and the two-texel reconstruction border.
+const int border=2,side=8+2*border;
+shared vec2 localSamples[side*side];
+shared float localDepth[side*side];
+// Horizontal 5-tap maxima of (coverage, -coverage, penumbra).
+// Each output row reuses four of the previous row's five reductions.
+shared vec3 rowBounds[8*side];
 float filterDepth(ivec2 p,ivec2 size);
 #define SHADOW_DEPTH_FETCH(p,size) filterDepth(p,size)
 #include "screen_shadow_common.glsl"
 layout(local_size_x=8,local_size_y=8) in;
 layout(set=0,binding=9) uniform sampler2D shadowSamples;
 layout(set=0,binding=7,r8) uniform writeonly image2D shadowImage;
-int localIndex(ivec2 p,ivec2 size) {
-    ivec2 q=clamp(p,ivec2(0),size-1)-(ivec2(gl_WorkGroupID.xy)*8-4);
-    return q.y*16+q.x;
+// The tile load already clamps its border to the viewport.
+int localIndex(ivec2 p) {
+    ivec2 q=p-(ivec2(gl_WorkGroupID.xy)*8-border);
+    return q.y*side+q.x;
 }
 float filterDepth(ivec2 p,ivec2 size) {
-    return sharedFilter?localDepth[localIndex(p,size)]:texelFetch(cameraDepth,clamp(p,ivec2(0),size-1),0).r;
+    return sharedFilter?localDepth[localIndex(p)]:texelFetch(cameraDepth,clamp(p,ivec2(0),size-1),0).r;
 }
 vec2 filterSamples(ivec2 p,ivec2 size) {
-    return sharedFilter?localSamples[localIndex(p,size)]:texelFetch(shadowSamples,clamp(p,ivec2(0),size-1),0).rg;
+    return sharedFilter?localSamples[localIndex(p)]:texelFetch(shadowSamples,clamp(p,ivec2(0),size-1),0).rg;
 }
 void main() {
     ivec2 p=ivec2(gl_GlobalInvocationID.xy),size=imageSize(shadowImage);
     if(sharedFilter){
-        ivec2 origin=ivec2(gl_WorkGroupID.xy)*8-4;
-        for(int i=int(gl_LocalInvocationIndex);i<256;i+=64){
-            ivec2 q=clamp(origin+ivec2(i%16,i/16),ivec2(0),size-1);
+        ivec2 origin=ivec2(gl_WorkGroupID.xy)*8-border;
+        for(int i=int(gl_LocalInvocationIndex);i<side*side;i+=64){
+            ivec2 q=clamp(origin+ivec2(i%side,i/side),ivec2(0),size-1);
             localSamples[i]=texelFetch(shadowSamples,q,0).rg;
             localDepth[i]=texelFetch(cameraDepth,q,0).r;
         }
         // Uniform specialization branch; even out-of-viewport threads participate.
+        barrier();
+        for(int i=int(gl_LocalInvocationIndex);i<8*side;i+=64) {
+            int offset=(i/8)*side+i%8;
+            vec2 first=localSamples[offset];
+            vec3 bounds=vec3(first.r,-first.r,first.g);
+            for (int j=1;j<=border*2;++j) {
+                vec2 s=localSamples[offset+j];
+                bounds=max(bounds,vec3(s.r,-s.r,s.g));
+            }
+            rowBounds[i]=bounds;
+        }
         barrier();
     }
     if(any(greaterThanEqual(p,size)))return;
@@ -39,27 +56,37 @@ void main() {
     // widen the penumbra and darken silhouettes on every reuse.
     if(reuseVisibility(p,z,cached)){imageStore(shadowImage,p,vec4(cached));return;}
     if(z>=1.||options.x<=0.){imageStore(shadowImage,p,vec4(center.r));return;}
+    // Test the same support we will reconstruct. A stride of two
+    // skips single-pixel contacts and can starve the edge of a penumbra.
     float lo=center.r,hi=center.r,radius=center.g;
-    for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x) {
-        vec2 s=filterSamples(p+ivec2(x,y)*2,size);
+    if(sharedFilter) {
+        vec3 bounds=rowBounds[int(gl_LocalInvocationIndex)];
+        for(int i=1;i<=2*border;++i)bounds=max(bounds,rowBounds[int(gl_LocalInvocationIndex)+i*8]);
+        hi=bounds.x;lo=-bounds.y;radius=bounds.z;
+    } else for(int y=-border;y<=border;++y)for(int x=-border;x<=border;++x) {
+        vec2 s=filterSamples(p+ivec2(x,y),size);
         lo=min(lo,s.r);hi=max(hi,s.r);radius=max(radius,s.g);
     }
-    if(hi-lo<.001&&(lo<.001||lo>.999)) {
+    if(hi==lo) {
         imageStore(shadowImage,p,vec4(center.r));return;
     }
-    // Rays already sample the area light; this kernel reconstructs coverage.
-    // Close contacts stay sharp, wide penumbras get more spatial support.
-    radius=clamp(radius*.35,.85,3.5);
     vec3 eye=eyePoint(p,size),n=receiverNormal(p,size,eye);
+    // At grazing incidence the solar disc projects to a much wider
+    // penumbra on the receiver. Vary weights on a fixed lattice: rounding
+    // scaled offsets used to count one noisy ray pair up to nine times.
+    float incidence=abs(dot(mat3(invView)*n,normalize(sun.xyz)));
+    float contact=clamp(radius*.35,.85,3.5);
+    float projected=min(2.6,radius*.35/max(.035,incidence));
+    float support=mix(max(contact,projected),contact,smoothstep(.04,.18,incidence));
+    float falloff=1.6/(support*support);
     float tolerance=max(.012,pixelWorldSize(eye,size)*.65);
     float sum=0.,weights=0.;
-    for(int y=-2;y<=2;++y)for(int x=-2;x<=2;++x) {
-        vec2 delta=vec2(x,y)*radius*.5;
-        ivec2 q=clamp(p+ivec2(round(delta)),ivec2(0),size-1);
+    for(int y=-border;y<=border;++y)for(int x=-border;x<=border;++x) {
+        ivec2 q=clamp(p+ivec2(x,y),ivec2(0),size-1);
         if(filterDepth(q,size)>=1.)continue;
         vec3 other=eyePoint(q,size),diff=other-eye;
         float plane=abs(dot(diff,n))/tolerance;
-        float weight=exp(-.4*float(x*x+y*y)-2.*plane*plane);
+        float weight=exp(-falloff*float(x*x+y*y)-2.*plane*plane);
         if(abs(diff.z)>max(.05,abs(eye.z)*.025))continue;
         sum+=filterSamples(q,size).r*weight;weights+=weight;
     }

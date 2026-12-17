@@ -5,7 +5,7 @@ unit CharacterActors;
   simulation state and immutable render packets, not a scene or rig clone.
   Evaluation is serial on the scene thread. Rendering never runs evaluation. }
 interface
-uses Classes,SysUtils,CastleVectors,RiderPosePreparation,CharacterRender,CharacterArchetypes,RiderTripo,
+uses Classes,SysUtils,CastleVectors,RiderPosePreparation,RiderHair,RiderFrameWorkers,CharacterRender,CharacterArchetypes,RiderTripo,
   CharacterStateExtension,CharacterProfileGeometry,RiderBodyParameters,CharacterGpuLocomotion,
   RiderOcclusion,CharacterGpuController,AvatarGait;
 type
@@ -79,6 +79,7 @@ type
     FCyclingSunPublication:QWord;
     FOcclusionJointQuery:TRiderJointQuery;
     FClothingSkinQuery:TRiderSkinQuery;
+    FFutureHair:TFutureHair;
     FGaitModifier:TCharacterGaitModifier;
     procedure BindEvaluationQueries;
     procedure Initialize(const Source:ICharacterDefinition;Profile:TCharacterPreparedProfile);
@@ -280,6 +281,7 @@ procedure TCharacterActor.Initialize(const Source:ICharacterDefinition;Profile:T
 var D:TCharacterDefinition;
 begin
   FDefinition:=Source;D:=Source.Definition;FProfile:=Profile;Inc(FProfile.Users);
+  if FutureFramesEnabled then FFutureHair:=TFutureHair.Create;
   if D.FEvaluating<>nil then D.FEvaluating.EndEvaluation;
   FSimulation:=TCharacterSimulationState.Create;
   FPendingSimulation:=TCharacterSimulationState.Create;
@@ -293,6 +295,7 @@ end;
 destructor TCharacterActor.Destroy;
 begin
   CancelEvaluation;
+  FreeAndNil(FFutureHair);
   FreeAndNil(FDetached);
   if(FDefinition<>nil)and(FDefinition.Definition.FResidentActor=Self)then
     FDefinition.Definition.FResidentActor:=nil;
@@ -328,6 +331,7 @@ begin
   D:=FDefinition.Definition;
   if D.FEvaluating<>nil then raise EInvalidOperation.Create('Character evaluator is busy');
   D.FEvaluating:=Self;FEvaluating:=True;FWriteEvaluation:=Writable;Result:=D.Evaluator;
+  Result.BindFutureHair(FFutureHair);
   if PendingActors=nil then PendingActors:=TFPList.Create;
   PendingActors.Add(Self);
   try
@@ -446,6 +450,7 @@ end;
 procedure TCharacterActor.CancelEvaluation;
 begin
   if not FEvaluating then Exit;
+  FDefinition.Definition.Evaluator.BindFutureHair(nil);
   FDefinition.Definition.Evaluator.OcclusionJointQuery:=nil;
   FDefinition.Definition.Evaluator.ClothingSkinQuery:=nil;
   try

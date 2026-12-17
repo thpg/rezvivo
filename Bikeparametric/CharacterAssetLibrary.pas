@@ -20,11 +20,14 @@ function CharacterDataBlock(const Path, Key: string;
   the consumer needs an editable copy. A view survives cache eviction. }
 function CharacterDataReader(const Path, Key: string;
   out Metadata: TJSONObject): TMemoryStream;
+{ Read-only, independently positioned view of a decompressed head binding.
+  Shares the same bounded LRU and revision check as embedded GLB blocks. }
+function CharacterHeadFitReader(const Path: string): TMemoryStream;
 function CharacterAssetStatistics: TCharacterAssetStats;
 procedure ClearCharacterAssetLibrary;
 
 implementation
-uses jsonparser, GltfCore, CharacterResourceIdentity;
+uses jsonparser, GltfCore, CharacterResourceIdentity, ZStream;
 type
   TCharacterDataView = class(TMemoryStream)
   private
@@ -105,16 +108,91 @@ begin
   end;
 end;
 
-function Acquire(const Path: string): TAsset;
-var Stamp: string; I, Oldest, N: Integer; F: TFileStream;
-  H: array[0..2] of LongWord; C: array[0..1] of LongWord;
-  S: RawByteString; D: TJSONData;
+function FindAsset(const Stamp:string): TAsset;
+var I: Integer;
 begin
-  Stamp := CharacterResourceStamp(Path); Inc(Sequence);
+  Inc(Sequence);
   for I := 0 to High(Assets) do
     if Assets[I].Stamp = Stamp then begin
       Assets[I].Used := Sequence; Exit(Assets[I]);
     end;
+  Result := nil;
+end;
+
+procedure Retain(Asset:TAsset; const Stamp:string);
+var I, Oldest, N: Integer;
+begin
+  Asset.Stamp := Stamp; Asset.Used := Sequence;
+  if Length(Assets) >= MaxAssets then begin
+    Oldest := 0;
+    for I := 1 to High(Assets) do
+      if Assets[I].Used < Assets[Oldest].Used then Oldest := I;
+    Assets[Oldest].Free; Assets[Oldest] := Asset;
+    Inc(Stats.Evictions);
+  end else begin
+    N := Length(Assets); SetLength(Assets, N+1); Assets[N] := Asset;
+  end;
+end;
+
+function CharacterHeadFitReader(const Path: string): TMemoryStream;
+var
+  A: TAsset;
+  Stamp: string;
+  Input: TFileStream;
+  Z: TDecompressionStream;
+  Decoded: TMemoryStream;
+  Magic: array[0..3] of AnsiChar;
+  Version: LongWord;
+begin
+  Stamp := 'head-fit|' + CharacterResourceStamp(Path);
+  EnterCriticalSection(Guard);
+  try
+    A := FindAsset(Stamp);
+    if A = nil then begin
+      A := TAsset.Create;
+      try
+        Input := TFileStream.Create(Path, fmOpenRead or fmShareDenyWrite);
+        try
+          Input.ReadBuffer(Magic, SizeOf(Magic));
+          Input.ReadBuffer(Version, SizeOf(Version));
+          if (Magic <> 'RZHF') or (Version <> 2) then
+            raise EReadError.Create('Unsupported head binding format');
+          Z := TDecompressionStream.Create(Input);
+          try
+            Decoded := TMemoryStream.Create;
+            try
+              Decoded.CopyFrom(Z, 0);
+              SetLength(A.Blocks, 1);
+              SetLength(A.Blocks[0].Data, Decoded.Size);
+              if Decoded.Size <> 0 then
+                Move(Decoded.Memory^, A.Blocks[0].Data[0], Decoded.Size);
+            finally Decoded.Free end;
+          finally Z.Free end;
+          Inc(Stats.BytesRead, Input.Size);
+        finally Input.Free end;
+        A.RetainedBytes := Length(A.Blocks[0].Data);
+        Inc(Stats.RetainedBytes, A.RetainedBytes);
+        Inc(Stats.BlockReads);
+        Retain(A, Stamp);
+      except
+        A.Free;
+        raise;
+      end;
+    end else Inc(Stats.BlockHits);
+    Result := TCharacterDataView.Create(A.Blocks[0].Data);
+    Inc(Stats.ReaderViews); Inc(Stats.ViewedBytes, A.RetainedBytes);
+    TrimAssets;
+  finally LeaveCriticalSection(Guard) end;
+end;
+
+function Acquire(const Path: string): TAsset;
+var Stamp: string; F: TFileStream;
+  H: array[0..2] of LongWord; C: array[0..1] of LongWord;
+  S: RawByteString; D: TJSONData;
+begin
+  Stamp := CharacterResourceStamp(Path);
+  Result := FindAsset(Stamp);
+  if Result <> nil then Exit;
   Result := TAsset.Create; D := nil;
   try
     F := TFileStream.Create(Path, fmOpenRead or fmShareDenyNone);
@@ -145,16 +223,7 @@ begin
       Result.RetainedBytes:=Length(S);Inc(Stats.RetainedBytes,Length(S));
       Inc(Stats.HeaderReads); Inc(Stats.BytesRead, Length(S));
     finally F.Free end;
-    Result.Stamp := Stamp; Result.Used := Sequence;
-    if Length(Assets) >= MaxAssets then begin
-      Oldest := 0;
-      for I := 1 to High(Assets) do
-        if Assets[I].Used < Assets[Oldest].Used then Oldest := I;
-      Assets[Oldest].Free; Assets[Oldest] := Result;
-      Inc(Stats.Evictions);
-    end else begin
-      N := Length(Assets); SetLength(Assets, N+1); Assets[N] := Result;
-    end;
+    Retain(Result, Stamp);
   except
     D.Free; Result.Free; raise;
   end;

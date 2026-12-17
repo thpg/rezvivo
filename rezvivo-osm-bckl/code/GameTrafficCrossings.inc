@@ -180,8 +180,10 @@ begin
     for B:=A+1 to FCount-1 do if FRiders[B].Active and FRiders[B].PoseValid then begin
       C:=PairCrossing(A,B);
       if(C=nil)or not C^.Active then Continue;
-      if Pairs<32 then WritelnLog('Traffic wait',Format('pair=%d,%d winner=%d concurrent=%d',
-        [A,B,C^.Winner,Ord(C^.Concurrent)]));
+      if Pairs<32 then WritelnLog('Traffic wait',Format('pair=%d,%d winner=%d concurrent=%d '+
+        'kinds=%d,%d speeds=%.1f,%.1f body_a=%.1f..%.1f body_b=%.1f..%.1f',
+        [A,B,C^.Winner,Ord(C^.Concurrent),Ord(FRiders[A].Kind),Ord(FRiders[B].Kind),
+         FRiders[A].Speed,FRiders[B].Speed,C^.BodyEntryA,C^.BodyExitA,C^.BodyEntryB,C^.BodyExitB]));
       Inc(Pairs);
     end;
   WritelnLog('Traffic wait',Format('rows=%d/%d pairs=%d/%d',
@@ -200,6 +202,28 @@ var A,B,I,J,OldStride,NewStride:Integer;C:PTrafficCrossing;
     FromRightA,FromRightB,Opposing,LeftA,LeftB:Boolean;
     RoadA,RoadB,RightA,RightB,RoadDirA,RoadDirB:TVector3;
     HalfA,HalfB,ShiftA,ShiftB,NearA,NearB,FarA,FarB,PairEntry,PairExit,AngleA,AngleB:Single;
+  function RiderClearsBeforeCar(Rider,Car:Integer;RiderExit,CarEntry:Single):Boolean;
+  const ReserveSteps=4; { 2 s at the existing half-second forecast resolution }
+  var K:Integer;
+  begin
+    Result:=False;
+    if (FRiders[Rider].Kind<>tpkRider) or (FRiders[Car].Kind<>tpkVehicle) or
+       (FRiders[Rider].Speed>2) or (FRiders[Rider].CrossingEntry>2.5) or
+       FRiders[Rider].FreeMotion or FRiders[Rider].Intent.BackOut or
+       FRiders[Rider].Intent.SignalControlled or FRiders[Car].Intent.SignalControlled or
+       (FRiders[Rider].Intent.DesiredSpeed<=0) or (CarEntry<=0) or (RiderExit<=0) or
+       (Rider>=Length(FForecast)) or (Car>=Length(FForecast)) or
+       not FForecast[Rider].Valid or not FForecast[Car].Valid or
+       (ContactTimeLeft(Rider,Car)>=0) then Exit;
+    { Constant-speed ETA cannot release someone starting from zero.
+      Reuse the acceleration/turn forecast. Round the bicycle clearance
+      time up and bound the car by both its forecast and a faster approach.
+      A missing or too short prediction never authorizes a restart. }
+    for K:=1 to High(FForecast[Rider].Distances)-ReserveSteps do
+      if FForecast[Rider].Distances[K]>=RiderExit+0.5 then
+        Exit(CarEntry>Max(FForecast[Car].Distances[K+ReserveSteps],
+          (FRiders[Car].Speed+3)*((K+ReserveSteps)*0.5)));
+  end;
   function CanPassStoppedCar(Rider,Car:Integer;Finish:Single):Boolean;
   var Delta:TVector3;
   begin
@@ -380,6 +404,10 @@ begin
     InsideA:=(C^.BodyEntryA<=0)or((C^.EntryA<=0)and FRiders[A].CrossingGranted);
     InsideB:=(C^.BodyEntryB<=0)or((C^.EntryB<=0)and FRiders[B].CrossingGranted);
     ReadyA:=FRiders[A].CrossingReady;ReadyB:=FRiders[B].CrossingReady;
+    if ReadyA and ReadyB and not InsideA and not InsideB and not C^.Concurrent and
+       (C^.EntryA>0) and (C^.EntryB>0) then
+      C^.Concurrent:=RiderClearsBeforeCar(A,B,C^.BodyExitA,C^.BodyEntryB) or
+        RiderClearsBeforeCar(B,A,C^.BodyExitB,C^.BodyEntryA);
     C^.Winner:=-1;
     if CanPassStoppedCar(A,B,C^.ExitA)then C^.Winner:=A
     else if CanPassStoppedCar(B,A,C^.ExitB)then C^.Winner:=B

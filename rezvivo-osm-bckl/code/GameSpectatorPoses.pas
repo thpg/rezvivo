@@ -2,7 +2,7 @@ unit GameSpectatorPoses;
 {$mode objfpc}{$H+}
 interface
 
-uses Classes, SysUtils, CastleVectors, GameHandFlagGeometry, GameHandFlagClips, RiderPosePreparation, RiderFrameWorkers, TripoRig, AvatarGait, CharacterCheer;
+uses GamePedestrianShadow, Classes, SysUtils, Math, CastleVectors, GameHandFlagGeometry, GameHandFlagClips, RiderPosePreparation, RiderFrameWorkers, TripoRig, AvatarGait, CharacterCheer;
 
 type
   TJointMatrices = array of TTripoMat4;
@@ -27,22 +27,32 @@ type
       out Frame: TGaitFrame): Boolean;
   end;
 
+  { Personal controls travel with the skeleton that produced them, never
+    with the shared base gait. No scene nodes are read on a worker. }
+  TPedestrianExpression = record
+    Enabled:Boolean;
+    Jaw,Smile,Strain,Yaw,Pitch:Single;
+  end;
+
   TSpectatorPoseJob = class
   private
     FRig: TTripoRig;
     FCache: TSpectatorPoseCache;
     FFrame: TGaitFrame;
+    FShadowIndices:TPersonShadowIndices;
   public
     Joints:TPreparedGaitJoints;
+    ShadowPose:TPersonShadowPose;
     Speed, Phase, Blend, Slope: Single;
     Gesture: TCharacterCheer;
+    Face: TPedestrianExpression;
     Socket:THandSocket;
     FlagPlayer:TFlagClipPlayer;
-    ReadFlagClip:Boolean;
+    ReadFlagClip,ReadShadow:Boolean;
     FlagDt,FlagWidth:Single;
     FlagParent,FlagModel:TMatrix4;
     FlagWind:TVector3;
-    HasGesture, CacheHit: Boolean;
+    HasGesture, CacheHit, WatchVisible: Boolean;
     constructor Create(Rig: TTripoRig; Cache: TSpectatorPoseCache);
     destructor Destroy; override;
     procedure Calculate;
@@ -87,13 +97,22 @@ end;
 function TSpectatorPoseCache.BasePose(Rig: TTripoRig; Speed, Phase, Blend, Slope: Single;
   out Frame: TGaitFrame): Boolean;
 var I: Integer;
+  function EnterCache:Boolean; inline;
+  begin
+    { Only the scene thread has a frame deadline. Workers share the small
+      copy section so that back-to-back hits do not become duplicate IK. }
+    if GetCurrentThreadId=MainThreadId then Exit(TryEnterCriticalSection(FLock)<>0);
+    EnterCriticalSection(FLock);
+    Result:=True;
+  end;
 begin
   if not SpectatorCacheEnabled then begin
     PoseAvatarGait(Rig,Phase,Speed,Speed>2.5,Frame,Blend,Slope);
     Exit(False);
   end;
-  EnterCriticalSection(FLock);
-  try
+  { A cache miss or a competing solver never stalls a frame. All numerical
+    work uses this job's own skeleton, outside the cache lock. }
+  if EnterCache then try
     for I:=0 to High(FEntries) do
       if FEntries[I].Valid and (FEntries[I].Speed=Speed) and (FEntries[I].Phase=Phase) and
         (FEntries[I].Blend=Blend) and (FEntries[I].Slope=Slope) then begin
@@ -103,7 +122,10 @@ begin
         Frame:=FEntries[I].Frame;
         Exit(True);
       end;
-    PoseAvatarGait(Rig,Phase,Speed,Speed>2.5,Frame,Blend,Slope);
+  finally LeaveCriticalSection(FLock) end;
+  PoseAvatarGait(Rig,Phase,Speed,Speed>2.5,Frame,Blend,Slope);
+  if not EnterCache then Exit(False);
+  try
     FEntries[FNext].Valid:=False;
     FEntries[FNext].Frame:=Frame;
     FEntries[FNext].Speed:=Speed;
@@ -122,6 +144,7 @@ constructor TSpectatorPoseJob.Create(Rig: TTripoRig; Cache: TSpectatorPoseCache)
 begin
   inherited Create;
   FRig:=Rig.ClonePoseSkeleton;
+  BindPersonShadow(FRig,FShadowIndices);
   Joints:=TPreparedGaitJoints.Create(FRig);
   FCache:=Cache;
 end;
@@ -132,6 +155,40 @@ begin
   inherited;
 end;
 
+function PrepareExpression(const Cue:TCharacterCheer):TPedestrianExpression;
+var Strength,Call,Soft:Single;
+begin
+  with Cue do begin
+    Strength:=EnsureRange(Max(Max(Dance*0.70,Max(Clap*0.84,Wave)),Max(Lean,Conversation*0.64)),0,1);
+    Call:=Strength*Max(0.0,Sin(Phase*2.35+Side))*Sqr(Max(0.0,Sin(Phase*7.1)));
+    if ActionLength>0 then begin
+      { Short calls with a breath between them. The face is still evaluated
+        on the same worker as the hands and the rest of the pose. }
+      Call:=Max(Call*0.45,Strength*Max(0.0,Sin(ActionTime*4.91-2.36))*
+        (0.50+0.38*Lean+0.10*Sin(Phase*3.1)));
+    end;
+    { A small, slowly varying smile while at ease. Keep it independent
+      of the gait phase and let conversation or cheering take over. }
+    Soft:=Rest*(1-Strength)*Sqr(0.5+0.5*Sin(Phase*0.78+1.6*Side));
+    Result.Smile:=Strength*(0.49+0.13*Sin(Phase*0.87+Side))+Clap*0.15+Dance*0.22+0.21*Soft;
+    Result.Yaw:=EyeYaw*(1-CheckWrist)*(1-Conversation);
+    if Conversation>0 then
+      Call:=Call*(1-Conversation)+Conversation*Speaker*
+        (0.13+0.22*Sqr(Sin(Phase*10.4))+0.15*Sqr(Sin(Phase*4.8)));
+    Result.Pitch:=LookPitch*0.20+0.23*CheckWrist;
+    if WaitingPose=wpPhone then begin
+      Call:=(0.22+0.78*Conversation)*Call;
+      Result.Smile:=Result.Smile*(0.47+0.53*Wave);
+      Result.Yaw:=Result.Yaw+0.075*Side*Rest*(1-Wave);
+      Result.Pitch:=Result.Pitch+0.26*Rest*(1-Wave)*(1-Conversation);
+    end;
+    if WaitingPose=wpLookout then Call:=Call*0.58;
+    Result.Jaw:=0.113*Strength*(1-Conversation+Conversation*Speaker)+0.69*Call;
+    Result.Strain:=0.10*Call+0.14*Rest*Ord(WaitingPose=wpLookout)*(1-ShadeFade);
+    Result.Enabled:=Strength+Abs(Result.Yaw)+Abs(Result.Pitch)+Result.Strain+Result.Smile>0.001;
+  end;
+end;
+
 procedure TSpectatorPoseJob.Calculate;
 var Local, World:TFlagGrip;
   function V(const P:TTripoVec3):TVector3;inline;
@@ -140,9 +197,11 @@ begin
   CacheHit:=FCache.BasePose(FRig,Speed,Phase,Blend,Slope,FFrame);
   Socket.Valid:=False;
   if HasGesture then begin
+    Face:=PrepareExpression(Gesture);
     PoseCharacterCheer(FRig,FFrame,Gesture);
-    if HandItemFor(Gesture.WaitingPose)<>hiNone then Socket:=HandSocket(FRig,Gesture);
-  end;
+    if WatchVisible then Socket:=WatchSocket(FRig,Gesture.Side)
+    else if HandItemFor(Gesture.WaitingPose)<>hiNone then Socket:=HandSocket(FRig,Gesture);
+  end else Face:=Default(TPedestrianExpression);
   if ReadFlagClip and Socket.Valid then begin
     Local:=FlagGrip(FlagModel.MultPoint(V(Socket.Position)),FlagModel.MultDirection(V(Socket.Up)),
       FlagModel.MultDirection(V(Socket.Front)));
@@ -150,6 +209,8 @@ begin
       FlagParent.MultDirection(Local.Front));
     FlagPlayer.Advance(World,FlagWind,FlagDt,FlagWidth,Gesture.Wave);
   end;
+  if ReadShadow then ReadPersonShadow(FRig,FShadowIndices,FFrame.Scale,ShadowPose)
+  else ShadowPose.Scale:=0;
   Joints.CalculateFromPose;
 end;
 

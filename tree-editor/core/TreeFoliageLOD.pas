@@ -53,7 +53,12 @@ begin
       random prefix at 12..24 m rearranged overlapping twigs and thinned the
       silhouette. Retain the same groups throughout an ordinary ride; spend
       extra planes only on close inspection, where their parallax is useful. }
-    T:=Max(0,Min(1,(4-Distance)/2));T:=T*T*(3-2*T);
+    { Shrubs have short, sparse shoots within reach of the viewer. Keep
+      their individual petioles through a normal roadside pass and reach
+      the ordinary shared budget before the far crown becomes visible. }
+    if Species=tsShrub then T:=Max(0,Min(1,(11-Distance)/6))
+    else T:=Max(0,Min(1,(4-Distance)/2));
+    T:=T*T*(3-2*T);
     Result:=Minimum+(1-Minimum)*T;
   end else
     Result:=Max(Minimum,Sqr(12/Max(12,Distance)));

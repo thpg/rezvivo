@@ -16,24 +16,53 @@ const
     'void PLUG_vertex_eye_space(const vec4 p,const vec3 n){afUV=avatarFabricUV;afRest=avatarFabricRest;}';
   FabricFS=
     'varying vec2 afUV;varying vec4 afRest;uniform vec4 afProfile,afFinish;uniform vec3 afCut;uniform float rz_complexity;'+#10+
-    'float afThread=0.0,afYarn=0.0,afFleck=0.0,afSewn=0.0,afStitch=0.0,afEdge=0.0;'+#10+
+    'float afThread=0.0,afYarn=0.0,afFleck=0.0,afSewn=0.0,afStitch=0.0,afEdge=0.0,afShade=0.0,afTrim=0.0;'+#10+
     'float afLine(float d,float w){float aa=max(fwidth(d),.0003);return 1.0-smoothstep(w-aa,w+aa,abs(d));}'+#10+
     'float afHash(vec2 p){vec3 q=fract(vec3(p.xyx)*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}'+#10+
     'float afNoise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.0-2.0*f);'+#10+
     'return mix(mix(afHash(i),afHash(i+vec2(1,0)),f.x),mix(afHash(i+vec2(0,1)),afHash(i+vec2(1,1)),f.x),f.y)*2.0-1.0;}'+#10+
     'float afWave(float q){float f=fwidth(q);if(f>1.34)return 0.0;return cos(6.2831853*q)*exp2(-8.0*f*f);}'+#10+
+    'float afTuck(float d,float w){'+#10+
+    ' float q=clamp(d/w,-5.0,5.0);'+#10+
+    ' return 2.19*q*exp2(-1.82*q*q);'+#10+
+    '}'+#10+
     'void PLUG_fragment_eye_space(const vec4 p,inout vec3 n){'+#10+
     ' if(rz_complexity<.5)return;'+#10+
     ' if(afCut.z>0.0){'+#10+
     '  float x=abs(afRest.x),y=afRest.y,z=afRest.z,d=abs(y-afCut.x);'+#10+
-    '  if(afCut.z>2.5)d=abs(afRest.w);else if(afCut.z<1.5){'+#10+
-    '   float neck=1.405+.125*smoothstep(.035,.105,x)+.035*(1.0-smoothstep(-.08,.02,z));'+#10+
+    '  if(afCut.z>2.5){'+#10+
+    { Interpolating a single minimum distance over a large triangle
+      imprints the armhole onto the lower binding at the side seam. }
+    '   float tail=(1.-afCut.y)*(.006*smoothstep(.08,.16,x)-.007*(1.-smoothstep(-.105,-.045,z)));'+#10+
+    '   d=mix(abs(y-afCut.x-tail),abs(afRest.w),smoothstep(.045,.109,y-afCut.x));'+#10+
+    '  }else if(afCut.z<1.5){'+#10+
+    '   float u=min(1.,x/.101);float neck=1.402+.125*u*u+.035*(1.0-smoothstep(-.08,.02,z));'+#10+
     '   d=min(d,abs(neck-y));'+#10+
     '   if(afCut.y>.5)d=min(d,abs(.178-.050*smoothstep(1.28,1.40,y)-x));'+#10+
     '  }'+#10+
     '  afEdge=afLine(d-.002,.002);afSewn=afLine(d-.006,.0013);'+#10+
-    '  float side=afLine(z+.035,.0014)*smoothstep(.12,.165,x);'+#10+
+    { End the side seam under the arm. A plane cutting the sleeve makes
+      an unintentional sharp V when the elbow comes down from the bind pose. }
+    '  float side=.62*afLine(z+.035,.0014)*smoothstep(.12,.165,x);'+#10+
+    '  if(afCut.z>2.5){'+#10+
+    '    side*=1.-smoothstep(1.247,1.322,y);'+#10+
+    '    float raglan=x-.183+.57*(y-1.295)+.12*abs(z+.03);'+#10+
+    '    float sleeve=smoothstep(1.274,1.33,y)*(1.-afCut.y);'+#10+
+    '    side=max(side,.56*afLine(raglan,.0015)*sleeve);'+#10+
+    '  }'+#10+
     '  afSewn=max(afSewn,side);'+#10+
+    '  if(afCut.z>1.5 && afCut.z<2.5){'+#10+
+    '    float belt=mix(1.004,1.025,afCut.y)-y;'+#10+
+    '    afSewn=max(afSewn,max(afLine(belt-.027,.0015),afLine(belt-.004,.0011)));'+#10+
+    '    afTrim=.075*(1.0-smoothstep(.024,.030,belt))+.06*(1.0-smoothstep(.006,.011,d));'+#10+
+    '    afSewn=max(afSewn,afLine(d-.013,.0011));'+#10+
+    '  }else if(afCut.z>2.5){'+#10+
+    '    float neck=1.0-smoothstep(.080,.132,x);'+#10+
+    '    neck*=smoothstep(1.36,1.43,y);'+#10+
+    '    float welt=mix(.013,.019,neck);'+#10+
+    '    afSewn=max(afSewn,afLine(d-welt,.0015));'+#10+
+    '    afTrim=(.05+.095*neck)*(1.0-smoothstep(welt-.002,welt+.001,d));'+#10+
+    '  }'+#10+
     '  float along=(afRest.x+afRest.y+afRest.z)*190.0,aa=fwidth(along);'+#10+
     '  afStitch=afLine(d-.0085,.0006)*(.65+.35*cos(along*6.2831853)*exp2(-8.0*aa*aa));'+#10+
     ' }'+#10+
@@ -48,6 +77,16 @@ const
     // Reinforcement threads remain only in ripstop, at their physical scale.
     ' if(afProfile.w>2.5){float x=.5+.5*afWave(afUV.x/.006),y=.5+.5*afWave(afUV.y/.006);'+#10+
     ' afYarn=(x*x*x*x+y*y*y*y-.55)*.7;}'+#10+
+    ' if(afCut.z>2.5){'+#10+
+    '   float ax=abs(afRest.x),torso=1.-smoothstep(.155,.222,ax);'+#10+
+    '   vec2 panel=vec2(afRest.x,(afRest.z+.020)*1.45);'+#10+
+    '   float angle=atan(panel.x,panel.y+.00001)*.15915494;'+#10+
+    '   float ribs=afWave(angle*mix(401.,327.,afCut.y)+.078*sin(afRest.y*48.+.65*afRest.x));'+#10+
+    '   float slub=afNoise(vec2(angle*197.,afRest.y*57.));'+#10+
+    '   float yarn=mix(.45,.81,afCut.y);'+#10+
+    '   afThread=mix(afThread,ribs+.32*slub,torso*yarn);'+#10+
+    '   afYarn=mix(afYarn,.66*slub+.07*ribs,torso);'+#10+
+    ' }'+#10+
     ' if(rz_complexity<1.5)return;'+#10+
     ' float h=afProfile.y*(afThread+.45*afYarn+.32*afFleck)+.0012*afEdge+.0007*afSewn+.0002*afStitch;'+#10+
     ' vec3 dx=dFdx(p.xyz),dy=dFdy(p.xyz),N=normalize(n);'+#10+
@@ -63,18 +102,76 @@ const
     '   float flank=smoothstep(.025,.12,ax)*(1.0-smoothstep(.17,.24,ax));'+#10+
     '   float slack=smoothstep(.008,.050,y)*(1.0-smoothstep(.12,.26,y));'+#10+
     '   float phase=(y+side*.38*afRest.x+.13*afRest.z+1.7*ax*ax)/.051;'+#10+
-    '   h+=.0028*flank*slack*(.30+.7*abs(shear))*mix(1.0,.65,afCut.y)*afWave(phase);'+#10+
+    '   h+=.0013*flank*slack*(.30+.7*abs(shear))*mix(1.0,.65,afCut.y)*afWave(phase);'+#10+
     '   float shoulder=smoothstep(.063,.128,ax)*(1.0-smoothstep(.183,.265,ax));'+#10+
     '   shoulder*=smoothstep(1.17,1.29,afRest.y)*(1.0-smoothstep(1.37,1.49,afRest.y));'+#10+
     '   float gather=clamp(abs(shear)*1.7,0.0,1.0),slope=(afRest.y-side*.57*afRest.x+.23*afRest.z)/.069;'+#10+
-    '   h+=.0036*shoulder*gather*afWave(slope);'+#10+
+    { Long creases start at the side seam and turn horizontal as they
+      cross the relaxed front panel. Keep them in rest metres. The shadow
+      inside a fold is visible in diffuse light as well as direct sun. }
+    '   h+=.0025*shoulder*gather*afWave(slope);'+#10+
+    '   float pullSide=smoothstep(-.070,.070,afRest.x)*2.-1.;float lift=pullSide*.009+.008*sin(afRest.x*27.+afRest.z*21.);'+#10+
+    '   float sideFold=afTuck(y-.071+lift+ax*(.19-2.1*ax),.017);'+#10+
+    '   float lowFold=afTuck(y-.038+.007*sin(afRest.x*33.+1.2)+.18*afRest.z,.012);'+#10+
+    '   float upper=afTuck(y-.174-lift*.58+ax*(.18+ax),.024);'+#10+
+    '   float torso=1.0-smoothstep(.15,.202,ax);'+#10+
+    '   float waist=torso*(1.0-smoothstep(1.18,1.265,afRest.y))*smoothstep(.010,.033,y);'+#10+
+    '   float crease=waist*((.36+.13*pullSide+.31*flank)*sideFold+.47*lowFold+(.34+.37*flank)*upper);'+#10+
+    '   float pull=afTuck(afRest.y-1.312-.48*(ax-.16)+.34*afRest.z,.016);'+#10+
+    '   float under=afTuck(afRest.y-1.256+2.18*(ax-.065)*(ax-.065)-.14*afRest.z,.026);'+#10+
+    '   float stress=shoulder*pull*(.48+.38*gather)+.65*under*torso*smoothstep(.018,.075,afRest.z);'+#10+
+    '   float pinch=afTuck(ax-.122+.61*(afRest.y-1.087)-.02*pullSide,.014);'+#10+
+    '   float drag=afTuck(ax-.118+.14*(afRest.y-1.18)+.009*sin(18.*y),.017);'+#10+
+    '   stress+=.63*pinch*waist*flank+.46*drag*flank*smoothstep(.06,.19,y)*(1.-smoothstep(.25,.36,y));'+#10+
+    '   float anchor=afTuck(y-.111-.008*sin(41.*afRest.x)+.33*ax-.08*afRest.z,.010);'+#10+
+    '   float gatherLow=afTuck(y-.103-.18*afRest.x+.012*cos(24.*ax)+.31*afRest.z,.021);'+#10+
+    '   float rib=afTuck(afRest.y-1.228+.13*afRest.x-.017*cos(ax*38.)-.19*afRest.z,.013);'+#10+
+    '   crease+=waist*flank*((.32-.22*pullSide)*anchor+.58*gatherLow);'+#10+
+    '   stress+=.69*flank*rib*smoothstep(.011,.072,afRest.z);'+#10+
+    { The fold axis rotates from the torso to the upper sleeve in bind
+      space. Ease accumulates before the elbow, cuff and underarm seam. }
+    '   float sleeve=smoothstep(.196,.258,ax)*(1.-afCut.y);'+#10+
+    '   float bend=afRest.y-1.388;'+#10+
+    '   float elbow=afTuck(ax-.405+.38*bend+.17*afRest.z,.012);'+#10+
+    '   float arm=afTuck(ax-.480-.28*bend-.30*afRest.z,.017);'+#10+
+    '   float cuff=afTuck(ax-.611-.31*bend+.13*afRest.z,.013);'+#10+
+    '   float pit=afTuck(ax-.246+.31*bend+.39*afRest.z,.015);'+#10+
+    '   float innerArm=smoothstep(-.120,-.043,afRest.z);'+#10+
+    '   sleeve*=.38+.62*innerArm;'+#10+
+    '   stress+=sleeve*(.51*elbow+.69*arm+.41*cuff+.43*pit)*(.57+.43*gather);'+#10+
+    '   h+=.0058*crease+.0048*stress;'+#10+
+    '   afShade+=.20*crease+.18*stress-.11*abs(crease)-.086*abs(stress);'+#10+
+    ' }else if(afCut.z>1.5){'+#10+
+    '   float side=afRest.x<0.?-1.:1.,ax=abs(afRest.x),y=afRest.y-afCut.x;'+#10+
+    '   float ease=smoothstep(.012,.036,y)*(1.-smoothstep(.931,.999,afRest.y));'+#10+
+    '   float leg=smoothstep(.018,.073,ax)*(1.-smoothstep(.155,.21,ax));'+#10+
+    '   float upper=afTuck(ax-.115+.38*(afRest.y-.94)+side*.012,.014);'+#10+
+    '   float turn=afTuck(ax-.056-.58*(afRest.y-.829)-.09*afRest.z,.024);'+#10+
+    '   float pocket=afTuck(afRest.y-.947+.54*(ax-.134)+side*.012,.016);'+#10+
+    '   float press=smoothstep(.76,.88,afRest.y);'+#10+
+    '   float crease=ease*leg*(upper*(.27+.54*press)+.39*pocket);'+#10+
+    '   crease+=ease*turn*(1.-.73*afCut.y)*smoothstep(.01,.06,ax);'+#10+
+    '   float front=smoothstep(.02,.085,afRest.z)*(1.-afCut.y);'+#10+
+    '   float seam=smoothstep(.82,.88,afRest.y)*front;'+#10+
+    '   afSewn=max(afSewn,afLine(afRest.x,.0018)*seam);'+#10+
+    '   afTrim+=.12*afLine(afRest.x,.003)*seam;'+#10+
+    '   float rise=afRest.y-.843-ax*(.14+2.31*ax)+.037*afRest.z;'+#10+
+    '   float dart=afTuck(rise-.004*side,.0105);'+#10+
+    '   float stress=afTuck(rise-.025-.012*side+.018*sin(19.*ax-.3*side),.016);'+#10+
+    '   float fan=afTuck(afRest.y-.811+.007*side-.09*ax-1.12*ax*ax,.013);'+#10+
+    '   float bunch=afTuck(afRest.y-.935-.026*side+.37*(ax-.106)+.053*afRest.z,.019);'+#10+
+    '   float span=1.-smoothstep(.078,.173,ax);'+#10+
+    '   crease+=ease*leg*front*(span*(.88*dart+.67*stress+.54*fan)+.40*bunch);'+#10+
+    '   float tuck=mix(.76,.88,afCut.y);'+#10+
+    '   h+=.0041*tuck*crease;'+#10+
+    '   afShade+=tuck*(.137*crease-.093*abs(crease));'+#10+
     ' }'+#10+
     ' vec3 r1=cross(dy,N),r2=cross(N,dx);float det=dot(dx,r1);'+#10+
     ' if(det*det>1e-12*dot(dx,dx)*dot(dy,dy)){'+#10+
-    ' vec3 grad=(r1*dFdx(h)+r2*dFdy(h))/det;grad*=min(1.0,.38/max(length(grad),1e-8));n=normalize(N-grad);}'+#10+
+    ' vec3 grad=(r1*dFdx(h)+r2*dFdy(h))/det;grad*=min(1.0,.62/max(length(grad),1e-8));n=normalize(N-grad);}'+#10+
     '}'+#10+
     'void PLUG_main_texture_apply(inout vec4 c,const vec3 n){'+#10+
-    ' c.rgb*=1.0+afFinish.y*afThread+afFinish.z*afYarn+afFinish.w*afFleck-.055*afEdge-.035*afSewn+.10*afStitch;'+#10+
+    ' c.rgb*=1.0+clamp(afShade,-.37,.19)-afTrim+afFinish.y*afThread+afFinish.z*afYarn+afFinish.w*afFleck-.055*afEdge-.035*afSewn+.10*afStitch;'+#10+
     '}'+#10+
     'void PLUG_material_metallic_roughness(inout float m,inout float r){'+#10+
     ' m=0.0;r=clamp(afProfile.z+.035*afThread+.025*afYarn+.03*afFleck,.38,.98);'+#10+
@@ -101,16 +198,16 @@ begin
   end else if Preset='raincoat'then begin
     Profile:=Vector4(0.0010,0.00004,0.49,3);Finish:=Vector4(0.008,0.055,0.055,0.022);
   end else if Preset='tshirt'then begin
-    Profile:=Vector4(0.0014,0.000055,0.84,2);Finish:=Vector4(0.004,0.075,0.035,0.045);
+    Profile:=Vector4(0.0014,0.000055,0.84,2);Finish:=Vector4(0.00195,0.18,0.089,0.107);
   end else if Preset='sweatshirt'then begin
-    Profile:=Vector4(0.0020,0.00010,0.91,2);Finish:=Vector4(0.004,0.09,0.05,0.10);
+    Profile:=Vector4(0.0020,0.00010,0.91,2);Finish:=Vector4(0.0025,0.14,0.071,0.12);
   end else if Preset='jeans'then begin
     Profile:=Vector4(0.0012,0.000065,0.88,1);Finish:=Vector4(0.0035,0.19,0.035,0.065);
   end else if Preset='trousers'then Profile:=Vector4(0.0016,0.000075,0.85,1)
   else if(Preset='tank_top')or(Preset='crop_top')then begin
-    Profile:=Vector4(0.0014,0.000055,0.86,2);Finish:=Vector4(0.004,0.075,0.035,0.045);
+    Profile:=Vector4(0.0014,0.000055,0.86,2);Finish:=Vector4(0.00195,0.18,0.089,0.107);
   end else if(Preset='short_skirt')or(Preset='shorts')then begin
-    Profile:=Vector4(0.0015,0.000075,0.86,1);Finish:=Vector4(0.0045,0.09,0.04,0.055);
+    Profile:=Vector4(0.0015,0.000075,0.86,1);Finish:=Vector4(0.0024,0.125,0.026,0.155);
   end
   else if Preset='beanie'then begin
     Profile:=Vector4(0.0032,0.00019,0.93,2);Finish:=Vector4(0.005,0.14,0.05,0.10);
@@ -200,7 +297,7 @@ begin
   if(Preset='tshirt')or(Preset='sweatshirt')then Cut:=Vector3(1.025,0,1)
   else if Preset='crop_top'then Cut:=Vector3(1.15,1,1)
   else if Preset='tank_top'then Cut:=Vector3(1.025,1,1)
-  else if Preset='short_skirt'then Cut:=Vector3(0.685,0,2)
+  else if Preset='short_skirt'then Cut:=Vector3(0.725,1,2)
   else if Preset='shorts'then Cut:=Vector3(0.77,0,2);
   if AnatomicalCut then begin
     Cut.Z:=3;

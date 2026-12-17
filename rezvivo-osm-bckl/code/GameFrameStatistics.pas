@@ -22,11 +22,19 @@ type
     procedure Clear;
     procedure Add(Ms: Double);
     function Summary: TFrameSummary;
+    function Sample(Index:Integer):Double;
+    property Count:Integer read FCount;
   end;
 
 implementation
 
 uses Math;
+
+function TFrameSamples.Sample(Index:Integer):Double;
+begin
+  if (Index<0) or (Index>=FCount) then Exit(0);
+  Result:=FValues[(FNext-FCount+FrameSampleCapacity+Index) mod FrameSampleCapacity];
+end;
 
 procedure TFrameSamples.Clear;
 begin FNext:=0; FCount:=0; FSeen:=0; FRejected:=0; end;

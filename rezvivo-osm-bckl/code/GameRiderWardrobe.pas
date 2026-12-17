@@ -4,7 +4,7 @@ interface
 uses Classes, SysUtils, fpjson, RiderTripo, RiderHeadAppearance,
   CastleUIControls, CastleControls, CastleVectors, GameMenuTheme;
 const
-  WardrobeBuildRevision='wardrobe-v23';
+  WardrobeBuildRevision='wardrobe-v25';
   WardrobeSlots:array[0..4]of string=('top','bottom','outer','feet','head');
 type TWardrobePresets=array[0..4]of string;
 { Finite material schemas for loading-time preparation. No user preference

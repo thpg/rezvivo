@@ -126,6 +126,8 @@ function RiderScapulaDelta(const LeanAxis: TVector3; Round, Twist, Elevation: Si
 
 { Right-foot yaw in rig space, about bike up. Positive degrees = toes out;
   conjugate for the left foot. Shared by CPU posing and GPU uniform upload. }
+function RiderSoleAxis(const RigToBike:TMatrix4;const RigForward:TTripoVec3;
+  const FootDelta:TTripoVec4;Free:Single):TVector2;
 function RiderFootYawRotation(const BikeToRig: TMatrix4; AngleDeg: Single): TTripoVec4;
 
 { Raw CGE.Load preview (fit-page tiles, no Tripo/GPU): TSkinNode ignores
@@ -631,6 +633,7 @@ type
       const BreathPhase:Double=0;const BreathLoad:Single=0);
     procedure SetFaceTime(const Value:Double);
     procedure HairDebugJson(Result: TJSONObject);
+    procedure SetPortrait(const IrisLinear:TVector3;const Brow:TVector4);
     procedure SetHeadAppearance(Headwear:TRiderHeadwear;Beard:TRiderBeard;Mustache:TRiderMustache);
     procedure SetHeadwearColor(const Color:TVector3);
     function HeadWorldFrame:TMatrix4;
@@ -660,6 +663,7 @@ type
     procedure CollectGpuHeadShapes(List:TFPList);
     procedure ExportGpuFollow(out HeadSkin,HairRestInverse:TMatrix4;
       out Hair:TRiderHair;out KeyLight:TObject);
+    procedure BindFutureHair(Value:TFutureHair);
     procedure SetEvaluationParentWorld(const Value:TMatrix4);
     procedure ClearEvaluationParentWorld;
     function AppearanceWorldTransform:TMatrix4;
@@ -937,8 +941,8 @@ type
       live offset/stance/ankle values it needs for placement and pedals. }
     procedure AdaptPoseReach(var P: TRiderPose; const GripR, GripL: TVector3);
     procedure ApplyFramePose(const P: TRiderPose);
-    { Split the authored forward hinge between the pelvis and the lumbar
-      joint. Returns a scene-level pitch around the saddle contact. }
+    { Distribute forward lean over the pelvis and spine on the live pose.
+      Returns the pitch around the saddle contact. }
     function SplitHipHinge(var P: TRiderPose): Single;
     function MotionPose(const Base:TRiderPose;const Motion:TRiderMotionFrame):TRiderPose;
     procedure ApplyPose(const P: TRiderPose; Duration: Single = 1.0);
@@ -1849,7 +1853,10 @@ begin
     PrepareGaitJob;
     FGaitJobSpeed:=Speed;FGaitJobBlend:=RunBlend;FGaitJobSlope:=GroundSlope;
     FGaitJobPrepareJoints:=not Assigned(Modifier);
-    FGaitTask.Submit(fwGait,@CalculateGaitJob);
+    { Explicit initial/replay pose or a transition to walking with no
+      prepared joints. The live population passes a private prepared pose. }
+    if FutureFramesEnabled then CalculateGaitJob
+    else FGaitTask.Submit(fwGait,@CalculateGaitJob);
     try
       if FGaitJobPrepareJoints then AdvanceRiderBreathing(BreathLoad,BreathPhase,Dt,Effort);
     finally FGaitTask.Finish end;
@@ -2389,13 +2396,14 @@ end;
 procedure TCharacterInstance.ApplyBodyParameters(const Value: TRiderBodyParameters);
 var P:TRiderBodyParameters; H,I,RestH,LegK,TorsoK,ArmK,WidthK,ShoulderK:Single;
   H0,I0,HL,IL,HT,IT,A,B,C,D,Det:Single;
+  NewSurface:Boolean;
 begin
   if not FLoaded or (FBodyMorph=nil) then Exit;
   P:=NormalizeRiderBody(Value);
   if (FBodyMorph.Revision>0) and SameRiderBody(P,FBodyParameters) then Exit;
   CacheBones;
   FRig.MakeFitWritable;
-  FBodyMorph.Apply(P,FRig);
+  NewSurface:=FBodyMorph.Apply(P,FRig);
   if FFabric<>nil then FFabric.RefreshRespiration(RiderContentRoot);
   if FLod<>nil then FLod.Invalidate;
   if FHeadAppearance<>nil then FHeadAppearance.FitToRig(FRig);
@@ -2432,6 +2440,7 @@ begin
   FBodyHeightF:=H/Max(RestH,1)-1;
   FBodyMorphed:=False;
   FRig.ComputePose;
+  if NewSurface then FBodyMorph.FitShins(FRig);
   if (FCorrectives<>nil)and(FCorrectives.Body<>nil)then FCorrectives.Body.RefreshBind;
   if FAppearanceAddon<>nil then FAppearanceAddon.RefreshBody;
   if FLod<>nil then FLod.Update;
@@ -3083,7 +3092,10 @@ procedure TCharacterInstance.ApplyLimbLengths(LegK, ArmK, ShoulderK, PelvisK, To
     else Result := K;
   end;
 
-var k, j: Integer; factor: Single; LocalOffset,NodeOffset:TVector3;
+const
+  ShoulderForward = 0.027;
+  NeckBack = 0.014;
+var k, j, Parent: Integer; factor,ForwardShift: Single; LocalOffset,NodeOffset,Shift:TVector3;
 begin
   if (FRig = nil) or (not FLoaded) then Exit;
   CacheBones;
@@ -3124,9 +3136,22 @@ begin
         LocalOffset:=FBoneOrigLocalT[k]*HeightK+FBoneWidthLocal[k]*((PelvisK-1)*HeightK);
         NodeOffset:=FBoneOrigNodeT[k]*HeightK+FBoneWidthLocal[k]*((PelvisK-1)*HeightK);
       end;
-      if (k>=8)and(k<10)then begin
-        LocalOffset:=LocalOffset+FBoneWidthLocal[k]*FBodyParameters.ShoulderWidth;
-        NodeOffset:=NodeOffset+FBoneWidthLocal[k]*FBodyParameters.ShoulderWidth;
+      if (k=8) or (k=9) or (k=16) then begin
+        { Centre the sloping shoulder girdle under the head. Move the
+          arm and neck pivots in body Z, mapped into their parent frames,
+          before skinning, gaze and hand reach. }
+        Shift:=TVector3.Zero;
+        if k=16 then ForwardShift:=-NeckBack
+        else begin
+          ForwardShift:=ShoulderForward;
+          Shift:=FBoneWidthLocal[k]*FBodyParameters.ShoulderWidth;
+        end;
+        Parent:=FRig.JointParent[j];
+        if Parent>=0 then
+          Shift:=Shift+Vector3(FRig.InvBind[Parent][8],FRig.InvBind[Parent][9],
+            FRig.InvBind[Parent][10])*ForwardShift;
+        LocalOffset:=LocalOffset+Shift;
+        NodeOffset:=NodeOffset+Shift;
       end;
     end;
     FRig.BindLocal[j][12] := LocalOffset.X;
@@ -3779,7 +3804,8 @@ begin
     no additional per-fragment conversion or texture rewrite is needed.
     Legacy chroma-key skin/hair processing has a separate colour contract. }
   if (FCorrectives <> nil) and
-     (Slot in [csJersey, csShorts, csSocks, csBoots, csGloves]) then
+     ((Slot in [csJersey, csShorts, csSocks, csBoots, csGloves]) or
+      ((Slot=csSkin) and (FSurfaceSkin<>nil) and FSurfaceSkin.AnatomicalPortrait)) then
     Result := Vector3(RiderDisplayChannelToLinear(Result.X),
       RiderDisplayChannelToLinear(Result.Y), RiderDisplayChannelToLinear(Result.Z));
   if (FCorrectives = nil) or (Slot <> csJersey) or
@@ -3895,12 +3921,34 @@ begin
 end;
 
 { Слот одежды по имени shape'а (части split-модели называются Jersey/Shorts/…). }
+{ Dedicated eye and mouth geometry has its own material. Never fall
+  through to a body primitive number or run the skin hue key on it. }
+function SeparateFaceMaterial(const LowerName: string): Boolean; inline;
+begin
+  Result := (Pos('face_eyes', LowerName) > 0) or
+    (Pos('face_oralcavity', LowerName) > 0) or
+    (Pos('eye surface', LowerName) > 0) or
+    (Pos('eye_surface', LowerName) > 0) or
+    (Pos('mouth soft tissue', LowerName) > 0);
+end;
+
+function FaceDyeLabel(const LowerName: string): Boolean;
+begin
+  { The last four letters of "surface" used to match "face". Preserve
+    genuine face labels, including names with both words. }
+  Result := (Pos('face', LowerName) > 0) and
+    not SeparateFaceMaterial(LowerName) and
+    ((Pos('surface', LowerName) = 0) or
+     (Pos('face', StringReplace(LowerName, 'surface', '', [rfReplaceAll])) > 0));
+end;
+
 function ClothSlotOfName(const Nm: string; out Slot: TClothSlot): Boolean;
 var
   U: string;
 begin
   Result := True;
   U := LowerCase(Nm);
+  if SeparateFaceMaterial(U) then Exit(False);
   { Skin restored below short garments shares their mesh, but has an
     explicit skin material. It follows the actor's skin colour, not cloth. }
   if Pos('part_skin - wardrobe',U)>0 then begin Slot:=csSkin;Exit end;
@@ -3913,7 +3961,7 @@ begin
   else if (Pos('boot', U) > 0) or (Pos('cycling shoe', U) > 0) then Slot := csBoots
   else if Pos('glove', U) > 0 then Slot := csGloves
   else if Pos('hair', U) > 0 then Slot := csHair
-  else if (Pos('face', U) > 0) or (Pos('finger', U) > 0)
+  else if FaceDyeLabel(U) or (Pos('finger', U) > 0)
        or (Pos('leg', U) > 0) or (Pos('head', U) > 0)
        or (Pos('arm', U) > 0)
        or (Pos('skin', U) > 0) then Slot := csSkin
@@ -4209,6 +4257,7 @@ var
   begin
     Result := '';
     if Sh = nil then Exit;
+    if SeparateFaceMaterial(LowerCase(Sh.X3DName)) then Exit;
     U := UpperCase(Sh.X3DName);
     P := Pos('_PRIMITIVE', U);
     if P > 0 then
@@ -4235,7 +4284,7 @@ var
 
   function NameIsFace(const Nm: string): Boolean;
   begin
-    Result := Pos('FACE', UpperCase(Nm)) > 0;
+    Result := FaceDyeLabel(LowerCase(Nm));
   end;
 
   function NameIsHead(const Nm: string): Boolean;
@@ -4243,7 +4292,7 @@ var
     U: string;
   begin
     U := UpperCase(Nm);
-    Result := (Pos('HEAD', U) > 0) and (Pos('FACE', U) = 0);
+    Result := (Pos('HEAD', U) > 0) and not NameIsFace(Nm);
   end;
 
   function NameIsFinger(const Nm: string): Boolean;
@@ -5778,6 +5827,7 @@ begin
   Result := '';
   if Sh = nil then Exit;
   if Pos('RiderHair',Sh.X3DName)=1 then Exit; { procedural hair owns its tint and mask }
+  if SeparateFaceMaterial(LowerCase(Sh.X3DName)) then Exit;
   if (FCorrectives <> nil) and (Sh.Appearance <> nil) then
   begin
     if Sh.Appearance.X3DName <> '' then Exit(Sh.Appearance.X3DName);
@@ -5930,7 +5980,9 @@ var
   DyeSrc: string;
   { One uniform set per dye slot/name on this rider. Sharing the exact node
     lets CGE reuse programs for separate primitives of the same material. }
-  SharedDye: array[TClothSlot, 0..3] of TEffectNode;
+  { Slots 4..6 use identical GLSL but distinct material reference colours
+    for the portrait, exposed body and uncovered wardrobe skin. }
+  SharedDye: array[TClothSlot, 0..6] of TEffectNode;
 
   function DyeKeyOf(ASlot: TClothSlot): TVector3;
   begin
@@ -5952,7 +6004,8 @@ var
     UAmt: TSFFloat;
     Has: Boolean;
     Amt: Single;
-    Src: string;
+    Src, MatLabel: string;
+    Reference: TVector3;
   begin
     if AApp = nil then Exit;
     if not FDyeActive[ASlot] and not IncludeInactive then Exit;
@@ -5960,6 +6013,15 @@ var
     if EffNm = 'ClothDyeHair' then Key := 1
     else if EffNm = 'ClothDyeSkin' then Key := 2
     else if EffNm = 'ClothDyeGloves' then Key := 3;
+    if (Key=0) and (ASlot=csSkin) and (FCorrectives<>nil) and
+       (FSurfaceSkin<>nil) and FSurfaceSkin.AnatomicalPortrait and
+       (AApp.Material is TPhysicalMaterialNode) then
+    begin
+      MatLabel:=LowerCase(AApp.X3DName+' '+AApp.Material.X3DName);
+      if Pos('anatomicalportrait',MatLabel)>0 then Key:=4
+      else if Pos('part_skin - wardrobe',MatLabel)>0 then Key:=6
+      else if (Pos('skin -',MatLabel)>0) or (Pos('part_skin',MatLabel)>0) then Key:=5;
+    end;
     Has := False;
     Eff := nil;
     Amt := Ord(FDyeActive[ASlot]);
@@ -5988,6 +6050,7 @@ var
       Eff := TEffectNode.Create(EffNm);
       Eff.Language := slGLSL;
       Src := DyeSrc;
+      if Key>=4 then Src:=RIDER_SKIN_TONE_GLSL;
       if (FCorrectives <> nil) and (ASlot in [csJersey, csShorts, csSocks, csBoots, csGloves]) then
       begin
         Src := 'uniform vec3 uDye; uniform float uDyeAmt;' + LineEnding +
@@ -6016,7 +6079,16 @@ var
         Eff.AddCustomField(UDye);
         Eff.AddCustomField(UAmt);
         if Pos('uKey_' + EffNm, Src) > 0 then
-          Eff.AddCustomField(TSFVec3f.Create(Eff, True, 'uKey_' + EffNm, DyeKeyOf(ASlot)));
+        begin
+          case Key of
+            { RiderSkinSurface first normalizes the face scan to the same
+              linear reference as the adjoining bare neck. }
+            4: Reference:=Vector3(0.56,0.355,0.255);
+            5,6: Reference:=TPhysicalMaterialNode(AApp.Material).BaseColor;
+            else Reference:=DyeKeyOf(ASlot);
+          end;
+          Eff.AddCustomField(TSFVec3f.Create(Eff, True, 'uKey_' + EffNm, Reference));
+        end;
         if Pos('uKind_' + EffNm, Src) > 0 then
           Eff.AddCustomField(TSFFloat.Create(Eff, True, 'uKind_' + EffNm, Ord(ASlot)));
       end;
@@ -6121,8 +6193,7 @@ begin
         if (DyeShaderDiagStep >= 3) and
            ((FCorrectives = nil) or (Pos('mixedportrait', Lb) > 0)) then
         begin
-          if not FBaldHead and (((Pos('head', Lb) > 0) and (Pos('face', Lb) = 0)) or
-             (Pos('face', Lb) > 0)) then
+          if not FBaldHead and ((Pos('head', Lb) > 0) or FaceDyeLabel(Lb)) then
             AttachEff(App, csHair, 'ClothDyeHair');
           if Slot <> csSkin then
             AttachEff(App, csSkin, 'ClothDyeSkin');
@@ -7577,6 +7648,11 @@ begin
   SetHeadAppearance(FHeadwear,FBeard,FMustache);
 end;
 
+procedure TCharacterInstance.SetPortrait(const IrisLinear:TVector3;const Brow:TVector4);
+begin
+  if FSurfaceSkin<>nil then FSurfaceSkin.SetPortrait(IrisLinear,Brow);
+end;
+
 procedure TCharacterInstance.SetHeadAppearance(Headwear:TRiderHeadwear;Beard:TRiderBeard;Mustache:TRiderMustache);
 var Changed:Boolean;
 begin
@@ -7962,8 +8038,10 @@ begin
   Angles:=nil;
   if (Prepared=nil)or not Prepared.Matches(FRig,FRestRot) then begin
     PrepareGaitJob;
-    FGaitTask.Submit(fwGait,@FGaitJobJoints.Calculate);
-    FGaitTask.Finish;
+    if FutureFramesEnabled then FGaitJobJoints.Calculate else begin
+      FGaitTask.Submit(fwGait,@FGaitJobJoints.Calculate);
+      FGaitTask.Finish;
+    end;
     Prepared:=FGaitJobJoints;
   end;
   if Prepared.Prepared then begin
@@ -8069,6 +8147,25 @@ begin
   SetJointDelta(Idx, Quaternion(Vector4(DQ.X, DQ.Y, DQ.Z, DQ.W)));
 end;
 
+function RiderSoleAxis(const RigToBike:TMatrix4;const RigForward:TTripoVec3;
+  const FootDelta:TTripoVec4;Free:Single):TVector2;
+var V:TTripoVec3;P:TVector3;L:Single;
+begin
+  { A rigid shoe points along the rig's sagittal direction. Rotate its
+    tangent by the final foot skin matrix, including the leg solve and
+    mounting angle, then project into the crank plane. The direction from
+    ankle to cleat depends on the shoe size and the offset of the ankle. }
+  Result:=Vector2(1,0);
+  if Free>=1 then Exit;
+  V:=QuatRotateV3(FootDelta,RigForward);
+  P:=RigToBike.MultDirection(Vector3(V.X,V.Y,V.Z));
+  L:=Sqr(P.X)+Sqr(P.Y);
+  if L<1e-10 then Exit;
+  Result:=Vector2(P.X,P.Y)*(1/Sqrt(L));
+  if Free>0 then
+    SinCos(ArcTan2(Result.Y,Result.X)*(1-Free),Result.Y,Result.X);
+end;
+
 function RiderFootYawRotation(const BikeToRig: TMatrix4; AngleDeg: Single): TTripoVec4;
 var Axis: TVector3;
 begin
@@ -8080,7 +8177,7 @@ end;
 procedure TCharacterInstance.UpdatePose(const FootTargetR, FootTargetL,
   HandTargetR, HandTargetL: TVector3);
 var
-  legR, legL, armR, armL, freeArmRight: TTripoVec3;
+  legR, legL, armR, armL, freeArmRight, backPole, lateralPole: TTripoVec3;
   footYawR: TTripoVec4;
   i: Integer;
 
@@ -8339,12 +8436,12 @@ begin
   legL := V3(FLegPlaneHint.X - FFlareAxis.X * FKneeFlare,
              FLegPlaneHint.Y - FFlareAxis.Y * FKneeFlare,
              FLegPlaneHint.Z - FFlareAxis.Z * FKneeFlare);
-  armR := V3(FArmPlaneHint.X + FFlareAxis.X * FElbowFlare,
-             FArmPlaneHint.Y + FFlareAxis.Y * FElbowFlare,
-             FArmPlaneHint.Z + FFlareAxis.Z * FElbowFlare);
-  armL := V3(FArmPlaneHint.X - FFlareAxis.X * FElbowFlare,
-             FArmPlaneHint.Y - FFlareAxis.Y * FElbowFlare,
-             FArmPlaneHint.Z - FFlareAxis.Z * FElbowFlare);
+  backPole:=V3(FArmPlaneHint.X,FArmPlaneHint.Y,FArmPlaneHint.Z);
+  lateralPole:=V3(FFlareAxis.X,FFlareAxis.Y,FFlareAxis.Z);
+  armR:=V3Add(backPole,V3Scale(lateralPole,
+    RiderElbowPole(FFrameGrip[0],0,FElbowFlare,backPole,lateralPole)));
+  armL:=V3Add(backPole,V3Scale(lateralPole,
+    RiderElbowPole(FFrameGrip[1],1,FElbowFlare,backPole,lateralPole)));
   if(FFrameElbowDown[0]>0)or(FFrameElbowDown[1]>0)then begin
     freeArmRight:=V3Norm(V3Sub(FRig.JointBindPos(FRig.JointIndexByName('R_Upperarm')),
       FRig.JointBindPos(FRig.JointIndexByName('L_Upperarm'))));
@@ -8372,7 +8469,7 @@ begin
   if FRig.JointIndexByName('L_IndexMetacarpal') >= 0 then
   begin
     FRig.ApplyHandGrip(Ord(FPose.HandPosR > 0)*(1-FFrameHandRelax[0]),
-      Ord(FPose.HandPosL > 0)*(1-FFrameHandRelax[1]));
+      Ord(FPose.HandPosL > 0)*(1-FFrameHandRelax[1]), FFrameGrip[0].Hood,FFrameGrip[1].Hood);
     for i := 0 to FRig.JointCount - 1 do PushDelta(FRig.JointName[i]);
   end;
 
@@ -8736,6 +8833,31 @@ begin
   ApplyFramePose(FPose);
 end;
 
+procedure RoundCyclingBack(var Pitch: TSpineAngles);
+const
+  WaistRelease = 16.0;
+  LumbarFlex = 18.0;
+var
+  Lean, Curve, Blend, ThoracicFlex: Single;
+begin
+  { The shared rider has a hollow lower back at rest. In the saddle the
+    lumbar region flexes, with a continuous arc through the thorax.
+    These offsets fit the skin weights of this rig, in degrees. }
+  Lean := -Pitch[0];
+  Curve := -Pitch[2] - Pitch[3];
+  if (Lean <= 19) or (Curve >= 38) then Exit;
+  { Ease out for upright riding and authored poses already curled forward.
+    Keep the neck above the bars in a deep tuck. }
+  Blend := SmoothUnit((Lean - 19) / 26) * SmoothUnit((38 - Curve) / 20);
+  ThoracicFlex := (6 - 3 * SmoothUnit((Lean + Curve - 62) / 18)) * Blend;
+  { Slot 1 is absent on MEN/FEM. Spread the bend over the actual pivots,
+    compensating the total pitch at the neck before gaze and hand IK. }
+  Pitch[0] := Pitch[0] + WaistRelease * Blend;
+  Pitch[2] := Pitch[2] - LumbarFlex * Blend;
+  Pitch[3] := Pitch[3] - ThoracicFlex;
+  Pitch[4] := Pitch[4] + (LumbarFlex - WaistRelease) * Blend + ThoracicFlex;
+end;
+
 function TCharacterInstance.SplitHipHinge(var P: TRiderPose): Single;
 begin
   Result := 0;
@@ -8746,6 +8868,10 @@ begin
     measurement: https://www.jssm.org/volume10/iss2/cap/jssm-10-355.pdf
     Smooth endpoints also cover stop/start and interrupted pose transitions. }
   Result := -26 * SmoothUnit((-P.SpineAngles[0] - 10) / 50);
+  { Derive pelvic tilt from the unmodified hinge so that rounding the
+    back cannot shift the saddle pivot or the leg targets. }
+  if (FSpineJoints[2] >= 0) and (FSpineJoints[3] >= 0) and (FSpineJoints[4] >= 0) then
+    RoundCyclingBack(P.SpineAngles);
   P.SpineAngles[0] := P.SpineAngles[0] - Result;
 end;
 
@@ -9491,37 +9617,17 @@ begin
 end;
 
 function TCharacterInstance.FootSagittalRoll(Side: Integer): Single;
-var
-  nm: string;
-  ji, idx: Integer;
-  d, vBind, vNow: TTripoVec3;
-  bindRot, poseRot: TTripoVec4;
+var J:Integer;Axis:TVector2;Delta:TTripoVec4;
 begin
-  Result := 0;
-  if FRig = nil then Exit;
-  if Side = 0 then begin nm := 'R_Foot'; idx := 0; end
-  else            begin nm := 'L_Foot'; idx := 1; end;
-  if not FContactValid[idx] then Exit;            { need the baked offset }
-  ji := FRig.JointIndexByName(nm);
-  if ji < 0 then Exit;
-
-  { The cleat is rigidly attached to the foot bone at the baked offset d (cleat in
-    the foot's LOCAL frame). The world vector ankle->cleat = footRot * d. As the
-    foot poses, this vector swings; the pedal must turn by the SAME swing (in the
-    sagittal X-Y plane) to stay under the cleat. We measure that swing relative to
-    the bind pose, so the pedal is level when the foot is at rest. This uses the
-    real offset and captures off-Z foot rotation too, unlike a pure Z-twist. }
-  d := FContactLocal[idx];
-  bindRot := Mat4ToQuat(FRig.BindWorld[ji]);      { foot orientation at rest }
-  poseRot := FRig.JointWorldRot(ji);              { foot orientation now (posed) }
-  vBind := QuatRotateV3(bindRot, d);              { ankle->cleat at rest }
-  vNow  := QuatRotateV3(poseRot, d);              { ankle->cleat now }
-
-  { sagittal-plane angle (about Z) swept by the offset vector since bind.
-    atan2(Y,X) keeps the +Z sign convention the ankling FootPitch used. }
-  Result := ArcTan2(vNow.Y, vNow.X) - ArcTan2(vBind.Y, vBind.X);
-  while Result >  Pi do Result := Result - 2 * Pi;
-  while Result < -Pi do Result := Result + 2 * Pi;
+  Result:=0;
+  if (FRig=nil) or (FScene=nil) or (Side<0) or (Side>1) then Exit;
+  if not FContactValid[Side] then Exit;
+  if Side=0 then J:=FRig.JointIndexByName('R_Foot')
+  else J:=FRig.JointIndexByName('L_Foot');
+  if J<0 then Exit;
+  Delta:=QuatMul(FRig.JointWorldRot(J),QuatConj(Mat4ToQuat(FRig.BindWorld[J])));
+  Axis:=RiderSoleAxis(FScene.Transform,V3(FLegPlaneHint.X,FLegPlaneHint.Y,FLegPlaneHint.Z),Delta,0);
+  Result:=ArcTan2(Axis.Y,Axis.X);
 end;
 
 procedure TCharacterInstance.DiagContactDump(Lines: TStrings;
@@ -9956,6 +10062,9 @@ begin
     Result.ApplyPose(CurrentPose,0);
   except Result.Free;raise end;
 end;
+
+procedure TCharacterInstance.BindFutureHair(Value:TFutureHair);
+begin if FHair<>nil then FHair.Future:=Value end;
 
 procedure TCharacterInstance.SetEvaluationParentWorld(const Value:TMatrix4);
 begin FEvaluationParentWorld:=Value;FHasEvaluationParentWorld:=True end;

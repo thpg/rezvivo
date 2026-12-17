@@ -126,6 +126,8 @@ type
     TCameraKeyhole = record
       EdgeM, CamE, CamN, UploadM, NearM, ForwardM: Double;
       NearRT, ForwardRT, ScanH, MinTX, MaxTX, MinTY, MaxTY: Integer;
+      CameraTX, CameraTY: Integer;
+      function DemandDistance(TX, TY: Integer): Double; inline;
     end;
 
     TTileStreamState = (
@@ -2024,6 +2026,16 @@ begin
   FWakeGen.SetEvent;
 end;
 
+function TTileStreamer.TCameraKeyhole.DemandDistance(TX, TY: Integer): Double;
+begin
+  { A large tile can contain the camera even if its centre lies beyond
+    the upload radius. Reserve only that tile, without widening the rings
+    or bypassing the route filter. Prediction and Pump must agree. }
+  if (TX = CameraTX) and (TY = CameraTY) and (UploadM > 0) and
+    ((NearM > 0) or (ForwardM > 0)) then Exit(0);
+  Result := Hypot(CamE - (TX + 0.5) * EdgeM, CamN - (TY + 0.5) * EdgeM);
+end;
+
 function TTileStreamer.CameraKeyhole(const ACamera: TLatLon): TCameraKeyhole;
 var PxX, PxY: Double;
     CamTX, CamTY, NearRT, FwdRT, PrevRT, Radius: Integer;
@@ -2041,8 +2053,10 @@ begin
   FCache.Grid.PixelOf(ACamera, PxX, PxY);
   Result.CamE := PxX / FCache.Grid.EdgePx * Result.EdgeM;
   Result.CamN := PxY / FCache.Grid.EdgePx * Result.EdgeM;
-  CamTX := Max(0, Floor(Result.CamE / Result.EdgeM));
-  CamTY := Max(0, Floor(Result.CamN / Result.EdgeM));
+  CamTX := Max(0, Floor(PxX / FCache.Grid.EdgePx));
+  CamTY := Max(0, Floor(PxY / FCache.Grid.EdgePx));
+  Result.CameraTX := CamTX;
+  Result.CameraTY := CamTY;
   Result.NearRT := Ceil(Result.NearM / Result.EdgeM) + 1;
   Result.ForwardRT := Ceil(Result.ForwardM / Result.EdgeM) + 1;
   Result.ScanH := Max(1, (Trunc(Sqrt(MaxScanTiles)) - 1) div 2);
@@ -2072,8 +2086,7 @@ begin
     for TX := K.MinTX to K.MaxTX do begin
       Inc(Scanned);
       if Scanned > MaxScanTiles then Break;
-      Distance := Hypot(K.CamE - (TX + 0.5) * K.EdgeM,
-                        K.CamN - (TY + 0.5) * K.EdgeM);
+      Distance := K.DemandDistance(TX, TY);
       if (Distance > K.UploadM) or
         ((Distance > K.NearM) and (Distance > K.ForwardM)) then Continue;
       Id := TGeoTileId.Make(0, True, Cardinal(TX), Cardinal(TY));
@@ -2088,14 +2101,14 @@ end;
 procedure TTileStreamer.Pump(const ACamera: TLatLon; ADeltaSeconds: Single);
 var
   Keyhole: TCameraKeyhole;
-  CamE, CamN, FocE, FocN: Double;
+  CamE, CamN: Double;
   edgeM: Double;
   Alpha, InstE, InstN: Double;
   MinTX, MaxTX, MinTY, MaxTY, NearRT, FwdRT: Integer;
   EffUpload, EffNear, EffForward: Double;
   ScanH: Integer;
   TX, TY, Scanned: Integer;
-  TeE, TeN, DNear, DFwd, Eff: Double;
+  TeE, TeN, DNear: Double;
   Tile: TGeoTileId;
   Slot: TTileSlot;
   ToRemove: specialize TList<TTileSlot>;
@@ -2174,8 +2187,6 @@ begin
  while turning — the velocity EMA lags ~VelocityTau s, so "ahead" pointed wrong for ~1 s, building
  distant off-axis tiles while skipping the one right in front. FVel*/FSpeed stay estimated above
  for stats only. }
-  FocE := CamE;
-  FocN := CamN;
 
   NearRT := Keyhole.NearRT;
   FwdRT := Keyhole.ForwardRT;
@@ -2225,18 +2236,12 @@ begin
       Inc(Scanned);
       if Scanned > MaxScanTiles then Break;
 
-      TeE := (TX + 0.5) * edgeM;
-      TeN := (TY + 0.5) * edgeM;
-      DNear := Hypot(CamE - TeE, CamN - TeN);
-      DFwd  := Hypot(FocE - TeE, FocN - TeN);
-      if (DNear > EffNear) and (DFwd > EffForward) then
+      DNear := Keyhole.DemandDistance(TX, TY);
+      if (DNear > EffNear) and (DNear > EffForward) then
       begin
         { За радиусом монтирования — эту зону покрывает дерево суперами. }
         Continue;
       end;
-
-      { isotropic priority — nearest tile first, no travel-direction bias }
-      Eff := DNear;
 
       Tile.Zone  := 0;       { slippy — no UTM zone; matches Grid.TileAt & cache }
       Tile.North := True;
@@ -2245,7 +2250,7 @@ begin
       { Route-only режим: карта отдала предикат коридора — тайлы вне коридора
         (в радиусе RouteOnlyRadiusM от ломаной пути) в этом режиме не строим. }
       if Assigned(WantFilter) and (not WantFilter(Tile)) then Continue;
-      WantTile(Tile, Eff, DNear <= EffUpload);
+      WantTile(Tile, DNear, DNear <= EffUpload);
     end;
   end;
 

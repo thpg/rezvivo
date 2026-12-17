@@ -12,14 +12,19 @@ const
   ROAD_CURB_WIDTH = 0.26;
   ROAD_CURB_HEIGHT = 0.15;
   ROAD_CURB_ROWS = 6;
-  // Cross-section baked into the tile mesh during preparation.
-  ROAD_CURB_OFFSETS: array[0..ROAD_CURB_ROWS-1] of Single = (0,0.004,0.19,0.22,0.224,0.26);
-  ROAD_CURB_LIFTS: array[0..ROAD_CURB_ROWS-1] of Single = (0,1,1,0.8,0,0);
+  { From roadway to verge. The front has a slight batter and two facets
+    on its worn shoulder. The rear returns to the ground. The texture follows
+    the developed length of this profile, including on sloping streets. }
+  ROAD_CURB_OFFSETS: array[0..ROAD_CURB_ROWS-1] of Single = (0,0.012,0.029,0.041,0.242,0.26);
+  ROAD_CURB_LIFTS: array[0..ROAD_CURB_ROWS-1] of Single = (0,0.8,0.96,1,0.975,0);
+  ROAD_CURB_DROP_RUN = 0.72;
+  ROAD_CURB_MIN_LINK = 0.012;
 
 type
   TCurbMesh = record
     Positions: array of TVector3; { tile-relative XZ, one copy per vertex }
     Indices: array of Cardinal;  { three indices per baked triangle }
+    Verges: TTileVerges; { the grass worker consumes these before releasing the tile }
   end;
 
 var
@@ -35,7 +40,7 @@ function AppendUrbanRoadCurbs(Comp:TGroundCompositeMesh; Model:TTileModel;
 implementation
 
 uses Math, Generics.Collections, Osm3dGeomMesh, Osm3dCurbSimplify,
-  Osm3dRoadSurface;
+  Osm3dRoadSurface, Osm3dGeomRoads;
 
 const
   { Road triangles are finely tessellated by terrain carving. A 64 m cell
@@ -45,12 +50,14 @@ const
   BUILDING_QUERY_CELL = 128.0;
 
 type
-  TEdge = record A,B,C,Mat,Roads:Integer; Neighbour,MappedNeighbour:Boolean end;
+  TEdge = record A,B,C,Mat,Roads:Integer; Neighbour,MappedNeighbour,Sidewalk:Boolean end;
   TCurbEdge = record
     A,B,C,Mat,Side:Integer;
     StartInset,EndInset:TVector3;
-    NewChain,Unmapped:Boolean;
+    NewChain,Unmapped,Sidewalk:Boolean;
+    FromStart,ToEnd,DropRun:Single; { distances from the two openings, capped at this chain's ramp length }
   end;
+  TClippedFoot = record Cut,Original:Integer end;
   TEdges = specialize TDictionary<QWord,TEdge>;
   TLink = record Count,First,Second:Integer end;
   TLinks = specialize TDictionary<Integer,TLink>;
@@ -68,11 +75,15 @@ var Edges:TEdges; Key:QWord; Edge:TEdge; Curb:TCurbEdge; Pair:specialize TPair<Q
   V:TMeshVertex; Asphalt:specialize TDictionary<Int64,Boolean>;
   Eligible:Boolean; Seg:TTileRoadSeg;
   Candidates: array of TCurbEdge;
+  ClippedFeet: array of TClippedFoot;
+  ClippedCount:Integer;
   Joins:specialize TDictionary<Integer,TVector3>;
   Degrees:specialize TDictionary<Integer,Integer>;
   StartOpen,EndOpen,CanShare,AllShared:Boolean;
   RingS:array[0..3] of Single;
-  RingLift:array[0..3] of Boolean;
+  RingLift:array[0..3] of Single;
+  Developed:array[0..ROAD_CURB_ROWS-1] of Single;
+  DropStart,DropEnd:Single;
   RingIndex:array[0..3,0..ROAD_CURB_ROWS-1] of Integer;
   PreviousIndex:array[0..ROAD_CURB_ROWS-1] of Integer;
   RoadGrid,BuildingGrid:TRoadGrid;
@@ -141,11 +152,29 @@ var Edges:TEdges; Key:QWord; Edge:TEdge; Curb:TCurbEdge; Pair:specialize TPair<Q
       V.UV:=Comp.UVOf(Edge.A)*(1-T)+Comp.UVOf(Edge.B)*T;
       V.OsmId:=Comp.OsmIdOf(Edge.A);Result:=Comp.AppendVertex(V,Edge.Mat);
     end;
+    procedure RememberFoot(Original,Trimmed:Integer; Gap:Single);
+    begin
+      { Clipping at an entrance can move a tip a few centimetres off the
+        lawn's original vertex. Keep its grass clearance if the gap fits
+        under the front bevel. Never extend the mesh across the opening. }
+      if (Original=Trimmed) or (Gap>ROAD_CURB_OFFSETS[3]) then Exit;
+      if ClippedCount=Length(ClippedFeet) then
+        SetLength(ClippedFeet,Max(16,ClippedCount*2));
+      ClippedFeet[ClippedCount].Cut:=Comp.Verts[Trimmed].PoolIdx;
+      ClippedFeet[ClippedCount].Original:=Comp.Verts[Original].PoolIdx;
+      Inc(ClippedCount);
+    end;
     procedure Keep(L,R:Single);
     begin
-      if (R-L)*Len<0.10 then Exit;
+      { Short original links carry the curvature around an entrance.
+        Tiny fragments created by clipping still have to clear the crossing. }
+      if (R-L)*Len<ROAD_CURB_MIN_LINK then Exit;
+      if ((L>0) or (R<1)) and ((R-L)*Len<0.10) then Exit;
       Curb:=Default(TCurbEdge);Curb.A:=VertexAt(L);Curb.B:=VertexAt(R);
       Curb.C:=Edge.C;Curb.Mat:=Edge.Mat;Curb.Unmapped:=not Edge.MappedNeighbour;
+      Curb.Sidewalk:=Edge.Sidewalk;
+      if L>0 then RememberFoot(Edge.A,Curb.A,L*Len);
+      if R<1 then RememberFoot(Edge.B,Curb.B,(1-R)*Len);
       AddJoin(Curb.A,Inside);AddJoin(Curb.B,Inside);
       if Count=Length(Candidates) then SetLength(Candidates,Max(16,Count*2));
       Candidates[Count]:=Curb;Inc(Count);
@@ -242,12 +271,108 @@ var Edges:TEdges; Key:QWord; Edge:TEdge; Curb:TCurbEdge; Pair:specialize TPair<Q
     Result:=False;
   end;
 
+  function AlongSidewalk(V0,V1:Integer):Boolean;
+  var U0,U1:TVector2;Delta:TVector3;Station,LengthSq:Single;
+  begin
+    { The carved footway can be less than half its original width. Use its
+      physical station, not U=0/1 or width. Transverse paths, shared areas
+      and short end cuts stay open for people. }
+    U0:=Comp.UVOf(V0);U1:=Comp.UVOf(V1);
+    if (U0.X < -8) or (U1.X < -8) then Exit(False);
+    Delta:=Comp.PositionOf(V1)-Comp.PositionOf(V0);
+    LengthSq:=Sqr(Delta.X)+Sqr(Delta.Z);
+    Station:=Sqr((U1.Y-U0.Y)*ROAD_UV_SCALE_Y_FOOTWAY);
+    Result:=(LengthSq>0.0001) and (Station>0.81*LengthSq) and (Station<1.32*LengthSq);
+  end;
+
+  procedure FitDroppedEnds;
+  const
+    { Sample inside the stone, clear of the bevel and any mitred back edge. }
+    Reach=ROAD_CURB_WIDTH*0.62;
+    GridN=256;
+    InvCell=1.0/ROAD_QUERY_CELL;
+    MaxDrop:Single=0.05;
+  type
+    TProbe=record
+      P:TVector3;
+      Edge,Next:Integer;
+      Last:Boolean;
+      Delta:Single;
+    end;
+  var Probes:array of TProbe;Head:array of Integer;
+      N,K,T,V0,X,Z,X0,X1,Z0,Z1,Id,AX,BX,CX,AZ,BZ,CZ:Integer;
+      A0,A1,A2,AB,AC:TVector3;Den,DX,DZ,U,V,D:Single;
+    { A centred grid uses the same rounding for probes and triangle bounds. }
+    function Bin(X,Z:Integer):Integer;inline;
+    begin
+      Result:=(X and (GridN-1))+GridN*(Z and (GridN-1));
+    end;
+    procedure AddTip(Index,Vertex:Integer;const Offset:TVector3;Last:Boolean);
+    var H:Integer;P:TVector3;
+    begin
+      if N=0 then SetLength(Head,GridN*GridN);
+      if N=Length(Probes) then SetLength(Probes,Max(64,2*N));
+      P:=Comp.PositionOf(Vertex);
+      P.X:=P.X+Offset.X*Reach;P.Z:=P.Z+Offset.Z*Reach;
+      H:=Bin(Round(P.X*InvCell),Round(P.Z*InvCell));
+      Probes[N].P:=P;Probes[N].Edge:=Index;Probes[N].Next:=Head[H];
+      Probes[N].Last:=Last;Probes[N].Delta:=MaxDrop;
+      Inc(N);Head[H]:=N;
+    end;
+  begin
+    { Test the outer side of a lowered stone against actual ground.
+      The road normal misses a sloping verge, and even a narrow sliver
+      can separate the endpoint from the triangle underneath. Index only
+      these few probes. The barycentric test rejects hash collisions. }
+    N:=0;
+    for K:=0 to Count-1 do with Candidates[K] do begin
+      if DropRun>=ROAD_CURB_DROP_RUN then Continue;
+      if FromStart=0 then AddTip(K,A,StartInset,False);
+      if ToEnd=0 then AddTip(K,B,EndInset,True);
+    end;
+    if N=0 then Exit;
+    for T:=0 to FirstTri-1 do begin
+      V0:=Comp.Indices[T*3];
+      if not (Comp.MatIdOf(V0) in [0..14,21,22,GROUND_MAT_ROAD_FOOTWAY]) then Continue;
+      A0:=Comp.PositionOf(V0);
+      A1:=Comp.PositionOf(Comp.Indices[T*3+1]);A2:=Comp.PositionOf(Comp.Indices[T*3+2]);
+      AX:=Round(A0.X*InvCell);BX:=Round(A1.X*InvCell);CX:=Round(A2.X*InvCell);
+      AZ:=Round(A0.Z*InvCell);BZ:=Round(A1.Z*InvCell);CZ:=Round(A2.Z*InvCell);
+      if (AX=BX) and (AX=CX) and (AZ=BZ) and (AZ=CZ) and (Head[Bin(AX,AZ)]=0) then Continue;
+      X0:=Min(AX,Min(BX,CX));X1:=Max(AX,Max(BX,CX));
+      Z0:=Min(AZ,Min(BZ,CZ));Z1:=Max(AZ,Max(BZ,CZ));
+      for Z:=Z0 to Min(Z1,Z0+GridN-1) do
+        for X:=X0 to Min(X1,X0+GridN-1) do begin
+          Id:=Head[Bin(X,Z)];
+          if Id=0 then Continue;
+          AB:=A1-A0;AC:=A2-A0;
+          Den:=AB.X*AC.Z-AB.Z*AC.X;if Abs(Den)<0.000001 then Continue;
+          while Id>0 do with Probes[Id-1] do begin
+            Id:=Next;
+            DX:=P.X-A0.X;DZ:=P.Z-A0.Z;
+            U:=(DX*AC.Z-DZ*AC.X)/Den;
+            if (U< -0.0001) or (U>1.0001) then Continue;
+            V:=(DZ*AB.X-DX*AB.Z)/Den;
+            if (V< -0.0001) or (U+V>1.0001) then Continue;
+            D:=A0.Y+U*AB.Y+V*AC.Y-P.Y;
+            if Abs(D)<Abs(Delta) then Delta:=D;
+          end;
+        end;
+    end;
+    for K:=0 to N-1 do with Probes[K] do if Abs(Delta)<MaxDrop then begin
+      if Last then Candidates[Edge].EndInset.Y:=Delta/Reach
+      else Candidates[Edge].StartInset.Y:=Delta/Reach;
+    end;
+  end;
+
   procedure MergeCandidates;
   var Links:TLinks; Used:array of Boolean;
     Merged:array of TCurbEdge; Path:TCurbPath; PathEdges:array of Integer;
     Keep:TCurbPathIndices;
     K,Pass,Start,Current,AtVertex,Next,PathN,OutN,N,EA,EB:Integer;
     E,LastE:TCurbEdge; Point:TCurbPathPoint;
+    OpenA,OpenB,SidewalkOnly:Boolean;
+    ChainRun:Single;
     {$IFDEF CURB_MERGE_TRACE}
     PathCount,ShortCount,ShortPaths:Integer;
     SpanLength,OriginalLength:Double;
@@ -322,9 +447,10 @@ var Edges:TEdges; Key:QWord; Edge:TEdge; Curb:TCurbEdge; Pair:specialize TPair<Q
             if Following(K,Start)>=0 then Continue;
           end;
         end;
-        Current:=K;AtVertex:=Start;PathN:=0;
+        Current:=K;AtVertex:=Start;PathN:=0;SidewalkOnly:=True;
         repeat
           E:=Oriented(Current,AtVertex);
+          SidewalkOnly:=SidewalkOnly and E.Sidewalk;
           if PathN=0 then AppendPoint(E.A,E.StartInset);
           Path[PathN-1].OuterNext:=Path[PathN-1].Position+E.StartInset*ROAD_CURB_WIDTH;
           PathEdges[PathN-1]:=Current;Used[Current]:=True;
@@ -333,11 +459,29 @@ var Edges:TEdges; Key:QWord; Edge:TEdge; Curb:TCurbEdge; Pair:specialize TPair<Q
           if (Next<0) or Used[Next] then Break;
           Current:=Next;
         until False;
-        SetLength(Path,PathN);Keep:=SimplifyCurbPath(Path);
+        SetLength(Path,PathN);
         {$IFDEF CURB_MERGE_TRACE}
         Inc(PathCount);if Path[PathN-1].Station<CURB_BLOCK_LENGTH then Inc(ShortPaths);
         OriginalLength:=OriginalLength+Path[PathN-1].Station;
         {$ENDIF}
+        OpenA:=Degrees[Comp.Verts[Path[0].Vertex].PoolIdx]=1;
+        OpenB:=Degrees[Comp.Verts[Path[PathN-1].Vertex].PoolIdx]=1;
+        { Reject a whole isolated strip at a footway crossing if it cannot
+          even fit one drop. Individual short links in a longer chain,
+          mapped land islands and closed loops retain their curb profile. }
+        if SidewalkOnly and OpenA and OpenB and (Path[PathN-1].Station<ROAD_CURB_DROP_RUN) then Continue;
+        { Two full downhill ends meeting at a sharp summit make a small
+          traffic island look like a ramp. Leave room for one flat stone.
+          Shorten both ramps at the same grade, down to a low lip on a
+          dropped crossing. Use the whole chain before simplifying its links. }
+        ChainRun:=ROAD_CURB_DROP_RUN;
+        if OpenA and OpenB then
+          ChainRun:=EnsureRange(0.5*(Path[PathN-1].Station-CURB_BLOCK_LENGTH),
+            Min(0.10*ROAD_CURB_DROP_RUN,0.25*Path[PathN-1].Station),ROAD_CURB_DROP_RUN);
+        { The verge and grass use all source points of retained chains,
+          including links removed by simplification. }
+        for N:=0 to PathN-1 do Comp.CurbFoot[Comp.Verts[Path[N].Vertex].PoolIdx]:=True;
+        Keep:=SimplifyCurbPath(Path);
         for N:=0 to High(Keep)-1 do
         begin
           EA:=Keep[N];EB:=Keep[N+1];
@@ -345,6 +489,9 @@ var Edges:TEdges; Key:QWord; Edge:TEdge; Curb:TCurbEdge; Pair:specialize TPair<Q
           LastE:=Oriented(PathEdges[EB-1],Path[EB-1].Vertex);
           E.B:=LastE.B;E.EndInset:=LastE.EndInset;
           E.NewChain:=N=0;
+          E.DropRun:=ChainRun;E.FromStart:=ChainRun;E.ToEnd:=ChainRun;
+          if OpenA then E.FromStart:=Min(ChainRun,Path[EA].Station);
+          if OpenB then E.ToEnd:=Min(ChainRun,Path[PathN-1].Station-Path[EB].Station);
           {$IFDEF CURB_MERGE_TRACE}
           SpanLength:=Path[EB].Station-Path[EA].Station;
           if SpanLength<CURB_BLOCK_LENGTH then Inc(ShortCount);
@@ -362,7 +509,7 @@ var Edges:TEdges; Key:QWord; Edge:TEdge; Curb:TCurbEdge; Pair:specialize TPair<Q
 begin
   Result:=0;
   if (Comp=nil) or (Model=nil) or (Length(Model.BuildingObstacles)<3) then Exit;
-  FirstTri:=Comp.TriangleCount;
+  FirstTri:=Comp.TriangleCount;ClippedCount:=0;
   FirstVertex:=Comp.VertexCount;
   Edges:=TEdges.Create;
   Asphalt:=specialize TDictionary<Int64,Boolean>.Create;
@@ -399,13 +546,16 @@ begin
     for Tri:=0 to Comp.TriangleCount-1 do
     begin
       Mat:=Comp.MatIdOf(Comp.Indices[Tri*3]);
-      // Asphalt areas and paths are openings, as are water and railways.
-      if not (Mat in [0..12,14,21,22]) then Continue;
+      // A parallel sidewalk is a road boundary. A crossing is an opening.
+      if not (Mat in [0..12,14,21,22,GROUND_MAT_ROAD_FOOTWAY]) then Continue;
       for I:=0 to 2 do
       begin
         Key:=EdgeKey(Comp.Indices[Tri*3+I],Comp.Indices[Tri*3+(I+1) mod 3]);
         if Edges.TryGetValue(Key,Edge) then
         begin
+          if (Mat=GROUND_MAT_ROAD_FOOTWAY) and
+             not AlongSidewalk(Comp.Indices[Tri*3+I],Comp.Indices[Tri*3+(I+1) mod 3]) then Continue;
+          Edge.Sidewalk:=(Mat=GROUND_MAT_ROAD_FOOTWAY) and (not Edge.Neighbour or Edge.Sidewalk);
           Edge.Neighbour:=True;
           Edge.MappedNeighbour:=Edge.MappedNeighbour or
             (Mat<>GROUND_MAT_TERRAIN) or (Comp.OsmIdOf(Comp.Indices[Tri*3])<>0);
@@ -423,7 +573,7 @@ begin
       P:=Comp.PositionOf(Edge.A); Q:=Comp.PositionOf(Edge.B); R:=Comp.PositionOf(Edge.C);
       if not UrbanAt((P+Q)*0.5) then Continue;
       DX:=Q.X-P.X; DZ:=Q.Z-P.Z; Len:=Sqrt(DX*DX+DZ*DZ);
-      if Len<0.10 then Continue;
+      if Len<ROAD_CURB_MIN_LINK then Continue;
       Inside:=Vector3(-DZ/Len,0,DX/Len);
       if (R.X-P.X)*Inside.X+(R.Z-P.Z)*Inside.Z<0 then Inside:=-Inside;
       Inside:=-Inside; // joins use the same outward direction as the curb faces
@@ -442,6 +592,7 @@ begin
       Candidates[J]:=Curb;Inc(J);
     end;
     Count:=J;SetLength(Candidates,Count);
+    if Count>0 then SetLength(Comp.CurbFoot,Comp.Pool.Count);
     { Freeze the original endpoint cross-sections before simplifying. This
       keeps miter corners and terrain contact at retained endpoints unchanged. }
     for I:=0 to Count-1 do
@@ -462,6 +613,16 @@ begin
       if Side<0 then Candidates[I].Side:=-1 else Candidates[I].Side:=1;
     end;
     MergeCandidates;
+    FitDroppedEnds;
+    { Only a retained chain may mask the source corner. }
+    if Count>0 then
+      for I:=0 to ClippedCount-1 do
+        if Comp.CurbFoot[ClippedFeet[I].Cut] then
+          Comp.CurbFoot[ClippedFeet[I].Original]:=True;
+    Developed[0]:=0;
+    for Row:=1 to ROAD_CURB_ROWS-1 do
+      Developed[Row]:=Developed[Row-1]+Hypot(ROAD_CURB_OFFSETS[Row]-ROAD_CURB_OFFSETS[Row-1],
+        ROAD_CURB_HEIGHT*(ROAD_CURB_LIFTS[Row]-ROAD_CURB_LIFTS[Row-1]));
     PreviousRing:=-1;NextPhase:=0;SharedRings:=0;SharedVertices:=0;
     for I:=0 to Count-1 do
     begin
@@ -472,12 +633,29 @@ begin
       StartInset:=Curb.StartInset;EndInset:=Curb.EndInset;
       StartOpen:=Degrees[Comp.Verts[Curb.A].PoolIdx]<>2;
       EndOpen:=Degrees[Comp.Verts[Curb.B].PoolIdx]<>2;
-      // End rings at ground height close exposed ends. A 12 mm horizontal
-      // run keeps the end faces sampleable by the ground-height query.
-      RingCount:=1; RingS[0]:=0; RingLift[0]:=not StartOpen;
-      if StartOpen then begin RingS[RingCount]:=0.012; RingLift[RingCount]:=True; Inc(RingCount) end;
-      if EndOpen then begin RingS[RingCount]:=Len-0.012; RingLift[RingCount]:=True; Inc(RingCount) end;
-      RingS[RingCount]:=Len; RingLift[RingCount]:=not EndOpen; Inc(RingCount);
+      { Drop over the connected length, not the last tessellation edge.
+        Short fillets and a long straight therefore have the same grade.
+        A chord can still be shorter than its source arc. }
+      DropStart:=Curb.DropRun-Curb.FromStart;
+      DropEnd:=Curb.DropRun-Curb.ToEnd;
+      RingCount:=1;RingS[0]:=0;
+      if DropStart+DropEnd>Len then begin
+        Fraction:=(Len+DropStart-DropEnd)*0.5;
+        if (Fraction>0.003) and (Fraction<Len-0.003) then begin
+          RingS[RingCount]:=Fraction;Inc(RingCount);
+        end;
+      end else begin
+        if (DropStart>0.003) and (DropStart<Len-0.003) then begin
+          RingS[RingCount]:=DropStart;Inc(RingCount);
+        end;
+        if (DropEnd>0.003) and (Len-DropEnd>RingS[RingCount-1]+0.003) then begin
+          RingS[RingCount]:=Len-DropEnd;Inc(RingCount);
+        end;
+      end;
+      RingS[RingCount]:=Len;Inc(RingCount);
+      for Ring:=0 to RingCount-1 do
+        RingLift[Ring]:=EnsureRange(Min(Curb.FromStart+RingS[Ring],
+          Curb.ToEnd+Len-RingS[Ring]),0,Curb.DropRun)/ROAD_CURB_DROP_RUN;
       // Anchor each chain geographically, then keep metre UV continuous at
       // its joints. Reset only at 1024m boundaries, duplicating that UV seam.
       if Curb.NewChain then
@@ -494,8 +672,8 @@ begin
           V:=Default(TMeshVertex);V.OsmId:=ROAD_CURB_OWNER;V.Normal:=Normal;
           V.Position:=P+(Q-P)*Fraction+(StartInset+(EndInset-StartInset)*Fraction)*ROAD_CURB_OFFSETS[Row];
           V.Position.Y:=V.Position.Y+0.002;
-          if RingLift[Ring] then V.Position.Y:=V.Position.Y+ROAD_CURB_HEIGHT*ROAD_CURB_LIFTS[Row];
-          V.UV.X:=S0+RingS[Ring];V.UV.Y:=ROAD_CURB_OFFSETS[Row];
+          V.Position.Y:=V.Position.Y+ROAD_CURB_HEIGHT*ROAD_CURB_LIFTS[Row]*RingLift[Ring];
+          V.UV.X:=S0+RingS[Ring];V.UV.Y:=Developed[Row];
           // Resolve through the SAME pool operation as AppendVertex. Raw
           // input normals/positions need not equal the welded values. Sharing
           // is exact on the final (pool position, pool normal, UV, material).

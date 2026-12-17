@@ -6,13 +6,13 @@ unit GameShaderInvocationAudit;
   they neither hide objects nor change shader code, draw order or GL state.
   The query overhead makes this unsuitable for measuring FPS. }
 interface
-uses fpjson, Classes, {$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif};
+uses fpjson, Classes, Osm3dGpuTimer, {$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif};
 const ShaderAuditCounters = 5;
 type
   TShaderAuditValues = array[0..ShaderAuditCounters-1] of QWord;
   TShaderAuditRow = record
     Values:TShaderAuditValues;
-    Draws,Dispatches:QWord;
+    Draws,Dispatches,Nanoseconds,TimedScopes:QWord;
   end;
   TShaderAuditProgram = record
     Id:GLuint;
@@ -32,6 +32,7 @@ type
   TShaderAuditQuery = record
     Ids:array[0..ShaderAuditCounters-1]of GLuint;
     Frame,Bucket:Integer;
+    Stamps:TGpuTimestampPair;
   end;
   TShaderInvocationAudit = class
   private
@@ -148,6 +149,7 @@ procedure TShaderInvocationAudit.ContextClose(Sender:TObject);
 begin
   EndFrame;Uninstall;
   {$ifndef OpenGLES}
+  for I:=0 to High(FQueries)do GpuTimestampFree(FQueries[I].Stamps);
   for I:=0 to High(FQueries)do for J:=0 to ShaderAuditCounters-1 do
     if FQueries[I].Ids[J]<>0 then CastleGL.glDeleteQueries(1,@FQueries[I].Ids[J]);
   {$endif}
@@ -260,6 +262,7 @@ procedure TShaderInvocationAudit.EndScope;
 begin
   if FOpen<0 then Exit;
   {$ifndef OpenGLES}
+  GpuTimestampEnd(FQueries[FOpen].Stamps);
   for J:=ShaderAuditCounters-1 downto 0 do CastleGL.glEndQuery(Targets[J]);
   {$endif}
   Inc(FFrames[FFrame].Pending);Inc(FPending);FTail:=(FTail+1)mod Length(FQueries);FOpen:=-1;
@@ -279,6 +282,7 @@ begin
     if FQueries[FOpen].Ids[J]=0 then CastleGL.glGenQueries(1,@FQueries[FOpen].Ids[J]);
     CastleGL.glBeginQuery(Targets[J],FQueries[FOpen].Ids[J]);
   end;
+  GpuTimestampBegin(FQueries[FOpen].Stamps);
   {$endif}
 end;
 procedure TShaderInvocationAudit.UseProgram(Id:GLuint);
@@ -326,6 +330,8 @@ begin
     if not Closed or(Pending<>0)or Collected then Exit;
     Collected:=True;if Bad then Exit;
     for B:=0 to High(FBuckets)do begin
+      Inc(FBuckets[B].Sum.Nanoseconds,Rows[B].Nanoseconds);
+      Inc(FBuckets[B].Sum.TimedScopes,Rows[B].TimedScopes);
       Inc(FBuckets[B].Sum.Draws,Rows[B].Draws);Inc(FBuckets[B].Sum.Dispatches,Rows[B].Dispatches);
       for J:=0 to ShaderAuditCounters-1 do Inc(FBuckets[B].Sum.Values[J],Rows[B].Values[J]);
     end;
@@ -333,7 +339,7 @@ begin
   Inc(FComplete);
 end;
 procedure TShaderInvocationAudit.Collect;
-{$ifndef OpenGLES}var J,F,B:Integer;Ready:CastleGL.GLuint;V:CastleGL.GLuint64;{$endif}
+{$ifndef OpenGLES}var J,F,B:Integer;Ready:CastleGL.GLuint;V:CastleGL.GLuint64;Ns:QWord;{$endif}
 begin
   {$ifndef OpenGLES}
   while FPending>0 do begin
@@ -346,6 +352,10 @@ begin
     end;
     if Ready=0 then Break;
     F:=FQueries[FHead].Frame;B:=FQueries[FHead].Bucket;
+    if FQueries[FHead].Stamps[0]<>0 then begin
+      if not GpuTimestampRead(FQueries[FHead].Stamps,Ns) then Break;
+      Inc(FFrames[F].Rows[B].Nanoseconds,Ns);Inc(FFrames[F].Rows[B].TimedScopes)
+    end;
     for J:=0 to ShaderAuditCounters-1 do begin
       CastleGL.glGetQueryObjectui64v(FQueries[FHead].Ids[J],GL_QUERY_RESULT,@V);
       Inc(FFrames[F].Rows[B].Values[J],V);
@@ -412,6 +422,7 @@ begin
         O.Add('selector_name','grass_draw_mode');O.Add('selector_value',Selector-100);
       end else begin O.Add('selector_name',FPrograms[ProgramIndex].SelectorName);O.Add('selector_value',Selector) end;
       V:=TJSONObject.Create;O.Add('total',V);
+      V.Add('gpu_elapsed_ns',Int64(Sum.Nanoseconds));V.Add('timed_scopes',Int64(Sum.TimedScopes));
       V.Add('draw_calls',Int64(Sum.Draws));V.Add('dispatch_calls',Int64(Sum.Dispatches));
       Inc(Total.Draws,Sum.Draws);Inc(Total.Dispatches,Sum.Dispatches);
       for J:=0 to ShaderAuditCounters-1 do begin V.Add(Names[J],Int64(Sum.Values[J]));Inc(Total.Values[J],Sum.Values[J]) end;

@@ -9,7 +9,7 @@ unit Osm3dImpostorCache;
   No world geometry, collision indices, or streaming state is modified. }
 interface
 
-uses CastleShaderPreparation, Classes, SysUtils, Math, fpjson, Generics.Collections, CastleVectors, CastleBoxes, CastleViewport, CastleFrustum,
+uses Osm3dSceneViewport, CastleShaderPreparation, Classes, SysUtils, Math, fpjson, Generics.Collections, CastleVectors, CastleBoxes, CastleViewport, CastleFrustum,
   CastleTransform, CastleRectangles, {$ifdef OpenGLES}CastleGLES, RenderGLES{$else}CastleGL{$endif}, CastleInternalShapesRenderer, CastleSceneInternalShape,
   CastleTimeUtils, CastleRenderOptions, Osm3dGpuTimer, GameFrameStatistics, Osm3dRtxShadow, CastleShapes, Osm3dReflectionCandidates, Osm3dFrameDepthReuse;
 
@@ -29,7 +29,7 @@ type
     VerticalInvalidations: QWord;
   end;
 
-  TOsmImpostorViewport = class(TCastleViewport)
+  TOsmImpostorViewport = class(TOsmSceneViewport)
   private
     FEnabled, FFailed, FContextHooked: Boolean;
     FWorld: TCastleTransform;
@@ -38,6 +38,8 @@ type
     FParkingClassified,FParkingChanged:Boolean;
     FParkingEye,FParkingDirection:TVector3;
     FParkedPasses, FParkedRejectedShapes: QWord;
+    FUseActorDepth:Boolean;
+    FActorDepthSeconds,FActorColorSeconds:Double;
     FDepthGridProgram,FDepthGridFbo,FDepthGridTexture:GLuint;
     FGridWidth,FGridHeight:Integer;
     FDepthGrid:array of Single;
@@ -54,7 +56,6 @@ type
     FExtraReflectionRoot:TCastleTransform;
     FReflectionActors,FReflectionPending:TCastleTransformList;
     FReflectionCandidates:TOsmReflectionCandidates;
-    FRtx:TRtxShadow;
     FLayers: array[0..4] of TImpostorLayer;
     FHistory:array[0..1]of TImpostorLayer;
     FHistoryCurrent,FHistoryRead:Integer;
@@ -65,7 +66,7 @@ type
     FPresentReuse,FPresentReuseValid,FEdgeClip,FEdgeMinDepth:GLint;
     FReuseRevision:QWord;
     FHistoryFrames:QWord;
-    FCollector, FFiltered, FDeferredBlending: TShapesCollector;
+    FCollector, FFiltered: TShapesCollector;
     FRenderer: TShapesRenderer;
     FCaptureCamera: TRenderingCamera;
     FProgram, FVAO: GLuint;
@@ -86,10 +87,7 @@ type
     FFrameCacheUsed: Boolean;
     FFreshDepth:TOsmFrameDepthReuse;
     FFreshDepthReady,FUseFreshDepth,FUseReflectionPreflight:Boolean;
-    FForceDepthRedraw,FUseSharedActorPoses:Boolean;
-    FScreenRiders:TCastleTransformList;
-    FRiderCollector:TShapesCollector;
-    FRidersCollected:Boolean;
+    FForceDepthRedraw:Boolean;
     FDepthReuseFrames: QWord;
     FLightingMode: Integer;
     FNear, FMiddle, FFar: Single;
@@ -155,10 +153,14 @@ type
     function ReflectionShape(const Shape:TShape):Boolean;
     function HasReflectionCandidates(const Params:TRenderParams):Boolean;
     procedure DrawReflectors(const Params:TRenderParams);
-    procedure DrawScreenDepth(const Params:TRenderParams);
-    procedure DrawScreenRiders(const Params:TRenderParams);
   protected
-    procedure RenderFromView3D(const Params:TRenderParams); override;
+    function BeginScreenFrame(const Params:TRenderParams;out Started:TTimerResult):Boolean;override;
+    function PrepareLighting(const Params:TRenderParams;UseCache:Boolean):Boolean;override;
+    procedure DrawWorldColour(const Params:TRenderParams;UseCache:Boolean);override;
+    procedure DrawScreenDepth(const Params:TRenderParams);override;
+    procedure SaveWorldShadows(const Params:TRenderParams);override;
+    procedure DrawScreenRiders(const Params:TRenderParams);override;
+    procedure EndScreenFrame(const Started:TTimerResult);override;
     procedure Notification(AComponent:TComponent;Operation:TOperation); override;
   public
     constructor Create(AOwner:TComponent); override;
@@ -184,7 +186,7 @@ type
     procedure BeginReflectionActors;
     procedure AddReflectionActor(Actor:TCastleTransform);
     procedure EndReflectionActors;
-    property Rtx:TRtxShadow read FRtx write FRtx;
+    { Keep the prepared vertex layout during live visibility switches. }
   published
     property ImpostorCache:Boolean read FEnabled write SetEnabled default False;
   end;
@@ -443,7 +445,9 @@ begin
   FReflectionCandidates:=TOsmReflectionCandidates.Create(Self);
   FFreshDepth:=TOsmFrameDepthReuse.Create;
   FUseFreshDepth:=GetEnvironmentVariable('REZVIVO_LEGACY_WORLD_DEPTH')<>'1';
-  FUseSharedActorPoses:=GetEnvironmentVariable('REZVIVO_RTX_CHARACTER_INSTANCES')<>'0';
+  {$ifndef OpenGLES}
+  FUseActorDepth:=GetEnvironmentVariable('REZVIVO_ACTOR_DEPTH')<>'0';
+  {$endif}
   FUseReflectionPreflight:=GetEnvironmentVariable('REZVIVO_LEGACY_REFLECTOR_PREFLIGHT')<>'1';
   FStaticEyeFast:=GetEnvironmentVariable('REZVIVO_LEGACY_STATIC_REPROJECT')<>'1';
   FRotationEyeFast:=GetEnvironmentVariable('REZVIVO_LEGACY_ROTATION_REPROJECT')<>'1';
@@ -455,9 +459,6 @@ begin
   FLightingMode:=-1;
   FRtxCache:=True;FShadowCapture:=-1;
   FCollector:=TShapesCollector.Create(True);
-  FDeferredBlending:=TShapesCollector.Create(True);
-  FRiderCollector:=TShapesCollector.Create(True);
-  FScreenRiders:=TCastleTransformList.Create(False);
   FParkedScenes:=TCastleTransformList.Create(False);
   FHiddenParking:=specialize TDictionary<Int64,Byte>.Create;
   FNativeParking:=specialize TDictionary<Int64,Byte>.Create;
@@ -487,9 +488,6 @@ begin
   FGPUTimer.Free;FGPUSamples.Free;FSubmitSamples.Free;FFrameSamples.Free;
   for I:=0 to High(FStageTimers) do begin FStageTimers[I].Free;FStageSamples[I].Free end;
   FCaptureCamera.Free;FFiltered.Free;FCollector.Free;FRenderer.Free;
-  FDeferredBlending.Free;
-  FRiderCollector.Free;
-  FScreenRiders.Free;
   FParkedScenes.Free;
   FHiddenParking.Free;
   FNativeParking.Free;
@@ -604,6 +602,9 @@ begin if FDetailLayer then Result:=FDetail else Result:=FNear end;
 procedure TOsmImpostorViewport.ConfigureOptions(const Args:TJSONObject);
 begin
   FForceDepthRedraw:=Args.Get('force_depth_redraw',FForceDepthRedraw);
+  {$ifndef OpenGLES}
+  FUseActorDepth:=Args.Get('actor_depth',FUseActorDepth);
+  {$endif}
   if (Args.Find('near_m')<>nil)or(Args.Find('middle_m')<>nil)or
      (Args.Find('far_m')<>nil)or(Args.Find('hz1')<>nil)or
      (Args.Find('hz2')<>nil)or(Args.Find('hz3')<>nil)or
@@ -695,6 +696,8 @@ begin
     ApplicationProperties.OnGLContextCloseObject.Add(@ContextClose);FContextHooked:=True;
   end;
   if FUseFreshDepth then FFreshDepth.PrepareProgram;
+  if FUseActorDepth and FUseFreshDepth and (FRtx<>nil) then
+    FRenderer.Renderer.PrepareCameraDepth;
   if not FEnabled then Exit;
   State.Capture(16);
   try
@@ -1043,7 +1046,7 @@ begin
     Traffic.InternalVisibilityTest:=@TrafficShapeVisible;
   end;
   OldVisible:=FWorld.Visible;FWorld.Visible:=False;
-  try inherited RenderFromView3D(Params)
+  try RenderBaseScene(Params)
   finally
     FWorld.Visible:=OldVisible;
     if Traffic<>nil then Traffic.InternalVisibilityTest:=nil;
@@ -1084,7 +1087,9 @@ procedure TOsmImpostorViewport.DrawTransforms(const Params:TRenderParams;
 var SavedCollector,SavedRenderer:TObject;SavedTransform:PTransformation;
     SavedFrustum:PFrustum;SavedVolumes:Boolean;T:TTransformation;Frustum:TFrustum;
     Pass:TRenderOnePassParams;I,Count:Integer;Node:TCastleTransform;Collector:TShapesCollector;
+    ActorStart:TTimerResult;
 begin
+  if Many=FScreenRiders then ActorStart:=Timer;
   SavedCollector:=Params.Collector;SavedRenderer:=Params.RendererToPrepareShapes;
   SavedTransform:=Params.Transformation;SavedFrustum:=Params.Frustum;
   SavedVolumes:=Params.UsingShadowVolumes;
@@ -1112,7 +1117,17 @@ begin
     Params.Transformation:=SavedTransform;Params.Frustum:=SavedFrustum;
     Pass.Init;Pass.UsingBlending:=False;
     FFiltered.Clear;FFiltered.AddFiltered(Collector,[False],[False,True]);
-    FRenderer.Render(FFiltered,Params,Pass);
+    {$ifndef OpenGLES}
+    if FUseActorDepth and (Collector=FRiderCollector) and RtxScreenCapturing then begin
+      FRenderer.Renderer.CameraDepthOnly:=True;
+      try
+        FRenderer.Render(FFiltered,Params,Pass);
+      finally
+        FRenderer.Renderer.CameraDepthOnly:=False;
+      end;
+    end else
+    {$endif}
+      FRenderer.Render(FFiltered,Params,Pass);
     { Reflection capture stores a surface normal and its own depth. Blending
       glass into the body normal creates invalid rays and uses the depth of
       the body behind it. The ordinary colour pass retains authoring alpha. }
@@ -1122,11 +1137,17 @@ begin
       glDisable(GL_BLEND);glDepthMask(GL_TRUE);
     end;
     FFiltered.Clear;FFiltered.AddFiltered(Collector,[True],[False,True]);
-    { The live actor pass also draws translucent gates / markers in front of
-      riders. Their original collected transforms survive the RTX depth pass;
-      no second scene traversal or double alpha blend is needed. }
-    if Many=FScreenRiders then FFiltered.AddFiltered(FDeferredBlending,[True],[False,True]);
+    { The depth target already contains the world's depth. Blended world
+      surfaces do not write it. Submit them once with live rider colour,
+      retaining their common back-to-front order with gates and markers. }
+    if (Many=FScreenRiders) and not RtxScreenCapturing then
+      FFiltered.AddFiltered(FDeferredBlending,[True],[False,True]);
     FRenderer.Render(FFiltered,Params,Pass);
+    { CPU submission time including collection. One pair of timers per
+      pass, independent of fine profiling and without a GPU fence. }
+    if Many=FScreenRiders then
+      if RtxScreenCapturing then FActorDepthSeconds:=FActorDepthSeconds+TimerSeconds(Timer,ActorStart)
+      else FActorColorSeconds:=FActorColorSeconds+TimerSeconds(Timer,ActorStart);
   finally
     Params.Collector:=SavedCollector;Params.RendererToPrepareShapes:=SavedRenderer;
     Params.Transformation:=SavedTransform;Params.Frustum:=SavedFrustum;
@@ -1433,7 +1454,7 @@ begin
   if (W<1)or(H<1)or(Abs(OldProjection.Data[2,3]+1)>0.001)then begin
     if UpdateLayers and(FRtx<>nil)then FRtx.RenderReflections(Params,@DrawReflectors);
     if UpdateLayers then PrepareFrameDepth;
-    inherited RenderFromView3D(Params);Exit
+    RenderBaseScene(Params);Exit
   end;
   if UpdateLayers then TextureCount:=16 else TextureCount:=3;
   if UpdateLayers then begin
@@ -1578,7 +1599,7 @@ begin
         ordinary full-camera colour pass and owns its own visibility view. }
       State.Restore;
       if UpdateLayers then PrepareFrameDepth;
-      inherited RenderFromView3D(Params);
+      RenderBaseScene(Params);
     end;
     if UpdateLayers then Inc(FFrames);
   finally
@@ -1628,7 +1649,7 @@ begin
         Only actors excluded from that pass need new geometry here. Blended
         world events retain their original no-depth-write policy. }
       DrawTransforms(Params,nil,FScreenRiders);
-    end else inherited RenderFromView3D(Params);
+    end else RenderBaseScene(Params);
   finally OcclusionCulling:=SavedOcclusion;
     if FMeasuring then FStageTimers[7].EndSample;end;
 end;
@@ -1645,48 +1666,13 @@ begin
   end;
 end;
 
-procedure TOsmImpostorViewport.RenderFromView3D(const Params:TRenderParams);
-var Started,Finished:TTimerResult;Ns:QWord;Screen,SavedOcclusion,DeferredShadow:Boolean;I,LightingMode:Integer;
-  SavedExclusive,SavedCache,SavedRequired,SavedPool,SavedExport,CachePath:Boolean;
-  MainCollector,SavedDeferred:TShapesCollector;
-  procedure SelectNativePoses;
-  begin
-    UseCachedRiderMeshes:=True;RequireDeformedMeshBuffers:=True;
-    ExportInstancePoseRanges:=FUseSharedActorPoses;
-    if ExportInstancePoseRanges then UseCharacterDeformationCache:=True;
-  end;
-  procedure RestorePosePolicy;
-  begin
-    UseCachedRiderMeshes:=SavedCache;RequireDeformedMeshBuffers:=SavedRequired;
-    ExportInstancePoseRanges:=SavedExport;UseCharacterDeformationCache:=SavedPool;
-  end;
+function TOsmImpostorViewport.BeginScreenFrame(const Params:TRenderParams;
+  out Started:TTimerResult):Boolean;
+var I:Integer;Ns:QWord;
 begin
-  SavedExclusive:=RtxScreenExclusive;SavedCache:=UseCachedRiderMeshes;
-  SavedRequired:=RequireDeformedMeshBuffers;
-  SavedExport:=ExportInstancePoseRanges;SavedPool:=UseCharacterDeformationCache;
-  Screen:=Params.RenderingCamera.Target=rtScreen;
-  if ResourceWarmupActive then begin
-    { The tiny orthographic material draw is not a world/camera frame.
-      Do not trace RTX, resize screen targets, replace cached history or hide
-      its selected riders. A whole island's synthetic projection may also
-      be numerically unsuitable for screen-depth reconstruction. Keep the
-      live material/deformation policy, but prepare only the selected mesh. }
-    try
-      if Screen then begin
-        RtxScreenExclusive:=(FRtx<>nil)and FRtx.ScreenShadows;
-        if RtxScreenExclusive then SelectNativePoses;
-        SyncScreenShadowReceivers;
-      end;
-      inherited RenderFromView3D(Params);
-    finally
-      RtxScreenExclusive:=SavedExclusive;RestorePosePolicy;
-      if Screen then SyncScreenShadowReceivers;
-    end;
-    Exit;
-  end;
-  CachePath:=FEnabled and not FFailed and Screen and(FWorld<>nil)and FWorld.ExistsInRoot;
+  Result:=FEnabled and not FFailed and (FWorld<>nil) and FWorld.ExistsInRoot;
   FParkedScenes.Clear;
-  if CachePath and (FWorld is TOsm3dStreamingMap) and FWorld.Visible and
+  if Result and (FWorld is TOsm3dStreamingMap) and FWorld.Visible and
      WorldLayerVisible(wrlVehicles) and OcclusionCulling then begin
     if FParkingChanged then begin
       FParkingChanged:=False;FParkingClassified:=True;Invalidate;
@@ -1703,108 +1689,99 @@ begin
     end;
     if not FParkingClassified or (FHiddenParking.Count>0) then
       TOsm3dStreamingMap(FWorld).AppendMountedTileScenes(FParkedScenes,True);
-  end else if Screen and (FParkingClassified or FParkingChanged) then begin
+  end else if (FParkingClassified or FParkingChanged) then begin
     ResetParking;Invalidate;
   end;
-  DeferredShadow:=False;
-  SavedOcclusion:=OcclusionCulling;
-  if Screen and(FResetOcclusionFrames>0)then begin
-    { Flush the age of shape queries from the clipped near view when returning
-      to the original full renderer. Do not reuse a slab's invisible result. }
-    OcclusionCulling:=False;Dec(FResetOcclusionFrames);
+  if FResetOcclusionFrames>0 then begin
+    OcclusionCulling:=False;
+    Dec(FResetOcclusionFrames);
   end;
-  if Screen and not FEnabled and (FLayers[0].Fbo<>0) then ReleaseTargets;
-  if FMeasuring and Screen then begin
+  if not FEnabled and (FLayers[0].Fbo<>0) then ReleaseTargets;
+  Started:=Default(TTimerResult);
+  if FMeasuring then begin
     while FGPUTimer.ReadSample(Ns)do FGPUSamples.Add(Ns/1000000);
     for I:=0 to High(FStageTimers) do
       while FStageTimers[I].ReadSample(Ns)do FStageSamples[I].Add(Ns/1000000);
     FGPUTimer.BeginSample;Started:=Timer;
   end;
+  FFrameCacheUsed:=False;
+  FFreshDepthReady:=False;
+  FGridReady:=False;
+  FPendingGrid:=nil;
+  FShadowCapture:=-1;
+end;
+
+function TOsmImpostorViewport.PrepareLighting(const Params:TRenderParams;UseCache:Boolean):Boolean;
+var LightingMode:Integer;
+begin
+  if FRtx<>nil then begin FRtx.ReflectionRanges:=TVector3.Zero;FRtx.ReflectionPreflight:=@HasReflectionCandidates end;
+  if not UseCache then begin
+    if (FRtx<>nil) and ((FWorld<>nil)or(FExtraReflectionRoot<>nil)or
+       (FReflectionActors.Count>0)) then FRtx.RenderReflections(Params,@DrawReflectors)
+    else SetRtxMaterialPass(False,0,Vector4(0,0,1,1));
+  end;
+  LightingMode:=Ord(RtxScreenExclusive) or (Ord((FRtx<>nil)and FRtx.ReflectionsReady) shl 1);
+  if LightingMode<>FLightingMode then begin Invalidate;FLightingMode:=LightingMode end;
+  { Defer tracing only when colour will provide usable depth. }
+  Result:=False;
+  if RtxScreenExclusive then begin
+    PrepareFrameDepth;
+    Result:=UseCache or FFreshDepthReady;
+  end;
+end;
+
+procedure TOsmImpostorViewport.DrawWorldColour(const Params:TRenderParams;UseCache:Boolean);
+begin
+  if FMeasuring then FStageTimers[6].BeginSample;
   try
-    if Screen then begin
-      FFrameCacheUsed:=False;FFreshDepthReady:=False;FGridReady:=False;FPendingGrid:=nil;
-      FRidersCollected:=False;
-      FScreenRiders.Clear;
-      FDeferredBlending.Clear;
-      FShadowCapture:=-1;
-      RtxScreenExclusive:=(FRtx<>nil) and FRtx.ScreenShadows;
-      if RtxScreenExclusive then SelectNativePoses;
-      ClearRtxScreenShadow;SyncScreenShadowReceivers;
-      if FRtx<>nil then begin FRtx.ReflectionRanges:=TVector3.Zero;FRtx.ReflectionPreflight:=@HasReflectionCandidates end;
-      if not CachePath then begin
-        if (FRtx<>nil) and ((FWorld<>nil)or(FExtraReflectionRoot<>nil)or
-           (FReflectionActors.Count>0)) then FRtx.RenderReflections(Params,@DrawReflectors)
-        else SetRtxMaterialPass(False,0,Vector4(0,0,1,1));
-      end;
-      LightingMode:=Ord(RtxScreenExclusive) or (Ord((FRtx<>nil)and FRtx.ReflectionsReady) shl 1);
-      if LightingMode<>FLightingMode then begin Invalidate;FLightingMode:=LightingMode end;
-      { Screen shadows are composited once, after the colour image. With a
-        world cache, first prepare that image and its reprojected depth, then
-        trace from that same depth. Riders remain live in both passes. }
-      DeferredShadow:=RtxScreenExclusive and CachePath;
-      if RtxScreenExclusive then begin
-        PrepareFrameDepth;
-        DeferredShadow:=DeferredShadow or FFreshDepthReady;
-      end;
-      if (FRtx<>nil) and not DeferredShadow then FRtx.RenderScreenShadows(Params,@DrawScreenDepth);
-      SyncScreenShadowReceivers;
-      if RtxScreenExclusive and RiderScreenLightingEnabled and FRtx.ScreenReady then
-        CollectRiderScreenReceivers(FRtx.DynamicCasters,FScreenRiders);
+    if not UseCache then begin
+      RenderBaseScene(Params);
+      Exit;
     end;
-    { Draw each rider's colour exactly once, after world composition. The
-      depth / RTX pass still sees them normally, with the same cached posed
-      vertices. This prevents a second, display-space darkening of material
-      lighting and works with both the full world and its RGB-D cache. }
-    if Screen then for I:=0 to FScreenRiders.Count-1 do FScreenRiders[I].Visible:=False;
-    MainCollector:=TShapesCollector(Params.Collector);SavedDeferred:=MainCollector.DeferredBlending;
-    if Screen and(FScreenRiders.Count>0)then MainCollector.DeferredBlending:=FDeferredBlending;
-    if FMeasuring and Screen then FStageTimers[6].BeginSample;
     try
-    if not CachePath then
-      inherited
-    else try DrawCachedWorld(Params);
+      DrawCachedWorld(Params);
     except
       on E:EShaderPreparationRequired do raise;
       on E:Exception do begin
-      FFrameCacheUsed:=False;
-      FFailed:=True;FLastError:=E.Message;
-      WritelnWarning('World impostor cache',FLastError);
-      if FRtx<>nil then begin
-        FRtx.ReflectionRanges:=TVector3.Zero;FRtx.RenderReflections(Params,@DrawReflectors);
+        FFrameCacheUsed:=False;
+        FFailed:=True;
+        FLastError:=E.Message;
+        WritelnWarning('World impostor cache',FLastError);
+        if FRtx<>nil then begin
+          FRtx.ReflectionRanges:=TVector3.Zero;
+          FRtx.RenderReflections(Params,@DrawReflectors);
+        end;
+        PrepareFrameDepth;
+        RenderBaseScene(Params);
       end;
-      PrepareFrameDepth;
-      inherited RenderFromView3D(Params);
-    end end;
-    finally
-      if FMeasuring and Screen then FStageTimers[6].EndSample;
-      MainCollector.DeferredBlending:=SavedDeferred;
-      if Screen then for I:=0 to FScreenRiders.Count-1 do FScreenRiders[I].Visible:=True;
     end;
-    if DeferredShadow then begin
-      FRtx.RenderScreenShadows(Params,@DrawScreenDepth);
-      try BakeShadow(Params);
-      except
-        on E:EShaderPreparationRequired do raise;
-        on E:Exception do begin
-        FRtxCache:=False;WritelnWarning('World RTX cache',E.Message);
-      end end;
-    end;
-    if Screen and RtxScreenExclusive then FRtx.CompositeScreenShadows;
-    if Screen then DrawScreenRiders(Params);
   finally
-    RtxScreenExclusive:=SavedExclusive;RestorePosePolicy;
-    if Screen then begin
-      FRidersCollected:=False;FRiderCollector.Clear;
-      ClearRtxScreenShadow;SyncScreenShadowReceivers;
+    if FMeasuring then FStageTimers[6].EndSample;
+  end;
+end;
+
+procedure TOsmImpostorViewport.SaveWorldShadows(const Params:TRenderParams);
+begin
+  try
+    BakeShadow(Params);
+  except
+    on E:EShaderPreparationRequired do raise;
+    on E:Exception do begin
+      FRtxCache:=False;
+      WritelnWarning('World RTX cache',E.Message);
     end;
-    OcclusionCulling:=SavedOcclusion;
-    if Screen and (FStabilityRemaining>0) then SampleStability;
-    if FMeasuring and Screen then begin
-      FGPUTimer.EndSample;Finished:=Timer;
-      FSubmitSamples.Add(TimerSeconds(Finished,Started)*1000);
-      if FHaveLast then FFrameSamples.Add(TimerSeconds(Finished,FMeasureLast)*1000);
-      FMeasureLast:=Finished;FHaveLast:=True;
-    end;
+  end;
+end;
+
+procedure TOsmImpostorViewport.EndScreenFrame(const Started:TTimerResult);
+var Finished:TTimerResult;
+begin
+  if FStabilityRemaining>0 then SampleStability;
+  if FMeasuring then begin
+    FGPUTimer.EndSample;Finished:=Timer;
+    FSubmitSamples.Add(TimerSeconds(Finished,Started)*1000);
+    if FHaveLast then FFrameSamples.Add(TimerSeconds(Finished,FMeasureLast)*1000);
+    FMeasureLast:=Finished;FHaveLast:=True;
   end;
 end;
 
@@ -1913,6 +1890,16 @@ begin
   Dest.Add('rtx_reuse_resolved_with_color',True);
   Dest.Add('rtx_screen', (FRtx<>nil) and FRtx.ScreenShadows);
   Dest.Add('screen_material_riders',FScreenRiders.Count);
+  {$ifndef OpenGLES}
+  Dest.Add('actor_depth_enabled',FUseActorDepth);
+  Dest.Add('actor_depth_submit_ms',FActorDepthSeconds*1000);
+  Dest.Add('actor_color_submit_ms',FActorColorSeconds*1000);
+  Dest.Add('actor_depth_prepared',Int64(FRenderer.Renderer.CameraDepthPrepared));
+  Dest.Add('actor_depth_fallback',Int64(FRenderer.Renderer.CameraDepthFallback));
+  Dest.Add('actor_depth_replays',Int64(FRenderer.Renderer.CameraDepthReplay));
+  Dest.Add('actor_depth_positions',Int64(FRenderer.Renderer.CameraDepthPositions));
+  Dest.Add('actor_depth_captures',Int64(FRenderer.Renderer.CameraDepthCapture));
+  {$endif}
   Dest.Add('rtx_cache',FRtxCache);Dest.Add('rtx_shadow_bakes',Int64(FShadowBakes));
   Dest.Add('near_msaa',FNearSamples);
   Dest.Add('detail_layer',FDetailLayer);Dest.Add('detail_m',FDetail);Dest.Add('live_m',LiveDistance);

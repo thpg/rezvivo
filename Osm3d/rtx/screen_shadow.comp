@@ -1,7 +1,10 @@
 #version 460
 #extension GL_EXT_ray_query : require
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
 #include "screen_shadow_common.glsl"
+#include "parked_visibility.glsl"
 layout(local_size_x=8,local_size_y=8) in;
 layout(set=0,binding=0) uniform accelerationStructureEXT world;
 layout(set=0,binding=2) uniform sampler2DArray silhouettes;
@@ -95,12 +98,56 @@ bool receiverIsTreeCard(Card c,vec3 receiver,vec3 normal,float tolerance) {
     return abs(dot(delta,right))<=.5*length(c.u.xyz)+tolerance &&
         delta.y>=-tolerance && delta.y<=length(c.v.xyz)+tolerance;
 }
+// This is the immutable triangle table used by reflection.comp. The shadow
+// pass can see it even with reflection capture disabled. Older hosts expose
+// only the fixed camera prefix, so they keep the depth-only path.
+struct Surface { vec4 normal;vec4 color; };
+struct SurfaceReference { uvec2 surface;uvec2 uv;uvec4 range; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Surfaces { Surface values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer SurfaceTable { SurfaceReference refs[]; };
+
+bool wallReceiver(vec3 pos,float tolerance,out vec3 normal,out bool empty) {
+    empty=false;
+    if(staticScene.length()==0)return false;
+    uvec4 scene=staticScene[0];
+    if(scene.z==0u || all(equal(scene.xy,uvec2(0))))return false;
+    // Only search the depth uncertainty interval along the camera ray.
+    // Mask 1 omits ground and actors. Reject tree cards by geometry index
+    // and parked prototypes by the same local-space bit as reflection.comp.
+    vec3 dir=normalize(pos-invView[3].xyz);
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q,world,gl_RayFlagsOpaqueEXT,1,
+                          pos-dir*tolerance,0.,dir,2.*tolerance);
+    while(rayQueryProceedEXT(q)){}
+    empty=rayQueryGetIntersectionTypeEXT(q,true)==gl_RayQueryCommittedIntersectionNoneEXT;
+    if(empty || rayQueryGetIntersectionGeometryIndexEXT(q,true)!=0u)return false;
+    uint instance=rayQueryGetIntersectionInstanceIdEXT(q,true);
+    if(instance>=scene.z)return false;
+    SurfaceReference ref=SurfaceTable(scene.xy).refs[instance];
+    uint primitive=rayQueryGetIntersectionPrimitiveIndexEXT(q,true);
+    if(primitive>=ref.range.y || (ref.range.z&0x80000000u)!=0u ||
+       all(equal(ref.surface,uvec2(0))))return false;
+    vec4 wall=Surfaces(ref.surface).values[primitive+ref.range.x].normal;
+    // Atlas wall ids are stored plus one. Skip terrain, props and roofs.
+    if(wall.w<1. || (wall.w>6. && wall.w<13.) || abs(wall.y)>.15)return false;
+    normal=dot(wall.xyz,dir)<0. ? wall.xyz : -wall.xyz;
+    return true;
+}
+
 float shadowRay(vec3 pos,vec3 direction,vec3 receiver,vec3 normal,float cardTolerance,out float blocker) {
     rayQueryEXT q;float foliage=0.;blocker=options.y;
     // Contact hardening needs the nearest blocker, not any-hit traversal order.
-    rayQueryInitializeEXT(q,world,gl_RayFlagsNoneEXT,7,pos,.001,direction,options.y);
+    rayQueryInitializeEXT(q,world,parkedRayFlags(sun.w),parkedRayMask(sun.w),pos,.001,direction,options.y);
     while(rayQueryProceedEXT(q)) {
         if(rayQueryGetIntersectionTypeEXT(q,false)==gl_RayQueryCandidateIntersectionTriangleEXT) {
+            if(sun.w>0.){
+                uint kind=rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q,false);
+                if(kind!=2u){
+                    if(kind!=1u||parkedInRange(rayQueryGetIntersectionObjectToWorldEXT(q,false),invView[3].xyz,sun.w))
+                        rayQueryConfirmIntersectionEXT(q);
+                    continue;
+                }
+            }
             uint t=rayQueryGetIntersectionPrimitiveIndexEXT(q,false);
             Card c=cards[t/2u];
             if(cardTolerance>0. && receiverIsTreeCard(c,receiver,normal,cardTolerance))continue;
@@ -111,8 +158,16 @@ float shadowRay(vec3 pos,vec3 direction,vec3 receiver,vec3 normal,float cardTole
             // A crown occupies a volume. Two neighbouring proxy planes can
             // also intersect; opacity must build up over a crown-sized path,
             // instead of appearing at full strength one millimetre behind it.
-            // Ground below the crown and distant receivers retain full shade.
-            a*=smoothstep(0.,max(.1,.3*length(c.u.xyz)),distanceToCard);
+            // The volume ramp used to erase the shadow right at the trunk,
+            // especially under short bushes on bright snow. A receiver below
+            // the canopy that faces up is ground, not the foliage plane.
+            // spare.y is the root elevation, excluding the transparent
+            // bottom margin. Bound the transition in metres on tall trees.
+            float band=clamp(.035*c.v.y,.07,.28);
+            float base=1.-smoothstep(band,2.5*band,receiver.y-c.spare.y);
+            float contact=base*smoothstep(.55,.87,normal.y);
+            float ramp=mix(max(.1,.3*length(c.u.xyz)),.012,contact);
+            a*=smoothstep(0.,ramp,distanceToCard);
             foliage=1.-(1.-foliage)*(1.-a);
             if(a>.05)blocker=min(blocker,distanceToCard);
         }
@@ -121,6 +176,19 @@ float shadowRay(vec3 pos,vec3 direction,vec3 receiver,vec3 normal,float cardTole
         blocker=min(blocker,rayQueryGetIntersectionTEXT(q,true));return 1.;
     }
     return foliage;
+}
+// Evaluate the angular term over a short chord at a nearby vertical
+// crease. No extra ray. Keep the actual surface normal, hit distance
+// and penumbra for visibility. Reject taps across a silhouette.
+float verticalLight(vec3 stepEye,vec3 n,vec3 light,float nl) {
+    vec3 stepWorld=mat3(invView)*stepEye;
+    vec2 h=stepWorld.xz;
+    float l2=dot(h,h);
+    vec2 normal=vec2(-h.y,h.x)*inversesqrt(max(1.e-16,l2));
+    normal*=sign(dot(normal,n.xz));
+    float valid=(1.-smoothstep(.045*.045,.072*.072,l2))*
+        smoothstep(.05,.4,dot(normal,n.xz));
+    return mix(nl,dot(normal,light.xz),valid);
 }
 void main() {
     ivec2 p=ivec2(gl_GlobalInvocationID.xy),size=directHardShadow?imageSize(shadowImage):imageSize(shadowSamples);
@@ -139,6 +207,32 @@ void main() {
     vec3 eyeError=(abs(invProjection[2].xyz)+abs(eye)*abs(invProjection[2].w))
         *(depthError/max(abs(eh.w),1e-12));
     bool smoothSurface=smoothReceiver(pos,n,max(.008,2.*length(eyeError)));
+    // At a corner a one-pixel depth derivative can straddle two faces.
+    // With grazing sun even depth quantization can invert the light angle.
+    // Identify the receiving wall before applying any shadow-ray bias.
+    bool wallResolved=false;
+    float wallLight=1.;
+    if(!smoothSurface && abs(n.y)<.23) {
+        vec3 wall;
+        bool empty;
+        if(wallReceiver(pos,max(.005,length(eyeError)),wall,empty)){
+            wallResolved=true;
+            float cosine=dot(wall,light);
+            if(cosine<=0.) {
+                // Keep the existing 16% ambient occlusion on the dark side.
+                // Taper it at the terminator. Skip all rays into the wall.
+                storeShadow(p,vec4(.16*smoothstep(.02,.12,-cosine),0.,0.,0.));
+                return;
+            }
+            n=wall;
+            eyeNormal=transpose(mat3(invView))*n;
+            wallLight=smoothstep(0.,.065,cosine);
+        } else if(empty && abs(dot(n,light))<.10) {
+            // A glancing hit on geometry absent at the receiver must be
+            // an external blocker. Preserve even a short projecting ledge.
+            wallResolved=true;
+        }
+    }
     vec3 receiver=pos;
     float cardTolerance=smoothSurface?0.:max(.02,2.*length(eyeError)+.35*pixelWorldSize(eye,size));
     float bias=max(.003,min(.10,length(eye)*.00008))+
@@ -170,6 +264,41 @@ void main() {
     // The material already shades the side turned away from the sun. The
     // screen overlay must not blacken its ambient light a second time, or the
     // geometric terminator becomes a sharp patch on smoothly shaded skin/cloth.
-    float direct=smoothSurface?smoothstep(0.,.45,dot(n,light)):1.;
-    storeShadow(p,vec4(coverage/float(count)*direct,penumbra,0,0));
+    float ndl=dot(n,light);
+    float direct=smoothSurface?smoothstep(0.,.45,ndl):1.;
+    if(!smoothSurface && !wallResolved){
+        // A ray traced into a back-facing facade immediately strikes
+        // the wall it started on. Its material already lost direct sun.
+        // Leave ground contact and occlusion by external objects intact.
+        float vertical=1.-smoothstep(.15,.55,abs(n.y));
+        float nearSelf=1.-smoothstep(2.*bias+.012,5.*bias+.035,nearest*max(0.,-ndl));
+        // Near a tangent, a few degrees of variation between facets
+        // used to move the whole receiver between sun and full shadow.
+        // Only soften a close self-hit. Keep an external blocker at
+        // glancing incidence, even if its projected separation is tiny.
+        float offsetRun=max(0.,bias-.005)/max(.05,-ndl);
+        float closeHit=1.-smoothstep(.20,.29,nearest-offsetRun);
+        float grazing=1.-smoothstep(-.015,.15,ndl);
+        float metresPerPixel=pixelWorldSize(eye,size);
+        if(vertical>0. && closeHit>0. && metresPerPixel<.006 && abs(ndl)<.75) {
+            // Keep the correction continuous as the scale of the
+            // receiver crosses one pixel. A flat face is invariant.
+            int width=clamp(int(.008/metresPerPixel+.5),1,12);
+            ivec2 d=ivec2(width,0);
+            float a=verticalLight(eye-eyePoint(p-d,size),n,light,ndl);
+            float b=verticalLight(eyePoint(p+d,size)-eye,n,light,ndl);
+            float ramp=(1.-smoothstep(.0025,.006,metresPerPixel))*
+                (1.-smoothstep(.14,.28,abs(n.y)));
+            // Only widen the angular transition at a crease. A nearby
+            // object casting on a flat face must keep its full opacity.
+            float bend=ramp*smoothstep(.02,.18,abs(a-b));
+            float planeDistance=nearest*max(0.,-max(a,b));
+            float side=1.-smoothstep(2.*bias+.012,5.*bias+.035,planeDistance);
+            nearSelf=max(nearSelf,bend*side);
+            grazing=mix(grazing,1.-smoothstep(-.03,.54,.5*(a+b)),bend);
+        }
+        float ownWall=vertical*nearSelf*closeHit*grazing;
+        direct-=.84*ownWall;
+    }
+    storeShadow(p,vec4(coverage/float(count)*direct*wallLight,penumbra,0,0));
 }

@@ -101,6 +101,11 @@ begin
     Resources.Add(Names[Kind],Int64(Stats.Jobs[Kind]));
     Waiting.Add(Names[Kind],Stats.WaitMs[Kind]);Duration.Add(Names[Kind],Stats.WorkMs[Kind]);
   end;
+  Dest.Add('future_frames',TJSONObject.Create(['issued',Int64(Stats.Issued),
+    'collected',Int64(Stats.Collected),'skipped',Int64(Stats.Skipped),
+    'not_ready',Int64(Stats.NotReady),'errors',Int64(Stats.Errors),
+    'rejected',Int64(Stats.Rejected),'blocking_calls',Int64(Stats.BlockingCalls),
+    'peak_in_flight',Int64(Stats.PeakInFlight),'max_age_frames',Int64(Stats.MaxAge)]));
   Resources:=TJSONObject.Create;Dest.Add('character_resources',Resources);
   SnapshotCharacterResources(Resources);
   for Work := Low(TRiderWork) to High(TRiderWork) do

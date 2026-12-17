@@ -38,10 +38,10 @@ type
     FEnvelopes:array[0..GRASS_SPECIES_COUNT-1]of TCardEnvelope;
     FEnvelopeMode,FEnvelopePoints,FEnvelopeViewport:GLint;
     FEnvelopeKind,FFrameBake:Integer;
-    FCardBlend,FBlendSaved:Boolean;
+    FCoverageBlend,FBlendSaved:Boolean;
     FOldBlendSrcRGB,FOldBlendDstRGB,FOldBlendSrcAlpha,FOldBlendDstAlpha:GLint;
     FOldBlendEquationRGB,FOldBlendEquationAlpha:GLint;
-    procedure SetCardBlend(Enabled:Boolean);
+    procedure SetCoverageBlend(Enabled:Boolean);
   public
     constructor Create;
     destructor Destroy; override;
@@ -90,7 +90,7 @@ var Row,Part:Integer;
 begin
   if (Detail<>2)or(Index<60)then Exit(Grid*Grid*7+Index);
   Row:=2+(Index-60)div 12;Part:=(Index-60)mod 12;
-  { Keep petals/seed planes 1 and 4, including the highest seed level.
+  { Keep the complete stem and flower/ear on planes 1 and 4.
     The first two slots hold whole weeds and always retain all vertices. }
   if Part<6 then Inc(Part,6)else Inc(Part,18);
   Result:=Grid*Grid*7+Row*30+Part;
@@ -239,6 +239,70 @@ begin
   FGrid:=glGetUniformLocation(FProgram,'uGrid');FSlice:=glGetUniformLocation(FProgram,'uSlice');
   FProfile:=glGetUniformLocation(FProgram,'uProfile');FColors:=glGetUniformLocation(FProgram,'uColors');FSampler:=glGetUniformLocation(FProgram,'uAtlas');
 end;
+{ The last texture layer contains relative low-grass colour, not another
+  side view. Preserve the 8 x 4 view indices and use a neutral 0.5 layer
+  for older standalone packs. The only resampling happens in the baker. }
+procedure BakeGrassUnderstory(const Directory,Source:string);
+const
+  SourceSize=1254;
+  Size=GRASS_BAKE_SIZE;
+  Step=SourceSize/Size;
+var
+  Original,Filtered:TLODPixels;
+  X,Y,SX,SY,C,I,J:Integer;
+  X0,Y0,X1,Y1,W:Double;
+begin
+  Original:=LoadLODPng(Source,SourceSize,SourceSize);
+  SetLength(Filtered,Size*Size*4);
+  for Y:=0 to Size-1 do for X:=0 to Size-1 do begin
+    X0:=X*Step;X1:=(X+1)*Step;Y0:=Y*Step;Y1:=(Y+1)*Step;
+    I:=(Y*Size+X)*4;
+    for SY:=Floor(Y0) to Ceil(Y1)-1 do for SX:=Floor(X0) to Ceil(X1)-1 do begin
+      W:=(Math.Min(SX+1.0,X1)-Math.Max(SX+0.0,X0))*
+         (Math.Min(SY+1.0,Y1)-Math.Max(SY+0.0,Y0))/(Step*Step);
+      J:=(SY*SourceSize+SX)*4;
+      for C:=0 to 2 do Filtered[I+C]:=Filtered[I+C]+Original[J+C]*W;
+    end;
+    Filtered[I+3]:=1;
+  end;
+  SaveLODPng(IncludeTrailingPathDelimiter(Directory)+'understory.png',Filtered,Size,Size);
+end;
+
+procedure LoadGrassUnderstory(const Directory:string;var Raw:TAtlasBytes);
+const Count=GRASS_BAKE_SIZE*GRASS_BAKE_SIZE;
+var
+  Path:string;
+  P:TLODPixels;
+  I,C,Offset:Integer;
+  Mean:array[0..2]of Double;
+  Shade,Ratio:Double;
+begin
+  Offset:=GRASS_UNDERSTORY_LAYER*Count*4;
+  Path:=IncludeTrailingPathDelimiter(Directory)+'understory.png';
+  if not FileExists(Path) then begin
+    for I:=0 to Count-1 do begin
+      for C:=0 to 2 do Raw[Offset+I*4+C]:=128;
+      Raw[Offset+I*4+3]:=255;
+    end;
+    Exit;
+  end;
+  P:=LoadLODPng(Path,GRASS_BAKE_SIZE,GRASS_BAKE_SIZE);
+  FillChar(Mean,SizeOf(Mean),0);
+  for I:=0 to Count-1 do for C:=0 to 2 do begin
+    P[I*4+C]:=Sqrt(Math.Max(0.0,P[I*4+C]));
+    Mean[C]:=Mean[C]+P[I*4+C];
+  end;
+  for C:=0 to 2 do Mean[C]:=Count/Math.Max(1.0,Mean[C]);
+  for I:=0 to Count-1 do begin
+    Shade:=0.31*P[I*4]*Mean[0]+0.69*P[I*4+1]*Mean[1];
+    for C:=0 to 2 do begin
+      Ratio:=0.66*Shade+0.34*P[I*4+C]*Mean[C];
+      Raw[Offset+I*4+C]:=Round(EnsureRange(128*(1.12*Ratio-0.12),0.0,255.0));
+    end;
+    Raw[Offset+I*4+3]:=255;
+  end;
+end;
+
 procedure TGrassPatchRenderer.LoadAtlas(const Directory:string;Rebuild:Boolean);
 const Header:array[0..4]of LongWord=($47535A52,GRASS_MODEL_VERSION,GRASS_BAKE_SIZE,GRASS_ATLAS_LAYERS,2);
 var K,I,Slice,Offset:Integer;Pixels:TLODPixels;Path,BinaryPath:string;
@@ -294,6 +358,7 @@ begin
         Raw[Offset+I]:=Round(EnsureRange(Lit,0.0,1.0)*255);
       end;
     end;
+    LoadGrassUnderstory(Directory,Raw);
     if Rebuild then begin
       Stream:=TFileStream.Create(BinaryPath,fmCreate);
       try Stream.WriteBuffer(Header,SizeOf(Header));Stream.WriteBuffer(Raw[0],Length(Raw));finally Stream.Free;end;
@@ -385,11 +450,13 @@ begin
   end else Inc(VegetationGrassProfileHits);
   glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D_ARRAY,FAtlas);glUniform1i(FSampler,0);
   glEnable(GL_DEPTH_TEST);glDepthMask(GL_TRUE);glDisable(GL_CULL_FACE);glDisable(GL_BLEND);
-  FCardBlend:=False;FBlendSaved:=False;
+  FCoverageBlend:=False;FBlendSaved:=False;
 end;
-procedure TGrassPatchRenderer.SetCardBlend(Enabled:Boolean);
+{ Live subpixel leaves and the carpet share one blend state. Baking and
+  depth tests keep their original, fully opaque coverage. }
+procedure TGrassPatchRenderer.SetCoverageBlend(Enabled:Boolean);
 begin
-  if Enabled=FCardBlend then Exit;
+  if Enabled=FCoverageBlend then Exit;
   if Enabled then begin
     if not FBlendSaved then begin
       { Raw rendering also serves the editor. Preserve the caller's blend
@@ -406,7 +473,7 @@ begin
     end;
     glEnable(GL_BLEND);
   end else glDisable(GL_BLEND);
-  FCardBlend:=Enabled;
+  FCoverageBlend:=Enabled;
 end;
 function TGrassPatchRenderer.DrawSignature(Distant:Boolean;Kind:Integer;NearestDepth,RadialDistance:Single;GroundOnly:Boolean):Integer;
 var Detail,Sparse,Mode:Integer;Pixels,BaseEnd:Single;
@@ -459,7 +526,7 @@ begin
   glUniform1i(FAcceptedRoots,0);glBindVertexArray(FVAO);
   Signature:=DrawSignature(Distant,Kind,NearestDepth,RadialDistance,GroundOnly);
   if Signature<0 then Exit;
-  SetCardBlend(Distant and(FFrameBake=0));
+  SetCoverageBlend(FFrameBake=0);
   Mode:=Signature mod 5;Detail:=(Signature div 5)mod 3;Sparse:=(Signature div 15)mod 2;
   Envelope:=False;
   if Distant and VegetationCardEnvelopes and(FFrameBake=0)and(Kind>=0)and(Kind<GRASS_SPECIES_COUNT)and not(Mode in[3,4])then
@@ -528,7 +595,7 @@ begin
   Result:=0;if PatchTexture=0 then Exit;
   Signature:=DrawSignature(False,Kind,NearestDepth,RadialDistance);
   if Signature<0 then Exit;
-  SetCardBlend(False);
+  SetCoverageBlend(FFrameBake=0);
   Mode:=Signature mod 5;Detail:=(Signature div 5)mod 3;Sparse:=(Signature div 15)mod 2;
   Grid:=16;if Kind in[4,6]then Grid:=32;
   if Assigned(GrassDiagnosticDrawMode)then GrassDiagnosticDrawMode(Mode);
@@ -558,7 +625,7 @@ begin
 end;
 procedure TGrassPatchRenderer.EndFrame;
 begin
-  SetCardBlend(False);
+  SetCoverageBlend(False);
   if FBlendSaved then begin
     glBlendFuncSeparate(FOldBlendSrcRGB,FOldBlendDstRGB,FOldBlendSrcAlpha,FOldBlendDstAlpha);
     glBlendEquationSeparate(FOldBlendEquationRGB,FOldBlendEquationAlpha);
@@ -767,6 +834,10 @@ begin
     if Depth<>0 then glDeleteRenderbuffers(1,@Depth);if Color<>0 then glDeleteTextures(1,@Color);if FBO<>0 then glDeleteFramebuffers(1,@FBO);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER,OldFBO[0]);glBindFramebuffer(GL_READ_FRAMEBUFFER,OldFBO[1]);
     glViewport(OldViewport[0],OldViewport[1],OldViewport[2],OldViewport[3]);
+  end;
+  if (Kind=0) and (GroundSource<>'') then begin
+    Path:=ExtractFilePath(GroundSource)+'meadow-understory.png';
+    if FileExists(Path) then BakeGrassUnderstory(Directory,Path);
   end;
   if (Kind=1) and (GroundSource<>'') then BlendWoodlandGround(Directory,GroundSource);
 end;

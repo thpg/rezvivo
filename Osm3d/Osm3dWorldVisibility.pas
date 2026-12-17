@@ -2,7 +2,7 @@ unit Osm3dWorldVisibility;
 {$mode objfpc}{$H+}
 interface
 
-uses X3DNodes;
+uses X3DNodes,CastleSceneCore;
 
 type
   TWorldRenderLayer = (wrlTrees, wrlGrass, wrlBuildings, wrlOther, wrlGround, wrlVehicles);
@@ -10,7 +10,9 @@ type
 function WorldLayerVisible(const Layer: TWorldRenderLayer): Boolean;
 function SetWorldLayerVisible(const Layer: TWorldRenderLayer; const Value: Boolean): Boolean;
 function WorldGeometryHidden: Boolean;
+function HiddenByWorldLayer(const S:TAbstractShapeNode):Boolean;
 procedure ApplyWorldVisibility(Root: TX3DNode; ForPreparation: Boolean = False);
+procedure ApplyMountedVisibility(Scene:TCastleSceneCore);
 procedure MarkWorldBuilding(Root: TX3DNode);
 function WorldLayerQuality(const Layer: TWorldRenderLayer): Integer;
 procedure SetWorldLayerQuality(const Layer: TWorldRenderLayer; const Value: Integer);
@@ -18,7 +20,7 @@ function WorldLayerRenderDistance(const Layer:TWorldRenderLayer): Single;
 
 implementation
 
-uses SysUtils, Math, Osm3dStudioSettings;
+uses SysUtils, Math, CastleShapes, Generics.Collections, Osm3dStudioSettings;
 
 const
   BuildingKey = 'rezvivo.render.building';
@@ -92,6 +94,11 @@ begin
   end;
 end;
 
+function HiddenByWorldLayer(const S:TAbstractShapeNode):Boolean;
+begin
+  Result:=(S<>nil) and S.MetadataBoolean[HiddenKey];
+end;
+
 procedure TVisibilityVisitor.Apply(Node: TX3DNode);
 var S: TAbstractShapeNode; Name,Category: String; Wanted: Boolean;Layer:TWorldRenderLayer;
 begin
@@ -129,11 +136,16 @@ begin
   if not Wanted and S.Visible then
   begin
     S.MetadataBoolean[HiddenKey] := True;
-    S.Visible := False;
+    { Parked geometry is immutable. Its layer is a render filter, already
+      observed by the viewport and RTX. Sending an X3D change here used to
+      invalidate every static mesh, including roads and buildings. }
+    if Category='parked_vehicle' then S.FdVisible.Value:=False
+    else S.Visible := False;
   end else if Wanted and S.MetadataBoolean[HiddenKey] then
   begin
     S.MetadataBoolean[HiddenKey] := False;
-    S.Visible := True;
+    if Category='parked_vehicle' then S.FdVisible.Value:=True
+    else S.Visible := True;
   end;
 end;
 
@@ -152,6 +164,29 @@ begin
     { Only on a toggle or a newly mounted tile, never in the render loop. }
     Root.EnumerateNodes(TAbstractShapeNode, @Visitor.Apply, False);
   finally Visitor.Free; end;
+end;
+
+procedure ApplyMountedVisibility(Scene:TCastleSceneCore);
+type TSeen=specialize TDictionary<TAbstractShapeNode,Byte>;
+var Sh:TShape;Nodes:TSeen;Node:TAbstractShapeNode;Visitor:TVisibilityVisitor;
+begin
+  if Scene=nil then Exit;
+  if Scene.Shapes=nil then begin ApplyWorldVisibility(Scene.RootNode);Exit end;
+  { A mounted scene already has the flat CGE traversal. Include hidden
+    shapes and both LOD branches. Many placements share the same X3D
+    nodes. Gather once before changing visibility, which can invalidate
+    the traversal. No borrowed pointers survive a scene change. }
+  Nodes:=TSeen.Create;
+  try
+    for Sh in Scene.Shapes.TraverseList(False,False)do begin
+      Node:=Sh.Node;
+      if Node<>nil then Nodes.TryAdd(Node,0);
+    end;
+    Visitor:=TVisibilityVisitor.Create;
+    try
+      for Node in Nodes.Keys do Visitor.Apply(Node);
+    finally Visitor.Free end;
+  finally Nodes.Free end;
 end;
 
 procedure MarkWorldBuilding(Root: TX3DNode);

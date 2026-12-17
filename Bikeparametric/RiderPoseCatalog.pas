@@ -49,6 +49,10 @@ begin
   Result.Motion.AnkleDeg := 7;
   Result.PedalSway := 0.004;
   Result.TorsoBobAmp := 0.0015;
+  { In riding poses slot 4 extends the neck relative to the bent thorax.
+    MEN/FEM carry 0, 2 and 3. Their sum with the neck sets the pitch
+    relative to the road before attention, breathing and head turns.
+    Allow deeper tuck under load and a longer view through a bend. }
   case Index of
     0: begin { Seated hoods / endurance }
       Result.Name := 'Default';
@@ -58,7 +62,7 @@ begin
       Result.SpineAngles[1] := -3;
       Result.SpineAngles[2] := -2;
       Result.SpineAngles[3] := -1;
-      Result.SpineAngles[4] := 12;
+      Result.SpineAngles[4] := 37;
     end;
     1: begin { Standing sprint / drops }
       Result.Name := 'Pose 1';
@@ -75,7 +79,7 @@ begin
       Result.SpineAngles[1] := -6;
       Result.SpineAngles[2] := -5;
       Result.SpineAngles[3] := -3;
-      Result.SpineAngles[4] := 18;
+      Result.SpineAngles[4] := 46;
       Result.Motion.Standing := 1;
       Result.Motion.Sprint := 1;
       Result.PedalSway := 0.020;
@@ -110,7 +114,7 @@ begin
       Result.SpineAngles[1] := -3;
       Result.SpineAngles[2] := -2;
       Result.SpineAngles[3] := 0;
-      Result.SpineAngles[4] := 8;
+      Result.SpineAngles[4] := 29;
     end;
     4: begin { Seated aero on the hoods; this bar has no aero extensions }
       Result.Name := 'Pose 4';
@@ -125,7 +129,7 @@ begin
       Result.SpineAngles[1] := -5;
       Result.SpineAngles[2] := -5;
       Result.SpineAngles[3] := -3;
-      Result.SpineAngles[4] := 25;
+      Result.SpineAngles[4] := 50;
       Result.Motion.SeatedPower := 1;
       Result.PedalSway := 0.003;
       Result.TorsoBobAmp := 0.0008;
@@ -221,7 +225,7 @@ begin
       Result.SpineAngles[1] := -3;
       Result.SpineAngles[2] := -3;
       Result.SpineAngles[3] := -2;
-      Result.SpineAngles[4] := 14;
+      Result.SpineAngles[4] := 40;
     end;
     10: begin { Stopped, both feet down }
       Result.Name := 'Pose 10';
@@ -260,7 +264,7 @@ begin
       Result.SpineAngles[1] := -4;
       Result.SpineAngles[2] := -3;
       Result.SpineAngles[3] := -1;
-      Result.SpineAngles[4] := 12;
+      Result.SpineAngles[4] := 33;
     end;
     12: begin { Low hoods / descent }
       Result.Name := 'Pose 12';
@@ -277,7 +281,7 @@ begin
       Result.SpineAngles[1] := -4;
       Result.SpineAngles[2] := -3;
       Result.SpineAngles[3] := -2;
-      Result.SpineAngles[4] := 18;
+      Result.SpineAngles[4] := 41;
     end;
     13: begin { Drops / descending }
       Result.Name := 'Pose 13';
@@ -296,7 +300,7 @@ begin
       Result.SpineAngles[1] := -5;
       Result.SpineAngles[2] := -4;
       Result.SpineAngles[3] := -2;
-      Result.SpineAngles[4] := 24;
+      Result.SpineAngles[4] := 45;
       Result.LegFreeRPos := Vector3(-0.5, 0.4, 0);
       Result.LegFreeLPos := Vector3(-0.5, 0.4, 0);
       Result.PedalSway := 0.002;
@@ -340,6 +344,7 @@ begin
       Result.ArmPronationR := 0; Result.ArmPronationL := 0;
       { Pose 1 already distributes eight degrees into Spine01/Spine02. }
       Result.SpineAngles[0] := -35;
+      Result.SpineAngles[4] := 32;
       Result.SelIntensityMin := 0.9; Result.SelIntensityMax := 1.8;
       Result.SelGradeMin := 5; Result.SelGradeMax := 99;
       Result.SelSpeedMin := 2; Result.SelSpeedMax := 40;

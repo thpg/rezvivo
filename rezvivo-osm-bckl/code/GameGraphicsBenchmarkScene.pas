@@ -4,7 +4,7 @@ unit GameGraphicsBenchmarkScene;
 
 interface
 
-uses Classes, SysUtils, CastleViewport, CastleScene, CastleVectors, CastleTransform,
+uses Classes, SysUtils, Osm3dShadowPolicy, CastleViewport, CastleScene, CastleVectors, CastleTransform,
   Osm3dGroundComposite, Osm3dGeomMesh, Osm3dTileX3D, Osm3dRenderGrass,
   Osm3dProceduralVegetation, Osm3dStudioSettings, Osm3dRiderShadow,
   Osm3dGpuTimer, GameGraphicsOptions, GameScreenFX, Osm3dImpostorCache,
@@ -28,6 +28,8 @@ type
     FGrass: TGrassRenderer;
     FProcedural: TOsmProceduralVegetation;
     FShadow: TRiderShadowAtlas;
+    FShadowPlan:TShadowPlan;
+    FShadowError:string;
     FRiders: TGraphicsBenchmarkRiders;
     FWater: TWaterCompositeShader;
     FFpsLabel: TCastleLabel;
@@ -47,6 +49,7 @@ type
     FSamples: array[0..127] of Double;
     FSampleRead, FSampleCount: Integer;
     procedure UpdateCamera;
+    function GetErrorText:string;
     procedure PrepareStep;
     procedure CheckReadiness;
     procedure BuildScene;
@@ -66,7 +69,7 @@ type
     property SceneFPS: Double read FFps;
     property GpuMs: Double read FGpuMs;
     property Ready: Boolean read FReady;
-    property ErrorText: string read FError;
+    property ErrorText: string read GetErrorText;
     property RenderFrames: QWord read FRenderFrames;
   end;
 
@@ -105,7 +108,7 @@ function ActiveGraphicsBenchmark:TGraphicsBenchmarkScene;
 
 implementation
 
-uses Math, CastleCameras, CastleColors, CastleURIUtils,
+uses Math, CastleRendererInternalShader, CastleCameras, CastleColors, CastleURIUtils,
   X3DNodes, Osm3dSceneAssembler, Osm3dRoadSurfaceBinding, Osm3dRoadSurface,
   Osm3dRoadMaterial, Osm3dGeomRoads, Osm3dGeomVegetation, TreeModel,
   Osm3dGeomBuildings, Osm3dWind, X3DFields, CastleRenderOptions, UiTranslations;
@@ -118,7 +121,7 @@ function TGraphicsBenchmarkScene.Diagnostics:TJSONObject;
 var P:TVector3;
 begin
   P:=Camera.WorldTranslation;
-  Result:=TJSONObject.Create(['ready',FReady,'error',FError,'stage',FStage,
+  Result:=TJSONObject.Create(['ready',FReady,'error',ErrorText,'stage',FStage,
     'fps',FFps,'gpu_ms',FGpuMs,'frames',Int64(FRenderFrames),
     'rotating',FRotate,'animated',FAnimate,'riders',GraphicsBenchmarkRiderCount,
     'buildings',24,'trees',180,'view',FViewIndex]);
@@ -126,6 +129,10 @@ begin
   Result.Add('grass_active',FGrass.Exists);Result.Add('procedural_trees_active',FProcedural.Exists);
   Result.Add('shadows_active',FValues[goShadowSize]>0);
   Result.Add('shadow_atlas',FShadow.DebugInfo);
+  Result.Add('cpu_pose_consumers',CpuAnimationPoseConsumers);
+  Result.Add('shadow_mode',Ord(FShadowPlan.Mode));
+  Result.Add('shadow_filter',FShadowPlan.Filter);
+  Result.Add('shadow_status',ShadowStatusNames[FShadow.PreparationStatus]);
   Result.Add('render_scale',ResolutionScale);
   Result.Add('upscale_smoothing',ResolutionSmoothing);
   Result.Add('render_size',TJSONArray.Create([ResolutionRenderSize.X,ResolutionRenderSize.Y]));
@@ -338,10 +345,6 @@ begin
   FProcedural := TOsmProceduralVegetation.Create(Self); FProcedural.Exists := False;
   FProcedural.SunRayDirection := -FSun; FScenery.Add(FProcedural);
   FShadow := TRiderShadowAtlas.Create;
-  FShadow.WorldShadows := True;
-  FShadow.WorldCasters.Add(FCasters);
-  FShadow.WorldCasters.Add(FGround);
-  FShadow.WorldCasters.Add(FProcedural);
   FTimer := TAsyncGpuTimer.Create;
   FScreenFX := TScreenFX.Create(Self);
   FScreenFX.FogEnabled := False;
@@ -352,7 +355,8 @@ begin
   FFpsLabel.Name:='GraphicsPreviewFPS';FFpsLabel.FontSize:=16;
   FFpsLabel.Color:=White;FFpsLabel.Outline:=2;
   FFpsLabel.Anchor(hpLeft,12);FFpsLabel.Anchor(vpBottom,12);InsertFront(FFpsLabel);
-  FValues := GraphicsDefaults;
+  FValues := ResolvedGraphicsProfile(GraphicsDefaults);
+  FShadowPlan:=GraphicsShadowPlan(FValues,FValues[goShadowSize]>0,True);
   FScreenFX.SofteningLevel := FValues[goSoftening];
   SetViewIndex(0);
   FWorker := TGraphicsBenchmarkWorker.Create;
@@ -365,6 +369,8 @@ begin
   if ActiveScene=Self then ActiveScene:=nil;
   Worker := FWorker; FWorker := nil;
   if Worker <> nil then Worker.Abandon;
+  Rtx:=nil;
+  if FShadow<>nil then FShadow.Suspend;
   FreeAndNil(FRiders);
   FreeAndNil(FWater);
   FreeAndNil(FScreenFX);
@@ -450,15 +456,16 @@ end;
 
 procedure TGraphicsBenchmarkScene.ApplyProfile(const Values: TGraphicsValues);
 begin
-  FValues := Values;
-  ResolutionScale := GraphicsResolutionScale(Values[goAntialiasing]);
-  ResolutionSmoothing := Values[goUpscaleSmoothing] <> 0;
-  ImpostorCache:=EffectiveGraphicsValue(goWorldCache,Values[goWorldCache])<>0;
+  FValues:=ResolvedGraphicsProfile(Values);
+  FShadowError:='';
+  FShadowPlan:=GraphicsShadowPlan(FValues,FValues[goShadowSize]>0,True);
+  ResolutionScale:=GraphicsResolutionScale(FValues[goAntialiasing]);
+  ResolutionSmoothing:=FValues[goUpscaleSmoothing]<>0;
+  ImpostorCache:=FValues[goWorldCache]<>0;
   Invalidate;
-  FScreenFX.SofteningLevel := Values[goSoftening];
-  FShadow.Configure(Values[goShadowSize], Values[goShadowFilter], Values[goShadowDistance]);
-  FGrass.Exists := (FStage >= 3) and (Values[goGrass] <> 0);
-  FProcedural.Exists := FStage >= 3;
+  FScreenFX.SofteningLevel:=FValues[goSoftening];
+  FGrass.Exists:=(FStage>=3) and (FValues[goGrass]<>0);
+  FProcedural.Exists:=FStage>=3;
   FReady := False; FReadySince := 0; FLastReadinessCheck := 0;
   RestartSamples;
 end;
@@ -489,42 +496,38 @@ begin
   FFpsTick:=0;FFpsFrames:=0;
 end;
 
-function DiagnosticInteger(const Text, Key: string): Int64;
-var P, E: Integer;
+function TGraphicsBenchmarkScene.GetErrorText:string;
 begin
-  Result := -1;
-  P := Pos(Key + '=', Text); if P = 0 then Exit;
-  Inc(P, Length(Key) + 1); E := P;
-  while (E <= Length(Text)) and (Text[E] in ['0'..'9', '-']) do Inc(E);
-  Result := StrToInt64Def(Copy(Text, P, E - P), -1);
+  Result:=FError;
+  if Result='' then Result:=FShadowError;
 end;
 
 procedure TGraphicsBenchmarkScene.CheckReadiness;
-var Tick: QWord; Warm: Boolean; D: string;
+var Tick:QWord; Warm:Boolean; Trees:TVegetationPreparation; Status:TShadowStatus;
 begin
   if (FStage < 4) or (FError <> '') then Exit;
   Tick := GetTickCount64;
   if Tick - FLastReadinessCheck < 150 then Exit;
   FLastReadinessCheck := Tick;
   Warm := FRenderFrames >= 6;
-  if (FValues[goShadowSize]>0) and FShadow.RtxRequested then
-    Warm:=Warm and (FShadow.RtxBackend<>nil) and (FShadow.RtxBackend.Ready or FShadow.RtxBackend.Failed);
-  if FGrass.Exists then
-  begin
-    D := FGrass.DiagString;
-    FError := FGrass.ErrorMessage;
-    Warm := Warm and (DiagnosticInteger(D, 'patches') > 0);
+  Status:=FShadow.PreparationStatus;
+  if FShadowPlan.Mode<>shOff then begin
+    Warm:=Warm and (Status in [ssReady,ssRasterFallback]);
+    if (Status=ssFailed) and (FShadow.RtxBackend<>nil) then
+      FShadowError:='Screen shadows: '+FShadow.RtxBackend.FailureReason;
   end;
-  if FProcedural.Exists then
-  begin
-    D := FProcedural.Diagnostics;
-    if FError = '' then FError := FProcedural.ErrorMessage;
-    Warm := Warm and (DiagnosticInteger(D, 'pending') = 0)
-      and (DiagnosticInteger(D, 'waiting') = 0)
-      and ((not ProceduralVegetationActive and (DiagnosticInteger(D, 'atlases') > 0))
-        or (ProceduralVegetationActive and (DiagnosticInteger(D, 'ready') > 0)));
+  if FGrass.Exists then begin
+    FError:=FGrass.ErrorMessage;
+    Warm:=Warm and (FGrass.PatchCount>0);
   end;
-  if Warm and (FError = '') then
+  if FProcedural.Exists then begin
+    Trees:=FProcedural.Preparation;
+    if FError='' then FError:=FProcedural.ErrorMessage;
+    Warm:=Warm and (Trees.Pending=0) and (Trees.Waiting=0) and
+      ((not ProceduralVegetationActive and (Trees.Atlases>0)) or
+       (ProceduralVegetationActive and (Trees.Ready>0)));
+  end;
+  if Warm and (ErrorText = '') then
   begin
     if FReadySince = 0 then FReadySince := Tick;
     FReady := Tick - FReadySince >= 600;
@@ -548,7 +551,7 @@ begin
     if FFpsTick<>0 then FFps:=(FRenderFrames-FFpsFrames)*1000/Max(QWord(1),Tick-FFpsTick);
     FFpsTick:=Tick;FFpsFrames:=FRenderFrames;
     FFpsLabel.MaxWidth:=Max(100,EffectiveWidth-24);
-    if FError<>'' then FFpsLabel.Caption:=UiText('Test scene failed to load.')+#10+FError
+    if ErrorText<>'' then FFpsLabel.Caption:=UiText('Test scene failed to load.')+#10+ErrorText
     else if not FReady then FFpsLabel.Caption:=UiText('Preparing test scene...')
     else if FGpuMs > 0 then FFpsLabel.Caption:=Format('%.0f FPS  |  GPU %.1f ms',[FFps,FGpuMs])
     else FFpsLabel.Caption:=Format('%.0f FPS',[FFps]);
@@ -580,18 +583,17 @@ begin
     FTimer.BeginSample;
     try
       RoadMaterialRender(Camera.WorldTranslation);
-      FShadow.Casters.Clear;
-      FRiders.AddCasters(FShadow.Casters);
-      Rtx:=nil;WorldRoot:=FScenery;
-      FShadow.RtxRequested:=FValues[goWorldShadows]<>0;
-      FShadow.RtxRasterComparison:=FValues[goWorldShadows]=1;
-      FShadow.RtxScreenShadows:=FValues[goWorldShadows]=3;
-      FShadow.RtxReflections:=(FValues[goWorldShadows] in [2,3]) and (FValues[goRtxReflections]<>0);
-      if FValues[goShadowSize] > 0 then begin
-        FShadow.Render(Self, Camera.WorldTranslation, -FSun, 0.85);
+      Rtx:=nil;
+      WorldRoot:=FScenery;
+      FShadow.BeginFrame(FShadowPlan);
+      if FShadowPlan.Mode<>shOff then begin
+        FShadow.WorldCasters.Add(FCasters);
+        FShadow.WorldCasters.Add(FGround);
+        FShadow.WorldCasters.Add(FProcedural);
+        FRiders.AddCasters(FShadow.Casters);
+        FShadow.Render(Self,Camera.WorldTranslation,-FSun,0.85);
         Rtx:=FShadow.RtxBackend;
-      end
-      else HideGroundRiderShadow;
+      end;
       inherited;
       Inc(FRenderFrames);
     finally FTimer.EndSample; end;

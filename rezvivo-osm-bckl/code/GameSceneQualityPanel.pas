@@ -64,7 +64,7 @@ const GlyphSize=128;
       { Values remain the renderer's 0..4 codes. Only distinct public
         choices appear in the cycle; diagnostic layer switches stay usable. }
       Choices:array[TSceneElement] of TSceneLevels=(
-        [0,4], [4], [4], [0,1,4], [0,4], [0..4], [0,1,4]);
+        [0,4], [0,4], [4], [0,1,4], [0,4], [0..4], [0,1,4]);
 
 function ElementTitle(Element:TSceneElement):String;
 begin

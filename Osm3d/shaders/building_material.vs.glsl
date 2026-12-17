@@ -12,7 +12,10 @@ varying float vBldMatId;
 varying vec2 vBldUV;
 varying vec3 vBldNormalOS;
 varying vec2 vBldMetric;
-flat varying vec2 vBldSeed;
+varying vec2 vBldSnowXZ;
+// Height shares a flat slot with the two per-face keys. Interpolating
+// footing and eave independently used to switch trim at exact floor limits.
+flat varying vec3 vBldSeed;
 
 void PLUG_vertex_object_space(const in vec4 vertex_object,
                               const in vec3 normal_object)
@@ -20,12 +23,13 @@ void PLUG_vertex_object_space(const in vec4 vertex_object,
     vBldMatId = materialId;
     vBldUV = bldUV;
     vBldNormalOS = bldNormal;
+    vBldSnowXZ = mod(castle_ModelMatrix[3].xz,4096.0)+(mat3(castle_ModelMatrix)*vertex_object.xyz).xz;
     vBldMetric = bldInfo.xy;
-    vBldSeed = bldInfo.zw;
+    vBldSeed = vec3(bldInfo.zw, floor((bldInfo.x+bldInfo.y)*100.0+0.5)*0.01);
     // Exact RGB24 + bounded surface payload in baked architectural meshes.
     // Flat transport avoids interpolation of packed integers at long range.
     if (bldUV.y <= -1000000.0) {
-        vBldSeed = bldUV;
+        vBldSeed = vec3(bldUV,bldInfo.w);
         // Packed colour travels flat; the unused atlas UV carries the same
         // house identity and height on every authored component.
         vBldUV = bldInfo.zw;

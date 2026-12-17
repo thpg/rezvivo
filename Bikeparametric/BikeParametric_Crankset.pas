@@ -375,6 +375,43 @@ procedure TCranksetComponent.BuildGeometry(Ctx: TBikeBuildContext);
     Result.AddChildren(Shape);
   end;
 
+  { Recessed heads share one batched metal finish. The backing hub
+    or spider is visible through the hex socket. }
+  procedure SocketHead(const Hub:TVector3;Side,Radius:Single);
+  var Co:TCoordinateNode;F:TIndexedFaceSetNode;
+      I,J,K,N:Integer;A,R,Z:Single;
+  begin
+    N:=6;if Ctx.DetailLevel>=3 then N:=12;
+    Co:=TCoordinateNode.Create; F:=TIndexedFaceSetNode.Create;
+    F.Coord:=Co;F.Solid:=True;F.CreaseAngle:=0.64;
+    for K:=0 to 4 do
+      for I:=0 to N-1 do begin
+        A:=I*(2*Pi/N);
+        if K=0 then begin Z:=-0.12;R:=1 end
+        else if K=1 then begin Z:=0.12;R:=1 end
+        else if K=2 then begin Z:=0.31;R:=0.83 end
+        else begin
+          R:=0.49;
+          if (N=12)and Odd(I) then R:=R*0.8660254;
+          if K=3 then Z:=0.31 else Z:=-0.09;
+        end;
+        Co.FdPoint.Items.Add(Hub+Vector3(R*Cos(A),R*Sin(A),Side*Z)*Radius);
+      end;
+    for K:=0 to 3 do
+      for I:=0 to N-1 do begin
+        J:=(I+1) mod N;
+        if Side>0 then begin
+          F.FdCoordIndex.Items.Add(K*N+I);F.FdCoordIndex.Items.Add(K*N+J);
+          F.FdCoordIndex.Items.Add((K+1)*N+J);F.FdCoordIndex.Items.Add((K+1)*N+I);
+        end else begin
+          F.FdCoordIndex.Items.Add(K*N+J);F.FdCoordIndex.Items.Add(K*N+I);
+          F.FdCoordIndex.Items.Add((K+1)*N+I);F.FdCoordIndex.Items.Add((K+1)*N+J);
+        end;
+        F.FdCoordIndex.Items.Add(-1);
+      end;
+    Ctx.EmitBatched(F,Co,Ctx.Colors.Chrome,Ctx.Colors.ChromeSpec,0.65,0.64,TMatrix4.Identity);
+  end;
+
 var S: TBikeSkeleton; BB, RC, LC, Hub,Arm,Metal,Spec,Web: TVector3;
     QZ, CL, RingZ, A: Single; CrankGroup, RotGroup, LeftFlip: TTransformNode;
     DL,Side,K,InnerTeeth: Integer;
@@ -410,7 +447,7 @@ begin
   Metal:=Vector3(0.065,0.073,0.082);Spec:=Vector3(0.32,0.34,0.36);
   if ClassicStyle then begin
     Ctx.Finish:=bsfChrome;Metal:=Ctx.Colors.Chrome;Spec:=Ctx.Colors.ChromeSpec;
-  end;
+  end else Ctx.Finish:=bsfAnodized;
   Ctx.BeginAccum(RotGroup);
   if not ModelR and not UseTexR then begin
     RingZ:=(QFactorHalf+ChainringPlaneOffset)*S.MM;
@@ -429,6 +466,7 @@ begin
         Sin(A)*ChainringPitchRadius*S.MM*0.56,RingZ+0.002);
       BikeDetailTube(Ctx,[Vector3(0,0,QZ-0.006),Web],
         [Vector2(0.0035,0.011),Vector2(0.0025,0.006)],Vector3(0,0,1),Metal,Spec,0.6,6);
+      if DL>=3 then SocketHead(Web+Vector3(0,0,0.0022),1,0.0048);
     end;
   end;
   for Side:=0 to 1 do begin
@@ -442,8 +480,7 @@ begin
       0.018,Metal,Spec,0.6));
     Ctx.Add(Ctx.MakeCylinder(Arm-Vector3(0,0,0.006),Arm+Vector3(0,0,0.006),
       0.011,Metal,Spec,0.6));
-    if DL>=2 then Ctx.Add(Ctx.MakeCylinder(Hub+Vector3(0,0,0.007*(1-2*Side)),
-      Hub+Vector3(0,0,0.009*(1-2*Side)),0.006,Ctx.Colors.Chrome,Ctx.Colors.ChromeSpec,0.65));
+    if DL>=2 then SocketHead(Hub+Vector3(0,0,0.007*(1-2*Side)),1-2*Side,0.0074);
   end;
   Ctx.EndAccum;
 

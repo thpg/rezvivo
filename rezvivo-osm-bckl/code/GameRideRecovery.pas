@@ -5,7 +5,7 @@ uses fpjson, GamePhysicalAgent;
 function CaptureRidePosition(Agent:TPhysicalAgent):TJSONObject;
 procedure RestoreRidePosition(Agent:TPhysicalAgent;O:TJSONObject);
 implementation
-uses SysUtils,Math,CastleVectors;
+uses SysUtils,Math,CastleVectors,GamePhysicsCommon;
 function CaptureRidePosition(Agent:TPhysicalAgent):TJSONObject;
 var S:TAgentReplayState;
 begin
@@ -15,6 +15,7 @@ begin
     'x',S.Physics.WorldPosition.X,'y',S.Physics.WorldPosition.Y,'z',S.Physics.WorldPosition.Z,
     'yaw',S.Physics.CurrentYawRad,'distance',S.Physics.CumulativeDistance,
     'brake_energy_j',S.Physics.BrakeEnergy.Joules,
+    'building_pass',S.Physics.BuildingPass.Active,
     'forward_x',S.Physics.ForwardDir.X,'forward_y',S.Physics.ForwardDir.Y,'forward_z',S.Physics.ForwardDir.Z,
     'ground_y',S.Ground.SmoothedGroundY,'pitch',S.Physics.CurrentModelPitch]);
 end;
@@ -36,6 +37,12 @@ begin
   S.Physics.BrakeEnergy.Joules:=O.Get('brake_energy_j',0.0);
   if IsNan(S.Physics.BrakeEnergy.Joules) or IsInfinite(S.Physics.BrakeEnergy.Joules) or
      (S.Physics.BrakeEnergy.Joules<0) then S.Physics.BrakeEnergy.Joules:=0;
+  { An interruption halfway through a wall must not push the bicycle
+    back to its entrance. On the first move the body is probed again.
+    Never restore partial waiting time or carry over a previous rider. }
+  S.Physics.BuildingPass:=Default(TRiderBuildingPass);
+  S.Physics.BuildingPass.Active:=Agent.Path.PreparedBuildingRoute and
+    O.Get('building_pass',False);
   S.Physics.BrakeEnergy.AssistWatts:=0;
   S.Physics.BrakeEnergy.WasLimited:=False;
   S.Physics.CurrentSpeed:=0;S.Physics.MovementVelocity:=Vector3(0,0,0);S.Physics.RealVelocity:=Vector3(0,0,0);
@@ -47,5 +54,9 @@ begin
   S.ControlInput.Reset;S.Physics.AutoMove:=False;S.Translation:=P;
   S.Rotation:=Vector4(0,1,0,Yaw);S.PhysicsTranslation:=P;S.VisualExtrapolated:=False;
   Agent.RestoreReplay(S);
+  { Rigid body physics reads the transform direction on its next step.
+    Its yaw is measured in XZ, not from Castle's default forward axis. }
+  if (Agent.PhysicsMode=pmEngineRigidBody) and (S.Physics.ForwardDir.LengthSqr>0.0001) then
+    Agent.Actor.Transform.Direction:=S.Physics.ForwardDir;
 end;
 end.

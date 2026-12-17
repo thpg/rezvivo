@@ -41,8 +41,11 @@ const
   BUILDING_OBSTACLE_CELL_M = 16.0;
   { Push margin outside footprint (m) so rider/camera don't stick to wall. }
   BUILDING_OBSTACLE_MARGIN_M = 0.35;
-  { Shared by route endpoint placement and every detour graph edge. }
-  BUILDING_ROUTE_CLEARANCE_M = 0.20;
+  { A bicycle's swept half-width is up to 0.432 m. Allow for lean,
+    heading error and the contact skin on both sides of a detour.
+    Apply the same clearance when placing route endpoints. }
+  BUILDING_ROUTE_CLEARANCE_M = 0.60;
+  BUILDING_ROUTE_MAX_SPAN_M = 160.0;
   { Soft lift above MaxY when camera is deep inside building volume. }
   BUILDING_OBSTACLE_LIFT_MARGIN_M = 0.6;
 
@@ -667,7 +670,7 @@ var
 begin
   Points:=nil;
   Result:=drUnavailable;
-  if Sqr(Target.X-Start.X)+Sqr(Target.Z-Start.Z)>Sqr(160.0) then Exit;
+  if Sqr(Target.X-Start.X)+Sqr(Target.Z-Start.Z)>Sqr(BUILDING_ROUTE_MAX_SPAN_M) then Exit;
   OC:=0;
   WorldToCell(Min(Start.X,Target.X)-12,Min(Start.Z,Target.Z)-12,X0,Z0);
   WorldToCell(Max(Start.X,Target.X)+12,Max(Start.Z,Target.Z)+12,X1,Z1);
@@ -686,6 +689,9 @@ begin
     A point just outside a footprint can still be unreachable; let route
     preparation skip it, exactly like a point inside the building. }
   if not ClearLine(Target,Target) then Exit(drTargetBlocked);
+  { Only a confirmed obstruction can use the local last resort. An
+    overlong or incomplete search above remains drUnavailable. }
+  Result:=drNoPassage;
   Nodes[0]:=Start; Nodes[1]:=Target; NC:=2;
   for I:=0 to OC-1 do
   with FObs[Ids[I]] do

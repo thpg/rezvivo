@@ -10,3 +10,5 @@ Packaging: production models share byte-identical original image files via relat
 Runtime resolution optimization by REZVIVO: color/emissive max1024; normal/metallic/roughness/occlusion max512. Aspect/alpha/channels preserved; resized normals renormalized. Meshes and transforms unchanged. Original author and license above remain applicable.
 
 Rigid wheel rig by REZVIVO: body and wheel geometry reorganized into named groups for rotation, steering and suspension; neutral-pose shape, materials and texture coordinates preserved. Original author and license remain applicable.
+
+Distant parked models by REZVIVO (parked.lod.bin): reduced opaque exterior meshes, per-vertex materials derived from the supplied textures, and low-poly wheels matched to the rig. The original author, source and CC BY 4.0 attribution above apply to these derivatives as well.

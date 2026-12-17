@@ -8,19 +8,22 @@ uses FitFile;
 type
   TPreparedRideRoute = record
     FirstFix: Integer;
+    RecoverDeparture: Boolean;
     StartUTC: TDateTime;
     Route: TFitLatLonArray;
     Points: TFitGeoAltArray;
   end;
 
 function FindRideStart(const Points: TFitGeoAltArray): Integer;
+function FindRideStart(const Points: TFitGeoAltArray;
+  out RecoverDeparture: Boolean): Integer;
 function PrepareRideRoute(Fit: TFitFile): TPreparedRideRoute;
 
 implementation
 
 uses Math, Osm3dGeoMath;
 
-function FindRideStart(const Points: TFitGeoAltArray): Integer;
+function LocalDeparture(const Points: TFitGeoAltArray; First: Integer = 0): Integer;
 const
   StartAreaM = 65;
   StationaryRadiusM = 9;
@@ -31,12 +34,12 @@ var
   StillTime, StillTravel, Drift, Elapsed: Double;
   Outward, Paused, Away: Boolean;
 begin
-  Result := 0;
-  if Length(Points) < 3 then Exit;
-  Origin := TLatLon.Make(Points[0].Lat, Points[0].Lon);
+  Result := First;
+  if Length(Points)-First < 3 then Exit;
+  Origin := TLatLon.Make(Points[First].Lat, Points[First].Lon);
   Prev := Origin;
   StillAnchor := Origin;
-  StillTime := Points[0].TimeSec;
+  StillTime := Points[First].TimeSec;
   StillTravel := 0;
   Furthest := 0;
   Travel := 0;
@@ -46,11 +49,11 @@ begin
   Returns := 0;
   Away := False;
   ReturnRadius := StartAreaM;
-  SmallCut := 0;
-  ReturnCut := 0;
+  SmallCut := First;
+  ReturnCut := First;
   Outward := True;
   Paused := False;
-  for I := 1 to High(Points) do
+  for I := First+1 to High(Points) do
   begin
     Pos := TLatLon.Make(Points[I].Lat, Points[I].Lon);
     Radius := Origin.DistanceTo(Pos);
@@ -126,10 +129,72 @@ begin
   else if Furthest >= 25 then Result := SmallCut;
 end;
 
+{ One stale fix remaining after the pause filter can create a multi-km
+  chord through town. Require evidence on both sides: a stationary GPS
+  prefix, a jump unsupported by either clock or odometer, then a cluster
+  of mutually consistent fixes. Ordinary sparse tracks stay untouched. }
+function FrozenDeparture(const Points: TFitGeoAltArray; First: Integer): Boolean;
+var
+  I: Integer;
+  A,B,Prev,P: TLatLon;
+  Gap,Elapsed,Step: Double;
+
+  function Fix(Index: Integer): TLatLon;
+  begin
+    Result:=TLatLon.Make(Points[Index].Lat,Points[Index].Lon);
+  end;
+
+begin
+  Result:=False;
+  if (First<2) or (First+4>High(Points)) or
+     (Points[First].TimeSec-Points[0].TimeSec<10) then Exit;
+  A:=Fix(First);
+  B:=Fix(First+1);
+  Gap:=A.DistanceTo(B);
+  Elapsed:=Points[First+1].TimeSec-Points[First].TimeSec;
+  if (Gap<200) or (Elapsed<0) or (Gap<=25*Elapsed) or
+     (Points[First+1].DistanceM-Points[First].DistanceM>Gap*0.5) then Exit;
+  for I:=0 to First-1 do
+    if A.DistanceTo(Fix(I))>9 then Exit;
+  Prev:=B;
+  for I:=First+2 to Min(High(Points),First+12) do
+  begin
+    P:=Fix(I);
+    Step:=Prev.DistanceTo(P);
+    Elapsed:=Points[I].TimeSec-Points[I-1].TimeSec;
+    if (Step>65) or (Elapsed<0) or (Step>Max(20.0,Elapsed*25)) then Exit;
+    if (I>=First+4) and (B.DistanceTo(P)>=5) then Exit(True);
+    Prev:=P;
+  end;
+end;
+
+function FindRideStart(const Points: TFitGeoAltArray;
+  out RecoverDeparture: Boolean): Integer;
+var
+  A,Finish: TLatLon;
+begin
+  Result:=LocalDeparture(Points);
+  RecoverDeparture:=False;
+  if not FrozenDeparture(Points,Result) then Exit;
+  A:=TLatLon.Make(Points[Result].Lat,Points[Result].Lon);
+  Finish:=TLatLon.Make(Points[High(Points)].Lat,Points[High(Points)].Lon);
+  { A matching finish independently locates the start of a loop. The
+    route worker can then reconnect it over roads, keeping the lap.
+    Otherwise trust the reacquired track and trim its own lead-in. }
+  if A.DistanceTo(Finish)<=65 then RecoverDeparture:=True
+  else Result:=LocalDeparture(Points,Result+1);
+end;
+
+function FindRideStart(const Points: TFitGeoAltArray): Integer;
+var Recover: Boolean;
+begin
+  Result:=FindRideStart(Points,Recover);
+end;
+
 function PrepareRideRoute(Fit: TFitFile): TPreparedRideRoute;
 begin
   Result.Points := Fit.ToGeoAltPoints;
-  Result.FirstFix := FindRideStart(Result.Points);
+  Result.FirstFix := FindRideStart(Result.Points,Result.RecoverDeparture);
   Result.StartUTC := Fit.RouteStartUTC;
   if Result.FirstFix > 0 then
   begin

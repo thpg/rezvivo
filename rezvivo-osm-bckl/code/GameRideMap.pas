@@ -92,6 +92,10 @@ constructor TCachedRideMap.Create(AOwner:TComponent);
 begin
   inherited;Width:=250;Height:=190;Following:=True;ZoomLevel:=16;
   FMap:=TRideMapScene.Create(Self);FMap.EnableUIScaling:=False;
+  { This offscreen viewport is sized in physical pixels. Even a small phone
+    panel can exceed the full map's width threshold and cover the rider with
+    the server request list after every tile change. }
+  FMap.SuppressLoadStatus:=True;
   FMap.Width:=250;FMap.Height:=190;
 end;
 destructor TCachedRideMap.Destroy;

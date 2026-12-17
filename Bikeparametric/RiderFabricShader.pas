@@ -85,7 +85,7 @@ type
 procedure ApplyRiderFabric(Root: TX3DNode);
 
 implementation
-uses RenderComplexity, SysUtils, Math, RiderSurfaceMotion,RiderConstructionAtlas,
+uses RenderComplexity, SysUtils, Math, RiderSurfaceMotion,RiderConstructionAtlas,RiderShoeMaterial,
   CharacterTextureIdentity, CastleInternalRenderer;
 type
   TGarmentAtlas = class(TInterfacedObject,IGarmentAtlas)
@@ -246,6 +246,8 @@ const
     'uniform sampler2D rfFoldAtlas,rfConstruction;' + #10 +
     'vec3 rfTangent=vec3(0.0);float rfRoughness=0.6;' + #10 +
     'float rfDetail=0.0,rfMeso=0.0,rfBibsPattern=0.0,rfSeam=0.0,rfPanelTone=0.0;' + #10 +
+    'float rfCuff=0.0,rfGloveKnit=0.0,rfPiping=0.0;' + #10 +
+    'float rfRib=0.0,rfBand=0.0;' + #10 +
     'float rfBell(float x){return exp2(-1.442695*x*x);}' + #10 +
     'vec2 rfCrossFold(vec2 uv,float h){' + #10 +
     ' vec2 dx=dFdx(uv)*vec2(0.90,0.48),dy=dFdy(uv)*vec2(0.90,0.48);' + #10 +
@@ -343,6 +345,53 @@ const
     // those patches remain on the cloth and read as dirt. The deformed
     // surface supplies the large-scale volume; keep only weave and stitching.
     '  }' + #10 +
+    // Centers of the ankle and cuff in the 1.8 m fabric rest frame.
+    // Continuous ribbing around the shin. The derivative of the angular
+    // coordinate comes from its tangent, avoiding a seam along atan's cut.
+    '  if(rfRegion>2.5 && rfRegion<3.5){' + #10 +
+    '    float ankle=smoothstep(.100,.208,p.y);' + #10 +
+    '    vec2 w=vec2(ax-mix(.135,.133,ankle),(p.z+mix(.050,.058,ankle))*.76);' + #10 +
+    '    float r2=max(.0001,dot(w,w));' + #10 +
+    '    vec2 tangent=vec2(-w.y,w.x)/r2;' + #10 +
+    '    float spread=abs(dot(tangent,dFdx(w)))+abs(dot(tangent,dFdy(w)));' + #10 +
+    '    float a=atan(w.y,w.x+1e-8);' + #10 +
+    '    float band=smoothstep(.239,.244,p.y),edge=rfRidge(p.y-.242,.0011);' + #10 +
+    '    float crown=rfRidge(p.y-.270,.0018);' + #10 +
+    '    float zone=smoothstep(.099,.134,p.y);' + #10 +
+    '    float sag=.0022*sin(2.*a)+.0015*sin(5.*a+.9);' + #10 +
+    '    float freq=mix(1.,.52,band);' + #10 +
+    '    float ribs=sin(52.*a+.27*sin(7.*a)+sag*80.)*exp2(-.27*52.*52.*spread*spread);' + #10 +
+    '    float ribFine=sin(104.*a)*exp2(-.27*104.*104.*spread*spread);' + #10 +
+    '    float foldY=p.y-sag;' + #10 +
+    '    float bunch=rfRidge(foldY-.126,.0036)-.58*rfRidge(foldY-.132,.003);' + #10 +
+    '    bunch+=.46*rfRidge(p.y+1.24*sag-.145,.0058);' + #10 +
+    '    rfRib=zone*mix(.103*ribs+.031*ribFine,.132*ribFine,band);' + #10 +
+    '    rfBand=.095*band+.16*edge+.065*crown;' + #10 +
+    '    h+=.00010*zone*(ribs*freq+.14*ribFine)+.00044*(crown-.69*edge)+.00069*bunch;' + #10 +
+    '  }' + #10 +
+    // Back panel and wrist binding in the original forearm frame. Knit
+    // and stitching share a metric pitch and the same pixel filter as the
+    // jersey. They stay attached through finger flexion and bar changes.
+    '  if(rfRegion>3.5 && rfRegion<4.5){' + #10 +
+    '    vec3 w=vec3(ax,p.y,p.z)-vec3(.660737,1.386307,.000286);' + #10 +
+    '    float t=dot(w,vec3(.913382,0,.407104));' + #10 +
+    '    float face=1.-smoothstep(-.012,.013,dot(w,vec3(-.407104,0,.913382)));' + #10 +
+    '    float across=w.y-.125*t;' + #10 +
+    '    float aa=max(fwidth(t),.00055);' + #10 +
+    '    float bend=.0055*rfBell((across+.008)/.020);' + #10 +
+    '    float edge=t+.011-bend*face;' + #10 +
+    '    rfCuff=1.-smoothstep(-aa,aa,edge);' + #10 +
+    '    float binding=rfRidge(t+.030,.00086);' + #10 +
+    '    float stitch=rfRidge(edge-.002,.00066)*(.65+.35*rfFold(2070.*across));' + #10 +
+    '    float panel=abs(across+.003)-.027-.005*rfFold(46.*t);' + #10 +
+    '    float flap=rfRidge(panel,.0011)*smoothstep(.0,.022,t)*(1.-smoothstep(.063,.093,t))*face;' + #10 +
+    '    float braid=rfFold(1680.*(t+.27*across))*rfFold(1510.*(across-.21*t));' + #10 +
+    '    float knit=rfFold(2060.*t-1120.*across)*rfFold(2060.*t+1120.*across);' + #10 +
+    '    float mesh=face*(1.-rfCuff)*(1.-smoothstep(-.004,.003,panel));' + #10 +
+    '    rfGloveKnit=mix(braid,knit,mesh);' + #10 +
+    '    rfPiping=.32*binding+.41*stitch+.26*flap;' + #10 +
+    '    h+=.000085*rfGloveKnit+.00055*(binding+stitch)+.00085*flap-.0006*rfRidge(edge,.00155);' + #10 +
+    '  }' + #10 +
     '  h+=rfProfile.y*0.65*rfMeso;' + #10 +
     '  vec3 dpdx=dFdx(v.xyz), dpdy=dFdy(v.xyz), N=normalize(n);' + #10 +
     // The yarn direction follows the deformed UV surface, including cached
@@ -364,14 +413,10 @@ const
     '}' + #10 +
     'void PLUG_main_texture_apply(inout vec4 c,const vec3 n) {' + #10 +
     '  c.rgb*=1.0+0.032*rfDetail+0.014*rfMeso+0.027*rfBibsPattern+0.09*rfSeam-0.25*rfPanelTone;' + #10 +
+    '  if(rfRegion>2.5 && rfRegion<3.5)c.rgb*=1.+rfRib-rfBand;' + #10 +
     '  if(rfRegion>3.5 && rfRegion<4.5){' + #10 +
-    '    // The sewn wrist band follows the authored forearm, not screen/world Y.' + #10 +
-    '    vec3 wrist=vec3(abs(rfPosition.x),rfPosition.y,rfPosition.z)-vec3(.660737,1.386307,.000286);' + #10 +
-    '    float t=dot(wrist,vec3(.913382,0,.407104));' + #10 +
-    '    float aa=max(fwidth(t),.0006);' + #10 +
-    '    float band=1.-smoothstep(-.010-aa,-.010+aa,t);' + #10 +
-    '    float seam=1.-smoothstep(.0006,.0006+aa,abs(t+.029));' + #10 +
-    '    c.rgb*=mix(1.,.58,band);c.rgb=mix(c.rgb,vec3(.38),.35*seam*band);' + #10 +
+    '    c.rgb*=mix(1.,.52,rfCuff)*(1.+.21*rfGloveKnit);' + #10 +
+    '    c.rgb=mix(c.rgb,vec3(.34),min(.48,rfPiping));' + #10 +
     '  }' + #10 +
     '}' + #10 +
     'void PLUG_material_metallic_roughness(inout float m,inout float r) {' + #10 +
@@ -465,6 +510,15 @@ begin
      not(Sh.Geometry is TAbstractComposedGeometryNode)then Exit;
   App:=TAppearanceNode(Sh.Appearance);Mat:=TPhysicalMaterialNode(App.Material);
   Nm:=LowerCase(App.X3DName+' '+Mat.X3DName);
+  if ((Pos('part_boots',Nm)>0) and (Pos('microfibre',Nm)>0)) or
+     (Pos('footwear heel',Nm)>0) then begin
+    Geo:=TAbstractComposedGeometryNode(Sh.Geometry);
+    if not (Geo.Coord is TCoordinateNode) then Exit;
+    Coord:=TCoordinateNode(Geo.Coord);
+    AddRestCoordinates;
+    FinishRiderShoe(App);
+    Exit;
+  end;
   { Trim and zipper teeth must follow the same respiratory field as the fabric.
     Their material can also be used on shoes, which receive zero deltas. }
   if(Pos('kitlogo',LowerCase(Sh.X3DName))=1)or

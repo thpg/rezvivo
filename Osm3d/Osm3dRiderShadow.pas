@@ -5,7 +5,7 @@ unit Osm3dRiderShadow;
 
 interface
 
-uses Generics.Collections, X3DNodes, X3DFields, CastleVectors, CastleTransform, CastleViewport, CastleRenderOptions, CastleShapes, Osm3dShadowProbe, Osm3dRtxShadow, Osm3dShadowLayout, Osm3dForestShadowCache, Osm3dMotionPrefetch, Osm3dTemporalShadow, Osm3dGpuTimer, Osm3dShadowSchedule, fpjson;
+uses Osm3dShadowPolicy, Generics.Collections, X3DNodes, X3DFields, CastleVectors, CastleTransform, CastleViewport, CastleRenderOptions, CastleShapes, Osm3dShadowProbe, Osm3dRtxShadow, Osm3dShadowLayout, Osm3dForestShadowCache, Osm3dMotionPrefetch, Osm3dTemporalShadow, Osm3dGpuTimer, Osm3dShadowSchedule, fpjson;
 
 type
   TRiderShadowMatrices = array[0..3] of TMatrix4;
@@ -66,6 +66,9 @@ type
     FMotion:TMotionPrefetch;
     FForwardExtension:Single;
     FRtx:TRtxShadow;
+    FFrameRendered:Boolean;
+    FRasterPasses:Integer;
+    FScreenFramesAtStart:QWord;
     FForest:TForestShadowCache;
     FTemporal:TTemporalWorldShadow;
     FPartitionCasters:TCastleTransformList;
@@ -77,6 +80,9 @@ type
     FShadowMinDepth,FShadowMaxDepth:Single;
     FRtxRequested,FFrameRtx,FRtxRasterComparison,FRtxReflections,FRtxScreenShadows,FFrameScreen:Boolean;
     FRtxRevision:QWord;
+    function ScreenSubmitted:Boolean;
+    function FrameMode:TShadowMode;
+    function GetFrameBackend:TRtxShadow;
     procedure RenderSelected(const Camera: TRenderingCamera);
     procedure RenderPartition(const Camera: TRenderingCamera);
     procedure RenderStatic(const Camera: TRenderingCamera);
@@ -91,6 +97,10 @@ type
     destructor Destroy; override;
     procedure Configure(const ASize, AFilter, ADistance: Integer);
     procedure PreparePrograms;
+    { Borrowed caster lists are valid for one frame, even across suspend/resume. }
+    procedure BeginFrame(const Plan:TShadowPlan);
+    function PreparationStatus:TShadowStatus;
+    procedure Suspend;
     procedure Render(const Viewport: TCastleViewport;
       const Focus, SunDirection: TVector3; const Strength: Single);
     procedure SetGroundProbe(const Point: TVector3; const Enabled: Boolean;
@@ -102,7 +112,7 @@ type
     function TryGetScreenCasterRay(out ToSun:TVector3;
       out MaxRayDistance,ConeTangent:Single):Boolean;
     property RtxRequested:Boolean read FRtxRequested write FRtxRequested;
-    property RtxBackend:TRtxShadow read FRtx;
+    property RtxBackend:TRtxShadow read GetFrameBackend;
     property RtxRevision:QWord read FRtxRevision write FRtxRevision;
     property RtxRasterComparison:Boolean read FRtxRasterComparison write FRtxRasterComparison;
     property RtxReflections:Boolean read FRtxReflections write FRtxReflections;
@@ -251,7 +261,7 @@ const
     '#endif' + #10 +
     'vec3 gc_riderRelativePosition;' + #10 +
     'float gc_staticShadowWeight() {' + #10 +
-    '  if (gc_screen_active > 0.5) return 0.0;' + #10 +
+    '  if (gc_screen_active >= 1.0) return 0.0;' + #10 +
     '#ifdef GC_RIDER_SHADOW' + #10 +
     '  if (gc_rider_world_shadows > 0.5 && gc_rider_atlas > 0.5 && gc_rider_strength > 0.0) {' + #10 +
     '    float remaining = 1.0;' + #10 +
@@ -311,14 +321,14 @@ const
     '  gc_staticCoverage = max(gc_staticCoverage, coverage);' + #10 +
     '}' + #10 +
     'float gc_shadowCoverage() {' + #10 +
-    '  if (gc_screen_active > 0.5) return 0.0;' + #10 +
+    '  if (gc_screen_active >= 1.0) return 0.0;' + #10 +
     '  float dynamicShadow = gc_sampleRiderShadow();' + #10 +
     '  float s = max(gc_staticCoverage, dynamicShadow);' + #10 +
     '#ifdef GC_RIDER_SHADOW' + #10 +
     '  if (gc_rider_world_shadows > 0.5 && gc_rider_atlas > 0.5)' + #10 +
     '    s = gc_staticCoverage * gc_staticShadowWeight() + dynamicShadow;' + #10 +
     '#endif' + #10 +
-    '  return clamp(s, 0.0, 1.0);' + #10 +
+    '  return clamp(s, 0.0, 1.0) * (1.0-gc_screen_active);' + #10 +
     '}' + #10 +
     'void PLUG_fragment_modify(inout vec4 fragment_color) {' + #10 +
     '  float s = gc_shadowCoverage();' + #10 +
@@ -333,8 +343,8 @@ implementation
 
 uses Classes, CastleLog, CastleEffectSharing, Osm3dWind, SysUtils, Math, CastleBoxes, CastleRectangles, CastleTimeUtils, CastleApplicationProperties,
   CastleSceneCore, CastleInternalRenderer, {$ifdef OpenGLES}CastleGLES, RenderGLES{$else}CastleGL{$endif}, Osm3dRenderInstanced, Osm3dStudioSettings,
-  CastleRendererInternalShader, CastleRendererInternalTextureEnv, Osm3dProceduralVegetation, Osm3dRtxScreenState,
-  Osm3dRtxMaterials;
+  CastleRendererInternalShader, CastleRendererInternalTextureEnv, Osm3dTreeShadows, Osm3dRtxScreenState,
+  Osm3dRtxMaterials, SceneDaylight;
 
 type
   { Each ground scene owns its own X3D node. Only the GPU resource is borrowed. }
@@ -396,6 +406,14 @@ begin
     FZones[Zone] := glGetUniformLocation(ProgramHandle, PChar('gc_rider_zone'+IntToStr(Zone)));
 end;
 
+{ Both raw GL and CGE receivers must suppress the static solar fallback
+  when the sun sets, even if the dynamic atlas has already been suspended. }
+function GroundShadowSuppression:Single;
+begin
+  if RtxScreenExclusive then Exit(1);
+  Result:=1-SunShadowWeight;
+end;
+
 procedure TGroundShadowGLBinding.Bind(const TextureUnit: Cardinal);
 var Zone: Integer;
 begin
@@ -404,7 +422,7 @@ begin
     shadow active, and a missing map must not alias the grass atlas on unit 0. }
   glUniform1i(FSampler, TextureUnit);
   glUniform1f(FStrength, 0);
-  glUniform1f(FScreenActive,Ord(RtxScreenExclusive));
+  glUniform1f(FScreenActive,GroundShadowSuppression);
   if (CurrentMap = nil) or not CurrentAtlas or (CurrentStrength <= 0) then Exit;
   if not TTextureResources.Bind(CurrentMap, TextureUnit) then Exit;
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
@@ -529,7 +547,7 @@ begin
       if FMap.Value <> nil then FMap.Send(nil);
     end;
   end;
-  ScreenActive:=Ord(RtxScreenExclusive);
+  ScreenActive:=GroundShadowSuppression;
   if FScreenActive.Value<>ScreenActive then FScreenActive.Send(ScreenActive);
   if HasMap then
   begin
@@ -743,6 +761,69 @@ begin
      (Pos('WorldCaster_', Shape.X3DName) = 1));
 end;
 
+procedure TRiderShadowAtlas.BeginFrame(const Plan:TShadowPlan);
+begin
+  if Plan.Mode=shOff then begin
+    Suspend;
+    Exit;
+  end;
+  Configure(Plan.Size,Plan.Filter,Plan.Distance);
+  FCasters.Clear;
+  FWorldCasters.Clear;
+  FWorldShadows:=Plan.World;
+  FRtxRequested:=Plan.Mode in [shCachedTrees,shRayAtlas,shRayScreen];
+  FRtxRasterComparison:=Plan.Mode=shCachedTrees;
+  FRtxScreenShadows:=Plan.Mode=shRayScreen;
+  FRtxReflections:=Plan.Reflections;
+end;
+
+function TRiderShadowAtlas.FrameMode:TShadowMode;
+begin
+  { The studio can still set the individual switches. }
+  if not FFrameRendered then Exit(shOff);
+  if not FWorldShadows or not FRtxRequested then Exit(shRaster);
+  if FRtxScreenShadows then Exit(shRayScreen);
+  if FRtxRasterComparison then Exit(shCachedTrees);
+  Result:=shRayAtlas;
+end;
+
+function TRiderShadowAtlas.ScreenSubmitted:Boolean;
+begin
+  Result:=FFrameScreen and (FRtx<>nil) and (FRtx.ScreenFrames<>FScreenFramesAtStart);
+end;
+
+function TRiderShadowAtlas.PreparationStatus:TShadowStatus;
+begin
+  Result:=ShadowStatus(FrameMode,FRasterPasses=4,FForest.Ready or (FTreeCasters.Count=0),
+    (FRtx<>nil) and FRtx.Ready,(FRtx<>nil) and FRtx.Failed,ScreenSubmitted);
+end;
+
+function TRiderShadowAtlas.GetFrameBackend:TRtxShadow;
+begin
+  { A resident backend is not a request for a screen pass. In particular,
+    rider-only cascades must never trace the previous world's caster list. }
+  if FFrameRendered and FWorldShadows then Result:=FRtx else Result:=nil;
+end;
+
+procedure TRiderShadowAtlas.Suspend;
+begin
+  if not FFrameRendered then begin
+    { Keep the prepared raster sampler and effect variant on newly mounted
+      tiles even while the atlas is idle. Publishing strength zero connects
+      receivers before their first colour pass without rendering the atlas. }
+    if (CurrentMap<>nil) and (CurrentMap=FMap) then
+      SetGroundRiderShadow(CurrentMap,CurrentMatrix,0,CurrentAtlas,CurrentWorldShadows);
+    Exit;
+  end;
+  FFrameRendered:=False;
+  FRasterPasses:=0;
+  FFrameRtx:=False;FFrameScreen:=False;
+  if FRtx<>nil then FRtx.SuspendCasters;
+  FCasters.Clear;FWorldCasters.Clear;
+  HideGroundRiderShadow;
+  ClearRtxScreenShadow;
+end;
+
 procedure TRiderShadowAtlas.PreparePrograms;
 begin
   { The query may first become eligible long after the initial camera view. }
@@ -797,6 +878,7 @@ end;
 
 procedure TRiderShadowAtlas.ContextClose(Sender: TObject);
 begin
+  FFrameRendered:=False;FFrameRtx:=False;FFrameScreen:=False;FRasterPasses:=0;
   FreeAndNil(FRtx);
   FForest.ContextClose;
   FTemporal.ContextClose;
@@ -866,9 +948,9 @@ var I:Integer;
 begin
   FPartitionCasters.Clear;
   for I:=0 to FWorldCasters.Count-1 do
-    if (not (FFrameRtx or FTemporal.SeparateStatic) or (FWorldCasters[I] is TOsmProceduralVegetation)) and
+    if (not (FFrameRtx or FTemporal.SeparateStatic) or (FWorldCasters[I] is TTreeShadowSource)) and
       not ((FRenderingZone=3) and FRtxRequested and FForest.Ready and
-      (FWorldCasters[I] is TOsmProceduralVegetation)) then
+      (FWorldCasters[I] is TTreeShadowSource)) then
       FPartitionCasters.Add(FWorldCasters[I]);
   { This capture contains the entire guarded footprint. Do not reuse the
     live cascade's inner-hole culling: the camera may move before reuse. }
@@ -880,7 +962,7 @@ var I:Integer;
 begin
   FPartitionCasters.Clear;
   for I:=0 to FWorldCasters.Count-1 do
-    if not (FWorldCasters[I] is TOsmProceduralVegetation) then FPartitionCasters.Add(FWorldCasters[I]);
+    if not (FWorldCasters[I] is TTreeShadowSource) then FPartitionCasters.Add(FWorldCasters[I]);
   FViewport.InternalRenderShadowCasters(Camera,FPartitionCasters,@AcceptShadowShape);
 end;
 
@@ -888,11 +970,11 @@ procedure TRiderShadowAtlas.RenderSelected(const Camera: TRenderingCamera);
 var I:Integer;Caster:TCastleTransform;UseForest:Boolean;Started:TTimerResult;
 begin
   FWorldSelected.Clear;FRidersSelected.Clear;FTreesSelected.Clear;
-  UseForest:=FRtxRequested and FForest.Ready and (FRenderingZone=3);
+  UseForest:=FWorldShadows and FRtxRequested and FForest.Ready and (FRenderingZone=3);
   for I:=0 to FSelected.Count-1 do begin
     Caster:=FSelected[I];
     if not FWorldSet.ContainsKey(Caster) then FRidersSelected.Add(Caster)
-    else if Caster is TOsmProceduralVegetation then FTreesSelected.Add(Caster)
+    else if Caster is TTreeShadowSource then FTreesSelected.Add(Caster)
     else FWorldSelected.Add(Caster);
   end;
   { RTX supplies static buildings only. Vegetation stays on the same path
@@ -953,6 +1035,11 @@ var
 begin
   FillChar(FStageCpuMS,SizeOf(FStageCpuMS),0);
   FWorldShapeCount := 0;
+  FFrameRendered:=True;
+  FFrameRtx:=False;
+  FRasterPasses:=0;
+  if FRtx<>nil then FScreenFramesAtStart:=FRtx.ScreenFrames else FScreenFramesAtStart:=0;
+  if not FWorldShadows and (FRtx<>nil) then FRtx.SuspendCasters;
   ClearRtxScreenShadow;FFrameScreen:=False;
   { Callers refill the list every frame, but the resident world usually
     stays the same. Compare borrowed pointers without dereferencing them;
@@ -982,9 +1069,12 @@ begin
     FFrameRtx:=False;FFrameScreen:=True;
     FillChar(FZoneCasterCount,SizeOf(FZoneCasterCount),0);
     FVisibleCasterCount:=0;FSubmitMilliseconds:=0;FShadowGpuMS:=0;
-    if (Viewport=nil) or (Viewport.Camera=nil) or (SunDirection.Length<1e-6) then Exit;
+    if (Viewport=nil) or (Viewport.Camera=nil) or (SunDirection.Length<1e-6) then begin
+      Suspend;
+      Exit;
+    end;
     if FRtx=nil then FRtx:=TRtxShadow.Create;
-    FRtx.ScreenShadows:=True;FRtx.Reflections:=FRtxReflections;FRtx.ScreenStrength:=1;
+    FRtx.ScreenShadows:=True;FRtx.Reflections:=FRtxReflections;FRtx.ScreenStrength:=SunShadowWeight;
     FRtx.ScreenFilter:=FFilter;
     FRtx.SetDynamicCasters(FCasters);
     Viewport.Camera.GetWorldView(CameraPosition,CameraDirection,CameraUp);
@@ -999,7 +1089,7 @@ begin
   FillChar(FZoneCasterCount, SizeOf(FZoneCasterCount), 0);
   if (Viewport = nil) or (Viewport.Camera = nil) or (SunDirection.Length < 1e-6) or (Strength <= 0) then
   begin
-    HideGroundRiderShadow;
+    Suspend;
     Exit;
   end;
   StartTime := Timer;
@@ -1102,7 +1192,9 @@ begin
   PreviousX := 0; PreviousY := 0;
   Viewport.Camera.GetWorldView(CameraPosition,CameraDirection,CameraUp);
   FFrameRtx:=False;
-  if not FRtxRequested or FRtxRasterComparison then FreeAndNil(FRtx)
+  { Rider-only raster is a temporary world mask. SuspendCasters already
+    released the CPU pose request. Keep static GPU data for reactivation. }
+  if FWorldShadows and (not FRtxRequested or FRtxRasterComparison) then FreeAndNil(FRtx)
   else if FWorldShadows then begin
     { The static world uses the cache/BVH. Probe it before appending dynamic
       riders to the same depth map, exactly like the ordinary raster path. }
@@ -1151,8 +1243,8 @@ begin
   if not FWorldShadows or FFrameScreen then Partitions:=0;
   ForestRevision:=FRtxRevision;
   for I:=0 to FWorldCasters.Count-1 do
-    if FWorldCasters[I] is TOsmProceduralVegetation then
-      ForestRevision:=ForestRevision xor TOsmProceduralVegetation(FWorldCasters[I]).ShadowCacheRevision;
+    if FWorldCasters[I] is TTreeShadowSource then
+      ForestRevision:=ForestRevision xor TTreeShadowSource(FWorldCasters[I]).ShadowCacheRevision;
   FTemporal.BeginFrame(Partitions,FTileSize,TemporalShadowLiveNear,
     TemporalShadowStatic and not (FFrameRtx or FFrameScreen),
     (FMembershipRevision shl 32) xor FRtxRevision xor
@@ -1163,10 +1255,10 @@ begin
     if FRtxRequested and FWorldShadows and not FFrameScreen then begin
       FTreeCasters.Clear;ForestRevision:=FRtxRevision;
       for I:=0 to FWorldCasters.Count-1 do
-        if FWorldCasters[I] is TOsmProceduralVegetation then begin
+        if FWorldCasters[I] is TTreeShadowSource then begin
           FTreeCasters.Add(FWorldCasters[I]);
           ForestRevision:=(ForestRevision xor QWord(PtrUInt(FWorldCasters[I])))*16777619;
-          ForestRevision:=ForestRevision xor TOsmProceduralVegetation(FWorldCasters[I]).ShadowCacheRevision;
+          ForestRevision:=ForestRevision xor TTreeShadowSource(FWorldCasters[I]).ShadowCacheRevision;
         end;
       FForest.PrefetchOffset:=ShadowAhead;
       FForest.Prepare(Viewport,FTreeCasters,ForestRevision,D,Side,Up,
@@ -1228,6 +1320,7 @@ begin
       { Clear even an empty tile, otherwise old silhouettes survive motion. }
       Resource.UpdateRegion(@RenderSelected, FLight,
         (Zone and 1) * RenderTileSize, (Zone shr 1) * RenderTileSize, RenderTileSize, RenderTileSize);
+      Inc(FRasterPasses);
       PreviousX := CenterX; PreviousY := CenterY;
     end;
   finally
@@ -1276,11 +1369,13 @@ var Zones:TJSONArray; Row,Temporal,Stages:TJSONObject; I:Integer;
 begin
   J.Add('enabled',FRtxRequested);
   J.Add('screen_world_pass',FFrameScreen);
-  if FFrameScreen then J.Add('raster_depth_bytes',0)
+  if not FFrameRendered or FFrameScreen then J.Add('raster_depth_bytes',0)
   else J.Add('raster_depth_bytes',Int64(FMap.Size)*FMap.Size*4);
-  J.Add('raster_passes',Ord(not FFrameScreen)*4);
-  J.Add('used_this_frame',FWorldShadows and (FFrameRtx or FFrameScreen or
-    (FRtxRequested and FRtxRasterComparison and FForest.Ready)));
+  J.Add('raster_passes',FRasterPasses);
+  J.Add('preparation_status',ShadowStatusNames[PreparationStatus]);
+  J.Add('screen_submitted',ScreenSubmitted);
+  J.Add('used_this_frame',FFrameRendered and FWorldShadows and (FFrameRtx or ScreenSubmitted or
+    ((FRasterPasses=4) and FRtxRequested and FRtxRasterComparison and FForest.Ready)));
   if FRtx<>nil then FRtx.Snapshot(J) else begin
     J.Add('active',FRtxRequested and FRtxRasterComparison and FForest.Ready);
     J.Add('failed',False);J.Add('trace_fallbacks',0);

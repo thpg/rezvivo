@@ -23,6 +23,9 @@ type
   THairMesh = record
     Vertices: array of THairVertex;
     Indices: array of LongWord;
+    { The opaque triangles are a prefix of the visual mesh. A ray query
+      without the groom opacity shader must not use whole transparent cards. }
+    OpaqueTriangles: Integer;
   end;
   THairStyleData = record
     Id: String;
@@ -47,6 +50,46 @@ function LoadRiderHairData(const Path: String): TRiderHairData;
 implementation
 uses Math;
 var Cache: TStringList;
+
+procedure GroupOpaqueHair(var Mesh:THairMesh;const Style:string);
+var
+  I,J,Front:Integer;
+  Indices:array of LongWord;
+  Kept:array of Boolean;
+  Tail,LongHair:Boolean;
+  function Dense(const V:THairVertex):Boolean;inline;
+  begin
+    Result:=(V.Bind.Z<0.5) or
+      (Tail and (V.Bind.X>=12*HairGuidePoints)) or
+      (LongHair and (V.Position.Z< -0.035) and (V.Position.Y<0.060)) or
+      ((V.Position.Y>0.145) and (V.Position.Z<0.055));
+  end;
+begin
+  { Short wisps lie against the scalp and share the head silhouette.
+    Keep the projecting mass, including solid braid cores and the moving
+    tail, in the same index and skin buffers. The ordinary colour and
+    masked shadow passes still see every triangle and every strand. }
+  Tail:=Style='ponytail';LongHair:=Style='medium';
+  SetLength(Kept,Length(Mesh.Indices) div 3);
+  Mesh.OpaqueTriangles:=0;
+  for I:=0 to High(Kept) do begin
+    Kept[I]:=Dense(Mesh.Vertices[Mesh.Indices[3*I]]) and
+             Dense(Mesh.Vertices[Mesh.Indices[3*I+1]]) and
+             Dense(Mesh.Vertices[Mesh.Indices[3*I+2]]);
+    if Kept[I] then Inc(Mesh.OpaqueTriangles);
+  end;
+  if (Mesh.OpaqueTriangles=0) or (Mesh.OpaqueTriangles=Length(Kept)) then Exit;
+  { A stable partition keeps the original winding and vertex references. }
+  SetLength(Indices,Length(Mesh.Indices));
+  Front:=0;
+  for J:=1 downto 0 do
+    for I:=0 to High(Kept) do
+      if Ord(Kept[I])=J then begin
+        Move(Mesh.Indices[3*I],Indices[Front],3*SizeOf(LongWord));
+        Inc(Front,3);
+      end;
+  Mesh.Indices:=Indices;
+end;
 
 constructor TRiderHairData.Create(const APath: String);
 var S:TFileStream; Magic:array[0..3]of Char; V,N,G,P,LC:LongWord;
@@ -109,7 +152,10 @@ begin
           Finite(Styles[I].Guides[J].Helmet[K].Data[L]);
         end;
       end;
-      for J:=0 to Integer(LC)-1 do ReadMesh(Styles[I].Mesh[J],False);
+      for J:=0 to Integer(LC)-1 do begin
+        ReadMesh(Styles[I].Mesh[J],False);
+        GroupOpaqueHair(Styles[I].Mesh[J],Styles[I].Id);
+      end;
       if V=1 then Styles[I].Mesh[3]:=Styles[I].Mesh[2];
     end;
     if S.Position<>S.Size then raise Exception.Create('Trailing rider groom data');
@@ -123,7 +169,7 @@ begin
   Result:=-1;
 end;
 
-function MeshGeometry(const Mesh:THairMesh):TIndexedTriangleSetNode;
+function MeshGeometry(const Mesh:THairMesh;ScalpEase:Single=0):TIndexedTriangleSetNode;
 var Co:TCoordinateNode;No:TNormalNode;UV:TTextureCoordinateNode;
   B,R,G,T,H,U:TFloatVertexAttributeNode;I:Integer;V:THairVertex;
   function Attr(const Name:String;Size:Integer):TFloatVertexAttributeNode;
@@ -145,6 +191,7 @@ begin
   Result.FdAttrib.Add(U);
   for I:=0 to High(Mesh.Vertices)do begin
     V:=Mesh.Vertices[I];
+    if ScalpEase>0 then V.Position:=V.Position+V.Normal*ScalpEase;
     Co.FdPoint.Items.Add(V.Position);No.FdVector.Items.Add(V.Normal);UV.FdPoint.Items.Add(V.UV);
     B.FdValue.Items.Add(V.Bind.X);B.FdValue.Items.Add(V.Bind.Y);
     B.FdValue.Items.Add(V.Bind.Z);B.FdValue.Items.Add(V.Bind.W);
@@ -159,7 +206,10 @@ function TRiderHairData.Geometry(Style,Lod:Integer):TIndexedTriangleSetNode;
 begin Result:=MeshGeometry(Styles[Style].Mesh[Lod]) end;
 
 function TRiderHairData.ScalpGeometry(Lod:Integer):TIndexedTriangleSetNode;
-begin Result:=MeshGeometry(Scalp[Lod]) end;
+{ Low detail triangles chord across the curved skull. Lift only those
+  meshes along the original normals, once, before sharing them. }
+const Ease:array[0..HairLodCount-1] of Single=(0,0.0025,0.0040,0.0055);
+begin Result:=MeshGeometry(Scalp[Lod],Ease[Lod]) end;
 
 function LoadRiderHairData(const Path:String):TRiderHairData;
 var I:Integer;

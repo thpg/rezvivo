@@ -37,6 +37,8 @@ type
     procedure IncludeAppended;
     function Sample(X,Z:Single; out Hit:TSurfaceHit;
       Tangent:Boolean=False; ReferenceY:Single=1e30):Boolean;
+    { XZ disk against the actual, possibly clipped, triangles on one level. }
+    function NearMaterial(const Point:TVector3; Radius:Single; MaterialId:Integer):Boolean;
     function IndexBytes:Int64;
   end;
 implementation
@@ -189,6 +191,56 @@ begin
   end;
   BestTriangle:=T;
 end;
+function TGroundSurfaceQuery.NearMaterial(const Point:TVector3; Radius:Single;
+  MaterialId:Integer):Boolean;
+var X,Z,X0,X1,Z0,Z1,CellIndex,B,L,I:Integer; R2:Double;
+
+  function Edge(const A,B:TVector3):Boolean;inline;
+  var DX,DZ,PX,PZ,T:Double;
+  begin
+    DX:=B.X-A.X;DZ:=B.Z-A.Z;
+    PX:=Point.X-A.X;PZ:=Point.Z-A.Z;
+    T:=EnsureRange((PX*DX+PZ*DZ)/Max(1.e-14,DX*DX+DZ*DZ),0.0,1.0);
+    Result:=(Sqr(DX*T-PX)+Sqr(DZ*T-PZ)<=R2) and
+      (Abs(A.Y+T*(B.Y-A.Y)-Point.Y)<=0.75);
+  end;
+
+  function Touches(T:Integer):Boolean;
+  var K:Integer; A,B,C:TVector3; D,U,V:Double;
+  begin
+    Result:=False;
+    K:=FGround.Indices[T*3];
+    if FGround.MatIdOf(K)<>MaterialId then Exit;
+    A:=FGround.PositionOf(K);
+    B:=FGround.PositionOf(FGround.Indices[T*3+1]);
+    C:=FGround.PositionOf(FGround.Indices[T*3+2]);
+    if (Point.X+Radius<Min(A.X,Min(B.X,C.X)))or(Point.X-Radius>Max(A.X,Max(B.X,C.X)))or
+       (Point.Z+Radius<Min(A.Z,Min(B.Z,C.Z)))or(Point.Z-Radius>Max(A.Z,Max(B.Z,C.Z)))then Exit;
+    D:=(B.Z-C.Z)*(A.X-C.X)+(C.X-B.X)*(A.Z-C.Z);
+    if Abs(D)<1.e-8 then Exit;
+    U:=((B.Z-C.Z)*(Point.X-C.X)+(C.X-B.X)*(Point.Z-C.Z))/D;
+    V:=((C.Z-A.Z)*(Point.X-C.X)+(A.X-C.X)*(Point.Z-C.Z))/D;
+    Result:=((U>=0)and(V>=0)and(U+V<=1)and
+      (Abs(A.Y*U+B.Y*V+C.Y*(1-U-V)-Point.Y)<=0.75))or
+      Edge(A,B)or Edge(B,C)or Edge(C,A);
+  end;
+
+begin
+  Result:=False;
+  if Radius<0 then Exit;
+  R2:=Sqr(Double(Radius));
+  for B:=0 to High(FBatches)do for L:=0 to High(FBatches[B])do
+    with FBatches[B][L]do begin
+      if Length(Triangles)=0 then Continue;
+      X0:=Floor((Point.X-Radius)/Cell);X1:=Floor((Point.X+Radius)/Cell);
+      Z0:=Floor((Point.Z-Radius)/Cell);Z1:=Floor((Point.Z+Radius)/Cell);
+      for Z:=Z0 to Z1 do for X:=X0 to X1 do
+        if Cells.TryGetValue(CellKey(X,Z),CellIndex)then
+          for I:=Offsets[CellIndex]to Offsets[CellIndex+1]-1 do
+            if Touches(Triangles[I])then Exit(True);
+    end;
+end;
+
 function TGroundSurfaceQuery.Sample(X,Z:Single;out Hit:TSurfaceHit;Tangent:Boolean;ReferenceY:Single):Boolean;
 var CX,CZ,C,I,B,L,BestTriangle:Integer;
 begin

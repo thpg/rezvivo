@@ -33,6 +33,7 @@ type
     function ModelPath(Index:Integer):string;
     function EnvironmentKey(ShadowMode:TBikeShadowMode):string;
     function FamilyKey(Index:Integer):string;
+    function CurrentSample(Index:Integer;out Path:string):Boolean;
     procedure SetCalibration(Keys:TStringList);
     procedure LoadReceipts;
     procedure RefreshResident;
@@ -179,6 +180,35 @@ begin
     Assets(Dir);
     Result:=MD5Print(MD5String(Entries.Text));
   finally Entries.Free end;
+end;
+
+function TCharacterShaderCatalog.CurrentSample(Index:Integer;out Path:string):Boolean;
+var Dir,Full,Key,Hashes:string; Manifest:TJSONObject;
+begin
+  { A receipt proves which layouts are needed. Check the sample itself
+    before preparing GL programs: an outdated wardrobe can otherwise link a
+    second, obsolete set before the coverage check falls back to the full one. }
+  Result:=False;
+  Key:=IntToStr(Index);
+  Dir:=ExtractFileDir(ExtractFileDir(ResolveRiderGlbPath('castle-data:/avatars/RIDER.glb')))+
+    PathDelim+'character-samples'+PathDelim;
+  Path:=Dir+Key+'.glb';
+  if not FileExists(Path) then Exit;
+  try
+    Manifest:=ReadAccountJSON(Dir+'checksums.json');
+    if Manifest=nil then Exit;
+    try Hashes:=Manifest.Get(Key,'') finally Manifest.Free end;
+    if Length(Hashes)<>65 then Exit;
+    Full:=ChangeFileExt(ModelPath(Index),'.glb');
+    if not FileExists(Full) then Exit;
+    { The companion marker selects the garment material addon. }
+    if FileExists(ChangeFileExt(Path,'.wardrobe'))<>
+       FileExists(ChangeFileExt(Full,'.wardrobe')) then Exit;
+    Result:=Hashes=MD5Print(MD5File(UTF8Decode(Full),128*1024))+'|'+
+      MD5Print(MD5File(UTF8Decode(Path),128*1024));
+  except
+    on E:Exception do Result:=False;
+  end;
 end;
 
 function TCharacterShaderCatalog.FamilyKey(Index:Integer):string;
@@ -452,9 +482,8 @@ begin
       { A receipt is produced exclusively by a full model. The miniature is
         allowed to satisfy it only through actual draws in this context. }
       if FRequired[Family].Count>0 then begin
-        Path:=ExtractFileDir(ExtractFileDir(ResolveRiderGlbPath('castle-data:/avatars/RIDER.glb')))+
-          PathDelim+'character-samples'+PathDelim+IntToStr(Family)+'.glb';
-        FSampleActive:=FileExists(Path);
+        FSampleActive:=CurrentSample(Family,Path);
+        if not FSampleActive then FCounts[Family].Add('sample_unavailable',True);
       end;
     end;
     FObserved.Clear;

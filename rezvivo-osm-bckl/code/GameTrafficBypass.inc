@@ -63,10 +63,11 @@ begin
 end;
 
 function TLaneManager.BypassProbe(AHandle:Integer;Dt:Single;out Horizon:Single;
-  Replan:Boolean):Boolean;
-var J,L,Blocker:Integer;D,Right:TVector3;Gap,Across,Best,LongGap:Single;HaveLane:Boolean;
+  out KeepRight:Boolean;Replan:Boolean):Boolean;
+var J,L,Blocker:Integer;D,Right:TVector3;Gap,Across,Best,LongGap,Alignment,HalfRoad:Single;
+  HaveLane:Boolean;
 begin
-  Result:=False;Horizon:=0;if(AHandle<0)or(AHandle>=FCount)then Exit;
+  Result:=False;KeepRight:=False;Horizon:=0;if(AHandle<0)or(AHandle>=FCount)then Exit;
   if not FRiders[AHandle].PoseValid or FRiders[AHandle].ExternalLine or
     FRiders[AHandle].Pedestrian or FRiders[AHandle].ManualSteering or
     (FRiders[AHandle].RoadWidth<=0)then begin SetBypassOffset(AHandle,False,0);Exit end;
@@ -110,5 +111,27 @@ begin
   end;
   FRiders[AHandle].BypassBlocker:=Blocker;
   Horizon:=Min(70,Max(18,Best+PairLongClearance(AHandle,Blocker)+12));
+  { An empty opposing lane now is no reservation for the whole pass.
+    When filtering past a queue, retain the directed side of the road.
+    Narrow paths and transverse blockages keep both escape directions. }
+  HalfRoad:=FRiders[AHandle].RoadWidth*0.5;
+  if HalfRoad>=2.25 then
+    for J:=0 to FCount-1 do begin
+      if (J=AHandle) or not FRiders[J].Active or not FRiders[J].PoseValid or
+        not (FRiders[J].Kind in [tpkVehicle,tpkParkedVehicle]) then Continue;
+      D:=FRiders[J].WorldPosition-FRiders[AHandle].WorldPosition;
+      if HeightSeparated(AHandle,J,D.Y) then Continue;
+      Gap:=TVector3.DotProduct(D,FRiders[AHandle].ForwardDir);
+      if (Gap< -2) or (Gap>Horizon+6*FRiders[J].Speed) then Continue;
+      Across:=FRiders[AHandle].ActualOffset+TVector3.DotProduct(D,Right);
+      if Abs(Across)>HalfRoad+FRiders[J].HalfWidth then Continue;
+      Alignment:=TVector3.DotProduct(FRiders[AHandle].ForwardDir,FRiders[J].ForwardDir);
+      if (Alignment< -0.75) and (FRiders[J].Kind=tpkVehicle) then KeepRight:=True;
+      if (Alignment<0.75) or (Across<0) or (FRiders[J].Speed>=0.5) or
+        (Gap>Best+16) then Continue;
+      KeepRight:=True;
+      { Aim to rejoin beyond the queue, not between its bumpers. }
+      Horizon:=Min(70,Max(Horizon,Gap+PairLongClearance(AHandle,J)+12));
+    end;
   Result:=True;
 end;

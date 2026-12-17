@@ -521,7 +521,8 @@ var
   DtGround: Single;
   Pos: TVector3;
 begin
-  if Assigned(FState.PositionConstraint) and Assigned(FActor.Transform) and
+  if Assigned(FState.PositionConstraint) and not FState.BuildingPass.Active and
+     Assigned(FActor.Transform) and
      (FVisualExtrapolated or not FState.AutoMove) then
   begin
     Pos := FActor.Transform.Translation;
@@ -937,8 +938,11 @@ end;
 
 procedure TPhysicalAgent.SetPhysicsLOD(ALOD: TPhysicsLOD);
 begin
-  if Assigned(FState) then
-    FState.PhysicsLOD := ALOD;
+  if not Assigned(FState) or (FState.PhysicsLOD=ALOD) then Exit;
+  { Offscreen bots may stay alive for an entire ride. At minimal LOD
+    they no longer sample the road, so release their cached strips now. }
+  if (ALOD=plMinimal) and Assigned(FPhysics) then FPhysics.ClearWheelTracks;
+  FState.PhysicsLOD := ALOD;
 end;
 
 function TPhysicalAgent.GetPhysicsLOD: TPhysicsLOD;

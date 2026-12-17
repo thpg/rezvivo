@@ -18,11 +18,29 @@ procedure AcquireCharacterModel(const Path: string; out Root: TX3DRootNode;
 procedure AcquireCharacterRoot(const Path: string; out Root: TX3DRootNode);
 procedure AcquireCharacterRig(const Path: string; out Rig: TTripoRig);
 function CharacterModelStatistics: TCharacterModelStats;
+{ Main-thread only. Share identical embedded textures during ride loading.
+  Every independently editable character still owns its own pixels. }
+procedure BeginCharacterImageCache;
+procedure EndCharacterImageCache;
 procedure ClearCharacterModelLibrary;
 
 implementation
-uses Math, X3DLoad, CastleURIUtils, CharacterResourceIdentity;
+uses Math, X3DLoad, CastleURIUtils, CharacterResourceIdentity, CastleImages;
 type
+  TCharacterLoadOptions = class(TCastleSceneLoadOptions)
+  private
+    type TTexture = record
+      Mime: string;
+      Encoded: TBytes;
+      Image: TCastleImage;
+    end;
+    var
+    FTextures: array of TTexture;
+    FBytes: QWord;
+    function Decode(const Stream: TMemoryStream; const MimeType: string): TCastleImage;
+  public
+    destructor Destroy; override;
+  end;
   TTemplate = class
     Key: string;
     Root: TX3DRootNode;
@@ -40,6 +58,7 @@ type
   end;
 var
   Guard: TRTLCriticalSection;
+  ImageCache: TCharacterLoadOptions;
   Templates: array of TTemplate;
   RigTemplates: array of TRigTemplate;
   RigRetainedBytes: QWord;
@@ -70,6 +89,65 @@ begin
     raise EInvalidOperation.Create('Character X3D resources require the main thread');
 end;
 
+function TCharacterLoadOptions.Decode(const Stream: TMemoryStream; const MimeType: string): TCastleImage;
+const MaxTextures = 64;
+  MaxBytes = 64*1024*1024;
+var I: Integer;
+  Needed: QWord;
+begin
+  { Different outfits share identical PNG and JPEG chunks. Names and file
+    offsets are not reliable identifiers. Compare the entire encoded image,
+    then return a private copy before glTF applies its vertical flip. }
+  for I:=0 to High(FTextures) do
+    with FTextures[I] do
+      if (Length(Encoded)=Stream.Size) and (MimeType=Mime) and
+         CompareMem(@Encoded[0],Stream.Memory,Length(Encoded)) then
+        Exit(Image.MakeCopy);
+  Result:=LoadImage(Stream,MimeType,[]);
+  if (Length(FTextures)>=MaxTextures) or (Stream.Size<=0) or (Result=nil) then Exit;
+  Needed:=QWord(Result.Size)+QWord(Stream.Size);
+  if (Needed<64*1024) or (FBytes+Needed>MaxBytes) then Exit;
+  I:=Length(FTextures);
+  try
+    SetLength(FTextures,I+1);
+    FTextures[I].Mime:=MimeType;
+    SetLength(FTextures[I].Encoded,Stream.Size);
+    Move(Stream.Memory^,FTextures[I].Encoded[0],Stream.Size);
+    FTextures[I].Image:=Result.MakeCopy;
+    Inc(FBytes,Needed);
+  except
+    on E:EOutOfMemory do SetLength(FTextures,I);
+    else begin
+      SetLength(FTextures,I);
+      FreeAndNil(Result);
+      raise;
+    end;
+  end;
+end;
+
+destructor TCharacterLoadOptions.Destroy;
+var I:Integer;
+begin
+  for I:=0 to High(FTextures) do FTextures[I].Image.Free;
+  inherited;
+end;
+
+procedure BeginCharacterImageCache;
+begin
+  RequireCharacterGraphMainThread;
+  FreeAndNil(ImageCache);
+  {$ifdef MSWINDOWS}
+  ImageCache:=TCharacterLoadOptions.Create(nil);
+  ImageCache.GltfDecodeImage:=@ImageCache.Decode;
+  {$endif}
+end;
+
+procedure EndCharacterImageCache;
+begin
+  RequireCharacterGraphMainThread;
+  FreeAndNil(ImageCache);
+end;
+
 procedure AcquireCharacterRoot(const Path: string; out Root: TX3DRootNode);
 var Key, Url: string; I, Index, Oldest: Integer; T: TTemplate; Started: QWord;
   FileInfo:TSearchRec;
@@ -88,7 +166,7 @@ begin
       try
         Url := Path;
         if Pos('://', Url) = 0 then Url := FilenameToURISafe(Url);
-        T.Root := LoadNode(Url);
+        T.Root := LoadNode(Url,ImageCache);
         if T.Root = nil then raise EReadError.Create('Empty character model: ' + Path);
         T.Key := Key;
         { A conservative retention estimate, not a resident-memory metric.
@@ -203,6 +281,7 @@ begin
   RequireCharacterGraphMainThread;
   EnterCriticalSection(Guard);
   try
+    EndCharacterImageCache;
     for I := 0 to High(Templates) do Templates[I].Free;
     SetLength(Templates, 0);
     for I:=0 to High(RigTemplates)do RigTemplates[I].Free;

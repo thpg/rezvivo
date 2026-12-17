@@ -33,22 +33,118 @@
   '    return vec3(n.x,(n.y-.5*n.z)/32.0,(.5*n.y+n.z)/32.0);' + #10 +
   '}' + #10 +
   '' + #10 +
+  '// Uneven ground and compacted drifts remain visible after wind texture has' + #10 +
+  '// faded out. The two axes span a 4096 m period, even at rotated tile edges.' + #10 +
+  'vec3 snowGroundRolling(vec2 p, vec3 drift, float pixel) {' + #10 +
+  '    p=mod(p,4096.);' + #10 +
+  '    vec2 a=vec2(4.,-3.)/32.,b=vec2(2.,5.)/32.;' + #10 +
+  '    vec2 q=vec2(dot(p,a)+1.62*drift.x,dot(p,b)-.94*drift.x);' + #10 +
+  '    vec3 n=snowNoise(q+vec2(9.,51.),127u);' + #10 +
+  '    vec2 g=n.y*(a+1.62*drift.yz)+n.z*(b-.94*drift.yz);' + #10 +
+  '    float fade=1.-smoothstep(.72,2.50,pixel);' + #10 +
+  '    float thick=.115+.072*drift.x;' + #10 +
+  '    return vec3(.22*drift.yz+fade*(thick*g+.072*n.x*drift.yz),fade*n.x);' + #10 +
+  '}' + #10 +
+  '' + #10 +
   'vec2 snowWindSlope(vec2 p, vec3 drift, float pixel) {' + #10 +
-  '    p=mod(p,4096.0);' + #10 +
-  '    vec3 bend=snowNoise(p/8.0+vec2(31,17),511u);' + #10 +
-  '    vec2 bendSlope=bend.yz/8.0;' + #10 +
-  '    vec2 u=vec2(.75,.25), v=vec2(-.125,.25);' + #10 +
-  '    vec2 q=vec2(dot(p,u)+2.8*bend.x+5.2*drift.x,dot(p,v)+1.4*drift.x);' + #10 +
-  '    vec3 ridge=snowNoise(q,511u);' + #10 +
-  '    vec2 slope=ridge.y*(u+2.8*bendSlope+5.2*drift.yz)+ridge.z*(v+1.4*drift.yz);' + #10 +
-  '    slope=(.093+.044*drift.x)*slope+.044*ridge.x*drift.yz;' + #10 +
-  '    float fine=1.0-smoothstep(.055,.20,pixel);' + #10 +
-  '    if (fine>0.0) {' + #10 +
-  '        vec2 a=vec2(-.5,1.75), b=vec2(.5,.25);' + #10 +
-  '        vec3 grain=snowNoise(vec2(dot(p,a)+1.7*bend.x,dot(p,b)+drift.x)+vec2(9,47),1023u);' + #10 +
-  '        slope+=.040*fine*(grain.y*(a+1.7*bendSlope)+grain.z*(b+drift.yz));' + #10 +
+  '    p=mod(p,4096.);' + #10 +
+  '    // Let roughness change over several metres. The two sets of small' + #10 +
+  '    // features have different orientations and independent distortions.' + #10 +
+  '    vec2 a=vec2(3.,1.)/32., b=vec2(-2.,4.)/32.;' + #10 +
+  '    vec3 bend=snowNoise(vec2(dot(p,a),dot(p,b))+vec2(31,17),127u);' + #10 +
+  '    vec2 shape=bend.y*a+bend.z*b;' + #10 +
+  '    float rough=.5+.5*bend.x;' + #10 +
+  '    vec2 u=vec2(.375,.125),v=vec2(-.125,.5);' + #10 +
+  '    vec3 ridge=snowNoise(vec2(dot(p,u)+1.15*bend.x+.75*drift.x,' + #10 +
+  '                              dot(p,v)-.56*bend.x+1.35*drift.x),511u);' + #10 +
+  '    vec2 slope=ridge.y*(u+1.15*shape+.75*drift.yz)+ridge.z*(v-.56*shape+1.35*drift.yz);' + #10 +
+  '    slope=(.030+.046*rough)*slope+.023*ridge.x*shape;' + #10 +
+  '    float fine=1.-smoothstep(.065,.25,pixel);' + #10 +
+  '    if(fine>0.){' + #10 +
+  '        a=vec2(-1.,1.25); b=vec2(1.25,.75);' + #10 +
+  '        vec3 grain=snowNoise(vec2(dot(p,a)-1.9*bend.x,dot(p,b)+1.2*drift.x)+vec2(9,47),1023u);' + #10 +
+  '        slope+=fine*(.009+.011*(1.-rough))*(grain.y*(a-1.9*shape)+grain.z*(b+1.2*drift.yz));' + #10 +
+  '    }' + #10 +
+  '    float detail=1.-smoothstep(.018,.075,pixel);' + #10 +
+  '    if(detail>0.){' + #10 +
+  '        a=vec2(3.,-2.); b=vec2(1.5,3.);' + #10 +
+  '        vec3 crust=snowNoise(vec2(dot(p,a)+ridge.x,dot(p,b)+bend.x),2047u);' + #10 +
+  '        slope+=detail*(.0028+.0035*rough)*(crust.y*a+crust.z*b);' + #10 +
   '    }' + #10 +
   '    return slope;' + #10 +
+  '}' + #10 +
+  '' + #10 +
+  '// Crush the shoulder into irregular blocks rather than smooth wind ridges.' + #10 +
+  '// Heights and gradients come from the same world-space noise. Round the' + #10 +
+  '// broken faces near each crest and filter out the smaller pieces first.' + #10 +
+  'vec3 snowDebris(vec2 p,float pixel){' + #10 +
+  '    p=mod(p,4096.);' + #10 +
+  '    vec2 a=vec2(2.,-3.),b=vec2(3.,2.);' + #10 +
+  '    vec3 n=snowNoise(vec2(dot(p,a),dot(p,b))+vec2(11.,79.),4095u);' + #10 +
+  '    vec2 slope=n.y*a+n.z*b;' + #10 +
+  '    float lod=1.-smoothstep(.043,.21,pixel);' + #10 +
+  '    vec2 tilt=lod*(.032-.019*n.x)*slope;' + #10 +
+  '    float recess=lod*n.x;' + #10 +
+  '    float small=1.-smoothstep(.014,.064,pixel);' + #10 +
+  '    if(small>0.){' + #10 +
+  '        a=vec2(7.,4.);b=vec2(-4.,8.);' + #10 +
+  '        vec3 ch=snowNoise(vec2(dot(p,a),dot(p,b))+vec2(.79,-1.13)*n.x+vec2(63.,9.),4095u);' + #10 +
+  '        vec2 face=ch.y*(a+.79*slope)+ch.z*(b-1.13*slope);' + #10 +
+  '        tilt+=small*(.014-.008*ch.x)*face;' + #10 +
+  '        recess+=small*.52*ch.x;' + #10 +
+  '        float grain=1.-smoothstep(.004,.024,pixel);' + #10 +
+  '        if(grain>0.){' + #10 +
+  '            vec3 c=snowNoise(p*32.+ch.xx,131071u);' + #10 +
+  '            tilt+=grain*.0035*(32.*c.yz+(c.y+c.z)*face);' + #10 +
+  '            recess+=grain*.32*c.x;' + #10 +
+  '        }' + #10 +
+  '    }' + #10 +
+  '    return vec3(tilt,recess);' + #10 +
+  '}' + #10 +
+  '' + #10 +
+  '// Shallow meltwater along a cleared lane. Evaluate identically for the' + #10 +
+  '// reflection request and the main pass. Do not put water on the snow lip.' + #10 +
+  'float snowThaw(vec3 road,float pixel){' + #10 +
+  '    float edge=road.z*.5-abs(road.y);' + #10 +
+  '    if(edge<.16 || edge>1.45 || road.z<2.8 || pixel>=.19)return 0.;' + #10 +
+  '    vec2 st=vec2(road.x,edge);' + #10 +
+  '    vec2 p=st+vec2(road.y<0. ? 19. : 53.,7.);' + #10 +
+  '    float n=snowNoise(p*vec2(.25,1.25),4095u).x;' + #10 +
+  '    float w=snowNoise(p*vec2(1.5,4.),4095u).x;' + #10 +
+  '    float fine=1.-smoothstep(.011,.06,pixel);' + #10 +
+  '    if(fine>0.)w+=fine*.48*snowNoise(p*vec2(9.,17.),4095u).x;' + #10 +
+  '    float relief=abs(edge-.56-.125*n)-.105+.32*n+.117*w;' + #10 +
+  '    float aa=.017+.65*pixel;' + #10 +
+  '    return (1.-smoothstep(-aa,aa,relief))*smoothstep(.22,.44,edge)*' + #10 +
+  '           (1.-smoothstep(.98,1.33,edge))*(1.-smoothstep(.055,.19,pixel));' + #10 +
+  '}' + #10 +
+  '' + #10 +
+  '// Signed distance is positive on the cleared side. Evaluate the same ridge' + #10 +
+  '// from the land and road triangles, including the derivative of its profile.' + #10 +
+  '// Return coverage, slush, height gradient across the verge and dirt.' + #10 +
+  'vec4 snowPlough(vec2 p,float edge,float drift,float pixel,float across){' + #10 +
+  '    p=mod(p,4096.);' + #10 +
+  '    vec3 pack=snowNoise(vec2(dot(p,vec2(.25,.125)),dot(p,vec2(-.125,.25)))+vec2(61.,21.),511u);' + #10 +
+  '    float mass=clamp(.52+.39*pack.x+.21*(drift*2.-1.),.04,1.);' + #10 +
+  '    float coarse=1.-smoothstep(.11,.47,pixel);' + #10 +
+  '    float chips=0.;' + #10 +
+  '    if(coarse>0.){' + #10 +
+  '        chips=coarse*snowNoise(vec2(dot(p,vec2(1.,2.)),dot(p,vec2(-2.,1.)))+vec2(17,5),4095u).x;' + #10 +
+  '        if(pixel<.085)' + #10 +
+  '            chips+=.48*(1.-smoothstep(.024,.085,pixel))*snowNoise(p*8.+vec2(73,5),32767u).x;' + #10 +
+  '    }' + #10 +
+  '    float front=clamp(.032+.39*mass+.112*chips,.045,.58);' + #10 +
+  '    float w=.035+.52*min(.86,across);' + #10 +
+  '    float cover=1.-smoothstep(front-w,front+w,edge);' + #10 +
+  '    float wet=1.-smoothstep(front-.07,front+.18+.32*mass+.08*chips+w,edge);' + #10 +
+  '    float crest=-.07-.14*mass+.085*chips;' + #10 +
+  '    float r=edge-crest;' + #10 +
+  '    float width=mix(.54+.34*mass,.179+.30*mass,smoothstep(-.06,.06,r));' + #10 +
+  '    float t=clamp(abs(r)/width,0.,1.);' + #10 +
+  '    float h=max(.015,.035+.164*mass+.058*chips)*(1.-smoothstep(.08,.51,across));' + #10 +
+  '    float slope=-sign(r)*6.*t*(1.-t)*min(h,.73*width)/width;' + #10 +
+  '    float dirt=wet*smoothstep(-.31,.18,edge)*clamp(.118-.088*chips+.147*mass,.016,.43);' + #10 +
+  '    return vec4(cover,wet,slope,dirt);' + #10 +
   '}' + #10 +
   '' + #10 +
   '// Each occupied 16 m patch contains a short, gently turning trail. The' + #10 +

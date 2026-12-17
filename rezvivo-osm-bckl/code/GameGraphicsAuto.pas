@@ -117,10 +117,10 @@ begin
 end;
 
 procedure TGraphicsAutoRun.BeginRun(AContainer: TCastleContainer);
-var O: TGraphicsOption; I, N: Integer; C: TCastleUserInterface;
+var I, N: Integer; C: TCastleUserInterface;
 begin
   if FStarted then Exit;
-  for O := Low(O) to High(O) do FOriginal[O] := Settings.GetGraphicsOption(Ord(O));
+  FOriginal:=Settings.GraphicsSnapshot;
   FTargetFPS := AutoTargetFPS(FOriginal);
   FPreviousFps := GameFpsModeStr;
   Settings.BeginGraphicsPreview; FPreview := True;
@@ -174,14 +174,12 @@ begin
 end;
 
 procedure TGraphicsAutoRun.SetProfile;
-var Values: TGraphicsValues; O: TGraphicsOption;
+var Values: TGraphicsValues;
 begin
   Values := GraphicsAutoCandidate(FTier, FOriginal, FMaxTier);
   Values[goVegetationAdaptive] := 0; { Keep each trial reproducible. }
   Values[goFrameLimit] := 0;
-  for O := Low(O) to High(O) do
-    if Settings.GetGraphicsOption(Ord(O)) <> Values[O] then
-      Settings.SetGraphicsOption(Ord(O), Values[O]);
+  Settings.ApplyGraphicsProfile(Values);
   FScene.ApplyProfile(Values);
   FAngle := 0; FScore := 0;
   BeginAngle;
@@ -271,13 +269,13 @@ begin
 end;
 
 procedure TGraphicsAutoRun.Finish(Commit: Boolean; const Failure: String);
-var Values: TGraphicsValues; O: TGraphicsOption;
+var Values: TGraphicsValues;
 begin
   if FCompleted then Exit;
   if Commit and (FBestTier >= 0) then
   begin
     Values := GraphicsAutoCandidate(FBestTier, FOriginal, FMaxTier);
-    for O := Low(O) to High(O) do Settings.SetGraphicsOption(Ord(O), Values[O]);
+    Settings.ApplyGraphicsProfile(Values);
     Settings.EndGraphicsPreview(True); FPreview := False;
     FResultText := Format(UiText('Auto: %s. Test: %.0f FPS; target: %d FPS.'),
       [UiText(GraphicsChoiceCaption(goTrees, FBestTier)), 1000 / Max(0.01, FBestScore), FTargetFPS]);

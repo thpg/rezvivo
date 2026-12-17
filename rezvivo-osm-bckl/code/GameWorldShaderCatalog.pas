@@ -35,7 +35,36 @@ uses SysUtils, CastleVectors, CastleApplicationProperties, X3DNodes,
   Osm3dGeomMesh, Osm3dGeoMath, Osm3dGeoTileGrid, Osm3dStudioSettings,
   Osm3dSceneMaterials, Osm3dGroundComposite, Osm3dGeomBuildings, Osm3dGeomPOI,
   Osm3dGlslLib, Osm3dRoadSurface, Osm3dTilePreview, Osm3dGeomRoads,
-  Osm3dEffectUtils, Osm3dVehicleData, Osm3dWorldVisibility;
+  Osm3dEffectUtils, Osm3dVehicleData, Osm3dWorldVisibility, CastleImages,
+  GameGlobeMap, GameGlobeMath, GameGlobePatch;
+
+procedure AddRideMapSamples(const Root:TX3DRootNode);
+var Tile:TGlobeTile; View:TGlobeProjection; Image:TRGBImage; I:Integer;
+begin
+  { On a phone the ride panel can stay closed until after the library is
+    sealed. The globe under the vector overlay uses its own CGE programs.
+    Exercise the real vertex-colour mesh with and without a map texture,
+    independent of network access, tile cache contents and panel layout. }
+  View.Setup(TLatLon.Make(0,0),1,256,256);
+  for I:=0 to 1 do begin
+    Tile:=TGlobeTile.Create;
+    try
+      Tile.Tile:=TTileXY.Make(3+I,3,3);
+      Tile.Patch:=TGlobePatch.CreatePatch(Tile.Tile);
+      Tile.Patch.Position(View);
+      if I=1 then begin
+        Image:=TRGBImage.Create(2,2);
+        Image.Clear(Vector4Byte(255,255,255,255));
+        Tile.SetImage(Image);
+        Tile.Patch.UseTexture(Tile.Texture,Tile.Tile);
+      end;
+      Tile.Patch.Exists:=True;
+      Root.AddChildren(Tile.Patch.Node);
+      { The catalogue root now owns the nodes. Release only the temporary
+        tile's pins, before the root is loaded into its own scene. }
+    finally Tile.Free end;
+  end;
+end;
 
 function Quad(const Name:string;X,Z,Y:Single;Vertical:Boolean):TMesh;
 var N:TVector3;A,B,C,D:Integer;
@@ -187,6 +216,7 @@ begin
     Shape.Geometry:=Face;App:=TAppearanceNode.Create;
     App.Material:=TUnlitMaterialNode.Create;
     Shape.Appearance:=App;Root.AddChildren(Shape);
+    AddRideMapSamples(Root);
     { Streaming placeholders and the far-ground ring use the same production
       distance-blend effect, outside the cached tile material table. The
       visible colour pass alone does not prepare its native depth variant

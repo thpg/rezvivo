@@ -53,9 +53,39 @@ begin Result:=MD5Print(MD5String(S)) end;
 function Invariant: TFormatSettings;
 begin Result:=DefaultFormatSettings; Result.DecimalSeparator:='.' end;
 
-function SortedList: TStringList;
+type
+  TRecipeIdList = class(TStringList)
+  protected
+    function DoCompareText(const S1,S2: string): PtrInt; override;
+  end;
+
+function TRecipeIdList.DoCompareText(const S1,S2: string): PtrInt;
+var I,J: SizeInt;
 begin
-  Result:=TStringList.Create; Result.CaseSensitive:=True;
+  { The order feeds the tile digest. Keep the existing Windows cache order
+    for hyphenated ids without depending on the host's locale. Compare the
+    primary bytes, then hyphen count and position. Only identical ids match. }
+  I:=1; J:=1;
+  repeat
+    while (I<=Length(S1)) and (S1[I]='-') do Inc(I);
+    while (J<=Length(S2)) and (S2[J]='-') do Inc(J);
+    if I>Length(S1) then begin
+      if J<=Length(S2) then Exit(-1);
+      Break;
+    end;
+    if J>Length(S2) then Exit(1);
+    Result:=Ord(S1[I])-Ord(S2[J]);
+    if Result<>0 then Exit;
+    Inc(I); Inc(J);
+  until False;
+  Result:=Length(S1)-Length(S2);
+  if Result=0 then Result:=CompareStr(S1,S2);
+end;
+
+function SortedList(const RecipeIds: Boolean = False): TStringList;
+begin
+  if RecipeIds then Result:=TRecipeIdList.Create else Result:=TStringList.Create;
+  Result.UseLocale:=False; Result.CaseSensitive:=True;
   Result.Sorted:=True; Result.Duplicates:=dupError;
 end;
 
@@ -342,7 +372,7 @@ var Tiles,Entry,Target,Existing,Tags,Other,Semantic: TJSONObject; A: TJSONArray;
   I,J,K,N,Covered: Integer; Key,S,Old: string; B: TLatLonBox; TT: TGeoTileIdArray;
   NW,SE: TGeoTileId; Whole: TStringBuilder;Coverage:TPhotoTileCoverage;Category:string;
 begin
-  FTargets:=SortedList; FTileHashes:=specialize TDictionary<Int64,string>.Create;
+  FTargets:=SortedList(True); FTileHashes:=specialize TDictionary<Int64,string>.Create;
   FCoverage:=specialize TDictionary<Int64,TPhotoTileCoverage>.Create;
   Tiles:=AsObject(Catalog.Find('tiles'),'tiles');
   if Tiles.Count>8192 then raise ETileKnowledge.Create('Too many active recipe tiles');
@@ -951,7 +981,7 @@ begin
       Warnings:=TJSONArray.Create; Changes:=TJSONArray.Create;
       Result:=TJSONObject.Create(['compiled',True,'saved',False,'activated',False,'geometry_applied',False,
         'effective','next map load','network_requests',0,'warnings',Warnings,'changes',Changes]);
-      Objects:=AsArray(Doc.Find('objects'),'objects'); Ordered:=SortedList; Skipped:=0;
+      Objects:=AsArray(Doc.Find('objects'),'objects'); Ordered:=SortedList(True); Skipped:=0;
       for I:=0 to Objects.Count-1 do begin
         if Deactivate then Break;
         CheckCancelled; O:=TJSONObject(Objects.Items[I]); Observations:=AsArray(O.Find('observations'),'observations');

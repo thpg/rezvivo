@@ -495,6 +495,7 @@ type
 type
 
   TSceneInput = record
+    BridgeSurfacesBaked: Boolean;
     Terrain:       TMesh;
     FarTerrain:    TMesh;
 
@@ -786,12 +787,12 @@ function BuildTrafficSignalNode(Atlas: TAccessoryAtlas;
   out APhase: TSFVec4f): TAbstractChildNode;
 function BuildPoiBatchNode(Mdl: TTileModel; AKx: Double;
   Atlas: TAccessoryAtlas; out APhase: TSFVec4f;
-  out InstanceCount: Integer): TAbstractChildNode;
+  out InstanceCount: Integer;SignalGround:TGpuGroundTile=nil): TAbstractChildNode;
 
 implementation
 
 uses CastleBoxes,Osm3dFixedLights,SceneDaylight, CastleEffectSharing, RenderComplexity, Osm3dShadowSample, Osm3dGeoTileBlock, Osm3dRtxMaterials,
-  Osm3dGenerationProgress;
+  Osm3dGenerationProgress, Osm3dRoadsideFixtures;
 
 { Off by default: per-texture load tracing (see TCachedAssemblyResources.LogTex)
   is thousands of lines per session and irrelevant to geometry-build perf.
@@ -1218,7 +1219,7 @@ begin
 end;
 
 procedure AddStreetLightPoints(const Kind:TPOIKindExt;Lens:TMesh;const Origin:TVector3;
-  Rotation,VerticalScale:Single;var Points:TFixedLampPoints;var Count:Integer);
+  Rotation,VerticalScale:Single;var Points,Bases:TFixedLampPoints;var Count:Integer);
 var Bounds:array[0..1] of TBox3D;I,J:Integer;P,WorldP:TVector3;S,C:Single;
 begin
   if Lens=nil then Exit;
@@ -1231,11 +1232,17 @@ begin
     P:=Bounds[J].Center;
     WorldP:=Origin+Vector3(C*P.X+S*P.Z,P.Y*VerticalScale,-S*P.X+C*P.Z);
     AppendFixedLamp(Points,Count,WorldP,EnsureRange(P.Y*VerticalScale*1.65+1,2.8,22.0));
+    if Count>Length(Bases) then SetLength(Bases,Length(Points));
+    { Only projecting arms cast the shaft away from the head. Park lamps
+      sit directly on top. Their footprint is inside the base itself. }
+    if Kind in [pkxLampRoad,pkxLampDouble,pkxLampCurved] then
+      Bases[Count-1]:=Vector4(Origin.X,Origin.Y,Origin.Z,0.095)
+    else Bases[Count-1]:=TVector4.Zero;
   end;
 end;
 
 function BuildStreetLampNode(Kind: TPOIKindExt): TAbstractChildNode;
-var G:TGroupNode; M:TMesh; S:TShapeNode;Points:TFixedLampPoints;Count:Integer;
+var G:TGroupNode; M:TMesh; S:TShapeNode;Points,Bases:TFixedLampPoints;Count:Integer;
 begin
   G:=TGroupNode.Create;Count:=0;
   try
@@ -1245,8 +1252,9 @@ begin
     try
       S:=TMeshToX3D.CreateShape(M,smkLampLens,True);
       if S<>nil then begin
-        AddStreetLightPoints(Kind,M,TVector3.Zero,0,1,Points,Count);SetLength(Points,Count);
-        RegisterFixedLamps(S,Points);BindLampEmission(S,Vector3(1,0.83,0.59));G.AddChildren(S);
+        AddStreetLightPoints(Kind,M,TVector3.Zero,0,1,Points,Bases,Count);
+        SetLength(Points,Count);SetLength(Bases,Count);
+        RegisterFixedLamps(S,Points,Bases);BindLampEmission(S,Vector3(1,0.83,0.59));G.AddChildren(S);
       end;
     finally M.Free end;
     Result:=G;
@@ -1255,16 +1263,17 @@ end;
 
 function BuildPoiBatchNode(Mdl: TTileModel; AKx: Double;
   Atlas: TAccessoryAtlas; out APhase: TSFVec4f;
-  out InstanceCount: Integer): TAbstractChildNode;
+  out InstanceCount: Integer;SignalGround:TGpuGroundTile): TAbstractChildNode;
 var
   Templates,Lenses: array[TPOIKindExt] of TMesh;
+  Lanes:IRoadsideLanes;
   SignalTemplate, SignalBatch: TMesh;
   Plain, Caps, Lamps, LampLenses: TMesh;
   Grp: TGroupNode;
   Shape: TShapeNode;
   Kind: TPOIKindExt;
   I,LampCount: Integer;
-  LampPoints:TFixedLampPoints;
+  LampPoints,LampBases:TFixedLampPoints;
   Poi: TTilePOIRec;
   Position: TVector3;
   Cells: TVector4;
@@ -1305,9 +1314,13 @@ begin
       end;
       { Match the old instance transform: scale the position's east coordinate
         between latitude bands, preserving the model's dimensions and yaw. }
+      if (SignalGround<>nil) and (Kind in [pkxTrafficSignal,pkxLampRoad,pkxLampCurved]) then begin
+        if Lanes=nil then Lanes:=RoadsideLanes(Mdl);
+        Poi.Position:=SignalPoleBase(Mdl,SignalGround,Poi.Position,AKx,Lanes,Kind<>pkxTrafficSignal)
+      end;
       Position := Vector3(Poi.Position.X * AKx, Poi.Position.Y, Poi.Position.Z);
       if TPOIBuilderExt.IsLamp(Kind) then begin
-        AddStreetLightPoints(Kind,Lenses[Kind],Position,Poi.Rotation,TPOIBuilderExt.LampScale(Kind,Poi.Height),LampPoints,LampCount);
+        AddStreetLightPoints(Kind,Lenses[Kind],Position,Poi.Rotation,TPOIBuilderExt.LampScale(Kind,Poi.Height),LampPoints,LampBases,LampCount);
         TPOIBuilderExt.AppendInstance(Lamps,Templates[Kind],Position,Poi.Rotation,TPOIBuilderExt.LampScale(Kind,Poi.Height));
         TPOIBuilderExt.AppendInstance(LampLenses,Lenses[Kind],Position,Poi.Rotation,TPOIBuilderExt.LampScale(Kind,Poi.Height));
       end else TPOIBuilderExt.AppendInstance(Plain, Templates[Kind], Position, Poi.Rotation);
@@ -1328,7 +1341,9 @@ begin
     if Shape<>nil then begin Shape.X3DName:='OsmStreetLampBatch';Grp.AddChildren(Shape) end;
     Shape:=TMeshToX3D.CreateShape(LampLenses,smkLampLens,True);
     if Shape<>nil then begin
-      Shape.X3DName:='OsmLampLensBatch';SetLength(LampPoints,LampCount);RegisterFixedLamps(Shape,LampPoints);
+      Shape.X3DName:='OsmLampLensBatch';SetLength(LampPoints,LampCount);
+      SetLength(LampBases,LampCount);
+      RegisterFixedLamps(Shape,LampPoints,LampBases);
       BindLampEmission(Shape,Vector3(1,0.83,0.59));Grp.AddChildren(Shape);
     end;
     if SignalBatch <> nil then
@@ -2367,6 +2382,8 @@ var
   MaskAtlasField:   TSFNode;
   GridCols, GridRows: TSFInt32;
   AtlasTex, NormalAtlasTex, MaskAtlasTex: TAbstractTexture2DNode;
+  Roadside: TImageTextureNode;
+  RoadsideProps: TTexturePropertiesNode;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(753);{$ENDIF}
   { Diffuse atlas — u_ground_atlas. Priority:
@@ -2409,6 +2426,19 @@ begin
   MaskAtlasField := TSFNode.Create(Effect, True, 'u_ground_mask_atlas',
                                    [TAbstractTexture2DNode], MaskAtlasTex);
   Effect.AddCustomField(MaskAtlasField);
+
+  { The same URL is shared by streamed tiles and baked routes. One sampler
+    covers both asphalt scales, loose material and seasonal scatter. }
+  Roadside:=TImageTextureNode.Create;
+  Roadside.SetUrl(['castle-data:/Osm3d/resources/textures/surfaces/roadside_atlas.png']);
+  Roadside.RepeatS:=False;
+  Roadside.RepeatT:=False;
+  RoadsideProps:=TTexturePropertiesNode.Create;
+  RoadsideProps.GenerateMipMaps:=True;
+  RoadsideProps.AnisotropicDegree:=8;
+  Roadside.TextureProperties:=RoadsideProps;
+  Effect.AddCustomField(TSFNode.Create(Effect,True,'gc_roadside_atlas',
+    [TAbstractTexture2DNode],Roadside));
 
   GridCols := TSFInt32.Create(Effect, True, 'u_ground_grid_cols',
                               Atlas.Layout.GridCols);
@@ -3693,6 +3723,7 @@ var
     M.Origin  := Grid.TileCenter(T);
     M.Box     := Grid.TileBox(T);
     M.GenHash := AGenHash;
+    M.BridgeSurfacesBaked := Input.BridgeSurfacesBaked;
     if Count >= Length(Models) then
       SetLength(Models, (Count + 1) * 2);
     Models[Count] := M;
@@ -5383,6 +5414,9 @@ begin
     Result.AppendTriangle(
       Integer(Idxs[Tri*3]), Integer(Idxs[Tri*3+1]), Integer(Idxs[Tri*3+2]));
   Result.TrimArrays;
+  Result.RecoverClampedRoadCells;
+  Result.LevelDirtJoins(Rec.Mesh);
+  Result.LevelPathCorners(Rec.Mesh);
   { Now shift the (already welded, topology-final) shared vertices into the
     session-origin frame. Post-weld, so the weld never saw the large coords;
     render callers use zero Delta and keep the GPU geometry tile-local. }
@@ -6065,8 +6099,9 @@ var
   { Copy a cached plain mesh, shifting vertices by Delta into chunk
     space. Returns a new TMesh the caller owns. }
   function ShiftedMeshCopy(Src: TMesh; const Delta: TVector3;
-    AKx: Double): TMesh;
+    AKx: Double;RailModel:TTileModel=nil): TMesh;
   var
+    HiddenRails:TTriangleMask;
     Verts: TMeshVertexArray;
     Idxs:  TMeshIndexArray;
     V, Tri: Integer;
@@ -6085,8 +6120,10 @@ var
       Result.AddVertex(Vtx);
     end;
     Result.ReserveIndices(Src.TriangleCount * 3);
+    HiddenRails:=BridgeApproachMask(RailModel,Verts,Idxs);
     for Tri := 0 to Src.TriangleCount - 1 do
-      Result.AddTriangle(Integer(Idxs[Tri*3]),
+      if (Length(HiddenRails)=0) or not HiddenRails[Tri] then
+        Result.AddTriangle(Integer(Idxs[Tri*3]),
         Integer(Idxs[Tri*3+1]), Integer(Idxs[Tri*3+2]));
   end;
 
@@ -6095,6 +6132,7 @@ var
     APrev: TTilePreviewData; AKx: Double; var CurbVertices:TCurbMesh; var GpuGround:TGpuGroundTile;
     out UploadPreview: TX3DRootNode): TX3DRootNode;
   var
+    FallbackLanes:IRoadsideLanes;
     Mi,CurbStart:Integer;
     HasPreparedGround:Boolean;
     Underside:TMesh;
@@ -6322,17 +6360,20 @@ var
 
           if CompShape <> nil then
           begin
-            if PreparedRoad<>nil then
-              PreparedRoad.Attach(CompShape.Geometry as TIndexedFaceSetNode)
-             else
+            if PreparedRoad=nil then
              begin
                for ShiftI:=0 to Comp.Pool.Count-1 do
                begin
                  ShiftP:=Comp.Pool.PositionOf(ShiftI);
                  Comp.Pool.SetPosition(ShiftI,ShiftP+Delta);
                end;
-               AttachRoadSurface(CompShape.Geometry as TIndexedFaceSetNode, Comp, Mdl, Delta, AKx);
+               PreparedRoad:=PrepareRoadSurface(Comp,Mdl,Delta,TVector3.Zero,AKx);
              end;
+            if Length(PreparedRoad.Verges)>0 then begin
+              if Length(CurbVertices.Verges)=0 then SetLength(CurbVertices.Verges,Mdl.MeshCount);
+              CurbVertices.Verges[Mi]:=PreparedRoad.Verges;
+            end;
+            PreparedRoad.Attach(CompShape.Geometry as TIndexedFaceSetNode);
             if WaterShadersActive then
               AttachWaterScale(CompShape, Rec, Comp.VertexCount,
                 -Mdl.Origin.Lon*Proj.MetersPerDegreeLon,
@@ -6488,7 +6529,7 @@ var
           and (Rec.Material <= smkFence5) then
       begin
         FncPal := Ord(Rec.Material) - Ord(smkFence0);
-        FncPlain := ShiftedMeshCopy(Rec.Mesh, Delta, AKx);
+        FncPlain := ShiftedMeshCopy(Rec.Mesh, Delta, AKx, Mdl);
         try
           { Fences carry UV (length/uvWidth, height 0..1) in the mesh —
             the FS uses it verbatim, no bake. Append copies geometry into
@@ -6509,8 +6550,10 @@ var
           (UsePltComp=False) plates are skipped (no legacy fallback). }
         PltPlain := ShiftedMeshCopy(Rec.Mesh, Delta, AKx);
         try
-          if UsePltComp then
+          if UsePltComp then begin
+            FitApproachSigns(PltPlain,ACache.PlateAtlas,Mdl,GpuGround,Delta,AKx);
             PltBuilder.Append(PltPlain, 0);
+          end;
         finally
           PltPlain.Free;
         end;
@@ -6519,7 +6562,7 @@ var
       begin
         PlainCopy:=ShiftedMeshCopy(Rec.Mesh,Delta,AKx);
         try
-          BShape:=TShapeNode.Create('RoadFurniture');
+          BShape:=TShapeNode.Create(ROAD_FURNITURE_SHAPE);
           BShape.Geometry:=TMeshToX3D.CreateGeometry(PlainCopy,True,uvFromMesh);
           ApplyRoadFurnitureMaterial(BShape);
           Result.AddChildren(BShape);
@@ -6679,7 +6722,7 @@ var
       RenderPOI gates both this path and legacy smkPOI meshes above. }
     if RenderPOIActive and RenderPOIBatchingActive then
     begin
-      PoiBatch := BuildPoiBatchNode(Mdl, AKx, ACache.AccessoryAtlas, TmpPhase, PoiInstanceCount);
+      PoiBatch := BuildPoiBatchNode(Mdl, AKx, ACache.AccessoryAtlas, TmpPhase, PoiInstanceCount, GpuGround);
       if PoiBatch <> nil then
       begin
         PoiXform := TTransformNode.Create;
@@ -6732,10 +6775,12 @@ var
         if POIKindShape[PoiKind] = nil then Continue;
       end;
       PoiXform := TTransformNode.Create;
-      PoiXform.Translation := Vector3(
-        Mdl.POIs[Mi].Position.X * AKx + Delta.X,
-        Mdl.POIs[Mi].Position.Y,
-        Mdl.POIs[Mi].Position.Z + Delta.Z);
+      ShiftP:=Mdl.POIs[Mi].Position;
+      if (GpuGround<>nil) and (PoiKind in [pkxTrafficSignal,pkxLampRoad,pkxLampCurved]) then begin
+        if FallbackLanes=nil then FallbackLanes:=RoadsideLanes(Mdl);
+        ShiftP:=SignalPoleBase(Mdl,GpuGround,ShiftP,AKx,FallbackLanes,PoiKind<>pkxTrafficSignal)
+      end;
+      PoiXform.Translation:=Vector3(ShiftP.X*AKx+Delta.X,ShiftP.Y,ShiftP.Z+Delta.Z);
       { face-the-road yaw for bus stops (0 for everything else). }
       if Mdl.POIs[Mi].Rotation <> 0 then
         PoiXform.Rotation := Vector4(0, 1, 0, Mdl.POIs[Mi].Rotation);

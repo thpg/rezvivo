@@ -15,6 +15,7 @@ function Smooth(A,B,X:Single):Single;
 begin Result:=EnsureRange((X-A)/(B-A),0.0,1.0);Result:=Result*Result*(3-2*Result) end;
 
 {$I CharacterTopEase.inc}
+{$I CharacterWaist.inc}
 
 procedure FitCharacterTop(var Points:TCharacterMorphVectors;
   const Reference:TCharacterMorphVectors;Kind:Integer;Scale:Single;
@@ -27,6 +28,7 @@ var Support,Next:TSections;
   I,J,K,A,B,Lo,Hi:Integer;
   Anatomical:Boolean;
   Body,Bind:TVector3;
+  TailX,TailZ,Gap:Single;
   Hem,Slope,Step,T,Y,X,Z,D,Radius,Limit,Denom,Blend,Angle,CenterZ,Ease:Single;
 begin
   if(Kind<1)or(Kind>4)or(Scale<=0)or(Length(Points)<>Length(Reference))then Exit;
@@ -127,6 +129,23 @@ begin
             Its original normal offset contains a full imprint of the skin. }
           Ease:=Smooth(1.19,1.25,Y)*(1-Smooth(1.345,1.39,Y))*Smooth(0.38,0.72,Z);
           D:=D*(1-Ease)+(Limit+0.005*Scale-(Points[I].X*X+(Points[I].Z-CenterZ)*Z))*Ease;
+        end;
+        { The waistband also fills the natural hollow above the pelvis.
+          Add its actual displacement to the fitted donor, then constrain
+          the outer panel along the local radial direction. Morph deltas
+          are already in Body. Do not fit the wrist or the crop-top hem. }
+        if (Y<1.126)and(Abs(Bind.X)<0.19*Scale) then begin
+          TailX:=Bind.X/Scale;TailZ:=Bind.Z/Scale;
+          FitCharacterWaist(TailX,TailZ,Y);
+          Gap:=Scale*(WaistEase+0.004);
+          if Kind=4 then Gap:=Gap+Scale*0.003;
+          { The lower rear panel also clears the folded top of the
+            trousers when the hips flex. Taper to the side seams and
+            the waist so the shirt never acquires a horizontal ledge. }
+          if Kind>=3 then Gap:=Gap+Scale*0.015*(1-Smooth(0.984,1.062,Y))*
+            Smooth(-0.06,0.26,-Z);
+          D:=Max(D,(Body.X-Bind.X+TailX*Scale-Points[I].X)*X+
+            (Body.Z-Bind.Z+TailZ*Scale-Points[I].Z)*Z+Gap*(1-Smooth(1.055,1.126,Y)));
         end;
         { A sleeve spans the axillary hollow until its seam takes tension. }
         if Kind>=3 then D:=D+Scale*0.008*Smooth(0.095,0.15,Abs(Bind.X)/Scale)

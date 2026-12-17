@@ -19,6 +19,9 @@ const
   ARCHITECTURE_TAG = 'rezvivo:architecture';
   ARCHITECTURE_GENERATOR = 11;
   ARCHITECTURE_UV_MARKER = -1000000;
+  { 6 is reserved for generated rooftop vents. They use the existing
+    paint channel and do not determine the height of the facade. }
+  ARCH_ROOF_VENT = 6;
 type
   TArchProfile = array of TVector2; { height fraction, projection fraction }
   TArchComponentKind = (acBlock, acPilaster, acColumn, acCornice, acPediment,
@@ -85,6 +88,9 @@ procedure EmitArchitecturalParts(const R:TArchitectureRecipe; Base,Eave,Ridge:Si
   Mesh:TMesh; out Casters:TArchCasters);
 function ArchitectureUV(Color:Cardinal; Roughness,Metallic:Single; Kind:Integer=0):TVector2;
 function IsArchitectureUV(const UV:TVector2):Boolean; inline;
+{ The same linear reflectance as the primary material, evaluated once per
+  authored triangle when building a static reflection scene. }
+function ArchitectureAlbedo(const UV:TVector2;out Linear:TVector3):Boolean;
 
 implementation
 const KindNames:array[TArchComponentKind] of string = ('block','pilaster','column',
@@ -508,6 +514,24 @@ function ArchitectureUV(Color:Cardinal; Roughness,Metallic:Single; Kind:Integer)
 begin Result:=Vector2(Color,ARCHITECTURE_UV_MARKER-Round(Roughness*255)-Round(Metallic*255)*256-Kind*65536) end;
 function IsArchitectureUV(const UV:TVector2):Boolean;
 begin Result:=UV.Y<=ARCHITECTURE_UV_MARKER end;
+
+var PaintLinear:array[Byte] of Single;
+procedure InitPaintLinear;
+var I:Integer;
+begin
+  for I:=0 to 255 do PaintLinear[I]:=Power(I/255,2.2);
+end;
+
+function ArchitectureAlbedo(const UV:TVector2;out Linear:TVector3):Boolean;
+var RGB:Cardinal;
+begin
+  Result:=IsArchitectureUV(UV) and (UV.X>=0) and (UV.X<=$FFFFFF);
+  if not Result then Exit;
+  RGB:=Round(UV.X);
+  Linear:=Vector3(PaintLinear[RGB shr 16],PaintLinear[(RGB shr 8) and $FF],
+    PaintLinear[RGB and $FF]);
+end;
+
 function TArchEmitter.World(X,Y,Z:Single):TVector3;
 var I:Integer;
 begin
@@ -1128,4 +1152,6 @@ begin
     end;
   finally E.Free end;
 end;
+initialization
+  InitPaintLinear;
 end.

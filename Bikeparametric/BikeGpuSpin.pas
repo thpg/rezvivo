@@ -6,8 +6,8 @@ unit BikeGpuSpin;
 
   Заменяет TimeSensor/OrientationInterpolator/ROUTE-цепочку
   (TAnimationComponent.BuildGeometry до этапа 4): углы колёс, шатунов,
-  counter-spin и pitch платформ педалей считает вершинный шейдер из
-  uPhase/uWheelPhase (CPU-накопители TBikeInstance.FPhase/FWheelPhase).
+  counter-spin задаются фазами колеса и шатуна, направление площадки
+  совпадает с проекцией подошвы из готовой позы ног.
 
   Именованные трансформы (RearWheelRot/FrontWheelRot/CranksRot/Pedal*Rot/
   Pedal*Foot) остаются в сцене с identity-ротацией (их узлы — точки
@@ -19,10 +19,10 @@ unit BikeGpuSpin;
     Rc — crank spin (−2π·phase о Z), Rp — counter-spin (+2π·phase о Z),
     Rc·Rp = I  =>  v' = Rc·T + Rf·v.
     Т.е. тело педали = смещение на вращающийся конец шатуна + pitch
-    платформы (анклинг, порт BicycleAnkleFlexCurve, без free-ноги фейда).
+    платформы (при отстёгивании ноги возвращается к горизонтали).
     Нормаль поворачивается только на Rf (смещение на нормаль не влияет).
 
-  CPU на кадр: SendFrame — 4 float (phase, wheelPhase, ankleFlex, freeR/L).
+  Для каждой стороны SendFrame передаёт фазу и два компонента единичного вектора.
   Эффекты пересоздаются на каждый билд байка (владелец вызывает Build после
   пересборки геометрии; старые эффекты умирают вместе с appearance'ами). }
 
@@ -51,12 +51,12 @@ type
     FSharedCrankEff, FSharedWheelEff: TEffectNode;
     FSharedPedalREff, FSharedPedalLEff: TEffectNode;
     FCrankPhase, FWheelPhase: TSFFloat;
-    { педали: 3 float упакованы в один vec3 (phase, ankleFlex, freeMul) —
-      1 Send на сторону вместо 3 }
+    { One vec3 per side. Crank phase followed by the projected sole direction. }
     FPedalUrfR, FPedalUrfL: TSFVec3f;
     { кэш последних отправленных значений — Send только при изменении;
       первый кадр после Build/включения эффектов шлёт всё }
-    FLastPhase, FLastWheelPhase, FLastAnkleFlex, FLastFreeR, FLastFreeL: Single;
+    FLastPhase,FLastWheelPhase:Single;
+    FLastAxisR,FLastAxisL:TVector2;
     FLastValid: Boolean;
     function AddFloat(AEff: TEffectNode; const N: string; V: Single): TSFFloat;
     procedure AttachWheel(AShape: TShapeNode; var Done: TList);
@@ -72,10 +72,7 @@ type
       молчит и uniform'ы не доходят до GPU). Возвращает False, если ничего
       не найдено. }
     function Build(ARoot: TX3DNode; AScene: TX3DEventsEngine; ALog: TStrings): Boolean;
-    { Покадровая отправка. FreeMulR/L = (1 - LegFreeR/L) — гаситель pitch'а
-      платформы для свободной ноги, как в CPU-пути. }
-    procedure SendFrame(const Phase, WheelPhase, AnkleFlexDeg,
-      FreeMulR, FreeMulL: Single);
+    procedure SendFrame(Phase,WheelPhase:Single;const AxisR,AxisL:TVector2);
     { Вкл/выкл все эффекты (переключение GPU/CPU-пути на лету: на CPU-пути
       вращение делают трансформы, эффект обязан быть выключен, иначе
       двойное вращение поверх DriveSpinNodesCPU). }
@@ -90,8 +87,7 @@ type
 implementation
 
 uses
-  BikeLog,       { StartupLog }
-  BikeGfxUtil;   { GNum — GLSL-литералы }
+  BikeLog;
 
 { Rz(a) как GLSL-выражение над (v): правосторонний поворот о +Z:
   x' = c·x − s·y; y' = s·x + c·y — совпадает с axis-angle (0,0,1,a). }
@@ -209,7 +205,7 @@ begin
     begin
       FSharedPedalREff := TEffectNode.Create;
       FPedalUrfR := TSFVec3f.Create(FSharedPedalREff, true, 'uPAF',
-        Vector3(0, 0, 1));
+        Vector3(0, 1, 0));
       FSharedPedalREff.AddCustomField(FPedalUrfR);
       FAllEffects.Add(FSharedPedalREff);
     end;
@@ -220,7 +216,7 @@ begin
     begin
       FSharedPedalLEff := TEffectNode.Create;
       FPedalUrfL := TSFVec3f.Create(FSharedPedalLEff, true, 'uPAF',
-        Vector3(0, 0, 1));
+        Vector3(0, 1, 0));
       FSharedPedalLEff.AddCustomField(FPedalUrfL);
       FAllEffects.Add(FSharedPedalLEff);
     end;
@@ -231,21 +227,12 @@ begin
     Eff.Language := slGLSL;
     if IsRight then Eff.X3DName := 'GpuSpinPedalR' else Eff.X3DName := 'GpuSpinPedalL';
     Eff.AddCustomField(TSFVec4f.Create(Eff, true, 'uPedalBind',
-      Vector4(CrankEnd.X, CrankEnd.Y, ArcTan2(CrankEnd.Y, CrankEnd.X), FPedalDir)));
+      Vector4(CrankEnd.X, CrankEnd.Y, 0, 0)));
     Src :=
       'uniform vec3 uPAF;' + LineEnding +
       '#define uPhase uPAF.x' + LineEnding +
-      '#define uAnkleFlex uPAF.y' + LineEnding +
-      '#define uFreeMul uPAF.z' + LineEnding +
       'uniform vec4 uPedalBind;' + LineEnding +
       '#define T uPedalBind.xy' + LineEnding +
-      '#define A0 uPedalBind.z' + LineEnding +
-      '#define DIR uPedalBind.w' + LineEnding +
-      'float gsbAnkleCurve(float crankDeg) {' + LineEnding +   { порт BicycleAnkleFlexCurve (BikeGfxUtil) }
-      '  float A = mod(crankDeg, 360.0); if (A < 0.0) A += 360.0;' + LineEnding +
-      '  float S = cos(radians(A-' + GNum(ANKLE_CURVE_PHASE1) + ')) + 0.25*cos(radians(2.0*(A-' + GNum(ANKLE_CURVE_PHASE2) + ')));' + LineEnding +
-      '  return S >= 0.0 ? uAnkleFlex*(S/' + GNum(ANKLE_CURVE_POS_PEAK) + ') : uAnkleFlex*(S/' + GNum(ANKLE_CURVE_NEG_PEAK) + ');' + LineEnding +
-      '}' + LineEnding +
       'void PLUG_vertex_object_space(inout vec4 vertex, inout vec3 normal) {' + LineEnding +
       '  float ac = -6.2831853 * uPhase;' + LineEnding +        { crank spin }
       { PM.Translation (=T) движок применит ПОСЛЕ плага: итог T + v'. Нужно
@@ -253,10 +240,9 @@ begin
         T педаль получала двойное смещение и болталась за концом шатуна. }
       '  vec2 rc = vec2(T.x*cos(ac) - T.y*sin(ac), T.x*sin(ac) + T.y*cos(ac));' + LineEnding +
       '  vec2 off = rc - T;' + LineEnding +
-      '  float crankDeg = degrees(A0 + DIR*6.2831853*uPhase);' + LineEnding +
-      '  float flex = -radians(gsbAnkleCurve(90.0 - crankDeg)) * uFreeMul;' + LineEnding +
-      '  vertex = vec4(' + RotZExpr('flex', 'vertex.xyz') + ' + vec3(off, 0.0), vertex.w);' + LineEnding +
-      '  normal = ' + RotZExpr('flex', 'normal') + ';' + LineEnding +
+      '  mat2 pitch=mat2(uPAF.y,uPAF.z,-uPAF.z,uPAF.y);' + LineEnding +
+      '  vertex.xy=pitch*vertex.xy+off;' + LineEnding +
+      '  normal.xy=pitch*normal.xy;' + LineEnding +
       '}' + LineEnding;
     Part := TEffectPartNode.Create;
     Part.FdType.Value := 'VERTEX';
@@ -369,32 +355,27 @@ begin
   end;
 end;
 
-procedure TGpuBikeSpin.SendFrame(const Phase, WheelPhase, AnkleFlexDeg,
-  FreeMulR, FreeMulL: Single);
-var I: Integer;
+procedure TGpuBikeSpin.SendFrame(Phase,WheelPhase:Single;const AxisR,AxisL:TVector2);
+var I:Integer;Moved:Boolean;
+  procedure Pedal(U:TSFVec3f;const Axis:TVector2;var Last:TVector2);
+  begin
+    if (U=nil) or (not Moved and (Abs(Axis.X-Last.X)<=1e-6) and
+       (Abs(Axis.Y-Last.Y)<=1e-6)) then Exit;
+    U.Send(Vector3(Phase,Axis.X,Axis.Y));
+    Last:=Axis;
+  end;
 begin
   if not FReady then Exit;
-  { OPT: Send только при изменении (Send = X3D-event + glUseProgram + glUniform).
-    Стоящий байк → 0 Send'ов вместо 4+; первый кадр после Build/enable шлёт всё. }
-  if (FCrankPhase <> nil) and
-     ((not FLastValid) or (Abs(Phase - FLastPhase) > 1e-6)) then
-    FCrankPhase.Send(Phase);
-  if (not FLastValid) or (Abs(WheelPhase - FLastWheelPhase) > 1e-6) then
-    for I := 0 to FWheelFields.Count - 1 do TSFFloat(FWheelFields[I]).Send(WheelPhase);
-  if (FPedalUrfR <> nil) and
-     ((not FLastValid) or (Abs(Phase - FLastPhase) > 1e-6)
-      or (Abs(AnkleFlexDeg - FLastAnkleFlex) > 1e-6)
-      or (Abs(FreeMulR - FLastFreeR) > 1e-6)) then
-    FPedalUrfR.Send(Vector3(Phase, AnkleFlexDeg, FreeMulR));
-  if (FPedalUrfL <> nil) and
-     ((not FLastValid) or (Abs(Phase - FLastPhase) > 1e-6)
-      or (Abs(AnkleFlexDeg - FLastAnkleFlex) > 1e-6)
-      or (Abs(FreeMulL - FLastFreeL) > 1e-6)) then
-    FPedalUrfL.Send(Vector3(Phase, AnkleFlexDeg, FreeMulL));
-  FLastPhase := Phase; FLastWheelPhase := WheelPhase;
-  FLastAnkleFlex := AnkleFlexDeg;
-  FLastFreeR := FreeMulR; FLastFreeL := FreeMulL;
-  FLastValid := True;
+  Phase:=-FPedalDir*Phase;
+  Moved:=not FLastValid or (Abs(Phase-FLastPhase)>1e-6);
+  if Moved and (FCrankPhase<>nil) then FCrankPhase.Send(Phase);
+  if (not FLastValid) or (Abs(WheelPhase-FLastWheelPhase)>1e-6) then
+    for I:=0 to FWheelFields.Count-1 do TSFFloat(FWheelFields[I]).Send(WheelPhase);
+  Pedal(FPedalUrfR,AxisR,FLastAxisR);
+  Pedal(FPedalUrfL,AxisL,FLastAxisL);
+  FLastPhase:=Phase;
+  FLastWheelPhase:=WheelPhase;
+  FLastValid:=True;
 end;
 
 function TGpuBikeSpin.ActiveEffectCount: Integer;
@@ -433,6 +414,10 @@ begin
   Result := TJSONObject.Create;
   Result.Add('ready', FReady);
   Result.Add('build_count', FBuildCount);
+  if FLastValid then begin
+    Result.Add('pedal_pitch_r_rad',ArcTan2(FLastAxisR.Y,FLastAxisR.X));
+    Result.Add('pedal_pitch_l_rad',ArcTan2(FLastAxisL.Y,FLastAxisL.X));
+  end;
   Result.Add('wheel_phase_fields', FieldArr(FWheelFields));
   if FCrankPhase <> nil then
     Result.Add('crank_phase_field', FCrankPhase.Value);

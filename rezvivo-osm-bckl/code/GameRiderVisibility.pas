@@ -18,6 +18,13 @@ var
   RiderVisibilityEnabled: Boolean = True;
 
 type
+  { Outputs from the screen renderer are usable only on a successful query. }
+  TRiderScreenRay = record
+    Available: Boolean;
+    ToSun: TVector3;
+    MaxDistance, ConeTangent: Single;
+  end;
+
   TRiderVisibilityPlane = record
     X, Y, Z, W, ShadowSlope: Double;
   end;
@@ -55,11 +62,16 @@ type
     property ShadowValid: Boolean read FShadowValid;
   end;
 
+function LocalRiderPresent(Enabled:Boolean; const Body,Camera:TVector3):Boolean;
 function PrepareRiderVisibility(const Frustum: TFrustum;
   const CameraValid, ShadowsActive: Boolean;
   const ShadowDirection: TVector3;
   const MaxShadowDistance: Single = RIDER_VISIBILITY_SHADOW_RAY;
   const ConeTangent: Single = RIDER_VISIBILITY_SHADOW_CONE): TRiderVisibilityContext;
+
+function PrepareFrameVisibility(const Frustum: TFrustum;
+  CameraValid, ShadowsActive: Boolean; const WorldLight: TVector3;
+  const Screen: TRiderScreenRay): TRiderVisibilityContext;
 
 implementation
 
@@ -94,6 +106,12 @@ begin
     margin and account for cancellation at large world origins in Double. }
   Result := A + B + C + P.W + Radius + 0.02 +
     0.000001 * (Abs(A) + Abs(B) + Abs(C) + Abs(P.W));
+end;
+
+function LocalRiderPresent(Enabled:Boolean; const Body,Camera:TVector3):Boolean;
+const RangeMetres=500;
+begin
+  Result:=Enabled and ((Body-Camera).LengthSqr<Sqr(RangeMetres));
 end;
 
 function PrepareRiderVisibility(const Frustum: TFrustum;
@@ -142,6 +160,24 @@ begin
         extra slope covers Single direction/plane errors along long rays. }
       ShadowSlope := X*DX + Y*DY + Z*DZ + ConeTangent + 0.000001;
   Result.FShadowValid := True;
+end;
+
+function PrepareFrameVisibility(const Frustum: TFrustum;
+  CameraValid, ShadowsActive: Boolean; const WorldLight: TVector3;
+  const Screen: TRiderScreenRay): TRiderVisibilityContext;
+var Direction: TVector3;
+begin
+  { A failed query clears the out parameters. Raster still needs its full
+    swept volume while a screen pipeline is preparing or unavailable. }
+  if not Screen.Available then
+    Exit(PrepareRiderVisibility(Frustum, CameraValid, ShadowsActive, WorldLight));
+  Direction := -Screen.ToSun;
+  if (WorldLight.LengthSqr > 0) and
+    ((WorldLight.Normalize - Direction).Length > 0.00001) then
+    { The light moved after the last trace. Keep possible casters this frame. }
+    Direction := TVector3.Zero;
+  Result := PrepareRiderVisibility(Frustum, CameraValid, ShadowsActive,
+    Direction, Screen.MaxDistance, Screen.ConeTangent);
 end;
 
 function TRiderVisibilityContext.BodySphereVisible(

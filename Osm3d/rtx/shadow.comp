@@ -19,7 +19,7 @@ void main() {
     vec3 origin=z.origin.xyz+uv.x*z.du.xyz+uv.y*z.dv.xyz;
     rayQueryEXT q;
     // Nearest ACCEPTED hit is required for an atlas depth, not the first hit.
-    rayQueryInitializeEXT(q,world,gl_RayFlagsCullNoOpaqueEXT,1,origin,0.0,z.ray.xyz,z.ray.w);
+    rayQueryInitializeEXT(q,world,gl_RayFlagsCullNoOpaqueEXT,9,origin,0.0,z.ray.xyz,z.ray.w);
     // Opaque building triangles commit automatically. Non-opaque foliage
     // cards belong to reflections only: their shadows are rasterized live in
     // near cascades and copied from the shared distant forest depth cache.

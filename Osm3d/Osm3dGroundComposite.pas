@@ -270,20 +270,19 @@ const
                             MaskPath:'';
                             UVScale:6;  FallbackColor:(X:0.50; Y:0.48; Z:0.45);
                             BlendColor:(X:1.0; Y:1.0; Z:1.0); Roughness:0.87; Metallic:0.0; ZIndex: 26),
+    { Short sports turf is in the surface atlas, including its chalk lines.
+      The grass canopy is opaque at intermediate LODs, even with no visible
+      blades. It must not be generated for a marked or generic pitch. }
     {15  pitch_generic  } (Name:'pitch_generic';   TexturePath:'pitch_generic_diffuse.png';
                             NormalPath:'pitch_generic_normal.png';
                             MaskPath:'';
                             UVScale:30; FallbackColor:(X:0.55; Y:0.50; Z:0.40);
-                            BlendColor:(X:1.0; Y:1.0; Z:1.0); Roughness:0.92; Metallic:0.0; ZIndex: 9;
-                            SetFolder:''; ShaderClass:nil;
-                            Grasses:((Kind:6;Frequency:1.0))),
+                            BlendColor:(X:1.0; Y:1.0; Z:1.0); Roughness:0.92; Metallic:0.0; ZIndex: 9),
     {16  pitch_football } (Name:'pitch_football';  TexturePath:'football_pitch_diffuse.png';
                             NormalPath:'';
                             MaskPath:'';
                             UVScale:1;  FallbackColor:(X:0.30; Y:0.55; Z:0.30);
-                            BlendColor:(X:1.0; Y:1.0; Z:1.0); Roughness:0.95; Metallic:0.0; ZIndex: 9;
-                            SetFolder:''; ShaderClass:nil;
-                            Grasses:((Kind:6;Frequency:1.0))),
+                            BlendColor:(X:1.0; Y:1.0; Z:1.0); Roughness:0.95; Metallic:0.0; ZIndex: 9),
     {17  pitch_basket   } (Name:'pitch_basket';    TexturePath:'basketball_pitch_diffuse.png';
                             NormalPath:'basketball_pitch_normal.png';
                             MaskPath:'';
@@ -575,6 +574,11 @@ type
     inside a triangle), so the FS recovers the exact int via
     floor(materialId + 0.5). Position/normal are shared through FPool;
     use the accessors (PositionOf/NormalOf) — there is no inline vertex. }
+  { Signed metres from the vegetation side of the actual shoulder.
+    Parallel to the original mesh vertices, tile preparation lifetime only. }
+  TVergeDistances = array of Single;
+  TTileVerges = array of TVergeDistances;
+
   TGroundCompositeMesh = class
   private
     FPool:        TVertexPool;            { shared (position, normal) }
@@ -585,6 +589,9 @@ type
     FIndexCount:  Integer;
     FTriTileKeys: TTriTileKeyArray;        { per-triangle packed tile key (TX<<32|TY) }
   public
+    { Non-serialized tile preparation data, indexed by original pool vertex.
+      Keep the contact when geometry simplification removes a collinear ring. }
+    CurbFoot: array of Boolean;
     { ANrmMinDot controls vertex welding: -1.0 = position-only (default;
       ground height-field — coincident road/terrain verts share one entry).
       Pass a value near 1.0 (e.g. 0.999) for hard-surface meshes like
@@ -613,6 +620,12 @@ type
       (in-place re-fan) and inherited by the T-junction AppendTriangle pieces.
       -1 = untagged. The scene tiler bins by this — no re-projection. }
     property TriTileKeys: TTriTileKeyArray       read FTriTileKeys;
+    { Resolve only paired slivers between two unpaved road surfaces. When
+      rebuilding a cache tile, keep its CPU contact source in sync by index. }
+    function LevelDirtJoins(ContactMesh:TMesh=nil):Integer;
+    { Protect road heights at shared path corners and settle paired ground slivers. }
+    function LevelPathCorners(ContactMesh:TMesh=nil):Integer;
+    function RecoverClampedRoadCells:Integer;
     function TriTileKeyOf(ATri: Integer): Int64; inline;
 
     function VertexCount:   Integer; inline;
@@ -963,6 +976,7 @@ begin
     'vec3 direction_world_to_eye_space(vec3 direction_world);' + #10 +
     '' + #10 +
     'varying float vGroundMaterialId;' + #10 +
+    'varying vec4 vDirtReach;' + #10 +
     'varying vec2  vGroundUV;' + #10 +
     'varying vec3  vGroundObjPos;' + #10 +
     'varying vec3  vGroundLocalPos;' + #10 +
@@ -973,6 +987,14 @@ begin
     '  const in vec3 normal_object)' + #10 +
     '{' + #10 +
     '    vRoadCoord = roadCoord; vRoadStyle = roadStyle;' + #10 +
+    '    // Keep side distances separate across triangles with different bank ids.' + #10 +
+    '    vDirtReach=vec4(0.);' + #10 +
+    '    if(roadStyle.z>=1024. && roadCoord.z>0.){' + #10 +
+    '        vRoadStyle.xy=floor(roadStyle.xy+.5);' + #10 +
+    '        vec2 reach=(roadStyle.xy-vRoadStyle.xy)*64.;' + #10 +
+    '        float inset=reach.x<-.5 ? max(0.,roadCoord.z*.5-abs(roadCoord.y)) : 0.;' + #10 +
+    '        vDirtReach=vec4(max(reach,vec2(0)),roadCoord.w-floor(roadCoord.w+.5),inset);' + #10 +
+    '    }' + #10 +
     '    vGroundMaterialId = materialId;' + #10 +
     '    vGroundObjPos     = vertex_object.xyz + gc_ground_origin;' + #10 +
     '    vGroundLocalPos   = vertex_object.xyz;' + #10 +
@@ -996,9 +1018,11 @@ end;
 function GROUND_COMPOSITE_FS: string;
 begin
   Result :=
-    SCENE_LIGHTING_GLSL + SNOW_SURFACE_GLSL +
+    SCENE_LIGHTING_GLSL + SNOW_SURFACE_GLSL + ROAD_SCREEN_GLSL +
     'uniform vec4 rz_daylight;' + #10 +
-    'float gc_snowRelight=0.0,gc_snowSpark=0.0;' + #10 +
+    'uniform bool castle_ScreenEmission;' + #10 +
+    'float gc_pavement=-1.;' + #10 +
+    'float gc_snowRelight=0.0,gc_snowSpark=0.0,gc_snowCover=0.0;' + #10 +
     'vec3 gc_scene_direct=vec3(0),gc_scene_indirect=vec3(0); bool gc_scene_valid=false;' + #10 +
     'bool gc_grass_display_active=false; vec3 gc_grass_display;' + #10 +
     StringReplace(RIDER_SHADOW_GLSL,'PLUG_fragment_modify','gc_grass_applyShadow',[rfReplaceAll]) +
@@ -1021,6 +1045,7 @@ begin
     'uniform float u_ground_exposure;        /* was #define 2.0; tune in AttachLUTUniforms */' + #10 +
     '' + #10 +
     'varying float vGroundMaterialId;' + #10 +
+    'varying vec4 vDirtReach;' + #10 +
     'varying vec2  vGroundUV;' + #10 +
     'varying vec3  vGroundObjPos;' + #10 +
     'varying vec3  vGroundLocalPos;' + #10 +
@@ -1243,10 +1268,18 @@ begin
     'uniform float gc_water_color_replaced;' + #10 +
     'void PLUG_main_texture_apply(inout vec4 fragment_color, const in vec3 normal)' + #10 +
     '{' + #10 +
+    '    // The style word is a perspective-interpolated float. Recover the' + #10 +
+    '    // integer before testing flags, as in rp_sample. A dirt ribbon' + #10 +
+    '    // with condition zero can otherwise alternate 1024 and 1023.99994.' + #10 +
+    '    // Keep raw attributes for fractional verge/material data on land.' + #10 +
+    '    float roadBits=floor(vRoadStyle.z+.5);' + #10 +
     '    float gp_pixel=max(length(dFdx(vRoadCoord.xy)),length(dFdy(vRoadCoord.xy)));' + #10 +
     '    gp_pixel*=rz_ground_capture>.5 ? .5 : 1.0;' + #10 +
-    '    if(rz_scene.w<1. && (gp_available>.5 || rz_ground_capture>.5) && vRoadStyle.z<1024.){' + #10 +
-    '        gp_mask=(1.-rz_scene.w)*gpPuddleMask(vRoadCoord,vRoadStyle,gp_pixel)*(smoothstep(.985,.998,normalize(vGroundNormalOS).y));' + #10 +
+    '    if((gp_available>.5 || rz_ground_capture>.5) && roadBits<1024.){' + #10 +
+    '        if(rz_scene.w<1.)gp_mask=(1.-rz_scene.w)*gpPuddleMask(vRoadCoord,vRoadStyle,gp_pixel);' + #10 +
+    '        if(rz_scene.w>0. && vRoadCoord.w>=0. && vGroundUV.x > -8.)' + #10 +
+    '            gp_mask+=.82*rz_scene.w*snowThaw(vRoadCoord.xyz,gp_pixel);' + #10 +
+    '        gp_mask*=smoothstep(.985,.998,normalize(vGroundNormalOS).y);' + #10 +
     '        if(gp_mask>.001){gp_normal=gpWaterFilmNormal(vRoadCoord.xy,gp_pixel,normalize(vGroundNormalOS));gp_request=vec4(gp_normal*.5+.5,1);}' + #10 +
     '    }' + #10 +
     '    if(rz_ground_capture>.5){fragment_color=gp_request;return;}' + #10 +
@@ -1501,14 +1534,20 @@ begin
     '    }' + #10 +
     '    // Footway U spans its width; use the existing metric tangent before normalization.' + #10 +
     '    vec3 sidewalkCurb=vec3(0.0,0.0,1.0), sidewalkConcrete=vec3(0.0);' + #10 +
+    '    // The fractional part below half a profile id marks a shared surface.' + #10 +
+    '    float roadJoin=roadBits>=1024. ? smoothstep(.006,.21,abs(vDirtReach.z))' + #10 +
+    '                                       : smoothstep(.009,.17,vRoadCoord.w-floor(vRoadCoord.w+.5));' + #10 +
+    '    float walkEdge=100.;' + #10 +
     { Negative U marks the shared junction footprint (ROAD_JUNCTION_UV_SHIFT).
       It has no ribbon edge: the implicit sidewalk curb must not fill it. }
-    '    if (matId==28 && vRoadStyle.z<1024. && vGroundUV.x > -8.0 && rp_mode>0.5 && abs(tbnDet)>1e-12 && mod(floor(vRoadStyle.z/256.0),2.0)<0.5) {' + #10 +
+    '    if (matId==28 && roadBits<1024. && vGroundUV.x > -8.0 && rp_mode>0.5 && abs(tbnDet)>1e-12 && mod(floor(roadBits/256.0),2.0)<0.5) {' + #10 +
     '    float sidewalkWidth=length(dp1*duv2.y-dp2*duv1.y)/max(abs(tbnDet),1e-12);' + #10 +
     '    vec2 sidewalkFootprint=vec2(max(abs(duv1.y),abs(duv2.y))*10.0,' + #10 +
     '      max(abs(duv1.x),abs(duv2.x))*sidewalkWidth)*0.5;' + #10 +
     '      float edge=max(0.0,min(vGroundUV.x,1.0-vGroundUV.x))*sidewalkWidth;' + #10 +
+    '      if(vRoadCoord.w>=0.)walkEdge=edge;' + #10 +
     '      sidewalkCurb=rp_sidewalkCurb(vGroundUV.y*10.0,edge,sidewalkFootprint,sidewalkConcrete);' + #10 +
+    '      sidewalkCurb.x*=1.-roadJoin;' + #10 +
     '    }' + #10 +
     '' + #10 +
     '    vec2 atlasUV = cellOrigin + (vec2(gins) + tiledUV * gspan) * cellSpan;' + #10 +
@@ -1579,6 +1618,26 @@ begin
     '      vec3 roadView=normalize(gLodToCamera);' + #10 +
     '      vec3 roadViewTS=vec3(dot(roadView,Tgeo),dot(roadView,Bgeo),dot(roadView,Ngeo));' + #10 +
     '      rp_sample(vRoadCoord,vRoadStyle,roadDx,roadDy,roadViewTS,roadColor,roadNormal);' + #10 +
+    '      // Neither road frame is continuous over a turn. Fade their ruts' + #10 +
+    '      // into a world-space patch of the same aggregate at the junction.' + #10 +
+    '      if(roadBits>=1024. && roadJoin>.001){' + #10 +
+    '        float kind=floor(roadBits/1024.);' + #10 +
+    '        vec2 st=rockPosition.xz;' + #10 +
+    '        float pixel=max(length(rndLocalDx),length(rndLocalDy));' + #10 +
+    '        float broad=gcVergeNoise(st,.25,4111u)-.5;' + #10 +
+    '        float patches=gcVergeNoise(st,1.,8137u)-.5;' + #10 +
+    '        float coarse=pixel<.16 ? gcVergeNoise(st,8.,8081u)-.5 : 0.;' + #10 +
+    '        bool soil=kind<1.5, mixed=vDirtReach.z<0.;' + #10 +
+    '        vec3 base=mixed ? vec3(.362,.318,.259) : rp_unpavedBase(kind);' + #10 +
+    '        float grain=0.;' + #10 +
+    '        if(pixel<.021)grain=(1.-smoothstep(.006,.021,pixel))*(gcVergeNoise(st,64.,1321u)-.5);' + #10 +
+    '        float grade=mixed ? .42 : (soil ? 0. : 1.);' + #10 +
+    '        float loose=mix(.11,.33,grade);' + #10 +
+    '        float tint=1.-grade*.083+broad*.23+patches*.095;' + #10 +
+    '        tint+=coarse*mix(.17,.31,grade)*(1.-smoothstep(.038,.16,pixel))+grain*loose;' + #10 +
+    '        roadColor=mix(roadColor,vec4(base*tint,.96),roadJoin);' + #10 +
+    '        roadNormal=mix(roadNormal,vec4(.5,.5,1.,0.),roadJoin);' + #10 +
+    '      }' + #10 +
     '      diffSample=vec4(roadColor.rgb,1.0);' + #10 +
     '    } else {diffSample=vec4(0);if(GC_SKIP_ZERO==0 || rndW.x>0.0)diffSample = textureGrad(u_ground_atlas,atlasUV,gradX,gradY);}' + #10 +
     '    if (rndOn > 0.5) {' + #10 +
@@ -1614,40 +1673,124 @@ begin
     '      vec3 curbNormal=normalize(vec3(slope,0.0,1.0))*0.5+0.5;' + #10 +
     '      nrmSample=mix(nrmSample,curbNormal,sidewalkCurb.x);' + #10 +
     '    }' + #10 +
+    '    vec3 pavingContact=vec3(100.,100.,-1.);' + #10 +
+    '    if(matId==12 && !proceduralRoad){' + #10 +
+    '        pavingContact=gcPavingContact(vRoadCoord.xy,vRoadStyle);' + #10 +
+    '        diffSample.rgb=gcPavedArea(diffSample.rgb,rockPosition.xz,max(length(rndLocalDx),length(rndLocalDy)),pavingContact);' + #10 +
+    '    }' + #10 +
+    '    if (matId==15 || matId==16) {' + #10 +
+    '        // Keep the source mowing bands and subpixel coverage of chalk.' + #10 +
+    '        // Convert the yellow-green fill to short turf under the same sun' + #10 +
+    '        // as the surrounding lawn. Never suggest lines on an unknown use.' + #10 +
+    '        float chalk=matId==16 ? smoothstep(.124,.275,diffSample.b) : 0.;' + #10 +
+    '        float wear=gcVergeNoise(rockPosition.xz,3.8,853u)-.5;' + #10 +
+    '        vec3 turf=diffSample.rgb*vec3(.62,.79,.78)+vec3(.004,.003,.051);' + #10 +
+    '        turf+=wear*vec3(.026,.017,.007);' + #10 +
+    '        diffSample.rgb=mix(turf,vec3(.56,.59,.51),chalk*.81);' + #10 +
+    '    }' + #10 +
     '    vec3 albedoLin  = gc_SRGBtoLINEAR(diffSample.rgb);' + #10 +
     '    float landBlend=0.;vec3 landAlbedo=vec3(0),landNormal=vec3(.5,.5,1);vec4 landMask=vec4(1);' + #10 +
     '    bool landGrass=false;' + #10 +
     '    float vergePixel=max(length(rndLocalDx),length(rndLocalDy));' + #10 +
-    '    int land=-1;vec3 deposit=vec3(0.);float depositAmount=0.;' + #10 +
-    '    if(proceduralRoad && vRoadStyle.z>=1024.){' + #10 +
+    '    int land=-1;' + #10 +
+    '    float vergeEdge=100.;' + #10 +
+    '    bool unpaved=proceduralRoad && roadBits>=1024.;' + #10 +
+    '    if(unpaved){' + #10 +
     '      vec2 phase=mod(mod(gc_ground_origin.xz,256.)+gc_ground_origin_low.xz,256.);' + #10 +
-    '      landBlend=1.-rp_unpavedCoverage(vRoadCoord,vRoadStyle,vGroundLocalPos.xz+phase,vergePixel);' + #10 +
+    '      if(mod(floor(roadBits/512.),2.)<.5)' + #10 +
+    '        vergeEdge=max(vRoadCoord.z*.5-abs(vRoadCoord.y)-vDirtReach.w,min(vDirtReach.x,vDirtReach.y));' + #10 +
+    '      landBlend=1.-rp_unpavedCoverage(vRoadCoord,roadBits,vergeEdge,vGroundLocalPos.xz+phase,vergePixel);' + #10 +
     '      land=int(clamp(floor((vRoadCoord.y<0. ? vRoadStyle.x : vRoadStyle.y)+.5),0.,22.));' + #10 +
     '    }else if(proceduralRoad || matId==11){' + #10 +
-    '      float edge=100.;' + #10 +
     '      if(matId==13 || matId==11){' + #10 +
     '        vec2 ids=floor((vRoadStyle.zw-floor(vRoadStyle.zw+.5))*64.+.5)-1.;' + #10 +
     '        vec2 d=mix(vec2(100.),vRoadStyle.xy,step(vec2(0.),ids));' + #10 +
-    '        bool first=d.x<d.y;edge=min(d.x,d.y);land=int(first ? ids.x : ids.y);' + #10 +
-    '      }else if(vRoadCoord.w>.5){' + #10 +
-    '        edge=vRoadCoord.z*.5-abs(vRoadCoord.y);' + #10 +
+    '        bool first=d.x<d.y;vergeEdge=min(d.x,d.y);land=int(first ? ids.x : ids.y);' + #10 +
+    '      }else if(vRoadCoord.w>.5 && vGroundUV.x > -8.){' + #10 +
     '        float lanes=vRoadCoord.y<0. ? vRoadStyle.x : vRoadStyle.y;' + #10 +
     '        land=int(floor((lanes-floor(lanes+.5))*64.+.5))-1;' + #10 +
-    '      }' + #10 +
-    '      if(land>=0 && land<=22 && edge<.65){' + #10 +
-    '        vec2 cover=gcPavementVerge(rockPosition.xz,max(0.,edge),vergePixel,matId==11,deposit);' + #10 +
-    '        landBlend=cover.x;depositAmount=cover.y*(1.-landBlend);' + #10 +
-    '        albedoLin=mix(albedoLin,gc_SRGBtoLINEAR(deposit),depositAmount);' + #10 +
-    '        roadColor.a=mix(roadColor.a,.94,depositAmount);' + #10 +
+    '        if(land>=0 || (matId>=24 && matId<=27))vergeEdge=vRoadCoord.z*.5-abs(vRoadCoord.y);' + #10 +
     '      }' + #10 +
     '    }' + #10 +
+    '    bool sealed=land>22;' + #10 +
+    '    // Keep scattered items in world coordinates across the paved lip.' + #10 +
+    '    // No loose soil or weeds on the road and no spill into paint or crossings.' + #10 +
+    '    float stoneEdge=sealed ? vergeEdge : min(walkEdge,min(pavingContact.x,pavingContact.y));' + #10 +
+    '    if(stoneEdge>=0. && stoneEdge<.51 && vergePixel<.09 && rz_scene.w<1.){' + #10 +
+    '        float drift=gcVergeNoise(rockPosition.xz,1.,373u);' + #10 +
+    '        float deposits=1.-smoothstep(.052,.15+.36*drift,stoneEdge);' + #10 +
+    '        if(walkEdge<.33)' + #10 +
+    '            albedoLin=gcWalkRim(albedoLin,rockPosition.xz,walkEdge,vergePixel,drift);' + #10 +
+    '        gcRoadEye=normalize(gLodToCamera);' + #10 +
+    '        vec4 item=gcRoadScatter(rockPosition.xz,rndLocalDx,rndLocalDy,vergePixel,deposits*(.24+.76*drift));' + #10 +
+    '        if(item.a>.002){' + #10 +
+    '            albedoLin=mix(albedoLin,gc_SRGBtoLINEAR(item.rgb/item.a),item.a);' + #10 +
+    '            roadColor.a=mix(roadColor.a,.89,item.a);' + #10 +
+    '        }' + #10 +
+    '    }' + #10 +
+    '    // Narrow grime and contact shade at a sealed gutter. Keep line paint' + #10 +
+    '    // visible and keep grass, rocks and sand off a raised stone.' + #10 +
+    '    if(sealed && vergeEdge<.35 && vergeEdge>-.025){' + #10 +
+    '        float silt=gcVergeNoise(rockPosition.xz,2.,73u);' + #10 +
+    '        float gutter=(1.-smoothstep(.012,.094+.16*silt,vergeEdge))*(1.-smoothstep(.06,.27,vergePixel));' + #10 +
+    '        albedoLin*=vec3(1.)-vec3(.31,.34,.38)*gutter;' + #10 +
+    '        land=-1;' + #10 +
+    '    }' + #10 +
+    '    // One sediment / scatter evaluation per fragment, including the land' + #10 +
+    '    // side of the boundary. Do not run the atlas for an opaque snow cover.' + #10 +
+    '    float wear=0.;' + #10 +
+    '    if(flatGrass && vRoadStyle.y>.5 && vRoadStyle.x<1.18 && vergePixel<.38 && rz_scene.w<1.){' + #10 +
+    '        float growth=gcVergeGrowth(mod(rockPosition.xz,256.),vRoadStyle.x);' + #10 +
+    '        wear=(1.-growth)*(1.-smoothstep(.12,.38,vergePixel));' + #10 +
+    '    }' + #10 +
+    '    bool grassBank=land==0 || land==1 || land==2 || land==8 || land==9;' + #10 +
+    '    bool dirtBank=unpaved && grassBank;' + #10 +
+    '    bool worn=wear>.001;' + #10 +
+    '    // The mask (including clipped joins) decides where soil is needed.' + #10 +
+    '    // The signed-distance guard belongs only to conventional shoulders.' + #10 +
+    '    bool showBed=dirtBank && landBlend>0. && vergePixel<.38;' + #10 +
+    '    if(worn || showBed || (!dirtBank && !sealed && vergeEdge<.82 && vergeEdge>-.025 && vergePixel<.38)){' + #10 +
+    '        vec3 earth=albedoLin;' + #10 +
+    '        float blend=landBlend,rough=roadColor.a;' + #10 +
+    '        gcRoadEye=normalize(gLodToCamera);' + #10 +
+    '        // Crossfall feeds the lower edge. Flat gutters hold more water.' + #10 +
+    '        float slope=dot(Ngeo.xz,Ngeo.xz);' + #10 +
+    '        float side=dot(Ngeo.xz,normalize(Tgeo.xz+vec2(1e-8)))*sign(vRoadCoord.y);' + #10 +
+    '        gcRoadDownhill=vec2(clamp(side*16.,-1.,1.),1.-smoothstep(.0001,.004,slope));' + #10 +
+    '        // At a grass/dirt boundary the road already has a coverage mask.' + #10 +
+    '        // Sample the continuous exposed bed there, including its litter,' + #10 +
+    '        // and use the mask just once, after both materials are lit.' + #10 +
+    '        bool soil=worn || dirtBank;' + #10 +
+    '        gcRoadVerge(rockPosition.xz,rndLocalDx,rndLocalDy,soil ? 0. : max(0.,vergeEdge),vergePixel,' + #10 +
+    '                    soil || matId==11,worn || land>=0,unpaved,' + #10 +
+    '                    worn ? vRoadStyle.xz : vec2(dirtBank ? 0. : 100.,0.),' + #10 +
+    '                    gc_SunDirToward,blend,earth,rough);' + #10 +
+    '        if(worn)albedoLin=mix(albedoLin,earth,wear);' + #10 +
+    '        else if(dirtBank)landAlbedo=earth;' + #10 +
+    '        else{landBlend=blend;albedoLin=earth;roadColor.a=rough;}' + #10 +
+    '    }' + #10 +
+    '    // On paved roads the transition now extends OUT into the actual soil.' + #10 +
+    '    // A separate band of opaque green on the gravel would duplicate it.' + #10 +
+    '    bool grassLip=!unpaved && grassBank;' + #10 +
+    '    if(grassLip)landBlend=0.;' + #10 +
     '    if(landBlend>0.){' + #10 +
-    '        landGrass=land==0 || land==1 || land==2 || land==8 || land==9;' + #10 +
-    '        gcRoadLand(land,vGroundLocalPos.xz,rndLocalDx,rndLocalDy,landAlbedo,landNormal,landMask);' + #10 +
-    '        landAlbedo=gc_SRGBtoLINEAR(landAlbedo);' + #10 +
+    '        landGrass=grassBank;' + #10 +
+    '        // The grass terrain starts with exposed soil. Carry the very same' + #10 +
+    '        // sediment through the irregular dirt shoulder, then fade to the' + #10 +
+    '        // distant land texture at the same footprint as the outer wear.' + #10 +
+    '        float bare=showBed ? 1.-smoothstep(.12,.38,vergePixel) : 0.;' + #10 +
+    '        if(bare<1.){' + #10 +
+    '            vec3 surface;' + #10 +
+    '            gcRoadLand(land,vGroundLocalPos.xz,rndLocalDx,rndLocalDy,surface,landNormal,landMask);' + #10 +
+    '            if(land==12)surface=gcPavedArea(surface,rockPosition.xz,vergePixel,vec3(100.,100.,-1.));' + #10 +
+    '            landAlbedo=mix(gc_SRGBtoLINEAR(surface),landAlbedo,bare);' + #10 +
+    '        }' + #10 +
     '        landAlbedo=mix(landAlbedo,gc_SRGBtoLINEAR(u_ground_fallback_rgb[land]),clamp(u_ground_tint_amount,0.,1.));' + #10 +
     '        if(land!=20 && land!=19 && (land<15 || land>18)){' + #10 +
     '          float halo=sampleRoadHaloFactor(vGroundObjPos);if(halo>.001)landAlbedo=mix(landAlbedo,sampleSandySoilAlbedoLinear(vGroundObjPos),halo);}' + #10 +
+    '        // Both sides of a road / gravel boundary use the same grains.' + #10 +
+    '        // Keep the matching land normal and roughness across the join.' + #10 +
+    '        if(land==11 && !unpaved)landAlbedo=mix(albedoLin,landAlbedo,smoothstep(.12,.38,vergePixel));' + #10 +
     '        if(landGrass)gc_road_land_display.a=landBlend;' + #10 +
     '    }' + #10 +
     '#ifdef DIAG_NRMSAMPLE' + #10 +
@@ -1697,34 +1840,123 @@ begin
     '    }' + #10 +
     '    float grassFootprint=max(length(rndLocalDx),length(rndLocalDy));' + #10 +
     '    if(landBlend>0. && !landGrass)albedoLin=mix(albedoLin,landAlbedo,landBlend);' + #10 +
+    '    // Terrain grass uses the canopy display transform, gravel uses scene' + #10 +
+    '    // lighting. Cross-fade both lighting responses over the same sediment.' + #10 +
+    '    // Sharing albedo alone leaves a conspicuous straight exposure seam.' + #10 +
+    '    if(grassLip && vergeEdge<.37 && vergePixel<.38){' + #10 +
+    '        float fingers=gcVergeNoise(rockPosition.xz,4.,737u);' + #10 +
+    '        float reach=.115+.25*fingers;' + #10 +
+    '        gc_road_land_display.a=(1.-smoothstep(.014,reach,vergeEdge))*(1.-smoothstep(.12,.38,vergePixel));' + #10 +
+    '        landAlbedo=albedoLin*vec3(1.86,1.8,1.71);' + #10 +
+    '    }' + #10 +
     '    float snow=0.;' + #10 +
     '    vec3 snowAlbedo=vec3(0.);' + #10 +
     '    if(rz_scene.w>0.){' + #10 +
-    '        // Broad drifts follow metres on the map, including across tile boundaries.' + #10 +
-    '        vec3 field=snowDriftField(rockPosition.xz);' + #10 +
+    '        // Use the display footprint along the boundary to keep a ploughed' + #10 +
+    '        // edge crisp even when the camera looks almost parallel to the road.' + #10 +
+    '        vec2 snowPoint=rockPosition.xz;' + #10 +
+    '        vec3 field=snowDriftField(snowPoint);' + #10 +
     '        float drift=.5+.5*field.x;' + #10 +
-    '        snowAlbedo=mix(vec3(.69,.76,.82),vec3(.86,.90,.94),drift);' + #10 +
+    '        vec3 roll=snowGroundRolling(snowPoint,field,grassFootprint);' + #10 +
+    '        float accumulation=clamp(.5+.43*field.x+.14*roll.z,0.,1.);' + #10 +
+    '        snowAlbedo=mix(vec3(.588,.718,.858),vec3(.99,1.,1.02),accumulation);' + #10 +
     '        snow=rz_scene.w*smoothstep(.23,.77,Ngeo.y);' + #10 +
-    '        if(isRoadOriented || proceduralRoad){' + #10 +
-    '            float shoulder=vRoadCoord.z>.05 && vRoadCoord.w>=0. ?' + #10 +
-    '                smoothstep(.66,.98,2.*abs(vRoadCoord.y)/max(.05,vRoadCoord.z)) : 0.;' + #10 +
-    '            snow*=max(landBlend,mix(.035,.92,shoulder));' + #10 +
+    '        vec2 bankSlope=vec2(0.);' + #10 +
+    '        bool curbFace=vRoadCoord.w < -1.5;' + #10 +
+    '        bool cleared=!curbFace && (isRoadOriented || proceduralRoad);' + #10 +
+    '        bool besideRoad=isGrassBase && vRoadStyle.y>.5 && !cleared;' + #10 +
+    '        float edge=99.;' + #10 +
+    '        if(cleared){' + #10 +
+    '            if(vRoadCoord.z>.05 && vRoadCoord.w>=0. && vGroundUV.x > -8.)' + #10 +
+    '                edge=vRoadCoord.z*.5-abs(vRoadCoord.y);' + #10 +
+    '            if(unpaved)edge=vergeEdge;' + #10 +
+    '            else if(matId==11 || matId==13)edge=min(edge,vergeEdge);' + #10 +
+    '        }else if(besideRoad)edge=-vRoadStyle.x;' + #10 +
+    '        vec2 dEdge=vec2(dFdx(edge),dFdy(edge));' + #10 +
+    '        float across=length(dEdge);' + #10 +
+    '        float cover=.018;' + #10 +
+    '        float rubble=0.;' + #10 +
+    '        if(abs(edge)<1.50 && (cleared || besideRoad)){' + #10 +
+    '            float det=rndLocalDx.x*rndLocalDy.y-rndLocalDx.y*rndLocalDy.x;' + #10 +
+    '            vec2 unitEdge=dEdge.x*rndLocalDy-dEdge.y*rndLocalDx;' + #10 +
+    '            unitEdge=vec2(unitEdge.y,-unitEdge.x)*sign(det);' + #10 +
+    '            float gradient=length(unitEdge);' + #10 +
+    '            unitEdge/=max(gradient,1.e-7);' + #10 +
+    '            // Slivers and road corners are not always signed-distance fields.' + #10 +
+    '            float valid=smoothstep(.04,.76,gradient/max(abs(det),1.e-10));' + #10 +
+    '            float fringe=1.-smoothstep(.12,1.11,abs(edge+.12));' + #10 +
+    '            float smallPixel=min(grassFootprint,sqrt(abs(det))*1.6);' + #10 +
+    '            vec3 debris=vec3(0.);' + #10 +
+    '            if(fringe>0. && grassFootprint<.26)' + #10 +
+    '                debris=snowDebris(snowPoint,mix(smallPixel,grassFootprint,.35));' + #10 +
+    '            rubble=fringe*debris.z;' + #10 +
+    '            float noisyEdge=edge-.098*rubble*smoothstep(.0,.13,abs(edge));' + #10 +
+    '            vec4 bank=snowPlough(snowPoint,noisyEdge,drift,grassFootprint,across);' + #10 +
+    '            // At a clipped verge the distance can be constant on one triangle.' + #10 +
+    '            // Only the directed ridge needs a reliable cross-road gradient.' + #10 +
+    '            // Keep the world-space granules continuous through both sides.' + #10 +
+    '            // Loose dirt has a churned apron on the road side of the bank.' + #10 +
+    '            // Its clipped strips do not carry a crossfall direction.' + #10 +
+    '            float rimSlope=unpaved ? 0. : valid*smoothstep(.022,.105,abs(edge));' + #10 +
+    '            bankSlope=.77*bank.z*rimSlope*unitEdge+fringe*debris.xy*1.52;' + #10 +
+    '            float soiled=bank.w*clamp(1.-1.14*rubble,.0,2.38);' + #10 +
+    '            snowAlbedo*=vec3(1.)-soiled*vec3(.87,.98,1.16);' + #10 +
+    '            snowAlbedo*=1.+clamp(.155*rubble,-.33,.16);' + #10 +
+    '            if(cleared){' + #10 +
+    '                float rim=1.-roadJoin;' + #10 +
+    '                float wet=(1.-bank.x)*bank.y*rz_scene.w*rim;' + #10 +
+    '                bankSlope*=rim;' + #10 +
+    '                albedoLin*=1.-.57*wet;' + #10 +
+    '                roadColor.a=mix(roadColor.a,.36,wet);' + #10 +
+    '                cover=mix(cover,1.,bank.x*rim);' + #10 +
+    '            }' + #10 +
+    '        }' + #10 +
+    '        if(curbFace)snow*=.84;' + #10 +
+    '        else if(cleared){' + #10 +
+    '            // Compressed snow leaves a darker, smoother melt film on' + #10 +
+    '            // exposed pavement. Keep the aggregate, joints and lane paint.' + #10 +
+    '            float damp=rz_scene.w*(1.-landBlend)*(1.-cover)*smoothstep(.2,.8,drift);' + #10 +
+    '            if(!unpaved) {' + #10 +
+    '                albedoLin*=mix(vec3(1.),vec3(.72,.76,.81),.41*rz_scene.w+.59*damp);' + #10 +
+    '                roadColor.a=mix(roadColor.a,min(roadColor.a,.57),.48*damp);' + #10 +
+    '            }' + #10 +
+    '            snow*=max(landBlend,cover);' + #10 +
+    '            gp_mask*=1.-snow;' + #10 +
     '        }' + #10 +
     '        if(matId==20)snowAlbedo=vec3(.36,.56,.66);' + #10 +
-    '        else if(snow>.04 && grassFootprint<.45){' + #10 +
+    '        else if(snow>.04){' + #10 +
     '            float depth=smoothstep(.54,.92,snow*(.76+.24*drift));' + #10 +
-    '            vec3 shape=snowRelief(rockPosition.xz,grassFootprint,depth,true,field);' + #10 +
-    '            vec3 n=snowNormal(Ngeo,shape.xy);' + #10 +
+    '            vec3 shape=snowRelief(snowPoint,grassFootprint,depth,true,field);' + #10 +
+    '            vec3 n=snowNormal(Ngeo,shape.xy+roll.xy+bankSlope);' + #10 +
     '            snowAlbedo*=vec3(1.)-shape.z*vec3(1.,.88,.72);' + #10 +
+    '            if(pavingContact.x<.42)' + #10 +
+    '                snowAlbedo*=gcPavingSnow(snowPoint,grassFootprint,pavingContact.x,drift);' + #10 +
     '            vec3 light=normalize(gc_SunDirToward);' + #10 +
-    '            // The key light becomes the moon at night. The palette disambiguates it.' + #10 +
-    '            float daylight=(1.-smoothstep(.01,.14,rz_daylight.y))*smoothstep(.055,.19,light.y);' + #10 +
-    '            gc_snowRelight=snow*daylight*(max(dot(n,light),0.)-max(dot(Ngeo,light),0.));' + #10 +
-    '            gc_snowSpark=snow*snowGlint(rockPosition.xz,grassFootprint,n,light,normalize(gLodToCamera),daylight);' + #10 +
+    '            float daylight=(1.-smoothstep(.01,.14,rz_daylight.y))*smoothstep(.027,.135,light.y);' + #10 +
+    '            gc_snowCover=snow*daylight;' + #10 +
+    '            gc_snowRelight=gc_snowCover*(max(dot(n,light),0.)-max(dot(Ngeo,light),0.));' + #10 +
+    '            gc_snowSpark=snow*snowGlint(snowPoint,grassFootprint,n,light,normalize(gLodToCamera),daylight);' + #10 +
     '        }' + #10 +
-    '        albedoLin=mix(albedoLin,snowAlbedo,snow);' + #10 +
-    '        if(gc_road_land_display.a>0.)gc_road_land_display.rgb=gcGrassDisplayColor(' + #10 +
-    '            mix(landAlbedo,snowAlbedo,rz_scene.w),vGroundLocalPos.xz,grassFootprint);' + #10 +
+    '        // Snow must have one exposure on both sides of the clearing line.' + #10 +
+    '        // In display-space grass mode keep the uncovered road in the PBR' + #10 +
+    '        // pass. Composite snow once, through the ground shadow hook.' + #10 +
+    '#ifndef GC_GRASS_NATIVE_LIGHTING' + #10 +
+    '        // A gravel shoulder can be an independent land polygon (no road' + #10 +
+    '        // coordinates). Include every snow-covered PBR base except ice.' + #10 +
+    '        if(!gc_grass_display_active && snow>0. && matId!=20){' + #10 +
+    '            float bare=gc_road_land_display.a*(1.-snow);' + #10 +
+    '            float opacity=bare+snow;' + #10 +
+    '            vec3 coat=gcGrassDisplayColor(snowAlbedo,vGroundLocalPos.xz,grassFootprint);' + #10 +
+    '            vec3 soil=vec3(0.);' + #10 +
+    '            if(bare>.001)soil=gcGrassDisplayColor(landAlbedo,vGroundLocalPos.xz,grassFootprint);' + #10 +
+    '            gc_road_land_display=vec4((coat*snow+soil*bare)/max(.0001,opacity),opacity);' + #10 +
+    '        }else' + #10 +
+    '#endif' + #10 +
+    '        {' + #10 +
+    '            albedoLin=mix(albedoLin,snowAlbedo,snow);' + #10 +
+    '            if(gc_road_land_display.a>0.)gc_road_land_display.rgb=gcGrassDisplayColor(' + #10 +
+    '                mix(landAlbedo,snowAlbedo,rz_scene.w),vGroundLocalPos.xz,grassFootprint);' + #10 +
+    '        }' + #10 +
     '    }' + #10 +
     '    if(gc_road_land_display.a>0. && rz_scene.w==0.)gc_road_land_display.rgb=gcGrassDisplayColor(landAlbedo,vGroundLocalPos.xz,grassFootprint);' + #10 +
     '#ifdef GC_GRASS_NATIVE_LIGHTING' + #10 +
@@ -1811,6 +2043,16 @@ begin
     '        maskSample=mix(maskSample,vec4(rockSurface.x,0.0,rockSurface.y,1.0),blendRock);' + #10 +
     '    }' + #10 +
     '    float perceptualRoughness = mix(clamp(maskSample.r, 0.04, 1.0),.94,snow);' + #10 +
+    '    // The daylight post pass knows the actual lamp visibility. Convey only' + #10 +
+    '    // the worn asphalt response through the existing opaque screen channel.' + #10 +
+    '    if(castle_ScreenEmission && rz_daylight.z>.001 && snow<.20 && !unpaved &&' + #10 +
+    '       vRoadCoord.w>=-1.5 && (matId==13 || (matId>=24 && matId<=27))) {' + #10 +
+    '        float polished=1.-smoothstep(.59,.96,perceptualRoughness);' + #10 +
+    '        float detail=1.-smoothstep(.022,.14,vergePixel);' + #10 +
+    '        float relief=clamp(dot(nrmSample.xy-vec2(.5),vec2(4.3,3.8)),-.24,.24);' + #10 +
+    '        float gloss=clamp(.19+.28*polished+relief*detail,.055,.59);' + #10 +
+    '        gc_pavement=mix(gloss,.99,gp_mask)*(1.-landBlend)*(1.-smoothstep(.03,.20,snow));' + #10 +
+    '    }' + #10 +
     '#ifdef DIAG_ROUGH' + #10 +
     '    fragment_color = vec4(vec3(perceptualRoughness), 1.0); return;' + #10 +
     '#endif' + #10 +
@@ -1902,19 +2144,26 @@ begin
     '    }' + #10 +
     '    // All coverage collectors have run now; keep indirect light in shadow.' + #10 +
     '    float sunVisibility=1.;' + #10 +
-    '    if(gc_scene_valid || gc_snowRelight!=0. || gc_snowSpark>0.)sunVisibility-=gc_shadowCoverage();' + #10 +
+    '    if(gc_scene_valid || gc_snowCover>0.)sunVisibility-=gc_shadowCoverage();' + #10 +
     '    if(gc_scene_valid)color.rgb=rzSceneDisplay(gc_scene_direct*sunVisibility+gc_scene_indirect);' + #10 +
     '    if(gc_road_land_display.a>0.){' + #10 +
     '      vec4 land=vec4(gc_road_land_display.rgb,1.);gc_grass_applyShadow(land);' + #10 +
     '      color.rgb=mix(color.rgb,land.rgb,gc_road_land_display.a);' + #10 +
     '    }' + #10 +
     '#ifndef GC_GRASS_NATIVE_LIGHTING' + #10 +
-    '    if(gc_snowRelight!=0. || gc_snowSpark>0.){' + #10 +
+    '    if(gc_snowCover>0.){' + #10 +
     '        float sun=sunVisibility*clamp(rz_light.x*.25,0.,1.);' + #10 +
-    '        color.rgb*=1.+gc_snowRelight*sun*.86;' + #10 +
+    '        // Winter skylight is blue in occluded areas. Keep the sky' + #10 +
+    '        // contribution when the bank faces away from the sun.' + #10 +
+    '        vec3 skyFill=mix(vec3(.90,.976,1.135),vec3(1.055,1.05,1.063),sunVisibility);' + #10 +
+    '        color.rgb*=mix(vec3(1.),skyFill,gc_snowCover);' + #10 +
+    '        float exposure=gc_snowRelight*sun;' + #10 +
+    '        float fill=exposure/(1.+abs(exposure)*2.65);' + #10 +
+    '        color.rgb*=1.+mix(vec3(1.34,1.13,.77),vec3(.95,.91,.77),step(0.,fill))*fill;' + #10 +
     '        color.rgb=mix(color.rgb,vec3(1.,.985,.95),min(.86,gc_snowSpark*2.4)*sun);' + #10 +
     '    }' + #10 +
     '#endif' + #10 +
+    '    if(gc_pavement>=0.)color.a=rzPackRoad(gc_pavement);' + #10 +
     '    if(gp_mask>.001)color.rgb=mix(color.rgb,gpWaterFilm(color.rgb,gp_normal,normalize(gLodToCamera),normalize(gc_SunDirToward)),gp_mask);' + #10 +
     '}' + #10;
   Result:=Result+#10+
@@ -2094,8 +2343,11 @@ end;
 function TGroundAtlas.BuildSignature: string;
 var i: Integer;
 begin
-  Result := Format('GROUND;GRASS_TOP=6;L=%dx%dx%d;N=%d',
-    [Layout.GridCols, Layout.GridRows, Layout.TilePixels, GROUND_MAT_COUNT]);
+  { GRASS_TOP tracks how FillGrassTopCell composites the overhead views.
+    They can also change when the blade atlas is regenerated in place. }
+  Result := Format('GROUND;GRASS_TOP=6;GRASS_MODEL=%d;L=%dx%dx%d;N=%d',
+    [GRASS_MODEL_VERSION, Layout.GridCols, Layout.GridRows,
+     Layout.TilePixels, GROUND_MAT_COUNT]);
   for i := 0 to GROUND_MAT_COUNT - 1 do
     with GROUND_MATERIALS[i] do
       Result := Result + Format('|%s,%s,%s,%s,%s,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f',
@@ -2950,6 +3202,695 @@ begin
   FIndices[ATri * 3]     := Cardinal(I0);
   FIndices[ATri * 3 + 1] := Cardinal(I1);
   FIndices[ATri * 3 + 2] := Cardinal(I2);
+end;
+
+{ Older carves can contain a full cell on the wrong side of a road
+  coincident with a grid line. Recognise only the complete square, with
+  every U clamped to the same edge and a continuous grass surface already
+  present at all of its corners. Reuse those vertices on the working mesh.
+  The source tile, welded positions, topology and collision heights stay put. }
+{ A legacy mesh may already contain the two sides of an inside bend at
+  different stations. A single tilted sliver here also tilts the connected
+  fan on the verge. Limit the cross-slope of the whole patch together.
+  All changes are local to the unpublished composite and its contact copy. }
+function RelaxDirtBend(Comp:TGroundCompositeMesh;Apex:Integer;ContactMesh:TMesh;PathTip:Integer=-1;Shoulder:Integer=-1):Integer;
+const
+  Land=[GROUND_MAT_TERRAIN,GROUND_MAT_GRASS,GROUND_MAT_FOREST_FLOOR,
+        GROUND_MAT_SAND,GROUND_MAT_SOIL,GROUND_MAT_MANIC_GRASS];
+  Radius=0.55;
+  Walk=[GROUND_MAT_ROAD_FOOTWAY,GROUND_MAT_ROAD_CYCLEWAY];
+  MaxChange=0.04;
+type
+  TSample=record Pool:Integer;Delta:Single end;
+  TLimit=record
+    SA,SB,SC:Integer;
+    U,V,W,Bias,Allowance,Factor:Single;
+  end;
+var
+  Slots:array of Integer;
+  Samples:array of TSample;
+  Limits:array of TLimit;
+  N,M,I,J,K,Pass,L,R,T,Tip:Integer;
+  Center,P:TVector3;
+  Peak,Error,F:Single;
+  HasLand,SteepLand,SteepWalk,OnPath,Joined:Boolean;
+  Material:TGroundMaterialId;
+  PathWay:Int64;
+  Grade:Single;
+
+  procedure Constraint(IA,IB,IC:Integer;Surface:TGroundMaterialId);
+  var X,Y,Z,D,Normal:TVector3;AB,BC,CA,Along,W2:Single;Swap,A,B,C:Integer;
+  begin
+    A:=IA;B:=IB;C:=IC;
+    X:=Comp.FPool.PositionOf(A);Y:=Comp.FPool.PositionOf(B);Z:=Comp.FPool.PositionOf(C);
+    AB:=Sqr(X.X-Y.X)+Sqr(X.Z-Y.Z);
+    BC:=Sqr(Y.X-Z.X)+Sqr(Y.Z-Z.Z);
+    CA:=Sqr(Z.X-X.X)+Sqr(Z.Z-X.Z);
+    if (AB>BC) and (AB>=CA) then begin
+      Swap:=C;C:=A;A:=Swap;D:=Z;Z:=X;X:=D;BC:=AB;
+    end else if CA>BC then begin
+      Swap:=B;B:=A;A:=Swap;D:=Y;Y:=X;X:=D;BC:=CA;
+    end;
+    if BC<1e-8 then Exit;
+    { Project the opposing vertex X onto the longest side YZ. The
+      residual relative to its sampled terrain normal is linear in all
+      three height corrections, even for an almost collinear triangle. }
+    Along:=((X.X-Y.X)*(Z.X-Y.X)+(X.Z-Y.Z)*(Z.Z-Y.Z))/BC;
+    D:=(X-Y)-(Z-Y)*Along;
+    Normal:=Comp.FPool.NormalOf(A);
+    if Normal.Y<0.92 then Exit;
+    if M=Length(Limits) then SetLength(Limits,2*M+32);
+    Limits[M].SA:=Slots[A];Limits[M].SB:=Slots[B];Limits[M].SC:=Slots[C];
+    with Limits[M] do begin
+      U:=Ord(SA<>0);V:=(Along-1)*Ord(SB<>0);W:=-Along*Ord(SC<>0);
+      W2:=U*U+V*V+W*W;
+      if W2<0.1 then Exit;
+      Bias:=D.Y+(Normal.X*D.X+Normal.Z*D.Z)/Normal.Y;
+      Allowance:=Grade*Sqrt(Sqr(D.X)+Sqr(D.Z))+0.00004;
+      Factor:=1.6/W2;
+    end;
+    { Require a real fold in both the path and the neighbouring soil.
+      Never adjust a sound junction solely on the basis of its grade. }
+    if OnPath and (Abs(Limits[M].Bias)>0.88*Sqrt(Sqr(D.X)+Sqr(D.Z))) then begin
+      if Surface in Walk then SteepWalk:=True;
+      if Surface in Land then SteepLand:=True;
+    end;
+    Inc(M);
+  end;
+
+  function Excess(const Bound:TLimit):Single;inline;
+  begin
+    with Bound do begin
+      Result:=Bias+Samples[SA].Delta*U+Samples[SB].Delta*V+Samples[SC].Delta*W;
+      Result:=Result-EnsureRange(Result,-Allowance,Allowance);
+    end;
+  end;
+
+begin
+  Result:=0;N:=0;M:=0;HasLand:=False;
+  OnPath:=PathTip>=0;Joined:=False;PathWay:=0;SteepLand:=False;SteepWalk:=False;
+  if OnPath then begin
+    Center:=Comp.FPool.PositionOf(Shoulder);Tip:=PathTip;Grade:=0.24;
+  end else begin
+    Center:=Comp.PositionOf(Apex);Tip:=Comp.FVerts[Apex].PoolIdx;Grade:=0.20;
+  end;
+  SetLength(Slots,Comp.FPool.Count);SetLength(Samples,32);
+  { Slot zero is fixed, including every point outside this same-way patch. }
+  if OnPath then begin
+    for I:=0 to Comp.FVertCount-1 do
+      if (Comp.FVerts[I].PoolIdx=Tip) and (Comp.FMaterialIds[I] in Walk) then begin
+        PathWay:=Comp.FVerts[I].OsmId;Break;
+      end;
+    if (PathWay<=0) or (Comp.FPool.NormalOf(Tip).Y<0.92) then Exit;
+    N:=1;Slots[Tip]:=N;Samples[N].Pool:=Tip;
+  end;
+  for I:=0 to Comp.FVertCount-1 do begin
+    if (Comp.FVerts[I].OsmId<>Comp.FVerts[Apex].OsmId) or (Comp.FMaterialIds[I]<>Comp.FMaterialIds[Apex]) then Continue;
+    K:=Comp.FVerts[I].PoolIdx;
+    if Slots[K]<>0 then Continue;
+    if OnPath and (K=Comp.FVerts[Apex].PoolIdx) then Continue;
+    P:=Comp.FPool.PositionOf(K);
+    if Sqr(P.X-Center.X)+Sqr(P.Z-Center.Z)>Sqr(Radius) then Continue;
+    if (Abs(P.Y-Center.Y)>0.18) or (Comp.FPool.NormalOf(K).Y<0.94) then Exit;
+    Inc(N);
+    if N>=Length(Samples) then SetLength(Samples,2*N+16);
+    Slots[K]:=N;Samples[N].Pool:=K;
+  end;
+  if (N<3) or (OnPath and (Slots[Shoulder]=0)) then Exit;
+  for I:=0 to Comp.FIndexCount div 3-1 do begin
+    J:=I*3;
+    L:=Comp.FVerts[Comp.FIndices[J]].PoolIdx;R:=Comp.FVerts[Comp.FIndices[J+1]].PoolIdx;T:=Comp.FVerts[Comp.FIndices[J+2]].PoolIdx;
+    if (Slots[L]=0) and (Slots[R]=0) and (Slots[T]=0) then Continue;
+    Material:=Comp.FMaterialIds[Comp.FIndices[J]];
+    if Material in Land then begin
+      if (L=Tip) or (R=Tip) or (T=Tip) then HasLand:=True;
+    end else if OnPath and (Material in Walk) then begin
+      if (L=Comp.FVerts[Apex].PoolIdx) or (R=Comp.FVerts[Apex].PoolIdx) or
+         (T=Comp.FVerts[Apex].PoolIdx) then Joined:=True;
+      for K:=J to J+2 do
+        if (Comp.FVerts[Comp.FIndices[K]].OsmId<>PathWay) or
+          ((Slots[Comp.FVerts[Comp.FIndices[K]].PoolIdx]<>0) and
+           (Comp.FVerts[Comp.FIndices[K]].PoolIdx<>Tip)) then Exit;
+    end else for K:=J to J+2 do
+      if (Comp.FMaterialIds[Comp.FIndices[K]]<>Comp.FMaterialIds[Apex]) or
+        (OnPath and (Comp.FVerts[Comp.FIndices[K]].PoolIdx=Tip)) or
+        (Comp.FVerts[Comp.FIndices[K]].OsmId<>Comp.FVerts[Apex].OsmId) then Exit;
+    Constraint(L,R,T,Material);
+  end;
+  if not HasLand or (M<3) then Exit;
+  if OnPath and not (Joined and SteepLand and SteepWalk) then Exit;
+  { Project onto the admissible height intervals with bounded relaxation.
+    A patch that cannot satisfy its fixed neighbours stays untouched. }
+  for Pass:=1 to 48 do begin
+    Peak:=0;
+    for I:=0 to M-1 do with Limits[I] do begin
+      Error:=Excess(Limits[I]);Peak:=Max(Peak,Abs(Error));
+      F:=Error*Factor;
+      Samples[SA].Delta:=Samples[SA].Delta-U*F;
+      Samples[SB].Delta:=Samples[SB].Delta-V*F;
+      Samples[SC].Delta:=Samples[SC].Delta-W*F;
+    end;
+    if Peak<0.00001 then Break;
+  end;
+  for I:=0 to M-1 do
+    if Abs(Excess(Limits[I]))>0.00015+Limits[I].Allowance then Exit;
+  for I:=1 to N do
+    if OnPath and (Samples[I].Pool=Tip) then begin
+      if Abs(Samples[I].Delta)>0.10 then Exit;
+    end else if Abs(Samples[I].Delta)>MaxChange then Exit;
+  for I:=1 to N do begin
+    K:=Samples[I].Pool;P:=Comp.FPool.PositionOf(K);
+    if P.Y=P.Y+Samples[I].Delta then Continue;
+    P.Y:=P.Y+Samples[I].Delta;Comp.FPool.SetPosition(K,P);Inc(Result);
+  end;
+  if ContactMesh<>nil then for I:=0 to Comp.FVertCount-1 do begin
+    K:=Comp.FVerts[I].PoolIdx;
+    if Slots[K]=0 then Continue;
+    P:=ContactMesh.VertexAt[I].Position;P.Y:=Comp.FPool.PositionOf(K).Y;
+    ContactMesh.SetVertexPosition(I,P);
+  end;
+end;
+
+function TGroundCompositeMesh.LevelDirtJoins(ContactMesh:TMesh):Integer;
+const
+  Unpaved=[GROUND_MAT_ROAD_SAND,GROUND_MAT_ROAD_DIRT];
+  Mixed=-1;
+  Protected=-2;
+type
+  TLink=record
+    Owner,Mate:Integer;  { 1-based composite vertex and pool index respectively }
+    Leveled:Boolean;
+  end;
+  TStrip=record A,B,C:Integer end;
+var
+  Lookup:array of Integer;
+  Links:array of TLink;
+  Strips,Cuts:array of TStrip;
+  Seen:array of Integer;
+  Count,FixedFolds,N,Used,I,J,A,B,C,U,V:Integer;
+  Face:array[0..2] of Integer;
+  Point:array[0..2] of TVector3;
+  P:TVector3;
+
+  { One narrow edge can be intentional. Require two different steep
+    edges of the same dirt way meeting at a common high or low point. }
+  procedure CheckTip(L,R:Integer);
+  var Slot,Prev:Integer;Y:Single;
+  begin
+    Slot:=FVerts[L].PoolIdx;
+    Prev:=Seen[Slot];
+    if Prev<0 then Exit;
+    if Prev=0 then begin Seen[Slot]:=R+1;Exit end;
+    Dec(Prev);
+    if (FVerts[R].PoolIdx=FVerts[Prev].PoolIdx) or (FVerts[Prev].OsmId<>FVerts[R].OsmId) then Exit;
+    Y:=PositionOf(L).Y;
+    if (Y-PositionOf(Prev).Y)*(Y-PositionOf(R).Y)<=0 then Exit;
+    Seen[Slot]:=-1;
+    Inc(FixedFolds,RelaxDirtBend(Self,L,ContactMesh));
+  end;
+
+  procedure Pair(L,R:Integer);inline;
+  begin
+    if Lookup[L]=0 then begin
+      Inc(Used);Lookup[L]:=Used;Links[Used].Mate:=R+1;
+    end else if Links[Lookup[L]].Mate<>R+1 then Links[Lookup[L]].Mate:=Mixed;
+  end;
+
+  { Ignore unreferenced vertices left by old triangulations. Only live
+    faces can mark a connection to another way or to a hard surface. }
+  procedure Attach(Vertex:Integer);
+  var Slot,Prev:Integer;
+  begin
+    Slot:=Lookup[FVerts[Vertex].PoolIdx];
+    if Slot=0 then Exit;
+    if FMaterialIds[Vertex] in Unpaved then begin
+      Prev:=Links[Slot].Owner;
+      if FVerts[Vertex].OsmId=0 then Links[Slot].Owner:=Protected
+      else if Prev=0 then Links[Slot].Owner:=Vertex+1
+      else if (Prev>0) and (FVerts[Vertex].OsmId<>FVerts[Prev-1].OsmId) then Links[Slot].Owner:=Mixed;
+    end else if FMaterialIds[Vertex] in [GROUND_MAT_WATER,GROUND_MAT_PAVEMENT..GROUND_MAT_COBBLESTONE,
+      GROUND_MAT_ROAD_FIRST..GROUND_MAT_ROAD_RAILWAY] then Links[Slot].Owner:=Protected;
+  end;
+
+  { A cut a lattice step away from a junction can sample two different
+    road grades on the two banks of the same thin strip. At grazing sun
+    angles the resulting near-vertical face casts a stripe across the road. }
+  procedure Edge(X,Y,Z:Integer);
+  var H,D2:Single;L,R:Integer;
+  begin
+    H:=Abs(Point[X].Y-Point[Y].Y);
+    if H<0.006 then Exit;
+    D2:=Sqr(Point[X].X-Point[Y].X)+Sqr(Point[X].Z-Point[Y].Z);
+    if (H>=0.012) and (H<=0.055) and (D2>=Sqr(0.008)) and (D2<=Sqr(0.080)) and
+       (Sqr(H)>Sqr(0.56)*D2) and
+       (Min(Abs(FVerts[Face[X]].UV.X),Abs(1-FVerts[Face[X]].UV.X))<=0.075) and
+       (Abs(FVerts[Face[X]].UV.X-FVerts[Face[Y]].UV.X)<=0.035) and
+       (Sqr(Point[X].X-Point[Z].X)+Sqr(Point[X].Z-Point[Z].Z)>Sqr(0.46)) and
+       (NormalOf(Face[X]).Y>0.95) and (NormalOf(Face[Y]).Y>0.95) then begin
+      if Count=Length(Cuts) then SetLength(Cuts,2*Count+8);
+      Cuts[Count].A:=Face[X];Cuts[Count].B:=Face[Y];Inc(Count);
+    end;
+    if (D2<Sqr(0.001)) or (D2>Sqr(0.045)) or (Sqr(H)<Sqr(0.42)*D2) or
+       (Abs(FVerts[Face[X]].UV.X-FVerts[Face[Y]].UV.X)>0.025) or
+       (Sqr(Point[X].X-Point[Z].X)+Sqr(Point[X].Z-Point[Z].Z)<Sqr(0.25)) then Exit;
+    L:=FVerts[Face[X]].PoolIdx;R:=FVerts[Face[Y]].PoolIdx;
+    if (FPool.NormalOf(L).Y<0.9) or (FPool.NormalOf(R).Y<0.9) then Exit;
+    if N=Length(Strips) then SetLength(Strips,2*N+16);
+    Strips[N].A:=L;Strips[N].B:=R;Strips[N].C:=FVerts[Face[Z]].PoolIdx;
+    Inc(N);
+  end;
+
+  function Endpoints(K:Integer;out Anchor,FreeEnd:Integer):Boolean;
+  var L:Integer;
+  begin
+    Result:=False;
+    L:=Links[Lookup[K]].Mate-1;
+    if (L<0) or (Links[Lookup[L]].Mate<>K+1) then Exit;
+    { Keep large steps in the adjacency test so that a competing edge
+      protects the endpoint, but never move the step itself. }
+    if Abs(FPool.PositionOf(L).Y-FPool.PositionOf(K).Y)>0.04 then Exit;
+    if (Links[Lookup[K]].Owner=Mixed) and (Links[Lookup[L]].Owner>0) then
+    begin Anchor:=K;FreeEnd:=L end
+    else if (Links[Lookup[L]].Owner=Mixed) and (Links[Lookup[K]].Owner>0) then
+    begin Anchor:=L;FreeEnd:=K end
+    else Exit;
+    Result:=True;
+  end;
+
+  procedure MatchGrade(Anchor,FreeEnd:Integer);
+  var Fixed,Target,Normal:TVector3;
+  begin
+    if Links[Lookup[FreeEnd]].Leveled then Exit;
+    Fixed:=FPool.PositionOf(Anchor);
+    Normal:=FPool.NormalOf(Anchor);
+    Target:=FPool.PositionOf(FreeEnd);
+    { Keep the welded junction fixed. Continue its smooth sampled grade
+      a few millimetres out instead of changing the incoming road profile. }
+    Target.Y:=Fixed.Y-((Target.X-Fixed.X)*Normal.X+(Target.Z-Fixed.Z)*Normal.Z)/Normal.Y;
+    FPool.SetPosition(FreeEnd,Target);
+    Links[Lookup[FreeEnd]].Leveled:=True;
+    Inc(Result);
+  end;
+begin
+  Result:=0;N:=0;Count:=0;FixedFolds:=0;
+  if (ContactMesh<>nil) and (ContactMesh.VertexCount<>FVertCount) then
+    raise EArgumentException.Create('Ground contact source does not match composite');
+  for I:=0 to FIndexCount div 3-1 do begin
+    A:=FIndices[3*I];
+    if not (FMaterialIds[A] in Unpaved) or (FVerts[A].OsmId=0) then Continue;
+    B:=FIndices[3*I+1]; C:=FIndices[3*I+2];
+    if (FVerts[A].OsmId<>FVerts[B].OsmId) or (FVerts[A].OsmId<>FVerts[C].OsmId) then Continue;
+    Face[0]:=A;Face[1]:=B;Face[2]:=C;
+    for J:=0 to 2 do Point[J]:=PositionOf(Face[J]);
+    Edge(0,1,2);Edge(1,2,0);Edge(2,0,1);
+  end;
+  if Count>=2 then begin
+    SetLength(Seen,FPool.Count);
+    for I:=0 to Count-1 do begin
+      CheckTip(Cuts[I].A,Cuts[I].B);CheckTip(Cuts[I].B,Cuts[I].A);
+    end;
+    Result:=FixedFolds;
+  end;
+  if N<2 then Exit;
+  { Index the few candidate edges only, with slot zero for untouched
+    vertices. Most tiles do not allocate this table at all. }
+  SetLength(Lookup,FPool.Count);SetLength(Links,2*N+1);Used:=0;
+  for I:=0 to N-1 do begin
+    Pair(Strips[I].A,Strips[I].B);Pair(Strips[I].B,Strips[I].A);
+  end;
+  if Used<4 then Exit;
+  for I:=0 to FIndexCount div 3-1 do begin
+    A:=FIndices[3*I];
+    if not (FMaterialIds[A] in [GROUND_MAT_WATER,GROUND_MAT_PAVEMENT..GROUND_MAT_COBBLESTONE,
+      GROUND_MAT_ROAD_SAND..GROUND_MAT_ROAD_DIRT]) then Continue;
+    Attach(A);Attach(FIndices[3*I+1]);Attach(FIndices[3*I+2]);
+  end;
+  { Both ends of the long side need matching short edges. Do not disturb
+    an isolated corner, a single way, a real grade or an attached curb. }
+  for I:=0 to N-1 do
+    if Endpoints(Strips[I].A,A,B) and Endpoints(Strips[I].C,U,V) and
+       (FVerts[Links[Lookup[B]].Owner-1].OsmId=FVerts[Links[Lookup[V]].Owner-1].OsmId) then begin
+      MatchGrade(A,B);MatchGrade(U,V);
+    end;
+  if (Result=FixedFolds) or (ContactMesh=nil) then Exit;
+  { The caller owns an unpublished tile. The rendering and contact arrays
+    have the same indices, including UV splits at the verge. No file write. }
+  for I:=0 to FVertCount-1 do begin
+    J:=FVerts[I].PoolIdx;
+    if not Links[Lookup[J]].Leveled then Continue;
+    P:=ContactMesh.VertexAt[I].Position;
+    P.Y:=FPool.PositionOf(J).Y;
+    ContactMesh.SetVertexPosition(I,P);
+  end;
+end;
+
+function TGroundCompositeMesh.LevelPathCorners(ContactMesh:TMesh):Integer;
+const
+  Land=[GROUND_MAT_TERRAIN,GROUND_MAT_GRASS,GROUND_MAT_FOREST_FLOOR,
+        GROUND_MAT_SAND,GROUND_MAT_SOIL,GROUND_MAT_MANIC_GRASS];
+  Road=[GROUND_MAT_ROAD_MAJOR..GROUND_MAT_ROAD_SERVICE];
+  Walk=[GROUND_MAT_ROAD_FOOTWAY,GROUND_MAT_ROAD_CYCLEWAY];
+  InRoad=1; StepEnd=2; SharedStep=InRoad or StepEnd;
+  InDirt=4; Flare=8; SideStep=16;
+  Dirt=[GROUND_MAT_ROAD_SAND,GROUND_MAT_ROAD_DIRT];
+  { Distances in metres. Only a narrow cut (at most three lattice
+    steps) can justify adjusting the adjoining walking surface. }
+  MaxNear=0.35;
+  MaxCut=0.045;
+type
+  TMark=record
+    RoadVertex,PathVertex,TipBase:Integer; { 1-based, zero absent, negative protected }
+    FirstWedge,Count:Integer;
+    Moved:Boolean;
+  end;
+  TWedge=record
+    Anchor,Tip,FarEnd:Integer;
+    Radius2,Cross,Height,Offset:Single;
+  end;
+var
+  Kind:array of Byte;
+  Marks:array of TMark;
+  W:array of TWedge;
+  SlotOf:array of Integer;
+  I,J,A,B,C,N,Used:Integer;
+  Shared,DirtStep:Boolean;
+  DirtCount:Integer;
+  V:TVector3;
+
+  procedure Claim(var Owner:Integer; Vertex:Integer);inline;
+  begin
+    if Owner<0 then Exit;
+    if (FVerts[Vertex].OsmId<=0) or
+       ((Owner>0) and (FVerts[Owner-1].OsmId<>FVerts[Vertex].OsmId)) then Owner:=-1
+    else Owner:=Vertex+1;
+  end;
+
+  { Mark only a step that actually has a path edge. A short ramp on the
+    footway alone never calls for a correction. }
+  procedure CheckSide(U,V:Integer);inline;
+  var L,R:Integer; P,Q:TVector3; DY,D2:Single;
+  begin
+    L:=FVerts[U].PoolIdx; R:=FVerts[V].PoolIdx;
+    P:=FPool.PositionOf(L); Q:=FPool.PositionOf(R);
+    DY:=Abs(P.Y-Q.Y);
+    if (DY<0.045) or (DY>0.20) then Exit;
+    D2:=Sqr(P.X-Q.X)+Sqr(P.Z-Q.Z);
+    if (DY>=0.075) and (D2<=Sqr(0.55)) and (Sqr(DY)>Sqr(0.28)*D2) then begin
+      Kind[L]:=Kind[L] or SideStep; Kind[R]:=Kind[R] or SideStep;
+      if ((Kind[L] or Kind[R]) and Flare)<>0 then DirtStep:=True;
+    end;
+    if (D2>Sqr(MaxNear)) or (Sqr(DY)<Sqr(0.35)*D2) then Exit;
+    Kind[L]:=Kind[L] or StepEnd; Kind[R]:=Kind[R] or StepEnd;
+    if ((Kind[L] and SharedStep)=SharedStep) or ((Kind[R] and SharedStep)=SharedStep) then Shared:=True;
+  end;
+
+  procedure MarkDirt(Vertex:Integer);inline;
+  var Slot:Integer;
+  begin
+    Slot:=FVerts[Vertex].PoolIdx;
+    Kind[Slot]:=Kind[Slot] or InDirt;
+    if (FVerts[Vertex].UV.X< -0.035) or (FVerts[Vertex].UV.X>1.035) then begin
+      Kind[Slot]:=Kind[Slot] or Flare;
+      if (Kind[Slot] and SideStep)<>0 then DirtStep:=True;
+    end;
+  end;
+
+  procedure DirtCorner(K,P,Q:Integer);
+  var J,Fixed:Integer;
+  begin
+    if ((Kind[K] and (Flare or SideStep))<>(Flare or SideStep)) or
+       ((Kind[K] and InRoad)<>0) then Exit;
+    if (Kind[Q] and SideStep)<>0 then begin J:=P;P:=Q;Q:=J end;
+    if ((Kind[P] and SideStep)=0) or ((Kind[P] and (InDirt or InRoad))<>0)
+      or ((Kind[Q] and InDirt)=0) then Exit;
+    { Only a flared dirt corner actually sharing a welded footpath.
+      Fixed is the common vertex, P is the next footpath vertex and Q
+      locates the dirt bank on the other side of the soil triangle. }
+    Fixed:=-1;
+    for J:=0 to FVertCount-1 do
+      if (FVerts[J].PoolIdx=K) and (FMaterialIds[J] in Dirt) then begin Fixed:=J;Break end;
+    if (Fixed<0) or (FVerts[Fixed].OsmId<=0) then Exit;
+    Inc(Result,RelaxDirtBend(Self,Fixed,ContactMesh,P,Q));
+  end;
+
+  procedure MarkRoad(Vertex:Integer);inline;
+  var Slot:Integer;
+  begin
+    Slot:=FVerts[Vertex].PoolIdx;
+    Kind[Slot]:=Kind[Slot] or InRoad;
+    if (Kind[Slot] and SharedStep)=SharedStep then Shared:=True;
+  end;
+
+  procedure Attach(Vertex:Integer);
+  var Slot:Integer;
+  begin
+    Slot:=FVerts[Vertex].PoolIdx;
+    if SlotOf[Slot]=0 then Exit;
+    with Marks[SlotOf[Slot]] do begin
+      if FMaterialIds[Vertex] in Road then Claim(RoadVertex,Vertex)
+      else if FMaterialIds[Vertex] in Walk then begin
+        if (Kind[Slot] and StepEnd)=0 then PathVertex:=-1 else Claim(PathVertex,Vertex);
+      end
+      else if not (FMaterialIds[Vertex] in Land) then RoadVertex:=-1;
+    end;
+  end;
+
+  function SameWay(L,R:Integer):Boolean;inline;
+  begin
+    Result:=(L>0) and (R>0) and (FVerts[L-1].OsmId=FVerts[R-1].OsmId);
+  end;
+
+  { A road and a footpath can assign different heights within one lattice
+    step at the corner of the cut. Only collect steep, thin soil triangles
+    at an actual welded junction. Never move a carriageway vertex. }
+  procedure Collect(K,P,Q:Integer);
+  var Origin,NearPoint,FarPoint:TVector3;
+      X,Z,U,D,R2,L2,Side,Along,H,DY:Single;
+  begin
+    if (Kind[P] and InRoad)<>0 then Exit;
+    Origin:=FPool.PositionOf(K); NearPoint:=FPool.PositionOf(P);
+    X:=NearPoint.X-Origin.X; Z:=NearPoint.Z-Origin.Z;
+    R2:=X*X+Z*Z;
+    if (R2<Sqr(0.001)) or (R2>Sqr(MaxNear)) then Exit;
+    FarPoint:=FPool.PositionOf(Q);
+    U:=FarPoint.X-Origin.X; D:=FarPoint.Z-Origin.Z;
+    L2:=U*U+D*D;
+    if (L2<Sqr(0.75)) or (Sqr(FarPoint.Y-Origin.Y)>Sqr(0.32)*L2) then Exit;
+    Side:=U*Z-D*X;
+    if (Sqr(Side)>Sqr(0.08)*L2) or (Sqr(Side)<Sqr(0.001)*L2) then Exit;
+    { Continue the slope of the long edge to the tip's projection.
+      Behind the anchor, use road height without extrapolating. }
+    Along:=Max(0.0,(U*X+D*Z)/L2);
+    H:=Origin.Y+(FarPoint.Y-Origin.Y)*Along;
+    DY:=H-NearPoint.Y;
+    if (Abs(DY)<0.05) or (Abs(DY)>0.18) or (Sqr(DY)*L2<Sqr(1.5*Side)) then Exit;
+    if N=Length(W) then SetLength(W,2*N+8);
+    W[N].Anchor:=K; W[N].Tip:=P; W[N].FarEnd:=Q;
+    W[N].Radius2:=R2; W[N].Cross:=Side;
+    W[N].Height:=H; W[N].Offset:=DY; Inc(N);
+  end;
+
+  procedure Candidate(K,P,Q:Integer);inline;
+  begin
+    if (Kind[K] and SharedStep)<>SharedStep then Exit;
+    Collect(K,P,Q); Collect(K,Q,P);
+  end;
+
+  { The two faces must corroborate each other, on opposite sides of a
+    common edge. Either a walk ends between two fixed road vertices, or
+    one strip of soil and one tip of the walk meet a single fixed corner. }
+  function Allowed(const Edge:TWedge):Boolean;
+  var K,P,Q:TMark;
+  begin
+    K:=Marks[SlotOf[Edge.Anchor]];
+    P:=Marks[SlotOf[Edge.Tip]];
+    Q:=Marks[SlotOf[Edge.FarEnd]];
+    Result:=(K.RoadVertex>0) and (K.PathVertex>0) and (P.RoadVertex=0) and
+      ((P.PathVertex=0) or SameWay(K.PathVertex,P.PathVertex)) and
+      (Q.RoadVertex>=0) and (Q.PathVertex>=0) and
+      (P.TipBase>0) and (Q.TipBase=0);
+  end;
+
+  function Match(const L,R:TWedge):Boolean;
+  begin
+    Result:=False;
+    if (L.Cross*R.Cross>=0) or (Abs(L.Offset-R.Offset)>0.03) or
+       (Min(L.Radius2,R.Radius2)>Sqr(MaxCut)) then Exit;
+    if not Allowed(L) or not Allowed(R) then Exit;
+    if L.Tip=R.Tip then
+      Result:=(L.Anchor<>R.Anchor) and (Marks[SlotOf[L.Tip]].PathVertex>0) and
+        SameWay(Marks[SlotOf[L.Anchor]].RoadVertex,Marks[SlotOf[R.Anchor]].RoadVertex)
+    else Result:=(L.Anchor=R.Anchor) and
+      ((Marks[SlotOf[L.Tip]].PathVertex>0) xor (Marks[SlotOf[R.Tip]].PathVertex>0));
+  end;
+
+  procedure IndexPoint(K:Integer);inline;
+  begin
+    if SlotOf[K]=0 then begin Inc(Used); SlotOf[K]:=Used end;
+  end;
+
+  procedure MoveTip(P:Integer; Y:Single);
+  var T:TVector3;
+  begin
+    T:=FPool.PositionOf(P); T.Y:=Y;
+    FPool.SetPosition(P,T);
+    Marks[SlotOf[P]].Moved:=True;
+    Inc(Result);
+  end;
+
+begin
+  Result:=0; Shared:=False; DirtStep:=False; N:=0;
+  if (ContactMesh<>nil) and (ContactMesh.VertexCount<>FVertCount) then
+    raise EArgumentException.Create('Ground contact source does not match composite');
+  SetLength(Kind,FPool.Count);
+  for I:=0 to FIndexCount div 3-1 do begin
+    A:=FIndices[3*I];
+    if FMaterialIds[A] in Dirt then begin
+      MarkDirt(A);MarkDirt(FIndices[3*I+1]);MarkDirt(FIndices[3*I+2]);
+      Continue;
+    end;
+    if not (FMaterialIds[A] in [GROUND_MAT_ROAD_MAJOR..GROUND_MAT_ROAD_CYCLEWAY]) then Continue;
+    B:=FIndices[3*I+1]; C:=FIndices[3*I+2];
+    if FMaterialIds[A] in Walk then begin
+      CheckSide(A,B); CheckSide(B,C); CheckSide(C,A);
+    end else begin
+      MarkRoad(A); MarkRoad(B); MarkRoad(C);
+    end;
+  end;
+  if not (Shared or DirtStep) then Exit;
+  for I:=0 to FIndexCount div 3-1 do begin
+    A:=FIndices[3*I];
+    if not (FMaterialIds[A] in Land) then Continue;
+    A:=FVerts[A].PoolIdx;
+    B:=FVerts[FIndices[3*I+1]].PoolIdx;
+    C:=FVerts[FIndices[3*I+2]].PoolIdx;
+    if DirtStep and (((Kind[A] or Kind[B] or Kind[C]) and Flare)<>0) then begin
+      DirtCorner(A,B,C);DirtCorner(B,C,A);DirtCorner(C,A,B);
+    end;
+    if Shared then begin Candidate(A,B,C); Candidate(B,C,A); Candidate(C,A,B) end;
+  end;
+  DirtCount:=Result;
+  if N<2 then Exit;
+  { Resolve ownership for the sparse set of possible corners. Preserve
+    larger fans and tips proposed by two different edges, regardless
+    of the order in which the triangles were stored. }
+  SetLength(SlotOf,FPool.Count); SetLength(Marks,3*N+1); Used:=0;
+  for I:=0 to N-1 do begin
+    IndexPoint(W[I].Anchor); IndexPoint(W[I].Tip); IndexPoint(W[I].FarEnd);
+    with Marks[SlotOf[W[I].FarEnd]] do begin
+      if Count=0 then FirstWedge:=I;
+      Inc(Count);
+    end;
+    with Marks[SlotOf[W[I].Tip]] do begin
+      if TipBase=0 then TipBase:=W[I].FarEnd+1
+      else if TipBase<>W[I].FarEnd+1 then TipBase:=-1;
+    end;
+  end;
+  for I:=0 to FIndexCount div 3-1 do begin
+    A:=FIndices[3*I];
+    if FMaterialIds[A] in Land then Continue;
+    Attach(A); Attach(FIndices[3*I+1]); Attach(FIndices[3*I+2]);
+  end;
+  for I:=0 to N-1 do begin
+    A:=SlotOf[W[I].FarEnd];
+    if Marks[A].Count<>2 then Continue;
+    J:=Marks[A].FirstWedge;
+    if (J=I) or not Match(W[I],W[J]) then Continue;
+    B:=W[I].Tip; C:=W[J].Tip;
+    if B=C then MoveTip(B,(W[I].Height+W[J].Height)*0.5)
+    else begin MoveTip(B,W[I].Height); MoveTip(C,W[J].Height) end;
+  end;
+  if (Result=DirtCount) or (ContactMesh=nil) then Exit;
+  for I:=0 to FVertCount-1 do begin
+    J:=FVerts[I].PoolIdx;
+    if not Marks[SlotOf[J]].Moved then Continue;
+    V:=ContactMesh.VertexAt[I].Position;
+    V.Y:=FPool.PositionOf(J).Y;
+    ContactMesh.SetVertexPosition(I,V);
+  end;
+end;
+
+function TGroundCompositeMesh.RecoverClampedRoadCells:Integer;
+const Margin=0.063; { four lattice units, including a possible corner sliver }
+var Banks,Refs:array of Integer;
+    T,I,J,K,V,U,First,Mat,Land,Found,Side,Count:Integer;
+    Faces:array[0..8] of Integer;
+    X0,X1,Z0,Z1,W,H,Area:Single;
+    A,B,C,P:TVector3;
+
+  procedure IndexBanks;
+  var N,S:Integer;
+  begin
+    SetLength(Banks,FPool.Count);
+    for N:=0 to FVertCount-1 do
+      if FMaterialIds[N] in [GROUND_MAT_TERRAIN,GROUND_MAT_GRASS,GROUND_MAT_FOREST_FLOOR,
+        GROUND_MAT_MANIC_GRASS,GROUND_MAT_GARDEN] then begin
+        S:=FVerts[N].PoolIdx;
+        if Banks[S]=0 then Banks[S]:=N+1
+        else if (Banks[S]>0) and (FMaterialIds[Banks[S]-1]<>FMaterialIds[N]) then Banks[S]:=-1;
+      end;
+  end;
+
+  function Clamped(N:Integer):Boolean;inline;
+  begin
+    Result:=(FMaterialIds[N]=Mat) and (FVerts[N].OsmId=FVerts[First].OsmId)
+      and (Abs(FVerts[N].UV.X-Side)<0.019);
+  end;
+
+  function Area2(const L,M,N:TVector3):Single;inline;
+  begin
+    Result:=Abs((M.X-L.X)*(N.Z-L.Z)-(M.Z-L.Z)*(N.X-L.X));
+  end;
+
+begin
+  Result:=0; Banks:=nil; Refs:=nil;
+  for T:=0 to TriangleCount-1 do begin
+    First:=FIndices[T*3];Mat:=FMaterialIds[First];
+    if not (Mat in [GROUND_MAT_ROAD_DIRT,GROUND_MAT_ROAD_SAND,GROUND_MAT_ROAD_FOOTWAY]) then Continue;
+    if FVerts[First].OsmId<=0 then Continue;
+    Side:=Ord(FVerts[First].UV.X>0.5);
+    if not Clamped(First) or not Clamped(FIndices[T*3+1]) or not Clamped(FIndices[T*3+2]) then Continue;
+    A:=PositionOf(First);B:=PositionOf(FIndices[T*3+1]);C:=PositionOf(FIndices[T*3+2]);
+    X0:=Min(A.X,Min(B.X,C.X));X1:=Max(A.X,Max(B.X,C.X));
+    Z0:=Min(A.Z,Min(B.Z,C.Z));Z1:=Max(A.Z,Max(B.Z,C.Z));
+    W:=X1-X0; H:=Z1-Z0;
+    if (W<1.0) or (Abs(W-H)>Margin) or (Area2(A,B,C)<0.97*W*H) then Continue;
+    if Banks=nil then IndexBanks;
+    Land:=Banks[FVerts[First].PoolIdx]-1;
+    if Land<0 then Continue;
+    { The cell faces are emitted together by the carver. Never change a
+      single skew triangle, an island with mixed banks or an open deck. }
+    Count:=0; Area:=0;
+    for J:=Max(0,T-4) to Min(TriangleCount-1,T+4) do begin
+      Found:=0;
+      for K:=J*3 to J*3+2 do begin
+        V:=FIndices[K];if not Clamped(V) then Break;
+        P:=PositionOf(V);
+        if (Min(Abs(P.X-X0),Abs(P.X-X1))>Margin) or
+           (Min(Abs(P.Z-Z0),Abs(P.Z-Z1))>Margin) then Break;
+        U:=Banks[FVerts[V].PoolIdx]-1;
+        if (U<0) or (FMaterialIds[U]<>FMaterialIds[Land]) then Break;
+        Inc(Found);
+      end;
+      if Found<>3 then Continue;
+      Area+=Area2(PositionOf(FIndices[J*3]),PositionOf(FIndices[J*3+1]),PositionOf(FIndices[J*3+2]));
+      Faces[Count]:=J;Inc(Count);
+    end;
+    if (Count<2) or (Abs(Area-2*W*H)>0.01*W*H) then Continue;
+    if Refs=nil then begin
+      SetLength(Refs,FVertCount);
+      for I:=0 to FIndexCount-1 do Inc(Refs[FIndices[I]]);
+    end;
+    for J:=0 to Count-1 do
+      for K:=Faces[J]*3 to Faces[J]*3+2 do begin
+        V:=FIndices[K];U:=Banks[FVerts[V].PoolIdx]-1;FIndices[K]:=U;
+        Dec(Refs[V]);
+        { The verge pass also sees unused vertices. Keep a road vertex
+          unchanged if the genuine strip still references it. }
+        if Refs[V]=0 then begin FVerts[V]:=FVerts[U];FMaterialIds[V]:=FMaterialIds[U] end;
+      end;
+    Inc(Result);
+  end;
 end;
 
 function TGroundCompositeMesh.TriTileKeyOf(ATri: Integer): Int64;

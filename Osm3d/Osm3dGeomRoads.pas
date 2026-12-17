@@ -21,7 +21,7 @@ uses
   Osm3dOsmTagUtils, Osm3dRoadWidth,
   Osm3dGeoMath,
   Osm3dHeightmap,
-  Osm3dGeomTerrain,
+  Osm3dGeomTerrain, Osm3dSidewalkClearance,
   Osm3dGeomRoadJoints,
   Osm3dGeomMesh,
   Generics.Collections,
@@ -193,7 +193,8 @@ type
       AUVMesh: TMesh = nil;
       const AJunctionIds: TRoadJunctionIdArray = nil;
       ARawForCarve: Boolean = False;
-      const AChainRefs: TRoadJunctionIdArray = nil);
+      const AChainRefs: TRoadJunctionIdArray = nil;
+      Clearance:TSidewalkClearance = nil);
 
     class function BuildAll(Dataset: TOSMDataset; HM: THeightmap;
       Projection: TLocalProjection;
@@ -292,6 +293,8 @@ const
                     TexturePath:ROAD_TEX_DIR+'sand_road_diffuse.png';
                     NormalPath: ROAD_TEX_DIR+'sand_road_normal.png')
   );
+
+function GroundSidewalk(Tags:TOSMTags):Boolean;
 
 implementation
 
@@ -408,6 +411,21 @@ begin
   UVMaxX :=  Bwd * LANE_WIDTH + 0.5 - LANE_MARK_WIDTH;
 end;
 
+function AtStreetLevel(Tags:TOSMTags):Boolean;
+begin
+  Result:=(not Tags.HasKey('layer')or Tags.HasKeyValue('layer','0'))and
+    (not Tags.HasKey('level')or Tags.HasKeyValue('level','0'))and
+    not Tags.HasKeyValue('indoor','yes')and not Tags.HasKeyValue('covered','yes')and
+    not OsmWayIsBridge(Tags)and not OsmWayIsTunnel(Tags);
+end;
+
+function GroundSidewalk(Tags:TOSMTags):Boolean;
+begin
+  Result:=Tags.HasKeyValue('highway','footway')and Tags.HasKeyValue('footway','sidewalk')and
+    not Tags.HasKeyValue('area','yes')and not Tags.HasKey('rezvivo:road_markings')and
+    not Tags.HasKey('sport')and AtStreetLevel(Tags);
+end;
+
 class function TRoadBuilder.ParseRoadParams(
   const Tags: TOSMTags): TRoadParams;
 var
@@ -463,6 +481,8 @@ begin
     wins if recognised. }
   SurfaceTag := Tags.GetLower('surface');
   SurfaceMat := ParseSurfaceMaterial(SurfaceTag);
+  if (SurfaceTag='')and (Result.Kind=rkFootway)and GroundSidewalk(Tags)then
+    SurfaceMat:=pmConcrete;
   if SurfaceMat <> pmNone then
     Result.Material := SurfaceMat
   else
@@ -677,7 +697,8 @@ class procedure TRoadBuilder.AppendWayRibbon(Way: TOSMWay;
   AUVMesh: TMesh;
   const AJunctionIds: TRoadJunctionIdArray;
   ARawForCarve: Boolean;
-  const AChainRefs: TRoadJunctionIdArray);
+  const AChainRefs: TRoadJunctionIdArray;
+  Clearance:TSidewalkClearance);
 var
   N, I: Integer;
   Node: TOSMNode;
@@ -874,12 +895,12 @@ begin
       Move(Refs[0], SubRefs[0], I * SizeOf(Int64));
       AppendWayRibbon(Way, Dataset, HM, Projection, Width, Lift, UVScaleY,
         UVMinX, UVMaxX, Target, Sampler, Progress, ABag, AUVMesh,
-        AJunctionIds, ARawForCarve, SubRefs);
+        AJunctionIds, ARawForCarve, SubRefs, Clearance);
       SetLength(SubRefs, N - I);
       Move(Refs[I], SubRefs[0], (N - I) * SizeOf(Int64));
       AppendWayRibbon(Way, Dataset, HM, Projection, Width, Lift, UVScaleY,
         UVMinX, UVMaxX, Target, Sampler, Progress, ABag, AUVMesh,
-        AJunctionIds, ARawForCarve, SubRefs);
+        AJunctionIds, ARawForCarve, SubRefs, Clearance);
       Exit;
     end;
   end;
@@ -908,12 +929,12 @@ begin
       Move(Refs[0], SubRefs[0], (I + 1) * SizeOf(Int64));
       AppendWayRibbon(Way, Dataset, HM, Projection, Width, Lift, UVScaleY,
         UVMinX, UVMaxX, Target, Sampler, Progress, ABag, AUVMesh,
-        AJunctionIds, ARawForCarve, SubRefs);
+        AJunctionIds, ARawForCarve, SubRefs, Clearance);
       SetLength(SubRefs, N - I);
       Move(Refs[I], SubRefs[0], (N - I) * SizeOf(Int64));
       AppendWayRibbon(Way, Dataset, HM, Projection, Width, Lift, UVScaleY,
         UVMinX, UVMaxX, Target, Sampler, Progress, ABag, AUVMesh,
-        AJunctionIds, ARawForCarve, SubRefs);
+        AJunctionIds, ARawForCarve, SubRefs, Clearance);
       Exit;
     end;
   end;
@@ -947,6 +968,7 @@ begin
     CR_DEFAULT_CHORD_ERR_M, NoFillet, HalfWidths);
 
   if Length(Edges) < 2 then Exit;
+  if Clearance<>nil then Clearance.Fit(Edges,Width,Way.Id);
 
   { int-first вход карва: контур ленты (джойнты уже разрешены в Edges)
     уходит кольцом от источника — мимо квантованного треугольного супа,
@@ -988,6 +1010,8 @@ type
       логическую дорогу — сквозной AccumLen (непрерывная разметка/UV),
       один владелец, скругление в узле склейки снова законно. nil =
       использовать Way.NodeRefs. }
+    Sidewalk:Boolean;
+    Clearance:TSidewalkClearance;
     ChainRefs: array of Int64;
   end;
   TRoadJobs = array of TRoadJob;
@@ -1152,7 +1176,7 @@ begin
           FMeshes.UVMesh[Job.Params.Kind],
           FJunctionIds,
           FCarveRaw,
-          Job.ChainRefs);
+          Job.ChainRefs,Job.Clearance);
 
         { centerline segments for the route snapper — same filter as the old
           serial path (skip railways and junk-width ways) }
@@ -1357,6 +1381,82 @@ begin
   if Assigned(LogProc) then LogProc(Format('  roads: %d shared junction footprints (%d mapped nodes)',[Accepted,Length(Ids)]));
 end;
 
+{ The index belongs to this BuildAll call. Jobs share only read access.
+  Index the same centre lines that feed the snapper, including joined ways. }
+procedure IndexSidewalkContext(Index:TSidewalkClearance;var Jobs:TRoadJobs;
+  Dataset:TOSMDataset;Projection:TLocalProjection);
+var
+  I,K:Integer;
+  W:TOSMWay;
+  R:TOSMRelation;
+  T:TOSMNode;
+  P:TVector3;
+
+  procedure AddChain(const Refs:array of Int64;Width:Double;Street:Boolean;
+    Owner:Int64;Way:TOSMWay;Carves:Boolean=False);
+  var J:Integer;A,B:TOSMNode;PA,PB:TVector3;Radius:Double;
+  begin
+    A:=nil;
+    for J:=0 to High(Refs) do begin
+      B:=Dataset.FindNode(Refs[J]);
+      if B<>nil then begin
+        PB:=NodePlanePos(Dataset,B,Projection);
+        if A<>nil then begin
+          Radius:=Width*0.5;
+          if (Way<>nil)and Way.HasPhotoProfile then
+            Radius:=0.5*Max(WayNodeWidth(Way,J-1,Width),WayNodeWidth(Way,J,Width));
+          Index.Add(PA,PB,Radius,Street,Owner,Carves);
+        end;
+        PA:=PB;
+      end;
+      A:=B;
+    end;
+  end;
+
+  function Obstacle(Tags:TOSMTags):Boolean;
+  begin
+    Result:=Tags.HasKey('barrier')or Tags.HasKey('building')or
+      Tags.HasKey('building:part')or Tags.HasKey('natural')or
+      Tags.HasKey('waterway')or Tags.HasKey('water')or
+      Tags.HasKey('area:highway')or Tags.HasKey('amenity')or
+      Tags.HasKey('leisure')or Tags.HasKey('railway')or
+      Tags.HasKey('man_made')or Tags.HasKey('power')or
+      Tags.HasKey('parking')or Tags.HasKey('sport')or
+      Tags.HasKey('entrance')or Tags.HasKey('public_transport')or
+      Tags.HasKeyValue('area','yes');
+  end;
+
+  procedure IndexJob(var Job:TRoadJob);
+  var Road,Drive:Boolean;
+  begin
+    Drive:=(Job.Params.Kind=rkService)and AtStreetLevel(Job.Way.Tags);
+    Road:=(Job.Params.Kind in [rkMajor,rkSecondary,rkMinor])and
+      (Job.Params.Width>=3.0)and (Job.Params.Width<=19.0)and
+      AtStreetLevel(Job.Way.Tags)and not Job.Way.HasPhotoProfile;
+    if Job.ChainRefs<>nil then
+      AddChain(Job.ChainRefs,Job.Params.Width,Road,Job.Way.Id,Job.Way,Drive)
+    else
+      AddChain(Job.Way.NodeRefs,Job.Params.Width,Road,Job.Way.Id,Job.Way,Drive);
+    if Job.Sidewalk then Job.Clearance:=Index;
+  end;
+
+begin
+  for I:=0 to High(Jobs)do IndexJob(Jobs[I]);
+  for W in Dataset.Ways.Values do
+    if (W<>nil)and Obstacle(W.Tags)then AddChain(W.NodeRefs,0.3,False,0,nil);
+  for R in Dataset.Relations.Values do
+    if (R<>nil)and R.Tags.HasKeyValue('type','multipolygon')and Obstacle(R.Tags)then
+      for K:=0 to High(R.Members) do if R.Members[K].Kind=omkWay then begin
+        W:=Dataset.FindWay(R.Members[K].Ref);
+        if W<>nil then AddChain(W.NodeRefs,0.3,False,0,nil);
+      end;
+  for T in Dataset.Nodes.Values do
+    if (T<>nil)and (T.Tags.Count>0)and (Obstacle(T.Tags)or T.Tags.HasKey('highway'))then begin
+      P:=NodePlanePos(Dataset,T,Projection);
+      Index.Add(P,P,0.45,False);
+    end;
+end;
+
 class function TRoadBuilder.BuildAll(Dataset: TOSMDataset; HM: THeightmap;
   Projection: TLocalProjection;
   out ASegs: TRoadCenterlineSegArray;
@@ -1372,6 +1472,7 @@ var
   Jobs: TRoadJobs;
   JobCount: Integer;
   Workers: array of TRoadWorker;
+  Clearance:TSidewalkClearance;
   NumWorkers, W, j: Integer;
   NextJob: LongInt;
   ErrMsg: string;
@@ -1490,6 +1591,7 @@ var
     if Jobs[ja].Way.HasPhotoProfile or Jobs[jb].Way.HasPhotoProfile then Exit(False);
     with Jobs[ja].Params do
       Result := (Kind = Jobs[jb].Params.Kind)
+        and (Jobs[ja].Sidewalk=Jobs[jb].Sidewalk)
         and (Material = Jobs[jb].Params.Material)
         and (IsMarked = Jobs[jb].Params.IsMarked)
         and (EdgeOnly = Jobs[jb].Params.EdgeOnly)
@@ -1640,6 +1742,9 @@ begin
     if JobCount >= Length(Jobs) then SetLength(Jobs, Length(Jobs) * 2);
     Jobs[JobCount].Way    := Way;
     Jobs[JobCount].Params := Params;
+    Jobs[JobCount].Sidewalk:=(Params.Kind=rkFootway) and not Way.HasPhotoProfile and
+      (Params.Material in [pmAsphalt,pmConcrete,pmCobblestone]) and
+      not Way.IsClosed and GroundSidewalk(Way.Tags);
     Inc(JobCount);
     { вклады узлов для набора развязок: конец way +1, интерьер +2
       (way проходит через узел). Развязка = суммарная степень >= 3. }
@@ -1768,7 +1873,13 @@ begin
   ErrMsg  := '';
 
   SetLength(Workers, NumWorkers);
+  Clearance:=nil;
   try
+    for J:=0 to JobCount-1 do if Jobs[J].Sidewalk then begin
+      Clearance:=TSidewalkClearance.Create;
+      IndexSidewalkContext(Clearance,Jobs,Dataset,Projection);
+      Break;
+    end;
     for W := 0 to NumWorkers - 1 do
     begin
       Workers[W] := TRoadWorker.Create(@Jobs, @NextJob, Dataset, HM,
@@ -1845,6 +1956,7 @@ begin
   finally
     for W := 0 to NumWorkers - 1 do
       if Workers[W] <> nil then Workers[W].Free;
+    Clearance.Free;
   end;
 
   if (ErrMsg='') and ACarveRaw then

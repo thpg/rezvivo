@@ -12,7 +12,8 @@ struct Surface {float n[4],c[4],uv[12];};
 struct Camera {float p[16],v[16],sun[4],h[4],z[4],range[4];};
 struct Zone {float o[4],u[4],v[4],r[4];};
 int wmain(int argc,wchar_t** argv){
- const bool parkedOnly=argc==5&&wcscmp(argv[4],L"--parked")==0;
+ const bool parkedOnly=(argc==5||argc==6)&&wcscmp(argv[4],L"--parked")==0;
+ const bool viewTest=parkedOnly&&argc==6;
  if(argc!=4&&!parkedOnly)return 2;
  WNDCLASSW wc{};wc.lpfnWndProc=DefWindowProcW;wc.hInstance=GetModuleHandle(nullptr);wc.lpszClassName=L"RezvivoReflectionTest";wc.style=CS_OWNDC;RegisterClassW(&wc);
  HWND window=CreateWindowW(wc.lpszClassName,L"",WS_POPUP,0,0,2,2,nullptr,nullptr,wc.hInstance,nullptr);HDC dc=GetDC(window);
@@ -33,6 +34,8 @@ int wmain(int argc,wchar_t** argv){
  using ParkedPlaceFn=int(__cdecl*)(void*,uint32_t,const float*,const float*);
  using MeshIdentityFn=int(__cdecl*)(void*,uint32_t,uint32_t,uint32_t,uint64_t);
  using MeshReuseFn=int(__cdecl*)(void*,uint64_t);
+ using VisibilityFn=void(__cdecl*)(void*,float);
+ auto limitParked=reinterpret_cast<VisibilityFn>(GetProcAddress(lib,"rzrt_parked_visibility"));
  auto parkedModel=reinterpret_cast<ParkedModelFn>(GetProcAddress(lib,"rzrt_parked_model"));
  auto placeParked=reinterpret_cast<ParkedPlaceFn>(GetProcAddress(lib,"rzrt_parked_place"));
  auto meshIdentity=reinterpret_cast<MeshIdentityFn>(GetProcAddress(lib,"rzrt_mesh_begin_identity"));
@@ -46,6 +49,10 @@ int wmain(int argc,wchar_t** argv){
    if(!passed)printf("parked cycle=%d FAIL %s: %s\n",cycle,step,rzrt_error());
    return passed;
   };
+  if(viewTest){
+   if(!check(limitParked!=nullptr,"parked per-view visibility"))return false;
+   limitParked(c,0);
+  }
   const float vertices[]={
    -.4f,-.23f,0, .4f,-.23f,0, .4f,.23f,0,
    -.4f,-.23f,0, .4f,.23f,0, -.4f,.23f,0
@@ -143,6 +150,45 @@ int wmain(int argc,wchar_t** argv){
        "reflected normal rotates with instance")){
    printf("parked reflection L red lit/unlit=%g/%g R green lit/unlit=%g/%g\n",
      leftRed,pixels[a],rightGreen,pixels[b+1]);return false;
+  }
+  if(viewTest){
+   limitParked(c,.12f);
+   if(!renderReflection(-1)||!check(pixels[a+3]>.99f&&pixels[b+3]<.01f,"near reflection only"))return false;
+   limitParked(c,-1);
+   if(!renderReflection(-1)||!check(pixels[a+3]<.01f&&pixels[b+3]<.01f,"no reflected parked models"))return false;
+   limitParked(c,0);
+   if(!renderReflection(-1)||!check(pixels[a+3]>.99f&&pixels[b+3]>.99f,"both reflections restored"))return false;
+#define FN(n,ret,...) auto n=reinterpret_cast<ret(__cdecl*)(__VA_ARGS__)>(GetProcAddress(lib,#n));if(!n)return false
+   FN(rzrt_screen_size,int,void*,const wchar_t*,uint32_t,uint32_t);
+   FN(rzrt_screen_texture,GLuint,void*,int);
+   FN(rzrt_screen_trace,int,void*,const Camera*,uint64_t);
+#undef FN
+   if(!check(rzrt_screen_size(c,argv[5],size,size)>0,"screen size"))return false;
+   // At z=-1 the centres now straddle the one-metre range plus model radius.
+   camera.p[10]=2;camera.p[14]=2;camera.v[14]=-1;
+   camera.sun[0]=0;camera.sun[2]=1;camera.z[1]=10;camera.z[2]=1;
+   std::fill(depth.begin(),depth.end(),.5f);
+   std::vector<unsigned char> image(size*size);
+   for(float range:{0.f,1.f,-1.f,1.f,0.f}){
+    limitParked(c,range);
+    glBindTexture(GL_TEXTURE_2D,rzrt_screen_texture(c,0));
+    glTexSubImage2D(GL_TEXTURE_2D,0,0,0,size,size,GL_DEPTH_COMPONENT,GL_FLOAT,depth.data());
+    if(!check(rzrt_screen_trace(c,&camera,3)==1,"screen trace"))return false;
+    glBindTexture(GL_TEXTURE_2D,rzrt_screen_texture(c,1));
+    glGetTexImage(GL_TEXTURE_2D,0,GL_RED,GL_UNSIGNED_BYTE,image.data());
+    if(!check(glGetError()==GL_NO_ERROR,"screen readback"))return false;
+    int bad=0;
+    for(int y=0;y<size;++y)for(int x=0;x<size;++x){
+     const float px=(x+.5f)/32.f-1,py=(y+.5f)/32.f-1;
+     const bool leftHit=range>=0&&std::abs(px+.55f)<.4f;
+     const bool rightHit=range==0&&std::abs(px-.55f)<cosine*.4f;
+     const int expected=std::abs(py)<.23f&&(leftHit||rightHit)?255:0;
+     if(std::abs(int(image[y*size+x])-expected)>1)++bad;
+    }
+    if(bad){printf("range=%g shadow differences=%d\n",range,bad);return false;}
+   }
+   if(!check(rzrt_cache_stat(c,1)==buildCount,"view changes must reuse the BLAS"))return false;
+   puts("parked view masks: reflection=3 shadow_pixels=20480 PASS");
   }
   printf("parked cycle=%d placements=%llu unique=%llu logical=%llu "
     "shadow_pixels=%zu identity_reuses=2 tone_and_rotated_normal=PASS\n",

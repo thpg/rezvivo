@@ -1,0 +1,177 @@
+program RoadLevelingTests;
+{$mode objfpc}{$H+}
+uses SysUtils,Math,CastleVectors,Osm3dGeomBuilder,Osm3dGeoMath,
+  Osm3dHeightmap,Osm3dGeomTerrain,Osm3dGeomRoads,Osm3dGeomFences,
+  Osm3dGroundComposite,Osm3dGeomMesh;
+var Checks:Integer;
+procedure Check(B:Boolean;const S:string);
+begin Inc(Checks);if not B then raise Exception.Create(S) end;
+procedure Pavement(WithRamp:Boolean; Overlap:Boolean=False);
+var HM:THeightmap;P:TLocalProjection;Sampler:TTerrainSampler;
+  M:TGroundCompositeMesh;Segs:TRoadCenterlineSegArray;Ramps:TTunnelApproachSegArray;
+  Fences:TFenceMeshes;V:TMeshVertex;I,J,K,N,Base:Integer;X,Z,H,Spacing:Single;
+begin
+  P:=TLocalProjection.Create(TLatLon.Make(55,37));
+  HM:=THeightmap.Create(128,128,TLatLonBox.Make(54.999,36.999,55.001,37.001));
+  try
+    for I:=0 to 127 do for J:=0 to 127 do HM[I,J]:=100+I*0.08+J*0.012;
+    Sampler:=TTerrainSampler.Create(HM,P,1,17);M:=TGroundCompositeMesh.Create;
+    try
+      SetLength(Segs,2);
+      if Overlap then Spacing:=8 else Spacing:=13;
+      for I:=0 to 1 do begin
+        Segs[I].WayId:=I+1;Segs[I].X0:=I*Spacing;Segs[I].X1:=I*Spacing;
+        Segs[I].Z0:=-70;Segs[I].Z1:=70;Segs[I].Width:=10;
+      end;
+      if WithRamp then begin
+        SetLength(Ramps,1);Ramps[0].Seg:=Segs[0];Ramps[0].Seg.WayId:=10;
+        Ramps[0].Seg.Z0:=-50;Ramps[0].Seg.Z1:=50;
+        Ramps[0].H0:=Sampler.SampleAtXZ(P,0,-50);
+        Ramps[0].H1:=Ramps[0].H0-6;
+      end;
+      Fences:=Default(TFenceMeshes);V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);
+      for I:=0 to 1 do for J:=0 to 8 do for K:=0 to 8 do begin
+        X:=I*Spacing+(K-4)*1.0;Z:=-40+J*10;V.Position:=Vector3(X,0,Z);V.OsmId:=I+1;
+        M.AppendVertex(V,GROUND_MAT_ROAD_MAJOR);
+      end;
+      Check(LevelRoadsInComposite(M,Segs,Ramps,Fences,Sampler,P,nil,nil,nil),'leveling did not run');
+      for I:=0 to 1 do for J:=0 to 8 do begin
+        Base:=(I*9+J)*9;H:=M.PositionOf(Base+4).Y;
+        if Overlap then Check(Abs(H-M.PositionOf(J*9+4).Y)<0.005,
+          'overlapping carriageways disagree at shared surface');
+        for K:=0 to 8 do begin
+          N:=Base+K;
+          Check(Abs(M.PositionOf(N).Y-H)<0.005,'pavement has transverse hump');
+          Check(Abs(M.NormalOf(N).X)<0.005,'normal disagrees with flat cross section');
+          if WithRamp and (I=1) then
+            Check(Abs(M.PositionOf(N).Y-Sampler.SampleAtXZ(P,13,-40+J*10))<0.01,
+              'parallel surface road was lowered into tunnel trench');
+        end;
+        if WithRamp and (I=0) then
+          Check(Abs(H-(Ramps[0].H0-6*(10+J*10)/100))<0.005,'ramp floor profile lost');
+      end;
+    finally M.Free;Sampler.Free end;
+  finally HM.Free;P.Free end;
+end;
+procedure JoinedBranch;
+var HM:THeightmap;P:TLocalProjection;Sampler:TTerrainSampler;
+  M:TGroundCompositeMesh;Segs:TRoadCenterlineSegArray;Fences:TFenceMeshes;
+  V:TMeshVertex;I,J:Integer;Previous,H:Single;
+begin
+  P:=TLocalProjection.Create(TLatLon.Make(55,37));
+  HM:=THeightmap.Create(128,128,TLatLonBox.Make(54.999,36.999,55.001,37.001));
+  try
+    for I:=0 to 127 do for J:=0 to 127 do HM[I,J]:=100+I*0.08;
+    Sampler:=TTerrainSampler.Create(HM,P,1,17);M:=TGroundCompositeMesh.Create;
+    try
+      SetLength(Segs,4);
+      Segs[0].WayId:=1;Segs[0].Z0:=-70;Segs[0].Z1:=0;Segs[0].Width:=10;
+      Segs[1]:=Segs[0];Segs[1].Z0:=0;Segs[1].Z1:=70;
+      Segs[2].WayId:=2;Segs[2].X0:=8;Segs[2].X1:=8;
+      Segs[2].Z0:=-70;Segs[2].Z1:=70;Segs[2].Width:=14;
+      Segs[3].WayId:=3;Segs[3].X0:=-40;Segs[3].Width:=4;
+      Fences:=Default(TFenceMeshes);V:=Default(TMeshVertex);
+      V.Normal:=Vector3(0,1,0);V.OsmId:=3;
+      for I:=0 to 40 do begin
+        V.Position:=Vector3(I-40,0,0);M.AppendVertex(V,GROUND_MAT_ROAD_MAJOR);
+      end;
+      Check(LevelRoadsInComposite(M,Segs,nil,Fences,Sampler,P,nil,nil,nil),'junction leveling did not run');
+      Previous:=M.PositionOf(0).Y;
+      for I:=1 to 40 do begin
+        H:=M.PositionOf(I).Y;
+        Check(Abs(H-Previous)<0.15,'branch jumps when joining leveled carriageway');Previous:=H;
+      end;
+    finally M.Free;Sampler.Free end;
+  finally HM.Free;P.Free end;
+end;
+procedure EndingNeighbour(Departing:Boolean=False);
+var HM:THeightmap;P:TLocalProjection;Sampler:TTerrainSampler;
+  M:TGroundCompositeMesh;Segs:TRoadCenterlineSegArray;Fences:TFenceMeshes;
+  V:TMeshVertex;I,J:Integer;Previous,H:Single;
+begin
+  P:=TLocalProjection.Create(TLatLon.Make(55,37));
+  HM:=THeightmap.Create(128,128,TLatLonBox.Make(54.999,36.999,55.001,37.001));
+  try
+    for I:=0 to 127 do for J:=0 to 127 do HM[I,J]:=100+I*0.08;
+    Sampler:=TTerrainSampler.Create(HM,P,1,17);M:=TGroundCompositeMesh.Create;
+    try
+      SetLength(Segs,2);
+      Segs[0].WayId:=1;Segs[0].Z0:=-70;Segs[0].Z1:=70;Segs[0].Width:=10;
+      Segs[1].WayId:=2;Segs[1].X0:=8;Segs[1].X1:=8;
+      Segs[1].Z0:=-20;Segs[1].Z1:=20;Segs[1].Width:=12;
+      if Departing then begin
+        Segs[1].X0:=6;Segs[1].X1:=15;
+        Segs[1].Z0:=-70;Segs[1].Z1:=70;
+      end;
+      Fences:=Default(TFenceMeshes);V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);V.OsmId:=1;
+      for I:=0 to 80 do begin
+        V.Position:=Vector3(0,0,I-40);M.AppendVertex(V,GROUND_MAT_ROAD_MAJOR);
+      end;
+      Check(LevelRoadsInComposite(M,Segs,nil,Fences,Sampler,P,nil,nil,nil),'ending neighbour leveling did not run');
+      Previous:=M.PositionOf(0).Y;
+      for I:=1 to 80 do begin
+        H:=M.PositionOf(I).Y;
+        { The generated transition must stay within the existing 12% road
+          approach limit; the former abrupt switch exceeded 60%. }
+        Check(Abs(H-Previous)<0.12,Format('continuing road steps at end of neighbouring carriageway: z=%d delta=%.5f',[I-40,H-Previous]));Previous:=H;
+      end;
+    finally M.Free;Sampler.Free end;
+  finally HM.Free;P.Free end;
+end;
+procedure BendOnGrade;
+const N=48;
+var HM:THeightmap;P:TLocalProjection;Sampler:TTerrainSampler;
+  M:TGroundCompositeMesh;Segs:TRoadCenterlineSegArray;Fences:TFenceMeshes;
+  V:TMeshVertex;I,J,K,S,Variant,Side:Integer;
+  H,Peak,Previous:Single;
+  Baseline:array[-N..N] of Single;
+begin
+  P:=TLocalProjection.Create(TLatLon.Make(55,37));
+  HM:=THeightmap.Create(128,128,TLatLonBox.Make(54.999,36.999,55.001,37.001));
+  try
+    for I:=0 to 127 do for J:=0 to 127 do HM[I,J]:=100+I*0.085;
+    Sampler:=TTerrainSampler.Create(HM,P,1,17);
+    try
+      SetLength(Segs,2);Fences:=Default(TFenceMeshes);
+      for Side:=-1 to 1 do if Side<>0 then for Variant:=0 to 7 do begin
+        M:=TGroundCompositeMesh.Create;
+        try
+          for I:=0 to 1 do begin
+            K:=I xor (Variant and 1);
+            Segs[K]:=Default(TRoadCenterlineSeg);
+            Segs[K].WayId:=73;Segs[K].Width:=3.5;S:=2*I-1;
+            if (Variant and (2 shl I))=0 then begin
+              Segs[K].X0:=S*40;Segs[K].Z0:=Side*10;
+            end else begin
+              Segs[K].X1:=S*40;Segs[K].Z1:=Side*10;
+            end;
+          end;
+          V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);V.OsmId:=73;
+          { Cross the bisector on the inside shoulder at 1/64 m intervals.
+            Each side alone projects onto a different station on the grade. }
+          for I:=-N to N do begin
+            V.Position:=Vector3(I/64,0,Side*1.75);
+            M.AppendVertex(V,GROUND_MAT_ROAD_DIRT);
+          end;
+          Check(LevelRoadsInComposite(M,Segs,nil,Fences,Sampler,P,nil,nil,nil),'bend was not leveled');
+          Peak:=0;Previous:=0;
+          for I:=-N to N do begin
+            H:=M.PositionOf(N+I).Y;
+            if I>-N then Peak:=Max(Peak,Abs(H-Previous));
+            Previous:=H;
+            if Variant=0 then Baseline[I]:=H
+            else Check(Abs(Baseline[I]-H)<0.00015,'bend depends on segment order or direction');
+          end;
+          Writeln('Bend side=',Side,' order=',Variant,' max_mm=',Peak*1000:0:3);
+          Check(Peak<0.0045,'height step across inside of bend');
+          Check(Abs(M.PositionOf(2*N).Y-M.PositionOf(0).Y)>0.05,'flattened road grade');
+        finally M.Free end;
+      end;
+    finally Sampler.Free end;
+  finally HM.Free;P.Free end;
+end;
+begin
+  BendOnGrade;
+  Pavement(False);Pavement(True);Pavement(False,True);JoinedBranch;EndingNeighbour;EndingNeighbour(True);
+  WriteLn('RoadLevelingTests: ',Checks,' checks passed');
+end.

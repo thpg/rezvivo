@@ -19,11 +19,12 @@ type
     FLimbFields:array of TSFVec2f;
     FLimbDefinition,FLimbEffort:Single;
     FLimbLast:TVector2;
-    FFields:array of TSFVec4f;
+    FFields,FBrowFields:array of TSFVec4f;
+    FIrisFields:array of TSFVec3f;
     FMouthFields:array of TSFFloat;
     FEyes,FEyeSkin,FIris:array[0..1]of TVector3;
     FMouth:TVector3;
-    FFaceValid:Boolean;
+    FFaceValid,FAnatomicalPortrait:Boolean;
     FGeometricFace,FGeometricEyes,FDetailActive:Boolean;
     procedure Visit(Node:TX3DNode);
     procedure VisitEye(Sh:TShapeNode);
@@ -35,8 +36,10 @@ type
     constructor Create(Root:TX3DNode;Height:Single;const FaceFile:String;GeometricFace:Boolean=False;GeometricEyes:Boolean=False);
     { Strain already includes facial visibility and manual expression overrides. }
     procedure SetBodyProfile(const P:TRiderBodyParameters);
+    procedure SetPortrait(const IrisLinear:TVector3;const Brow:TVector4);
     procedure Update(Dt,Strain:Single;BreathPhase:Double=0;BreathLoad:Single=0;Detail:Single=1;LimbEffort:Single=0);
     property Time:Double read FTime write SetTime;
+    property AnatomicalPortrait:Boolean read FAnatomicalPortrait;
   end;
 { Load-time installation; the shader uses bind coordinates, never a world hash. }
 procedure ApplyRiderSkin(Root:TX3DNode;Height:Single);
@@ -93,48 +96,98 @@ begin
 end;
 const
   OralVS=
-    'attribute float riderEnamel;varying float roEnamel;'+#10+
+    'attribute vec2 riderEnamel;varying vec2 roEnamel;'+#10+
     'void PLUG_vertex_eye_space(const vec4 v,const vec3 n){roEnamel=riderEnamel;}';
   OralFS=
-    'varying float roEnamel;'+#10+
-    'void PLUG_material_metallic_roughness(inout float m,inout float r){m=0.0;r=mix(0.78,0.40,roEnamel);}'+#10+
+    'varying vec2 roEnamel;'+#10+
+    'void PLUG_material_metallic_roughness(inout float m,inout float r){m=0.0;r=mix(0.78,0.46,roEnamel.x);}'+#10+
     // The lining is inside the lips, not an exposed skin surface. Ambient
     // occlusion also applies to the shared rider sky-light approximation.
-    'void PLUG_material_occlusion(inout vec4 light){light.rgb*=mix(0.14,0.90,roEnamel);}';
+    // The upper incisors face the opening. The rest of the arch receives
+    // less light under the cheeks even when the head turns towards the sky.
+    'void PLUG_material_occlusion(inout vec4 light){'+#10+
+    ' float opening=1.-smoothstep(.004,.023,abs(roEnamel.y));'+#10+
+    ' light.rgb*=mix(.067,.10+.44*opening,roEnamel.x);}';
   EyeVS=
     'attribute vec2 riderEyeUV;varying vec2 reUV;'+#10+
     'void PLUG_vertex_eye_space(const vec4 v,const vec3 n){reUV=riderEyeUV*2.0-1.0;}';
   EyeFS=
     'varying vec2 reUV;uniform vec3 reIris;float reR=0.0;'+#10+
+    'vec3 direction_eye_to_world_space(vec3 direction_eye);'+#10+
     'void PLUG_main_texture_apply(inout vec4 c,const vec3 n){'+#10+
-    ' vec2 p=reUV;float r=length(p);reR=r;float fw=max(fwidth(r),0.015);float a=atan(p.y,p.x);'+#10+
-    ' float spokes=sin(a*47.0+4.0*sin(a*13.0)+r*9.0)*exp2(-3.0*pow(fwidth(a*47.0),2.0));'+#10+
-    ' vec3 iris=reIris*(0.82+0.18*spokes);iris*=mix(1.0,0.32,smoothstep(0.80,1.0,r));'+#10+
-    ' iris=mix(vec3(0.0025,0.003,0.004),iris,smoothstep(0.31-fw,0.31+fw,r));'+#10+
-    ' vec3 white=vec3(0.48,0.46,0.43);white=mix(white,vec3(0.42,0.28,0.26),0.22*smoothstep(1.5,2.3,abs(p.x)));'+#10+
-    ' c.rgb=mix(iris,white,smoothstep(1.0-fw,1.0+fw,r));'+#10+
-    ' c.rgb*=1.0-0.34*smoothstep(0.0,0.8,p.y); }'+#10+
+    ' vec2 p=reUV;float r=length(p);reR=r;float fw=max(fwidth(r)*.62,0.015);float a=atan(p.y,p.x+1e-7);'+#10+
+    // Match the angular frequency to the resolvable radius. Filter each
+    // octave independently so the iris retains broad radial striations.
+    ' float da=min(fwidth(a),1.0),w=da*da;'+#10+
+    ' float ridges=sin(a*17.+1.8*sin(a*6.)+r*3.)*exp2(-47.*w);'+#10+
+    ' float spokes=sin(a*47.+4.*sin(a*13.)+r*9.)*exp2(-354.*w);'+#10+
+    ' vec3 iris=reIris*(1.09+.19*ridges+.23*spokes);iris*=mix(1.,.32,smoothstep(.74,.97,r));'+#10+
+    ' iris*=mix(vec3(1.48,1.09,.73),vec3(1.),smoothstep(.39,.72,r));'+#10+
+    ' iris=mix(vec3(0.0025,0.003,0.004),iris,smoothstep(0.37-fw,0.37+fw,r));'+#10+
+    ' vec3 white=mix(vec3(.39,.385,.368),vec3(.199,.126,.118),smoothstep(1.06,2.21,abs(p.x)));'+#10+
+    ' float rim=max(fw,.054);c.rgb=mix(iris,white,smoothstep(.98-rim,1.04+rim,r));'+#10+
+    ' c.rgb*=1.-.65*smoothstep(-.38,.67,p.y)-.11*smoothstep(.22,.91,-p.y); }'+#10+
+    // Reflection of a bright sky opening on the cornea. Filter against
+    // pixel size and keep it within the shared, occluded ambient lighting.
+    'void PLUG_rider_environment_surface(inout vec3 d,inout vec3 s,const vec3 base,const vec3 N,const vec3 V,const vec3 sky){'+#10+
+    ' vec3 R=normalize(direction_eye_to_world_space(reflect(-V,N)));'+#10+
+    ' vec3 delta=R-vec3(.377,.718,-.585);float e=dot(delta,delta);'+#10+
+    ' delta=R-vec3(-.251,.412,.876);e=min(e,dot(delta,delta));'+#10+
+    // A broken upper-sky reflection in the cornea stays in world space.
+    // Broaden sub-pixel highlights while preserving their integrated energy.
+    ' delta=R-vec3(-.818,.542,-.193);e=min(e,dot(delta,delta));'+#10+
+    ' delta=R-vec3(.881,.404,.248);e=min(e,dot(delta,delta));'+#10+
+    ' float footprint=dot(dFdx(R),dFdx(R))+dot(dFdy(R),dFdy(R));float lens=.013+.19*footprint;'+#10+
+    ' float glint=.013/lens*exp(-e/lens);'+#10+
+    ' float openSky=smoothstep(.14,.41,R.y)*(1.-smoothstep(.69,.97,R.y));'+#10+
+    ' float canopy=.62+.18*sin(R.x*23.+R.z*9.)+.16*sin(R.z*31.-R.x*12.);'+#10+
+    // Fine, broken light through canopy near the skyline. R is the
+    // reflected direction, so the sheen follows view and eye rotation.
+    ' float az=atan(R.z,R.x+1e-7);float fragment=fract(az*1.9098593+.5)-.5;'+#10+
+    ' float level=R.y-.30-.079*sin(az*3.);float spread=.0037+.16*footprint;'+#10+
+    ' float fleck=.0037/spread*exp(-(level*level+.21*fragment*fragment)/spread);'+#10+
+    ' float cover=mix(canopy,.62,smoothstep(.006,.065,footprint));'+#10+
+    ' s*=mix(1.,.24,smoothstep(.70,1.15,reR));'+#10+
+    ' s+=sky*(.040*openSky*cover+.31*fleck+.86*glint)*(1.-smoothstep(.78,1.46,reR));}'+#10+
     'void PLUG_material_metallic_roughness(inout float m,inout float r){m=0.0;r=mix(0.10,0.24,smoothstep(0.95,1.12,reR));}';
   SkinVS=
-    'attribute vec4 riderSkinRest;varying vec3 rsPosition;varying float rsCavity;'+#10+
-    'void PLUG_vertex_eye_space(const vec4 v,const vec3 n){rsPosition=riderSkinRest.xyz;rsCavity=riderSkinRest.w;}';
+    'attribute vec4 riderSkinRest;varying vec3 rsPosition;varying float rsSkinMark;'+#10+
+    'void PLUG_vertex_eye_space(const vec4 v,const vec3 n){rsPosition=riderSkinRest.xyz;rsSkinMark=riderSkinRest.w;}';
   SkinFS=
-    'varying vec3 rsPosition;varying float rsCavity;uniform float rsPortrait,rsFaceValid,rsGeometricEyes,rsCleanPortrait;uniform vec4 rsFace;'+#10+
+    'varying vec3 rsPosition;varying float rsSkinMark;uniform float rsPortrait,rsFaceValid,rsGeometricEyes,rsCleanPortrait;uniform vec4 rsFace,rsBrow;'+#10+
     'uniform sampler2D rsDiffusion;vec3 rsSmoothNormal=vec3(0.0,1.0,0.0);float rsCurvature=0.0;'+#10+
     'uniform vec3 rsEyeL,rsEyeR,rsSkinL,rsSkinR,rsIrisL,rsIrisR,rsMouth;uniform float riderSurfaceAmount,rsHeadSurfaceOffset;'+#10+
-    'vec3 rsAlbedo=vec3(0.4);float rsPores=0.0,rsThin=0.0,rsEye=0.0,rsCrease=0.0,rsLip=0.0,rsBodyTone=0.0,rsJointTone=0.0,rsInnerTone=0.0;'+#10+
+    'vec3 rsAlbedo=vec3(0.4);float rsPores=0.0,rsOrbit=0.0,rsFilm=0.0,rsThin=0.0,rsEye=0.0,rsCrease=0.0,rsLip=0.0,rsBodyTone=0.0,rsJointTone=0.0,rsInnerTone=0.0;'+#10+
+    // Face files label eyes in the model's anatomical frame. Older rigs
+    // have the opposite ordering. Resolve this once per portrait on load.
     'vec3 rsEyeOffset(){return rsPosition-(rsPosition.x<0.0?rsEyeL:rsEyeR);}'+#10+
     'float rsEyeArea(vec3 q){vec2 radius=mix(vec2(0.014,0.0070),vec2(0.018,0.010),rsFace.x);float e=length(q.xy/radius);return (1.0-smoothstep(mix(0.90,0.55,rsFace.x),1.04,e))*(1.0-smoothstep(0.008,0.016,abs(q.z)))*rsFaceValid*rsPortrait;}'+#10+
     'float rsBand(float x,float a,float b,float c,float d){return smoothstep(a,b,x)*(1.0-smoothstep(c,d,x));}'+#10+
     RiderLimbReliefGLSL+#10+
-    'float rsFurrow(float d,float width){float w=max(width,fwidth(d));return exp(-pow(d/w,2.0))*width/w;}'+#10+
-    'vec2 rsLidMargins(vec3 q){float arc=sqrt(max(1.0-pow(q.x/0.0129,2.0),0.0));float tilt=0.0005*q.x/0.0129*sign(rsPosition.x);return vec2(0.0046*arc,-0.0038*arc)+tilt;}'+#10+
+    // pow with a negative base is undefined in GLSL, even for exponent 2.
+    'float rsSquare(float d){return d*d;}'+#10+
+    'float rsFurrow(float d,float width){float w=max(width,fwidth(d));return exp(-rsSquare(d/w))*width/w;}'+#10+
+    'vec2 rsLidMargins(vec3 q){float arc=sqrt(max(1.0-rsSquare(q.x/0.0129),0.0));float tilt=0.0005*q.x/0.0129*sign(rsPosition.x);return vec2(0.0046*arc,-0.0038*arc)+tilt;}'+#10+
     'float rsTension(vec3 p){'+#10+
     ' vec3 mid=(rsEyeL+rsEyeR)*0.5;vec3 b=p-mid;vec3 m=p-rsMouth;'+#10+
     ' float front=smoothstep(0.025,0.055,p.z);'+#10+
     ' float brow=rsFurrow(abs(b.x)-(0.004+0.14*max(b.y-0.010,0.0)),0.0011)*rsBand(b.y,0.004,0.010,0.024,0.034);'+#10+
     ' float cheek=rsFurrow(abs(m.x)-(0.014+0.016*sqrt(clamp((0.028-m.y)/0.050,0.0,1.0))),0.0013)*rsBand(m.y,-0.014,-0.004,0.025,0.039);'+#10+
     ' return (brow+0.50*cheek)*front*rsFaceValid*rsPortrait*rsFace.w; }'+#10+
+    // Two bands in rest metres. The finer one carries surface relief, the
+    // broader one carries small pigment changes. Both fade at the pixel
+    // footprint, including on an oblique limb and on distant spectators.
+    'float rsGrain=0.0,rsBlush=0.0;'+#10+
+    'vec4 rsCell4(float cell){'+#10+
+    ' vec4 h=fract((cell+vec4(0.,1.,59.,60.))*.1031);'+#10+
+    ' h*=h+31.71;'+#10+
+    ' return fract(h*(h+11.17));}'+#10+
+    'float rsCells(vec3 q){'+#10+
+    ' vec3 f=fract(q);f=f*f*(3.-2.*f);'+#10+
+    ' float cell=dot(floor(q),vec3(1.,59.,113.));'+#10+
+    ' vec4 a=mix(rsCell4(cell),rsCell4(cell+113.),f.z);'+#10+
+    ' vec2 b=mix(a.xz,a.yw,f.x);'+#10+
+    ' return 2.*mix(b.x,b.y,f.y)-1.;}'+#10+
     'float rsMicro(vec2 p){'+#10+
     { At this footprint the filtered contribution is below 1/16384.
       Evaluate the procedural pores only on surfaces close enough to resolve them. }
@@ -154,6 +207,11 @@ const
     ' rsCurvature=clamp(sqrt(dN/dP),0.0,200.0);'+#10+
     ' vec3 p=rsPosition;vec3 w=abs(cross(dFdx(p),dFdy(p)));w/=max(w.x+w.y+w.z,1e-12);'+#10+
     ' rsPores=dot(w,vec3(rsMicro(p.yz),rsMicro(p.xz),rsMicro(p.xy)));'+#10+
+    ' float footprint=sqrt(max(dot(dFdx(p),dFdx(p)),dot(dFdy(p),dFdy(p))));'+#10+
+    ' if(footprint<.0075){'+#10+
+    '   rsBlush=rsCells(p*117.)*(1.-smoothstep(.0022,.0075,footprint));'+#10+
+    '   if(footprint<.0026)rsGrain=rsCells(p*382.+vec3(.0,.37,4.1))*(1.-smoothstep(.00057,.0026,footprint));'+#10+
+    ' }'+#10+
     // Broad, low-contrast variation in bind space survives the pore LOD.
     // Multipliers preserve chosen skin colour, including darker skin tones.
     ' float body=1.0-rsPortrait;'+#10+
@@ -168,13 +226,13 @@ const
     ' rsInnerTone=body*arm*(1.0-smoothstep(armAxis-0.022,armAxis+0.016,p.y));'+#10+
     ' vec3 h=p-vec3(0.0,1.612+rsHeadSurfaceOffset,-0.040);'+#10+
     ' rsThin=rsPortrait*smoothstep(0.063,0.082,abs(h.x))*rsBand(h.y,-0.025,-0.005,0.050,0.075);'+#10+
-    ' vec3 lip=p-rsMouth;float lipY=lip.y-0.0012*pow(lip.x/0.030,2.0);'+#10+
+    ' vec3 lip=p-rsMouth;float lipY=lip.y-0.0012*rsSquare(lip.x/0.030);'+#10+
     ' rsLip=(1.0-smoothstep(0.75,1.1,length(vec2(lip.x/0.029,lipY/0.007))))*smoothstep(0.04,0.075,p.z)*rsPortrait*rsFaceValid;'+#10+
     ' float area=0.0,cornea=0.0;'+#10+
     ' if(rsPortrait>0.5 && rsFaceValid>0.5 && rsFace.w>0.0)rsCrease=rsTension(p);'+#10+
     ' if(rsPortrait>0.5 && rsFaceValid>0.5 && rsGeometricEyes<0.5){'+#10+
     ' vec3 eye=rsEyeOffset();area=rsEyeArea(eye);'+#10+
-    ' float curve=clamp(pow(eye.x/0.014,2.0),0.0,1.0);float edge=max(fwidth(eye.y),0.00045);'+#10+
+    ' float curve=clamp(rsSquare(eye.x/0.014),0.0,1.0);float edge=max(fwidth(eye.y),0.00045);'+#10+
     ' float openY=(0.0065-rsFace.w*(0.0040+0.0020*curve))*(1.0-rsFace.x);'+#10+
     ' float lid=smoothstep(openY-edge,openY+edge,eye.y+rsFace.x*0.0074);'+#10+
     ' float lowY=-0.0060+rsFace.w*(0.0030+0.0020*curve);'+#10+
@@ -183,7 +241,7 @@ const
     ' cornea=max(1.0-dot(eye.xy/vec2(0.012,0.006),eye.xy/vec2(0.012,0.006)),0.0); }'+#10+
     ' float fold=0.0;if(rsGeometricEyes>0.5 && rsPortrait>0.5 && rsCleanPortrait<0.5){vec3 q=rsEyeOffset();vec2 margin=rsLidMargins(q);fold=rsFurrow(q.y-margin.x-0.0035,0.0007)*(1.0-smoothstep(0.010,0.017,abs(q.x)))*(1.0-smoothstep(0.016,0.025,abs(q.z)));}'+#10+
     ' float limbHeight=0.0;if(rsPortrait<0.5)limbHeight=rsLimbHeight(p);'+#10+
-    ' float height=rsPores*0.000020*(1.0-area)*(1.0-0.7*rsLip)+rsEye*cornea*0.00020-rsCrease*0.00016-fold*0.00025;vec3 N=normalize(n),dx=dFdx(v.xyz),dy=dFdy(v.xyz);'+#10+
+    ' float height=(rsPores*0.000022+rsGrain*0.000054)*(1.0-area)*(1.0-0.7*rsLip)+rsEye*cornea*0.00020-rsCrease*0.00016-fold*0.00025;vec3 N=normalize(n),dx=dFdx(v.xyz),dy=dFdy(v.xyz);'+#10+
     ' vec3 a=cross(dy,N),b=cross(N,dx);float det=dot(dx,a);'+#10+
     ' if(det*det>1e-12*dot(dx,dx)*dot(dy,dy)){'+#10+
     ' vec3 limbGradient=(a*dFdx(limbHeight)+b*dFdy(limbHeight))/det;limbGradient*=min(1.0,0.28/max(length(limbGradient),1e-6));'+#10+
@@ -195,6 +253,8 @@ const
     'void PLUG_main_texture_apply(inout vec4 c,const vec3 n){'+#10+
     ' c.rgb*=vec3(1.0)+vec3(0.045,0.028,0.014)*rsBodyTone+vec3(0.070,-0.026,-0.038)*rsJointTone+vec3(0.038,0.032,0.024)*rsInnerTone;'+#10+
     ' c.rgb*=vec3(1.0)+vec3(0.11,0.045,0.022)*rsLimbPigment;'+#10+
+    ' float textureGain=mix(1.,.52,rsPortrait)*(1.0-rsEye);'+#10+
+    ' c.rgb*=vec3(1.)+textureGain*(vec3(.034,.059,.067)*rsBlush+vec3(.041,.045,.051)*rsGrain);'+#10+
     ' if(rsCleanPortrait>0.5){'+#10+
     ' vec3 p=rsPosition;vec3 skin=(rsSkinL+rsSkinR)*0.5;'+#10+
     // The CC0 scan contains shaved scalp stubble. The base scalp is bald;
@@ -206,15 +266,60 @@ const
     // Fine brow strands use rest-space coordinates, so they follow the same
     // deformed loops as the brow surface, without another draw or atlas.
     ' float t=(abs(p.x)-0.010)/0.048;float eyeY=(rsEyeL.y+rsEyeR.y)*0.5;'+#10+
-    ' float arch=clamp(0.5+4.0*(skin.r-skin.b-.14),0.0,1.0);'+#10+
-    ' float line=eyeY+.020+(.003+.003*arch)*sin(clamp(t,0.0,1.0)*3.141593)-.0025*t+.00065*sign(p.x);'+#10+
-    ' float thick=mix(0.0024,0.0006,clamp(t,0.0,1.0));float fw=max(fwidth(p.y),0.00022);'+#10+
-    ' float brow=(1.0-smoothstep(thick-fw,thick+fw,abs(p.y-line)))*rsBand(t,-0.07,0.12,0.86,1.06)*smoothstep(0.035,0.060,p.z);'+#10+
-    ' float strand=sin((abs(p.x)+(p.y-line)*0.75)*6800.0);float detail=exp2(-4.0*pow(fwidth(p.x*6800.0),2.0));'+#10+
+    ' float arch=rsBrow.x;float along=clamp(t,0.,1.);'+#10+
+    ' float bend=along*(.69+.31*along);'+#10+
+    ' float line=eyeY+rsBrow.y+(.0025+.0045*arch)*sin(bend*3.141593)-.0025*t+.00045*sign(p.x);'+#10+
+    ' float thick=rsBrow.z*mix(.0031,.0007,along*along);'+#10+
+    ' float u=abs(p.x);float q=p.y-line;float turn=mix(.22,1.92,smoothstep(.02,.73,along));'+#10+
+    ' float fw=max(.84*fwidth(q),.00041);'+#10+
+    // At the inner end the hairs point up. Two narrow crossing fields
+    // flatten towards the temple and feather the outside of the arch.
+    ' float fibre=(u-q*turn)*1570.+rsBrow.x*7.+rsBrow.z*4.;'+#10+
+    ' float detail=1.-smoothstep(.42,1.84,fwidth(fibre));'+#10+
+    ' float strand=0.;if(detail>0. && abs(q)<.007){'+#10+
+    '   float a=rsCells(vec3(fibre+sin(u*441.)*.74,q*213.,p.z*140.));'+#10+
+    '   float b=rsCells(vec3((u-q*(turn+.71))*1969.,q*183.,p.z*102.));'+#10+
+    '   strand=detail*(1.22*a+.93*b);'+#10+
+    ' }'+#10+
+    ' thick*=max(.38,1.+.34*strand);'+#10+
+    ' float brow=(1.-smoothstep(.42*thick-fw,thick+fw,abs(p.y-line)))*rsBand(t,-.11,.16,.79,1.04)*smoothstep(.035,.060,p.z);'+#10+
     ' float cheek=exp(-dot((vec3(abs(p.x),p.y,p.z)-vec3(.047,eyeY-.030,.073))*vec3(35,48,35),'+#10+
     ' (vec3(abs(p.x),p.y,p.z)-vec3(.047,eyeY-.030,.073))*vec3(35,48,35)));'+#10+
-    ' c.rgb*=vec3(1.)+cheek*vec3(.046,-.015,-.021)+rsLip*vec3(.044,-.025,-.022);'+#10+
-    ' c.rgb=mix(c.rgb,skin*vec3(.21,.16,.14)*(.90+.20*strand*detail),brow*(.55+.18*arch)); }'+#10+
+    ' c.rgb*=vec3(1.)+cheek*vec3(.092,-.036,-.048)+rsLip*vec3(.11,-.045,-.032);'+#10+
+    // Pigment stays on the rest surface at every expression and fades
+    // once the footprint of a fragment exceeds a couple of millimetres.
+    ' float facePx=max(length(dFdx(p)),length(dFdy(p)));'+#10+
+    ' float bridge=exp(-rsSquare(p.x/.019)-rsSquare((p.y-eyeY+.025)/.020))*smoothstep(.073,.092,p.z);'+#10+
+    ' float temple=smoothstep(.026,.043,p.y-eyeY)*(1.-smoothstep(.049,.067,p.y-eyeY))*smoothstep(.05,.074,p.z);'+#10+
+    ' float freckle=clamp(cheek+.8*bridge+.37*temple,0.,1.);'+#10+
+    ' if(facePx<.0026 && freckle>.015){'+#10+
+    // Cylindrical arc length follows both cheekbones. A flat projection
+    // has a singularity on just one temple and turns spots into streaks.
+    '   vec2 surface=vec2(.078*atan(p.x,p.z-.014),p.y);'+#10+
+    '   vec2 loc=mat2(233.,-173.,173.,233.)*surface+rsBrow.xz*43.;'+#10+
+    '   loc+=.28*sin(loc.yx*.66+loc*.45)+.16*cos(loc*1.14);vec2 id=floor(loc);'+#10+
+    '   vec4 v=rsCell4(dot(id,vec2(1.,137.)));'+#10+
+    '   float r=.093+.168*v.z*v.z;float a=length(fract(loc)-mix(vec2(r),vec2(1.-r),v.xy));'+#10+
+    '   float w=.046+facePx*152.;float mark=(1.-smoothstep(r-w,r+w,a))*min(1.,r/w);'+#10+
+    '   mark*=smoothstep(.24,.83,v.w)*(1.-smoothstep(.00085,.0026,facePx));'+#10+
+    '   c.rgb*=vec3(1.)-freckle*(vec3(.233,.377,.449)*mark+vec3(.011,.049,.067)*max(rsGrain,0.));'+#10+
+    ' }'+#10+
+    // The scan includes baked red eye sockets behind the separate cornea.
+    // Keep lid folds and the lash margin, let the mesh cast their shadow.
+    ' vec3 lid=rsEyeOffset();float orbit=length(lid.xy/vec2(.024,.014));'+#10+
+    ' float weight=(1.-smoothstep(.72,1.39,orbit))*(1.-smoothstep(.014,.030,abs(lid.z)))*rsFaceValid;'+#10+
+    ' rsOrbit=weight;rsFilm=max(bridge,max(.58*cheek,max(rsLip,.64*smoothstep(.017,.041,p.y-eyeY)*smoothstep(.046,.066,p.z))));'+#10+
+    ' float lashes=1.-smoothstep(.0012,.0038,abs(lid.y-rsLidMargins(lid).x));'+#10+
+    ' float tone=clamp(dot(c.rgb,vec3(.36,.52,.12))/.55,.26,1.14);'+#10+
+    ' c.rgb=mix(c.rgb,skin*vec3(1.,.90,.84)*(.58+.42*tone),weight*(.91-.28*lashes));'+#10+
+    ' float x=lid.x*sign(p.x);float lineY=.00418+.000084*x*1000.-rsSquare((x-.0019)/.012)*.00372;'+#10+
+    ' float edge=rsFurrow(lid.y-lineY,.00057)*rsBand(x,-.011,-.006,.010,.013)*weight;'+#10+
+    ' c.rgb=mix(c.rgb,c.rgb*vec3(.22,.15,.13),edge*.86);'+#10+
+    ' c.rgb=mix(c.rgb,skin*vec3(.16,.115,.090),brow*clamp(rsBrow.w+.26*strand,.04,.995));'+#10+
+    // The head and exposed torso meet in the lower 4 cm of the neck.
+    // Convert scanned albedo to the body reference and blend out only the
+    // scan here. Both meshes receive the same user dye and scattering.
+    ' c.rgb=vec3(.56,.355,.255)*mix(vec3(1.),c.rgb/vec3(.75,.42,.28),smoothstep(1.490,1.557,p.y)); }'+#10+
     ' if(rsPortrait>0.5 && rsFaceValid>0.5 && rsGeometricEyes>0.5 && rsCleanPortrait<0.5){'+#10+
     ' vec3 q=rsEyeOffset();float lid=(1.0-smoothstep(0.94,1.22,length(q.xy/vec2(0.019,0.014))))*(1.0-smoothstep(0.016,0.025,abs(q.z)));'+#10+
     ' vec3 skin=rsPosition.x<0.0?rsSkinL:rsSkinR;skin*=0.97+0.03*rsPores;'+#10+
@@ -232,31 +337,50 @@ const
     ' eye*=1.0-0.32*smoothstep(0.0,0.005,q.y);'+#10+
     ' eye=mix(c.rgb,eye,0.22*(1.0-smoothstep(0.75,1.05,r)));'+#10+
     ' vec3 skin=rsPosition.x<0.0?rsSkinL:rsSkinR;'+#10+
-    ' float crease=exp(-pow((q.y+0.0030-0.003*pow(q.x/0.018,2.0))/0.00038,2.0));skin*=1.0-0.24*crease*rsFace.x;'+#10+
-    ' float curve=clamp(pow(q.x/0.014,2.0),0.0,1.0);'+#10+
+    ' float crease=exp(-rsSquare((q.y+0.0030-0.003*rsSquare(q.x/0.018))/0.00038));skin*=1.0-0.24*crease*rsFace.x;'+#10+
+    ' float curve=clamp(rsSquare(q.x/0.014),0.0,1.0);'+#10+
     ' float tensionLid=rsFurrow(q.y-(0.0065-rsFace.w*(0.0040+0.0020*curve))-0.0008,0.0018);'+#10+
     ' skin*=1.0-(0.16+0.14*tensionLid)*rsFace.w*(1.0-rsFace.x);'+#10+
     ' float openFraction=area>0.001?rsEye/area:0.0;'+#10+
     ' c.rgb=mix(c.rgb,mix(skin,eye,openFraction),area);'+#10+
-    ' vec3 m=rsPosition-rsMouth;float mw=max(1.0-pow(m.x/0.030,2.0),0.0);'+#10+
+    ' vec3 m=rsPosition-rsMouth;float mw=max(1.0-rsSquare(m.x/0.030),0.0);'+#10+
     ' float gap=(0.0002+0.0026*riderSurfaceAmount)*mw;float edge=max(fwidth(m.y),0.00015);'+#10+
     ' float cavity=(1.0-smoothstep(gap-edge,gap+edge,abs(m.y+0.0005)))*smoothstep(0.035,0.065,rsPosition.z)*mw*rsFaceValid*rsPortrait;'+#10+
-    ' cavity*=smoothstep(0.08,0.30,riderSurfaceAmount);c.rgb=mix(c.rgb,vec3(0.018,0.006,0.006),cavity); }rsAlbedo=c.rgb;'+#10+
+    ' cavity*=smoothstep(0.08,0.30,riderSurfaceAmount);c.rgb=mix(c.rgb,vec3(0.018,0.006,0.006),cavity); }'+#10+
+    ' /* PLUG: rider_skin_tint (c) */'+#10+
+    // The negative half of the existing cavity attribute describes the
+    // translucent nail bed, including the boundary towards the cuticle.
+    ' float nail=smoothstep(.15,.80,-rsSkinMark)*(1.-rsPortrait);'+#10+
+    ' c.rgb=mix(c.rgb,c.rgb*vec3(1.05,.86,.92)+vec3(.105,.066,.059),nail);'+#10+
+    ' if(rsSkinMark< -1.5)c.rgb=mix(vec3(.019,.011,.007),vec3(.064,.036,.018),-rsSkinMark-2.);'+#10+
+    ' rsAlbedo=c.rgb;'+#10+
     '}'+#10+
-    // Skin receives diffuse light and shadows, with no specular sun or sky.
-    // rsEye only preserves the cornea of legacy portraits with painted eyes;
-    // current separate eye materials never receive this skin effect.
-    'void PLUG_material_metallic_roughness(inout float m,inout float r){m=0.0;r=mix(1.0,0.22,rsEye);}'+#10+
-    'void PLUG_physical_light_surface(inout vec3 diff,inout vec3 spec,const vec3 L,const vec3 N,const vec3 V){spec*=rsEye;}'+#10+
-    'void PLUG_rider_environment_specular(inout vec3 spec){spec*=rsEye;}'+#10+
-    'void PLUG_material_occlusion(inout vec4 light){light.rgb*=mix(1.0,0.10,rsCavity);}'+#10+
+    // Model a thin film on exposed skin under direct light. The broad sky
+    // reflection stays energy-limited, including at a grazing angle.
+    'void PLUG_material_metallic_roughness(inout float m,inout float r){'+#10+
+    ' m=0.;r=mix(mix(.54,.55,rsPortrait)+.037*rsBlush+.044*rsGrain-.112*rsFilm,.22,rsEye);}'+#10+
+    'void PLUG_physical_light_surface(inout vec3 diff,inout vec3 spec,const vec3 L,const vec3 N,const vec3 V){'+#10+
+    ' float scale=smoothstep(.105,.43,dot(rsSmoothNormal,L))*(mix(.59,.54,rsPortrait)+.20*rsFilm);'+#10+
+    ' spec=mix(min(spec,vec3(.062+.066*rsFilm))*scale,spec,rsEye)*step(-1.5,rsSkinMark);}'+#10+
+    // Diffuse bounce from the cheek under the brow and from the ground
+    // below the chin. Apply before indirect occlusion and daylight scaling.
+    'void PLUG_rider_environment_surface(inout vec3 d,inout vec3 s,const vec3 base,const vec3 N,const vec3 V,const vec3 sky){'+#10+
+    ' float skin=step(-1.5,rsSkinMark)*(1.-max(rsEye,max(0.,rsSkinMark)));'+#10+
+    ' vec3 bounce=vec3(.079,.067,.053)+max(vec3(.56,.51,.45)-sky,vec3(0.))*(.29+.65*rsOrbit);'+#10+
+    // Diffuse tissue scatter also raises the shadow floor on deep
+    // pigmentation without returning a grey dielectric reflection.
+    ' float pigment=1.-smoothstep(.06,.32,dot(base,vec3(.28,.62,.10)));'+#10+
+    ' bounce+=vec3(.18,.16,.110)*pigment;'+#10+
+    ' d+=base*bounce*(skin/3.14159265);'+#10+
+    ' s=s*rsEye+min(s*.46,vec3(.006))*(skin*(1.-.61*rsOrbit));}'+#10+
+    'void PLUG_material_occlusion(inout vec4 light){light.rgb*=mix(1.0,0.10,max(0.,rsSkinMark));}'+#10+
     'void PLUG_physical_light_contribution(inout vec3 light,const vec3 L,const vec3 N,const vec3 V){'+#10+
     ' float nl=dot(rsSmoothNormal,L);vec2 uv=vec2(nl*0.5+0.5,rsCurvature/200.0);'+#10+
     ' uv=uv*vec2(127.0/128.0,31.0/32.0)+vec2(0.5/128.0,0.5/32.0);'+#10+
     ' vec3 integrated=texture2D(rsDiffusion,uv).rgb;'+#10+
     // Replace part of the Lambert lobe; do not add an unrelated red glow.
     // Shadow attenuation is still applied by the enclosing light code.
-    ' light+=rsAlbedo*(1.0-rsEye)*(1.0-rsCavity)*0.80*(integrated-vec3(max(nl,0.0)))/3.14159265;'+#10+
+    ' light+=rsAlbedo*(1.0-rsEye)*(1.0-max(0.,rsSkinMark))*0.80*(integrated-vec3(max(nl,0.0)))/3.14159265;'+#10+
     ' light+=rsAlbedo*vec3(1.0,0.38,0.21)*(rsThin*0.12*pow(max(-nl,0.0),2.0))/3.14159265;'+#10+
     '}';
 procedure TRiderSkin.VisitEye(Sh:TShapeNode);
@@ -273,7 +397,10 @@ begin
   for I:=0 to Tex.FdPoint.Count-1 do begin Attr.FdValue.Items.Add(Tex.FdPoint.Items[I].X);Attr.FdValue.Items.Add(Tex.FdPoint.Items[I].Y) end;
   Geo.FdAttrib.Add(Attr);App:=TAppearanceNode(Sh.Appearance);
   Eff:=TEffectNode.Create('RiderEyeSurface');Eff.Language:=slGLSL;Eff.UniformMissing:=umIgnore;
-  Eff.AddCustomField(TSFVec3f.Create(Eff,True,'reIris',(FIris[0]+FIris[1])*0.5));
+  Eff.SetShaderLibraries(['castle-shader:/EyeWorldSpace.glsl']);
+  SetLength(FIrisFields,Length(FIrisFields)+1);
+  FIrisFields[High(FIrisFields)]:=TSFVec3f.Create(Eff,True,'reIris',(FIris[0]+FIris[1])*0.5);
+  Eff.AddCustomField(FIrisFields[High(FIrisFields)]);
   V:=TEffectPartNode.Create;V.ShaderType:=stVertex;V.Contents:=EyeVS;
   F:=TEffectPartNode.Create;F.ShaderType:=stFragment;F.Contents:=EyeFS;
   Eff.SetParts([V,F]);ShareRiderEffect(Eff);App.FdEffects.Add(Eff);
@@ -289,12 +416,13 @@ begin
   if not(Geo.FdColor.Value is TColorRGBANode)or not(Geo.Coord is TCoordinateNode)then Exit;
   Colors:=TColorRGBANode(Geo.FdColor.Value);Coord:=TCoordinateNode(Geo.Coord);
   if Colors.FdColor.Count<>Coord.FdPoint.Count then Exit;
-  Attr:=TFloatVertexAttributeNode.Create;Attr.NameField:='riderEnamel';Attr.NumComponents:=1;
+  Attr:=TFloatVertexAttributeNode.Create;Attr.NameField:='riderEnamel';Attr.NumComponents:=2;
   // Crowns and lining already have separate vertices in the one oral mesh.
   // Classify their authored vertex colours once, without another draw call.
   for I:=0 to Colors.FdColor.Count-1 do begin
     C:=Colors.FdColor.Items[I];
     Attr.FdValue.Items.Add(Ord((C.Y>0.70*C.X)and(C.Z>0.55*C.X)));
+    Attr.FdValue.Items.Add(Coord.FdPoint.Items[I].X);
   end;
   Geo.FdAttrib.Add(Attr);
   Eff:=TEffectNode.Create('RiderOralSurface');Eff.Language:=slGLSL;Eff.UniformMissing:=umIgnore;
@@ -308,7 +436,7 @@ var Sh:TShapeNode;App:TAppearanceNode;Mat:TPhysicalMaterialNode;
   Eff:TEffectNode;V,F:TEffectPartNode;Nm:String;P,Delta:TVector3;I:Integer;Portrait:Boolean;FaceField:TSFVec4f;
   Morph:TFloatVertexAttributeNode;MouthField:TSFFloat;Weight:Single;
   DiffusionField,LimbTextureField:TSFNode;LimbField:TSFVec2f;
-  SkinUV:TX3DNode;SkinTex:TTextureCoordinateNode;Cavity:Single;TexP:TVector2;
+  SkinUV:TX3DNode;SkinTex:TTextureCoordinateNode;Mark:Single;TexP:TVector2;BareHands:Boolean;
 begin
   Sh:=TShapeNode(Node);
   if not(Sh.Appearance is TAppearanceNode)or not(Sh.Appearance.Material is TPhysicalMaterialNode)
@@ -318,6 +446,7 @@ begin
   if(Pos('mouth',Nm)>0)and(Pos('enamel',Nm)>0)then begin VisitOral(Sh);Exit end;
   if(Pos('eye_surface',Nm)>0)or(Pos('eye surface',Nm)>0)then begin VisitEye(Sh);Exit end;
   Portrait:=Pos('portrait',Nm)>0;
+  if Pos('anatomicalportrait',Nm)>0 then FAnatomicalPortrait:=True;
   if not Portrait and(Pos('skin -',Nm)=0)and(Pos('part_skin',Nm)=0)then Exit;
   Geo:=TAbstractComposedGeometryNode(Sh.Geometry);if not(Geo.Coord is TCoordinateNode)then Exit;
   Coord:=TCoordinateNode(Geo.Coord);Attr:=nil;
@@ -326,19 +455,24 @@ begin
       (TFloatVertexAttributeNode(Geo.FdAttrib[I]).NameField='riderSkinRest')then Attr:=TFloatVertexAttributeNode(Geo.FdAttrib[I]);
   if Attr=nil then begin
     Attr:=TFloatVertexAttributeNode.Create;Attr.NameField:='riderSkinRest';Attr.NumComponents:=4;
-    SkinUV:=Geo.TexCoord;SkinTex:=nil;
+    SkinUV:=Geo.TexCoord;SkinTex:=nil;BareHands:=Pos('wardrobe hands',Nm)>0;
     if(SkinUV is TMultiTextureCoordinateNode)and(TMultiTextureCoordinateNode(SkinUV).FdTexCoord.Count>0)then
       SkinUV:=TMultiTextureCoordinateNode(SkinUV).FdTexCoord[0];
     if SkinUV is TTextureCoordinateNode then SkinTex:=TTextureCoordinateNode(SkinUV);
     for I:=0 to Coord.FdPoint.Count-1 do begin
       P:=Coord.FdPoint.Items[I]*FScale;
       Attr.FdValue.Items.Add(P.X);Attr.FdValue.Items.Add(P.Y);Attr.FdValue.Items.Add(P.Z);
-      Cavity:=0;
-      if(Pos('anatomicalportrait',Nm)>0)and(SkinTex<>nil)and(I<SkinTex.FdPoint.Count)then begin
+      Mark:=0;
+      if (SkinTex<>nil) and (I<SkinTex.FdPoint.Count) then begin
         TexP:=SkinTex.FdPoint.Items[I];
-        if(TexP.X>0.75)and(TexP.X<0.93)and((TexP.Y<0.14)or(TexP.Y>0.86))then Cavity:=1;
+        if BareHands then Mark:=-EnsureRange(TexP.X,0.0,1.0)
+        { U=2..3 on the separate close-up lash strips, from root to tip.
+          They use the existing material and cached pose of the portrait. }
+        else if Portrait and (TexP.X>=2.0) then Mark:=-TexP.X
+        else if (Pos('anatomicalportrait',Nm)>0) and (TexP.X>0.75) and
+          (TexP.X<0.93) and ((TexP.Y<0.14) or (TexP.Y>0.86)) then Mark:=1;
       end;
-      Attr.FdValue.Items.Add(Cavity);
+      Attr.FdValue.Items.Add(Mark);
     end;
     Geo.FdAttrib.Add(Attr);
   end;
@@ -372,6 +506,8 @@ begin
   if Portrait then begin SetLength(FMouthFields,Length(FMouthFields)+1);FMouthFields[High(FMouthFields)]:=MouthField end;
   Eff.AddCustomField(TSFVec3f.Create(Eff,True,'rsMouth',FMouth));
   Eff.AddCustomField(TSFFloat.Create(Eff,True,'rsHeadSurfaceOffset',FHeadSurfaceOffset));
+  FaceField:=TSFVec4f.Create(Eff,True,'rsBrow',Vector4(0.6,0.020,1,0.62));Eff.AddCustomField(FaceField);
+  if Portrait then begin SetLength(FBrowFields,Length(FBrowFields)+1);FBrowFields[High(FBrowFields)]:=FaceField end;
   FaceField:=TSFVec4f.Create(Eff,True,'rsFace',TVector4.Zero);Eff.AddCustomField(FaceField);
   if Portrait then begin SetLength(FFields,Length(FFields)+1);FFields[High(FFields)]:=FaceField end;
   Eff.AddCustomField(TSFVec3f.Create(Eff,True,'rsEyeL',FEyes[0]));
@@ -384,6 +520,10 @@ begin
   F:=TEffectPartNode.Create;F.ShaderType:=stFragment;F.Contents:=SkinFS;
   Eff.SetParts([V,F]);ShareRiderEffect(Eff);App.FdEffects.Add(Eff);
 end;
+procedure ExchangeEyes(var A,B:TVector3);inline;
+var Temp:TVector3;
+begin Temp:=A;A:=B;B:=Temp end;
+
 constructor TRiderSkin.Create(Root:TX3DNode;Height:Single;const FaceFile:String;GeometricFace:Boolean;GeometricEyes:Boolean);
 var Source:TFileStream;Data:TJSONData;Eyes:TJSONArray;I:Integer;
   function Vec(Obj:TJSONData;const Key:String;Linear:Boolean):TVector3;
@@ -411,6 +551,11 @@ begin
           FEyes[I]:=Vec(Eyes.Items[I],'center',False);
           FEyeSkin[I]:=Vec(Eyes.Items[I],'skin_rgb',True);FIris[I]:=Vec(Eyes.Items[I],'iris_rgb',True);
         end;
+        if FEyes[0].X>FEyes[1].X then begin
+          ExchangeEyes(FEyes[0],FEyes[1]);
+          ExchangeEyes(FEyeSkin[0],FEyeSkin[1]);
+          ExchangeEyes(FIris[0],FIris[1]);
+        end;
         FFaceValid:=True;
       except on E:Exception do FFaceValid:=False end;
     finally Data.Free;Source.Free end;
@@ -418,6 +563,15 @@ begin
   if Root<>nil then Root.EnumerateNodes(TShapeNode,@Visit,False);
   Update(0,0);
 end;
+procedure TRiderSkin.SetPortrait(const IrisLinear:TVector3;const Brow:TVector4);
+var I:Integer;
+begin
+  { These values are captured in the actor's initial material block. They
+    stay independent of animation time and are never updated by a pose. }
+  for I:=0 to High(FIrisFields)do FIrisFields[I].Send(IrisLinear);
+  for I:=0 to High(FBrowFields)do FBrowFields[I].Send(Brow);
+end;
+
 procedure TRiderSkin.SetBodyProfile(const P:TRiderBodyParameters);
 var Fat,Muscle,Lean:Single;
 begin

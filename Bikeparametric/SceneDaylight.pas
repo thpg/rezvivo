@@ -15,11 +15,15 @@ function VehicleHeadlightPower:Single;
 function BicycleHeadlight(const Position,Direction,Up:TVector3):TRideBeam;
 function DaylightHour:Single;
 function DaylightTransitionActive:Boolean;
+function SunShadowWeight:Single;
 { Warm sunlight, blue hour / night, lamp output, departure from midday. }
 function DaylightPalette:TVector4;
 function SolarDirection(const NoonToward:TVector3):TVector3;
 function KeyLightDirection(const NoonToward:TVector3):TVector3;
 procedure SetDaylightHour(Hour:Single; Transitioning:Boolean=False);
+{ Match the displayed vegetation phase. Day phase selection and headlight
+  timing remain independent of the seasonal solar elevation. }
+procedure SetDaylightSeason(Phase:Single; Transitioning:Boolean=False);
 procedure BindDaylight(Effect:TEffectNode);
 procedure BindSolarDirection(Owner:TX3DNode;Field:TSFVec3f);
 procedure BindOutdoorLight(Light:TDirectionalLightNode;Key:Boolean);
@@ -40,13 +44,20 @@ type
     procedure Gone(const Node:TX3DNode);
   end;
 var Bindings:TList;Guard:TRTLCriticalSection;
-    Interpolating:Boolean=False;
+    Interpolating,SeasonTransition:Boolean;
+    SunHeightScale:Single=1;
     HourNow:Single=12;CarLightNow:Single=0; PaletteNow:TVector4;
 
 function Ramp(A,B,X:Single):Single;
 begin Result:=EnsureRange((X-A)/(B-A),0,1);Result:=Result*Result*(3-2*Result) end;
-function DaylightTransitionActive:Boolean;begin Result:=Interpolating end;
+function DaylightTransitionActive:Boolean;begin Result:=Interpolating or SeasonTransition end;
 function DaylightHour:Single;begin Result:=HourNow end;
+function SunShadowWeight:Single;
+begin
+  { The sun crosses the horizon at 06:00 and 18:00. The sky's night key
+    gives colour to the ambient fill, but has no hard solar silhouette. }
+  Result:=1-Ramp(5.45,6.0,Abs(HourNow-12));
+end;
 function DaylightPalette:TVector4;begin Result:=PaletteNow end;
 
 function VehicleHeadlightPower:Single;
@@ -66,6 +77,13 @@ begin
   Base:=Base.Normalize;East:=Vector3(-Base.Z,0,Base.X);
   if East.LengthSqr<0.001 then East:=Vector3(1,0,0) else East:=East.Normalize;
   Angle:=(HourNow-12)*Pi/12;SinCos(Angle,S,C);
+  { Keep the authored noon azimuth and the eight existing clock stops.
+    Lower the daytime arc in winter while keeping its horizon endpoints.
+    Use the original night arc for the independent moon key. }
+  if (C>0) and (SunHeightScale<1) then begin
+    Base.Y:=Base.Y*SunHeightScale;
+    Base:=Base.Normalize;
+  end;
   Result:=(Base*C+East*S).Normalize;
 end;
 
@@ -151,6 +169,24 @@ begin
     B.OriginalIntensity:=Light.Intensity;B.OriginalColor:=Light.Color;RegisterBinding(B,Light);
   finally LeaveCriticalSection(Guard) end;
 end;
+procedure SetDaylightSeason(Phase:Single; Transitioning:Boolean);
+var I:Integer; B:TBinding; Height:Single;
+begin
+  { Summer = .25, winter = .75. Cosine has zero slope at both solstices.
+    A typical 46 degree summer sun reaches about 25 degrees in winter. }
+  Height:=1-0.275*(1-Cos((Phase-0.25)*(2*Pi)));
+  EnterCriticalSection(Guard);
+  try
+    SeasonTransition:=Transitioning;
+    if Abs(Height-SunHeightScale)<0.000001 then Exit;
+    SunHeightScale:=Height;
+    for I:=0 to Bindings.Count-1 do begin
+      B:=TBinding(Bindings[I]);
+      if Assigned(B.Direction) or (Assigned(B.Light) and B.IsKey) then B.Update;
+    end;
+  finally LeaveCriticalSection(Guard) end;
+end;
+
 procedure SetDaylightHour(Hour:Single; Transitioning:Boolean);
 var I:Integer;Distance,Warm,Night,Lamps:Single;
 begin

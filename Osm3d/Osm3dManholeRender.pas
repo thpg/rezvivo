@@ -19,7 +19,7 @@ var
   Shape:TShapeNode;Geo:TIndexedFaceSetNode;Coord:TCoordinateNode;
   Normal:TNormalNode;UV:TTextureCoordinateNode;App:TAppearanceNode;
   Mat:TPhysicalMaterialNode;Eff:TRiderShadowGroundEffect;Frag:TEffectPartNode;
-  I,J,First:Integer;M:TManhole;U,V,P,N:TVector3;S,T,TX,TY:Single;
+  I,J,First,Corners:Integer;M:TManhole;U,V,P,N:TVector3;S,T,TX,TY,Angle:Single;
 begin
   Result:=nil;if Length(Points)=0 then Exit;
   Shape:=TShapeNode.Create('Manholes');Geo:=TIndexedFaceSetNode.Create;
@@ -33,8 +33,16 @@ begin
     V:=V*(MANHOLE_SIZES[M.Kind].Y*0.5);
     N:=Vector3(M.Normal.X/EastScale,M.Normal.Y,M.Normal.Z).Normalize;
     First:=Coord.FdPoint.Count;
-    for J:=0 to 3 do begin
-      case J of
+    { The depth / ray visibility paths can see solid geometry even where
+      the colour pass discards alpha. Bare circular covers therefore need
+      a circular outline. Keep gratings and concrete surrounds rectangular.
+      All covers remain in the same indexed batch. }
+    if M.Kind in [0,1,2] then Corners:=24 else Corners:=4;
+    for J:=0 to Corners-1 do begin
+      if Corners>4 then begin
+        Angle:=(2*Pi/Corners)*J;
+        S:=0.5+0.5*Cos(Angle);T:=0.5-0.5*Sin(Angle);
+      end else case J of
         0:begin S:=0;T:=0 end;1:begin S:=0;T:=1 end;
         2:begin S:=1;T:=1 end;else begin S:=1;T:=0 end;
       end;

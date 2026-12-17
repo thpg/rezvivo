@@ -101,6 +101,8 @@ type
       пустой элемент = слот выключен (стоковый цвет). }
     FBikeFitColors: string;
     procedure ApplyGraphicsGlobals;
+    function AssignGraphicsLocked(const Values:TGraphicsValues):TGraphicsOptions;
+    procedure NotifyGraphicsChanged(Changed:TGraphicsOptions);
     function GetGraphicsPreviewActive: Boolean;
     procedure NormalizeGenderAndRider;
     procedure LoadFromFile;
@@ -125,6 +127,9 @@ type
     { A preview may span frames. It only snapshots graphics; other settings
       keep saving normally with the pre-preview graphics values. Call End
       with False when cancelling or leaving the temporary tuning flow. }
+    function GraphicsSnapshot:TGraphicsValues; overload;
+    function GraphicsSnapshot(out Revision:Cardinal):TGraphicsValues; overload;
+    procedure ApplyGraphicsProfile(const Values:TGraphicsValues);
     procedure ApplyGraphicsPreset(Preset: TGraphicsPreset);
     procedure BeginGraphicsPreview;
     procedure EndGraphicsPreview(Commit: Boolean);
@@ -1038,13 +1043,23 @@ begin
     raise ERangeError.Create('Unknown graphics option');
   FLock.Enter;
   try
-    Result:=FGraphics[TGraphicsOption(Index)];
-    if Index=Ord(goShadowFilter) then
-      Result:=ShadowFilterForBackend(Result,EffectiveGraphicsValue(goWorldShadows,FGraphics[goWorldShadows]));
+    Result:=ResolvedGraphicsValue(FGraphics,TGraphicsOption(Index));
   finally FLock.Leave end;
-  { Keep the full-renderer preferences on disk. Capability limits apply only
-    to the active renderer and never destroy the user's other profile. }
-  Result := EffectiveGraphicsValue(TGraphicsOption(Index), Result);
+end;
+
+function TAppSettings.GraphicsSnapshot:TGraphicsValues;
+var Revision:Cardinal;
+begin
+  Result:=GraphicsSnapshot(Revision);
+end;
+
+function TAppSettings.GraphicsSnapshot(out Revision:Cardinal):TGraphicsValues;
+begin
+  FLock.Enter;
+  try
+    Revision:=FGraphicsRevision;
+    Result:=ResolvedGraphicsProfile(FGraphics);
+  finally FLock.Leave end;
 end;
 
 function TAppSettings.GetGraphicsPreviewActive: Boolean;
@@ -1053,21 +1068,50 @@ begin
   try Result:=FGraphicsPreviewActive;finally FLock.Leave end;
 end;
 
-procedure TAppSettings.ApplyGraphicsPreset(Preset: TGraphicsPreset);
-var Values:TGraphicsValues;O:TGraphicsOption;Changed:set of TGraphicsOption;
+function TAppSettings.AssignGraphicsLocked(const Values:TGraphicsValues):TGraphicsOptions;
 begin
-  Changed:=[];
+  Result:=GraphicsChanges(FGraphics,Values);
+  FGraphics:=Values;
+  ApplyGraphicsGlobals;
+  Inc(FGraphicsRevision);
+  if not FGraphicsPreviewActive then SaveToFile;
+end;
+
+procedure TAppSettings.NotifyGraphicsChanged(Changed:TGraphicsOptions);
+begin
+  if (Changed<>[]) and Assigned(FOnGraphicsChanged) then FOnGraphicsChanged(Self,Changed);
+end;
+
+procedure TAppSettings.ApplyGraphicsProfile(const Values:TGraphicsValues);
+var O:TGraphicsOption; Changed:TGraphicsOptions; Next:TGraphicsValues;
+begin
   FLock.Enter;
   try
-    Values:=GraphicsPresetValues(Preset,FGraphics);
+    { Retain the raw preference when this renderer merely masks it.
+      Trial profiles shouldn't overwrite desktop preferences on GLES. }
+    Next:=FGraphics;
     for O:=Low(O) to High(O) do
-      if Values[O]<>FGraphics[O] then Include(Changed,O);
-    FGraphics:=Values;
-    ApplyGraphicsGlobals;Inc(FGraphicsRevision);
-    if not FGraphicsPreviewActive then SaveToFile;
+      if ResolvedGraphicsValue(FGraphics,O)<>Values[O] then begin
+        if not ValidGraphicsValue(O,Values[O]) then
+          raise ERangeError.CreateFmt('Invalid graphics value: %s=%d',[GraphicsKeys[O],Values[O]]);
+        Next[O]:=Values[O];
+      end;
+    { Changing the backend can unmask a previously hidden filter value. }
+    if ResolvedGraphicsValue(Next,goShadowFilter)<>Values[goShadowFilter] then
+      Next[goShadowFilter]:=Values[goShadowFilter];
+    Changed:=AssignGraphicsLocked(Next);
   finally FLock.Leave end;
-  for O:=Low(O) to High(O) do
-    if (O in Changed) and Assigned(FOnGraphicsChanged) then FOnGraphicsChanged(Self,O);
+  NotifyGraphicsChanged(Changed);
+end;
+
+procedure TAppSettings.ApplyGraphicsPreset(Preset: TGraphicsPreset);
+var Changed:TGraphicsOptions;
+begin
+  FLock.Enter;
+  try
+    Changed:=AssignGraphicsLocked(GraphicsPresetValues(Preset,FGraphics));
+  finally FLock.Leave end;
+  NotifyGraphicsChanged(Changed);
 end;
 
 procedure TAppSettings.BeginGraphicsPreview;
@@ -1083,9 +1127,7 @@ begin
 end;
 
 procedure TAppSettings.EndGraphicsPreview(Commit: Boolean);
-var
-  Option:TGraphicsOption;
-  Changed:set of TGraphicsOption;
+var Changed:TGraphicsOptions;
 begin
   Changed:=[];
   FLock.Enter;
@@ -1102,8 +1144,7 @@ begin
         raise;
       end;
     end else begin
-      for Option:=Low(TGraphicsOption)to High(TGraphicsOption)do
-        if FGraphics[Option]<>FGraphicsPreviewValues[Option]then Include(Changed,Option);
+      Changed:=GraphicsChanges(FGraphics,FGraphicsPreviewValues);
       if FProceduralTrees<>FGraphicsPreviewProceduralTrees then Include(Changed,goTrees);
       FGraphics:=FGraphicsPreviewValues;
       FGraphicsPreviewActive:=False;
@@ -1115,9 +1156,7 @@ begin
   finally FLock.Leave end;
   { A restored frame limit or shadow configuration needs the same immediate
     application as a user choice. Render callbacks never run under FLock. }
-  for Option:=Low(TGraphicsOption)to High(TGraphicsOption)do
-    if (Option in Changed)and Assigned(FOnGraphicsChanged)then
-      FOnGraphicsChanged(Self,Option);
+  NotifyGraphicsChanged(Changed);
 end;
 
 procedure TAppSettings.SetGraphicsOption(Index, Value: Integer);
@@ -1150,7 +1189,7 @@ begin
   finally FLock.Leave end;
   { Reapply even an already selected choice: this also cancels a temporary
     debug override. Render callbacks must never run under the file lock. }
-  if Assigned(FOnGraphicsChanged) then FOnGraphicsChanged(Self, Option);
+  NotifyGraphicsChanged([Option]);
 end;
 
 function TAppSettings.GetProceduralTrees: Boolean;
@@ -1189,7 +1228,8 @@ procedure TAppSettings.SetTreeSeason(AValue: Single);
 begin
   FLock.Enter;
   try
-    AValue:=WrapTreeSeason(AValue);if not FLocalAppearance then SetWorldSeason(AValue);
+    AValue:=WrapTreeSeason(AValue);
+    if not FLocalAppearance then StartWorldSeasonTransition(AValue,GetTickCount64);
     if FTreeSeason=AValue then Exit;
     FTreeSeason:=AValue;SaveToFile;
   finally FLock.Leave;end;

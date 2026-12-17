@@ -4,8 +4,9 @@ interface
 uses TripoRig,AvatarGait;
 type
   TWaitingPose=(wpEasy,wpClasp,wpHip,wpFold,wpLookout,wpPhone,wpFlag);
-  TWaveStyle=(wsArc,wsClose,wsSweep);
-  THandItem=(hiNone,hiPhone,hiFlag);
+  TWaveStyle=(wsArc,wsClose,wsSweep,wsPump);
+  TRestPosture=(rpStanding,rpSquatting,rpSeated);
+  THandItem=(hiNone,hiPhone,hiFlag,hiWatch);
   THandSocket=record
     Position,Front,Up:TTripoVec3;
     Valid:Boolean;
@@ -15,13 +16,21 @@ type
     WaveStyle:TWaveStyle;
     Wave,Lean,Jump,Crouch,Phase,Side,Flight,ToeRoll,Rest,GroundX,GroundZ:Single;
     VerticalVelocity,VerticalAcceleration:Single;
-    Conversation,ConversationSide,Dance,Clap,LookYaw,EyeYaw,LookPitch:Single;
+    Conversation,ConversationSide,ConversationHand,Dance,Clap,LookYaw,EyeYaw,LookPitch:Single;
+    Speaker,Point,FollowPoint,Nod,PeerYaw,PeerPitch,RiderYaw:Single;
     Stagger,StanceWidth,SupportSide:Single;
+    { Local time belongs to this reaction, Phase to the independent idle motion.
+      A zero duration also supports direct sampling by the pose tools. }
+    ActionTime,ActionLength,Tempo,Vigor:Single;
+    Squat,Seat,CheckWrist,GroundHand,HeelDraw,FreeHands,ShadeFade:Single;
     FootYaw,StepLift,StepX,StepZ:array[0..1] of Single;
-    Airborne:Boolean;
+    StepRoll,HeelYaw:array[0..1] of Single;
+    StepWeight:Single;
+    Turning,Airborne:Boolean;
   end;
 function HandItemFor(Pose:TWaitingPose):THandItem;
 function HandSocket(R:TTripoRig;const Gesture:TCharacterCheer):THandSocket;
+function WatchSocket(R:TTripoRig;Side:Single):THandSocket;
 procedure PoseCharacterCheer(R:TTripoRig;var Frame:TGaitFrame;const Cheer:TCharacterCheer);
 implementation
 uses Math,CastleVectors,RiderHandGrip;
@@ -33,6 +42,19 @@ begin
     else Result:=hiNone;
   end;
 end;
+
+const
+  { The 12 mm shaft and this pose were fitted together against the skinned
+    palms and fingertips. Keep the two hand bases orthonormal: the visible
+    pole and the moving cloth must share the same axis. }
+  FlagFingers:TFingerAngles=(
+    (62.1,105.6,61.0,-3.5),(81.8,105.3,59.7,-2.7),(80.3,100.1,64.8,0.1),
+    (66.9,89.8,54.4,0.6),(12.4,47.3,23.9,32.7));
+  { The index rests along the edge, the next fingers curl around it.
+    Keep the thumb on the screen side and the little finger at the corner. }
+  PhoneFingers:TFingerAngles=(
+    (5.5,13.1,44.3,1.3),(6.6,65.0,51.8,-0.2),(7.8,69.6,43.7,0.4),
+    (13.9,35.7,47.0,7.4),(31.0,12.8,3.9,15.8));
 
 function HandSocket(R:TTripoRig;const Gesture:TCharacterCheer):THandSocket;
 var H,I,K:Integer;Prefix:string;Side:Single;Fingers,Palm,Across,Knuckles:TTripoVec3;
@@ -46,27 +68,74 @@ begin
   Fingers:=V3Norm(V3Sub(Knuckles,R.JointWorldPos(H)));
   Across:=V3Norm(V3Sub(R.JointWorldPos(I),R.JointWorldPos(K)));
   Palm:=V3Scale(V3Norm(V3Cross(Fingers,Across)),Side);
+  Across:=V3Scale(V3Cross(Palm,Fingers),Side);
   if Gesture.WaitingPose=wpPhone then begin
-    { Fingers wrap across the back; the long edge rises toward the thumb. }
-    Result.Up:=V3Norm(V3Add(V3Scale(Fingers,0.60),V3Scale(Across,0.80)));
-    Result.Front:=Palm;
-    Result.Position:=V3Add(Knuckles,V3Add(V3Scale(Palm,0.015),V3Add(V3Scale(Fingers,0.009),V3Scale(Across,0.014))));
+    Result.Front:=V3Norm(V3Add(Palm,V3Add(V3Scale(Fingers,0.017),V3Scale(Across,-0.028))));
+    Result.Up:=V3Add(V3Scale(Across,0.96404),V3Scale(Fingers,0.26577));
+    Result.Up:=V3Norm(V3Sub(Result.Up,V3Scale(Result.Front,V3Dot(Result.Front,Result.Up))));
+    Result.Position:=V3Add(Knuckles,V3Add(V3Scale(Palm,0.0248),
+      V3Add(V3Scale(Fingers,0.0152),V3Scale(Across,0.0244))));
   end else begin
-    Result.Up:=Across;Result.Front:=V3Scale(Fingers,Side);
-    Result.Position:=V3Add(Knuckles,V3Scale(Palm,0.023));
+    Result.Up:=V3Norm(V3Add(Across,V3Add(V3Scale(Palm,0.005),V3Scale(Fingers,-0.003))));
+    Result.Front:=V3Scale(V3Norm(V3Sub(Fingers,V3Scale(Result.Up,V3Dot(Fingers,Result.Up)))),Side);
+    Result.Position:=V3Add(Knuckles,V3Add(V3Scale(Palm,0.0225),V3Scale(Fingers,-0.0043)));
   end;
   Result.Valid:=True;
 end;
+
+function WatchSocket(R:TTripoRig;Side:Single):THandSocket;
+var H,E,I,K:Integer;Prefix:string;Arm,Fingers,Across,Back:TTripoVec3;
+begin
+  Result:=Default(THandSocket);if R=nil then Exit;
+  if Side>=0 then begin Prefix:='L_';Side:=1 end else begin Prefix:='R_';Side:=-1 end;
+  H:=R.JointIndexByName(Prefix+'Hand');E:=R.JointIndexByName(Prefix+'Forearm');
+  I:=R.JointIndexByName(Prefix+'Index1');K:=R.JointIndexByName(Prefix+'Little1');
+  if (H<0) or (E<0) or (I<0) or (K<0) then Exit;
+  { Stay on the forearm during wrist flexion. Only the roll comes from
+    the hand, so the band cannot travel up the thumb during a wave. }
+  Arm:=V3Sub(R.JointWorldPos(H),R.JointWorldPos(E));
+  Fingers:=V3Sub(V3Scale(V3Add(R.JointWorldPos(I),R.JointWorldPos(K)),0.5),R.JointWorldPos(H));
+  Across:=V3Sub(R.JointWorldPos(I),R.JointWorldPos(K));
+  Back:=V3Scale(V3Norm(V3Cross(Fingers,Across)),-Side);
+  Result.Up:=V3Norm(Arm);
+  Result.Front:=V3Norm(V3Sub(Back,V3Scale(Result.Up,V3Dot(Back,Result.Up))));
+  Result.Position:=V3Sub(R.JointWorldPos(H),V3Scale(Arm,0.14));
+  Result.Valid:=True;
+end;
+{$I CharacterRestHands.inc}
+{$I CharacterCheerMotion.inc}
+
 function MixPoint(const A,B:TTripoVec3;Amount:Single):TTripoVec3;inline;
 begin Result:=V3Add(A,V3Scale(V3Sub(B,A),Amount)) end;
 
+function MixRotation(const A,B:TTripoVec4;Amount:Single):TTripoVec4;inline;
+var V:Single;
+begin
+  V:=Amount;
+  if A.X*B.X+A.Y*B.Y+A.Z*B.Z+A.W*B.W<0 then V:=-V;
+  Result.X:=(1-Amount)*A.X+V*B.X;Result.Y:=(1-Amount)*A.Y+V*B.Y;
+  Result.Z:=(1-Amount)*A.Z+V*B.Z;Result.W:=(1-Amount)*A.W+V*B.W;
+  Result:=QuatNormalize(Result);
+end;
+
 procedure PoseCharacterCheer(R:TTripoRig;var Frame:TGaitFrame;const Cheer:TCharacterCheer);
 type TArmGesture=(agRest,agWave,agTalk,agDance,agCounter,agClap);
-var F,L,Chest:TTripoVec3;W,Lean,Rest,Sway,Chat,Dance,Beat,Attention,Shade,FrontClearance:Single;
-  LeftShoulder,RightShoulder:Integer;GripR,GripL,Clap,Contact,Tap,Look:Single;
+var F,L,Chest,ContactF,ContactL,ContactCenter:TTripoVec3;W,Lean,Rest,Sway,Chat,Dance,Beat,Attention,Shade,FrontClearance:Single;
+  LowRest,Seat,Brace,Settle,Push,Rock,WristCheck,Speaking,Pointing,WatchRoad,HeadPitch,ToPeer,TalkHand:Single;
+  Motion:TCheerMotion;
+  Stance:Single;
+  FootJoint:array[0..1] of Integer;
+  SoleRotation:array[0..1] of TTripoVec4;
+  ChestF,ChestL:TTripoVec3;
+  LeftShoulder,RightShoulder:Integer;GripR,GripL,Clap,Contact,Tap,Look,FingerRest,Grip:Single;
   function BodyPoint(X,Y,Z:Single):TTripoVec3;
   begin
     Result:=V3Add(Chest,V3Scale(V3Add(V3Scale(L,X),V3Scale(F,Z)),Frame.Scale));
+    Result.Y:=Result.Y+Y*Frame.Scale;
+  end;
+  function ChestPoint(X,Y,Z:Single):TTripoVec3;
+  begin
+    Result:=V3Add(Chest,V3Scale(V3Add(V3Scale(ChestL,X),V3Scale(ChestF,Z)),Frame.Scale));
     Result.Y:=Result.Y+Y*Frame.Scale;
   end;
   procedure WorldRotation(J:Integer;const Q:TTripoVec4);
@@ -89,87 +158,143 @@ var F,L,Chest:TTripoVec3;W,Lean,Rest,Sway,Chat,Dance,Beat,Attention,Shade,FrontC
     if Angle=0 then Exit;J:=R.JointIndexByName(Name);if J<0 then Exit;
     WorldRotation(J,QuatMul(QuatFromAxisAngle(Axis.X,Axis.Y,Axis.Z,DegToRad(Angle)),R.JointWorldRot(J)));
   end;
+  procedure PrepareRestSupport;
+  var Spine:Integer;Q:TTripoVec4;
+  begin
+    { A hand on a support must follow that support when the head turns.
+      Folded arms travel with the shoulders. Hands at the belt follow the
+      lower spine, which turns much less than the shoulder line. }
+    ContactF:=F;ContactL:=L;ContactCenter:=Chest;
+    if Cheer.WaitingPose=wpFold then begin
+      ContactL:=V3Norm(V3Sub(R.JointWorldPos(LeftShoulder),R.JointWorldPos(RightShoulder)));
+      ContactF:=V3Norm(V3Cross(ContactL,V3(0,1,0)));
+    end else begin
+      Spine:=R.JointIndexByName('Spine01');
+      if Spine<0 then Exit;
+      Q:=QuatMul(R.JointWorldRot(Spine),QuatConj(Mat4ToQuat(R.BindWorld[Spine])));
+      ContactF:=QuatRotateV3(Q,F);ContactL:=QuatRotateV3(Q,L);
+      ContactCenter:=V3Sub(R.JointWorldPos(Spine),V3Scale(ContactF,0.019*Frame.Scale));
+      ContactCenter.Y:=Chest.Y;
+    end;
+  end;
   procedure Arm(const Prefix:string;Sign,Amount:Single;Gesture:TArmGesture);
-  var A,B,H,C:Integer;S,E,T,Old,OldElbow,Axis,Clavicle,Direction:TTripoVec3;
+  var Transfer,SoftSpan,Limit,Over:Single;
+    A,B,H,C:Integer;S,E,T,Old,OldElbow,Axis,Clavicle,Direction:TTripoVec3;
     LA,LB,Wave,Lift,Elevation,Protraction,Idle,HandWeight,Width,Osc:Single;
-    BaseHand,BaseElbow,DesiredF,DesiredPalm,LocalF,LocalPalm:TTripoVec3;
-    Q:TTripoVec4;HandFrame:TRiderGripFrame;Lead:Boolean;
-    Phone:THandSocket;Tip,Touch:TTripoVec3;FingerEnd:Integer;
+    BaseHand,BaseElbow,DesiredF,DesiredPalm,LocalF,LocalPalm,Knee:TTripoVec3;
+    Q,RestGoal,ActiveGoal,MidGoal:TTripoVec4;HandFrame:TRiderGripFrame;Lead,Held,Calling:Boolean;
+    FreeHand,FreeElbow,RestF,RestPalm,HeadL,HeadF,HeadUp:TTripoVec3;
+    Strength,Relaxed,OpenArm,Reach,GripWeight,IdleWeight,PlantAmount:Single;
+    Phone:THandSocket;Tip,Touch,Plant:TTripoVec3;FingerEnd:Integer;
+    Support:PRestHand;Flank,Hem,Padding,BendLimit:Single;
+    function HandGoal(const Aim,Palm:TTripoVec3):TTripoVec4;inline;
+    begin
+      HandFrame.Forward:=Vector3(Aim.X,Aim.Y,Aim.Z);
+      HandFrame.Palm:=Vector3(Palm.X,Palm.Y,Palm.Z);
+      HandFrame.Weight:=1;HandFrame.Hood:=0;
+      Result:=RiderGripTarget(LocalF,LocalPalm,HandFrame);
+    end;
+    function ArmDirection(const V:TTripoVec3):TTripoVec3;inline;
+    begin
+      Result:=V3Add(V3Scale(ContactL,Sign*V.X),V3Scale(ContactF,V.Z));
+      Result.Y:=Result.Y+V.Y;
+    end;
   begin
     Lead:=(Sign>0)=(Cheer.Side>=0);
-    Idle:=Rest;
+    Held:=Lead and (Cheer.WaitingPose in [wpPhone,wpFlag]);
+    Calling:=(Gesture=agWave) and Lead and not Held and (Lean>0);
+    Idle:=Rest;Support:=RestHand(Cheer.WaitingPose,Lead);
     case Cheer.WaitingPose of
       wpEasy:Idle:=0;
       wpHip,wpFlag:if not Lead then Idle:=0;
       wpLookout:if Lead then Idle:=Idle*Shade else Idle:=0;
-      wpPhone:if not Lead then Idle:=Idle*Tap*(1-W)*(1-Dance);
+      wpPhone:if not Lead then Idle:=Idle*Tap*(1-W)*(1-Dance)*(1-Chat);
     end;
-    { Check relaxed hands against the fitted hip even when the base standing
-      pose supplies the whole arm. Only solve IK if clearance is needed. }
+    if Cheer.WaitingPose in [wpClasp,wpFold] then
+      Idle:=Idle*(1-0.8*Speaking)*(1-W);
+    Idle:=Idle*(1-Cheer.FreeHands);
+    if (Rest<0.001) and (Amount<0.001) then Exit;
     A:=R.JointIndexByName(Prefix+'_Upperarm');B:=R.JointIndexByName(Prefix+'_Forearm');
     H:=R.JointIndexByName(Prefix+'_Hand');if(A<0)or(B<0)or(H<0)then Exit;
     LA:=V3Len(V3Sub(R.JointBindPos(B),R.JointBindPos(A)));
     LB:=V3Len(V3Sub(R.JointBindPos(H),R.JointBindPos(B)));
     S:=R.JointWorldPos(A);Old:=R.JointWorldPos(H);
     OldElbow:=R.JointWorldPos(B);
-    Width:=Abs(V3Dot(V3Sub(S,Chest),L))/Max(0.5,Frame.Scale);
-    if (Idle<0.001) and (Amount<0.001) then begin
-      Protraction:=Max(Width+0.028,R.ClothingRadiusX+0.024)
-        -Sign*V3Dot(V3Sub(Old,Chest),L)/Frame.Scale;
-      if (Rest<0.001) or (Protraction<=0) then Exit;
-      T:=V3Add(Old,V3Scale(L,Sign*Min(Protraction,0.09)*Frame.Scale*Rest));
-      E:=V3Add(OldElbow,V3Scale(L,Sign*0.022*Frame.Scale*Rest));
-      R.SolveTwoBone(A,B,H,T,V3Sub(E,S),False);
-      Exit;
-    end;
-    Wave:=Sin(Cheer.Phase*2*Pi+Sign*0.4+0.56*Sin(Cheer.Phase*1.17))*(0.76+0.24*Sin(Cheer.Phase*1.61));Osc:=Sin(Cheer.Phase*1.83);
-    E:=OldElbow;T:=Old;HandWeight:=0;
-    DesiredF:=F;DesiredPalm:=V3(0,-1,0);
+    Width:=Abs(V3Dot(V3Sub(S,Chest),ChestL))/Max(0.5,Frame.Scale);
+    Wave:=Motion.Arc;
+    Lift:=Motion.Lift;
+    Osc:=Sin(Cheer.Phase*1.83);
+    { A relaxed arm has a slight bend, an inward palm, and its own weight.
+      Start every gesture from the same elbow and wrist used at rest. }
+    Relaxed:=0.022+0.012*Sin(Cheer.Phase*0.84+Sign)+0.011*Sway*Sign;
+    OpenArm:=Max(Width+0.039,R.ClothingRadiusX+0.044);
+    FreeElbow:=ChestPoint(Sign*(OpenArm+0.007),-LA*0.96/Frame.Scale,-0.032-Relaxed);
+    FreeHand:=ChestPoint(Sign*OpenArm,-(LA+LB)*0.951/Frame.Scale,0.071+Relaxed);
+    E:=FreeElbow;T:=FreeHand;
+    RestF:=V3Add(V3(0,-1,0),V3Scale(ChestF,0.26));
+    RestPalm:=V3Add(V3Scale(ChestL,-Sign),V3Scale(ChestF,0.085));
+    HandWeight:=0;
+    DesiredF:=RestF;DesiredPalm:=RestPalm;
     if Idle>0.001 then begin
       E:=BodyPoint(Sign*(Width+0.045),-0.26,0.055);
       case Cheer.WaitingPose of
-        wpClasp:begin
-          T:=BodyPoint(Sign*0.080,-0.355+0.012*Ord(Lead),FrontClearance+0.023*Ord(Lead));
-          DesiredF:=V3Add(V3Scale(L,-Sign),V3Scale(F,0.18));DesiredF.Y:=-0.20;
-          DesiredPalm:=V3Add(V3Scale(F,-0.55),V3(0,-0.8,0));HandWeight:=Idle;
-        end;
-        wpHip:begin
-          T:=BodyPoint(Sign*(Width+0.022),-0.34,0.045);
-          E:=BodyPoint(Sign*(Width+0.16),-0.20,-0.055);
-          DesiredF:=V3Add(V3Scale(F,0.30),V3(0,-1,0));DesiredPalm:=V3Scale(L,-Sign);HandWeight:=Idle;
-        end;
-        wpFold:begin
-          E:=BodyPoint(Sign*(Width+0.022),-0.255,0.12);
-          if Lead then begin
-            T:=BodyPoint(-Sign*Width*0.53,-0.19,FrontClearance+0.024);
-            DesiredPalm:=V3Scale(F,-1);
-          end else begin
-            { Tuck the lower hand under the other arm, below the upper wrist. }
-            T:=BodyPoint(-Sign*Width*0.29,-0.277,FrontClearance+0.011);
-            DesiredPalm:=V3Add(V3Scale(F,-0.55),V3(0,0.84,0));
+        wpClasp,wpHip,wpFold:if Support<>nil then begin
+          BaseHand:=Support^.Wrist;
+          DesiredF:=Support^.Forward;
+          Flank:=0;Hem:=0;
+          if R.WaistSide>0 then Flank:=EnsureRange(R.WaistSide-0.157,-0.011,0.033);
+          if R.WaistFront>0 then Hem:=EnsureRange(R.WaistFront-0.107,-0.008,0.027);
+          case Cheer.WaitingPose of
+            wpHip:begin
+              BaseHand.X:=BaseHand.X+1.10*Max(-0.0025,Flank);
+              BaseHand.Z:=BaseHand.Z+0.52*Max(-0.003,Hem);
+            end;
+            wpClasp:BaseHand.Z:=BaseHand.Z+1.15*Hem;
+            wpFold:begin
+              { A padded sleeve moves the palm onto the outer upper arm. }
+              Padding:=EnsureRange(Flank*36,0,1);
+              BaseHand.Z:=BaseHand.Z+Padding*0.010;
+              if Lead then DesiredF.Z:=DesiredF.Z+Padding*0.115;
+            end;
+            else ;
           end;
-          DesiredF:=V3Scale(L,-Sign);DesiredF.Y:=0.17;HandWeight:=Idle;
+          T:=V3Add(ContactCenter,V3Scale(ArmDirection(BaseHand),Frame.Scale));
+          E:=V3Add(Chest,V3Scale(ArmDirection(Support^.Elbow),Frame.Scale));
+          DesiredF:=ArmDirection(DesiredF);
+          DesiredPalm:=ArmDirection(Support^.Palm);
+          HandWeight:=Idle;
         end;
         wpLookout:begin
-          E:=BodyPoint(Sign*(Width+0.13),-0.045,0.12);T:=BodyPoint(Sign*0.105,0.21,0.14);
-          FingerEnd:=R.JointIndexByName('Face_EyeL');
+          { Carry the palm with the brow even when looking across the
+            shoulder. Leave room for the forearm on the way up and down. }
+          E:=ChestPoint(Sign*(Width+0.151),-0.079,0.121);
+          T:=ChestPoint(Sign*0.105,0.21,0.156);HeadL:=ChestL;HeadF:=ChestF;
+          FingerEnd:=R.JointIndexByName('Head');
           if FingerEnd>=0 then begin
-            T:=R.JointWorldPos(FingerEnd);
-            T:=V3Add(T,V3Scale(L,(Sign*0.103-V3Dot(V3Sub(T,Chest),L)/Frame.Scale)*Frame.Scale));
-            T:=V3Add(T,V3Scale(F,0.052*Frame.Scale));T.Y:=T.Y+0.060*Frame.Scale;
+            Q:=QuatMul(R.JointWorldRot(FingerEnd),QuatConj(Mat4ToQuat(R.BindWorld[FingerEnd])));
+            HeadL:=QuatRotateV3(Q,L);HeadF:=QuatRotateV3(Q,F);
+            FingerEnd:=R.JointIndexByName('Face_EyeL');
+            if FingerEnd>=0 then begin
+              T:=R.JointWorldPos(FingerEnd);
+              T:=V3Add(T,V3Scale(HeadL,(Sign*0.106-0.032)*Frame.Scale));
+              T:=V3Add(T,V3Scale(HeadF,0.074*Frame.Scale));T.Y:=T.Y+0.059*Frame.Scale;
+            end;
           end;
-          DesiredF:=V3Scale(L,-Sign);DesiredPalm:=V3(0,-1,0);HandWeight:=Idle;
+          DesiredF:=V3Scale(HeadL,-Sign);DesiredPalm:=V3(0,-1,0);HandWeight:=Idle;
         end;
         wpPhone:begin
+          { Both hands travel with the chest. Let the tapping finger
+            disengage before lowering the phone to talk to a neighbor. }
           if Lead then begin
-            T:=BodyPoint(Sign*0.098,-0.16+0.028*Attention,FrontClearance+0.10);
-            DesiredF:=V3Add(V3(0,0.88,0),V3Scale(F,0.47));
-            DesiredPalm:=V3Add(V3Scale(F,-0.88),V3(0,0.47,0));
+            E:=ChestPoint(Sign*(Width+0.045),-0.26,0.055);
+            T:=ChestPoint(Sign*0.098,-0.16+0.028*Attention-0.081*Chat,FrontClearance+0.10-0.051*Chat);
+            DesiredF:=V3Add(V3(0,0.88,0),V3Scale(ChestF,0.47));
+            DesiredPalm:=V3Add(V3Scale(ChestF,-0.88),V3(0,0.47,0));
           end else begin
             Phone:=HandSocket(R,Cheer);
-            DesiredF:=V3Norm(V3Add(V3Scale(L,-Sign*0.69),V3Add(V3Scale(F,0.62),V3(0,0.37,0))));
-            DesiredPalm:=V3Norm(V3Add(V3(0,-0.68,0),V3Scale(F,0.60)));
-            T:=BodyPoint(Sign*0.035,-0.19,FrontClearance+0.065);
+            DesiredF:=V3Norm(V3Add(V3Scale(ChestL,-Sign*0.69),V3Add(V3Scale(ChestF,0.62),V3(0,0.37,0))));
+            DesiredPalm:=V3Norm(V3Add(V3(0,-0.68,0),V3Scale(ChestF,0.60)));
+            T:=ChestPoint(Sign*0.035,-0.19,FrontClearance+0.065);
             FingerEnd:=R.JointIndexByName(Prefix+'_Index3');
             if Phone.Valid and (FingerEnd>=0) then begin
               Touch:=V3Add(Phone.Position,V3Add(V3Scale(Phone.Front,(0.013+0.012*(1-Osc))*Frame.Scale),
@@ -177,67 +302,207 @@ var F,L,Chest:TTripoVec3;W,Lean,Rest,Sway,Chat,Dance,Beat,Attention,Shade,FrontC
               Tip:=V3Sub(R.JointBindPos(FingerEnd),R.JointBindPos(H));
               T:=V3Sub(Touch,V3Scale(DesiredF,V3Len(Tip)+0.013*Frame.Scale));
             end;
-            E:=BodyPoint(Sign*(Width+0.024),-0.235,0.065);
+            E:=ChestPoint(Sign*(Width+0.024),-0.235,0.065);
           end;
           HandWeight:=Idle;
         end;
         wpFlag:begin
-          T:=BodyPoint(Sign*(Width+0.075),-0.245,0.21);
+          E:=ChestPoint(Sign*(Width+0.066),-0.258,-0.018);
+          T:=ChestPoint(Sign*(Width+0.093),-0.384,0.161);
           DesiredF:=F;DesiredPalm:=V3Scale(L,-Sign);HandWeight:=Idle;
         end;
         else ;
       end;
     end;
-    BaseHand:=MixPoint(Old,T,Idle);BaseElbow:=MixPoint(OldElbow,E,Idle);
+    BaseHand:=MixPoint(MixPoint(Old,FreeHand,Rest),T,Idle);
+    BaseElbow:=MixPoint(MixPoint(OldElbow,FreeElbow,Rest),E,Idle);
+    if (Cheer.WaitingPose=wpLookout) and Lead and (Idle>0) and (Idle<1) then begin
+      Direction:=V3Add(V3Scale(ChestF,0.162),V3Scale(ChestL,Sign*0.074));
+      BaseHand:=V3Add(BaseHand,V3Scale(Direction,Frame.Scale*4*Idle*(1-Idle)));
+    end;
+    IdleWeight:=HandWeight;
+    if (WristCheck>0.001) and Lead then begin
+      T:=ChestPoint(Sign*0.043,-0.133+0.013*Motion.Breath,0.296);
+      E:=ChestPoint(Sign*(Width+0.091),-0.218,0.167);
+      BaseHand:=MixPoint(BaseHand,T,WristCheck);BaseElbow:=MixPoint(BaseElbow,E,WristCheck);
+    end;
+    PlantAmount:=0;
+    if LowRest>0.001 then begin
+      { The support comes from the solved knee, after root height and slope.
+        One forearm lies across it, the other hand hangs over the shin. }
+      FingerEnd:=R.JointIndexByName(Prefix+'_Calf');
+      if FingerEnd>=0 then begin
+        Knee:=R.JointWorldPos(FingerEnd);
+        if Lead then begin
+          T:=V3Add(Knee,V3Scale(V3Add(V3Scale(L,-Sign*(0.131+0.037*Seat)),V3Scale(F,0.139-0.04*Seat)),Frame.Scale));
+          T.Y:=T.Y+(0.012+0.059*Seat)*Frame.Scale;
+        end else begin
+          T:=V3Add(Knee,V3Scale(V3Add(V3Scale(L,-Sign*(0.042+0.047*Seat)),V3Scale(F,0.166-0.017*Seat)),Frame.Scale));
+          T.Y:=T.Y+(-0.065+0.114*Seat)*Frame.Scale;
+        end;
+        E:=V3Add(Knee,V3Scale(V3Add(V3Scale(L,Sign*0.046),V3Scale(F,-0.061)),Frame.Scale));
+        E.Y:=E.Y+(0.047+0.091*Seat)*Frame.Scale;
+        if Push>0 then begin
+          if not Lead then begin
+            { A stationary palm on the same plane as the soles. Bring
+              the elbow around the knee instead of passing through it. }
+            PlantAmount:=Push;
+            Plant:=V3Scale(V3Add(V3Scale(L,Sign*0.302),V3Scale(F,-0.341)),Frame.Scale);
+            Plant.Y:=Frame.Scale*0.050+Cheer.GroundX*Plant.X+Cheer.GroundZ*Plant.Z;
+            Plant:=V3Sub(Plant,Frame.Offset);
+            T:=MixPoint(T,Plant,PlantAmount);
+            T:=V3Add(T,V3Scale(L,Sign*Frame.Scale*0.63*PlantAmount*(1-PlantAmount)));
+            E:=MixPoint(E,ChestPoint(Sign*(Width+0.138),-0.221,-0.167),PlantAmount);
+            { Clear the knee before lowering the hand. Carry the elbow
+              outside the shoulder-wrist axis throughout the transfer. }
+            Transfer:=Frame.Scale*PlantAmount*(1-PlantAmount);
+            T.Y:=T.Y+Transfer*(0.28+0.48*(1-PlantAmount)*Seat);
+            T:=V3Add(T,V3Scale(F,0.31*Transfer*(1-PlantAmount)*Seat));
+            E:=V3Add(E,V3Scale(L,Sign*0.64*Transfer));
+          end else begin
+            { Counterbalance with the other arm. }
+            T:=V3Add(T,V3Scale(F,Frame.Scale*0.085*Rock));
+            T.Y:=T.Y+Frame.Scale*0.041*Rock;
+          end;
+        end;
+        BaseHand:=MixPoint(BaseHand,T,Brace);BaseElbow:=MixPoint(BaseElbow,E,Brace);
+        IdleWeight:=IdleWeight*(1-Brace);
+      end;
+    end;
+    { Preserve the rest orientation all the way through the transfer of
+      support. Switching to an unweighted hand on the first frame of a
+      clap produces a discontinuity even when the wrist is in the right place. }
+    GripWeight:=Rest;
+    if Rest+Amount>0.001 then begin
+      RiderHandAxes(R,Ord(Sign>0),LocalF,LocalPalm);
+      RestGoal:=HandGoal(RestF,RestPalm);
+      if IdleWeight>0.001 then begin
+        ActiveGoal:=HandGoal(DesiredF,DesiredPalm);
+        if (Cheer.WaitingPose=wpLookout) and Lead then begin
+          { Carry the palm forward first on its way from the thigh to
+            the brow. The direct endpoints are close to a half-turn. }
+          Q:=HandGoal(ChestF,V3(0,-1,0));
+          RestGoal:=MixRotation(MixRotation(RestGoal,Q,IdleWeight),
+            MixRotation(Q,ActiveGoal,IdleWeight),IdleWeight);
+        end else RestGoal:=MixRotation(RestGoal,ActiveGoal,IdleWeight);
+      end;
+      if Brace>0.001 then begin
+        Direction:=V3Add(V3Scale(ChestF,0.39),V3(0,-0.84,0));
+        if Lead then Direction:=V3Add(Direction,V3Scale(ChestL,-0.48*Sign));
+        RestGoal:=MixRotation(RestGoal,HandGoal(Direction,
+          V3Add(V3Scale(ChestL,-Sign*(0.77-0.54*Seat)),V3(0,-0.45-0.5*Seat,0))),Brace);
+      end;
+      if PlantAmount>0 then begin
+        Direction:=V3Add(V3Scale(F,0.87),V3Scale(L,Sign*0.36));
+        Direction.Y:=-0.244+Cheer.GroundX*Direction.X+Cheer.GroundZ*Direction.Z;
+        ActiveGoal:=HandGoal(Direction,V3(Cheer.GroundX,-1,Cheer.GroundZ));
+        RestGoal:=MixRotation(RestGoal,ActiveGoal,PlantAmount);
+      end;
+      if (WristCheck>0.001) and Lead then begin
+        ActiveGoal:=HandGoal(V3Add(V3Scale(ChestL,-Sign),V3Scale(ChestF,0.31)),V3Add(V3(0,-1,0),V3Scale(ChestF,0.42)));
+        RestGoal:=MixRotation(RestGoal,ActiveGoal,WristCheck);
+      end;
+    end;
+    DesiredF:=RestF;DesiredPalm:=RestPalm;
+    Strength:=Motion.Energy;Reach:=Motion.Reach;
+    E:=BaseElbow;T:=BaseHand;
     if Gesture=agWave then begin
-      { Shoulder-relative directions from CMU Graphics Lab, 143_25 (Waving).
-        The elbow leads out and forward; the forearm opens and closes the arc. }
-      Lift:=0.5+0.5*Sin(Cheer.Phase*2.1+Sign);
-      Direction:=V3Add(V3Scale(L,Sign*(0.74+0.17*Lift)),V3Scale(F,0.43-0.12*Lift));
-      Direction.Y:=Direction.Y-0.46+0.36*Lift;
+      { CMU Graphics Lab 143_25: lead with the elbow, open the forearm,
+        then reverse the wrist. The chest frame follows the rider. }
+      Direction:=V3Add(V3Scale(ChestL,Sign*(0.66+0.25*Lift)),V3Scale(ChestF,0.48-0.12*Lift));
+      Direction.Y:=Direction.Y-0.48+0.365*Lift;
       E:=V3Add(S,V3Scale(V3Norm(Direction),LA));
-      Direction:=V3Add(V3Scale(L,Sign*(-0.15+0.43*Wave)),V3Scale(F,0.53-0.10*Wave));
-      Direction.Y:=Direction.Y+0.78+0.08*Sin(Cheer.Phase*2*Pi-0.6);
+      Direction:=V3Add(V3Scale(ChestL,Sign*(-0.15+0.46*Wave*Strength)),V3Scale(ChestF,0.44-0.14*Wave));
+      Direction.Y:=Direction.Y+0.84+0.09*Motion.Wrist;
       T:=V3Add(E,V3Scale(V3Norm(Direction),LB));
-      if Lead and (Cheer.WaitingPose=wpPhone) then begin
-        { Film the approaching rider with a smaller wrist excursion. }
-        E:=BodyPoint(Sign*(Width+0.09),-0.115,0.17);
-        T:=BodyPoint(Sign*(0.16+Wave*0.038),0.075+Lift*0.037,FrontClearance+0.18);
-      end else if Lead and (Cheer.WaitingPose=wpFlag) then begin
-        E:=BodyPoint(Sign*(Width+0.17),-0.12+0.07*Lift,0.12);
-        T:=BodyPoint(Sign*(Width+0.15+0.095*Wave),0.045+0.06*Lift,0.26);
-      end else if Cheer.WaveStyle=wsClose then begin
-        E:=BodyPoint(Sign*(Width+0.07),-0.18,0.125);
-        T:=BodyPoint(Sign*(Width+0.07+0.046*Wave),0.042,0.24);
-      end else if Cheer.WaveStyle=wsSweep then begin
-        T:=V3Add(T,V3Scale(L,Sign*0.072*Sin(Cheer.Phase*Pi)));
-        T.Y:=T.Y-0.055*(1-Lift);
+      if Held and (Cheer.WaitingPose=wpPhone) then begin
+        { Keep the horizon stable. Pan with the chest rather than shaking
+          the phone at waving frequency. }
+        E:=ChestPoint(Sign*(Width+0.055),-0.135,0.128);
+        T:=ChestPoint(Sign*(0.134+0.028*Reach),0.041+0.029*Reach,FrontClearance+0.16);
+      end else if Held then begin
+        E:=ChestPoint(Sign*(Width+0.178+0.033*Wave),-0.105+0.094*Lift,0.102);
+        T:=ChestPoint(Sign*(Width+0.228+0.083*Wave),0.067+0.093*Lift,0.300+0.034*Reach);
+      end else if Calling then begin
+        { Cup a hand beside the mouth while calling to the rider. }
+        E:=ChestPoint(Sign*(Width+0.290),-0.205+0.022*Lift,-0.240);
+        T:=ChestPoint(Sign*0.117,0.034,0.174);
+        HeadL:=ChestL;HeadF:=ChestF;HeadUp:=V3(0,1,0);
+        FingerEnd:=R.JointIndexByName('Head');
+        if FingerEnd>=0 then begin
+          Q:=QuatMul(R.JointWorldRot(FingerEnd),QuatConj(Mat4ToQuat(R.BindWorld[FingerEnd])));
+          HeadL:=QuatRotateV3(Q,L);HeadF:=QuatRotateV3(Q,F);
+          HeadUp:=QuatRotateV3(Q,V3(0,1,0));
+          FingerEnd:=R.JointIndexByName('Face_LipLower');
+          if FingerEnd>=0 then begin
+            { Follow the lip in the neutral face rig. The heel of the hand
+              rests beside the jaw, fingers pointing out past the cheek. }
+            T:=R.JointWorldPos(FingerEnd);
+            T:=V3Add(T,V3Scale(HeadL,Sign*Frame.Scale*(0.100+0.007*Reach)));
+            T:=V3Add(T,V3Scale(HeadF,(0.047+0.008*Motion.Accent)*Frame.Scale));
+            T:=V3Add(T,V3Scale(HeadUp,-0.082*Frame.Scale));
+          end;
+        end;
+      end else case Cheer.WaveStyle of
+        wsClose:begin
+          E:=ChestPoint(Sign*(Width+0.067),-0.196+0.069*Lift,0.121);
+          T:=ChestPoint(Sign*(Width+0.094+0.061*Wave),0.028+0.092*Lift,0.24);
+        end;
+        wsSweep:begin
+          T:=V3Add(T,V3Scale(ChestL,Sign*0.098*(Reach-0.5)));
+          T.Y:=T.Y-0.051*(1-Lift);
+        end;
+        wsPump:begin
+          E:=ChestPoint(Sign*(Width+0.117),-0.209+0.15*Motion.Accent,0.123);
+          T:=ChestPoint(Sign*(Width+0.062+0.039*Motion.Counter),0.016+0.175*Motion.Accent,0.23+0.036*Reach);
+        end;
+        else ;
       end;
-      if not (Cheer.WaitingPose in [wpPhone,wpFlag]) then begin
-        DesiredF:=V3Norm(V3Add(V3(0,0.94,0),V3Add(V3Scale(L,Sign*0.27*Wave),V3Scale(F,0.20))));
-        DesiredPalm:=V3Add(F,V3Scale(L,Sign*0.26*Wave));HandWeight:=Amount*0.83;
-      end;
+      DesiredF:=V3Norm(V3Add(V3(0,1,0),V3Add(V3Scale(ChestL,Sign*0.32*Motion.Wrist),V3Scale(ChestF,0.131))));
+      DesiredPalm:=V3Add(ChestF,V3Scale(ChestL,Sign*0.22*Motion.Wrist));
+      if Calling then begin
+        DesiredF:=V3Add(V3Scale(HeadUp,0.40),V3Add(V3Scale(HeadF,0.91),V3Scale(HeadL,-Sign*0.02)));
+        DesiredPalm:=V3Add(V3Scale(HeadL,-Sign),V3Scale(HeadF,0.15));
+      end else if Cheer.WaveStyle=wsPump then
+        DesiredPalm:=V3Add(V3Scale(ChestL,-Sign),V3Scale(ChestF,-0.48));
     end else if Gesture=agClap then begin
-      { Wrist separation allows for the heel of each palm; fingers overlap obliquely. }
-      E:=BodyPoint(Sign*(Width+0.073+0.043*(1-Contact)),-0.210,0.105);
-      T:=BodyPoint(Sign*(0.032+0.136*(1-Contact)),-0.155+Sign*0.006+0.014*Contact,
-        FrontClearance+0.082+Sign*0.008);
-      DesiredF:=V3Norm(V3Add(V3(0,0.78,0),V3Add(V3Scale(F,0.58),V3Scale(L,-Sign*0.22))));
-      DesiredPalm:=V3Add(V3Scale(L,-Sign),V3Scale(F,-Sign*0.18));HandWeight:=Amount;
+      { Let both palms meet at an oblique angle. The arms stay lifted
+        between short bursts, with a different height for each burst. }
+      E:=ChestPoint(Sign*(Width+0.086+0.039*Motion.ClapSpread),-0.205+0.27*Motion.ClapHeight,0.106);
+      T:=ChestPoint(Sign*(0.032+0.135*Motion.ClapSpread),
+        Motion.ClapHeight+Sign*0.008+0.013*Contact,FrontClearance+0.126+Sign*0.008);
+      DesiredF:=V3Norm(V3Add(V3(0,0.77,0),V3Add(V3Scale(ChestF,0.61),V3Scale(ChestL,-Sign*0.215))));
+      DesiredPalm:=V3Add(V3Scale(ChestL,-Sign),V3Scale(ChestF,-Sign*0.18));
     end else if Gesture=agCounter then begin
-      E:=BodyPoint(Sign*(Width+0.035),-0.235,-0.022);
-      T:=BodyPoint(Sign*Max(Width+0.026,R.ClothingRadiusX+0.024),-0.38+0.027*Osc,0.10+0.027*Wave);
+      { Small passive backswing beside the hip. The opposite elbow does
+        not follow the waving wrist. A seated supporter keeps the knee. }
+      E:=ChestPoint(Sign*(OpenArm+0.026),-0.275,-0.064+0.016*Motion.Counter);
+      T:=ChestPoint(Sign*(OpenArm+0.022),-0.48+0.024*Motion.Counter,0.114+0.048*Reach);
     end else if Gesture=agDance then begin
-      E:=V3Add(S,V3Add(V3Scale(L,Sign*LA*0.36),V3Scale(F,LA*(0.22-Sign*Beat*0.12))));
-      E.Y:=E.Y-LA*0.85;
-      T:=V3Add(E,V3Add(V3Scale(L,-Sign*LB*0.23),V3Scale(F,LB*(0.70-Sign*Beat*0.15))));
-      T.Y:=T.Y+LB*(0.23+Sign*Beat*0.21);
+      E:=ChestPoint(Sign*(OpenArm+0.044),-0.248+0.025*Sign*Motion.Counter,0.055-Sign*Beat*0.059);
+      T:=ChestPoint(Sign*(Width+0.015-0.054*Sign*Beat),
+        -0.212+0.078*Sign*Motion.Counter+0.034*Motion.Accent,0.275-0.073*Sign*Beat);
+      DesiredF:=V3Add(V3Scale(ChestF,0.80),V3(-Sign*0.25,0.53,0));
+      DesiredPalm:=V3Scale(ChestL,-Sign);
     end else if Gesture=agTalk then begin
-      E:=V3Add(S,V3Add(V3Scale(L,Sign*LA*0.40),V3Scale(F,LA*0.22)));
-      E.Y:=E.Y-LA*0.75;
-      T:=V3Add(E,V3Add(V3Scale(F,LB*(0.65+0.12*Sin(Cheer.Phase*1.8))),
-        V3Scale(L,Sign*LB*(0.10+0.10*Sin(Cheer.Phase*1.3)))));
-      T.Y:=T.Y+LB*(0.23+0.12*Sin(Cheer.Phase*1.5));
+      E:=ChestPoint(Sign*(OpenArm+0.045),-0.26,0.08);
+      T:=ChestPoint(Sign*(Width+0.043+0.056*Sin(Cheer.Phase*2.7)),
+        -0.208+0.051*Sin(Cheer.Phase*3.1),0.273+0.036*Sin(Cheer.Phase*1.8));
+      DesiredF:=ChestF;
+      DesiredPalm:=V3Add(V3(0,0.91,0),V3Scale(ChestL,-Sign*0.52));
+      if Cheer.Point>0 then begin
+        { A glance along the route precedes the indication. Keep some
+          flex in the elbow and a small rise at the end of the reach. }
+        { The gaze is specified relative to the feet. Aim in the same frame
+          and allow the torso to twist independently. }
+        Direction:=V3Add(V3Scale(F,Cos(Cheer.RiderYaw)),V3Scale(L,Sin(Cheer.RiderYaw)));
+        Direction:=V3Add(Direction,V3Scale(ChestF,0.20));
+        Direction.Y:=-0.16+Motion.Breath*0.06;Direction:=V3Norm(Direction);
+        T:=MixPoint(T,V3Add(S,V3Scale(Direction,(LA+LB)*0.928)),Cheer.Point);
+        E:=MixPoint(E,ChestPoint(Sign*(Width+0.078),-0.177,0.205),Cheer.Point);
+        DesiredF:=MixPoint(DesiredF,Direction,Cheer.Point);
+        DesiredPalm:=MixPoint(DesiredPalm,V3Add(V3(0,-0.53,0),V3Scale(ChestL,-Sign)),Cheer.Point);
+      end;
     end;
     T:=MixPoint(BaseHand,T,Amount);
     E:=MixPoint(BaseElbow,E,Amount);
@@ -245,39 +510,73 @@ var F,L,Chest:TTripoVec3;W,Lean,Rest,Sway,Chat,Dance,Beat,Attention,Shade,FrontC
       upper-arm elevation. A low conversational reach needs protraction
       but almost no lift; it should not shrug like an overhead wave. }
     C:=R.JointIndexByName(Prefix+'_Clavicle');
-    if C>=0 then begin
+    if (C>=0) and (Idle+Amount+Brace+WristCheck>0.001) then begin
       Direction:=V3Norm(V3Sub(E,S));
-      Elevation:=Max(Idle,Amount)*EnsureRange((ArcSin(EnsureRange(Direction.Y,-1.0,1.0))
+      Elevation:=Max(Max(Idle,Amount),Brace)*EnsureRange((ArcSin(EnsureRange(Direction.Y,-1.0,1.0))
         +DegToRad(55))*0.20,0.0,DegToRad(18));
-      Protraction:=Max(Idle,Amount)*DegToRad(11)*Max(0.0,V3Dot(Direction,F));
-      Clavicle:=V3Norm(V3Sub(S,R.JointWorldPos(C)));
+      Protraction:=Max(Max(Idle,Amount),Brace)*DegToRad(11)*Max(0.0,V3Dot(Direction,F));
+      Clavicle:=V3Sub(S,R.JointWorldPos(C));
+      if PlantAmount>0 then begin
+        { Depress the shoulder as the arm takes weight. Fit the reach
+          to this rig and local slope, keeping a little flex in the elbow. }
+        Relaxed:=V3Len(V3Sub(S,T))-(LA+LB)+0.014*Frame.Scale;
+        Elevation:=Elevation-PlantAmount*EnsureRange(Relaxed/
+          Max(0.06,V3Len(Clavicle)),0,DegToRad(18));
+      end;
+      Clavicle:=V3Norm(Clavicle);
       Axis:=V3Norm(V3Cross(Clavicle,V3(0,1,0)));
       Q:=QuatMul(QuatFromAxisAngle(Axis.X,Axis.Y,Axis.Z,Elevation),R.JointWorldRot(C));
       Axis:=V3Norm(V3Cross(Clavicle,F));
       Q:=QuatMul(QuatFromAxisAngle(Axis.X,Axis.Y,Axis.Z,Protraction),Q);
       WorldRotation(C,Q);
     end;
+    if (Brace>0) and (PlantAmount<0.999) then begin
+      { As the hips come forward, the knee can briefly be beyond the
+        relaxed arm span. Keep a little elbow flex without moving the
+        planted palm. The rational tail matches the incoming slope. }
+      S:=R.JointWorldPos(A);Axis:=V3Sub(T,S);
+      Reach:=V3Len(Axis);
+      SoftSpan:=Frame.Scale*0.013*Brace*(1-PlantAmount);
+      Limit:=LA+LB-2*SoftSpan;
+      if Reach>Limit then begin
+        Over:=Reach-Limit;
+        T:=V3Add(S,V3Scale(Axis,(Limit+SoftSpan*Over/(SoftSpan+Over))/Reach));
+      end;
+    end;
     R.SolveTwoBone(A,B,H,T,V3Sub(E,R.JointWorldPos(A)),False);
     Q:=R.JointWorldRot(H);
-    if Lead and (Cheer.WaitingPose in [wpPhone,wpFlag]) then begin
+    if Held then begin
       if Cheer.WaitingPose=wpPhone then begin
-        DesiredF:=V3Norm(V3Add(V3Scale(L,-Sign*0.73),V3Add(V3(0,0.65,0),V3Scale(F,0.29-0.22*Amount))));
-        DesiredPalm:=V3Add(V3Scale(F,-1),V3(0,0.42-0.30*Amount,0));
+        DesiredF:=V3Norm(V3Add(V3Scale(ChestL,-Sign*0.73),V3Add(V3(0,0.65,0),V3Scale(ChestF,0.29-0.22*Amount))));
+        DesiredPalm:=V3Add(V3Scale(ChestF,-1),V3(0,0.42-0.30*Amount+0.17*Chat,0));
       end else begin
-        DesiredF:=F;DesiredPalm:=V3Add(V3Scale(L,-Sign),V3(0,0.36*Wave*Amount,0));
+        DesiredF:=ChestF;
+        DesiredPalm:=V3Add(V3Scale(ChestL,-Sign),V3(0,0.32+(0.060+0.153*Motion.Wrist)*Amount,0));
       end;
-      HandWeight:=Max(Idle,Amount);
-    end else if not (Gesture in [agClap,agWave]) then HandWeight:=HandWeight*(1-Amount);
-    if HandWeight>0.001 then begin
-      RiderHandAxes(R,Ord(Sign>0),LocalF,LocalPalm);
-      HandFrame.Forward:=Vector3(DesiredF.X,DesiredF.Y,DesiredF.Z);
-      HandFrame.Palm:=Vector3(DesiredPalm.X,DesiredPalm.Y,DesiredPalm.Z);
-      HandFrame.Weight:=HandWeight;
-      Q:=RiderGripOrientation(Q,V3Sub(R.JointWorldPos(H),R.JointWorldPos(B)),
-        LocalF,LocalPalm,HandFrame,0,1,Ord(Sign>0));
+      RestGoal:=HandGoal(DesiredF,DesiredPalm);
+    end else if Amount>0.001 then begin
+      ActiveGoal:=HandGoal(DesiredF,DesiredPalm);
+      if (Gesture=agWave) and (Cheer.Jump>0) and not Lead then begin
+        { The supporting hand starts at the thigh and briefly lifts during
+          a jump. Rotate through fingers-forward instead of taking either
+          side of the ambiguous half-turn from fingers-down to fingers-up. }
+        MidGoal:=HandGoal(ChestF,V3Scale(ChestL,-Sign));
+        RestGoal:=MixRotation(MixRotation(RestGoal,MidGoal,Amount),
+          MixRotation(MidGoal,ActiveGoal,Amount),Amount);
+      end else RestGoal:=MixRotation(RestGoal,ActiveGoal,Amount);
     end;
-    if Gesture=agWave then
-      Q:=QuatMul(QuatFromAxisAngle(F.X,F.Y,F.Z,DegToRad(Wave*9*Amount)),Q);
+    GripWeight:=Max(GripWeight,Amount);
+    if GripWeight>0.001 then begin
+      BendLimit:=25+52*PlantAmount;
+      { Let the cupped hand lead the forearm past the mouth. The ordinary
+        wave keeps the smaller wrist angle, including its return to rest. }
+      if Calling then BendLimit:=BendLimit+19*Lean;
+      if Support<>nil then BendLimit:=BendLimit+17*Idle*(1-Amount)*(1-Brace);
+      Q:=RiderGripPoseOrientation(Q,RestGoal,V3Sub(R.JointWorldPos(H),R.JointWorldPos(B)),
+        LocalF,GripWeight,0,1,Ord(Sign>0),BendLimit);
+    end;
+    if (Gesture=agWave) and not Held and (Cheer.WaveStyle<>wsPump) and not Calling then
+      Q:=QuatMul(QuatFromAxisAngle(ChestF.X,ChestF.Y,ChestF.Z,DegToRad(Motion.Wrist*10*Amount)),Q);
     WorldRotation(H,Q);R.DistributeForearmTwist(Prefix+'_');
   end;
   procedure PoseArm(const Prefix:string;Sign:Single);
@@ -288,9 +587,9 @@ var F,L,Chest:TTripoVec3;W,Lean,Rest,Sway,Chat,Dance,Beat,Attention,Shade,FrontC
     else if Dance>0.001 then Arm(Prefix,Sign,Dance,agDance)
     else if Lead and (W>0.001) then Arm(Prefix,Sign,W,agWave)
     else if (Cheer.Jump>0.01) and (W>0.001) then Arm(Prefix,Sign,W*(0.32+0.38*Cheer.Flight),agWave)
-    else if W>0.001 then Arm(Prefix,Sign,W*(0.56+0.18*Sin(Cheer.Phase*1.3)),agCounter)
-    else if (Chat>0.001) and ((Sign>0)=(Cheer.ConversationSide>=0)) and
-      not (Lead and (HandItemFor(Cheer.WaitingPose)<>hiNone)) then Arm(Prefix,Sign,Chat,agTalk)
+    else if (W>0.001) and (LowRest<0.999) then Arm(Prefix,Sign,W*(1-LowRest)*(0.55+0.16*Motion.Counter),agCounter)
+    else if (Speaking>0.001) and ((Sign>0)=(TalkHand>=0)) and
+      not (Lead and (HandItemFor(Cheer.WaitingPose)<>hiNone)) then Arm(Prefix,Sign,Speaking,agTalk)
     else Arm(Prefix,Sign,0,agRest);
   end;
   procedure TouchScreen(const Prefix:string;Weight:Single);
@@ -309,10 +608,16 @@ var F,L,Chest:TTripoVec3;W,Lean,Rest,Sway,Chat,Dance,Beat,Attention,Shade,FrontC
     Q:=R.JointWorldRot(H);E:=V3Sub(R.JointWorldPos(B),R.JointWorldPos(A));
     R.SolveTwoBone(A,B,H,Target,E,False);WorldRotation(H,Q);R.DistributeForearmTwist(Prefix+'_');
   end;
+  procedure RememberFoot(I:Integer;const JointName:string);inline;
+  begin
+    FootJoint[I]:=R.JointIndexByName(JointName);
+    if FootJoint[I]>=0 then SoleRotation[I]:=R.JointWorldRot(FootJoint[I]);
+  end;
   procedure SupportLegs;
   const Sides:array[0..1]of string=('L','R');
-  var I,A,B,H:Integer;Target,Pole,Heel,Toe,Rotated,D:TTripoVec3;Q,Roll,Tilt:TTripoVec4;
+  var I,A,B,H:Integer;Target,Pole,Heel,Toe,Rotated,D,PlantHeel:TTripoVec3;Q,Roll,Tilt,PlantRot:TTripoVec4;
     Depth,Angle,YH,YT,Reach,Horizontal2,LowerRoot,Tap,TapLift,FootSide:Single;
+    HipY,PlantY,HeelOut,Weight:Single;
     Legs:array[0..1]of record
       A,B,H:Integer;Target:TTripoVec3;Rotation:TTripoVec4;Angle:Single;
     end;
@@ -322,31 +627,69 @@ var F,L,Chest:TTripoVec3;W,Lean,Rest,Sway,Chat,Dance,Beat,Attention,Shade,FrontC
     Frame.Offset.Y:=Frame.Offset.Y-Depth-Dance*(0.012+0.022*Sqr(Beat))*Frame.Scale;
     { Transfer body weight over the planted feet, rather than sliding both
       ankles with a waving torso. IK retains their original ground anchors. }
-    Frame.Offset:=V3Add(Frame.Offset,V3Scale(L,(Sway*0.034+Cheer.SupportSide*Rest*0.027+
-      (Cheer.StepLift[1]-Cheer.StepLift[0])*0.042)*Frame.Scale));
+    Weight:=Abs(Cheer.StepWeight);
+    Frame.Offset:=V3Add(Frame.Offset,V3Scale(L,((Sway*0.034+Cheer.SupportSide*Rest*0.032)*
+      (1-Sqr(Weight))+Cheer.StepWeight*(0.069+0.25*Cheer.StanceWidth))*Stance*Frame.Scale*(1-Cheer.Jump)));
+    if Weight>0 then begin
+      Frame.Offset:=V3Add(Frame.Offset,V3Scale(F,Cheer.StepWeight*Cheer.Stagger*0.58*Stance*Frame.Scale));
+      Frame.Offset.Y:=Frame.Offset.Y-Weight*0.004*Stance*Frame.Scale;
+    end;
     Frame.Offset:=V3Add(Frame.Offset,V3Scale(L,Dance*Beat*0.073*Frame.Scale));
+    if LowRest>0 then begin
+      A:=R.JointIndexByName('Pelvis');
+      if A>=0 then begin
+        Frame.Offset:=V3Add(Frame.Offset,V3Scale(F,(-0.224*LowRest-0.154*Seat+0.053*Rock)*Frame.Scale));
+        Frame.Offset:=V3Add(Frame.Offset,V3Scale(L,-Cheer.Side*0.029*Push*Frame.Scale));
+        HipY:=R.JointWorldPos(A).Y;
+        PlantY:=Cheer.GroundX*Frame.Offset.X+Cheer.GroundZ*Frame.Offset.Z;
+        Frame.Offset.Y:=Frame.Offset.Y+LowRest*(PlantY+Frame.Scale*(0.309-0.196*Seat+
+          (1-Seat)*0.021*Abs(Cheer.SupportSide))-HipY-Frame.Offset.Y);
+      end;
+    end;
     LowerRoot:=0;
     for I:=0 to 1 do begin
       A:=R.JointIndexByName(Sides[I]+'_Thigh');B:=R.JointIndexByName(Sides[I]+'_Calf');
-      H:=R.JointIndexByName(Sides[I]+'_Foot');
+      H:=FootJoint[I];
       Legs[I].A:=A;Legs[I].B:=B;Legs[I].H:=H;
       if(A<0)or(B<0)or(H<0)then Continue;
-      Q:=R.JointWorldRot(H);Target:=V3Sub(Frame.Feet[I].Ankle,Frame.Offset);
+      Q:=SoleRotation[I];Target:=V3Sub(Frame.Feet[I].Ankle,Frame.Offset);
       FootSide:=1-2*I;
-      if Abs(Cheer.FootYaw[I])+Cheer.StepLift[I]+Abs(Cheer.Stagger)+Cheer.StanceWidth>0.00001 then begin
+      if Abs(Cheer.FootYaw[I])+Abs(Cheer.HeelYaw[I])+Cheer.StepLift[I]+Abs(Cheer.Stagger)+Cheer.StanceWidth>0.00001 then begin
         D:=V3Add(Frame.Feet[I].Ankle,V3Scale(V3Add(V3Scale(F,Cheer.Stagger),
           V3Scale(L,Cheer.StanceWidth)),FootSide*Rest*Frame.Scale));
         Tilt:=QuatFromAxisAngle(0,1,0,Cheer.FootYaw[I]);
+        if Cheer.HeelYaw[I]<>0 then D:=QuatRotateV3(QuatFromAxisAngle(0,1,0,Cheer.HeelYaw[I]),D);
         D:=QuatRotateV3(Tilt,D);Target.X:=D.X-Frame.Offset.X;Target.Z:=D.Z-Frame.Offset.Z;
         Q:=QuatMul(QuatMul(Tilt,QuatFromAxisAngle(0,1,0,FootSide*Rest*Cheer.StanceWidth*2.6)),Q);
       end;
       Target.X:=Target.X+Cheer.StepX[I]*Frame.Scale;
       Target.Z:=Target.Z+Cheer.StepZ[I]*Frame.Scale;
-      if(Cheer.Flight<=0)and(Abs(Cheer.GroundX)+Abs(Cheer.GroundZ)>0.00001)then begin
+      if Seat>0 then begin
+        { Keep the heel in contact while the forward leg opens. }
+        if FootSide*Cheer.Side>0 then HeelOut:=0.202 else HeelOut:=0.072;
+        Target:=V3Add(Target,V3Scale(F,Frame.Scale*Cheer.HeelDraw*HeelOut));
+        Q:=QuatMul(QuatFromAxisAngle(L.X,L.Y,L.Z,-1.23*Cheer.HeelDraw*HeelOut),Q);
+      end;
+      if Cheer.HeelYaw[I]<>0 then PlantRot:=QuatMul(QuatFromAxisAngle(0,1,0,Cheer.HeelYaw[I]),Q);
+      if Cheer.StepRoll[I]<>0 then begin
+        D:=QuatRotateV3(QuatFromAxisAngle(0,1,0,Cheer.FootYaw[I]),L);
+        Q:=QuatMul(QuatFromAxisAngle(D.X,D.Y,D.Z,Cheer.StepRoll[I]),Q);
+      end;
+      if (Seat>0) or (Abs(Cheer.GroundX)+Abs(Cheer.GroundZ)>0.00001) or (Cheer.StepRoll[I]<>0) or (Cheer.HeelYaw[I]<>0) then begin
         Tilt:=QuatFromTo(V3(0,1,0),V3Norm(V3(-Cheer.GroundX,1,-Cheer.GroundZ)));
         Q:=QuatMul(Tilt,Q);AvatarGaitSole(R,H,F,Heel,Toe);
         Roll:=QuatMul(Q,QuatConj(Mat4ToQuat(R.BindWorld[H])));
+        if Cheer.HeelYaw[I]<>0 then begin
+          { Rotate about this shoe's actual heel on its support plane.
+            The ensuing stance retains that pivot until the next step. }
+          PlantRot:=QuatMul(QuatMul(Tilt,PlantRot),QuatConj(Mat4ToQuat(R.BindWorld[H])));
+          PlantHeel:=QuatRotateV3(PlantRot,Heel);
+        end;
         Heel:=QuatRotateV3(Roll,Heel);Toe:=QuatRotateV3(Roll,Toe);
+        if Cheer.HeelYaw[I]<>0 then begin
+          Target.X:=Target.X+PlantHeel.X-Heel.X;
+          Target.Z:=Target.Z+PlantHeel.Z-Heel.Z;
+        end;
         YH:=Cheer.GroundX*(Target.X+Frame.Offset.X+Heel.X)+Cheer.GroundZ*(Target.Z+Frame.Offset.Z+Heel.Z)-Heel.Y;
         YT:=Cheer.GroundX*(Target.X+Frame.Offset.X+Toe.X)+Cheer.GroundZ*(Target.Z+Frame.Offset.Z+Toe.Z)-Toe.Y;
         Target.Y:=Max(YH,YT)-Frame.Offset.Y;
@@ -372,26 +715,35 @@ var F,L,Chest:TTripoVec3;W,Lean,Rest,Sway,Chat,Dance,Beat,Attention,Shade,FrontC
         Angle:=Angle+DegToRad(14*Cheer.Flight);
         Frame.Feet[I].Stance:=False;
       end;
+      { StepX/Z were already applied before solving the support plane. }
       Roll:=QuatFromAxisAngle(L.X,L.Y,L.Z,Angle);
-      Target.X:=Target.X+Cheer.StepX[I]*Frame.Scale;
-      Target.Z:=Target.Z+Cheer.StepZ[I]*Frame.Scale;
-      if(Cheer.Flight<=0)and(Angle>0.0001)then begin
+      if Cheer.ToeRoll>0.0001 then begin
         AvatarGaitSole(R,H,F,Heel,Toe);
         { The sole offsets are in bind space. Preserve the ACTUAL world toe
           on a sloped support plane, not the unrotated template toe. }
         Tilt:=QuatMul(Q,QuatConj(Mat4ToQuat(R.BindWorld[H])));
         Toe:=QuatRotateV3(Tilt,Toe);
-        Rotated:=QuatRotateV3(Roll,Toe);
+        { The toe-off displacement is part of the launch pose. Release
+          it as the foot unrolls in flight. Otherwise the ankle drops by
+          the full roll distance on the first airborne sample. }
+        if Cheer.Flight>0 then
+          Tilt:=QuatFromAxisAngle(L.X,L.Y,L.Z,DegToRad(18*Cheer.ToeRoll))
+        else Tilt:=Roll;
+        Rotated:=QuatRotateV3(Tilt,Toe);
         Target:=V3Add(Target,V3Sub(Toe,Rotated));
       end;
       Q:=QuatMul(Roll,Q);
+      if Stance<1 then begin
+        Target:=MixPoint(V3Sub(Frame.Feet[I].Ankle,Frame.Offset),Target,Stance);
+        Q:=MixRotation(SoleRotation[I],Q,Stance);
+      end;
       Legs[I].Target:=Target;Legs[I].Rotation:=Q;Legs[I].Angle:=Angle;
       if Cheer.Flight<=0 then begin
         { A rolled pelvis raises one hip. Keep both planted ankles reachable
           by settling the body's height before either leg is solved; letting
           two-bone IK clamp the target otherwise lifts the support foot. }
         Reach:=V3Len(V3Sub(R.JointBindPos(B),R.JointBindPos(A)))+
-          V3Len(V3Sub(R.JointBindPos(H),R.JointBindPos(B)))-0.00005;
+          V3Len(V3Sub(R.JointBindPos(H),R.JointBindPos(B)))-0.0025*Frame.Scale;
         D:=V3Sub(R.JointWorldPos(A),Target);Horizontal2:=Sqr(D.X)+Sqr(D.Z);
         if(Reach>0)and(Horizontal2<Sqr(Reach))and(D.Y>0)then
           LowerRoot:=Max(LowerRoot,D.Y-Sqrt(Sqr(Reach)-Horizontal2));
@@ -402,7 +754,12 @@ var F,L,Chest:TTripoVec3;W,Lean,Rest,Sway,Chat,Dance,Beat,Attention,Shade,FrontC
       A:=Legs[I].A;B:=Legs[I].B;H:=Legs[I].H;
       if(A<0)or(B<0)or(H<0)then Continue;
       Target:=Legs[I].Target;Target.Y:=Target.Y+LowerRoot;
-      Pole:=V3Add(F,V3Scale(L,(1-2*I)*0.025));
+      { As the thigh approaches horizontal a purely forward knee hint
+        becomes singular. Roll the bend plane up and slightly out. }
+      Pole:=V3Add(V3Scale(F,1-0.74*Seat),V3Scale(L,(1-2*I)*(0.025+0.208*LowRest+0.072*Seat)));
+      if Abs(Cheer.FootYaw[I])>0.00001 then
+        Pole:=QuatRotateV3(QuatFromAxisAngle(0,1,0,0.65*Stance*Cheer.FootYaw[I]),Pole);
+      Pole.Y:=Pole.Y+0.27*LowRest+0.73*Seat;
       R.SolveTwoBone(A,B,H,Target,Pole,False);WorldRotation(H,Legs[I].Rotation);
       Frame.Feet[I].Ankle:=V3Add(R.JointWorldPos(H),Frame.Offset);
       Frame.Feet[I].Pitch:=Frame.Feet[I].Pitch+RadToDeg(Legs[I].Angle);
@@ -412,6 +769,13 @@ var F,L,Chest:TTripoVec3;W,Lean,Rest,Sway,Chat,Dance,Beat,Attention,Shade,FrontC
 begin
   if R=nil then Exit;
   F:=Frame.Forward;L:=Frame.Lateral;
+  Motion:=CheerMotion(Cheer);
+  { Preserve the gait solver's foot orientations before bending or rolling
+    the pelvis. Otherwise a tilted pelvis tilts the soles too, even though
+    the ankle positions still come from the original support plane. }
+  if Frame.FootContactsValid then begin
+    RememberFoot(0,'L_Foot');RememberFoot(1,'R_Foot');
+  end;
   if Cheer.Jump>0.00001 then begin
     Frame.ActionDynamics:=True;Frame.ActionAmount:=Cheer.Jump;
     Frame.ActionSupport:=Ord(not Cheer.Airborne);
@@ -419,71 +783,118 @@ begin
     Frame.VerticalAcceleration:=Cheer.VerticalAcceleration*Max(0.6,Frame.Scale);
   end;
   W:=EnsureRange(Cheer.Wave,0,1);Lean:=EnsureRange(Cheer.Lean,0,1);
-  Rest:=EnsureRange(Cheer.Rest,0,1)*(1-EnsureRange(Cheer.Jump,0,1));
-  Chat:=EnsureRange(Cheer.Conversation,0,1)*Rest*(1-W);
-  Sway:=Rest*(0.65*Sin(Cheer.Phase*0.71)+0.35*Sin(Cheer.Phase*0.27+1.3));
-  Dance:=EnsureRange(Cheer.Dance,0,1);Beat:=Sin(Cheer.Phase*2*Pi*0.76);
-  Clap:=EnsureRange(Cheer.Clap,0,1);
-  Contact:=0.5+0.5*Cos(Cheer.Phase*11.5+0.55*Sin(Cheer.Phase*1.32));
-  Contact:=EnsureRange((Contact-0.12)/0.81,0,1);
-  Contact:=Contact*Contact*(3-2*Contact)*(1-2.8*Max(0.0,Sin(Cheer.Phase*1.6)-0.81));
+  Rest:=EnsureRange(Cheer.Rest,0,1);
+  { Use exactly the gait solver's blend. Even the first few centimetres
+    per second of walking must share support with the previous stance. }
+  Stance:=1-EnsureRange(Frame.Amount,0,1);
+  LowRest:=EnsureRange(Cheer.Squat,0,1);Seat:=EnsureRange(Cheer.Seat,0,LowRest);
+  Brace:=LowRest*(2-LowRest);
+  Settle:=LowRest*(1-LowRest)*4;
+  Push:=EnsureRange(Cheer.GroundHand,0,1)*Brace;
+  Rock:=4*Seat*(1-Seat);
+  WristCheck:=EnsureRange(Cheer.CheckWrist,0,1)*Rest;
+  Chat:=EnsureRange(Cheer.Conversation,0,1)*Rest*(1-W)*(1-WristCheck);
+  Sway:=Rest*Motion.Shift;
+  Dance:=EnsureRange(Cheer.Dance,0,1);Beat:=Motion.Beat;
+  Clap:=EnsureRange(Cheer.Clap,0,1);Contact:=Motion.ClapContact;
   Attention:=0.55+0.45*Sin(0.68*Cheer.Phase);
   Tap:=EnsureRange(2.4*(Attention-0.31),0,1);Tap:=Tap*Tap*(3-2*Tap);
-  Look:=RadToDeg(Cheer.LookYaw)*0.85;
+  Look:=RadToDeg(Cheer.LookYaw)*0.85*(1-0.94*WristCheck)+12*Cheer.Side*WristCheck;
   Shade:=EnsureRange(1.6*Sin(Cheer.Phase*0.55)-0.15,0,1);
   Shade:=Shade*Shade*(3-2*Shade);
-  if Cheer.WaitingPose=wpPhone then Chat:=Chat*(1-Attention)*0.30;
+  if Cheer.WaitingPose=wpLookout then Shade:=Shade*(1-Chat)*(1-Cheer.ShadeFade);
+  HeadPitch:=Cheer.LookPitch;
+  WatchRoad:=Cheer.FollowPoint*Chat;
+  ToPeer:=Chat-WatchRoad;
+  if Abs(Cheer.PeerYaw)>0.001 then begin
+    { Account for the 43 degree turn shared by the spine and neck below. }
+    Look:=Look*(1-Chat)+EnsureRange(RadToDeg(Cheer.PeerYaw),-82,82)*ToPeer+
+      EnsureRange(RadToDeg(Cheer.RiderYaw),-69,69)*WatchRoad-Cheer.ConversationSide*43*Chat;
+    HeadPitch:=HeadPitch+(Cheer.PeerPitch-HeadPitch)*ToPeer;
+  end;
+  TalkHand:=Cheer.ConversationHand;if TalkHand=0 then TalkHand:=Cheer.ConversationSide;
+  Speaking:=Chat*Cheer.Speaker*(1-Brace);
+  if Cheer.WaitingPose in [wpPhone,wpLookout] then Speaking:=0;
+  Pointing:=Cheer.Point*Speaking;
+  Motion.Nod:=Motion.Nod*(1-Chat)+Cheer.Nod*Chat;
   if Cheer.WaitingPose in [wpHip,wpFold] then Sway:=0.62*Sway+0.38*Rest*Cheer.Side;
-  Turn('Pelvis',F,-Sway*2.2-Dance*Beat*4-Cheer.SupportSide*Rest*2.3);
+  Sway:=Sway*(1-0.86*LowRest);
+  if LowRest>0 then begin
+    { Hinge from the hips first. The chin counter-rotates to keep sight of
+      the riders during the weight transfer and in the low stance. }
+    Bend('Pelvis',-15*LowRest-6*Seat);
+    Turn('Waist',F,Cheer.Side*Push*18.5);
+    Bend('Waist',31*LowRest-11*Seat+6*Settle+12*Rock+6*Push);
+    Bend('Spine01',15*LowRest-5*Seat+5*Settle+5*Rock);
+    Bend('Spine02',10*LowRest-3*Seat);
+    Bend('NeckTwist01',-23*LowRest+12*Seat-6*Settle-8*Rock);
+    Bend('Head',-12*LowRest+6*Seat);
+  end;
+  Turn('Pelvis',F,Stance*((-Sway*2.2-Cheer.SupportSide*Rest*2.3)*(1-Abs(Cheer.StepWeight))
+    -Cheer.StepWeight*2.6)-Dance*Beat*4);
   Turn('Spine01',V3(0,1,0),Look*0.13);
   Turn('Spine02',V3(0,1,0),Look*0.20);
   Turn('NeckTwist01',V3(0,1,0),Look*0.44);
   Turn('Head',V3(0,1,0),Look*0.23);
-  Bend('Spine02',Clap*(1.5+1.7*Contact));
+  Bend('Spine02',Clap*(2.5+1.4*Contact)+W*(1.7+1.65*Motion.Accent)
+    +Rest*(0.67*Motion.Breath+2.7*WristCheck));
+  Bend('Head',Motion.Nod*6.6+WristCheck*10.4+Clap*1.6*Motion.Accent);
+  Turn('Head',F,Rest*1.9*Motion.Shift+Cheer.Side*W*2.7);
+  Bend('NeckTwist01',Motion.Nod*4.2+WristCheck*17);
   if Dance>0 then begin
-    Turn('Spine02',V3(0,1,0),Dance*Sin(Cheer.Phase*2*Pi*0.76-0.35)*5);
+    Turn('Spine02',V3(0,1,0),Dance*Motion.Counter*8.6);
     Turn('Spine01',F,Dance*Beat*2.4);
   end;
-  Turn('Spine01',F,Sway*1.1+Cheer.Side*W*1.5);
+  Turn('Spine01',F,Sway*1.7+Cheer.Side*W*(1.2+1.4*Motion.Reach));
   Turn('Spine01',V3(0,1,0),Cheer.ConversationSide*Chat*12);
   Turn('Spine02',V3(0,1,0),Cheer.Side*W*3.5+Cheer.ConversationSide*Chat*15);
   Turn('NeckTwist01',V3(0,1,0),Cheer.ConversationSide*Chat*16);
-  Bend('Waist',Lean*3);Bend('Spine01',Lean*4+W*1.5);Bend('Spine02',Lean*3);
-  Bend('NeckTwist01',-Lean*3+Rest*0.8*Sin(Cheer.Phase*0.43)+RadToDeg(Cheer.LookPitch)*0.65);
-  Bend('Head',RadToDeg(Cheer.LookPitch)*0.15);
+  Bend('Waist',Lean*5);Bend('Spine01',Lean*4.5+W*1.7);Bend('Spine02',Lean*2.6);
+  Bend('NeckTwist01',-Lean*3+Rest*0.8*Sin(Cheer.Phase*0.43)+RadToDeg(HeadPitch)*0.65);
+  Bend('Head',RadToDeg(HeadPitch)*0.15);
   if Cheer.WaitingPose=wpPhone then begin
-    Bend('Spine02',Rest*(1-W)*(1-Dance)*(3+3*Attention));
-    Bend('NeckTwist01',Rest*(1-W)*(1-Dance)*(9+12*Attention));
+    Bend('Spine02',Rest*(1-W)*(1-Dance)*(1-Chat)*(3+3*Attention));
+    Bend('NeckTwist01',Rest*(1-W)*(1-Dance)*(1-Chat)*(9+12*Attention));
   end else if Cheer.WaitingPose=wpLookout then
     Turn('NeckTwist01',V3(0,1,0),12*Rest*(1-W)*Shade*Sin(Cheer.Phase*0.90));
-  if ((Rest>0.001) and (Frame.Amount<0.02)) or (W>0.001) or (Dance>0.001) or (Cheer.Flight>0) then SupportLegs;
+  if ((Rest>0.001) and (Stance>0.001)) or (W>0.001) or (Dance>0.001) or (Cheer.Flight>0) then SupportLegs;
   LeftShoulder:=R.JointIndexByName('L_Upperarm');RightShoulder:=R.JointIndexByName('R_Upperarm');
   if (LeftShoulder<0) or (RightShoulder<0) then Exit;
   Chest:=V3Scale(V3Add(R.JointWorldPos(LeftShoulder),R.JointWorldPos(RightShoulder)),0.5);
+  ChestL:=V3Sub(R.JointWorldPos(LeftShoulder),R.JointWorldPos(RightShoulder));
+  ChestL.Y:=0;ChestL:=V3Norm(ChestL);ChestF:=V3Cross(ChestL,V3(0,1,0));
+  if Cheer.WaitingPose in [wpHip,wpClasp,wpFold] then PrepareRestSupport;
   FrontClearance:=Max(0.18,R.ClothingRadiusZ+0.050);
   if Cheer.Side>=0 then begin PoseArm('L',1);PoseArm('R',-1) end
   else begin PoseArm('R',-1);PoseArm('L',1) end;
   if Chat>0.001 then Bend('NeckTwist01',Chat*1.8*Sin(Cheer.Phase*2.1));
-  if (W>0.001) or (Clap>0.001) or (HandItemFor(Cheer.WaitingPose)<>hiNone) or
-    ((Cheer.WaitingPose=wpFold) and (Rest>0.001)) then begin
-    GripR:=0.15+W*0.055*Sin(Cheer.Phase*1.4)+Rest*(1-W)*Ord(Cheer.WaitingPose=wpFold)*0.17;
-    GripL:=0.15-W*0.055*Sin(Cheer.Phase*1.1)+Rest*(1-W)*Ord(Cheer.WaitingPose=wpFold)*0.17;
+  FingerRest:=Rest*(1-W)*(1-Dance)*(1-Clap)*(1-Brace)*(1-WristCheck)*(1-Speaking)*(1-Cheer.FreeHands);
+  if (Rest+W+Clap+Dance>0.001) or (HandItemFor(Cheer.WaitingPose)<>hiNone) then begin
+    GripR:=0.29+0.035*Motion.Breath+Dance*0.25-Clap*0.19+Brace*0.16;
+    GripL:=0.29-0.031*Motion.Breath+Dance*0.22-Clap*0.19+Brace*0.16;
+    if (Cheer.WaveStyle=wsPump) and (Lean=0) then Grip:=0.86
+    else Grip:=0.094+0.04*Motion.Wrist;
+    if Cheer.Side>=0 then GripL:=GripL+(Grip-GripL)*W
+    else GripR:=GripR+(Grip-GripR)*W;
+    if Cheer.Side>0 then GripR:=GripR*(1-0.8*Push)
+    else GripL:=GripL*(1-0.8*Push);
     if Cheer.WaitingPose=wpPhone then begin
       if Cheer.Side>=0 then begin
-        R.PoseFingers('L_',0.82,0.32,0.48,0.60,0.72);
+        R.PoseHandAngles('L_',PhoneFingers);
         R.PoseFingers('R_',0.25,0.21-0.18*Tap,0.39,0.47,0.50);
-        TouchScreen('R',Tap*(1-W)*(1-Dance)*Rest);
+        TouchScreen('R',Tap*(1-W)*(1-Dance)*Rest*(1-Chat));
       end else begin
-        R.PoseFingers('R_',0.82,0.32,0.48,0.60,0.72);
+        R.PoseHandAngles('R_',PhoneFingers);
         R.PoseFingers('L_',0.25,0.21-0.18*Tap,0.39,0.47,0.50);
-        TouchScreen('L',Tap*(1-W)*(1-Dance)*Rest);
+        TouchScreen('L',Tap*(1-W)*(1-Dance)*Rest*(1-Chat));
       end;
     end else begin
-      if Cheer.WaitingPose=wpFlag then begin
-        if Cheer.Side>=0 then GripL:=0.84 else GripR:=0.84;
-      end;
-      R.PoseFingers('R_',GripR*0.76,GripR*0.78,GripR,GripR*1.04,GripR*1.12);
-      R.PoseFingers('L_',GripL*0.76,GripL*0.78,GripL,GripL*1.04,GripL*1.12);
+      if (Cheer.WaitingPose=wpFlag) and (Cheer.Side<0) then
+        R.PoseHandAngles('R_',FlagFingers)
+      else PoseFreeFingers(R,'R_',RestHand(Cheer.WaitingPose,Cheer.Side<0),GripR,FingerRest,Pointing*Ord(TalkHand<0));
+      if (Cheer.WaitingPose=wpFlag) and (Cheer.Side>=0) then
+        R.PoseHandAngles('L_',FlagFingers)
+      else PoseFreeFingers(R,'L_',RestHand(Cheer.WaitingPose,Cheer.Side>=0),GripL,FingerRest,Pointing*Ord(TalkHand>=0));
     end;
   end;
   { Every changed branch has already been propagated, including the grip. }

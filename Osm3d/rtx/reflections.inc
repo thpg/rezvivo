@@ -34,7 +34,8 @@ bool Context::reflect(const ReflectionCamera* camera,uint64_t expectedScene) {
     if(!active || active->id!=expectedScene || !reflectionPipeline) return false;
     Frame& f=acquireFrame();readTiming(f);
     f.scene=active;memcpy(f.views.mapped,camera,sizeof(*camera));
-    static_cast<ReflectionCamera*>(f.views.mapped)->depthRange[2]=float(active->opaqueCount);
+    // Surface references carry the per-mesh opaque count since ABI 11.
+    static_cast<ReflectionCamera*>(f.views.mapped)->depthRange[2]=parkedRange;
     VkWriteDescriptorSetAccelerationStructureKHR as{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};as.accelerationStructureCount=1;as.pAccelerationStructures=&active->tlas;
     VkDescriptorImageInfo ai{sampler,alpha.view,VK_IMAGE_LAYOUT_GENERAL},ni{sampler,reflectionNormal.view,VK_IMAGE_LAYOUT_GENERAL},di{sampler,reflectionDepth.view,VK_IMAGE_LAYOUT_GENERAL},oi{VK_NULL_HANDLE,reflectionOutput.view,VK_IMAGE_LAYOUT_GENERAL},atlas{sampler,reflectionAtlas.view,VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorBufferInfo cb{active->parts.back()->cards.handle,0,active->parts.back()->cards.size},vb{f.views.handle,0,sizeof(*camera)},sb{active->surfaceRefs.handle,0,active->surfaceRefs.size};

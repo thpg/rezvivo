@@ -192,6 +192,16 @@ begin
       if J=N then B:=Projection.Project(Ride[0]);
       if OutAndBack and (J=LastTarget) then
         if Obstacles.TryPushOutXZ(B.X,B.Z,BaseY,MaxY,BUILDING_ROUTE_CLEARANCE_M) then WorkWidths[J]:=0;
+      { Skipping consecutive covered samples can itself produce a span
+        too long for the local search. Retain the last confirmed blocked
+        point so a long roof is handled in bounded steps. }
+      if (J>I) and ((B-A).LengthSqr>Sqr(BUILDING_ROUTE_MAX_SPAN_M)) then
+      begin
+        Dec(J);
+        B:=Projection.Project(Work[J]);
+        Status:=drTargetBlocked;
+        Break;
+      end;
       Status:=Obstacles.FindDetour(A,B,Points);
       if (Status<>drTargetBlocked) or (J=LastTarget) then Break;
       Inc(J);
@@ -212,6 +222,14 @@ begin
       Inc(Detours);
     end
     else if Status=drClear then Append(B,WidthAt(J mod N),SourceB)
+    else if Status in [drNoPassage,drTargetBlocked] then
+    begin
+      { An enclosed yard or touching buildings can leave no free path.
+        Keep just this connector centered. Real wall contact and a
+        sustained stop are still required before a rider can cross. }
+      RideWidths[Count-1]:=0;
+      Append(B,0,SourceB);
+    end
     else
       raise Exception.CreateFmt('Building-safe route: cannot connect points %d..%d at (%.1f, %.1f)',
         [I-1,J,A.X,A.Z]);

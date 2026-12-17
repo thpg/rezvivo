@@ -21,18 +21,27 @@ type
     FCamera: TRenderingCamera;
     FPass: Integer;
     FCompute:TCharacterProgramPreparation;
-    FShapeCursor,FSliceSize:Integer;
+    FShapeCursor,FSliceSize,FRetryCursor:Integer;
+    {$if defined(MSWINDOWS) and not defined(OpenGLES)}
+    FParallelLinks:Boolean;
+    {$endif}
+    FWaiting, FAllSubmitted:Boolean;
+    FDriverConfigured:Boolean;
     FPacketKey:string;
     FWarmedPackets:TStringList;
     FSteps, FDraws: Integer;
-    FConsidered, FReused, FDeferred: QWord;
+    FConsidered, FReused, FDeferred, FPendingVisits: QWord;
     FFallbackKeys: TStringList;
     FTotalMs, FMaxMs: QWord;
     procedure ContextClose(Sender: TObject);
+    procedure ConfigureDriver;
     procedure EnsureBuffers;
+    function StepSlice(Viewport: TCastleViewport; Actor, Model: TCastleTransform;
+      RiderScene: TCastleScene; InstanceSource: TCastleTransform): Boolean;
     function WarmupShapeFilter(const Shape:TAbstractShapeNode;const Params:TRenderParams):Boolean;
   public
     constructor Create;
+    procedure StartCompute(Character:TCharacterInstance);
     function PrepareCompute(Character:TCharacterInstance):Boolean;
     destructor Destroy; override;
     { A detached actor is attached only for this call. A live actor keeps its
@@ -40,6 +49,7 @@ type
     function Step(Viewport: TCastleViewport; Actor, Model: TCastleTransform;
       RiderScene: TCastleScene;InstanceSource:TCastleTransform=nil): Boolean;
     procedure Finish;
+    property DriverBusy:Boolean read FWaiting;
     function Diagnostics: TJSONObject;
   end;
 
@@ -47,11 +57,17 @@ implementation
 
 uses SysUtils, Math, CastleVectors, CastleBoxes, CastleRectangles, CastleProjection,
   CastleGLUtils, CastleRenderContext, CastleApplicationProperties, CastleInternalResourceWarmup,
-  FreezeDiagLog, RiderLod, CastleInstanceParameters, CastleInstanceBatches, MD5;
+  {$ifdef MSWINDOWS}CastleGLVersion, CastleInternalRenderer,{$endif} CastleTimeUtils, FreezeDiagLog, RiderLod, CastleInstanceParameters, CastleInstanceBatches, MD5;
 
 const
   BufferSize = 32;
+  {$ifdef MSWINDOWS}
+  NewVariantsPerStep = 16;
+  SliceBudgetMs = 10;
+  {$else}
   NewVariantsPerStep = 4;
+  SliceBudgetMs = 3;
+  {$endif}
 
 function TRiderShaderWarmup.WarmupShapeFilter(const Shape:TAbstractShapeNode;
   const Params:TRenderParams):Boolean;
@@ -83,6 +99,9 @@ end;
 procedure TRiderShaderWarmup.ContextClose(Sender: TObject);
 begin
   FCompute.Reset;
+  FDriverConfigured:=False;
+  FWaiting:=False;
+  FAllSubmitted:=False;
   FreeAndNil(FDepth);
   FreeAndNil(FColor);
   if FDepthTexture <> 0 then glDeleteTextures(1, @FDepthTexture);
@@ -99,10 +118,39 @@ begin
   Result:=FCompute.Advance(Character);
 end;
 
+procedure TRiderShaderWarmup.ConfigureDriver;
+begin
+  if FDriverConfigured then Exit;
+  FDriverConfigured:=True;
+  {$if defined(MSWINDOWS) and not defined(OpenGLES)}
+  { On NVIDIA the default thread hint may still serialize glLinkProgram.
+    Set a bounded hint only for the native source-cache path. All GL calls
+    and program verification stay on the context thread. }
+  FParallelLinks:=(GLVersion<>nil) and (GLVersion.VendorType=gvNvidia) and
+    GL_ARB_parallel_shader_compile and Assigned(glMaxShaderCompilerThreadsARB) and
+    (TThread.ProcessorCount>2) and (GetEnvironmentVariable('REZVIVO_SHADER_CACHE')='0') and
+    (GetEnvironmentVariable('REZVIVO_PARALLEL_SHADER_COMPILE')<>'0');
+  if FParallelLinks then
+    glMaxShaderCompilerThreadsARB(Min(6,Integer(TThread.ProcessorCount)-1));
+  {$endif}
+end;
+
+procedure TRiderShaderWarmup.StartCompute(Character:TCharacterInstance);
+begin
+  if FDriverConfigured or (Character=nil) then Exit;
+  ConfigureDriver;
+  {$if defined(MSWINDOWS) and not defined(OpenGLES)}
+  { The first draw can consume seconds of driver work. Queue compute now,
+    before shadows and terrain. PrepareCompute still verifies every stage. }
+  if FParallelLinks then PrepareCompute(Character);
+  {$endif}
+end;
+
 procedure TRiderShaderWarmup.EnsureBuffers;
 var Samples, PreviousTexture: GLint;
 begin
   if FColor <> nil then Exit;
+  ConfigureDriver;
   try
   FColor := TGLRenderToTexture.Create(BufferSize, BufferSize);
   FColor.Buffer := tbNone;
@@ -134,6 +182,24 @@ end;
 
 function TRiderShaderWarmup.Step(Viewport: TCastleViewport;
   Actor, Model: TCastleTransform; RiderScene: TCastleScene;InstanceSource:TCastleTransform): Boolean;
+var Started:TTimerResult; I:Integer;
+begin
+  {$if defined(MSWINDOWS) and not defined(OpenGLES)}
+  if FWaiting and FAllSubmitted and (FRetryCursor<0) and (FModel=Model) and
+     (RendererCache<>nil) and RendererCache.WarmupLinksRunning then Exit(False);
+  {$endif}
+  Started:=Timer;
+  { Group short cached steps into one loading update, with a hard
+    iteration limit. Pending driver work yields immediately. }
+  for I:=1 to 12 do begin
+    FWaiting:=False;
+    Result:=StepSlice(Viewport, Actor, Model, RiderScene, InstanceSource);
+    if Result or FWaiting or (TimerSeconds(Timer,Started)>=0.012) then Exit;
+  end;
+end;
+
+function TRiderShaderWarmup.StepSlice(Viewport: TCastleViewport;
+  Actor, Model: TCastleTransform; RiderScene: TCastleScene;InstanceSource:TCastleTransform): Boolean;
 var
   Target: TGLRenderToTexture;
   Box: TBox3D;
@@ -147,7 +213,8 @@ var
   OldModelVisible, OldModelExists, OldActorVisible, OldActorExists,TemporaryAttach:Boolean;
   OldInstancing:Boolean;
   OldShapeFilter: TRenderShapeFilter;
-  Started,SliceStart: QWord;
+  Started,OriginalPoseRevision: QWord;
+  SliceStart, WorkStart: TTimerResult;
   WarmStats: TResourceWarmupStats;
   OldProgram,OldVAO,OldBuffer,OldActive:GLint;
   OldTextures,OldArrays:array[0..7]of GLint;
@@ -162,11 +229,12 @@ begin
      (GLFeatures = nil) or not GLFeatures.Framebuffer then Exit;
   TemporaryAttach:=Actor.Parent=nil;
   Started := GetTickCount64;
+  WorkStart:=Timer;
   if FModel <> Model then
   begin
     FModel := Model;
     FPass := 0;
-    FShapeCursor:=0;FSliceSize:=16;FPacketKey:='';
+    FShapeCursor:=0;FRetryCursor:=-1;FSliceSize:=16;FPacketKey:='';
     FFallbackKeys.Clear;
     FSelection.Clear;
     FSelection.Add(Model);
@@ -206,8 +274,10 @@ begin
   glActiveTexture(OldActive);
     {$ifndef OpenGLES}  OldMultisample := glIsEnabled(GL_MULTISAMPLE) <> 0;{$endif}
   OldShapeFilter := nil;
+  OriginalPoseRevision:=0;
   if RiderScene <> nil then
   begin
+    OriginalPoseRevision:=RiderScene.RenderOptions.CachedAnimationRevision;
     { Warm the near face/hair as well as the distant rider. The camera LOD
       filter otherwise hides the mouth and defers its first draw to the ride.
       Bypassing it also keeps this synthetic camera out of the LOD history. }
@@ -240,7 +310,11 @@ begin
     else begin Target := FDepth; FCamera.Target := rtShadowMap end;
     { Capture through both vertex programs; a reused pose would leave the
       depth program's transform-feedback path uncompiled until the ride. }
-    if RiderScene <> nil then Inc(RiderScene.RenderOptions.CachedAnimationRevision);
+    { Use a separate key for synthetic draws. Zero in a live scene means
+      recapture every frame. Incrementing that zero permanently freezes
+      the local CPU rider in the last pose seen during preparation. }
+    if RiderScene<>nil then
+      RiderScene.RenderOptions.CachedAnimationRevision:=High(QWord)-QWord(FSteps);
     Viewport.OcclusionCulling := False;
     { Ignore clipping only for this offscreen draw. FinalScissor includes
       parent scroll/viewport clips: restoring that intersection through
@@ -260,9 +334,10 @@ begin
         { The sliced traversal includes native LOD children and prepares the
           selected geometry and textures before drawing it. This applies to
           ordinary local models as well as shared instance packets. }
-        SliceStart:=GetTickCount64;
+        SliceStart:=Timer;
         BeginResourceWarmup(IntToStr(FPass)+':ms'+IntToStr(Target.MultiSampling),
-          NewVariantsPerStep,FFallbackKeys,FShapeCursor,FSliceSize,3);
+          NewVariantsPerStep,FFallbackKeys,FShapeCursor,FSliceSize,SliceBudgetMs
+          {$if defined(MSWINDOWS) and not defined(OpenGLES)},False,FParallelLinks{$endif});
         try
           { Slice BEFORE collection/compilation. The draw budget is checked
             after linking and cannot bound an entire cold packet by itself.
@@ -273,19 +348,44 @@ begin
         finally WarmStats:=EndResourceWarmup end;
         Inc(FDraws,WarmStats.Draws);Inc(FConsidered,WarmStats.Considered);
         Inc(FReused,WarmStats.Reused);Inc(FDeferred,WarmStats.Deferred);
-        if WarmStats.Draws>0 then glFlush;
-        if WarmStats.Invalidated<>0 then begin FShapeCursor:=0;FSliceSize:=1;FPass:=0;Break end;
+        {$if defined(MSWINDOWS) and not defined(OpenGLES)}
+        FWaiting:=WarmStats.PendingLinks<>0;
+        Inc(FPendingVisits,WarmStats.PendingLinks);
+        {$endif}
+        if (WarmStats.Draws>0) or FWaiting then glFlush;
+        if WarmStats.Invalidated<>0 then begin
+          FShapeCursor:=0;FRetryCursor:=-1;FSliceSize:=1;FPass:=0;FAllSubmitted:=False;Break;
+        end;
+        {$if defined(MSWINDOWS) and not defined(OpenGLES)}
+        if FWaiting then begin
+          { Independent shapes can submit their links while this range is
+            pending. Always revisit the first incomplete range, including
+            any draws that did not fit this time slice. Only a sweep with
+            no deferred work may complete the pass. }
+          if FRetryCursor<0 then begin FRetryCursor:=FShapeCursor;FAllSubmitted:=True end;
+          if WarmStats.Deferred<>WarmStats.PendingLinks then FAllSubmitted:=False;
+        end else
+        {$endif}
         if WarmStats.Deferred<>0 then begin
-          { Revisit unfinished shapes. Completed GPU variants retain their
-            existing per-context keys even when the time budget expires. }
-          FSliceSize:=Max(1,FSliceSize div 2);Break;
+          FSliceSize:=Max(1,FSliceSize div 2);
+          Break;
         end;
         Inc(FShapeCursor,FSliceSize);
-        if GetTickCount64-SliceStart<2 then FSliceSize:=Min(64,FSliceSize*2);
+        if FWaiting then FSliceSize:=Max(FSliceSize,16)
+        else if TimerSeconds(Timer,SliceStart)<0.002 then FSliceSize:=Min(64,FSliceSize*2);
         if Cardinal(FShapeCursor)>=WarmStats.SceneShapeCount then begin
-          FShapeCursor:=0;Inc(FPass);Break;
+          if FRetryCursor>=0 then begin
+            FShapeCursor:=FRetryCursor;
+            FRetryCursor:=-1;
+            FWaiting:=True;
+          end else begin
+            FShapeCursor:=0;
+            Inc(FPass);
+          end;
+          Break;
         end;
-      until GetTickCount64-Started>=3;
+        if FWaiting then Break;
+      until TimerSeconds(Timer,WorkStart)*1000>=SliceBudgetMs;
       { The warmup and the first visible draw use the same GL command queue.
         Ordering already guarantees readiness; a CPU wait after every tiny
         batch serialized all characters and stalled the loading UI. }
@@ -302,7 +402,10 @@ begin
     if TemporaryAttach then Viewport.Items.Remove(Actor);
     Model.Visible:=OldModelVisible;Model.Exists:=OldModelExists;
     Actor.Visible:=OldActorVisible;Actor.Exists:=OldActorExists;
-    if RiderScene <> nil then RiderScene.OnRenderShapeFilter := OldShapeFilter;
+    if RiderScene<>nil then begin
+      RiderScene.RenderOptions.CachedAnimationRevision:=OriginalPoseRevision;
+      RiderScene.OnRenderShapeFilter:=OldShapeFilter;
+    end;
     Viewport.OcclusionCulling := OldOcclusion;
     RenderContext.ProjectionMatrix := OldProjection;
     RenderContext.ViewportDelta := OldDelta;
@@ -336,7 +439,7 @@ begin
   Result := TJSONObject.Create(['steps', FSteps, 'draws', FDraws,
     'total_ms', Int64(FTotalMs), 'max_step_ms', Int64(FMaxMs),
     'shapes_considered', Int64(FConsidered), 'shared_variants_reused', Int64(FReused),
-    'variants_deferred', Int64(FDeferred)]);
+    'variants_deferred', Int64(FDeferred),'pending_link_visits',Int64(FPendingVisits)]);
 end;
 
 end.

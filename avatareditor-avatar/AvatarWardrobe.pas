@@ -267,9 +267,14 @@ begin
   finally Sums.Free end;
 end;
 
+function AnatomicalHands(Doc:TGlbDoc):TJSONObject;
+begin
+  Result:=ObjOf(ObjOf(ObjOf(Doc.Root,'extras'),'wardrobeBareBody'),'hands');
+end;
+
 procedure SyncVisibility(Doc: TGlbDoc);
 var Items,Base,Prims,Visible,Roots: TJSONArray; O,P,Mesh,N: TJSONObject;
-  I,J,NodeI,MeshI,HiddenMaterial: Integer; Top,LongSleeve,Bottom,Outer,Head,Feet,Active,Hide,BareHands: Boolean; Region: string;
+  I,J,NodeI,MeshI,HiddenMaterial: Integer; Top,LongSleeve,Bottom,Outer,Head,Feet,Active,Hide,BareHands,JoinedHands: Boolean; Region: string;
 begin
   Items:=WardrobeItems(Doc);Top:=False;Bottom:=False;LongSleeve:=False;
   Outer:=False;Head:=False;Feet:=False;
@@ -298,12 +303,13 @@ begin
     end;
   end;
   Base:=ArrOf(WardrobeData(Doc),'baseMeshes');
+  JoinedHands:=AnatomicalHands(Doc)<>nil;
   for I:=0 to CountOf(Base)-1 do begin
     O:=ObjAt(Base,I);MeshI:=O.Get('mesh',-1);Region:=BaseRegion(Doc,MeshI);
     if Region='' then Continue;
-    if (Region='digits') and (ArrOf(O,'bareDigits')=nil) then Continue;
+    if (Region='digits') and not JoinedHands and (ArrOf(O,'bareDigits')=nil) then Continue;
     Mesh:=ObjAt(ArrOf(Doc.Root,'meshes'),MeshI);Prims:=ArrOf(O,'primitives');
-    if (Region='digits') and BareHands then Prims:=ArrOf(O,'bareDigits');
+    if (Region='digits') and BareHands and not JoinedHands then Prims:=ArrOf(O,'bareDigits');
     Visible:=TJSONArray.Create;
     for J:=0 to CountOf(Prims)-1 do begin
       P:=ObjAt(Prims,J);Hide:=False;
@@ -314,7 +320,7 @@ begin
       if Region='bottom' then Hide:=Bottom;
       if (Region='logo') and Top then Hide:=True;
       if (Region='feet') and Feet then Hide:=True;
-      if (Region='gloves') and BareHands then Hide:=True;
+      if BareHands and ((Region='gloves') or (JoinedHands and (Region='digits'))) then Hide:=True;
       N:=TJSONObject(P.Clone);
       if Hide then Put(N,'material',TJSONIntegerNumber.Create(HiddenMaterial));
       Visible.Add(N);
@@ -377,7 +383,7 @@ end;
 
 procedure EnsureBareHands(Doc:TGlbDoc);
 var Items,Base,Prims,OutPrims,Mats,Origins:TJSONArray;
-  I,J,MatI:Integer;M,Q,Item,SkinMat:TJSONObject;Origin:string;
+  I,J,MatI:Integer;M,Q,Item,SkinMat,Hands:TJSONObject;Origin:string;
 begin
   Items:=WardrobeItems(Doc);
   for I:=0 to CountOf(Items)-1 do
@@ -392,26 +398,38 @@ begin
       'baseColorFactor',TJSONArray.Create([0.62,0.39,0.25,1.0]),
       'metallicFactor',0.0,'roughnessFactor',0.92]));
     ArrayChild(Doc.Root,'materials').Add(SkinMat);Mats.Add(MatI);
-    for I:=0 to CountOf(Base)-1 do
-      if BaseRegion(Doc,ObjAt(Base,I).Get('mesh',-1))='gloves'then begin
-        Prims:=ArrOf(ObjAt(Base,I),'primitives');
-        Origin:=StrOf(ObjAt(ArrOf(Doc.Root,'meshes'),ObjAt(Base,I).Get('mesh',-1)),'name','');
-        for J:=0 to CountOf(Prims)-1 do begin
-          Q:=TJSONObject(ObjAt(Prims,J).Clone);Q.Delete('targets');
-          Put(Q,'material',TJSONIntegerNumber.Create(MatI));OutPrims.Add(Q);
-          Origins.Add(Origin+'_Primitive'+IntToStr(J));
+    Hands:=AnatomicalHands(Doc);
+    if Hands<>nil then begin
+      { Both hands are one continuous skin primitive. The palm, digits and
+        nail mask use existing bones and the same pass as exposed skin. }
+      Q:=TJSONObject(Hands.Clone);
+      Put(Q,'material',TJSONIntegerNumber.Create(MatI));
+      OutPrims.Add(Q);Origins.Add('');
+    end else begin
+      { Older models have only the fingerless glove and trimmed digits. }
+      for I:=0 to CountOf(Base)-1 do
+        if BaseRegion(Doc,ObjAt(Base,I).Get('mesh',-1))='gloves'then begin
+          Prims:=ArrOf(ObjAt(Base,I),'primitives');
+          Origin:=StrOf(ObjAt(ArrOf(Doc.Root,'meshes'),ObjAt(Base,I).Get('mesh',-1)),'name','');
+          for J:=0 to CountOf(Prims)-1 do begin
+            Q:=TJSONObject(ObjAt(Prims,J).Clone);Q.Delete('targets');
+            Put(Q,'material',TJSONIntegerNumber.Create(MatI));OutPrims.Add(Q);
+            Origins.Add(Origin+'_Primitive'+IntToStr(J));
+          end;
         end;
-      end;
-    if OutPrims.Count=0 then raise EReadError.Create('Bare hands need the palm donor surface');
-    for I:=0 to CountOf(Base)-1 do if BaseRegion(Doc,ObjAt(Base,I).Get('mesh',-1))='digits' then
-      Put(ObjAt(Base,I),'bareDigits',BareDigitPrimitives(Doc,ArrOf(ObjAt(Base,I),'primitives')));
-    FitBareSkinJoins(Doc);ShapeBareHandPalms(Doc,M);
+      if OutPrims.Count=0 then raise EReadError.Create('Bare hands need the palm donor surface');
+      for I:=0 to CountOf(Base)-1 do if BaseRegion(Doc,ObjAt(Base,I).Get('mesh',-1))='digits' then
+        Put(ObjAt(Base,I),'bareDigits',BareDigitPrimitives(Doc,ArrOf(ObjAt(Base,I),'primitives')));
+    end;
+    FitBareSkinJoins(Doc);
+    if Hands=nil then ShapeBareHandPalms(Doc,M);
     Item:=MakeItem(Doc,'Bare hands','hands','bare_hands',M,Mats);M:=nil;Mats:=nil;
     Item.Add('sourceShapes',Origins);Origins:=nil;
     Item.Add('tintMaterials',TJSONArray.Create);
     { Keep the shared skin tint/material path. This is not cloth and must
       not inherit the glove colour, weave, padding or garment flutter. }
-    Put(SkinMat,'name',TJSONString.Create('Part_Skin - wardrobe palms'));
+    if Hands<>nil then Put(SkinMat,'name',TJSONString.Create('Part_Skin - wardrobe hands'))
+    else Put(SkinMat,'name',TJSONString.Create('Part_Skin - wardrobe palms'));
   finally M.Free;Mats.Free;Origins.Free end;
 end;
 
@@ -502,29 +520,25 @@ var Meta,Prim,Attr,OutAttr,Q:TJSONObject;P,N,J,W,UV,Idx,OutP,OutN,OutJ,OutW,OutU
     Result:=Count;Inc(Count);Map[Source]:=Result;
     FitMap[Result*3]:=Source;FitMap[Result*3+1]:=Source;FitMap[Result*3+2]:=0;
     for H:=0 to 2 do begin OutP[Result*3+H]:=P[Source*3+H];OutN[Result*3+H]:=N[Source*3+H]end;
-    { The retained midriff extends inside the waistband. Fold its hidden
-      end inside the trouser opening so even a raised hem shows continuous
-      skin, including when the independently skinned waistband tilts. }
+    { Match the entire section under the elastic, including the small
+      of the back. A one-sided clamp left the garment hovering there.
+      Retain the natural section higher on the torso. }
     Y:=P[Source*3+1]/S;
-    if Top and(Y<1.035)then begin
-      X:=P[Source*3]/S;Z:=P[Source*3+2]/S+0.032;
-      Radius:=Sqrt(Sqr(X/0.138)+Sqr(Z/0.085));
-      if Radius>1 then begin
-        Blend:=EnsureRange((1.035-Y)/0.057,0,1);Blend:=Blend*Blend*(3-2*Blend);
-        Blend:=1-Blend*(1-1/Radius);
-        OutP[Result*3]:=S*X*Blend;OutP[Result*3+2]:=S*(Z*Blend-0.032);
-      end;
+    if Top and (Y<1.126) then begin
+      X:=P[Source*3]/S;Z:=P[Source*3+2]/S;
+      FitCharacterWaist(X,Z,Y);
+      OutP[Result*3]:=S*X;OutP[Result*3+2]:=S*Z;
     end;
-    if not Top and (Y>GarmentHem-0.050) then begin
+    if not Top and (Y>GarmentHem-0.026) then begin
       { Hide the anatomical overlap inside each cuff. The template and the
         cycling donor have distinct thigh sections, especially forward of
         the centre line; a shared skin colour cannot conceal penetration. }
-      Blend:=EnsureRange((Y-(GarmentHem-0.050))/0.069,0,1);
+      Blend:=EnsureRange((Y-(GarmentHem-0.026))/0.052,0,1);
       Blend:=Blend*Blend*(3-2*Blend);
       X:=OutP[Result*3]/S;Z:=OutP[Result*3+2]/S;
       Radius:=0.110;if X<0 then Radius:=-Radius;
-      OutP[Result*3]:=(Radius+(X-Radius)*(1-0.34*Blend))*S;
-      OutP[Result*3+2]:=(-0.018+(Z+0.018)*(1-0.44*Blend)-0.014*Blend)*S;
+      OutP[Result*3]:=(Radius+(X-Radius)*(1-0.22*Blend))*S;
+      OutP[Result*3+2]:=(-0.018+(Z+0.018)*(1-0.29*Blend)-0.008*Blend)*S;
       OutP[Result*3+1]:=Min(Y,GarmentHem+0.026)*S;
     end;
     for H:=0 to 3 do begin OutJ[Result*4+H]:=J[Source*4+H];OutW[Result*4+H]:=W[Source*4+H]end;
@@ -537,7 +551,7 @@ begin
   Top:=(Preset='crop_top')or(Preset='tank_top')or(Preset='tshirt')or(Preset='sweatshirt');
   if not Top and(Meta.Get('coverage','')='upper')then Exit;
   GarmentHem:=1.005;
-  if not Top then begin if Preset='shorts' then GarmentHem:=0.77 else GarmentHem:=0.725 end;
+  if not Top then begin if Preset='shorts' then GarmentHem:=0.77 else GarmentHem:=0.742 end;
   if Preset='tank_top'then GarmentHem:=1.025 else if Preset='crop_top'then GarmentHem:=1.15;
   P:=ReadAcc(Doc,IntOf(Attr,'POSITION',-1),C);N:=ReadAcc(Doc,IntOf(Attr,'NORMAL',-1),C);
   J:=ReadAcc(Doc,IntOf(Attr,'JOINTS_0',-1),C);W:=ReadAcc(Doc,IntOf(Attr,'WEIGHTS_0',-1),C);
@@ -597,6 +611,13 @@ begin
       Point:=V3(P[I*3],P[I*3+1],P[I*3+2]);
       Direction:=GarmentClearanceDirection(Point,V3(N[I*3],N[I*3+1],N[I*3+2]),S);
       Ease:=S*CharacterTopEase(Kind,Point.Y/S);
+      { A ribbed cuff contracts to the wrist. The neckband follows the
+        neck closely while retaining the ease over the shoulder. }
+      if Kind=4 then
+        Ease:=Ease*(1-0.72*EnsureRange((Abs(Point.X)/S-0.563)/0.07,0.0,1.0));
+      if Kind>=3 then
+        Ease:=Ease*(1-0.63*EnsureRange((Point.Y/S-1.397)/0.045,0.0,1.0)*
+          EnsureRange((0.155-Abs(Point.X)/S)/0.05,0.0,1.0));
       P[I*3]:=Point.X+Direction.X*Ease;
       P[I*3+1]:=Point.Y+Direction.Y*Ease;
       P[I*3+2]:=Point.Z+Direction.Z*Ease;
@@ -698,16 +719,18 @@ begin
         end;
       end;
     end;
-    if not IsTop then BuildJeansMesh(Doc,ClothMesh,MatI);
+    if not IsTop then BuildLegPanels(Doc,ClothMesh,MatI,True,Preset='short_skirt');
     if Preset='short_skirt'then begin
       { Opaque fitted shorts under the skirt. The outer skirt spans both
         legs and is driven by their posed GPU contact envelopes. }
-      CutSummerGarment(Doc,ClothMesh,'shorts');
       { Separate Appearance: only the skirt gets the contact shader;
         sharing its material with the liner would share their effects. }
       SkirtI:=NewMaterial(Doc,Id+'_skirt',Hex);Mats.Add(SkirtI);
       BuildShortSkirt(Doc,ClothMesh,SkirtI);
-    end else CutSummerGarment(Doc,ClothMesh,Preset);
+    end else if IsTop then CutSummerGarment(Doc,ClothMesh,Preset);
+    { The bind UV may split across an arm, a leg or the clothing pattern.
+      Weld normals on the sewn surface before attaching exposed skin. }
+    RebuildGarmentNormals(Doc,ClothMesh);
     ClothPrims:=ArrOf(ClothMesh,'primitives');
     MinY:=1e20;MaxY:=-1e20;
     for I:=0 to CountOf(ClothPrims)-1 do begin
@@ -782,7 +805,7 @@ begin
     { A split at a material/UV boundary is still one sewn surface. Use the
       same clearance direction on both sides for every preset, including
       fitted shirts and trousers, not only loose outerwear. }
-    if Trousers then BuildJeansMesh(Doc,M,MatI)
+    if Trousers then BuildLegPanels(Doc,M,MatI,False,False)
     else begin
     Weld:=BuildWeldNormals(Doc,Base,BaseSlot);
     for I:=0 to Base.Count-1 do begin

@@ -6,7 +6,7 @@ interface
 
 uses
   Classes, SysUtils, Math, CastleUtils, CastleVectors, CastleURIUtils,
-  X3DNodes, fpjson,
+  X3DNodes, X3DFields, fpjson,
   BikeParametric, BikeParametric_Crankset;
 
 type
@@ -18,6 +18,11 @@ type
     FCassetteWidth:         Single;
     FCassetteTexturePath:   string;
     FFixedGear:             Boolean;
+    { Scene-owned. A distance LOD group can hold both the medium and
+      close strips. They read the same circular crank phase. }
+    FTravel: array[2..3] of TSFFloat;
+    FTravelTeeth: Integer;
+    FBuildingDrive: Boolean;
     { drive-side cassette plane, derived from the frame's rear dropout spacing }
     function CassetteZ(M: Single; out ADropoutZ: Single): Single;
   public
@@ -31,6 +36,9 @@ type
     class function ComponentName: string; override;
     procedure ApplyPreset(const APreset: string); override;
     procedure ComputeBones(Skel: TBikeSkeleton); override;
+    procedure OnBuildBegin(SubIdx: Integer); override;
+    procedure OnBuildComplete(SubIdx: Integer); override;
+    procedure DriveChain(const Phase,Direction:Single);
     procedure BuildGeometry(Ctx: TBikeBuildContext); override;
     function ChainPath(Skel: TBikeSkeleton): TChainPath;
     function PulleyTeeth:Integer;
@@ -48,7 +56,7 @@ type
 implementation
 
 uses
-  DebugLog, BikeParametric_Frame, BikeGfxUtil, BikeMeshDetail, BikeSurfaceMaterial;
+  DebugLog, BikeParametric_Frame, BikeGfxUtil, BikeMeshDetail, BikeSurfaceMaterial, BikeChainSurface;
 
 const
   { Road cassette defaults — единый источник для Create и fallback'ов
@@ -282,6 +290,33 @@ begin
   end;
   AddPoint(Result[0]);
   SetLength(Result, N);
+end;
+
+procedure TDrivetrainComponent.OnBuildBegin(SubIdx: Integer);
+begin
+  FBuildingDrive:=(SubIdx=-1) or (SubIdx=BSG_CRANK);
+  if FBuildingDrive then begin
+    FTravel[2]:=nil;FTravel[3]:=nil;
+  end;
+end;
+
+procedure TDrivetrainComponent.OnBuildComplete(SubIdx: Integer);
+begin
+  { A modelling tool may borrow these components for a throwaway preview.
+    Only the real instance's geometry owns the playback fields. }
+  FBuildingDrive:=False;
+end;
+
+procedure TDrivetrainComponent.DriveChain(const Phase,Direction:Single);
+var Level:Integer;Offset:Single;
+begin
+  { The path is sampled counter-clockwise. In normal riding the teeth
+    travel in the opposite direction. A complete turn is an integer
+    number of link pitches, including on an odd-sized chainring. }
+  Offset:=Frac(-Direction*Phase*FTravelTeeth);
+  for Level:=Low(FTravel) to High(FTravel) do
+    if (FTravel[Level]<>nil) and (Abs(FTravel[Level].Value-Offset)>1e-6) then
+      FTravel[Level].Send(Offset);
 end;
 
 procedure TDrivetrainComponent.BuildGeometry(Ctx: TBikeBuildContext);
@@ -561,92 +596,16 @@ var DL: Integer;
   end;
 
   procedure DoChain;
-    { Closed ribbon: 0 = normal in the chain plane, 1 = transverse width. }
-    procedure BuildChainStrip(const Pts: array of TVector3; HalfW: Single; OffAxis: Integer);
-    var
-      Coord: TCoordinateNode;
-      IFS: TIndexedFaceSetNode;
-      Shape: TShapeNode;
-      Xf: TTransformNode;
-      N, VI: Integer;
-      Pt, Tangent, Side, PrevTangent, NextTangent: TVector3;
-      PrevI, NextI: Integer;
-    begin
-      N := Length(Pts);
-      if N < 2 then Exit;
-      Coord := TCoordinateNode.Create;
-      for VI := 0 to N - 1 do begin
-        Pt := Ctx.O(Pts[VI]);
-        if OffAxis = 0 then begin
-          PrevI := VI-1; if PrevI < 0 then PrevI := N-2;
-          NextI := VI+1; if NextI >= N then NextI := 1;
-          PrevTangent := Pts[VI] - Pts[PrevI]; PrevTangent.Z := 0;
-          NextTangent := Pts[NextI] - Pts[VI]; NextTangent.Z := 0;
-          PrevTangent := PrevTangent / Max(PrevTangent.Length, 0.000001);
-          NextTangent := NextTangent / Max(NextTangent.Length, 0.000001);
-          Tangent := PrevTangent + NextTangent;
-          Side := Vector3(-Tangent.Y, Tangent.X, 0);
-          Side := Side * (HalfW / Max(Side.Length, 0.000001));
-          Coord.FdPoint.Items.Add(Pt - Side);
-          Coord.FdPoint.Items.Add(Pt + Side);
-        end else begin
-          Coord.FdPoint.Items.Add(Vector3(Pt.X, Pt.Y, Pt.Z - HalfW));
-          Coord.FdPoint.Items.Add(Vector3(Pt.X, Pt.Y, Pt.Z + HalfW));
-        end;
-      end;
-      IFS := TIndexedFaceSetNode.Create;
-      IFS.Coord := Coord; IFS.Solid := False;
-      { одна сторона: Solid=False уже отключает backface culling, развёрнутый
-        повтор стрипа — мёртвый дубль геометрии }
-      for VI := 0 to N - 2 do begin
-        IFS.FdCoordIndex.Items.Add(VI*2);
-        IFS.FdCoordIndex.Items.Add(VI*2+1);
-        IFS.FdCoordIndex.Items.Add((VI+1)*2+1);
-        IFS.FdCoordIndex.Items.Add((VI+1)*2);
-        IFS.FdCoordIndex.Items.Add(-1);
-      end;
-      if Ctx.AccumActive then
-      begin
-        { батч: стрип цепи в аккумулятор (crease 0, координаты уже object-space);
-          Shape не создаём — EmitBatched забирает IFS+Coord на переработку }
-        Ctx.EmitBatched(IFS, Coord, Ctx.Colors.Dark, Vector3(0.2,0.2,0.25),
-          0.5, 0.0, TMatrix4.Identity);
-        Exit;
-      end;
-      Shape := TShapeNode.Create;
-      Shape.Geometry := IFS;
-      Shape.Appearance := Ctx.MakeMaterial(Ctx.Colors.Dark, Vector3(0.2,0.2,0.25), 0.5);
-      Xf := TTransformNode.Create;
-      Xf.AddChildren(Shape);
-      Ctx.Add(Xf);
-    end;
-
-  var
-    Pts: TChainPath;
-    I: Integer;
-    P1, P2: TVector3;
+  var Path:TChainPath;Cr:TCranksetComponent;Travel:TSFFloat;
   begin
-    Pts := ChainPath(Ctx.Skeleton);
-    if Length(Pts) < 2 then Exit;
-
-    if DL >= 3 then begin
-      { Ultra: cylinder per segment — батч: вся цепь в один меш }
-      Ctx.BeginAccum(Ctx.Root);
-      for I := 0 to High(Pts)-1 do begin
-        P1 := Ctx.O(Pts[I]); P2 := Ctx.O(Pts[I+1]);
-        if (P2-P1).Length > 0.001 then
-          Ctx.Add(Ctx.MakeCylinder(P1, P2, 0.003, Ctx.Colors.Dark, Vector3(0.2,0.2,0.25), 0.5));
-      end;
-      Ctx.EndAccum;
-    end else begin
-      { High/Med/Low: side quad strip (always) — батч: оба стрипа в один меш }
-      Ctx.BeginAccum(Ctx.Root);
-      BuildChainStrip(Pts, 0.003, 0);
-      { High: + top quad strip }
-      if DL >= 2 then
-        BuildChainStrip(Pts, 0.003, 1);
-      Ctx.EndAccum;
-    end;
+    Path:=ChainPath(Ctx.Skeleton);
+    if Length(Path)<4 then Exit;
+    Cr:=TCranksetComponent(FindComponent(TCranksetComponent));
+    Travel:=BuildChainSurface(Ctx,Path,DL);
+    if not FBuildingDrive or (Travel=nil) then Exit;
+    if Cr<>nil then FTravelTeeth:=Max(1,Cr.ChainringTeeth)
+    else FTravelTeeth:=50;
+    FTravel[Min(DL,3)]:=Travel;
   end;
 
 begin

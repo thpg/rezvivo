@@ -1,13 +1,14 @@
 unit GameRiderPoseProbe;
-{$mode objfpc}{$H+}
+{$I castleconf.inc}
 interface
 uses CastleScene, CastleViewport, fpjson;
 { Explicit MCP diagnostic only. No readback or work in the normal frame. }
 function DumpRiderPose(const Scene: TCastleScene; const Viewport:TCastleViewport;
   const Path: string): TJSONObject;
 implementation
-uses Classes, SysUtils, CastleShapes, CastleInternalRenderer, CastleTransform,
-  CastleVectors, CastleGL;
+uses SysUtils
+  {$ifndef OpenGLES}, Classes, CastleShapes, CastleInternalRenderer, CastleTransform,
+  CastleVectors, CastleGL{$endif};
 
 function DumpRiderPose(const Scene: TCastleScene; const Viewport:TCastleViewport;
   const Path: string): TJSONObject;

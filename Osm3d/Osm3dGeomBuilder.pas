@@ -53,6 +53,8 @@ type
     JX, JZ:     Single;   { кромка настила на осевой (торец пролёта) }
     DirX, DirZ: Single;   { единичное направление наружу (от моста вдоль дороги) }
     HalfW:      Single;   { полуширина полотна настила }
+    Approach:   Int64;
+    Walking, LimitGrade: Boolean;
     H:          Single;   { высота кромки настила (без лифта) = Spec.CenterY[торец] }
   end;
   TDeckJointArray = array of TDeckJoint;
@@ -70,7 +72,7 @@ type
                                    consumed here (per-vertex shadow baking
                                    was removed) }
 
-    { Якоря стыков FIT-мостов (по два на настил): заполняются в Build сразу
+    { Якоря стыков всех соединённых с дорогой мостов (по два на настил): заполняются в Build сразу
       после TBridgeBuilder.Collect, читаются в BuildGroundComposite при
       выравнивании дорог (LevelRoadsInComposite → LeveledHeightAt). }
     FDeckJoints: TDeckJointArray;
@@ -160,7 +162,8 @@ uses
   Osm3dIntGeo,      { TLatticeProjection, DegToE7 — int-first ядро }
   Osm3dOsmIndex,    { TOsmRoadIndex — единый пер-блочный индекс дорог }
   Osm3dRoadProfile, { продольное сглаживание профиля дорог на HM }
-  Osm3dWaterLevel, Osm3dMeasuredRoadHeight, Osm3dGenerationProgress, Osm3dGroundSurfaceQuery;
+  Osm3dWaterLevel, Osm3dMeasuredRoadHeight, Osm3dGenerationProgress, Osm3dGroundSurfaceQuery,
+  Osm3dRoadsideLighting, Osm3dPitchEquipment;
 
 var
   { Diagnostic: total carve/capture pool threads live across ALL concurrent block
@@ -327,6 +330,7 @@ type
     FitLayer:     TFitHeightLayer;            { ref — read-only; nil/inactive → чистая сетка }
     Segs:         TRoadCenterlineSegArray;   { ref — read-only in workers }
     WayBefore,WayAfter:TLvlSglArr;
+    Bends:array of array[0..1] of Single;
     JoinedEnds:   TLvlIntArr;                { bit 0: A shared; bit 1: B shared by ground segments }
     Junctions: TJunctionBlends;
     JunctionGrid: TLvlGrid;
@@ -350,7 +354,7 @@ type
     RampStart:    Integer;
     RampH0:       TLvlSglArr;
     RampH1:       TLvlSglArr;
-    { Якоря стыков FIT-мостов («одна геометрия»): в сечении стыка полотно =
+    { Якоря стыков всех соединённых с дорогой мостов («одна геометрия»): в сечении стыка полотно =
       ровно высота кромки настила (см. ApplyJoints в LeveledHeightAt). }
     Joints:       TDeckJointArray;            { ref — read-only in workers }
     Grid:         TLvlGrid;                   { ref — read-only in workers }
@@ -381,6 +385,10 @@ const
   { Полоса полного прижима у сечения стыка, м (float-допуск на вершины
     среза + первые сантиметры полотна строго на высоте кромки). }
   ROAD_JOINT_PIN_M = 0.10;
+  { Water-biased DEMs may rise several metres immediately behind a bank.
+    Limit the approach to the deck ramp grade, fading out at the far end. }
+  ROAD_JOINT_GRADE_M = 30.0;
+  ROAD_JOINT_FADE_M = 45.0;
 
 { Есть ли НАД точкой (APX,APZ) мостовой настил — т.е. точка в плане попадает в
   полосу какого-либо IsBridge-сегмента. Только тогда «FIT сильно выше рельефа»
@@ -437,6 +445,25 @@ var
   masterBlend, endDistance, overlapBlend, angleBlend:Single;
   junctionWeight,junctionD,junctionF:Single; j:Integer;
 
+  procedure ProjectBend;
+  var Along,Shift,T:Single;Endpoint:Integer;
+  begin
+    if (c^.Bends[anchorSeg][0]=0) and (c^.Bends[anchorSeg][1]=0) then Exit;
+    Along:=(QX-c^.Segs[anchorSeg].X0)*AX+(QZ-c^.Segs[anchorSeg].Z0)*AZ;
+    Endpoint:=Ord(Along>segL*0.5);
+    if Endpoint=1 then Along:=segL-Along;
+    Shift:=((PZ-QZ)*AX-(PX-QX)*AZ)*c^.Bends[anchorSeg][Endpoint];
+    { At the inside bisector Along = Shift. Use the same height station
+      on both sides, blending back to the original axis before midspan.
+      The centreline and the outside shoulder keep their former stations. }
+    if (Shift<=0.0001) or (Along>=4*Shift) or (Along<=0) then Exit;
+    Shift:=Min(Shift,0.30*segL);
+    T:=EnsureRange((Along-Shift)/Min(3*Shift,0.5*segL-Shift),0.0,1.0);
+    Shift:=Min(Along,Shift*(1-T*T*(3-2*T)));
+    if Endpoint=0 then Shift:=-Shift;
+    QX:=QX+AX*Shift;QZ:=QZ+AZ*Shift;
+  end;
+
   function OnRamp(X,Z:Single):Boolean;
   var K0,S0:Integer;DX0,DZ0,L0,T0,H0:Single;
   begin
@@ -478,34 +505,41 @@ var
   procedure ApplyJoints;
   var
     j: Integer;
-    jdx, jdz, ja, jlat, jf, jw: Single;
+    jdx, jdz, ja, jlat, jf, jw, lateral, cap, delta: Single;
+    ramp: Boolean;
   begin
     for j := 0 to High(c^.Joints) do
     begin
       jdx := PX - c^.Joints[j].JX;
       jdz := PZ - c^.Joints[j].JZ;
       ja  := jdx * c^.Joints[j].DirX + jdz * c^.Joints[j].DirZ;
-      if ACubic then
-      begin
-        if (ja < -ROAD_JOINT_BLEND_M) or (ja > ROAD_JOINT_BLEND_M) then Continue;
-      end
-      else if (ja < -ROAD_JOINT_PIN_M) or (ja > ROAD_JOINT_BLEND_M) then Continue;
+      if (ja > ROAD_JOINT_FADE_M) or (ja < -ROAD_JOINT_BLEND_M) or
+        ((not ACubic) and (ja < -ROAD_JOINT_PIN_M)) then Continue;
+      ramp:=c^.Joints[j].LimitGrade and
+        ((AOwner=0) or (AOwner=c^.Joints[j].Approach));
+      if (ja>ROAD_JOINT_BLEND_M) and not ramp then Continue;
       jlat := Abs(jdx * c^.Joints[j].DirZ - jdz * c^.Joints[j].DirX);
       if jlat > c^.Joints[j].HalfW + c^.BLEND then Continue;
-      if ja <= ROAD_JOINT_PIN_M then
-        jw := 1.0                    { на стыке и на мостовой стороне — полный }
-      else
-      begin
-        jf := (ja - ROAD_JOINT_PIN_M) / (ROAD_JOINT_BLEND_M - ROAD_JOINT_PIN_M);
-        jw := 1.0 - jf * jf * (3.0 - 2.0 * jf);
+      { The footway and motor deck can share a curb. Never pull the street
+        up to the height of a nearby sidewalk, or lift a lower crossing. }
+      if (AOwner<>0) and (AOwner<>c^.Joints[j].Approach) and
+         (c^.Joints[j].Walking or (Abs(c^.Joints[j].H-Result)>1.4)) then Continue;
+      lateral:=1;
+      if jlat>c^.Joints[j].HalfW then begin
+        jf:=(jlat-c^.Joints[j].HalfW)/c^.BLEND;
+        lateral:=1-jf*jf*(3-2*jf)
       end;
-      if jlat > c^.Joints[j].HalfW then
-      begin
-        jf := (jlat - c^.Joints[j].HalfW) / c^.BLEND;
-        jw := jw * (1.0 - jf * jf * (3.0 - 2.0 * jf));
+      jf:=EnsureRange((ja-ROAD_JOINT_PIN_M)/(ROAD_JOINT_BLEND_M-ROAD_JOINT_PIN_M),0.0,1.0);
+      jw:=1-jf*jf*(3-2*jf);
+      delta:=jw*(c^.Joints[j].H-Result);
+      if ramp and (ja>ROAD_JOINT_PIN_M) then begin
+        cap:=c^.Joints[j].H+(ja-ROAD_JOINT_PIN_M)*Tan(BRIDGE_RAMP_SLOPE_DEG*Pi/180);
+        if Result+delta>cap then begin
+          jf:=EnsureRange((ja-ROAD_JOINT_GRADE_M)/(ROAD_JOINT_FADE_M-ROAD_JOINT_GRADE_M),0.0,1.0);
+          delta+=(cap-Result-delta)*(1-jf*jf*(3-2*jf))
+        end else if jw<=0 then Continue;
       end;
-      if jw <= 0.0 then Continue;
-      Result := Result + jw * (c^.Joints[j].H - Result);
+      Result+=lateral*delta;
       AApplied := True;
     end;
   end;
@@ -573,6 +607,7 @@ begin
     AX := c^.Segs[anchorSeg].X1-c^.Segs[anchorSeg].X0;
     AZ := c^.Segs[anchorSeg].Z1-c^.Segs[anchorSeg].Z0;
     segL := Sqrt(AX*AX+AZ*AZ);AX := AX/segL;AZ := AZ/segL;
+    ProjectBend;
     masterSeg := anchorSeg;masterHalf := anchorHalf;masterD := 1e30;
     masterX := QX;masterZ := QZ;masterBlend:=0;
     for k := 0 to c^.GridN[cidx]-1 do
@@ -1008,6 +1043,61 @@ var
     Inc(EN);
   end;
 
+  procedure IndexBends;
+  var First,Next:TLvlIntArr;
+      I,EndNo,Node,E,Other,Match:Integer;
+      X,Z,Dx,Dz,X2,Z2,Ex,Ez,W,WidthAtEnd,L,Dot:Single;
+    procedure Link(A,K:Integer);inline;
+    begin
+      Next[K]:=First[A];First[A]:=K+1;
+    end;
+    procedure Outgoing(K:Integer;out OX,OZ,UX,UZ,EndWidth:Single);
+    begin
+      with Segs[K div 2] do begin
+        if Odd(K) then begin OX:=X1;OZ:=Z1;UX:=X0-X1;UZ:=Z0-Z1 end
+        else begin OX:=X0;OZ:=Z0;UX:=X1-X0;UZ:=Z1-Z0 end;
+        EndWidth:=RoadWidthAt(Surface,Width,K and 1);
+      end;
+    end;
+  begin
+    { At an inside bend each half of a road projects the same transverse
+      cut to a different station. Store the signed tangent of the half
+      turn so both projections can meet at the common node. Work once
+      per segment, using topology rather than input order. }
+    SetLength(ctx.Bends,Length(ARoadSegs));
+    SetLength(First,NN);SetLength(Next,2*Length(ARoadSegs));
+    for I:=0 to High(ARoadSegs) do
+      if (SegNA[I]>=0) and (SegNA[I]<>SegNB[I]) and (Segs[I].WayId<>0) then begin
+        Link(SegNA[I],2*I);Link(SegNB[I],2*I+1);
+      end;
+    for Node:=0 to NN-1 do begin
+      E:=First[Node]-1;
+      while E>=0 do begin
+        I:=E div 2;EndNo:=E and 1;Match:=-1;
+        Other:=First[Node]-1;
+        while Other>=0 do begin
+          if (E<>Other) and (Segs[I].WayId=Segs[Other div 2].WayId) then begin
+            if Match>=0 then begin Match:=-1;Break end;
+            Match:=Other;
+          end;
+          Other:=Next[Other]-1;
+        end;
+        if Match>=0 then begin
+          Outgoing(E,X,Z,Dx,Dz,W);
+          Outgoing(Match,X2,Z2,Ex,Ez,WidthAtEnd);
+          if (Abs(WidthAtEnd-W)<0.002) and (Sqr(X2-X)+Sqr(Z2-Z)<Sqr(0.002)) then begin
+            L:=Sqrt((Dx*Dx+Dz*Dz)*(Ex*Ex+Ez*Ez));
+            Dot:=Dx*Ex+Dz*Ez;
+            { Exclude degenerate segments and hairpins with overlapping arms. }
+            if (L>0.0001) and (Dot<0.7*L) then
+              ctx.Bends[I][EndNo]:=(1-2*EndNo)*(Dx*Ez-Dz*Ex)/(L-Dot);
+          end;
+        end;
+        E:=Next[E]-1;
+      end;
+    end;
+  end;
+
   procedure QPush(AN: Integer);
   begin
     if InQ[AN] then Exit;
@@ -1200,6 +1290,7 @@ begin
           SetLength(ctx.JunctionGrid[cidx],n+1);ctx.JunctionGrid[cidx][n]:=JIndex;
         end;
       end;
+      IndexBends;
       SetLength(ctx.JoinedEnds, Length(Segs));
       for I := 0 to High(Segs) do
       begin
@@ -1411,6 +1502,8 @@ begin
     этом пути: тот брал чистый рельеф сэмплера, и после ухода полотна на FIT
     нормали переставали соответствовать геометрии (пятна освещения). }
   GenerationParallelFor('Road normals', PoolN, @LevelNormalsRange, @ctx);
+  Composite.LevelDirtJoins;
+  Composite.LevelPathCorners;
   Result := True;
 
   if Assigned(LogProc) then
@@ -3366,6 +3459,12 @@ var
     FDeckJoints[AN].DirX  := Single(ddx / dl);
     FDeckJoints[AN].DirZ  := Single(ddz / dl);
     FDeckJoints[AN].HalfW := ASpec.Width * 0.5;
+    FDeckJoints[AN].Walking := ASpec.Mat in [GROUND_MAT_ROAD_FOOTWAY,GROUND_MAT_ROAD_CYCLEWAY];
+    if AEndIdx=0 then FDeckJoints[AN].Approach:=ASpec.ApprStartWayId
+    else FDeckJoints[AN].Approach:=ASpec.ApprEndWayId;
+    FDeckJoints[AN].LimitGrade:=(not ASpec.WeldJoints) and
+      (FDeckJoints[AN].Approach<>0) and
+      ((ASpec.CurbSign<>0) or (ASpec.Mat in [GROUND_MAT_ROAD_MAJOR..GROUND_MAT_ROAD_SERVICE]));
     FDeckJoints[AN].H     := ASpec.CenterY[AEndIdx];
     Inc(AN);
   end;
@@ -3700,7 +3799,7 @@ begin
         try
           BridgeSpecs := TBridgeBuilder.Collect(
             FChunk.Dataset, Proj, TerrainSampler, @Self.LogInfo,
-            RoadIdx, FitLayer);
+            RoadIdx, FitLayer,AInput.RoadSegments);
           TBridgeBuilder.ClipRoadsUnderDecks(BridgeSpecs, Roads, @Self.LogInfo);
         except
           on E: Exception do
@@ -3709,11 +3808,12 @@ begin
         end;
       end;
 
-      { Якоря стыков FIT-мостов для выравнивания дорог («одна геометрия»):
-        по два на сваренный настил — сечение торца, высота кромки (без
+      { Якоря стыков всех соединённых с дорогой мостов для выравнивания дорог («одна геометрия»):
+        по одному на каждый подход — сечение торца, высота кромки (без
         лифта), направление наружу вдоль дороги. LeveledHeightAt/ApplyJoints
         прижмёт полотно в этих сечениях ровно к кромке настила; настил
         эмитится на тех же XZ/Y и сварится со срезом дороги. }
+      AInput.BridgeSurfacesBaked := False;
       FDeckJoints := nil;
       if Length(BridgeSpecs) > 0 then
       begin
@@ -3721,7 +3821,6 @@ begin
         SetLength(FDeckJoints, Length(BridgeSpecs) * 2);
         for bi := 0 to High(BridgeSpecs) do
         begin
-          if not BridgeSpecs[bi].WeldJoints then Continue;
           cN := Length(BridgeSpecs[bi].Center);
           if (cN < 2) or (Length(BridgeSpecs[bi].CenterY) < cN) then Continue;
           { тупик (примыкающей дороги нет) — прижимать нечего, якорь только
@@ -3765,10 +3864,8 @@ begin
             { приоритет дедупа речных табличек — ширина моста (шире = крупнее дорога):
               из двух параллельных мостов над рекой табличку оставит более широкий. }
             RiverSigns[rsCount].Prio  := BridgeSpecs[bi].Width;
-            { сквозной номер моста на табличку только при отладке (тот же, что в
-              логе); иначе -1 — табличка без номера. }
-            if LOGGING_ENABLED then RiverSigns[rsCount].Num := BridgeSpecs[bi].Num
-            else                    RiverSigns[rsCount].Num := -1;
+            { The diagnostic bridge index belongs in the log only. }
+            RiverSigns[rsCount].Num := -1;
             { конец A = Center[0], направление внутрь = Center[1]-Center[0] }
             RiverSigns[rsCount].Ax := BridgeSpecs[bi].Center[0].X;
             RiverSigns[rsCount].Az := BridgeSpecs[bi].Center[0].Z;
@@ -3863,7 +3960,8 @@ begin
         LogInfo('Building bridge decks + parapets...');
         try
           TBridgeBuilder.Emit(BridgeSpecs, AInput.GroundComposite, Fences,
-            FSettings.GenerateFences, @Self.LogInfo);
+            FSettings.GenerateFences, @Self.LogInfo,AInput.RoadSegments);
+          AInput.BridgeSurfacesBaked := True;
         except
           on E: Exception do
             LogError(Format('Bridges build FAILED: %s: %s',
@@ -3983,6 +4081,15 @@ begin
       BuildVehicleLayer;
       AnchorVegetation(ATrees.Trees);
       AnchorVegetation(ATrees.Shrubs);
+      if FSettings.GeneratePOI and FSettings.GenerateRoads and (FChunk.Heightmap<>nil)
+         and (SurfaceQuery<>nil) then begin
+        TPhase:=GetTickCount64;
+        AppendPitchEquipment(FChunk.Dataset,Proj,SurfaceQuery,AInput.RoadFurniture);
+        AppendLitWayLamps(FChunk.Dataset,Proj,SurfaceQuery,AInput.RoadSegments,
+          AInput.Vehicles,ATrees,AInput.POIInstances);
+        LogInfo(Format('POIs including lit ways: %d (%d ms)',
+          [Length(AInput.POIInstances),GetTickCount64-TPhase]));
+      end;
     finally SurfaceQuery.Free end;
 
     { RenderLabels gates building the label X3D nodes (text shapes + material)

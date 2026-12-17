@@ -5,6 +5,9 @@ unit RiderMotion;
 interface
 
 const
+  { With one foot down the supporting shin leans forward. Dorsiflex
+    the ankle at the opposite pedal instead of pointing the toe down. }
+  LAUNCH_ANKLE_RAD=18*Pi/180;
   ANKLE_CURVE_PHASE1=310.0;
   ANKLE_CURVE_PHASE2=250.0;
   ANKLE_CURVE_POS_PEAK=0.992690685;
@@ -30,6 +33,7 @@ type
   end;
 
 function SmoothUnit(X: Single): Single;
+function SupportedPedalPitch(Free,OtherFree:Single):Single;inline;
 function RiderBreathsPerMinute(Load:Single):Single;
 procedure AdvanceRiderBreathing(var Load:Single;var Phase:Double;Dt,Effort:Single);
 function BicycleAnkleFlexCurve(const CrankDeg,MaxFlexDeg:Double):Double;
@@ -66,6 +70,11 @@ begin
   S:=Cos(DegToRad(A-ANKLE_CURVE_PHASE1))+0.25*Cos(DegToRad(2*(A-ANKLE_CURVE_PHASE2)));
   if S>=0 then Result:=MaxFlexDeg*S/ANKLE_CURVE_POS_PEAK
   else Result:=MaxFlexDeg*S/ANKLE_CURVE_NEG_PEAK;
+end;
+
+function SupportedPedalPitch(Free,OtherFree:Single):Single;
+begin
+  Result:=LAUNCH_ANKLE_RAD*EnsureRange(OtherFree-Free,0.0,1.0);
 end;
 
 function SmoothUnit(X: Single): Single;

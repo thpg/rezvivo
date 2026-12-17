@@ -531,7 +531,7 @@ function RoofShapeName(Shape: TRoofShape): string;
 
 implementation
 
-uses Osm3dGenerationProgress, fpjson, jsonparser, Osm3dBuildingMassing;
+uses Osm3dGenerationProgress, fpjson, jsonparser, Osm3dBuildingMassing, Osm3dRoofServices;
 
 function SameClosedPhotoRing(const A,B:array of Int64):Boolean;
 var I,J:Integer;Found:Boolean;
@@ -2364,6 +2364,16 @@ var
   Flat: array of Double;           { [x0,z0, x1,z1, ...] for earcut }
   HoleIdx: array of Integer;       { vertex index where each hole starts }
   HoleRing: array of TVector3;     { one inner ring, sanitised at EaveY }
+  function DeckUV(const V:TVector3):TVector2; inline;
+  var X,Z:Single;
+  begin
+    { Keep the existing 4 m texture scale. Align rolls to the long wall
+      instead of cutting them diagonally across every rotated building. }
+    if (P.OMBBLength<0.01) or (P.OMBBLongDir.LengthSqr<0.98) then Exit(RoofUVXZ(V));
+    X:=V.X-P.OMBBCenter.X; Z:=V.Z-P.OMBBCenter.Y;
+    Result:=Vector2((X*P.OMBBLongDir.X+Z*P.OMBBLongDir.Y)*0.25,
+                    (Z*P.OMBBLongDir.X-X*P.OMBBLongDir.Y)*0.25);
+  end;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1065);{$ENDIF}
   Result := EmptyRoofGeometry;
@@ -2454,9 +2464,9 @@ begin
       Inc(Idx, 3);
       Continue;
     end;
-    UVa := RoofUVXZ(Roof[Tris[Idx]]);
-    UVb := RoofUVXZ(Roof[Tris[Idx + 1]]);
-    UVc := RoofUVXZ(Roof[Tris[Idx + 2]]);
+    UVa := DeckUV(Roof[Tris[Idx]]);
+    UVb := DeckUV(Roof[Tris[Idx + 1]]);
+    UVc := DeckUV(Roof[Tris[Idx + 2]]);
     EmitOutwardTriangleXYZ(Result,
       Roof[Tris[Idx]], Roof[Tris[Idx + 1]], Roof[Tris[Idx + 2]],
       UVa, UVb, UVc, RefPt);
@@ -3167,7 +3177,7 @@ begin
     if V > 0 then Exit(V);
   end;
 
-  { 2) building:levels × 3 m }
+  { 2) building:levels times the configured storey height }
   S := Trim(Tags.Get('building:levels'));
   if (S <> '') and TryStrToInt(S, Levels) and (Levels > 0) then
     Exit(Levels * WALL_LEVEL_HEIGHT_M);
@@ -3804,6 +3814,28 @@ function ShapeUsesSkeleton(Shape: TRoofShape): Boolean; inline;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(256);{$ENDIF}
   Result := Shape in [rsHipped, rsMansard, rsHalfHipped];
+end;
+
+function UseSingleStoreyDefault(const Tags:TOSMTags;
+  const Footprint:array of TVector3):Boolean;
+var UseKind:string;
+begin
+  { A row of attached garages is long by design. Only used when both
+    height and levels are missing. Explicit multi-storey car parks and
+    authored massing retain their own height logic. }
+  UseKind:=Tags.GetLower('building');
+  if UseKind='industrial' then Exit(True);
+  if Tags.HasKeyValue('parking','multi-storey') or Tags.HasKey('building:part') or
+     Tags.HasKey('min_height') or Tags.HasKey('rezvivo:architecture') or
+     Tags.HasKey('rezvivo:building_massing') or Tags.HasKey('rezvivo:roof_layout') then Exit(False);
+  { Small utility buildings have a much lower eave than an apartment
+    block of the same area. Exclude towers, special plant and large halls. }
+  if UseKind='service' then
+    Exit(not Tags.HasKey('tower:type') and not Tags.HasKey('man_made') and
+      not Tags.HasKey('power') and not Tags.HasKey('historic') and
+      not Tags.HasKey('roof:height') and (Abs(PolygonSignedAreaXZ(Footprint))<=430));
+  Result:=(UseKind='garages') or (UseKind='garage') or (UseKind='carport') or
+    (UseKind='shed') or (UseKind='container');
 end;
 
 function EstimateLevelsFromArea(Area: Single): Integer;
@@ -4578,12 +4610,9 @@ begin
 
   if (TotalHeight <= 0) and (Levels <= 0) then
   begin
-    if Way.Tags.GetLower('building') = 'industrial' then
+    if UseSingleStoreyDefault(Way.Tags,Verts2D) then
     begin
-      { Industrial halls have large footprints but are usually a single
-        (tall) storey - the area heuristic would wrongly stack them into
-        a multi-storey tower. Default to one storey and keep the tagged
-        (or default flat) roof shape instead of estimating from area. }
+      { Keep the tagged or default flat roof. }
       Levels := 1;
       Inc(Stat.LevelsTagged);
     end
@@ -4971,8 +5000,14 @@ begin
 
   { Components are baked into the same palette mesh, retaining picking ids,
     tile clipping and the ordinary shadow/RTX path. No runtime object per part. }
-  if (not OnlyRoof) and (Length(Architecture.Facades)>0) then begin
-    EmitArchitecturalParts(Architecture,BaseY,EaveY,RidgeY,WallsTarget,ArchitectureCasters);
+  if (not OnlyRoof) and (Length(Architecture.Facades)>0) then
+    EmitArchitecturalParts(Architecture,BaseY,EaveY,RidgeY,WallsTarget,ArchitectureCasters)
+  else if (not OnlyRoof) and (not HasCompoundRoof) and (IntendedShape=rsFlat) and
+      BuilderValid and not RejectedByBounds and (MinH=0) and (EaveY-BaseY>=8.5) then
+    EmitRoofServices(Way,Levels,EaveY,RoofParams.Footprint,RoofParams.Holes,
+      RoofParams.OMBBCenter,RoofParams.OMBBLongDir,RoofParams.OMBBLength,
+      RoofParams.OMBBWidth,WallsTarget,ArchitectureCasters);
+  if Length(ArchitectureCasters)>0 then begin
     SetLength(ExtraCasters,Length(ArchitectureCasters));
     for AC:=0 to High(ArchitectureCasters) do begin
       SetLength(ExtraCasters[AC].Footprint,4);

@@ -5,7 +5,7 @@ interface
 uses Classes, SysUtils, Generics.Collections, CastleTransform, CastleVectors,
   CastleBoxes, CastleFrustum, Osm3dTileX3D, Osm3dGeoMath,
   TreeModel, TreeMath, TreeRuntime, TreeRenderer, TreeFoliageLOD, TreeDistantArena,
-  CastleGLUtils, Osm3dVegetationBudget, Osm3dRtxShadow, Osm3dMotionPrefetch, Osm3dCameraPrefetch;
+  CastleGLUtils, Osm3dVegetationBudget, Osm3dTreeShadows, Osm3dMotionPrefetch, Osm3dCameraPrefetch;
 type
   TSpeciesVersions = array[TTreeSpecies] of QWord;
   TSpeciesCounts = array[TTreeSpecies] of Integer;
@@ -84,7 +84,11 @@ type
     function ReadyToCollect: Boolean;
     destructor Destroy; override;
   end;
-  TOsmProceduralVegetation = class(TCastleTransform)
+  TVegetationPreparation = record
+    Pending, Ready, Waiting, Atlases:Integer;
+  end;
+
+  TOsmProceduralVegetation = class(TTreeShadowSource)
   private
     FCells: specialize TObjectList<TProceduralCell>;
     FVisibleCells, FDrawCells: TProceduralCells;
@@ -141,7 +145,6 @@ type
     FLoad: TTreeLoadControl;
     FDrawCalls, FTriangles, FFarTrees, FAtlasCount, FCrownProxies, FFoliageShoots: Integer;
     FShadowDraws: QWord;
-    FSeason: Single;
     function PrepareFutureView(const Request:TCameraPrefetchRequest;out FollowReady:Boolean):Boolean;
     procedure ContextClose(Sender: TObject);
     procedure PollJob;
@@ -167,9 +170,9 @@ type
       const Origin:TTreeWorldPosition):Boolean;
     function CellInRange(Cell: TProceduralCell; const Camera: TVector3): Boolean;
     function FindCell(ID: Integer): TProceduralCell;
-    function GetShadowCacheRevision:QWord;
-    function GetShadowAtlasRevision:QWord;
   protected
+    function GetShadowCacheRevision:QWord;override;
+    function GetShadowAtlasRevision:QWord;override;
     procedure LocalRender(const Params: TRenderParams); override;
   public
     constructor Create(AOwner: TComponent); override;
@@ -179,20 +182,19 @@ type
     procedure PreparePrograms;
     procedure RemoveTile(TileX, TileZ: Single);
     function LocalBoundingBox: TBox3D; override;
+    function Preparation:TVegetationPreparation;
     function Diagnostics: string;
     property ErrorMessage: string read FError;
-    function CollectRtxTrees(Cache:TRtxShadow;var CellIndex,EntryIndex:Integer):Boolean;
+    function CollectRtxTrees(Cache:TTreeShadowSink;var CellIndex,EntryIndex:Integer):Boolean;override;
     property SunRayDirection: TVector3 read FSunRayDirection write FSunRayDirection;
     property ShadowGeneration:QWord read FGenerationCount;
-    property ShadowCacheRevision:QWord read GetShadowCacheRevision;
-    property ShadowAtlasRevision:QWord read GetShadowAtlasRevision;
   end;
 function ProceduralVegetationDiagnostics: string;
 function ProceduralTreeQuality(const Distance: Single): Single;
 implementation
 uses {$IFDEF MSWINDOWS}Windows,{$ENDIF} Math, {$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif}, CastleRenderContext, CastleRenderOptions,
   CastleApplicationProperties, CastleShaderPreparation, CastleUriUtils, Osm3dProceduralTreeData,
-  Osm3dStudioSettings, Osm3dRenderInstanced, Osm3dWind, TreeSeason, TreeLOD, CastleLog,
+  Osm3dStudioSettings, Osm3dRenderInstanced, Osm3dWind, Osm3dSceneLighting, TreeLOD, CastleLog,
   Osm3dVegetationQuality, CastleTimeUtils, Osm3dRtxMaterials, TreeGPUData, Osm3dShadowSchedule,VegetationRenderOptions;
 const
   CELL_METERS = 128;
@@ -200,18 +202,22 @@ var LastRenderer: TOsmProceduralVegetation;
 
 function TOsmProceduralVegetation.GetShadowAtlasRevision:QWord;
 begin
+  { RTX gathers one immutable replacement for the requested season. The live
+    raster cache below follows the gradual transition of the colour pass. }
   Result:=(QWord(FAtlasCount) shl 16) xor (QWord(FSerial) shl 32) xor
-    QWord(Round(FSeason*12)) xor QWord(Ord(RenderTreesActive));
+    (QWord(Round(WorldTreeShadowTarget*12)) shl 1) xor QWord(Ord(RenderTreesActive));
 end;
 
 function TOsmProceduralVegetation.GetShadowCacheRevision:QWord;
 begin
-  Result:=GetShadowAtlasRevision xor FShadowMembershipVersion xor
+  Result:=(QWord(FAtlasCount) shl 16) xor (QWord(FSerial) shl 32) xor
+    (QWord(Round(WorldSeasonPhase*12)) shl 1) xor QWord(Ord(RenderTreesActive)) xor
+    FShadowMembershipVersion xor
     (FGenerationCount shl 24) xor (QWord(Ord(ProceduralVegetationActive)) shl 8);
 end;
 
-function TOsmProceduralVegetation.CollectRtxTrees(Cache:TRtxShadow;var CellIndex,EntryIndex:Integer):Boolean;
-var C:TProceduralCell;E:TProceduralEntry;R:TTreeRenderer;S:TTreeSpecies;M:TMatrix4;P:TVector3;I:Integer;
+function TOsmProceduralVegetation.CollectRtxTrees(Cache:TTreeShadowSink;var CellIndex,EntryIndex:Integer):Boolean;
+var C:TProceduralCell;E:TProceduralEntry;S:TTreeSpecies;M:TMatrix4;P:TVector3;I:Integer;
 begin
   { An uninitialised colour renderer or missing species must not hold up
     buildings, ground and ready trees. Atlas uploads change the revision and
@@ -238,9 +244,8 @@ begin
           end;
           Cache.DeferTrees(1);Inc(EntryIndex);Continue;
         end;
-        R:=nil;if E.Detail<>nil then R:=E.Detail.Renderer;
         P:=M.MultPoint(Vector3(E.Position.X,E.Position.Y,E.Position.Z));
-        if not Cache.AddTree(E.Instance,FProfiles[S],P,R,FShared,FSeason) then Exit;
+        if not Cache.AddTree(E.Instance,FProfiles[S],P,FShared) then Exit;
         Inc(EntryIndex);
       end;
       if EntryIndex<C.Count then Exit;
@@ -374,7 +379,6 @@ begin
   FIdleJobs:=specialize TObjectList<TProceduralJob>.Create(True);
   FWorkerLimit:=Min(4,Max(1,TThread.ProcessorCount div 2));
   FBounds:=TBox3D.Empty;FViewerRight:=Vector3(1,0,0);
-  FSeason:=ProceduralVegetationSeason;
   FCacheBudget:=128*1024*1024;FFreeVram:=-1;
   FShaderDir:=URIToFilenameSafe('castle-data:/procedural-trees/shaders/');
   FAtlasDir:=URIToFilenameSafe('castle-data:/procedural-trees/lod-atlases/');
@@ -945,7 +949,7 @@ begin
   PrimaryPath:=BuildCameraPrefetchPath(OnlyPrimary);FollowPath:=BuildCameraPrefetchPath(OnlyFollow);
   if not FHooked then begin ApplicationProperties.OnGLContextCloseObject.Add(@ContextClose);FHooked:=True end;
   if FShared=nil then begin FShared:=TTreeRenderer.Create;FShared.Initialize(FShaderDir) end;
-  FShared.Season:=FSeason;
+  FShared.Season:=WorldSeasonPhase;
   if FLastColorFrame<>TFramesPerSecond.RenderFrameId then begin
     { A renderer outside the live frustum must still finish its jobs. }
     if FLastRenderTick=0 then FDelta:=1/60 else FDelta:=Min(0.1,(Tick-FLastRenderTick)*0.001);
@@ -1368,8 +1372,7 @@ begin
       FLastRenderTick:=Tick;
       if OldLevel<>FLoad.Level then FPlanTime:=0;
       PollJob;
-      FSeason:=AdvanceTreeSeason(FSeason,ProceduralVegetationSeason,FDelta*0.12);
-      FShared.Season:=FSeason;
+      FShared.Season:=WorldSeasonPhase;
       if ProceduralVegetationActive and (FSeconds>=FPlanTime) then Plan(LocalCamera,Frustum);
       PollDetails;
       UploadBudget:=2;
@@ -1522,8 +1525,21 @@ begin
     if WasCull=GL_TRUE then glEnable(GL_CULL_FACE) else glDisable(GL_CULL_FACE);
   end;
 end;
+function TOsmProceduralVegetation.Preparation:TVegetationPreparation;
+var D:TProceduralDetail;
+begin
+  Result:=Default(TVegetationPreparation);
+  Result.Pending:=Ord(FJob<>nil)+FDetailJobs.Count;
+  Result.Atlases:=FAtlasCount;
+  for D in FDetails do
+    if D.InRange then begin
+      if D.Renderer<>nil then Inc(Result.Ready)
+      else if D.Wanted>0.35 then Inc(Result.Waiting);
+    end;
+end;
+
 function TOsmProceduralVegetation.Diagnostics:string;
-var C:TProceduralCell;D:TProceduralDetail;N,I,Ready,Active,Waiting,CompactCount,Queued,MissingClose,MissingVisible,AtlasPendingCount,FutureBatches:Integer;GPU,AtlasPendingMemory,FutureBytes:Int64;ArenaUploads:QWord;AtlasLatency:Single;S:TTreeSpecies;Job:TProceduralJob;
+var State:TVegetationPreparation; C:TProceduralCell;D:TProceduralDetail;N,I,Active,CompactCount,Queued,MissingClose,MissingVisible,AtlasPendingCount,FutureBatches:Integer;GPU,AtlasPendingMemory,FutureBytes:Int64;ArenaUploads:QWord;AtlasLatency:Single;S:TTreeSpecies;Job:TProceduralJob;
 begin
   N:=0;for C in FCells do Inc(N,C.Count);GPU:=0;
   if FShared<>nil then GPU:=FShared.LODTextureBytes;
@@ -1544,13 +1560,12 @@ begin
     AtlasPendingCount:=Ord(FShared.AtlasPending);AtlasPendingMemory:=FShared.AtlasPendingBytes;
     AtlasLatency:=FShared.AtlasUploadLatency;
   end;
-  Ready:=0;Active:=0;Waiting:=0;CompactCount:=0;Queued:=0;MissingClose:=0;MissingVisible:=0;
+  State:=Preparation;Active:=0;CompactCount:=0;Queued:=0;MissingClose:=0;MissingVisible:=0;
   for Job in FDetailJobs do if Job.ReadyToCollect then Inc(Queued);
   for D in FDetails do begin
     Inc(GPU,D.GPUBytes);
     if D.InRange then begin
-      if D.Renderer<>nil then Inc(Ready);
-      if D.Wanted>0.35 then begin Inc(Active);if D.Renderer=nil then Inc(Waiting);end;
+      if D.Wanted>0.35 then Inc(Active);
       if D.Compact then Inc(CompactCount);
       if (D.Distance<25) and (D.Renderer=nil) then Inc(MissingClose);
       if (D.Wanted>0.35) and (D.Renderer=nil) and
@@ -1563,9 +1578,9 @@ begin
     'cache_bytes=%d cache_budget=%d free_vram=%d adapt_level=%d target_fps=%.1f measured_fps=%.1f '+
     'plan_ms=%.0f upload_ms=%.0f foliage_shoots=%d tag_errors=%d texture_only=%d prefetch_m=%.1f motion_mps=%.1f ready_queue=%d waiting_close=%d build_ms=%.2f detail_upload_ms=%.2f detail_upload_max_ms=%.2f upload_budget_ms=%.2f planning_ms=%.2f queue_submit_ms=%.2f waiting_visible=%d error=%s',
     [FCells.Count,N,FDetails.Count,FFarTrees,FDrawCalls,FTriangles,FAtlasCount,FCrownProxies,
-     FGenerationCount,FUploadCount,Ord(FJob<>nil)+FDetailJobs.Count,FDiscardedJobs,GPU,FSeason,FShadowDraws,
+     FGenerationCount,FUploadCount,State.Pending,FDiscardedJobs,GPU,WorldSeasonPhase,FShadowDraws,
      ProceduralTreeDistance,VegetationDetail.TreeFadeStart*TreeDistanceScale,TreePreloadDistance,
-     FSelectionHash,Ready,Active,Waiting,CompactCount,
+     FSelectionHash,State.Ready,Active,State.Waiting,CompactCount,
      FDetailBytes,FCacheBudget,FFreeVram,FLoad.Level,FTargetFPS,FLoad.MeasuredFPS,
      FLoad.PlanInterval*1000,FLoad.UploadInterval*1000,FFoliageShoots,TreeClassificationErrors,Ord(not ProceduralVegetationActive),FPrefetchOffset.Length,FMotion.Speed,Queued,MissingClose,FBuildMS,FDetailUploadMS,FDetailUploadMaxMS,FLoad.UploadBudgetMS,FPlanMS,FQueueMS,MissingVisible,FError]);
   Result:=Result+Format(' arena_upload_bytes=%d arena_hits=%d atlas_pending=%d atlas_pending_bytes=%d atlas_upload_bytes=%d atlas_published=%d atlas_latency_ms=%.2f season_builds=%d season_hits=%d',

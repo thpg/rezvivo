@@ -8,9 +8,29 @@ type
     negative range is a porch light. All distances are in metres. }
   TFixedLampPoints=array of TVector4;
   TFixedLampSelection=array[0..MaxRideFixedLights-1] of TVector4;
+  { A read-only batch. The arrays live independently of the shape, so a
+    worker can keep them while a streamed tile leaves the scene. The base
+    contains the foot of the shaft and its radius, or W=0 for other lights. }
+  TFixedLampBatch=record
+    Transform:TMatrix4;
+    Points,Bases:TFixedLampPoints;
+  end;
+  TFixedLampBatches=array of TFixedLampBatch;
+  TFixedFixture=record
+    Light,Base:TVector4;
+  end;
+  TFixedFixtures=array of TFixedFixture;
+procedure SnapshotFixedLamps(Root:TCastleTransform;const Eye:TVector3;
+  Radius:Single;out Batches:TFixedLampBatches);
+function SameFixedLamps(const A,B:TFixedLampBatches):Boolean;
+procedure ResolveFixedLamps(const Batches:TFixedLampBatches;const Eye:TVector3;
+  Radius:Single;out Items:TFixedFixtures);
+procedure NearestFixedLamps(const Items:TFixedFixtures;const Eye,Forward:TVector3;
+  out Lights,Bases:TFixedLampSelection);
 function FixedLampFault(const P:TVector4):Cardinal;
 function FixedLampBrightness(Fault:Cardinal;Ticks:QWord):Single;
-procedure RegisterFixedLamps(Shape:TShapeNode;const Points:TFixedLampPoints);
+procedure RegisterFixedLamps(Shape:TShapeNode;const Points,Bases:TFixedLampPoints); overload;
+procedure RegisterFixedLamps(Shape:TShapeNode;const Points:TFixedLampPoints); overload;
 procedure AppendFixedLamp(var Points:TFixedLampPoints;var Count:Integer;const P:TVector3;Range:Single);
 procedure SelectFixedLamps(Root:TCastleTransform;const Eye,Forward:TVector3;out Lights:TFixedLampSelection);
 implementation
@@ -18,7 +38,7 @@ uses Classes,Math,CastleBoxes,CastleShapes,CastleSceneCore,Osm3dWorldVisibility;
 type
   TLampBatch=class
     Owner:TShapeNode;
-    Points:TFixedLampPoints;
+    Points,Bases:TFixedLampPoints;
     Center:TVector3;
     Radius:Single;
     procedure Gone(const Node:TX3DNode);
@@ -70,10 +90,12 @@ begin
   Free;
 end;
 procedure RegisterFixedLamps(Shape:TShapeNode;const Points:TFixedLampPoints);
+begin RegisterFixedLamps(Shape,Points,nil) end;
+procedure RegisterFixedLamps(Shape:TShapeNode;const Points,Bases:TFixedLampPoints);
 var B:TLampBatch;Bounds:TBox3D;I:Integer;P:TVector4;
 begin
   if (Shape=nil) or (Length(Points)=0) then Exit;
-  B:=TLampBatch.Create;B.Owner:=Shape;B.Points:=Points;Bounds:=TBox3D.Empty;
+  B:=TLampBatch.Create;B.Owner:=Shape;B.Points:=Points;B.Bases:=Bases;Bounds:=TBox3D.Empty;
   for I:=0 to High(Points) do begin P:=Points[I];Bounds.Include(Vector3(P.X,P.Y,P.Z)) end;
   B.Center:=Bounds.Center;B.Radius:=(Bounds.Data[1]-B.Center).Length;
   EnterCriticalSection(Lock);
@@ -99,17 +121,16 @@ begin
   end;
   Result:=False;
 end;
-procedure SelectFixedLamps(Root:TCastleTransform;const Eye,Forward:TVector3;out Lights:TFixedLampSelection);
-var Rank:array[0..MaxRideFixedLights-1] of Single;I,J,K,N:Integer;B:TLampBatch;
-    Leaf:TShapeTree;Shape:TShape;Scene:TCastleSceneCore;M:TMatrix4;
-    P,Delta:TVector3;V:TVector4;Score,Along,Scale:Single;
+procedure SnapshotFixedLamps(Root:TCastleTransform;const Eye:TVector3;
+  Radius:Single;out Batches:TFixedLampBatches);
+var I,J,N:Integer;B:TLampBatch;Leaf:TShapeTree;Shape:TShape;
+    Scene:TCastleSceneCore;M:TMatrix4;Scale:Single;
 begin
-  Lights:=Default(TFixedLampSelection);
-  for I:=0 to High(Rank) do Rank[I]:=Sqr(90.0);
+  N:=0; Batches:=nil;
   EnterCriticalSection(Lock);
   try
-    for I:=0 to Batches.Count-1 do begin
-      B:=TLampBatch(Batches[I]);
+    for I:=0 to Osm3dFixedLights.Batches.Count-1 do begin
+      B:=TLampBatch(Osm3dFixedLights.Batches[I]);
       if (B.Points[0].W<0) and not WorldLayerVisible(wrlBuildings) then Continue;
       if (B.Points[0].W>0) and not WorldLayerVisible(wrlOther) then Continue;
       if not (B.Owner.Scene is TCastleSceneCore) then Continue;
@@ -120,20 +141,84 @@ begin
         Shape:=TShape(Leaf);if not Shape.Visible then Continue;
         M:=Scene.WorldTransform*Shape.State.Transformation.Transform;
         Scale:=M.MultDirection(Vector3(0,1,0)).Length;
-        if (M.MultPoint(B.Center)-Eye).LengthSqr>Sqr(90+B.Radius*Max(1.0,Scale)) then Continue;
-        for K:=0 to High(B.Points) do begin
-          V:=B.Points[K];P:=M.MultPoint(Vector3(V.X,V.Y,V.Z));Delta:=P-Eye;
-          Along:=TVector3.DotProduct(Delta,Forward);if Along < -Abs(V.W)*Scale then Continue;
-          Score:=Delta.LengthSqr+0.55*Max(0.0,Delta.LengthSqr-Sqr(Along));
-          if (Score>=Rank[High(Rank)]) or AlreadySelected(Lights,P,V.W) then Continue;
-          N:=High(Rank);
-          while (N>0) and (Rank[N-1]>Score) do begin Rank[N]:=Rank[N-1];Lights[N]:=Lights[N-1];Dec(N) end;
-          Rank[N]:=Score;Lights[N]:=Vector4(P.X,P.Y,P.Z,V.W*Scale);
-        end;
+        if (M.MultPoint(B.Center)-Eye).LengthSqr>Sqr(Radius+B.Radius*Max(1.0,Scale)) then Continue;
+        if N=Length(Batches) then SetLength(Batches,Max(8,N*2));
+        Batches[N].Transform:=M;
+        Batches[N].Points:=B.Points;
+        Batches[N].Bases:=B.Bases;
+        Inc(N);
       end;
     end;
   finally LeaveCriticalSection(Lock) end;
+  SetLength(Batches,N);
 end;
+
+function SameFixedLamps(const A,B:TFixedLampBatches):Boolean;
+var I:Integer;
+begin
+  if Length(A)<>Length(B) then Exit(False);
+  for I:=0 to High(A) do
+    if (Pointer(A[I].Points)<>Pointer(B[I].Points)) or
+       (Pointer(A[I].Bases)<>Pointer(B[I].Bases)) or
+       not TMatrix4.PerfectlyEquals(A[I].Transform,B[I].Transform) then Exit(False);
+  Result:=True;
+end;
+
+procedure ResolveFixedLamps(const Batches:TFixedLampBatches;const Eye:TVector3;
+  Radius:Single;out Items:TFixedFixtures);
+var I,K,N:Integer;P:TVector3;V:TVector4;Scale:Single;
+begin
+  N:=0; Items:=nil;
+  for I:=0 to High(Batches) do with Batches[I] do begin
+    Scale:=Transform.MultDirection(Vector3(0,1,0)).Length;
+    for K:=0 to High(Points) do begin
+      V:=Points[K];P:=Transform.MultPoint(Vector3(V.X,V.Y,V.Z));
+      if (P-Eye).LengthSqr>Sqr(Radius) then Continue;
+      if N=Length(Items) then SetLength(Items,Max(32,N*2));
+      Items[N].Light:=Vector4(P.X,P.Y,P.Z,V.W*Scale);
+      Items[N].Base:=TVector4.Zero;
+      if (K<Length(Bases)) and (Bases[K].W>0) then begin
+        V:=Bases[K];P:=Transform.MultPoint(Vector3(V.X,V.Y,V.Z));
+        Items[N].Base:=Vector4(P.X,P.Y,P.Z,V.W*Scale);
+      end;
+      Inc(N);
+    end;
+  end;
+  SetLength(Items,N);
+end;
+
+procedure NearestFixedLamps(const Items:TFixedFixtures;const Eye,Forward:TVector3;
+  out Lights,Bases:TFixedLampSelection);
+var Rank:array[0..MaxRideFixedLights-1] of Single;
+    K,N:Integer;P,Delta:TVector3;V:TVector4;Score,Along,D2:Single;
+begin
+  Lights:=Default(TFixedLampSelection);
+  Bases:=Default(TFixedLampSelection);
+  for K:=0 to High(Rank) do Rank[K]:=Sqr(90.0);
+  for K:=0 to High(Items) do begin
+    V:=Items[K].Light;P:=Vector3(V.X,V.Y,V.Z);Delta:=P-Eye;
+    D2:=Delta.LengthSqr;
+    if D2>=Rank[High(Rank)] then Continue;
+    Along:=TVector3.DotProduct(Delta,Forward);
+    if Along < -Abs(V.W) then Continue;
+    Score:=D2+0.55*Max(0.0,D2-Sqr(Along));
+    if (Score>=Rank[High(Rank)]) or AlreadySelected(Lights,P,V.W) then Continue;
+    N:=High(Rank);
+    while (N>0) and (Rank[N-1]>Score) do begin
+      Rank[N]:=Rank[N-1]; Lights[N]:=Lights[N-1]; Bases[N]:=Bases[N-1]; Dec(N);
+    end;
+    Rank[N]:=Score; Lights[N]:=V; Bases[N]:=Items[K].Base;
+  end;
+end;
+
+procedure SelectFixedLamps(Root:TCastleTransform;const Eye,Forward:TVector3;out Lights:TFixedLampSelection);
+var Inputs:TFixedLampBatches;Items:TFixedFixtures;Bases:TFixedLampSelection;
+begin
+  SnapshotFixedLamps(Root,Eye,90,Inputs);
+  ResolveFixedLamps(Inputs,Eye,90,Items);
+  NearestFixedLamps(Items,Eye,Forward,Lights,Bases);
+end;
+
 procedure ReleaseBatches;
 var B:TLampBatch;
 begin

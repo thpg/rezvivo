@@ -57,6 +57,7 @@ type
 procedure ApplyBikePhysicsToAgent(ABike:TBikeInstance;AAgent:TPhysicalAgent;
   UseLocalRider:Boolean=False;ProfileIndex:Integer=0);
 procedure ApplySteerFromPhysics(ABike:TBikeInstance;AAgent:TPhysicalAgent);
+procedure PrepareRiderFooting(Bike:TBikeInstance;Agent:TPhysicalAgent);
 implementation
 uses Math,DebugLog,AppSettings,GameUserData,GameBikeAvatar,
   GameAgentNetwork,GameSensorLog,GameDailyTraining,GameActivityAccounting,
@@ -123,6 +124,21 @@ end;
   Positive local +X roll banks toward that same +Z direction.
   At near-zero curvature falls
   back to a small lean-proportional angle so slow turns still show bar input. }
+procedure PrepareRiderFooting(Bike:TBikeInstance;Agent:TPhysicalAgent);
+var Revision:QWord;S:TPhysicsState;
+begin
+  if(Bike=nil)or not Bike.NeedsFooting then Exit;
+  if(Agent=nil)or(Agent.State=nil)then begin Bike.PrepareStopFooting(nil,0);Exit end;
+  S:=Agent.State;
+  Revision:=0;
+  if Assigned(S.WheelSurface.Epoch)then Revision:=S.WheelSurface.Epoch();
+  { Sample only during support, on the same thread that owns the map.
+    No callbacks or scene pointers are published to the pose workers. }
+  if Assigned(S.GroundQuery)then Bike.PrepareStopFooting(S.GroundQuery,Revision)
+  else if Agent.Physics<>nil then Bike.PrepareStopFooting(@Agent.Physics.WheelRay,Revision)
+  else Bike.PrepareStopFooting(nil,0);
+end;
+
 procedure ApplySteerFromPhysics(ABike: TBikeInstance; AAgent: TPhysicalAgent);
 const
   MaxSteerDeg = 40.0;
@@ -207,7 +223,7 @@ procedure TLocalRiderRuntime.SyncBikeFit;
 begin
   ApplyBikePhysicsToAgent(Bike,Agent,True,FIndex);
   if(Bike<>nil)and(Agent<>nil)and(Agent.Physics<>nil)then
-    Agent.Physics.SetWheelProbeHalfSpan(Bike.AxleHalfSpanM);
+    Agent.Physics.SetWheelProbeHalfSpan(Bike.AxleHalfSpanM,Bike.WheelRadiusM);
   if(Pose<>nil)and(Bike<>nil)then
     Pose.OverlayKneeAnkle(Bike.TripoKneeFlare,Bike.TripoAnkleFlex);
 end;
@@ -288,6 +304,7 @@ begin
   else Bike.SetRiderDynamicsSituation(S.PowerW,S.LateralAccel,
     Agent.State.CurrentTurnAngle,Agent.State.CurrentModelPitch);
   if Pose<>nil then Pose.Update(Seconds,S);
+  PrepareRiderFooting(Bike,Agent);
   Bike.AnimateFrame(Seconds);
   if Agent.Actor.RiderOwnsLean then begin
     Agent.State.CurrentTurnAngle:=Bike.RiderTotalLeanDeg;

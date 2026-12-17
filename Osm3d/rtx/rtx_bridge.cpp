@@ -7,6 +7,7 @@
 #include <vulkan/vulkan.h>
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -45,8 +46,16 @@ struct ParkedPlacement {
     std::array<float,4> tone;
 };
 struct ReflectionCamera { float invProjection[16],invView[16],sun[4],horizon[4],zenith[4],depthRange[4]; };
-struct ScreenCamera {ReflectionCamera camera;float solarU[4],solarV[4],disk[8][4];};
-static_assert(sizeof(ScreenCamera)==352,"Screen constants layout");
+struct ScreenCamera {
+    ReflectionCamera camera;
+    float solarU[4],solarV[4],disk[8][4];
+    // Optional std430 tail of the private screen constants. ReflectionCamera
+    // remains the public input and the prefix used by older shader binaries.
+    uint64_t surfaceRefs;
+    uint32_t staticCount,reserved;
+};
+static_assert(offsetof(ScreenCamera,surfaceRefs)==352 && sizeof(ScreenCamera)==368,
+              "Screen constants layout");
 struct Stats {
     uint64_t sceneId, triangles, cards, bytes, frames, builds;
     double traceMs, buildMs;
@@ -149,6 +158,7 @@ struct Scene {
     uint64_t id{},triangles{},cardCount{}; uint32_t opaqueCount{},groundCount{},groundOffset{}; LARGE_INTEGER start{};
     std::vector<std::shared_ptr<Scene>> parts;
     std::vector<ParkedPlacement> parked;
+    bool skipParked{};
     uint64_t parkedTriangles{},parkedInstances{},parkedModelTriangles{};
     std::vector<VkAccelerationStructureInstanceKHR> rayInstances;
     size_t staticCount{};
@@ -195,6 +205,8 @@ struct Context {
     std::map<uint64_t,std::weak_ptr<Scene>> identityCache;uint64_t uploadIdentity{},earlyMeshReuses{};
     // Catalogue IDs address immutable geometry for this device/context.
     std::array<std::shared_ptr<Scene>,32> parkedModels{};
+    bool parkedFilter{};
+    float parkedRange{};
     int uploadingModel{-1};
     uint64_t meshBuilds{},meshReuses{},staticReuses{},uploadedTriangles{},peakBuildBytes{};
     uint64_t compactedMeshes{},compactionSavedBytes{};
@@ -629,6 +641,11 @@ Context::~Context() {
 #include "dynamic_scene.inc"
 #include "screen_shadows.inc"
 API uint32_t __cdecl rzrt_version() { return 11; }
+// Optional ABI 11 extension. Older clients keep their original instance masks.
+// A negative limit hides even placements in the previous, still active TLAS.
+API void __cdecl rzrt_parked_visibility(Context* c,float range){
+    if(c){c->parkedFilter=true;c->parkedRange=range;}
+}
 API uint32_t __cdecl rzrt_ground_triangles(Context* c) { return c&&c->active?c->active->groundCount:0; }
 API uint64_t __cdecl rzrt_frame_waits(Context* c) { return c?c->busyFrames:0; }
 API int __cdecl rzrt_image_write(Context* c,uint32_t image){try{if(!c||image>1)throw std::runtime_error("Invalid RTX image write");c->beginImageWrite(image==0?2:32);return 1;}catch(const std::exception& e){error=e.what();return 0;}}

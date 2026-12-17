@@ -80,6 +80,7 @@ void gcRockTextureTap(vec3 p,vec3 dx,vec3 dy,vec3 T,vec3 B,float weight,
     vec2 gx=vec2(dot(dx,T),dot(dx,B))*0.125*span*interior;
     vec2 gy=vec2(dot(dy,T),dot(dy,B))*0.125*span*interior;
     vec2 atlas=cell+(u_ground_cell_inset+fract(uv)*interior)*span;
+    atlas=gcAtlasSafeUV(atlas,gx,gy);
     color+=weight*textureGrad(u_ground_atlas,atlas,gx,gy).rgb;
     vec3 n=textureGrad(u_ground_normal_atlas,atlas,gx,gy).xyz*2.0-1.0;
     gradient+=weight*(T*n.x+B*n.y)/max(n.z,0.35);

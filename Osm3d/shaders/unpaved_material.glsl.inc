@@ -1,4 +1,10 @@
 { Meter-space soil and aggregate, shared by the page baker and live fallback. }
+'vec3 rp_unpavedBase(float kind) {' + #10 +
+'    if(kind<1.5)return vec3(.33,.275,.205);' + #10 +
+'    if(kind<2.5)return vec3(.395,.39,.365);' + #10 +
+'    if(kind>4.5)return vec3(.51,.46,.35);' + #10 +
+'    return vec3(.41,.39,.345);' + #10 +
+'}' + #10 +
 'void rp_unpavedGradient(vec2 p,float seed,float pixel,vec3 road,float condition,float kind,' + #10 +
 '    out vec4 color,out vec3 relief,out vec2 gradient) {' + #10 +
 '    uint key=uint(seed); bool soil=kind<1.5,sand=kind>4.5,loose=kind>1.5 && kind<2.5;' + #10 +
@@ -10,8 +16,7 @@
 '    float track=(1.-u*u*(3.-2.*u))*smoothstep(1.8,2.7,road.x);' + #10 +
 '    float dtrack=-6.*u*(1.-u)/max(.07,tw*.90)*sign(p.y-wander)*sign(abs(p.y-wander)-axle);' + #10 +
 '    dtrack*=smoothstep(1.8,2.7,road.x);' + #10 +
-'    vec3 base=soil ? vec3(.33,.275,.205) : (sand ? vec3(.51,.46,.35) : vec3(.41,.39,.345));' + #10 +
-'    if(loose)base=vec3(.395,.39,.365);' + #10 +
+'    vec3 base=rp_unpavedBase(kind);' + #10 +
 '    float baseVariation=1.+(broad.x-.5)*.36+(patches.x-.5)*.20;' + #10 +
 '    float polished=track*(soil ? .035 : .045);' + #10 +
 '    color=vec4(base*(baseVariation+polished),.96-track*.035);' + #10 +
@@ -49,9 +54,8 @@
 '}' + #10 +
 '// Continuous coverage, opaque ground: no alpha test, extra pass or screen blur.' + #10 +
 '// Noise changes the INSIDE of the shoulder; coverage is exactly zero at its edge.' + #10 +
-'float rp_unpavedCoverage(vec4 coord,vec4 style,vec2 world,float pixel) {' + #10 +
-'    if(mod(floor(style.z/512.),2.)>.5)return 1.;' + #10 +
-'    float edge=max(0.,coord.z*.5-abs(coord.y));' + #10 +
+'float rp_unpavedCoverage(vec4 coord,float roadBits,float edge,vec2 world,float pixel) {' + #10 +
+'    if(mod(floor(roadBits/512.),2.)>.5)return 1.;' + #10 +
 '    float band=min(coord.z*.27,.70);' + #10 +
 '    if(edge>band*1.1)return 1.;' + #10 +
 '    float broad=rp_gritGradient(world*1.9,19u).x;' + #10 +

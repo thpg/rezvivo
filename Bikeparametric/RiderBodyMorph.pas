@@ -38,7 +38,7 @@ type
     var
       FShapes: array of TShape;
       FLast: TRiderBodyParameters;
-      FApplied: Boolean;
+      FApplied, FShinFit: Boolean;
       FRevision: Cardinal;
       FBodyVertexCount: Integer;
       FTargetCount:Integer;
@@ -57,6 +57,7 @@ type
     destructor Destroy; override;
     function Load(const Path: string; Skin: TSkinNode; Rig: TTripoRig): Boolean;
     function Apply(const Value: TRiderBodyParameters; Rig: TTripoRig): Boolean;
+    procedure FitShins(Rig:TTripoRig);
     procedure BindGarment(Source,Garment:TAbstractComposedGeometryNode;
       RigFirst:Integer;Rig:TTripoRig;const SourceMap:TRiderMorphVectors=nil);
     procedure BindGarmentSurface(Garment:TAbstractComposedGeometryNode;
@@ -72,7 +73,7 @@ var MeshFitCount,MeshFitApplyMs:QWord;
 
 implementation
 
-uses GltfCore, RiderCorrectiveData, CharacterResourceIdentity, CharacterGarmentFit, MD5;
+uses GltfCore, RiderCorrectiveData, CharacterResourceIdentity, CharacterGarmentFit, RiderKneeFit, MD5;
 
 type
   TGarmentBinding = record
@@ -147,6 +148,7 @@ begin
   FResourceKey := CharacterResourceStamp(Path);
   if Source.VertexCount>Rig.VertexCount then
     raise EReadError.Create('Invalid rider body shape header');
+  FShinFit:=Source.ShinFit;
   FBodyVertexCount := Source.VertexCount; FTargetCount := Source.TargetCount;
   FInseamVertex := Source.InseamVertex; FHasInseamPoint := Source.HasInseamPoint;
   FInseamPoint := Source.InseamPoint; FInseamFitted := FInseamPoint;
@@ -341,6 +343,49 @@ begin
   end;
 end;
 
+procedure TRiderBodyMorph.FitShins(Rig:TTripoRig);
+const Prefix:array[0..1]of string=('L_','R_');
+var Fits:array[0..1]of TShinFit;I,V,J,A,B:Integer;
+    S:^TShape;P,N:TTripoVec3;Changed:Boolean;Pos,Normal:TVector3;KneeY:Single;
+
+  function NativePivot(Index:Integer):TTripoVec3;
+  var M:TTripoMat4;
+  begin
+    M:=Mat4Inverse(Rig.NativeInvBind[Index]);
+    Result:=V3(M[12],M[13],M[14]);
+  end;
+
+begin
+  if not FShinFit then Exit;
+  for I:=0 to 1 do begin
+    A:=Rig.JointIndexByName(Prefix[I]+'Calf');B:=Rig.JointIndexByName(Prefix[I]+'Foot');
+    if (A<0)or(B<0)then Exit;
+    Fits[I]:=ShinFit(NativePivot(A),NativePivot(B),
+      V3Len(V3Sub(Rig.JointBindPos(B),Rig.JointBindPos(A))),A,B);
+  end;
+  if (Abs(Fits[0].Change)<1e-6) and (Abs(Fits[1].Change)<1e-6) then Exit;
+  KneeY:=Max(Fits[0].Knee.Y,Fits[1].Knee.Y);
+  { Apply has just restored these coordinates from immutable shape fields.
+    Include bound garments and synchronize the CPU and render rest copies.
+    A rigid shoe has no calf weight and keeps its pedal contact unchanged. }
+  for I:=0 to High(FShapes)do begin
+    S:=@FShapes[I];Changed:=False;
+    for V:=0 to High(S^.Position)do begin
+      J:=S^.First+V;P:=Rig.Positions[J];
+      if P.Y>KneeY then Continue;
+      N:=Rig.Normals[J];
+      if not FitShinPoint(Fits[Ord(P.X<0)],Rig.Joints[J],Rig.Weights[J],P,N) then Continue;
+      Pos:=Vector3(P.X,P.Y,P.Z);Normal:=Vector3(N.X,N.Y,N.Z);
+      Rig.Positions[J]:=P;Rig.Normals[J]:=N;
+      S^.Coord.FdPoint.Items[V]:=Pos;S^.Normal.FdVector.Items[V]:=Normal;
+      if S^.Geometry.InternalOriginalCoords<>nil then S^.Geometry.InternalOriginalCoords[V]:=Pos;
+      if S^.Geometry.InternalOriginalNormals<>nil then S^.Geometry.InternalOriginalNormals[V]:=Normal;
+      Changed:=True;
+    end;
+    if Changed then begin S^.Coord.FdPoint.Changed;S^.Normal.FdVector.Changed end;
+  end;
+end;
+
 procedure TRiderBodyMorph.Measure(Rig:TTripoRig;out Height,Inseam:Single);
 var M:array of TTripoMat4;
   V,J:Integer; Bottom,Top,Crotch,Y:Single;
@@ -369,6 +414,46 @@ begin
   if FHasInseamPoint and (FInseamVertex>=0) and (FInseamVertex<FBodyVertexCount) then
     Crotch:=FittedHeight(FInseamVertex,V3(FInseamFitted.X,FInseamFitted.Y,FInseamFitted.Z));
   Height:=Top-Bottom;Inseam:=Crotch-Bottom;
+end;
+
+{ The neutral RIDER mesh already has a pronounced ridge across the
+  shoulder blades. Correct it once in the fitted rest mesh, before pose
+  skinning. The jersey, print and any other layers use the same field.
+  Coordinates are metres on the 1.70 m template, before bone scaling. }
+procedure FitUpperBack(var Pos,N:TVector3);
+const
+  CenterY = 1.279;
+  RadiusY = 0.195;
+  Depth = 0.026;
+  InnerX = 0.108;
+  OuterX = 0.225;
+  BackZ = -0.126;
+  FrontZ = -0.065;
+var
+  T,Band,Side,Rear,DX,DY,DZ,ScaleZ:Single;
+begin
+  if (Pos.Y<=CenterY-RadiusY) or (Pos.Y>=CenterY+RadiusY) or
+     (Pos.Z>=FrontZ) or (Abs(Pos.X)>=OuterX) then Exit;
+
+  T:=(Pos.Y-CenterY)/RadiusY;
+  Band:=1-T*T;
+  DY:=(-4*Depth/RadiusY)*T*Band;
+  Band:=Depth*Band*Band;
+  { Cubic falloffs to the front of the torso and outer shoulders. }
+  T:=Max(0.0,(Abs(Pos.X)-InnerX)/(OuterX-InnerX));
+  Side:=1-T*T*(3-2*T);
+  DX:=-6*T*(1-T)/(OuterX-InnerX);
+  if Pos.X<0 then DX:=-DX;
+  T:=Max(0.0,(Pos.Z-BackZ)/(FrontZ-BackZ));
+  Rear:=1-T*T*(3-2*T);
+  DZ:=-6*T*(1-T)/(FrontZ-BackZ);
+
+  { Inverse transpose for Z' = Z + displacement, up to a common
+    factor. Apply normalizes the result together with the other morphs. }
+  ScaleZ:=1+Band*Side*DZ;
+  N.X:=ScaleZ*N.X-Band*DX*Rear*N.Z;
+  N.Y:=ScaleZ*N.Y-DY*Side*Rear*N.Z;
+  Pos.Z:=Pos.Z+Band*Side*Rear;
 end;
 
 function TRiderBodyMorph.Apply(const Value: TRiderBodyParameters; Rig:TTripoRig):Boolean;
@@ -465,6 +550,7 @@ begin
         if Length(S^.DeltaN[K])<>0 then Normal:=Normal+S^.DeltaN[K][V]*C[K];
       end;
       if Identity and S^.FaceRegion then FitFace(S^.Position[V],Position,Normal);
+      FitUpperBack(Position,Normal);
       Normal:=Normal.Normalize;
       S^.Coord.FdPoint.Items[V]:=Position;
       S^.Normal.FdVector.Items[V]:=Normal;

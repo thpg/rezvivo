@@ -1,7 +1,8 @@
 unit GameVehicleVisual;
 {$mode objfpc}{$H+}
 interface
-uses CastleVectors,X3DNodes,GamePhysicsCommon,Osm3dVehicleRig,fpjson;
+uses CastleVectors,X3DNodes,GamePhysicsCommon,Osm3dVehicleRig,fpjson,
+  Osm3dWheelProfile,GameVehicleWheelContacts,GameVehicleShadows;
 type
   { Every prepared model has a private, small rigid pose BELOW its choice.
     Moving a car therefore never updates the other nineteen model variants.
@@ -32,6 +33,9 @@ type
     FPendingDt,FAcceleration,FYawRate:Single;
     FReady,FSpinActive,FContactsActive,FSuspended:Boolean;
     FQueries:Integer;
+    FSurface:TWheelSurface;
+    FTyres:TVehicleWheelContacts;
+    FUseProfile:Boolean;
     function ModelIndex(Source:TGroupNode;const Definition:TVehicleRigDefinition;
       const Dimensions:TVector3):Integer;
     procedure SampleGround(const Position,Direction:TVector3;Query:TGroundQueryFunc);
@@ -62,7 +66,9 @@ type
       WheelPixels:Single;Visible:Boolean);
     procedure Update(Dt,Travel,YawTravel,Speed,PlannedCurvature:Single;const Position,Direction:TVector3;
       Query:TGroundQueryFunc;WheelPixels:Single;Visible:Boolean);
+    procedure AppendShadow(var Dest:TVehicleShadows;const Camera,Position,Direction,Size:TVector3);
     function Diagnostics:TJSONObject;
+    property WheelSurface:TWheelSurface read FSurface write FSurface;
     property Pitch:Single read FPitch;
     property Roll:Single read FRoll;
     property MaxRadius:Single read FDefinition.MaxRadius;
@@ -87,14 +93,6 @@ procedure Translate(Node:TTransformNode;const Value:TVector3);inline;
 begin if(Node.Translation-Value).LengthSqr>1e-12 then Node.Translation:=Value end;
 procedure Rotate(Node:TTransformNode;const Value:TVector4);inline;
 begin if(Node.Rotation-Value).LengthSqr>1e-12 then Node.Rotation:=Value end;
-
-function RoadPoint(const P:TVector3;SinPitch,CosPitch,SinRoll,CosRoll:Single):TVector3;
-var Q:TVector3;
-begin
-  { Same Euler order as VehicleRotation, yaw is supplied by the parent. }
-  Q:=Vector3(CosRoll*P.X-SinRoll*P.Y,SinRoll*P.X+CosRoll*P.Y,P.Z);
-  Result:=Vector3(Q.X,CosPitch*Q.Y-SinPitch*Q.Z,SinPitch*Q.Y+CosPitch*Q.Z);
-end;
 
 constructor TVehicleVisual.Create(Parent:TTransformNode;Source:TGroupNode;
   const Definition:TVehicleRigDefinition;const Dimensions:TVector3);
@@ -228,6 +226,7 @@ begin
     if FSteer[I]<>nil then FPublishedSteerRotation[I]:=FSteer[I].Rotation;
     if FSpin[I]<>nil then FPublishedSpinRotation[I]:=FSpin[I].Rotation;
   end;
+  FTyres.Clear;FUseProfile:=False;
   FDefinition:=FModels[Index].Definition;
   FPlacement:=FModels[Index].Placement;FGroundPose:=FModels[Index].GroundPose;FBody:=FModels[Index].Body;
   FAnchor:=FModels[Index].Anchor;FSteer:=FModels[Index].Steer;FSpin:=FModels[Index].Spin;
@@ -257,6 +256,7 @@ end;
 procedure TVehicleVisual.Reset(Speed:Single);
 var I:Integer;
 begin
+  FTyres.Clear;FUseProfile:=False;
   FillChar(FPhase,SizeOf(FPhase),0);FillChar(FSteerAngle,SizeOf(FSteerAngle),0);
   FillChar(FGroundResidual,SizeOf(FGroundResidual),0);FillChar(FTravel,SizeOf(FTravel),0);
   FillChar(FSampleValid,SizeOf(FSampleValid),0);
@@ -282,7 +282,7 @@ procedure TVehicleVisual.SampleGround(const Position,Direction:TVector3;Query:TG
 var I,N:Integer;Right,P,Local:TVector3;Y,MeanX,MeanZ,MeanH,XX,ZZ,XZ,XH,ZH,
   X,Z,H,Det,SlopeX,SlopeZ,FrontH,RearH,Intercept:Single;
   Probe:array[0..MaxVehicleWheels-1]of TVector3;
-  SinPitch,CosPitch,SinRoll,CosRoll:Single;
+  Frame:TVehicleRoadFrame;Straight:Boolean;
 begin
   if not Assigned(Query)then Exit;
   { Local +X of the GLB, not TrafficRight (OSM's handed lane convention). }
@@ -299,14 +299,19 @@ begin
       (FrontH-RearH)*(-FDefinition.RearZ/FDefinition.Wheelbase),-0.25,0.25);
     Exit;
   end;
-  SinCos(FPitch,SinPitch,CosPitch);
-  SinCos(FRoll,SinRoll,CosRoll);
+  Frame.SetAngles(FPitch,FRoll);
+  Straight:=(Abs(FCurvature)<0.016)and(Abs(FYawRate)<0.075);
+  if FUseProfile then FTyres.Prepare(FDefinition);
   MeanX:=0;MeanZ:=0;MeanH:=0;N:=0;
   for I:=0 to FDefinition.Count-1 do begin
     Local:=FDefinition.Wheels[I].Pivot;Local.Y:=0;
-    Local:=RoadPoint(Local,SinPitch,CosPitch,SinRoll,CosRoll);
-    P:=Position+Right*Local.X+Direction*Local.Z;Inc(FQueries);
-    FSampleValid[I]:=Query(P.X,P.Z,Position.Y,Y)and(Abs(Y-Position.Y)<3);
+    Local:=Frame.Rotate(Local);
+    FSampleValid[I]:=FUseProfile and FTyres.Sample(I,FSurface,FDefinition,
+      Frame,Position,Direction,Right,Local,FSteerAngle[I],Straight,Y,FQueries);
+    if not FSampleValid[I]then begin
+      P:=Position+Right*Local.X+Direction*Local.Z;Inc(FQueries);
+      FSampleValid[I]:=Query(P.X,P.Z,Position.Y,Y)and(Abs(Y-Position.Y)<3);
+    end;
     if not FSampleValid[I]then Continue;
     Probe[I]:=Vector3(Local.X,Y-Position.Y,Local.Z);
     MeanX:=MeanX+Local.X;MeanZ:=MeanZ+Local.Z;MeanH:=MeanH+Probe[I].Y;Inc(N);
@@ -362,12 +367,14 @@ end;
 procedure TVehicleVisual.UpdatePose(const Position,Direction:TVector3;
   Query:TGroundQueryFunc;WheelPixels:Single;Visible:Boolean);
 var I:Integer;Dt,TargetDetail,Alpha,Offset,UpY,QueryInterval,TravelAlpha:Single;
-  P:TVector3;Pose:TTileVehicle;WasContacts,WasSpin,Waking:Boolean;
+  P:TVector3;Pose:TTileVehicle;WasContacts,WasSpin,Waking,WasProfile,Fitted:Boolean;
+  Frame:TVehicleRoadFrame;Right:TVector3;
 begin
   FQueries:=0;FPixels:=WheelPixels;Dt:=FPendingDt;FPendingDt:=0;
   if not Visible then begin
     { No stale road plane or spring history may leak into a different road
       when the camera returns. Numeric wheel phases/steering are untouched. }
+    if FUseProfile then begin FTyres.Clear;FUseProfile:=False end;
     FSuspended:=True;FReady:=False;FQueryTime:=0;
     FSpinActive:=False;FContactsActive:=False;
     Exit;
@@ -377,6 +384,9 @@ begin
   FSpinActive:=(WheelPixels>=5)or(FSpinActive and(WheelPixels>=3));
   FContactsActive:=(FDefinition.Count>0)and
     ((WheelPixels>=12)or(FContactsActive and(WheelPixels>=8)));
+  WasProfile:=FUseProfile;
+  FUseProfile:=FContactsActive and Assigned(Query)and FSurface.Active;
+  if WasProfile and not FUseProfile then FTyres.Clear;
   if Waking then begin
     FHeightVelocity:=0;FPitchVelocity:=0;FRollVelocity:=0;
     FBodyPitchVelocity:=0;FBodyRollVelocity:=0;
@@ -385,10 +395,15 @@ begin
     FillChar(FGroundResidual,SizeOf(FGroundResidual),0);
     FillChar(FTravel,SizeOf(FTravel),0);
   end;
-  if(FContactsActive<>WasContacts)or not FReady then FQueryTime:=0;
-  if(Dt<=0)and FReady and(FContactsActive=WasContacts)and(FSpinActive=WasSpin)then Exit;
+  if(FContactsActive<>WasContacts)or(WasProfile<>FUseProfile)or not FReady then FQueryTime:=0;
+  if(Dt<=0)and FReady and(FContactsActive=WasContacts)and(FSpinActive=WasSpin)
+    and(FUseProfile=WasProfile)then Exit;
   FQueryTime:=FQueryTime-Dt;
-  if FQueryTime<=0 then begin
+  if FUseProfile then begin
+    { Resolve each displayed position. A timed height sample can hold a
+      wheel behind the kerb by half a metre at normal driving speed. }
+    SampleGround(Position,Direction,Query);
+  end else if FQueryTime<=0 then begin
     SampleGround(Position,Direction,Query);
     if FContactsActive then QueryInterval:=0.05 else QueryInterval:=0.2;
     { Preserve the fractional remainder at any frame rate. A long pause does
@@ -419,14 +434,20 @@ begin
   Rotate(FBody,VehicleRotation(Pose));
   UpY:=Max(0.7,Cos(FPitch)*Cos(FRoll));
   TravelAlpha:=1-Exp(-35*Dt);
+  if FUseProfile then begin
+    Frame.SetAngles(FPitch,FRoll);
+    Right:=Vector3(Direction.Z,0,-Direction.X);
+  end;
   for I:=0 to FDefinition.Count-1 do begin
     P:=FDefinition.Wheels[I].Pivot;Offset:=0;
-    if FSampleValid[I]then begin
+    Fitted:=FUseProfile and FSampleValid[I] and FTyres.Wheels[I].Fit(
+      FDefinition.Wheels[I],Frame,Position,Direction,Right,FHeight,Offset);
+    if not Fitted and FSampleValid[I]then begin
       { Vertical residual projected onto the road normal. Local suspension
         moves along that normal, including its horizontal component. }
       Offset:=EnsureRange(FGroundResidual[I]*UpY,-0.16,0.16)*FDetail;
     end;
-    if Waking then FTravel[I]:=Offset
+    if Waking or Fitted then FTravel[I]:=Offset
     else FTravel[I]:=FTravel[I]+(Offset-FTravel[I])*TravelAlpha;
     Translate(FAnchor[I],P+Vector3(0,FTravel[I],0));
     { Steering can change while waiting; it does not share the spin LOD switch. }
@@ -442,13 +463,21 @@ begin
   UpdatePose(Position,Direction,Query,WheelPixels,Visible);
 end;
 
+procedure TVehicleVisual.AppendShadow(var Dest:TVehicleShadows;
+  const Camera,Position,Direction,Size:TVector3);
+begin
+  if FReady and not FSuspended then
+    Dest.Add(Camera,Position,Direction,Size,FHeight,FPitch,FRoll,FDefinition);
+end;
+
 function TVehicleVisual.Diagnostics:TJSONObject;
-var I:Integer;Rows:TJSONArray;W:TJSONObject;
+var I:Integer;Rows:TJSONArray;W:TJSONObject;Hub:TVector3;
 begin
   Result:=TJSONObject.Create;Result.Add('wheel_count',FDefinition.Count);
   Result.Add('wheel_pixels',FPixels);Result.Add('wheel_animation',FSpinActive);
   Result.Add('suspension_contacts',FContactsActive);Result.Add('suspension_weight',FDetail);
   Result.Add('visual_suspended',FSuspended);
+  Result.Add('wheel_profile',FUseProfile);
   Result.Add('ground_queries',FQueries);Result.Add('curvature',FCurvature);
   Result.Add('road_pitch',FPitch);Result.Add('road_roll',FRoll);
   Result.Add('body_pitch',FBodyPitch*FDetail);Result.Add('body_roll',FBodyRoll*FDetail);
@@ -456,6 +485,19 @@ begin
   for I:=0 to FDefinition.Count-1 do begin
     W:=TJSONObject.Create;W.Add('radius',FDefinition.Wheels[I].Radius);
     W.Add('phase',FPhase[I]);W.Add('steer',FSteerAngle[I]);W.Add('travel',FTravel[I]);
+    if FUseProfile and(I<Length(FTyres.Wheels))then with FTyres.Wheels[I]do begin
+      W.Add('profile',Run.Profile<>nil);
+      W.Add('sweeps',Int64(Track.Stats.Sweeps));
+      W.Add('from_front',Int64(Track.Stats.FrontHits));
+      W.Add('own_hits',Int64(Track.Stats.OwnHits));
+    end;
+    { Report the centre from the actual published transforms only when
+      diagnostics are requested. No terrain sampling or per-frame tracking. }
+    if FContactsActive and (FPlacement<>nil) and (FGroundPose<>nil) and (FAnchor[I]<>nil) then begin
+      Hub:=FPlacement.Translation+RotatePointAroundAxis(FPlacement.Rotation,
+        FGroundPose.Translation+RotatePointAroundAxis(FGroundPose.Rotation,FAnchor[I].Translation));
+      W.Add('hub',TJSONArray.Create([Hub.X,Hub.Y,Hub.Z]));
+    end;
     W.Add('ground_valid',FSampleValid[I]);Rows.Add(W);
   end;
   Result.Add('wheels',Rows);

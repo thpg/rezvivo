@@ -185,6 +185,7 @@ type
     Origin:  TLatLon;       { local-projection origin for the mesh coords }
     Box:     TLatLonBox;    { geographic bounds of the tile }
     GenHash: string;        { generator / source-data hash }
+    BridgeSurfacesBaked: Boolean; { deck footprints resolved in the unsplit composite }
     ModelInstances: TTileModelInstanceArray;
     Manholes: TManholeArray;
     Vehicles: TTileVehicles;
@@ -1156,6 +1157,7 @@ begin
       NumTok(Model.Box.MaxLat, DEC_LL) + ' ' +
       NumTok(Model.Box.MaxLon, DEC_LL));
     WriteMeta('o3d:gen', Model.GenHash);
+    if Model.BridgeSurfacesBaked then WriteMeta('o3d:bridge_surfaces', '1');
     SB.Append('</head>'); SB.Append(LineEnding);
 
     SB.Append('<Scene>'); SB.Append(LineEnding);
@@ -1624,6 +1626,8 @@ var
       Model.GenHash := Content;
       SeenGen := True;
     end
+    else if Name = 'o3d:bridge_surfaces' then
+      Model.BridgeSurfacesBaked := Content = '1'
     else if Name = 'o3d:tile' then
     begin
       Require(not SeenTile, 'duplicate tile identity');

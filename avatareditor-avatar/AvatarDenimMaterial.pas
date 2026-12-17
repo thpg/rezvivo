@@ -31,16 +31,16 @@ const
     ' float front=smoothstep(-.02,.045,r.z),back=1.0-smoothstep(-.085,-.025,r.z);'+#10+
     ' float waist=adLine(y-.967,.0015);'+#10+
     ' float fly=min(adSegment(vec2(r.x,y),vec2(.020,.984),vec2(.020,.904)),adSegment(vec2(r.x,y),vec2(.020,.904),vec2(.006,.880)));'+#10+
-    ' float pocket=adSegment(q,vec2(.073,.984),vec2(.171,.925));'+#10+
-    ' float coin=min(adSegment(q,vec2(.097,.966),vec2(.132,.945)),adSegment(q,vec2(.097,.966),vec2(.097,.941)));'+#10+
+    ' float pocket=adSegment(q,vec2(.073,.984),vec2(.146,.925));'+#10+
+    ' float coin=min(adSegment(q,vec2(.097,.966),vec2(.118,.947)),adSegment(q,vec2(.097,.966),vec2(.097,.941)));'+#10+
     ' coin=mix(1.0,coin,step(0.0,r.x)*adDenim);'+#10+
-    ' float bd=min(adSegment(q,vec2(.049,.956),vec2(.156,.946)),adSegment(q,vec2(.049,.956),vec2(.049,.847)));'+#10+
-    ' bd=min(bd,adSegment(q,vec2(.156,.946),vec2(.156,.837)));'+#10+
-    ' bd=min(bd,adSegment(q,vec2(.049,.847),vec2(.1025,.819)));'+#10+
-    ' bd=min(bd,adSegment(q,vec2(.1025,.819),vec2(.156,.837)));'+#10+
-    ' bd=mix(adSegment(q,vec2(.049,.933),vec2(.156,.925)),bd,adDenim);'+#10+
+    ' float bd=min(adSegment(q,vec2(.041,.956),vec2(.143,.946)),adSegment(q,vec2(.041,.956),vec2(.041,.847)));'+#10+
+    ' bd=min(bd,adSegment(q,vec2(.143,.946),vec2(.143,.837)));'+#10+
+    ' bd=min(bd,adSegment(q,vec2(.041,.847),vec2(.092,.824)));'+#10+
+    ' bd=min(bd,adSegment(q,vec2(.092,.824),vec2(.143,.837)));'+#10+
+    ' bd=mix(adSegment(q,vec2(.041,.933),vec2(.143,.925)),bd,adDenim);'+#10+
     ' float yoke=adSegment(q,vec2(0,.961),vec2(.187,.992));'+#10+
-    ' float side=abs(r.z+.036);float sideMask=smoothstep(.160,.183,x)*(1.0-smoothstep(.94,1.01,y));'+#10+
+    ' float side=abs(r.z+.032-.013*smoothstep(.828,.999,y));float sideMask=smoothstep(.131,.156,x)*(1.0-smoothstep(.965,1.005,y));'+#10+
     ' float seams=max(waist,max(front*adLine(min(fly,min(pocket,coin)),.0018),back*adLine(min(bd,yoke),.0018)));'+#10+
     ' seams=max(seams,adLine(side,.0018)*sideMask);'+#10+
     ' seams=max(seams,adLine(y-.079,.0015));adSeam=seams;'+#10+

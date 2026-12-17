@@ -534,6 +534,10 @@ var Lat,Fwd,Up,Center,A,B,V,Target,Pole: TTripoVec3;
       end;
       AtPhase:=Frac(Duty+Knots[N]*(1-Duty)-Index*0.5+1);
       Hip:=HipAtPhase(Index,AtPhase);
+      { The ankle line at rest can be several centimetres ahead of the
+        hip. Fade that difference with the knee excursion at walking
+        onset. Leave the support path and the stride speed untouched. }
+      if Move<1 then Hip:=V3Add(Hip,V3Scale(Fwd,(1-Move)*V3Dot(V3Sub(Center,Hip),Fwd)));
       { Knee recovery and thigh swing set the ankle path. A free leg cannot
         push the pelvis down to satisfy an arbitrary low foot trajectory. }
       Rel:=V3Scale(Fwd,UpperLen*Sin(DegToRad(Theta))+LowerLen*Sin(DegToRad(Theta-Knee)));

@@ -1,0 +1,299 @@
+unit GameRidePreparation;
+
+{$I castleconf.inc}
+{$modeswitch advancedrecords}
+
+interface
+
+uses CastleTimeUtils, fpjson, BikeParametric, GameRideRenderer, GameRiderShaderWarmup,
+  GameWorldShaderCatalog, GameCharacterShaderCatalog, GameLocalRiderRuntime,
+  GamePhysicalAgent, Osm3dRiderShadow;
+
+type
+  TRidePreparationStage=(rpPlayerModel,rpPlayerWarm,rpBots,rpBotsWarm,
+    rpWalkers,rpSpectators,rpPeopleWarm,rpVehicles,rpWorldPrograms,rpWorldCatalog);
+  TCanPrepareRide=function:Boolean of object;
+
+  { Owned by one ride. Work is stepped with the GL context current, after
+    the child viewport. Never keep scene pointers across route changes. }
+  TRidePreparation=record
+  private
+    FLocalResourceWarmup:TRiderShaderWarmup;
+    FLocalWarmIndex:Integer;
+    FShaderCatalog:TWorldShaderCatalog;
+    FCharacterShaderCatalog:TCharacterShaderCatalog;
+    FReady,FWorldPrepared,FSharedPrepared:Boolean;
+    FEpoch:QWord;
+    FPreparationMs:array[TRidePreparationStage] of Double;
+    procedure ResetLocal;
+    procedure PrepareWorld(const Scene:TRideSceneSources;Atlas:TRiderShadowAtlas);
+    procedure PrepareLocal(const Scene:TRideSceneSources;Agent:TPhysicalAgent;
+      const Locals:array of TLocalRiderRuntime);
+    function PrepareActors(const Scene:TRideSceneSources;WithBots:Boolean):Boolean;
+  public
+    procedure Start;
+    procedure AttachLocal;
+    procedure StartLocalCompute(Bike:TBikeInstance);
+    procedure Stop;
+    procedure DetachLocal;
+    procedure WorldReleased;
+    procedure ContextClosed;
+    procedure Pause;
+    procedure Resume;
+    procedure Invalidate(const Reason:string);
+    procedure InvalidateLocal(const Reason:string);
+    procedure RecordTime(Stage:TRidePreparationStage;const Started:TTimerResult);
+    function LocalReady(Count:Integer):Boolean;
+    function CanPrepareOtherActors:Boolean;
+    procedure Step(const Scene:TRideSceneSources;Agent:TPhysicalAgent;
+      const Locals:array of TLocalRiderRuntime; Atlas:TRiderShadowAtlas;
+      const CacheRoot:string;WithBots:Boolean;CanPrepare:TCanPrepareRide);
+    function Diagnostics:TJSONObject;
+    property Ready:Boolean read FReady;
+    property SharedShadowsPrepared:Boolean read FSharedPrepared;
+  end;
+
+implementation
+
+uses SysUtils, Math, CastleInternalRenderer, CastleShaderPreparation, CastleGLUtils, CastleRenderPrimitives,
+  CharacterModelLibrary, GameVectorMap, Osm3dStudioSettings, FreezeDiagLog, DebugLog;
+
+procedure TRidePreparation.Start;
+begin
+  FillChar(FPreparationMs,SizeOf(FPreparationMs),0);
+  BeginShaderPreparation('load ride');
+  ContextClosed;
+  {$ifdef MSWINDOWS}BeginCharacterImageCache;{$endif}
+  FEpoch:=0;
+end;
+
+procedure TRidePreparation.StartLocalCompute(Bike:TBikeInstance);
+var Started:TTimerResult;
+begin
+  if (FLocalResourceWarmup=nil) or (Bike=nil) or (FLocalWarmIndex<>0) then Exit;
+  Started:=Timer;
+  FLocalResourceWarmup.StartCompute(Bike.ReadRider);
+  RecordTime(rpPlayerWarm,Started);
+end;
+
+procedure TRidePreparation.AttachLocal;
+begin
+  FLocalResourceWarmup:=TRiderShaderWarmup.Create;
+  FLocalWarmIndex:=0;
+end;
+
+procedure TRidePreparation.Stop;
+begin
+  BeginShaderPreparation('leave ride');
+  {$ifdef MSWINDOWS}EndCharacterImageCache;{$endif}
+  FReady:=False;
+  FreeAndNil(FShaderCatalog);
+  FreeAndNil(FCharacterShaderCatalog);
+end;
+
+procedure TRidePreparation.DetachLocal;
+begin
+  FreeAndNil(FLocalResourceWarmup);
+end;
+
+procedure TRidePreparation.WorldReleased;
+begin
+  FSharedPrepared:=False;
+end;
+
+procedure TRidePreparation.ContextClosed;
+begin
+  { Catalogs and warmup own their GL context callbacks. }
+  FWorldPrepared:=False;
+  FReady:=False;
+  FSharedPrepared:=False;
+  FLocalWarmIndex:=0;
+end;
+
+procedure TRidePreparation.ResetLocal;
+begin
+  FLocalWarmIndex:=0;
+  if FLocalResourceWarmup<>nil then FLocalResourceWarmup.Finish;
+end;
+
+procedure TRidePreparation.InvalidateLocal(const Reason:string);
+begin
+  { The live skinning switch changes the character and the wheel spin
+    effects together. The world and the other actors keep their programs. }
+  BeginShaderPreparation(Reason);
+  FReady:=False;
+  if FCharacterShaderCatalog<>nil then FCharacterShaderCatalog.ResetLocalObservation;
+  ResetLocal;
+end;
+
+procedure TRidePreparation.Invalidate(const Reason:string);
+begin
+  BeginShaderPreparation(Reason);
+  FReady:=False;
+  FWorldPrepared:=False;
+  FSharedPrepared:=False;
+  FreeAndNil(FShaderCatalog);
+  if FCharacterShaderCatalog<>nil then FCharacterShaderCatalog.Invalidate;
+  ResetLocal;
+  { Revisit actor bindings once, when PrepareWorld has the real lights and
+    shadow inputs. Resetting every actor here as well repeats the work. }
+end;
+
+procedure TRidePreparation.Pause;
+begin
+  BeginShaderPreparation('menu');
+  FReady:=False;
+end;
+
+procedure TRidePreparation.Resume;
+begin
+  if ShaderPreparationStatistics.Epoch=FEpoch then Exit;
+  FReady:=False;
+  FWorldPrepared:=False;
+  ResetLocal;
+end;
+
+procedure TRidePreparation.RecordTime(Stage:TRidePreparationStage;const Started:TTimerResult);
+begin
+  FPreparationMs[Stage]:=FPreparationMs[Stage]+TimerSeconds(Timer,Started)*1000;
+end;
+
+function TRidePreparation.CanPrepareOtherActors:Boolean;
+begin
+  { Only during initial character preparation. The viewport and shadow
+    inputs must already be set up. A nested GL traversal is never allowed. }
+  Result:=FWorldPrepared and (FLocalResourceWarmup<>nil) and FLocalResourceWarmup.DriverBusy;
+end;
+
+function TRidePreparation.LocalReady(Count:Integer):Boolean;
+begin
+  Result:=(FLocalResourceWarmup=nil) or (FLocalWarmIndex>=Max(1,Count));
+end;
+
+procedure TRidePreparation.PrepareLocal(const Scene:TRideSceneSources;Agent:TPhysicalAgent;
+  const Locals:array of TLocalRiderRuntime);
+var Bike:TBikeInstance;
+begin
+  if LocalReady(Length(Locals)) then Exit;
+  if FLocalWarmIndex=0 then Bike:=Scene.Bike
+  else begin
+    Bike:=Locals[FLocalWarmIndex].Bike;
+    Agent:=Locals[FLocalWarmIndex].Agent;
+  end;
+  if (Bike<>nil) and (Agent<>nil) and (Agent.Actor<>nil) then begin
+    if not FLocalResourceWarmup.PrepareCompute(Bike.ReadRider) then Exit;
+    if FWorldPrepared and (FLocalWarmIndex=0) and (FCharacterShaderCatalog<>nil) then begin
+      if not FCharacterShaderCatalog.WarmLocal(FLocalResourceWarmup,Scene.View,
+        Agent.Actor.Transform,Bike) then Exit;
+    end else if not FLocalResourceWarmup.Step(Scene.View,Agent.Actor.Transform,
+      Bike.Group,Bike.RiderScene) then Exit;
+  end;
+  Inc(FLocalWarmIndex);
+  if LocalReady(Length(Locals)) then FLocalResourceWarmup.Finish;
+end;
+
+procedure TRidePreparation.PrepareWorld(const Scene:TRideSceneSources;Atlas:TRiderShadowAtlas);
+begin
+  PreparePrimitive2D;
+  TCastleRenderUnlitMesh.PreparePrograms;
+  PrepareVectorMapPrograms;
+  Scene.View.ScreenSpaceAmbientOcclusionAvailable;
+  if Atlas<>nil then Atlas.PreparePrograms;
+  Scene.View.PreparePrograms;
+  if Scene.Map<>nil then Scene.Map.PrepareGpuPrograms;
+  if Scene.Dream<>nil then Scene.Dream.InvalidatePrograms;
+  ResetLocal;
+  if Scene.LocalBots<>nil then Scene.LocalBots.InvalidateResources;
+  if Scene.People<>nil then Scene.People.InvalidateResources;
+  if Scene.Traffic<>nil then Scene.Traffic.InvalidateResources;
+  if FCharacterShaderCatalog=nil then
+    FCharacterShaderCatalog:=TCharacterShaderCatalog.Create(DefaultCacheRoot);
+  FCharacterShaderCatalog.BeginLocalObservation;
+  FWorldPrepared:=True;
+end;
+
+function TRidePreparation.PrepareActors(const Scene:TRideSceneSources;WithBots:Boolean):Boolean;
+var Started:TTimerResult;
+begin
+  Result:=False;
+  if WithBots and (Scene.LocalBots<>nil) then begin
+    FreezeDiagSetLocation('Ride preparation: bot resources');
+    Started:=Timer;
+    try
+      if not Scene.LocalBots.WarmResources then Exit;
+    finally RecordTime(rpBotsWarm,Started) end;
+  end;
+  if Scene.People<>nil then begin
+    FreezeDiagSetLocation('Ride preparation: pedestrian resources');
+    Started:=Timer;
+    try
+      if not Scene.People.WarmResources then Exit;
+    finally RecordTime(rpPeopleWarm,Started) end;
+  end;
+  if (Scene.Traffic<>nil) and not Scene.Traffic.ResourcesReady then begin
+    FreezeDiagSetLocation('Ride preparation: vehicle resources');
+    Started:=Timer;
+    Scene.Traffic.PrepareNext;
+    RecordTime(rpVehicles,Started);
+    Exit;
+  end;
+  if (Scene.Dream<>nil) and not Scene.Dream.WarmPrograms(Scene.View) then Exit;
+  if Scene.SharedShadows then Result:=FCharacterShaderCatalog.Step(Scene.View,bsmNone)
+  else Result:=FCharacterShaderCatalog.Step(Scene.View,bsmCGE);
+end;
+
+procedure TRidePreparation.Step(const Scene:TRideSceneSources;Agent:TPhysicalAgent;
+  const Locals:array of TLocalRiderRuntime; Atlas:TRiderShadowAtlas;
+  const CacheRoot:string;WithBots:Boolean;CanPrepare:TCanPrepareRide);
+var Started:TTimerResult;
+begin
+  if not LocalReady(Length(Locals)) then begin
+    FreezeDiagSetLocation('Ride preparation: local rider resources');
+    Started:=Timer;
+    PrepareLocal(Scene,Agent,Locals);
+    RecordTime(rpPlayerWarm,Started);
+  end;
+  if FReady or not CanPrepare() then Exit;
+  if not FWorldPrepared then begin
+    Started:=Timer;
+    PrepareWorld(Scene,Atlas);
+    RecordTime(rpWorldPrograms,Started);
+  end;
+  if not LocalReady(Length(Locals)) then Exit;
+  if not PrepareActors(Scene,WithBots) then Exit;
+  Started:=Timer;
+  if FShaderCatalog=nil then
+    FShaderCatalog:=TWorldShaderCatalog.Create(IncludeTrailingPathDelimiter(CacheRoot)+'atlas');
+  if FShaderCatalog.Step(Scene.View) and CanPrepare() then begin
+    {$if defined(MSWINDOWS) and not defined(OpenGLES)}
+    if (RendererCache<>nil) and not RendererCache.FinishWarmupLinks then Exit;
+    {$endif}
+    {$ifdef MSWINDOWS}EndCharacterImageCache;{$endif}
+    SealShaderPreparation;
+    FEpoch:=ShaderPreparationStatistics.Epoch;
+    FSharedPrepared:=Scene.SharedShadows and Scene.Shadows and (Atlas<>nil) and Atlas.WorldShadows;
+    FReady:=True;
+    Logger.Info('[Shaders] Scene library ready; runtime compilation disabled');
+  end;
+  RecordTime(rpWorldCatalog,Started);
+end;
+
+function TRidePreparation.Diagnostics:TJSONObject;
+const StageNames:array[TRidePreparationStage] of string=('player_model','player_warm',
+  'bots_prepare','bots_warm','walkers_prepare','spectators_prepare','people_warm',
+  'vehicles_prepare','world_programs','world_catalog');
+var S:TShaderPreparationStatistics;J,Times:TJSONObject;Stage:TRidePreparationStage;
+begin
+  S:=ShaderPreparationStatistics;
+  J:=TJSONObject.Create(['ready',FReady,'sealed',S.Sealed,
+    'epoch',Int64(S.Epoch),'compiles',Int64(S.CompileCalls),'links',Int64(S.LinkCalls),
+    'binary_loads',Int64(S.BinaryCalls),'pipeline_creations',Int64(S.PipelineCalls),
+    'pipeline_attempts',Int64(S.PipelineAttempts),'runtime_violations',Int64(S.ActiveViolations),
+    'last_operation',S.LastOperation,'phase',S.Reason]);
+  Times:=TJSONObject.Create;J.Add('preparation_main_ms',Times);
+  for Stage:=Low(Stage) to High(Stage) do Times.Add(StageNames[Stage],FPreparationMs[Stage]);
+  if FCharacterShaderCatalog<>nil then J.Add('character_catalog',FCharacterShaderCatalog.Diagnostics);
+  Result:=J;
+end;
+
+end.

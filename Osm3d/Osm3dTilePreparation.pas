@@ -1,0 +1,287 @@
+unit Osm3dTilePreparation;
+
+{$I castleconf.inc}
+
+interface
+
+uses CastleVectors, Osm3dGeoMath, Osm3dGeoTileGrid, Osm3dTileX3D,
+  Osm3dGroundComposite, Osm3dRoadCurbs, Osm3dRenderGrass;
+
+const
+  { Must agree for index construction and every ground query. }
+  GroundGridN = 64;
+
+type
+  { A numeric snapshot, produced by the scene thread. Curbs consists of
+    reference-counted arrays and remains read-only until publication.
+    A nil model means an already resident or unaddressable tile. }
+  TTileCpuInput = record
+    Model:TTileModel;
+    CenterX,CenterZ:Single;
+    ScaleX:Double;
+    CpuFieldRequired:Boolean;
+    Curbs:TCurbMesh;
+  end;
+  TTileCpuInputs = array of TTileCpuInput;
+
+  TGroundPositionArray = array of TVector3;
+  TGroundIndexArray = array of Cardinal;
+  TGroundMaterialArray = array of SmallInt;
+  TGroundBinArray = array of array of Integer;
+  TPreparedTileGround = record
+    HasMarineWater, GroundHasField: Boolean;
+    GroundCurbFirst: Integer;
+    GroundMinX, GroundMaxX, GroundMinZ, GroundMaxZ: Single;
+    GroundVertices: TGroundPositionArray;
+    GroundIndices: TGroundIndexArray;
+    GroundMaterials:TGroundMaterialArray;
+    GroundBin: TGroundBinArray;
+  end;
+  { Numeric side-products belong to one exclusively job-owned tile model.
+    Mesh array getters may trim capacity; no other worker may read the model.
+    These products are not serialized and contain no live scene. }
+  TPreparedTileCpu = record
+    Ready, GroundWasCpu, GrassPrepared: Boolean;
+    JobSerial: QWord;
+    Model: TTileModel;
+    TileId: TGeoTileId;
+    ModelGenHash: string;
+    Origin: TLatLon;
+    CenterX, CenterZ: Single;
+    ScaleX: Double;
+    Ground: TPreparedTileGround;
+    Grass: TPreparedGrassSources;
+  end;
+  TPreparedTileCpuArray = array of TPreparedTileCpu;
+
+{ Numeric-only extraction. Callers own Model/Curbs for the duration. }
+function PrepareTileGround(AModel: TTileModel; const Curbs: TCurbMesh;
+  ScaleX: Double; CpuFieldRequired: Boolean): TPreparedTileGround;
+function PrepareTileGrass(Model: TTileModel; CenterX,CenterZ: Single;
+  ScaleX: Double; const Rules: TGrassSourceRules;const Verges:TTileVerges=nil): TPreparedGrassSources;
+function PreparedTileCpuMatches(const Data:TPreparedTileCpu; Model:TTileModel;
+  const TileId:TGeoTileId; Serial:QWord;const Origin:TLatLon;
+  CenterX,CenterZ:Single;ScaleX:Double):Boolean;
+function PrepareTileCpu(Model:TTileModel;const Curbs:TCurbMesh;Serial:QWord;
+  const Origin:TLatLon;CenterX,CenterZ:Single;ScaleX:Double;
+  CpuFieldRequired,WithGrass:Boolean;const Rules:TGrassSourceRules):TPreparedTileCpu;
+
+implementation
+
+uses Math, Osm3dGeomMesh, Osm3dSceneMaterials, Osm3dGpuGround, Osm3dWaterProfile;
+
+function PrepareTileGrass(Model:TTileModel;CenterX,CenterZ:Single;
+  ScaleX:Double;const Rules:TGrassSourceRules;const Verges:TTileVerges):TPreparedGrassSources;
+var I,N,LegacyMaterial:Integer;Rec:TTileMeshRec;Local:Boolean;
+    X,Z:Single;SX:Double;
+begin
+  Result:=nil;if Model=nil then Exit;
+  Local:=False;X:=CenterX;Z:=CenterZ;SX:=ScaleX;
+  for I:=0 to Model.RoadSegCount-1 do if Model.RoadSegs[I].IsBridge then begin
+    Local:=True;X:=0;Z:=0;SX:=1;Break
+  end;
+  SetLength(Result,Model.MeshCount);N:=0;
+  for I:=0 to Model.MeshCount-1 do begin
+    Rec:=Model.Meshes[I];
+    if(Rec.Mesh=nil)or(Rec.Mesh.TriangleCount=0)then Continue;
+    if(Rec.Material=smkSurface)and(Length(Rec.MatIds)=Rec.Mesh.VertexCount)then begin
+      if I<Length(Verges) then
+        Result[N]:=PrepareGrassTileSource(Rec.Mesh,Rec.MatIds,X,Z,
+          SX,Rules,GROUND_MAT_GRASS,Verges[I])
+      else
+        Result[N]:=PrepareGrassTileSource(Rec.Mesh,Rec.MatIds,X,Z,
+          SX,Rules,GROUND_MAT_GRASS);
+      if Local then PrepareBridgeGrass(Result[N],Model,Rec,CenterX,CenterZ,ScaleX);
+    end else if Rec.Material in[smkGrass,smkForest,smkScrub]then begin
+      if Rec.Material=smkGrass then LegacyMaterial:=GROUND_MAT_GRASS
+      else LegacyMaterial:=GROUND_MAT_FOREST_FLOOR;
+      Result[N]:=PrepareGrassTileSource(Rec.Mesh,[],CenterX,CenterZ,ScaleX,Rules,LegacyMaterial);
+    end else Continue;
+    Inc(N);
+  end;
+  SetLength(Result,N);
+end;
+function PreparedTileCpuMatches(const Data:TPreparedTileCpu;Model:TTileModel;
+  const TileId:TGeoTileId;Serial:QWord;const Origin:TLatLon;
+  CenterX,CenterZ:Single;ScaleX:Double):Boolean;
+begin
+  Result:=Data.Ready and(Model<>nil)and(Data.Model=Model)and
+    (Data.JobSerial=Serial)and(Serial<>0)and Data.TileId.Equals(TileId)and
+    (Data.Origin.Lat=Origin.Lat)and(Data.Origin.Lon=Origin.Lon)and
+    (Data.CenterX=CenterX)and(Data.CenterZ=CenterZ)and(Data.ScaleX=ScaleX);
+  if Result then Result:=Model.TileId.Equals(TileId)and(Data.ModelGenHash=Model.GenHash);
+end;
+function PrepareTileCpu(Model:TTileModel;const Curbs:TCurbMesh;Serial:QWord;
+  const Origin:TLatLon;CenterX,CenterZ:Single;ScaleX:Double;
+  CpuFieldRequired,WithGrass:Boolean;const Rules:TGrassSourceRules):TPreparedTileCpu;
+begin
+  Result:=Default(TPreparedTileCpu);if Model=nil then Exit;
+  Result.JobSerial:=Serial;Result.Model:=Model;Result.TileId:=Model.TileId;
+  Result.ModelGenHash:=Model.GenHash;Result.Origin:=Origin;
+  Result.CenterX:=CenterX;Result.CenterZ:=CenterZ;Result.ScaleX:=ScaleX;
+  Result.GroundWasCpu:=CpuFieldRequired;
+  Result.Ground:=PrepareTileGround(Model,Curbs,ScaleX,CpuFieldRequired);
+  if WithGrass then Result.Grass:=PrepareTileGrass(Model,CenterX,CenterZ,ScaleX,Rules,Curbs.Verges);
+  Result.GrassPrepared:=WithGrass;Result.Ready:=True;
+end;
+
+function PrepareTileGround(AModel: TTileModel; const Curbs: TCurbMesh;
+  ScaleX: Double; CpuFieldRequired: Boolean): TPreparedTileGround;
+const
+  GROUND_MESH_KINDS = [smkTerrain, smkGrass, smkSurface, smkSand,
+                       smkFarmland, smkForest];
+var
+  MeshI, T, K, GX, GZ, N, Idx: Integer;
+  Source:TTileMeshRec;
+  Msh: TMesh;
+  A, B, C: TVector3;
+  MinX, MaxX, MinZ, MaxZ: Single;
+  HaveAny: Boolean;
+  CellW, CellH: Single;
+  TriCount, OutTri, VertexCount, OutVertex: Integer;
+  TMinX, TMaxX, TMinZ, TMaxZ: Single;
+  Gx0, Gx1, Gz0, Gz1: Integer;
+  BinCount: array of Integer;   { фактическое число индексов в ячейке; Length() — ёмкость }
+  Idxs: TMeshIndexArray;
+  Verts: TMeshVertexArray;
+  Kx: Double;
+begin
+  Result := Default(TPreparedTileGround);
+  if AModel = nil then Exit;
+
+  { 1) Tile-local XZ bounds + общее число треугольников терраина. }
+  Result.HasMarineWater:=TileHasMarineWater(AModel);
+  if not CpuFieldRequired then begin Result.GroundHasField:=True;Exit;end;
+  Kx := ScaleX;
+  HaveAny := False;
+  MinX := 0; MaxX := 0; MinZ := 0; MaxZ := 0;
+  TriCount := 0;
+  VertexCount := 0;
+  for MeshI := 0 to AModel.MeshCount - 1 do
+  begin
+    if not (AModel.Meshes[MeshI].Material in GROUND_MESH_KINDS) then Continue;
+    Msh := AModel.Meshes[MeshI].Mesh;
+    if Msh = nil then Continue;
+    Inc(TriCount, Msh.TriangleCount);
+    Inc(VertexCount, Msh.VertexCount);
+    Verts := Msh.Vertices;
+    for K := 0 to Msh.VertexCount - 1 do
+    begin
+      A := Verts[K].Position;
+      A.X := A.X * Kx;
+      if not HaveAny then
+      begin
+        MinX := A.X; MaxX := A.X; MinZ := A.Z; MaxZ := A.Z;
+        HaveAny := True;
+      end
+      else
+      begin
+        if A.X < MinX then MinX := A.X;
+        if A.X > MaxX then MaxX := A.X;
+        if A.Z < MinZ then MinZ := A.Z;
+        if A.Z > MaxZ then MaxZ := A.Z;
+      end;
+    end;
+  end;
+  if (not HaveAny) or (TriCount = 0)
+     or (MaxX - MinX < 1.0) or (MaxZ - MinZ < 1.0) then Exit;
+
+  { Preserve source indices: adjacent triangles share their positions.
+    The triangle sequence and all coordinates remain unchanged. }
+  SetLength(Result.GroundVertices, VertexCount + Length(Curbs.Positions));
+  SetLength(Result.GroundIndices, TriCount * 3 + Length(Curbs.Indices));
+  SetLength(Result.GroundMaterials,TriCount+Length(Curbs.Indices) div 3);
+  for K:=0 to High(Result.GroundMaterials)do Result.GroundMaterials[K]:=-1;
+  OutTri := 0;
+  OutVertex := 0;
+  for MeshI := 0 to AModel.MeshCount - 1 do
+  begin
+    Source:=AModel.Meshes[MeshI];
+    if not (Source.Material in GROUND_MESH_KINDS) then Continue;
+    Msh := Source.Mesh;
+    if Msh = nil then Continue;
+    Idxs := Msh.Indices;
+    Verts := Msh.Vertices;
+    for K := 0 to Msh.VertexCount - 1 do
+    begin
+      A := Verts[K].Position; A.X := A.X * Kx;
+      Result.GroundVertices[OutVertex + K] := A;
+    end;
+    for K := 0 to Msh.TriangleCount * 3 - 1 do
+      Result.GroundIndices[OutTri * 3 + K] := OutVertex + Idxs[K];
+    if Length(Source.MatIds)=Msh.VertexCount then
+      for K:=0 to Msh.TriangleCount-1 do
+        if (Source.MatIds[Idxs[K*3]]=Source.MatIds[Idxs[K*3+1]])and
+          (Source.MatIds[Idxs[K*3]]=Source.MatIds[Idxs[K*3+2]])then
+          Result.GroundMaterials[OutTri+K]:=Source.MatIds[Idxs[K*3]];
+    Inc(OutVertex, Msh.VertexCount);
+    Inc(OutTri, Msh.TriangleCount);
+  end;
+  Result.GroundCurbFirst := OutTri;
+  for K := 0 to High(Curbs.Positions) do
+  begin
+    A := Curbs.Positions[K];
+    Result.GroundVertices[OutVertex + K] := A;
+    MinX:=Min(MinX,A.X); MaxX:=Max(MaxX,A.X);
+    MinZ:=Min(MinZ,A.Z); MaxZ:=Max(MaxZ,A.Z);
+  end;
+  for K := 0 to High(Curbs.Indices) do
+    Result.GroundIndices[OutTri * 3 + K] := OutVertex + Curbs.Indices[K];
+  TriCount := OutTri + Length(Curbs.Indices) div 3;
+  for K:=OutTri to TriCount-1 do Result.GroundMaterials[K]:=GROUND_CONTACT_CURB;
+
+  { 3) Bin-сетка GroundGridN x GroundGridN: треугольник попадает во все
+       ячейки, которые пересекает его XZ-AABB. GroundYAt перебирает
+       только треугольники своей ячейки. }
+  N := GroundGridN;
+  SetLength(Result.GroundBin, N * N);
+  SetLength(BinCount, N * N);   { нули — ячейки пусты }
+  CellW := (MaxX - MinX) / N;
+  CellH := (MaxZ - MinZ) / N;
+  if CellW <= 0 then CellW := 1.0;
+  if CellH <= 0 then CellH := 1.0;
+
+  for T := 0 to TriCount - 1 do
+  begin
+    A := Result.GroundVertices[Result.GroundIndices[T * 3    ]];
+    B := Result.GroundVertices[Result.GroundIndices[T * 3 + 1]];
+    C := Result.GroundVertices[Result.GroundIndices[T * 3 + 2]];
+    TMinX := A.X; if B.X < TMinX then TMinX := B.X; if C.X < TMinX then TMinX := C.X;
+    TMaxX := A.X; if B.X > TMaxX then TMaxX := B.X; if C.X > TMaxX then TMaxX := C.X;
+    TMinZ := A.Z; if B.Z < TMinZ then TMinZ := B.Z; if C.Z < TMinZ then TMinZ := C.Z;
+    TMaxZ := A.Z; if B.Z > TMaxZ then TMaxZ := B.Z; if C.Z > TMaxZ then TMaxZ := C.Z;
+
+    Gx0 := Trunc((TMinX - MinX) / CellW);
+    Gx1 := Trunc((TMaxX - MinX) / CellW);
+    Gz0 := Trunc((TMinZ - MinZ) / CellH);
+    Gz1 := Trunc((TMaxZ - MinZ) / CellH);
+    if Gx0 < 0 then Gx0 := 0; if Gx1 > N - 1 then Gx1 := N - 1;
+    if Gz0 < 0 then Gz0 := 0; if Gz1 > N - 1 then Gz1 := N - 1;
+
+    for GZ := Gz0 to Gz1 do
+      for GX := Gx0 to Gx1 do
+      begin
+        Idx := GZ * N + GX;
+        { Capacity-doubling — не SetLength на каждый треугольник (O(n^2)
+          реаллокаций на ячейку). Length() ячейки здесь — ёмкость,
+          BinCount — фактическое число индексов. }
+        if BinCount[Idx] >= Length(Result.GroundBin[Idx]) then
+          SetLength(Result.GroundBin[Idx], BinCount[Idx] * 2 + 16);
+        Result.GroundBin[Idx][BinCount[Idx]] := T;
+        Inc(BinCount[Idx]);
+      end;
+  end;
+
+  { Обрезать ёмкости до фактических счётчиков — GroundYAt итерирует Length(). }
+  for Idx := 0 to N * N - 1 do
+    if Length(Result.GroundBin[Idx]) <> BinCount[Idx] then
+      SetLength(Result.GroundBin[Idx], BinCount[Idx]);
+
+  Result.GroundMinX := MinX;
+  Result.GroundMaxX := MaxX;
+  Result.GroundMinZ := MinZ;
+  Result.GroundMaxZ := MaxZ;
+  Result.GroundHasField := True;
+end;
+
+end.

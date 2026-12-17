@@ -1,7 +1,9 @@
 #version 460
 #extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
+#include "parked_visibility.glsl"
 layout(local_size_x=8,local_size_y=8) in;
 layout(set=0,binding=0) uniform accelerationStructureEXT world;
 layout(set=0,binding=2) uniform sampler2DArray silhouettes;
@@ -37,9 +39,17 @@ void main() {
     vec3 N=normalize(nm.xyz*2.-1.),V=normalize(invView[3].xyz-pos);
     if(dot(N,V)<0.)N=-N;
     vec3 ray=reflect(-V,N),origin=pos+N*.07;
-    rayQueryEXT q;rayQueryInitializeEXT(q,world,gl_RayFlagsNoneEXT,255,origin,.03,ray,600.);
+    rayQueryEXT q;rayQueryInitializeEXT(q,world,parkedRayFlags(depthRange.z),parkedRayMask(depthRange.z),origin,.03,ray,600.);
     while(rayQueryProceedEXT(q)) {
         if(rayQueryGetIntersectionTypeEXT(q,false)==gl_RayQueryCandidateIntersectionTriangleEXT){
+            if(depthRange.z>0.){
+                uint kind=rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q,false);
+                if(kind!=2u){
+                    if(kind!=1u||parkedInRange(rayQueryGetIntersectionObjectToWorldEXT(q,false),invView[3].xyz,depthRange.z))
+                        rayQueryConfirmIntersectionEXT(q);
+                    continue;
+                }
+            }
             uint t=rayQueryGetIntersectionPrimitiveIndexEXT(q,false);Card c=cards[t/2u];
             vec2 b=rayQueryGetIntersectionBarycentricsEXT(q,false);
             vec2 st=(t&1u)==0u?vec2(b.x+b.y,b.y):vec2(b.x,b.x+b.y);

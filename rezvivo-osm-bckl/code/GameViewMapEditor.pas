@@ -51,6 +51,7 @@ type
     FReviewRequested:Boolean;
     FReviewIndex:Integer;
     FPreparedCenters,FPreparedRide:TRouteLatLonArray;
+    FPreparedOutAndBack:Boolean;
     FPreparedWidths:TRouteWidthArray;
     FPreparedWays:TRouteWayIdArray;
     FPreparedCacheRoot,FPreparedGenHash:string;
@@ -126,6 +127,7 @@ type
     FDemPending: Boolean;             { ждём готовности снапа сессии }
     FDemWaitS:   Single;
     FDemRoute:   TRouteLatLonArray;
+    FRecoverDeparture: Boolean;
     { Время старта заезда (UTC) из FIT — уходит в Create warm-сессии
       «Полной статистики», чтобы солнце/тени тайлов пеклись под ТО ЖЕ
       время, что у игровой сессии (та передаёт Fit.RouteStartUTC).
@@ -568,7 +570,11 @@ begin
   if FReadyGeneration<>ReadyRoutes.Generation then RefreshFilesList;
   if(FPendingReadyRoute<>'')and(GetTickCount64>=FReadyRoutePollAt)then PollReadyRoute;
   if FReviewTask<>nil then begin
-    FReview:=FReviewTask.Snapshot;FReviewLabel.Caption:=FReview.Caption;
+    FReview:=FReviewTask.Snapshot;
+    { A disconnected start can turn a closed raw recording into a
+      mirrored ride. Use the same closure rule as the in-game path. }
+    FReview.Turnarounds:=FPreparedOutAndBack;
+    FReviewLabel.Caption:=FReview.Caption;
     if FReview.Done then begin
       FreeAndNil(FReviewTask);FReviewRequested:=False;
       if FReview.ErrorText=''then FReviewButton.SetTitle(UiText('Show route comparison'))
@@ -644,6 +650,7 @@ begin
       FDemPending := False;
       FPreparedCenters:=Copy(FWarmSession.Map.SnappedRouteCenters);
       FPreparedRide:=Copy(FWarmSession.Map.RideRoute);
+      FPreparedOutAndBack:=FWarmSession.Map.RideOutAndBack;
       FPreparedWidths:=Copy(FWarmSession.Map.SnappedRouteWidths);
       FPreparedWays:=Copy(FWarmSession.Map.SnappedRouteWays);
       FPreparedCacheRoot:=FWarmSession.CacheRoot;FPreparedGenHash:=FWarmSession.GenHash;
@@ -2001,6 +2008,7 @@ begin
       умрёт, а сверка высот случится позже, когда прогрев доедет
       (см. FDemPending в Update). }
     FDemRoute := Copy(Route, 0, Length(Route));
+    FRecoverDeparture := Ride.RecoverDeparture;
     FDemStartUTC := Ride.StartUTC;
     SetLength(FDemFitAlt, Length(Ride.Points));
     SetLength(FDemDist, Length(Ride.Points));
@@ -2048,7 +2056,7 @@ begin
   if FReviewTask<>nil then begin FReviewTask.Abandon;FReviewTask:=nil end;
   FReview:=Default(TRouteReview);FReviewRequested:=False;FReviewIndex:=-1;
   FPreparedCenters:=nil;FPreparedRide:=nil;FPreparedWidths:=nil;FPreparedWays:=nil;
-  FPreparedCacheRoot:='';FPreparedGenHash:='';
+  FPreparedCacheRoot:='';FPreparedGenHash:='';FPreparedOutAndBack:=False;
   if FReviewLabel<>nil then FReviewLabel.Caption:='';
   if FReviewButton<>nil then FReviewButton.SetTitle(UiText('Check route geometry'));
   if FReviewNextButton<>nil then FReviewNextButton.Exists:=False;
@@ -2224,7 +2232,7 @@ begin
     Vector3(0, -1, 0.01),
     Vector3(0, 0, -1));
 
-  FWarmSession.Map.BeginRouteSnap;
+  FWarmSession.Map.BeginRouteSnap(FRecoverDeparture);
 
   FDemPending := True;
   FDemWaitS := 0;

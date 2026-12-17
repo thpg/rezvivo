@@ -57,7 +57,7 @@ const
 
 implementation
 
-uses BikeParametric_Frame, BikeParametric_Fork, BikeMeshDetail, BikeSurfaceMaterial;
+uses BikeParametric_Frame, BikeParametric_Fork, BikeMeshDetail, BikeSurfaceMaterial, BikeFamilies;
 
 { Geometry notes:
     WheelRadius = outer radius of the tire (axle to ground contact), in mm.
@@ -268,7 +268,7 @@ begin
         [Vector2(0.0025,0.0025)],G.MountAxis,Metal,Spec,0.4,6);
       Ctx.Add(Ctx.MakeCylinder(P-Vector3(0,0,0.013),P,
         0.004,Dark,Ctx.Colors.TireSpec,0.1));
-    end else begin
+    end else if not ClassicStyle then begin
       P:=G.LeverTop[1];Q:=P+G.Radial*0.020;
       Ctx.Add(Ctx.MakeCylinder(P,Q,0.004,Dark,Spec,0.3));
       Ctx.Add(Ctx.MakeCylinder(Q,Q+G.Radial*0.030,0.0015,Dark,Spec,0.2));
@@ -325,16 +325,23 @@ end;
 
 procedure MountainDisc(Ctx:TBikeBuildContext;Radius,Z:Single);
 var Mesh:TIndexedFaceSetNode;Coord:TCoordinateNode;Segments,I,J,K,B,N,Layer:Integer;
-  A,R,InnerR:Single;P,Q,Tangent,Radial,Silver:TVector3;
+  A,R,InnerR,Edge:Single;Q,Radial,Silver:TVector3;
+  SavedFinish:TBikeSurfaceFinish;
   function Vertex(Side,Band,Idx:Integer):Integer;
   begin Result:=Side*4*Segments+Band*Segments+(Idx mod Segments) end;
   function Filled(Band,Idx:Integer):Boolean;
-  begin Result:=(Band<>1)or(Ctx.DetailLevel=0)or((Idx mod 6)<3) end;
-  procedure Annulus(R0,R1:Single);
-  var K:Integer;P0,P1,Q0,Q1:TVector3;Base:Integer;AA,AB:Single;
   begin
-    for K:=0 to Segments-1 do begin
-      AA:=K*2*Pi/Segments;AB:=(K+1)*2*Pi/Segments;Base:=Coord.FdPoint.Items.Count;
+    Result:=(Band<>1)or(Ctx.DetailLevel=0);
+    if not Result then
+      if Ctx.DetailLevel=1 then Result:=(Idx mod 4)<2
+      else Result:=(Idx mod 8)in[0,1,7];
+  end;
+  procedure Annulus(R0,R1:Single);
+  var K,C:Integer;P0,P1,Q0,Q1:TVector3;Base:Integer;AA,AB:Single;
+  begin
+    C:=Min(36,Segments);
+    for K:=0 to C-1 do begin
+      AA:=K*2*Pi/C;AB:=(K+1)*2*Pi/C;Base:=Coord.FdPoint.Items.Count;
       P0:=Vector3(Cos(AA)*R0,Sin(AA)*R0,Z-0.0009);P1:=Vector3(Cos(AA)*R1,Sin(AA)*R1,Z-0.0009);
       Q0:=Vector3(Cos(AB)*R0,Sin(AB)*R0,Z-0.0009);Q1:=Vector3(Cos(AB)*R1,Sin(AB)*R1,Z-0.0009);
       Coord.FdPoint.Items.Add(P0);Coord.FdPoint.Items.Add(P1);Coord.FdPoint.Items.Add(Q1);Coord.FdPoint.Items.Add(Q0);
@@ -344,14 +351,46 @@ var Mesh:TIndexedFaceSetNode;Coord:TCoordinateNode;Segments,I,J,K,B,N,Layer:Inte
       WheelQuad(Mesh,Base+1,Base+2,Base+6,Base+5);WheelQuad(Mesh,Base+3,Base,Base+4,Base+7);
     end;
   end;
+  { A bowed, tapered web shares the rotor mesh and turns with the axle.
+    Sink its ends into the hub and the inner annulus to avoid coplanar caps. }
+  procedure Carrier(Angle:Single);
+  var I,Side,Rows,J0:Integer;T,Rad,Dir,Width:Single;U,V:TVector3;
+  begin
+    Rows:=Min(5,1+Ctx.DetailLevel*2);
+    for I:=0 to Rows do begin
+      T:=I/Rows;
+      Rad:=0.022+T*(InnerR-0.0208);
+      Dir:=Angle+0.29*T*(1.9-0.9*T);
+      Width:=0.00265+0.0029*Sqr(2*T-1)+0.0016*(1-T);
+      U:=Vector3(Cos(Dir),Sin(Dir),0)*Rad;
+      V:=Vector3(-Sin(Dir),Cos(Dir),0)*Width;
+      J0:=Coord.FdPoint.Items.Count;
+      for Side:=0 to 1 do begin
+        U.Z:=Z+(2*Side-1)*0.00079;
+        Coord.FdPoint.Items.Add(U-V);
+        Coord.FdPoint.Items.Add(U+V);
+      end;
+      if I>0 then begin
+        WheelQuad(Mesh,J0-4,J0-3,J0+1,J0);
+        WheelQuad(Mesh,J0-2,J0+2,J0+3,J0-1);
+        WheelQuad(Mesh,J0-4,J0,J0+2,J0-2);
+        WheelQuad(Mesh,J0-3,J0-1,J0+3,J0+1);
+      end;
+    end;
+  end;
 begin
-  case Ctx.DetailLevel of 0:Segments:=24;1:Segments:=48;else Segments:=72 end;
+  SavedFinish:=Ctx.Finish;
+  case Ctx.DetailLevel of 0:Segments:=24;1:Segments:=48;2:Segments:=96;else Segments:=144 end;
   Coord:=TCoordinateNode.Create;Mesh:=TIndexedFaceSetNode.Create;Mesh.Coord:=Coord;
   Mesh.Solid:=True;Mesh.CreaseAngle:=0.35;
   InnerR:=Radius-0.017;
   for Layer:=0 to 1 do for J:=0 to 3 do for I:=0 to Segments-1 do begin
     A:=2*Pi*I/Segments;
-    case J of 0:R:=InnerR;1:R:=InnerR+0.004;2:R:=Radius-0.004;else R:=Radius+0.0008*Sin(A*6) end;
+    { The short end walls round off the two shoulders of each vent. }
+    Edge:=0.004;
+    if Ctx.DetailLevel>=2 then
+      case I mod 8 of 2,7:Edge:=0.00645;3,6:Edge:=0.00435 end;
+    case J of 0:R:=InnerR;1:R:=InnerR+Edge;2:R:=Radius-Edge;else R:=Radius+0.0006*Sin(A*6) end;
     Coord.FdPoint.Items.Add(Vector3(Cos(A)*R,Sin(A)*R,Z+(2*Layer-1)*0.0009));
   end;
   for I:=0 to Segments-1 do for B:=0 to 2 do if Filled(B,I)then begin
@@ -368,13 +407,13 @@ begin
       WheelQuad(Mesh,Vertex(0,B+1,N),Vertex(0,B,N),Vertex(1,B,N),Vertex(1,B+1,N));
   end;
   Annulus(0.014,0.026);
+  for K:=0 to 5 do Carrier(K*Pi/3);
   Silver:=Vector3(0.40,0.42,0.44);
-  Ctx.EmitBatched(Mesh,Coord,Silver,Ctx.Colors.ChromeSpec,0.75,0.35,TMatrix4.Identity);
+  Ctx.Finish:=bsfBrushed;
+  Ctx.EmitBatched(Mesh,Coord,Silver,Vector3(0.56,0.57,0.58),0.49,0.35,TMatrix4.Identity);
+  Ctx.Finish:=SavedFinish;
   for K:=0 to 5 do begin
-    A:=K*Pi/3;Radial:=Vector3(Cos(A),Sin(A),0);Tangent:=Vector3(-Sin(A),Cos(A),0);
-    P:=Radial*((InnerR+0.022)*0.5)+Vector3(0,0,Z);
-    BikeDetailBox(Ctx,P,Radial,Tangent,Vector3(0,0,1),
-      Vector3(InnerR-0.020,0.008,0.0018),Silver,Ctx.Colors.ChromeSpec,0.75);
+    A:=K*Pi/3;Radial:=Vector3(Cos(A),Sin(A),0);
     if Ctx.DetailLevel>=2 then begin
       Q:=Radial*0.022+Vector3(0,0,Z-0.002);
       Ctx.Add(Ctx.MakeCylinder(Q-Vector3(0,0,0.001),Q+Vector3(0,0,0.001),0.0028,
@@ -383,11 +422,42 @@ begin
   end;
 end;
 
-procedure MountainCalipers(Ctx:TBikeBuildContext);
-var I,K,N:Integer;Prefix:string;Center,Disc,Radial,Tangent,Drop,Head,BB,EndHose,Up:TVector3;
-    Parent:TTransformNode;H:array of TVector3;Dark,Spec:TVector3;
+procedure DiscCalipers(Ctx:TBikeBuildContext;SlidingFork,ExternalRearHose:Boolean);
+var I,K,N,Sides:Integer;Prefix:string;Center,Disc,Radial,Tangent,Drop,Head,BB,EndHose,Up:TVector3;
+    Parent:TTransformNode;H:array of TVector3;Dark,Spec,Tab,Axis,Cap:TVector3;
+
+  function Mount(Index:Integer):TVector3;
+  var A,B,D:TVector3;T,U,V,Height:Single;J:Integer;
+  begin
+    if I=1 then begin
+      A:=Ctx.O(Ctx.Skeleton['cs_rear_r']);
+      B:=Ctx.O(Ctx.Skeleton['cs_bb_r']);
+      D:=B-A;
+      Result:=A+D*((0.096-0.052*Index)/Max(0.12,D.Length));
+      Exit;
+    end;
+    A:=Ctx.O(Ctx.Skeleton['front_dropout_r']);
+    B:=Ctx.O(Ctx.Skeleton['fork_crown_r']);
+    Height:=A.Y+0.096-0.052*Index;
+    { Same axis as the slider above its axle lug, or the actual Bezier
+      centre of a rigid blade. Do not mount to a fixed offset in space. }
+    if SlidingFork then
+      Result:=B+Up*((Height-B.Y)/Max(0.1,Up.Y))
+    else begin
+      U:=0;V:=1;
+      for J:=1 to 17 do begin
+        T:=(U+V)*0.5;
+        Result:=ForkBladePoint(A,B,Up,T);
+        if Result.Y<Height then U:=T else V:=T;
+      end;
+    end;
+  end;
+
 begin
-  Dark:=Vector3(0.026,0.028,0.032);Spec:=Vector3(0.20,0.21,0.23);
+  Axis:=Vector3(0,0,1);
+  Up:=Vector3(Ctx.Skeleton.HTDirX,Ctx.Skeleton.HTDirY,0).Normalize;
+  Dark:=Vector3(0.039,0.042,0.046);Spec:=Vector3(0.22,0.23,0.26);
+  Sides:=Min(8,4+2*Ctx.DetailLevel);
   for I:=0 to 1 do begin
     if I=0 then begin Prefix:='front';Parent:=Ctx.SteerRoot end
     else begin Prefix:='rear';Parent:=Ctx.Root end;
@@ -395,19 +465,45 @@ begin
     Disc:=Ctx.O(Ctx.Skeleton[Prefix+'_brake_disc']);
     Radial:=(Center-Disc).Normalize;Tangent:=Vector3(-Radial.Y,Radial.X,0);
     Ctx.BeginAccum(Parent);
-    { Two pad housings straddle the disc; only the outer bridge joins them. }
-    for K:=0 to 1 do BikeDetailBox(Ctx,Center+Vector3(0,0,(2*K-1)*0.0075),
-      Radial,Tangent,Vector3(0,0,1),Vector3(0.021,0.042,0.010),Dark,Spec,0.4,0.85);
-    BikeDetailBox(Ctx,Center+Radial*0.014,Radial,Tangent,Vector3(0,0,1),
-      Vector3(0.010,0.040,0.025),Dark,Spec,0.4,0.9);
-    if I=0 then Drop:=Ctx.O(Ctx.Skeleton['front_dropout_r'])+Vector3(-0.022,0.074,0)
-    else Drop:=Ctx.O(Ctx.Skeleton['rear_axle'])+Vector3(0.075,0.024,Disc.Z);
-    for K:=0 to 1 do begin
-      Ctx.Add(Ctx.MakeCylinder(Center+Tangent*((2*K-1)*0.015)+Vector3(0,0,-0.013),
-        Drop+Tangent*((2*K-1)*0.014),0.0055,Dark,Spec,0.4));
+    Ctx.Finish:=bsfAnodized;
+    if Ctx.DetailLevel=0 then
+    begin
+      { The channel between the pads projects to less than one pixel. }
+      BikeDetailTube(Ctx,[Center-Tangent*0.021+Radial*0.003,
+        Center+Tangent*0.021+Radial*0.003],[Vector2(0.014,0.015)],Axis,Dark,Spec,0.4,Sides);
+    end else
+    begin
+      { The disc runs in the open channel between the pads. Round each end
+        of the housing and arch the bridge over the outer edge of the disc. }
+      for K:=0 to 1 do begin
+        Tab:=Center+Axis*((2*K-1)*0.0076);
+        BikeDetailTube(Ctx,[Tab-Tangent*0.022,Tab-Tangent*0.016,
+          Tab+Tangent*0.015,Tab+Tangent*0.021],
+          [Vector2(0.003,0.005),Vector2(0.0056,0.0113),
+           Vector2(0.0056,0.0105),Vector2(0.0038,0.005)],Axis,Dark,Spec,0.4,Sides);
+      end;
+      Tab:=Center+Radial*0.0126;
+      BikeDetailTube(Ctx,[Tab-Tangent*0.019,Tab-Tangent*0.013,Tab+Tangent*0.012,Tab+Tangent*0.019],
+        [Vector2(0.009,0.003),Vector2(0.012,0.0048),Vector2(0.012,0.0048),
+         Vector2(0.009,0.003)],Axis,Dark,Spec,0.4,Sides);
     end;
-    if(I=1)and(Ctx.DetailLevel>=1)then begin
-      Up:=Vector3(Ctx.Skeleton.HTDirX,Ctx.Skeleton.HTDirY,0).Normalize;
+    for K:=0 to 1 do begin
+      Drop:=Mount(K);
+      Tab:=Center+Tangent*((2*K-1)*0.012)-Axis*0.009;
+      Cap:=(Tab+Drop)*0.5;Cap.Z:=Min(Tab.Z,Drop.Z)-0.002;
+      if Ctx.DetailLevel=0 then
+        BikeDetailTube(Ctx,[Tab,Drop],[Vector2(0.005,0.007)],Axis,Dark,Spec,0.4,Sides)
+      else
+        BikeDetailTube(Ctx,[Tab,Cap,Drop],
+          [Vector2(0.0044,0.0065),Vector2(0.004,0.0054),Vector2(0.005,0.008)],Axis,Dark,Spec,0.4,Sides);
+      if Ctx.DetailLevel>=2 then
+        BikeDetailTube(Ctx,[Tab-Axis*0.0062,Tab-Axis*0.003],
+          [Vector2(0.0028,0.0028)],Tangent,Vector3(0.24,0.26,0.27),Spec,0.48,6);
+    end;
+    Ctx.Finish:=bsfPlain;
+    { Only a mountain bike has the matching external line on the flat
+      bar. Road, aero and gravel hydraulics are routed inside the frame. }
+    if ExternalRearHose and (I=1) and (Ctx.DetailLevel>=1) then begin
       Head:=Ctx.O(Ctx.Skeleton['head_tube_bottom'])+Up*0.025;
       BB:=Ctx.O(Ctx.Skeleton['bb'])+Vector3(0,-0.008,-0.043);
       EndHose:=Ctx.O(Ctx.Skeleton['rear_brake_hose_end']);
@@ -465,26 +561,17 @@ begin
   for I := 0 to Seg - 1 do
   begin
     NI := (I + 1) mod Seg;
-    AK  := I  * PPR;      BK  := NI * PPR;
-    AK1 := I  * PPR + 1;  BK1 := NI * PPR + 1;
-    IFS.FdCoordIndex.Items.Add(AK); IFS.FdCoordIndex.Items.Add(AK1);
-    IFS.FdCoordIndex.Items.Add(BK1); IFS.FdCoordIndex.Items.Add(BK); IFS.FdCoordIndex.Items.Add(-1);
-
-    { strips down the dished inner profile. NOTE: starts at J=1 (not J=2) — the
-      J1->J2 strip was previously skipped, leaving an open wedge on the +Z bead side
-      only, so the rim looked one-sided as the height grew. J=1 closes it symmetrically. }
-    for J := 1 to InnerSeg - 1 do
+    { The rim is a closed D section. Traverse the circumference before
+      descending into the inner channel. Reversing this order inverts
+      every normal on the carbon sidewall, even with culling disabled. }
+    for J := 0 to InnerSeg do
     begin
-      AK  := I  * PPR + J;      BK  := NI * PPR + J;
-      AK1 := I  * PPR + J + 1;  BK1 := NI * PPR + J + 1;
-      IFS.FdCoordIndex.Items.Add(AK); IFS.FdCoordIndex.Items.Add(AK1);
-      IFS.FdCoordIndex.Items.Add(BK1); IFS.FdCoordIndex.Items.Add(BK); IFS.FdCoordIndex.Items.Add(-1);
+      AK  := I  * PPR + J; BK  := NI * PPR + J;
+      AK1 := I  * PPR + (J + 1) mod PPR; BK1 := NI * PPR + (J + 1) mod PPR;
+      IFS.FdCoordIndex.Items.Add(AK); IFS.FdCoordIndex.Items.Add(BK);
+      IFS.FdCoordIndex.Items.Add(BK1); IFS.FdCoordIndex.Items.Add(AK1);
+      IFS.FdCoordIndex.Items.Add(-1);
     end;
-
-    AK  := I  * PPR + InnerSeg;  BK  := NI * PPR + InnerSeg;
-    AK1 := I  * PPR + 0;         BK1 := NI * PPR + 0;
-    IFS.FdCoordIndex.Items.Add(AK); IFS.FdCoordIndex.Items.Add(AK1);
-    IFS.FdCoordIndex.Items.Add(BK1); IFS.FdCoordIndex.Items.Add(BK); IFS.FdCoordIndex.Items.Add(-1);
   end;
 
   if Ctx.AccumActive then
@@ -513,7 +600,7 @@ var
   WheelTrans, RotTrans: TTransformNode;
   A, I, J, LocalSpokeCount, TireSegments: Integer; OX, OY, ZO: Single;
   Mountain:Boolean;CasingR,RimOuterR,HubAngle,RotorRadius,RotorZ,AxleHalf,FlangeZ:Single;
-  HubColor,HubSpec:TVector3;HubShine:Single;
+  HubColor,HubSpec,Nipple,Valve:TVector3;HubShine:Single;Fork:TForkComponent;
 begin
   S := Ctx.Skeleton; M := S.MM;
   WR := WheelRadius * M;
@@ -542,7 +629,9 @@ begin
     RimInnerR := RimOuterR - RimH;
     RimHalfW := TW * 0.80;
     if Mountain then RimHalfW:=Min(RimHalfW,0.0175);
-    SpokeEndR := RimInnerR + 0.003;
+    { The coarsest three-segment inner ellipse is 13.4% shallower at
+      the centreline. Embed the spoke end in that section at every LOD. }
+    SpokeEndR := RimInnerR + 0.22 * RimH;
 
     Pos := Ctx.O(S[AxleName]);
     WheelTrans := TTransformNode.Create;
@@ -556,14 +645,20 @@ begin
     Ctx.BeginAccum(RotTrans);
 
     CasingR:=TW;TireSegments:=Ctx.LOD_TorusSeg;
+    { Close wheels occupy hundreds of pixels. Bound chord error in the
+      silhouette, keeping the inexpensive distant and intermediate rings. }
+    if Ctx.DetailLevel=2 then TireSegments:=48;
+    if Ctx.DetailLevel>=3 then TireSegments:=96;
     if Mountain then begin
       case Ctx.DetailLevel of 0:TireSegments:=24;1:TireSegments:=40;
         2:TireSegments:=64;else TireSegments:=96 end;
       if Ctx.DetailLevel>0 then CasingR:=TW-Min(0.0045,TW*0.16);
     end;
+    Ctx.Finish:=bsfTire;
     Ctx.AddTo(RotTrans, Ctx.MakeTorus(TVector3.Zero, RimR, CasingR,
       Ctx.Colors.Tire, Ctx.Colors.TireSpec, 0.15,TireSegments));
     if Mountain then MountainTread(Ctx,RimR,TW);
+    Ctx.Finish:=bsfPlain;
     if DiscBrakes then begin
       if I=0 then begin RotorRadius:=0.080;RotorZ:=S['rear_brake_disc'].Z end
       else begin RotorRadius:=0.090;RotorZ:=S['front_brake_disc'].Z end;
@@ -577,6 +672,7 @@ begin
       Ctx.Colors.Rim, Ctx.Colors.RimSpec, 0.6));
     Ctx.ColorRole:=bcrNone;Ctx.Finish:=bsfPlain;
 
+    if DiscBrakes then Ctx.Finish:=bsfAnodized;
     HP1 := Vector3(0, 0, -HubWidth / 2 * M);
     HP2 := Vector3(0, 0,  HubWidth / 2 * M);
     Ctx.AddTo(RotTrans, Ctx.MakeCylinder(HP1, HP2, 0.02,
@@ -585,6 +681,15 @@ begin
       { Flanges support crossed spokes. The rotor carrier joins the left
         flange to the disc plane; the axle reaches both dropout faces. }
       AxleHalf:=Abs(RotorZ)+0.012;
+      if Ctx.DetailLevel>=2 then
+        for J:=0 to 1 do begin
+          Valve:=Vector3(0,0,2*J-1);
+          BikeDetailTube(Ctx,[Valve*(AxleHalf-0.007),Valve*(AxleHalf+0.002),Valve*(AxleHalf+0.003)],
+            [Vector2(0.009,0.009),Vector2(0.009,0.009),Vector2(0.007,0.007)],
+            Vector3(1,0,0),HubColor,HubSpec,HubShine,10);
+          BikeDetailTube(Ctx,[Valve*(AxleHalf+0.002),Valve*(AxleHalf+0.0035)],
+            [Vector2(0.004,0.004)],Vector3(1,0,0),Ctx.Colors.Chrome,Ctx.Colors.ChromeSpec,1.0,6);
+        end;
       Ctx.Add(Ctx.MakeCylinder(Vector3(0,0,-AxleHalf),Vector3(0,0,AxleHalf),
         0.006,Ctx.Colors.Chrome,Ctx.Colors.ChromeSpec,1.0));
       for J:=0 to 1 do begin
@@ -598,21 +703,39 @@ begin
         0.026,HubColor,HubSpec,HubShine));
     end;
 
+    Ctx.Finish:=bsfPlain;
     LocalSpokeCount := Max(4, SpokeCount div Ctx.LOD_SpokeDivisor);
     for A := 0 to LocalSpokeCount - 1 do
     begin
       OX := Cos(2 * Pi * A / LocalSpokeCount) * SpokeEndR;
       OY := Sin(2 * Pi * A / LocalSpokeCount) * SpokeEndR;
-      if (A mod 2) = 0 then ZO := 0.015 else ZO := -0.015;
-      SP1 := Vector3(0, 0, ZO * 0.3);
-      SP2 := Vector3(OX, OY, ZO);
-      if Mountain then begin
+      { Wide at the hub, centred on the rim. Disc flanges carry
+        alternating leading and trailing spokes. }
+      ZO:=(1-2*(A mod 2))*HubWidth*M*0.40;
+      SP1:=Vector3(0,0,ZO);
+      SP2:=Vector3(OX,OY,0);
+      if DiscBrakes then begin
         HubAngle:=2*Pi*(A+(1-2*((A div 2)mod 2))*Min(4,LocalSpokeCount/4))/LocalSpokeCount;
-        SP1:=Vector3(Cos(HubAngle)*0.025,Sin(HubAngle)*0.025,Sign(ZO)*HubWidth*M*0.40);
-        SP2.Z:=Sign(ZO)*0.005;
+        SP1:=Vector3(Cos(HubAngle)*0.024,Sin(HubAngle)*0.024,ZO);
       end;
       Ctx.AddTo(RotTrans, Ctx.MakeQuad(SP1, SP2, 0.0008,
         Ctx.Colors.Spoke, Ctx.Colors.ChromeSpec, 0.9));
+      if Ctx.DetailLevel>=3 then begin
+        Nipple:=SP2-(SP2-SP1).Normalize*(SpokeEndR-RimInnerR+0.007);
+        BikeDetailTube(Ctx,[Nipple,SP2],[Vector2(0.0016,0.0016),Vector2(0.0021,0.0021)],
+          Vector3(0,0,1),Ctx.Colors.Spoke,Ctx.Colors.ChromeSpec,0.9,6);
+      end;
+    end;
+    if Ctx.DetailLevel>=2 then begin
+      { Valve remains midway between consecutive nipples at every LOD. }
+      Valve:=Vector3(Cos(Pi/SpokeCount),Sin(Pi/SpokeCount),0);
+      BikeDetailTube(Ctx,[Valve*(RimInnerR-0.016),Valve*(RimInnerR+0.22*RimH)],
+        [Vector2(0.0022,0.0022),Vector2(0.003,0.003)],Vector3(0,0,1),
+        Ctx.Colors.Spoke,Ctx.Colors.ChromeSpec,0.9,8);
+      BikeDetailTube(Ctx,[Valve*(RimInnerR-0.022),Valve*(RimInnerR-0.021),
+        Valve*(RimInnerR-0.014)],
+        [Vector2(0.002,0.002),Vector2(0.003,0.003),Vector2(0.0032,0.0032)],
+        Vector3(0,0,1),Vector3(0.026,0.031,0.038),Vector3(0.08,0.09,0.09),0.32,8);
     end;
 
     Ctx.EndAccum;
@@ -625,7 +748,11 @@ begin
     else
       Ctx.AddSteered(WheelTrans);
   end;
-  if DiscBrakes then MountainCalipers(Ctx);
+  if DiscBrakes then begin
+    Fork:=TForkComponent(FindComponent(TForkComponent));
+    DiscCalipers(Ctx,(Fork<>nil)and(Fork.ForkTravel>0),
+      (Builder is TBikeBuilder)and IsMountainBikePreset(TBikeBuilder(Builder).Preset));
+  end;
   if RimBrakes then BuildRimBrakes(Ctx);
 end;
 

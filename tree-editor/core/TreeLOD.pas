@@ -4,6 +4,7 @@ interface
 uses SysUtils, TreeMath, TreeModel;
 const
   TREE_LOD_VERSION = 1;
+  TREE_WOOD_PROJECTION_VERSION = 1;
   LOD_SIZE = 256;
   LOD_VIEWS = 4;
   LOD_AGES = 3;
@@ -23,7 +24,7 @@ function ReadLODMetadata(const Path: string; const Profile: TTreeParams; out Fra
 function ReadLODSeasonMetadata(const Path: string): Boolean;
 function ReadLODRelightMetadata(const Path:string):Boolean;
 implementation
-uses Math, Classes, TreeRecipe, TreeFoliageLOD, FPImage, FPWritePNG, FPReadPNG, fpjson, jsonparser;
+uses Math, Classes, TreeRecipe, TreeSeason, TreeFoliageLOD, FPImage, FPWritePNG, FPReadPNG, fpjson, jsonparser;
 function LODProfileKey(const Profile: TTreeParams): string;
 var S: string; I: Integer; H: LongWord;
 begin
@@ -31,6 +32,8 @@ begin
     hash the same CRLF representation on Android/Linux without rebaking images. }
   S:=AdjustLineBreaks(TreeToJSON(Profile),tlbsCRLF); H:=Hash32(TREE_LOD_VERSION);
   H:=Hash32(H xor (TREE_WOOD_VERSION shl 4));
+  if not TreeEvergreen(Profile.Species) then
+    H:=Hash32(H xor (TREE_WOOD_PROJECTION_VERSION shl 10));
   if LeafSprayIndex(Profile.Species)>=0 then H:=Hash32(H xor (TREE_LEAF_SPRAY_VERSION shl 20));
   if IsConifer(Profile.Species) then H:=Hash32(H xor (NEEDLE_COVERAGE_VERSION shl 24));
   if Profile.Species in [tsPine,tsSpruce] then
@@ -38,6 +41,7 @@ begin
   if Profile.Species=tsBirch then H:=Hash32(H xor (TREE_BIRCH_GEOMETRY_VERSION shl 16));
   if HasTreeFruit(Profile.Species) then H:=Hash32(H xor (TREE_FRUIT_GEOMETRY_VERSION shl 12));
   if Profile.Species=tsRowan then H:=Hash32(H xor (TREE_ROWAN_GEOMETRY_VERSION shl 8));
+  if Profile.Species=tsShrub then H:=Hash32(H xor (TREE_SHRUB_GEOMETRY_VERSION shl 14));
   if Profile.Species>=tsBamboo then H:=Hash32(H xor (TREE_REGIONAL_GEOMETRY_VERSION shl 16));
   for I:=1 to Length(S) do H:=Hash32(H xor Ord(S[I]));
   Result:=IntToHex(H,8);

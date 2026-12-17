@@ -18,14 +18,15 @@ and ride records.
 [Report an issue on the website](https://rezvivo.com/feedback) or
 [GitHub Issues](https://github.com/thpg/rezvivo/issues) · [License](LICENSE)
 
-## What's new in 0.7.0-alpha.1
+## What's new in 0.7.1-alpha.1
 
-- Choose the season and time of day from the ride panel. Windows, street lamps, headlights and bicycle lights illuminate the evening. Crickets accompany night rides under the moon and stars. In winter, snow settles on roofs, trees and the ground, and water turns to ice.
-- Rectangular asphalt repairs show different paving mixes. Patches of sand and gravel blend the shoulder into the road, including on Krylatskoye Island.
-- Cyclists anticipate passing traffic and move right for faster cars. Cars can overtake when there is room. Route preparation trims stationary or wandering GPS points at the start of a recorded ride.
-- The ride panel shows elapsed time. When the simulator has to slow the rider for traffic or steering, it can save unused pedalling energy and return it gradually once the way is clear.
-- CSV and FIT exports can include both power meters. The main power stream stays available to training apps, with the second meter recorded separately.
-- Spectators and pedestrians share a wider range of movements. Some check a phone or wave a flag. Character preparation reuses more work between rides. Automatic and manual camera changes work again on rides affected by the bicycle shadow.
+- On Windows, rides load faster. The game reuses more of the work it does to prepare riders, clothing and shaders. Shader preparation still finishes before you start pedalling.
+- Wheels roll over curbs more naturally. A tyre follows the edge even after the axle has passed it. Riders also have a more natural back, knee and ankle position on the bike.
+- New roads have a more varied mix of asphalt, gravel and dirt along the edges. Leaves change with the season. Bridge decks meet their approaches more smoothly, and fewer blades of grass flicker along dirt tracks.
+- Spectators turn to follow you as you pass. While waiting, some sit on the ground or crouch. Nearby riders and crowds take less work to draw.
+- Walls and roofs shimmer less when the camera moves. At night, nearby lights can cast shadows from several directions. Buildings, trees and parked cars have more detail up close.
+- Camera switching works again in affected rides. Route following also recovers more reliably when a mapped path runs through a gap too narrow for the group.
+- Opening the mini-map during a ride on Android no longer triggers a shader error. You can zoom in and out without a loading panel covering the streets.
 
 ## Features
 
@@ -277,69 +278,69 @@ Related topics: [zwift-alternative](https://github.com/topics/zwift-alternative)
 
 ## Videos
 
-Recordings from REZVIVO, with the in-game interface. Click a preview to play the
+Recorded in REZVIVO 0.7.1-alpha.1 with the in-game interface. Click a preview to play the
 video in your browser, or download the MP4 from the GitHub release.
 
 <table>
   <tr>
     <td align="center" width="50%">
-      <a href="https://rezvivo.com/static/videos/2026-10-15/pine-forest.mp4"><img src="docs/videos/2026-10-15/pine-forest-poster.webp" alt="Play: riding through a pine forest" width="440"></a><br>
+      <a href="https://rezvivo.com/static/videos/0.7.1-alpha.1/pine-forest.mp4"><img src="docs/videos/0.7.1-alpha.1/pine-forest-poster.webp" alt="Play: riding through a pine forest" width="440"></a><br>
       Riding through a pine forest · 1:01<br>
-      <a href="https://github.com/thpg/rezvivo/releases/download/v0.4.1-alpha.1/rezvivo-pine-forest.mp4">Download on GitHub</a>
+      <a href="https://github.com/thpg/rezvivo/releases/download/v0.7.1-alpha.1/rezvivo-pine-forest.mp4">Download on GitHub</a>
     </td>
     <td align="center" width="50%">
-      <a href="https://rezvivo.com/static/videos/2026-10-15/birch-road.mp4"><img src="docs/videos/2026-10-15/birch-road-poster.webp" alt="Play: a road among birch trees" width="440"></a><br>
+      <a href="https://rezvivo.com/static/videos/0.7.1-alpha.1/birch-road.mp4"><img src="docs/videos/0.7.1-alpha.1/birch-road-poster.webp" alt="Play: a road among birch trees" width="440"></a><br>
       A road among birch trees · 0:50<br>
-      <a href="https://github.com/thpg/rezvivo/releases/download/v0.4.1-alpha.1/rezvivo-birch-road.mp4">Download on GitHub</a>
+      <a href="https://github.com/thpg/rezvivo/releases/download/v0.7.1-alpha.1/rezvivo-birch-road.mp4">Download on GitHub</a>
     </td>
   </tr>
   <tr>
     <td align="center" colspan="2">
-      <a href="https://rezvivo.com/static/videos/2026-10-15/city-ride.mp4"><img src="docs/videos/2026-10-15/city-ride-poster.webp" alt="Play: city riding with companions" width="720"></a><br>
+      <a href="https://rezvivo.com/static/videos/0.7.1-alpha.1/city-ride.mp4"><img src="docs/videos/0.7.1-alpha.1/city-ride-poster.webp" alt="Play: city riding with companions" width="720"></a><br>
       City riding with companions · 1:45<br>
-      <a href="https://github.com/thpg/rezvivo/releases/download/v0.4.1-alpha.1/rezvivo-city-ride.mp4">Download on GitHub</a>
+      <a href="https://github.com/thpg/rezvivo/releases/download/v0.7.1-alpha.1/rezvivo-city-ride.mp4">Download on GitHub</a>
     </td>
   </tr>
 </table>
 
 ## Screenshots
 
-Click any preview to view the original, full-size screenshot.
+These screenshots are from REZVIVO 0.7.1-alpha.1. Click a preview to see it at full resolution.
 
 <table>
   <tr>
     <td align="center" colspan="2">
-      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/2026-10-11/group-climb.png"><img src="docs/screenshots/2026-10-11/group-climb-preview.webp" alt="Climbing with bots" width="900"></a><br>
+      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.7.1-alpha.1/group-climb.png"><img src="docs/screenshots/0.7.1-alpha.1/group-climb-preview.webp" alt="Climbing with bots" width="900"></a><br>
       Climbing with bots
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/2026-10-11/city-pair.png"><img src="docs/screenshots/2026-10-11/city-pair-preview.webp" alt="Riding together in the city" width="440"></a><br>
+      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.7.1-alpha.1/city-pair.png"><img src="docs/screenshots/0.7.1-alpha.1/city-pair-preview.webp" alt="Riding together in the city" width="440"></a><br>
       Riding together in the city
     </td>
     <td align="center" width="50%">
-      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/2026-10-11/river-descent.png"><img src="docs/screenshots/2026-10-11/river-descent-preview.webp" alt="Descending toward the river" width="440"></a><br>
+      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.7.1-alpha.1/river-descent.png"><img src="docs/screenshots/0.7.1-alpha.1/river-descent-preview.webp" alt="Descending toward the river" width="440"></a><br>
       Descending toward the river
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/2026-10-11/forest-walk.png"><img src="docs/screenshots/2026-10-11/forest-walk-preview.webp" alt="Explore the forest on foot" width="440"></a><br>
+      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.7.1-alpha.1/forest-walk.png"><img src="docs/screenshots/0.7.1-alpha.1/forest-walk-preview.webp" alt="Explore the forest on foot" width="440"></a><br>
       Explore the forest on foot
     </td>
     <td align="center" width="50%">
-      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/2026-10-11/overtaking.png"><img src="docs/screenshots/2026-10-11/overtaking-preview.webp" alt="Riders overtaking" width="440"></a><br>
+      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.7.1-alpha.1/overtaking.png"><img src="docs/screenshots/0.7.1-alpha.1/overtaking-preview.webp" alt="Riders overtaking" width="440"></a><br>
       Riders overtaking
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/2026-10-11/workout-library.png"><img src="docs/screenshots/2026-10-11/workout-library-preview.webp" alt="Interval workout library" width="440"></a><br>
+      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.7.1-alpha.1/workout-library.png"><img src="docs/screenshots/0.7.1-alpha.1/workout-library-preview.webp" alt="Interval workout library" width="440"></a><br>
       Interval workout library
     </td>
     <td align="center" width="50%">
-      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/2026-10-11/bike-fit.png"><img src="docs/screenshots/2026-10-11/bike-fit-preview.webp" alt="Rider and bicycle fitting" width="440"></a><br>
+      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.7.1-alpha.1/bike-fit.png"><img src="docs/screenshots/0.7.1-alpha.1/bike-fit-preview.webp" alt="Rider and bicycle fitting" width="440"></a><br>
       Rider and bicycle fitting
     </td>
   </tr>

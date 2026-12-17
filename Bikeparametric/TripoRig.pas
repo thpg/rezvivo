@@ -37,6 +37,10 @@ type
   TTripoVec4 = record X, Y, Z, W: Single; end;   { also a quaternion (x,y,z,w) }
   TTripoMat4 = array[0..15] of Single;            { COLUMN-MAJOR (glTF native) }
 
+  { Local angles in degrees for index, middle, ring, little and thumb.
+    The first three entries bend successive phalanges. The last spreads
+    the base around local Z, mirrored automatically on the other hand. }
+  TFingerAngles = array[0..4,0..3] of Single;
   TJointInf  = array[0..3] of Word;
   TWeightInf = array[0..3] of Single;
 
@@ -44,6 +48,7 @@ type
     BindLocal,BindWorld:array of TTripoMat4;
     Positions,Normals:array of TTripoVec3;
     ClothingRadiusX,ClothingRadiusZ:Single;
+    WaistSide,WaistFront:Single;
   end;
 
   TRigPoseState = record
@@ -92,6 +97,7 @@ type
     { Optional outerwear envelope, in normalized body metres. The walking
       arm solver leaves room for the garment; cycling grip IK is unchanged. }
     ClothingRadiusX,ClothingRadiusZ:Single;
+    WaistSide,WaistFront:Single;
     BendCache:  array of TTripoVec3;     { last bend (pole) direction per Mid joint, world
                                           frame; used by the stabilized IK to keep the
                                           elbow/knee from flipping side across the hint
@@ -126,10 +132,11 @@ type
     function JointDescendsFrom(Child, Ancestor: Integer): Boolean;
     function ForearmTwistJoints(Forearm, Hand: Integer; out T1, T2: Integer): Boolean;
     procedure DistributeForearmTwist(const Side: string);
-    function FingerDelta(J: Integer; Grip: Single): TTripoMat4;
-    procedure ApplyHandGrip(GripR, GripL: Single);
+    function FingerDelta(J: Integer; Grip: Single; Hood: Single=0): TTripoMat4;
+    procedure ApplyHandGrip(GripR, GripL: Single; HoodR: Single=0; HoodL: Single=0);
+    procedure PoseHandAngles(const Prefix:string; const Angles:TFingerAngles);
     procedure PoseFingers(const Prefix:string;Thumb,Index,Middle,Ring,Little:Single);
-    procedure ClosedHandMatrices(out Matrices: array of TTripoMat4);
+    procedure ClosedHandMatrices(out Matrices: array of TTripoMat4; Hood: Single=0);
     procedure BuildNameIndex;   { перестроить FNameKeys/FNameVals (из LoadFromFile) }
     procedure ResetPose;
     procedure SetJointDeltaQuat(J: Integer; const Q: TTripoVec4);
@@ -229,6 +236,8 @@ begin
     Result.BindWorld := Copy(BindWorld);
     Result.ClothingRadiusX := ClothingRadiusX;
     Result.ClothingRadiusZ := ClothingRadiusZ;
+    Result.WaistSide := WaistSide;
+    Result.WaistFront := WaistFront;
     Result.BuildNameIndex;
     Result.ResetPose;
     Result.ComputePose;
@@ -255,6 +264,8 @@ begin
     Result.SkinMatrix := Copy(SkinMatrix); Result.BendCache := Copy(BendCache);
     Result.ClothingRadiusX := ClothingRadiusX;
     Result.ClothingRadiusZ := ClothingRadiusZ;
+    Result.WaistSide := WaistSide;
+    Result.WaistFront := WaistFront;
     Result.FOrder := Copy(FOrder); Result.FOrderPos := Copy(FOrderPos);
     Result.FDescendantStart:=Copy(FDescendantStart);
     Result.FDescendantOrder:=Copy(FDescendantOrder);
@@ -841,34 +852,63 @@ begin
   SetWorldOrientation(E, HandQ);
 end;
 
-function TTripoRig.FingerDelta(J: Integer; Grip: Single): TTripoMat4;
-var S: string; A, Z: Single; Segment: Integer;
+function FingerRotation(Left:Boolean; Bend,Spread:Single):TTripoMat4; inline;
+begin
+  if Left then Spread:=-Spread;
+  Result:=Mat4FromQuat(QuatMul(QuatFromAxisAngle(0,0,1,Spread*Pi/180),
+    QuatFromAxisAngle(1,0,0,Bend*Pi/180)));
+end;
+
+procedure TTripoRig.PoseHandAngles(const Prefix:string; const Angles:TFingerAngles);
+const Names:array[0..4]of string=('Index','Middle','Ring','Little','Thumb');
+var Digit,K,J,Hand:Integer; Spread:Single;
+begin
+  Hand:=JointIndexByName(Prefix+'Hand');
+  if Hand<0 then Exit;
+  for Digit:=0 to 4 do
+    for K:=0 to 2 do begin
+      J:=JointIndexByName(Prefix+Names[Digit]+Chr(Ord('1')+K));
+      if J<0 then Continue;
+      if K=0 then Spread:=Angles[Digit,3] else Spread:=0;
+      Delta[J]:=FingerRotation(Prefix='L_',Angles[Digit,K],Spread);
+    end;
+  ComputePoseFrom(Hand);
+end;
+
+function TTripoRig.FingerDelta(J: Integer; Grip,Hood: Single): TTripoMat4;
+{ Local MCP/PIP/DIP angles, then abduction at the base joint. On a
+  brake hood the index reaches the nose while the ulnar fingers wrap
+  lower. The same local rotations drive the CPU and the GPU bind bank.
+  Other grips retain the authored curl, including walking and props. }
+const OnHood:TFingerAngles=(
+  (5,42.5,28,-5.5),(2,49.5,37.5,-4),(8.5,56.5,35.5,-6),
+  (22,55,35.5,-15),(20,37,32,59));
+var S: string; A, Z: Single; Segment,Digit: Integer;
 begin
   Result := Mat4Identity;
   if (J < 0) or (J >= JointCount) then Exit;
   S := JointName[J];
   if (Length(S) < 4) or not (S[Length(S)] in ['1'..'3']) then Exit;
   Segment := Ord(S[Length(S)]) - Ord('1');
-  Z := 0;
-  if Pos('_Thumb', S) > 0 then
-  begin
-    if Segment = 0 then begin
-      A := 12; Z := 55;
-      if Copy(S, 1, 2) = 'L_' then Z := -Z;
-    end else A := 35;
-  end
-  else if (Pos('_Index', S) > 0) or (Pos('_Middle', S) > 0) or
-    (Pos('_Ring', S) > 0) or (Pos('_Little', S) > 0) then
-  begin
-    if Segment = 1 then A := 85 else A := 65;
-  end else Exit;
-  if Grip < 0 then Grip := 0 else if Grip > 1 then Grip := 1;
-  Grip := Grip * Pi / 180;
-  Result := Mat4FromQuat(QuatMul(QuatFromAxisAngle(0, 0, 1, Z * Grip),
-    QuatFromAxisAngle(1, 0, 0, A * Grip)));
+  if Pos('_Thumb',S)>0 then Digit:=4
+  else if Pos('_Index',S)>0 then Digit:=0
+  else if Pos('_Middle',S)>0 then Digit:=1
+  else if Pos('_Ring',S)>0 then Digit:=2
+  else if Pos('_Little',S)>0 then Digit:=3
+  else Exit;
+  Z:=0;
+  if Digit=4 then begin
+    if Segment=0 then begin A:=12;Z:=55 end else A:=35;
+  end else if Segment=1 then A:=85 else A:=65;
+  if Hood>0 then begin
+    A:=A+(OnHood[Digit,Segment]-A)*Hood;
+    if Segment=0 then Z:=Z+(OnHood[Digit,3]-Z)*Hood;
+  end;
+  if Grip<0 then Grip:=0 else if Grip>1 then Grip:=1;
+  Result:=FingerRotation(S[1]='L',A*Grip,Z*Grip);
 end;
 
-procedure TTripoRig.ApplyHandGrip(GripR, GripL: Single);
+procedure TTripoRig.ApplyHandGrip(GripR, GripL, HoodR, HoodL: Single);
 var J: Integer;
 begin
   if JointIndexByName('L_IndexMetacarpal') < 0 then Exit;
@@ -877,8 +917,8 @@ begin
        (Pos('_Ring', JointName[J]) > 0) or (Pos('_Little', JointName[J]) > 0) or
        (Pos('_Thumb', JointName[J]) > 0) then
     begin
-      if Copy(JointName[J], 1, 2) = 'R_' then Delta[J] := FingerDelta(J, GripR)
-      else Delta[J] := FingerDelta(J, GripL);
+      if Copy(JointName[J], 1, 2) = 'R_' then Delta[J] := FingerDelta(J, GripR, HoodR)
+      else Delta[J] := FingerDelta(J, GripL, HoodL);
     end;
   ComputePose;
 end;
@@ -896,7 +936,7 @@ begin
   ComputePoseFrom(Hand);
 end;
 
-procedure TTripoRig.ClosedHandMatrices(out Matrices: array of TTripoMat4);
+procedure TTripoRig.ClosedHandMatrices(out Matrices: array of TTripoMat4; Hood: Single);
 var W: array of TTripoMat4; I, J, P: Integer; HasFingers: Boolean;
 begin
   SetLength(W, JointCount);
@@ -906,7 +946,7 @@ begin
   begin
     J := FOrder[I]; P := JointParent[J];
     W[J] := BindLocal[J];
-    if HasFingers then W[J] := Mat4Mul(W[J], FingerDelta(J, 1));
+    if HasFingers then W[J] := Mat4Mul(W[J], FingerDelta(J, 1, Hood));
     if P >= 0 then W[J] := Mat4Mul(W[P], W[J]);
     Matrices[J] := Mat4Mul(W[J], Mat4Inverse(BindWorld[J]));
   end;
@@ -1626,12 +1666,14 @@ begin
   State.Positions:=Copy(Positions);State.Normals:=Copy(Normals);
   State.BindLocal:=Copy(BindLocal);State.BindWorld:=Copy(BindWorld);
   State.ClothingRadiusX:=ClothingRadiusX;State.ClothingRadiusZ:=ClothingRadiusZ;
+  State.WaistSide:=WaistSide;State.WaistFront:=WaistFront;
 end;
 procedure TTripoRig.RestoreFit(const State:TRigFitState);
 begin
   Positions:=State.Positions;Normals:=State.Normals;
   BindLocal:=State.BindLocal;BindWorld:=State.BindWorld;
   ClothingRadiusX:=State.ClothingRadiusX;ClothingRadiusZ:=State.ClothingRadiusZ;
+  WaistSide:=State.WaistSide;WaistFront:=State.WaistFront;
 end;
 
 procedure TTripoRig.CaptureSimulation(var State:TRigPoseState);

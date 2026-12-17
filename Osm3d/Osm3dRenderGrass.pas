@@ -3,7 +3,7 @@ unit Osm3dRenderGrass;
 {$mode objfpc}{$H+}{$Q-}{$R-}
 interface
 uses {$IFDEF MSWINDOWS}Windows,{$ENDIF}Classes,SysUtils,Math,SyncObjs,CastleVectors,CastleBoxes,CastleFrustum,
-  CastleTransform,CastleRenderContext,{$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif},Osm3dGeomMesh,GrassModel,GrassRenderer,Osm3dRiderShadow,Osm3dMotionPrefetch,Osm3dCameraPrefetch;
+  CastleTransform,CastleRenderContext,{$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif},Osm3dGeomMesh,Osm3dGroundComposite,Osm3dTileX3D,GrassModel,GrassRenderer,Osm3dRiderShadow,Osm3dMotionPrefetch,Osm3dCameraPrefetch;
 type
   TGrassTriangle=packed record
     A,B,C:TVector3;Material:Integer;
@@ -82,6 +82,7 @@ type
     procedure RemoveTile(ACenterX,ACenterZ:Single);
     procedure ClearTiles;
     class procedure CleanupSharedGL;
+    function PatchCount:Integer;
     function DiagString:string;
     property ErrorMessage:string read FError;
     function OverlapReport:string;
@@ -97,9 +98,13 @@ function PrepareGrassSource(Mesh:TMesh;const TriMat:array of Integer;
   const Rules:TGrassSourceRules):TPreparedGrassSource;
 function PrepareGrassTileSource(Mesh:TMesh;const MatIds:array of Integer;
   OffX,OffZ:Single;ScaleX:Double;const Rules:TGrassSourceRules;
-  LegacyMaterial:Integer):TPreparedGrassSource;
+  LegacyMaterial:Integer;const Verges:TVergeDistances=nil):TPreparedGrassSource;
+procedure PrepareBridgeGrass(var Source:TPreparedGrassSource;Model:TTileModel;
+  const Rec:TTileMeshRec;OffX,OffZ:Single;ScaleX:Double);
+procedure ClipBridgeGrass(var Source:TPreparedGrassSource;Model:TTileModel;
+  const Rec:TTileMeshRec;OffX,OffZ:Single;ScaleX:Double);
 implementation
-uses Osm3dSceneLighting, Osm3dRtxMaterials,CastleUriUtils,CastleLog,CastleApplicationProperties,Osm3dGroundComposite,Osm3dGlslLib,Osm3dWind,
+uses Generics.Collections,Osm3dSceneLighting, Osm3dRtxMaterials,CastleUriUtils,CastleLog,CastleApplicationProperties,Osm3dGlslLib,Osm3dWind,
   Osm3dGpuAccount,Osm3dRenderInstanced,Osm3dStudioSettings,Osm3dVegetationQuality,TreeMath,CastleTimeUtils,VegetationRenderOptions,GrassRoots
   {$ifndef OpenGLES},GL,GLExt{$endif}
   {$IFDEF TILE_MEM_PROFILE},Osm3dMemCensus{$ENDIF};
@@ -210,8 +215,8 @@ begin
     Result.DensityAllowed[I]:=GrassMatDensity(I)>0;
   for I:=0 to High(Result.CompositeAllowed) do
     Result.CompositeAllowed[I]:=((I=GROUND_MAT_TERRAIN)or(I=GROUND_MAT_FOREST_FLOOR)or
-      (I=GROUND_MAT_GRASS)or(I=GROUND_MAT_MANIC_GRASS)or(I=GROUND_MAT_GARDEN)or
-      (I=GROUND_MAT_PITCH_GENERIC)or(I=GROUND_MAT_PITCH_FOOT))and Result.DensityAllowed[I];
+      (I=GROUND_MAT_GRASS)or(I=GROUND_MAT_MANIC_GRASS)or(I=GROUND_MAT_GARDEN))
+      and Result.DensityAllowed[I];
 end;
 function SameGrassSourceRules(const A,B:TGrassSourceRules):Boolean;
 begin
@@ -261,7 +266,7 @@ begin
 end;
 function PrepareGrassTileSource(Mesh:TMesh;const MatIds:array of Integer;
   OffX,OffZ:Single;ScaleX:Double;const Rules:TGrassSourceRules;
-  LegacyMaterial:Integer):TPreparedGrassSource;
+  LegacyMaterial:Integer;const Verges:TVergeDistances):TPreparedGrassSource;
 var Verts:TMeshVertexArray;Indices:TMeshIndexArray;I,N,A,B,C,M:Integer;
     Lo,Hi:TVector3;Legacy:Boolean;
   function Accept(T:Integer):Boolean;
@@ -292,11 +297,41 @@ begin
     Result.Triangles[N].UpA:=GrassNormalUp(Verts[A].Normal);
     Result.Triangles[N].UpB:=GrassNormalUp(Verts[B].Normal);
     Result.Triangles[N].UpC:=GrassNormalUp(Verts[C].Normal);
+    { On a gentle face gcSlopeRockMask is identically zero. Use the
+      same affine slot to carry the signed distance instead. Negative
+      values below -1 are reserved for this encoding. All three vertices
+      switch together, never interpolate distance against a slope. }
+    if (Length(Verges)>=Length(Verts)) and
+       (Min(Verges[A],Min(Verges[B],Verges[C]))<1.25) and
+       (Min(Result.Triangles[N].UpA,Min(Result.Triangles[N].UpB,Result.Triangles[N].UpC))>=0.88) then begin
+      Result.Triangles[N].UpA:=-2-Verges[A];Result.Triangles[N].UpB:=-2-Verges[B];
+      Result.Triangles[N].UpC:=-2-Verges[C];
+    end;
     Result.Triangles[N].Material:=M;
     with Result.Triangles[N]do begin GrassBoundsPoint(A,Lo,Hi);GrassBoundsPoint(B,Lo,Hi);GrassBoundsPoint(C,Lo,Hi);end;
     Inc(N);
   end;
   Result.Bounds:=Box3D(Lo-Vector3(1.5,0.1,1.5),Hi+Vector3(1.5,1.6,1.5));
+end;
+{ Keep the boolean operation in tile space. At 317 km adding the world
+  offset first rounds a local intersection to a 31 mm step. Translate the
+  completed source only once, with the same projection as the ground. }
+procedure PrepareBridgeGrass(var Source:TPreparedGrassSource;Model:TTileModel;
+  const Rec:TTileMeshRec;OffX,OffZ:Single;ScaleX:Double);
+var I:Integer;Lo,Hi:TVector3;
+  procedure Project(var P:TVector3);inline;
+  begin
+    P.X:=P.X*ScaleX+OffX;P.Z:=P.Z+OffZ;
+    GrassBoundsPoint(P,Lo,Hi);
+  end;
+begin
+  ClipBridgeGrass(Source,Model,Rec,0,0,1);
+  if Length(Source.Triangles)=0 then begin Source.Bounds:=TBox3D.Empty;Exit end;
+  Lo:=Vector3(1e30,1e30,1e30);Hi:=Vector3(-1e30,-1e30,-1e30);
+  for I:=0 to High(Source.Triangles) do with Source.Triangles[I] do begin
+    Project(A);Project(B);Project(C);
+  end;
+  Source.Bounds:=Box3D(Lo-Vector3(1.5,0.1,1.5),Hi+Vector3(1.5,1.6,1.5));
 end;
 function PickKind(Mat:Integer;Seed:LongWord):Integer;
 var I:Integer;V:Single;
@@ -438,6 +473,8 @@ begin
   end;
   Index.Ready:=True;Source.Spatial:=Index;Result:=True;
 end;
+
+{$I osm3d_bridge_grass.inc}
 
 function GrassSpatialCandidates(Source:TGrassSource;QueryMinX,QueryMinZ,QueryMaxX,QueryMaxZ:Integer;
   Worker:TGrassWorker):TGrassTriangleIds;
@@ -594,7 +631,7 @@ begin
     end;
     { Same interpolated normal Y as the ground fragment shader. Reuse three
       spare patch floats, retaining the 64-byte GPU descriptor. }
-    if Max(T.UpA,Max(T.UpB,T.UpC))<=0.44 then Continue;
+    if (T.UpA>=0) and (Max(T.UpA,Max(T.UpB,T.UpC))<=0.44) then Continue;
     UpX:=((T.UpC-T.UpA)*(T.B.Z-T.A.Z)-(T.UpB-T.UpA)*(T.C.Z-T.A.Z))/CrossV.Y;
     UpZ:=((T.UpB-T.UpA)*(T.C.X-T.A.X)-(T.UpC-T.UpA)*(T.B.X-T.A.X))/CrossV.Y;
     for Z:=Z0 to Z1 do begin
@@ -978,9 +1015,16 @@ begin Result:=0;for I:=0 to FSources.Count-1 do begin
   Inc(Result,Int64(TGrassSource(FSources[I]).Future.BufferCapacity)+TGrassSource(FSources[I]).Future.RootBytes);
   Inc(Result,Int64(TGrassSource(FSources[I]).Follow.BufferCapacity)+TGrassSource(FSources[I]).Follow.RootBytes);
 end;if FRenderer<>nil then Inc(Result,GRASS_BAKE_SIZE*GRASS_BAKE_SIZE*GRASS_ATLAS_LAYERS*4*4 div 3);end;
+function TGrassRenderer.PatchCount:Integer;
+var I:Integer;
+begin
+  Result:=0;
+  for I:=0 to FSources.Count-1 do Inc(Result,TGrassSource(FSources[I]).PatchCount);
+end;
+
 function TGrassRenderer.DiagString:string;
 var I,N,T,Visited:Integer;Submitted,IndexBytes,RootsBytes,RootPatches,RootTableBytes:Int64;Candidates,Rejected:QWord;
-begin N:=0;T:=0;Visited:=0;IndexBytes:=0;for I:=0 to FSources.Count-1 do begin Inc(N,TGrassSource(FSources[I]).PatchCount);Inc(T,Length(TGrassSource(FSources[I]).Triangles));Inc(Visited,TGrassSource(FSources[I]).VisitedTriangles);Inc(IndexBytes,TGrassSource(FSources[I]).IndexBytes);end;
+begin N:=PatchCount;T:=0;Visited:=0;IndexBytes:=0;for I:=0 to FSources.Count-1 do begin Inc(T,Length(TGrassSource(FSources[I]).Triangles));Inc(Visited,TGrassSource(FSources[I]).VisitedTriangles);Inc(IndexBytes,TGrassSource(FSources[I]).IndexBytes);end;
   RootsBytes:=0;RootPatches:=0;RootTableBytes:=0;Candidates:=0;Rejected:=0;
   for I:=0 to FSources.Count-1 do begin
     Inc(RootsBytes,TGrassSource(FSources[I]).RootBytes);

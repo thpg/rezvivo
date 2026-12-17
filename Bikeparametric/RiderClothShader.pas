@@ -7,6 +7,16 @@ interface
 { Shared by the runtime and Avatar Editor. Keep fabric masks and tone
   preservation identical in all previews. }
 const
+  { Dedicated anatomical materials contain no cloth or hair. The original
+    hue key flattened albedo to a single hue, clipping the lightest skin
+    presets. Preserve the scan's colour ratios and local contrast. Both
+    the target and the neutral reference arrive in linear space. }
+  RIDER_SKIN_TONE_GLSL =
+    'uniform vec3 uDye,uDyeKey;uniform float uDyeAmt;'+LineEnding+
+    'void PLUG_rider_skin_tint(inout vec4 c) {'+LineEnding+
+    '  vec3 tone=uDye/max(uDyeKey,vec3(.01));'+LineEnding+
+    '  c.rgb*=mix(vec3(1.),tone,clamp(uDyeAmt,0.,1.));'+LineEnding+
+    '}';
   RIDER_CLOTH_DYE_GLSL =
     'uniform vec3 uDye;' + LineEnding +
     'uniform vec3 uDyeKey;' + LineEnding +

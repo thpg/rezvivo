@@ -241,6 +241,7 @@ begin
     '  else{if(n==1){theta=blend(-2,4,pace)*amount;knee=blend(20,62,pace)*amount;}else if(n==2){theta=blend(6,22,pace)*amount;knee=blend(14,42,pace)*amount;}else{the' +
     'ta=blend(10,27,pace)*amount;knee=blend(5,14,pace)*amount;}}'#10 +
     '  float atPhase=fract(duty+knots[n]*(1-duty)-side*.5+1);vec3 hip=hipAtPhase(side,atPhase);'#10 +
+    '  if(amount<1)hip+=fwd*((1-amount)*dot(center-hip,fwd));'#10 +
     '  vec3 rel=fwd*(upperLength*sin(radians(theta))+lowerLength*sin(radians(theta-knee)));rel.y=-upperLength*cos(radians(theta))-lowerLength*cos(radians(theta-knee)' +
     ');'#10 +
     '  points[n]=hip+rel;points[n].y+=slope*dot(points[n],fwd);points[n]+=lat*(dot(center,lat)+(1-2*side)*halfWidth-dot(points[n],lat));'#10 +

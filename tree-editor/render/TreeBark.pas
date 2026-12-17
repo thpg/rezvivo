@@ -6,6 +6,32 @@ type TBarkPixels=array of Byte;
 function LoadBarkLayer(const Directory:string; Layer:Integer):TBarkPixels;
 implementation
 uses Classes,SysUtils,Math,FPImage,FPReadJPEG{$ifdef ANDROID},CastleDownload{$endif};
+procedure LoadBirchChannel(const Directory: string; var Pixels: TBarkPixels);
+const Count = BARK_TEXTURE_SIZE*BARK_TEXTURE_SIZE;
+var
+  Path: string;
+  Input: TStream;
+  Reflectance: array of Byte;
+  I: Integer;
+begin
+  { The colour layers already use RGBA8. Store paper bark in the unused
+    alpha of the oak layer, keeping the eight slices and the sampler. }
+  Path := IncludeTrailingPathDelimiter(Directory)+'silver-birch.r8';
+  {$ifdef ANDROID}
+  Input := Download(Path);
+  {$else}
+  Input := TFileStream.Create(Path,fmOpenRead or fmShareDenyWrite);
+  {$endif}
+  try
+    if Input.Size <> Count then raise Exception.Create('Invalid birch channel: '+Path);
+    SetLength(Reflectance,Count);
+    Input.ReadBuffer(Reflectance[0],Count);
+    for I := 0 to Count-1 do Pixels[I*4+3] := Reflectance[I];
+  finally
+    Input.Free;
+  end;
+end;
+
 function LoadBarkLayer(const Directory:string; Layer:Integer):TBarkPixels;
 const Names:array[0..3]of string=('jolcham_oak_bark_01','pine_bark','bark_willow','trident_maple_bark');
 var Img:TFPMemoryImage;Reader:TFPReaderJPEG;Path:string;Stream:TStream;
@@ -33,5 +59,6 @@ begin
       Result[I+2]:=Channel(C.Blue,D.Blue);Result[I+3]:=255;
     end;
   finally Stream.Free;Reader.Free;Img.Free;end;
+  if Layer=0 then LoadBirchChannel(Directory,Result);
 end;
 end.

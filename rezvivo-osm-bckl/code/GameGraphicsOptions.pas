@@ -5,7 +5,7 @@ unit GameGraphicsOptions;
 
 interface
 
-uses SysUtils, Osm3dRenderProfile;
+uses SysUtils, Osm3dRenderProfile, Osm3dShadowPolicy;
 
 type
   TGraphicsOption = (goFrameLimit, goAntialiasing, goShadowSize,
@@ -13,7 +13,8 @@ type
     goVegetationCache, goVegetationAdaptive,goHair,goSoftening,goWorldShadows,goRtxReflections,goRiderComplexity,goWorldComplexity,goVegetationComplexity,goRenderer,goWorldCache,goUpscaleSmoothing,goNeuralRiders);
   TGraphicsPreset = (gpEconomy, gpLight, gpBalanced, gpHigh);
   TGraphicsValues = array[TGraphicsOption] of Integer;
-  TGraphicsChangeEvent = procedure(Sender: TObject; Option: TGraphicsOption) of object;
+  TGraphicsOptions = set of TGraphicsOption;
+  TGraphicsChangeEvent = procedure(Sender: TObject; Changed: TGraphicsOptions) of object;
 
 const
   GraphicsKeys: array[TGraphicsOption] of String =
@@ -69,6 +70,12 @@ function ValidGraphicsValue(Option: TGraphicsOption; Value: Integer): Boolean;
 function OfferRenderScale(Choice, Current: Integer; FullRenderer, ScreenShadows, SmallViewport: Boolean): Boolean;
 function ShadowFilterForBackend(Filter,Backend:Integer):Integer;
 function EffectiveGraphicsValue(Option: TGraphicsOption; Value: Integer): Integer;
+{ Resolve capability limits and interdependent choices for a single version of
+  the settings. Never store the result back just to query a render option. }
+function ResolvedGraphicsValue(const Values:TGraphicsValues; Option:TGraphicsOption):Integer;
+function ResolvedGraphicsProfile(const Values:TGraphicsValues):TGraphicsValues;
+function GraphicsShadowPlan(const Values:TGraphicsValues; Enabled,World:Boolean):TShadowPlan;
+function GraphicsChanges(const Before,After:TGraphicsValues):TGraphicsOptions;
 function GraphicsOptionAvailable(Option: TGraphicsOption): Boolean;
 { Negative AA values are a resolution choice, never a multisample count. }
 function GraphicsResolutionScale(Antialiasing: Integer): Single;
@@ -103,7 +110,6 @@ const
   Distances: array[TGraphicsPreset] of Integer = (60,60,100,160);
   Trees: array[TGraphicsPreset] of Integer = (0,0,2,3);
   Textures: array[TGraphicsPreset] of Integer = (1,1,2,3);
-var O: TGraphicsOption;
 begin
   Result:=Original; { Preserve frame pacing, MSAA and renderer selection. }
   Result[goShadowSize]:=ShadowSizes[Preset];Result[goShadowFilter]:=Filters[Preset];
@@ -116,7 +122,7 @@ begin
   if (Preset=gpBalanced) and not UniversalRenderer then
     Result[goShadowSize]:=0;
   Result[goSoftening]:=0;
-  for O:=Low(O) to High(O) do Result[O]:=EffectiveGraphicsValue(O,Result[O]);
+  Result:=ResolvedGraphicsProfile(Result);
 end;
 
 function MatchingGraphicsPreset(const Values: TGraphicsValues): Integer;
@@ -169,6 +175,34 @@ begin
     goTextures, goRiderComplexity, goWorldComplexity,
     goVegetationComplexity, goHair: Result := Min(Value, 1);
   end;
+end;
+
+function ResolvedGraphicsValue(const Values:TGraphicsValues; Option:TGraphicsOption):Integer;
+begin
+  Result:=Values[Option];
+  if Option=goShadowFilter then
+    Result:=ShadowFilterForBackend(Result,EffectiveGraphicsValue(goWorldShadows,Values[goWorldShadows]));
+  Result:=EffectiveGraphicsValue(Option,Result);
+end;
+
+function ResolvedGraphicsProfile(const Values:TGraphicsValues):TGraphicsValues;
+var O:TGraphicsOption;
+begin
+  for O:=Low(O) to High(O) do Result[O]:=ResolvedGraphicsValue(Values,O);
+end;
+
+function GraphicsShadowPlan(const Values:TGraphicsValues; Enabled,World:Boolean):TShadowPlan;
+begin
+  Result:=ShadowPlan(Enabled,World,Values[goRtxReflections]<>0,Values[goWorldShadows],
+    Values[goShadowSize],Values[goShadowFilter],Values[goShadowDistance]);
+end;
+
+function GraphicsChanges(const Before,After:TGraphicsValues):TGraphicsOptions;
+var O:TGraphicsOption;
+begin
+  Result:=[];
+  for O:=Low(O) to High(O) do
+    if Before[O]<>After[O] then Include(Result,O);
 end;
 
 function GraphicsChoiceCount(Option: TGraphicsOption): Integer;

@@ -281,6 +281,84 @@ begin
  end;
  Check((Steps>35) and (Body>4.15),'turn did not move actual body in steps');
 end;
+procedure CheckStanceDecisions;
+var S,Paused:TSpectatorState;Rider:TSpectatorPasser;
+    FPS,Seed,CaseId,K,First,Previous,Steps,Pivots:Integer;
+    Dt,T,Body,PreviousYaw,Target,Side,Forecast,EndYaw,Travel:Single;
+    Cancelled,Air,HasLoad,Saw,Switched:Boolean;Landing:TVector2;
+begin
+  Rider:=Default(TSpectatorPasser);
+  Rider.Position:=Vector3(7,0,0.5);Rider.Forward:=Vector3(-1,0,0);
+  Near(PassingYawChange(Rider,TVector3.Zero),0,1e-6,'stationary forecast');
+  for FPS in [12,30,60,144] do for Seed:=0 to 23 do for CaseId:=0 to 8 do begin
+    Dt:=1/FPS;Side:=1-2*(Seed and 1);Body:=0;
+    S:=Default(TSpectatorState);S.Action:=saWave;S.Gesture:=WaitingGesture(Seed,0);
+    if CaseId=6 then begin
+      S.Action:=saIdle;StartSpectatorRest(S,rpSquatting)
+    end;
+    FacePasser(S,Seed,0,0,0,False,Body);
+    First:=-1;Steps:=0;Pivots:=0;Travel:=0;EndYaw:=0;Landing:=TVector2.Zero;
+    Saw:=False;Air:=False;HasLoad:=False;Switched:=False;Cancelled:=False;
+    for K:=1 to 5*FPS do begin
+      T:=K*Dt;Forecast:=0;Target:=1.7*Side;
+      case CaseId of
+        0:Target:=0.88*Sin(1.34*T);
+        1:Target:=1.95*Sin(4.7*T)*Side;
+        2:Target:=DegToRad(88)*Side;
+        3:Target:=ArcTan2(Sin(Pi+0.138*Sin(T*6.28)),Cos(Pi+0.138*Sin(T*6.28)));
+        4:if S.Turn.Swing>=0 then Cancelled:=True;
+        5:if Air then Switched:=True;
+        7:begin
+          Rider.Position:=Vector3(Side*7,0,0.5);Rider.Forward:=Vector3(-Side,0,0);Rider.Speed:=11;
+          Target:=ArcTan2(Rider.Position.X,Rider.Position.Z);
+          Forecast:=PassingYawChange(Rider,TVector3.Zero);
+          Check(Target*Forecast<0,'forecast tracked the wrong direction');
+        end;
+        8:if T>2.25 then S.ReturningToRest:=True;
+      end;
+      if Cancelled or Switched then Target:=0;
+      Previous:=S.Turn.Swing;PreviousYaw:=Body;
+      FacePasser(S,Seed,Dt,Target,0,False,Body,Forecast);
+      Travel:=Travel+Abs(Body-PreviousYaw);
+      if (K=FPS) or (K=FPS*2) then begin
+        Paused:=S;PreviousYaw:=Body;
+        FacePasser(Paused,Seed,0,-Target,0,False,PreviousYaw,-Forecast);
+        Check((PreviousYaw=Body) and CompareMem(@S,@Paused,SizeOf(S)),'paused turn advanced');
+      end;
+      if (Previous<0) and (S.Turn.Swing>=0) then begin
+        if First<0 then First:=S.Turn.Swing;
+        if S.Turn.Pivot then Inc(Pivots) else Inc(Steps);
+        EndYaw:=S.Turn.EndYaw;Landing:=S.Turn.StepTo;
+      end;
+      if Abs(S.Gesture.StepWeight)>0.09 then HasLoad:=True;
+      if Max(S.Gesture.StepLift[0],S.Gesture.StepLift[1])>0.015 then begin
+        Check(HasLoad,'shoe lifted before transferring weight');
+        Air:=True;
+      end;
+      if (CaseId=5) and Switched and (Previous>=0) then begin
+        Check((EndYaw=S.Turn.EndYaw) and ((Landing-S.Turn.StepTo).LengthSqr=0),'retargeted in flight');
+        if S.Turn.Swing<0 then Saw:=True;
+      end;
+      Check(S.Turn.Center.LengthSqr<Sqr(0.271),'turn wandered out of the verified patch');
+      Check(S.Gesture.StepLift[0]*S.Gesture.StepLift[1]=0,'turn lost both supports');
+    end;
+    case CaseId of
+      0,1,7:Check((Steps=0) and (Pivots=0) and (Abs(Body)<0.26),'unnecessary turn for a glance');
+      2:begin
+        Check((Steps=1) and (Pivots<=1) and Air,'extra or missing footfall for a side turn');
+        Check(First=Ord(Side<0),'turn crossed the trailing leg');
+      end;
+      3:Check((Travel<2.1) and (Abs(Body)>0.8),'repeated reversals at pi');
+      4:Check(Cancelled and not Air and (S.Turn.Center.LengthSqr=0),'took an obsolete step');
+      5:Check(Saw,'did not finish an interrupted swing');
+      6:Check((First<0) and (Body=0),'turning under bent knees');
+      8:Check((Abs(Body)<0.005) and (S.Turn.Center.LengthSqr<1e-7) and
+        (Abs(S.Gesture.HeelYaw[0])+Abs(S.Gesture.HeelYaw[1])<0.0001),'lost the original seat');
+    end;
+  end;
+  Writeln('PASS stance, attention, rear crossing, recovery, forecast and cancellation at four rates');
+end;
+
 procedure CheckJumpMotion;
 const Knots:array[0..4]of Single=(0.20,0.32,0.70,0.82,1.10);
       ExpectedH:array[0..4]of Single=(-0.065,0,0,-0.10,0);
@@ -372,8 +450,127 @@ begin
   Check(S.Turn.Center.Length>0.04,'turn must move the supporting base');
   Check(S.Turn.Center.Length<=0.271,'pivot drifted away from the shoulder');
 end;
+procedure CheckRestingCrowd;
+var S,Replay:TSpectatorState;I,K,Tick,Fps,Seats,Squats,SmallSites:Integer;
+  P:TRestPosture;Yaw,Prev,Dt:Single;Stayed,WasActive:Boolean;
 begin
- CheckPasserSelection;CheckShoulderSpacing;CheckTurning;CheckChangingRoles;CheckRoadsideMixture;CheckLayout;CheckJumpMotion;CheckGestures;CheckRunLifecycle(10);CheckRunLifecycle(30);CheckRunLifecycle(144);
+  Seats:=0;Squats:=0;SmallSites:=0;
+  for I:=0 to 4095 do begin
+    P:=SpectatorRestPosture(I,True);
+    if P=rpSeated then Inc(Seats);
+    if P=rpSquatting then Inc(Squats);
+    if P<>rpStanding then
+      Check(HandItemFor(WaitingGesture(I,0).WaitingPose)=hiNone,'low pose occupied hand');
+    if SpectatorRestPosture(I,False)<>rpStanding then Inc(SmallSites);
+  end;
+  Check((Seats>150) and (Squats>150) and (Seats+Squats<1152),'resting crowd proportion');
+  Check((SmallSites>0) and (SmallSites*2<Seats+Squats),'small roadside group distribution');
+  for K:=0 to 2 do begin
+    case K of 0:Fps:=12;1:Fps:=60;else Fps:=144 end;
+    Dt:=1/Fps;
+    for I in [2,5,13] do begin
+      S:=Default(TSpectatorState);S.Gesture:=WaitingGesture(I,0);Yaw:=0;
+      if I=2 then P:=rpSquatting else P:=rpSeated;
+      StartSpectatorRest(S,P);Stayed:=I=5;WasActive:=False;
+      for Tick:=1 to Round(1.0/Dt) do begin
+        StepSpectator(S,I,Dt,7,0,True,True,False,True,True);
+        FacePasser(S,I,Dt,1.8,0,False,Yaw);
+        Near(S.Gesture.Squat,1,0.0001,'waiter rose before the ride');
+        Near(S.Gesture.Seat,Ord(P=rpSeated),0.0001,'seat at rest');
+        Near(Yaw,0,0.0001,'feet turned under folded knees');
+      end;
+      Replay:=S;
+      for Tick:=1 to Round(6.6/Dt) do begin
+        Prev:=S.PostureProgress;
+        StepSpectator(S,I,Dt,6,6,True,True,False,True,True);
+        StepSpectator(Replay,I,Dt,6,6,True,True,False,True,True);
+        Check((S.Gesture.Squat=Replay.Gesture.Squat) and (S.Gesture.Seat=Replay.Gesture.Seat) and
+              (S.Gesture.Wave=Replay.Gesture.Wave) and (S.Action=Replay.Action),'rest replay diverged');
+        Check((S.PostureProgress<=Prev) and (S.PostureProgress>=Prev-Dt-0.0001),'abrupt rise');
+        Check((S.Gesture.Seat<=S.Gesture.Squat) and (S.Gesture.Squat<=1),'invalid low blend');
+        if Stayed then Near(S.Gesture.Seat,1,0.00001,'seated fan should stay seated')
+        else if S.Gesture.Squat>0 then Check(S.Action=saIdle,'greeting started before standing');
+        Check((S.Speed=0) and (S.Travel=0),'low pose became a runner');
+        WasActive:=WasActive or (Max(Max(S.Gesture.Wave,S.Gesture.Clap),S.Gesture.Dance)>0.42);
+      end;
+      Check(WasActive,'no response to passing rider');
+      if not Stayed then begin
+        Near(S.PostureProgress,0,0.0001,'rise never completed');
+        for Tick:=1 to Round(32.0/Dt) do begin
+          StepSpectator(S,I,Dt,54,1,False,False,False,False,False);
+          FacePasser(S,I,Dt,-2.14,0,False,Yaw);
+          if S.PostureProgress>0 then begin
+            Check(S.Turn.Swing<0,'sat with a foot in the air');
+            Near(Yaw,0,0.04,'turned away from verified ground');
+            Check(S.Turn.Center.LengthSqr<0.000025,'sat outside verified ground');
+          end;
+        end;
+        Near(S.Gesture.Squat,1,0.0001,'rest did not resume');
+      end;
+    end;
+  end;
+  S:=Default(TSpectatorState);S.Gesture:=WaitingGesture(5,0);
+  StartSpectatorRest(S,rpSeated);
+  for Tick:=1 to 720 do begin
+    StepSpectator(S,5,1/60,52,0,False,True,False,False,False,nil,True);
+    if Tick>150 then Near(S.PostureProgress,0,0.0001,'seated on snow');
+  end;
+  S.Rising:=False;S.Elapsed:=8;
+  for Tick:=1 to 25 do StepSpectator(S,5,1/60,48,0,False,True,False,False,False);
+  Check((S.PostureProgress>0.01) and (S.PostureProgress<0.5),'rest did not start');
+  for Tick:=1 to 180 do StepSpectator(S,5,1/60,33,0,False,True,False,False,False);
+  Near(S.PostureProgress,1,0.0001,'stalled halfway through sitting');
+  Writeln('PASS rest distribution, crouch, rise, seated greeting, snow and replay');
+end;
+
+procedure CheckConversationPair;
+var A,B:TSpectatorState;P:TSpectatorPeer;I:Integer;SawPoint,SawNod,SawBoth:Boolean;
+begin
+  A:=Default(TSpectatorState);B:=Default(TSpectatorState);
+  P:=Default(TSpectatorPeer);P.ShowRider:=True;
+  SawPoint:=False;SawNod:=False;SawBoth:=False;
+  for I:=0 to 390 do begin
+    P.Time:=I/60;P.First:=True;P.Yaw:=1.05;
+    StepSpectator(A,3,1/60,28,0,False,True,True,False,False,@P);
+    P.First:=False;P.Yaw:=-1.05;
+    StepSpectator(B,0,1/60,28,0,False,True,True,False,False,@P);
+    Check(Abs(A.Gesture.Conversation-B.Gesture.Conversation)<0.0001,'unpaired attention');
+    if A.Gesture.Conversation>0.5 then begin
+      Check((A.Gesture.ConversationSide=1) and (B.Gesture.ConversationSide=-1),'gaze followed dominant hand');
+      Check((A.Gesture.PeerYaw>0) and (B.Gesture.PeerYaw<0),'lost conversation side');
+    end;
+    Check(B.Gesture.Point=0,'listener points too');
+    SawBoth:=SawBoth or ((A.Gesture.Speaker>0.85) and (B.Gesture.Speaker=0));
+    SawPoint:=SawPoint or ((A.Gesture.Point>0.8) and (B.Gesture.FollowPoint>0.8));
+    SawNod:=SawNod or (B.Gesture.Nod>0.8);
+  end;
+  Check(SawPoint and SawNod and SawBoth,'dialogue timing collapsed');
+  Check((A.Gesture.Conversation=0) and (B.Gesture.FollowPoint=0),'retained dialogue');
+  Writeln('PASS pointing, attention and listener nod');
+end;
+
+
+procedure CheckPoseIntervals;
+var C:TCharacterCheer;Quiet,Phone,Moving:Single;
+begin
+  C:=WaitingGesture(5,1.5);C.Squat:=1;C.Seat:=1;
+  Quiet:=SpectatorPoseInterval(C,6,0);
+  C.WaitingPose:=wpPhone;Phone:=SpectatorPoseInterval(C,6,0);
+  C.WaitingPose:=wpFold;C.Seat:=0.8;Moving:=SpectatorPoseInterval(C,6,0);
+  Check((Quiet>Phone)and(Phone>Moving)and(Moving<=1/30),'rise lost priority');
+  Check(SpectatorPoseInterval(C,22,0)<SpectatorPoseInterval(C,39,0),'distance cadence');
+  C.Seat:=1;C.Clap:=1;
+  Check(SpectatorPoseInterval(C,6,0)=Moving,'seated applause is moving');
+  C.Clap:=0;C.GroundHand:=0.2;
+  Check(SpectatorPoseInterval(C,6,0)=Moving,'planting a hand is moving');
+  C.GroundHand:=0;C.StepLift[1]:=0.012;
+  Check(SpectatorPoseInterval(C,6,0)=Moving,'turn step is moving');
+  Writeln('PASS spectator idle, prop, turn, clap and rise cadence');
+end;
+
+begin
+ CheckRestingCrowd;CheckConversationPair;CheckPoseIntervals;
+ CheckPasserSelection;CheckShoulderSpacing;CheckTurning;CheckStanceDecisions;CheckChangingRoles;CheckRoadsideMixture;CheckLayout;CheckJumpMotion;CheckGestures;CheckRunLifecycle(10);CheckRunLifecycle(30);CheckRunLifecycle(144);
  CheckStartAndConversation(10);CheckStartAndConversation(30);CheckStartAndConversation(144);
  Writeln('PASS SpectatorBehaviorTests ',Checks,' synthetic layout/state checks');
 end.

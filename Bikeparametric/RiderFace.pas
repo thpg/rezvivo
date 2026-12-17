@@ -340,8 +340,14 @@ begin
     fades at the camera boundary. No independent clock that breaks rewind. }
   Target:=Target*FVisibility;
   EyeTarget:=TVector3.Zero;
-  if GeometricEyes then EyeTarget:=Vector3(RiderFaceBlink(FaceTime),
-    FRequestedGaze.X+0.035*Sin(FaceTime*0.31)*Sin(FaceTime*0.73),FRequestedGaze.Y+0.012*Sin(FaceTime*0.43))*FVisibility;
+  if GeometricEyes then begin
+    EyeTarget:=Vector3(RiderFaceBlink(FaceTime),
+    FRequestedGaze.X+0.035*Sin(FaceTime*0.31)*Sin(FaceTime*0.73),FRequestedGaze.Y+0.012*Sin(FaceTime*0.43));
+    { The upper lid follows a downward gaze. Preserve a full blink and
+      keep an eye looking straight ahead entirely open. }
+    EyeTarget.X:=EyeTarget.X+(1-EyeTarget.X)*Max(0,FRequestedGaze.Y)*0.70;
+    EyeTarget:=EyeTarget*FVisibility;
+  end;
   if not Reactivated and((Target-FControls).LengthSqr<1e-12)and((EyeTarget-FEyeControls).LengthSqr<1e-12)then begin
     { CPU body posing resets joint nodes each frame. Reapply a held facial
       expression there; the GPU palette can remain unchanged. }

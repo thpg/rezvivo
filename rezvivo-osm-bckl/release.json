@@ -1,8 +1,8 @@
 {
-  "version": "0.7.0-alpha.1",
-  "build": 28,
-  "file_version": "0.7.0.28",
+  "version": "0.7.1-alpha.1",
+  "build": 29,
+  "file_version": "0.7.1.29",
   "channel": "alpha",
   "neural_riders": false,
-  "notes": "Choose the time of day, ride on wintry roads and see different asphalt repairs and gravel shoulders. Riders anticipate traffic, a ride timer tracks elapsed time, and CSV and FIT recordings can keep readings from two power meters."
+  "notes": "Rides start sooner on Windows. Wheels roll over curbs more naturally, spectators turn to follow you, and roads, bridges and shoulders have finer detail. Walls, roofs and grass shimmer less as the camera moves."
 }

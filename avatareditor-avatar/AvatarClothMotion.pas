@@ -104,7 +104,7 @@ type
   end;
 procedure AdvanceClothMotionState(var State:TClothSimulationState;Dt,Speed:Single);
 implementation
-uses GltfCore, AvatarWardrobe, AvatarWardrobeGeometry, AvatarGarmentPattern, AvatarFabricMaterial, AvatarDenimMaterial, AvatarGarmentDrape, RiderShaderSharing, CastleRenderOptions, RiderRuntimeAudit;
+uses GltfCore, AvatarWardrobe, AvatarWardrobeGeometry, AvatarGarmentPattern, AvatarFabricMaterial, AvatarDenimMaterial, AvatarWalkingShoeMaterial, AvatarGarmentDrape, RiderShaderSharing, CastleRenderOptions, RiderRuntimeAudit;
 
 procedure AdvanceClothMotionState(var State:TClothSimulationState;Dt,Speed:Single);
 var I,N:Integer;Step,Acceleration:Single;
@@ -166,6 +166,7 @@ begin
     FPelvisRest:=Vector3(Bind[12],Bind[13],Bind[14]);
   end;
   FRig.ClothingRadiusX:=0;FRig.ClothingRadiusZ:=0;
+  FRig.WaistSide:=0;FRig.WaistFront:=0;
   MeasureLowerLayer;
   if Root<>nil then Root.EnumerateNodes(TShapeNode,@Visit,False);
   RefreshSurfaceBindings;
@@ -615,13 +616,20 @@ begin
     S.Add(ClothRigGLSL);S.Add('uniform float acSkirtScale;');
     S.Add('attribute vec2 acSkirtParam;uniform vec4 acSkirtRadii;uniform vec2 acSkirtLegOffsets;');
     S.Add('uniform vec3 acSkirtHipSections['+IntToStr(SkirtHipSectionCount)+'];');
+    { Leg and hip support planes can exchange order half-way across a quad.
+      A finite transition keeps the tangent continuous without reducing the
+      collision bound. A skirt panel may slide, but not jump from the centre
+      of one thigh to the other in the space of one vertex. }
+    S.Add('void acSkirtLimit(vec2 point,vec2 sn,inout vec2 support,inout float height){');
+    S.Add(' float h=dot(sn,point),width=.028*acSkirtScale;');
+    S.Add(' support=mix(support,point,smoothstep(-width,width,h-height));height=max(height,h);}');
     S.Add('void acSkirtContact(vec3 rest,inout vec4 p,inout vec3 n){');
     { A convex section spans both legs. An ellipse inscribed in their
       combined bounding box does not enclose the legs at its corners.
       Sample their actual support points instead, retaining the sewn row
       coordinates and the existing cached GPU deformation. }
     S.Add('float row=clamp(acSkirtParam.y,0.0,1.0),y=(1.025-0.30*row)*acSkirtScale;');
-    S.Add('float freedom=1.0-smoothstep(0.94,1.025,y/acSkirtScale);if(freedom<0.0001)return;');
+    S.Add('float freedom=1.0-smoothstep(0.879,1.025,y/acSkirtScale);if(freedom<0.0001)return;');
     S.Add('mat4 hip=acRigJoint(0);');
     S.Add('vec3 hx=hip[0].xyz,hy=hip[1].xyz,hz=hip[2].xyz,ix=cross(hy,hz),iy=cross(hz,hx),iz=cross(hx,hy);float det=dot(hx,ix);if(abs(det)<1e-8)return;mat3 invHip=transpose(mat3(ix,iy,iz))/det;');
     S.Add('vec3 a[2],b[2];');
@@ -630,28 +638,38 @@ begin
       S.Add('a['+IntToStr(I)+']=invHip*((acRigJoint('+IntToStr(J)+')*vec4(acRigPivot('+IntToStr(J)+'),1.0)).xyz-hip[3].xyz);');
       S.Add('b['+IntToStr(I)+']=invHip*((acRigJoint('+IntToStr(K)+')*vec4(acRigPivot('+IntToStr(K)+'),1.0)).xyz-hip[3].xyz);');
     end;
-    S.Add('float waist=1.0-smoothstep(0.0,0.30,row),rx=(0.191-0.026*waist+0.003*row)*acSkirtScale,rz=(0.138-0.028*waist)*acSkirtScale,cz=-0.032*acSkirtScale;');
-    S.Add('float angle=acSkirtParam.x*6.283185307;vec2 dir=vec2(sin(angle),cos(angle)),sn=normalize(dir/vec2(rx,rz));');
+    S.Add('float waist=1.0-smoothstep(0.0,0.56,row),rx=(0.191-0.0355*waist+0.006*row)*acSkirtScale,rz=(0.137-0.0375*waist)*acSkirtScale,cz=(-0.032+0.013*waist)*acSkirtScale;');
+    S.Add('float angle=fract(acSkirtParam.x)*6.283185307;vec2 dir=vec2(sin(angle),cos(angle)),sn=normalize(dir/vec2(rx,rz));');
+    S.Add('sn=normalize(vec2(sn.x*mix(1.0,.22+.78*abs(sn.x),freedom),sn.y));');
     S.Add('vec2 base=vec2(0.0,cz)+dir*vec2(rx,rz),support=base;float supportHeight=dot(sn,base),bodyHeight=-1e6;');
     S.Add('float sectionRow=row*'+IntToStr(SkirtHipSectionCount-1)+'.0;int sectionIndex=min('+IntToStr(SkirtHipSectionCount-2)+',int(floor(sectionRow)));');
     S.Add('vec3 hipSection=mix(acSkirtHipSections[sectionIndex],acSkirtHipSections[sectionIndex+1],sectionRow-float(sectionIndex));');
-    S.Add('vec2 hipRadius=hipSection.xy;if(min(hipRadius.x,hipRadius.y)>1e-6){vec2 point=vec2(0.0,hipSection.z)+hipRadius*hipRadius*sn/max(1e-6,length(hipRadius*sn))+sn*(0.008*acSkirtScale);float h=dot(sn,point);bodyHeight=h;if(h>supportHeight){supportHeight=h;support=point;}}');
+    S.Add('vec2 hipRadius=hipSection.xy;if(min(hipRadius.x,hipRadius.y)>1e-6){vec2 point=vec2(0.0,hipSection.z)+hipRadius*hipRadius*sn/max(1e-6,length(hipRadius*sn))+sn*(0.008*acSkirtScale);float h=dot(sn,point);bodyHeight=h;acSkirtLimit(point,sn,support,supportHeight);}');
     S.Add('for(int i=0;i<2;i++){vec3 ab=b[i]-a[i],lateral=normalize(vec3(1.0,0.0,0.0)-ab*(ab.x/max(dot(ab,ab),1e-8))),depthAxis=normalize(cross(lateral,ab));');
     S.Add('vec3 ca=a[i]+depthAxis*acSkirtLegOffsets.x,cb=b[i]+depthAxis*acSkirtLegOffsets.y;ab=cb-ca;float t=clamp((ca.y-y)/max(0.03*acSkirtScale,-ab.y),0.04,0.90);vec3 c=ca+ab*t;');
     S.Add('vec2 radius=vec2(mix(acSkirtRadii.x,acSkirtRadii.y,t),mix(acSkirtRadii.z,acSkirtRadii.w,t));');
     S.Add('radius*=sqrt(vec2(1.0)+min(vec2(2.0),ab.xz*ab.xz/max(ab.y*ab.y,0.0025)));');
-    S.Add('vec2 point=c.xz+radius*radius*sn/max(1e-6,length(radius*sn))+sn*(0.008*acSkirtScale);float h=dot(sn,point);bodyHeight=max(bodyHeight,h);if(h>supportHeight){supportHeight=h;support=point;}}');
-    S.Add('vec3 q=invHip*(p.xyz-hip[3].xyz);q.xz+=(support-base)*freedom;');
+    S.Add('vec2 point=c.xz+radius*radius*sn/max(1e-6,length(radius*sn))+sn*(0.008*acSkirtScale);float h=dot(sn,point);bodyHeight=max(bodyHeight,h);acSkirtLimit(point,sn,support,supportHeight);}');
+    S.Add('vec3 q=invHip*(p.xyz-hip[3].xyz);vec2 tangent=vec2(sn.y,-sn.x);');
+    S.Add('float limit=.022*acSkirtScale,slide=dot(tangent,support-base);');
+    S.Add('q.xz+=freedom*(sn*(supportHeight-dot(sn,base))+tangent*clamp(slide,-limit,limit));');
     { The moving thigh draws its own hem up and around the leg. Its partner
       and the waistband stay anchored. Collision clearance is applied last. }
     S.Add('vec2 lead=mix((b[1]-a[1]).xz,(b[0]-a[0]).xz,smoothstep(-.35,.35,sn.x))/acSkirtScale;');
     S.Add('float tension=clamp(dot(lead,sn),-.22,.48),hem=smoothstep(.38,1.,row);');
-    S.Add('q.y+=acSkirtScale*.041*tension*hem;q.xz+=sn*acSkirtScale*(.004+.003*sin(6.*acSkirtParam.x+3.*tension))*hem;');
+    { A turned hem keeps some ease away from the contact envelope. Use
+      periodic material coordinates, including the two copies of U=0/1. }
+    S.Add('float fall=sin(5.*angle+.7*row+2.6*tension),lazy=sin(3.*angle-1.6*row-.5);');
+    S.Add('q.y+=acSkirtScale*(.041*tension+.0028*lazy+.0015*fall)*hem;');
+    S.Add('q.xz+=sn*acSkirtScale*(.010+.005*fall+.003*lazy)*hem;');
     { Preserve outward folds, but an inward fold may not consume the skin
       clearance. Project against the body support plane, not against the
       base skirt, so free fabric retains its drape. }
     S.Add('q.xz+=sn*max(0.0,bodyHeight-dot(sn,q.xz))*freedom;p.xyz=(hip*vec4(q,1.0)).xyz;');
-    S.Add('vec3 outward=normalize(transpose(invHip)*vec3(sn.x,0.0,sn.y));n=normalize(mix(n,outward,0.85*freedom));}');
+    S.Add('float slope=.13*cos(5.*angle+.7*row+2.6*tension)+.047*cos(3.*angle-1.6*row-.5);');
+    S.Add('vec2 grain=sn-tangent*(slope*hem);');
+    S.Add('vec3 outward=normalize(transpose(invHip)*vec3(grain.x,.025*hem,grain.y));');
+    S.Add('n=normalize(mix(n,outward,.52*freedom));}');
     Result:=S.Text;
   finally S.Free end;
 end;
@@ -801,6 +819,7 @@ begin
       Break;
     end;
   end;
+  if Item.Get('preset','')='sneakers' then ApplyWalkingShoe(Sh,FRig,IsFabric);
   if not Item.Get('cloth',True) then Exit;
   Geo:=TAbstractComposedGeometryNode(Sh.Geometry);
   if not (Geo.Coord is TCoordinateNode) then Exit;
@@ -867,6 +886,26 @@ begin
   { Sewn hardware shares the same displacement as its cloth panel. Other
     accessories keep their skin weights without a garment cage. }
   if not IsFabric and not Outer then Exit;
+  { The relaxed gait and gestures need the envelope of the cut trousers
+    even when no dynamic coat or skirt is present. }
+  if (Item.Get('slot','')='bottom') and IsFabric then begin
+    FRig.ClothingRadiusX:=Max(FRig.ClothingRadiusX,0.203);
+    FRig.ClothingRadiusZ:=Max(FRig.ClothingRadiusZ,0.143);
+  end;
+  { Measure the two hand contact bands once in bind space. Side seams
+    at the natural waist and the lower front hem are different from
+    the leg envelope used for swinging arms. Exclude sleeves. }
+  if IsFabric and (Outer or (Item.Get('slot','')='top')) then begin
+    Scale:=WardrobeBindScale(FDoc);
+    for I:=0 to Coord.FdPoint.Count-1 do begin
+      P:=Coord.FdPoint.Items[I]/Scale;
+      if Abs(P.X)>0.242 then Continue;
+      if (P.Y>1.115) and (P.Y<1.190) then
+        FRig.WaistSide:=Max(FRig.WaistSide,Abs(P.X));
+      if (P.Y>1.050) and (P.Y<1.125) then
+        FRig.WaistFront:=Max(FRig.WaistFront,P.Z);
+    end;
+  end;
   if Outer or Trousers then begin
     Scale:=WardrobeBindScale(FDoc);
     for J:=0 to Geo.FdAttrib.Count-1 do
@@ -955,7 +994,7 @@ begin
     { The shared gait solver already keeps wrists/elbows outside clothing.
       Give it the skirt envelope as well; it applies body scale itself and
       carries these rest parameters into both CPU and GPU actor profiles. }
-    FRig.ClothingRadiusX:=Max(FRig.ClothingRadiusX,0.20);
+    FRig.ClothingRadiusX:=Max(FRig.ClothingRadiusX,0.222);
     FRig.ClothingRadiusZ:=Max(FRig.ClothingRadiusZ,0.15);
     FSkirtScale:=WardrobeBindScale(FDoc);
     Eff.AddCustomField(TSFFloat.Create(Eff,True,'acSkirtScale',FSkirtScale));

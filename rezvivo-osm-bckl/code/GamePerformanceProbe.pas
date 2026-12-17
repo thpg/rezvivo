@@ -34,6 +34,7 @@ type
     procedure BeforeRender;override;
     procedure Render;override;
     procedure Snapshot(Dest:TJSONObject; Reset:Boolean);
+    procedure ExportFrameTimes(Dest:TJSONObject);
     procedure EnablePipelineCounters;
     procedure EnableShaderCounters(Frames,Stride:Integer);
   end;
@@ -163,6 +164,14 @@ begin
   O.Add('mean_ms',V.MeanMs);O.Add('median_ms',V.MedianMs);
   O.Add('p95_ms',V.P95Ms);O.Add('p99_ms',V.P99Ms);O.Add('max_ms',V.MaxMs);
   O.Add('fps',V.FPS);O.Add('low_1_percent_fps',V.Low1FPS);
+end;
+
+procedure TGamePerformanceProbe.ExportFrameTimes(Dest:TJSONObject);
+var I:Integer;Times:TJSONArray;
+begin
+  Times:=TJSONArray.Create;
+  Dest.Add('frame_us',Times);
+  for I:=0 to FWall.Count-1 do Times.Add(Round(FWall.Sample(I)*1000))
 end;
 
 procedure TGamePerformanceProbe.Snapshot(Dest:TJSONObject;Reset:Boolean);

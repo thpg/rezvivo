@@ -1,6 +1,9 @@
 layout(std430,set=0,binding=4) readonly buffer Camera {
     mat4 invProjection;mat4 invView;vec4 sun;vec4 focus;vec4 options;vec4 depthRange;
     vec4 solarU;vec4 solarV;vec4 solarDisk[8];
+    // Optional tail: surface-table device address, static TLAS count, pad.
+    // The old host binds only the fixed prefix, so its array length is zero.
+    uvec4 staticScene[];
 };
 layout(set=0,binding=6) uniform sampler2D cameraDepth;
 layout(set=0,binding=10) uniform sampler2D cachedVisibility;
@@ -37,7 +40,11 @@ vec3 receiverNormal(ivec2 p,ivec2 size,vec3 eye) {
     a=eye-eyePoint(p-ivec2(0,1),size);b=eyePoint(p+ivec2(0,1),size)-eye;
     vec3 dy=abs(a.z)<abs(b.z)?a:b;
     vec3 n=cross(dx,dy);
-    return normalize(dot(n,n)<1e-12?-eye:n);
+    // |dx x dy| is an area in square metres. Even a perfectly flat wall
+    // fell back to the view direction when a pixel covered less than
+    // 1 mm^2. Test the angle of the tangents independently of scale.
+    float lengthProduct=dot(dx,dx)*dot(dy,dy);
+    return normalize(dot(n,n)>1e-8*lengthProduct?n:-eye);
 }
 float pixelWorldSize(vec3 eye,ivec2 size) {
     return max(1e-5,2.*abs(eye.z*invProjection[1][1])/float(size.y));

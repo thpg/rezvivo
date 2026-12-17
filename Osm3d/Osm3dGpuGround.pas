@@ -5,7 +5,7 @@ unit Osm3dGpuGround;
 
 interface
 
-uses CastleShaderPreparation, Classes, SysUtils, Math, CastleVectors, CastleUtils, CastleScene, CastleShapes,
+uses CastleShaderPreparation, Osm3dWheelProfile, Classes, SysUtils, Math, CastleVectors, CastleUtils, CastleScene, CastleShapes,
   {$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif}, X3DNodes, Generics.Collections, Osm3dGpuTimer;
 
 const
@@ -64,6 +64,7 @@ type
       Prepared:TPreparedGroundIndex=nil);
     { Worker-side access to the SAME indexed triangles, before any GL upload.
       Also used by the GPU failure fallback; no duplicate surface index. }
+    procedure CollectWheelFaces(var Patch:TWheelPatch;const Local:TVector3;Curbs:Boolean);
     function SampleGeometry(LX,LZ,ReferenceY:Single; Curbs:Boolean; out Y:Single;
       MaterialId:PInteger=nil):Boolean;
     procedure CloseGpu;
@@ -73,9 +74,17 @@ type
     Tile: TGpuGroundTile;
     X,Z,ReferenceY:Single;
     Curbs,Ready,Pending:Boolean;
-    Used,ReadyFrame:QWord;
+    Used,ReadyFrame,LastFrame:QWord;
     Heights:TGroundFloats;
     Triangles:TGroundUInts;
+  end;
+  TGroundDemand = record
+    Tile: TGpuGroundTile;
+    LastFrame: QWord;
+    X,Z: Integer;
+    ReferenceY: Single;
+    Samples,Frames: Byte;
+    Curbs: Boolean;
   end;
   TGpuGroundJob = record
     Buffer:GLuint;
@@ -88,6 +97,8 @@ type
     FTiles:specialize TList<TGpuGroundTile>;
     FPatches:specialize TObjectList<TGpuGroundPatch>;
     FJobs:array[0..2]of TGpuGroundJob;
+    FDemand:array[0..511] of TGroundDemand;
+    FDeferred:QWord;
     FReadback:array of TGroundResult;
     FProgram:GLuint;
     FUniforms:array[0..7]of GLint;
@@ -102,6 +113,7 @@ type
     FEdges,FEdgeMisses:QWord;
     FFallbackCalls,FFallbackHits:QWord;
     FFallbackMs,FFallbackMaxMs:Double;
+    function RepeatedContact(Tile:TGpuGroundTile; LX,LZ,ReferenceY:Single; Curbs:Boolean):Boolean;
     procedure ContextClose(Sender:TObject);
     procedure EnsureProgram;
     function PrepareTile(Tile:TGpuGroundTile;var PrepareBudget:Integer):Boolean;
@@ -316,6 +328,7 @@ begin
   end;
   for T in FTiles do T.CloseGpu;
   FPatches.Clear;FReadback:=nil;
+  FillChar(FDemand,SizeOf(FDemand),0);
   FProgram:=0;FError:=''; { program belongs to the context library }
 end;
 procedure TOsmGpuGround.AddTile(Tile:TGpuGroundTile; Scene:TCastleScene);
@@ -333,6 +346,7 @@ begin
     end;
     FPatches.Delete(I);
   end;
+  for I:=0 to High(FDemand) do if FDemand[I].Tile=Tile then FDemand[I].Tile:=nil;
   FTiles.Remove(Tile);
 end;
 
@@ -348,6 +362,36 @@ begin
   if Result then Inc(FFallbackHits);
   Ms:=T0.ElapsedTime*1000;FFallbackMs:=FFallbackMs+Ms;
   FFallbackMaxMs:=Max(FFallbackMaxMs,Ms);
+end;
+
+procedure TGpuGroundTile.CollectWheelFaces(var Patch:TWheelPatch;
+  const Local:TVector3;Curbs:Boolean);
+var P:TGpuGroundPart;X,Z,X0,X1,Z0,Z1,H,K,T,J:Integer;
+    Coord:TCoordinateNode;A,B,C:TVector3;
+begin
+  { Borrow the exact same CPU positions and CSR bins as SampleGeometry.
+    No GPU dispatch, readback or per-frame triangle mesh construction. }
+  for P in Parts do begin
+    if Length(P.Bins)=0 then P.Build(P.Geometry,P.FirstCurb);
+    X0:=Max(0,Floor((Local.X+Patch.MinX-P.MinX)*P.InvX));
+    X1:=Min(P.BinCount-1,Floor((Local.X+Patch.MaxX-P.MinX)*P.InvX));
+    Z0:=Max(0,Floor((Local.Z+Patch.MinZ-P.MinZ)*P.InvZ));
+    Z1:=Min(P.BinCount-1,Floor((Local.Z+Patch.MaxZ-P.MinZ)*P.InvZ));
+    if(X1<X0)or(Z1<Z0)then Continue;
+    Coord:=TCoordinateNode(P.Geometry.Coord);
+    for Z:=Z0 to Z1 do for X:=X0 to X1 do begin
+      H:=(Z*P.BinCount+X)*2;
+      for K:=0 to Integer(P.Bins[H+1])-1 do begin
+        T:=P.Bins[P.Bins[H]+K];
+        if (Cardinal(T)>=P.FirstCurb)and not Curbs then Continue;
+        J:=T*4;
+        A:=Coord.FdPoint.Items[P.Geometry.FdCoordIndex.Items[J]];
+        B:=Coord.FdPoint.Items[P.Geometry.FdCoordIndex.Items[J+1]];
+        C:=Coord.FdPoint.Items[P.Geometry.FdCoordIndex.Items[J+2]];
+        Patch.AddFace(A,B,C,Local);
+      end;
+    end;
+  end;
 end;
 
 function TGpuGroundTile.SampleGeometry(LX,LZ,ReferenceY:Single;
@@ -413,6 +457,33 @@ begin
   end else Inc(FEdgeMisses);
 end;
 
+{ A patch costs 65,536 contact samples and a 1 MiB readback. Once the
+  cache fills, track demand in a bounded table before evicting anything.
+  A collision only delays admission. The exact triangle index still
+  answers the request synchronously, including the bridge floor and curb. }
+function TOsmGpuGround.RepeatedContact(Tile:TGpuGroundTile;
+  LX,LZ,ReferenceY:Single; Curbs:Boolean):Boolean;
+const MinSamples=24; MinFrames=3;
+var X,Z,Slot:Integer; D:^TGroundDemand;
+begin
+  X:=Floor(LX*0.5); Z:=Floor(LZ*0.5);
+  Slot:=(X*73856093 xor Z*19349663 xor Integer(PtrUInt(Tile) shr 5) xor
+    (Ord(Curbs)*317)) and High(FDemand);
+  D:=@FDemand[Slot];
+  if (D^.Tile<>Tile) or (D^.X<>X) or (D^.Z<>Z) or (D^.Curbs<>Curbs) or
+     (D^.LastFrame+8<FFrame) or (Abs(D^.ReferenceY-ReferenceY)>=0.25) then
+  begin
+    D^.Tile:=Tile; D^.X:=X; D^.Z:=Z; D^.Curbs:=Curbs;
+    D^.ReferenceY:=ReferenceY; D^.Samples:=1; D^.Frames:=1;
+    D^.LastFrame:=FFrame;
+    Exit(False)
+  end;
+  if D^.Samples<MinSamples then Inc(D^.Samples);
+  if (D^.LastFrame<>FFrame) and (D^.Frames<MinFrames) then Inc(D^.Frames);
+  D^.LastFrame:=FFrame;
+  Result:=(D^.Samples=MinSamples) and (D^.Frames=MinFrames)
+end;
+
 function TOsmGpuGround.Sample(Tile:TGpuGroundTile; LX,LZ,ReferenceY:Single;
   Curbs:Boolean; out Y:Single;AllowFallback:Boolean):Boolean;
 var P,Best:TGpuGroundPatch; I,X,Z,Old:Integer; DX,DZ,V00,V10,V01,V11:Single;
@@ -432,11 +503,17 @@ begin
        (LZ>=P.Z+0.25)and(LZ<P.Z+PatchSize-0.25) then begin Best:=P;Break end;
   if Best=nil then begin
     if FPatches.Count>=MaxPatches then begin
+      { Explicit GPU-only probes must still get a slot immediately. }
+      if AllowFallback and not RepeatedContact(Tile,LX,LZ,ReferenceY,Curbs) then
+      begin
+        Inc(FDeferred);Inc(FMisses);Exit(Fallback)
+      end;
       Old:=-1;
       { Keep queued requests until they have a result. Startup can probe 80
         route points in one Update; evicting unsent requests starves them all. }
       for I:=0 to FPatches.Count-1 do
-        if FPatches[I].Ready and(FPatches[I].ReadyFrame<FFrame)then
+        if FPatches[I].Ready and (FPatches[I].ReadyFrame<FFrame) and
+           (not AllowFallback or (FPatches[I].LastFrame+3<FFrame)) then
         if (Old<0)or(FPatches[I].Used<FPatches[Old].Used) then Old:=I;
       if Old<0 then begin
         Inc(FMisses);Exit(Fallback);
@@ -446,7 +523,7 @@ begin
     Best:=TGpuGroundPatch.Create;Best.Tile:=Tile;Best.ReferenceY:=ReferenceY;Best.Curbs:=Curbs;
     Best.X:=Floor(LX/2)*2-1;Best.Z:=Floor(LZ/2)*2-1;FPatches.Add(Best);
   end;
-  Best.Used:=FClock;
+  Best.Used:=FClock;Best.LastFrame:=FFrame;
   if not Best.Ready then begin
     Inc(FMisses);Exit(Fallback);
   end;
@@ -676,6 +753,7 @@ begin
     FErrorSum/Max(1,FCompared),FErrorMax,FOver2cm,FEdges,FEdgeMisses,FRenderMs,FRenderTotalMs/Max(1,FRenderCalls),FRenderMaxMs,FGpuMs/Max(1,FCompleted),FGpuMaxMs,FPreparedShapes,FPrepareMs,FPrepareMaxMs,FError]);
   Result:=Result+Format(' fallback_calls=%d fallback_hits=%d fallback_mean_ms=%.6f fallback_max_ms=%.3f',
     [FFallbackCalls,FFallbackHits,FFallbackMs/Max(1,FFallbackCalls),FFallbackMaxMs]);
+  Result:=Result+Format(' patch_deferred=%d',[FDeferred]);
   Result:=Result+Format(' readback_total_ms=%.3f unpack_total_ms=%.3f selection_total_ms=%.3f dispatch_total_ms=%.3f restore_total_ms=%.3f',
     [FReadbackMs,FUnpackMs,FSelectionMs,FDispatchMs,FRestoreMs]);
 end;

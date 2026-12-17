@@ -46,18 +46,7 @@ begin
   Result[goTextures]:=Min(Original[goTextures],Textures[EnsureRange(MemoryTier,0,4)]);
   if Tier<=1 then Result[goVegetationCache]:=0 else Result[goVegetationCache]:=1;
   Result[goVegetationAdaptive]:=1;
-  { Apply the same capability limits as the settings UI. Do not probe tiers
-    that ask GLES to use a desktop-only pass. }
-  Result[goShadowSize]:=EffectiveGraphicsValue(goShadowSize,Result[goShadowSize]);
-  Result[goShadowFilter]:=EffectiveGraphicsValue(goShadowFilter,Result[goShadowFilter]);
-  Result[goShadowDistance]:=EffectiveGraphicsValue(goShadowDistance,Result[goShadowDistance]);
-  Result[goTrees]:=EffectiveGraphicsValue(goTrees,Result[goTrees]);
-  Result[goHair]:=EffectiveGraphicsValue(goHair,Result[goHair]);
-  Result[goRiderComplexity]:=EffectiveGraphicsValue(goRiderComplexity,Result[goRiderComplexity]);
-  Result[goWorldComplexity]:=EffectiveGraphicsValue(goWorldComplexity,Result[goWorldComplexity]);
-  Result[goVegetationComplexity]:=EffectiveGraphicsValue(goVegetationComplexity,Result[goVegetationComplexity]);
-  Result[goWorldShadows]:=EffectiveGraphicsValue(goWorldShadows,Result[goWorldShadows]);
-  Result[goRtxReflections]:=EffectiveGraphicsValue(goRtxReflections,Result[goRtxReflections]);
+  Result:=ResolvedGraphicsProfile(Result);
   { The probe cannot change the live framebuffer's MSAA sample count.
     Preserve AA and the user's frame limit; the runner may temporarily
     remove frame pacing, then restore these exact original choices. }

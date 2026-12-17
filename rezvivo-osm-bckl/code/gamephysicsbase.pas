@@ -6,7 +6,7 @@ uses Classes, Math,
   CastleVectors, CastleTransform, CastleViewport, CastleScene,
   CastleThirdPersonNavigation, CastleUIControls, CastleControls,
   CastleShapes,
-  GamePhysicsCommon, GamePath, GameAgentControl, GameProfiler, GameBrakeEnergy;
+  GamePhysicsCommon, Osm3dWheelProfile, GamePath, GameAgentControl, GameProfiler, GameBrakeEnergy;
 
 type
   TGroundTrackingReplay = record
@@ -45,6 +45,10 @@ type
     { Height plane is anchored in world XZ at the latest wheel probes.
       Rendering and physics evaluate it at their OWN positions. }
     FGroundProbePosition, FGroundGradient: TVector3;
+    FFrontTrack,FRearTrack:TWheelTrack;
+    FProbeHalfSpan,FProbeRadius:Single;
+    FWheelProfileValid:Boolean;
+    FProfileSteps,FProfileFallbacks:QWord;
     FGroundLeaseLimitedSteps: QWord;
     FGroundLeaseRejectedMeters: Double;
     FGroundWaitSec: Single;
@@ -72,6 +76,9 @@ type
     FRoadSlopeValid: Boolean;
     FRoadSlopeMissSec, FRoadSlopeMissM: Single;
     FFitSlopeMissSec, FFitSlopeMissM: Single;
+    procedure SampleWheelPair(const Dir:TVector3;
+      HalfSpan,FrontX,FrontZ,RearX,RearZ:Single;
+      out FrontY,RearY:Single;out FSrc,RSrc:TGroundHitSource;out FHit,RHit:Boolean);
     procedure ResetSlopeTracking;
 
     function GroundHeightAtPosition(const Pos: TVector3): Single;
@@ -117,6 +124,9 @@ type
     procedure AccountDriveWork(const Dt, AcceptedSpeed:Single; const Held:Boolean=False);
     procedure SmoothRotateToDirection(const TargetDir: TVector3; DeltaTime: Single; RouteSteering: Boolean = False);
     function UpdateRouteTurnaround(const DeltaTime: Single): Boolean;
+    procedure CommitFollowDistance(const Distance: Single);
+    function ConstrainRouteBodyMove(const Dt: Single; const AllowedMove: TVector3;
+      var Target: TVector3): Boolean;
   public
     function CaptureReplay: TGroundTrackingReplay;
     procedure RestoreReplay(const Saved: TGroundTrackingReplay);
@@ -154,6 +164,7 @@ type
     procedure UpdateVisualDebug; virtual;
     procedure InvalidateGroundPlacement;
     procedure ResetTrackingAfterTeleport;
+    function WheelRay(X,Z,ReferenceY:Single;out Height:Single):Boolean;
     property GroundPlacementValid: Boolean read FSmoothedGroundYValid;
     { A pending streaming query may reuse the latest plane only locally.
       Pure clipping: no queries or state changes, also used by interpolation. }
@@ -169,7 +180,12 @@ type
       знающего реальную базу колёс (TBikeInstance.AxleHalfSpanM), вместо
       bbox-оценки MeasureModelBounds — bbox модели может включать теневой
       catcher/rig и давать пробы в метрах от колёс. }
-    procedure SetWheelProbeHalfSpan(const AHalfSpanM: Single);
+    procedure SetWheelProbeHalfSpan(const AHalfSpanM: Single;const ARadiusM:Single=0);
+    procedure ClearWheelTracks;
+    function WheelProfileStats(Front:Boolean):TWheelProfileStats;
+    property WheelProfileValid:Boolean read FWheelProfileValid;
+    property WheelProfileSteps:QWord read FProfileSteps;
+    property WheelProfileFallbacks:QWord read FProfileFallbacks;
 
     property Profiler: TFrameProfiler read FProfiler write FProfiler;
   end;
@@ -204,6 +220,7 @@ end;
 
 procedure TCustomActorPhysics.RestoreReplay(const Saved: TGroundTrackingReplay);
 begin
+  ClearWheelTracks;
   FSmoothedGroundY:=Saved.SmoothedGroundY;
   FSmoothedGroundYValid:=Saved.SmoothedGroundYValid;
   FGroundProbePosition:=Saved.GroundProbePosition;
@@ -259,6 +276,7 @@ procedure TCustomActorPhysics.Initialize;
 begin
   if not Assigned(FState) then Exit;
   MeasureModelBounds;
+  if FProbeHalfSpan>0 then SetWheelProbeHalfSpan(FProbeHalfSpan,FProbeRadius);
   ComputeGroundContactOffset;
   { Raise the path-follow carrot to the rider's center (half model height)
     so the look-ahead target is not on the ground but at mid-body. }
@@ -348,6 +366,7 @@ procedure TCustomActorPhysics.StopMoving;
 begin
   if not Assigned(FState) then Exit;
   FState.AutoMove := false;
+  FState.BuildingPass.BlockedSeconds:=0;
   FState.CurrentSpeed := 0;
   FState.MovementVelocity := Vector3(0, 0, 0);
   FState.AccumulatedTime := 0;
@@ -732,12 +751,16 @@ begin
      LocalBox.Data[0].Z, LocalBox.Data[1].Z]));
 end;
 
-procedure TCustomActorPhysics.SetWheelProbeHalfSpan(const AHalfSpanM: Single);
+procedure TCustomActorPhysics.SetWheelProbeHalfSpan(const AHalfSpanM: Single;const ARadiusM:Single);
 begin
   if (not Assigned(FState)) or (AHalfSpanM < 0.01) then Exit;
   { WheelOffset = ModelHalfLength - ScaledWheelInset → ровно AHalfSpanM:
     пробы земли оказываются точно под осями колёс, а не по bbox модели
     (который включает теневой catcher/rig). }
+  if (FProbeHalfSpan<>AHalfSpanM)or(FProbeRadius<>ARadiusM)then ClearWheelTracks;
+  FProbeHalfSpan:=AHalfSpanM;
+  FProbeRadius:=ARadiusM;
+  if ARadiusM>0 then FState.ScaledWheelRadius:=ARadiusM;
   FState.ModelHalfLength := AHalfSpanM + FState.ScaledWheelInset;
 end;
 
@@ -1032,6 +1055,15 @@ begin
     FPath.AdvanceFollow(Back, -RoadHalfSpanM);
     FPath.AdvanceFollow(Ahead, RoadHalfSpanM);
     P0 := FPath.RoadCenterAt(Back); P1 := FPath.RoadCenterAt(Ahead);
+    { At an open start the synthetic closing edge can point along the
+      outbound road. Both samples would then lie ahead of the rider and
+      cancel the slope. Clamp to the start, preserving real loop crests. }
+    if (Back.Segment>FPath.Position.Segment)and not FPath.PreparedBuildingRoute and
+      ((P0.X-Center.X)*(P1.X-Center.X)+(P0.Z-Center.Z)*(P1.Z-Center.Z)>0)then
+    begin
+      Back.Segment:=0;Back.T:=0;
+      P0:=FPath.RoadCenterAt(Back);
+    end;
     { Legacy open paths still wrap their cursor. Never sample a fictitious
       closing segment kilometres from an endpoint; use a one-sided span. }
     if DistanceXZ(Center, P0) > RoadHalfSpanM * 1.25 then P0 := Center;
@@ -1117,6 +1149,74 @@ begin
     FDebug.DebugSphereRearGround.Translation := RearGroundPos;
 end;
 
+function TCustomActorPhysics.WheelRay(X,Z,ReferenceY:Single;out Height:Single):Boolean;
+var Src:TGroundHitSource;
+begin
+  Height:=FindGroundHeightAt(X,Z,Src,Result);
+end;
+
+procedure TCustomActorPhysics.SampleWheelPair(const Dir:TVector3;
+  HalfSpan,FrontX,FrontZ,RearX,RearZ:Single;
+  out FrontY,RearY:Single;out FSrc,RSrc:TGroundHitSource;out FHit,RHit:Boolean);
+var Front,Rear:TWheelRun;FT,RT:TWheelTouch;Source:TWheelSurface;
+    Offset,Height,Pitch,Radius:Single;Leader:PWheelTrack;
+begin
+  FWheelProfileValid:=False;
+  if (FProbeRadius>0) and FState.WheelContactAtOrigin and not FState.Walking
+    and (FState.PhysicsLOD<>plMinimal) then begin
+    Radius:=FState.ScaledWheelRadius;
+    Source:=FState.WheelSurface;
+    if not Source.Active then begin
+      if Assigned(FState.GroundQuery) then Source.Ray:=FState.GroundQuery
+      else if Assigned(FActor) and Assigned(FActor.Viewport) then Source.Ray:=@WheelRay;
+    end;
+    if Source.Active then begin
+      Leader:=nil;
+      if (Abs(FState.CurrentYawRateRad)<0.075) and (Abs(FState.CurrentCurvature)<0.016)
+        then Leader:=@FFrontTrack;
+      FHit:=FFrontTrack.Scan(Source,Vector3(FrontX,FState.LastGroundY,FrontZ),Dir,
+        Radius,nil,Front);
+      RHit:=FRearTrack.Scan(Source,Vector3(RearX,FState.LastGroundY,RearZ),Dir,
+        Radius,Leader,Rear);
+      if FHit and RHit and BicycleSupport(Front,Rear,HalfSpan,Height,Pitch,FT,RT) then begin
+        { Keep the contact point at the actual edge for audio, diagnostics
+          and grounding shadows. The pose uses the tangent plane at the
+          model pivot. Its two equivalent heights reconstruct the same
+          height and angle through the common placement and slope code. }
+        Offset:=HalfSpan*Tan(Pitch);
+        FrontY:=Height+Offset;RearY:=Height-Offset;
+        FState.FrontGroundPoint:=FT.Point;FState.RearGroundPoint:=RT.Point;
+        FState.FrontGroundPointValid:=True;FState.RearGroundPointValid:=True;
+        FWheelProfileValid:=True;
+        Inc(FProfileSteps);
+        if Assigned(FState.GroundQuery)then FSrc:=ghsMeshQuery else FSrc:=ghsRaycast;
+        RSrc:=FSrc;
+        Exit;
+      end;
+      Inc(FProfileFallbacks);
+    end;
+  end;
+  { Unavailable profile or an actor without a tyre rig. A missing tile
+    must keep the original two-wheel lease and retry rules. }
+  FrontY:=FindGroundHeightAt(FrontX,FrontZ,FSrc,FHit);
+  RearY:=FindGroundHeightAt(RearX,RearZ,RSrc,RHit);
+  FState.FrontGroundPoint:=Vector3(FrontX,FrontY,FrontZ);
+  FState.FrontGroundPointValid:=FHit;
+  FState.RearGroundPoint:=Vector3(RearX,RearY,RearZ);
+  FState.RearGroundPointValid:=RHit;
+end;
+
+procedure TCustomActorPhysics.ClearWheelTracks;
+begin
+  FFrontTrack.Clear; FRearTrack.Clear;
+  FWheelProfileValid:=False;
+end;
+
+function TCustomActorPhysics.WheelProfileStats(Front:Boolean):TWheelProfileStats;
+begin
+  if Front then Result:=FFrontTrack.Stats else Result:=FRearTrack.Stats;
+end;
+
 function TCustomActorPhysics.PlaceActorByWheels(const CenterXZ: TVector3; const Dir: TVector3; const FixedDelta: Single): Single;
 var
   WheelOffset: Single;
@@ -1145,12 +1245,8 @@ begin
   RearX := CenterXZ.X - Dir.X * WheelOffset;
   RearZ := CenterXZ.Z - Dir.Z * WheelOffset;
 
-  FrontGroundY := FindGroundHeightAt(FrontX, FrontZ, FSrc, FHit);
-  FState.FrontGroundPoint := Vector3(FrontX,FrontGroundY,FrontZ);
-  FState.FrontGroundPointValid := FHit;
-  RearGroundY := FindGroundHeightAt(RearX, RearZ, RSrc, RHit);
-  FState.RearGroundPoint := Vector3(RearX,RearGroundY,RearZ);
-  FState.RearGroundPointValid := RHit;
+  SampleWheelPair(Dir,WheelOffset,FrontX,FrontZ,RearX,RearZ,
+    FrontGroundY,RearGroundY,FSrc,RSrc,FHit,RHit);
   AvgGroundY := ((FrontGroundY - FState.FrontWheelContactOffset)
               +  (RearGroundY  - FState.RearWheelContactOffset)) / 2;
 
@@ -1271,12 +1367,8 @@ begin
   RearZ := Pos.Z - FState.ForwardDir.Z * WheelOffset;
 
   { Sources filled for ground-log (mesh vs ray vs hold). }
-  FrontGroundY := FindGroundHeightAt(FrontX, FrontZ, FSrc, FHit);
-  FState.FrontGroundPoint := Vector3(FrontX,FrontGroundY,FrontZ);
-  FState.FrontGroundPointValid := FHit;
-  RearGroundY := FindGroundHeightAt(RearX, RearZ, RSrc, RHit);
-  FState.RearGroundPoint := Vector3(RearX,RearGroundY,RearZ);
-  FState.RearGroundPointValid := RHit;
+  SampleWheelPair(FState.ForwardDir,WheelOffset,FrontX,FrontZ,RearX,RearZ,
+    FrontGroundY,RearGroundY,FSrc,RSrc,FHit,RHit);
   { A missing tile is not a flat road or a fresh sample. Hold the previous
     plane until BOTH wheel queries are valid. }
   if not (FHit and RHit) then Exit;
@@ -1437,6 +1529,7 @@ end;
 
 procedure TCustomActorPhysics.InvalidateGroundPlacement;
 begin
+  ClearWheelTracks;
   FSmoothedGroundYValid := False;
   FGroundGradient := Vector3(0, 0, 0);
   FGroundWaitSec := 0;
@@ -1445,6 +1538,7 @@ end;
 procedure TCustomActorPhysics.ResetTrackingAfterTeleport;
 begin
   if Assigned(FPath) then FPath.ResetTurnaround;
+  FState.BuildingPass:=Default(TRiderBuildingPass);
   InvalidateGroundPlacement;
   FYawRateValid := False;
   FSmoothedYawRateRad := 0;
@@ -1467,6 +1561,117 @@ begin
   { Bound stale samples spatially, without snapping back to their base Y. }
   if D > GroundPlaneRadius then Delta := Delta * (GroundPlaneRadius / D);
   Result := FSmoothedGroundY + Delta.X * FGroundGradient.X + Delta.Z * FGroundGradient.Z;
+end;
+
+{ Run after terrain and traffic clipping. A prepared path may still
+  intersect a streamed footprint, or its corner may be too tight for
+  the swept bicycle. Preserve the accepted step only after a sustained
+  stall at that wall. Never add motion, change the route cursor or
+  disable the shared obstacle query. }
+procedure TCustomActorPhysics.CommitFollowDistance(const Distance: Single);
+var Cursor: TPathPosition;
+begin
+  { The physical body and the confinement check must refer to the same
+    polyline. Advancing a spline cursor by metres along this polyline
+    can put the cursor several metres ahead even on a straight street. }
+  Cursor:=FPath.Position;
+  FPath.AdvanceFollow(Cursor,Distance);
+  FPath.Position:=FPath.ProjectFollow(FState.WorldPosition,Cursor,Max(2.0,Distance*2));
+  FState.CumulativeDistance:=FState.CumulativeDistance+Distance;
+end;
+
+function TCustomActorPhysics.ConstrainRouteBodyMove(const Dt: Single;
+  const AllowedMove: TVector3; var Target: TVector3): Boolean;
+const
+  ContactDelay = 0.85;
+  StallRadius = 0.32;
+  ContactGrace = 0.65;
+var
+  Wanted, Origin, Center, Probe: TVector3;
+  Attempt, Progress, Corridor: Single;
+begin
+  Origin:=FState.WorldPosition;
+  Wanted:=Target;
+  with FState.BuildingPass do
+  begin
+    if not Assigned(FState.PositionConstraint) or not FPath.PreparedBuildingRoute or
+       FState.FreeTravel or FState.Walking or FState.GroundTurn.Frame.Active then
+    begin
+      Active:=False;
+      BlockedSeconds:=0;
+      Exit(FState.ConstrainBodyMove(Origin,Target));
+    end;
+
+    if Active then
+    begin
+      { The zero-length body query checks both ends of the bike. Restore
+        normal sweeps as soon as the rear is out, even at the next house. }
+      Probe:=Origin;
+      if FState.ConstrainBodyMove(Origin,Probe) then Exit(False);
+      Active:=False;
+    end;
+
+    Result:=FState.ConstrainBodyMove(Origin,Target);
+    if not Result and (BlockedSeconds=0) then Exit;
+    { A submillimetre step can round to zero when added to a distant
+      world coordinate. Test the actual move left by ground and traffic. }
+    Attempt:=TVector3.DotProduct(AllowedMove,FState.ForwardDir);
+    if (Dt<=0) or (FState.AppliedPowerWatts<=0) or (Attempt<=0) or
+       FState.TrafficSteeringActive or FState.TrafficBacking then
+    begin
+      BlockedSeconds:=0;
+      Exit;
+    end;
+    { Opposing wall normals can alternately push a bicycle back and
+      let it advance a few centimetres. Measure confinement, not just
+      successive frames with exactly zero velocity. Never grant a pass
+      on a clear step, or on a tangential slide along a free wall. }
+    if (BlockedSeconds>0) and
+       (Sqr(Anchor.X-Origin.X)+Sqr(Anchor.Z-Origin.Z)>Sqr(StallRadius)) then
+      BlockedSeconds:=0;
+    Progress:=TVector3.DotProduct(Target-Origin,FState.ForwardDir);
+    if not Result or (Progress>Max(0.1*Dt,0.2*Attempt)) then
+    begin
+      if BlockedSeconds>0 then
+      begin
+        ClearSeconds:=ClearSeconds+Dt;
+        if ClearSeconds>ContactGrace then BlockedSeconds:=0
+        else BlockedSeconds:=BlockedSeconds+Dt;
+      end;
+      Exit;
+    end;
+    ClearSeconds:=0;
+    { No escape for a remote wall, a rider leaving the route or a
+      manoeuvre outside the lane. The path may have zero width at a detour. }
+    Center:=FPath.RoadCenterAt(FPath.Position);
+    Corridor:=Max(2.0,0.5*FPath.RoadWidthAt(FPath.Position)+0.5);
+    if Sqr(Center.X-Origin.X)+Sqr(Center.Z-Origin.Z)>Sqr(Corridor) then
+    begin
+      BlockedSeconds:=0;
+      Exit;
+    end;
+    if BlockedSeconds=0 then Anchor:=Origin;
+    BlockedSeconds:=BlockedSeconds+Dt;
+    if BlockedSeconds<ContactDelay then
+    begin
+      { A rotation between opposing corners can push the bicycle several
+        decimetres backwards in one step. Hold a confined forward request
+        instead of counting the correction and the ride back as distance.
+        The allowed forward drift is not the size of the rotated
+        footprint. A narrow rider can be pushed back more than 32 cm
+        by the same corner. Use a quarter of the body length for this
+        correction only. Keep large spawn offsets and lateral slides. }
+      if (Progress<0) and
+         ((Target-Origin).LengthSqr<=Sqr(0.5*FState.CollisionHalfSize.Z)) then
+        Target:=Origin;
+      Exit;
+    end;
+    BlockedSeconds:=0;
+    Active:=True;
+    Inc(Count);
+    Target:=Wanted;
+    Result:=False;
+  end;
 end;
 
 function TCustomActorPhysics.ConstrainGroundMovement(

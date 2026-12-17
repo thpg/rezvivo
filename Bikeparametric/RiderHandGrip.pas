@@ -11,6 +11,9 @@ type
   TRiderGripFrame = record
     Forward, Palm: TVector3;
     Weight: Single;
+    { 0 for bars, poles and free gestures. Follows each hand separately
+      as it transfers onto or off the wider brake hood. }
+    Hood: Single;
   end;
 
   { World-space intention, bike-space remembered return path. No pointer to
@@ -29,6 +32,9 @@ function RiderGripFrame(Grip, Side: Integer): TRiderGripFrame;
 function RiderAeroGripFrame(AngleDegrees:Single;Side:Integer):TRiderGripFrame;
 function BlendGripFrame(const A, B: TRiderGripFrame; T: Single): TRiderGripFrame;
 function TransformGripFrame(const F: TRiderGripFrame; const M: TMatrix4): TRiderGripFrame;
+function RiderHoodTurn(const Frame:TRiderGripFrame;Side:Integer):Single;
+function RiderElbowPole(const Frame:TRiderGripFrame;Side:Integer;
+  Flare:Single;const Back,Axis:TTripoVec3):Single;
 function RiderFreeElbowHint(const BarHint,RightAxis:TTripoVec3;Side:Integer;DownBlend:Single):TTripoVec3;
 procedure RiderHandAxes(Rig: TTripoRig; Side: Integer; out Forward, Palm: TTripoVec3);
 function RiderGripOrientation(const Natural: TTripoVec4; const Forearm,
@@ -37,7 +43,7 @@ function RiderGripOrientation(const Natural: TTripoVec4; const Forearm,
 function RiderGripTarget(const LocalForward,LocalPalm:TTripoVec3;
   const Frame:TRiderGripFrame):TTripoVec4;
 function RiderGripPoseOrientation(const Natural,Target:TTripoVec4;
-  const Forearm,LocalForward:TTripoVec3;Weight,Pronation,Level:Single;Side:Integer):TTripoVec4;
+  const Forearm,LocalForward:TTripoVec3;Weight,Pronation,Level:Single;Side:Integer;MaxBend:Single=25):TTripoVec4;
 procedure AppendRiderGripGlsl(S: TStrings);
 
 implementation
@@ -49,7 +55,12 @@ begin
   Result.Forward := Vector3(1, 0.10, 0);
   Result.Palm := Vector3(0, -0.55, -Sign);
   Result.Weight := Ord(Grip > 0);
+  Result.Hood := Ord(Grip=1);
   case Grip of
+    1: begin
+      Result.Forward:=Vector3(1,-0.076,-Sign*0.017);
+      Result.Palm:=Vector3(0,-0.55,-Sign);
+    end;
     2: Result.Palm := Vector3(0, -0.85, -Sign * 0.55); { shoulder of the bar }
     3, 4: begin { hooks, below the brake lever }
       Result.Forward := Vector3(1, -0.15, 0);
@@ -70,7 +81,7 @@ begin
   A:=DegToRad(EnsureRange(AngleDegrees,15,65));S:=Sin(A);C:=Cos(A);
   Result.Forward:=Vector3(C,S,0);
   Result.Palm:=Vector3(0.55*S,-0.55*C,2*Side-1).Normalize;
-  Result.Weight:=1;
+  Result.Weight:=1;Result.Hood:=0;
 end;
 
 function BlendGripFrame(const A, B: TRiderGripFrame; T: Single): TRiderGripFrame;
@@ -79,6 +90,7 @@ begin
   Result.Forward := (A.Forward * (1-T) + B.Forward * T).Normalize;
   Result.Palm := (A.Palm * (1-T) + B.Palm * T).Normalize;
   Result.Weight := A.Weight * (1-T) + B.Weight * T;
+  Result.Hood := A.Hood * (1-T) + B.Hood * T;
 end;
 
 function TransformGripFrame(const F: TRiderGripFrame; const M: TMatrix4): TRiderGripFrame;
@@ -86,6 +98,37 @@ begin
   Result := F;
   Result.Forward := M.MultDirection(F.Forward).Normalize;
   Result.Palm := M.MultDirection(F.Palm).Normalize;
+end;
+
+{ Positive on the inside of a turn. Fade in past the neutral alignment
+  of the hood. A hand on the tops, reaching out, or using the aerobars
+  does not steer the elbow through this correction. }
+function RiderHoodTurn(const Frame:TRiderGripFrame;Side:Integer):Single;
+var Z,T:Single;
+begin
+  Result:=0;
+  if (Frame.Hood<=0) or (Frame.Weight<=0) then Exit;
+  Z:=Frame.Forward.Z*(1-2*Side)+0.017;
+  if Abs(Z)<=0.12 then Exit;
+  T:=(Abs(Z)-0.12)/0.505;
+  T:=Min(1,T);
+  Result:=T*T*(3-2*T)*Frame.Weight*Frame.Hood;
+  if Z<0 then Result:=-Result;
+end;
+
+{ Signed coefficient along the rig's lateral pole. Bring the inside
+  elbow in only slightly to clear the rising knee. The outside arm
+  has room to rotate further and take the load off the wrist. }
+function RiderElbowPole(const Frame:TRiderGripFrame;Side:Integer;
+  Flare:Single;const Back,Axis:TTripoVec3):Single;
+var Turn:Single;
+begin
+  Result:=(1-2*Side)*Flare;
+  Turn:=RiderHoodTurn(Frame,Side);
+  if Turn=0 then Exit;
+  if Turn>0 then Turn:=Turn*0.105 else Turn:=Turn*0.275;
+  { In Mixamo bind space a positive flare axis becomes bike left. }
+  Result:=Result-(1-2*Side)*Turn*(Back.Z*Axis.X-Back.X*Axis.Z);
 end;
 
 function RiderFreeElbowHint(const BarHint,RightAxis:TTripoVec3;Side:Integer;DownBlend:Single):TTripoVec3;
@@ -145,7 +188,7 @@ begin
 end;
 
 function RiderGripPoseOrientation(const Natural,Target:TTripoVec4;
-  const Forearm,LocalForward:TTripoVec3;Weight,Pronation,Level:Single;Side:Integer):TTripoVec4;
+  const Forearm,LocalForward:TTripoVec3;Weight,Pronation,Level:Single;Side:Integer;MaxBend:Single):TTripoVec4;
 var F,D,Axis:TTripoVec3;Angle,Roll:Single;Q:TTripoVec4;
 begin
   F:=V3Norm(Forearm);
@@ -157,7 +200,7 @@ begin
   if V3Len(Axis)<1e-5 then Axis:=V3Cross(D,V3(0,1,0));
   if V3Len(Axis)<1e-5 then Axis:=V3Cross(D,V3(1,0,0));
   Axis:=V3Norm(Axis);
-  Angle:=Angle-Min(Angle*EnsureRange(Level,0.0,1.0),DegToRad(25));
+  Angle:=Angle-Min(Angle*EnsureRange(Level,0.0,1.0),DegToRad(MaxBend));
   Q:=QuatMul(QuatFromAxisAngle(Axis.X,Axis.Y,Axis.Z,Angle),Target);
   Q:=QBlend(Natural,Q,EnsureRange(Weight,0.0,1.0));
   Result:=QuatNormalize(QuatMul(QuatFromAxisAngle(F.X,F.Y,F.Z,Roll),Q));

@@ -20,6 +20,10 @@ procedure TRtxShadow.RenderScreenShadows(const Params:TRenderParams;Draw:TRtxDra
 begin end;
 procedure TRtxShadow.CompositeScreenShadows;
 begin end;
+procedure TRtxShadow.SuspendCasters;
+begin
+  { GLES never acquires a CPU pose consumer or retains ray casters. }
+end;
 procedure TRtxShadow.SetDynamicCasters(const Casters:TCastleTransformList);
 begin end;
 procedure TRtxShadow.Prepare(const Casters:TCastleTransformList;Revision:QWord;
@@ -28,7 +32,7 @@ begin end;
 function TRtxShadow.Intersects(const Box:TBox3D):Boolean;
 begin Result:=False end;
 function TRtxShadow.AddTree(const Instance:TreeModel.TTreeInstance;const Profile:TTreeParams;
-  const Position:TVector3;Renderer,Shared:TTreeRenderer;Season:Single):Boolean;
+  const Position:TVector3;Shared:TTreeRenderer):Boolean;
 begin Result:=False end;
 function TRtxShadow.TimeAvailable:Boolean;
 begin Result:=False end;

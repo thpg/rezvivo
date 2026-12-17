@@ -172,7 +172,6 @@ var
   PreviousHeading:TVector3;
   Accel, MoveDist, TanFull, TanXZ, MoveScale: Single;
   SpeedBeforeStep, GroundMoveLength: Single;
-  Cursor: TPathPosition;
   RoadW, LaneTarget: Single;
   MoveDir, PathTan, WantedMove, SafeMove, NextPosition: TVector3;
   Log: Boolean;
@@ -200,7 +199,11 @@ begin
     if DiagOn then Logger.Info('[KinDiag] ' + 'EXIT: FState=nil');
     Exit;
   end;
-  if FState.FreeTravel then begin FreeTravelStep(FixedDelta);Exit end;
+  if FState.FreeTravel then begin
+    FState.BuildingPass:=Default(TRiderBuildingPass);
+    FreeTravelStep(FixedDelta);
+    Exit;
+  end;
   if not Assigned(FPath) then
   begin
     if DiagOn then Logger.Info('[KinDiag] ' + 'EXIT: FPath=nil');
@@ -226,6 +229,7 @@ begin
   if not FState.AutoMove then
   begin
     FState.UpdateObstacleWait(FixedDelta,False);
+    FState.BuildingPass.BlockedSeconds:=0;
     if DiagOn then Logger.Info('[KinDiag] ' + 'EXIT: AutoMove=false');
     Exit;
   end;
@@ -384,7 +388,7 @@ begin
     FState.MovementVelocity := SafeMove / FixedDelta;
   end;
   NextPosition:=FState.WorldPosition+FState.MovementVelocity*FixedDelta;
-  if FState.ConstrainBodyMove(FState.WorldPosition,NextPosition) then begin
+  if ConstrainRouteBodyMove(FixedDelta,SafeMove,NextPosition) then begin
     MoveScale:=Min(1,(NextPosition-FState.WorldPosition).Length/Max(1e-6,SafeMove.Length));
     Blocked:=Blocked or((SafeMove.Length>1e-7)and(MoveScale<0.05));
     MoveDist:=MoveDist*MoveScale;FState.CurrentSpeed:=FState.CurrentSpeed*MoveScale;
@@ -399,13 +403,7 @@ begin
   if Backing then MoveDist:=0; { backing out does not earn course distance }
   AccountDriveWork(FixedDelta,Min(FState.CurrentSpeed,MoveDist/FixedDelta),
     Backing or (Blocked and (MoveDist<=1e-7)));
-  Cursor := FPath.Position;
-  FPath.AdvanceFollow(Cursor, MoveDist);
-  FPath.Position := FPath.ProjectFollow(FState.WorldPosition, Cursor,
-    Max(2.0, MoveDist * 2));
-
-  { 4a. Cumulative distance — tracked here, synchronized with physics step }
-  FState.CumulativeDistance := FState.CumulativeDistance + MoveDist;
+  CommitFollowDistance(MoveDist);
 
   if DiagOn then
   begin

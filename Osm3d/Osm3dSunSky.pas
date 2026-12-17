@@ -3,6 +3,20 @@ unit Osm3dSunSky;
 interface
 uses X3DNodes, X3DFields, CastleVectors;
 const
+  { Same display-space asymptote for the sky and the outer terrain rings.
+    The ray and the sun may both be in world space or both in eye space. }
+  SKY_AIR_GLSL =
+'vec3 rzHorizon(float sunCos,vec4 light){'+#10+
+'    float facing=clamp(sunCos*.5+.5,0.,1.);'+#10+
+'    float sunward=facing*facing;sunward*=sunward;'+#10+
+'    vec3 clear=mix(vec3(.680,.760,.835),vec3(.862,.855,.808),sunward);'+#10+
+'    vec3 dusk=mix(vec3(.663,.576,.641),vec3(1.,.664,.377),sunward);'+#10+
+'    dusk+=vec3(.13,.135,.11)*sunward*sunward*sunward*sunward;'+#10+
+'    vec3 dark=vec3(.139,.177,.260)+vec3(.030,.021,.014)*sunward;'+#10+
+'    // Forward scattering is continuous through the visible terrain edge.'+#10+
+'    dusk+=vec3(.118,.118,.098)/(1.+200.*max(0.,1.-sunCos));'+#10+
+'    return mix(mix(clear,dusk,light.x),dark,light.y);'+#10+
+'}'+#10;
   SUN_DISC_GLSL =
     'float rzSunDisc(vec3 ray,vec3 sun){float a=dot(normalize(ray),normalize(sun));'+#10+
     ' float w=max(fwidth(a),0.000001);return smoothstep(0.9999892-w,0.9999892+w,a)*min(1.,0.0000108/w);}' + #10;
@@ -33,7 +47,7 @@ begin
     ' rz_sky_ray=position_eye_to_world_space(vec4(vertex_eye.xyz,0.0)).xyz;}';
   P:=TEffectPartNode.Create;P.ShaderType:=stFragment;
   BindDaylight(Self);
-  P.Contents:=SUN_DISC_GLSL+
+  P.Contents:=SUN_DISC_GLSL+SKY_AIR_GLSL+
 'uniform vec3 rz_sky_sun;'+#10+
 'uniform float rz_sky_visible;'+#10+
 'uniform vec4 rz_daylight;'+#10+
@@ -52,8 +66,11 @@ begin
 '    vec2 g=uv*cells, cell=floor(g);vec3 id=vec3(cell,face);'+#10+
 '    float mag=skyHash(id);vec2 offset=vec2(skyHash(id+11.),skyHash(id+31.))*.64+.18;'+#10+
 '    float d=length(fract(g)-offset),aa=max(.014,.55*length(fwidth(g)));'+#10+
-'    float rad=mix(.032,.096,mag);'+#10+
-'    return step(.90,mag)*(1.-smoothstep(max(0.,rad-aa),rad+aa,d))*min(1.,rad/aa);'+#10+
+'    // Use the entire brightness distribution inside the accepted tenth.'+#10+
+'    float rank=clamp((mag-.9)*10.,0.,1.);rank*=rank;'+#10+
+'    float rad=mix(.018,.069,rank);'+#10+
+'    float disc=1.-smoothstep(max(0.,rad-aa),rad+aa,d);'+#10+
+'    return step(.90,mag)*(.38+.62*rank)*disc*min(1.,rad/aa);'+#10+
 '}'+#10+
 'void PLUG_fragment_end(inout vec4 color){'+#10+
 '    vec3 r=normalize(rz_sky_ray),L=normalize(rz_sky_sun);'+#10+
@@ -61,18 +78,25 @@ begin
 '    float visible=rz_sky_visible*smoothstep(-.035,.015,L.y);'+#10+
 '    float warm=rz_daylight.x,night=rz_daylight.y;'+#10+
 '    vec3 daylight=color.rgb;'+#10+
+'    float cloud=clamp(1.02-3.8*(daylight.b-daylight.r),0.,1.);'+#10+
+'    vec3 horizon=rzHorizon(dot(r,L),rz_daylight);'+#10+
+'    // Retain cloud structure from both skyboxes. Desaturate towards the'+#10+
+'    // horizon where the view ray passes through a much longer air column.'+#10+
+'    color.rgb=mix(horizon,daylight,smoothstep(.002,.145,h));'+#10+
 '    if(rz_daylight.w>.0001){'+#10+
-'        float band=exp(-h*6.);'+#10+
-'        float facing=.5+.5*dot(r.xz,L.xz);'+#10+
-'        vec3 evening=mix(vec3(.15,.24,.48),vec3(.78,.46,.46),band);'+#10+
-'        evening+=vec3(.40,.16,.025)*pow(facing,4.)*exp(-h*3.);'+#10+
-'        float cloud=clamp(dot(daylight,vec3(.22,.62,.16)),0.,1.);'+#10+
-'        evening*=.82+.32*cloud;'+#10+
-'        vec3 dark=mix(vec3(.018,.029,.085),vec3(.135,.18,.28),exp(-h*4.6));'+#10+
-'        color.rgb=mix(mix(daylight,evening,warm),dark,night);'+#10+
+'        float band=exp(-h*5.7), glow=pow(sunDot,10.)*exp(-h*2.);'+#10+
+'        vec3 evening=mix(vec3(.135,.249,.475),vec3(.73,.393,.386),band);'+#10+
+'        evening+=vec3(.41,.19,.018)*glow;'+#10+
+'        float density=smoothstep(.03,.24,h)*cloud;'+#10+
+'        vec3 litCloud=mix(vec3(.355,.353,.513),vec3(1.,.575,.346),clamp(.65*band+glow,0.,1.));'+#10+
+'        evening=mix(evening,litCloud,density*.75);'+#10+
+'        vec3 dark=mix(vec3(.012,.022,.066),vec3(.139,.177,.260),exp(-h*4.8));'+#10+
+'        dark+=vec3(.039,.039,.043)*density;'+#10+
+'        vec3 twilight=mix(mix(daylight,evening,warm),dark,night);'+#10+
+'        color.rgb=mix(horizon,twilight,smoothstep(0.,.137,h));'+#10+
 '        if(night>.02 && r.y>0.){'+#10+
 '            float star=stars(r,63.)+.42*stars(r.zxy,104.);'+#10+
-'            color.rgb+=vec3(.80,.88,1.)*star*night*night*smoothstep(.015,.20,h);'+#10+
+'            color.rgb+=vec3(.80,.88,1.)*star*night*night*smoothstep(.011,.175,h)*(1.-.54*density);'+#10+
 '            vec3 moon=normalize(vec3(-L.x*.78+.28,.38+.35*abs(L.y),-L.z*.78+.16));'+#10+
 '            vec3 side=normalize(cross(vec3(0,1,0),moon));'+#10+
 '            vec2 uv=vec2(dot(r,side),dot(r,cross(moon,side)))/.016;'+#10+
@@ -85,9 +109,10 @@ begin
 '            color.rgb=mix(color.rgb,vec3(.79,.84,.92)*(.24+.76*shade+maria),disc*night);'+#10+
 '        }'+#10+
 '    }'+#10+
-'    vec3 tint=mix(vec3(1.,.60,.30),vec3(1.,.98,.91),smoothstep(0.,.4,L.y));'+#10+
+'    vec3 tint=mix(vec3(1.,.93,.69),vec3(1.,.98,.91),smoothstep(0.,.4,L.y));'+#10+
 '    float disc=rzSunDisc(r,L)*visible;'+#10+
-'    color.rgb=mix(color.rgb,tint,clamp(disc+pow(sunDot,180.)*(.10+.21*warm)*visible,0.,1.));'+#10+
+'    color.rgb+=vec3(.15,.125,.095)*pow(sunDot,145.)*visible*(.40+.60*warm)*smoothstep(0.,.065,h);'+#10+
+'    color.rgb=mix(color.rgb,tint,clamp(disc+pow(sunDot,1750.)*.29*visible*smoothstep(0.,.025,h),0.,1.));'+#10+
 '}';
   SetParts([V,P]);ShareEffectProgram(Self);Effects.Add(Self);
 end;

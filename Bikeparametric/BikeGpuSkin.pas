@@ -49,14 +49,64 @@ type
 
 const
   GPU_SHJ_COUNT = 21;   { суставов в капсульной тени райдера }
-  GPU_SKIN_SCALAR_COUNT = 63;
+  GPU_SKIN_SCALAR_COUNT = 64;
+  { The first draw and the worker publication must describe exactly the
+    same layout, even before a pooled character has a prepared pose. }
+  GPU_SKIN_DEFAULT_SCALARS: array[0..GPU_SKIN_SCALAR_COUNT-1] of Single =
+    (0, 0.07, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0,
+     0,0,0,1, 0,0,0,1, 0,0,0,1, 0,0,0,1, 0,0,0,1,
+     1,1,1, 0,0,0,1, 0,0,0,1, 1,1, 0,0,0,1, 0,0,0,1,
+     0,0,0,1, 0,0,0,1, 0,0, 0);
   GPU_POSE_MATRIX_COUNT = 22;
   GPU_POSE_UPLOAD_COUNT = GPU_POSE_MATRIX_COUNT+2; { forearm roll/pivot packed in columns }
 
 type
+  { Immutable inputs for one worker. There are no scene or field references.
+    Fit is in local rig units. Feedback never writes into the live solver. }
+  TCrankFit=record
+    Legs:array[0..1]of TGpuShLeg;
+    Hint,Flare,Lean:TTripoVec3;
+    Inv:TMatrix4;
+    Center,RightArm,LeftArm:TVector3;
+    Yaw:TTripoVec4;
+    Stance,Direction,Knee,Ankle:Single;
+  end;
+  TGripSample=record
+    Arm:TGpuShArm;
+    Shoulder,Grip:TTripoVec4;
+    Root,Target,Hint:TTripoVec3;
+    Weight,Pron,Level:Single;
+  end;
+  TGripSamples=array[0..1]of TGripSample;
+  TCrankCycle=array[0..1,0..47]of TTripoVec3;
+  TCyclingForecast=class
+  private
+    FTask:TRiderFrameTask;
+    FFit,FBackFit:TCrankFit;
+    FHands,FBackHands,FPrevious:TGripSamples;
+    FBake,FHaveCycle,FHaveHands,FValid,FHavePrevious:Boolean;
+    FCycle,FBackCycle:TCrankCycle;
+    FOffsets,FBackOffsets:array[0..1]of TTripoVec3;
+    FLastFrame:QWord;
+    procedure Calculate;
+    procedure Poll;
+    procedure Schedule(const Fit:TCrankFit;const Hands:TGripSamples);
+    function FootSeed(Side:Integer;Phase:Single;out Offset:TTripoVec3):Boolean;
+    function HandSeed(Side:Integer;const Input:TGripSample;out Offset:TTripoVec3):Boolean;
+  public
+    constructor Create;
+    destructor Destroy;override;
+    procedure Invalidate;
+  end;
+
+  { Immutable, bind-relative finger transforms. Blend through a half
+    closure during transfers to keep knuckles round without extra uniforms. }
+  TGripBank=array[0..2]of array of TMatrix4;
+
   TGpuRiderProfileState=class
   public
     Rest:array of TMatrix4;
+    Fingers:TGripBank;
     BindT:array of TVector3;
     Legs:array[0..1]of TGpuShLeg;
     Arms:array[0..1]of TGpuShArm;
@@ -74,6 +124,7 @@ type
     FShDelta: array[0..RiderSpineChainCount-1] of TTripoVec4;
     FShClavicleDelta: array[0..1] of TTripoVec4;
     FShContacts: array[0..3] of TVector3;
+    FPedalAxis:array[0..1] of TVector2;
     FShHandQ,FShGripTarget:array[0..1] of TTripoVec4;
     FShHandTwist:array[0..1] of Single;
     FShDirty: Boolean;
@@ -106,6 +157,9 @@ type
     FURest: TMFMatrix4f;   { NJ: gskRest = BindWorld × NativeIBM; live after HeightK }
     FUBindT: TMFVec3f;     { NJ: BindWorld translations; live after HeightK }
     FUHandRest: TMFMatrix4f;
+    FGripBank:TGripBank;
+    FHandMatrices:TMatrix4List;
+    FCurrentHood:TVector2;
     FUHandForward: array[0..1] of TSFVec3f;
     FUsePosePalette,FPrepareGarment: Boolean;
     FUsePreparedPose,FPreparedValid,FNativePose,FDeferredPublication:Boolean;
@@ -117,6 +171,8 @@ type
     FJobGrip:TVector2;
     FJobFaceRevision,FJobBodyRevision:QWord;
     FPoseTask,FCyclingTask:TRiderFrameTask;
+    FForecast:TCyclingForecast;
+    FCyclingLocal,FPoseLocal:Boolean;
     FCyclingPending,FShInParametric,FHasHelmetMatrix:Boolean;
     FShInLeanAxis:TVector3;
     FShInModel,FHelmetMatrix:TMatrix4;
@@ -162,6 +218,7 @@ type
     FShDelta: array[0..RiderSpineChainCount-1] of TTripoVec4;               { локальные дельты; uScalars получает готовые FShRS }
     FShClavicleDelta: array[0..1] of TTripoVec4;
     FShContacts: array[0..3] of TVector3;
+    FPedalAxis:array[0..1] of TVector2;
     FShHandQ,FShGripTarget:array[0..1] of TTripoVec4;
     FShHandTwist:array[0..1] of Single;
     FShDirty: Boolean;                                 { конечности/перенос устарели — пересчитать в ShadowJoint }
@@ -177,6 +234,7 @@ type
     FLastVecs: array[0..7] of TVector3;
     FLastInvP: TMatrix4;
     FLastValid: Boolean;
+    procedure SelectHandMatrices(const Right,Left:Single);
     procedure UploadBindUniforms;  { fill uGskRest / uBindT + FSh* from current Rig }
     { FK спины + голова + шлем (по FShDelta); зовётся каждый SendFrame }
     procedure UpdateShadowSpine;
@@ -218,8 +276,9 @@ type
     procedure BeginCyclingFrame(const Phase: Single; const InvP: TMatrix4;
   const OBB, CrankR, CrankL: TVector3; StanceZ, PedalDir: Single;
   const GripR, GripL: TVector3; const FreePosR, FreePosL: TVector3;
-  const Pose: TRiderPose);
+  const Pose: TRiderPose;Forecast:TCyclingForecast=nil);
     procedure FinishCyclingFrame;
+    function PedalAxis(Side:Integer):TVector2;
     procedure SendFrame(const Phase: Single; const InvP: TMatrix4;
       const OBB, CrankR, CrankL: TVector3; StanceZ, PedalDir: Single;
       const GripR, GripL: TVector3; const FreePosR, FreePosL: TVector3;
@@ -251,7 +310,7 @@ type
 
 implementation
 
-uses AppRuntimePaths, RiderRuntimeAudit,
+uses AppRuntimePaths, RiderRuntimeAudit, CastleTimeUtils,
   BikeLog,       { StartupLog — итог Build и путь к дампу GLSL }
   BikeGfxUtil;   { GNum — GLSL-литералы }
 
@@ -327,6 +386,8 @@ end;
 
 { ═══════════ TGpuRiderSkin ═══════════ }
 
+{$I BikeCyclingForecast.inc}
+
 constructor TGpuRiderSkin.Create(ARider: TTripoRiderScene; CommonContract:Boolean);
 begin
   inherited Create;
@@ -345,6 +406,7 @@ begin
   FUsePreparedPose:=CommonContract or (FUsePosePalette and
     (GetEnvironmentVariable('REZVIVO_RIDER_PREPARED_POSE')='1'));
   FPoseList := TMatrix4List.Create;
+  FHandMatrices:=TMatrix4List.Create;
   FFinalList:=TMatrix4List.Create;FJointDeltaList:=TMatrix4List.Create;FPreparedBindRot:=TMatrix4List.Create;
   FQuatList:=TVector4List.Create;FAngleList:=TVector3List.Create;
 end;
@@ -352,6 +414,7 @@ end;
 destructor TGpuRiderSkin.Destroy;
 begin
   FCyclingTask.Free;FPoseTask.Free;
+  FHandMatrices.Free;
   if(FRider<>nil)and(FRider.Lod<>nil)then FRider.Lod.SetBatchActive(False);
   if(FRider<>nil)and(TMethod(FRider.PrepareGpuPose).Data=Pointer(Self))then FRider.PrepareGpuPose:=nil;
   if(FRider<>nil)and(TMethod(FRider.NeuralJointQuery).Data=Pointer(Self))then FRider.NeuralJointQuery:=nil;
@@ -406,11 +469,36 @@ begin
       Result.Data[c, r] := M[c * 4 + r];
 end;
 
+procedure TGpuRiderSkin.SelectHandMatrices(const Right,Left:Single);
+var I,J,Side,K,C,R:Integer;T:Single;M:TMatrix4;H:TVector2;
+begin
+  if (Length(FGripBank[0])=0) or (FUHandRest=nil) then Exit;
+  H:=Vector2(EnsureRange(Right,0.0,1.0),EnsureRange(Left,0.0,1.0));
+  if (H.X=FCurrentHood.X) and (H.Y=FCurrentHood.Y) then Exit;
+  FCurrentHood:=H;
+  FHandMatrices.Count:=Length(FGripBank[0]);
+  FHandMatrices[0]:=TMatrix4.Identity;
+  for I:=1 to High(FGripBank[0]) do begin
+    J:=FHandJointIndices[I];
+    Side:=(FJointRouting[J] div 8) and 1;
+    T:=H.Data[Side]*2;K:=Trunc(T);T:=T-K;
+    M:=FGripBank[K][I];
+    if T>0 then
+      for C:=0 to 3 do for R:=0 to 3 do
+        M.Data[C,R]:=M.Data[C,R]+T*(FGripBank[K+1][I].Data[C,R]-M.Data[C,R]);
+    FHandMatrices[I]:=M;
+  end;
+  { The common renderer consumes already prepared joints. Only the
+    standalone procedural shader needs a uniform update on a regrip. }
+  if not FUsePreparedPose then FUHandRest.Send(FHandMatrices);
+  Inc(FPreparedSourceRevision);FPreparedValid:=False;
+end;
+
 procedure TGpuRiderSkin.UploadBindUniforms;
 var
   Rig: TTripoRig;
   HandMatrices: array of TTripoMat4;
-  HandList: TMatrix4List;
+  GripSample:Integer;
   I, J, P, Side: Integer;
   RestM: TTripoMat4;
   Contact: TVector3;
@@ -439,14 +527,17 @@ begin
   if FUHandRest <> nil then
   begin
     SetLength(HandMatrices, Rig.JointCount);
-    Rig.ClosedHandMatrices(HandMatrices);
-    HandList := TMatrix4List.Create;
-    try
-      HandList.Add(TMatrix4.Identity);
-      for I := 1 to High(FHandJointIndices) do
-        HandList.Add(RestToCastle(HandMatrices[FHandJointIndices[I]]));
-      FUHandRest.Send(HandList);
-    finally HandList.Free end;
+    for GripSample:=0 to High(FGripBank) do begin
+      Rig.ClosedHandMatrices(HandMatrices,GripSample*0.5);
+      { A saved body profile can still reference the last bind bank. }
+      FGripBank[GripSample]:=nil;
+      SetLength(FGripBank[GripSample],Length(FHandJointIndices));
+      FGripBank[GripSample][0]:=TMatrix4.Identity;
+      for I:=1 to High(FHandJointIndices) do
+        FGripBank[GripSample][I]:=RestToCastle(HandMatrices[FHandJointIndices[I]]);
+    end;
+    FCurrentHood:=Vector2(-1,-1);
+    SelectHandMatrices(FShInPose.HandFrameR.Hood,FShInPose.HandFrameL.Hood);
   end;
   if (Length(Rig.BindWorld) <> Rig.JointCount) then Exit;
 
@@ -588,6 +679,7 @@ begin
   SetLength(S.Rest,FRestList.Count);SetLength(S.BindT,FBindTList.Count);
   for I:=0 to High(S.Rest)do S.Rest[I]:=FRestList[I];
   for I:=0 to High(S.BindT)do S.BindT[I]:=FBindTList[I];
+  S.Fingers:=FGripBank;
   S.Legs:=FShLegs;S.Arms:=FShArms;S.Spine:=FShSpine;S.Bind:=FShBind;
   S.LegHint:=FShLegHint;S.ArmHint:=FShArmHint;S.Lean:=FShLean;S.Flare:=FShFlare;
 end;
@@ -599,6 +691,9 @@ begin
   FRestList.Count:=Length(S.Rest);FBindTList.Count:=Length(S.BindT);
   for I:=0 to High(S.Rest)do FRestList[I]:=S.Rest[I];
   for I:=0 to High(S.BindT)do FBindTList[I]:=S.BindT[I];
+  if Pointer(FGripBank[0])<>Pointer(S.Fingers[0]) then begin
+    FGripBank:=S.Fingers;FCurrentHood:=Vector2(-1,-1);
+  end;
   FShLegs:=S.Legs;FShArms:=S.Arms;FShSpine:=S.Spine;FShBind:=S.Bind;
   FShLegHint:=S.LegHint;FShArmHint:=S.ArmHint;FShLean:=S.Lean;FShFlare:=S.Flare;
   Inc(FPreparedSourceRevision);FPreparedValid:=False;FLastValid:=False;FShValid:=False;FShDirty:=True;
@@ -752,6 +847,10 @@ var
     SL.Add('    float crankAng = atan(' + CrankU + '.y, ' + CrankU + '.x) + ang;');
     SL.Add('    flexRad = -radians(gskAnkleCurve(90.0 - degrees(crankAng))) * (1.0 - free);');
     SL.Add('  }');
+    if SideSign>0 then
+      SL.Add('  flexRad += '+GNum(LAUNCH_ANKLE_RAD)+'*clamp(uLegFreeL-free,0.0,1.0);')
+    else
+      SL.Add('  flexRad += '+GNum(LAUNCH_ANKLE_RAD)+'*clamp(uLegFreeR-free,0.0,1.0);');
     if SideSign > 0 then
       SL.Add('  vec3 hint = gskLHINT + gskFLARE * uKneeFlare;')
     else
@@ -808,9 +907,9 @@ var
     SL.Add('  if (!limb) return;');
     SL.Add('  vec3 tgt = (uInvP * vec4(' + GripU + ', 1.0)).xyz;');
     if SideSign > 0 then
-      SL.Add('  vec3 hint = gskAHINT + gskFLARE * uElbowFlare;')
+      SL.Add('  vec3 hint = gskAHINT + gskFLARE * uElbowPoleR;')
     else
-      SL.Add('  vec3 hint = gskAHINT - gskFLARE * uElbowFlare;');
+      SL.Add('  vec3 hint = gskAHINT + gskFLARE * uElbowPoleL;');
     if ArmOk[0]and ArmOk[1]then
       SL.Add('  if(uScalars['+IntToStr(61+Side)+']>0.0)hint=mix(hint,vec3(0.0,-1.0,0.0)+normalize(gskAC0_A_HP-gskAC1_A_HP)*'+GNum(SideSign*0.35)+',smoothstep(0.0,1.0,3.0*uScalars['+IntToStr(61+Side)+']));');
     SL.Add('  vec3 root = pSh;');
@@ -998,16 +1097,13 @@ begin
   FUInvP := TSFMatrix4f.Create(FEffect, true, 'uInvP', TMatrix4.Identity);
   FEffect.AddCustomField(FUInvP);
   { скаляры одним MF-массивом (порядок = #define-алиасы в GLSL):
-    0 phase, 1 stanceZ, 2 pedalDir, 3 kneeFlare, 4 elbowFlare, 5 ankleFlex,
+    0 phase, 1 stanceZ, 2 pedalDir, 3 kneeFlare, 4 right elbow pole, 5 ankleFlex,
     6 pronR, 7 pronL, 8 shoulderRound, 9 handLevel, 10 legFreeR, 11 legFreeL,
     12..31 spine world quaternions, 32 foot yaw W, 33/34 grip closed,
     35..42 clavicle deltas, 43/44 hand alignment, 45..52 grip rotations,
-    53..60 upper neck and skull world rotations, 61/62 free-arm elbow down }
-  FUScalars := TMFFloat.Create(FEffect, true, 'uScalars',
-    [0, 0.07, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0,
-     0,0,0,1, 0,0,0,1, 0,0,0,1, 0,0,0,1, 0,0,0,1,
-     1,1,1, 0,0,0,1, 0,0,0,1, 1,1, 0,0,0,1, 0,0,0,1,
-     0,0,0,1, 0,0,0,1, 0,0]);
+    53..60 upper neck and skull world rotations, 61/62 free-arm elbow down,
+    63 left elbow pole }
+  FUScalars := TMFFloat.Create(FEffect, true, 'uScalars', GPU_SKIN_DEFAULT_SCALARS);
   FEffect.AddCustomField(FUScalars);
   FUVecs := TMFVec3f.Create(FEffect, true, 'uVecs',
     [Vector3(0, 0, 0), Vector3(0, -0.17, 0), Vector3(0, 0.17, 0),
@@ -1105,7 +1201,8 @@ begin
     SL.Add('#define uStanceZ uScalars[1]');
     SL.Add('#define uPedalDir uScalars[2]');
     SL.Add('#define uKneeFlare uScalars[3]');
-    SL.Add('#define uElbowFlare uScalars[4]');
+    SL.Add('#define uElbowPoleR uScalars[4]');
+    SL.Add('#define uElbowPoleL uScalars[63]');
     SL.Add('#define uAnkleFlex uScalars[5]');
     SL.Add('#define uPronR uScalars[6]');
     SL.Add('#define uPronL uScalars[7]');
@@ -1638,6 +1735,7 @@ begin
             just as after the native corrective effect in walking mode. }
           J:=0;
           while(J<App.FdEffects.Count)and
+            (App.FdEffects[J].X3DName<>'AvatarGarmentDrape')and
             (App.FdEffects[J].X3DName<>'AvatarFreeCloth')and
             (App.FdEffects[J].X3DName<>'AvatarSolvedCloth')do Inc(J);
           App.FdEffects.Add(J,FEffect);
@@ -1750,7 +1848,7 @@ function TGpuRiderSkin.GarmentJointMatrix(Index:Integer):TMatrix4;
 var Input:TRiderPoseJointInput;Delta:TMatrix4;
 begin
   Input.Routing:=FJointRouting[Index];Input.Rest:=FRestList[Index];
-  Input.HandRest:=FUHandRest.Items[Input.Routing div 64];Input.Face:=TMatrix4.Identity;
+  Input.HandRest:=FHandMatrices[Input.Routing div 64];Input.Face:=TMatrix4.Identity;
   if FRider.Face<>nil then Input.Face:=FRider.Face.PreparedDelta(Index);
   RiderPoseJoint(Input,FPoseList,Vector2(FUScalars.Items[33],FUScalars.Items[34]),Result,Delta);
 end;
@@ -1802,8 +1900,15 @@ begin
     CopyPoseInputs;
     FJobGrip:=Vector2(FUScalars.Items[33],FUScalars.Items[34]);
   end;
-  if FPoseTask=nil then FPoseTask:=TRiderFrameTask.Create;
-  FPoseTask.Submit(fwPose,@CalculatePose);
+  { These final fields depend on the accepted pose and the live face. Do
+    not send pointers into the shared evaluator to a future frame. }
+  { Spawn, replay and the first shadow draw can also touch this path
+    outside Update. They must never enqueue work behind the future queue. }
+  FPoseLocal:=FutureFramesEnabled;
+  if FPoseLocal then CalculatePose else begin
+    if FPoseTask=nil then FPoseTask:=TRiderFrameTask.Create;
+    FPoseTask.Submit(fwPose,@CalculatePose);
+  end;
   FJobActive:=True;
 end;
 
@@ -1812,7 +1917,7 @@ var I,HandSlot:Integer;
 begin
   for I:=0 to FRestCount-1 do begin
     HandSlot:=FJointRouting[I] div 64;
-    FPreparedInputs[I].HandRest:=FUHandRest.Items[HandSlot];
+    FPreparedInputs[I].HandRest:=FHandMatrices[HandSlot];
     if FRider.Face<>nil then FPreparedInputs[I].Face:=FRider.Face.PreparedDelta(I)
     else FPreparedInputs[I].Face:=TMatrix4.Identity;
   end;
@@ -1849,7 +1954,7 @@ var Changed:Boolean;
 begin
   if not FJobActive then BeginPublication;
   if not FJobActive then Exit;
-  try FPoseTask.Finish finally FJobActive:=False end;
+  try if not FPoseLocal then FPoseTask.Finish finally FJobActive:=False end;
   FUAngles.Send(FAngleList);
   if FRider.Correctives<>nil then begin
     FRider.Correctives.PublishPose;
@@ -1881,21 +1986,34 @@ end;
 
 procedure TGpuRiderSkin.UpdateShadowLimbs;
 var
+  Input:TGripSamples;Fit:TCrankFit;Wrist:TWristSolution;
+  Offset:TTripoVec3;Seeded:Boolean;
   GripWeight:Single;
   M: TMatrix4;
   I, Side, Pass: Integer;
   Crk, Pedal, TgtV, GripV: TVector3;
   AngRad, Ca, Sa, FlexRad, CrankAng, Reach, Sl, Pron: Single;
-  FreeF, Ptv, Hang, Hs: Single;
+  FreeF, OtherFree, Ptv, Hang, Hs: Single;
   Tgt, Hint, Root, Aim, Mid, UDir, MDir, NewAim, Sv, FoAxis: TTripoVec3;
   DirH, AxL, ContactLower, ContactAxis: TTripoVec3;
   ContactLength: Single;
   pM, pCl, pSh, Pb, HandPos, RequestedAim: TTripoVec3;
   qU, qU0, qM, qE, qMpre, qEnat, qCl, Rb, FootTurn: TTripoVec4;
 begin
+  Input:=Default(TGripSamples);
+  if FForecast<>nil then begin
+    Fit.Legs:=FShLegs;Fit.Hint:=FShLegHint;Fit.Flare:=FShFlare;Fit.Lean:=FShLean;
+    Fit.Inv:=FShInInvP;Fit.Center:=FShInOBB;Fit.RightArm:=FShInCrankR;Fit.LeftArm:=FShInCrankL;
+    Fit.Yaw:=FShInFootYaw;Fit.Stance:=FShInStanceZ;Fit.Direction:=FShInPedalDir;
+    Fit.Knee:=FShInPose.KneeFlare;Fit.Ankle:=FShInPose.AnkleFlex;
+    FForecast.Poll;
+    if FForecast.FHaveCycle and not SimilarFit(FForecast.FFit,Fit) then FForecast.FHaveCycle:=False;
+  end;
   AngRad := FShInPedalDir * FShInPhase * 2 * Pi;
   Ca := Cos(AngRad);  Sa := Sin(AngRad);
 
+  FPedalAxis[0]:=Vector2(1,0);
+  FPedalAxis[1]:=Vector2(1,0);
   { ── ноги: зеркало EmitLegSolve (3 уточнения контакта + финальный IK) ── }
   for Side := 0 to 1 do
     if FShLegs[Side].Ok then
@@ -1908,12 +2026,14 @@ begin
         if Side = 0 then
         begin
           FreeF := FShInPose.LegFreeR;
+          OtherFree:=FShInPose.LegFreeL;
           if FreeF < 0 then FreeF := 0 else if FreeF > 1 then FreeF := 1;
           Pedal := Pedal + (FShInFreeR - Pedal) * FreeF;
         end
         else
         begin
           FreeF := FShInPose.LegFreeL;
+          OtherFree:=FShInPose.LegFreeR;
           if FreeF < 0 then FreeF := 0 else if FreeF > 1 then FreeF := 1;
           Pedal := Pedal + (FShInFreeL - Pedal) * FreeF;
         end;
@@ -1925,6 +2045,7 @@ begin
           CrankAng := ArcTan2(Crk.Y, Crk.X) + AngRad;
           FlexRad := -DegToRad(BicycleAnkleFlexCurve(90.0 - RadToDeg(CrankAng), FShInPose.AnkleFlex)) * (1 - FreeF);
         end;
+        FlexRad:=FlexRad+SupportedPedalPitch(FreeF,OtherFree);
         Hint := FShLegHint;
         if Side = 0 then Hint := V3Add(Hint, V3Scale(FShFlare, FShInPose.KneeFlare))
         else Hint := V3Sub(Hint, V3Scale(FShFlare, FShInPose.KneeFlare));
@@ -1934,24 +2055,13 @@ begin
         else FootTurn := QuatConj(FShInFootYaw);
         FootTurn := QuatMul(FootTurn,
           QuatFromAxisAngle(FShLean.X, FShLean.Y, FShLean.Z, FlexRad));
-        ContactLower := V3Add(V3Scale(AXE, L2),
-          QuatRotateV3(QuatMul(QuatConj(MR), ER), CT));
-        ContactLength := V3Len(ContactLower);
-        ContactAxis := V3Norm(ContactLower);
-        for Pass := 0 to 2 do
-        begin
-          Mid := ShSolveJoint(Root, Aim, L1, ContactLength, Hint,
-            0.02 * (L1 + ContactLength));
-          UDir := V3Norm(V3Sub(Mid, Root));
-          qU := QuatMul(QuatFromTo(QuatRotateV3(UR, AXM), UDir), UR);
-          pM := V3Add(Root, V3Scale(UDir, L1));
-          qMpre := QuatMul(qU, QuatMul(QuatConj(UR), MR));
-          MDir := V3Norm(V3Sub(Aim, pM));
-          qM := QuatMul(QuatFromTo(QuatRotateV3(qMpre, ContactAxis), MDir), qMpre);
-          qEnat := QuatMul(qM, QuatMul(QuatConj(MR), ER));
-          qE := QuatMul(FootTurn, qEnat);
-          Aim := V3Add(Tgt, V3Sub(QuatRotateV3(qEnat, CT), QuatRotateV3(qE, CT)));
-        end;
+        { A full pedal cycle contains no one-foot support. Its cached
+          ankle seed is inapplicable until both shoes return. }
+        Seeded:=(FForecast<>nil) and (FreeF=0) and (OtherFree=0) and
+          FForecast.FootSeed(Side,FShInPhase,Offset);
+        if Seeded then Aim:=V3Add(Tgt,Offset);
+        qE:=FootOrientation(FShLegs[Side],Tgt,Hint,FootTurn,Aim,Ord(Seeded)*2);
+        FPedalAxis[Side]:=RiderSoleAxis(FShInModel,FShLegHint,QuatMul(qE,QuatConj(ER)),FreeF);
         Aim := V3Sub(Tgt, QuatRotateV3(qE, CT));
         Mid := ShSolveJoint(Root, Aim, L1, L2, Hint);
         UDir := V3Norm(V3Sub(Mid, Root));
@@ -1995,9 +2105,12 @@ begin
         if Side = 0 then GripV := FShInGripR else GripV := FShInGripL;
         TgtV := FShInInvP.MultPoint(GripV);
         Tgt := V3(TgtV.X, TgtV.Y, TgtV.Z);
-        Hint := FShArmHint;
-        if Side = 0 then Hint := V3Add(Hint, V3Scale(FShFlare, FShInPose.ElbowFlare))
-        else Hint := V3Sub(Hint, V3Scale(FShFlare, FShInPose.ElbowFlare));
+        if Side=0 then
+          Hint:=V3Add(FShArmHint,V3Scale(FShFlare,RiderElbowPole(
+            FShInPose.HandFrameR,0,FShInPose.ElbowFlare,FShArmHint,FShFlare)))
+        else
+          Hint:=V3Add(FShArmHint,V3Scale(FShFlare,RiderElbowPole(
+            FShInPose.HandFrameL,1,FShInPose.ElbowFlare,FShArmHint,FShFlare)));
         if FShInPose.ElbowDown[Side]>0 then
           Hint:=RiderFreeElbowHint(Hint,V3Norm(V3Sub(FShBind[SHJ_UPARM_R],
             FShBind[SHJ_UPARM_R+1])),Side,FShInPose.ElbowDown[Side]);
@@ -2005,31 +2118,17 @@ begin
         else Pron := FShInPose.ArmPronationL;
         if Side=0 then GripWeight:=FShInPose.HandFrameR.Weight
         else GripWeight:=FShInPose.HandFrameL.Weight;
-        Root := pSh;  Aim := Tgt;  Reach := L1 + L2;
-        pM := V3(0, 0, 0);
-        for Pass := 0 to 7 do
-        begin
-          RequestedAim := Aim;
-          Sv := V3Sub(Aim, Root);  Sl := V3Len(Sv);
-          if Sl > Reach * 0.999 then
-            Aim := V3Add(Root, V3Scale(Sv, Reach * 0.999 / Sl));
-          Mid := ShSolveJoint(Root, Aim, L1, L2, Hint);
-          UDir := V3Norm(V3Sub(Mid, Root));
-          qU := QuatMul(QuatFromTo(QuatRotateV3(qU0, AXM), UDir), qU0);
-          pM := V3Add(Root, V3Scale(UDir, L1));
-          qMpre := QuatMul(qU, QuatMul(QuatConj(UR), MR));
-          MDir := V3Norm(V3Sub(Aim, pM));
-          qM := QuatMul(QuatFromTo(QuatRotateV3(qMpre, AXE), MDir), qMpre);
-          qEnat := QuatMul(qM, QuatMul(QuatConj(MR), ER));
-          FoAxis := V3Norm(V3Sub(Aim, pM));
-          qE:=RiderGripPoseOrientation(qEnat,FShGripTarget[Side],FoAxis,HandForward,GripWeight,
-            Pron,FShInPose.HandLevel,Side);
-          HandPos := V3Add(pM, V3Scale(MDir, L2));
-          NewAim := V3Sub(Tgt, QuatRotateV3(qE, CT));
-          if V3Len(V3Sub(NewAim, RequestedAim)) < 1e-5 then Break;
-          if Pass = 0 then Aim := NewAim
-          else Aim := V3Add(Aim, V3Scale(V3Sub(NewAim, Aim), 0.35));
-        end;
+        Root:=pSh;
+        Input[Side].Arm:=FShArms[Side];Input[Side].Shoulder:=qU0;
+        Input[Side].Grip:=FShGripTarget[Side];Input[Side].Root:=Root;
+        Input[Side].Target:=Tgt;Input[Side].Hint:=Hint;
+        Input[Side].Weight:=GripWeight;Input[Side].Pron:=Pron;
+        Input[Side].Level:=FShInPose.HandLevel;
+        Offset:=V3(0,0,0);
+        if FForecast<>nil then FForecast.HandSeed(Side,Input[Side],Offset);
+        SolveGrip(Input[Side],Side,Offset,Wrist);
+        qU:=Wrist.Upper;qM:=Wrist.Middle;qE:=Wrist.EndQ;qEnat:=Wrist.Natural;
+        pM:=Wrist.Elbow;HandPos:=Wrist.Palm;FoAxis:=Wrist.Axis;
         FShRigPts[SHJ_CLAV_R + Side] := pCl;
         FShRigPts[SHJ_UPARM_R + Side] := pSh;
         FShRigPts[SHJ_FORE_R + Side] := pM;
@@ -2061,6 +2160,7 @@ begin
       end;
 
   { ── rig frame -> кадр байка (тот же Transform, что PosedJointParent) ── }
+  if FForecast<>nil then FForecast.Schedule(Fit,Input);
   M := FShInModel;
   for I := 0 to GPU_SHJ_COUNT - 1 do
     FShPts[I] := M.MultPoint(Vector3(FShRigPts[I].X, FShRigPts[I].Y, FShRigPts[I].Z));
@@ -2189,7 +2289,7 @@ end;
 procedure TGpuRiderSkin.BeginCyclingFrame(const Phase: Single; const InvP: TMatrix4;
   const OBB, CrankR, CrankL: TVector3; StanceZ, PedalDir: Single;
   const GripR, GripL: TVector3; const FreePosR, FreePosL: TVector3;
-  const Pose: TRiderPose);
+  const Pose: TRiderPose;Forecast:TCyclingForecast);
   function FV(const V: TVector3): string;
   begin Result := Format('(%.5f,%.5f,%.5f)', [V.X, V.Y, V.Z]); end;
 
@@ -2221,8 +2321,16 @@ begin
   FShInModel:=FRider.Scene.Transform;
   FShInLeanAxis:=FRider.LeanAxis;FShInParametric:=FRider.HasParametricBody;
   FShInFootYawDegrees:=FRider.FootYawDeg;FShInTwistDegrees:=FRider.ShoulderTwistDeg;
-  if FCyclingTask=nil then FCyclingTask:=TRiderFrameTask.Create;
-  FCyclingTask.Submit(fwCycling,@CalculateCyclingFrame);
+  FCyclingLocal:=FutureFramesEnabled;
+  if FCyclingLocal then begin
+    { Only the current contact correction and the scene publication depend on
+      this frame's steering and pedal angle. Consume the last numeric seeds. }
+    if RideVisualUpdate then FForecast:=Forecast;
+    try CalculateCyclingFrame finally FForecast:=nil end;
+  end else begin
+    if FCyclingTask=nil then FCyclingTask:=TRiderFrameTask.Create;
+    FCyclingTask.Submit(fwCycling,@CalculateCyclingFrame);
+  end;
   FCyclingPending:=True;
 end;
 
@@ -2250,7 +2358,7 @@ begin
   FScalarsList.Add(StanceZ);
   FScalarsList.Add(PedalDir);
   FScalarsList.Add(Pose.KneeFlare);
-  FScalarsList.Add(Pose.ElbowFlare);
+  FScalarsList.Add(RiderElbowPole(Pose.HandFrameR,0,Pose.ElbowFlare,FShArmHint,FShFlare));
   FScalarsList.Add(Pose.AnkleFlex);
   FScalarsList.Add(Pose.ArmPronationR);
   FScalarsList.Add(Pose.ArmPronationL);
@@ -2302,6 +2410,8 @@ begin
     FScalarsList.Add(FShRS[I].Z);FScalarsList.Add(FShRS[I].W);
   end;
   FScalarsList.Add(Pose.ElbowDown[0]);FScalarsList.Add(Pose.ElbowDown[1]);
+  FScalarsList.Add(RiderElbowPole(Pose.HandFrameL,1,Pose.ElbowFlare,FShArmHint,FShFlare));
+  Assert(FScalarsList.Count=GPU_SKIN_SCALAR_COUNT);
   FVecsList.Clear;
   FVecsList.Add(OBB);
   FVecsList.Add(CrankR);
@@ -2337,15 +2447,26 @@ begin
   FShInFootYaw:=FootYaw;
   FCyclingChanges.Scalars:=ChS;FCyclingChanges.Transform:=ChM;FCyclingChanges.Vectors:=ChV;
   FCyclingChanges.Palette:=(FUsePosePalette or FPrepareGarment) and (ChS or ChM or ChV);
-  FShDirty:=True;
-  if FCyclingChanges.Palette then CalculatePosePalette;
+  if FCyclingChanges.Palette then CalculatePosePalette
+  else if ChS or ChM or ChV or not FShValid then begin
+    { Private procedural rigs also need the sole directions. Populate
+      the existing contact/shadow cache once on the same worker. }
+    UpdateShadowLimbs;
+    FShDirty:=False;
+  end;
+end;
+
+function TGpuRiderSkin.PedalAxis(Side:Integer):TVector2;
+begin
+  if FShValid then Result:=FPedalAxis[Side] else Result:=Vector2(1,0);
 end;
 
 procedure TGpuRiderSkin.FinishCyclingFrame;
 var I:Integer;
 begin
   if not FCyclingPending then Exit;
-  try FCyclingTask.Finish finally FCyclingPending:=False end;
+  try if not FCyclingLocal then FCyclingTask.Finish finally FCyclingPending:=False end;
+  SelectHandMatrices(FShInPose.HandFrameR.Hood,FShInPose.HandFrameL.Hood);
   CountRiderWork(rwSpineFK);
   if FHasHelmetMatrix then FRider.ApplyHelmetSkinMatrix(FHelmetMatrix);
   if FCyclingChanges.Scalars then begin
@@ -2385,6 +2506,7 @@ begin
   S.FShDelta:=FShDelta;
   S.FShClavicleDelta:=FShClavicleDelta;
   S.FShContacts:=FShContacts;
+  S.FPedalAxis:=FPedalAxis;
   S.FShHandQ:=FShHandQ;
   S.FShGripTarget:=FShGripTarget;
   S.FShHandTwist:=FShHandTwist;
@@ -2439,6 +2561,7 @@ begin
   FShDelta:=S.FShDelta;
   FShClavicleDelta:=S.FShClavicleDelta;
   FShContacts:=S.FShContacts;
+  FPedalAxis:=S.FPedalAxis;
   FShHandQ:=S.FShHandQ;
   FShGripTarget:=S.FShGripTarget;
   FShHandTwist:=S.FShHandTwist;
@@ -2455,6 +2578,7 @@ begin
   FShInFreeR:=S.FShInFreeR;
   FShInFreeL:=S.FShInFreeL;
   FShInPose:=S.FShInPose;
+  SelectHandMatrices(FShInPose.HandFrameR.Hood,FShInPose.HandFrameL.Hood);
   FShInFootYaw:=S.FShInFootYaw;
   FLastValid:=S.LastValid;FNativePose:=S.NativePose;
   FPreparedValid:=False;

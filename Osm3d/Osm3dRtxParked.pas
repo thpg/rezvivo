@@ -23,11 +23,12 @@ type
     Prototype:array[0..VEHICLE_MODEL_COUNT-1]of TRtxParkedCar;
     NextModel,NextPart:Integer;
     ModelOpen:Boolean;
-    constructor Create(Shapes:TShapeList);
+    constructor Create(Shapes:TShapeList;KeepPlacements:Boolean=False);
     destructor Destroy;override;
     function Contains(Shape:TShape):Boolean;
   end;
 implementation
+uses Osm3dWorldVisibility;
 
 constructor TRtxParkedCar.Create(AOwner:TShapeTreeTransform;AModel,AColor:Integer);
 begin
@@ -62,7 +63,7 @@ begin
   T:=IdentityTransformation;ApplyPath(Shape.ParentShapeTree);Result:=T.Transform;
 end;
 
-constructor TRtxParkedTile.Create(Shapes:TShapeList);
+constructor TRtxParkedTile.Create(Shapes:TShapeList;KeepPlacements:Boolean);
 var ByOwner:specialize TDictionary<TShapeTreeTransform,TRtxParkedCar>;
   Shape:TShape;Tree:TShapeTree;Owner:TShapeTreeTransform;Node:TAbstractChildNode;
   Car:TRtxParkedCar;Model:Integer;
@@ -88,7 +89,10 @@ begin
                 Cars.Add(Car);ByOwner.Add(Owner,Car);
               end;
               Car.Parts.Add(Shape);
-              if (Shape.Node=nil) or not Shape.Node.Visible or (Shape.State.Skin<>nil) then
+              { An explicitly hidden model part must still disqualify an
+                incomplete prototype. Layer visibility can change per view. }
+              if (Shape.Node=nil) or (Shape.State.Skin<>nil) or
+                (not Shape.Node.Visible and not (KeepPlacements and HiddenByWorldLayer(Shape.Node))) then
                 Car.Complete:=False
               else Inc(Car.Triangles,Shape.TrianglesCount);
               Break;

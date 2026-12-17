@@ -37,7 +37,7 @@ type
     FFollowWorldReady,FFollowResourcesReady:Boolean;
     FScenePrepared:TCameraScenePrepared;
     FResourcesInvalidated:TNotifyEvent;
-    FDelegated:Integer;
+    FDelegated,FDelegatedTiles:Integer;
     FWorldReady,FResourcesReady,FActorsReady:Boolean;
     FSteps,FDraws,FReused,FSkipped,FInterruptedSlices:QWord;
     FLastMS,FMaxMS,FWorldMS,FResourcesMS,FTotalMS:Double;
@@ -219,9 +219,10 @@ var Frusta:array[0..CameraPrefetchMaxViews-1]of TFrustum;Vw:TCameraPrefetchView;
       Delegated:=Assigned(FScenePrepared)and FScenePrepared(TCastleScene(T));
       P:=ProgressIndex(TCastleScene(T),Delegated);
       if Delegated then begin
-        { The owner has already prepared every permitted variant. Dynamic
-          traffic visibility must not trigger full model bounds/frustum work
-          or restart shader preparation. Still visit child scenes below. }
+        { The owner has prepared the permitted shader variants. Streaming
+          tiles still require the map's world readiness check. Continue
+          into child scenes, which can have independent resources. }
+        if T is TProfiledScene then Inc(FDelegatedTiles);
         FProgress[P].Pass:=2;Inc(FDelegated);
         Candidate:=True;FollowCandidate:=Request.HasFollow;
       end else begin
@@ -257,7 +258,7 @@ var Frusta:array[0..CameraPrefetchMaxViews-1]of TFrustum;Vw:TCameraPrefetchView;
     for K:=0 to T.Count-1 do Visit(T.Items[K]);
   end;
 begin
-  Result:=False;FollowReady:=False;SelectionFollow:=False;FDelegated:=0;FSelection.Clear;Count:=0;Prepared:=0;FPass:=-1;Inc(FVisit);
+  Result:=False;FollowReady:=False;SelectionFollow:=False;FDelegated:=0;FDelegatedTiles:=0;FSelection.Clear;Count:=0;Prepared:=0;FPass:=-1;Inc(FVisit);
   FSelectedScene:='';FSelectedIdentity:=0;FSelectedRevision:=0;
   FConsidered:=0;FDeferred:=0;
   SelectionAttempt:=High(QWord);
@@ -503,7 +504,7 @@ begin
     'world_pending',CameraPrefetchPendingHandlers,
     'follow_world_ready',FFollowWorldReady,'follow_resources_ready',FFollowResourcesReady,
     'follow_ready',HaveRequest and CameraFollowPrefetchReady(R),
-    'delegated_scenes',FDelegated,
+    'delegated_scenes',FDelegated,'delegated_tiles',FDelegatedTiles,
     'actors_ready',FActorsReady,'resources_ready',FResourcesReady,'scenes',FSceneCount,
     'scene_cursor',FCursor,'pass',FPass,'steps',Int64(FSteps),'draws',Int64(FDraws),
     'reused',Int64(FReused),'last_ms',FLastMS,'max_ms',FMaxMS,

@@ -14,9 +14,11 @@ const
   GRASS_BAKE_SIZE = 512;
   GRASS_ATLAS_VIEWS = 4; { three side slices and one top view }
   GRASS_CARDS = 4; { scattered volume cards, plus the continuous ground carpet }
-  GRASS_ATLAS_LAYERS = GRASS_SPECIES_COUNT * GRASS_ATLAS_VIEWS;
+  GRASS_UNDERSTORY_LAYER = GRASS_SPECIES_COUNT * GRASS_ATLAS_VIEWS;
+  GRASS_DETAIL_LAYERS = 1;
+  GRASS_ATLAS_LAYERS = GRASS_UNDERSTORY_LAYER + GRASS_DETAIL_LAYERS;
   GRASS_BLADES = 256;
-  GRASS_MODEL_VERSION = 10;
+  GRASS_MODEL_VERSION = 11;
   GRASS_VIEW_ELEVATIONS:array[0..3]of Single=(0.125,0.25,0.5,0.98);
 type
   TGrassLodSettings = record
@@ -27,6 +29,7 @@ type
   TGrassPatch = packed record
     Base: TTreeVec3; Kind: Single;
     { Reserved/Pad0/Pad1 hold the affine interpolated normal Y in live patches.
+      Gentle roadside triangles instead carry -2 minus the verge distance.
       The atlas baker reuses Reserved for its canopy layer. Keep 64 bytes. }
     SlopeX,SlopeZ,Seed,Reserved: Single;
     AX,AZ,BX,BZ,CX,CZ,Pad0,Pad1: Single;
@@ -85,17 +88,34 @@ begin
     ' uvec2 c=uvec2(ivec2(floor(p))); vec2 f=fract(p); f=f*f*(3.0-2.0*f);'+#10+
     ' return mix(mix(gcGrassHash(c,mask),gcGrassHash(c+uvec2(1,0),mask),f.x),'+#10+
     ' mix(gcGrassHash(c+uvec2(0,1),mask),gcGrassHash(c+uvec2(1,1),mask),f.x),f.y); }'+#10+
+    '#define GC_VERGE_DISTANCE 1' + #10 +
+    '// A worn verge forms bays and tufts at three scales. The offset is world' + #10 +
+    '// anchored, identical under live blades, distant cards and bare ground.' + #10 +
+    'float gcVergeGrowth(vec2 p,float d){' + #10 +
+    '    if(d>=1.18)return 1.;' + #10 +
+    '    if(d<-.002)return 0.;' + #10 +
+    '    float bank=gcGrassNoise(p*.5,127u);' + #10 +
+    '    float clump=gcGrassNoise(p*2.,511u);' + #10 +
+    '    float loose=gcGrassNoise(p*8.,2047u);' + #10 +
+    '    float inset=.055+.44*bank*bank+.29*(clump-.38)+.17*(loose-.5);' + #10 +
+    '    return smoothstep(inset-.06,inset+.19+.24*bank,d);' + #10 +
+    '}' + #10 +
     'vec3 gcGrassSurface(vec2 p,float footprint){'+#10+
     ' float fine=1.0-smoothstep(0.10,0.4,footprint);'+#10+
     ' float coarse=1.0-smoothstep(1.0,4.0,footprint);'+#10+
-    ' float result=1.0;'+#10+
-    ' if(fine>0.0)result+=0.30*(gcGrassNoise(p*4.0,1023u)-0.5)*fine;'+#10+
-    ' if(coarse>0.0)result+=0.15*(gcGrassNoise(p*0.5,127u)-0.5)*coarse;'+#10+
-    { The same broad soil/moisture variation on blades, cards and base terrain:
-      a LOD switch cannot reveal a different green or shift the patch boundary. }
-    ' float moisture=gcGrassNoise(p*0.0625,15u);'+#10+
-    ' vec3 patchTint=mix(vec3(1.13,0.98,0.80),vec3(0.91,0.96,1.04),smoothstep(0.23,0.77,moisture));'+#10+
-    ' return patchTint*(result+0.28*(moisture-0.5))*vec3(1.0,0.96,1.02); }'+#10+
+    { Preserve the same 256 m origin wrap as the terrain and the blades.
+      A rotated clump field bends the large wet/dry pattern, so fields do
+      not resolve into a grid of blurred green squares at riding distance.
+      Three noise samples nearby, only one beyond the clump LOD. }
+    ' float grain=0.,clumps=0.;'+#10+
+    ' if(fine>0.)grain=(gcGrassNoise(p*4.,1023u)-.5)*fine;'+#10+
+    ' if(coarse>0.)clumps=(gcGrassNoise(vec2(p.x-p.y,p.y+p.x)*.25,63u)-.5)*coarse;'+#10+
+    ' vec2 soil=p*.0625+vec2(.34,-.28)*clumps;'+#10+
+    ' float moisture=gcGrassNoise(soil,15u);'+#10+
+    ' float humid=smoothstep(.18,.83,moisture+.44*clumps);'+#10+
+    ' vec3 tint=mix(vec3(1.14,1.015,.87),vec3(.88,.96,1.095),humid);'+#10+
+    ' float depth=1.+.245*grain+.21*clumps+.165*(moisture-.5);'+#10+
+    ' return tint*depth*vec3(.98,.943,1.045); }'+#10+
     'float gcSlopeRockMask(vec2 p,float normalUp){'+#10+
     ' float up=clamp(abs(normalUp),0.0,1.0);'+#10+
     ' if(up>=0.88)return 0.0; if(up<=0.44)return 1.0;'+#10+

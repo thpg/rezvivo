@@ -148,6 +148,7 @@ type
 
     FShot, FPendingShot: TCameraShotState;
     FShotSerial: Cardinal;
+    FManualPreview: Boolean;
     FPending, FPreparingShot, FProbeReady: Boolean;
     FRetargetCutPending:Boolean;
     FRetargetFallback:TCameraRetargetFallback;
@@ -316,6 +317,7 @@ type
       the player; the others are the same IDs supplied to AddNearbyRider. }
     procedure OfferInteraction(Serial:QWord;FirstId,SecondId:Int64);
     procedure NextMode;
+    procedure PresentManualShot;
     procedure ForceMode(M: TCameraMode);
 
     { Lift an EXTERNAL camera position above the terrain under it — for the
@@ -487,6 +489,7 @@ end;
 
 procedure TCinematicCamera.RestoreReplay(const Saved: TCameraReplayState);
 begin
+  FManualPreview:=False;
   FTracking:=Saved.Tracking;
   FShotSerial:=Saved.ShotSerial;
   FShot:=Saved.Shot;
@@ -532,6 +535,7 @@ end;
 procedure TCinematicCamera.ShowRecordedView(const Position,Direction,Up:TVector3;
   CurrentMode,APendingMode:Integer);
 begin
+  FManualPreview:=False;
   FCamPos:=Position; FCamDir:=Direction; FCamUp:=Up;
   if (CurrentMode>=Ord(Low(TCameraMode))) and (CurrentMode<=Ord(High(TCameraMode))) then
     FShot.Mode:=TCameraMode(CurrentMode);
@@ -968,6 +972,7 @@ begin
   CancelPlannedShot;FPendingDuration:=0;
   if(FViewport<>nil)and(FViewport.Camera<>nil)then ClearCameraPrefetch(PtrUInt(FViewport.Camera));
   FRetargetFallback:=Default(TCameraRetargetFallback);
+  FManualPreview:=False;
   FTracking:=Default(TCameraTrackingState);
   Inc(FShotSerial);
   FRetargetCutPending:=False;
@@ -1992,6 +1997,21 @@ begin
     ForceMode(PickStationary)
   else
     ForceMode(PickMovingShot);
+  FManualPreview:=True;
+end;
+
+{ A paused FIT clock freezes tracking, shot timers and automatic editing.
+  A user cut still needs to poll the same surface and warmup checks. Never
+  wait for workers here or show the candidate before it is admitted. }
+procedure TCinematicCamera.PresentManualShot;
+begin
+  if not FManualPreview or not FEnabled or (FViewport=nil) or
+     (FViewport.Camera=nil) or (FTarget=nil) then Exit;
+  FFrameDT:=0;
+  if FPending then TryPendingShot;
+  if FPending then Exit;
+  FManualPreview:=False;
+  FViewport.Camera.SetView(FCamPos,FCamDir,FCamUp);
 end;
 
 function TCinematicCamera.BuildShot(M:TCameraMode):TCameraShotState;
@@ -2249,6 +2269,7 @@ begin
   if not FEnabled then Exit;
   if not Assigned(FViewport) or not Assigned(FTarget) or (FViewport.Camera = nil) then Exit;
   if IsNan(DT) or IsInfinite(DT) or (DT < 0) then Exit;
+  FManualPreview:=False;
   FFrameDT := DT;
   UpdateCameraTracking(FTracking,FTarget.Translation,FTarget.Direction,FTargetSpeed,DT);
   if FRetargetCutPending then begin

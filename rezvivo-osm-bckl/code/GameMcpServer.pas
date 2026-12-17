@@ -61,7 +61,7 @@ uses GameAmbientPeopleProfile, GameNeuralRiders, GameVideoCapture, GameRiderVisi
   Osm3dProceduralVegetation, Osm3dWorldVisibility, TreeSeason, TreeRenderer, TreeGPUData, GrassRenderer,
   GameViewMenu, GameViewPlay,GameViewTrainingOnly,
   GameViewFreeRide,
-  GameWorld, GamePhysicalAgent, GameBikeShaderDiagnostics,
+  GameWorld, GamePhysicalAgent, GameBikeShaderDiagnostics, Osm3dWheelProfile,
   GameViewWorkoutEditor,
   GameViewMapEditor, GameViewLogin,
   GameViewBikeFit;
@@ -928,6 +928,7 @@ var
   TrafficIndex:Integer;
   LoadGrade,LoadStation,LoadHeight:Single;
   ContactBike:TBikeInstance;BikeIndex:Integer;
+  FrontTrack,RearTrack:TWheelProfileStats;
   WheelPoint,ContactNormal:TVector3;ContactY,UnusedY:Single;ContactHit,UnusedHit:Boolean;
   procedure Wheel(const Key:string;Front:Boolean);
   begin
@@ -995,6 +996,9 @@ begin
       O:=TJSONObject.Create;All.Add(O);O.Add('agent_id',I);O.Add('name',TrafficAgent.Name);
       O.Add('auto_move',TrafficAgent.State.AutoMove);O.Add('speed',TrafficAgent.State.CurrentSpeed);
       O.Add('distance',TrafficAgent.State.CumulativeDistance);
+      O.Add('building_pass',TrafficAgent.State.BuildingPass.Active);
+      O.Add('building_wait_sec',TrafficAgent.State.BuildingPass.BlockedSeconds);
+      O.Add('building_passes',Int64(TrafficAgent.State.BuildingPass.Count));
       O.Add('forward',TJSONArray.Create([TrafficAgent.State.ForwardDir.X,
         TrafficAgent.State.ForwardDir.Y,TrafficAgent.State.ForwardDir.Z]));
       O.Add('lane_offset',TrafficAgent.State.LaneOffset);
@@ -1017,6 +1021,14 @@ begin
           O.Add('traffic_actual_offset',TrafficSnapshot[TrafficIndex].ActualOffset);
           O.Add('traffic_lane',TrafficSnapshot[TrafficIndex].Lane);
           O.Add('traffic_smooth_lane',TrafficSnapshot[TrafficIndex].SmoothLane);
+          O.Add('traffic_bypass',TrafficSnapshot[TrafficIndex].BypassActive);
+          if TrafficSnapshot[TrafficIndex].BypassActive then begin
+            O.Add('bypass_target_m',TrafficSnapshot[TrafficIndex].BypassOffset);
+            O.Add('bypass_back_out',TrafficAgent.State.TrafficBacking);
+            if (TrafficSnapshot[TrafficIndex].BypassBlocker>=0) and
+              (TrafficSnapshot[TrafficIndex].BypassBlocker<=High(TrafficSnapshot)) then
+              O.Add('bypass_blocker_kind',Ord(TrafficSnapshot[TrafficSnapshot[TrafficIndex].BypassBlocker].Kind));
+          end;
           Break;
         end;
       O.Add('power',TrafficAgent.State.AppliedPowerWatts);
@@ -1062,6 +1074,19 @@ begin
           Sqr(TrafficAgent.State.WorldPosition.X-GroundTracking.GroundProbePosition.X)+
           Sqr(TrafficAgent.State.WorldPosition.Z-GroundTracking.GroundProbePosition.Z)));
         if AParams.Get('wheels',False)and(TrafficAgent.State.PhysicsLOD<>plMinimal)then begin
+          FrontTrack:=TrafficAgent.Physics.WheelProfileStats(True);
+          RearTrack:=TrafficAgent.Physics.WheelProfileStats(False);
+          O.Add('wheel_radius_m',TrafficAgent.State.ScaledWheelRadius);
+          O.Add('wheel_profile_valid',TrafficAgent.Physics.WheelProfileValid);
+          O.Add('wheel_profile_steps',Int64(TrafficAgent.Physics.WheelProfileSteps));
+          O.Add('wheel_profile_fallbacks',Int64(TrafficAgent.Physics.WheelProfileFallbacks));
+          O.Add('wheel_front_sweeps',Int64(FrontTrack.Sweeps));
+          O.Add('wheel_rear_sweeps',Int64(RearTrack.Sweeps));
+          O.Add('wheel_rear_from_front',Int64(RearTrack.FrontHits));
+          O.Add('wheel_profile_reuse',Int64(FrontTrack.OwnHits+RearTrack.OwnHits));
+          O.Add('wheel_profile_sections',Int64(FrontTrack.Sections+RearTrack.Sections));
+          O.Add('wheel_profile_rays',Int64(FrontTrack.Raycasts+RearTrack.Raycasts));
+          O.Add('wheel_ray_cache_hits',Int64(FrontTrack.PointHits+RearTrack.PointHits));
           ContactBike:=nil;
           if I=0 then ContactBike:=ViewPlay.Bike
           else if ViewPlay.LocalBots<>nil then begin
@@ -1397,8 +1422,8 @@ begin
   Bike.ShadowSunWorldDir := Bike.ShadowSunWorldDir;
   if BotIndex>=0 then
   begin
-    Bike.RiderScene.RenderOptions.CachedAnimationRevision:=
-      Bike.RiderScene.RenderOptions.CachedAnimationRevision+1;
+    if Bike.RiderScene.RenderOptions.CachedAnimationRevision<>0 then
+      Inc(Bike.RiderScene.RenderOptions.CachedAnimationRevision);
     ViewPlay.LocalBots.InvalidateShadowPose(BotIndex);
   end;
   AResult.Add('sample', Bike.RiderMotionDebugJson);
@@ -1421,7 +1446,7 @@ procedure CmdBikeSetGpuAnim(const AParams: TJSONObject; AResult: TJSONObject);
 begin
   if (not Assigned(ViewPlay)) or (ViewPlay.Bike = nil) then
     raise Exception.Create('bike not available (play view not started?)');
-  ViewPlay.Bike.GpuAnim := AParams.Get('enabled', True);
+  ViewPlay.SetBikeGpuAnimation(AParams.Get('enabled', True));
   AResult.Add('ok', True);
   AResult.Add('enabled', ViewPlay.Bike.GpuAnim);
 end;
@@ -1896,7 +1921,11 @@ begin
   AResult.Add('reference_y',RefY); AResult.Add('top_y',TopY);
   AResult.Add('lowest_y',LowY); AResult.Add('selected_y',Y);
   AResult.Add('rider_y',Ag.State.LastGroundY);
+  AResult.Add('rider_x',Ag.State.WorldPosition.X);
+  AResult.Add('rider_z',Ag.State.WorldPosition.Z);
+  AResult.Add('front_x',Ag.State.FrontGroundPoint.X);
   AResult.Add('front_y',Ag.State.FrontGroundPoint.Y);
+  AResult.Add('front_z',Ag.State.FrontGroundPoint.Z);
   AResult.Add('front_valid',Ag.State.FrontGroundPointValid);
 end;
 
@@ -2518,6 +2547,7 @@ begin
       AParams.Get('shader_frames',48),AParams.Get('shader_stride',8));
     Application.MainWindow.Controls.InsertFront(PerformanceProbe);
   end else if PerformanceProbe<>nil then
+    if AParams.Get('samples',False) then PerformanceProbe.ExportFrameTimes(AResult);
     PerformanceProbe.Snapshot(AResult,AParams.Get('reset',False));
   if Action='stop' then FreeAndNil(PerformanceProbe);
   AResult.Add('active',PerformanceProbe<>nil);
@@ -3246,7 +3276,7 @@ begin
     '{"type":"object","properties":{"transform":{"type":"string"},"node":{"type":"string"},"nodes":{"type":"boolean"},"geometry":{"type":"boolean"},"shapes":{"type":"boolean"},"visible":{"type":"boolean"},"brief":{"type":"boolean"}}}',@CmdPerfObjects);
   RegisterMcpCommand('perf.world_cache',
     'Process-local world cache tuning for comparisons; persistent graphics settings are unchanged.',
-    '{"type":"object","properties":{"detail_layer":{"type":"boolean"},"detail_m":{"type":"number"},"detail_hz":{"type":"number"},"overscan_x":{"type":"number"},"overscan_y":{"type":"number"},"rtx_cache":{"type":"boolean"},"force_depth_redraw":{"type":"boolean"},"invalidate":{"type":"boolean"}}}',@CmdPerfWorldCache);
+    '{"type":"object","properties":{"detail_layer":{"type":"boolean"},"detail_m":{"type":"number"},"detail_hz":{"type":"number"},"overscan_x":{"type":"number"},"overscan_y":{"type":"number"},"rtx_cache":{"type":"boolean"},"force_depth_redraw":{"type":"boolean"},"actor_depth":{"type":"boolean"},"invalidate":{"type":"boolean"}}}',@CmdPerfWorldCache);
   RegisterMcpCommand('perf.world_passes',
     'Explicit asynchronous GPU timing of world cache captures 0..4 and composition. Start then stop. Capture means are per refresh, not per displayed frame.',
     '{"type":"object","properties":{"start":{"type":"boolean"}}}',@CmdPerfWorldPasses);
@@ -3299,7 +3329,7 @@ begin
     'GPU covers drawing, not swap/pacing; CPU submit may include driver stalls. No overhead while stopped. ' +
     'pipeline=true adds whole-frame hardware counters. shaders=true instead samples exclusive GL program/selector counters and draw calls ' +
     '(shader_frames=48, max 64; shader_stride=8). Measure FPS separately. Shader counters exclude Vulkan compute.',
-    '{"type":"object","properties":{"action":{"type":"string","enum":["start","read","stop"]},"reset":{"type":"boolean"},"pipeline":{"type":"boolean"},"shaders":{"type":"boolean"},"shader_frames":{"type":"integer"},"shader_stride":{"type":"integer"}}}',
+    '{"type":"object","properties":{"action":{"type":"string","enum":["start","read","stop"]},"reset":{"type":"boolean"},"pipeline":{"type":"boolean"},"shaders":{"type":"boolean"},"samples":{"type":"boolean"},"shader_frames":{"type":"integer"},"shader_stride":{"type":"integer"}}}',
     @CmdPerfCapture);
   RegisterMcpCommand('perf.poi_models',
     'Diagnostic OSM POI switches. Stop the ride before setting enabled, batched or traffic_signals. animate_signals can change during a ride. Not persisted.',

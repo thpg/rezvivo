@@ -35,6 +35,7 @@ type
     FLoadLabels:array[0..3] of TMenuLabel;
     FLoadUpdateAt:QWord;
     FLoadStatusTopInset:Single;
+    FSuppressLoadStatus:Boolean;
     FOnChanged,FOnSelect:TNotifyEvent;
     FFitArea:TCastleUserInterface;
     procedure SyncProjection;
@@ -81,6 +82,7 @@ type
     property FitArea:TCastleUserInterface read FFitArea write FFitArea;
     property TileLoadingPaused:Boolean read FLoadingPaused;
     property LoadStatusTopInset:Single read FLoadStatusTopInset write FLoadStatusTopInset;
+    property SuppressLoadStatus:Boolean read FSuppressLoadStatus write FSuppressLoadStatus;
   end;
 implementation
 uses Math, CastleTransform, CastleRectangles, CastleColors, CastleGLUtils, CastleGLImages,
@@ -469,7 +471,7 @@ begin
   end;
   Scale:=Max(0.25,UIScale);
   H:=(VisibleTop-VisibleBottom)/Scale-FLoadStatusTopInset;
-  if FActive and not FLoadingPaused and (EffectiveWidthForChildren>=275)
+  if not FSuppressLoadStatus and FActive and not FLoadingPaused and (EffectiveWidthForChildren>=275)
     and (H>=HeaderHeight+RowHeight+8) then begin
     Rows:=FLoadLog.Snapshot;
     Limit:=EnsureRange(Trunc((H-HeaderHeight-8)/RowHeight),1,Length(Selected));
