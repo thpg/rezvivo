@@ -3,7 +3,7 @@ unit GameSimReplay;
 interface
 uses Classes, SysUtils, Contnrs, CastleVectors, GamePhysicalAgent,
   GameCinematicCamera, GameRiderPoseControl, BikeParametric, GamePhysicsCommon,
-  GameSimCameraTrack, GameLocalBots, GameAmbientPeople, GameCameraTracking, GameCameraRiderClearance;
+  GameSimCameraTrack, GameTrip, GameLocalBots, GameAmbientPeople, GameCameraTracking, GameCameraRiderClearance;
 type
   TSimAgentCheckpoint = record
     Agent: TPhysicalAgent; { identity only; never dereferenced after removal }
@@ -23,6 +23,7 @@ type
     Camera: TCameraReplayState;
     CameraChaseTracking: TCameraTrackingState;
     PeopleLens: TPeopleLensState;
+    Trip: TTripMotion;
     CameraMode: Integer;
     CameraPosition, CameraDirection, CameraUp: TVector3;
     RandomSeed: LongInt;

@@ -3,7 +3,8 @@ unit Osm3dRenderGrass;
 {$mode objfpc}{$H+}{$Q-}{$R-}
 interface
 uses {$IFDEF MSWINDOWS}Windows,{$ENDIF}Classes,SysUtils,Math,SyncObjs,CastleVectors,CastleBoxes,CastleFrustum,
-  CastleTransform,CastleRenderContext,{$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif},Osm3dGeomMesh,Osm3dGroundComposite,Osm3dTileX3D,GrassModel,GrassRenderer,Osm3dRiderShadow,Osm3dMotionPrefetch,Osm3dCameraPrefetch;
+  CastleTransform,CastleRenderContext,{$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif},Osm3dGeomMesh,Osm3dGroundComposite,Osm3dTileX3D,GrassModel,GrassRenderer,Osm3dRiderShadow,Osm3dMotionPrefetch,Osm3dCameraPrefetch,
+  Osm3dTripFlora,Osm3dTripGarden;
 type
   TGrassTriangle=packed record
     A,B,C:TVector3;Material:Integer;
@@ -37,6 +38,7 @@ type
     FEvent:PRTLEvent;
     FWorker:TThread;
     FRenderer:TGrassPatchRenderer;
+    FGarden:TTripGarden;
     FShadowBinding:TGroundShadowGLBinding;
     FBox:TBox3D;
     FNextId:Int64;
@@ -143,6 +145,8 @@ type
     IndexBytes:Int64;
     BufferCapacity:NativeInt;
     Cells:TGrassCells;
+    GardenReady,WinterOnly:Boolean;
+    Sites:TTripSites;
     procedure CopyFrom(Other:TGrassRegion);
     procedure Swap(Other:TGrassRegion);
     procedure FreeAcceptedGPU;
@@ -170,6 +174,7 @@ type
     Profiles:TGrassProfiles;
     Generation:LongInt;
     Future,Follow:Boolean;
+    Planting:TTripBuild;
     destructor Destroy;override;
   end;
   TGrassResult=class
@@ -185,6 +190,8 @@ type
     Profiles:TGrassProfiles;
     RootCandidates,RootRejected:QWord;
     RootsRequested:Boolean;
+    Planting:TTripBuild;
+    Sites:TTripSites;
     Cells:TGrassCells;
     Error:string;
   end;
@@ -365,6 +372,7 @@ begin
   if Buffer<>0 then AccDeleteBuffers(1,@Buffer);Buffer:=0;
   FreeAcceptedGPU;RootRetryAt:=0;RootUploadAttempts:=0;
   BufferCapacity:=0;PatchCount:=0;Cells:=nil;Valid:=False;
+  Sites:=nil;GardenReady:=False;WinterOnly:=False;
 end;
 procedure TGrassRegion.CopyFrom(Other:TGrassRegion);
 begin
@@ -375,6 +383,7 @@ begin
   RootCandidates:=Other.RootCandidates;RootRejected:=Other.RootRejected;PatchCount:=Other.PatchCount;
   CacheRadius:=Other.CacheRadius;VisitedTriangles:=Other.VisitedTriangles;IndexBytes:=Other.IndexBytes;
   BufferCapacity:=Other.BufferCapacity;Cells:=Other.Cells;
+  Sites:=Other.Sites;GardenReady:=Other.GardenReady;WinterOnly:=Other.WinterOnly;
 end;
 procedure TGrassRegion.Swap(Other:TGrassRegion);
 var Temp:TGrassRegion;
@@ -599,6 +608,8 @@ var I,Selected,X,Z,X0,X1,Z0,Z1,MinX,MinZ,N,K,C,Dest,Grid,BuildRadius:Integer;
     Raw:TGrassPatches;CellId:array of Integer;
     Counts,Offsets,Fills:array of Integer;
     CandidateIds:TGrassTriangleIds;
+    Meadow:TTripMeadow;
+    SkipGrass:Boolean;
 begin
   Result:=TGrassResult.Create;Result.Id:=Job.Source.Id;Result.CameraX:=Job.CameraX;Result.CameraZ:=Job.CameraZ;
   Result.Generation:=Job.Generation;
@@ -608,7 +619,13 @@ begin
   BuildRadius:=EnsureRange(Ceil(BuildRadius/CELL)*CELL,CELL,256);
   Result.Radius:=BuildRadius;Grid:=2*BuildRadius div CELL;
   N:=0;MinX:=Floor(Job.CameraX/CELL)*CELL-BuildRadius;MinZ:=Floor(Job.CameraZ/CELL)*CELL-BuildRadius;
-  SetLength(Counts,Grid*Grid*8);SetLength(Offsets,Length(Counts));SetLength(Fills,Length(Counts));
+  Result.Planting:=Job.Planting;Result.Profiles:=Job.Profiles;
+  SkipGrass:=Job.Planting in [tbFlowersOnly,tbSnow];
+  if Job.Planting<>tbNone then Meadow.Start(MinX,MinZ,Grid*CELL);
+  if SkipGrass then P:=Default(TGrassPatch);
+  if not SkipGrass then begin
+    SetLength(Counts,Grid*Grid*8);SetLength(Offsets,Length(Counts));SetLength(Fills,Length(Counts));
+  end;
   if UseSpatialIndex then CandidateIds:=GrassSpatialCandidates(Job.Source,
     MinX,MinZ,MinX+Grid*CELL-1,MinZ+Grid*CELL-1,Worker)
   else begin
@@ -638,16 +655,23 @@ begin
       if (Worker<>nil) and Worker.Obsolete(Job) then Exit;
       for X:=X0 to X1 do begin
         if Sqr(X+0.5-Job.CameraX)+Sqr(Z+0.5-Job.CameraZ)>Sqr(BuildRadius-2)then Continue;
-        P:=WholeGrassPatch(X,Z,PickKind(T.Material,GrassCellSeed(X,Z)));
+        { A garden-only build just needs the surface. Avoid generating
+          a blade species, cell seed and habitat noise for each square. }
+        if SkipGrass then begin
+          P.Base.X:=X+0.5;P.Base.Z:=Z+0.5;
+        end else P:=WholeGrassPatch(X,Z,PickKind(T.Material,GrassCellSeed(X,Z)));
         P.Base.Y:=T.A.Y+(P.Base.X-T.A.X)*SlopeX+(P.Base.Z-T.A.Z)*SlopeZ;P.SlopeX:=SlopeX;P.SlopeZ:=SlopeZ;
         P.Reserved:=T.UpA+(P.Base.X-T.A.X)*UpX+(P.Base.Z-T.A.Z)*UpZ;P.Pad0:=UpX;P.Pad1:=UpZ;
         P.AX:=T.A.X-P.Base.X;P.AZ:=T.A.Z-P.Base.Z;P.BX:=T.B.X-P.Base.X;P.BZ:=T.B.Z-P.Base.Z;P.CX:=T.C.X-P.Base.X;P.CZ:=T.C.Z-P.Base.Z;
-        if not PatchIntersects(P)then Continue;
+        if Job.Planting<>tbNone then Meadow.Cover(P,X,Z);
+        if SkipGrass or not PatchIntersects(P)then Continue;
         if N=Length(Raw)then begin SetLength(Raw,Max(2048,N*2));SetLength(CellId,Length(Raw));end;
         C:=(((Z-MinZ)div CELL)*GRID+(X-MinX)div CELL)*8+Round(P.Kind);Raw[N]:=P;CellId[N]:=C;Inc(Counts[C]);Inc(N);
       end;
     end;
   end;
+  if Job.Planting<>tbNone then Result.Sites:=Meadow.Finish;
+  if SkipGrass then Exit;
   K:=0;SetLength(Result.Cells,GRID*GRID*8);
   for C:=0 to GRID*GRID*8-1 do begin Offsets[C]:=K;Fills[C]:=K;Inc(K,Counts[C]);Result.Cells[C].First:=Offsets[C];Result.Cells[C].Count:=Counts[C];Result.Cells[C].Kind:=C mod 8;Result.Cells[C].Box:=TBox3D.Empty;end;
   SetLength(Result.Patches,N);
@@ -714,7 +738,7 @@ begin
     {$ENDIF}
     FreeAndNil(FWorker);
   end;
-  ClearTiles;FreeAndNil(FShadowBinding);FreeAndNil(FRenderer);FSources.Free;FJobs.Free;FResults.Free;FLock.Free;RTLEventDestroy(FEvent);inherited Destroy;
+  ClearTiles;FreeAndNil(FGarden);FreeAndNil(FShadowBinding);FreeAndNil(FRenderer);FSources.Free;FJobs.Free;FResults.Free;FLock.Free;RTLEventDestroy(FEvent);inherited Destroy;
 end;
 procedure TGrassRenderer.ContextClose(Sender:TObject);
 var I:Integer;S:TGrassSource;
@@ -722,7 +746,7 @@ begin
   FLastPrepareFrame:=-1;
   FLastDrainFrame:=-1;InterlockedIncrement(FGeneration);
   for I:=0 to FSources.Count-1 do begin S:=TGrassSource(FSources[I]);S.FreeGPU;S.Future.FreeGPU;S.Follow.FreeGPU;end;
-  FreeAndNil(FShadowBinding);FreeAndNil(FRenderer);
+  FreeAndNil(FGarden);FreeAndNil(FShadowBinding);FreeAndNil(FRenderer);
 end;
 function TGrassRenderer.PopJob:TObject;
 var I,Best:Integer;Near,Distance:Single;Job:TGrassJob;
@@ -772,10 +796,19 @@ begin
 end;
 function TGrassRenderer.LocalBoundingBox:TBox3D;
 begin Result:=FBox;end;
+function TripBuildForView(CameraId:PtrUInt):TTripBuild;
+begin
+  if not TripGardenActive(CameraId) then Exit(tbNone);
+  if WorldSnowCover>=0.95 then Exit(tbSnow);
+  Result:=tbTogether;
+end;
+
 procedure TGrassRenderer.Schedule(const Camera:TVector3);
 var I,K,TargetRadius:Integer;S:TGrassSource;Job:TGrassJob;Centre:TVector3;Profiles:TGrassProfiles;RootRadius:Single;NowTicks:QWord;Request:TCameraPrefetchRequest;
+    Planting:TTripBuild;ReuseGrass:Boolean;
 begin
   NowTicks:=GetTickCount64;
+  Planting:=TripBuildForView(FRenderCameraId);
   if FRenderer<>nil then Profiles:=FRenderer.Profiles else
     for K:=0 to GRASS_SPECIES_COUNT-1 do Profiles[K]:=DefaultGrassProfile(K);
   TargetRadius:=Round(VegetationDetail.GrassCacheRadius);
@@ -801,6 +834,8 @@ begin
         end;
         Continue;
       end;
+      if Job.Planting=tbFlowersOnly then Continue;
+      Job.Planting:=Planting;
       Job.CameraX:=Centre.X;Job.CameraZ:=Centre.Z;
       Job.Radius:=TargetRadius;Job.Generation:=FGeneration;
       Job.Profiles:=Profiles;Job.RootRadius:=RootRadius;
@@ -827,11 +862,20 @@ begin
     if not FHaveFuture and not S.FollowPending then S.Follow.FreeGPU;
     if DistanceSq(S.Box,Centre)>Sqr(TargetRadius+8)then begin if not S.Pending then begin S.FreeGPU;S.Valid:=False;end;Continue;end;
     if S.Pending then Continue;
-    if S.Valid and (S.CacheRadius>=TargetRadius) and CompareMem(@S.Profiles,@Profiles,SizeOf(Profiles)) and
+    ReuseGrass:=S.Valid and (not S.WinterOnly or (Planting=tbSnow)) and
+       (S.CacheRadius>=TargetRadius) and CompareMem(@S.Profiles,@Profiles,SizeOf(Profiles)) and
        (Sqrt(Sqr(S.LastX-Centre.X)+Sqr(S.LastZ-Centre.Z))<S.CacheRadius-TargetRadius+VegetationDetail.GrassRefreshStep) and
-       not(VegetationAcceptedRoots and(RootRadius>0)and(S.RootRetryAt<>0)and(S.RootRetryAt<=NowTicks)) then Continue;
+       not(VegetationAcceptedRoots and(RootRadius>0)and(S.RootRetryAt<>0)and(S.RootRetryAt<=NowTicks));
+    if ReuseGrass and ((Planting=tbNone) or S.GardenReady) then Continue;
     Job:=TGrassJob.Create;Job.Source:=S;InterlockedIncrement(S.References);Job.CameraX:=Centre.X;Job.CameraZ:=Centre.Z;S.Pending:=True;
     Job.Radius:=TargetRadius;Job.Generation:=FGeneration;
+    Job.Planting:=Planting;
+    if ReuseGrass then begin
+      { The rider enabled Trip. Preserve the active grass VBO and its
+        accepted blades. Only fill the missing planting locations. }
+      Job.Planting:=tbFlowersOnly;
+      Job.CameraX:=S.LastX;Job.CameraZ:=S.LastZ;Job.Radius:=S.CacheRadius;
+    end;
     Job.Profiles:=Profiles;Job.RootRadius:=RootRadius;
     if S.RootRetryAt>NowTicks then Job.RootRadius:=0;
     FLock.Acquire;try FJobs.Add(Job);finally FLock.Release;end;RTLEventSetEvent(FEvent);
@@ -961,6 +1005,12 @@ begin
           FError:=R.Error;WritelnLog('Grass',R.Error);S.Valid:=True;
           S.LastX:=R.CameraX;S.LastZ:=R.CameraZ;Break;
         end;
+        if R.Planting=tbFlowersOnly then begin
+          if S.Valid and (R.CameraX=S.LastX) and (R.CameraZ=S.LastZ) and (R.Radius=S.CacheRadius) then begin
+            S.Sites:=R.Sites;S.GardenReady:=True;
+          end;
+          Break;
+        end;
         S.Cells:=R.Cells;S.PatchCount:=Length(R.Patches);S.Valid:=True;
         PreviousRadius:=S.CacheRadius;
         S.CacheRadius:=R.Radius;
@@ -983,6 +1033,7 @@ begin
           UploadGrassAccepted(S,R);
           glBindBuffer(GL_ARRAY_BUFFER,0);
         end;
+        S.Sites:=R.Sites;S.GardenReady:=R.Planting<>tbNone;S.WinterOnly:=R.Planting=tbSnow;
         S.Valid:=True;
         if R.Future then CountCameraPrefetch(cpGrass,0,1,0);
         Break;
@@ -1014,7 +1065,8 @@ begin Result:=0;for I:=0 to FSources.Count-1 do begin
   Inc(Result,Int64(TGrassSource(FSources[I]).BufferCapacity)+TGrassSource(FSources[I]).RootBytes);
   Inc(Result,Int64(TGrassSource(FSources[I]).Future.BufferCapacity)+TGrassSource(FSources[I]).Future.RootBytes);
   Inc(Result,Int64(TGrassSource(FSources[I]).Follow.BufferCapacity)+TGrassSource(FSources[I]).Follow.RootBytes);
-end;if FRenderer<>nil then Inc(Result,GRASS_BAKE_SIZE*GRASS_BAKE_SIZE*GRASS_ATLAS_LAYERS*4*4 div 3);end;
+end;if FGarden<>nil then Inc(Result,FGarden.MemoryBytes);
+  if FRenderer<>nil then Inc(Result,GRASS_BAKE_SIZE*GRASS_BAKE_SIZE*GRASS_ATLAS_LAYERS*4*4 div 3);end;
 function TGrassRenderer.PatchCount:Integer;
 var I:Integer;
 begin
@@ -1039,7 +1091,8 @@ begin Result:='grass: global 1m cells, roots clipped to source triangles';end;
 procedure TGrassRenderer.LocalRender(const Params:TRenderParams);
 begin
   FDrawn:=0;FDrawCalls:=0;FDrawRunCount:=0;
-  if RtxReflectionCaptureActive or not CheckVisible or not RenderGrassActive or (WorldSnowCover>=0.95) then Exit;
+  if RtxReflectionCaptureActive or not CheckVisible or not RenderGrassActive then Exit;
+  if (WorldSnowCover>=0.95) and not TripGardenActive(PtrUInt(Params.RenderingCamera.Camera)) then Exit;
   if Params.RenderingCamera.Target in [rtShadowMap,rtVarianceShadowMap] then Exit;
   { LocalRender collects the world's shapes; their ground pixels do not exist
     yet. Draw at the start of the blending stage, after all opaque geometry
@@ -1060,8 +1113,9 @@ begin
     Dir:=URIToFilenameSafe('castle-data:/procedural-trees/');
     FRenderer.Initialize(Dir+'shaders',GroundRiderShadowGLSL);
     FShadowBinding:=TGroundShadowGLBinding.Create(FRenderer.ProgramHandle);
+    FGarden:=TTripGarden.Create;
     FRenderer.LoadProfiles(Dir+'grass-atlases/profiles.json');FRenderer.LoadAtlas(Dir+'grass-atlases');
-  except FreeAndNil(FShadowBinding);FreeAndNil(FRenderer);raise end;
+  except FreeAndNil(FGarden);FreeAndNil(FShadowBinding);FreeAndNil(FRenderer);raise end;
 end;
 
 procedure TGrassRenderer.PreparePrograms;
@@ -1076,7 +1130,9 @@ var Profiles:TGrassProfiles;
     Spread,RootRadius:Single;
   function Covers(R:TGrassRegion):Boolean;
   begin
-    Result:=R.Valid and CompareMem(@R.Profiles,@Profiles,SizeOf(Profiles))and
+    Result:=R.Valid and (not R.WinterOnly or (WorldSnowCover>=0.95)) and
+      (R.GardenReady or not TripGardenActive(Request.Owner)) and
+      CompareMem(@R.Profiles,@Profiles,SizeOf(Profiles))and
       (Sqrt(Sqr(R.LastX-Centre.X)+Sqr(R.LastZ-Centre.Z))+VegetationDetail.Grass.ViewEnd+Spread+8<=R.CacheRadius);
   end;
 begin
@@ -1106,6 +1162,7 @@ begin
     Job:=TGrassJob.Create;Job.Source:=S;InterlockedIncrement(S.References);
     Job.CameraX:=Centre.X;Job.CameraZ:=Centre.Z;Job.Radius:=TargetRadius;
     Job.RootRadius:=RootRadius;Job.Profiles:=Profiles;Job.Generation:=FGeneration;Job.Future:=True;Job.Follow:=IsFollow;
+    Job.Planting:=TripBuildForView(Request.Owner);
     if IsFollow then S.FollowPending:=True else S.FuturePending:=True;
     FLock.Acquire;
     try
@@ -1119,7 +1176,7 @@ begin
 begin
   Result:=True;FollowReady:=Request.HasFollow;
   FFutureWanted:=0;FFutureReady:=0;
-  if not ExistsInRoot or not RenderGrassActive or (WorldSnowCover>=0.95) or(World=nil)or
+  if not ExistsInRoot or not RenderGrassActive or ((WorldSnowCover>=0.95) and not TripGardenActive(Request.Owner)) or(World=nil)or
     (PtrUInt(World.MainCamera)<>Request.Owner)or(FSources.Count=0)then Exit;
   FHaveFuture:=True;FFuture:=Request;
   EnsureRenderer;Profiles:=FRenderer.Profiles;
@@ -1269,6 +1326,15 @@ begin
   Projection:=RenderContext.ProjectionMatrix;Model:=WorldTransform;Frustum.Init(Projection*View*Model);
   ViewModel:=View*Model;FRenderer.AdaptiveDetail:=GrassBladeLodActive;
   System.Move(Projection,P,SizeOf(P));System.Move(View,V,SizeOf(V));System.Move(Model,M,SizeOf(M));Sun:=SunDirection;if FSun.Length>0.001 then Sun:=FSun;
+  if TripGardenActive(FRenderCameraId) then begin
+    FGarden.BeginView(Camera,Frustum,FCullDistance);
+    for I:=0 to FSources.Count-1 do begin
+      S:=TGrassSource(FSources[I]);
+      if S.Valid and S.GardenReady then FGarden.Collect(S.Sites);
+    end;
+    FGarden.Draw(Projection*ViewModel,WorldInverseTransform,Sun,WorldSnowCover);
+  end;
+  if WorldSnowCover>=0.95 then Exit;
   FRenderer.BeginFrame(P,V,M,Vec(Camera.X,Camera.Y,Camera.Z),Vec(Sun.X,Sun.Y,Sun.Z),VegetationWindNow,VegetationWindBaseSpeed/3);
   FShadowBinding.Bind(1);glActiveTexture(GL_TEXTURE0);
   CurrentProfiles:=FRenderer.Profiles;

@@ -46,7 +46,7 @@ procedure McpUnregisterPlayObjects;
 
 implementation
 
-uses Osm3dSignalPriority, Osm3dAccessoryAtlas, GameAmbientPeopleProfile, GameNeuralRiders, GameVideoCapture, GameRiderVisibility, Osm3dWind, Osm3dSceneLighting, Osm3dShadowSchedule, AppRuntimePaths, GameTravel,GameTouchControls,GameGraphicsBenchmarkScene,GameAssistant,GameAssistantMcp,GameAssistantUI,GameAssistantVoice,GameMcpNavigation,
+uses Osm3dTripGarden, Osm3dSignalPriority, Osm3dAccessoryAtlas, GameAmbientPeopleProfile, GameNeuralRiders, GameVideoCapture, GameRiderVisibility, Osm3dWind, Osm3dSceneLighting, Osm3dShadowSchedule, AppRuntimePaths, GameTravel,GameTouchControls,GameGraphicsBenchmarkScene,GameAssistant,GameAssistantMcp,GameAssistantUI,GameAssistantVoice,GameMcpNavigation,
   GameWorkoutPlayer, GameClientUpdate, GameAudio, GamePerformanceProbe, GameScreenFX, GameFarFieldProbe, GameRiderPoseProbe,
   Osm3dBuildingObstacleIndex, Osm3dRoadMaterial, Osm3dRoadCurbs, Osm3dGeoMath, Osm3dStreamingMap, Osm3dImpostorCache,
   Classes, SysUtils, Math, base64,
@@ -2514,6 +2514,7 @@ end;
 
 procedure CmdScreenFX(const AParams:TJSONObject;AResult:TJSONObject);
 var FX:TScreenFX;
+    Garden:TTripGardenStats;
 begin
   if not Assigned(ViewPlay) or not ViewPlay.SessionAlive or
      not Assigned(ViewPlay.ScreenFX) then raise Exception.Create('Start a ride first');
@@ -2527,6 +2528,20 @@ begin
   if AParams.Find('kuwahara')<>nil then FX.KuwaharaEnabled:=AParams.Get('kuwahara',False);
   if AParams.Find('posterize')<>nil then FX.PosterizeEnabled:=AParams.Get('posterize',False);
   if AParams.Find('hatch')<>nil then FX.HatchEnabled:=AParams.Get('hatch',False);
+  if AParams.Find('trip')<>nil then FX.TripEnabled:=AParams.Get('trip',False);
+  if AParams.Count<>0 then ViewPlay.UpdateFxButtonColors;
+  AResult.Add('trip',FX.TripEnabled);
+  AResult.Add('trip_strength',FX.Trip.Motion.Strength);
+  AResult.Add('trip_effort',FX.Trip.Motion.Effort);
+  AResult.Add('trip_palette',FX.Trip.Motion.PaletteIndex);
+  AResult.Add('trip_trail',FX.Trip.Motion.TrailLength);
+  { A hidden layer has no Draw callback to clear the previous counts. }
+  if FX.TripRunning and RenderGrassActive then Garden:=TripGardenStats
+  else Garden:=Default(TTripGardenStats);
+  AResult.Add('trip_sites',Garden.Sites);
+  AResult.Add('trip_plants',Garden.Visible);
+  AResult.Add('trip_draws',Garden.Draws);
+  AResult.Add('trip_triangles',Garden.Triangles);
   AResult.Add('enabled',FX.Enabled);AResult.Add('softening',FX.SofteningLevel);
   AResult.Add('fog',FX.FogEnabled);AResult.Add('bloom',FX.BloomEnabled);
   AResult.Add('tone',FX.ToneEnabled);AResult.Add('kuwahara',FX.KuwaharaEnabled);
@@ -3323,7 +3338,7 @@ begin
     '{"type":"object","properties":{"geometry":{"type":"boolean"},"reflection_diagnostics":{"type":"boolean"}}}',
     @CmdPerfState);
   RegisterMcpCommand('fx.configure','Inspect or temporarily compare screen effects in the active ride. Does not save settings.',
-    '{"type":"object","properties":{"enabled":{"type":"boolean"},"fixed_lamp_limit":{"type":"integer","minimum":0,"maximum":12},"softening":{"type":"integer","minimum":0,"maximum":2},"fog":{"type":"boolean"},"bloom":{"type":"boolean"},"tone":{"type":"boolean"},"kuwahara":{"type":"boolean"},"posterize":{"type":"boolean"},"hatch":{"type":"boolean"}}}',@CmdScreenFX);
+    '{"type":"object","properties":{"enabled":{"type":"boolean"},"fixed_lamp_limit":{"type":"integer","minimum":0,"maximum":12},"softening":{"type":"integer","minimum":0,"maximum":2},"fog":{"type":"boolean"},"bloom":{"type":"boolean"},"tone":{"type":"boolean"},"kuwahara":{"type":"boolean"},"posterize":{"type":"boolean"},"hatch":{"type":"boolean"},"trip":{"type":"boolean"}}}',@CmdScreenFX);
   RegisterMcpCommand('perf.render_stability',
     'Bounded consecutive viewport frames for flicker diagnostics. Readback affects timing; not an FPS benchmark.',
     '{"type":"object","properties":{"frames":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer"},"height":{"type":"integer"},"raw_path":{"type":"string"},"shadow_depth":{"type":"boolean"}}}',@CmdRenderStability);

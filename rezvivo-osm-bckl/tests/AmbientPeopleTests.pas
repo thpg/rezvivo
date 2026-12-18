@@ -334,7 +334,18 @@ begin
     Check(not Walk(1),'continued onto a motor road');
     Segment(4,6,9,65,19,False);
     Roads[3].Traffic.Flags:=0;
-    Check(not Walk(1),'unknown segment became a sidewalk')
+    Check(not Walk(1),'unknown segment became a sidewalk');
+
+    { A 5 m shared path can have pedestrian material across the whole
+      ride line. It needs the normal edge-and-shoulder behaviour. }
+    SetLength(Roads,1);
+    Segment(0,6,-75,75,19,False);Roads[0].Width:=5;
+    Check(not BuildAmbientFootway(Roads,Vector3(6,19,0),Vector3(0,0,1),@F.At,R,At),
+      'shared path accepted a spectator stop on the ride centreline');
+    Check(not BuildAmbientFootway(Roads,Vector3(4,19,0),Vector3(0,0,-1),@F.At,R,At),
+      'off-centre ride line inside a shared path treated as a separate sidewalk');
+    Check(BuildAmbientFootway(Roads,Vector3(0,19,0),Vector3(0,0,-1),@F.At,R,At) and R.Footway,
+      'a separate wide promenade should still be used');
   finally F.Free end
 end;
 begin Sidewalk;FaceParameters;ShoulderParameters;ShoulderCatalog;Profiles;BalancedVisualPool;Roads;Motion;IndependentSlots;Writeln('AMBIENT_PEOPLE_OK checks=',Checks) end.

@@ -1,8 +1,8 @@
 {
-  "version": "0.7.2-alpha.1",
-  "build": 30,
-  "file_version": "0.7.2.30",
+  "version": "0.7.3-alpha.1",
+  "build": 31,
+  "file_version": "0.7.3.31",
   "channel": "alpha",
   "neural_riders": false,
-  "notes": "Waves move more naturally across rivers and lakes. Traffic lights turn green ahead of you while cars clear the junction. The camera follows your level under bridges and keeps a clearer view in a group."
+  "notes": "Switch on Fantasy in Graphics to ride under an aurora among giant flowers and glowing mushrooms. Your power and cadence shape the light. Pedestrians make room on shared paths. A fix prevents crashes when you turn the camera."
 }

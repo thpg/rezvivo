@@ -3,7 +3,7 @@ unit GameWorldShaderCatalog;
 
 interface
 
-uses Classes, CastleScene, CastleViewport, Osm3dSceneAssembler, Osm3dTileX3D,
+uses Classes, CastleScene, CastleViewport, X3DNodes, Osm3dSceneAssembler, Osm3dTileX3D,
   GameRiderShaderWarmup;
 
 type
@@ -18,8 +18,9 @@ type
     FScenes:array of TCastleScene;
     FWarmup:TRiderShaderWarmup;
     FIndex:Integer;
-    FBuilt:Boolean;
+    FBuilt,FWithAtlas:Boolean;
     FCacheDir:string;
+    procedure ConfigureReceiver(Node:TX3DNode);
     procedure Build;
     procedure ContextClose(Sender:TObject);
   public
@@ -31,7 +32,7 @@ type
 
 implementation
 
-uses SysUtils, CastleVectors, CastleApplicationProperties, X3DNodes,
+uses SysUtils, CastleVectors, CastleApplicationProperties, Osm3dRiderShadow,
   Osm3dGeomMesh, Osm3dGeoMath, Osm3dGeoTileGrid, Osm3dStudioSettings,
   Osm3dSceneMaterials, Osm3dGroundComposite, Osm3dGeomBuildings, Osm3dGeomPOI,
   Osm3dGlslLib, Osm3dRoadSurface, Osm3dTilePreview, Osm3dGeomRoads,
@@ -105,6 +106,11 @@ end;
 
 procedure TWorldShaderCatalog.ContextClose(Sender:TObject);
 begin FIndex:=0 end;
+
+procedure TWorldShaderCatalog.ConfigureReceiver(Node:TX3DNode);
+begin
+  TRiderShadowGroundEffect(Node).SetCatalogVariant(FWithAtlas);
+end;
 
 procedure TWorldShaderCatalog.Build;
 var Grid:TGeoTileGrid;Origin:TLatLon;Models:TTileModelArray;
@@ -184,6 +190,7 @@ begin
   for I:=0 to High(FAssembly.Tiles)do begin
     FScenes[I]:=TCastleScene.Create(nil);
     ApplyWorldVisibility(FAssembly.Tiles[I].Root,True);
+    FAssembly.Tiles[I].Root.EnumerateNodes(TRiderShadowGroundEffect,@ConfigureReceiver,False);
     FScenes[I].Load(FAssembly.Tiles[I].Root,False);
     FScenes[I].Collides:=False;
   end;
@@ -246,14 +253,29 @@ begin
 end;
 
 function TWorldShaderCatalog.Ready:Boolean;
-begin Result:=FBuilt and(FIndex>=Length(FScenes))end;
+begin Result:=FBuilt and(FIndex>=Length(FScenes)+Length(FAssembly.Tiles))end;
 
 function TWorldShaderCatalog.Step(Viewport:TCastleViewport):Boolean;
-var S:TCastleScene;
+var S:TCastleScene;I:Integer;
 begin
   if not FBuilt then begin Build;Exit(False)end;
   if not Ready then begin
-    S:=FScenes[FIndex];
+    { A streamed tile can first enter view with or without the shadow atlas.
+      Warm both receiver layouts, independent of start position or a switch
+      to screen shadows. Only replay actual tile samples, never the helpers.
+      On context recreation FIndex returns to zero and the order repeats. }
+    if FWithAtlas<>(FIndex>=Length(FScenes)) then begin
+      FWithAtlas:=FIndex>=Length(FScenes);
+      for I:=0 to High(FAssembly.Tiles) do begin
+        S:=FScenes[I];
+        S.BeginChangesSchedule;
+        try
+          S.RootNode.EnumerateNodes(TRiderShadowGroundEffect,@ConfigureReceiver,False);
+          S.ScheduleChangedAll;
+        finally S.EndChangesSchedule end;
+      end;
+    end;
+    S:=FScenes[FIndex mod Length(FScenes)];
     if FWarmup.Step(Viewport,S,S,nil)then Inc(FIndex);
   end;
   Result:=Ready;

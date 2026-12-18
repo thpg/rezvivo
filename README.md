@@ -18,14 +18,13 @@ and ride records.
 [Report an issue on the website](https://rezvivo.com/feedback) or
 [GitHub Issues](https://github.com/thpg/rezvivo/issues) · [License](LICENSE)
 
-## What's new in 0.7.2-alpha.1
+## What's new in 0.7.3-alpha.1
 
-- Waves on rivers and lakes now travel in several directions without forming a square grid. On Android, ripples and ice line up across map tiles.
-- As you approach a junction, the lights change in time for you to ride through on green. Cars already in the junction can finish crossing. Riders also make room for each other earlier on steep descents.
-- Routes are less likely to jump to a parallel footpath. On newly generated roads, bridge approaches meet the deck more smoothly and the road keeps its direction across junctions.
-- Pedestrians use nearby pavements more often, and spectators stay clear of oncoming traffic. Parked cars sit more naturally on uneven verges.
-- Riding along a river at night, you can see the water over the embankment. Headlights no longer shine through solid parapets in stripes. Distant hills retain more detail as you ride.
-- The follow camera stays below the bridge when you ride underneath. In a group, it moves out of the way when another rider would block your view.
+- Turn on **Fantasy** in **Graphics** to ride under an aurora and a ringed planet. Six colour palettes fade into one another as you ride. Your power and cadence shape the light show, and twin trails follow your rear wheel.
+- With **Grass** enabled, giant flowers, curling ferns, luminous mushrooms and lantern trees grow beside the road. Butterflies take flight as you approach. Fantasy is off by default. The game remembers your choice between rides.
+- Riders are less likely to get stuck behind pedestrians on shared paths. We also fixed a crash that could occur when switching camera views.
+
+[Watch one minute of Fantasy in Krylatskoye](https://rezvivo.com/static/videos/0.7.3-alpha.1/fantasy.mp4) · [Download the MP4 on GitHub](https://github.com/thpg/rezvivo/releases/download/v0.7.3-alpha.1/rezvivo-fantasy.mp4)
 
 ## Features
 
@@ -277,38 +276,42 @@ Related topics: [zwift-alternative](https://github.com/topics/zwift-alternative)
 
 ## Videos
 
-The first two rides were recorded in development builds based on REZVIVO 0.7.1-alpha.1.
-The three rides below them were recorded in the published 0.7.1-alpha.1 build.
+The Fantasy ride was recorded in a preview build of 0.7.3. The evening and winter rides show development builds based on 0.7.1-alpha.1. The other three rides were recorded in the published 0.7.1-alpha.1 build.
 Click a preview to play the video in your browser or download the MP4 from GitHub.
 
 <table>
   <tr>
     <td align="center" width="50%">
+      <a href="https://rezvivo.com/static/videos/0.7.3-alpha.1/fantasy.mp4"><img src="docs/videos/0.7.3-alpha.1/fantasy-poster.webp" alt="Fantasy in Krylatskoye, Moscow" width="440"></a><br>
+      Fantasy in Krylatskoye, Moscow · 1:00<br>
+      <a href="https://github.com/thpg/rezvivo/releases/download/v0.7.3-alpha.1/rezvivo-fantasy.mp4">Download on GitHub</a>
+    </td>
+    <td align="center" width="50%">
       <a href="https://rezvivo.com/static/videos/0.7.1-alpha.1/evening-lights.mp4?v=91f4cd2a44b0"><img src="docs/videos/0.7.1-alpha.1/evening-lights-poster.webp" alt="Evening lights on the Fontanka, Saint Petersburg" width="440"></a><br>
       Evening lights on the Fontanka, Saint Petersburg · 1:53<br>
       <a href="https://github.com/thpg/rezvivo/releases/download/v0.7.1-alpha.1/rezvivo-evening-lights.mp4">Download on GitHub</a>
     </td>
+  </tr>
+  <tr>
     <td align="center" width="50%">
       <a href="https://rezvivo.com/static/videos/0.7.1-alpha.1/winter-ride.mp4?v=7de0224d5893"><img src="docs/videos/0.7.1-alpha.1/winter-ride-poster.webp" alt="A winter morning in the Engadin, Switzerland" width="440"></a><br>
       A winter morning in the Engadin, Switzerland · 1:53<br>
       <a href="https://github.com/thpg/rezvivo/releases/download/v0.7.1-alpha.1/rezvivo-winter-ride.mp4">Download on GitHub</a>
     </td>
-  </tr>
-  <tr>
     <td align="center" width="50%">
       <a href="https://rezvivo.com/static/videos/0.7.1-alpha.1/pine-forest.mp4"><img src="docs/videos/0.7.1-alpha.1/pine-forest-poster.webp" alt="Play: riding through a pine forest" width="440"></a><br>
       Riding through a pine forest · 1:01<br>
       <a href="https://github.com/thpg/rezvivo/releases/download/v0.7.1-alpha.1/rezvivo-pine-forest.mp4">Download on GitHub</a>
     </td>
+  </tr>
+  <tr>
     <td align="center" width="50%">
       <a href="https://rezvivo.com/static/videos/0.7.1-alpha.1/birch-road.mp4"><img src="docs/videos/0.7.1-alpha.1/birch-road-poster.webp" alt="Play: a road among birch trees" width="440"></a><br>
       A road among birch trees · 0:50<br>
       <a href="https://github.com/thpg/rezvivo/releases/download/v0.7.1-alpha.1/rezvivo-birch-road.mp4">Download on GitHub</a>
     </td>
-  </tr>
-  <tr>
-    <td align="center" colspan="2">
-      <a href="https://rezvivo.com/static/videos/0.7.1-alpha.1/city-ride.mp4"><img src="docs/videos/0.7.1-alpha.1/city-ride-poster.webp" alt="Play: city riding with companions" width="720"></a><br>
+    <td align="center" width="50%">
+      <a href="https://rezvivo.com/static/videos/0.7.1-alpha.1/city-ride.mp4"><img src="docs/videos/0.7.1-alpha.1/city-ride-poster.webp" alt="Play: city riding with companions" width="440"></a><br>
       City riding with companions · 1:45<br>
       <a href="https://github.com/thpg/rezvivo/releases/download/v0.7.1-alpha.1/rezvivo-city-ride.mp4">Download on GitHub</a>
     </td>

@@ -5,7 +5,7 @@ uses Classes, CastleUIControls, CastleControls, CastleImages, CastleKeysMouse, G
 type
   TSceneElement=(seGround,seBuildings,seOther,seTrees,seGrass,seRiders,seCars);
   TSceneGlyph=(sgGround,sgBuildings,sgOther,sgTrees,sgGrass,sgRiders,sgCars,sgFog,sgBloom,sgTone,sgPoster,
-    sgKuwa,sgHatch,sgAnim,sgShadow,sgPath,sgWorldShadow,sgOcclusion,sgTreeModel,sgSeason,sgTimeOfDay,sgVideo);
+    sgKuwa,sgHatch,sgAnim,sgShadow,sgPath,sgWorldShadow,sgOcclusion,sgTreeModel,sgSeason,sgTimeOfDay,sgTrip,sgVideo);
   TSceneToolSection=(stsMain,stsAdvanced);
   TSceneQualityChange=procedure(Element:TSceneElement;Level:Integer)of object;
   TQualityTile=class(TMenuButton)
@@ -223,6 +223,25 @@ begin
           if Disk(0.67,0.62,0.13) then Paint(0.82,0.30,0.23);
           if Disk(0.67,0.62,0.057) then Paint(1,0.92,0.76);
         end;
+        sgTrip:begin
+          { Ringed planet over a luminous, winding road. }
+          Paint(0.13+0.38*(1-Y),0.08,0.35+0.29*(1-Y));
+          if Disk(0.16,0.81,0.022) or Disk(0.86,0.90,0.016) or Disk(0.78,0.49,0.021) then
+            Paint(0.93,0.98,1);
+          L:=Y-0.64-0.29*(X-0.50);
+          if Sqr((X-0.50)/0.42)+Sqr(L/0.084)<1 then Paint(0.28,0.89,0.94);
+          if Sqr((X-0.50)/0.35)+Sqr(L/0.052)<1 then Paint(0.27,0.11,0.47);
+          if Disk(0.50,0.64,0.244) then Paint(1,0.32+0.48*(L+0.3)*1.6,0.60-0.35*L);
+          if (L<0) and (Sqr((X-0.50)/0.42)+Sqr(L/0.084)<1) and
+             (Sqr((X-0.50)/0.35)+Sqr(L/0.052)>1) then Paint(0.56,1,1);
+          if Y<0.44-0.25*Sin(Pi*X) then Paint(0.10,0.07,0.32);
+          if Y<0.28 then begin
+            L:=Abs(X-0.50-0.12*Sin(Y*21));
+            if L<0.05+0.98*(0.28-Y) then Paint(0.13,0.84,0.96);
+            if L<0.022+0.77*(0.28-Y) then Paint(0.45,0.13,0.72);
+            if L<0.012+0.26*(0.28-Y) then Paint(1,0.28,0.62);
+          end;
+        end;
         sgTimeOfDay:begin
           if Disk(0.50,0.53,0.33) then Paint(0.20,0.28,0.47);
           if Disk(0.50,0.53,0.27) then Paint(0.51,0.44,0.54);
@@ -393,7 +412,12 @@ begin
 end;
 
 procedure TSceneQualityPanel.AdvancedClick(Sender:TObject);
-begin FAdvancedOpen:=not FAdvancedOpen;Arrange end;
+begin
+  FAdvancedOpen:=not FAdvancedOpen;Arrange;
+  { On a short display the new controls can be entirely below the fold. }
+  if FAdvancedOpen then FScroll.Scroll:=-FAdvancedButton.Translation.Y
+  else FScroll.Scroll:=0;
+end;
 
 procedure TSceneQualityPanel.TileClick(Sender:TObject);
 var B:TQualityTile;V:Integer;
@@ -418,44 +442,55 @@ begin
 end;
 
 procedure TSceneQualityPanel.Arrange;
-var Cols,Rows,I,N:Integer;W,H,X,Y,Tile,GridHeight:Single;E:TSceneElement;
+const Header=44;Footer=40;Gap=6;
+var Cols,Rows,I,N:Integer;W,H,X,Y,Tile,TileHeight,GridHeight,MaxH:Single;
+  BesideButton:Boolean;E:TSceneElement;
 
   procedure PlaceTile(Button:TQualityTile);
   begin
     if not Button.Exists then Exit;
-    Button.Width:=Tile;Button.Height:=Tile;
-    Button.Anchor(hpLeft,(N mod Cols)*(Tile+6));
-    Button.Anchor(vpTop,-(N div Cols)*(Tile+6));Inc(N);
+    Button.Width:=Tile;Button.Height:=TileHeight;
+    Button.Anchor(hpLeft,(N mod Cols)*(Tile+Gap));
+    Button.Anchor(vpTop,-(N div Cols)*(TileHeight+Gap));Inc(N);
   end;
 
 begin
   if FViewWidth<=0 then Exit;
   FToggle.Width:=FButtonWidth;FToggle.Height:=FButtonHeight;FToggle.FontSize:=12;
   FToggle.Anchor(hpLeft,FLeft);FToggle.Anchor(vpTop,-FTop);
-  W:=Min(412,Max(180,FViewWidth-2*FLeft));Cols:=Max(2,Min(4,Floor((W-22)/94)));
-  Tile:=(W-22-(Cols-1)*6)/Cols;N:=0;
+  { Three environment cards followed by two rows of scene elements. }
+  W:=Min(313,Max(180,FViewWidth-2*FLeft));Cols:=Max(2,Min(3,Floor((W-22)/94)));
+  X:=FLeft;Y:=FTop+FButtonHeight+Gap;
+  BesideButton:=FLeft+FButtonWidth+8+W<=FViewWidth;
+  MaxH:=FViewHeight-Y-12;
+  if BesideButton then MaxH:=MaxH+FButtonHeight;
+  MaxH:=Max(120,MaxH);
+  { Preserve label width. Shorten only the icons to fit three rows between
+    the metrics and the replay bar. Smaller viewports retain scrolling. }
+  Tile:=(W-22-(Cols-1)*Gap)/Cols;
+  TileHeight:=Min(Tile,Max(66,Floor((MaxH-Header-Footer)/3)-Gap));N:=0;
   for I:=0 to High(FTools) do if FTools[I].Parent=FContent then PlaceTile(FTools[I]);
   for E:=Low(E) to High(E) do PlaceTile(FTiles[E]);
   Rows:=(N+Cols-1) div Cols;
-  GridHeight:=Rows*(Tile+6);H:=44+GridHeight+40;
+  GridHeight:=Rows*(TileHeight+Gap);H:=Header+GridHeight+Footer;
   if FAdvanced<>nil then begin
     N:=0;
     for I:=0 to High(FTools) do if FTools[I].Parent=FAdvanced then PlaceTile(FTools[I]);
-    FAdvanced.Width:=W-22;FAdvanced.Height:=((N+Cols-1) div Cols)*(Tile+6);
+    FAdvanced.Width:=W-22;FAdvanced.Height:=((N+Cols-1) div Cols)*(TileHeight+Gap);
     if FDiagnosticPanel<>nil then begin
       FDiagnosticPanel.Anchor(hpLeft,0);FDiagnosticPanel.Anchor(vpTop,-FAdvanced.Height);
       FAdvanced.Height:=FAdvanced.Height+FDiagnosticPanel.Height;
     end;
     if FAdvancedOpen then H:=H+FAdvanced.Height+6;
   end;
-  FContent.Width:=W-22;FContent.Height:=H-44;
-  H:=Min(H,Max(120,FViewHeight-24));X:=FLeft;Y:=FTop+FButtonHeight+6;
+  FContent.Width:=W-22;FContent.Height:=H-Header;
+  H:=Min(H,MaxH);
   if Y+H>FViewHeight-12 then begin
     Y:=Max(12,FViewHeight-H-12);
-    if FLeft+FButtonWidth+8+W<FViewWidth then X:=FLeft+FButtonWidth+8;
+    if BesideButton then X:=FLeft+FButtonWidth+8;
   end;
   FPanel.Width:=W;FPanel.Height:=H;FPanel.Anchor(hpLeft,X);FPanel.Anchor(vpTop,-Y);
-  FScroll.Width:=W-16;FScroll.Height:=H-52;
+  FScroll.Width:=W-16;FScroll.Height:=H-Header-8;
   FAdvancedButton.Width:=W-22;FAdvancedButton.Anchor(hpLeft,0);FAdvancedButton.Anchor(vpTop,-GridHeight);
   if FAdvanced<>nil then begin
     FAdvanced.Exists:=FAdvancedOpen;FAdvanced.Anchor(hpLeft,0);FAdvanced.Anchor(vpTop,-GridHeight-34);

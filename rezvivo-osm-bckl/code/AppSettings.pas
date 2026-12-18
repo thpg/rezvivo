@@ -67,6 +67,7 @@ type
     FTrainingFocusOnTop: Boolean;
     FProceduralTrees: Boolean;
     FRideDayPhase:Integer;
+    FRideTrip:Boolean;
     FTreeSeason: Single;
     { Локально выбранный язык интерфейса игры. Пустая строка означает
       «не выбрано» — в этом случае GameLocalization берёт язык из профиля
@@ -175,6 +176,8 @@ type
     procedure SetProceduralTrees(AEnabled: Boolean);
     function GetRideDayPhase:Integer;
     procedure SetRideDayPhase(Value:Integer);
+    function GetRideTrip:Boolean;
+    procedure SetRideTrip(Value:Boolean);
     function GetTreeSeason: Single;
     procedure SetTreeSeason(AValue: Single);
 
@@ -398,7 +401,7 @@ begin
   FAudio := AudioDefaults;
   FOcclusionCulling := True;
   FTrainingFocusOnTop := True;
-  FProceduralTrees := True; FTreeSeason := 0.25; FRideDayPhase:=0;
+  FProceduralTrees := True; FTreeSeason := 0.25; FRideDayPhase:=0; FRideTrip:=False;
   FLanguage := '';
   FGender := 'male';
   FSelectedBikeJson := BikeFamilyId(bfRoad);
@@ -571,6 +574,7 @@ begin
           FProceduralTrees := TJSONObject(UiObj).Get('procedural_trees', True);
           if not FProceduralTrees then FGraphics[goTrees] := 0;
           FRideDayPhase:=EnsureRange(TJSONObject(UiObj).Get('ride_day_phase',0),0,7);
+          FRideTrip:=TJSONObject(UiObj).Get('ride_trip',False);
           FTreeSeason := WrapTreeSeason(TJSONObject(UiObj).Get('tree_season', 0.25));
           FLanguage       := TJSONObject(UiObj).Get('language', '');
           FGender         := TJSONObject(UiObj).Get('gender', '');
@@ -710,6 +714,7 @@ begin
       UiJson.Add('procedural_trees', FProceduralTrees);
     UiJson.Add('tree_season', FTreeSeason);
     UiJson.Add('ride_day_phase',FRideDayPhase);
+    UiJson.Add('ride_trip',FRideTrip);
     UiJson.Add('language', FLanguage);
     UiJson.Add('gender', FGender);
     UiJson.Add('selected_bike_json', FSelectedBikeJson);
@@ -1204,6 +1209,19 @@ begin
     FTrainingFocusOnTop:=AEnabled; SaveToFile;
   finally FLock.Leave; end;
 end;
+function TAppSettings.GetRideTrip:Boolean;
+begin FLock.Enter;try Result:=FRideTrip finally FLock.Leave end end;
+
+procedure TAppSettings.SetRideTrip(Value:Boolean);
+begin
+  FLock.Enter;
+  try
+    if FRideTrip=Value then Exit;
+    FRideTrip:=Value;
+    SaveToFile;
+  finally FLock.Leave end;
+end;
+
 function TAppSettings.GetRideDayPhase:Integer;
 begin FLock.Enter;try Result:=FRideDayPhase finally FLock.Leave end end;
 procedure TAppSettings.SetRideDayPhase(Value:Integer);

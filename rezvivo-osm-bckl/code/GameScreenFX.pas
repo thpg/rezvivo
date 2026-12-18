@@ -9,18 +9,19 @@
     Pass 4  (stylize)         — color posterization + procedural hatching in
                                 the shadows (comic/hand-drawn look); OFF by
                                 default
-    Pass 5  (optical softness) — distant and lens-edge blur. One pass;
+    Pass 5  (Trip)           — ride-driven palette, sky and wheel trail
+    Pass 6  (optical softness) — distant and lens-edge blur. One pass;
                                 keeps the central rider area and UI sharp.
 
   Individual switches: FogEnabled, BloomEnabled, ToneEnabled,
-  PosterizeEnabled, KuwaharaEnabled, HatchEnabled, SofteningLevel — plus
+  PosterizeEnabled, KuwaharaEnabled, HatchEnabled, TripEnabled, SofteningLevel — plus
   the master Enabled.
   On outdoor rides the first pass also handles perspective through clear
   air. The optional fog replaces it. At dusk and night the same pass applies
   the time of day and local lighting even with optional effects disabled.
   Each other pass only runs when one of its effects is enabled.
 
-  All five nodes stay attached to the viewport. CGE prepares even disabled
+  All six nodes stay attached to the viewport. CGE prepares even disabled
   screen effects on its first BeforeRender during loading and retains their
   programs across Enabled changes. Disabled passes do not render or request
   a depth buffer; no shader compilation is needed when an effect is toggled.
@@ -50,7 +51,7 @@ unit GameScreenFX;
 interface
 
 uses
-  GameWheelContacts, GameVehicleShadows, GameLocalLightShadows, GameStreetLighting, GameStreetLightGrid, Osm3dFixedLights,SceneDaylight, Classes, SysUtils, fpjson,
+  GameTrip, GameWheelContacts, GameVehicleShadows, GameLocalLightShadows, GameStreetLighting, GameStreetLightGrid, Osm3dFixedLights,SceneDaylight, Classes, SysUtils, fpjson,
   CastleViewport, CastleVectors, CastleProjection, X3DNodes, X3DFields, CastleRenderOptions;
 
 type
@@ -80,6 +81,10 @@ type
     FFixedFaults:array[0..MaxRideFixedLights-1] of Cardinal;
     FProbeLampLimit:Integer;
     FBloomH, FBloomV, FKuwahara, FStylize, FSoftening: TScreenEffectNode;
+    FTripPass: TScreenEffectNode;
+    FTrip: TTripEffect;
+    FTripEnabled: Boolean;
+    FTripCamera: PtrUInt;
     FSofteningLevel: Integer;
     FUniSoftStrength, FUniSoftRadius, FUniDepthNear, FUniDepthFar,
       FUniDepthOrtho: TSFFloat;
@@ -119,6 +124,7 @@ type
     procedure SetPosterizeEnabled(const V: Boolean);
     procedure SetKuwaharaEnabled(const V: Boolean);
     procedure SetHatchEnabled(const V: Boolean);
+    procedure SetTripEnabled(const V: Boolean);
     procedure SetBloomThreshold(const V: Single);
     procedure SetBloomStrength(const V: Single);
     procedure SetToneExposure(const V: Single);
@@ -157,6 +163,10 @@ type
     property ToneEnabled: Boolean read FToneEnabled write SetToneEnabled;          { default False }
     property PosterizeEnabled: Boolean read FPosterEnabled write SetPosterizeEnabled; { default False }
     property KuwaharaEnabled: Boolean read FKuwaharaEnabled write SetKuwaharaEnabled; { default False; expensive (~36 taps) }
+    property TripEnabled: Boolean read FTripEnabled write SetTripEnabled;
+    property Trip: TTripEffect read FTrip;
+    function TripRunning: Boolean;
+    procedure AdvanceTrip(const Input: TTripInput; RideDt, UiDt: Single);
     property HatchEnabled: Boolean read FHatchEnabled write SetHatchEnabled;       { default False }
 
     { Brightness where glow starts to pick up (soft smoothstep knee).
@@ -202,7 +212,7 @@ type
 
 implementation
 
-uses Math, Osm3dSunSky, Osm3dSceneLighting;
+uses Math, Osm3dSunSky, Osm3dSceneLighting, Osm3dTripGarden;
 
 const
   { A normalized gather, with a fixed footprint per resolution and mode. Its
@@ -673,6 +683,11 @@ begin
   FUniPosterLevels  := U[0];
   FUniHatchStrength := U[1];
 
+  { Keep the additional work entirely out of the normal lighting shader.
+    Always prepare this node before sealing the ride shader library. }
+  FTripPass := MakeEffect(TripFragment, [], [], U, true, Sh);
+  FTrip := TTripEffect.Create(Sh);
+
   FSoftening := MakeEffect(SofteningFrag,
     ['soft_strength','soft_radius','depth_near','depth_far','depth_ortho'],
     [0,1,FFogDepthNear,FFogDepthFar,0], U, true, Sh);
@@ -687,6 +702,7 @@ begin
     FViewport.AddScreenEffect(FBloomV);
     FViewport.AddScreenEffect(FKuwahara);
     FViewport.AddScreenEffect(FStylize);
+    FViewport.AddScreenEffect(FTripPass);
     FViewport.AddScreenEffect(FSoftening);
     FPreviousProjection:=FViewport.OnProjection;
     FViewport.OnProjection:=@ProjectionChanged;
@@ -697,6 +713,8 @@ end;
 
 destructor TScreenFX.Destroy;
 begin
+  CloseTripGarden(FTripCamera);
+  FreeAndNil(FTrip);
   FreeAndNil(FStreet);
   FreeAndNil(FLocalShadows);
   { RemoveScreenEffect drops the viewport's reference; the nodes are
@@ -711,9 +729,10 @@ begin
     FViewport.RemoveScreenEffect(FBloomV);
     FViewport.RemoveScreenEffect(FKuwahara);
     FViewport.RemoveScreenEffect(FStylize);
+    FViewport.RemoveScreenEffect(FTripPass);
     FViewport.RemoveScreenEffect(FSoftening);
   end;
-  FBloomH := nil; FBloomV := nil; FKuwahara := nil; FStylize := nil; FSoftening:=nil;
+  FBloomH := nil; FBloomV := nil; FKuwahara := nil; FStylize := nil; FTripPass := nil; FSoftening:=nil;
   inherited Destroy;
 end;
 
@@ -753,6 +772,13 @@ begin
     FKuwahara.Enabled := FEnabled and FKuwaharaEnabled;
   if Assigned(FStylize) then
     FStylize.Enabled := FEnabled and (FPosterEnabled or FHatchEnabled);
+  if Assigned(FTripPass) then
+    FTripPass.Enabled := FEnabled and (FTripEnabled or (FTrip.Motion.Strength > 0));
+  if (FTripCamera<>0) and not TripRunning then
+  begin
+    CloseTripGarden(FTripCamera);
+    FTripCamera:=0;
+  end;
   if Assigned(FSoftening) then
     FSoftening.Enabled:=FEnabled and (FSofteningLevel>0);
 end;
@@ -803,11 +829,21 @@ begin
   Active:=Palette.X+Palette.Y>0.0001;
   if Active<>FNeedDaylight then begin FNeedDaylight:=Active;ApplyState end;
   if FViewport.Camera=nil then Exit;
-  if Active or (FOutdoor and FEnabled) then begin
+  if Active or (FOutdoor and FEnabled) or TripRunning then begin
     M:=FViewport.Camera.Matrix;
     if not FViewport.Camera.ProjectionMatrix.TryInverse(InverseP) then Exit;
     if not TMatrix4.PerfectlyEquals(FInverseProjection.Value,InverseP) then
       FInverseProjection.Send(InverseP);
+    if TripRunning then
+    begin
+      FTrip.Publish(M,InverseP,FViewport.Camera.WorldTranslation,Palette.Y);
+      FTripCamera:=PtrUInt(FViewport.Camera);
+      TripGardenFrame.Camera:=FTripCamera;
+      TripGardenFrame.Strength:=FTrip.Motion.Strength;
+      TripGardenFrame.Motion:=FTrip.Motion.GardenMotion(Palette.Y);
+      TripGardenFrame.Rider:=Vector4(FTrip.Motion.Contact.X,FTrip.Motion.Contact.Y,
+        FTrip.Motion.Contact.Z,Ord(FTrip.Motion.TrailLength>0));
+    end;
     if FOutdoor and FEnabled then begin
       D:=M.MultDirection(FTowardSun);
       V:=Vector4(D.X,D.Y,D.Z,1);
@@ -952,7 +988,26 @@ end;
 function TScreenFX.ActivePassCount: Integer;
 begin
   Result:=Ord(FBloomH.Enabled)+Ord(FBloomV.Enabled)+Ord(FKuwahara.Enabled)+
-    Ord(FStylize.Enabled)+Ord(FSoftening.Enabled);
+    Ord(FStylize.Enabled)+Ord(FTripPass.Enabled)+Ord(FSoftening.Enabled);
+end;
+
+procedure TScreenFX.SetTripEnabled(const V: Boolean);
+begin
+  if FTripEnabled = V then Exit;
+  FTripEnabled := V;
+  ApplyState;
+end;
+
+function TScreenFX.TripRunning: Boolean;
+begin
+  Result := FTripPass.Enabled;
+end;
+
+procedure TScreenFX.AdvanceTrip(const Input: TTripInput; RideDt, UiDt: Single);
+begin
+  if not TripRunning then Exit;
+  FTrip.Motion.Advance(Input, RideDt, UiDt, FTripEnabled);
+  if not FTripEnabled and (FTrip.Motion.Strength = 0) then ApplyState;
 end;
 
 procedure TScreenFX.SetEnabled(const V: Boolean);

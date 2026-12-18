@@ -142,12 +142,16 @@ type
     FFragment: TEffectPartNode;
     FSource: String;
     FEnabled: Boolean;
-    FAtlasSource: Boolean;
+    FAtlasSource, FCatalogOnly: Boolean;
+    procedure UnregisterReceiver;
+    procedure SelectSource(const HasMap, UseAtlas: Boolean);
     procedure Sync(const AllowBindingChanges: Boolean = True);
   public
     constructor Create(const AX3DName: String = ''; const ABaseUrl: String = ''); override;
     destructor Destroy; override;
     procedure SetGroundFragment(const Part: TEffectPartNode);
+    { Only for the offline material catalogue. Call first before Scene.Load. }
+    procedure SetCatalogVariant(const WithAtlas: Boolean);
   end;
 
 { Call on the render/main thread, after moving/posing the rider.
@@ -503,17 +507,26 @@ begin
   finally LeaveCriticalSection(RegistryLock) end;
 end;
 
-destructor TRiderShadowGroundEffect.Destroy;
-var E: TRiderShadowGroundEffect; Proxy: TShaderTextureNode;
+procedure TRiderShadowGroundEffect.UnregisterReceiver;
+var E: TRiderShadowGroundEffect;
 begin
-  EnterCriticalSection(RegistryLock);
-  try
+  { Caller holds RegistryLock. }
+  if FCatalogOnly then Exit;
   if Effects = Self then Effects := FNext else
   begin
     E := Effects;
     while (E <> nil) and (E.FNext <> Self) do E := E.FNext;
     if E <> nil then E.FNext := FNext;
   end;
+  FNext := nil;
+end;
+
+destructor TRiderShadowGroundEffect.Destroy;
+var Proxy: TShaderTextureNode;
+begin
+  EnterCriticalSection(RegistryLock);
+  try
+  UnregisterReceiver;
   Proxy := FProxy;
   { Keep the proxy alive while inherited releases its optional field owner.
     An effect that was never activated never attached that owner at all. }
@@ -578,12 +591,34 @@ begin
   end;
   { Omit the sampler entirely when disconnected: a null shadow sampler
     must not alias an ordinary atlas sampler on texture unit zero. }
-  if AllowBindingChanges and (FFragment <> nil) and ((FEnabled <> HasMap) or
-     (HasMap and (FAtlasSource <> CurrentAtlas))) then
+  if AllowBindingChanges then SelectSource(HasMap, CurrentAtlas);
+end;
+
+procedure TRiderShadowGroundEffect.SetCatalogVariant(const WithAtlas: Boolean);
+begin
+  { These samples must not follow the live camera while the driver finishes
+    a link. Atlas mode uses an ordinary sampler2D, strength stays zero and
+    the offscreen sample never needs to borrow a live shadow texture. }
+  if not FCatalogOnly then
+  begin
+    Assert(Scene = nil);
+    EnterCriticalSection(RegistryLock);
+    try
+      UnregisterReceiver;
+      FCatalogOnly := True;
+    finally LeaveCriticalSection(RegistryLock) end;
+  end;
+  SelectSource(WithAtlas, WithAtlas);
+end;
+
+procedure TRiderShadowGroundEffect.SelectSource(const HasMap, UseAtlas: Boolean);
+begin
+  if (FFragment <> nil) and ((FEnabled <> HasMap) or
+     (HasMap and (FAtlasSource <> UseAtlas))) then
   begin
     FEnabled := HasMap;
-    FAtlasSource := CurrentAtlas;
-    if HasMap and CurrentAtlas then
+    FAtlasSource := UseAtlas;
+    if HasMap and UseAtlas then
       FFragment.Contents := '#define GC_RIDER_SHADOW' + #10 + '#define GC_RIDER_ATLAS' + #10 + FSource
     else if HasMap then FFragment.Contents := '#define GC_RIDER_SHADOW' + #10 + FSource
     else FFragment.Contents := FSource;

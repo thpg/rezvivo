@@ -1,7 +1,7 @@
 {
-  "version": "0.7.2-alpha.1",
-  "build": 32,
+  "version": "0.7.3-alpha.1",
+  "build": 33,
   "platform": "android",
   "channel": "alpha",
-  "notes": "Waves move more naturally across rivers and lakes. Traffic lights turn green ahead of you while cars clear the junction. The camera follows your level under bridges and keeps a clearer view in a group. Android remains experimental."
+  "notes": "Switch on Fantasy in Graphics to ride under an aurora among giant flowers and glowing mushrooms. Your power and cadence shape the light. Pedestrians make room on shared paths. A fix prevents crashes when you turn the camera. Android remains experimental."
 }

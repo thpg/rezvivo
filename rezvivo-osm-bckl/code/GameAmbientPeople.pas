@@ -281,6 +281,10 @@ begin
       if RoadDistanceSq(Q,Origin)>Sqr(10.0) then Continue;
       if ((Roads[I].Traffic.Flags and TRAFFIC_HEIGHT_VALID)<>0) and (Abs(D.Y)>0.7) then Continue;
       Lateral:=D.Z*Forward.X-D.X*Forward.Z;
+      { A shared path may be tagged as a footway under the bike itself.
+        Only a separate walk can allow cheering near its centre. Otherwise
+        keep looking for a sidewalk or use the normal edge/shoulder plan. }
+      if Abs(Lateral)<Roads[I].Width*0.5+0.45 then Continue;
       D:=Roads[I].B-Roads[I].A;D.Y:=0;
       Along:=TVector3.DotProduct(D.Normalize,Forward);
       if Abs(Along)<0.78 then Continue;
