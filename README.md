@@ -278,10 +278,23 @@ Related topics: [zwift-alternative](https://github.com/topics/zwift-alternative)
 
 ## Videos
 
-Recorded in REZVIVO 0.7.1-alpha.1 with the in-game interface. Click a preview to play the
-video in your browser, or download the MP4 from the GitHub release.
+The first two rides were recorded in development builds based on REZVIVO 0.7.1-alpha.1.
+The three rides below them were recorded in the published 0.7.1-alpha.1 build.
+Click a preview to play the video in your browser or download the MP4 from GitHub.
 
 <table>
+  <tr>
+    <td align="center" width="50%">
+      <a href="https://rezvivo.com/static/videos/0.7.1-alpha.1/evening-lights.mp4?v=91f4cd2a44b0"><img src="docs/videos/0.7.1-alpha.1/evening-lights-poster.webp" alt="Evening lights on the Fontanka, Saint Petersburg" width="440"></a><br>
+      Evening lights on the Fontanka, Saint Petersburg · 1:53<br>
+      <a href="https://github.com/thpg/rezvivo/releases/download/v0.7.1-alpha.1/rezvivo-evening-lights.mp4">Download on GitHub</a>
+    </td>
+    <td align="center" width="50%">
+      <a href="https://rezvivo.com/static/videos/0.7.1-alpha.1/winter-ride.mp4?v=7de0224d5893"><img src="docs/videos/0.7.1-alpha.1/winter-ride-poster.webp" alt="A winter morning in the Engadin, Switzerland" width="440"></a><br>
+      A winter morning in the Engadin, Switzerland · 1:53<br>
+      <a href="https://github.com/thpg/rezvivo/releases/download/v0.7.1-alpha.1/rezvivo-winter-ride.mp4">Download on GitHub</a>
+    </td>
+  </tr>
   <tr>
     <td align="center" width="50%">
       <a href="https://rezvivo.com/static/videos/0.7.1-alpha.1/pine-forest.mp4"><img src="docs/videos/0.7.1-alpha.1/pine-forest-poster.webp" alt="Play: riding through a pine forest" width="440"></a><br>
