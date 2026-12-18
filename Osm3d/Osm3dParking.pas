@@ -3,6 +3,27 @@ unit Osm3dParking;
 interface
 uses Osm3dVehicleData,Osm3dOsmData,Osm3dGeoMath,Osm3dGeomTerrain,
   Osm3dGroundSurfaceQuery,Osm3dOsmIndex,Osm3dBuildingObstacleIndex;
+type
+  TCarFootprint = array[0..3] of record
+    X,Z:Single;
+  end;
+  TContactHeights=array[0..3] of Single;
+const
+  { From the same local hub pivots as the vehicle rigs. The generator is
+    also used by Studio where no game asset catalogue need be present. }
+  ParkedFootprints:array[0..VEHICLE_PASSENGER_COUNT-1] of TCarFootprint=(
+    ((X:-0.5464;Z:0.9715), (X:0.5464;Z:0.9715), (X:-0.5464;Z:-1.1113), (X:0.5464;Z:-1.1113)),
+    ((X:-0.6628;Z:1.1903), (X:0.6628;Z:1.1903), (X:-0.6628;Z:-1.2224), (X:0.6628;Z:-1.2224)),
+    ((X:-0.6904;Z:1.1630), (X:0.6929;Z:1.1630), (X:-0.6904;Z:-1.2406), (X:0.6929;Z:-1.2406)),
+    ((X:-0.6981;Z:1.4864), (X:0.6981;Z:1.4864), (X:-0.6981;Z:-1.3538), (X:0.6981;Z:-1.3538)),
+    ((X:-0.7350;Z:1.2219), (X:0.7350;Z:1.2219), (X:-0.7350;Z:-1.0988), (X:0.7350;Z:-1.0988)),
+    ((X:-0.7294;Z:1.7160), (X:0.7294;Z:1.7160), (X:-0.7294;Z:-1.4783), (X:0.7294;Z:-1.4783)),
+    ((X:-0.6970;Z:1.3275), (X:0.7005;Z:1.3134), (X:-0.6970;Z:-1.2946), (X:0.6970;Z:-1.2946)),
+    ((X:-0.6941;Z:1.1031), (X:0.6941;Z:1.1031), (X:-0.6769;Z:-1.3488), (X:0.6769;Z:-1.3488)),
+    ((X:-0.7239;Z:1.4321), (X:0.7239;Z:1.4321), (X:-0.7239;Z:-1.2984), (X:0.7239;Z:-1.2984)),
+    ((X:-0.7005;Z:1.3356), (X:0.7005;Z:1.3356), (X:-0.7005;Z:-1.2980), (X:0.7005;Z:-1.2980)));
+function FitParkedAxles(const Base:TCarFootprint; const Y:TContactHeights;
+  out Center,Pitch,Roll:Single):Boolean;
 function BuildParkedVehicles(Data:TOSMDataset;Projection:TLocalProjection;
   Sampler:TTerrainSampler;Surface:TGroundSurfaceQuery;RoadIndex:TOsmRoadIndex;
   Buildings:TBuildingObstacleIndex):TTileVehicles;
@@ -13,6 +34,35 @@ type
   TIndices=array of Integer;
   TIdSet=specialize TDictionary<Int64,Boolean>;
   TBins=specialize TDictionary<Int64,TIndices>;
+function FitParkedAxles(const Base:TCarFootprint; const Y:TContactHeights;
+  out Center,Pitch,Roll:Single):Boolean;
+var I:Integer;
+    X,Z,H,MeanX,MeanZ,MeanH,XX,ZZ,XZ,XH,ZH,Det,Along,Across,BaseY:Double;
+begin
+  { Fit the road plane at all four actual tyre positions. Some vehicle
+    meshes have slightly different left and right hub coordinates. }
+  Result:=False;
+  MeanX:=0; MeanZ:=0; MeanH:=0;
+  for I:=0 to 3 do begin
+    MeanX+=Base[I].X*0.25; MeanZ+=Base[I].Z*0.25; MeanH+=Y[I]*0.25
+  end;
+  XX:=0; ZZ:=0; XZ:=0; XH:=0; ZH:=0;
+  for I:=0 to 3 do begin
+    X:=Base[I].X-MeanX; Z:=Base[I].Z-MeanZ; H:=Y[I]-MeanH;
+    XX+=X*X; ZZ+=Z*Z; XZ+=X*Z; XH+=X*H; ZH+=Z*H
+  end;
+  Det:=XX*ZZ-XZ*XZ;
+  if Det<0.001 then Exit;
+  Across:=(XH*ZZ-ZH*XZ)/Det; Along:=(ZH*XX-XH*XZ)/Det;
+  if Sqr(Along)+Sqr(Across)>Sqr(0.22) then Exit;
+  BaseY:=MeanH-Along*MeanZ-Across*MeanX;
+  for I:=0 to 3 do
+    if Abs(Y[I]-BaseY-Across*Base[I].X-Along*Base[I].Z)>0.035 then Exit;
+  { Yaw * pitch * roll. Keep the tread in contact on a cross slope. }
+  Center:=BaseY-0.003;
+  Pitch:=-ArcTan(Along); Roll:=ArcTan(Across*Cos(Pitch));
+  Result:=True
+end;
 function BuildParkedVehicles(Data:TOSMDataset;Projection:TLocalProjection;
   Sampler:TTerrainSampler;Surface:TGroundSurfaceQuery;RoadIndex:TOsmRoadIndex;
   Buildings:TBuildingObstacleIndex):TTileVehicles;
@@ -30,9 +80,9 @@ var Cars:TTileVehicles;Count:Integer;Bins:TBins;Members:TIdSet;
   function TryCar(P:TVector3;Yaw:Single;Seed:LongWord;Source:Int64;
     Flags:LongWord;const Poly:TPolygonMultipolygon;CheckRoad:Boolean):Boolean;
   var R:TTileVehicle;Dim,F,Right,Q,Other,OFwd,ORight:TVector3;
-    BX,BZ,X,Z,K,A,C:Integer;List:TIndices;Key:Int64;
-    Hit:TSurfaceHit;BY,MY,WX,WZ,Ref,QX,QZ,EX,EZ,LowY,HighY,SumY:Single;
-    Heights:array[0..3]of Single;DX,DZ,Sep:Single;
+    BX,BZ,X,Z,K,A:Integer;List:TIndices;Key:Int64;
+    Hit:TSurfaceHit;BY,MY,WX,WZ,Ref,QX,QZ,LowY,HighY:Single;
+    Base:TCarFootprint;Heights:TContactHeights;DX,DZ,Sep:Single;
   begin
     Result:=False;if Count>=1200 then Exit;
     if Seed mod 100>=72 then Exit; { reproducible occupancy, with empty bays }
@@ -54,12 +104,14 @@ var Cars:TTileVehicles;Count:Integer;Bins:TBins;Members:TIdSet;
         end;
         if Sep<0.35 then Exit;
       end;
+    if (RoadIndex<>nil) and RoadIndex.BlocksParking(P.X,P.Z,F.X,F.Z,
+      Dim.Z*0.5+0.15,Dim.X*0.5+0.15,CheckRoad) then Exit;
     if Sampler<>nil then Ref:=Sampler.SampleAtXZ(Projection,P.X,P.Z)
     else begin
       if not Surface.Sample(P.X,P.Z,Hit,False,-1e20)then Exit;
       Ref:=Hit.Position.Y;
     end;
-    LowY:=1e30;HighY:=-1e30;SumY:=0;C:=0;
+    LowY:=1e30;HighY:=-1e30;
     for A:=0 to 8 do begin
       DX:=(A mod 3-1)*(Dim.X*0.5+0.15);DZ:=(A div 3-1)*(Dim.Z*0.5+0.15);
       Q:=P+Right*DX+F*DZ;
@@ -68,16 +120,23 @@ var Cars:TTileVehicles;Count:Integer;Bins:TBins;Members:TIdSet;
         WX:=Q.X;WZ:=Q.Z;
         if Buildings.TryPushOutXZ(WX,WZ,BY,MY,0.2)and(Ref<MY)and(Ref+Dim.Y>BY-0.3)then Exit;
       end;
-      if CheckRoad and(RoadIndex<>nil)and RoadIndex.NearestVehicularSeg(Q.X,Q.Z,2.5,QX,QZ,EX,EZ)then Exit;
       if not Surface.Sample(Q.X,Q.Z,Hit,False,Ref)or(Hit.Normal.Y<0.90)or(Hit.MaterialId=GROUND_MAT_WATER)or
         (Abs(Hit.Position.Y-Ref)>3)then Exit;
-      LowY:=Min(LowY,Hit.Position.Y);HighY:=Max(HighY,Hit.Position.Y);SumY:=SumY+Hit.Position.Y;
-      if(A=0)or(A=2)or(A=6)or(A=8)then begin Heights[C]:=Hit.Position.Y;Inc(C) end;
+      LowY:=Min(LowY,Hit.Position.Y);HighY:=Max(HighY,Hit.Position.Y);
     end;
     if HighY-LowY>0.75 then Exit;
-    P.Y:=SumY/9+0.015;R.Position:=P;R.Yaw:=Yaw;
-    R.Pitch:=-ArcTan2((Heights[2]+Heights[3]-Heights[0]-Heights[1])*0.5,Dim.Z+0.3);
-    R.Roll:=ArcTan2((Heights[1]+Heights[3]-Heights[0]-Heights[2])*0.5,Dim.X+0.3);
+    if R.ModelId>=VEHICLE_PASSENGER_COUNT then Exit;
+    Base:=ParkedFootprints[R.ModelId];
+    for A:=0 to 3 do
+    begin
+      DX:=Base[A].X; DZ:=Base[A].Z;
+      Q:=P+Right*DX+F*DZ;
+      if not Surface.Sample(Q.X,Q.Z,Hit,False,Ref) or (Hit.Normal.Y<0.9) or
+        (Hit.MaterialId=GROUND_MAT_WATER) or (Abs(Hit.Position.Y-Ref)>3) then Exit;
+      Heights[A]:=Hit.Position.Y
+    end;
+    if not FitParkedAxles(Base,Heights,P.Y,R.Pitch,R.Roll) then Exit;
+    R.Position:=P;R.Yaw:=Yaw;
     if Count=Length(Cars)then SetLength(Cars,Max(64,Count*2));Cars[Count]:=R;
     Key:=BinKey(BX,BZ);if not Bins.TryGetValue(Key,List)then List:=nil;
     SetLength(List,Length(List)+1);List[High(List)]:=Count;Bins.AddOrSetValue(Key,List);

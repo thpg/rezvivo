@@ -6,6 +6,7 @@ unit Osm3dWaterLevel;
 interface
 uses SysUtils, Math, Generics.Collections, Osm3dGeoMath, Osm3dOsmData,
   Osm3dHeightmap;
+const WATER_BANK_BLEND_M = 12.0;
 type
   TWaterLevelInts = array of Integer;
   TWaterLevelGrid = array of TWaterLevelInts;
@@ -79,7 +80,7 @@ type
 implementation
 uses CastleVectors, Osm3dGeomUtils, Osm3dGeomSurface, Osm3dGeomRoads;
 const
-  BANK_BLEND = 12.0;
+  BANK_BLEND = WATER_BANK_BLEND_M;
   SHORE_PIN = 0.08; { carve snaps to 1/64 m, cache to millimetres }
   AXIS_STEP = 20.0;
   MAX_GRID_CELLS = 262144;

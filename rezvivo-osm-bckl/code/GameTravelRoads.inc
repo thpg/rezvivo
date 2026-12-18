@@ -65,6 +65,24 @@ begin
   if FExploreHint<>nil then FExploreHint.Exists:=FFreeExplore;
 end;
 
+procedure TViewPlay.UpdateRiderSignals(Dt:Single);
+var Radius:Single; Path:TGamePath; Roads:TTravelRoads;
+begin
+  if (Dt<=0) or not AnimateTrafficSignalsActive or (FOsmStreaming=nil) or
+     (FTravelMode<>travelBicycle) or not HasActiveState then Exit;
+  FSignalRefresh:=FSignalRefresh-Dt;
+  if FSignalRefresh>0 then Exit;
+  FSignalRefresh:=0.2;
+  Radius:=SignalLookAhead(FActiveAvatarAgent.State.CurrentSpeed);
+  if Radius<=0 then Exit;
+  Roads:=NearbyPeopleRoads(FActiveAvatarAgent.State.WorldPosition,Radius+10);
+  if FFreeExplore or FRouteExcursion or FHardwareSteering then Path:=nil
+  else Path:=FActiveAvatarAgent.Path;
+  FindRiderSignals(Roads,FActiveAvatarAgent.State.WorldPosition,
+    FActiveAvatarAgent.State.ForwardDir,FActiveAvatarAgent.State.CurrentSpeed,
+    Path,WorldTrafficSignalPhase);
+end;
+
 procedure TViewPlay.PrepareVehicleTraffic(Dt:Single);
 var I,N:Integer;Positions,Directions:TVehicleFoci;
 begin
@@ -99,12 +117,20 @@ begin
   else if FOsmStreaming<>nil then Result:=FOsmStreaming.GroundNearYAtCpu(X,Z,ReferenceY,Y);
 end;
 
-function TViewPlay.SpectatorRestSurface(X,Z,ReferenceY:Single;out Y:Single):Boolean;
+function TViewPlay.FootwaySurface(X,Z,ReferenceY:Single;out Y:Single):Boolean;
+begin
+  Y:=ReferenceY;
+  Result:=(FOsmStreaming<>nil) and (FOsmStreaming.Session<>nil) and (FOsmStreaming.Session.Map<>nil) and
+    FOsmStreaming.Session.Map.FootwayNearYAt(X,Z,ReferenceY,Y);
+end;
+
+function TViewPlay.SpectatorVergeSurface(X,Z,ReferenceY:Single;AllowFootway:Boolean;out Y:Single;out Available:Boolean):Boolean;
 begin
   Y:=0;
   if (FOsmStreaming<>nil) and (FOsmStreaming.Session<>nil) and (FOsmStreaming.Session.Map<>nil) then
-    Exit(FOsmStreaming.Session.Map.NaturalGroundNearYAt(X,Z,ReferenceY,Y));
-  Result:=(FDreamWorld<>nil) and FDreamWorld.GroundNearYAt(X,Z,ReferenceY,Y);
+    Exit(FOsmStreaming.Session.Map.VergeGroundNearYAt(X,Z,ReferenceY,AllowFootway,Y,Available));
+  Available:=(FDreamWorld<>nil) and FDreamWorld.GroundNearYAt(X,Z,ReferenceY,Y);
+  Result:=Available;
 end;
 
 function TViewPlay.NearbyPeopleRoads(const Position:TVector3;Radius:Single):TTravelRoads;

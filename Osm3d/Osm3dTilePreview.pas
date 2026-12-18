@@ -93,7 +93,7 @@ type
     Scene.Translation=(camX,0,camZ). Высоты тянутся через AHeights по-октавным боксам
     (детальность падает с расстоянием); кривизна Земли ЗАПЕКАЕТСЯ по-вершинно
     (y -= ρ²/2R), минус ABiasDownM (деталь выигрывает depth), плюс провал внутренней
-    зоны под деталь. Нормали — сглаженные из граней.
+    зоны под деталь. Нормали — из производных по радиусу и по азимуту.
 
     Топология строится ОДИН раз. При пересечении ячейки сцена НЕ пересобирается —
     высоты вершин перенацеливаются (Retarget) и плавно морфятся (Animate) за ~0.4 c.
@@ -105,6 +105,8 @@ type
     FNorm:   TNormalNode;
     FNV, FSectors, FRRings, FLevels: Integer;
     FBias, FMorph, FMorphRate: Single;
+    FFromXZ, FTargetXZ: TVector3;
+    FClipMargin: Single;
     FCenter: TLatLon;
     FVX, FVZ, FOffset, FOctHalf: array of Single;   { фиксированы }
     FYcur, FYfrom, FYto: array of Single;            { морф высот }
@@ -120,11 +122,13 @@ type
   public
     constructor Create(AOwner: TComponent; const ACenterGeo: TLatLon;
       AInnerHalfM: Single; ALevels, ASectors: Integer; ABiasDownM: Single;
-      const AColorR, AColorG, AColorB: Byte; AHeights: TFarHeightGridFunc);
+      const ASunToward: TVector3; AHeights: TFarHeightGridFunc);
     { Перенацелить на новый центр: текущие высоты — старт морфа, новые — цель. }
-    procedure Retarget(const ACenterGeo: TLatLon; AHeights: TFarHeightGridFunc);
+    procedure Retarget(const ACenterGeo: TLatLon; const ATargetXZ: TVector3;
+      AHeights: TFarHeightGridFunc);
+    property ClipMargin: Single read FClipMargin;
     { Каждый кадр: продвигает морф высот, если он идёт. }
-    procedure Animate(const ADtSeconds: Single);
+    function Animate(const ADtSeconds: Single): Boolean; { True once on completion }
     { Посекторный клип внутренней кромки: ARadii[сектор] = радиус покрытия деталью.
       Земля начинается от этого радиуса (мин. перекрытие), в дырах доходит до
       внутреннего кольца. Перестраивает индекс только при изменении. }
@@ -595,45 +599,36 @@ begin
     FYto[V] := SampleOct(FVX[V], FVZ[V]) - FOffset[V];
 end;
 
-{ Сглаженные нормали из текущих высот FYcur по фиксированной топологии FCoordIdx
-  (обход CCW-сверху; грань на всякий случай ориентируем вверх). Покомпонентно. }
+{ Differentiate the polar height field in its two perpendicular directions.
+  Use the actual spacing on the logarithmic rings and a wrapped chord at
+  the angular seam. The visible triangle subset must not affect lighting.
+  No temporary arrays, face traversal or per-triangle normalisation. }
 procedure TOsm3dFarGround.RecomputeNormals;
 var
-  Gci, a, b, c, V: Integer;
-  ax, ay, az, bx, by, bz, cx, cy, cz: Single;
-  ux, uy, uz, vx, vy, vz, fnx, fny, fnz, fl: Single;
-  NAX, NAY, NAZ: array of Single;
+  R, S, V, Row, Inner, Outer, Left, Right: Integer;
+  Chord, InvR, InvDR, InvDS, X, Z, DR, DS: Single;
 begin
-  SetLength(NAX, FNV);  SetLength(NAY, FNV);  SetLength(NAZ, FNV);
-  Gci := 0;
-  while Gci < Length(FCoordIdx) do
-  begin
-    if FCoordIdx[Gci] >= 0 then
-    begin
-      a := FCoordIdx[Gci];  b := FCoordIdx[Gci + 1];  c := FCoordIdx[Gci + 2];
-      ax := FVX[a];  ay := FYcur[a];  az := FVZ[a];
-      bx := FVX[b];  by := FYcur[b];  bz := FVZ[b];
-      cx := FVX[c];  cy := FYcur[c];  cz := FVZ[c];
-      ux := bx - ax;  uy := by - ay;  uz := bz - az;
-      vx := cx - ax;  vy := cy - ay;  vz := cz - az;
-      fnx := uy * vz - uz * vy;
-      fny := uz * vx - ux * vz;
-      fnz := ux * vy - uy * vx;
-      if fny < 0 then begin fnx := -fnx;  fny := -fny;  fnz := -fnz; end;
-      fl := Sqrt(fnx * fnx + fny * fny + fnz * fnz);
-      if fl > 1.0e-9 then begin fnx := fnx / fl;  fny := fny / fl;  fnz := fnz / fl; end
-      else begin fnx := 0;  fny := 1;  fnz := 0; end;
-      NAX[a] := NAX[a] + fnx;  NAY[a] := NAY[a] + fny;  NAZ[a] := NAZ[a] + fnz;
-      NAX[b] := NAX[b] + fnx;  NAY[b] := NAY[b] + fny;  NAZ[b] := NAZ[b] + fnz;
-      NAX[c] := NAX[c] + fnx;  NAY[c] := NAY[c] + fny;  NAZ[c] := NAZ[c] + fnz;
+  Chord:=2*Sin(2*Pi/FSectors);
+  for R:=0 to FRRings do begin
+    Row:=R*FSectors;
+    Inner:=Max(0,R-1);
+    Outer:=Min(FRRings,R+1);
+    InvR:=1/FRingRho[R];
+    InvDR:=1/(FRingRho[Outer]-FRingRho[Inner]);
+    InvDS:=InvR/Chord;
+    Inner:=Inner*FSectors;
+    Outer:=Outer*FSectors;
+    Left:=Row+FSectors-1;
+    for S:=0 to FSectors-1 do begin
+      V:=Row+S;
+      if S+1<FSectors then Right:=V+1 else Right:=Row;
+      DR:=(FYcur[Outer+S]-FYcur[Inner+S])*InvDR;
+      DS:=(FYcur[Right]-FYcur[Left])*InvDS;
+      X:=FVX[V]*InvR;
+      Z:=FVZ[V]*InvR;
+      FNormals[V]:=Vector3(-X*DR+Z*DS,1,-Z*DR-X*DS).Normalize;
+      Left:=V;
     end;
-    Inc(Gci, 4);
-  end;
-  for V := 0 to FNV - 1 do
-  begin
-    fl := Sqrt(NAX[V] * NAX[V] + NAY[V] * NAY[V] + NAZ[V] * NAZ[V]);
-    if fl > 1.0e-9 then FNormals[V] := Vector3(NAX[V] / fl, NAY[V] / fl, NAZ[V] / fl)
-    else FNormals[V] := Vector3(0, 1, 0);
   end;
 end;
 
@@ -700,15 +695,13 @@ begin
   end;
   if not Changed then Exit;
   RebuildIndex;
-  RecomputeNormals;
-  PushToNodes;
 end;
 
 constructor TOsm3dFarGround.Create(AOwner: TComponent; const ACenterGeo: TLatLon;
   AInnerHalfM: Single; ALevels, ASectors: Integer; ABiasDownM: Single;
-  const AColorR, AColorG, AColorB: Byte; AHeights: TFarHeightGridFunc);
+  const ASunToward: TVector3; AHeights: TFarHeightGridFunc);
 const
-  RINGS_PER_OCT = 4;            { радиальных колец на октаву (удвоение радиуса) }
+  RINGS_PER_OCT = 9;            { радиальных колец на октаву (удвоение радиуса) }
   SINK_MAX_M    = 25.0;         { глубина провала у внутренней кромки (под деталь) }
   SINK_OUTER_M  = 2600.0;       { радиус, где провал сходит на нет (за краем детали) }
 var
@@ -726,17 +719,17 @@ begin
   S := ASectors;
   if S < 8 then S := 8;
   FSectors   := S;
-  FLevels    := ALevels;
+  FLevels    := Max(1,ALevels);
   FBias      := ABiasDownM;
   FMorphRate := 2.5;                            { ~0.4 c на морф }
-  rInner := AInnerHalfM;
-  rOuter := AInnerHalfM * (1 shl ALevels);      { ±131 км при 1024·2^7 }
-  FRRings := ALevels * RINGS_PER_OCT;
+  rInner := Max(1.0,AInnerHalfM);
+  rOuter := rInner * (1 shl FLevels);      { ±131 км при 1024·2^7 }
+  FRRings := FLevels * RINGS_PER_OCT;
   FNV := (FRRings + 1) * S;
 
-  SetLength(FOctHalf, ALevels);
-  for L := 0 to ALevels - 1 do
-    FOctHalf[L] := AInnerHalfM * (1 shl (L + 1));
+  SetLength(FOctHalf, FLevels);
+  for L := 0 to FLevels - 1 do
+    FOctHalf[L] := rInner * (1 shl (L + 1));
 
   SetLength(FVX, FNV);   SetLength(FVZ, FNV);   SetLength(FOffset, FNV);
   SetLength(FYcur, FNV); SetLength(FYfrom, FNV); SetLength(FYto, FNV);
@@ -795,11 +788,8 @@ begin
   FGeo := Geo;
 
   Mat := TMaterialNode.Create;
-  { КОНСТАНТНЫЙ цвет дальней земли (FAR_GROUND_*) вместо живого среднего
-    цвета атласа: дальняя земля — атмосферная дымка, сливающаяся с
-    горизонтом. Эмиссив + нулевой диффуз/эмбиент → без затенения солнцем
-    и нормалями, на экране ровно заданный цвет. AColorR/G/B в параметрах
-    конструктора и MAT_RGB здесь больше не используются. }
+  { The effect supplies the base colours and directional relief in one
+    pass. Disable the engine's second diffuse term on this geometry. }
   Mat.DiffuseColor     := Vector3(0, 0, 0);
   Mat.EmissiveColor    := Vector3(FAR_GROUND_R / 255,
                                   FAR_GROUND_G / 255,
@@ -812,10 +802,10 @@ begin
   GrR := MAT_RGB[0][0] / 255; GrG := MAT_RGB[0][1] / 255; GrB := MAT_RGB[0][2] / 255;
   if (GrR = 0) and (GrG = 0) and (GrB = 0) then
   begin GrR := 0.35; GrG := 0.50; GrB := 0.28; end;
-  NearM := AInnerHalfM;
-  FarM  := AInnerHalfM * 3.0;
+  NearM := rInner;
+  FarM  := rInner * 3.0;
   ChainEffectApp(App, BuildGroundBlendEffect(GrR, GrG, GrB,
-    FAR_GROUND_R / 255, FAR_GROUND_G / 255, FAR_GROUND_B / 255, NearM, FarM));
+    FAR_GROUND_R / 255, FAR_GROUND_G / 255, FAR_GROUND_B / 255, NearM, FarM, ASunToward));
 
   Shape := TShapeNode.Create;
   Shape.Geometry   := Geo;
@@ -831,25 +821,39 @@ begin
 end;
 
 { Перенацелить на новый центр: текущее — старт морфа, новые высоты — цель. }
-procedure TOsm3dFarGround.Retarget(const ACenterGeo: TLatLon;
+procedure TOsm3dFarGround.Retarget(const ACenterGeo: TLatLon; const ATargetXZ: TVector3;
   AHeights: TFarHeightGridFunc);
 begin
+  FFromXZ:=FScene.Translation;
+  FTargetXZ:=ATargetXZ;
+  FClipMargin:=(FTargetXZ-FFromXZ).Length;
   Move(FYcur[0], FYfrom[0], FNV * SizeOf(Single));   { старт морфа = текущее }
   SampleHeights(ACenterGeo, AHeights);               { цель = новые высоты }
   FCenter := ACenterGeo;
   FMorph  := 0.0;
+  { A seek is a cut, not a ride through the intervening terrain. }
+  if FClipMargin>FRingRho[0]*0.5 then Animate(1);
 end;
 
 { Каждый кадр: продвигает морф (smoothstep) и заливает геометрию; в покое — выход. }
-procedure TOsm3dFarGround.Animate(const ADtSeconds: Single);
+function TOsm3dFarGround.Animate(const ADtSeconds: Single): Boolean;
 var
   V: Integer;
   t: Single;
 begin
+  Result:=False;
   if FMorph >= 1.0 then Exit;
-  FMorph := FMorph + ADtSeconds * FMorphRate;
+  FMorph := FMorph + Max(0,ADtSeconds) * FMorphRate;
   if FMorph > 1.0 then FMorph := 1.0;
   t := FMorph * FMorph * (3.0 - 2.0 * FMorph);       { smoothstep }
+  { Rebase and height blend must use the same phase. Moving the scene
+    instantly displaced the previous silhouette by a whole streaming cell. }
+  if FMorph>=1 then begin
+    FScene.Translation:=FTargetXZ;
+    FClipMargin:=0;
+    Result:=True;
+  end else
+    FScene.Translation:=FFromXZ+(FTargetXZ-FFromXZ)*t;
   for V := 0 to FNV - 1 do
     FYcur[V] := FYfrom[V] + (FYto[V] - FYfrom[V]) * t;
   RecomputeNormals;

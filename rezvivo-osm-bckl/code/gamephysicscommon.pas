@@ -419,6 +419,7 @@ type
     PlannedOffset:Single;
     RouteKey:QWord; { same directed, guided bicycle route }
     RouteStation:Single;
+    SignedLegStation:Single; { +out, -back, 0 unless confirmed mirrored route }
     ApproachDirection:TVector3; { fixed incoming road, zero: derive from path }
     Priority:Integer; { -1 yield/stop, 0 equal roads, +1 signed main road }
     SignalControlled:Boolean;
@@ -540,6 +541,7 @@ type
     function ForecastConflict(A,B:Integer;ShiftA:Single;ShiftB:Single=0):Single;
     function ContactTimeLeft(A,B:Integer):Single;
     function ForecastLaneClear(A:Integer;Offset:Single):Boolean;
+    function ParkedClearOfIntent(A,B:Integer):Boolean;
     function RecoveryPair(A,B:Integer):Boolean;
     procedure ClearRecovery(A:Integer);
     procedure ResolveStoppedTraffic;

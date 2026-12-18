@@ -523,6 +523,7 @@ begin
     end;
     LongGap:=PairLongClearance(AHandle,J);SideGap:=PairSideClearance(AHandle,J);
     if (Gap<=0) or (Across>=SideGap) then Continue;
+    if ParkedClearOfIntent(AHandle,J) then Continue;
     LeaderSpeed:=Max(0,FRiders[J].Speed*TVector3.DotProduct(
       FRiders[J].ForwardDir,FRiders[AHandle].ForwardDir));
     { A bicycle on the outgoing leg can lie directly on the tangent of the
@@ -627,6 +628,24 @@ end;
 
 procedure TLaneManager.PlanOncoming(const Dt:Single);
 var I,J:Integer;Delta,Right,PairForward:TVector3;Along,Across,Horizon,Width,Target,Contact,BlendRate:Single;
+  function GuidedLeg(A:Integer):Boolean;
+  begin
+    with FRiders[A] do
+      Result:=(Kind=tpkRider) and (Intent.SignedLegStation<>0) and
+        not (ExternalLine or FreeMotion or ManualSteering or BypassActive or PassageExclusive);
+  end;
+  function ReturnApproach(A,B:Integer;out Gap:Single):Boolean;
+  var SA,SB:Single;
+  begin
+    Result:=False;
+    if not GuidedLeg(A) or not GuidedLeg(B) or (FRiders[A].Intent.RouteKey=0) or
+       (FRiders[A].Intent.RouteKey<>FRiders[B].Intent.RouteKey) then Exit;
+    SA:=FRiders[A].Intent.SignedLegStation; SB:=FRiders[B].Intent.SignedLegStation;
+    if (SA>0)=(SB>0) then Exit;
+    Gap:=-SA-SB;
+    Result:=(Gap>0) and (Gap<=EnsureRange(4*(FRiders[A].Speed+FRiders[B].Speed)+3,12,60)) and
+      (Delta.LengthSqr<=Sqr(Gap+4)) and (Abs(Delta.Y)<=1.0+0.27*Gap);
+  end;
   procedure ChooseSide(A,B:Integer);
   var R,D:TVector3;PeerOffset,Edge,Candidate,Clearance:Single;
   begin
@@ -647,6 +666,14 @@ var I,J:Integer;Delta,Right,PairForward:TVector3;Along,Across,Horizon,Width,Targ
     FRiders[A].PassingOffset:=Candidate;FRiders[A].PassingTime:=1.2;FRiders[A].PassingPeer:=B;
     FRiders[A].PassingBlendRate:=Max(FRiders[A].PassingBlendRate,BlendRate);
   end;
+  procedure CommitPass(A,B:Integer;Gap,ContactTime:Single);
+  var Deadline:Single;
+  begin
+    Deadline:=Max(0.0,Gap-PairLongClearance(A,B))/Max(0.5,FRiders[A].Speed+FRiders[B].Speed);
+    if ContactTime>=0 then Deadline:=Min(Deadline,ContactTime);
+    BlendRate:=EnsureRange(6.0/Max(Deadline,0.5),0.85,3.0);
+    ChooseSide(A,B); ChooseSide(B,A);
+  end;
 begin
   for I:=0 to FCount-1 do begin
     FRiders[I].PassingTime:=Max(0,FRiders[I].PassingTime-Max(0,Dt));
@@ -665,6 +692,13 @@ begin
       if Width<TrafficPassingWidth then Continue;
       if TVector3.DotProduct(FRiders[I].ForwardDir,FRiders[J].ForwardDir)>-0.65 then Continue;
       Delta:=FRiders[J].WorldPosition-FRiders[I].WorldPosition;
+      { On a steep road the current height difference can look like two
+        decks. Only use a proven common return leg to request the right
+        side early. Height and collision checks still govern braking. }
+      if ReturnApproach(I,J,Along) then begin
+        CommitPass(I,J,Along,-1);
+        Continue;
+      end;
       Horizon:=EnsureRange(10*(FRiders[I].Speed+FRiders[J].Speed)+8,18,400);
       if(HeightSeparated(I,J,Delta.Y))or(Delta.LengthSqr>Sqr(Horizon+4))then Continue;
       Along:=TVector3.DotProduct(Delta,FRiders[I].ForwardDir);
@@ -694,10 +728,7 @@ begin
       { A successful plan clears the predicted contact before the bikes
         have actually reached their respective sides. Keep the deadline
         for completing the agreed pass while they are still approaching. }
-      Horizon:=Max(0.0,Along-PairLongClearance(I,J))/Max(0.5,FRiders[I].Speed+FRiders[J].Speed);
-      if Contact>=0 then Horizon:=Min(Horizon,Contact);
-      BlendRate:=EnsureRange(6.0/Max(Horizon,0.5),0.85,3.0);
-      ChooseSide(I,J);ChooseSide(J,I);
+      CommitPass(I,J,Along,Contact);
     end;
   for I:=0 to FCount-1 do if(FRiders[I].PassingTime>0)and not FRiders[I].ExternalLine and
     not FRiders[I].FreeMotion and not FRiders[I].Pedestrian then begin

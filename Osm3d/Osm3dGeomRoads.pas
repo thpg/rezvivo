@@ -146,6 +146,7 @@ type
     X1, Z1: Single;
     Width:  Single;
     WayId:  Int64;
+    RibbonId: Int64; { geometry owner for merged ribbons, never serialized as a traffic way }
     { Мостовой сегмент (OsmWayIsBridge/tunnel): существует ТОЛЬКО ради
       снап-слоя маршрута. LevelRoadsInComposite / BuildRoadProximityMap
       такие сегменты пропускают. Флаг копируется в TTileRoadSeg + сайдкар
@@ -1002,6 +1003,10 @@ end;
   the way's own Target mesh), so the loop parallelizes like landuse — collect (way, params) jobs,
   a worker pool builds into per-worker meshes + seg lists, concatenate on the main thread. }
 type
+  TRoadSource = record
+    Way:TOSMWay;
+    Params:TRoadParams;
+  end;
   TRoadJob = record
     Way:    TOSMWay;
     Params: TRoadParams;
@@ -1013,6 +1018,9 @@ type
     Sidewalk:Boolean;
     Clearance:TSidewalkClearance;
     ChainRefs: array of Int64;
+    { Rendering can join ways and reverse the ribbon. Keep the original
+      direction, endpoint rules, speed and owner of each graph edge. }
+    Sources:array of TRoadSource;
   end;
   TRoadJobs = array of TRoadJob;
   PRoadJobs = ^TRoadJobs;
@@ -1146,13 +1154,51 @@ end;
 
 procedure TRoadWorker.Execute;
 var
-  Idx, NI: Integer;
+  Idx,SourceIndex: Integer;
   Job: TRoadJob;
-  Traffic:TTrafficRoadInfo;
-  Target: TMesh;
-  SegRefs: array of Int64;
-  NA, NB: TOSMNode;
-  PA, PB: TVector3;
+  Target:TMesh;
+
+  procedure AppendTravelWay(Way:TOSMWay; const Params:TRoadParams);
+  var NI:Integer; Traffic:TTrafficRoadInfo;
+    SegRefs: array of Int64;
+    NA,NB:TOSMNode; PA,PB:TVector3;
+  begin
+    if (Params.Kind <> rkRailway) and (Params.Width >= 0.5)
+       and (Way <> nil) then
+    begin
+      Traffic:=ParseRoadTraffic(Way.Tags,Params.LanesForward,Params.LanesBackward,FLeftHand);
+      SegRefs := Way.NodeRefs;
+      for NI := 0 to High(SegRefs) - 1 do
+      begin
+        NA := FDataset.FindNode(SegRefs[NI]);
+        NB := FDataset.FindNode(SegRefs[NI + 1]);
+        if (NA = nil) or (NB = nil) or (NA=NB) then Continue;
+        PA := NodePlanePos(FDataset, NA, FProjection);   { int-first }
+        PB := NodePlanePos(FDataset, NB, FProjection);
+        PushSeg(PA, PB, Max(WayNodeWidth(Way,NI,Params.Width),
+          WayNodeWidth(Way,NI+1,Params.Width)), Way.Id);
+        FSegs[FSegCnt-1].RibbonId:=Job.Way.Id;
+        FSegs[FSegCnt-1].Traffic:=Traffic;
+        SetTrafficEndpoints(FSegs[FSegCnt-1].Traffic,NA,NB,0,0);
+        with FSegs[FSegCnt-1].Surface do
+        begin
+          if Way.HasPhotoProfile then begin
+            WidthStart:=WayNodeWidth(Way,NI,Params.Width);
+            WidthEnd:=WayNodeWidth(Way,NI+1,Params.Width);
+          end;
+          Layout := Params.Layout;
+          ForwardLanes := Params.LanesForward;
+          BackwardLanes := Params.LanesBackward;
+          UVMin := Params.UVMinX; UVMax := Params.UVMaxX;
+          UVScale := TRoadBuilder.ClassUVScaleY(Params);
+          Marked := Ord(Params.IsMarked);
+          if Params.EdgeOnly then Marked:=Marked+ROAD_STYLE_EDGE_ONLY;
+          Asphalt:=Params.SurfaceKind;
+          Condition := RoadConditionFromSmoothness(Way.Tags.GetLower('smoothness'));
+        end;
+      end;
+    end;
+  end;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1456);{$ENDIF}
   try
@@ -1161,7 +1207,6 @@ begin
       Idx := InterlockedIncrement(FNextJob^) - 1;
       if Idx >= Length(FJobs^) then Break;
       Job    := FJobs^[Idx];
-      Traffic:=ParseRoadTraffic(Job.Way.Tags,Job.Params.LanesForward,Job.Params.LanesBackward,FLeftHand);
       Target := RoadMeshField(FMeshes, Job.Params.Kind);
       if Target <> nil then
       begin
@@ -1178,44 +1223,11 @@ begin
           FCarveRaw,
           Job.ChainRefs,Job.Clearance);
 
-        { centerline segments for the route snapper — same filter as the old
-          serial path (skip railways and junk-width ways) }
-        if (Job.Params.Kind <> rkRailway) and (Job.Params.Width >= 0.5)
-           and (Job.Way <> nil) then
-        begin
-          if Job.ChainRefs <> nil then
-            SegRefs := Job.ChainRefs
-          else
-            SegRefs := Job.Way.NodeRefs;
-          for NI := 0 to High(SegRefs) - 1 do
-          begin
-            NA := FDataset.FindNode(SegRefs[NI]);
-            NB := FDataset.FindNode(SegRefs[NI + 1]);
-            if (NA = nil) or (NB = nil) then Continue;
-            PA := NodePlanePos(FDataset, NA, FProjection);   { int-first }
-            PB := NodePlanePos(FDataset, NB, FProjection);
-            PushSeg(PA, PB, Max(WayNodeWidth(Job.Way,NI,Job.Params.Width),
-              WayNodeWidth(Job.Way,NI+1,Job.Params.Width)), Job.Way.Id);
-            FSegs[FSegCnt-1].Traffic:=Traffic;
-            SetTrafficEndpoints(FSegs[FSegCnt-1].Traffic,NA,NB,0,0);
-            with FSegs[FSegCnt-1].Surface do
-            begin
-              if Job.Way.HasPhotoProfile then begin
-                WidthStart:=WayNodeWidth(Job.Way,NI,Job.Params.Width);
-                WidthEnd:=WayNodeWidth(Job.Way,NI+1,Job.Params.Width);
-              end;
-              Layout := Job.Params.Layout;
-              ForwardLanes := Job.Params.LanesForward;
-              BackwardLanes := Job.Params.LanesBackward;
-              UVMin := Job.Params.UVMinX; UVMax := Job.Params.UVMaxX;
-              UVScale := TRoadBuilder.ClassUVScaleY(Job.Params);
-              Marked := Ord(Job.Params.IsMarked);
-              if Job.Params.EdgeOnly then Marked:=Marked+ROAD_STYLE_EDGE_ONLY;
-              Asphalt:=Job.Params.SurfaceKind;
-              Condition := RoadConditionFromSmoothness(Job.Way.Tags.GetLower('smoothness'));
-            end;
-          end;
-        end;
+        if Length(Job.Sources)=0 then
+          AppendTravelWay(Job.Way,Job.Params)
+        else
+          for SourceIndex:=0 to High(Job.Sources) do
+            AppendTravelWay(Job.Sources[SourceIndex].Way,Job.Sources[SourceIndex].Params);
       end;
       Inc(FProcessed);
     end;
@@ -1638,14 +1650,19 @@ var
 
   procedure BuildChainFrom(AStart, AEnterEnd: Integer);
   var
-    cur, enterE, exitE, other, q, rn: Integer;
+    cur, enterE, exitE, other, q, rn, SourceCount: Integer;
     RefsL: array of Int64;
     Acc: array of Int64;
   begin
-    Acc := nil; rn := 0;
+    Acc := nil; rn := 0; SourceCount:=0;
     cur := AStart; enterE := AEnterEnd;
     repeat
       ChainUsed[cur] := True;
+      if SourceCount>=Length(Jobs[AStart].Sources) then
+        SetLength(Jobs[AStart].Sources,SourceCount*2+4);
+      Jobs[AStart].Sources[SourceCount].Way:=Jobs[cur].Way;
+      Jobs[AStart].Sources[SourceCount].Params:=Jobs[cur].Params;
+      Inc(SourceCount);
       RefsL := Jobs[cur].Way.NodeRefs;
       if enterE = 0 then
         for q := 0 to High(RefsL) do
@@ -1668,6 +1685,7 @@ var
       enterE := other and 1;
       if ChainUsed[cur] then Break;             { кольцо замкнулось }
     until False;
+    SetLength(Jobs[AStart].Sources,SourceCount);
     Jobs[AStart].ChainRefs := Copy(Acc, 0, rn);
     Inc(ChainCount);
   end;

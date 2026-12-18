@@ -141,6 +141,8 @@ type
   TCinematicCamera = class
   private
     FTracking:TCameraTrackingState;
+    FExternalGround:TCameraGroundSample;
+    FExternalReference:Single;
     FViewport: TCastleViewport;
     FTarget: TCastleTransform;
     FPath: TGamePath;
@@ -974,6 +976,7 @@ begin
   FRetargetFallback:=Default(TCameraRetargetFallback);
   FManualPreview:=False;
   FTracking:=Default(TCameraTrackingState);
+  FExternalGround.Valid:=False;
   Inc(FShotSerial);
   FRetargetCutPending:=False;
   FShot.Mode := cmMoto;
@@ -1024,6 +1027,7 @@ begin
   CancelPlannedShot;
   if(FViewport<>nil)and(FViewport.Camera<>nil)then ClearCameraPrefetch(PtrUInt(FViewport.Camera));
   FGroundQuery := Value;
+  FExternalGround.Valid:=False;
   FPending := False;
   FShot.CameraGround.Valid := False;
   FShot.LookGround.Valid := False; { A replacement route may have a different floor. }
@@ -1154,8 +1158,32 @@ begin
 end;
 
 procedure TCinematicCamera.ClampCameraAboveGround(var P: TVector3);
+var GY,RefY:Single;
 begin
-  ClampAboveGround(P);
+  { Chase, walking and manual orbit do not advance the cinematic tracker.
+    A remembered uphill shot or another rider must not select an overhead
+    deck at a crossing. Use the live target and an independent hold sample. }
+  if not Assigned(FGroundQuery) or not Assigned(FTarget) then
+  begin
+    ClampAboveGround(P); Exit
+  end;
+  RefY:=FTarget.Translation.Y;
+  if FGroundQuery(P.X,P.Z,RefY,GY) and not IsNan(GY) and not IsInfinite(GY)
+    and (GY<=RefY+MaxGroundAboveRider) then
+  begin
+    FExternalGround.Valid:=True;
+    FExternalGround.X:=P.X; FExternalGround.Z:=P.Z; FExternalGround.Y:=GY;
+    FExternalReference:=RefY
+  end
+  else if FExternalGround.Valid and (Abs(RefY-FExternalReference)<1.5) and
+    (Sqr(P.X-FExternalGround.X)+Sqr(P.Z-FExternalGround.Z)<Sqr(GroundHoldRadius)) then
+    GY:=FExternalGround.Y
+  else
+  begin
+    P.Y:=Max(P.Y,RefY+MinCameraY);
+    Exit
+  end;
+  P.Y:=Max(P.Y,GY+GroundClearance)
 end;
 
 function TCinematicCamera.GroundYRemembered(const X, Z: Single;

@@ -2,10 +2,9 @@ unit GameSpectators;
 {$mode objfpc}{$H+}
 interface
 uses GameLocalLightShadows, Classes,SysUtils,CastleVectors,CastleTransform,CastleViewport,
-  RiderFrameWorkers,GamePhysicalAgent,GamePath,GameRiderVisibility,GameAmbientPeopleProfile,
+  RiderFrameWorkers,GamePhysicalAgent,GamePath,GameRiderVisibility,GameCameraRiderClearance,GameAmbientPeopleProfile,
   CastleScene,CastleBoxes,GamePedestrianAnimation,GameSpectatorBehavior,CharacterActors,CharacterCheer,RiderPosePreparation,AvatarGait,TripoRig,fpjson,GameRiderShaderWarmup;
 type
-  TSpectatorSurfaceQuery=function(X,Z,ReferenceY:Single;out Y:Single):Boolean of object;
   TSpectatorSaved=record
     Site,Member,GroundStage,FootGroundStage,SupportChecks:Integer;
     LowCandidate:TRestPosture;
@@ -60,7 +59,7 @@ type
     FViewport:TCastleViewport;
     FAvatar:TPhysicalAgent;
     FSeed:Cardinal;
-    FRestSurface:TSpectatorSurfaceQuery;
+    FVergeSurface:TSpectatorSurfaceQuery;
     FSlots:array[0..SpectatorCapacity-1]of TSpectatorSlot;
     FSites:TSpectatorSites;
     FPopulation:TSpectatorPopulation;
@@ -93,12 +92,13 @@ type
     procedure PrepareNext(const Definition:ICharacterDefinition;const Profile:TAmbientProfile);
     procedure InvalidateResources;
     function WarmResources:Boolean;
-    property RestSurface:TSpectatorSurfaceQuery read FRestSurface write FRestSurface;
+    property VergeSurface:TSpectatorSurfaceQuery read FVergeSurface write FVergeSurface;
     procedure Reset(Avatar:TPhysicalAgent);
     procedure SetRenderEnabled(Enabled:Boolean);
     procedure Update(Dt:Single;Enabled:Boolean;const Passers:TSpectatorPassers);
     procedure BeginAnimation(Dt:Single;Enabled:Boolean);
     procedure Animate(Dt:Single;Enabled:Boolean);
+    procedure OfferCameraPeople(var Lens:TPeopleLensPath);
     procedure BeginVisibility(const Context:TRiderVisibilityContext;Enabled:Boolean);
     procedure ApplyVisibility;
     procedure AppendShadowCasters(List:TCastleTransformList);
@@ -296,8 +296,16 @@ begin
       end;
     if Clear then Exit;
   end;
-  S.Saved.LowCandidate:=rpStanding;
-  SetHome(S,0);
+  if S.Saved.LowCandidate<>rpStanding then begin
+    S.Saved.LowCandidate:=rpStanding;
+    S.Saved.RestTrial:=0;
+    SetHome(S,0);
+  end else begin
+    { Keep the hidden slot reserved until this site leaves the stream.
+      Do not retry every frame at a junction with no safe strip. }
+    S.Saved.GroundStage:=-1;
+    S.Saved.FootGroundStage:=S.Saved.SupportChecks;
+  end;
 end;
 
 function CanFoldLegs(const Profile:TAmbientProfile):Boolean;
@@ -345,11 +353,15 @@ begin
 end;
 procedure TSpectators.PrepareGround(Index:Integer);
 var S:TSpectatorSlot;P,Q,Center,F:TVector3;Pos:TPathPosition;Y,Width,D,T:Single;K,J:Integer;Other,Along:TVector3;
+  Available:Boolean;
   function Probe(const At:TVector3;Reference:Single):Boolean;
   begin
-    if (S.Saved.LowCandidate<>rpStanding) and Assigned(FRestSurface) then
-      Result:=FRestSurface(At.X,At.Z,Reference,Y)
-    else Result:=FAvatar.State.GroundQuery(At.X,At.Z,Reference,Y);
+    if Assigned(FVergeSurface) then
+      Result:=FVergeSurface(At.X,At.Z,Reference,S.Saved.LowCandidate=rpStanding,Y,Available)
+    else begin
+      Result:=FAvatar.State.GroundQuery(At.X,At.Z,Reference,Y);
+      Available:=Result;
+    end;
   end;
   procedure PublishHome;
   begin
@@ -374,14 +386,24 @@ begin
     end;
     Center.Y:=S.Saved.RoadY;
     if not Probe(P,Center.Y) then begin
-      if S.Saved.LowCandidate<>rpStanding then NextRestSite(Index);
+      if Available then NextRestSite(Index);
       Exit;
     end;
     P.Y:=Y;Q:=P;
     if (Abs(Y-Center.Y)>0.7) or FAvatar.State.ConstrainBodyMove(Center,Q) then begin
-      if S.Saved.LowCandidate<>rpStanding then NextRestSite(Index)
-      else S.Saved.GroundStage:=-1;
+      NextRestSite(Index);
       Exit;
+    end;
+    { Reject the carriageway under either foot, including on an adjacent
+      one-way branch of a split road. Only the initial placement pays this. }
+    if (S.Saved.LowCandidate=rpStanding) and Assigned(FVergeSurface) then begin
+      F:=Vector3(Cos(S.Saved.HomeYaw),0,-Sin(S.Saved.HomeYaw));
+      for J:=-1 to 1 do if J<>0 then begin
+        Q:=P+F*(J*0.30);
+        if not Probe(Q,P.Y) or (Abs(Y-P.Y)>0.21) then begin
+          NextRestSite(Index);Exit;
+        end;
+      end;
     end;
     S.Saved.Home:=P;S.Saved.Position:=P;S.Saved.Corridor[0]:=P;
     S.Saved.GroundStage:=1;S.Saved.RoadGroundReady:=False;
@@ -416,7 +438,8 @@ begin
       end;
     end;
     if not Probe(P,P.Y) then begin
-      if S.Saved.LowCandidate<>rpStanding then NextRestSite(Index);
+      if S.Saved.LowCandidate<>rpStanding then NextRestSite(Index)
+      else Inc(S.Saved.FootGroundStage);
       Exit;
     end;
     if K<2 then begin
@@ -458,7 +481,8 @@ begin
   if not FAvatar.State.GroundQuery(P.X,P.Z,Center.Y,Y)then Exit;
   P.Y:=Y;Q:=P;
   if(Abs(P.Y-Center.Y)>0.55)or(Abs(P.Y-S.Saved.Corridor[K-1].Y)>1.3)or
-    FAvatar.State.ConstrainBodyMove(S.Saved.Corridor[K-1],Q)then begin S.Saved.GroundStage:=-1;Exit end;
+    FAvatar.State.ConstrainBodyMove(S.Saved.Corridor[K-1],Q)or
+    not SpectatorCorridorClear(S.Saved.Corridor[K-1],P,FVergeSurface)then begin S.Saved.GroundStage:=-1;Exit end;
   Along:=P-S.Saved.Corridor[K-1];Along.Y:=0;D:=Along.LengthSqr;
   if D>0.001 then for J:=0 to High(FSlots) do begin
     if (J=Index) or not FSlots[J].Saved.Active or (FSlots[J].Saved.Site<>S.Saved.Site) or
@@ -678,6 +702,14 @@ var I:Integer;
 begin
   for I:=0 to High(FDetailMask) do
     if FDetailMask[I] then FDetailMask[I]:=FVisibilityContext.Visible(FVisibilityPositions[I],2.1);
+end;
+
+procedure TSpectators.OfferCameraPeople(var Lens:TPeopleLensPath);
+var S:TSpectatorSlot;Quality:Integer;
+begin
+  Quality:=GetRenderComplexity(rdRider)+1;
+  for S in FSlots do if S.InGroup(Quality) then
+    Lens.Offer(S.Root.Translation,S.Saved.Forward,S.Saved.State.Speed,S.EyeHeight+0.25,True);
 end;
 
 procedure TSpectators.BeginVisibility(const Context:TRiderVisibilityContext;Enabled:Boolean);

@@ -1169,7 +1169,7 @@ begin
   Result := TShapeNode.Create;
   Result.Geometry := Geo;
   Result.Appearance := App;
-  AttachTrafficSignalUV(Geo, App, Phase);
+  AttachTrafficSignalUV(Geo, App, Phase, Mesh.Vertices);
   CompactTileGeometry(Result);
 end;
 
@@ -1268,6 +1268,7 @@ var
   Templates,Lenses: array[TPOIKindExt] of TMesh;
   Lanes:IRoadsideLanes;
   SignalTemplate, SignalBatch: TMesh;
+  SignalNode:Int64;
   Plain, Caps, Lamps, LampLenses: TMesh;
   Grp: TGroupNode;
   Shape: TShapeNode;
@@ -1314,9 +1315,10 @@ begin
       end;
       { Match the old instance transform: scale the position's east coordinate
         between latitude bands, preserving the model's dimensions and yaw. }
-      if (SignalGround<>nil) and (Kind in [pkxTrafficSignal,pkxLampRoad,pkxLampCurved]) then begin
+      SignalNode:=0;
+      if (Kind=pkxTrafficSignal) or ((SignalGround<>nil) and (Kind in [pkxLampRoad,pkxLampCurved])) then begin
         if Lanes=nil then Lanes:=RoadsideLanes(Mdl);
-        Poi.Position:=SignalPoleBase(Mdl,SignalGround,Poi.Position,AKx,Lanes,Kind<>pkxTrafficSignal)
+        Poi.Position:=SignalPoleBase(Mdl,SignalGround,Poi.Position,AKx,Lanes,Kind<>pkxTrafficSignal,@SignalNode)
       end;
       Position := Vector3(Poi.Position.X * AKx, Poi.Position.Y, Poi.Position.Z);
       if TPOIBuilderExt.IsLamp(Kind) then begin
@@ -1325,9 +1327,11 @@ begin
         TPOIBuilderExt.AppendInstance(LampLenses,Lenses[Kind],Position,Poi.Rotation,TPOIBuilderExt.LampScale(Kind,Poi.Height));
       end else TPOIBuilderExt.AppendInstance(Plain, Templates[Kind], Position, Poi.Rotation);
       Inc(InstanceCount);
-      if (Kind = pkxTrafficSignal) and (Atlas <> nil) then
+      if (Kind = pkxTrafficSignal) and (Atlas <> nil) then begin
+        SignalBatch.CurrentOsmId:=SignalNode;
         TPOIBuilderExt.AppendInstance(SignalBatch, SignalTemplate,
           Position, Poi.Rotation);
+      end;
     end;
 
     Grp := TGroupNode.Create;

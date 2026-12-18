@@ -79,6 +79,10 @@ const
 
 type
   TSingleArray = array of Single;
+  TDeckTrack = record
+    WayId: Int64;
+    Offset, Gauge: Single;
+  end;
 
   { One parsed bridge ready for geometry. Center = deck centreline in local XZ after
     position recompute; CenterY[i] = deck height at vertex i (lift included); AccumLen[i] =
@@ -116,6 +120,7 @@ type
       (TDeckJoint в Osm3dGeomBuilder). ClipRoadsUnderDecks режет подход в
       том же сечении (полотно не уходит под палубу). }
     WeldJoints: Boolean;
+    DryBanks, IsRiver: Boolean;
     Details: TBridgeDetails;
     Layer: Integer;
     ExplicitDetails: Boolean;
@@ -123,6 +128,14 @@ type
       the sidewalk direction, which can be opposite to the road. }
     CurbSign: Integer;
     CurbEdge: TXZArray;
+    TramGauge: Single;
+    SplitBridgeName: string;
+    CommonDeck: Boolean;
+    { For a pair of opposed carriageways the two decks meet along this
+      median. BankNode retains the original cross-section of each road. }
+    Median, BankNode: array[0..1] of TXZ;
+    BankWidth: Double;
+    Tracks: array of TDeckTrack;
   end;
   TBridgeSpecArray = array of TBridgeSpec;
 
@@ -131,6 +144,11 @@ type
     { Only explicitly photo-grouped parts of the same physical bridge share
       a deck. Unrelated nearby or crossing bridges keep their own heights. }
     class procedure AlignDetailDeckGroups(var Specs:TBridgeSpecArray); static;
+    class function LevelDryBanks(Span,EdgeA,EdgeB,RawA,RawB,RoadA,RoadB:Single):Boolean; static;
+    class function BankLevels(Span,HalfWidth,Y0,Y1,Top:Single;
+      out A,B:Single):Boolean; static;
+    class procedure PairCarriageways(var Specs:TBridgeSpecArray); static;
+    class procedure EmbedTramTracks(var Specs:TBridgeSpecArray); static;
     class procedure JoinWalkways(var Specs:TBridgeSpecArray); static;
     class procedure RemoveFoldedCorners(var C:TXZArray;var Y:TSingleArray;Width:Single); static;
     { Reverse only bridge deck faces into a concrete underside. Works on
@@ -192,7 +210,7 @@ type
 
 implementation
 
-uses Generics.Collections, Osm3dGeomSurface, Osm3dVehicleData;
+uses Generics.Collections, Osm3dGeomSurface, Osm3dVehicleData, Osm3dWaterLevel;
 
 class function TBridgeBuilder.BuildUnderside(Composite:TGroundCompositeMesh;
   const BridgeWayIds:array of Int64;const Offset:TVector3):TMesh;
@@ -359,6 +377,36 @@ begin
   if cnt < 2 then begin Appr := nil; ApprWayId := 0; end;   { дорога фактически кончилась сразу — тупик }
 end;
 
+{ A small crossing on a steep trail follows the two stream banks.
+  A horizontal deck at the upper bank can otherwise grow a downhill ramp
+  for dozens of metres across actual roads. Spread up to half a metre
+  of the grade change into each approach via the normal deck joints. }
+class function TBridgeBuilder.LevelDryBanks(Span,EdgeA,EdgeB,RawA,RawB,RoadA,RoadB:Single):Boolean;
+begin
+  { Only restore a low deck if two independent dry approaches and the
+    terrain before water blending agree. Preserve hills and uneven banks. }
+  Result:=(Span>=BRIDGE_MIN_LEN_M) and (Span<=55) and
+    (Min(RawA-EdgeA,RawB-EdgeB)>=0.28) and (Max(RawA-EdgeA,RawB-EdgeB)<=2.8) and
+    (Abs(RawA-RawB)<=Min(0.35,Span*0.025)) and (Abs(RoadA-RoadB)<=0.45) and
+    (Abs(RoadA-RawA)<=0.24) and (Abs(RoadB-RawB)<=0.24)
+end;
+
+class function TBridgeBuilder.BankLevels(Span,HalfWidth,Y0,Y1,Top:Single;
+  out A,B:Single):Boolean;
+var D,Delta:Single;
+begin
+  Result:=False; A:=Y0; B:=Y1;
+  if (Span<BRIDGE_MIN_LEN_M) or (Span>110.0) or (Top>Max(A,B)+0.4) then Exit;
+  D:=Abs(B-A);
+  if D<=Min(2.4,Span*0.055) then Exit(True);
+  if (Span>16.0) or (HalfWidth>2.6) or (D>Min(2.4,Span*0.32)) then Exit;
+  Delta:=Max(0.0,D-Span*0.135)*0.5;
+  if Delta>0.52 then Exit;
+  Delta:=Delta*Sign(B-A);
+  A:=A+Delta; B:=B-Delta;
+  Result:=True
+end;
+
 { ----- Пересчёт реальной позиции моста (ДО карвинга) -----------------------
   Вход: COrig — спроецированная осевая (XZ), OrigLen — её длина; ApprStart/
   ApprEnd — ломаные примыкающих дорог за концами (от узла наружу, пусто если
@@ -374,11 +422,12 @@ procedure PlaceBridge(const COrig: TXZArray; OrigLen: Single; DeckHalfW: Double;
   out Center: TXZArray; out CenterY: TSingleArray;
   BWayId: Int64 = 0; BNum: Integer = 0; BLog: TLogProc = nil;
   AMinClearance: Single = 0.0; AFitLayer: TFitHeightLayer = nil;
-  AWeldOut: PBoolean = nil);
+  AWeldOut: PBoolean = nil; AWaterCrossing: Boolean = False;
+  ABankOut: PBoolean = nil; ADryOut:PBoolean = nil);
 var
   m, i, idx, ns, ne, flatN, totN, finalN, j: Integer;
-  vhbS, vhbE, HR, Yspan, fitDeckY, roadY: Single;
-  haveFitDeck: Boolean;
+  vhbS, vhbE, HR, Yspan, fitDeckY, roadY, bankStart, bankEnd: Single;
+  haveFitDeck, bankSpan: Boolean;
   fitP: Double;   { FIT-уровень вершины осевой настила (DeckTargetGeo) }
   rampTan, sharpCos, maxRamp, halfLen, cenX, cenZ, l: Double;
   axSdx, axSdz, axEdx, axEdz: Double;
@@ -412,6 +461,23 @@ var
     hR := HAt(cx - ox, cz - oz);
     if hL > HMaxAcross then HMaxAcross := hL;
     if hR > HMaxAcross then HMaxAcross := hR;
+  end;
+
+  procedure RestoreDryBanks;
+  var RA,RB,DA,DB:Single;
+  begin
+    if (Sampler=nil) or (Projection=nil) or (Sampler.WaterLevels=nil) or
+       (OrigLen>55) or (Length(ApprStart)<2) or (Length(ApprEnd)<2) then Exit;
+    RA:=Sampler.SampleRawAtXZ(Projection,COrig[0].X,COrig[0].Z);
+    RB:=Sampler.SampleRawAtXZ(Projection,COrig[m].X,COrig[m].Z);
+    if Min(RA-bankStart,RB-bankEnd)<0.28 then Exit;
+    if (Sampler.WaterLevels.Apply(COrig[0].X,COrig[0].Z,RA)>RA-0.25) or
+       (Sampler.WaterLevels.Apply(COrig[m].X,COrig[m].Z,RB)>RB-0.25) then Exit;
+    DA:=HAt(COrig[0].X+axSdx*WATER_BANK_BLEND_M,COrig[0].Z+axSdz*WATER_BANK_BLEND_M);
+    DB:=HAt(COrig[m].X+axEdx*WATER_BANK_BLEND_M,COrig[m].Z+axEdz*WATER_BANK_BLEND_M);
+    if not TBridgeBuilder.LevelDryBanks(OrigLen,bankStart,bankEnd,RA,RB,DA,DB) then Exit;
+    bankStart:=RA; bankEnd:=RB;
+    if ADryOut<>nil then ADryOut^:=True
   end;
 
   function TerrainMinAlong: Single;
@@ -720,6 +786,7 @@ begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1611);{$ENDIF}
   Center := nil; CenterY := nil;
   if AWeldOut <> nil then AWeldOut^ := False;
+  if ADryOut<>nil then ADryOut^:=False;
   scXZ := nil; ecXZ := nil; FXZ := nil; scY := nil; ecY := nil; FY := nil; FX2 := nil; FY2 := nil;
   m := High(COrig);
   if m < 1 then
@@ -760,6 +827,15 @@ begin
     therefore set on each ramped end. }
   Yspan := TerrainMaxAlong;
   haveFitDeck := FitDeckLevel(fitDeckY);
+  { On a short, nearly level water crossing the two mapped bank nodes
+    already meet the roads. A raised approach must not continue a slab
+    and parapets through the next junction. Keep actual overpasses,
+    high embankments, authored details and measured FIT profiles intact. }
+  bankSpan := AWaterCrossing and not haveFitDeck and (AMinClearance <= 0)
+    and (OrigLen <= 110.0) and (Length(ApprStart)>0) and (Length(ApprEnd)>0)
+    and TBridgeBuilder.BankLevels(OrigLen,DeckHalfW,vhbS,vhbE,Yspan,bankStart,bankEnd);
+  if bankSpan then RestoreDryBanks;
+  if ABankOut<>nil then ABankOut^:=bankSpan;
   if not ApproachRoadLevel(roadY) then roadY := Yspan;   { определён для лога и ветки без FIT }
   if haveFitDeck then
   begin
@@ -777,7 +853,7 @@ begin
   begin
     { Без FIT — как раньше: настил на уровень ДОРОГИ на подходах (насыпь за
       пролётом), не на дно DEM-провала под пролётом. }
-    if roadY > Yspan then Yspan := roadY;
+    if (not bankSpan) and (roadY > Yspan) then Yspan := roadY;
     { Габарит плиты над низшей точкой HR (BRIDGE_RAIL_CROSS_CLEAR_M над ж/д). }
     if (AMinClearance > 0.0) and ((Yspan - HR) < AMinClearance) then
       Yspan := HR + AMinClearance;
@@ -790,11 +866,11 @@ begin
     крайнее сечение — на высоте полотна (без лифта) — совпадает со срезом
     дороги и сваривается с ним в пуле композита. Полотно в сечении стыка
     прижимает к той же высоте выравнивание (TDeckJoint, Osm3dGeomBuilder). }
-  if haveFitDeck then
+  if haveFitDeck or bankSpan then
   begin
     startNeedsChain := False;
     endNeedsChain   := False;
-    if AWeldOut <> nil then AWeldOut^ := True;
+    if AWeldOut <> nil then AWeldOut^ := haveFitDeck;
   end;
   allowExtS := startNeedsChain;
   allowExtE := endNeedsChain;
@@ -927,7 +1003,20 @@ begin
   haveSO := False; haveEO := False;
   { Пятки-перекрытия — только БЕЗ FIT: на FIT-мосту настил стыкуется с дорогой
     встык «одной геометрией», перекрытие снова дало бы двойную поверхность. }
-  if (totN >= 2) and (not haveFitDeck) then
+  if bankSpan and (totN >= 2) then
+  begin
+    { Match the banks and keep a slight crown between them. The connected
+      road ribbons are matched to these same heights by the deck joints. }
+    l := 0;
+    for i := 0 to totN-1 do
+    begin
+      if i > 0 then l := l + Hypot(Center[i].X-Center[i-1].X, Center[i].Z-Center[i-1].Z);
+      fitP := EnsureRange(l/OrigLen,0.0,1.0);
+      CenterY[i] := bankStart + (bankEnd-bankStart)*fitP + 0.06
+        + Min(0.20, OrigLen*0.008)*4*fitP*(1-fitP)
+    end
+  end;
+  if (totN >= 2) and not (haveFitDeck or bankSpan) then
   begin
     ComputeFoot(0,      1,        ApprStart, startNeedsChain, axSdx, axSdz, sox, soz, soy, haveSO);
     ComputeFoot(totN-1, totN-2,   ApprEnd,   endNeedsChain,   axEdx, axEdz, eox, eoz, eoy, haveEO);
@@ -1148,8 +1237,12 @@ type
     WayId:        Int64;
     Px, Pz:       Double;
     OutDx, OutDz, Depth, HalfWidth: Double;
+    Bank: TXZ;
+    BankWidth, FitHalf, Inner: Double;
+    Next: Integer;
   end;
   TDeckClipLineArray = array of TDeckClipLine;
+  TDeckLineHeads = specialize TDictionary<Int64,Integer>;
 
 const
   DECK_CLIP_EPS = 1.0e-4;        { 0.1 мм: точки ровно на линии относим внутрь }
@@ -1223,20 +1316,141 @@ end;
   parallel street 20 metres away or the return leg of a hairpin has
   nothing to do with this end. Flared and crossing polygons are handled
   after leveling against the final deck footprint in three dimensions. }
-function ClipMeshUnderDecks(M: TMesh; const Lines: TDeckClipLineArray): Boolean;
+function ClipMeshUnderDecks(M: TMesh; const Lines: TDeckClipLineArray;
+  ByWay:TDeckLineHeads; HasBankFit:Boolean): Boolean;
 var
   lv: TMeshVertexArray;
   li: TMeshIndexArray;
   remap: array of Integer;
   newV: TMeshVertexArray;
   newI: TMeshIndexArray;
-  nv, ni, tcount, t, k, c: Integer;
+  nv, ni, tcount, t, k, c, lineIndex: Integer;
   i0, i1, i2: Cardinal;
   wid: Int64;
   polyA, polyB: array[0..63] of TMeshVertex;
   fanIdx: array[0..63] of Cardinal;
   aCnt, bCnt: Integer;
   wayHit: Boolean;
+  { A split carriageway often widens at the bridge, with its last
+    cross-section skew to the deck (the two approaches merge upstream).
+    Fit only a complete cross-section centered on the original bank node,
+    respecting the recorded approach owner. A close bend, short edge or
+    hairpin must never fold an approach triangle underneath itself. }
+  procedure FitBankEnds;
+  var
+    Owner,Matched:array of Integer;
+    Candidate:array of TVector3;
+    Valid:array of Boolean;
+    T,J,K,A,B,C,U:Integer;
+    P,Q,R:TVector3;
+    function Area(const X,Y,Z:TVector3):Double;
+    begin
+      Result:=(Y.X-X.X)*(Z.Z-X.Z)-(Y.Z-X.Z)*(Z.X-X.X)
+    end;
+    procedure Consider(const L:TDeckClipLine;I,J:Integer);
+    var X,Y:TVector3; DX,DZ,Across,Side:Double;
+    begin
+      if (L.BankWidth<=0) or (lv[I].OsmId<>L.WayId) or (lv[J].OsmId<>L.WayId) then Exit;
+      X:=lv[I].Position;Y:=lv[J].Position;
+      if (Abs(0.5*(X.X+Y.X)-L.Bank.X)>0.08) or
+         (Abs(0.5*(X.Z+Y.Z)-L.Bank.Z)>0.08) then Exit;
+      DX:=X.X-Y.X;DZ:=X.Z-Y.Z;
+      Across:=DX*L.OutDz-DZ*L.OutDx;
+      if (Abs(Hypot(DX,DZ)-L.BankWidth)>0.4) or (Abs(Across)<0.82*L.BankWidth) then Exit;
+      { Extend only the inner seam by two lattice steps. If opposite
+        rings share just one vertex their interiors can cancel where
+        the approaches overlap further back at the junction. }
+      Side:=Sign(Across)*L.FitHalf;
+      if Side*L.Inner>0 then Side+=Sign(Across)*(2/64);
+      X.X:=L.Px+L.OutDz*Side; X.Z:=L.Pz-L.OutDx*Side;
+      Side:=Sign(Across)*L.FitHalf;
+      if Side*L.Inner<0 then Side+=Sign(Across)*(2/64);
+      Y.X:=L.Px-L.OutDz*Side; Y.Z:=L.Pz+L.OutDx*Side;
+      if (Hypot(X.X-lv[I].Position.X,X.Z-lv[I].Position.Z)>3.4) or
+         (Hypot(Y.X-lv[J].Position.X,Y.Z-lv[J].Position.Z)>3.4) then Exit;
+      if Length(Owner)=0 then
+      begin
+        SetLength(Owner,Length(lv));SetLength(Candidate,Length(lv));
+        SetLength(Matched,Length(Lines))
+      end;
+      if (Owner[I]<>0) or (Owner[J]<>0) then Exit;
+      U:=Length(Valid);SetLength(Valid,U+1);
+      Matched[K]:=U+1;Valid[U]:=True;
+      Owner[I]:=U+1; Owner[J]:=U+1;Candidate[I]:=X;Candidate[J]:=Y
+    end;
+    { Open out the inner verge only on the confirmed approach.
+      Merely snapping the last section leaves a triangular gap where
+      two strips are narrower than the common deck. Decay the extra
+      width along the bank and include it in the same fold check. }
+    procedure Widen(const L:TDeckClipLine;I,Match:Integer);
+    var X:TVector3; DX,DZ,Along,Across,Side,Extra,T:Double;
+    begin
+      Extra:=L.FitHalf-0.5*L.BankWidth;
+      if (Extra<=0) or (L.Inner=0) then Exit;
+      X:=lv[I].Position;DX:=X.X-L.Px;DZ:=X.Z-L.Pz;
+      Along:=DX*L.OutDx+DZ*L.OutDz;
+      if (Along<0.20) or (Along>=7.0) then Exit;
+      Side:=Sign(L.Inner);Across:=(DX*L.OutDz-DZ*L.OutDx)*Side;
+      if (Across<=0) or (Abs(Across-0.5*L.BankWidth)>Min(2.0,0.35*L.BankWidth)) then Exit;
+      T:=Min(1.0,(7.0-Along)/5.0);
+      Side:=Side*(Extra+2/64)*T*T*(3-2*T);
+      X.X:=X.X+L.OutDz*Side; X.Z:=X.Z-L.OutDx*Side;
+      Owner[I]:=Match;Candidate[I]:=X
+    end;
+    function Target(I:Integer):TVector3;
+    begin
+      if Owner[I]=0 then Exit(lv[I].Position);
+      Result:=Candidate[I]
+    end;
+    procedure Reject(I:Integer);
+    begin
+      if Owner[I]<>0 then Valid[Owner[I]-1]:=False
+    end;
+  begin
+    Owner:=nil;Matched:=nil;Candidate:=nil;Valid:=nil;
+    for T:=0 to tcount-1 do
+    begin
+      J:=T*3;
+      if not ByWay.TryGetValue(lv[li[J]].OsmId,K) then Continue;
+      A:=li[J]; B:=li[J+1]; C:=li[J+2];
+      while K>=0 do
+      begin
+        Consider(Lines[K],A,B); Consider(Lines[K],B,C); Consider(Lines[K],C,A);
+        K:=Lines[K].Next
+      end
+    end;
+    if Length(Owner)=0 then Exit;
+    for J:=0 to High(lv) do
+    begin
+      if (Owner[J]<>0) or not ByWay.TryGetValue(lv[J].OsmId,K) then Continue;
+      while K>=0 do
+      begin
+        if Matched[K]<>0 then Widen(Lines[K],J,Matched[K]);
+        if Owner[J]<>0 then Break;
+        K:=Lines[K].Next
+      end
+    end;
+    for T:=0 to tcount-1 do
+    begin
+      A:=li[T*3]; B:=li[T*3+1]; C:=li[T*3+2];
+      if (Owner[A] or Owner[B] or Owner[C])=0 then Continue;
+      P:=lv[A].Position;Q:=lv[B].Position;R:=lv[C].Position;
+      if (Area(P,Q,R)*Area(Target(A),Target(B),Target(C))<=0.0) or
+         ((Owner[A]<>0) and (Owner[B]<>0) and (Owner[A]<>Owner[B])) or
+         ((Owner[A]<>0) and (Owner[C]<>0) and (Owner[A]<>Owner[C])) or
+         ((Owner[B]<>0) and (Owner[C]<>0) and (Owner[B]<>Owner[C])) then
+      begin
+        Reject(A);Reject(B);Reject(C)
+      end
+    end;
+    for J:=0 to High(lv) do
+      if (Owner[J]<>0) and Valid[Owner[J]-1] then
+    begin
+      lv[J].Position:=Candidate[J];
+      Result:=True
+    end
+  end;
+
   function AtJoin(const L:TDeckClipLine):Boolean;
   var j:Integer; dx,dz,station:Double;
   begin
@@ -1282,6 +1496,7 @@ begin
   lv := M.Vertices;
   li := M.Indices;
   tcount := Length(li) div 3;
+  if HasBankFit then FitBankEnds;
   SetLength(remap, Length(lv));
   for t := 0 to High(remap) do remap[t] := -1;
   nv := 0; ni := 0;
@@ -1298,9 +1513,12 @@ begin
     polyA[0] := lv[i0]; polyA[1] := lv[i1]; polyA[2] := lv[i2];
     aCnt := 3;
     wayHit := False;
-    for k := 0 to High(Lines) do
+    if ByWay.TryGetValue(wid,lineIndex) then
+    while lineIndex>=0 do
     begin
-      if (Lines[k].WayId <> wid) or not AtJoin(Lines[k]) then Continue;
+      k:=lineIndex;
+      lineIndex:=Lines[k].Next;
+      if not AtJoin(Lines[k]) then Continue;
       wayHit := True;
       ClipPolyHalfPlaneXZ(polyA, aCnt, Lines[k].Px, Lines[k].Pz,
         Lines[k].OutDx, Lines[k].OutDz, polyB, bCnt);
@@ -1338,14 +1556,14 @@ end;
 
 { -------------------------------------------------------------- TBridgeBuilder }
 
-{ Именованный водоток (спроецированная осевая) — для поиска реки под мостом. }
+{ Водоток под мостом. Имя нужно только для таблички. }
 type
-  TNamedWaterway = record
+  TWatercourse = record
     Name: string;
     Rank: Integer;       { река=3 > канал=2 > ручей=1 > прочее=0 — приоритет }
     Pts:  TXZArray;      { спроецированные узлы }
   end;
-  TNamedWaterwayArray = array of TNamedWaterway;
+  TWatercourseArray = array of TWatercourse;
 
 { Строгое пересечение отрезков a1a2 и b1b2 в плоскости XZ (касания/коллинеарность
   не считаем — для перекрытия «мост × река» нужен честный крест). }
@@ -1374,10 +1592,10 @@ begin
       if SegSegCrossXZ(C[i], C[i+1], Pts[j], Pts[j+1]) then Exit(True);
 end;
 
-{ Один раз по датасету: собрать ИМЕНОВАННЫЕ водотоки (waterway + name) в виде
+{ Один раз по датасету: собрать оси водотоков, в том числе безымянных ручьёв в виде
   спроецированных ломаных с приоритетом по типу. }
-function CollectNamedWaterways(Dataset: TOSMDataset;
-  Projection: TLocalProjection): TNamedWaterwayArray;
+function CollectWatercourses(Dataset: TOSMDataset;
+  Projection: TLocalProjection): TWatercourseArray;
 var
   Way: TOSMWay;
   Node: TOSMNode;
@@ -1393,7 +1611,10 @@ begin
     if Way = nil then Continue;
     if not Way.Tags.HasKey('waterway') then Continue;
     nm := Trim(Way.Tags.Get('name'));
-    if nm = '' then Continue;
+    if nm = '' then begin
+      wv:=Way.Tags.GetLower('waterway');
+      if (wv<>'river') and (wv<>'stream') and (wv<>'canal') then Continue
+    end;
     if Length(Way.NodeRefs) < 2 then Continue;
     { wpts — переиспользуемый буфер: растим только если этому way нужно больше,
       не ужимаем (Copy ниже всё равно берёт ровно pk) — нет перевыделения на
@@ -1423,17 +1644,21 @@ end;
 
 { Имя реки под пролётом C: из пересекаемых именованных водотоков берём с
   наибольшим Rank (река важнее канавы); '' — ничего не пересекаем. }
-function RiverNameUnderSpan(const Waterways: TNamedWaterwayArray;
-  const C: TXZArray): string;
-var i, bestRank: Integer;
+function RiverNameUnderSpan(const Waterways: TWatercourseArray;
+  const C: TXZArray; out CrossesChannel,IsRiver:Boolean): string;
+var I,BestRank:Integer;
 begin
-  RiverNameUnderSpan := ''; bestRank := -1;
-  for i := 0 to High(Waterways) do
-    if (Waterways[i].Rank > bestRank) and SpanCrossesWaterway(C, Waterways[i].Pts) then
+  Result:=''; BestRank:=-1; CrossesChannel:=False; IsRiver:=False;
+  for I:=0 to High(Waterways) do
+    if ((Waterways[I].Rank>BestRank) and (Waterways[I].Name<>'') or not CrossesChannel)
+      and SpanCrossesWaterway(C,Waterways[I].Pts) then
     begin
-      bestRank := Waterways[i].Rank;
-      RiverNameUnderSpan := Waterways[i].Name;
-    end;
+      if Waterways[I].Rank>0 then CrossesChannel:=True;
+      if (Waterways[I].Name<>'') and (Waterways[I].Rank>BestRank) then
+      begin
+        BestRank:=Waterways[I].Rank; IsRiver:=BestRank=3; Result:=Waterways[I].Name
+      end
+    end
 end;
 
 class function TBridgeBuilder.CollectSpanMask(Dataset: TOSMDataset;
@@ -1602,20 +1827,20 @@ var
   sOdx, sOdz, eOdx, eOdz, ol2: Double;
   haveLast: Boolean;
   Spec: TBridgeSpec;
-  Waterways: TNamedWaterwayArray;
+  Waterways: TWatercourseArray;
   RailLines: array of TXZArray;
   nRail, pk: Integer;
   minClear: Single;
   wpts: TXZArray;
-  rv: string;
-  weldB: Boolean;   { PlaceBridge: FIT-мост состыкован «одной геометрией» }
+  rv, river: string;
+  dryBanks, isRiver, weldB, landsOnBanks, crossesChannel: Boolean;   { PlaceBridge: FIT-мост состыкован «одной геометрией» }
   nWeld: Integer;
 
   { BuildAll merges continuations under one ribbon owner. Look up that
     owner by the exact pair of OSM nodes at the joint. Looking up a single
     shared node can pick a side street at a junction. }
   procedure ResolveOwners(var Sp:TBridgeSpecArray);
-  var Heads:specialize TDictionary<Int64,Integer>;I,J:Integer;
+  var Heads:specialize TDictionary<Int64,Integer>;I,J:Integer;Ribbon:Int64;
     procedure Visit(A,B,WayId:Int64);
     var K:Integer;
     begin
@@ -1638,8 +1863,10 @@ var
       end;
       for I:=0 to High(RoadSegs) do with RoadSegs[I] do
         if not IsBridge and (WayId<>0) then begin
-          Visit(Traffic.NodeA,Traffic.NodeB,WayId);
-          Visit(Traffic.NodeB,Traffic.NodeA,WayId)
+          Ribbon:=RibbonId;
+          if Ribbon=0 then Ribbon:=WayId;
+          Visit(Traffic.NodeA,Traffic.NodeB,Ribbon);
+          Visit(Traffic.NodeB,Traffic.NodeA,Ribbon)
         end;
       for I:=0 to High(Sp) do begin
         if (Sp[I].ApprStartWayId<>0) and (Connections[2*I].Owner>0) then
@@ -1651,6 +1878,19 @@ var
   end;
 
   { пересекает ли пролёт Cc какую-либо ж/д осевую }
+  function CrossesLowerRoad(const Span: TXZArray): Boolean;
+  var I, J: Integer; A, B: TXZ;
+  begin
+    Result := False;
+    for I := 0 to High(RoadSegs) do with RoadSegs[I] do
+      if not IsBridge and (Width >= 3.0) then
+      begin
+        A.X:=X0; A.Z:=Z0; B.X:=X1; B.Z:=Z1;
+        for J := 1 to High(Span) do
+          if SegSegCrossXZ(Span[J-1],Span[J],A,B) then Exit(True)
+      end
+  end;
+
   function SpanCrossesAnyRail(const Cc: TXZArray): Boolean;
   var rj: Integer;
   begin
@@ -1670,7 +1910,7 @@ begin
   if (Dataset = nil) or (Projection = nil) then Exit;
 
   { Один проход: именованные водотоки тайла — для подписи реки под мостом. }
-  Waterways := CollectNamedWaterways(Dataset, Projection);
+  Waterways := CollectWatercourses(Dataset, Projection);
 
   { ж/д осевые тайла — для подъёма теговых мостов над ж/д до
     BRIDGE_RAIL_CROSS_CLEAR_M (только линейные пути, не платформы/станции). }
@@ -1763,9 +2003,12 @@ begin
 
     { Пересчёт реальной позиции моста по рельефу + стыковка с дорогами. Настил
       по FIT (AFitLayer) — верхний уровень над пролётом; рельеф — сырой DEM. }
-    weldB := False;
+    river := RiverNameUnderSpan(Waterways, C, crossesChannel, isRiver);
+    weldB := False; landsOnBanks:=False;
     PlaceBridge(C, total, Params.Width * 0.5, Sampler, Projection, ApprStart, ApprEnd,
-                CDeck, CDeckY, Way.Id, count, LogProc, minClear, AFitLayer, @weldB);
+                CDeck, CDeckY, Way.Id, count, LogProc, minClear, AFitLayer, @weldB,
+      crossesChannel and (total<=110.0) and (Way.Tags.Get(BRIDGE_DETAILS_TAG)='')
+      and not CrossesLowerRoad(C), @landsOnBanks, @dryBanks);
     if not weldB and (Way.Tags.Get(BRIDGE_DETAILS_TAG)='') then
       RemoveFoldedCorners(CDeck,CDeckY,Params.Width);
     kd := Length(CDeck);
@@ -1788,6 +2031,11 @@ begin
     Spec.WayId    := Way.Id;
     Spec.Layer := StrToIntDef(Way.Tags.Get('layer'),0);
     Spec.ExplicitDetails := Way.Tags.Get(BRIDGE_DETAILS_TAG)<>'';
+    if landsOnBanks and Way.Tags.HasKeyValue('oneway','yes') and
+       (Params.Kind in [rkMajor,rkSecondary,rkMinor,rkService]) then
+      Spec.SplitBridgeName:=Trim(Way.Tags.Get('name'));
+    if (Params.Kind=rkRailway) and Way.Tags.HasKeyValue('railway','tram') then
+      Spec.TramGauge := EnsureRange(StrToIntDef(Way.Tags.Get('gauge'),1435),750,1800)*0.001;
     Spec.Num      := count;   { сквозной номер: тот же в логе и на речной табличке }
     Spec.Center   := Copy(CDeck, 0, kd);
     SetLength(Spec.CenterY, kd);
@@ -1804,10 +2052,15 @@ begin
     Spec.StartReach:=Hypot(CDeck[0].X-C[0].X,CDeck[0].Z-C[0].Z);
     Spec.EndReach:=Hypot(CDeck[kd-1].X-C[k-1].X,CDeck[kd-1].Z-C[k-1].Z);
     Spec.WeldJoints     := weldB;
+    Spec.DryBanks:=dryBanks; Spec.IsRiver:=isRiver;
+    if landsOnBanks and (Params.Kind in [rkMajor,rkSecondary,rkMinor,rkService]) then begin
+      Spec.BankWidth:=Params.Width;
+      Spec.BankNode[0]:=C[0]; Spec.BankNode[1]:=C[k-1];
+    end;
     Spec.Details := ReadBridgeDetails(Way.Tags.Get(BRIDGE_DETAILS_TAG));
     if weldB then Inc(nWeld);
     { Имя реки под мостом — по пересечению ИСХОДНОГО пролёта C с водотоками. }
-    Spec.RiverName := RiverNameUnderSpan(Waterways, C);
+    Spec.RiverName := river;
 
     if count >= Length(Result) then
       SetLength(Result, (count + 1) * 2);
@@ -1824,6 +2077,8 @@ begin
 
   SetLength(Result, count);
   ResolveOwners(Result);
+  EmbedTramTracks(Result);
+  PairCarriageways(Result);
   AlignDetailDeckGroups(Result);
   JoinWalkways(Result);
   if Assigned(LogProc) then
@@ -1927,6 +2182,175 @@ const
 { Some OSM ways trace the sidewalk centre on the edge of the marked road.
   A full-width independent ribbon there puts a parapet into the traffic
   lane. Only pair unambiguous, nearly straight spans on the same layer. }
+{ One short bridge can be mapped as two opposite one-way roads with a
+  lane-based nominal width. Resolve their common edge only if both were
+  identified as bank spans, agree on name, length, layer and waterway,
+  and are straight, nearly level and have unambiguous opposite axes. }
+class procedure TBridgeBuilder.PairCarriageways(var Specs:TBridgeSpecArray);
+var
+  Mate:array of Integer;
+  I,J,A,B,K:Integer;
+  DX,DZ,L,W,Gap0,Gap1,Shift0,Shift1:Double;
+  Edge:array[0..1] of TXZ;
+  Heights:array[0..1] of Single;
+  function Straight(const S:TBridgeSpec):Boolean;
+  var U:Integer;X,Z,D:Double;
+  begin
+    Result:=False;
+    if (S.SplitBridgeName='') or (S.RiverName='') or S.ExplicitDetails or
+      S.WeldJoints or S.CommonDeck or (Length(S.Tracks)>0) or
+      (Length(S.Center)<2) or (Length(S.CenterY)<>Length(S.Center)) then Exit;
+    U:=High(S.Center);X:=S.Center[U].X-S.Center[0].X;Z:=S.Center[U].Z-S.Center[0].Z;
+    D:=Hypot(X,Z);if (D<10) or (D>110) then Exit;
+    for U:=1 to High(S.Center)-1 do
+      if Abs((S.Center[U].X-S.Center[0].X)*Z-(S.Center[U].Z-S.Center[0].Z)*X)>0.20*D then Exit;
+    Result:=True
+  end;
+  function Pair(const P,Q:TBridgeSpec):Boolean;
+  var M,N:Integer;X,Z:Double;
+  begin
+    Result:=False;
+    if (P.SplitBridgeName<>Q.SplitBridgeName) or (P.Layer<>Q.Layer) or
+       (P.RiverName<>Q.RiverName) or (P.Mat<>Q.Mat) or
+       (Abs(P.Width-Q.Width)>0.3) or not Straight(Q) then Exit;
+    M:=High(P.Center);N:=High(Q.Center);
+    if (Abs(P.CenterY[0]-Q.CenterY[N])>0.35) or (Abs(P.CenterY[M]-Q.CenterY[0])>0.35) then Exit;
+    DX:=P.Center[M].X-P.Center[0].X; DZ:=P.Center[M].Z-P.Center[0].Z;
+    L:=Hypot(DX,DZ); DX:=DX/L; DZ:=DZ/L;
+    X:=Q.Center[N].X-P.Center[0].X; Z:=Q.Center[N].Z-P.Center[0].Z;
+    Gap0:=X*DZ-Z*DX; Shift0:=X*DX+Z*DZ;
+    X:=Q.Center[0].X-P.Center[M].X; Z:=Q.Center[0].Z-P.Center[M].Z;
+    Gap1:=X*DZ-Z*DX; Shift1:=X*DX+Z*DZ;
+    W:=Abs(Gap0+Gap1)*0.5;
+    Result:=(Abs(Gap1-Gap0)<=0.35) and (Max(Abs(Shift0),Abs(Shift1))<1.6) and
+      (W>4.0) and (Abs(W-0.5*(P.Width+Q.Width))<1.7)
+  end;
+  procedure JoinHalf(var S:TBridgeSpec; Reverse:Boolean);
+  var N,U:Integer;Side:Double;
+  begin
+    Side:=Sign(Gap0);
+    if Side>0 then S.Details.PositiveRail:=brNone else S.Details.NegativeRail:=brNone;
+    if Reverse then Side:=-Side;
+    S.BankNode[0]:=S.Center[0]; S.BankNode[1]:=S.Center[High(S.Center)];
+    S.BankWidth:=S.Width;
+    S.CommonDeck:=True; S.Width:=W;
+    SetLength(S.Center,2);SetLength(S.CenterY,2);SetLength(S.AccumLen,2);
+    for N:=0 to 1 do
+    begin
+      U:=N; if Reverse then U:=1-N;
+      S.Median[N]:=Edge[U];
+      S.Center[N].X:=Edge[U].X-Side*DZ*0.5*W;
+      S.Center[N].Z:=Edge[U].Z+Side*DX*0.5*W;
+      S.CenterY[N]:=Heights[U]
+    end;
+    S.StartReach+=1.0; S.EndReach+=1.0;
+    S.AccumLen[0]:=0;S.AccumLen[1]:=Sqrt(Sqr(L)+Sqr(Heights[1]-Heights[0]))
+  end;
+begin
+  SetLength(Mate,Length(Specs));
+  for I:=0 to High(Specs) do
+  begin
+    Mate[I]:=-1;
+    if not Straight(Specs[I]) then Continue;
+    for J:=0 to High(Specs) do
+      if (I<>J) and Pair(Specs[I],Specs[J]) then begin
+        if Mate[I]>=0 then begin Mate[I]:=-1;Break end;
+        Mate[I]:=J
+      end
+  end;
+  for I:=0 to High(Specs) do
+  begin
+    J:=Mate[I];
+    if (J<0) or (Mate[J]<>I) or (Specs[I].WayId>=Specs[J].WayId) then Continue;
+    if not Pair(Specs[I],Specs[J]) then Continue;
+    for K:=0 to 1 do
+    begin
+      A:=K*High(Specs[I].Center);B:=(1-K)*High(Specs[J].Center);
+      Edge[K].X:=(Specs[I].Center[A].X+Specs[J].Center[B].X)*0.5;
+      Edge[K].Z:=(Specs[I].Center[A].Z+Specs[J].Center[B].Z)*0.5;
+      Heights[K]:=(Specs[I].CenterY[A]+Specs[J].CenterY[B])*0.5
+    end;
+    DX:=Edge[1].X-Edge[0].X;DZ:=Edge[1].Z-Edge[0].Z;
+    L:=Hypot(DX,DZ); DX:=DX/L; DZ:=DZ/L;
+    JoinHalf(Specs[I],False);JoinHalf(Specs[J],True)
+  end
+end;
+
+{ Parallel OSM tram axes can be rails set into the same carriageway.
+  A track inside one unambiguous motor deck has no slab or parapets of
+  its own. Preserve independent bridges, crossing rails and authored data. }
+class procedure TBridgeBuilder.EmbedTramTracks(var Specs:TBridgeSpecArray);
+var
+  I, J, Found, N: Integer;
+  D, Offset: Single;
+  function Matches(const T, R:TBridgeSpec; out Lateral:Single):Boolean;
+  var
+    A, B, K: Integer;
+    DX,DZ,L,F,S,U,V,MinV,MaxV,Limit,Dist: Double;
+    Origin: TXZ;
+    function Along(const P:TXZ):Double; inline;
+    begin Result:=(P.X-Origin.X)*DX+(P.Z-Origin.Z)*DZ end;
+    function Across(const P:TXZ):Double; inline;
+    begin Result:=(P.X-Origin.X)*DZ-(P.Z-Origin.Z)*DX end;
+  begin
+    Result:=False;
+    if R.ExplicitDetails or (T.Layer<>R.Layer) or
+      not (R.Mat in [GROUND_MAT_ROAD_MAJOR..GROUND_MAT_ROAD_SERVICE]) then Exit;
+    A:=High(T.Center); B:=High(R.Center);
+    if (A<1) or (B<1) or (Length(T.CenterY)<=A) or (Length(R.CenterY)<=B) then Exit;
+    Origin:=R.Center[0];
+    DX:=R.Center[B].X-Origin.X; DZ:=R.Center[B].Z-Origin.Z;
+    L:=Hypot(DX,DZ); if L<4 then Exit;
+    DX:=DX/L; DZ:=DZ/L;
+    U:=Along(T.Center[0]); V:=Along(T.Center[A]); Limit:=Min(2.0,L*0.10);
+    if (Abs(Min(U,V))>Limit) or (Abs(Max(U,V)-L)>Limit) then Exit;
+    for K:=1 to B-1 do
+      if Abs(Across(R.Center[K]))>0.20 then Exit;
+    MinV:=1e10; MaxV:=-1e10; F:=U;
+    for K:=0 to A do
+    begin
+      S:=Along(T.Center[K]);
+      if (K>0) and ((S-F)*(V-U)<=0) then Exit;
+      F:=S;
+      if Abs(T.CenterY[K]-R.CenterY[0]-(R.CenterY[B]-R.CenterY[0])*S/L)>0.65 then Exit;
+      Dist:=Across(T.Center[K]); MinV:=Min(MinV,Dist); MaxV:=Max(MaxV,Dist)
+    end;
+    if (MaxV-MinV>Min(0.65,0.022*L)) or (Max(Abs(MinV),Abs(MaxV))+0.5*T.TramGauge+0.25>0.5*R.Width) then Exit;
+    Lateral:=0.5*(MinV+MaxV); Result:=True
+  end;
+begin
+  N:=0;
+  for I:=0 to High(Specs) do
+  begin
+    Found:=-1; Offset:=0;
+    if (Specs[I].TramGauge>0) and not Specs[I].ExplicitDetails then
+      for J:=0 to High(Specs) do
+        if Matches(Specs[I],Specs[J],D) then
+        begin
+          if Found>=0 then begin Found:=-1; Break end;
+          Found:=J; Offset:=D
+        end;
+    if Found>=0 then
+    begin
+      with Specs[Found] do
+      begin
+        SetLength(Tracks,Length(Tracks)+1);
+        Tracks[High(Tracks)].WayId:=Specs[I].WayId;
+        Tracks[High(Tracks)].Offset:=Offset;
+        Tracks[High(Tracks)].Gauge:=Specs[I].TramGauge
+      end;
+      Specs[I].TramGauge:=-1
+    end
+  end;
+  for I:=0 to High(Specs) do
+    if Specs[I].TramGauge>=0 then
+    begin
+      if I<>N then Specs[N]:=Specs[I];
+      Specs[N].Num:=N; Inc(N)
+    end;
+  SetLength(Specs,N)
+end;
+
 class procedure TBridgeBuilder.JoinWalkways(var Specs:TBridgeSpecArray);
 type
   TPair = record Road,Side,Direction:Integer; Width:Double end;
@@ -1968,7 +2392,15 @@ var
       if Abs(W.CenterY[Q]-H)>0.65 then Exit;
       MinD:=Min(MinD,D); MaxD:=Max(MaxD,D); Prev:=T
     end;
-    if (MaxD-MinD>0.35) or (MaxD>(R.Width+W.Width)*0.5-0.025) then Exit;
+    if MaxD-MinD>0.40 then Exit;
+    if MaxD>(R.Width+W.Width)*0.5-0.025 then
+    begin
+      { An inset tramway or paired carriageways also need a shoulder up to
+        the parallel sidewalk. Require matching banks and the same river. }
+      if not (R.CommonDeck or (Length(R.Tracks)>0)) or (R.RiverName='') or
+        (W.RiverName<>R.RiverName) or (MaxD>(R.Width+W.Width)*0.5+4.0) or
+        (Abs(Min(StartT,EndT))>1.8) or (Abs(Max(StartT,EndT)-L)>1.8) then Exit
+    end;
     Match.Width:=MinD+(W.Width-R.Width)*0.5;
     if Match.Width<0.95 then Exit;
     Prev:=0;
@@ -2070,8 +2502,27 @@ end;
 
 class procedure TBridgeBuilder.EmitDeck(const Spec: TBridgeSpec;
   Composite: TGroundCompositeMesh);
+var Track:TBridgeSpec; I,J:Integer;
 begin
   EmitDeckCore(Spec, Composite);
+  if Length(Spec.Tracks)=0 then Exit;
+  { Just the two rail heads, flush with the road. Sample a narrow strip
+    of the railway texture, excluding ballast and ties. }
+  Track:=Default(TBridgeSpec);
+  Track.Mat:=GROUND_MAT_ROAD_RAILWAY;
+  Track.UVScaleY:=ROAD_UV_SCALE_Y_RAILWAY;
+  Track.UVMinX:=0.231; Track.UVMaxX:=0.282; Track.Width:=0.11;
+  Track.AccumLen:=Spec.AccumLen;
+  SetLength(Track.CenterY,Length(Spec.CenterY));
+  for I:=0 to High(Spec.CenterY) do Track.CenterY[I]:=Spec.CenterY[I]+0.012;
+  for I:=0 to High(Spec.Tracks) do
+    for J:=0 to 1 do
+    begin
+      Track.WayId:=Spec.Tracks[I].WayId;
+      OffsetPolyline(Spec.Center,Spec.Tracks[I].Offset+
+        (J-0.5)*Spec.Tracks[I].Gauge,Track.Center);
+      EmitDeckCore(Track,Composite)
+    end;
 end;
 
 { OSM may map the two road halves and sidewalks as separated axes. Their
@@ -2262,13 +2713,15 @@ class procedure TBridgeBuilder.ClipRoadsUnderDecks(const Specs: TBridgeSpecArray
   var Roads: TRoadMeshes; LogProc: TLogProc);
 var
   Lines: TDeckClipLineArray;
-  nLines, s, kd, meshes, ringN: Integer;
+  ByWay:TDeckLineHeads;
+  HasBankFit:Boolean;
+  nLines, s, kd, meshes, ringN, Head: Integer;
   RoadKind: TRoadKind;
   C: TXZArray;
 
   { Поперечник в точке стыка: полуплоскость «наружу» от моста (оставить
     дорогу на стороне Out, убрать полотно, ушедшее на заезд/пролёт). }
-  procedure AddLine(WayId: Int64; X0, Z0, RawDx, RawDz, Reach, Width: Double);
+  procedure AddLine(WayId: Int64; X0, Z0, RawDx, RawDz, Reach, Width: Double; EndIndex: Integer);
   var
     l: Double;
     j: Integer;
@@ -2285,6 +2738,17 @@ var
     Lines[nLines].Depth := Max(Reach,BRIDGE_DECK_OVERLAP_M)+Width;
     Lines[nLines].HalfWidth := 0.5*Width+0.1;
     Lines[nLines].WayId := WayId;
+    if (Specs[s].BankWidth>0) and not Specs[s].WeldJoints then
+    begin
+      HasBankFit:=True;
+      Lines[nLines].Bank:=Specs[s].BankNode[EndIndex];
+      Lines[nLines].BankWidth:=Specs[s].BankWidth;
+      if Specs[s].CommonDeck then
+        Lines[nLines].Inner:=(Specs[s].Median[EndIndex].X-X0)*RawDz-
+          (Specs[s].Median[EndIndex].Z-Z0)*RawDx
+      else Lines[nLines].Inner:=0;
+      Lines[nLines].FitHalf:=Width*0.5
+    end;
     { The integer carve rounds to a 1/64 m grid. Leave one cell for
       CutBridgeFootprints to trim against the actual floating-point edge.
       A first cut exactly on the line can round away from the support. }
@@ -2329,10 +2793,10 @@ var
     Hit := False;
     if nLines <= 0 then Exit;
     if (UV <> nil) and (UV.TriangleCount > 0) then
-      if ClipMeshUnderDecks(UV, Lines) then
+      if ClipMeshUnderDecks(UV, Lines, ByWay, HasBankFit) then
         Hit := True;
     if (M <> nil) and (M.TriangleCount > 0) then
-      if ClipMeshUnderDecks(M, Lines) then
+      if ClipMeshUnderDecks(M, Lines, ByWay, HasBankFit) then
         Hit := True;
     if not Hit then Exit;
     Result := 1;
@@ -2345,7 +2809,7 @@ var
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1617);{$ENDIF}
   if Length(Specs) = 0 then Exit;
-  Lines := nil; nLines := 0;
+  Lines := nil; nLines := 0; HasBankFit:=False;
 
   for s := 0 to High(Specs) do
   begin
@@ -2356,14 +2820,24 @@ begin
       The last 2.5 m still cover the bank, but no longer share asphalt
       with the approach. A dead end has no approach id and is skipped. }
     AddLine(Specs[s].ApprStartWayId, C[0].X, C[0].Z,
-      C[0].X - C[1].X, C[0].Z - C[1].Z, Specs[s].StartReach, Specs[s].Width);
+      C[0].X - C[1].X, C[0].Z - C[1].Z, Specs[s].StartReach, Specs[s].Width, 0);
     AddLine(Specs[s].ApprEndWayId, C[kd-1].X, C[kd-1].Z,
-      C[kd-1].X - C[kd-2].X, C[kd-1].Z - C[kd-2].Z, Specs[s].EndReach, Specs[s].Width);
+      C[kd-1].X - C[kd-2].X, C[kd-1].Z - C[kd-2].Z, Specs[s].EndReach, Specs[s].Width, 1);
   end;
 
   if nLines > 0 then
     SetLength(Lines, nLines);
 
+  { Lookup the small set of relevant ends by owner once per face.
+    Preserve the original order when one road links successive bridges. }
+  ByWay:=TDeckLineHeads.Create;
+  try
+    for s:=nLines-1 downto 0 do
+    begin
+      if not ByWay.TryGetValue(Lines[s].WayId,Head) then Head:=-1;
+      Lines[s].Next:=Head;
+      ByWay.AddOrSetValue(Lines[s].WayId,s)
+    end;
   meshes := 0; ringN := 0;
   Inc(meshes, ClipKind(Roads.Major,     Roads.UVMesh[rkMajor],     Roads.IntRings[rkMajor]));
   Inc(meshes, ClipKind(Roads.Secondary, Roads.UVMesh[rkSecondary], Roads.IntRings[rkSecondary]));
@@ -2386,6 +2860,7 @@ begin
       '%d class mesh(es) re-sliced (int rings bag N~%d); ' +
       'разрез стыка, поперечка не трогается',
       [nLines, meshes, ringN]));
+  finally ByWay.Free end;
 end;
 
 class procedure TBridgeBuilder.BuildAll(Dataset: TOSMDataset;

@@ -1,6 +1,7 @@
 program StreetLightGridTests;
 {$mode objfpc}{$H+}
-uses {$ifdef UNIX}cthreads,{$endif} SysUtils, Math, CastleVectors, Osm3dFixedLights, GameStreetLightGrid;
+uses {$ifdef UNIX}cthreads,{$endif} SysUtils, Math, CastleVectors, Osm3dFixedLights, GameStreetLightGrid,
+  Osm3dGeomMesh, Osm3dGroundComposite, Osm3dFenceComposite;
 var A,B:TFixedLampBatches; Checks:Integer;
 procedure Check(Value:Boolean;const Reason:string);
 begin
@@ -50,6 +51,67 @@ begin
   BuildStreetGrid(nil,Vector3(0,0,0),H);
   Check((H.Count=0) and (Length(H.Pixels)=0) and (Length(H.Nearby)=0),'no stale lamps');
 end;
+procedure BeamGeometry;
+var M:TGroundCompositeMesh;Walls:TBeamWalls;Req:TStreetRequest;Worker:TStreetLightWorker;
+    Data:TStreetResult;Deadline:QWord;
+  procedure Slab(X0,X1,Z:Single;Material:Integer);
+  var V:TMeshVertex;I,J,K,L:Integer;
+  begin
+    V:=Default(TMeshVertex);V.Normal:=Vector3(0,0,1);
+    V.Position:=Vector3(X0,X0*0.02,Z);I:=M.AppendVertex(V,Material);
+    V.Position:=Vector3(X1,X1*0.02,Z);J:=M.AppendVertex(V,Material);
+    V.Position.Y+=1;K:=M.AppendVertex(V,Material);
+    V.Position:=Vector3(X0,X0*0.02+1,Z);L:=M.AppendVertex(V,Material);
+    M.AppendTriangle(I,J,K);M.AppendTriangle(I,K,L);
+  end;
+  procedure Submit;
+  begin
+    Worker.Submit(Req);Deadline:=GetTickCount64+2500;
+    while not Worker.TryTake(Data) do begin
+      if GetTickCount64>=Deadline then raise Exception.Create('wall worker timeout');
+      Sleep(1);
+    end;
+  end;
+begin
+  M:=TGroundCompositeMesh.Create;
+  try
+    M.ReserveForSlice(24,12);
+    Slab(-8,-4,4,FENCE_MAT_STONE);Slab(-4,-1.5,4,FENCE_MAT_STONE);
+    Slab(-1.5,1.5,4,FENCE_MAT_CHAINLINK);
+    Slab(1.5,7,4,FENCE_MAT_CONCRETE);
+    Slab(-5,5,-7,FENCE_MAT_STONE);Slab(-5,5,280,FENCE_MAT_STONE);
+    M.TrimArrays;
+    Walls:=SolidFenceWalls(M);
+  finally M.Free end;
+  Check(Length(Walls)=4,'merge straight slabs without closing a gate');
+  Check((Walls[0].B.X=-1.5) and (Walls[1].A.X=1.5) and
+    (Abs(Walls[0].B.Y+0.03)<0.001) and (Abs(Walls[1].HeightB-1)<0.001),'gate edges and slope');
+  Req:=Default(TStreetRequest);Req.Revision:=3;
+  Req.Eye:=Vector3(18000,0,0);Req.Forward:=Vector3(0,0,1);
+  SetLength(Req.Batches,2);
+  Req.Batches[0].Walls:=Walls;
+  Req.Batches[0].Transform:=TMatrix4.Identity;
+  Req.Batches[0].Transform.Data[3,0]:=18000;
+  Req.Batches[1]:=Req.Batches[0];
+  Worker:=TStreetLightWorker.Create;
+  try
+    Req.Headlights.Beams[1].Origin:=Vector3(18000,1,0);
+    Req.Headlights.Beams[1].Direction:=Req.Forward;
+    Req.Headlights.Beams[1].Power:=1;
+    Submit;
+    Check((Length(Data.Grid.Walls)=6) and (Data.Grid.Count=0),'wall-only neighbourhood');
+    Check((Length(Data.Occluders)=2) and (Data.Occluders[0].A.X>17990) and
+      (Data.Occluders[1].A.Z=4),'visible, transformed and deduplicated');
+    Req.Headlights.BotCount:=1;Req.Headlights.Bots[0]:=Req.Headlights.Beams[1];
+    Req.Headlights.Beams[1].Power:=0;Req.Headlights.Bots[0].Direction:=-Req.Forward;
+    Submit;
+    Check((Length(Data.Occluders)=1) and (Data.Occluders[0].A.Z=-7),'stationary camera, moving bot beam');
+    Req.Headlights.BotCount:=0;
+    Submit;Check(Length(Data.Occluders)=0,'cleared headlight walls');
+    Req.Batches:=nil;Inc(Req.Revision);Submit;
+    Check(Length(Data.Grid.Walls)=0,'wall retention on tile removal');
+  finally Worker.Free end;
+end;
 procedure Worker;
 var W:TStreetLightWorker;Req:TStreetRequest;Result:TStreetResult;Serial:QWord;I:Integer;
   procedure Await;
@@ -66,6 +128,7 @@ begin
   W:=TStreetLightWorker.Create;
   try
     Check(not W.TryTake(Result),'no spontaneous results');
+    Req:=Default(TStreetRequest);
     Req.Batches:=A;Req.Revision:=1;Req.Eye:=Vector3(18000,0,0);Req.Forward:=Vector3(0,0,1);
     W.Submit(Req);Await;
     Serial:=Result.Grid.Serial;
@@ -88,6 +151,6 @@ begin
   finally W.Free end;
 end;
 begin
-  Grid;Worker;
+  Grid;Worker;BeamGeometry;
   WriteLn('StreetLightGridTests PASS ',Checks,' checks');
 end.

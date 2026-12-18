@@ -568,8 +568,26 @@ begin
   Writeln('PASS spectator idle, prop, turn, clap and rise cadence');
 end;
 
+type TCrossingProbe=class
+  function Probe(X,Z,ReferenceY:Single;AllowFootway:Boolean;out Y:Single;out Available:Boolean):Boolean;
+end;
+function TCrossingProbe.Probe(X,Z,ReferenceY:Single;AllowFootway:Boolean;out Y:Single;out Available:Boolean):Boolean;
 begin
- CheckRestingCrowd;CheckConversationPair;CheckPoseIntervals;
+  Available:=True;Y:=ReferenceY;
+  Result:=AllowFootway and not ((Z>0) and (Abs(X-2)<0.39) and (ReferenceY<1));
+end;
+procedure CheckVerge;
+var P:TCrossingProbe;
+begin
+  P:=TCrossingProbe.Create;
+  try
+    Check(not SpectatorCorridorClear(Vector3(0,0,1),Vector3(4,0,1),@P.Probe),'run across a side road between safe endpoints');
+    Check(SpectatorCorridorClear(Vector3(0,0,-1),Vector3(4,0,-1),@P.Probe),'clear footway blocked');
+    Check(SpectatorCorridorClear(Vector3(0,6,1),Vector3(4,6,1),@P.Probe),'road below bridge blocked its sidewalk');
+  finally P.Free end;
+end;
+begin
+ CheckVerge;CheckRestingCrowd;CheckConversationPair;CheckPoseIntervals;
  CheckPasserSelection;CheckShoulderSpacing;CheckTurning;CheckStanceDecisions;CheckChangingRoles;CheckRoadsideMixture;CheckLayout;CheckJumpMotion;CheckGestures;CheckRunLifecycle(10);CheckRunLifecycle(30);CheckRunLifecycle(144);
  CheckStartAndConversation(10);CheckStartAndConversation(30);CheckStartAndConversation(144);
  Writeln('PASS SpectatorBehaviorTests ',Checks,' synthetic layout/state checks');

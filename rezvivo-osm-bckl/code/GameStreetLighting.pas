@@ -26,15 +26,17 @@ type
     FNextQuery:QWord;
     FSnapshotCenter:TVector3;
     FValid:Boolean;
-    procedure Request(Root:TCastleTransform;const Eye,Forward:TVector3;NowTick:QWord);
+    procedure Request(Root:TCastleTransform;const Eye,Forward:TVector3;NowTick:QWord;
+      const Q:TBeamQuery);
   public
     constructor Create(Shader:TComposedShaderNode);
     destructor Destroy;override;
     function Update(Root:TCastleTransform;const Eye,Forward:TVector3;const View:TMatrix4;
-      NowTick:QWord;GridEnabled:Boolean;out Lights,Bases:TFixedLampSelection):Boolean;
+      NowTick:QWord;GridEnabled:Boolean;const Q:TBeamQuery;out Lights,Bases:TFixedLampSelection):Boolean;
     function Count:Integer;
     function Serial:QWord;
     function Pending:Boolean;
+    function Occluders:TBeamWalls;
   end;
 implementation
 uses Math, SysUtils, CastleRenderOptions, CastleInternalRenderer,
@@ -106,8 +108,9 @@ begin
   inherited;
 end;
 
-procedure TStreetLighting.Request(Root:TCastleTransform;const Eye,Forward:TVector3;NowTick:QWord);
-var Inputs:TFixedLampBatches;Changed,Moved:Boolean;
+procedure TStreetLighting.Request(Root:TCastleTransform;const Eye,Forward:TVector3;NowTick:QWord;
+      const Q:TBeamQuery);
+var Inputs:TFixedLampBatches;Changed,Moved,HaveBeams:Boolean;I:Integer;
 begin
   Moved:=(FRequest.Eye-Eye).LengthSqr>0.25;
   if (NowTick<FNextQuery) and ((FRequest.Eye-Eye).LengthSqr<64) and
@@ -115,7 +118,9 @@ begin
   FNextQuery:=NowTick+160;
   if (Length(FRequest.Batches)=0) or
      ((FSnapshotCenter-Eye).LengthSqr>Sqr(StreetGridMargin)) then FSnapshotCenter:=Eye;
-  SnapshotFixedLamps(Root,FSnapshotCenter,StreetGridExtent+StreetGridMargin+40,Inputs);
+  HaveBeams:=Q.BotCount>0;
+  for I:=0 to High(Q.Beams) do if Q.Beams[I].Power>0.003 then HaveBeams:=True;
+  SnapshotFixedLamps(Root,FSnapshotCenter,StreetGridExtent+StreetGridMargin+40,Inputs,HaveBeams);
   Changed:=not SameFixedLamps(Inputs,FRequest.Batches);
   if Changed then begin
     Inc(FRequest.Revision);
@@ -123,11 +128,15 @@ begin
       previous solution for shared batches but never carry it to a new scene. }
     if FValid and ((Length(Inputs)=0) or (Length(FRequest.Batches)=0) or
        (Pointer(Inputs[0].Points)<>Pointer(FRequest.Batches[0].Points)) or
+       (Pointer(Inputs[0].Walls)<>Pointer(FRequest.Batches[0].Walls)) or
        ((Eye-FReady.Grid.Origin).LengthSqr>Sqr(StreetGridMargin+24))) then
       FValid:=False;
     FRequest.Batches:=Inputs;
   end;
-  if not Changed and not Moved and (TVector3.DotProduct(FRequest.Forward,Forward)>0.9998) then Exit;
+  { A parked free camera can still see moving headlights. }
+  if not Changed and not Moved and (TVector3.DotProduct(FRequest.Forward,Forward)>0.9998)
+     and ((Length(FReady.Grid.Walls)=0) or CompareMem(@Q,@FRequest.Headlights,SizeOf(Q))) then Exit;
+  FRequest.Headlights:=Q;
   FRequest.Eye:=Eye;
   FRequest.Forward:=Forward;
   if Length(Inputs)=0 then begin
@@ -140,11 +149,11 @@ begin
 end;
 
 function TStreetLighting.Update(Root:TCastleTransform;const Eye,Forward:TVector3;
-  const View:TMatrix4;NowTick:QWord;GridEnabled:Boolean;
+  const View:TMatrix4;NowTick:QWord;GridEnabled:Boolean;const Q:TBeamQuery;
   out Lights,Bases:TFixedLampSelection):Boolean;
 var Data:TStreetResult;M:TMatrix4;Delta:TVector3;
 begin
-  Request(Root,Eye,Forward,NowTick);
+  Request(Root,Eye,Forward,NowTick,Q);
   Result:=False;
   if (FWorker<>nil) and FWorker.TryTake(Data) and (Data.Revision=FRequest.Revision) then begin
     FReady:=Data;
@@ -170,6 +179,9 @@ begin
   end;
   if not TMatrix4.PerfectlyEquals(M,FTransform.Value) then FTransform.Send(M);
 end;
+
+function TStreetLighting.Occluders:TBeamWalls;
+begin if FValid then Result:=FReady.Occluders else Result:=nil end;
 
 function TStreetLighting.Count:Integer;
 begin if FValid then Result:=FReady.Grid.Count else Result:=0 end;

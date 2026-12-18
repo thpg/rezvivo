@@ -47,6 +47,7 @@ type
     procedure MaskMap(Dataset:TOSMDataset; Projection:TLocalProjection);
     procedure ExcludeSegment(AX,AZ,BX,BZ,LargeDistance,SmallDistance:Double);
     procedure ExcludePoint(X,Z,LargeDistance,SmallDistance:Double); inline;
+    procedure ChooseLightSites;
     function AcceptedSite(I:Integer):Boolean;
     property ProposalCount:Integer read FCount;
   end;
@@ -380,6 +381,22 @@ end;
 function TPlacementMask.IsInferred(I:Integer):Boolean;
 begin
   Result:=FItems[I].NearHome;
+end;
+
+{ Consecutive candidates of a lighting station use one seed. Resolve the
+  first physically clear position before spatial competition. A rejected
+  alternate must not suppress a pole belonging to its neighbour. }
+procedure TPlacementMask.ChooseLightSites;
+var I:Integer; Found:Boolean;
+begin
+  if FPurpose<>ppLighting then Exit;
+  Found:=False;
+  for I:=0 to FCount-1 do
+  begin
+    if (I=0) or (FItems[I-1].Site.Seed<>FItems[I].Site.Seed) then Found:=False;
+    if Found then FItems[I].Allowed:=False
+    else Found:=FItems[I].Allowed and not FItems[I].Blocked
+  end
 end;
 
 function TPlacementMask.AcceptedSite(I:Integer):Boolean;

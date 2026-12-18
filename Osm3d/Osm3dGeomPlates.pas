@@ -124,6 +124,8 @@ const
   PLATE_MAX           = 6000; { страховочный лимит числа табличек }
 
   { --- Въездные таблички place (название НП на въезде дороги в его границу) --- }
+  WATER_SIGN_EM       = 0.36;
+  WATER_SIGN_WIDTH_M  = 3.60;
   PLACE_SIGN_EM       = 0.70; { кегль названия НП в мире }
   PLACE_SIGN_HEIGHT_M = 2.40; { высота низа панели над землёй }
   PLACE_SIGN_SIDE_M   = 3.00; { сдвиг панели вправо от оси дороги }
@@ -165,6 +167,7 @@ type
     WayId:      Int64;
     Num:        Integer;  { сквозной номер моста для отладки; <0 — не показывать }
     Name:       string;
+    IsRiver:    Boolean;
     Prio:       Single;   { приоритет при дедупе — ширина моста (шире мост = крупнее дорога) }
     Ax, Ay, Az: Single;   { конец A (Center[0]) }
     Adx, Adz:   Single;   { направление внутрь моста на конце A (норм.) }
@@ -969,9 +972,8 @@ begin
   MinH     := TBuildingBuilder.ParseMinHeight(Way.Tags);
   OnlyRoof := LowerCase(Trim(Way.Tags.Get('building'))) = 'roof';
 
-  { явная высота (тег); -1 → «нет тега» }
-  TotalH := TBuildingBuilder.ParseHeight(Way.Tags, Way.Id, -1.0);
-  if TotalH <= 0 then TotalH := 0;
+  { Считаем этажи и крышу отдельно, как при построении стен. }
+  TotalH := TBuildingBuilder.TaggedHeight(Way.Tags);
 
   { нет ни высоты, ни этажей → оценка по площади контура (как фасад) }
   if (TotalH <= 0) and (Levels <= 0) then
@@ -1664,9 +1666,16 @@ begin
   { лицом к водителю: N3 = -D; текст слева-направо для него: rightDir = cross(D,Up) }
   RX := -D.Z; RZ := D.X;
   N3 := Vector3(-D.X, 0, -D.Z);
-  Scale := PLACE_SIGN_EM / Atlas.FontSizePx;
+  if PanelSentU=PLATE_SENT_BLUE then Scale:=WATER_SIGN_EM / Atlas.FontSizePx
+  else Scale := PLACE_SIGN_EM / Atlas.FontSizePx;
+  { Limit the complete panel, including both margins, without truncating
+    the name or changing the road clearance or the post centre. }
   TextW := Atlas.Font.TextWidth(Text) * Scale;
   if TextW <= 0 then Exit;
+  if (PanelSentU=PLATE_SENT_BLUE) and (TextW>WATER_SIGN_WIDTH_M-2*PLATE_PAD_X) then begin
+    Scale:=Scale*((WATER_SIGN_WIDTH_M-2*PLATE_PAD_X)/TextW);
+    TextW:=WATER_SIGN_WIDTH_M-2*PLATE_PAD_X;
+  end;
   { Панель целиком вправо от дороги: ближний (дорожный) край панели на SIDE от
     оси, поэтому центр сдвинут на полширины панели (TextW/2 + поле). }
   HalfW := TextW * 0.5 + PLATE_PAD_X;
@@ -1682,7 +1691,10 @@ begin
   AppendBackplate(Mesh, PRx, PRz, RX, RZ, N3, B, PLATE_BACK_OFFSET, PanelSentU);
   { столб: полоса фона от земли до низа панели, по центру под текстом }
   PanelBot := B.MinY - PLATE_PAD_Y;
-  UC := -(TextW * 0.5);                 { локальный U центра панели }
+  { Bearings and glyph padding can make text advance and panel bounds
+    differ. The support and anchor belong to the actual panel. }
+  UC := (B.MinU+B.MaxU)*0.5;
+  SignX := PRx + RX*UC; SignZ := PRz + RZ*UC;                 { локальный U центра панели }
   if PanelBot > GroundY + 0.05 then
     AppendSentinelQuad(Mesh, PRx, PRz, RX, RZ, N3,
       UC - PLACE_POST_W * 0.5, UC + PLACE_POST_W * 0.5,
@@ -1829,7 +1841,11 @@ var
       SetLength(eGY, cap); SetLength(eTxt, cap);
     end;
     keys[nC].X := Cross.X; keys[nC].Z := Cross.Z; keys[nC].Prio := Prio; keys[nC].Grp := WayId;
-    eCross[nC] := Cross; eD[nC] := D; eGY[nC] := GY; eTxt[nC] := ATxt;
+    { AppendOneSign adds PLACE_SIGN_SIDE_M plus the panel radius. Keep
+      the inner panel edge outside wide lanes without changing town signs. }
+    eCross[nC] := Cross + Vector3(-D.Z, 0, D.X) *
+      Single(Max(0.0, Prio*0.5+0.25-PLACE_SIGN_SIDE_M));
+    eD[nC] := D; eGY[nC] := GY; eTxt[nC] := ATxt;
     Inc(nC);
   end;
 
@@ -1867,7 +1883,8 @@ begin
   for i := 0 to High(Signs) do
   begin
     if Trim(Signs[i].Name) = '' then Continue;
-    Txt := RiverSignText(Signs[i].Name);
+    Txt := Signs[i].Name;
+    if Signs[i].IsRiver then Txt := RiverSignText(Txt);
     { отладка: номер моста «#N» в начало (тот же, что в логе); <0 — не показывать. }
     if Signs[i].Num >= 0 then
       Txt := '#' + IntToStr(Signs[i].Num) + ' ' + Txt;

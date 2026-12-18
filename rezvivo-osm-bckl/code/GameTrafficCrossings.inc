@@ -202,6 +202,74 @@ var A,B,I,J,OldStride,NewStride:Integer;C:PTrafficCrossing;
     FromRightA,FromRightB,Opposing,LeftA,LeftB:Boolean;
     RoadA,RoadB,RightA,RightB,RoadDirA,RoadDirB:TVector3;
     HalfA,HalfB,ShiftA,ShiftB,NearA,NearB,FarA,FarB,PairEntry,PairExit,AngleA,AngleB:Single;
+  { Separate turning arcs can share road space without their centre lines
+    crossing. For finite segments a closest non-intersecting pair has an
+    endpoint on at least one segment. Test bend vertices against the other
+    polyline in both directions. Use the same tickets, exit tests and
+    rear-clearance rules as for an ordinary intersection. }
+  procedure CheckTurnVertices(First,Second:Integer);
+  const Inbound=7.0;
+  var I,J:Integer; X,Y,H,Arm,L,R,P,Q,Unused:TVector3;
+      LL,RR,Dot,Side,Radius,T,Along,Other,Near1,Near2,Far1,Far2,
+      Span1,Span2,Score,Gap:Single;
+      F,G:^TTrafficIntent;
+  begin
+    F:=@FRiders[First].Intent;G:=@FRiders[Second].Intent;
+    Radius:=FRiders[First].HalfWidth+FRiders[Second].HalfWidth+0.20;
+    for I:=1 to F^.Count-2 do
+    begin
+      Along:=F^.Points[I].Distance;
+      if Along< -FRiders[First].HalfLength-3 then Continue;
+      X:=F^.Points[I].Position;
+      L:=X-F^.Points[I-1].Position;R:=F^.Points[I+1].Position-X;
+      L.Y:=0;R.Y:=0;
+      if Abs(L.X*R.Z-L.Z*R.X)<0.02*Sqrt(L.LengthSqr*R.LengthSqr) then Continue;
+      if not TrafficIntentAt(F^,Along-Inbound,P,Unused) then Continue;
+      L:=X-P;L.Y:=0;LL:=L.Length;
+      if LL<2 then Continue;
+      L:=L/LL;
+      for J:=1 to G^.Count-1 do
+      begin
+        if G^.Points[J].Distance< -FRiders[Second].HalfLength-3 then Continue;
+        Y:=G^.Points[J-1].Position;H:=G^.Points[J].Position;
+        if (X.X<Min(Y.X,H.X)-Radius) or (X.X>Max(Y.X,H.X)+Radius) or
+           (X.Z<Min(Y.Z,H.Z)-Radius) or (X.Z>Max(Y.Z,H.Z)+Radius) then Continue;
+        Arm:=H-Y;Arm.Y:=0;RR:=Arm.LengthSqr;
+        if RR<0.00001 then Continue;
+        T:=EnsureRange(TVector3.DotProduct(X-Y,Arm)/RR,0,1);
+        Y:=Y+(H-Y)*T;
+        Gap:=Sqr(X.X-Y.X)+Sqr(X.Z-Y.Z);
+        if (Gap>=Sqr(Radius)) or HeightSeparated(First,Second,Y.Y-X.Y) then Continue;
+        Other:=G^.Points[J-1].Distance+(G^.Points[J].Distance-G^.Points[J-1].Distance)*T;
+        if not TrafficIntentAt(G^,Other-Inbound,Q,Unused) then Continue;
+        R:=Y-Q;R.Y:=0;RR:=R.Length;
+        if RR<2 then Continue;
+        R:=R/RR;
+        Dot:=Abs(TVector3.DotProduct(L,R));
+        H:=P-Q;
+        Side:=Max(Abs(H.X*L.Z-H.Z*L.X),Abs(H.X*R.Z-H.Z*R.X));
+        { A convoy on the same curved road, or opposite straight lanes,
+          must continue to use normal leader/follower spacing. }
+        if (Side<Radius+0.45) or (Dot>0.996) then Continue;
+        Span1:=FRiders[First].HalfLength+0.35;
+        Span2:=FRiders[Second].HalfLength+0.35;
+        Far1:=Along+Span1+Radius;Far2:=Other+Span2+Radius;
+        if (Far1<0) or (Far2<0) then Continue;
+        Gap:=Min(5.5,Sqrt(Max(0.0,Sqr(Radius)-Gap))/Max(0.2,Abs(L.X*R.Z-L.Z*R.X)));
+        Near1:=Along-Span1-Gap;Near2:=Other-Span2-Gap;
+        Score:=Max(Near1,Near2);
+        if Score>=Best then Continue;
+        Found:=True;Best:=Score;Center:=(X+Y)*0.5;
+        if First=A then
+        begin BodyNearA:=Near1;BodyFarA:=Far1;BodyNearB:=Near2;BodyFarB:=Far2 end
+        else
+        begin BodyNearB:=Near1;BodyFarB:=Far1;BodyNearA:=Near2;BodyFarA:=Far2 end;
+        EntryA:=BodyNearA-0.65;ExitA:=BodyFarA+0.65;
+        EntryB:=BodyNearB-0.65;ExitB:=BodyFarB+0.65
+      end
+    end
+  end;
+
   function RiderClearsBeforeCar(Rider,Car:Integer;RiderExit,CarEntry:Single):Boolean;
   const ReserveSteps=4; { 2 s at the existing half-second forecast resolution }
   var K:Integer;
@@ -344,6 +412,11 @@ begin
         BodyNearA:=SA-ExtentA;BodyFarA:=SA+ExtentA;
         BodyNearB:=SB-ExtentB;BodyFarB:=SB+ExtentB;
       end;
+    end;
+    if not Found and (FRiders[A].Kind=tpkVehicle) and (FRiders[B].Kind=tpkVehicle) then
+    begin
+      CheckTurnVertices(A,B);
+      CheckTurnVertices(B,A)
     end;
     if not Found then Continue;
     EtaA:=Max(0,EntryA)/Max(2,FRiders[A].Speed);

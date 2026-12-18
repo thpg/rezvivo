@@ -46,7 +46,7 @@ procedure McpUnregisterPlayObjects;
 
 implementation
 
-uses GameAmbientPeopleProfile, GameNeuralRiders, GameVideoCapture, GameRiderVisibility, Osm3dWind, Osm3dSceneLighting, Osm3dShadowSchedule, AppRuntimePaths, GameTravel,GameTouchControls,GameGraphicsBenchmarkScene,GameAssistant,GameAssistantMcp,GameAssistantUI,GameAssistantVoice,GameMcpNavigation,
+uses Osm3dSignalPriority, Osm3dAccessoryAtlas, GameAmbientPeopleProfile, GameNeuralRiders, GameVideoCapture, GameRiderVisibility, Osm3dWind, Osm3dSceneLighting, Osm3dShadowSchedule, AppRuntimePaths, GameTravel,GameTouchControls,GameGraphicsBenchmarkScene,GameAssistant,GameAssistantMcp,GameAssistantUI,GameAssistantVoice,GameMcpNavigation,
   GameWorkoutPlayer, GameClientUpdate, GameAudio, GamePerformanceProbe, GameScreenFX, GameFarFieldProbe, GameRiderPoseProbe,
   Osm3dBuildingObstacleIndex, Osm3dRoadMaterial, Osm3dRoadCurbs, Osm3dGeoMath, Osm3dStreamingMap, Osm3dImpostorCache,
   Classes, SysUtils, Math, base64,
@@ -982,6 +982,11 @@ begin
   AResult.Add('lane_external',Ag.State.LaneOffsetExternal);
   AResult.Add('road_width',Ag.Path.RoadWidthAt(Ag.Path.Position));
   AResult.Add('steering_speed_limit',Ag.Path.SteeringSpeedLimit);
+  AResult.Add('signal_default',WorldTrafficSignalPhase);
+  AResult.Add('signal_key',PriorityNode(0));
+  AResult.Add('signal_phase',LocalSignalPhase(PriorityNode(0),WorldTrafficSignalPhase));
+  AResult.Add('signal_next',PriorityNode(1));
+  AResult.Add('signal_next_phase',LocalSignalPhase(PriorityNode(1),WorldTrafficSignalPhase));
   AResult.Add('brake_energy_j',Ag.State.BrakeEnergy.Joules);
   AResult.Add('brake_assist_w',Ag.State.BrakeEnergy.AssistWatts);
   AResult.Add('brake_energy_input_valid',Ag.State.BrakeEnergyInputValid);
@@ -3170,15 +3175,15 @@ begin
     '"enum":["cinematic","thirdperson","free"]}},"required":["mode"]}',
     @CmdCameraSetMode);
   RegisterMcpCommand('camera.chase',
-    'Direct chase camera each frame. Rear (cmMoto): distance>0 behind rider. ' +
+    'Direct chase camera each frame. Positive distance follows behind, negative tracks from in front. ' +
     'Top-down over centre (best for bar steer): distance=0, height≈4..6. ' +
     'Defaults: distance=3, height=1.3, side=0, aim_height=0.85. ' +
     'Pass active=false to release. Overrides cinematic/thirdperson/free.',
     '{"type":"object","properties":{' +
-    '"distance":{"type":"number","description":"meters behind; 0 = top-down over centre"},' +
+    '"distance":{"type":"number","description":"metres behind, negative in front, 0 = top-down over centre"},' +
     '"height":{"type":"number","description":"meters above rider origin"},' +
     '"side":{"type":"number","description":"meters lateral (+ = right)"},' +
-    '"aim_height":{"type":"number","description":"look-at Y on rider (rear mode)"},' +
+    '"aim_height":{"type":"number","description":"look-at Y on rider (front or rear)"},' +
     '"active":{"type":"boolean","description":"false = release chase"}}}',
     @CmdCameraChase);
   RegisterMcpCommand('camera.get',

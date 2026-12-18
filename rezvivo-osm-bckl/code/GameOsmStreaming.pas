@@ -299,6 +299,7 @@ begin
     textures, register silhouettes or enqueue raster jobs in game sessions. }
   Result.GenerateGroundShadows := False;
   Result.BuildingShadows := False;
+  Result.ShowTileBuildProgress := False;
 
   { Defaults содержит LAN-адрес Overpass dev-машины — для игры он
     недоступен. Ставим публичный пул. (Оставлено закомментированным по

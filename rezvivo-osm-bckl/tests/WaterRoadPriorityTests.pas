@@ -4,7 +4,7 @@ uses SysUtils, Math, CastleVectors, Osm3dGeoMath, Osm3dGeoTileGrid,
   Osm3dHeightmap, Osm3dOsmData, Osm3dWaterLevel, Osm3dGeomTerrain,
   Osm3dGeomSurface, Osm3dGeomBridges, Osm3dGeomMesh, Osm3dFitHeightLayer,
   Osm3dChunk, Osm3dGeomBuilder, Osm3dStudioSettings, Osm3dSceneAssembler,
-  Osm3dGeomVegetation, Osm3dGroundComposite;
+  Osm3dGeomVegetation, Osm3dGroundComposite, Osm3dGeomFences;
 
 procedure Check(Ok:Boolean;const Msg:string);
 begin if not Ok then raise Exception.Create(Msg) end;
@@ -88,7 +88,30 @@ end;
 procedure TestLake;
 var Grid:TGeoTileGrid;Id:TGeoTileId;Box:TLatLonBox;HM:THeightmap;
   DS:TOSMDataset;Proj:TLocalProjection;Way:TOSMWay;Levels:TWaterLevelField;
-  I,J:Integer;
+  I,J:Integer;Sampler:TTerrainSampler;
+  procedure CheckWall(const Kind,Height:string;X0,Z0,X1,Z1,Expected:Single);
+  var Wall:TOSMWay;Mesh:TMesh;Params:TFenceParams;OK:Boolean;Gates,Idx:Integer;
+      LowY,HighY:Single;
+  begin
+    Wall:=TOSMWay.Create(14);Mesh:=TMesh.Create;
+    try
+      Wall.NodeRefs:=[7,8];Wall.Tags.Add('barrier',Kind);
+      if Height<>'' then Wall.Tags.Add('height',Height);
+      DS.FindNode(7).Position:=Proj.Unproject(X0,Z0);
+      DS.FindNode(8).Position:=Proj.Unproject(X1,Z1);
+      Params:=TFenceBuilder.ParseFenceParams(Wall.Tags,Wall.Id,OK);
+      Check(OK,'stone wall accepted');
+      Check(TFenceBuilder.AppendWayFence(Wall,DS,HM,Proj,Params,Sampler,
+            Mesh,nil,nil,Gates)>0,'shoreline wall geometry');
+      LowY:=1e6;HighY:=-1e6;
+      for Idx:=0 to Mesh.VertexCount-1 do begin
+        LowY:=Min(LowY,Mesh.VertexAt[Idx].Position.Y);
+        HighY:=Max(HighY,Mesh.VertexAt[Idx].Position.Y);
+      end;
+      Near(LowY,20,'wall base');
+      Near(HighY-LowY,Expected,'exposed height of '+Kind);
+    finally Mesh.Free;Wall.Free end;
+  end;
 begin
   Grid:=TGeoTileGrid.Create(15,256,55.75);Id:=Grid.TileAt(TLatLon.Make(55.75,37.6));Box:=Grid.TileBox(Id);
   Proj:=TLocalProjection.Create(Box.Center);HM:=THeightmap.Create(256,256,Box);DS:=TOSMDataset.Create;
@@ -103,6 +126,18 @@ begin
     Levels:=TWaterLevelField.Create(HM,DS,Proj,15);
     Near(Levels.Apply(0,0,100),20,'lake keeps its level');
     Writeln('PASS lake level preserved');
+    DS.AddNode(TOSMNode.Create(7,Proj.Unproject(0,0)));
+    DS.AddNode(TOSMNode.Create(8,Proj.Unproject(0,0)));
+    Sampler:=TTerrainSampler.Create(HM,Proj,2,15,1,nil,nil,Levels);
+    try
+      CheckWall('retaining_wall','',-24,30,24,30,1);
+      CheckWall('retaining_wall','',24,30,-24,30,1);
+      CheckWall('retaining_wall','2.3',-24,30,24,30,2.3);
+      CheckWall('retaining_wall','',-24,50,24,50,1.5);
+      CheckWall('retaining_wall','',0,8,0,52,1.5);
+      CheckWall('wall','',-24,30,24,30,2.0);
+    finally Sampler.Free end;
+    Writeln('PASS bank parapet, orientation, measured and inland wall heights');
   finally Levels.Free;DS.Free;HM.Free;Proj.Free;Grid.Free end;
 end;
 

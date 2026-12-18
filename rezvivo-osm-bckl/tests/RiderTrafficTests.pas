@@ -1,6 +1,6 @@
 program RiderTrafficTests;
 {$mode objfpc}{$H+}
-uses Classes, SysUtils, Math, CastleVectors, CastleTransform, GamePath,
+uses Classes, SysUtils, Math, Osm3dSignalPriority, Osm3dTravelRoads, Osm3dVehicleData, CastleVectors, CastleTransform, GamePath,
   GamePhysicsCommon, GamePhysicsBase, GamePhysicalAgent, GameRiderTraffic, GameAgentControllers,GameAgentControl;
 
 type TGround = class
@@ -16,6 +16,64 @@ begin Y:=0;Result:=True end;
 
 procedure Check(B: Boolean; const Msg: string);
 begin if not B then raise Exception.Create(Msg) end;
+
+procedure TestRiderSignals;
+var R:TTravelRoads; Path:TGamePath;
+  procedure Locate(X,Y,Z,Speed:Single;const Direction:TVector3);
+  begin
+    ResetSignalPriority;
+    FindRiderSignals(R,Vector3(X,Y,Z),Direction,Speed,nil,SignalGreenX);
+  end;
+begin
+  SetLength(R,1);
+  R[0].Width:=7; R[0].A:=Vector3(0,0,20); R[0].B:=Vector3(0,0,34);
+  R[0].Traffic.Flags:=TRAFFIC_KNOWN or TRAFFIC_MOTOR or TRAFFIC_FORWARD or
+    TRAFFIC_SIGNAL_B or TRAFFIC_HEIGHT_VALID;
+  R[0].Traffic.NodeB:=12004567890;
+  Locate(1,0,0,10,Vector3(0,0,1));
+  Check(PriorityNode(0)=12004567890,'incoming signal at 34 m');
+  Check(LocalSignalPhase(12004567890,SignalGreenX)=SignalAmberX,'yield across road');
+  Locate(0,0,30,0,Vector3(0,0,1)); Check(PriorityNode(0)=0,'stationary rider');
+  Locate(0,0,0,3,Vector3(0,0,1)); Check(PriorityNode(0)=0,'too early');
+  Locate(9,0,0,10,Vector3(0,0,1)); Check(PriorityNode(0)=0,'parallel road');
+  Locate(0,6,0,10,Vector3(0,0,1)); Check(PriorityNode(0)=0,'overpass');
+  Locate(0,0,38,10,Vector3(0,0,1)); Check(PriorityNode(0)=0,'leaving');
+  Locate(0,0,38,10,Vector3(0,0,-1)); Check(PriorityNode(0)=0,'wrong direction');
+  Locate(-12,0,34,10,Vector3(1,0,0)); Check(PriorityNode(0)=0,'cross road');
+  R[0].Traffic.Flags:=TRAFFIC_KNOWN or TRAFFIC_MOTOR or TRAFFIC_BACKWARD or TRAFFIC_SIGNAL_A;
+  R[0].Traffic.NodeA:=27;
+  Locate(0,0,41,10,Vector3(0,0,-1)); Check(PriorityNode(0)=27,'reverse approach');
+  ResetSignalPriority;
+  Path:=TGamePath.Create;
+  try
+    Path.LoadFromMemory([Vector3(-16,0,40),Vector3(0,0,40),Vector3(0,0,0),
+      Vector3(-16,0,0)],[7,7,7,7]);
+    FindRiderSignals(R,Vector3(-16,0,40),Vector3(1,0,0),10,Path,SignalGreenX);
+    Check(PriorityNode(0)=27,'follow a curve ahead');
+    { Streamed, elevation-free tracks carry zero Y, even at 17 m in the world. }
+    ResetSignalPriority;
+    R[0].Traffic.Flags:=R[0].Traffic.Flags or TRAFFIC_HEIGHT_VALID;
+    R[0].A.Y:=17.2; R[0].B.Y:=17.2;
+    FindRiderSignals(R,Vector3(-16,17.2,40),Vector3(1,0,0),10,Path,SignalGreenX);
+    Check(PriorityNode(0)=27,'flat route must use rider terrain datum');
+    ResetSignalPriority;
+    FindRiderSignals(R,Vector3(-16,23.2,40),Vector3(1,0,0),10,Path,SignalGreenX);
+    Check(PriorityNode(0)=0,'different deck under flat route');
+    { A 120-degree right turn cuts the corner before reaching the exact
+      stop node. The outgoing axis must not win on the incoming lane. }
+    R[0].A:=Vector3(161.12,16,404.13); R[0].B:=Vector3(149.67,16.66,410.80);
+    R[0].Traffic.NodeB:=245965; R[0].Width:=7.5;
+    R[0].Traffic.Flags:=TRAFFIC_KNOWN or TRAFFIC_MOTOR or TRAFFIC_FORWARD or
+      TRAFFIC_SIGNAL_B or TRAFFIC_HEIGHT_VALID;
+    Path.LoadFromMemory([Vector3(182.4,0,398.9),Vector3(175.43,0,400.60),
+      Vector3(168.34,0,402.35),Vector3(161.12,0,404.13), Vector3(149.68,0,410.79),
+      Vector3(149.72,0,406.47),Vector3(149.79,0,403.08),Vector3(148,0,390)],
+      [6.3,6.3,6.3,6.3,6.3,6.8,7.9,11]);
+    FindRiderSignals(R,Vector3(182.4,16,398.9),Vector3(-0.97,0,0.24),8,Path,SignalGreenZ);
+    Check((PriorityNode(0)=245965) and (LocalSignalPhase(245965,0)=SignalAmberZ),
+      'priority on last inbound segment before a sharp right turn');
+  finally Path.Free;ResetSignalPriority end;
+end;
 
 procedure TestStart;
 var M: TLaneManager; A,B: Integer; O1,O2: Single; P: TVector3;
@@ -51,6 +109,15 @@ begin
       Vector3(100,0,-100),Vector3(0,0,-100)],[]);
     Check(FindCompanionStartBehind(Path,Start,24,Position,Behind)and(Behind=4),
       'ordinary closed route keeps the companion 4 m behind');
+    Check(not FindCompanionStartBehind(Path,Start,10,Position,Behind,True),
+      'late companion cannot appear 4 m behind a moving bike');
+    Check(FindCompanionStartBehind(Path,Start,24,Position,Behind,True)and(Behind=16),
+      'deferred companion joins outside of the moving group');
+    Path.LoadFromMemory([Vector3(0,0,0),Vector3(0,0,100),Vector3(100,0,100),
+      Vector3(100,0,-100),Vector3(0,0,-100),Vector3(0,0,-9),Vector3(-6,0,-9),
+      Vector3(-6,0,-2),Vector3(0,0,-2)],[]);
+    Check(not FindCompanionStartBehind(Path,Start,20,Position,Behind,True),
+      'a bend must not fold the delayed spawn back into the camera');
     { Rollerski: finish crosses the start, overshoots 6 m, then returns.
       The old -4 m spawn is physically 4 m AHEAD and faces the player. }
     Path.LoadFromMemory([Vector3(0,0,0),Vector3(0,0,100),Vector3(100,0,100),
@@ -114,6 +181,46 @@ begin
     Check(PA.Z>90,'following rider stalled instead of matching leader speed');
     Writeln('PASS queue at ',Fps,' FPS, final gap=',PB.Z-PA.Z:0:3,' m');
   finally M.Free end;
+end;
+
+procedure TestSlopeEncounter(IsReturn,AfterPass:Boolean;LevelGap:Single;ShouldPrepare:Boolean;
+  ReturnShift:Single=0; OtherRoute:Boolean=False);
+var M:TLaneManager; A,B:TPhysicalAgent; I:Integer;
+  procedure Place(Ag:TPhysicalAgent;Seg:Integer;T,Y,Speed:Single);
+  var Pos:TPathPosition;
+  begin
+    Pos.Segment:=Seg; Pos.T:=T; Ag.Path.Position:=Pos;
+    Ag.State.WorldPosition:=Ag.Path.RoadCenterAt(Pos); Ag.State.WorldPosition.Y:=Y;
+    Ag.State.CurrentSpeed:=Speed; Ag.State.AutoMove:=True; Ag.State.AppliedPowerWatts:=260;
+    Ag.State.ForwardDir:=Ag.Path.FollowDirectionXZ(Pos);
+    RegisterTrafficAgent(M,Ag);
+  end;
+begin
+  M:=TLaneManager.Create; A:=TPhysicalAgent.Create(nil); B:=TPhysicalAgent.Create(nil);
+  try
+    M.SetRoad(3.5,400);
+    A.Path.LoadFromMemory([Vector3(0,0,0),Vector3(0,0,100),Vector3(0,0,200),
+      Vector3(ReturnShift,0,100)],[3.5,3.5,3.5,3.5]);
+    A.Path.UsePreparedCornerHints(IsReturn);
+    if OtherRoute then begin
+      B.Path.LoadFromMemory([Vector3(0,0,-10),Vector3(0,0,100),Vector3(0,0,200),
+        Vector3(0,0,100)],[3.5,3.5,3.5,3.5]);
+      B.Path.UsePreparedCornerHints(True);
+    end else A.Path.CopyTo(B.Path);
+    if AfterPass then begin
+      Place(A,1,0.40,1850,12); Place(B,2,0.90,1850-LevelGap,1.8);
+    end else begin
+      Place(A,1,0.10,1850,12); Place(B,2,0.60,1850-LevelGap,1.8);
+    end;
+    for I:=1 to 5 do UpdateRiderTraffic(M,0.05);
+    if ShouldPrepare then begin
+      Check((M.PlannedOffset(0)>0.7) and (M.PlannedOffset(1)>0.7),
+        'oncoming riders should choose the right side before a steep descent closes the height gap');
+      Check(A.State.TrafficSpeedLimit>=11.9,'unnecessary advance braking on separated approaches');
+    end else
+      Check((Abs(M.PlannedOffset(0))<0.1) and (Abs(M.PlannedOffset(1))<0.1),
+        'separate decks or departing riders must keep their lanes');
+  finally A.Free; B.Free; M.Free end;
 end;
 
 procedure TestAgentPlacement;
@@ -193,6 +300,20 @@ begin
     A.LoadFromMemory([Vector3(0,0,-100),Vector3(0,0,0),Vector3(0,0,100),Vector3(0,0,200)], [6.5,6.5,0,6.5]);
     P.Segment:=1;P.T:=0.5;
     Check(A.NarrowPassageAt(P,60,X)and(Abs(X.EntryDistance)<0.01),'zero width switch must occur at T=0.5');
+    { Surlej. The start of the first segment was pinned to the centre.
+      A bot placed at +4 m used to obtain a different lane and steer
+      back into the rider. The same restriction applies on return. }
+    A.LoadFromMemory([Vector3(0,0,0),Vector3(0,0,6.9),Vector3(0,0,40),
+      Vector3(0,0,70),Vector3(0,0,40),Vector3(0,0,6.9)], [0,6.5,6.5,6.5,6.5,6.5]);
+    A.UsePreparedCornerHints(True);
+    P.Segment:=0;P.T:=0.72;
+    Check((A.TrafficWidthAt(P)=0) and (A.RoadWidthAt(P)>6),'half segment released a centred approach');
+    Check(A.NarrowPassageAt(P,0,X)and X.Inside and X.Exclusive,'premature outbound release');
+    P.Segment:=5;P.T:=0.28;
+    Check((A.TrafficWidthAt(P)=0) and A.NarrowPassageAt(P,0,Y)and Y.Inside and
+      (X.Key=Y.Key),'return segment no longer covers the turn');
+    P.Segment:=1;P.T:=0.2;
+    Check(A.TrafficWidthAt(P)>6,'normal lane did not reopen after the pinned segment');
     A.LoadFromMemory([Vector3(0,0,522),Vector3(0,0,0),Vector3(0,0,-20),Vector3(0,0,-100),Vector3(0,0,-20),Vector3(0,0,0)],
       [1.2,1.2,6.5,6.5,6.5,1.2]);A.UsePreparedCornerHints(True);
     P.Segment:=0;P.T:=0.5;Check(A.NarrowPassageAt(P,60,X)and X.Exclusive and X.Inside,'wrapped terminal outgoing not exclusive');
@@ -332,7 +453,19 @@ begin
       ' speed=',Agents[I].State.CurrentSpeed:0:3,' limit=',Agents[I].State.TrafficSpeedLimit:0:3,' lane=',Agents[I].State.LaneOffset:0:3,
       ' path=',Agents[I].Path.Position.Segment,':',Agents[I].Path.Position.T:0:3,
       ' stored=',Snapshot[I].WorldPosition.X:0:3,',',Snapshot[I].WorldPosition.Z:0:3,
-      ' speed=',Snapshot[I].Speed:0:3,' actual=',Snapshot[I].ActualOffset:0:3,' target=',Snapshot[I].Lane,' width=',Snapshot[I].RoadWidth:0:3);end;
+      ' speed=',Snapshot[I].Speed:0:3,' actual=',Snapshot[I].ActualOffset:0:3,' target=',Snapshot[I].Lane,' width=',Snapshot[I].RoadWidth:0:3,
+      ' kind=',Ord(Snapshot[I].Kind),' external=',Snapshot[I].ExternalLine,
+      ' fwd=',Snapshot[I].ForwardDir.X:0:6,',',Snapshot[I].ForwardDir.Z:0:6,
+      ' body=',Snapshot[I].CollisionDir.X:0:6,',',Snapshot[I].CollisionDir.Z:0:6,
+      ' passage=',Snapshot[I].PassageKey,' inside=',Snapshot[I].PassageInside,' exclusive=',Snapshot[I].PassageExclusive,
+      ' entry=',Snapshot[I].PassageDistance:0:6,' age=',Snapshot[I].PassageAge:0:2);
+      for I:=0 to Count-1 do for J:=0 to Count-1 do if I<>J then begin
+        Delta:=Snapshot[J].WorldPosition-Snapshot[I].WorldPosition;
+        Writeln('pair ',I,'->',J,' gap=',TVector3.DotProduct(Delta,Snapshot[I].ForwardDir):0:6,
+          ' across=',Abs(Delta.X*Snapshot[I].ForwardDir.Z-Delta.Z*Snapshot[I].ForwardDir.X):0:6,
+          ' long=',M.PairLongClearance(I,J):0:6,' side=',M.PairSideClearance(I,J):0:6);
+      end;
+    end;
     Check(DoneCount=Count,Format('single-file corridor deadlocked: %d/%d passed at %d FPS',[DoneCount,Count,Fps]));
     Check(WasWaiting,'opposing entry was never held');
     Writeln('PASS 522m corridor at ',Fps,' FPS, riders=',Count,' terminal=',Terminal,' time=',K/Fps:0:1,'s');
@@ -546,10 +679,37 @@ begin
   Writeln('PASS exclusive same-entry and 4cm-separated admissions, reversed registration');
 end;
 
-procedure TestFreeTravelRelease;
-var M:TLaneManager;A,B:TPhysicalAgent;P:TVector3;Saved:TLaneReplayState;H:Integer;
+procedure TestRegistrationShapes;
+var M:TLaneManager;A:TPhysicalAgent;Peer:TObject;H,Other,I,J:Integer;S:TLaneReplayState;
 begin
-  M:=TLaneManager.Create;A:=TPhysicalAgent.Create(nil);B:=TPhysicalAgent.Create(nil);
+  M:=TLaneManager.Create;A:=TPhysicalAgent.Create(nil);Peer:=TObject.Create;
+  try
+    M.SetRoad(8,1000);H:=RegisterTrafficAgent(M,A);Other:=M.RegisterRider(Peer);
+    M.SetRiderPose(Other,Vector3(0,0,1),Vector3(1,0,0),8,0,0);
+    for I:=0 to 1 do for J:=0 to 3 do begin
+      A.State.FreeTravel:=I=1;A.State.Walking:=(J mod 2)=0;
+      Check(RegisterTrafficAgent(M,A)=H,'travel registration preserves actor identity');
+      S:=M.CaptureReplay;
+      Check(not S[H].ExternalLine,'local walking/bicycle never becomes external motor contact');
+      Check(S[H].Pedestrian=A.State.Walking,'walking flag synchronized in both directions');
+      if A.State.Walking then begin
+        Check((S[H].Kind=tpkPedestrian)and(Abs(S[H].HalfLength-0.35)<1e-6)and
+          (Abs(S[H].HalfWidth-0.30)<1e-6),'walking registration gets compact body');
+      end else Check((S[H].Kind=tpkRider)and(Abs(S[H].HalfLength-1.1)<1e-6)and
+        (Abs(S[H].HalfWidth-0.45)<1e-6),'cycling registration restores bicycle body');
+      Check(A.State.LaneOffsetExternal=not A.State.FreeTravel,'free steering never acquires route lane control');
+      M.SetRiderPose(H,Vector3(0,0,0),Vector3(1,0,0),8,0,0);
+      Check(M.CanOccupy(H,Vector3(0,0,0),Vector3(1,0,0))=A.State.Walking,
+        'updated shape immediately affects real contact clearance');
+    end;
+    Writeln('PASS walking/bicycle registration: route/free transitions, identity, actual footprint');
+  finally A.Free;Peer.Free;M.Free end;
+end;
+
+procedure TestFreeTravelRelease;
+var M:TLaneManager;A,B:TPhysicalAgent;P,Move:TVector3;Saved:TLaneReplayState;H,Parked:Integer;Car:TObject;
+begin
+  M:=TLaneManager.Create;A:=TPhysicalAgent.Create(nil);B:=TPhysicalAgent.Create(nil);Car:=TObject.Create;
   try
     M.SetRoad(1.2,4000);
     A.Path.LoadFromMemory([Vector3(0,0,0),Vector3(0,0,1000),Vector3(0,0,2000)],[1.2,1.2,1.2]);
@@ -563,23 +723,34 @@ begin
     M.SetNarrowPassage(H,42,True,True,0,True);
     B.State.FreeTravel:=True;B.State.TrafficSpeedLimit:=0;
     UpdateRiderTraffic(M,0.1);Saved:=M.CaptureReplay;
-    Check(not Saved[H].PoseValid and(Saved[H].PassageKey=0),'off-route rider releases pose and narrow passage');
-    Check(A.State.TrafficSpeedLimit=MaxSpeed,'off-route avatar cannot leave a phantom traffic obstacle');
-    Check(not Assigned(B.State.TrafficMoveConstraint)and not Assigned(B.State.TrafficHeadingConstraint)
-      and not B.State.LaneOffsetExternal and(B.State.TrafficSpeedLimit=MaxSpeed),
-      'free travel clears route constraints and stale speed limit');
+    Check(Saved[H].PoseValid and(Saved[H].PassageKey=0),'free travel retains live contact pose but releases narrow passage');
+    Check(A.State.TrafficSpeedLimit<4,'free travel actor remains a real obstacle at its actual position');
+    Check(Assigned(B.State.TrafficMoveConstraint)and Assigned(B.State.TrafficHeadingConstraint)
+      and not B.State.LaneOffsetExternal,'free steering keeps contacts without route lane control');
     P:=Vector3(40,0,123);B.State.WorldPosition:=P;B.State.CumulativeDistance:=0;
     PlaceTrafficStartSlot(M,B,3);PlaceTrafficAgent(M,B);
     Check((B.State.WorldPosition-P).Length=0,'registering free travel must not teleport onto route');
     Check(B.State.CumulativeDistance=0,'free travel must not advance to a route start slot');
+    UpdateRiderTraffic(M,0.1);
+    Check(A.State.TrafficSpeedLimit=MaxSpeed,'off-road live contact cannot leave phantom obstacle on route');
+    Move:=B.State.TrafficMoveConstraint(B,P,Vector3(0,0,15),True);
+    Check((Move-Vector3(0,0,15)).Length<0.00001,'free movement forty metres off route remains unrestricted');
+    B.State.WorldPosition:=P+Move;UpdateRiderTraffic(M,0.1);Saved:=M.CaptureReplay;
+    Check((B.State.WorldPosition-(P+Move)).Length<0.00001,'traffic update never pulls free actor to road');
+    Check(Saved[H].PoseValid and(Saved[H].PassageKey=0)and not B.State.LaneOffsetExternal,'off-road movement retains contacts only');
+    Parked:=M.RegisterRider(Car);M.SetParticipantShape(Parked,tpkParkedVehicle,2.5,1,1.8);
+    M.SetRiderPose(Parked,B.State.WorldPosition+Vector3(5,0,0),Vector3(1,0,0),0,0,0);
+    Move:=B.State.TrafficMoveConstraint(B,B.State.WorldPosition,Vector3(10,0,0),False);
+    Check((Move.X>0)and(Move.X<5)and(Abs(Move.Z)<0.00001),'off-route free actor cannot tunnel through parked box');
+    M.UnregisterRider(Parked);
     B.State.WorldPosition:=Vector3(0,0,105);B.State.FreeTravel:=False;
     UpdateRiderTraffic(M,0.1);Saved:=M.CaptureReplay;
     Check(Saved[H].PoseValid and Assigned(B.State.TrafficMoveConstraint)
       and Assigned(B.State.TrafficHeadingConstraint)and B.State.LaneOffsetExternal,
       'returning to route restores traffic without another registration');
     Check(A.State.TrafficSpeedLimit<4,'returning avatar participates in traffic again');
-    Writeln('PASS free travel: release, no placement teleport, route return');
-  finally A.Free;B.Free;M.Free end;
+    Writeln('PASS free travel: live contacts, no lane attraction, parked box, route return');
+  finally A.Free;B.Free;M.Free;Car.Free end;
 end;
 
 procedure TestKinematicTraffic(Width: Single);
@@ -625,8 +796,16 @@ begin
 end;
 
 begin
-  TestStart;TestCompanionStart;TestMovement;TestAgentPlacement;TestRoomStartSlots;TestRemoteCoasting;TestFollowing(10);TestFollowing(30);TestFollowing(144);
-  TestFreeTravelRelease;TestKinematicTraffic(8);TestKinematicTraffic(1.2);
+  if ParamStr(1)='--terminaltrace' then begin TestOncomingCorridor(10,False,True);Halt end;
+  TestSlopeEncounter(False,False,5,False);
+  TestSlopeEncounter(True,True,5,False);
+  TestSlopeEncounter(True,False,18,False);
+  TestSlopeEncounter(True,False,5,False,1.5);
+  TestSlopeEncounter(True,False,5,False,0,True);
+  TestSlopeEncounter(True,False,5,True);
+  WriteLn('PASS mirrored return on a grade, separate decks, different routes and departing pairs');
+  TestRiderSignals;TestStart;TestCompanionStart;TestMovement;TestAgentPlacement;TestRoomStartSlots;TestRemoteCoasting;TestFollowing(10);TestFollowing(30);TestFollowing(144);
+  TestRegistrationShapes;TestFreeTravelRelease;TestKinematicTraffic(8);TestKinematicTraffic(1.2);
   TestNarrowPassageKeys;
   TestPassagePriority;
   TestAlongsideTarget;

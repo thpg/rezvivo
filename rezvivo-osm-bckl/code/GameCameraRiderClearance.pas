@@ -1,13 +1,103 @@
 unit GameCameraRiderClearance;
 {$mode objfpc}{$H+}
+{$modeswitch advancedrecords}
 interface
 uses CastleVectors, GameCameraEncounters;
+type
+  { The raw tracked camera is independent of this correction. Save only
+    the filter state in the replay, never pointers to live actors. }
+  TPeopleLensState=record
+    Ready:Boolean;
+    Shot:Cardinal;
+    Chase:Boolean;
+    Previous,Velocity:TVector3;
+    Lift,Hold:Single;
+  end;
+  TPeopleLensPath=record
+    Origin,Velocity:TVector3;
+    Required,Predicted:Single;
+    Cut:Boolean;
+    procedure Start(var State:TPeopleLensState;const P,InitialVelocity:TVector3;
+      Dt:Single;Shot:Cardinal;Chase:Boolean);
+    procedure Offer(const Feet,Fwd:TVector3;Speed,Height:Single;OnFoot:Boolean);
+    function Resolve(var State:TPeopleLensState;Dt:Single):Single;
+  end;
 { Lens and near plane against a conservative moving rider envelope. This is
   CPU geometry, independent of render meshes, pose LOD and GPU readbacks. }
 function CameraCrossesRider(const A,B:TVector3;const Rider:TCameraRider;
   Dt:Single):Boolean;
 implementation
 uses Math;
+
+function Falloff(Value,FullAt,ZeroAt:Single):Single;inline;
+var X:Single;
+begin
+  X:=EnsureRange((ZeroAt-Value)/(ZeroAt-FullAt),0.0,1.0);
+  Result:=X*X*(3-2*X);
+end;
+
+procedure TPeopleLensPath.Start(var State:TPeopleLensState;
+  const P,InitialVelocity:TVector3;Dt:Single;Shot:Cardinal;Chase:Boolean);
+var Delta:TVector3;
+begin
+  Origin:=P;Required:=0;Predicted:=0;
+  Delta:=P-State.Previous;
+  Cut:=not State.Ready or (Shot<>State.Shot) or (Chase<>State.Chase) or
+    (Delta.LengthSqr>Sqr(Max(2.0,40*Dt))) or (Dt>0.3);
+  if Cut then begin
+    State:=Default(TPeopleLensState);
+    State.Ready:=True; State.Shot:=Shot; State.Chase:=Chase;
+    State.Velocity:=InitialVelocity;
+  end else if Dt>0.00001 then
+    State.Velocity:=State.Velocity+(Delta*(1/Dt)-State.Velocity)*(1-Exp(-Dt*22));
+  State.Previous:=P;Velocity:=State.Velocity;
+end;
+
+procedure TPeopleLensPath.Offer(const Feet,Fwd:TVector3;Speed,Height:Single;OnFoot:Boolean);
+var D,V:TVector3; T,Radius,R2,Top,Lift,Weight,V2,TimeToPass,RangeSq:Single;
+begin
+  D:=Feet-Origin;
+  { Ignore other decks. Height includes headroom above the helmet or head.
+    Avoid querying the scene, skeleton or collision engine for these bounds. }
+  if (D.Y>0.30)or(D.Y< -Height-0.65)or(Abs(D.X)>28)or(Abs(D.Z)>28) then Exit;
+  Radius:=0.66;
+  if not OnFoot then Radius:=1.02;
+  Top:=D.Y+Height+0.38;
+  RangeSq:=Sqr(D.X)+Sqr(D.Z);
+  if (RangeSq<Sqr(Radius)) and (Top>Required) then Required:=Top;
+  V:=Velocity-Fwd*Speed;
+  V2:=Sqr(V.X)+Sqr(V.Z);
+  T:=0;
+  if V2>0.01 then T:=EnsureRange((D.X*V.X+D.Z*V.Z)/V2,0.0,0.82);
+  R2:=Sqr(D.X-V.X*T)+Sqr(D.Z-V.Z*T);
+  if R2>Sqr(Radius+0.42) then Exit;
+  { Reach full height just before contact. On a slope predict the height
+    of the lens relative to the obstacle, without chasing another deck. }
+  { T is capped for the lateral miss test. Derive a lower bound for
+    arrival from the actual range, or the cap pulls in a slow rider early. }
+  TimeToPass:=Max(0.0,(Sqrt(RangeSq)-Radius)/Sqrt(Max(0.01,V2)));
+  Weight:=Falloff(Sqrt(R2),Radius,Radius+0.42)*Falloff(TimeToPass,0.12,0.74);
+  Lift:=(Top-EnsureRange(V.Y*T,-0.65,0.65))*Weight;
+  if Lift>Predicted then Predicted:=Lift;
+end;
+
+function TPeopleLensPath.Resolve(var State:TPeopleLensState;Dt:Single):Single;
+var Goal:Single;
+begin
+  Goal:=Max(Required,Predicted);
+  if Cut then State.Lift:=Goal
+  else if Dt>0 then begin
+    if Goal>=State.Lift then begin
+      State.Lift:=Goal+(State.Lift-Goal)*Exp(-Dt*22);
+      State.Hold:=0.10;
+    end else if State.Hold>0 then State.Hold:=Max(0.0,State.Hold-Dt)
+    else State.Lift:=Goal+(State.Lift-Goal)*Exp(-Dt*3.4);
+  end;
+  State.Lift:=Max(State.Lift,Required);
+  if State.Lift<0.002 then State.Lift:=0;
+  Result:=State.Lift;
+end;
+
 function CameraCrossesRider(const A,B:TVector3;const Rider:TCameraRider;
   Dt:Single):Boolean;
 var F,R,V0,V1,Step:TVector3;Lo,Hi,T0,T1,X,D,H:Single;I:Integer;

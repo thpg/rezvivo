@@ -20,7 +20,7 @@ uses Osm3dStaticGeometry,
 type
   { Анимированная вода как «шейдер композита» (Osm3dCompositeShader).
     Регистрируется в GROUND_MATERIALS[GROUND_MAT_WATER].ShaderClass.
-    Open Sea style: wave-packet swell + FBM micro-surface + spectral tint +
+    Open Sea style: directional swell + FBM micro-surface + spectral tint +
     sun glint. Параметры: WaterWaveSize / WaterSeaState / WaterLevelLift. }
   TWaterCompositeShader = class(TCompositeShader)
   protected
@@ -53,8 +53,8 @@ uses
 
 { Reference: Open Sea / Realtime Ocean, supplied as a visual reference.
   https://qdtipu6rd2myk.ok.kimi.link/.
-  Reference lighting, gradient FBM, Fresnel/glitter/foam. Infinite crossing
-  swells replaced by compact wave packets to avoid a lattice from above.
+  Reference lighting, gradient FBM, Fresnel/glitter/foam. A directional
+  spectrum with two phase domains replaces the grid of wave packets.
   Water remains in the terrain composite: normals animate, mesh stays draped.
   Source-body scale is baked once; global world XZ keeps phases across tiles.
   Demo plane-edge fog/bloom are replaced by the scene's existing rendering. }
@@ -69,23 +69,32 @@ const
     '  float a=6.28318530718*fract((h.x+h.y)*h.z);' + #10 +
     '  return vec2(cos(a),sin(a));' + #10 +
     '}' + #10 +
-    'float waterNoise(vec2 p) {' + #10 +
-    '  vec2 i=floor(p), f=fract(p);' + #10 +
-    '  // Quintic fade has zero first/second derivatives at both cell edges.' + #10 +
+    'vec3 waterNoiseSlope(vec2 p) {' + #10 +
+    '  vec2 i=floor(p),f=fract(p);' + #10 +
     '  vec2 u=f*f*f*(f*(f*6.0-15.0)+10.0);' + #10 +
-    '  float a=dot(waterHash(i),f);' + #10 +
-    '  float b=dot(waterHash(i+vec2(1,0)),f-vec2(1,0));' + #10 +
-    '  float c=dot(waterHash(i+vec2(0,1)),f-vec2(0,1));' + #10 +
-    '  float d=dot(waterHash(i+vec2(1,1)),f-vec2(1,1));' + #10 +
-    '  return mix(mix(a,b,u.x),mix(c,d,u.x),u.y);' + #10 +
+    '  vec2 du=30.*f*f*(f-1.)*(f-1.);' + #10 +
+    '  vec2 ga=waterHash(i),gb=waterHash(i+vec2(1,0));' + #10 +
+    '  vec2 gc=waterHash(i+vec2(0,1)),gd=waterHash(i+vec2(1,1));' + #10 +
+    '  float a=dot(ga,f),b=dot(gb,f-vec2(1,0));' + #10 +
+    '  float c=dot(gc,f-vec2(0,1)),d=dot(gd,f-vec2(1,1));' + #10 +
+    '  float low=mix(a,b,u.x),high=mix(c,d,u.x);' + #10 +
+    '  vec2 slope=mix(mix(ga,gb,u.x),mix(gc,gd,u.x),u.y);' + #10 +
+    '  slope+=du*vec2(mix(b-a,d-c,u.y),high-low);' + #10 +
+    '  return vec3(mix(low,high,u.y),slope);' + #10 +
     '}' + #10 +
-    'float waterFbm(vec2 p,float footprint) {' + #10 +
+    'float waterNoise(vec2 p) { return waterNoiseSlope(p).x; }' + #10 +
+    '// Transform each gradient back to the original coordinates before summing.' + #10 +
+    'vec3 waterNoiseOctave(vec2 p,mat2 rot,vec2 offset) {' + #10 +
+    '  vec3 n=waterNoiseSlope(rot*p+offset);' + #10 +
+    '  return vec3(n.x,n.yz*rot);' + #10 +
+    '}' + #10 +
+    'vec3 waterFbm(vec2 p,float footprint) {' + #10 +
     '  vec3 fade=1.0-smoothstep(vec3(0.2),vec3(0.7),footprint*vec3(1.0,2.236068,3.605551));' + #10 +
-    '  float a=0.0,b=0.0,c=0.0;' + #10 +
-    '  if(water_skip_zero<0.5 || fade.x>0.0)a=fade.x*waterNoise(p);' + #10 +
-    '  if(water_skip_zero<0.5 || fade.y>0.0)b=0.5*fade.y*waterNoise(mat2(2,1,-1,2)*p+vec2(17.3,9.1));' + #10 +
-    '  if(water_skip_zero<0.5 || fade.z>0.0)c=0.25*fade.z*waterNoise(mat2(3,2,-2,3)*p+vec2(42.7,28.6));' + #10 +
-    '  return a+b+c;' + #10 +
+    '  vec3 result=vec3(0.);' + #10 +
+    '  if(water_skip_zero<.5 || fade.x>0.)result=fade.x*waterNoiseSlope(p);' + #10 +
+    '  if(water_skip_zero<.5 || fade.y>0.)result+=.5*fade.y*waterNoiseOctave(p,mat2(2,1,-1,2),vec2(17.3,9.1));' + #10 +
+    '  if(water_skip_zero<.5 || fade.z>0.)result+=.25*fade.z*waterNoiseOctave(p,mat2(3,2,-2,3),vec2(42.7,28.6));' + #10 +
+    '  return result;' + #10 +
     '}' + #10;
 
   WATER_VERTEX_GLSL: AnsiString =
@@ -113,8 +122,23 @@ const
     'uniform float sea_state;' + #10 +
     '#ifndef GC_SUN_DIR_UNIFORM' + #10 + '#define GC_SUN_DIR_UNIFORM' + #10 + 'uniform vec3 gc_SunDirToward;' + #10 + '#endif' + #10 +
     'vec4 position_eye_to_world_space(vec4 position_eye);' + #10 +
-    'float waterFbm(vec2 p,float footprint);' + #10 +
     'vec3 gWaterToCamera;vec4 rzWaterRequest=vec4(0);' + #10 +
+    '#if __VERSION__ >= 330 || (defined(GL_ES) && __VERSION__ >= 300)' + #10 +
+    '// Split each float into two 12-bit parts. The four products are exact.' + #10 +
+    '// Reduce the large terms separately before adding local metres. Mali can' + #10 +
+    '// optimise the arithmetic split below away and move the waves at tile edges.' + #10 +
+    'vec2 waterCoordinates(vec2 local, float frequency) {' + #10 +
+    '  vec3 inputValue=vec3(waterOriginHi,frequency);' + #10 +
+    '  vec3 hi=uintBitsToFloat(floatBitsToUint(inputValue)&uvec3(0xfffff000u));' + #10 +
+    '  vec3 lo=inputValue-hi;' + #10 +
+    '  // Use fract in cycles. With constant ice frequencies, a sum of mod' + #10 +
+    '  // calls can fold back into one imprecise world-space multiplication.' + #10 +
+    '  vec2 phase=(fract(hi.xy*(hi.z/256.))+fract(hi.xy*(lo.z/256.))' + #10 +
+    '             +fract(lo.xy*(hi.z/256.)))*256.;' + #10 +
+    '  phase+=lo.xy*lo.z+waterOriginLo*frequency;' + #10 +
+    '  return mod(mod(phase,256.)+mod(local*frequency,256.),256.);' + #10 +
+    '}' + #10 +
+    '#else' + #10 +
     '// Compensated product: keep fractional phase even millions of metres away.' + #10 +
     'float waterProductError(float a,float b,float product) {' + #10 +
     '  float ac=4097.0*a, bc=4097.0*b;' + #10 +
@@ -131,46 +155,57 @@ const
     '  return vec2(waterCoordinate(local.x,waterOriginHi.x,waterOriginLo.x,frequency,256.0),' + #10 +
     '              waterCoordinate(local.y,waterOriginHi.y,waterOriginLo.y,frequency,256.0));' + #10 +
     '}' + #10 +
+    '#endif' + #10 +
     '' + #10 +
-    '// Compact wave packets: no pair of infinite wave fronts can form a lattice.' + #10 +
-    '// Jittered overlapping supports have zero height and slope at their boundary.' + #10 +
-    'vec4 waterPacketHash(vec2 p) {' + #10 +
-    '  p=mod(p,256.0);' + #10 +
-    '  vec4 h=fract(p.xyxy*vec4(.1031,.1030,.0973,.1099));' + #10 +
-    '  h+=dot(h,h.wzxy+33.33);' + #10 +
-    '  return fract((h.xxyz+h.yzzw)*h.zywx);' + #10 +
+    '// Integer wave numbers preserve the wrapped phase between world origins.' + #10 +
+    '// Each vector holds four travelling waves. Their speeds follow deep-water' + #10 +
+    '// dispersion, with the size of the water body already included in t.' + #10 +
+    'vec3 waterBand(vec2 p,float t,vec4 pixel,float spread,vec4 kx,vec4 kz,vec4 phase0) {' + #10 +
+    '  vec4 lengthK=sqrt(kx*kx+kz*kz);' + #10 +
+    '  vec4 dx=kx/lengthK,dz=kz/lengthK;' + #10 +
+    '  vec4 across=dz*.8-dx*.6;' + #10 +
+    '  vec4 weight=1.-mix(2.1,.58,spread)*across*across;' + #10 +
+    '  weight*=mix(1.16,1.,spread);' + #10 +
+    '  // Project the pixel along the actual crest normal, not the longest' + #10 +
+    '  // footprint axis. Looking along a river still resolves lateral waves.' + #10 +
+    '  vec4 du=kx*pixel.x+kz*pixel.y, dv=kx*pixel.z+kz*pixel.w;' + #10 +
+    '  weight*=1.-smoothstep(vec4(.07),vec4(.335),sqrt(du*du+dv*dv));' + #10 +
+    '  vec4 phase=kx*p.x+kz*p.y+phase0-t*sqrt((9.81*6.28318530718/2048.)*lengthK);' + #10 +
+    '  vec4 slopes=weight*cos(phase);' + #10 +
+    '  float h=dot(weight/lengthK,sin(phase));' + #10 +
+    '  return vec3(h,dot(slopes,dx),dot(slopes,dz));' + #10 +
     '}' + #10 +
-    'vec3 waterPackets(vec2 p,float t,float footprint) {' + #10 +
-    '  vec2 cell=floor(p),f=fract(p)-.5;' + #10 +
-    '  vec3 result=vec3(0);' + #10 +
-    '  for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {' + #10 +
-    '    vec2 offset=vec2(float(x),float(y));' + #10 +
-    '    vec4 random=waterPacketHash(cell+offset);' + #10 +
-    '    vec2 r=f-offset-(random.xy-.5)*.6;' + #10 +
-    '    float support=max(0.0,1.0-dot(r,r)/1.44);' + #10 +
-    '    if(water_skip_zero>.5 && support==0.0)continue;' + #10 +
-    '    vec2 direction=normalize(vec2(.8,.6)+(random.w-.5)*vec2(-.6,.8)*(.85+rz_surface.y*2.2));' + #10 +
-    '    float frequency=mix(1.65,2.85,random.z);' + #10 +
-    '    float fade=1.0-smoothstep(.025,.10,footprint*frequency);' + #10 +
-    '    if(water_skip_zero>.5 && fade==0.0)continue;' + #10 +
-    '    vec2 k=6.28318530718*frequency*direction;' + #10 +
-    '    float phase=dot(k,r)+random.w*6.28318530718-t*sqrt(frequency)*.63;' + #10 +
-    '    float s=sin(phase),c=cos(phase),e=support*support*support;' + #10 +
-    '    vec2 de=(-6.0/1.44)*r*support*support;' + #10 +
-    '    result+=fade*vec3(e*s,de*s+e*c*k);' + #10 +
-    '  }' + #10 +
-    '  return result;' + #10 +
-    '}' + #10 +
-    'vec3 waterSwell(vec2 p,float t,float scale,float pixelMetres) {' + #10 +
-    '  float frequency=1.0/(75.0*scale);' + #10 +
-    '  vec3 a=waterPackets(waterCoordinates(p,frequency),t,pixelMetres*frequency);' + #10 +
-    '  // Integer rotation preserves the compensated 256-cell phase across tiles.' + #10 +
-    '  mat2 rotation=mat2(2,1,-1,2);' + #10 +
-    '  float frequencyB=1.0/(23.0*2.236067978*scale);' + #10 +
-    '  vec3 b=waterPackets(rotation*waterCoordinates(p,frequencyB)+vec2(31.7,19.3),t*1.43,pixelMetres*frequencyB*2.236067978);' + #10 +
-    '  vec2 bGradient=vec2(dot(rotation[0],b.yz),dot(rotation[1],b.yz));' + #10 +
-    '  return vec3((a.x*.95+b.x*.29)*scale,' + #10 +
-    '    a.yz*(.95*scale*frequency)+bGradient*(.29*scale*frequencyB));' + #10 +
+    'vec3 waterSwell(vec2 p,float t,float scale,vec4 footprint) {' + #10 +
+    '  // A 2048 m phase domain at sea scale. Use two different periods so that' + #10 +
+    '  // a narrow river cannot tile the same pattern every few metres.' + #10 +
+    '  const float ratio=.816496581;' + #10 +
+    '  const float turn=6.28318530718/256.;' + #10 +
+    '  vec2 q=waterCoordinates(p,.125/scale)*turn;' + #10 +
+    '  vec2 longQ=waterCoordinates(p,.125*ratio/scale)*turn;' + #10 +
+    '  vec4 pixel=footprint/(2048.*scale);' + #10 +
+    '  float spread=clamp(rz_surface.y*(1./1.5),0.,1.);' + #10 +
+    '  // Bend a shared wave front. Include the displacement in the analytic' + #10 +
+    '  // slope so that the highlight moves with its crest.' + #10 +
+    '  vec3 b=vec3(-7.,12.,16.)*q.x+vec3(15.,-7.,-23.)*q.y-t*vec3(.31,.22,.46);' + #10 +
+    '  vec3 a=vec3(.006,.004,.0026);' + #10 +
+    '  vec3 c=cos(b)*a;' + #10 +
+    '  vec2 bend=vec2(dot(c,vec3(-7.,12.,16.)),dot(c,vec3(15.,-7.,-23.)));' + #10 +
+    '  vec2 wind=vec2(.8,.6);' + #10 +
+    '  vec2 shift=wind*dot(sin(b),a);' + #10 +
+    '  longQ+=shift*ratio;' + #10 +
+    '  q+=shift;' + #10 +
+    '  float longT=t*sqrt(ratio);' + #10 +
+    '  vec4 wide=pixel*ratio;' + #10 +
+    '  vec3 h=waterBand(longQ,longT,wide,spread,vec4(36,52,43,65),vec4(25,11,53,22),vec4(1.5,4.1,2.7,.1))' + #10 +
+    '        +waterBand(longQ,longT,wide,spread,vec4(68,31,86,59),vec4(43,79,26,82),vec4(3.9,.4,5.1,2.6))' + #10 +
+    '        +waterBand(longQ,longT,wide,spread,vec4(92,109,61,126),vec4(59,31,106,58),vec4(.6,3.8,5.9,.3));' + #10 +
+    '  h.x/=ratio;' + #10 +
+    '  h+=waterBand(q,t,pixel,spread,vec4(64,126,108,144),vec4(103,14,86,42),vec4(2.5,5.,.01,1.9))' + #10 +
+    '    +waterBand(q,t,pixel,spread,vec4(151,93,196,166),vec4(80,161,22,157),vec4(2.1,4.7,.7,.5))' + #10 +
+    '    +waterBand(q,t,pixel,spread,vec4(82,263,183,314),vec4(236,51,224,79),vec4(1.8,3.1,4.2,2.3))' + #10 +
+    '    +waterBand(q,t,pixel,spread,vec4(277,178,457,337),vec4(209,366,147,375),vec4(4.5,1.8,5.1,.8));' + #10 +
+    '  h.yz+=dot(h.yz,wind)*bend;' + #10 +
+    '  return vec3(h.x*(2048./6.28318530718)*scale,h.yz)*.0385;' + #10 +
     '}' + #10 +
     'void PLUG_fragment_eye_space(const vec4 vertex_eye,inout vec3 normal_eye) {' + #10 +
     '  gWaterToCamera=position_eye_to_world_space(vec4(-vertex_eye.xyz,0.0)).xyz;' + #10 +
@@ -196,39 +231,34 @@ const
     '  vec2 xz=water_data.xy;' + #10 +
     '  vec2 p=xz;' + #10 +
     '  float t=time/sqrt(scale);' + #10 +
-    '  float pixelMetres=max(length(dFdx(gWaterToCamera.xz)),length(dFdy(gWaterToCamera.xz)));' + #10 +
-    '  // Half-resolution normals must select the same waves as the main view.' + #10 +
-    '  pixelMetres*=rz_capture>.5 ? .5 : 1.0;' + #10 +
+    '  vec4 pixelXZ=vec4(dFdx(gWaterToCamera.xz),dFdy(gWaterToCamera.xz));' + #10 +
+    '  pixelXZ*=rz_capture>.5 ? .5 : 1.;' + #10 +
+    '  float pixelMetres=max(length(pixelXZ.xy),length(pixelXZ.zw));' + #10 +
     '  float sea=0.25+1.5*clamp(sea_state,0.0,1.0);' + #10 +
-    '  // Retain broad waves at twice the previous pixel footprint. Apply the' + #10 +
-    '  // same LOD scale to packet filtering; capillary ripples keep their own AA.' + #10 +
-    '  float swellPixelMetres=pixelMetres/2.0;' + #10 +
-    '  // Reflected buildings need moving broad normals well beyond the near ripples.' + #10 +
-    '  if(rz_available>.5 || rz_capture>.5)swellPixelMetres*=.25;' + #10 +
-    '  float broadFade=1.0-smoothstep(0.3,1.5,swellPixelMetres/scale);' + #10 +
+    '  // Only cull the entire spectrum when even the longest crests are far away.' + #10 +
+    '  float broadFade=1.0-smoothstep(3.,16.,pixelMetres/scale);' + #10 +
     '  float crest=0.0; vec3 n0=vec3(0,1,0);' + #10 +
     '  if (broadFade>0.001) {' + #10 +
-    '    vec3 swell=waterSwell(p,t,scale,swellPixelMetres)*sea;' + #10 +
+    '    vec3 swell=waterSwell(p,t,scale,pixelXZ)*sea;' + #10 +
     '    crest=swell.x*broadFade;' + #10 +
     '    n0=normalize(mix(n0,normalize(vec3(-swell.y,1.0,-swell.z)),broadFade));' + #10 +
     '  }' + #10 +
     '  // Capillary ripples shrink more slowly than swell; default sea is exactly 1x.' + #10 +
     '  float microFrequency=max(wave_size,0.05)/(0.55*max(sqrt(scale),0.12));' + #10 +
     '  float mt=time;' + #10 +
-    '  float footprint=max(length(dFdx(gWaterToCamera.xz)),length(dFdy(gWaterToCamera.xz)))*microFrequency;' + #10 +
-    '  footprint*=rz_capture>.5 ? .5 : 1.0;' + #10 +
+    '  float footprint=pixelMetres*microFrequency;' + #10 +
     '  float microFade=1.0-smoothstep(0.08,0.5,footprint);' + #10 +
     '  vec3 detail=vec3(0);' + #10 +
     '  float glitterNoise=0.5;' + #10 +
     '  if (microFade>0.001) {' + #10 +
     '    vec2 a=waterCoordinates(xz,0.85*microFrequency)+vec2(mt*0.55,mt*0.32);' + #10 +
     '    vec2 b=waterCoordinates(xz,2.1*microFrequency)+vec2(-mt*0.4,mt*0.5);' + #10 +
-    '    float fb=waterFbm(b,footprint*2.1);' + #10 +
-    '    float h=waterFbm(a,footprint*0.85)+0.45*fb;' + #10 +
-    '    float hx=waterFbm(a+vec2(0.085,0),footprint*0.85)+0.45*waterFbm(b+vec2(0.21,0),footprint*2.1);' + #10 +
-    '    float hz=waterFbm(a+vec2(0,0.085),footprint*0.85)+0.45*waterFbm(b+vec2(0,0.21),footprint*2.1);' + #10 +
-    '    detail=vec3(h-hx,0,h-hz)*1.5*(sea*0.6+0.4)*microFade;' + #10 +
-    '    glitterNoise=fb*0.5+0.5;' + #10 +
+    '    vec3 fa=waterFbm(a,footprint*.85);' + #10 +
+    '    vec3 fb=waterFbm(b,footprint*2.1);' + #10 +
+    '    // Evaluate the derivatives with the height, without forward differences.' + #10 +
+    '    vec2 slope=fa.yz*.085+fb.yz*.0945;' + #10 +
+    '    detail=vec3(-slope.x,0.,-slope.y)*1.25*(sea*.6+.4)*microFade;' + #10 +
+    '    glitterNoise=fb.x*.5+.5;' + #10 +
     '  }' + #10 +
     '  vec3 N=normalize(n0+detail);rzWaterRequest=vec4(N*.5+.5,1.0);' + #10 +
     '  if(rz_capture>.5)return;' + #10 +
@@ -260,7 +290,7 @@ const
     '  float nh=max(dot(N,H),0.0);' + #10 +
     '  color+=sun*(pow(nh,500.0)*mix(0.4,3.4,glitterNoise)*microFade+pow(nh,48.0)*0.12);' + #10 +
     '  if (crest>1.0) {' + #10 +
-    '    float foamNoise=waterFbm(waterCoordinates(xz,1.1*microFrequency)+vec2(mt*0.22,mt*0.14),footprint*1.1)*0.5+0.5;' + #10 +
+    '    float foamNoise=waterFbm(waterCoordinates(xz,1.1*microFrequency)+vec2(mt*0.22,mt*0.14),footprint*1.1).x*0.5+0.5;' + #10 +
     '    float foam=smoothstep(0.5,0.95,foamNoise)*smoothstep(1.0,2.0,crest);' + #10 +
     '    color=mix(color,vec3(0.82,0.88,0.9),clamp(foam*0.85,0.0,1.0));' + #10 +
     '  }' + #10 +
@@ -297,7 +327,7 @@ begin
     a zero request on dry material would erase the ground effect's puddles. }
   { CGE prepends effect parts while assembling the final shader. Keep shared
     declarations/helpers and their callers in one part: a separate noise part
-    placed water_skip_zero after waterPackets in the linked ground shader. }
+    placed water_skip_zero after its use in the linked ground shader. }
   PartFrag.Contents   := RTX_MATERIAL_GLSL+SUN_DISC_GLSL+WATER_NOISE_GLSL+
     WATER_FRAGMENT_GLSL+#10+
     'void PLUG_fragment_end(inout vec4 color){if(rz_capture>.5 && abs(water_mat_id-20.0)<.5)color=rzWaterRequest;}';

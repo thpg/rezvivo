@@ -162,7 +162,193 @@ begin
   Check((C[0].Z= -6) and (C[3].X=12),'endpoints changed')
 end;
 
+procedure TwinDecks;
+var S:TBridgeSpecArray;Pass,I:Integer;
 begin
-  Bank;Walkways;SeparateRoads;ShortBend;
+  SetLength(S,4);
+  for Pass:=0 to 4 do
+  begin
+    S[0]:=Span(31,GROUND_MAT_ROAD_SECOND,7.5,0,10);
+    S[1]:=Span(32,GROUND_MAT_ROAD_SECOND,7.5,-8.7,10.16,True);
+    S[2]:=Span(33,GROUND_MAT_ROAD_FOOTWAY,2.2,6.35,10.12);
+    S[3]:=Span(34,GROUND_MAT_ROAD_FOOTWAY,2.2,-14.5,10.12);
+    for I:=0 to 3 do S[I].RiverName:='River';
+    for I:=0 to 1 do S[I].SplitBridgeName:='Bridge';
+    case Pass of
+      1: S[1].Layer:=2;
+      2: S[1].SplitBridgeName:='Separate';
+      3: S[1].CenterY[1]:=15;
+      4: S[0].ExplicitDetails:=True
+    end;
+    TBridgeBuilder.PairCarriageways(S);
+    TBridgeBuilder.JoinWalkways(S);
+    if Pass<>0 then begin
+      Check(not S[0].CommonDeck and not S[1].CommonDeck,'independent decks merged');
+      Continue
+    end;
+    Check(S[0].CommonDeck and S[1].CommonDeck,'missed paired carriageways');
+    Check(Abs(S[0].Width-8.7)<0.001,'median open');
+    Check((S[0].CenterY[0]=S[1].CenterY[1]) and (S[0].CenterY[1]=S[1].CenterY[0]),'paired levels');
+    for I:=0 to 1 do
+      Check((S[I].Details.PositiveRail=brNone) and (S[I].Details.NegativeRail=brNone),'interior barrier');
+    Check((S[2].CurbSign<>0) and (S[3].CurbSign<>0),'unconnected outer walks')
+  end
+end;
+
+procedure StreamBanks;
+var A,B:Single;
+begin
+  Check(TBridgeBuilder.LevelDryBanks(17.93,14.72,14.71,16,16.01,16.02,16.03),
+    'canal pulled level bank joints down to its waterline');
+  Check(not TBridgeBuilder.LevelDryBanks(17.93,14.72,14.71,16,16.01,16.02,14.8),
+    'one low approach was ignored');
+  Check(not TBridgeBuilder.LevelDryBanks(42.4,15.92,15.93,16.4,15.4,16.6,15.3),
+    'opposing real gradients were replaced');
+  Check(not TBridgeBuilder.LevelDryBanks(18,14.72,14.71,19,19.01,19.02,19.03),
+    'deep water relief incorrectly forced to shore height');
+  Check(not TBridgeBuilder.LevelDryBanks(5.4,1819.82,1818.31,1820.11,1818.69,1820.2,1818.7),
+    'steep rural bridge was flattened');
+  Check(TBridgeBuilder.BankLevels(5.4,1.75,1819.82,1818.31,1819.98,A,B),
+    'short descending stream crossing needs bank joints');
+  Check((A>B) and (A-B<0.73) and (Abs(A-1819.82)<0.52) and (Abs(B-1818.31)<0.52),
+    'deck did not spread drop over its approaches');
+  Check(TBridgeBuilder.BankLevels(4.1,1.1,1813.12,1814.14,1814.20,A,B) and (A<B),
+    'ascending stream crossing reversed');
+  Check(not TBridgeBuilder.BankLevels(8.0,1.2,14,9,14,A,B),'steep drop flattened');
+  Check(not TBridgeBuilder.BankLevels(8.0,1.2,11,11,15,A,B),'raised grade flattened');
+  Check(not TBridgeBuilder.BankLevels(8.0,4.0,11,12.5,12.5,A,B),'major road treated as trail');
+  Check(TBridgeBuilder.BankLevels(86.0,6.0,11,11.9,12.0,A,B) and (A=11) and (Abs(B-11.9)<0.001),
+    'gentle bank elevations changed')
+end;
+
+procedure FlaredApproach;
+var S:TBridgeSpecArray;R:TRoadMeshes;I,W:Integer;M:TMesh;V:TMeshVertex;
+    P:TMeshVertexArray; Ind:TMeshIndexArray;
+  procedure Corner(X,Z:Single);
+  begin
+    V.Position:=Vector3(X,10,Z);M.AddVertex(V)
+  end;
+begin
+  R:=Default(TRoadMeshes);
+  SetLength(S,2); S[0]:=Span(31,GROUND_MAT_ROAD_SECOND,7.5,0,10);
+  S[1]:=Span(32,GROUND_MAT_ROAD_SECOND,7.5,-8.7,10.16,True);
+  for I:=0 to 1 do begin S[I].RiverName:='River';S[I].SplitBridgeName:='Bridge' end;
+  S[0].ApprStartWayId:=151;
+  TBridgeBuilder.PairCarriageways(S);
+  Check((Abs(S[0].Median[0].Z+4.35)<0.001) and (S[0].Median[0].Z=S[1].Median[1].Z),
+    'sign axis must be the shared median');
+  V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);
+  M:=TMesh.Create('approach'); R.Secondary:=M;
+  try
+    for W:=0 to 1 do
+    begin
+      V.OsmId:=151+W;
+      Corner(-11,1.3);Corner(-9,-5.9);Corner(1.05,-3.6);Corner(-1.05,3.6);
+      M.AddTriangle(W*4,W*4+1,W*4+2);M.AddTriangle(W*4,W*4+2,W*4+3)
+    end;
+    TBridgeBuilder.ClipRoadsUnderDecks(S,R,nil);
+    P:=M.Vertices;Ind:=M.Indices;
+    Check((Length(P)=8) and (M.TriangleCount=4),'approach trimmed away');
+    Check((Abs(P[Ind[2]].Position.Z+4.35+2/64)<0.001) and (Abs(P[Ind[5]].Position.Z-4.35)<0.001)
+      and (Abs(P[Ind[2]].Position.X-P[Ind[5]].Position.X)<0.001),'skewed bank must meet full deck width');
+    Check((Abs(P[Ind[8]].Position.X-1.05)<0.001) and (Abs(P[Ind[11]].Position.Z-3.6)<0.001),
+      'parallel unconnected road changed')
+  finally M.Free end;
+
+  M:=TMesh.Create('short approach');R.Secondary:=M;
+  try
+    V.OsmId:=151;
+    Corner(-9,3.75);Corner(-9,-3.75);
+    Corner(-1.5,-3.75);Corner(-1.5,3.75);Corner(0,-3.75);Corner(0,3.75);
+    M.AddTriangle(0,1,2);M.AddTriangle(0,2,3);
+    M.AddTriangle(3,2,4);M.AddTriangle(3,4,5);
+    TBridgeBuilder.ClipRoadsUnderDecks(S,R,nil);P:=M.Vertices;Ind:=M.Indices;
+    Check((P[Ind[2]].Position.Z< -4.35) and (P[Ind[2]].Position.Z> -4.40),
+      'asphalt gap in short approach to shared deck');
+    Check((Abs(P[Ind[1]].Position.Z+3.75)<0.001) and (Abs(P[Ind[5]].Position.Z-3.75)<0.001),
+      'widening moved the shoulder or the upstream road')
+  finally M.Free end
+end;
+
+procedure SkewBank;
+var S:TBridgeSpecArray;R:TRoadMeshes;M:TMesh;V:TMeshVertex;
+    P:TMeshVertexArray; Ind:TMeshIndexArray;
+  procedure Corner(X,Z:Single);
+  begin
+    V.Position:=Vector3(X,16,Z);M.AddVertex(V)
+  end;
+begin
+  R:=Default(TRoadMeshes);
+  SetLength(S,1); S[0]:=Span(48,GROUND_MAT_ROAD_SECOND,6.5,0,16);
+  S[0].ApprStartWayId:=151; S[0].BankWidth:=6.5;
+  S[0].BankNode[0]:=S[0].Center[0];
+  S[0].BankNode[1]:=S[0].Center[1];
+  M:=TMesh.Create('skew approach to short single deck');R.Secondary:=M;
+  try
+    V:=Default(TMeshVertex); V.OsmId:=151;
+    Corner(-6,3.25);Corner(-6,-3.25);Corner(-0.15,-3.25);Corner(0.15,3.25);
+    M.AddTriangle(0,1,2);M.AddTriangle(0,2,3);
+    TBridgeBuilder.ClipRoadsUnderDecks(S,R,nil);P:=M.Vertices;Ind:=M.Indices;
+    Check((Length(Ind)=6) and (P[Ind[2]].Position.X>=0) and
+      (Abs(P[Ind[2]].Position.X-P[Ind[5]].Position.X)<0.001),
+      'asphalt gap in skew approach to ordinary canal bridge');
+    Check((Abs(P[Ind[0]].Position.X+6)<0.001) and (Abs(P[Ind[1]].Position.X+6)<0.001),
+      'ordinary bridge moved the upstream road');
+  finally M.Free end
+end;
+
+procedure Trams;
+var S:TBridgeSpecArray;Pass,I:Integer;C:TGroundCompositeMesh;F:TFenceMeshes;
+begin
+  for Pass:=0 to 6 do
+  begin
+    SetLength(S,3);
+    S[0]:=Span(10,GROUND_MAT_ROAD_RAILWAY,4.2,-1.55,10,True);
+    S[1]:=Span(11,GROUND_MAT_ROAD_SECOND,7.5,0,10);
+    S[2]:=Span(12,GROUND_MAT_ROAD_RAILWAY,4.2,1.55,10,False);
+    S[0].TramGauge:=1.524; S[2].TramGauge:=1.524;
+    case Pass of
+      1: S[0].Layer:=2;
+      2: S[0].CenterY[1]:=12;
+      3: S[0].ExplicitDetails:=True;
+      4: S[0].Center[1].Z:=0.8;
+      5: S[0].Center[0].X:=25;
+      6: S[0].TramGauge:=0
+    end;
+    TBridgeBuilder.EmbedTramTracks(S);
+    if Pass<>0 then
+    begin
+      Check((Length(S)=2) and (S[0].WayId=10),'independent tram or railway removed');
+      Continue
+    end;
+    Check((Length(S)=1) and (S[0].WayId=11),'extra tram slabs');
+    Check(Length(S[0].Tracks)=2,'track count');
+    Check(Abs(S[0].Tracks[0].Offset-1.55)<0.001,'reverse track offset');
+    F:=Default(TFenceMeshes); C:=TGroundCompositeMesh.Create;
+    try
+      TBridgeBuilder.Emit(S,C,F,True,nil);
+      Check(C.TriangleCount=10,'road and rail head strips');
+      Check(Length(F.TileAnchors)=1,'internal tram parapets')
+    finally
+      for I:=0 to High(F.Fences) do F.Fences[I].Free;
+      C.Free
+    end
+  end
+end;
+
+procedure Verge;
+var I:Integer;
+begin
+  Check(IsVergeGround(GROUND_MAT_GRASS,False),'seat on the grass');
+  Check(not IsVergeGround(GROUND_MAT_ROAD_FOOTWAY,False),'no low poses on footways');
+  Check(IsVergeGround(GROUND_MAT_PAVEMENT,True),'standing on a sidewalk');
+  for I in [GROUND_MAT_ROAD_SAND,GROUND_MAT_ROAD_MAJOR,GROUND_MAT_ROAD_SECOND,GROUND_MAT_ROAD_MINOR,
+    GROUND_MAT_ROAD_SERVICE,GROUND_MAT_ROAD_CYCLEWAY,GROUND_MAT_ROAD_RAILWAY,
+    GROUND_MAT_ROAD_DIRT,GROUND_MAT_WATER,GROUND_MAT_ASPHALT] do
+    Check(not IsVergeGround(I,True),'spectators inside traffic, tracks or water');
+end;
+
+begin
+  Verge;Bank;Walkways;SeparateRoads;ShortBend;Trams;TwinDecks;FlaredApproach;SkewBank;StreamBanks;
   Writeln('PASS BridgeFootprintTests checks=',Checks)
 end.

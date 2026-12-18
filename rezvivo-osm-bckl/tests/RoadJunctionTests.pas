@@ -1,6 +1,6 @@
 program RoadJunctionTests;
 {$mode objfpc}{$H+}
-uses SysUtils,Math,CastleVectors,Osm3dRoadJunctions,Osm3dGeomRoads,
+uses SysUtils,Math,CastleVectors,Osm3dVehicleData,Osm3dRoadJunctions,Osm3dGeomRoads,
   Osm3dGeoMath,Osm3dOsmData,Osm3dGeomMesh,Osm3dRoadSurface;
 
 procedure Check(B:Boolean;const S:string);
@@ -37,6 +37,55 @@ begin
   end;
   Check(Area>0,'winding');
   Writeln('PASS rounded T: ',Length(R),' outline vertices');
+end;
+
+procedure TestDirectedContinuation;
+var DS:TOSMDataset;Projection:TLocalProjection;Roads:TRoadMeshes;
+  Segs:TRoadCenterlineSegArray;K:TRoadKind; I,J:Integer;N:TOSMNode; Seen:array[1..3] of Boolean;
+  procedure AddWay(Id,A,B,Speed:Integer);
+  var W:TOSMWay;
+  begin
+    W:=TOSMWay.Create(Id);SetLength(W.NodeRefs,2);
+    W.NodeRefs[0]:=A;W.NodeRefs[1]:=B;
+    W.Tags.Add('highway','secondary');W.Tags.Add('oneway','yes');
+    W.Tags.Add('width','11');W.Tags.Add('lanes','3');
+    W.Tags.Add('maxspeed',IntToStr(Speed));
+    DS.AddWay(W);
+  end;
+begin
+  DS:=TOSMDataset.Create;Projection:=TLocalProjection.Create(TLatLon.Make(59.77,60.2));
+  try
+    for I:=1 to 4 do begin
+      N:=TOSMNode.Create(I,Projection.Unproject(I*23,0));
+      if I=1 then N.Tags.Add('highway','traffic_signals');
+      DS.AddNode(N);
+    end;
+    { Seed the renderer from the far end so it stitches the ribbon backwards. }
+    AddWay(103,3,4,50);AddWay(102,2,3,40);AddWay(101,1,2,30);
+    Roads:=TRoadBuilder.BuildAll(DS,nil,Projection,Segs,nil,nil,True,True);
+    try
+      Check(Length(Segs)=3,'directed continuation segment count');
+      FillChar(Seen,SizeOf(Seen),0);
+      for I:=0 to High(Segs) do with Segs[I] do begin
+        Check((RibbonId<>0) and (RibbonId=Segs[0].RibbonId),
+          'joined ribbon lost shared geometry ownership');
+        J:=WayId-100;
+        Check((J>=1) and (J<=3) and not Seen[J],'chained roads must keep distinct way IDs');
+        Seen[J]:=True;
+        Check((Traffic.NodeA=J) and (Traffic.NodeB=J+1),'ribbon reversal changed travel direction');
+        Check((Traffic.Flags and (TRAFFIC_FORWARD or TRAFFIC_BACKWARD))=TRAFFIC_FORWARD,
+          'one-way flags');
+        Check(((Traffic.Flags and TRAFFIC_SIGNAL_A)<>0)=(J=1),'signal at original endpoint');
+        Check((Traffic.Flags and TRAFFIC_SIGNAL_B)=0,'spurious incoming signal');
+        Check(Abs(Traffic.SpeedLimit*3.6-(20+10*J))<0.01,'chained road speed copied from neighbour');
+      end;
+      Writeln('PASS directed roads in reversed continuation');
+    finally
+      Roads.Major.Free;Roads.Secondary.Free;Roads.Minor.Free;Roads.Service.Free;
+      Roads.Footway.Free;Roads.Cycleway.Free;Roads.Railway.Free;Roads.DirtPath.Free;Roads.SandPath.Free;
+      for K:=Low(TRoadKind) to High(TRoadKind) do begin Roads.UVMesh[K].Free;Roads.JunctionUV[K].Free end;
+    end;
+  finally DS.Free;Projection.Free end;
 end;
 
 procedure BuilderTest(const MainSurface,SideSurface:string;MainWidth,SideWidth:Single;
@@ -86,6 +135,7 @@ begin
 end;
 begin
   DefaultFormatSettings.DecimalSeparator:='.';
+  TestDirectedContinuation;
   ShapeTest;BuilderTest('asphalt','asphalt',4,3);
   BuilderTest('dirt','asphalt',8,2);BuilderTest('asphalt','dirt',8,2);
   BuilderTest('','asphalt',4,3);

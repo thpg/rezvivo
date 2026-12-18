@@ -1,8 +1,8 @@
 {
-  "version": "0.7.1-alpha.1",
-  "build": 29,
-  "file_version": "0.7.1.29",
+  "version": "0.7.2-alpha.1",
+  "build": 30,
+  "file_version": "0.7.2.30",
   "channel": "alpha",
   "neural_riders": false,
-  "notes": "Rides start sooner on Windows. Wheels roll over curbs more naturally, spectators turn to follow you, and roads, bridges and shoulders have finer detail. Walls, roofs and grass shimmer less as the camera moves."
+  "notes": "Waves move more naturally across rivers and lakes. Traffic lights turn green ahead of you while cars clear the junction. The camera follows your level under bridges and keeps a clearer view in a group."
 }

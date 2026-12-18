@@ -18,9 +18,8 @@ unit Osm3dOsmIndex;
       на way за блок вместо тысяч;
     - adjacency: NodeId -> список (дорожный way, позиция узла) — запрос
       «какие дороги проходят через узел» становится O(степени узла);
-    - CSR-сетка (ячейка 64 м) сегментов ПРОЕЗЖИХ дорог (фильтр остановок:
-      без footway/path/cycleway/steps/pedestrian/bridleway/corridor/
-      platform/track) — ближайший сегмент в радиусе за O(окрестности);
+    - CSR-сетка (ячейка 64 м) всех путей. Остановки и фонари используют
+      проезжие сегменты, парковки учитывают также грунтовки и дорожки;
     - координаты POI-остановок (platform/bus_stop) для дедупа
       stop_position.
 
@@ -31,7 +30,7 @@ unit Osm3dOsmIndex;
 interface
 
 uses
-  SysUtils,
+  SysUtils, Math,
   Generics.Collections,
   CastleVectors,
   Osm3dGeoMath,       { TLocalProjection }
@@ -46,7 +45,8 @@ type
   TRoadAdjArray = array of TRoadAdjEntry;
 
   TIdxSeg = record
-    Ax, Az, Bx, Bz: Single;
+    Ax, Az, Bx, Bz, ParkingMargin: Single;
+    Vehicular: Boolean;
   end;
 
   TOsmRoadIndex = class
@@ -60,7 +60,8 @@ type
     FAdj:  TAdjMap;
     FKind: TKindMap;
     FSegs: array of TIdxSeg;
-    FSegN: Integer;
+    FSegN, FVehicleN: Integer;
+    FMaxParkingMargin: Single;
     FGridMinX, FGridMinZ: Single;
     FCellsX, FCellsZ: Integer;
     FCellStart: array of Integer;   { CSR-префиксы, FCellsX*FCellsZ + 1 }
@@ -84,9 +85,12 @@ type
       out AQx, AQz, AEx, AEz: Single): Boolean;
 
     { Есть ли POI-остановка (platform/bus_stop) в радиусе ARadius. }
+    { Project the entire proposed car footprint against mapped corridors.
+      Explicit roadside bays may overlap their motor lane, never a path. }
+    function BlocksParking(X,Z,FX,FZ,HalfLen,HalfWidth:Single; CheckMotor:Boolean):Boolean;
     function HasPoiStopWithin(APx, APz, ARadius: Single): Boolean;
 
-    property VehicularSegCount: Integer read FSegN;
+    property VehicularSegCount: Integer read FVehicleN;
     property PoiStopCount: Integer read FPoiN;
   end;
 
@@ -126,7 +130,7 @@ var
   CntPair: specialize TPair<Int64, Integer>;
   P:    TVector3;
   PrevOK, HaveBox, Vehic: Boolean;
-  Ax, Az, Bx, Bz: Single;
+  Ax, Az, Bx, Bz, Margin: Single;
   MinX, MinZ, MaxX, MaxZ: Single;
   CX0, CX1, CZ0, CZ1, CX, CZ, CI: Integer;
 
@@ -152,7 +156,7 @@ begin
   inherited Create;
   FAdj  := TAdjMap.Create;
   FKind := TKindMap.Create;
-  FSegs := nil; FSegN := 0;
+  FSegs := nil; FSegN := 0; FVehicleN := 0; FMaxParkingMargin := 0;
   FCellStart := nil; FCellSegs := nil;
   FPoiX := nil; FPoiZ := nil; FPoiN := 0;
   FGridMinX := 0; FGridMinZ := 0;
@@ -198,10 +202,17 @@ begin
       AdjCnt.AddOrSetValue(Way.NodeRefs[I], AdjN + 1);
     end;
 
-    { сегменты проезжих дорог для остановок }
-    Vehic := VehicularHighway(Way.Tags.GetLower('highway'))
-             and (Length(Way.NodeRefs) >= 2);
-    if not Vehic then Continue;
+    if (Length(Way.NodeRefs)<2) or not Way.Tags.HasKey('highway') then Continue;
+    Vehic := VehicularHighway(Way.Tags.GetLower('highway'));
+    Margin := 0;
+    if not OsmWayIsBridge(Way.Tags) and not Way.Tags.HasKeyValue('area','yes') and
+       (not Way.Tags.HasKey('tunnel') or Way.Tags.HasKeyValue('tunnel','no')) then
+    begin
+      Margin := Max(1.35, RP.Width*0.5 + 0.55);
+      if Vehic then Margin := Max(2.5,Margin);
+      FMaxParkingMargin := Max(FMaxParkingMargin,Margin)
+    end;
+    if (not Vehic) and (Margin=0) then Continue;
     PrevOK := False;
     Ax := 0; Az := 0;
     for I := 0 to High(Way.NodeRefs) do
@@ -219,6 +230,9 @@ begin
         end;
         FSegs[FSegN].Ax := Ax; FSegs[FSegN].Az := Az;
         FSegs[FSegN].Bx := Bx; FSegs[FSegN].Bz := Bz;
+        FSegs[FSegN].Vehicular := Vehic;
+        FSegs[FSegN].ParkingMargin := Margin;
+        if Vehic then Inc(FVehicleN);
         Inc(FSegN);
         if not HaveBox then
         begin
@@ -354,6 +368,7 @@ begin
       for K := FCellStart[CI] to FCellStart[CI + 1] - 1 do
       begin
         SI := FCellSegs[K];
+        if not FSegs[SI].Vehicular then Continue;
         Ax := FSegs[SI].Ax; Az := FSegs[SI].Az;
         Bx := FSegs[SI].Bx; Bz := FSegs[SI].Bz;
         ex := Bx - Ax; ez := Bz - Az;
@@ -374,6 +389,43 @@ begin
         end;
       end;
     end;
+end;
+
+function TOsmRoadIndex.BlocksParking(X,Z,FX,FZ,HalfLen,HalfWidth:Single;
+  CheckMotor:Boolean):Boolean;
+var
+  Radius,AX,AZ,BX,BZ,DX,DZ,U0,U1,V0,V1,HL,HW:Single;
+  X0,X1,Z0,Z1,CX,CZ,CI,K:Integer;
+begin
+  Result:=False;
+  if (FSegN=0) or (FMaxParkingMargin<=0) then Exit;
+  Radius:=Hypot(HalfLen+FMaxParkingMargin,HalfWidth+FMaxParkingMargin);
+  X0:=Max(0,Floor((X-Radius-FGridMinX)/GRID_CELL_M));
+  X1:=Min(FCellsX-1,Floor((X+Radius-FGridMinX)/GRID_CELL_M));
+  Z0:=Max(0,Floor((Z-Radius-FGridMinZ)/GRID_CELL_M));
+  Z1:=Min(FCellsZ-1,Floor((Z+Radius-FGridMinZ)/GRID_CELL_M));
+  for CZ:=Z0 to Z1 do for CX:=X0 to X1 do
+  begin
+    CI:=CZ*FCellsX+CX;
+    for K:=FCellStart[CI] to FCellStart[CI+1]-1 do
+    begin
+      with FSegs[FCellSegs[K]] do
+      begin
+        if (ParkingMargin<=0) or (Vehicular and not CheckMotor) then Continue;
+        HL:=HalfLen+ParkingMargin; HW:=HalfWidth+ParkingMargin
+      end;
+      AX:=FSegs[FCellSegs[K]].Ax-X; AZ:=FSegs[FCellSegs[K]].Az-Z;
+      BX:=FSegs[FCellSegs[K]].Bx-X; BZ:=FSegs[FCellSegs[K]].Bz-Z;
+      { Separating axes of the expanded rectangle and the route segment.
+        This catches a diagonal path even when every footprint corner misses. }
+      U0:=AX*FX+AZ*FZ; U1:=BX*FX+BZ*FZ;
+      if (Min(U0,U1)>HL) or (Max(U0,U1)< -HL) then Continue;
+      V0:=AX*FZ-AZ*FX; V1:=BX*FZ-BZ*FX;
+      if (Min(V0,V1)>HW) or (Max(V0,V1)< -HW) then Continue;
+      DX:=U1-U0; DZ:=V1-V0;
+      if Abs(U0*DZ-V0*DX)<=HL*Abs(DZ)+HW*Abs(DX) then Exit(True)
+    end
+  end
 end;
 
 function TOsmRoadIndex.HasPoiStopWithin(APx, APz, ARadius: Single): Boolean;

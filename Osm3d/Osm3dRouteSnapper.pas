@@ -948,6 +948,36 @@ var
     since follow/hold may have replaced them earlier in this iteration. }
   function ConnectedRawExit(Idx: Integer; const NewRoad, OldRoad: TCandidate): Boolean;
   var SX,SZ,OldT: Single;
+    { A shallow fork falls inside the usual parallel-way tolerance. Require
+      two distinct samples following the departing branch inside its width,
+      with a widening gap to the old lane. Keep a single jittery fix sticky. }
+    function ConfirmedFork: Boolean;
+    var StepX,StepZ,T,PX,PZ,NewDist,OldDist: Single;
+    begin
+      Result:=False;
+      if (Idx+1>=N) or (NewRoad.PerpDist>0.85) or
+        (OldRoad.PerpDist<=Segs[OldRoad.SegIdx].HalfW) then Exit;
+      StepX:=RouteLocal[Idx+1].X-RouteLocal[Idx].X;
+      StepZ:=RouteLocal[Idx+1].Z-RouteLocal[Idx].Z;
+      if (StepX*StepX+StepZ*StepZ<1.0) or (StepX*SX+StepZ*SZ<=0) then Exit;
+      with Segs[NewRoad.SegIdx] do
+      begin
+        PX:=RouteLocal[Idx+1].X-X0; PZ:=RouteLocal[Idx+1].Z-Z0;
+        T:=(PX*DX+PZ*DZ)/LenSq;
+        if (T<0) or (T>1.001) then Exit;
+        NewDist:=Hypot(PX-DX*T,PZ-DZ*T);
+        if NewDist>Min(1.0,HalfW) then Exit
+      end;
+      with Segs[OldRoad.SegIdx] do
+      begin
+        PX:=RouteLocal[Idx+1].X-X0; PZ:=RouteLocal[Idx+1].Z-Z0;
+        T:=EnsureRange((PX*DX+PZ*DZ)/LenSq,0.0,1.0);
+        OldDist:=Hypot(PX-DX*T,PZ-DZ*T)
+      end;
+      Result:=(OldDist>OldRoad.PerpDist+0.65) and
+        (UndirectedAngleDeg(SX,SZ,Segs[NewRoad.SegIdx].DX,Segs[NewRoad.SegIdx].DZ)<12) and
+        (UndirectedAngleDeg(SX,SZ,Segs[OldRoad.SegIdx].DX,Segs[OldRoad.SegIdx].DZ)>12)
+    end;
   begin
     Result := False;
     if (Idx<=0) or (NewRoad.WayId=OldRoad.WayId) or
@@ -964,7 +994,52 @@ var
       Segs[NewRoad.SegIdx].DZ)<=SNAP_PARALLEL_MAX_ANGLE_DEG) and
       ((OldT<0)or(OldT>1)or
        (UndirectedAngleDeg(SX,SZ,Segs[OldRoad.SegIdx].DX,
-        Segs[OldRoad.SegIdx].DZ)>SNAP_PARALLEL_MAX_ANGLE_DEG));
+        Segs[OldRoad.SegIdx].DZ)>SNAP_PARALLEL_MAX_ANGLE_DEG) or ConfirmedFork);
+  end;
+
+  { A long parallel footway can cover the entire voting window where
+    the road is split at several OSM nodes. Require two distinct fixes
+    following the nearer centreline. Use the already indexed candidates. }
+  function RecordedLine(Idx:Integer;const Near,Other:TCandidate):Boolean;
+  var U,Q:Integer; OldT:Single;
+    function LinkedEnds:Boolean;
+    var C: TCellIndexArray; G,H,S:Integer;
+    begin
+      if SegmentsMeet(Segs[Other.SegIdx],Segs[Near.SegIdx]) then Exit(True);
+      { A short intermediate edge can fit wholly between two fixes.
+        Require actual shared ends, including the side nearer the rider. }
+      Result:=False;
+      C:=GridCellsAround(Grid,RouteLocal[Idx].X,RouteLocal[Idx].Z);
+      for G:=0 to High(C) do
+        for H:=Grid.Starts[C[G]] to Grid.Starts[C[G]+1]-1 do begin
+          S:=Grid.Indices[H];
+          if (S=Near.SegIdx) or (S=Other.SegIdx) or Segs[S].IsBridge or
+             ((Segs[S].WayId<>Other.WayId) and (Segs[S].WayId<>Near.WayId)) or
+             (Segs[S].LenSq>Sqr(14)) then Continue;
+          if SegmentsMeet(Segs[S],Segs[Near.SegIdx]) and SegmentsMeet(Segs[S],Segs[Other.SegIdx]) then Exit(True)
+        end
+    end;
+  begin
+    Result:=False;
+    if Near.IsBridge or Other.IsBridge or (Near.WayId=Other.WayId) or
+       (Near.PerpDist>0.60) or (Near.AngleDeg>18) or (Near.Width<3.0) then Exit;
+    if Other.WayId=PrevWayId then begin
+      { Change fragments of the same alignment only beyond the old end.
+        A crossing road or a nearby disconnected endpoint is not a join. }
+      if (Abs(Other.Width-Near.Width)>0.30) or (Other.PerpDist<Near.PerpDist+0.45) then Exit;
+      with Segs[Other.SegIdx] do begin
+        OldT:=((RouteLocal[Idx].X-X0)*DX+(RouteLocal[Idx].Z-Z0)*DZ)/LenSq;
+        if ((OldT>=0) and (OldT<=1)) or
+           (UndirectedAngleDeg(DX,DZ,Segs[Near.SegIdx].DX,Segs[Near.SegIdx].DZ)>18) then Exit;
+      end;
+      if not LinkedEnds then Exit
+    end else if (Other.Width>Near.Width-0.60) or (Other.PerpDist<Near.PerpDist+2.0) then Exit;
+    for U:=Max(0,Idx-1) to Min(Idx+1,N-1) do begin
+      if (U=Idx) or (Abs(CumLen[U]-CumLen[Idx])<1.0) then Continue;
+      for Q:=0 to High(PtCands[U]) do
+        if (PtCands[U][Q].WayId=Near.WayId) and
+           (PtCands[U][Q].Perp<=0.60) and (PtCands[U][Q].AngleDeg<=18) then Exit(True)
+    end;
   end;
 
   function PointCandBetter(const A, B: TCandidate): Boolean;
@@ -1733,7 +1808,7 @@ begin
       else
         FMaxD := SNAP_FOLLOW_REJOIN_MAX_M;
       if FindWayCand(I, FW, FMaxD, RC) and
-         not (HasBest and ConnectedRawExit(I,Best,RC)) then
+         not (HasBest and (ConnectedRawExit(I,Best,RC) or RecordedLine(I,Best,RC))) then
       begin
         Best    := RC;
         HasBest := True;
@@ -1768,7 +1843,7 @@ begin
       end
       else if HasBest and (Best.WayId <> PrevWayId)
               and FindWayCand(I, PrevWayId, SNAP_FOLLOW_FAR_M, RC)
-              and not ConnectedRawExit(I,Best,RC) then
+              and not ConnectedRawExit(I,Best,RC) and not RecordedLine(I,Best,RC) then
       begin
         { Margin: bridge prefer, or full road-over-path when Prev is the
           vehicle exit and Best is a footway/sidewalk. }
@@ -1853,7 +1928,7 @@ begin
       HasBestPrev := True;
     end;
     if HasBestPrev and (Best.WayId <> PrevWayId) and
-       not ConnectedRawExit(I,Best,BestPrev) then
+       not ConnectedRawExit(I,Best,BestPrev) and not RecordedLine(I,Best,BestPrev) then
     begin
       { Allow vehicle road to steal from sidewalk even if sticky would hold. }
       if CandIsRoadway(Best) and (not CandIsRoadway(BestPrev))
@@ -1893,7 +1968,8 @@ begin
       BRIDGE_SNAP: bridge vs ground under span is NOT ambiguous — take bridge.
       EXIT_PRIORITY: roadway vs footway is NOT ambiguous — take roadway. }
     if (Best.WayId <> PrevWayId) and HasSecond and
-       (Abs(Second.PerpDist - Best.PerpDist) < SNAP_AMBIG_MIN_GAP_M) then
+       (Abs(Second.PerpDist - Best.PerpDist) < SNAP_AMBIG_MIN_GAP_M) and
+       not ((Second.WayId=PrevWayId) and RecordedLine(I,Best,Second)) then
     begin
       if Best.IsBridge xor Second.IsBridge then
       begin

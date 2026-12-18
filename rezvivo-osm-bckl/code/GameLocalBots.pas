@@ -761,6 +761,7 @@ var I,CompanionLimit:Integer;A:TLocalBotAgent;C:TLocalBotController;P:TPathPosit
   Distance,CameraDistance,Target,Gap,Behind:Single;InCamera:Boolean;
   EffortInput:TBotEffortInput;
   WaitInput:TBotWaitInput;WaitControl:TBotWaitControl;RiderMoving:Boolean;
+  StartPassage:TPathNarrowPassage;
   SocialBrake,SpeedError,Resistance:Single;
 begin
   if not FReady or(Dt<=0)or IsNan(Dt)or IsInfinite(Dt)or(FLength<200)then Exit;
@@ -780,11 +781,18 @@ begin
   if not A.Spawned and not FExcursion.Active and not FAvatar.State.FreeTravel and
     (FElapsed>=FNextAppearance)then begin
     if FAvatar.Path.OutAndBack and(Station(FAvatar.Path.Position)<5)then begin
-      Behind:=4;P:=FAvatar.Path.Position;FAvatar.Path.AdvanceFollow(P,Behind);
+      { Do not place a stationary companion in the only line the player
+        can follow. Retry behind once the outbound branch has enough room. }
+      Behind:=0;
+      if (FElapsed<0.5) and
+         not FAvatar.Path.NarrowPassageAt(FAvatar.Path.Position,10,StartPassage) then begin
+        Behind:=4;P:=FAvatar.Path.Position;FAvatar.Path.AdvanceFollow(P,Behind);
+      end;
     end else begin
       Distance:=24;
       if FAvatar.Path.OutAndBack then Distance:=Min(Distance,Station(FAvatar.Path.Position));
-      if FindCompanionStartBehind(FAvatar.Path,FAvatar.Path.Position,Distance,P,Behind)then
+      if FindCompanionStartBehind(FAvatar.Path,FAvatar.Path.Position,Distance,P,Behind,
+        FElapsed>=0.5)then
         Behind:=-Behind
       else Behind:=0;
     end;

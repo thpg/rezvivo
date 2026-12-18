@@ -54,7 +54,7 @@ type
     DirX, DirZ: Single;   { единичное направление наружу (от моста вдоль дороги) }
     HalfW:      Single;   { полуширина полотна настила }
     Approach:   Int64;
-    Walking, LimitGrade: Boolean;
+    Walking, LimitGrade, DryBanks: Boolean;
     H:          Single;   { высота кромки настила (без лифта) = Spec.CenterY[торец] }
   end;
   TDeckJointArray = array of TDeckJoint;
@@ -101,6 +101,7 @@ type
       террейна смешиваются с FIT, вся геометрия садится на корр. землю.
       nil = без коррекции. Ссылка (владеет фетчер), билдер не освобождает. }
     FitLayer: TFitHeightLayer;
+    HeightSourceMarginPx: Integer; { guaranteed DEM margin outside the output block }
     WaterHeightSource: TTerrariumFetcher; { borrowed, fixed-zoom lake samples }
 
     { Режим «геометрия только вдоль пути FIT»: коридор маршрута в локальной
@@ -161,6 +162,7 @@ uses
   Osm3dCarveLattice, Osm3dCarveCell,
   Osm3dIntGeo,      { TLatticeProjection, DegToE7 — int-first ядро }
   Osm3dOsmIndex,    { TOsmRoadIndex — единый пер-блочный индекс дорог }
+  Osm3dUrbanTerrain,
   Osm3dRoadProfile, { продольное сглаживание профиля дорог на HM }
   Osm3dWaterLevel, Osm3dMeasuredRoadHeight, Osm3dGenerationProgress, Osm3dGroundSurfaceQuery,
   Osm3dRoadsideLighting, Osm3dPitchEquipment;
@@ -506,7 +508,7 @@ var
   var
     j: Integer;
     jdx, jdz, ja, jlat, jf, jw, lateral, cap, delta: Single;
-    ramp: Boolean;
+    ramp, dryApproach: Boolean;
   begin
     for j := 0 to High(c^.Joints) do
     begin
@@ -517,7 +519,13 @@ var
         ((not ACubic) and (ja < -ROAD_JOINT_PIN_M)) then Continue;
       ramp:=c^.Joints[j].LimitGrade and
         ((AOwner=0) or (AOwner=c^.Joints[j].Approach));
-      if (ja>ROAD_JOINT_BLEND_M) and not ramp then Continue;
+      { The deck may meet a merged ribbon or an intersection owned by
+        another way. Apply its dry surface within the same level band. }
+      dryApproach:=c^.Joints[j].DryBanks and (ja>=0) and
+        (ja<=WATER_BANK_BLEND_M+ROAD_JOINT_BLEND_M) and
+        ((AOwner=0) or (AOwner=c^.Joints[j].Approach) or
+         (not c^.Joints[j].Walking and (Abs(c^.Joints[j].H-Result)<=1.4)));
+      if (ja>ROAD_JOINT_BLEND_M) and not (ramp or dryApproach) then Continue;
       jlat := Abs(jdx * c^.Joints[j].DirZ - jdz * c^.Joints[j].DirX);
       if jlat > c^.Joints[j].HalfW + c^.BLEND then Continue;
       { The footway and motor deck can share a curb. Never pull the street
@@ -532,12 +540,21 @@ var
       jf:=EnsureRange((ja-ROAD_JOINT_PIN_M)/(ROAD_JOINT_BLEND_M-ROAD_JOINT_PIN_M),0.0,1.0);
       jw:=1-jf*jf*(3-2*jf);
       delta:=jw*(c^.Joints[j].H-Result);
+      { Keep a recovered road and its adjacent ground out of the bank
+        transition. Give the surface back to the terrain on dry land. }
+      if dryApproach and (ja>ROAD_JOINT_PIN_M) then begin
+        cap:=c^.Joints[j].H-Min(ja,WATER_BANK_BLEND_M)*0.0075;
+        if Result+delta<cap then begin
+          jf:=EnsureRange((ja-WATER_BANK_BLEND_M)/ROAD_JOINT_BLEND_M,0.0,1.0);
+          delta+=(cap-Result-delta)*(1-jf*jf*(3-2*jf))
+        end;
+      end;
       if ramp and (ja>ROAD_JOINT_PIN_M) then begin
         cap:=c^.Joints[j].H+(ja-ROAD_JOINT_PIN_M)*Tan(BRIDGE_RAMP_SLOPE_DEG*Pi/180);
         if Result+delta>cap then begin
           jf:=EnsureRange((ja-ROAD_JOINT_GRADE_M)/(ROAD_JOINT_FADE_M-ROAD_JOINT_GRADE_M),0.0,1.0);
           delta+=(cap-Result-delta)*(1-jf*jf*(3-2*jf))
-        end else if jw<=0 then Continue;
+        end else if delta=0 then Continue;
       end;
       Result+=lateral*delta;
       AApplied := True;
@@ -1114,6 +1131,10 @@ begin
   SetLength(Segs, Length(ARoadSegs) + Length(ARamps));
   if Length(ARoadSegs) > 0 then
     Move(ARoadSegs[0], Segs[0], Length(ARoadSegs) * SizeOf(Segs[0]));
+  { Match the owner stamped into the mesh. Keep the route/traffic array
+    unchanged, including travel direction on a reversed constituent. }
+  for I:=0 to High(ARoadSegs) do
+    if Segs[I].RibbonId<>0 then Segs[I].WayId:=Segs[I].RibbonId;
   RampH0 := nil; RampH1 := nil;
   SetLength(RampH0, Length(ARamps));
   SetLength(RampH1, Length(ARamps));
@@ -1454,7 +1475,7 @@ begin
   try
     for I := 0 to High(ARoadSegs) do
       if not ARoadSegs[I].IsBridge then
-        RoadIds.AddOrSetValue(ARoadSegs[I].WayId,ARoadSegs[I].Width);
+        RoadIds.AddOrSetValue(Segs[I].WayId,Segs[I].Width);
     for I := 0 to Composite.VertexCount-1 do
     begin
       Owner := Composite.OsmIdOf(I);
@@ -3459,6 +3480,7 @@ var
     FDeckJoints[AN].DirX  := Single(ddx / dl);
     FDeckJoints[AN].DirZ  := Single(ddz / dl);
     FDeckJoints[AN].HalfW := ASpec.Width * 0.5;
+    FDeckJoints[AN].DryBanks:=ASpec.DryBanks;
     FDeckJoints[AN].Walking := ASpec.Mat in [GROUND_MAT_ROAD_FOOTWAY,GROUND_MAT_ROAD_CYCLEWAY];
     if AEndIdx=0 then FDeckJoints[AN].Approach:=ASpec.ApprStartWayId
     else FDeckJoints[AN].Approach:=ASpec.ApprEndWayId;
@@ -3580,6 +3602,10 @@ begin
     begin
       { Capture original water profiles before roads and FIT alter the DEM.
         Shared by all builders and the final welded ground drape. }
+      if FChunk.Dataset <> nil then
+        LogInfo(Format('  + urban DEM: %d samples conditioned',
+          [ConditionUrbanHeights(FChunk.Heightmap, FChunk.Dataset,
+            Proj.MetersPerDegreeLon, HeightSourceMarginPx)]));
       WaterLevels := TWaterLevelField.Create(FChunk.Heightmap,
         FChunk.Dataset, Proj, FSettings.HeightmapZoom, WaterHeightSource,
         FSettings.GenerateRoads);
@@ -3861,6 +3887,7 @@ begin
               SetLength(RiverSigns, (rsCount + 1) * 2);
             RiverSigns[rsCount].WayId := BridgeSpecs[bi].WayId;
             RiverSigns[rsCount].Name  := BridgeSpecs[bi].RiverName;
+            RiverSigns[rsCount].IsRiver := BridgeSpecs[bi].IsRiver;
             { приоритет дедупа речных табличек — ширина моста (шире = крупнее дорога):
               из двух параллельных мостов над рекой табличку оставит более широкий. }
             RiverSigns[rsCount].Prio  := BridgeSpecs[bi].Width;
@@ -3885,6 +3912,14 @@ begin
             rdl := Sqrt(rdx*rdx + rdz*rdz);
             if rdl > 1e-9 then begin rdx := rdx/rdl; rdz := rdz/rdl; end;
             RiverSigns[rsCount].Bdx := rdx; RiverSigns[rsCount].Bdz := rdz;
+            { A shared bridge has only two outside edges. Center the sign
+              candidates on its median before picking the wider approach. }
+            if BridgeSpecs[bi].CommonDeck then with RiverSigns[rsCount] do
+            begin
+              Ax:=BridgeSpecs[bi].Median[0].X; Az:=BridgeSpecs[bi].Median[0].Z;
+              Bx:=BridgeSpecs[bi].Median[1].X; Bz:=BridgeSpecs[bi].Median[1].Z;
+              Prio:=2*BridgeSpecs[bi].Width
+            end;
             Inc(rsCount);
           end;
           SetLength(RiverSigns, rsCount);

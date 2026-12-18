@@ -289,8 +289,12 @@ begin
         * Min(1.0, FixedDelta / 0.4);
   end;
 
-  FPath.Position := FPath.ProjectFollow(FState.WorldPosition, FPath.Position,
-    Max(2.0, FState.CurrentSpeed * FixedDelta * 2));
+  if FState.TrafficSteeringActive and not FState.TrafficBacking then
+    FPath.Position:=FPath.ProjectRider(FState.WorldPosition,FState.ForwardDir,FPath.Position,
+      Max(2.0,FState.CurrentSpeed*FixedDelta*2))
+  else
+    FPath.Position := FPath.ProjectFollow(FState.WorldPosition, FPath.Position,
+      Max(2.0, FState.CurrentSpeed * FixedDelta * 2));
 
   if UpdateRouteTurnaround(FixedDelta) then
   begin
@@ -322,6 +326,9 @@ begin
   if FState.CurrentSpeed > MaxSpeed then FState.CurrentSpeed := MaxSpeed;
   { A physically reachable turn on the prepared path: decelerate before
     mandatory bends instead of cutting through the avoided building. }
+  if not FState.Walking and not FState.TrafficSteeringActive and
+     (FState.TrafficLookAhead<=0) then
+    FPath.LimitCornerExitSpeed(FState.WorldPosition,FState.ForwardDir);
   FState.CurrentSpeed:=Min(FState.CurrentSpeed,FPath.SteeringSpeedLimit);
   Blocked:=Assigned(FState.TrafficMoveConstraint)and(FState.TrafficSpeedLimit<0.05);
   if Assigned(FState.TrafficMoveConstraint) then

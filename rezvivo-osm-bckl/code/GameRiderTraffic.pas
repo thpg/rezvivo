@@ -1,7 +1,10 @@
 unit GameRiderTraffic;
 {$mode objfpc}{$H+}
 interface
-uses GamePhysicsCommon, GamePhysicalAgent, GamePath;
+uses GamePhysicsCommon, GamePhysicalAgent, GamePath, CastleVectors, Osm3dTravelRoads;
+function SignalLookAhead(Speed:Single):Single;
+procedure FindRiderSignals(const Roads:TTravelRoads;const Position,Forward:TVector3;
+  Speed:Single;Path:TGamePath;Normal:Integer);
 function RegisterTrafficAgent(Manager: TLaneManager; Agent: TPhysicalAgent): TLaneRiderHandle;
 procedure PlaceTrafficAgent(Manager: TLaneManager; Agent: TPhysicalAgent);
 procedure PlaceTrafficStartSlot(Manager:TLaneManager;Agent:TPhysicalAgent;Slot:Integer);
@@ -9,24 +12,131 @@ procedure PlaceTrafficStartSlot(Manager:TLaneManager;Agent:TPhysicalAgent;Slot:I
   the loop seam may double back or cross the outgoing branch. Check the
   starting corridor once per spawn, without querying scene geometry. }
 function FindCompanionStartBehind(Path:TGamePath;const Start:TPathPosition;
-  MaxBehind:Single;out Position:TPathPosition;out Behind:Single):Boolean;
+  MaxBehind:Single;out Position:TPathPosition;out Behind:Single;
+  LateJoin:Boolean=False):Boolean;
 procedure UpdateRiderTraffic(Manager: TLaneManager; Dt: Single);
 procedure ClearTrafficConstraints(Agent:TPhysicalAgent);
 implementation
-uses Math, CastleVectors, GamePedestrianTraffic;
+uses Math, GamePedestrianTraffic, Osm3dVehicleData, Osm3dSignalPriority;
+
+function SignalLookAhead(Speed:Single):Single;
+begin
+  if Speed<1.5 then Exit(0);
+  Result:=EnsureRange(Speed*5.2+3.0,12.0,130.0);
+end;
+
+procedure FindRiderSignals(const Roads:TTravelRoads;const Position,Forward:TVector3;
+  Speed:Single;Path:TGamePath;Normal:Integer);
+type TCandidate=record Node:Int64;Green:Integer;Distance:Single end;
+var Found:array[0..PrioritySignalCount-1] of TCandidate;
+  I,J,N:Integer; A,B,D:TVector3; Limit,Travel,Step,L:Single;
+  Cursor:TPathPosition; ElevationOffset:Single;
+  Legs:array[0..32] of record Start,Dir:TVector3;At,Len:Single end;
+
+  procedure Consider(const R:TTravelRoad;const Entry,Stop:TVector3;Node:Int64);
+  var Approach,Delta:TVector3; LengthXZ,Along,Side,Distance:Single;
+    K,S,Green:Integer; C:TCandidate;
+  begin
+    if (Node<=0) or (Node>MaxSignalNode) then Exit;
+    Approach:=Stop-Entry;
+    LengthXZ:=Hypot(Approach.X,Approach.Z);
+    if LengthXZ<0.1 then Exit;
+    Approach:=Approach*(1/LengthXZ);
+    if Abs(Approach.Z)>=Abs(Approach.X) then Green:=SignalGreenZ
+    else Green:=SignalGreenX;
+    for K:=0 to N-1 do with Legs[K] do begin
+      if Dir.X*Approach.X+Dir.Z*Approach.Z<0.88 then Continue;
+      Delta:=Stop-Start;
+      Along:=Delta.X*Dir.X+Delta.Z*Dir.Z;
+      if (Along<0) or (At+Along>Limit+0.1) then Continue;
+      { Four-metre route chords can cut inside a tight bend. Include the
+        endpoint of an inbound leg when the control node sits just beyond
+        that chord, within the width of the same approach. }
+      Side:=Abs(Delta.X*Dir.Z-Delta.Z*Dir.X);
+      if Sqr(Side)+Sqr(Max(0.0,Along-Len))>Sqr(Min(7.5,R.Width*0.5+0.85)) then Continue;
+      if ((R.Traffic.Flags and TRAFFIC_HEIGHT_VALID)<>0) and
+         (Abs(Delta.Y-Dir.Y*Along)>2.0+Min(2.0,0.055*(At+Along))) then Continue;
+      Distance:=At+Along;
+      for S:=0 to High(Found) do if Found[S].Node=Node then Exit;
+      C.Node:=Node; C.Green:=Green; C.Distance:=Distance;
+      for S:=0 to High(Found) do begin
+        if (Found[S].Node=0) or (C.Distance<Found[S].Distance) then begin
+          if S<High(Found) then Found[S+1]:=Found[S];
+          Found[S]:=C;
+          Exit;
+        end;
+      end;
+      Exit;
+    end;
+  end;
+
+begin
+  Limit:=SignalLookAhead(Speed);
+  if (Limit=0) or (Length(Roads)=0) then Exit;
+  { Walk the route in short chords, or project the live heading when free
+    steering. Reject a parallel road, the opposite approach and other decks. }
+  N:=0;
+  if (Path<>nil) and (Path.PointCount>=2) then begin
+    Cursor:=Path.Position;
+    A:=Path.RoadCenterAt(Cursor); Travel:=0;
+    { GPX/FIT centre lines may be flat or use a different elevation datum.
+      Start on the physical deck. Preserve relative grade along the route. }
+    ElevationOffset:=Position.Y-A.Y;
+    A.Y:=Position.Y;
+    while (Travel<Limit-0.01) and (N<Length(Legs)) do begin
+      Step:=Min(4.0,Limit-Travel);
+      Path.AdvanceFollow(Cursor,Step);
+      B:=Path.RoadCenterAt(Cursor); B.Y:=B.Y+ElevationOffset; D:=B-A;
+      L:=Hypot(D.X,D.Z);
+      if L>0.1 then begin
+        Legs[N].Start:=A; Legs[N].Dir:=D*(1/L);
+        Legs[N].At:=Travel; Legs[N].Len:=L;
+        Inc(N);
+      end;
+      A:=B; Travel:=Travel+Step;
+    end;
+  end else begin
+    L:=Hypot(Forward.X,Forward.Z);
+    if L<0.1 then Exit;
+    Legs[0].Start:=Position; Legs[0].Dir:=Forward*(1/L);
+    Legs[0].At:=0; Legs[0].Len:=Limit; N:=1;
+  end;
+  FillChar(Found,SizeOf(Found),0);
+  for I:=0 to High(Roads) do with Roads[I] do begin
+    if ((Traffic.Flags and (TRAFFIC_SIGNAL_A or TRAFFIC_SIGNAL_B))=0)
+       or not MotorRoad(Traffic) then Continue;
+    if (Traffic.Flags and (TRAFFIC_SIGNAL_B or TRAFFIC_FORWARD))=
+       (TRAFFIC_SIGNAL_B or TRAFFIC_FORWARD) then Consider(Roads[I],A,B,Traffic.NodeB);
+    if (Traffic.Flags and (TRAFFIC_SIGNAL_A or TRAFFIC_BACKWARD))=
+       (TRAFFIC_SIGNAL_A or TRAFFIC_BACKWARD) then Consider(Roads[I],B,A,Traffic.NodeA);
+  end;
+  for J:=0 to High(Found) do if Found[J].Node<>0 then
+    RequestSignalPriority(Found[J].Node,Found[J].Green,Normal);
+end;
+
+
 
 function FindCompanionStartBehind(Path:TGamePath;const Start:TPathPosition;
-  MaxBehind:Single;out Position:TPathPosition;out Behind:Single):Boolean;
+  MaxBehind:Single;out Position:TPathPosition;out Behind:Single;
+  LateJoin:Boolean):Boolean;
 var Candidate,A,B,V,D:TVector3;Cursor,Next:TPathPosition;
     Step:Integer;T:Single;Clear:Boolean;
 begin
   Result:=False;Position:=Start;Behind:=4;
+  { A companion who could not wait at the start must not materialize
+    in the middle of the moving group or in a normal following camera.
+    Keep the spawn independent of the current view and replay angle. }
+  if LateJoin then Behind:=16;
   if (Path=nil)or(Path.PointCount<2)then Exit;
   { The front 12 m must remain free for acceleration and steering. Sampling
     every 1 m with a 2.8 m clearance is conservative even at sharp bends. }
   while Behind<=Min(24,MaxBehind)do begin
     Position:=Start;Path.AdvanceFollow(Position,-Behind);
     Candidate:=Path.RoadCenterAt(Position);Cursor:=Start;Clear:=True;
+    if LateJoin then begin
+      D:=Candidate-Path.RoadCenterAt(Start);D.Y:=0;
+      if D.LengthSqr<Sqr(12.0) then begin Behind:=Behind+4;Continue end;
+    end;
     for Step:=1 to 12 do begin
       Next:=Cursor;Path.AdvanceFollow(Next,1);
       A:=Path.RoadCenterAt(Cursor);B:=Path.RoadCenterAt(Next);
@@ -100,7 +210,7 @@ begin
     P:=Start; Agent.Path.AdvanceFollow(P,Advance);
     Center:=Agent.Path.RoadCenterAt(P); Dir:=Agent.Path.FollowDirectionXZ(P);
     Center.Y:=Agent.State.LastGroundY; { preserve the resolved start ground, not raw FIT elevation }
-    Width:=Agent.Path.RoadWidthAt(P);
+    Width:=Agent.Path.TrafficWidthAt(P);
     if Manager.ReservePlacement(H,Center,Dir,Width,Offset) then begin Found:=True;Break end;
     Advance:=Advance+2.5;
   end;
@@ -119,7 +229,7 @@ end;
 {$I GameRiderBypass.inc}
 
 procedure PublishRiderIntent(Manager:TLaneManager;Handle:Integer;A:TPhysicalAgent);
-var Intent:TTrafficIntent;I:Integer;S,Offset,BaseY,Target,Blend,Transition,FutureOffset,Span,PreviousS:Single;
+var Intent:TTrafficIntent;I:Integer;S,Offset,BaseY,Target,Blend,Transition,FutureOffset,Span,PreviousS,Width:Single;
   Cursor:TPathPosition;P,Dir,Center,Correction,Prev:TVector3;
 begin
   Intent:=Default(TTrafficIntent);
@@ -139,7 +249,10 @@ begin
     Offset:=TVector3.DotProduct(A.State.WorldPosition-Center,Vector3(-Dir.Z,0,Dir.X));
     Target:=Manager.PlannedOffset(Handle);
     Intent.PlannedOffset:=Target;
-    if not A.State.Walking then Intent.RouteStation:=A.Path.TrafficStation(Cursor,Intent.RouteKey);
+    if not A.State.Walking then begin
+      Intent.RouteStation:=A.Path.TrafficStation(Cursor,Intent.RouteKey);
+      Intent.SignedLegStation:=A.Path.SignedLegStation(Cursor);
+    end;
     if A.State.Walking then Transition:=Max(3.0,Abs(Target-Offset)*2.5+A.State.CurrentSpeed*0.35)
     else Transition:=RiderLaneChangeDistance(Target-Offset,A.State.CurrentSpeed);
     BaseY:=A.State.WorldPosition.Y-Center.Y;
@@ -150,7 +263,12 @@ begin
       Cursor:=A.Path.Position;A.Path.AdvanceFollow(Cursor,S);
       Center:=A.Path.RoadCenterAt(Cursor);Dir:=A.Path.FollowDirectionXZ(Cursor);
       Blend:=EnsureRange(S/Transition,0,1);Blend:=Blend*Blend*(3-2*Blend);
-      FutureOffset:=Offset+(Target-Offset)*Blend;
+      Width:=A.Path.TrafficWidthAt(Cursor);
+      { A rider entering a centred segment cannot follow a parallel lane.
+        Keep the true current position and the same lane change distance. }
+      if A.Path.PreparedBuildingRoute and (Width<=0) then
+        FutureOffset:=Offset*(1-Blend)
+      else FutureOffset:=Offset+(Target-Offset)*Blend;
       P:=Center+Vector3(-Dir.Z,0,Dir.X)*FutureOffset+Vector3(0,BaseY,0)+Correction*Exp(-Abs(S)/8);
       { Do not predict a teleport over an open route's terminal seam. }
       if(Intent.Count>0)and((P-Prev).Length>Max(8,(S-PreviousS)*1.75+2))then begin
@@ -160,7 +278,7 @@ begin
       Intent.Points[Intent.Count].RoadCenter:=Center+Vector3(0,BaseY,0);
       if not A.State.Walking then
         Intent.Points[Intent.Count].BendSpeedSquared:=Min(Sqr(MaxSpeed),A.Path.BendSpeedSquaredAt(Cursor));
-      Intent.Points[Intent.Count].RoadHalfWidth:=Max(0,A.Path.RoadWidthAt(Cursor)*0.5);
+      Intent.Points[Intent.Count].RoadHalfWidth:=Max(0,Width*0.5);
       Inc(Intent.Count);Prev:=P;PreviousS:=S;
     end;
   end;
@@ -183,7 +301,7 @@ begin
       Manager.SetNarrowPassage(I,0,False,False,0);Continue;
     end;
     Center:=A.Path.RoadCenterAt(A.Path.Position); Dir:=A.Path.FollowDirectionXZ(A.Path.Position);
-    Right:=Vector3(-Dir.Z,0,Dir.X); Width:=A.Path.RoadWidthAt(A.Path.Position);
+    Right:=Vector3(-Dir.Z,0,Dir.X); Width:=A.Path.TrafficWidthAt(A.Path.Position);
     Manager.SetRiderPose(I,A.State.WorldPosition,Dir,Width,
       TVector3.DotProduct(A.State.WorldPosition-Center,Right),A.State.CurrentSpeed);
     Manager.SetRiderHeading(I,A.State.ForwardDir);
@@ -218,7 +336,7 @@ begin
       A.State.TrafficSpeedLimit:=Manager.TrafficLimit(I);Continue;
     end;
     BindTrafficConstraints(Manager,A);
-    A.State.LaneOffset:=Manager.GetSmoothOffset(I,A.Path.RoadWidthAt(A.Path.Position));
+    A.State.LaneOffset:=Manager.GetSmoothOffset(I,A.Path.TrafficWidthAt(A.Path.Position));
     A.State.TrafficSpeedLimit:=Manager.TrafficLimit(I);
     A.State.TrafficLookAhead:=Manager.TrafficLookAhead(I);
   end;

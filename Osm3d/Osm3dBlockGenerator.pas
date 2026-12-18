@@ -131,7 +131,7 @@ type
 
 implementation
 
-uses Osm3dGenerationProgress;
+uses Math, Osm3dGenerationProgress;
 type
   TBlockProgressReporter = class
     Owner: TOsm3dBlockGenerator;
@@ -587,6 +587,13 @@ begin
         nil, если слой не построен (без коррекции). }
       Builder.FitLayer := FTerrFetcher.FitLayer;
       Builder.WaterHeightSource := FTerrFetcher;
+    { When each block spans complete source tiles the halo fetch includes
+      at least one adjacent 256 px DEM on every side. Reserve the outside
+      rows for interpolation and optional source blurring. }
+    if (GEO_TILE_EDGE_PX > 0) and ((GEO_TILE_EDGE_PX * FBlockSize) mod 256 = 0)
+      and (Chunk.Heightmap.Width >= GEO_TILE_EDGE_PX * FBlockSize + 512)
+      and (Chunk.Heightmap.Height >= GEO_TILE_EDGE_PX * FBlockSize + 512) then
+      Builder.HeightSourceMarginPx := 256 - 2 - Ceil(3 * FSettings.BlurHeightmapSigmaPx);
       { Route-only: коридор блока — билдер отрежет террейн/земляной композит
         по нему (nil = обычная генерация). }
       Builder.RouteCorridor := Corridor;

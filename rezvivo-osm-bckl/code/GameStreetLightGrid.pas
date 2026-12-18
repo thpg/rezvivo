@@ -7,7 +7,7 @@ unit GameStreetLightGrid;
   or image history. No scene objects or GL resources cross the thread. }
 interface
 
-uses Classes, SysUtils, Math, CastleVectors, Osm3dFixedLights
+uses Classes, SysUtils, Math, CastleVectors, Osm3dFixedLights, SceneDaylight
   {$ifndef CASTLE_WEBGL}, SyncObjs{$endif};
 
 const
@@ -21,17 +21,25 @@ type
     Origin:TVector3;
     Pixels:TFixedLampPoints;
     Nearby:TFixedFixtures;
+    Walls:TBeamWalls;
     Count:Integer;
     Serial:QWord;
   end;
 
+  TBeamQuery=record
+    Beams:TRideBeams;
+    Bots:TBotHeadlights;
+    BotCount:Integer;
+  end;
   TStreetRequest=record
+    Headlights:TBeamQuery;
     Batches:TFixedLampBatches;
     Eye,Forward:TVector3;
     Revision:QWord;
   end;
   TStreetResult=record
     Selection,Bases:TFixedLampSelection;
+    Occluders:TBeamWalls;
     Grid:TStreetGrid;
     Revision:QWord;
   end;
@@ -64,6 +72,89 @@ procedure BuildStreetGrid(const Inputs:TFixedLampBatches;const Eye:TVector3;
   out Grid:TStreetGrid);
 implementation
 
+{ Transform immutable tile geometry once per grid revision. Keep both ends
+  of long spans even when they lie outside the neighbourhood. }
+procedure GatherWalls(const Batches:TFixedLampBatches;const Eye:TVector3;out Walls:TBeamWalls);
+var I,J,N:Integer;W:TBeamWall;Y,Edge:TVector3;U:Single;
+begin
+  N:=0;Walls:=nil;
+  for I:=0 to High(Batches) do begin
+    if Length(Batches[I].Walls)=0 then Continue;
+    Y:=Batches[I].Transform.MultDirection(Vector3(0,1,0));
+    if (Y.Y<=0) or (Sqr(Y.X)+Sqr(Y.Z)>0.0001*Sqr(Y.Y)) then Continue;
+    for J:=0 to High(Batches[I].Walls) do begin
+      W:=Batches[I].Walls[J];
+      W.A:=Batches[I].Transform.MultPoint(W.A);
+      W.B:=Batches[I].Transform.MultPoint(W.B);
+      Edge:=W.B-W.A;
+      if Edge.LengthSqr<0.0001 then Continue;
+      U:=EnsureRange(TVector3.DotProduct(Eye-W.A,Edge)/Edge.LengthSqr,0.0,1.0);
+      if (W.A+Edge*U-Eye).LengthSqr>Sqr(StreetGridMargin+104) then Continue;
+      W.HeightA*=Y.Y;W.HeightB*=Y.Y;
+      if N=Length(Walls) then SetLength(Walls,Max(16,N*2));
+      Walls[N]:=W;Inc(N);
+    end;
+  end;
+  SetLength(Walls,N);
+end;
+
+{ Intersect each slab with a conservative headlight cone in plan, allowing
+  a little travel between snapshots. The actual 3D ray is tested on GPU. }
+function BeamWallDistance(const W:TBeamWall;const B:TRideBeam):Single;
+var A,C:TVector3;U,V,X0,X1,Z0,Z1:Single;
+  function Clip(D0,D1:Single):Boolean;inline;
+  begin
+    if (D0<0) and (D1<0) then Exit(False);
+    if D0<0 then U:=Max(U,D0/(D0-D1))
+    else if D1<0 then V:=Min(V,D0/(D0-D1));
+    Result:=U<=V;
+  end;
+begin
+  Result:=1e10;
+  if B.Power<0.003 then Exit;
+  A:=W.A-B.Origin;C:=W.B-B.Origin;
+  Z0:=A.X*B.Direction.X+A.Z*B.Direction.Z;
+  Z1:=C.X*B.Direction.X+C.Z*B.Direction.Z;
+  U:=0;V:=1;
+  if not Clip(Z0+2,Z1+2) or not Clip(42-Z0,42-Z1) then Exit;
+  X0:=A.X*B.Direction.Z-A.Z*B.Direction.X;
+  X1:=C.X*B.Direction.Z-C.Z*B.Direction.X;
+  if not Clip(1.7+0.49*Z0-X0,1.7+0.49*Z1-X1) or
+     not Clip(1.7+0.49*Z0+X0,1.7+0.49*Z1+X1) then Exit;
+  if not Clip(2+Z0*B.Direction.Y-A.Y,2+Z1*B.Direction.Y-C.Y) or
+     not Clip(3+A.Y+W.HeightA-Z0*B.Direction.Y,3+C.Y+W.HeightB-Z1*B.Direction.Y) then Exit;
+  if Z1<Z0 then U:=V;
+  Result:=(A+(C-A)*U).LengthSqr/Max(B.Power,0.1);
+end;
+
+procedure SelectBeamWalls(const Walls:TBeamWalls;const Q:TBeamQuery;out Selected:TBeamWalls);
+var I,J,N:Integer;D:Single;Score:array[0..MaxBeamWalls-1] of Single;
+    W:TBeamWall;Duplicate:Boolean;
+begin
+  Selected:=nil;N:=0;FillChar(Score,SizeOf(Score),0);
+  for I:=0 to High(Walls) do begin
+    W:=Walls[I];D:=1e10;
+    for J:=0 to High(Q.Beams) do D:=Min(D,BeamWallDistance(W,Q.Beams[J]));
+    for J:=0 to Min(Q.BotCount,Length(Q.Bots))-1 do D:=Min(D,BeamWallDistance(W,Q.Bots[J]));
+    if (D>=1e9) or ((N=MaxBeamWalls) and (D>=Score[N-1])) then Continue;
+    Duplicate:=False;
+    for J:=0 to N-1 do
+      if (((W.A-Selected[J].A).LengthSqr<0.0004) and ((W.B-Selected[J].B).LengthSqr<0.0004)) or
+         (((W.A-Selected[J].B).LengthSqr<0.0004) and ((W.B-Selected[J].A).LengthSqr<0.0004)) then begin
+        Duplicate:=True;Break;
+      end;
+    if Duplicate then Continue;
+    if N=0 then SetLength(Selected,MaxBeamWalls);
+    J:=Min(N,MaxBeamWalls-1);
+    while (J>0) and (Score[J-1]>D) do begin
+      Score[J]:=Score[J-1];Selected[J]:=Selected[J-1];Dec(J);
+    end;
+    Selected[J]:=W;Score[J]:=D;
+    if N<MaxBeamWalls then Inc(N);
+  end;
+  SetLength(Selected,N);
+end;
+
 procedure BuildStreetGrid(const Inputs:TFixedLampBatches;const Eye:TVector3;
   out Grid:TStreetGrid);
 var
@@ -79,6 +170,7 @@ begin
   { Keep cell boundaries fixed in the world as the camera moves. }
   Grid.Origin:=Vector3(Round(Eye.X/StreetGridStep)*StreetGridStep,
     Round(Eye.Y/StreetGridStep)*StreetGridStep,Round(Eye.Z/StreetGridStep)*StreetGridStep);
+  GatherWalls(Inputs,Grid.Origin,Grid.Walls);
   ResolveFixedLamps(Inputs,Grid.Origin,StreetGridExtent+32,Items);
   if Length(Items)=0 then Exit;
   N:=0;
@@ -155,6 +247,7 @@ begin
   end;
   Data.Grid:=FCurrent;
   Data.Revision:=FRevision;
+  SelectBeamWalls(FCurrent.Walls,Request.Headlights,Data.Occluders);
   NearestFixedLamps(FCurrent.Nearby,Request.Eye,Request.Forward,Data.Selection,Data.Bases);
   {$ifndef CASTLE_WEBGL}FLock.Enter; try{$endif}
     FOutput:=Data;

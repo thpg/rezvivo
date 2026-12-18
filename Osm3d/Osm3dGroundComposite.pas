@@ -935,9 +935,21 @@ function BuildCompositeIFS(Composite: TGroundCompositeMesh;
   на стороне GeomSurface — инвариант OMBB-развёртки живёт там. }
 function LanduseUVScalesFromMaterials: TLanduseUVScales;
 
+{ Positive list for people beside the carriageway. Pedestrian paving can
+  support a standing spectator, never a seated or crouching spectator. }
+function IsVergeGround(Material:Integer;AllowFootway:Boolean):Boolean;
+
 implementation
 
 uses Osm3dStudioSettings, Osm3dRtxMaterials, Osm3dRiderShadow, Osm3dRoadMaterial, Osm3dRockMaterial, Math, GrassModel;
+
+function IsVergeGround(Material:Integer;AllowFootway:Boolean):Boolean;
+begin
+  Result:=(Material in [GROUND_MAT_TERRAIN,GROUND_MAT_GRASS,GROUND_MAT_FOREST_FLOOR,
+    GROUND_MAT_SAND,GROUND_MAT_SOIL,GROUND_MAT_MANIC_GRASS,GROUND_MAT_GARDEN,
+    GROUND_MAT_GRAVEL,GROUND_MAT_SANDY_SOIL]) or
+    (AllowFootway and (Material in [GROUND_MAT_PAVEMENT,GROUND_MAT_ROAD_FOOTWAY]));
+end;
 
 { Vertex effect — port of streets-gl. U_GROUND_MAT_COUNT генерируется
   из константы GROUND_MAT_COUNT (была зашита строкой — расходилась бы

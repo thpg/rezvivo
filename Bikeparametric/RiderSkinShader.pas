@@ -25,7 +25,7 @@ type
     FEyes,FEyeSkin,FIris:array[0..1]of TVector3;
     FMouth:TVector3;
     FFaceValid,FAnatomicalPortrait:Boolean;
-    FGeometricFace,FGeometricEyes,FDetailActive:Boolean;
+    FGeometricFace,FGeometricEyes,FDetailActive,FCyclingKit:Boolean;
     procedure Visit(Node:TX3DNode);
     procedure VisitEye(Sh:TShapeNode);
     procedure VisitOral(Sh:TShapeNode);
@@ -33,7 +33,7 @@ type
   public
     procedure CaptureSimulation(var State:TSkinSimulationState);
     procedure RestoreSimulation(const State:TSkinSimulationState;PublishValues:Boolean=False);
-    constructor Create(Root:TX3DNode;Height:Single;const FaceFile:String;GeometricFace:Boolean=False;GeometricEyes:Boolean=False);
+    constructor Create(Root:TX3DNode;Height:Single;const FaceFile:String;GeometricFace:Boolean=False;GeometricEyes:Boolean=False;CyclingKit:Boolean=False);
     { Strain already includes facial visibility and manual expression overrides. }
     procedure SetBodyProfile(const P:TRiderBodyParameters);
     procedure SetPortrait(const IrisLinear:TVector3;const Brow:TVector4);
@@ -44,7 +44,7 @@ type
 { Load-time installation; the shader uses bind coordinates, never a world hash. }
 procedure ApplyRiderSkin(Root:TX3DNode;Height:Single);
 implementation
-uses SysUtils,Math,Classes,fpjson,jsonparser,CastleRenderOptions,CastleImages,RiderSurfaceMotion,RiderFace,RiderLimbRelief;
+uses SysUtils,Math,Classes,fpjson,jsonparser,CastleRenderOptions,CastleImages,RiderSurfaceMotion,RiderFace,RiderLimbRelief,SceneDaylight;
 var SkinDiffusionImage:TRGBAlphaFloatImage;
 
 function SkinDiffusionLut:TRGBAlphaFloatImage;
@@ -154,6 +154,7 @@ const
     'attribute vec4 riderSkinRest;varying vec3 rsPosition;varying float rsSkinMark;'+#10+
     'void PLUG_vertex_eye_space(const vec4 v,const vec3 n){rsPosition=riderSkinRest.xyz;rsSkinMark=riderSkinRest.w;}';
   SkinFS=
+    'uniform float rsWinterKit;float rsThermal=0.0;'+#10+
     'varying vec3 rsPosition;varying float rsSkinMark;uniform float rsPortrait,rsFaceValid,rsGeometricEyes,rsCleanPortrait;uniform vec4 rsFace,rsBrow;'+#10+
     'uniform sampler2D rsDiffusion;vec3 rsSmoothNormal=vec3(0.0,1.0,0.0);float rsCurvature=0.0;'+#10+
     'uniform vec3 rsEyeL,rsEyeR,rsSkinL,rsSkinR,rsIrisL,rsIrisR,rsMouth;uniform float riderSurfaceAmount,rsHeadSurfaceOffset;'+#10+
@@ -240,7 +241,10 @@ const
     ' rsEye=area*(1.0-lid)*lower;'+#10+
     ' cornea=max(1.0-dot(eye.xy/vec2(0.012,0.006),eye.xy/vec2(0.012,0.006)),0.0); }'+#10+
     ' float fold=0.0;if(rsGeometricEyes>0.5 && rsPortrait>0.5 && rsCleanPortrait<0.5){vec3 q=rsEyeOffset();vec2 margin=rsLidMargins(q);fold=rsFurrow(q.y-margin.x-0.0035,0.0007)*(1.0-smoothstep(0.010,0.017,abs(q.x)))*(1.0-smoothstep(0.016,0.025,abs(q.z)));}'+#10+
-    ' float limbHeight=0.0;if(rsPortrait<0.5)limbHeight=rsLimbHeight(p);'+#10+
+    // The existing exposed limb surfaces take close-fitting warmers.
+    // Bind-space cuffs stay attached through skinning, including long gloves.
+    ' rsThermal=rsWinterKit*max(1.-step(.96,p.y),step(.23,abs(p.x))*step(1.09,p.y));'+#10+
+    ' float limbHeight=0.0;if(rsPortrait<0.5)limbHeight=rsLimbHeight(p)*(1.-.6*rsThermal);'+#10+
     ' float height=(rsPores*0.000022+rsGrain*0.000054)*(1.0-area)*(1.0-0.7*rsLip)+rsEye*cornea*0.00020-rsCrease*0.00016-fold*0.00025;vec3 N=normalize(n),dx=dFdx(v.xyz),dy=dFdy(v.xyz);'+#10+
     ' vec3 a=cross(dy,N),b=cross(N,dx);float det=dot(dx,a);'+#10+
     ' if(det*det>1e-12*dot(dx,dx)*dot(dy,dy)){'+#10+
@@ -353,19 +357,29 @@ const
     ' float nail=smoothstep(.15,.80,-rsSkinMark)*(1.-rsPortrait);'+#10+
     ' c.rgb=mix(c.rgb,c.rgb*vec3(1.05,.86,.92)+vec3(.105,.066,.059),nail);'+#10+
     ' if(rsSkinMark< -1.5)c.rgb=mix(vec3(.019,.011,.007),vec3(.064,.036,.018),-rsSkinMark-2.);'+#10+
+    ' if(rsWinterKit>0.){'+#10+
+    '   float arm=step(1.09,rsPosition.y); float s=mix(rsPosition.y,abs(rsPosition.x),arm);'+#10+
+    '   float hem=s-mix(.337,.622,arm); float aa=clamp(fwidth(s),.00065,.035);'+#10+
+    '   float cuff=1.-smoothstep(.013,.019+aa,abs(hem));'+#10+
+    '   float tape=(1.-smoothstep(.001,.004+aa,abs(hem)))*min(1.,.005/aa);'+#10+
+    '   float knit=1.+.07*rsGrain+.045*rsBlush+.065*rsJointTone;'+#10+
+    '   vec3 cloth=mix(vec3(.015,.021,.032),vec3(.024,.033,.047),arm);'+#10+
+    '   cloth*=knit*(1.-.42*cuff);cloth+=tape*vec3(.18,.22,.24);'+#10+
+    '   c.rgb=mix(c.rgb,cloth,rsThermal);'+#10+
+    ' }'+#10+
     ' rsAlbedo=c.rgb;'+#10+
     '}'+#10+
     // Model a thin film on exposed skin under direct light. The broad sky
     // reflection stays energy-limited, including at a grazing angle.
     'void PLUG_material_metallic_roughness(inout float m,inout float r){'+#10+
-    ' m=0.;r=mix(mix(.54,.55,rsPortrait)+.037*rsBlush+.044*rsGrain-.112*rsFilm,.22,rsEye);}'+#10+
+    ' m=0.;r=mix(mix(.54,.55,rsPortrait)+.037*rsBlush+.044*rsGrain-.112*rsFilm,.22,rsEye);r=mix(r,.86,rsThermal);}'+#10+
     'void PLUG_physical_light_surface(inout vec3 diff,inout vec3 spec,const vec3 L,const vec3 N,const vec3 V){'+#10+
     ' float scale=smoothstep(.105,.43,dot(rsSmoothNormal,L))*(mix(.59,.54,rsPortrait)+.20*rsFilm);'+#10+
-    ' spec=mix(min(spec,vec3(.062+.066*rsFilm))*scale,spec,rsEye)*step(-1.5,rsSkinMark);}'+#10+
+    ' spec=mix(min(spec,vec3(.062+.066*rsFilm))*scale,spec,rsEye)*step(-1.5,rsSkinMark)*(1.-.72*rsThermal);}'+#10+
     // Diffuse bounce from the cheek under the brow and from the ground
     // below the chin. Apply before indirect occlusion and daylight scaling.
     'void PLUG_rider_environment_surface(inout vec3 d,inout vec3 s,const vec3 base,const vec3 N,const vec3 V,const vec3 sky){'+#10+
-    ' float skin=step(-1.5,rsSkinMark)*(1.-max(rsEye,max(0.,rsSkinMark)));'+#10+
+    ' float skin=(1.-rsThermal)*step(-1.5,rsSkinMark)*(1.-max(rsEye,max(0.,rsSkinMark)));'+#10+
     ' vec3 bounce=vec3(.079,.067,.053)+max(vec3(.56,.51,.45)-sky,vec3(0.))*(.29+.65*rsOrbit);'+#10+
     // Diffuse tissue scatter also raises the shadow floor on deep
     // pigmentation without returning a grey dielectric reflection.
@@ -380,8 +394,8 @@ const
     ' vec3 integrated=texture2D(rsDiffusion,uv).rgb;'+#10+
     // Replace part of the Lambert lobe; do not add an unrelated red glow.
     // Shadow attenuation is still applied by the enclosing light code.
-    ' light+=rsAlbedo*(1.0-rsEye)*(1.0-max(0.,rsSkinMark))*0.80*(integrated-vec3(max(nl,0.0)))/3.14159265;'+#10+
-    ' light+=rsAlbedo*vec3(1.0,0.38,0.21)*(rsThin*0.12*pow(max(-nl,0.0),2.0))/3.14159265;'+#10+
+    ' light+=rsAlbedo*(1.-rsThermal)*(1.0-rsEye)*(1.0-max(0.,rsSkinMark))*0.80*(integrated-vec3(max(nl,0.0)))/3.14159265;'+#10+
+    ' light+=rsAlbedo*(1.-rsThermal)*vec3(1.0,0.38,0.21)*(rsThin*0.12*pow(max(-nl,0.0),2.0))/3.14159265;'+#10+
     '}';
 procedure TRiderSkin.VisitEye(Sh:TShapeNode);
 var Geo:TAbstractComposedGeometryNode;UV:TX3DNode;Tex:TTextureCoordinateNode;
@@ -490,6 +504,8 @@ begin
   end;
   for I:=0 to App.FdEffects.Count-1 do if App.FdEffects[I].X3DName='RiderSkinSurface'then Exit;
   Eff:=TEffectNode.Create('RiderSkinSurface');Eff.Language:=slGLSL;Eff.UniformMissing:=umIgnore;
+  if FCyclingKit and not Portrait then BindWinterKit(Eff)
+  else Eff.AddCustomField(TSFFloat.Create(Eff,True,'rsWinterKit',0));
   DiffusionField:=TSFNode.Create(Eff,True,'rsDiffusion',[TImageTextureNode]);
   if FDiffusionTexture=nil then FDiffusionTexture:=CreateSkinDiffusionTexture;
   DiffusionField.Value:=FDiffusionTexture;Eff.AddCustomField(DiffusionField);
@@ -524,7 +540,7 @@ procedure ExchangeEyes(var A,B:TVector3);inline;
 var Temp:TVector3;
 begin Temp:=A;A:=B;B:=Temp end;
 
-constructor TRiderSkin.Create(Root:TX3DNode;Height:Single;const FaceFile:String;GeometricFace:Boolean;GeometricEyes:Boolean);
+constructor TRiderSkin.Create(Root:TX3DNode;Height:Single;const FaceFile:String;GeometricFace:Boolean;GeometricEyes:Boolean;CyclingKit:Boolean);
 var Source:TFileStream;Data:TJSONData;Eyes:TJSONArray;I:Integer;
   function Vec(Obj:TJSONData;const Key:String;Linear:Boolean):TVector3;
   var A:TJSONArray;K:Integer;C:Single;
@@ -537,7 +553,7 @@ var Source:TFileStream;Data:TJSONData;Eyes:TJSONArray;I:Integer;
     end;
   end;
 begin
-  inherited Create;FGeometricFace:=GeometricFace;FGeometricEyes:=GeometricEyes;FScale:=1.8/Max(Height,0.5);FTime:=Random*5.7;
+  inherited Create;FCyclingKit:=CyclingKit;FGeometricFace:=GeometricFace;FGeometricEyes:=GeometricEyes;FScale:=1.8/Max(Height,0.5);FTime:=Random*5.7;
   FLimbDefinition:=1;FLimbLast:=Vector2(-1,-1);
   if FileExists(FaceFile)then begin
     Data:=nil;Source:=nil;

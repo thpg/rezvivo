@@ -16,7 +16,7 @@ uses GameRideRenderer, GameWheelContacts, GameVehicleShadows, Osm3dWheelProfile,
   TrainerData, GameRideClient, BikeParametric, GameBikeAvatar, RiderTripo,
   CastleTimeUtils,
   GameRemoteRiders, GameBLEHud, GameCameraControl, PBRTextureUnit,
-  GameCinematicCamera, GameCameraWarmup, GameRidePreparation, CastleShaderPreparation, CharacterGpuProgramPreparation, Osm3dCameraPrefetch, GameCameraTracking, GameCameraEncounters, GameFreeCamera, GameWalkingCamera, GameScreenFX, GameSimClock, GameSimReplay, GameSimCameraTrack,
+  GameCinematicCamera, GameCameraWarmup, GameRidePreparation, CastleShaderPreparation, CharacterGpuProgramPreparation, Osm3dCameraPrefetch, GameCameraTracking, GameCameraEncounters, GameCameraRiderClearance, GameFreeCamera, GameWalkingCamera, GameScreenFX, GameSimClock, GameSimReplay, GameSimCameraTrack,
   GameOsmStreaming, FitFile, GpxFile, GameRideStart, GamePath,
   Osm3dRoadMaterial, Osm3dStudioSettings, Osm3dWorldVisibility, GameTouchControls, GameSceneQualityPanel,
   GameRiderPoseControl, GameLocalRiderRuntime, GameLocalRiderCamera, WorkoutFile, VeloSiteAPI,
@@ -98,6 +98,7 @@ type
     FRoadGuidance:TRoadGuidance;
     FRouteReturn:TRouteReturnGuide;
     FRouteExcursion,FLeftRouteCorridor,FCancelWarmup:Boolean;
+    FSignalRefresh:Single;
     FRoadRefresh,FExplicitTurnTime,FExcursionTime,FReturnDwell:Single;
     FLastManualTurn:Integer;
     procedure CancelWarmup(Sender:TObject);
@@ -201,7 +202,8 @@ type
       MainViewport.Camera behind the avatar along -forward. }
     FChaseCamActive: Boolean;
     FChaseTracking:TCameraTrackingState;
-    FChaseDist: Single;       { meters behind rider along -forward }
+    FPeopleLens:TPeopleLensState;
+    FChaseDist: Single;       { metres behind rider, negative in front }
     FChaseHeight: Single;     { meters above rider origin }
     FChaseSide: Single;       { meters lateral (+ = rider's right) }
     FChaseAimHeight: Single;  { look-at height on rider }
@@ -415,9 +417,11 @@ type
     procedure CreateLocalBotCompany;
     procedure CreateVehicleTraffic;
     function PeopleFlagGeo(const Position:TVector3;out Lat,Lon:Double):Boolean;
-    function SpectatorRestSurface(X,Z,ReferenceY:Single;out Y:Single):Boolean;
+    function FootwaySurface(X,Z,ReferenceY:Single;out Y:Single):Boolean;
+    function SpectatorVergeSurface(X,Z,ReferenceY:Single;AllowFootway:Boolean;out Y:Single;out Available:Boolean):Boolean;
     function NearbyPeopleRoads(const Position:TVector3;Radius:Single):TTravelRoads;
     function NearbyParkedVehicles(const Position:TVector3;Radius:Single):TTileVehicles;
+    procedure UpdateRiderSignals(Dt:Single);
     procedure PrepareVehicleTraffic(Dt:Single);
     function VehicleGround(X,Z,ReferenceY:Single;out Y:Single):Boolean;
     procedure LocalBotPrepared(Bike:TBikeInstance; Agent:TPhysicalAgent);
@@ -546,6 +550,7 @@ type
     procedure UpdateShadowTestRiders(const SecondsPassed: Single);
     function UseSharedRiderShadows: Boolean;
     procedure ApplyChaseCameraFrame(Dt:Single=0);
+    procedure ProtectFollowLens(Dt:Single);
     procedure ApplyWalkingCameraFrame(const Dt: Single);
     function CameraScenePrepared(Scene:TCastleScene):Boolean;
     procedure CameraResourcesInvalidated(Sender:TObject);
@@ -614,7 +619,7 @@ type
       камеру: pos = rider - forward*Distance + up*Height + side*Side,
       look-at = rider + (0, AimHeight, 0). Defaults match cinematic cmMoto
       (3.0 / 1.3 / 0 / 0.85).
-      Distance≈0 → top-down над центром аватара (Direction down, Up=forward
+      Distance<0 → камера спереди. |Distance|<0.15 → вид сверху (Direction down, Up=forward
       так виден поворот руля). Active=False — вернуть ring C. }
     procedure SetChaseCamera(AActive: Boolean;
       ADistance: Single = 3.0; AHeight: Single = 1.3;
@@ -721,7 +726,7 @@ function CreateGameFpsControl(AOwner:TComponent):TCastleUserInterface;
 implementation
 
 
-uses CharacterActors, AppRuntimePaths, RiderRuntimeAudit, RiderFrameWorkers, UiTranslations, GameRiderTraffic,GameRideRooms,GameAccountChange,GameClientUpdate,GameActivitySource,
+uses Osm3dSignalPriority, Osm3dAccessoryAtlas, CharacterActors, AppRuntimePaths, RiderRuntimeAudit, RiderFrameWorkers, UiTranslations, GameRiderTraffic,GameRideRooms,GameAccountChange,GameClientUpdate,GameActivitySource,
   GameRiderVisibility, CastleFrustum, CastleGLUtils, GameVectorMap,
   SysUtils, Math, jsonparser, CastleSoundEngine, CastleBoxes, CastleURIUtils, GameAudio, Osm3dSoundscape, {$IFDEF MSWINDOWS} Windows, MMSystem, {$ENDIF}
   GameVideoCapture, GameActivityAccounting, GameMenuTheme, GameRiderPalette, GameViewMenu, GameAssistantUI, GameDeviceService, BikeJSON, BikeParametric_Animation, GameSensorLog, DebugLog, RideUploadQueue, GameUserData, GameWorkoutPlayer, GameRideHistory, GameRideRecovery, GameDailyTraining,GameRideCommands,
@@ -2918,7 +2923,7 @@ begin
     FScreenFX.VehicleShadows:=FVehicleTraffic.Shadows
   else
     FScreenFX.VehicleShadows:=Default(TVehicleShadows);
-  FScreenFX.UpdateDaylight(Beams,Bots,BotCount);
+  FScreenFX.UpdateDaylight(Beams,Bots,BotCount,UseShadows and Scene.WorldShadows);
   FScreenFX.BeginLocalShadows(UseShadows,Scene.WorldShadows,Beams,Bots,BotCount);
   if FScreenFX.LocalShadows.Enabled and Scene.Riders then begin
     FScreenFX.LocalShadows.Consider(Scene.Bike);
@@ -3212,6 +3217,7 @@ var
   I: Integer;
   ModelStarted:TTimerResult;
 begin
+  ResetSignalPriority;FSignalRefresh:=0;
   for I:=0 to LocalRiderCount-1 do if AccountChangePending(I)then
     raise EInvalidOperation.Create(UiText('Account change in progress. Please wait.'));
   inherited;
@@ -3257,6 +3263,7 @@ begin
   FLeanTestSteerAmpDeg := 30;
   FLeanTestLastLean := 0;
   FLeanTestLastSteer := 0;
+  FPeopleLens:=Default(TPeopleLensState);
   FChaseCamActive := False;   { MCP chase off each session — no extra cam work }
   { Path wobble off unless CLI re-enables below (must not leak from prior MCP). }
   PathTestWobbleConfigure(False);
@@ -3968,6 +3975,7 @@ procedure TViewPlay.Stop;
 var
   I: Integer;
 begin
+  ResetSignalPriority;
   FPrograms.Stop;
   StopGameVideo;
   RideRooms.EndAutomatic;
@@ -4233,7 +4241,8 @@ begin
     FOfflineAvatar,FLocalBots,Cardinal(GetTickCount64));
   FAmbientPeople.FlagGeoQuery:=@PeopleFlagGeo;
   FAmbientPeople.OnReady:=@AmbientCharacterPrepared;FAmbientPeople.RoadQuery:=@NearbyPeopleRoads;
-  FAmbientPeople.SetRestSurface(@SpectatorRestSurface);
+  FAmbientPeople.SetVergeSurface(@SpectatorVergeSurface);
+  if FOsmStreaming<>nil then FAmbientPeople.FootwaySurface:=@FootwaySurface;
   FLocalBotLoading:=TCastleLabel.Create(FreeAtStop);
   FLocalBotLoading.FontSize:=20;FLocalBotLoading.Anchor(hpMiddle);FLocalBotLoading.Anchor(vpMiddle);
   FLocalBotLoading.Color:=Vector4(1,1,1,1);InsertFront(FLocalBotLoading);
@@ -5870,6 +5879,7 @@ begin
   try
     if (not RidePreparationHeld) and ((PhysDt>0)or(Length(FLocalRiders)>1)) then
     begin
+      UpdateRiderSignals(PhysDt);
       if FVehicleTraffic<>nil then PrepareVehicleTraffic(PhysDt);
       if LocalBotsParticipate and(FLocalBots<>nil)then FLocalBots.BeforePhysics(PhysDt,FBikeInstance);
       if Length(FLocalRiders)>1 then UpdateRiderTraffic(FLaneManager,LocalRiderSeconds(1,PhysDt,SecondsPassed))
@@ -6064,6 +6074,7 @@ begin
       if CamClampedV.Y > CamPosV.Y + 0.001 then
         MainViewport.Camera.SetView(CamClampedV, CamDirV, CamUpV);
     end;
+    ProtectFollowLens(CameraDt);
   end;
   CaptureSimCamera;
   if HasActiveState then FActiveAvatarAgent.TracePosition(mtCamera);
@@ -6421,10 +6432,11 @@ procedure TViewPlay.SetChaseCamera(AActive: Boolean;
 begin
   FSimCameraReplaying:=False;
   { 0 = top-down over avatar centre (see ApplyChaseCameraFrame). }
-  if ADistance < 0 then ADistance := 0;
-  if ADistance > 200 then ADistance := 200;
+  ADistance:=EnsureRange(ADistance,-200.0,200.0);
   if AHeight < -20 then AHeight := -20; { diagnostic underside view }
   if AHeight > 80 then AHeight := 80;
+  if (FChaseCamActive<>AActive) or (FChaseDist<>ADistance) or
+     (FChaseHeight<>AHeight) or (FChaseSide<>ASide) then FPeopleLens.Ready:=False;
   FChaseDist := ADistance;
   FChaseHeight := AHeight;
   FChaseSide := ASide;
@@ -6567,6 +6579,62 @@ begin
   MainViewport.Camera.SetView(FWalkingCam.Position,FWalkingCam.Direction,Vector3(0,1,0));
 end;
 
+procedure TViewPlay.ProtectFollowLens(Dt:Single);
+var
+  Lens:TPeopleLensPath;
+  P,D,U,Aim,V:TVector3;
+  Shot:Cardinal;
+  Lift:Single;
+  I:Integer;
+  procedure OfferBot(Bot:TLocalBotAgent);
+  begin
+    if (Bot=nil)or not Bot.Visible or not Bot.Spawned or Bot.StartGroundPending or
+       (Bot.Actor=nil)or(Bot.Actor.Transform=nil)or not Bot.Actor.Transform.Exists then Exit;
+    Lens.Offer(Bot.Actor.Transform.Translation,Bot.Actor.Transform.Direction,
+      Bot.State.CurrentSpeed,1.88,Bot.State.Walking);
+  end;
+begin
+  { Only tracked views. Free flight, diagnostic views and manual orbit
+    have their own camera controls. Recorded views already include the lift. }
+  if not FPerfRiders or not HasActiveState or (AvatarTransform=nil) or
+     (MainViewport=nil) or (MainViewport.Camera=nil) or
+     (FChaseCamActive and ((Abs(FChaseDist)<0.15) or (FChaseHeight<0))) or
+     (not FChaseCamActive and ((FCinematicCam=nil) or not FCinematicCam.Enabled)) then begin
+    FPeopleLens.Ready:=False;
+    Exit;
+  end;
+  MainViewport.Camera.GetView(P,D,U);
+  if Abs(D.Y)>0.96 then begin FPeopleLens.Ready:=False;Exit end;
+  Shot:=0;
+  if not FChaseCamActive then Shot:=FCinematicCam.ShotSerial;
+  V:=FActiveAvatarAgent.State.ForwardDir*FActiveAvatarAgent.State.CurrentSpeed;
+  Lens.Start(FPeopleLens,P,V,Dt,Shot,FChaseCamActive);
+  if FAmbientPeople<>nil then FAmbientPeople.OfferCameraPeople(Lens);
+  { Cinematic shots already sweep riders in KeepLensOutsideRiders. }
+  if FChaseCamActive then begin
+    if FBotAgents<>nil then for I:=0 to FBotAgents.Count-1 do
+      OfferBot(TLocalBotAgent(FBotAgents[I]));
+    if FLocalBots<>nil then OfferBot(FLocalBots.CrossAgent);
+    for I:=1 to High(FLocalRiders) do with FLocalRiders[I] do
+      if not Ended and (Agent<>nil) and (Agent.State<>nil) then
+        Lens.Offer(Agent.State.WorldPosition,Agent.State.ForwardDir,Agent.State.CurrentSpeed,1.88,Agent.State.Walking);
+    if FRemoteRiders<>nil then begin
+      FRemoteRiders.GetNearbyCameraRiders(P,28,FNearbyBuf,FNearbyBufCount);
+      for I:=0 to FNearbyBufCount-1 do with FNearbyBuf[I] do
+        Lens.Offer(Position,Direction,Speed,1.88,False);
+    end;
+  end;
+  Lift:=Lens.Resolve(FPeopleLens,Dt);
+  if Lift<=0 then Exit;
+  if FChaseCamActive then
+    Aim:=FChaseTracking.Position+Vector3(0,FChaseAimHeight,0)
+  else
+    Aim:=P+D*EnsureRange((AvatarTransform.Translation+Vector3(0,1,0)-P).Length,2.0,12.0);
+  P.Y:=P.Y+Lift;
+  D:=Aim-P;
+  if D.LengthSqr>0.00001 then MainViewport.Camera.SetView(P,D.Normalize,U);
+end;
+
 procedure TViewPlay.ApplyChaseCameraFrame(Dt:Single);
 var
   TPos, Fwd, Side, Up, P, LookAt, Dir: TVector3;
@@ -6589,7 +6657,7 @@ begin
   if Side.Length > 0.001 then Side := Side.Normalize
   else Side := Vector3(1, 0, 0);
 
-  if FChaseDist < 0.15 then
+  if Abs(FChaseDist) < 0.15 then
   begin
     { Top-down over avatar centre: bars yaw is obvious in plan view.
       Camera Up = rider forward so the bike always points "up" on screen. }
@@ -6602,7 +6670,7 @@ begin
     Exit;
   end;
 
-  { Rear chase (cmMoto-style): behind + above (+ optional side). }
+  { The same stabilised subject and ground clamp apply on both sides. }
   P := TPos - Fwd * FChaseDist + Up * FChaseHeight + Side * FChaseSide;
   if (FChaseHeight>=0) and Assigned(FCinematicCam) then
     FCinematicCam.ClampCameraAboveGround(P);
@@ -7012,6 +7080,7 @@ begin
   ApplyCameraMode;
   if Assigned(FCinematicCam) then FCinematicCam.RestoreReplay(FSimHistory.CameraEndState);
   FChaseTracking:=FSimHistory.CameraEndChaseTracking;
+  FPeopleLens:=FSimHistory.CameraEndPeopleLens;
   MainViewport.Camera.SetView(Frame.Position,Frame.Direction,Frame.Up);
   if Frame.FieldOfView>0 then MainViewport.Camera.Perspective.FieldOfView:=Frame.FieldOfView;
   FSimCameraShotSerial:=FSimHistory.CameraEndState.ShotSerial;
@@ -7067,6 +7136,7 @@ begin
     FSimHistory.CameraEndState:=State;
     FSimHistory.CameraEndChase:=Vector4(FChaseDist,FChaseHeight,FChaseSide,FChaseAimHeight);
     FSimHistory.CameraEndChaseTracking:=FChaseTracking;
+    FSimHistory.CameraEndPeopleLens:=FPeopleLens;
     FSimHistory.CameraEndSeed:=RandSeed;
   end;
 end;
@@ -7158,6 +7228,7 @@ begin
     if Assigned(FCinematicCam) then begin C.HasCamera:=True; C.Camera:=FCinematicCam.CaptureReplay end;
     C.CameraMode:=Ord(FCameraMode);
     C.CameraChaseTracking:=FChaseTracking;
+    C.PeopleLens:=FPeopleLens;
     MainViewport.Camera.GetView(C.CameraPosition,C.CameraDirection,C.CameraUp);
     C.RandomSeed:=RandSeed;
     FSimHistory.Add(C);
@@ -7210,6 +7281,7 @@ begin
   ApplyCameraMode;
   if C.HasCamera and Assigned(FCinematicCam) then FCinematicCam.RestoreReplay(C.Camera);
   FChaseTracking:=C.CameraChaseTracking;
+  FPeopleLens:=C.PeopleLens;
   MainViewport.Camera.SetView(C.CameraPosition,C.CameraDirection,C.CameraUp);
   RandSeed:=C.RandomSeed;
   Seconds:=C.Seconds;

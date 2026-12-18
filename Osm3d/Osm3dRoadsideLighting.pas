@@ -91,8 +91,21 @@ var
     Total,Spacing,Start,Len,Distance,Width,Offset,HalfW,Height,
     NX,NZ,X,Z,F:Double;
     Row,Key:Cardinal;
-    AllowShift:Boolean;
+    AllowShift,Arterial:Boolean;
+    Kind:string;
+    procedure PairAt(Along,Off:Double);
+    var SX,SZ:Double;
+    begin
+      if (Distance+Along<6.0) or (Distance+Along>Total-6.0) or
+        (Distance+Along<Start) or (Distance+Along>Start+Len) then Exit;
+      SX:=X+(B.X-A.X)*Along/Len; SZ:=Z+(B.Z-A.Z)*Along/Len;
+      Propose(SX+NX*Off,SZ+NZ*Off,NX,NZ,Height,Key,Small,AllowShift);
+      Propose(SX-NX*Off,SZ-NZ*Off,-NX,-NZ,Height,Key,Small,AllowShift)
+    end;
   begin
+    Kind:=W.Tags.GetLower('highway');
+    Arterial:=not W.HasPhotoProfile and ((Kind='primary') or
+      (Kind='secondary') or (Kind='tertiary') or (Kind='unclassified'));
     Last:=High(W.NodeRefs);
     SetLength(Points,Last+1);
     for K:=0 to Last do begin
@@ -151,8 +164,17 @@ var
         AllowShift:=(Offset+MaxSidewalkExtension<=10)and
           (not Small or (GroundSidewalk(W.Tags)and not W.HasPhotoProfile and
           (Offset+MaxSidewalkExtension<=6.25)));
-        Propose(X+NX*Offset,Z+NZ*Offset,NX,NZ,Height,Key,Small,AllowShift);
-        Propose(X-NX*Offset,Z-NZ*Offset,-NX,-NZ,Height,Key,Small,AllowShift);
+        PairAt(0,Offset);
+        if Arterial then
+        begin
+          { Look for a free verge between mapped tree trunks and accesses,
+            along this segment only. Keep the same clearance exclusions. }
+          PairAt(0,HalfW+0.78);
+          PairAt(4.6,HalfW+0.90);
+          PairAt(-4.6,HalfW+0.90);
+          PairAt(7.5,Offset);
+          PairAt(-7.5,Offset)
+        end;
       end;
       Start:=Start+Len;
     end;
@@ -181,6 +203,7 @@ begin
     for I:=0 to High(Parked) do with Parked[I].Position do Mask.ExcludePoint(X,Z,3.1,3.1);
     for I:=0 to High(Vegetation.Trees) do with Vegetation.Trees[I] do Mask.ExcludePoint(X,Z,2.8,2.5);
     for I:=0 to High(Vegetation.Shrubs) do with Vegetation.Shrubs[I] do Mask.ExcludePoint(X,Z,1.25,1.1);
+    Mask.ChooseLightSites;
     N:=Length(Fixtures);
     for I:=0 to Mask.ProposalCount-1 do
       if Mask.AcceptedSite(I) then begin

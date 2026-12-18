@@ -37,6 +37,7 @@ type
     end;
     FPersonCount:Integer;
     FData:array of TVector4;
+    FWalls:TBeamWalls;
     procedure PackPerson(Index,Base:Integer);
     function Reached(const P:TVector3;PersonWidth:Single=0):Boolean;
     function PackBike(Bike:TBikeInstance;Index:Integer):Boolean;
@@ -44,10 +45,11 @@ type
     constructor Create(Shader:TComposedShaderNode;Rows:Integer);
     procedure BeginFrame(Enabled,World:Boolean;const View,Projection:TMatrix4;
       const Fixed:TFixedLampSelection;FixedCount:Integer;
-      const Beams:TRideBeams;const Bots:TBotHeadlights;BotCount:Integer);
+      const Beams:TRideBeams;const Bots:TBotHeadlights;BotCount:Integer;const Walls:TBeamWalls=nil);
     procedure Consider(Bike:TBikeInstance);
     procedure ConsiderPerson(const Model:TMatrix4;const Pose:TPersonShadowPose);
     function PersonCount:Integer;
+    function WallCount:Integer;
     procedure Publish;
     function RiderCount:Integer;
     property Enabled:Boolean read FEnabled;
@@ -68,13 +70,14 @@ begin
     for both sets before the shader is prewarmed. }
   Result:=LocalShadowBaseRows;
   if (GLFeatures<>nil) and (GLFeatures.MaxFragmentUniformComponents>=2048) then
-    Result:=LocalShadowBikeLimit*LocalShadowStride+PersonShadowLimit*PersonShadowStride;
+    Result:=LocalShadowBikeLimit*LocalShadowStride+PersonShadowLimit*PersonShadowStride+MaxBeamWalls*2;
 end;
 
 function LocalShadowDefines(Rows:Integer):String;
 begin
   Result:='#define FX_SHADOW_ROWS '+IntToStr(Rows)+#10+
     '#define FX_BIKE_ROWS '+IntToStr(LocalShadowStride)+#10+
+    '#define FX_MAX_WALLS '+IntToStr(MaxBeamWalls)+#10+
     '#define FX_PERSON_ROWS '+IntToStr(PersonShadowStride)+#10+
     '#define FX_MAX_PEOPLE '+IntToStr(PersonShadowLimit)+#10;
 end;
@@ -93,7 +96,7 @@ end;
 
 procedure TLocalLightShadows.BeginFrame(Enabled,World:Boolean;const View,Projection:TMatrix4;
   const Fixed:TFixedLampSelection;FixedCount:Integer;
-  const Beams:TRideBeams;const Bots:TBotHeadlights;BotCount:Integer);
+  const Beams:TRideBeams;const Bots:TBotHeadlights;BotCount:Integer;const Walls:TBeamWalls);
 var I:Integer;
   procedure Add(const B:TRideBeam;Spread:Single);
   begin
@@ -112,6 +115,7 @@ begin
   end;
   FEnabled:=(FSpots+FPoints)>0;
   FWorld:=FEnabled and World;
+  if FWorld and (FSpots>0) then FWalls:=Walls else FWalls:=nil;
   if not FEnabled then Exit;
   FView:=View;
   if FWorld and not TMatrix4.PerfectlyEquals(FProjection.Value,Projection) then FProjection.Send(Projection);
@@ -245,7 +249,7 @@ begin
 end;
 
 procedure TLocalLightShadows.Publish;
-var I,N,Used,People:Integer;Control:TVector4;
+var I,N,Used,People,WallN:Integer;Control:TVector4;A,B:TVector3;
 begin
   N:=0;
   for I:=0 to FCount-1 do begin
@@ -260,9 +264,23 @@ begin
     PackPerson(I,Used);Inc(Used,PersonShadowStride);
   end;
   FPersonCount:=0;
+  { Allocate only spare rows on small devices. Preserve every actor first. }
+  WallN:=Min(Min(Length(FWalls),MaxBeamWalls),(Length(FData)-Used) div 2);
+  for I:=0 to WallN-1 do begin
+    A:=FView.MultPoint(FWalls[I].A);B:=FView.MultPoint(FWalls[I].B);
+    FData[Used]:=Vector4(A.X,A.Y,A.Z,FWalls[I].HeightA);
+    FData[Used+1]:=Vector4(B.X,B.Y,B.Z,FWalls[I].HeightB);
+    Inc(Used,2);
+  end;
+  FWalls:=nil;
   if Used>0 then FPose.Send(Slice(FData,Used));
-  Control:=Vector4(Ord(FEnabled),Ord(FWorld),N,People);
+  Control:=Vector4(Ord(FEnabled),Ord(FWorld)+WallN,N,People);
   if (Control-FControl.Value).LengthSqr>0 then FControl.Send(Control);
+end;
+
+function TLocalLightShadows.WallCount:Integer;
+begin
+  Result:=Max(0,Round(FControl.Value.Y)-1);
 end;
 
 function TLocalLightShadows.PersonCount:Integer;

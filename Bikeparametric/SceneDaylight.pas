@@ -25,6 +25,7 @@ procedure SetDaylightHour(Hour:Single; Transitioning:Boolean=False);
   timing remain independent of the seasonal solar elevation. }
 procedure SetDaylightSeason(Phase:Single; Transitioning:Boolean=False);
 procedure BindDaylight(Effect:TEffectNode);
+procedure BindWinterKit(Effect:TEffectNode);
 procedure BindSolarDirection(Owner:TX3DNode;Field:TSFVec3f);
 procedure BindOutdoorLight(Light:TDirectionalLightNode;Key:Boolean);
 procedure BindLampEmission(Shape:TShapeNode;const Tint:TVector3);
@@ -34,6 +35,7 @@ type
   TBinding=class
     Owner:TX3DNode;
     Palette:TSFVec4f;
+    Thermal:TSFFloat;
     Direction:TSFVec3f;
     Light:TDirectionalLightNode;
     OriginalDirection,OriginalColor,EmissionTint:TVector3;
@@ -46,6 +48,7 @@ type
 var Bindings:TList;Guard:TRTLCriticalSection;
     Interpolating,SeasonTransition:Boolean;
     SunHeightScale:Single=1;
+    WinterKit:Single=0;
     HourNow:Single=12;CarLightNow:Single=0; PaletteNow:TVector4;
 
 function Ramp(A,B,X:Single):Single;
@@ -100,6 +103,7 @@ procedure TBinding.Update;
 var KeyTint:TVector3;D:Single;
 begin
   if Palette<>nil then Palette.Send(PaletteNow);
+  if Thermal<>nil then Thermal.Send(WinterKit);
   if Direction<>nil then Direction.Send(KeyLightDirection(OriginalDirection));
   if Emission<>nil then Emission.Send(OriginalColor*(1-PaletteNow.Z)+EmissionTint*PaletteNow.Z);
   if Light=nil then Exit;
@@ -134,6 +138,17 @@ begin
     B:=TBinding.Create;B.Palette:=TSFVec4f.Create(Effect,True,'rz_daylight',PaletteNow);
     Effect.AddCustomField(B.Palette);RegisterBinding(B,Effect);
   finally LeaveCriticalSection(Guard) end;
+end;
+procedure BindWinterKit(Effect:TEffectNode);
+var B:TBinding;
+begin
+  EnterCriticalSection(Guard);
+  try
+    B:=TBinding.Create;
+    B.Thermal:=TSFFloat.Create(Effect,True,'rsWinterKit',WinterKit);
+    Effect.AddCustomField(B.Thermal);
+    RegisterBinding(B,Effect)
+  finally LeaveCriticalSection(Guard) end
 end;
 procedure BindSolarDirection(Owner:TX3DNode;Field:TSFVec3f);
 var B:TBinding;
@@ -180,9 +195,12 @@ begin
     SeasonTransition:=Transitioning;
     if Abs(Height-SunHeightScale)<0.000001 then Exit;
     SunHeightScale:=Height;
+    { Same seasonal phase on every rider, including actors created midway
+      through a transition. Keep the chosen jersey and bibs all year. }
+    WinterKit:=1-Ramp(0.55,0.68,Height);
     for I:=0 to Bindings.Count-1 do begin
       B:=TBinding(Bindings[I]);
-      if Assigned(B.Direction) or (Assigned(B.Light) and B.IsKey) then B.Update;
+      if Assigned(B.Direction) or Assigned(B.Thermal) or (Assigned(B.Light) and B.IsKey) then B.Update;
     end;
   finally LeaveCriticalSection(Guard) end;
 end;

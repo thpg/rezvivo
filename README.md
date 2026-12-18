@@ -18,15 +18,14 @@ and ride records.
 [Report an issue on the website](https://rezvivo.com/feedback) or
 [GitHub Issues](https://github.com/thpg/rezvivo/issues) · [License](LICENSE)
 
-## What's new in 0.7.1-alpha.1
+## What's new in 0.7.2-alpha.1
 
-- On Windows, rides load faster. The game reuses more of the work it does to prepare riders, clothing and shaders. Shader preparation still finishes before you start pedalling.
-- Wheels roll over curbs more naturally. A tyre follows the edge even after the axle has passed it. Riders also have a more natural back, knee and ankle position on the bike.
-- New roads have a more varied mix of asphalt, gravel and dirt along the edges. Leaves change with the season. Bridge decks meet their approaches more smoothly, and fewer blades of grass flicker along dirt tracks.
-- Spectators turn to follow you as you pass. While waiting, some sit on the ground or crouch. Nearby riders and crowds take less work to draw.
-- Walls and roofs shimmer less when the camera moves. At night, nearby lights can cast shadows from several directions. Buildings, trees and parked cars have more detail up close.
-- Camera switching works again in affected rides. Route following also recovers more reliably when a mapped path runs through a gap too narrow for the group.
-- Opening the mini-map during a ride on Android no longer triggers a shader error. You can zoom in and out without a loading panel covering the streets.
+- Waves on rivers and lakes now travel in several directions without forming a square grid. On Android, ripples and ice line up across map tiles.
+- As you approach a junction, the lights change in time for you to ride through on green. Cars already in the junction can finish crossing. Riders also make room for each other earlier on steep descents.
+- Routes are less likely to jump to a parallel footpath. On newly generated roads, bridge approaches meet the deck more smoothly and the road keeps its direction across junctions.
+- Pedestrians use nearby pavements more often, and spectators stay clear of oncoming traffic. Parked cars sit more naturally on uneven verges.
+- Riding along a river at night, you can see the water over the embankment. Headlights no longer shine through solid parapets in stripes. Distant hills retain more detail as you ride.
+- The follow camera stays below the bridge when you ride underneath. In a group, it moves out of the way when another rider would block your view.
 
 ## Features
 

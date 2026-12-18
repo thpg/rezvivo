@@ -50,7 +50,7 @@ unit GameScreenFX;
 interface
 
 uses
-  GameWheelContacts, GameVehicleShadows, GameLocalLightShadows, GameStreetLighting, Osm3dFixedLights,SceneDaylight, Classes, SysUtils, fpjson,
+  GameWheelContacts, GameVehicleShadows, GameLocalLightShadows, GameStreetLighting, GameStreetLightGrid, Osm3dFixedLights,SceneDaylight, Classes, SysUtils, fpjson,
   CastleViewport, CastleVectors, CastleProjection, X3DNodes, X3DFields, CastleRenderOptions;
 
 type
@@ -147,7 +147,8 @@ type
     { Called for the ride viewport only. The direction is towards the visible
       sun, not the artificial key light left in the sky during the night. }
     procedure SetWorldSun(const Toward:TVector3; Outdoor:Boolean);
-    procedure UpdateDaylight(const Beams:TRideBeams;const Bots:TBotHeadlights;BotCount:Integer);
+    procedure UpdateDaylight(const Beams:TRideBeams;const Bots:TBotHeadlights;BotCount:Integer;
+      WorldShadows:Boolean=True);
     function RideLightingDiagnostics:TJSONObject;
     function ActivePassCount: Integer;
     { ── individual effect switches ── }
@@ -295,7 +296,7 @@ const
 '    float ground=smoothstep(-.64*z-.25,-.18*z,y);'+#10+
 '    float range=(1.-smoothstep(19.,37.,z))*smoothstep(.35,2.2,z);'+#10+
 '    float energy=source.w*range*dip*ground*side/(1.+.0018*z*z);'+#10+
-'    return vec3(1.,.89,.69)*energy*fx_visibility(eye,n,source.xyz,energy,.048,1.21,vec4(0.),up);'+#10+
+'    return vec3(1.,.89,.69)*energy*fx_visibility(eye,n,source.xyz,energy,.048,1.21,vec4(0.),up,true);'+#10+
 '}'+#10+
     'uniform float bloom_threshold;' + LineEnding +
     'uniform float bloom_strength;' + LineEnding +
@@ -410,9 +411,13 @@ const
 '      // use the same path length. The explicit custom fog replaces clear air.'+#10+
 '      if(aerial && !sky){'+#10+
 '        float dist=length(eye);'+#10+
-'        float k=max(0.,dist-32.)*.00029;'+#10+
+'        // Density falls as a sight line rises out of the valley.'+#10+
+'        // Horizontal silhouettes and custom fog retain their old range.'+#10+
+'        float rise=clamp(dot(eye,up)-36.,0.,1800.);'+#10+
+'        float path=dist/(1.+.00135*rise);'+#10+
+'        float k=max(0.,path-32.)*.00029;'+#10+
 '        float air=1.-exp(-k*(1.04+.48*k));'+#10+
-'        air=mix(air,1.,smoothstep(4600.,8000.,dist));'+#10+
+'        air=mix(air,1.,smoothstep(4600.,8000.,path));'+#10+
 '        vec3 horizon=rzHorizon(dot(eye,fx_view_sun.xyz)/max(dist,.001),fx_daylight);'+#10+
 '        vec3 scatter=horizon*mix(vec3(.83,.90,.99),vec3(1.),air);'+#10+
 '        col=mix(col,scatter,air);'+#10+
@@ -786,11 +791,12 @@ begin
   ApplyState;
 end;
 
-procedure TScreenFX.UpdateDaylight(const Beams:TRideBeams;const Bots:TBotHeadlights;BotCount:Integer);
+procedure TScreenFX.UpdateDaylight(const Beams:TRideBeams;const Bots:TBotHeadlights;BotCount:Integer;
+  WorldShadows:Boolean);
 var Palette:TVector4;Active:Boolean;I:Integer;Origins,Directions,InverseP,M:TMatrix4;
     P,D,Up:TVector3;PackedLights,PackedBases,Intensity:TMatrix4;
     V:TVector4;J,Count:Integer;NowTick:QWord;Bases:TFixedLampSelection;
-    VehicleData:TVehicleShadowData;
+    VehicleData:TVehicleShadowData;Query:TBeamQuery;
 begin
   Palette:=DaylightPalette;
   if (FDaylight.Value-Palette).LengthSqr>0.0000000001 then FDaylight.Send(Palette);
@@ -820,6 +826,13 @@ begin
   end;
   if not Active or ((Palette.Z<=0.001)and(VehicleHeadlightPower<=0.001)) then begin
     if not TMatrix4.PerfectlyEquals(FBeamOrigins.Value,TMatrix4.Zero)then FBeamOrigins.Send(TMatrix4.Zero);
+    { The air pass needs world up even in daylight with all lamps off. }
+    if FOutdoor and FEnabled and not FFogEnabled then begin
+      Directions:=TMatrix4.Zero;
+      Up:=M.MultDirection(Vector3(0,1,0));
+      Directions.Data[0,3]:=Up.X;Directions.Data[1,3]:=Up.Y;Directions.Data[2,3]:=Up.Z;
+      if not TMatrix4.PerfectlyEquals(FBeamDirections.Value,Directions) then FBeamDirections.Send(Directions);
+    end;
     if FBotCount.Value<>0 then FBotCount.Send(0);
     if FFixedCount.Value<>0 then FFixedCount.Send(0);
     Exit;
@@ -852,9 +865,15 @@ begin
     Exit;
   end;
   NowTick:=GetTickCount64;
+  Query:=Default(TBeamQuery);
+  if WorldShadows then begin
+    Query.Beams:=Beams;
+    Query.BotCount:=EnsureRange(BotCount,0,Length(Bots));
+    for I:=0 to Query.BotCount-1 do Query.Bots[I]:=Bots[I];
+  end;
   if FStreet.Update(FViewport.Items,FViewport.Camera.WorldTranslation,
       FViewport.Camera.WorldDirection,M,NowTick,FProbeLampLimit=MaxRideFixedLights,
-      FFixedPoints,Bases) then
+      Query,FFixedPoints,Bases) then
     for I:=0 to High(FFixedPoints) do FFixedFaults[I]:=FixedLampFault(FFixedPoints[I]);
   Count:=0;Intensity:=TMatrix4.Zero;
   for I:=0 to High(FFixedGroups) do begin
@@ -881,7 +900,7 @@ procedure TScreenFX.BeginLocalShadows(AEnabled,World:Boolean;const Beams:TRideBe
 begin
   if AEnabled and (FViewport.Camera<>nil) and FNeedDaylight then
     FLocalShadows.BeginFrame(True,World,FViewport.Camera.Matrix,FViewport.Camera.ProjectionMatrix,
-      FFixedPoints,Round(FFixedCount.Value),Beams,Bots,BotCount)
+      FFixedPoints,Round(FFixedCount.Value),Beams,Bots,BotCount,FStreet.Occluders)
   else
     FLocalShadows.BeginFrame(False,False,TMatrix4.Identity,TMatrix4.Identity,
       FFixedPoints,0,Beams,Bots,0);
@@ -899,6 +918,7 @@ begin
   Result.Add('local_shadow_depth',FLocalShadows.World);
   Result.Add('local_shadow_poses',FLocalShadows.RiderCount);
   Result.Add('local_shadow_people',FLocalShadows.PersonCount);
+  Result.Add('local_shadow_walls',FLocalShadows.WallCount);
   Result.Add('sun_shadow_weight',SunShadowWeight);
   if DaylightPalette.Z>0.001 then Result.Add('fixed_draw_count',Round(FFixedCount.Value))else Result.Add('fixed_draw_count',0);
   Result.Add('street_lamps',FStreet.Count);

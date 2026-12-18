@@ -7302,7 +7302,7 @@ begin
     colour as the surrounding face. }
   FFace:=TRiderFace.Create(FScene,FRig,FAuthorHeight,FJointNode);
   FSurfaceSkin:=TRiderSkin.Create(RiderContentRoot,FAuthorHeight,
-    StringReplace(FHairMaskPath,'-scalp.png','-face.json',[rfIgnoreCase]),FFace.Valid,FFace.GeometricEyes);
+    StringReplace(FHairMaskPath,'-scalp.png','-face.json',[rfIgnoreCase]),FFace.Valid,FFace.GeometricEyes,True);
   if FDyeMode = cdmShader then
   begin
     TD1 := GetTickCount64;

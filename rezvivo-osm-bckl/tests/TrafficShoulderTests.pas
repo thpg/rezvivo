@@ -221,7 +221,41 @@ begin
     Check(M.RecoveryCount=0,'used collision exemption for an unpowered peer');
   finally A.Actor.Transform.Free;A.Free;Peer.Free;M.Free;Surface.Free end;
 end;
+procedure ParkedOutsideBend;
+var M:TLaneManager;R,C:TObject;H,K:Integer;Path:TTrafficIntent;S:Single;B:Boolean;
+begin
+  M:=TLaneManager.Create;R:=TObject.Create;C:=TObject.Create;
+  try
+    M.SetRoad(2,1000);H:=M.RegisterRider(R);K:=M.RegisterRider(C);
+    M.SetParticipantShape(K,tpkParkedVehicle,2.2,0.9,1.5);
+    M.SetRiderPose(H,Vector3(0,0,0),Vector3(0,0,1),2,0,4);
+    M.SetRiderPose(K,Vector3(0,0,7),Vector3(0,0,1),2,0,0);
+    Path:=Default(TTrafficIntent);Path.Ready:=True;Path.Count:=4;
+    Path.Points[0].Distance:=-2;Path.Points[0].Position:=Vector3(0,0,-2);
+    Path.Points[1].Position:=Vector3(0,0,0);
+    Path.Points[2].Distance:=5;Path.Points[2].Position:=Vector3(4,0,3);
+    Path.Points[3].Distance:=21;Path.Points[3].Position:=Vector3(4,0,19);
+    M.SetTrafficIntent(H,Path);
+    Check(not M.BypassProbe(H,1,S,B,False),'unneeded detour on a clear bend');
+    Check(M.TrafficLimit(H)>6,'parked vehicle on the tangent braked a rider turning away');
+    Path.Points[2].Position:=Vector3(0,0,5);Path.Points[3].Position:=Vector3(0,0,21);
+    M.SetTrafficIntent(H,Path);
+    Check(M.BypassProbe(H,1,S,B,False),'parked vehicle in the lane went undetected');
+    Check(M.TrafficLimit(H)<5,'missed brake for parked vehicle in the lane');
+    Path.Count:=3;Path.Points[2].Position:=Vector3(4,0,3);
+    M.SetTrafficIntent(H,Path);
+    Check(M.BypassProbe(H,1,S,B,False),'assumed clearance beyond a truncated path');
+    M.SetParticipantShape(K,tpkVehicle,2.2,0.9,1.5);
+    M.SetRiderPose(K,Vector3(0,0,7),Vector3(1,0,0),6,0,0);
+    Path.Points[1].Position:=Vector3(0,0,7);
+    Path.Points[2].Position:=Vector3(5,0,7);
+    M.SetTrafficIntent(K,Path);
+    Check(not M.BypassProbe(H,1,S,B,False),'shoulder detour around joining traffic');
+    Check(M.BypassProbe(H,1,S,B,True),'confirmed blockage cannot replan')
+  finally C.Free;R.Free;M.Free end
+end;
 begin try
+ ParkedOutsideBend;
  if ParamStr(1)='contact' then begin RecordedContact(30,1,False,True);RecordedContact(144,-1);RecordedContact(60,1,True)end
  else if ParamStr(1)='far' then PhysicsPass(35,2,0,False,True)
  else if ParamStr(1)='cost' then PhysicsPass(12)

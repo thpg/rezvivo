@@ -3,7 +3,7 @@ unit GameAmbientPeople;
 interface
 uses GameLocalLightShadows, Classes, SysUtils, CastleVectors, CastleScene, CastleTransform, CastleViewport,
   GamePedestrianAnimation, CharacterCheer, GamePhysicalAgent, GamePhysicsCommon, GamePath, GameLocalBots, GameAmbientPeopleProfile,
-  RiderTripo, CharacterActors, CharacterArchetypes, GameRiderShaderWarmup, GameBotShadow, GameRiderVisibility, Osm3dTravelRoads, GameSpectators, GameSpectatorBehavior, fpjson;
+  RiderTripo, CharacterActors, CharacterArchetypes, GameRiderShaderWarmup, GameBotShadow, GameRiderVisibility, GameCameraRiderClearance, Osm3dTravelRoads, GameSpectators, GameSpectatorBehavior, fpjson;
 const AmbientModelCount=8; AmbientRoutePoints=64;
   AmbientPreparedCount=AmbientModelCount+SpectatorCapacity;
 type
@@ -14,6 +14,7 @@ type
     Points:array[0..AmbientRoutePoints-1]of TVector3;
     Widths:array[0..AmbientRoutePoints-1]of Single;
     Length:Single;
+    Footway:Boolean;
   end;
   TAmbientYield=record
     Hold,ProbeDelay,ProbeAge,ProbeWidth:Single;
@@ -82,6 +83,7 @@ type
     FWatchYaw:array[0..AmbientModelCount-1] of Single;
     FOnReady:TCharacterReady;
     FRoadQuery:TAmbientRoadQuery;
+    FFootwaySurface:TGroundQueryFunc;
     procedure PrepareMotion(Index:Integer;Dt,Speed,Slope,Phase:Single;Still:Boolean=False);
     procedure SetFlagGeoQuery(Query:TFlagGeoQuery);
     procedure WarmupContextClose(Sender:TObject);
@@ -108,6 +110,7 @@ type
     procedure BeginAnimation(Dt:Single;Enabled:Boolean);
     procedure Animate(Dt:Single;Enabled:Boolean);
     procedure RefreshPose(Character:TCharacterInstance);
+    procedure OfferCameraPeople(var Lens:TPeopleLensPath);
     procedure BeginVisibility(const Context:TRiderVisibilityContext;Enabled:Boolean);
     procedure UpdateVisibility(const Context:TRiderVisibilityContext;Enabled:Boolean;PhysicsDt:Single);
     procedure OfferLocalShadows(Shadows:TLocalLightShadows);
@@ -127,15 +130,18 @@ type
     property PreparedCount:Integer read GetPreparedCount;
     property OnReady:TCharacterReady read FOnReady write FOnReady;
     property FlagGeoQuery:TFlagGeoQuery write SetFlagGeoQuery;
-    procedure SetRestSurface(Query:TSpectatorSurfaceQuery);
+    procedure SetVergeSurface(Query:TSpectatorSurfaceQuery);
     property RoadQuery:TAmbientRoadQuery read FRoadQuery write FRoadQuery;
+    property FootwaySurface:TGroundQueryFunc read FFootwaySurface write FFootwaySurface;
     property ActiveAgent:TLocalBotAgent read GetActiveAgent;
     property Serial:Integer read FSerial;
   end;
+function BuildAmbientFootway(const Roads:TTravelRoads;const Origin,Forward:TVector3;
+  Surface:TGroundQueryFunc;out Route:TAmbientRoute;out StartAt:Single):Boolean;
 function BuildAmbientRoadRoute(const Roads:TTravelRoads;const Rider:TVector3;
   Reverse:Boolean;out Route:TAmbientRoute):Boolean;
 implementation
-uses Osm3dSceneLighting, CharacterGpuProgramPreparation, CharacterResourceIdentity, BikeGpuSkin, Math, CastleTimeUtils, CastleURIUtils, jsonparser, RiderBodyParameters,
+uses Osm3dVehicleData, Osm3dSceneLighting, CharacterGpuProgramPreparation, CharacterResourceIdentity, BikeGpuSkin, Math, CastleTimeUtils, CastleURIUtils, jsonparser, RiderBodyParameters,
   RiderGarmentState, RiderHeadAppearance, GameAgentControllers, GameRiderTraffic,
   GameBikeAvatar, GameRiderWardrobe, GamePedestrianTraffic, AppSettings, DebugLog,
   CastleApplicationProperties;
@@ -182,6 +188,131 @@ begin
   end;
   Result:=(Route.Count>=2)and(Route.Length>=35);
 end;
+
+{ Find a real parallel sidewalk once, when an ambient walker spawns. The
+  finished centreline also goes into the replay. Do not query OSM per step.
+  Unknown or motor ways and other vertical levels can never extend a walk. }
+function BuildAmbientFootway(const Roads:TTravelRoads;const Origin,Forward:TVector3;
+  Surface:TGroundQueryFunc;out Route:TAmbientRoute;out StartAt:Single):Boolean;
+type
+  TBranch=record
+    Points:array[0..(AmbientRoutePoints div 2)-2] of TVector3;
+    Widths:array[0..(AmbientRoutePoints div 2)-2] of Single;
+    Count:Integer;
+    Length:Single;
+  end;
+var
+  I,J,Attempt,Index,Sign:Integer;
+  T,Cost,Best,Along,Lateral,Height:Single;
+  Q,D,Anchor:TVector3;
+  Before,After:TBranch;
+  Used,Rejected:array of Boolean;
+  function Candidate(K:Integer):Boolean;
+  begin
+    with Roads[K] do Result:=(Width>=1.15)and(Width<=6)and
+      ((Traffic.Flags and (TRAFFIC_KNOWN or TRAFFIC_MOTOR))=TRAFFIC_KNOWN)and
+      (RoadDistanceSq(A,B)>0.09);
+  end;
+  function AtSidewalk(const P:TVector3;Ref:Single;out Y:Single):Boolean;
+  begin
+    Result:=Surface(P.X,P.Z,Ref,Y)and(Abs(Y-Ref)<0.68);
+  end;
+  procedure Trace(Sense:Integer;MaxTravel:Single;out Part:TBranch);
+  var Current,Next,NDir,K,Dir:Integer;
+      P,Target,Delta,Heading,V,Test:TVector3;
+      L,Dot,W,Score,Highest,Ref,Level:Single;
+  begin
+    Part.Count:=0;Part.Length:=0;
+    P:=Anchor;Current:=Index;Dir:=Sense;
+    while Part.Count<Length(Part.Points) do begin
+      Used[Current]:=True;
+      Heading:=Roads[Current].B-Roads[Current].A;Heading.Y:=0;
+      Heading:=Heading.Normalize*Dir;
+      if Dir>0 then Target:=Roads[Current].B else Target:=Roads[Current].A;
+      Delta:=Target-P;Delta.Y:=0;L:=Delta.Length;
+      if L>0.15 then begin
+        if L>MaxTravel-Part.Length then begin
+          L:=MaxTravel-Part.Length;
+          Target:=P+Heading*L;
+          if (Roads[Current].Traffic.Flags and TRAFFIC_HEIGHT_VALID)<>0 then
+            Target.Y:=RoadProjection(Target,Roads[Current],W).Y;
+        end;
+        if (Roads[Current].Traffic.Flags and TRAFFIC_HEIGHT_VALID)=0 then Target.Y:=P.Y;
+        if Abs(Target.Y-P.Y)>0.45+L*0.25 then Exit;
+        Test:=(P+Target)*0.5;
+        if not AtSidewalk(Test,Test.Y,Level) then Exit;
+        Part.Points[Part.Count]:=Target;
+        Part.Widths[Part.Count]:=Roads[Current].Width;
+        Inc(Part.Count);Part.Length:=Part.Length+L;
+        if Part.Length>=MaxTravel-0.1 then Exit;
+        P:=Target;
+      end;
+      Highest:=0;Next:=-1;
+      for K:=0 to High(Roads) do begin
+        if Used[K] or not Candidate(K) then Continue;
+        if RoadDistanceSq(P,Roads[K].A)<0.04 then begin
+          NDir:=1;V:=Roads[K].B-Roads[K].A;Ref:=Roads[K].A.Y;
+        end else if RoadDistanceSq(P,Roads[K].B)<0.04 then begin
+          NDir:=-1;V:=Roads[K].A-Roads[K].B;Ref:=Roads[K].B.Y;
+        end else Continue;
+        if ((Roads[K].Traffic.Flags and TRAFFIC_HEIGHT_VALID)<>0)and(Abs(P.Y-Ref)>0.65) then Continue;
+        V.Y:=0;V:=V.Normalize*NDir;
+        Dot:=TVector3.DotProduct(Heading,V);if Dot<0.6 then Continue;
+        Score:=Dot;if Roads[K].WayId=Roads[Current].WayId then Score:=Score+0.12;
+        if Score<=Highest then Continue;
+        Test:=P+V*Min(1.5,0.5*Sqrt(RoadDistanceSq(Roads[K].A,Roads[K].B)));
+        if not AtSidewalk(Test,P.Y,Level) then Continue;
+        Highest:=Score;Next:=K;Dir:=NDir;
+      end;
+      if Next<0 then Exit;
+      Current:=Next;
+    end;
+  end;
+begin
+  Result:=False;StartAt:=0;Route:=Default(TAmbientRoute);
+  if not Assigned(Surface)or(Length(Roads)=0) then Exit;
+  SetLength(Used,Length(Roads));SetLength(Rejected,Length(Roads));
+  for Attempt:=1 to 5 do begin
+    Index:=-1;Best:=1e10;Sign:=1;
+    for I:=0 to High(Roads) do begin
+      if Rejected[I] or not Candidate(I) then Continue;
+      Q:=RoadProjection(Origin,Roads[I],T);
+      D:=Q-Origin;
+      if RoadDistanceSq(Q,Origin)>Sqr(10.0) then Continue;
+      if ((Roads[I].Traffic.Flags and TRAFFIC_HEIGHT_VALID)<>0) and (Abs(D.Y)>0.7) then Continue;
+      Lateral:=D.Z*Forward.X-D.X*Forward.Z;
+      D:=Roads[I].B-Roads[I].A;D.Y:=0;
+      Along:=TVector3.DotProduct(D.Normalize,Forward);
+      if Abs(Along)<0.78 then Continue;
+      Cost:=Sqrt(RoadDistanceSq(Q,Origin))+3.0*(1-Abs(Along));
+      if Lateral<0 then Cost:=Cost+1.6;
+      if Cost>=Best then Continue;
+      if not AtSidewalk(Q,Origin.Y,Height) then begin Rejected[I]:=True;Continue end;
+      Q.Y:=Height;Best:=Cost;Index:=I;Anchor:=Q;Sign:=1;
+      if Along<0 then Sign:=-1;
+    end;
+    if Index<0 then Exit;
+    Rejected[Index]:=True;FillChar(Used[0],Length(Used)*SizeOf(Boolean),0);
+    Trace(-Sign,18,Before);Trace(Sign,110,After);
+    if (Before.Length<5)or(After.Length<27) then Continue;
+    for J:=Before.Count-1 downto 0 do begin
+      Route.Points[Route.Count]:=Before.Points[J];Route.Widths[Route.Count]:=Before.Widths[J];
+      Inc(Route.Count);
+    end;
+    Route.Points[Route.Count]:=Anchor;Route.Widths[Route.Count]:=Roads[Index].Width;Inc(Route.Count);
+    for J:=0 to After.Count-1 do begin
+      Route.Points[Route.Count]:=After.Points[J];Route.Widths[Route.Count]:=After.Widths[J];
+      Inc(Route.Count);
+    end;
+    for J:=1 to Route.Count-1 do begin
+      Route.Length:=Route.Length+(Route.Points[J]-Route.Points[J-1]).Length;
+      if J=Before.Count then StartAt:=Route.Length;
+    end;
+    Route.Footway:=True;
+    Exit(True);
+  end;
+end;
+
 
 constructor TAmbientPeople.Create(Owner:TComponent;Viewport:TCastleViewport;Level:TCastleScene;
   Avatar:TPhysicalAgent;Company:TLocalBots;Seed:Cardinal);
@@ -238,9 +369,9 @@ end;
 function TAmbientPeople.GetPreparedCount:Integer;
 begin Result:=FIndex+FSpectators.PreparedCount end;
 
-procedure TAmbientPeople.SetRestSurface(Query:TSpectatorSurfaceQuery);
+procedure TAmbientPeople.SetVergeSurface(Query:TSpectatorSurfaceQuery);
 begin
-  FSpectators.RestSurface:=Query;
+  FSpectators.VergeSurface:=Query;
 end;
 function TAmbientPeople.AgentAt(Index:Integer):TLocalBotAgent;
 begin
@@ -441,25 +572,39 @@ begin
 
 end;
 function TAmbientPeople.TrySpawn(Index:Integer;Ahead:Single;CheckVisibility:Boolean):Boolean;
-var R:TAmbientRoute;A:TLocalBotAgent;P:TVector3;Ground,CameraDist,Dist:Single;InCamera,Reverse:Boolean;Pos:TPathPosition;
+var R,Walk:TAmbientRoute;A:TLocalBotAgent;P:TVector3;Ground,CameraDist,Dist,StartAt,WalkAt,WalkGround:Single;InCamera,Reverse:Boolean;Pos:TPathPosition;
+  procedure FollowRoute;
+  begin
+    A.Path.LoadFromMemory(Slice(R.Points,R.Count),Slice(R.Widths,R.Count));A.Path.BakeWorldPoints;
+    A.Path.UsePreparedCornerHints(False);
+    Pos.Segment:=0;Pos.T:=0;A.Path.AdvanceFollow(Pos,StartAt);
+  end;
 begin
   Result:=False;if not FReady or FAgents[Index].Spawned or(FCharacters[Index]=nil)or(FAvatar=nil)then Exit;
   Reverse:=((FSeed+Cardinal(FSerial))mod 3)<>0;
   if not BuildRoute(Reverse,Ahead,R)then Exit;
   { Keep the cyclic follower's artificial closing corner behind the actor. }
   A:=FAgents[Index];A.Path.SetLevelScene(nil);
-  A.Path.LoadFromMemory(Slice(R.Points,R.Count),Slice(R.Widths,R.Count));A.Path.BakeWorldPoints;
-  A.Path.UsePreparedCornerHints(False);
-  Pos.Segment:=0;Pos.T:=0;A.Path.AdvanceFollow(Pos,Min(25,R.Length*0.25));
+  StartAt:=Min(25,R.Length*0.25);
+  FollowRoute;
   P:=A.Path.RoadCenterAt(Pos);P.Y:=FAvatar.State.WorldPosition.Y;
   if not Assigned(FAvatar.State.GroundQuery)or not FAvatar.State.GroundQuery(P.X,P.Z,P.Y,Ground)then Exit;
-  P.Y:=Ground;Dist:=(P-FAvatar.State.WorldPosition).Length;
+  P.Y:=Ground;
+  if Assigned(FFootwaySurface) and Assigned(FRoadQuery) and
+     BuildAmbientFootway(FRoadQuery(P,94),P,A.Path.FollowDirectionXZ(Pos),FFootwaySurface,Walk,WalkAt) then begin
+    R:=Walk;StartAt:=WalkAt;
+    FollowRoute;P:=A.Path.RoadCenterAt(Pos);
+    if not FFootwaySurface(P.X,P.Z,Ground,WalkGround) then Exit;
+    Ground:=WalkGround;
+    P.Y:=Ground;
+  end;
+  Dist:=(P-FAvatar.State.WorldPosition).Length;
   CameraRelation(P,CameraDist,InCamera);
   if CheckVisibility and not AmbientCanAppear(Dist,CameraDist,InCamera)then Exit;
 
   FRoutes[Index]:=R;A.Path.CarrotWobbleEnabled:=False;A.TeleportToPath(Pos);
   A.State.WorldPosition.Y:=Ground;A.State.LastGroundY:=Ground;A.State.CurrentSpeed:=0;
-  A.State.CumulativeDistance:=Min(25,R.Length*0.25);A.Physics.ResetTrackingAfterTeleport;
+  A.State.CumulativeDistance:=StartAt;A.Physics.ResetTrackingAfterTeleport;
   Inc(FSerial);FSerials[Index]:=FSerial;
   FBehavior[Index]:=Default(TSpectatorState);FBehavior[Index].Action:=saWalk;
   FBehavior[Index].Clock:=FSerial*0.71;FBehavior[Index].Gesture:=WaitingGesture(FSeed+Cardinal(FSerial),FBehavior[Index].Clock);
@@ -559,7 +704,12 @@ begin
   FYields[Index].ProbeDelay:=Max(0,FYields[Index].ProbeDelay-Dt);
   if FYields[Index].Safe and(((Center-FYields[Index].SafeCenter).LengthSqr>9)or
     (TVector3.DotProduct(Dir,FYields[Index].SafeForward)<0.94))then FYields[Index].Safe:=False;
-  if FYields[Index].Hold>0 then begin
+  if FRoutes[Index].Footway then begin
+    { Stay on the sidewalk. Stepping another metre off the outside edge
+      could put the walker in the road or against a building. }
+    Offset:=Min(0.25,Max(0,0.5*Width-0.44));
+    FYields[Index].Pending:=False;FYields[Index].Safe:=True;
+  end else if FYields[Index].Hold>0 then begin
     if not FYields[Index].Pending and(FYields[Index].ProbeDelay<=0)then begin
       { Fixed positions throughout an asynchronous terrain probe. Changing
         GPU-query coordinates every frame would keep them pending forever. }
@@ -582,8 +732,8 @@ begin
     end;
     if FYields[Index].Safe then Offset:=Offset+PedestrianShoulderExtra;
   end else begin FYields[Index].Pending:=False;FYields[Index].Safe:=False end;
-  OnShoulder:=FYields[Index].Safe and
-    (TVector3.DotProduct(A.State.WorldPosition-Center,Right)>=Width*0.5+0.06);
+  OnShoulder:=FRoutes[Index].Footway or (FYields[Index].Safe and
+    (TVector3.DotProduct(A.State.WorldPosition-Center,Right)>=Width*0.5+0.06));
   StepPassingPerson(FBehavior[Index],Seed,Dt,Distance,WatchSpeed,
     Abs(A.State.CurrentSpeed),OnShoulder);
   DesiredYaw:=0;
@@ -719,6 +869,17 @@ begin
   end;
 end;
 
+procedure TAmbientPeople.OfferCameraPeople(var Lens:TPeopleLensPath);
+var I:Integer;
+begin
+  if (FCompany<>nil)and(FCompany.RenderLimit=0) then Exit;
+  FSpectators.OfferCameraPeople(Lens);
+  for I:=0 to AmbientModelCount-1 do
+    if (FRoots[I]<>nil)and(FRoots[I].ExistsInRoot)and(FAgents[I]<>nil)and FAgents[I].Spawned then
+      Lens.Offer(FRoots[I].Translation,FAgents[I].State.ForwardDir,FAgents[I].State.CurrentSpeed,
+        FProfiles[I].Body.HeightCm*0.01,True);
+end;
+
 procedure TAmbientPeople.BeginVisibility(const Context:TRiderVisibilityContext;Enabled:Boolean);
 begin
   FSpectators.BeginVisibility(Context,Enabled);
@@ -839,6 +1000,7 @@ begin
     if (FAnimation[I]<>nil) and FAgents[I].Spawned and (FBehavior[I].Gesture.WaitingPose=wpFlag) then FAnimation[I].DescribeFlag(O);
     O.Add('serial',FSerials[I]);O.Add('yielding',FYields[I].Hold>0);
     O.Add('shoulder_safe',FYields[I].Safe);O.Add('shoulder_pending',FYields[I].Pending);
+    O.Add('using_footway',FRoutes[I].Footway);
     O.Add('lane_offset',FAgents[I].State.LaneOffset);
     O.Add('road_width',FAgents[I].Path.RoadWidthAt(FAgents[I].Path.Position));
     O.Add('distant',FFarBody[I]);O.Add('shared_render',FActors[I]<>nil);

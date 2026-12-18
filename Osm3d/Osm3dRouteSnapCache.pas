@@ -33,6 +33,7 @@ begin
   if (Cache=nil) or (Length(Tiles)=0) or (Length(Route)<2) then Exit;
   try
     MD5Init(C);
+    N := 3; MD5Update(C,N,SizeOf(N)); { branch selection policy }
     N := Length(Route); MD5Update(C,N,SizeOf(N));
     MD5Update(C,Route[0],N*SizeOf(TLatLon));
     O := Origin; MD5Update(C,O,SizeOf(O)); MD5Update(C,ScaleLat,SizeOf(ScaleLat));

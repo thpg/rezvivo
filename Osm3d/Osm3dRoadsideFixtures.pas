@@ -19,7 +19,8 @@ function RoadsideLanes(Model:TTileModel):IRoadsideLanes;
 function BridgeApproachMask(Model:TTileModel;const V:TMeshVertexArray;
   const Indices:TMeshIndexArray):TTriangleMask;
 function SignalPoleBase(Model:TTileModel;Ground:TGpuGroundTile;
-  const P:TVector3;EastScale:Single;Lanes:IRoadsideLanes=nil;Lamp:Boolean=False):TVector3;
+  const P:TVector3;EastScale:Single;Lanes:IRoadsideLanes=nil;Lamp:Boolean=False;
+  SignalNode:PInt64=nil):TVector3;
 
 procedure FitApproachSigns(Plates:TMesh;Atlas:TPlateGlyphAtlas;
   Model:TTileModel;Ground:TGpuGroundTile;const Delta:TVector3;EastScale:Single);
@@ -211,19 +212,28 @@ begin
 end;
 
 function SignalPoleBase(Model:TTileModel;Ground:TGpuGroundTile;
-  const P:TVector3;EastScale:Single;Lanes:IRoadsideLanes;Lamp:Boolean):TVector3;
+  const P:TVector3;EastScale:Single;Lanes:IRoadsideLanes;Lamp:Boolean;
+  SignalNode:PInt64):TVector3;
 const Setback:array[0..4] of Single=(0,1.6,-1.6,3.5,-3.5);
 var I,J,K,Side:Integer;S:TTileRoadSeg;Width,DX,DZ,L,X,Z,Y,Offset:Single;
   OnPath,Fallback:Boolean;Along,SideDist,AnchorX,AnchorZ:Single;
 begin
   Result:=P;Width:=0;
-  if (Ground=nil) or (Model=nil) then Exit;
+  if SignalNode<>nil then SignalNode^:=0;
+  if (Model=nil) or ((Ground=nil) and (Lamp or (SignalNode=nil))) then Exit;
   if Lanes=nil then Lanes:=RoadsideLanes(Model);
   if Lamp and Lanes.Clear(P.X,P.Z) then Exit;
   AnchorX:=P.X;AnchorZ:=P.Z;I:=Lanes.First(P.X,P.Z);
   while I>=0 do begin
     S:=Lanes.Read(I);
-    if (S.Width<=Width) or S.IsBridge or not MotorRoad(S.Traffic) then Continue;
+    if not MotorRoad(S.Traffic) then Continue;
+    if not Lamp and (SignalNode<>nil) then begin
+      if ((S.Traffic.Flags and TRAFFIC_SIGNAL_A)<>0) and
+         (Sqr(P.X-S.X0)+Sqr(P.Z-S.Z0)<0.04) then SignalNode^:=S.Traffic.NodeA
+      else if ((S.Traffic.Flags and TRAFFIC_SIGNAL_B)<>0) and
+         (Sqr(P.X-S.X1)+Sqr(P.Z-S.Z1)<0.04) then SignalNode^:=S.Traffic.NodeB;
+    end;
+    if (S.Width<=Width) or S.IsBridge or (Ground=nil) then Continue;
     if Lamp then begin
       L:=Hypot(S.X1-S.X0,S.Z1-S.Z0);if L<0.1 then Continue;
       Along:=((P.X-S.X0)*(S.X1-S.X0)+(P.Z-S.Z0)*(S.Z1-S.Z0))/L;
@@ -284,7 +294,10 @@ begin
     Inc(I,4);
   end;
   if (I>First+4) and (I<Panel) and
-    (Hypot(V[I].Position.X-V[I-3].Position.X,V[I].Position.Z-V[I-3].Position.Z)>0.16)
+    { The diagnostic prefix may appear at either the old full size or
+       the new fitted size. Measure its separator in digit heights. }
+      (Hypot(V[I].Position.X-V[I-3].Position.X,V[I].Position.Z-V[I-3].Position.Z)>
+       Abs(V[I-2].Position.Y-V[I-3].Position.Y)*0.27)
     then Result:=I;
 end;
 

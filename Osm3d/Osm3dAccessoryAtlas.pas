@@ -16,7 +16,7 @@ unit Osm3dAccessoryAtlas;
 interface
 
 uses
-  SysUtils, CastleVectors, X3DNodes, X3DFields, Osm3dCompositeAtlas;
+  SysUtils, CastleVectors, X3DNodes, X3DFields, Osm3dCompositeAtlas, Osm3dGeomMesh;
 
 type
   { Cell index = sprite. Order is fixed so the blink logic can index it directly. }
@@ -48,16 +48,24 @@ const
     that varying, keeping CGE's original emissive texture/color pipeline.
     The fragment texture_coord_shift hook does NOT affect surface textures. }
   TRAFFIC_SIGNAL_UV_VS =
-    'attribute vec2 signalBaseUV;' + #10 +
+    'attribute vec4 signalBaseUV;' + #10 +
     'uniform vec4 signalCells;' + #10 +
+    'uniform vec4 signalKeys;' + #10 +
+    'uniform vec4 signalFirst;' + #10 +
+    'uniform vec4 signalSecond;' + #10 +
     '#ifndef GL_ES' + #10 +
     'varying vec4 castle_TexCoord0;' + #10 +
     '#endif' + #10 +
     'void PLUG_vertex_eye_space(const vec4 vertex_eye, const vec3 normal_eye) {' + #10 +
     '  float u;' + #10 +
+    '  vec4 cells = signalCells;' + #10 +
+    '  if (signalBaseUV.z > 0.0) {' + #10 +
+    '    if (all(equal(signalBaseUV.zw, signalKeys.xy))) cells = signalFirst;' + #10 +
+    '    else if (all(equal(signalBaseUV.zw, signalKeys.zw))) cells = signalSecond;' + #10 +
+    '  }' + #10 +
     '  if (signalBaseUV.x > 0.3)' + #10 +
-    '    u = signalBaseUV.x > 0.5 ? signalCells.w : signalCells.z;' + #10 +
-    '  else u = signalBaseUV.x > 0.1 ? signalCells.y : signalCells.x;' + #10 +
+    '    u = signalBaseUV.x > 0.5 ? cells.w : cells.z;' + #10 +
+    '  else u = signalBaseUV.x > 0.1 ? cells.y : cells.x;' + #10 +
     '  castle_TexCoord0 = vec4(u, signalBaseUV.y, 0.0, 1.0);' + #10 +
     '}';
 
@@ -102,17 +110,19 @@ function AdvanceTrafficSignalCycle(var Phase: Integer; var Elapsed: Single;
   Called once by the active streaming map, never per tile or per vehicle. }
 procedure AdvanceWorldTrafficSignals(SecondsPassed: Single);
 function WorldTrafficSignalPhase: Integer;
-function TrafficSignalAllows(const Direction: TVector3): Boolean;
+function TrafficSignalAllows(const Direction: TVector3; Node:Int64=0): Boolean;
+procedure SyncTrafficSignalPriority(Phase:TSFVec4f);
 
 { Borrowed Phase field belongs to the appearance effect. Call while assembling
   a head mesh with the green-phase UVs, before Scene.Load. Full and Universal
   renderers, including GLES, use CGE's same texture-coordinate hook. }
 procedure AttachTrafficSignalUV(Geometry: TIndexedFaceSetNode;
-  Appearance: TAppearanceNode; out Phase: TSFVec4f);
+  Appearance: TAppearanceNode; out Phase: TSFVec4f;
+  const Vertices:TMeshVertexArray=nil);
 
 implementation
 
-uses CastleUriUtils, CastleRenderOptions, Osm3dStaticGeometry;
+uses Osm3dSignalPriority, CastleUriUtils, CastleRenderOptions, Osm3dStaticGeometry;
 
 var WorldSignalClock: Double = 0;
 
@@ -121,6 +131,7 @@ begin
   if SecondsPassed > 0 then WorldSignalClock := WorldSignalClock + SecondsPassed;
   while WorldSignalClock >= ACCESSORY_TL_GREEN_S + ACCESSORY_TL_YELLOW_S + ACCESSORY_TL_RED_S do
     WorldSignalClock := WorldSignalClock - (ACCESSORY_TL_GREEN_S + ACCESSORY_TL_YELLOW_S + ACCESSORY_TL_RED_S);
+  AdvanceSignalPriority(SecondsPassed,WorldTrafficSignalPhase);
 end;
 function WorldTrafficSignalPhase: Integer;
 begin
@@ -128,21 +139,23 @@ begin
   else if WorldSignalClock < ACCESSORY_TL_GREEN_S + ACCESSORY_TL_YELLOW_S then Result := 1
   else Result := 2;
 end;
-function TrafficSignalAllows(const Direction: TVector3): Boolean;
+function TrafficSignalAllows(const Direction: TVector3; Node:Int64): Boolean;
+var Phase:Integer;
 begin
   { The existing head mesh has primary faces on +/-Z, secondary on +/-X. }
-  if Abs(Direction.Z) >= Abs(Direction.X) then Result := WorldTrafficSignalPhase = 0
-  else Result := WorldTrafficSignalPhase = 2;
+  Phase:=LocalSignalPhase(Node,WorldTrafficSignalPhase);
+  if Abs(Direction.Z) >= Abs(Direction.X) then Result:=Phase=SignalGreenZ
+  else Result:=Phase=SignalGreenX;
 end;
 
 function TrafficSignalCells(Phase: Integer): TVector4;
 const
-  Primary: array[0..2] of TAccessorySprite =
-    (asTrafficGreen, asTrafficYellow, asTrafficRed);
-  Perpendicular: array[0..2] of TAccessorySprite =
-    (asTrafficRed, asTrafficRed, asTrafficGreen);
+  Primary: array[0..SignalAllRed] of TAccessorySprite =
+    (asTrafficGreen, asTrafficYellow, asTrafficRed, asTrafficRed, asTrafficRed);
+  Perpendicular: array[0..SignalAllRed] of TAccessorySprite =
+    (asTrafficRed, asTrafficRed, asTrafficGreen, asTrafficYellow, asTrafficRed);
 begin
-  if (Phase < 0) or (Phase > 2) then Phase := 0;
+  if (Phase < 0) or (Phase > SignalAllRed) then Phase := 0;
   Result := Vector4(
     TAccessoryAtlas.CellUMin(Ord(Perpendicular[Phase])),
     TAccessoryAtlas.CellUMax(Ord(Perpendicular[Phase])),
@@ -168,38 +181,68 @@ begin
   end;
 end;
 
+{ Split up to 48 bits into exact integers on the GPU. Zero in Z means
+  that the light has no mapped control node and follows the normal cycle. }
+function SignalKey(Node:Int64):TVector2;
+begin
+  if (Node<=0) or (Node>MaxSignalNode) then Exit(Vector2(0,0));
+  Result:=Vector2((Node and $FFFFFF)+1,Node shr 24);
+end;
+
+procedure SyncTrafficSignalPriority(Phase:TSFVec4f);
+var A,B:TVector2; Effect:TEffectNode;
+begin
+  Effect:=TEffectNode(Phase.ParentNode);
+  A:=SignalKey(PriorityNode(0)); B:=SignalKey(PriorityNode(1));
+  TSFVec4f(Effect.Field('signalFirst')).Send(TrafficSignalCells(
+    LocalSignalPhase(PriorityNode(0),WorldTrafficSignalPhase)));
+  TSFVec4f(Effect.Field('signalSecond')).Send(TrafficSignalCells(
+    LocalSignalPhase(PriorityNode(1),WorldTrafficSignalPhase)));
+  TSFVec4f(Effect.Field('signalKeys')).Send(Vector4(A.X,A.Y,B.X,B.Y));
+end;
+
 procedure AttachTrafficSignalUV(Geometry: TIndexedFaceSetNode;
-  Appearance: TAppearanceNode; out Phase: TSFVec4f);
+  Appearance: TAppearanceNode; out Phase: TSFVec4f;
+  const Vertices:TMeshVertexArray);
 var
   Effect: TEffectNode;
   VertexPart, FragmentPart: TEffectPartNode;
   Attribute: TFloatVertexAttributeNode;
   UV: TTextureCoordinateNode;
   Values: array of Single;
+  Key:TVector2;
   I: Integer;
 begin
   Phase := nil;
   if (Geometry = nil) or (Appearance = nil) or
      not (Geometry.TexCoord is TTextureCoordinateNode) then Exit;
   UV := TTextureCoordinateNode(Geometry.TexCoord);
-  SetLength(Values, UV.FdPoint.Count * 2);
+  SetLength(Values, UV.FdPoint.Count * 4);
   for I := 0 to UV.FdPoint.Count - 1 do
   begin
-    Values[I*2] := UV.FdPoint.Items[I].X;
-    Values[I*2+1] := UV.FdPoint.Items[I].Y;
+    Values[I*4] := UV.FdPoint.Items[I].X;
+    Values[I*4+1] := UV.FdPoint.Items[I].Y;
+    if Length(Vertices)=UV.FdPoint.Count then begin
+      Key:=SignalKey(Vertices[I].OsmId);
+      Values[I*4+2]:=Key.X;
+      Values[I*4+3]:=Key.Y;
+    end;
   end;
   Attribute := TFloatVertexAttributeNode.Create;
   Attribute.NameField := 'signalBaseUV';
-  Attribute.NumComponents := 2;
+  Attribute.NumComponents := 4;
   AssignStaticField(Attribute.FdValue, Values);
   Geometry.FdAttrib.Add(Attribute);
 
   Effect := TEffectNode.Create;
   Effect.Language := slGLSL;
   Effect.UniformMissing := umIgnore; { depth-only programs need no sprite UV }
-  Effect.InternalSharedCodeKey := 'osm-traffic-signal-uv-emission-v2';
+  Effect.InternalSharedCodeKey := 'osm-traffic-signal-uv-emission-v3';
   Phase := TSFVec4f.Create(Effect, True, 'signalCells', TrafficSignalCells(0));
-  Effect.AddCustomField(Phase); { chNone: appearance animation, no new geometry }
+  Effect.AddCustomField(Phase);
+  Effect.AddCustomField(TSFVec4f.Create(Effect,True,'signalKeys',Vector4(0,0,0,0)));
+  Effect.AddCustomField(TSFVec4f.Create(Effect,True,'signalFirst',TrafficSignalCells(0)));
+  Effect.AddCustomField(TSFVec4f.Create(Effect,True,'signalSecond',TrafficSignalCells(0))); { chNone: appearance animation, no new geometry }
   VertexPart := TEffectPartNode.Create;
   VertexPart.ShaderType := stVertex;
   VertexPart.Contents := TRAFFIC_SIGNAL_UV_VS;

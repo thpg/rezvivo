@@ -43,7 +43,7 @@ uses UiTranslations,
   Osm3dGroundComposite,  { GROUND_MAT_* — id-ы grass-материалов в композите земли }
   Osm3dRenderGrass,
   Osm3dTilePreparation, Osm3dSceneAssembler, Osm3dRoadCurbs, Osm3dWheelProfile, Osm3dGpuGround, Osm3dDeckSeams, Osm3dDeckClearance,
-  Osm3dAccessoryAtlas,
+  Osm3dAccessoryAtlas, Osm3dSignalPriority,
   Osm3dWind,
   Osm3dCacheHTTPFetcher,
   Osm3dStudioSettings,
@@ -177,6 +177,7 @@ type
     { Accessory (traffic-light) blink state — advanced only while this is the
       current tile (Update calls AnimateAccessories on it). }
     AccTimer: Single;
+    AccSignalRevision:QWord;
     AccPhase: Integer;   { traffic-light phase: 0=green, 1=yellow, 2=red }
     { Advance this tile's batch accessory sprites one frame (traffic-light
       phase changes only the atlas-cell uniform, never shape membership). }
@@ -566,6 +567,7 @@ type
       only the visual overlay is suppressed. }
     FShowFitPoints:        Boolean;
     FShowFitPointsSnapped: Boolean;
+    FShowTileBuildProgress: Boolean;
 
     FProceduralRenderer: TOsmProceduralVegetation;
     FGrassRenderer: TGrassRenderer;
@@ -1045,6 +1047,9 @@ type
     function GroundNearYAtCpu(WorldX,WorldZ,ReferenceY:Single;out AY:Single):Boolean;
     function TraversableGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;out AY:Single):Boolean;
     function NaturalGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;out AY:Single):Boolean;
+    function FootwayNearYAt(WorldX,WorldZ,ReferenceY:Single;out AY:Single):Boolean;
+    function VergeGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;AllowFootway:Boolean;
+      out AY:Single;out Available:Boolean):Boolean;
     function GroundNearYCorrAt(WorldX,WorldZ,ReferenceY:Single; out AY:Single):Boolean;
     function NearestCurbPoint(WorldX,WorldZ:Single; out P:TVector3):Boolean;
     function GroundShadowAt(WorldX, WorldZ: Single): Single;
@@ -1201,7 +1206,7 @@ const
     видимое окно -> один запрос на всех вместо потока запросов на деталь-зуме. }
   LOAD_FLOOR_ZOOM       = 10;
   { Простой меш земли вместо коробки, когда карта высот готова. }
-  LOAD_MESH_GRID        = 17;      { сетка меша NxN }
+  LOAD_MESH_GRID        = 33;      { indexed smooth grid, 32 intervals on each axis }
   { Классификация «по мосту»: превышение приведённой высоты FIT над
     поверхностью мира, м. Выше — едем по настилу (правим настил),
     ниже — правим землю (в т.ч. проезд под мостом). }
@@ -1285,15 +1290,17 @@ begin
   if (Batch = nil) or (Batch.Assembled = nil) then Exit;
   Phases := Batch.Assembled.AccessoryPhaseFields;
   if Length(Phases) = 0 then Exit;
-  if AccPhase = WorldTrafficSignalPhase then Exit;
+  if (AccPhase = WorldTrafficSignalPhase) and (AccSignalRevision=SignalPriorityRevision) then Exit;
   AccPhase := WorldTrafficSignalPhase;
   Cells := TrafficSignalCells(AccPhase);
   for I := 0 to High(Phases) do
     if Phases[I] <> nil then
     begin
       Phases[I].Send(Cells);
+      if AccSignalRevision<>SignalPriorityRevision then SyncTrafficSignalPriority(Phases[I]);
       Inc(TrafficSignalSwitchChanges); { existing diagnostic counts phase changes }
     end;
+  AccSignalRevision:=SignalPriorityRevision;
 end;
 
 destructor TCacheBatch.Destroy;
@@ -1457,6 +1464,7 @@ begin
     per-tile sphere build even when the host wants no overlay. }
   FShowFitPoints        := ASettings.ShowFitPoints;
   FShowFitPointsSnapped := ASettings.ShowFitPointsSnapped;
+  FShowTileBuildProgress := ASettings.ShowTileBuildProgress;
   FFitLayerBuild        := True;   { хост может выключить (страница маршрутов) }
   FFitPhysLayer         := nil;    { слой физики ставится из Create/publish }
 
@@ -3922,16 +3930,29 @@ begin
     ((M=GROUND_CONTACT_CURB)or((M>=0)and(M<GROUND_MAT_COUNT)and(M<>GROUND_MAT_WATER)));
 end;
 
+function TOsm3dStreamingMap.FootwayNearYAt(WorldX,WorldZ,ReferenceY:Single;
+  out AY:Single):Boolean;
+var M:Integer;
+begin
+  Result:=ContactMaterialAt(WorldX,WorldZ,ReferenceY,AY,M) and
+    (M in [GROUND_MAT_PAVEMENT,GROUND_MAT_ROAD_FOOTWAY]);
+end;
+
 function TOsm3dStreamingMap.NaturalGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;
   out AY:Single):Boolean;
+var Available:Boolean;
+begin
+  Result:=VergeGroundNearYAt(WorldX,WorldZ,ReferenceY,False,AY,Available);
+end;
+
+function TOsm3dStreamingMap.VergeGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;
+  AllowFootway:Boolean;out AY:Single;out Available:Boolean):Boolean;
 var M:Integer;
 begin
   { A narrow access road or a path can be level with the verge. Use the
     top contact on this storey, including at a seam or under a bridge. }
-  Result:=ContactMaterialAt(WorldX,WorldZ,ReferenceY,AY,M) and
-    (M in [GROUND_MAT_TERRAIN,GROUND_MAT_GRASS,GROUND_MAT_FOREST_FLOOR,
-      GROUND_MAT_SAND,GROUND_MAT_SOIL,GROUND_MAT_MANIC_GRASS,GROUND_MAT_GARDEN,
-      GROUND_MAT_GRAVEL,GROUND_MAT_SANDY_SOIL]);
+  Available:=ContactMaterialAt(WorldX,WorldZ,ReferenceY,AY,M);
+  Result:=Available and IsVergeGround(M,AllowFootway);
 end;
 
 function TOsm3dStreamingMap.ContactMaterialAt(WorldX,WorldZ,ReferenceY:Single;
@@ -5649,8 +5670,7 @@ end;
   Вызывается при пересечении ~ячейки (см. Update). Первый раз — строит ОДНУ
   постоянную сцену; далее НЕ пересобирает, а перенацеливает высоты (Retarget),
   которые затем плавно доводит покадровый Animate — поэтому без фриза.
-  Translation остаётся гео-привязанным (ставится здесь, не покадрово):
-  морфятся именно высоты, параллакс/стык с деталью не меняются. }
+  Во время перехода смещение и высоты меняются синхронно. }
 procedure TOsm3dStreamingMap.RebuildFarGround(const ACamPos: TVector3);
 const
   FAR_INNER_HALF_M = 1024.0;   { радиус дыры < зоны детали — меш подныривает, закрывает просветы }
@@ -5675,18 +5695,14 @@ begin
   if FFarGround = nil then
   begin
     FFarGround := TOsm3dFarGround.Create(Self, CamGeo, FAR_INNER_HALF_M, FAR_LEVELS,
-      FAR_SECTORS, FAR_BIAS_DOWN_M,
-      { цветовые параметры конструктором ИГНОРИРУЮТСЯ с перехода дальней
-        земли на константную дымку (FAR_GROUND_* в Osm3dTilePreview);
-        передаём превью-зелень MAT_RGB[0] вместо прежней литеральной копии }
-      MAT_RGB[0][0], MAT_RGB[0][1], MAT_RGB[0][2], @FarHeights);
+      FAR_SECTORS, FAR_BIAS_DOWN_M, -FSunDir, @FarHeights);
+    FFarGround.Scene.Translation:=Vector3(ACamPos.X,0,ACamPos.Z);
     Add(FFarGround.Scene);
     FFarGround.Scene.Visible := WorldLayerVisible(wrlGround);
   end
   else
-    FFarGround.Retarget(CamGeo, @FarHeights);   { анимированный морф высот, без пересбора }
+    FFarGround.Retarget(CamGeo,Vector3(ACamPos.X,0,ACamPos.Z),@FarHeights);
 
-  FFarGround.Scene.Translation := Vector3(ACamPos.X, 0, ACamPos.Z);
   FFarCenterX := ACamPos.X;
   FFarCenterZ := ACamPos.Z;
   FFarHasCenter := True;
@@ -5742,7 +5758,8 @@ begin
                and (CT <> nil)
                and CT.Active and (CT.Scene <> nil) and CT.Scene.Exists;
       if not Shown then Break;            { первая дыра — стоп }
-      Radii[Sj] := Rho;                   { последняя ПОКРЫТАЯ точка → перекрытие, не щель }
+      { Cover both anchors until the terrain finishes moving. }
+      Radii[Sj] := Max(0.0,Rho-FFarGround.ClipMargin);
       Rho := Rho + StepM;
     end;
   end;
@@ -5805,7 +5822,7 @@ end;
 function TOsm3dStreamingMap.BuildLoadBlendEffect(GR, GG, GB, FR, FG, FB: Single): TEffectNode;
 begin
   { тот же общий блендинг, что и у дальней земли }
-  Result := BuildGroundBlendEffect(GR, GG, GB, FR, FG, FB, LOAD_BLEND_NEAR_M, LOAD_BLEND_FAR_M);
+  Result := BuildGroundBlendEffect(GR, GG, GB, FR, FG, FB, LOAD_BLEND_NEAR_M, LOAD_BLEND_FAR_M, -FSunDir);
 end;
 
 function TOsm3dStreamingMap.BuildGroundLoadingScene(const ACenter: TVector3;
@@ -5854,6 +5871,9 @@ begin
   ACoord := TCoordinateNode.Create; ACoord.SetPoint(Pts);
   Geo := TIndexedFaceSetNode.Create;
   Geo.Coord := ACoord; Geo.Solid := False; Geo.SetCoordIndex(Idx);
+  { The elevation grid is one continuous surface. CGE generates shared,
+    indexed normals after each height update, including during the morph. }
+  Geo.CreaseAngle:=Pi;
   { базовый цвет = трава (fallback); эффект перекрывает по расстоянию }
   GR := MAT_RGB[0][0] / 255; GG := MAT_RGB[0][1] / 255; GB := MAT_RGB[0][2] / 255;
   if (GR = 0) and (GG = 0) and (GB = 0) then begin GR := 0.35; GG := 0.50; GB := 0.28; end;
@@ -5868,9 +5888,13 @@ begin
   Shape := TShapeNode.Create; Shape.Geometry := Geo; Shape.Appearance := App;
   Root := TX3DRootNode.Create; Root.AddChildren(Shape);
   { надпись прогресса над центром меша }
-  CenterY := AHeights[(AN div 2) * AN + (AN div 2)];
-  MakeLoadingLabel(Root, Vector3(ACenter.X, CenterY + LOAD_BOX_HEIGHT_M, ACenter.Z),
-    ASizeX * LOAD_TEXT_FACTOR, ATextNode);
+  ATextNode := nil;
+  if FShowTileBuildProgress then
+  begin
+    CenterY := AHeights[(AN div 2) * AN + (AN div 2)];
+    MakeLoadingLabel(Root, Vector3(ACenter.X, CenterY + LOAD_BOX_HEIGHT_M, ACenter.Z),
+      ASizeX * LOAD_TEXT_FACTOR, ATextNode);
+  end;
   { X3D-морф высот: CoordinateInterpolator + TimeSensor + routes. Проигрывается ОДИН
     раз при подгрузке детали (StartMeshMorph). Enabled=False -> без авто-старта при
     загрузке сцены (иначе морф гонит Coord.set_point на каждом меше = нагрузка). }
@@ -6766,14 +6790,19 @@ begin
     FHmFetcher.RequestRegionLoad(FCache.Grid.TileBox(AId), LOAD_FLOOR_ZOOM);
   end;
 
-  Sc := BuildLoadingScene(Vector3(W.X, 0.0, W.Z), SizeXZ, LOAD_BOX_HEIGHT_M,
-                          FloorY, Txt, BoxT, TxtT, BoxMat);
-  FLoadOwner.Add(Sc);
+  { In a ride, keep the far terrain visible until the height grid arrives. }
+  Sc := nil; Txt := nil; BoxT := nil; TxtT := nil; BoxMat := nil;
+  if FShowTileBuildProgress then
+  begin
+    Sc := BuildLoadingScene(Vector3(W.X, 0.0, W.Z), SizeXZ, LOAD_BOX_HEIGHT_M,
+                            FloorY, Txt, BoxT, TxtT, BoxMat);
+    FLoadOwner.Add(Sc);
+  end;
   Lt := TLoadTile.Create;
   Lt.Id := AId;  Lt.Scene := Sc;  Lt.Text := Txt;  Lt.Last := '';
   Lt.CX := W.X;  Lt.CZ := W.Z;  Lt.BoxH := LOAD_BOX_HEIGHT_M;
   Lt.BoxT := BoxT;  Lt.TxtT := TxtT;  Lt.BoxMat := BoxMat;  Lt.GreenDone := False;
-  Lt.FloorDone := HaveFloor;
+  Lt.FloorDone := HaveFloor or not FShowTileBuildProgress;
   Lt.NextFloor := GetTickCount64 + LOAD_FLOOR_RECHECK_MS;
   Lt.MeshDone := False;
   Lt.NextMesh := GetTickCount64 + LOAD_FLOOR_RECHECK_MS;
@@ -6857,11 +6886,14 @@ begin
       Lt  := FLoadTiles[Key];
       if TileSceneReady(Lt.Id) then begin Gone.Add(Key); Continue; end;
       { текст прогресса }
-      Txt := LoadPhaseText(Lt.Id);
-      if (Txt <> Lt.Last) and (Lt.Text <> nil) then
+      if Lt.Text <> nil then
       begin
-        Lt.Last := Txt;
-        Lt.Text.SetText([Txt]);
+        Txt := LoadPhaseText(Lt.Id);
+        if Txt <> Lt.Last then
+        begin
+          Lt.Last := Txt;
+          Lt.Text.SetText([Txt]);
+        end;
       end;
       { готов к показу (модель в RAM, ждёт монтажа) -> коробка зеленеет }
       if (not Lt.GreenDone) and (not Lt.MeshDone) and (Lt.BoxMat <> nil)
@@ -7939,7 +7971,7 @@ begin
           RebuildFarGround(StreamPos);
         if FFarGround <> nil then
         begin
-          FFarGround.Animate(SecondsPassed);
+          if FFarGround.Animate(SecondsPassed) then FFarClipDirty:=True;
           UpdateFarClip;   { посекторный клип под силуэт показанных тайлов }
         end;
       end;

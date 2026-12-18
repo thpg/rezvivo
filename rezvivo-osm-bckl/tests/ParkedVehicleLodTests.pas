@@ -4,7 +4,7 @@ program ParkedVehicleLodTests;
 uses Classes, SysUtils, Math, CastleVectors, CastleFilesUtils, CastleDownload,
   CastleScene, CastleShapes, Osm3dRtxParked,
   X3DNodes, Osm3dVehicleData, Osm3dVehicleRender, Osm3dVehicleRig,
-  Osm3dParkedLod, Osm3dWorldVisibility;
+  Osm3dParkedLod, Osm3dWorldVisibility, Osm3dParking;
 
 var Checks: Integer;
 
@@ -48,6 +48,11 @@ begin
       D:=VehicleDimensions(I);
       Rig:=ReadVehicleRig(ChangeFileExt(VehicleAsset(I),'.wheels.json'));
       Check(Rig.Count=Length(Touch),'Wheel count');
+      for K:=0 to Rig.Count-1 do begin
+        P:=Rig.Wheels[K].Pivot;
+        Check((Abs(P.Z-ParkedFootprints[I][K].Z)<0.001) and
+              (Abs(P.X-ParkedFootprints[I][K].X)<0.001),'Wheel contact placement drift')
+      end;
       FillChar(Touch,SizeOf(Touch),0);
       Lo:=Vector3(10,10,10);Hi:=-Lo;
       Paint:=0;Other:=0;
@@ -195,8 +200,13 @@ begin
       Distant:=L.FdChildren[1] as TTransformNode;
       Check(Distant.MetadataBoolean['castle.occlusionWholeObject'],'No cluster bounds');
       Check(Distant.MetadataInteger['rezvivo.parkedModel']=0,'Duplicate ray model on cell');
-      Check(Distant.FdChildren.Count=Detail.FdChildren.Count,'Lost distant vehicle');
-      for K:=0 to Detail.FdChildren.Count-1 do begin
+      Check(Distant.FdChildren.Count+1=Detail.FdChildren.Count,'Detail cell needs exactly one contact mesh');
+      S:=Detail.FdChildren[Detail.FdChildren.Count-1] as TShapeNode;
+      Check(S.Appearance.MetadataBoolean['rezvivo.contactOnly'] and
+        (S.Appearance.AlphaMode=amBlend),'Contact mesh is not translucent');
+      Check((S.Geometry is TIndexedTriangleSetNode) and
+        (TIndexedTriangleSetNode(S.Geometry).Color is TColorRGBANode),'Missing soft contact gradients');
+      for K:=0 to Distant.FdChildren.Count-1 do begin
         X:=Detail.FdChildren[K] as TTransformNode;
         I:=X.MetadataInteger['rezvivo.parkedColor'];
         Check(InRange(I,0,11),'Passenger identity');

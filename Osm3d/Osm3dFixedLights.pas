@@ -2,7 +2,9 @@ unit Osm3dFixedLights;
 {$mode objfpc}{$H+}
 interface
 uses CastleVectors,CastleTransform,X3DNodes;
-const MaxRideFixedLights=12;
+const
+  MaxRideFixedLights=12;
+  MaxBeamWalls=12;
 type
   { XYZ is the emitter in shape space. Positive range is a street lamp,
     negative range is a porch light. All distances are in metres. }
@@ -11,9 +13,17 @@ type
   { A read-only batch. The arrays live independently of the shape, so a
     worker can keep them while a streamed tile leaves the scene. The base
     contains the foot of the shaft and its radius, or W=0 for other lights. }
+  { A batch contains either fixtures or solid slabs. Both share the same
+    scene lifetime, bounds check and read-only transform snapshot. }
+  TBeamWall=record
+    A,B:TVector3;
+    HeightA,HeightB:Single;
+  end;
+  TBeamWalls=array of TBeamWall;
   TFixedLampBatch=record
     Transform:TMatrix4;
     Points,Bases:TFixedLampPoints;
+    Walls:TBeamWalls;
   end;
   TFixedLampBatches=array of TFixedLampBatch;
   TFixedFixture=record
@@ -21,7 +31,7 @@ type
   end;
   TFixedFixtures=array of TFixedFixture;
 procedure SnapshotFixedLamps(Root:TCastleTransform;const Eye:TVector3;
-  Radius:Single;out Batches:TFixedLampBatches);
+  Radius:Single;out Batches:TFixedLampBatches;IncludeWalls:Boolean=False);
 function SameFixedLamps(const A,B:TFixedLampBatches):Boolean;
 procedure ResolveFixedLamps(const Batches:TFixedLampBatches;const Eye:TVector3;
   Radius:Single;out Items:TFixedFixtures);
@@ -29,6 +39,7 @@ procedure NearestFixedLamps(const Items:TFixedFixtures;const Eye,Forward:TVector
   out Lights,Bases:TFixedLampSelection);
 function FixedLampFault(const P:TVector4):Cardinal;
 function FixedLampBrightness(Fault:Cardinal;Ticks:QWord):Single;
+procedure RegisterBeamWalls(Shape:TShapeNode;const Walls:TBeamWalls);
 procedure RegisterFixedLamps(Shape:TShapeNode;const Points,Bases:TFixedLampPoints); overload;
 procedure RegisterFixedLamps(Shape:TShapeNode;const Points:TFixedLampPoints); overload;
 procedure AppendFixedLamp(var Points:TFixedLampPoints;var Count:Integer;const P:TVector3;Range:Single);
@@ -39,6 +50,7 @@ type
   TLampBatch=class
     Owner:TShapeNode;
     Points,Bases:TFixedLampPoints;
+    Walls:TBeamWalls;
     Center:TVector3;
     Radius:Single;
     procedure Gone(const Node:TX3DNode);
@@ -91,16 +103,27 @@ begin
 end;
 procedure RegisterFixedLamps(Shape:TShapeNode;const Points:TFixedLampPoints);
 begin RegisterFixedLamps(Shape,Points,nil) end;
-procedure RegisterFixedLamps(Shape:TShapeNode;const Points,Bases:TFixedLampPoints);
+procedure RegisterBatch(Shape:TShapeNode;const Points,Bases:TFixedLampPoints;const Walls:TBeamWalls);
 var B:TLampBatch;Bounds:TBox3D;I:Integer;P:TVector4;
 begin
-  if (Shape=nil) or (Length(Points)=0) then Exit;
-  B:=TLampBatch.Create;B.Owner:=Shape;B.Points:=Points;B.Bases:=Bases;Bounds:=TBox3D.Empty;
+  if (Shape=nil) or ((Length(Points)=0) and (Length(Walls)=0)) then Exit;
+  B:=TLampBatch.Create;B.Owner:=Shape;B.Points:=Points;B.Bases:=Bases;B.Walls:=Walls;
+  Bounds:=TBox3D.Empty;
   for I:=0 to High(Points) do begin P:=Points[I];Bounds.Include(Vector3(P.X,P.Y,P.Z)) end;
+  for I:=0 to High(Walls) do begin
+    Bounds.Include(Walls[I].A);Bounds.Include(Walls[I].B);
+    Bounds.Include(Walls[I].A+Vector3(0,Walls[I].HeightA,0));
+    Bounds.Include(Walls[I].B+Vector3(0,Walls[I].HeightB,0));
+  end;
   B.Center:=Bounds.Center;B.Radius:=(Bounds.Data[1]-B.Center).Length;
   EnterCriticalSection(Lock);
   try Shape.AddDestructionNotification(@B.Gone);Batches.Add(B) finally LeaveCriticalSection(Lock) end;
 end;
+procedure RegisterFixedLamps(Shape:TShapeNode;const Points,Bases:TFixedLampPoints);
+begin RegisterBatch(Shape,Points,Bases,nil) end;
+
+procedure RegisterBeamWalls(Shape:TShapeNode;const Walls:TBeamWalls);
+begin RegisterBatch(Shape,nil,nil,Walls) end;
 function InWorld(Node,Root:TCastleTransform):Boolean;
 begin
   while Node<>nil do begin
@@ -122,7 +145,7 @@ begin
   Result:=False;
 end;
 procedure SnapshotFixedLamps(Root:TCastleTransform;const Eye:TVector3;
-  Radius:Single;out Batches:TFixedLampBatches);
+  Radius:Single;out Batches:TFixedLampBatches;IncludeWalls:Boolean);
 var I,J,N:Integer;B:TLampBatch;Leaf:TShapeTree;Shape:TShape;
     Scene:TCastleSceneCore;M:TMatrix4;Scale:Single;
 begin
@@ -131,8 +154,12 @@ begin
   try
     for I:=0 to Osm3dFixedLights.Batches.Count-1 do begin
       B:=TLampBatch(Osm3dFixedLights.Batches[I]);
-      if (B.Points[0].W<0) and not WorldLayerVisible(wrlBuildings) then Continue;
-      if (B.Points[0].W>0) and not WorldLayerVisible(wrlOther) then Continue;
+      if Length(B.Walls)>0 then begin
+        if not IncludeWalls or not WorldLayerVisible(wrlOther) then Continue;
+      end else begin
+        if (B.Points[0].W<0) and not WorldLayerVisible(wrlBuildings) then Continue;
+        if (B.Points[0].W>0) and not WorldLayerVisible(wrlOther) then Continue;
+      end;
       if not (B.Owner.Scene is TCastleSceneCore) then Continue;
       Scene:=TCastleSceneCore(B.Owner.Scene);
       if not InWorld(Scene,Root) then Continue;
@@ -146,6 +173,7 @@ begin
         Batches[N].Transform:=M;
         Batches[N].Points:=B.Points;
         Batches[N].Bases:=B.Bases;
+        Batches[N].Walls:=B.Walls;
         Inc(N);
       end;
     end;
@@ -160,6 +188,7 @@ begin
   for I:=0 to High(A) do
     if (Pointer(A[I].Points)<>Pointer(B[I].Points)) or
        (Pointer(A[I].Bases)<>Pointer(B[I].Bases)) or
+       (Pointer(A[I].Walls)<>Pointer(B[I].Walls)) or
        not TMatrix4.PerfectlyEquals(A[I].Transform,B[I].Transform) then Exit(False);
   Result:=True;
 end;
@@ -170,6 +199,7 @@ var I,K,N:Integer;P:TVector3;V:TVector4;Scale:Single;
 begin
   N:=0; Items:=nil;
   for I:=0 to High(Batches) do with Batches[I] do begin
+    if Length(Points)=0 then Continue;
     Scale:=Transform.MultDirection(Vector3(0,1,0)).Length;
     for K:=0 to High(Points) do begin
       V:=Points[K];P:=Transform.MultPoint(Vector3(V.X,V.Y,V.Z));

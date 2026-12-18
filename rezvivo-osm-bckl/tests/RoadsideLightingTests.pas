@@ -176,6 +176,20 @@ begin
     Cars[I].Position:=Vector3(P.X,P.Y,-P.Z);
   end;
   Absent('trees and parked cars');
+  Street('tertiary','yes',False,1); Generate;
+  A:=Copy(Fixtures);
+  Check(Length(A)>=5,'initial urban lights');
+  Street('tertiary','yes',False,1);
+  SetLength(Forest.Trees,Length(A)); SetLength(Cars,Length(A));
+  for I:=0 to High(A) do begin
+    P:=A[I].Position;
+    Forest.Trees[I].X:=P.X; Forest.Trees[I].Z:=P.Z;
+    Cars[I].Position:=Vector3(P.X,P.Y,-P.Z)
+  end;
+  Generate;
+  Check(Length(Fixtures)>=4,'no alternate positions on long lit street');
+  for I:=0 to High(Fixtures) do for J:=0 to High(A) do
+    Check(Abs(Fixtures[I].Position.X-A[J].Position.X)>2.7,'alternate overlaps original obstacle');
 end;
 
 procedure WalkEdge;

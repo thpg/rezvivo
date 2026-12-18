@@ -434,7 +434,7 @@ begin
   if D>45 then begin FLanes.SetJunction(Car.Handle,0,0,False);Exit end;
   Red:=False;
   if G.Signal and(D>=-0.25)then begin
-    Red:=not TrafficSignalAllows(G.Approach);
+    Red:=not TrafficSignalAllows(G.Approach,G.Junction);
   end;
   if Red then FLanes.SetJunction(Car.Handle,0,0,False)
   else FLanes.SetJunction(Car.Handle,G.Junction,D,D< -0.25);
@@ -454,7 +454,7 @@ begin
     Intent.ApproachDirection:=G.Approach;Intent.Priority:=G.Priority;
     Intent.SignalControlled:=G.Signal;
     if(D>=-0.25)and(D<45)then
-      Intent.Ready:=Intent.Ready and not(G.Signal and not TrafficSignalAllows(G.Approach))and
+      Intent.Ready:=Intent.Ready and not(G.Signal and not TrafficSignalAllows(G.Approach,G.Junction))and
         not(G.Stop and(Car.PassedStop<>Car.Gate));
   end;
   S:=Max(0,Car.Distance-15);EndS:=Min(Car.Distance+Span,Car.Path[High(Car.Path)].Distance);
@@ -739,7 +739,7 @@ begin
       if(D<45)and(D>=-0.25)then begin
         Red:=False;
         if G.Signal then begin
-          Red:=not TrafficSignalAllows(G.Approach);
+          Red:=not TrafficSignalAllows(G.Approach,G.Junction);
         end;
         StopDistance:=D;
         if G.Stop and(Car.PassedStop<>Car.Gate)then begin

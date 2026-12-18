@@ -354,6 +354,10 @@ type
     Building construction is handled by TBuildingBuilderExt (Osm3dGeomBuildingsExt). }
   TBuildingBuilder = class
   public
+    { Whole structure including its roof, in metres. A level count alone
+      is not a measured total height. }
+    class function TaggedHeight(const Tags: TOSMTags): Single;
+
     { Building height in metres from the height / est_height / building:levels tags.
       If no tags present — Default + deterministic jitter by WayId.
       Default = -1 lets the caller detect the absence of a tag (returns ≤ 0). }
@@ -3159,25 +3163,25 @@ begin
   Result.Valid := True;
 end;
 
+class function TBuildingBuilder.TaggedHeight(const Tags: TOSMTags): Single;
+begin
+  Result := ParseOSMMeters(Trim(Tags.Get('height')));
+  if Result <= 0 then Result := ParseOSMMeters(Trim(Tags.Get('est_height')));
+  if Result <= 0 then Result := 0;
+end;
+
 class function TBuildingBuilder.ParseHeight(const Tags: TOSMTags; WayId: Int64;
   const Default: Single): Single;
 var
   S: string;
   Levels: Integer;
-  V: Double;
   JitterFrac: Single;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1078);{$ENDIF}
-  { 1) height / est_height tag }
-  S := Trim(Tags.Get('height'));
-  if S = '' then S := Trim(Tags.Get('est_height'));
-  if S <> '' then
-  begin
-    V := ParseOSMMeters(S);
-    if V > 0 then Exit(V);
-  end;
 
-  { 2) building:levels times the configured storey height }
+  Result := TaggedHeight(Tags);
+  if Result > 0 then Exit;
+
   S := Trim(Tags.Get('building:levels'));
   if (S <> '') and TryStrToInt(S, Levels) and (Levels > 0) then
     Exit(Levels * WALL_LEVEL_HEIGHT_M);
@@ -4602,11 +4606,9 @@ begin
     try CompoundRecipe:=ParseCompoundRoof(FacadeJSON) finally FacadeJSON.Free end;
   end;
 
-  { Explicit height tag (if present). Use ParseHeight with sentinel
-    default = -1 so we can detect "missing". ParseHeight returns
-    its Default if no tag; we re-detect via comparison.}
-  TotalHeight := TBuildingBuilder.ParseHeight(Way.Tags, Way.Id, -1.0);
-  if TotalHeight <= 0 then TotalHeight := 0;
+  { Levels describe the walls. Without a metric height, add the roof
+    after resolving its shape, otherwise a 3 m roof eats the first storey. }
+  TotalHeight := TBuildingBuilder.TaggedHeight(Way.Tags);
 
   if (TotalHeight <= 0) and (Levels <= 0) then
   begin

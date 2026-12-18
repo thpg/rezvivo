@@ -23,7 +23,7 @@ procedure ReleaseVehicleCatalogue(var Catalogue:TVehicleCatalogue);
 function BuildVehicleBatch(const Cars:TTileVehicles;EastScale:Single):TAbstractChildNode;
 function VehicleRotation(const Car:TTileVehicle):TVector4;
 implementation
-uses SysUtils,Math,Generics.Collections,X3DLoad,Osm3dVehicleMaterial;
+uses SysUtils,Math,Generics.Collections,X3DLoad,Osm3dVehicleMaterial,Osm3dParkedContact;
 var SharedCatalogue:TVehicleCatalogue;SharedUsers:Integer;CatalogueLock:TRTLCriticalSection;
 function AcquireVehicleCatalogue:TVehicleCatalogue;
 begin
@@ -94,6 +94,7 @@ type
     Level: TLODNode;
     Detail: TGroupNode;
     Distant: TTransformNode;
+    Shade: TParkingShade;
   end;
   TParkedIndex = specialize TDictionary<TParkedCellKey, Integer>;
 
@@ -179,6 +180,7 @@ begin
       begin
         CellIndex := CellFor(Car.Position);
         Parent := Cells[CellIndex].Detail;
+      Cells[CellIndex].Shade.Add(Car,Catalogue.Rig(M));
       end;
       X := TTransformNode.Create;
       Parent.AddChildren(X);
@@ -209,7 +211,8 @@ begin
       begin
         { Local cell bounds already include east scaling and elevation.
           Keep full detail while the closest car could be in range. }
-        Center := (Lo+Hi)*0.5;
+        Detail.AddChildren(Shade.MakeShape);
+      Center := (Lo+Hi)*0.5;
         Level.FdCenter.Send(Center+Vector3(0,0.75,0));
         Level.FdRange.Send([ParkedDetailDistance+(Hi-Center).Length]);
       end;

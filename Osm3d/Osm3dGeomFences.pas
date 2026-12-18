@@ -350,7 +350,7 @@ var
   Pr: TVector3;
   Ax, Az, Dx, Dz, SegLen, Nx, Nz: Single;
   N: TVector3;
-  UVWidth, InvW: Single;
+  UVWidth, InvW, ExposedHeight: Single;
   D0, D1, VA, VB, GA, GB: Single;
   PrevOsm: Int64;
   TrisBefore: Integer;
@@ -375,6 +375,40 @@ var
       Tq := 0;
     PX := PtsX[Si] + (PtsX[Si + 1] - PtsX[Si]) * Tq;
     PZ := PtsZ[Si] + (PtsZ[Si + 1] - PtsZ[Si]) * Tq;
+  end;
+
+  { A retaining wall mapped along a river is mostly BELOW the walk.
+    Recognise a continuous water edge rather than a single crossing or
+    an inland wall. The field is the same immutable field the terrain uses. }
+  function FollowsBank: Boolean;
+  var
+    J,Side,PreviousSide: Integer;
+    PX,PZ,UX,UZ,VX,VZ,AtM,Scale,WL,WR,H,Weight: Single;
+  begin
+    Result:=False;
+    if (P.Material<>Ord(fmStone)) or HasGates or (TotalLen<4) or
+       (P.MinHeight>0) or (Way.Tags.GetLower('barrier')<>'retaining_wall') or
+       (Way.Tags.Get('height')<>'') or (Sampler=nil) or
+       (Sampler.WaterLevels=nil) then Exit;
+    PreviousSide:=0;
+    for J:=1 to 3 do begin
+      AtM:=TotalLen*J*0.25;
+      PointAtDist(AtM,PX,PZ);
+      if not Sampler.WaterLevels.TargetAt(PX,PZ,H,Weight) or (Weight<0.96) then Exit;
+      PointAtDist(AtM-1,UX,UZ);
+      PointAtDist(AtM+1,VX,VZ);
+      VX:=VX-UX;VZ:=VZ-UZ;
+      Scale:=Sqrt(VX*VX+VZ*VZ);
+      if Scale<0.2 then Exit;
+      Scale:=4/Scale;
+      if not Sampler.WaterLevels.TargetAt(PX+VZ*Scale,PZ-VX*Scale,H,WL) then WL:=0;
+      if not Sampler.WaterLevels.TargetAt(PX-VZ*Scale,PZ+VX*Scale,H,WR) then WR:=0;
+      if (Max(WL,WR)<0.995) or (Min(WL,WR)>0.92) then Exit;
+      if WL>WR then Side:=1 else Side:=-1;
+      if (PreviousSide<>0) and (Side<>PreviousSide) then Exit;
+      PreviousSide:=Side;
+    end;
+    Result:=True;
   end;
 
   { Кусок ленты [A2,B2] (дистанции ВНУТРИ текущего сегмента S) — прежний
@@ -408,8 +442,8 @@ var
 
       BaseY0 := SampleGroundY(Sampler, HM, Projection, X0, Z0) + P.MinHeight;
       BaseY1 := SampleGroundY(Sampler, HM, Projection, X1, Z1) + P.MinHeight;
-      TopY0  := BaseY0 + P.Height;
-      TopY1  := BaseY1 + P.Height;
+      TopY0  := BaseY0 + ExposedHeight;
+      TopY1  := BaseY1 + ExposedHeight;
 
       U0 := TT0 * InvW;
       U1 := TT1 * InvW;
@@ -562,7 +596,9 @@ begin
     end;
   end;
 
-  UVWidth := FenceUVWidth(P.Material, P.Height);
+  ExposedHeight:=P.Height;
+  if FollowsBank then ExposedHeight:=1.0;
+  UVWidth := FenceUVWidth(P.Material, ExposedHeight);
   InvW    := 1.0 / UVWidth;
 
   TrisBefore := Target.TriangleCount;

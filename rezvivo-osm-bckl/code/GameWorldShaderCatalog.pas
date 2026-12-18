@@ -232,11 +232,11 @@ begin
         Norm:=TNormalNode.Create;
         Norm.SetVector([Vector3(0,1,0),Vector3(0,1,0),Vector3(0,1,0),Vector3(0,1,0)]);
         Face.Normal:=Norm;Face.NormalPerVertex:=True;
-      end;
+      end else Face.CreaseAngle:=Pi;
       Shape.Geometry:=Face;App:=TAppearanceNode.Create;Mat:=TMaterialNode.Create;
       Mat.DiffuseColor:=Vector3(0,0,0);Mat.EmissiveColor:=Vector3(0.35,0.50,0.28);
       Mat.AmbientIntensity:=0;App.Material:=Mat;
-      ChainEffectApp(App,BuildGroundBlendEffect(0.35,0.50,0.28,0.5,0.6,0.7,100,300));
+      ChainEffectApp(App,BuildGroundBlendEffect(0.35,0.50,0.28,0.5,0.6,0.7,100,300,TVector3.Zero));
       Shape.Appearance:=App;Root.AddChildren(Shape);
     end;
     FScenes[High(FScenes)]:=TCastleScene.Create(nil);

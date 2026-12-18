@@ -399,19 +399,23 @@ begin
     P:=Vector3(0,0,1);
     Check((SignalPoleBase(Model,Ground,P,1)-P).LengthSqr<1e-8,'mapped signal unexpectedly moved');
     SetLength(Signs,1);Signs[0].WayId:=42;Signs[0].Name:='River';
-    Signs[0].Prio:=14.5;Signs[0].Adx:=1;
+    Signs[0].Adx:=1;
     Changed:=0;
-    for I:=0 to 1 do begin
+    for I:=0 to 3 do begin
+      { Exercise both a legacy narrow placement on a wide road and
+        the correct road width now passed by the generator. }
+      if I<2 then Signs[0].Prio:=5.5 else Signs[0].Prio:=Seg.Width;
       Mesh:=TMesh.Create('river');
       try
-        if I=0 then Signs[0].Num:=18 else Signs[0].Num:=-1;
+        if not Odd(I) then Signs[0].Num:=18 else Signs[0].Num:=-1;
         AC:=0;Made:=0;
         TPlateBuilder.AppendRiverSigns(Mesh,Signs,Atlas,Anchors,AC,Made);
         Check((Made=1) and (AC=1),'river sign count');
         N:=Mesh.TriangleCount;Base:=Mesh.VertexCount-4;Panel:=Base-4;
-        Check(Mesh.VertexAt[Panel].Position.Z<7.25,'bad wide-road fixture');
+        if I<2 then Check(Mesh.VertexAt[Panel].Position.Z<7.25,'bad legacy fixture')
+        else Check(Mesh.VertexAt[Panel].Position.Z>=7.5,'generated sign sticks into road');
         FitApproachSigns(Mesh,Atlas,Model,Ground,TVector3.Zero,1);
-        if I=0 then begin
+        if not Odd(I) then begin
           Check(Mesh.TriangleCount=N-6,'old diagnostic prefix still visible');
           Changed:=Mesh.TriangleCount;
         end else Check((Mesh.TriangleCount=N) and (N=Changed),'trimmed a regular name');
@@ -422,6 +426,19 @@ begin
           -P.Z-Q.Z)<0.005,'post not centered');
       finally Mesh.Free end;
     end;
+    Signs[0].Name:='Voskresensky Canal'; Signs[0].Num:=-1;
+    Mesh:=TMesh.Create('water');
+    try
+      AC:=0;Made:=0;
+      TPlateBuilder.AppendRiverSigns(Mesh,Signs,Atlas,Anchors,AC,Made);
+      Check((Made=1) and (AC=1),'missing canal name');
+      Base:=Mesh.VertexCount-4; Panel:=Base-4;
+      P:=Mesh.VertexAt[Panel].Position;Q:=Mesh.VertexAt[Panel+1].Position;
+      Check((Abs(P.Z-Q.Z)<=3.61) and (Abs(P.Z-Q.Z)>2.0),'oversized water name');
+      Check(Min(P.Z,Q.Z)>=7.49,'compact water sign extends into road');
+      Check(Abs(Mesh.VertexAt[Base].Position.Z+Mesh.VertexAt[Base+1].Position.Z
+        -P.Z-Q.Z)<0.005,'compact water sign and support are misaligned');
+    finally Mesh.Free end;
   finally Atlas.Free;Ground.Free;Geo.Free;C.Free;Model.Free end;
 end;
 

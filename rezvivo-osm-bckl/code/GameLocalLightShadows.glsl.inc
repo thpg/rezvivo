@@ -1,6 +1,6 @@
 '// Visibility is evaluated on the light segment, before adding the light.' + #10 +
 '// Coordinates are metres in camera space, including for large GPX origins.' + #10 +
-'uniform vec4 fx_shadow; // enabled, include world depth, riders, people' + #10 +
+'uniform vec4 fx_shadow; // enabled, world depth flag + wall count, riders, people' + #10 +
 'uniform mat4 fx_shadow_projection;' + #10 +
 'uniform vec4 fx_shadow_pose[FX_SHADOW_ROWS];' + #10 +
 '' + #10 +
@@ -190,13 +190,46 @@
 '    return block;' + #10 +
 '}' + #10 +
 '' + #10 +
-'float fx_visibility(vec3 eye,vec3 n,vec3 lamp,float power,float radius,float clearSq,vec4 foot,vec3 up) {' + #10 +
+'// Clip a headlight ray against the vertical slabs in the streamed fence mesh.' + #10 +
+'// Intersect in plan, then interpolate the two base levels and wall heights.' + #10 +
+'// Both faces block. A projected gap between depth samples cannot open a hole.' + #10 +
+'float fx_wall_block(vec3 point,vec3 delta,vec3 up) {' + #10 +
+'    vec3 side=cross(delta,up);' + #10 +
+'    float h2=dot(side,side),block=0.;' + #10 +
+'    if(h2<.01)return 0.;' + #10 +
+'    vec3 along=cross(up,side)/h2;' + #10 +
+'    int base=FX_BIKE_ROWS*int(fx_shadow.z)+FX_PERSON_ROWS*int(fx_shadow.w);' + #10 +
+'    for(int i=0;i<FX_MAX_WALLS;i++){' + #10 +
+'        if(float(i+1)>=fx_shadow.y)break;' + #10 +
+'        vec4 a=fx_shadow_pose[base+2*i],b=fx_shadow_pose[base+2*i+1];' + #10 +
+'        vec3 offset=a.xyz-point,edge=b.xyz-a.xyz;' + #10 +
+'        float den=dot(edge,side);' + #10 +
+'        if(abs(den)<.00001)continue;' + #10 +
+'        float u=-dot(offset,side)/den;' + #10 +
+'        if(u<-.0002 || u>1.0002)continue;' + #10 +
+'        vec3 foot=offset+u*edge;' + #10 +
+'        float t=dot(foot,along);' + #10 +
+'        if(t<=0. || t>=1. || t*t*h2<.0025)continue;' + #10 +
+'        float height=dot(t*delta-foot,up);' + #10 +
+'        float inside=min(height+.025,mix(a.w,b.w,u)-height);' + #10 +
+'        float penumbra=.01+.048*t;' + #10 +
+'        block=max(block,smoothstep(-penumbra,penumbra,inside));' + #10 +
+'        if(block>.985)break;' + #10 +
+'    }' + #10 +
+'    return block;' + #10 +
+'}' + #10 +
+'' + #10 +
+'float fx_visibility(vec3 eye,vec3 n,vec3 lamp,float power,float radius,float clearSq,vec4 foot,vec3 up,bool beam) {' + #10 +
 '    if(fx_shadow.x<.5||power<.003)return 1.;' + #10 +
 '    vec3 delta=lamp-eye;' + #10 +
 '    float len=length(delta);' + #10 +
 '    if(len<.28)return 1.;' + #10 +
 '    vec3 L=delta/len;' + #10 +
 '    float block=0.;' + #10 +
+'    if(beam && fx_shadow.y>1.5){' + #10 +
+'        block=fx_wall_block(eye,delta,up);' + #10 +
+'        if(block>.985)return 1.-.94*block*smoothstep(.003,.018,power);' + #10 +
+'    }' + #10 +
 '    // An eye-space pose still casts outside the camera silhouette.' + #10 +
 '    // The bounding sphere rejects the entire pose for unrelated light rays.' + #10 +
 '    for(int i=0;i<3;i++){' + #10 +

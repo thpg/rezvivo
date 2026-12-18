@@ -302,8 +302,84 @@ begin
 end;
 
 
+procedure PoweredTurn(Side,FPS:Integer;StartSpeed,Shift:Single);
+var A: TPhysicalAgent; G: TGround; C: TPowerController; P: TPathPosition;
+  I: Integer; LastYaw, Turned, Delta, Worst, Left, Over: Single;V:TVector3;
+begin
+  A:=TPhysicalAgent.Create(nil); G:=TGround.Create;
+  try
+    A.Path.LoadFromMemory([Vector3(175.46*Side,0,400.6),Vector3(168.35*Side,0,402.35),
+      Vector3(161.12*Side,0,404.13),Vector3(149.68*Side,0,410.79),Vector3(149.72*Side,0,406.48),
+      Vector3(149.79*Side,0,403.08),Vector3(149.45*Side,0,398.43),Vector3(147.76*Side,0,394.61),
+      Vector3(143.72*Side,0,388.26),Vector3(128*Side,0,363.8),Vector3(90*Side,0,307)],
+      [6.3,6.3,6.3,6.3,6.79,7.88,9.66,10.81,11,11,11]);
+    A.Path.UsePreparedCornerHints;
+    A.Path.CarrotWobbleEnabled:=False;
+    A.Actor.Transform:=TCastleTransform.Create(nil);
+    A.State.GroundQuery:=@G.Query; A.State.PhysicsLOD:=plMinimal;
+    A.RecreatePhysics(pmKinematicCurrent); A.InitializeAtStart;
+    P.Segment:=2; P.T:=0.55; A.TeleportToPath(P);
+    A.State.WorldPosition:=Vector3(154.4*Side,0,407.2);
+    A.State.PrevWorldPosition:=A.State.WorldPosition;
+    A.Actor.Transform.Translation:=A.State.WorldPosition;
+    A.State.ForwardDir:=Vector3(Cos(DegToRad(149))*Side,0,Sin(DegToRad(149)));
+    A.State.CurrentYawRad:=ArcTan2(A.State.ForwardDir.Z,A.State.ForwardDir.X);
+    A.Actor.Transform.Direction:=A.State.ForwardDir;
+    A.State.LaneOffsetExternal:=True; A.State.LaneOffset:=Shift*Side;
+    A.State.CurrentSpeed:=StartSpeed;
+    A.Path.GetSmartRouteDirection(A.State.WorldPosition,StartSpeed,1/FPS,A.State.LaneOffset,True);
+    C:=TPowerController.Create; C.SetDesiredPower(295); C.SetAutoMove(True); A.SetController(C);
+    Turned:=0;Worst:=-100;Left:=-100;Over:=0;
+    for I:=1 to FPS*14 do begin
+      LastYaw:=A.State.CurrentYawRad;
+      A.UpdateOffline(1/FPS,1/FPS,4);
+      Delta:=A.State.CurrentYawRad-LastYaw;
+      Turned:=Turned+Abs(ArcTan2(Sin(Delta),Cos(Delta)));
+      P:=A.Path.Position;V:=A.State.WorldPosition;
+      if (P.Segment>=3) and (P.Segment<8) then begin
+        Delta:=TVector3.DotProduct(V-A.Path.RoadCenterAt(P),TVector3.CrossProduct(A.Path.FollowDirectionXZ(P),Vector3(0,1,0)))*Side;
+        Left:=Max(Left,-Delta);Worst:=Max(Worst,Abs(Delta)-0.5*A.Path.RoadWidthAt(P))
+      end;
+      Over:=Max(Over,V.Z-410.79);
+      if V.Z < 388 then Break;
+    end;
+    Writeln('turn ',Side,' ',FPS,' speed=',StartSpeed:0:1,' lane=',Shift:0:1,
+      ' degrees=',RadToDeg(Turned):0:1,' elapsed=',I/FPS:0:2,' exit Z=',V.Z:0:1,
+      ' edge clearance=',-Worst:0:2,' left=',Left:0:2,' depth=',Over:0:2);
+    if (V.Z>=388) or (Worst> -0.5) or (Turned>DegToRad(175)) or (Over>0.5) or
+       ((Shift>=1) and (Left>0)) then
+      raise Exception.Create('large deviation on exit from powered turn')
+  finally A.Actor.Transform.Free; A.Free; G.Free end
+end;
+
+
+procedure BypassAtCorner;
+var Path:TGamePath;P,Q:TPathPosition;W,H:TVector3;
+begin
+  Path:=TGamePath.Create;
+  try
+    Path.LoadFromMemory([Vector3(168.35,0,402.35),Vector3(161.12,0,404.13),
+      Vector3(149.68,0,410.79),Vector3(149.72,0,406.48),Vector3(149.79,0,403.08),
+      Vector3(149.45,0,398.43),Vector3(147.76,0,394.61),Vector3(143.72,0,388.26)],
+      [6.3,6.3,6.3,6.79,7.88,9.66,10.81,11]);
+    Path.UsePreparedCornerHints;
+    P.Segment:=1;P.T:=0.70;W:=Vector3(151.8,15.2,405.7);H:=Vector3(0,0,-1);
+    Q:=Path.ProjectRider(W,H,P,2);
+    if (Q.Segment<>3) or (Q.T<0.18) or (Q.T>0.28) then
+      raise Exception.Create('bypass stayed on incoming arm after turn');
+    Q:=Path.ProjectRider(W,Path.FollowDirectionXZ(P),P,2);
+    if Q.Segment<>1 then raise Exception.Create('incoming rider jumped to outgoing arm');
+    Path.SetPointWidths([6.3,6.3,6.3,0,7.88,9.66,10.81,11]);
+    Q:=Path.ProjectRider(W,H,P,2);
+    if Q.Segment<>1 then raise Exception.Create('cut corner through building detour')
+  finally Path.Free end
+end;
+
 var Peak, Far, Close, Adjacent: Single;
 begin
+  BypassAtCorner;
+  PoweredTurn(1,60,3.8,1.2); PoweredTurn(-1,30,1.2,1.2); PoweredTurn(1,144,6.1,1.2);
+  PoweredTurn(1,60,3.8,0); PoweredTurn(1,60,3.8,2.1); PoweredTurn(1,60,3.8,-1.2);
   SampledBend(192); SampledBend(24);
   InsideJunction(1); InsideJunction(-1);
   PredictedPass(False); PredictedPass(True); PredictedPass(False,True); StreetCorner;

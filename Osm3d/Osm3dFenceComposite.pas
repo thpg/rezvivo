@@ -22,6 +22,7 @@ uses Osm3dStaticGeometry,
   Osm3dGlslLib,
   Osm3dCompositeAtlas,    { TCompositeAtlasBase / TAtlasLayout — общая база атласов }
   Osm3dGroundComposite,   { TGroundCompositeMesh / Builder reuse }
+  Osm3dFixedLights,
   Osm3dBuildingTextures   { BUILDING_TEX_ROOT — fence PNGs live beside surfaces/ }
   {$IFDEF IAM_LIVE}, Osm3dIamLive{$ENDIF}
 ;
@@ -83,6 +84,8 @@ type
     function FallbackColor(MatId: Integer): TVector3;
     function Metallic(MatId: Integer): Single;
   end;
+
+function SolidFenceWalls(Composite:TGroundCompositeMesh):TBeamWalls;
 
 { Build ONE fence-composite shape from a merged mesh (materialIds 0..5).
   Atlas must already be built; if SaveToCache'd, shareable URL nodes are used, otherwise
@@ -251,7 +254,7 @@ const
 
 implementation
 
-uses CastleEffectSharing;
+uses CastleEffectSharing, Math;
 
 const
   { Alias of the shared atlas gutter; u_fnc_cell_inset = G/TilePixels below must match it. }
@@ -386,6 +389,51 @@ end;
 
 { Merged IFS with the custom per-vertex attributes the fence VS reads
   (materialId / fncUV / fncNormal). Solid=False: fences are two-sided. }
+{ The fence and bridge builders emit one upright quad per span, sometimes
+  draped every four metres. Keep only the two opaque materials. The exact
+  endpoints preserve gates and bends, also for existing streamed tiles. }
+function SolidFenceWalls(Composite:TGroundCompositeMesh):TBeamWalls;
+var I,N:Integer;W:TBeamWall;TopA,TopB:TVector3;
+  function At(K:Integer):TVector3;inline;
+  begin Result:=Composite.PositionOf(Composite.Indices[I+K]) end;
+  function Extends(const Prev,Next:TBeamWall):Boolean;
+  var Span,ToJoint:TVector3;L2,U:Single;
+  begin
+    Result:=False;
+    if ((Prev.B-Next.A).LengthSqr>0.000004) or
+       (Abs(Prev.HeightB-Next.HeightA)>0.005) then Exit;
+    Span:=Next.B-Prev.A;ToJoint:=Prev.B-Prev.A;L2:=Span.LengthSqr;
+    if (L2<0.01) or (L2>Sqr(48)) then Exit;
+    U:=TVector3.DotProduct(Span,ToJoint)/L2;
+    Result:=(U>0) and (U<1) and ((ToJoint-Span*U).LengthSqr<Sqr(0.012)) and
+      (Abs(Prev.HeightA+U*(Next.HeightB-Prev.HeightA)-Prev.HeightB)<0.012);
+  end;
+begin
+  Result:=nil;
+  if Composite=nil then Exit;
+  I:=0;N:=0;
+  while I+6<=Composite.TriangleCount*3 do begin
+    if Composite.MatIdOf(Composite.Indices[I]) in [FENCE_MAT_CONCRETE,FENCE_MAT_STONE] then begin
+      W.A:=At(0);W.B:=At(1);TopB:=At(2);TopA:=At(5);
+      W.HeightA:=TopA.Y-W.A.Y;W.HeightB:=TopB.Y-W.B.Y;
+      if (Min(W.HeightA,W.HeightB)>0.08) and
+         (Sqr(TopA.X-W.A.X)+Sqr(TopA.Z-W.A.Z)<0.000004) and
+         (Sqr(TopB.X-W.B.X)+Sqr(TopB.Z-W.B.Z)<0.000004) and
+         ((W.A-At(3)).LengthSqr<0.000004) and ((TopB-At(4)).LengthSqr<0.000004) then begin
+        if (N>0) and Extends(Result[N-1],W) then begin
+          Result[N-1].B:=W.B;Result[N-1].HeightB:=W.HeightB;
+        end else begin
+          if N=Length(Result) then SetLength(Result,Max(8,N*2));
+          Result[N]:=W;Inc(N);
+        end;
+        Inc(I,6);Continue;
+      end;
+    end;
+    Inc(I,3);
+  end;
+  SetLength(Result,N);
+end;
+
 function BuildFenceIFS(Composite: TGroundCompositeMesh): TIndexedFaceSetNode;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1404);{$ENDIF}
@@ -502,6 +550,7 @@ begin
   Result := TShapeNode.Create;
   Result.Geometry   := Geo;
   Result.Appearance := App;
+  RegisterBeamWalls(Result,SolidFenceWalls(Composite));
   CompactTileGeometry(Result);
 
   if Assigned(LogProc) then

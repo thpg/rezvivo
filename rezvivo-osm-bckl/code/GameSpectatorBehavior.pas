@@ -5,6 +5,7 @@ uses CastleVectors,GamePath,CharacterCheer;
 const SpectatorCapacity=24;SpectatorCorridorSteps=5;SpectatorCorridorStep=4.0;
   SpectatorCullCenterY=1.16;SpectatorCullRadius=2.06;
 type
+  TSpectatorSurfaceQuery=function(X,Z,ReferenceY:Single;AllowFootway:Boolean;out Y:Single;out Available:Boolean):Boolean of object;
   TSpectatorAction=(saIdle,saWave,saJump,saLean,saRun,saReturn,saCooldown,saDance,saWalk,saWalkBack,saClap);
   TSpectatorPasser=record
     Id:QWord;Position,Forward:TVector3;Speed:Single;
@@ -51,6 +52,7 @@ TStanceTurn=record
   TSpectatorSites=array of TSpectatorSite;
 function SelectPassingRider(const Passers:TSpectatorPassers;const Home:TVector3;
   Seed:Cardinal;Previous:QWord):Integer;
+function SpectatorCorridorClear(const A,B:TVector3;Query:TSpectatorSurfaceQuery):Boolean;
 function SpectatorShoulderOffset(const Site:TSpectatorSite;Member:Integer):Single;
 procedure FacePasser(var State:TSpectatorState;Seed:Cardinal;Dt,TargetYaw,HomeYaw:Single;
   Moving:Boolean;var BodyYaw:Single;Forecast:Single=0);
@@ -507,6 +509,21 @@ begin
   end;
 end;
 
+function SpectatorCorridorClear(const A,B:TVector3;Query:TSpectatorSurfaceQuery):Boolean;
+var I,Steps:Integer;LengthXZ,T,Y:Single;P:TVector3;Available:Boolean;
+begin
+  Result:=True;
+  if not Assigned(Query) then Exit;
+  { Corner cutting between the 4 m path samples can cross a branch even
+    with safe endpoints. Test once before allowing motion in either direction. }
+  LengthXZ:=Hypot(B.X-A.X,B.Z-A.Z);
+  if LengthXZ>2*SpectatorCorridorStep then Exit(False);
+  Steps:=Max(1,Ceil(LengthXZ/0.60));
+  for I:=1 to Steps do begin
+    T:=I/Steps;P:=A+(B-A)*T;
+    if not Query(P.X,P.Z,P.Y,True,Y,Available) or (Abs(P.Y-Y)>0.26) then Exit(False);
+  end;
+end;
 function SpectatorShoulderOffset(const Site:TSpectatorSite;Member:Integer):Single;
 const Depth:array[0..7] of Single=(1.04,1.74,1.92,1.08,1.33,1.12,1.03,1.95);
 begin

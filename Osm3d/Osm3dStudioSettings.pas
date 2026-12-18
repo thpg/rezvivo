@@ -427,6 +427,9 @@ type
       spheres. Independent of ShowFitPoints so both overlays can be
       shown together. }
     ShowFitPointsSnapped: Boolean;
+    { Studio-only progress boxes and captions. Elevation previews remain
+      independent so the client can fill a distant tile without either. }
+    ShowTileBuildProgress: Boolean;
 
     { GPU shadow maps via TDirectionalLightNode.Shadows +
       Scene.RenderOptions.ShadowMaps. Requires FBO depth-texture support;
@@ -1012,6 +1015,7 @@ begin
 
   Result.ShowFitPoints    := True;
   Result.ShowFitPointsSnapped := True;
+  Result.ShowTileBuildProgress := True;
   Result.BuildingShadows  := False;
   Result.GenerateGroundShadows := DEF_GROUND_SHADOWS;
   { Water + building defaults come from the canonical DEF_* constants,

@@ -76,6 +76,12 @@ begin
     for Shape in Shapes do begin
       if (Shape.State.Appearance=nil) or
          (Shape.State.Appearance.MetadataString['castle.occlusionCategory']<>'parked_vehicle') then Continue;
+      { A translucent contact patch must not enter the acceleration structure. }
+      if Shape.State.Appearance.MetadataBoolean['rezvivo.contactOnly'] then
+      begin
+        FHandled.Add(Shape,0);
+        Continue
+      end;
       Tree:=Shape.ParentShapeTree;
       while Tree<>nil do begin
         if Tree is TShapeTreeTransform then begin

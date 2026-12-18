@@ -93,5 +93,5 @@
 '    energy*=power;' + #10 +
 '    if(energy<.001)return vec3(0.);'+#10+
 '    if(source.w>0.&&fx_grid_view[3].w>0.)energy*=1.-smoothstep(42.,66.,length(eye));'+#10+
-'    return tint*energy*fx_visibility(eye,n,source.xyz,energy,source.w<0.?.05:.10,.0225,foot,up);'+#10+
+'    return tint*energy*fx_visibility(eye,n,source.xyz,energy,source.w<0.?.05:.10,.0225,foot,up,false);'+#10+
 '}'+#10

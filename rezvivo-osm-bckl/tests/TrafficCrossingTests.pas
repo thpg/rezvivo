@@ -1,0 +1,375 @@
+program TrafficCrossingTests;
+{$mode objfpc}{$H+}
+uses SysUtils,Math,CastleVectors,GamePhysicsCommon,GameTrafficCollision;
+type TActor=record Tag:TObject;H:Integer;P,D:TVector3;V,Goal,HalfL,HalfW,Height,Travel,Along:Single;Kind:TTrafficParticipantKind;RoadHalf:Single;RoadShift:TVector3;NotReady,SignalControlled:Boolean;end;
+ TFixture=class
+ M:TLaneManager;A:array of TActor;Steps:Integer;Curve:Boolean;
+ constructor Create;destructor Destroy;override;
+ procedure Add(const P,D:TVector3;K:TTrafficParticipantKind;L,W,H,Speed:Single);
+ procedure Tick(Dt:Single);
+ procedure Safe;
+ end;
+var Checks,I:Integer;
+procedure Check(B:Boolean;const Msg:string);begin Inc(Checks);if not B then raise Exception.Create(Msg)end;
+procedure CurvePoint(S:Single;out P,D:TVector3);
+var T:Single;
+begin
+ if S<0 then begin P:=Vector3(S-10,0,0);D:=Vector3(1,0,0)end
+ else if S<Pi*5 then begin T:=S/10;P:=Vector3(-10+10*Sin(T),0,10-10*Cos(T));D:=Vector3(Cos(T),0,Sin(T))end
+ else begin P:=Vector3(0,0,10+S-Pi*5);D:=Vector3(0,0,1)end;
+end;
+constructor TFixture.Create;begin inherited;M:=TLaneManager.Create;M.SetRoad(20,1000) end;
+destructor TFixture.Destroy;var I:Integer;begin M.Free;for I:=0 to High(A)do A[I].Tag.Free;inherited end;
+procedure TFixture.Add(const P,D:TVector3;K:TTrafficParticipantKind;L,W,H,Speed:Single);
+var N:Integer;
+begin N:=Length(A);SetLength(A,N+1);A[N].Tag:=TObject.Create;A[N].P:=P;A[N].D:=D;
+ A[N].H:=M.RegisterRider(A[N].Tag);A[N].Kind:=K;A[N].HalfL:=L;A[N].HalfW:=W;A[N].Height:=H;
+ A[N].Goal:=Speed;A[N].V:=Speed;M.SetParticipantShape(A[N].H,K,L,W,H);
+end;
+procedure TFixture.Safe;
+var I,J:Integer;D:TVector3;C:Double;
+begin for I:=0 to High(A)do for J:=I+1 to High(A)do begin
+ D:=A[I].P-A[J].P;if M.HeightSeparated(A[I].H,A[J].H,-D.Y)then Continue;
+ C:=TrafficBoxClearance(D.X,D.Z,ArcTan2(A[I].D.Z,A[I].D.X),ArcTan2(A[J].D.Z,A[J].D.X),A[I].HalfL,A[I].HalfW,A[J].HalfL,A[J].HalfW);
+ Check(C>=-0.0001,'SAT penetration actors '+IntToStr(I)+'/'+IntToStr(J)+' clearance='+FloatToStr(C));end end;
+procedure TFixture.Tick(Dt:Single);
+var I,J:Integer;Intent:TTrafficIntent;Move,Allowed,Point,Dir:TVector3;Limit:Single;
+begin
+ for I:=0 to High(A)do begin
+  M.SetRiderPose(A[I].H,A[I].P,A[I].D,20,0,A[I].V);
+  Intent:=Default(TTrafficIntent);
+  if A[I].Kind<>tpkParkedVehicle then begin Intent.Ready:=(A[I].Goal>0)and not A[I].NotReady;Intent.SignalControlled:=A[I].SignalControlled;Intent.Count:=41;
+   for J:=0 to 40 do begin Intent.Points[J].Distance:=-20+J*2;if Curve then begin CurvePoint(A[I].Along+Intent.Points[J].Distance,Point,Dir);Intent.Points[J].Position:=Point end
+    else Intent.Points[J].Position:=A[I].P+A[I].D*Intent.Points[J].Distance end;
+  end;
+  for J:=0 to Intent.Count-1 do begin Intent.Points[J].RoadHalfWidth:=A[I].RoadHalf;Intent.Points[J].RoadCenter:=Intent.Points[J].Position+A[I].RoadShift end;
+  M.SetTrafficIntent(A[I].H,Intent);
+ end;
+ M.Update(Dt);
+ for I:=0 to High(A)do if (A[I].Goal>0)and not A[I].NotReady then begin
+  Limit:=Min(A[I].Goal,M.TrafficLimit(A[I].H));
+  if Limit>A[I].V then A[I].V:=Min(Limit,A[I].V+2*Dt)else A[I].V:=Max(Limit,A[I].V-4.5*Dt);
+  Move:=A[I].D*(A[I].V*Dt);
+  if Curve then begin CurvePoint(A[I].Along+A[I].V*Dt,Point,Dir);Move:=Point-A[I].P;
+   A[I].D:=M.ConstrainHeading(A[I].Tag,A[I].P,A[I].D,Dir,True)end;
+  Allowed:=M.ConstrainMovement(A[I].Tag,A[I].P,Move,True);
+  A[I].P:=A[I].P+Allowed;A[I].Travel:=A[I].Travel+Allowed.Length;A[I].Along:=A[I].Along+Allowed.Length;
+  if Allowed.Length+0.0001<Move.Length then A[I].V:=Allowed.Length/Dt;
+  M.SetRiderPose(A[I].H,A[I].P,A[I].D,20,0,A[I].V);
+ end;
+ Safe;Inc(Steps);
+end;
+procedure Pack(FPS:Integer;ReverseOrder:Boolean);
+var F:TFixture;I,N,Car:Integer;
+begin F:=TFixture.Create;try
+ if not ReverseOrder then F.Add(Vector3(-22,0,0),Vector3(1,0,0),tpkVehicle,2.2,0.85,1.5,6);
+ for I:=0 to 2 do F.Add(Vector3(0,0,-14-I*4),Vector3(0,0,1),tpkRider,0.9,0.3,1.75,4);
+ if ReverseOrder then begin F.Add(Vector3(-22,0,0),Vector3(1,0,0),tpkVehicle,2.2,0.85,1.5,6);Car:=3 end else Car:=0;
+ for N:=1 to FPS*35 do F.Tick(1/FPS);
+ for I:=0 to High(F.A)do Check(F.A[I].Travel>45,'pack progress FPS='+IntToStr(FPS)+' actor='+IntToStr(I)+' distance='+FloatToStr(F.A[I].Travel));
+ Writeln('PASS pack FPS=',FPS,' reversed=',ReverseOrder,' car=',Car);
+ finally F.Free end end;
+procedure Mutual;
+var F:TFixture;I:Integer;
+begin F:=TFixture.Create;try
+ F.Add(Vector3(-2.6,0,0),Vector3(1,0,0),tpkVehicle,2.2,0.85,1.5,0);
+ F.Add(Vector3(0,0,-1.5),Vector3(0,0,1),tpkRider,0.9,0.3,1.75,0);
+ F.A[0].Goal:=3;F.A[1].Goal:=3;F.Safe;
+ for I:=1 to 30*20 do F.Tick(1/30);
+ for I:=0 to 1 do Writeln('mutual actor=',I,' x=',F.A[I].P.X:0:6,' z=',F.A[I].P.Z:0:6,' travel=',F.A[I].Travel:0:6,' traffic=',F.M.TrafficLimit(F.A[I].H):0:6,' junction=',F.M.JunctionLimit(F.A[I].H):0:6);
+ Check((F.A[0].Travel>15)and(F.A[1].Travel>15),'stopped mutual projection remains deadlocked');
+ Writeln('PASS stopped mutual projection');finally F.Free end end;
+procedure MultiWay(Count,FPS:Integer;ReverseOrder:Boolean);
+var F:TFixture;K,I,J,Index,Round:Integer;P,D:TVector3;
+begin F:=TFixture.Create;try
+ for K:=0 to Count-1 do begin
+  Index:=K;if ReverseOrder then Index:=Count-1-K;
+  case Index of
+   0:begin P:=Vector3(-22,0,2);D:=Vector3(1,0,0)end;
+   1:begin P:=Vector3(-2,0,-22);D:=Vector3(0,0,1)end;
+   2:begin P:=Vector3(22,0,-2);D:=Vector3(-1,0,0)end;
+   else begin P:=Vector3(2,0,22);D:=Vector3(0,0,-1)end;
+  end;
+  F.Add(P,D,tpkVehicle,2.2,0.85,1.5,5);
+ end;
+ for Round:=1 to 3 do begin
+  if Round>1 then for I:=0 to High(F.A)do begin
+   D:=F.A[I].D;F.A[I].P:=Vector3(-D.X*22-D.Z*2,0,-D.Z*22+D.X*2);
+   F.A[I].Travel:=0;F.A[I].V:=5;
+  end;
+  for J:=1 to FPS*45 do F.Tick(1/FPS);
+  for I:=0 to High(F.A)do Check(F.A[I].Travel>55,'multiway progress count='+IntToStr(Count)+' round='+IntToStr(Round)+' actor='+IntToStr(I)+' distance='+FloatToStr(F.A[I].Travel));
+ end;
+ Writeln('PASS multiway count=',Count,' FPS=',FPS,' reversed=',ReverseOrder);
+ finally F.Free end end;
+procedure Independent;
+var F:TFixture;I:Integer;
+begin F:=TFixture.Create;try
+ F.Add(Vector3(-15,0,2),Vector3(1,0,0),tpkVehicle,2.2,0.85,1.5,5);
+ F.Add(Vector3(15,0,-2),Vector3(-1,0,0),tpkVehicle,2.2,0.85,1.5,5);
+ F.Add(Vector3(-15,0,7),Vector3(1,0,0),tpkVehicle,2.2,0.85,1.5,5);
+ F.Add(Vector3(0,6,-15),Vector3(0,0,1),tpkRider,0.9,0.3,1.75,4);
+ for I:=1 to 30*8 do F.Tick(1/30);
+ for I:=0 to High(F.A)do Check(F.A[I].Travel>30,'parallel/headon/deck unnecessary hold');
+ Writeln('PASS separated headon, parallel, deck');finally F.Free end end;
+procedure BlockedExit;
+var F:TFixture;I:Integer;
+begin F:=TFixture.Create;try
+ F.Add(Vector3(-15,0,0),Vector3(1,0,0),tpkVehicle,2.2,0.85,1.5,4);
+ F.Add(Vector3(0,0,-15),Vector3(0,0,1),tpkRider,0.9,0.3,1.75,4);
+ F.Add(Vector3(6,0,0),Vector3(1,0,0),tpkParkedVehicle,2.2,0.85,1.5,0);
+ for I:=1 to 30*3 do F.Tick(1/30);
+ Check(F.A[0].P.X < -3.0,'blocked exit admitted front into conflict');
+ F.A[2].Goal:=5;
+ for I:=1 to 30*25 do F.Tick(1/30);
+ Check((F.A[0].Travel>45)and(F.A[1].Travel>45),'blocked exit did not resume');
+ Writeln('PASS blocked exit and release');finally F.Free end end;
+procedure LongTail;
+var F:TFixture;I:Integer;
+begin F:=TFixture.Create;try
+ F.Add(Vector3(-12,0,0),Vector3(1,0,0),tpkVehicle,6,1.25,3.5,4);
+ F.Add(Vector3(0,0,-19),Vector3(0,0,1),tpkRider,0.9,0.3,1.75,4);
+ for I:=1 to 30*30 do F.Tick(1/30);
+ Check((F.A[0].Travel>50)and(F.A[1].Travel>50),'long bus tail progress');
+ Writeln('PASS long bus/truck rear clearance');finally F.Free end end;
+procedure Convoy(FPS:Integer);
+var F:TFixture;I,J:Integer;P,D:TVector3;
+begin F:=TFixture.Create;try F.Curve:=True;
+ for I:=0 to 3 do begin CurvePoint(-20-I*10,P,D);F.Add(P,D,tpkVehicle,2.2,0.85,1.5,5);F.A[I].Along:=-20-I*10 end;
+ for J:=1 to FPS*28 do F.Tick(1/FPS);
+ for I:=0 to 3 do Check(F.A[I].Travel>100,'shared L-curve convoy held actor='+IntToStr(I)+' distance='+FloatToStr(F.A[I].Travel));
+ Writeln('PASS smooth L-curve convoy FPS=',FPS);
+ finally F.Free end end;
+procedure RoadEdgeStop;
+var F:TFixture;I,K,L,Angle:Integer;D:TVector3;Theta,HalfL,HalfW,FrontX:Single;
+begin for L:=0 to 1 do for Angle:=0 to 2 do for K:=-1 to 1 do if K<>0 then begin
+ Theta:=DegToRad(30+Angle*30);D:=Vector3(Sin(Theta),0,Cos(Theta));HalfL:=2.2;HalfW:=0.85;
+ if L=1 then begin HalfL:=6;HalfW:=1.25 end;
+ F:=TFixture.Create;try
+ F.Add(D*(-45),D,tpkVehicle,HalfL,HalfW,3.5,4);
+ F.Add(Vector3(K*3,0,K*3*D.Z/D.X),Vector3(0,0,1),tpkRider,0.9,0.3,1.75,0);
+ F.A[0].RoadHalf:=3;F.A[1].RoadHalf:=5;F.A[1].RoadShift:=Vector3(-K*3,0,0);
+ for I:=1 to 30*20 do F.Tick(1/30);
+ FrontX:=F.A[0].P.X+HalfL*Abs(D.X)+HalfW*Abs(D.Z);
+ Check(FrontX<=-5.55,'car nose entered full road before admission angle='+IntToStr(30+Angle*30)+' lane='+IntToStr(K)+' frontX='+FloatToStr(FrontX));
+ F.A[1].Goal:=4;
+ for I:=1 to 30*45 do F.Tick(1/30);
+ Check((F.A[0].Travel>70)and(F.A[1].Travel>70),'road-edge admission did not resume');
+ Writeln('PASS full-road stop/release length=',HalfL*2:0:1,' angle=',30+Angle*30,' rider lateral=',K*3);
+ finally F.Free end end end;
+procedure Compression;
+var M:TLaneManager;H,J:Integer;T:TObject;P:TTrafficIntent;R:TLaneReplayState;
+begin M:=TLaneManager.Create;T:=TObject.Create;try H:=M.RegisterRider(T);
+ P:=Default(TTrafficIntent);P.Count:=5;P.Ready:=True;
+ for J:=0 to 4 do begin P.Points[J].Position:=Vector3(J*2,0,0);P.Points[J].Distance:=-4+J*2 end;
+ M.SetTrafficIntent(H,P);R:=M.CaptureReplay;
+ Check((R[H].Intent.Count=2)and R[H].Intent.Ready,'straight intent canonical endpoints');
+ Check((R[H].Intent.Points[0].Distance=-4)and(R[H].Intent.Points[1].Distance=4),'signed endpoints retained');
+ P.Points[2].Position.Y:=0.2;M.SetTrafficIntent(H,P);R:=M.CaptureReplay;
+ Check(R[H].Intent.Count=5,'elevation crest must survive compression');
+ P.Points[2].Position.Y:=0;P.Points[2].Position.Z:=1;M.SetTrafficIntent(H,P);R:=M.CaptureReplay;
+ Check(R[H].Intent.Count=5,'planar bend must survive compression');
+ P.Points[2].Position.Z:=0;P.Points[2].Distance:=0.1;M.SetTrafficIntent(H,P);R:=M.CaptureReplay;
+ Check(R[H].Intent.Count>=3,'nonlinear signed arc mapping must survive compression');
+ Writeln('PASS intent straight reduction, bend, crest, signed arc mapping');
+ finally M.Free;T.Free end end;
+procedure PriorityRules;
+var F:TFixture;Rev,Mode,A,B,I,J:Integer;Intent:TTrafficIntent;
+begin
+ for Rev:=0 to 1 do for Mode:=0 to 2 do begin
+  F:=TFixture.Create;try
+   if Rev=0 then begin A:=0;B:=1 end else begin A:=1;B:=0 end;
+   for I:=0 to 1 do if I=A then
+    F.Add(Vector3(-12,0,0),Vector3(1,0,0),tpkVehicle,2.2,0.85,1.5,4)
+   else F.Add(Vector3(0,0,12),Vector3(0,0,-1),tpkVehicle,2.2,0.85,1.5,4);
+   for I:=0 to 1 do begin
+    F.M.SetRiderPose(F.A[I].H,F.A[I].P,F.A[I].D,8,0,4);
+    Intent:=Default(TTrafficIntent);Intent.Ready:=True;Intent.Count:=2;
+    Intent.ApproachDirection:=F.A[I].D;
+    if (Mode=1)and(I=A)then Intent.Priority:=1;
+    if (Mode=2)and(I=B)then Intent.Priority:=-1;
+    for J:=0 to 1 do begin
+     Intent.Points[J].Distance:=-15+J*75;
+     Intent.Points[J].Position:=F.A[I].P+F.A[I].D*Intent.Points[J].Distance;
+     Intent.Points[J].RoadCenter:=Intent.Points[J].Position;
+     Intent.Points[J].RoadHalfWidth:=4;
+    end;
+    F.M.SetTrafficIntent(F.A[I].H,Intent);
+   end;
+   F.M.Update(0.05);
+   if Mode=0 then begin
+    Check(F.M.JunctionLimit(F.A[B].H)>20,'right-hand approach must be admitted');
+    Check(F.M.JunctionLimit(F.A[A].H)<20,'left approach must yield to right');
+   end else begin
+    Check(F.M.JunctionLimit(F.A[A].H)>20,'explicit priority must override right');
+    Check(F.M.JunctionLimit(F.A[B].H)<20,'lower priority must yield');
+   end;
+  finally F.Free end;
+ end;
+ Writeln('PASS right-hand, priority, yield in both registration orders');
+end;
+
+procedure ManeuverRules;
+var F:TFixture;Mode,I:Integer;Intent:TTrafficIntent;OutDir,Turn:TVector3;
+begin
+ for Mode:=0 to 3 do begin F:=TFixture.Create;try
+  if Mode=3 then begin
+   F.Add(Vector3(-8,0,0),Vector3(1,0,0),tpkVehicle,2.2,0.85,1.5,5);
+   F.Add(Vector3(0,0,60),Vector3(0,0,-1),tpkVehicle,2.2,0.85,1.5,3);
+  end else begin
+   F.Add(Vector3(-12,0,2),Vector3(1,0,0),tpkVehicle,2.2,0.85,1.5,4);
+   F.Add(Vector3(12,0,-2),Vector3(-1,0,0),tpkVehicle,2.2,0.85,1.5,4);
+  end;
+  for I:=0 to 1 do begin
+   F.M.SetRiderPose(F.A[I].H,F.A[I].P,F.A[I].D,4,0,F.A[I].V);
+   Intent:=Default(TTrafficIntent);Intent.Ready:=True;Intent.Count:=3;Intent.ApproachDirection:=F.A[I].D;
+   OutDir:=F.A[I].D;
+   if Mode<3 then begin
+    if I=0 then begin if Mode=0 then OutDir:=Vector3(0,0,-1)else OutDir:=Vector3(0,0,1)end
+    else if Mode=2 then OutDir:=Vector3(0,0,-1);
+   end;
+   Turn:=F.A[I].P+F.A[I].D*12;
+   if Mode=3 then Turn:=Vector3(0,0,0);
+   Intent.Points[0].Distance:=-15;Intent.Points[0].Position:=F.A[I].P-F.A[I].D*15;
+   Intent.Points[1].Distance:=(Turn-F.A[I].P).Length;Intent.Points[1].Position:=Turn;
+   Intent.Points[2].Distance:=Intent.Points[1].Distance+45;Intent.Points[2].Position:=Turn+OutDir*45;
+   F.M.SetTrafficIntent(F.A[I].H,Intent);
+  end;
+  F.M.Update(0.05);
+  if Mode=0 then begin
+   Check(F.M.JunctionLimit(F.A[1].H)>20,'opposing straight beats left turn');
+   Check(F.M.JunctionLimit(F.A[0].H)<20,'left turn yields to opposing straight');
+  end else begin
+   Check(F.M.JunctionLimit(F.A[0].H)>20,'compatible or time-separated actor A held mode='+IntToStr(Mode));
+   Check(F.M.JunctionLimit(F.A[1].H)>20,'compatible or time-separated actor B held mode='+IntToStr(Mode));
+  end;
+ finally F.Free end end;
+ Writeln('PASS opposing left/straight, straight/right, right/right, distant arrival');
+end;
+
+procedure ExactTailRelease;
+var F:TFixture;Phase,I,J:Integer;Intent:TTrafficIntent;
+begin F:=TFixture.Create;try
+ F.Add(Vector3(3,0,0),Vector3(1,0,0),tpkVehicle,6,1.25,3.5,4);
+ F.Add(Vector3(0,0,-10),Vector3(0,0,1),tpkVehicle,2.2,0.85,1.5,4);
+ for Phase:=0 to 1 do begin
+  if Phase=1 then F.A[0].P.X:=10;
+  for I:=0 to 1 do begin
+   F.M.SetRiderPose(F.A[I].H,F.A[I].P,F.A[I].D,8,0,4);
+   Intent:=Default(TTrafficIntent);Intent.Ready:=True;Intent.Count:=2;Intent.ApproachDirection:=F.A[I].D;
+   for J:=0 to 1 do begin Intent.Points[J].Distance:=-15+J*75;Intent.Points[J].Position:=F.A[I].P+F.A[I].D*Intent.Points[J].Distance end;
+   F.M.SetTrafficIntent(F.A[I].H,Intent);
+  end;
+  F.M.Update(0.05);
+  if Phase=0 then Check(F.M.JunctionLimit(F.A[1].H)<20,'front passed but bus rear still blocks crossing')
+  else Check(F.M.JunctionLimit(F.A[1].H)>20,'cleared bus rear must release crossing');
+ end;
+ Writeln('PASS no premature bus tail release and prompt cleared release');
+ finally F.Free end end;
+
+procedure OccupiedReadyLoss(ReverseOrder:Boolean);
+var F:TFixture;N:Integer;Before:Single;Snapshot:TLaneReplayState;
+begin F:=TFixture.Create;try
+ F.Add(Vector3(-0.5,0,0),Vector3(1,0,0),tpkVehicle,2.2,0.85,1.5,0);
+ F.Add(Vector3(0,0,-6),Vector3(0,0,1),tpkRider,0.9,0.3,1.75,0);
+ F.Add(Vector3(10,0,0),Vector3(1,0,0),tpkParkedVehicle,2.2,0.85,1.5,0);
+ if ReverseOrder then begin
+  for N:=0 to High(F.A)do F.M.UnregisterRider(F.A[N].H);
+  for N:=High(F.A)downto 0 do begin F.A[N].H:=F.M.RegisterRider(F.A[N].Tag);
+   F.M.SetParticipantShape(F.A[N].H,F.A[N].Kind,F.A[N].HalfL,F.A[N].HalfW,F.A[N].Height)end;
+ end;
+ F.A[0].RoadHalf:=3;F.A[1].RoadHalf:=5;
+ F.A[0].Goal:=3;F.A[1].Goal:=3;F.A[0].NotReady:=True;F.A[0].SignalControlled:=True;
+ F.Safe;Before:=F.A[0].Travel;
+ for N:=1 to 30*3 do F.Tick(1/30);
+ Check(Abs(F.A[0].Travel-Before)<0.001,'red/not-ready vehicle escaped through signal');
+ Snapshot:=F.M.CaptureReplay;
+ Check(Snapshot[F.A[0].H].CrossingOccupied,'fixture body not geometrically inside crossing');
+ Check(not Snapshot[F.A[0].H].CrossingGranted,'fixture retained a grant during lost readiness');
+ F.A[0].NotReady:=False;
+ for N:=1 to 30*25 do F.Tick(1/30);
+ Check((F.A[0].Travel>3)and(F.A[1].Travel>20),'occupied lost readiness did not recover car='+FloatToStr(F.A[0].Travel)+' rider='+FloatToStr(F.A[1].Travel));
+ Writeln('PASS occupied body readiness loss and release reversed=',ReverseOrder);
+ finally F.Free end end;
+procedure JoiningTurn;
+var F:TFixture;Mode,Reverse,A,B,I:Integer;P:TTrafficIntent;X,Y,Gap:Single;First,Second:Boolean;
+  procedure Point(N:Integer;S:Single;V:TVector3);
+  begin
+    P.Points[N].Distance:=S;P.Points[N].Position:=V;
+    P.Points[N].RoadCenter:=V;P.Points[N].RoadHalfWidth:=3.2;
+    P.Count:=N+1
+  end;
+begin
+  for Reverse:=0 to 1 do for Mode:=0 to 4 do
+  begin
+    F:=TFixture.Create;
+    try
+      Gap:=1.1;Y:=0;X:=0;
+      if Mode=1 then Gap:=3.2;
+      if Mode=2 then Y:=6;
+      if Mode=3 then X:=12;
+      if Mode=4 then Gap:=0.6;
+      A:=Reverse;B:=1-A;
+      for I:=0 to 1 do
+        if I=A then F.Add(Vector3(-15+X,0,0),Vector3(1,0,0),tpkVehicle,2.2,0.88,1.6,4)
+        else F.Add(Vector3(0,Y,-15-Gap),Vector3(0,0,1),tpkVehicle,2.1,0.92,1.6,4);
+      for I:=0 to 1 do
+      begin
+        F.M.SetRiderPose(F.A[I].H,F.A[I].P,F.A[I].D,6.4,0,4);
+        P:=Default(TTrafficIntent);P.Ready:=True;P.ApproachDirection:=F.A[I].D;
+        if I=A then
+        begin
+          Point(0,-15,Vector3(-30+X,0,0));Point(1,60,Vector3(45+X,0,0))
+        end else begin
+          Point(0,-15,Vector3(0,Y,-30-Gap));Point(1,12,Vector3(0,Y,-3-Gap));
+          Point(2,15,Vector3(1,Y,-Gap));
+          if Mode=4 then Point(3,57,Vector3(40,Y,-12))
+          else Point(3,57,Vector3(43,Y,-Gap))
+        end;
+        F.M.SetTrafficIntent(F.A[I].H,P)
+      end;
+      F.M.Update(0.05);
+      First:=F.M.JunctionLimit(F.A[A].H)>20;Second:=F.M.JunctionLimit(F.A[B].H)>20;
+      case Mode of
+        0,4:Check(First xor Second,'turning bodies admitted together without line crossing');
+        1,2:Check(First and Second,'separate arcs or different levels reserved as a turn');
+        3:Check(First and not Second,'car already in the turn must clear first')
+      end
+    finally F.Free end
+  end;
+  Writeln('PASS body clearance on joining turns in either registration order')
+end;
+
+procedure Cost;
+var F:TFixture;I,J:Integer;T:QWord;WithIntents,WithoutIntents:Double;Empty:TTrafficIntent;
+begin F:=TFixture.Create;try
+ for I:=0 to 23 do F.Add(Vector3(-40+(I mod 6)*12,0,(I div 6)*12),Vector3(1,0,0),tpkVehicle,2.2,0.85,1.5,0);
+ for I:=0 to 7 do F.Add(Vector3(60+I*4,0,-40),Vector3(0,0,1),tpkRider,0.9,0.3,1.75,0);
+ for I:=0 to 99 do F.Add(Vector3(-60+(I mod 10)*12,0,60+(I div 10)*8),Vector3(1,0,0),tpkParkedVehicle,2.2,0.85,1.5,0);
+ for I:=0 to 31 do F.A[I].Goal:=5;
+ F.Tick(0);T:=GetTickCount64;
+ for J:=1 to 300 do F.M.Update(1/60);
+ WithIntents:=(GetTickCount64-T)/300;
+ Empty:=Default(TTrafficIntent);for I:=0 to High(F.A)do F.M.SetTrafficIntent(F.A[I].H,Empty);
+ F.M.Update(1/60);T:=GetTickCount64;for J:=1 to 300 do F.M.Update(1/60);
+ WithoutIntents:=(GetTickCount64-T)/300;
+ Writeln('COST Manager.Update only 24cars8riders100parked with_intents_ms=',WithIntents:0:4,
+  ' no_intents_ms=',WithoutIntents:0:4,' scheduler_delta_ms=',WithIntents-WithoutIntents:0:4);
+ finally F.Free end end;
+begin
+ try
+ if (ParamStr(1)='')or(ParamStr(1)='pack')then begin Pack(10,False);Pack(30,False);Pack(144,False);Pack(30,True)end;
+ if (ParamStr(1)='')or(ParamStr(1)='mutual')then Mutual;
+ if (ParamStr(1)='')or(ParamStr(1)='independent')then Independent;
+ if (ParamStr(1)='')or(ParamStr(1)='blocked')then BlockedExit;
+ if (ParamStr(1)='')or(ParamStr(1)='tail')then LongTail;
+ if (ParamStr(1)='')or(ParamStr(1)='multi')then for I:=0 to 1 do begin MultiWay(3,30,I=1);MultiWay(4,10,I=1);MultiWay(4,30,I=1);MultiWay(4,144,I=1)end;
+ if (ParamStr(1)='')or(ParamStr(1)='convoy')then begin Convoy(10);Convoy(30);Convoy(144)end;
+ if (ParamStr(1)='')or(ParamStr(1)='roadedge')then RoadEdgeStop;
+ if (ParamStr(1)='')or(ParamStr(1)='compression')then Compression;
+ if (ParamStr(1)='')or(ParamStr(1)='rules')then begin JoiningTurn;PriorityRules;ManeuverRules;ExactTailRelease end;
+ if (ParamStr(1)='')or(ParamStr(1)='occupied')then begin OccupiedReadyLoss(False);OccupiedReadyLoss(True)end;
+ if (ParamStr(1)='')or(ParamStr(1)='cost')then Cost;
+ Writeln('PASS TrafficCrossingTests checks=',Checks);
+ except on E:Exception do begin Writeln('FAIL ',E.Message);Halt(1)end end;
+end.
