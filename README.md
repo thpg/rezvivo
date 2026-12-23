@@ -18,7 +18,14 @@ and ride records.
 [Report an issue on the website](https://rezvivo.com/feedback) or
 [GitHub Issues](https://github.com/thpg/rezvivo/issues) · [License](LICENSE)
 
-## What's new in 0.8.0-alpha.1
+## What's new in 0.8.1-alpha.1
+
+- Spectators who stop on a slope to cheer no longer jerk between poses.
+- The coastal pines and shrubs on Lighthouse Island have more natural outlines. Watch the branches against the evening sky as you approach the lighthouse.
+
+[Watch Lighthouse Island from day to night](https://rezvivo.com/static/videos/0.8.1-alpha.1/lighthouse.mp4) · 0:34
+
+### Highlights from 0.8.0
 
 - **Start a ride from one screen.** Pick your route, workout, companions and time of day. The new route cards show a map or an illustration of the world you’re about to ride.
 - **See the ride in Anime.** Try illustrated skies, stylized riders and cheering crowds. Switch between Anime, Fantasy and the natural look from Graphics.
@@ -28,7 +35,7 @@ and ride records.
 
 <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.8.0-alpha.1/start.png"><img src="docs/screenshots/0.8.0-alpha.1/start-preview.webp" alt="New start menu and ride setup" width="900"></a>
 
-[More screenshots](#screenshots) · [Watch the five new videos](#videos) · [Release notes](https://github.com/thpg/rezvivo/releases/tag/v0.8.0-alpha.1)
+[More screenshots](#screenshots) · [Watch the rides](#videos) · [Release notes](https://github.com/thpg/rezvivo/releases/tag/v0.8.1-alpha.1)
 
 ## Features
 
@@ -282,7 +289,7 @@ Related topics: [zwift-alternative](https://github.com/topics/zwift-alternative)
 
 ## Videos
 
-The first five videos were recorded in **0.8.0-alpha.1**. The others show earlier versions.
+**Lighthouse Island from day to night** was recorded in **0.8.1-alpha.1**. The other clips show earlier versions.
 Select a preview to watch in your browser or use the GitHub link below it to download the MP4.
 
 <table>
@@ -300,9 +307,9 @@ Select a preview to watch in your browser or use the GitHub link below it to dow
   </tr>
   <tr>
     <td align="center" width="50%">
-      <a href="https://rezvivo.com/static/videos/0.8.0-alpha.1/lighthouse.mp4"><img src="docs/videos/0.8.0-alpha.1/lighthouse-poster.webp" alt="Lighthouse Island from day to night" width="440"></a><br>
+      <a href="https://rezvivo.com/static/videos/0.8.1-alpha.1/lighthouse.mp4"><img src="docs/videos/0.8.1-alpha.1/lighthouse-poster.webp" alt="Lighthouse Island from day to night" width="440"></a><br>
       Lighthouse Island from day to night · 0:34<br>
-      <a href="https://github.com/thpg/rezvivo/releases/download/v0.8.0-alpha.1/rezvivo-lighthouse.mp4">Download on GitHub</a>
+      <a href="https://github.com/thpg/rezvivo/releases/download/v0.8.1-alpha.1/rezvivo-lighthouse.mp4">Download on GitHub</a>
     </td>
     <td align="center" width="50%">
       <a href="https://rezvivo.com/static/videos/0.8.0-alpha.1/city-ride.mp4"><img src="docs/videos/0.8.0-alpha.1/city-ride-poster.webp" alt="New camera angles in Krylatskoye" width="440"></a><br>

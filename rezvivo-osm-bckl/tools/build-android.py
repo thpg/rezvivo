@@ -14,6 +14,23 @@ ROOT=Path(__file__).resolve().parents[1]
 def run(args,cwd):
     subprocess.run([str(x) for x in args],cwd=cwd,check=True)
 
+def verify_public_trial(apk):
+    """Check the packaged manifest, since the signing variant is named debug."""
+    binary = 'aapt.exe' if os.name == 'nt' else 'aapt'
+    aapt = shutil.which(binary)
+    if not aapt:
+        sdk = os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT')
+        if sdk:
+            versions = (Path(sdk)/'build-tools').glob('*/'+binary)
+            aapt = max(versions, key=lambda p: tuple(map(int, re.findall(r'\d+', p.parent.name))),
+                       default=None)
+    if not aapt:
+        raise RuntimeError('Android SDK build-tools (aapt) required to verify the public trial')
+    manifest = subprocess.check_output([str(aapt), 'dump', 'badging', str(apk)])
+    if b'application-debuggable' in manifest or b'package: name=' not in manifest:
+        raise ValueError('Public trial failed the packaged manifest check')
+
+
 def mobile_patches():
     patches=[ROOT.parent/'Osm3d'/name for name in ('cge-opengles3.patch','cge-android-permissions.patch','cge-scissor-context-close.patch','cge-android-back-navigation.patch','cge-android-gamepad.patch','cge-android-input-compile.patch','cge-traverse-worker-stack.patch','cge-android-shader-jobs.patch','cge-synchronous-download-threading.patch')]
     patches.append(ROOT.parent/'Bikeparametric/cge-warmup-binding-cache.patch')
@@ -183,7 +200,12 @@ def main():
     # CGE selects the existing signing configuration by build type.
     # Gradle handles the independent debugging flag for the public APK.
     if args.public_trial:
-        os.environ['ORG_GRADLE_PROJECT_rezvivoPublicTrial']='true'
+        # Python normalizes environment keys to uppercase on Windows.
+        # The part after the Gradle prefix is a case-sensitive property.
+        os.environ['ORG_GRADLE_PROJECT_REZVIVO_PUBLIC_TRIAL']='true'
     run(command+['--assume-compiled','--mode=debug','package'],stage)
+    if args.public_trial:
+        apk = stage/(project.get('name')+'-'+release['version']+'-android-debug.apk')
+        verify_public_trial(apk)
 
 if __name__=='__main__':main()

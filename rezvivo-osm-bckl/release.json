@@ -1,8 +1,8 @@
 {
-  "version": "0.8.0-alpha.1",
-  "build": 32,
-  "file_version": "0.8.0.32",
+  "version": "0.8.1-alpha.1",
+  "build": 33,
+  "file_version": "0.8.1.33",
   "channel": "alpha",
   "neural_riders": false,
-  "notes": "Choose a route and start riding from the new menu. Try Anime, ride past the lighthouse on the coast, or follow a dog running alongside you. Open Graphics to choose a camera angle or let the camera switch automatically."
+  "notes": "Spectators on slopes now hold their pose smoothly when they stop to cheer. Coastal pines and shrubs on Lighthouse Island have softer, more natural outlines, even when viewed from above."
 }

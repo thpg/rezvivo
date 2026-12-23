@@ -148,7 +148,7 @@ end;
 procedure AttachShadow(App:TAppearanceNode;const Material:TDreamMaterial;const SurfaceName:string;
   Finish:TDreamStone=dsPlain);
 var Shadow:TRiderShadowGroundEffect;P,Panel:TEffectPartNode;Rock:TImageTextureNode;
-    Functions,ApplyStone,CoastFunctions:AnsiString;CoastKind:Integer;
+    Functions,ApplyStone,CoastFunctions,CanopyNormal:AnsiString;CoastKind:Integer;
 begin
   CoastKind:=CoastFinish(SurfaceName);
   if Pos('cape_cliff',SurfaceName)=1 then Finish:=dsStrata
@@ -177,7 +177,11 @@ begin
     Functions:=Functions+DREAM_STONE_FS;
     ApplyStone:=' color.rgb*=dreamStone(gc_riderPosition,dream_normal);'+#10;
   end;
-  CoastFunctions:='';
+  CoastFunctions:='';CanopyNormal:='';
+  { The two faces of a needle cluster share a single volume normal.
+    Undo the back-face flip before lighting, including the snow mask. }
+  if (CoastKind=2) and (Pos('_spray',SurfaceName)>0) then
+    CanopyNormal:=' if(dream_normal.y<0.){n=-n;dream_normal=-dream_normal;}'+#10;
   if CoastKind>0 then begin
     BindAnimeMaterial(Shadow,'rz_anime');
     Shadow.AddCustomField(TSFFloat.Create(Shadow,True,'cape_kind',CoastKind));
@@ -198,7 +202,7 @@ begin
     '   color.rgb=mix(color.rgb,vec3(.75,.82,.88),dream_snow); }'+#10+
     ' dream_albedo=color.rgb;'+#10+'}'+#10+
     'void PLUG_fragment_eye_space(const vec4 p,inout vec3 n) {'+#10+
-    ' dream_normal=normalize(direction_eye_to_world_space(n));'+#10+
+    ' dream_normal=normalize(direction_eye_to_world_space(n));'+#10+CanopyNormal+
     ' dream_view=normalize(direction_eye_to_world_space(-p.xyz));'+#10+
     ' gc_riderPosition=position_eye_to_world_space(p).xyz;'+#10+
     ' gc_riderRelativePosition=position_eye_to_world_space(vec4(p.xyz,0.0)).xyz;'+#10+'}'+#10+

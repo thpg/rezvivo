@@ -42,6 +42,7 @@ type
     RigidBody: TCastleRigidBody;
     Viewport: TCastleViewport;
     Navigation: TCastleThirdPersonNavigation;
+    AnimationOwnsRotation: Boolean; { pose and model pivot are published together }
     RiderOwnsLean: Boolean; { visual body solver owns the complete bicycle roll }
   end;
 

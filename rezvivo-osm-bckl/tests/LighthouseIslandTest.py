@@ -1,10 +1,11 @@
 """Verify the shipped Lighthouse Island or an output of bake_lighthouse.py.
 
-Run with Python, numpy and shapely 2. Use --world to inspect an offline
+Run with Python, numpy, Pillow and shapely 2. Use --world to inspect an offline
 build directory. The boat is a separate, unchanged asset in the game.
 """
 import argparse
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 import struct
@@ -12,6 +13,27 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 import shapely
+from PIL import Image
+
+
+def check_spray(png, cutoff):
+    """Check silhouettes even when the fragment samples a coarser mip."""
+    with Image.open(BytesIO(png)) as image:
+        a = np.asarray(image.getchannel('A'), dtype=np.float32) / 255
+    h, w = a.shape
+    assert min(h, w) >= 64
+    # A fully minified mask must not turn into a solid quad.
+    assert a.mean() < cutoff - .02
+    while min(h, w) >= 8:
+        y, x = np.ogrid[:h, :w]
+        radius_sq = ((x+.5)*2/w-1)**2 + ((y+.5)*2/h-1)**2
+        visible = a >= cutoff
+        assert not visible[radius_sq >= 1].any(), ('square spray corners', w)
+        assert not visible[[0, -1], :].any() and not visible[:, [0, -1]].any(), ('clipped tips', w)
+        assert visible[radius_sq < .35**2].mean() > .90, ('missing spray core', w)
+        assert .28 < visible.mean() < .72, ('spray coverage', w)
+        h, w = h//2, w//2
+        a = a.reshape(h, 2, w, 2).mean(axis=(1, 3))
 
 
 def model(file):
@@ -42,10 +64,28 @@ def model(file):
         return vertex.reshape((-1, dim))
 
     parts, faces = {}, 0
+    tested_masks = set()
     for mesh in doc['meshes']:
         primitive, = mesh['primitives']
         material = doc['materials'][primitive['material']]['name']
         attributes = {k: read(i) for k, i in primitive['attributes'].items()}
+        if material in ('cape_pine_spray', 'cape_thicket_spray'):
+            m = doc['materials'][primitive['material']]
+            assert m['alphaMode'] == 'MASK' and 'TEXCOORD_0' in attributes
+            # The two faces of a shoot use the same upper-hemisphere normal.
+            assert m.get('doubleSided') and np.all(attributes['NORMAL'][:, 1] > 0)
+            # All silhouette edges must lie within the texture mask.
+            uv = attributes['TEXCOORD_0']
+            assert np.all((uv >= 0) & (uv <= 1))
+            assert np.all(np.max(abs(uv - .5), axis=1) > .49)
+            tex = m['pbrMetallicRoughness']['baseColorTexture']['index']
+            index = doc['textures'][tex]['source']
+            cutoff = m.get('alphaCutoff', .5)
+            if (index, cutoff) not in tested_masks:
+                v = doc['bufferViews'][doc['images'][index]['bufferView']]
+                start = size+28+v['byteOffset']
+                check_spray(data[start:start+v['byteLength']], cutoff)
+                tested_masks.add((index, cutoff))
         pos = attributes['POSITION']
         assert all(len(pos) == len(a) for a in attributes.values())
         assert np.max(abs(np.linalg.norm(attributes['NORMAL'], axis=1)-1)) < .001
@@ -107,8 +147,15 @@ def check(path):
     assert tower_faces < 20000 and coast_faces < 350000
     assert station['lighthouse_lamp'][:, 1].min() > 13
     route = world['route']
-    plan = json.loads((path/'route-plan.json').read_text('utf8'))
-    assert route['points'] == plan['route'] and route['closed']
+    assert route['closed']
+    plan = path/'route-plan.json'
+    if plan.is_file():
+        assert route['points'] == json.loads(plan.read_text('utf8'))['route']
+    else:
+        # The installed game ships the route inside world.json only.
+        # Compare with the points from the same revision of the plan.
+        points = json.dumps(route['points'], separators=(',', ':')).encode()
+        assert hashlib.sha256(points).hexdigest() == '15c624c38aea0514198caba8b214bea20eda52b49f01c376202dbf2c9afc6cde'
     assert abs(route['length_m']-5711.49732) < .02
     assert route['points'][0] == route['points'][-1]
     profiles = [v for v in world['road_profiles'] if v['id'] == 72001]

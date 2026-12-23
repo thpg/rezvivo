@@ -366,6 +366,7 @@ begin
     S:=TCastleTransform.Create(FOwner);S.Name:='AmbientPersonScene'+IntToStr(I);T.Add(S);
     A:=TLocalBotAgent.Create(FOwner);FAgents[I]:=A;A.Name:=FLooks[I].Profile.Name;
     A.SetupActor(T,S,nil,Viewport,nil,Level);
+    A.Actor.AnimationOwnsRotation:=True;
     A.PowerControl:=TPowerController.Create;A.SetController(A.PowerControl);
     A.RecreatePhysics(pmKinematicCurrent);A.State.Walking:=True;A.State.WheelContactAtOrigin:=True;
     A.State.AvatarMass:=FLooks[I].Profile.Body.WeightKg;A.Physics.SetWheelProbeHalfSpan(0.18);

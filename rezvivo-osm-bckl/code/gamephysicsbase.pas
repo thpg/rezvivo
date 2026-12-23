@@ -1816,6 +1816,9 @@ var
 begin
   if not Assigned(FState) then Exit;
   if not Assigned(FActor.Scene) then Exit;
+  { Walking animation fits feet to the grade and holds the last accepted
+    turn until the next pose is ready. Ground contact still moves Transform. }
+  if FActor.AnimationOwnsRotation then Exit;
 
   BaseRotation := QuatFromAxisAngle(Vector3(0, 1, 0), ModelBaseYRotation);
   PitchRad := DegToRad(-FState.CurrentModelPitch);

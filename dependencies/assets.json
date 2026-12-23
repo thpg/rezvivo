@@ -2785,8 +2785,8 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Mesh generated for the REZVIVO lighthouse island",
-    "bytes": 23024584,
-    "sha256": "bcec2a86840541f5fa25fcf3754e9d7bccd8bbbc9fa4b6ee2d0997557843942e"
+    "bytes": 26983196,
+    "sha256": "a38fff08381cd6944db06dec197353fc5fc72c5977d34f0e819f6a58114c809f"
   },
   {
     "path": "rezvivo-osm-bckl/data/dream-worlds/lighthouse-island/models/fishing-boat.glb",

@@ -4,7 +4,8 @@
     <plugin>
 android {
     // Preserve the trial signing identity when packaging for players.
-    if (project.findProperty('rezvivoPublicTrial') == 'true') {
+    if (project.findProperty('REZVIVO_PUBLIC_TRIAL') == 'true' ||
+        project.findProperty('rezvivoPublicTrial') == 'true') {
         buildTypes {
             debug {
                 debuggable false

@@ -355,4 +355,53 @@ begin
       'a separate wide promenade should still be used');
   finally F.Free end
 end;
-begin Sidewalk;FaceParameters;ShoulderParameters;ShoulderCatalog;Profiles;BalancedVisualPool;Roads;Motion;IndependentSlots;Writeln('AMBIENT_PEOPLE_OK checks=',Checks) end.
+type TSlopingVerge=class
+  function Height(X,Z,ReferenceY:Single;out Y:Single):Boolean;
+end;
+
+function TSlopingVerge.Height(X,Z,ReferenceY:Single;out Y:Single):Boolean;
+begin
+  Y:=3+0.065*Z;
+  Result:=True;
+end;
+
+procedure PedestrianRotation;
+var Owner:TComponent;A:TLocalBotAgent;Ground:TSlopingVerge;
+    Parent,Pivot:TCastleTransform;I:Integer;Yaw:Single;R:TVector4;
+begin
+  Owner:=TComponent.Create(nil);Ground:=TSlopingVerge.Create;
+  A:=TLocalBotAgent.Create(Owner);
+  try
+    Parent:=TCastleTransform.Create(Owner);Pivot:=TCastleTransform.Create(Owner);
+    Parent.Add(Pivot);
+    A.SetupActor(Parent,Pivot,nil,nil,nil,nil);
+    A.Path.LoadFromMemory([Vector3(0,3,0),Vector3(0,9.5,100),Vector3(100,9.5,100),Vector3(100,3,0)],[6,6,6,6]);
+    A.Path.BakeWorldPoints;
+    A.RecreatePhysics(pmKinematicCurrent);A.SetPhysicsLOD(plReduced);
+    A.State.Walking:=True;A.State.WheelContactAtOrigin:=True;
+    A.State.GroundQuery:=@Ground.Height;A.State.SlopeQuery:=@Ground.Height;
+    A.Initialize;A.InitializeAtStart;
+    { A walker watching the rider on a sloping verge. Physics places
+      the root every frame, but a new pose may arrive much less often. }
+    A.Actor.AnimationOwnsRotation:=True;
+    Yaw:=ModelBaseYRotation+0.31;
+    for I:=0 to 59 do begin
+      A.Physics.UpdateVisualGroundPlacement(1/60);
+      if (I mod 7)=0 then begin
+        Yaw:=Yaw+0.027;
+        Pivot.Rotation:=Vector4(0,1,0,Yaw);
+      end;
+      R:=Pivot.Rotation;
+      Check(Abs(R.X)+Abs(R.Y-1)+Abs(R.Z)+Abs(R.W-Yaw)<1e-5,
+        'physics overwrote the last accepted pose between updates');
+    end;
+    Check(Abs(A.State.CurrentGroundPitch)>1,'verge test needs a real incline');
+    Check(Abs(Parent.Translation.Y-3)<0.02,'walking root lost height contact');
+    A.Actor.AnimationOwnsRotation:=False;
+    A.Physics.UpdateVisualGroundPlacement(1/60);
+    R:=Pivot.Rotation;
+    Check(Abs(R.X)+Abs(R.Z)>0.001,'physics-controlled model lost ground pitch');
+    Writeln('PASS planted walker keeps pose on a sloping verge between worker results');
+  finally A.Free;Ground.Free;Owner.Free end;
+end;
+begin PedestrianRotation;Sidewalk;FaceParameters;ShoulderParameters;ShoulderCatalog;Profiles;BalancedVisualPool;Roads;Motion;IndependentSlots;Writeln('AMBIENT_PEOPLE_OK checks=',Checks) end.
