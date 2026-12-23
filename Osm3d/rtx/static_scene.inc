@@ -359,7 +359,18 @@ void Context::buildTop(const std::shared_ptr<Scene>& s){
         // Keep the custom index intact for surface references. Ray queries
         // read this tag without an SBT or another per-instance GPU buffer.
         inst.instanceShaderBindingTableRecordOffset=car?1u:(part.cardCount?2u:0u);
-        inst.mask=car&&parkedFilter?8u:(ground?2u:1u);
+        // A tagged mixed instance stores the split in SurfaceReference.
+        // Bit 1 remains the aggregate opaque pass for older shader binaries.
+        uint32_t layer=part.cardCount?64u:32u;
+        if(!car&&!ground&&part.firstBuilding!=UINT32_MAX){
+            ref.pad[1]=part.firstBuilding;
+            if(part.firstBuilding==0)layer=16u;
+            else if(part.firstBuilding<part.opaqueCount){
+                inst.instanceShaderBindingTableRecordOffset=3u;
+                layer=16u|32u;
+            }
+        }
+        inst.mask=car&&parkedFilter?8u:(ground?2u:(1u|layer));
         inst.flags=VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR|
             (part.cardCount?VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR:VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR);
         inst.instanceCustomIndex=static_cast<uint32_t>(refs.size());
@@ -443,6 +454,18 @@ void Context::poll(){
 
 API int __cdecl rzrt_scene_begin(Context* c,int reuseStatic){try{if(!c)throw std::runtime_error("No RTX context");c->sceneBegin(reuseStatic!=0);return 1;}catch(const std::exception& e){error=e.what();return 0;}}
 API int __cdecl rzrt_mesh_begin(Context* c,uint32_t capacity,uint32_t uv,uint32_t ground){try{if(!c)throw std::runtime_error("No RTX context");c->meshBegin(capacity,uv,ground);return 1;}catch(const std::exception& e){error=e.what();return 0;}}
+// Parked prototypes and ground have their own instance masks. The two
+// remaining layers share one BLAS. A surface range identifies buildings
+// when a layer is hidden, without another BVH or a second vertex upload.
+API int __cdecl rzrt_begin_building_range(Context* c){
+    try{
+        if(!c||!c->uploading||c->uploadingModel>=0||c->uploading->firstBuilding!=UINT32_MAX)
+            throw std::runtime_error("Invalid building range boundary");
+        c->uploading->firstBuilding=c->uploadOpaque;
+        hashBytes(c->uploadHash,&c->uploadOpaque,sizeof(c->uploadOpaque));
+        return 1;
+    }catch(const std::exception& e){error=e.what();return 0;}
+}
 API int __cdecl rzrt_mesh_begin_identity(Context* c,uint32_t capacity,uint32_t uv,uint32_t ground,uint64_t identity){try{if(!c)throw std::runtime_error("No RTX context");c->meshBegin(capacity,uv,ground,identity);return 1;}catch(const std::exception& e){error=e.what();return 0;}}
 API int __cdecl rzrt_mesh_reuse(Context* c,uint64_t identity){try{if(!c)throw std::runtime_error("No RTX context");return c->meshReuse(identity)?1:0;}catch(const std::exception& e){error=e.what();return -1;}}
 API int __cdecl rzrt_mesh_end(Context* c){try{if(!c)throw std::runtime_error("No RTX context");c->meshEnd();return 1;}catch(const std::exception& e){error=e.what();return 0;}}

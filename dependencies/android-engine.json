@@ -23,7 +23,9 @@
     "cge-prepared-ground-array-adoption.patch": "c5ea6903f8b184aaae7a155cdd33fa780a49c44366c8e78b8950e5b8fc4b77eb",
     "cge-native-rtx-instance-ranges.patch": "f3cc855e341bbdaaa71b1a6a12d803449d6103934316711e50b24ab21e8e9fc0",
     "cge-character-warmup-catalog.patch": "7d24b1baeba2b85a634f43fdc6d704b1898e1cb6ae309f578c15be9ec02d05e4",
-    "cge-screen-emission-coverage.patch": "9579696f1ae01780ee655675cd9ee8c8a92ccdd82f730e1217d104eeee3a6d6b"
+    "cge-screen-emission-coverage.patch": "9579696f1ae01780ee655675cd9ee8c8a92ccdd82f730e1217d104eeee3a6d6b",
+    "cge-rider-mesh-preparation.patch": "e616470f5df99211d3d8d27979bee71b8d788d8055b4b58f46c23d10ec77883c",
+    "cge-prepared-camera-depth.patch": "78380faee4a202937267b3b068fda9d10b2432dd592aa49bccd367b1f509f31e"
   },
   "files": {
     "src/base/android/castleandroidnativeappglue.pas": "5fed51b355b49b3c218c87ca94ff906a02989a8802e1bc5679ec39b8af9221c2",
@@ -42,14 +44,15 @@
     "src/scene/castleinstanceparametercompute.pas": "d66b7dccd388a8ec92244dd2ca1ceb438c8644eb41d49b8ed73d45d3a620eb63",
     "src/scene/castleinternalarraysgenerator_geometry3d.inc": "cd258a13d64a02343e610f0a8fee44f363b58067c70fb93ad381a84e4ee3282f",
     "src/scene/castleinternalmeshindexranges.pas": "5d7db135f23159855b4a0556e8312de25812a0f9bfcc4d2191be5169d0c6093a",
+    "src/scene/castleinternalnormals.pas": "7ba228e39b1857c1b157a74e171e2e000ddabcae2e467aaed895f3b49b773119",
     "src/scene/castleinternalocclusionculling.pas": "b03578ff221c82bad3552d5834db657bda963a2ad85263ee3f05ee5921bd3c4b",
     "src/scene/castleinternalrenderer.pas": "52f3406daf32e1a156d86e94c82cebe29a116dab5384e2b147e05eea0bbb2ea4",
     "src/scene/castleinternalrenderer_cache.inc": "ae03eff8841e318fcccc62c81e44f906adcb66089ef557b37dc3dfe5f658e029",
     "src/scene/castleinternalrenderer_cache_types.inc": "d1294b6f8eea6299419acd5bcd037a3f759fc914f94a8154aa649f2ffe8d9e77",
     "src/scene/castleinternalrenderer_custom_shaders.inc": "d1de08a656647747aed21f20111cc5c2100d3a806aae8ca56c3286baed2ffd74",
     "src/scene/castleinternalrenderer_final_globals.inc": "438bb098d903098d314563b27b8901698dc8e7be274cb7ccd815da84122ffb6b",
-    "src/scene/castleinternalrenderer_meshrenderer.inc": "bb63fe7d1357cf270eef60110410ff5e1868afefe90bbb4a2e61768f4595b5a9",
-    "src/scene/castleinternalrenderer_renderer.inc": "f8798f95a8d0b818021dfc768e54643292f208fef097e3b2f6bd7f1faa8bf841",
+    "src/scene/castleinternalrenderer_meshrenderer.inc": "361350fe97046f7ee4a1f8ba0260fed0659d1dc35887b804e021b7d51a0bad86",
+    "src/scene/castleinternalrenderer_renderer.inc": "9695e6606ba5802e9fefc106c561e89173512f19827791095b7e2ae7e44cd367",
     "src/scene/castleinternalrenderer_screen_effects.inc": "f4d5775a624a3cc067210d8d85385a499e7ddc9c45e58ee4f92701a83be9de5e",
     "src/scene/castleinternalrenderer_shape.inc": "4cc4605300a0151a76a0b041bcde928b82346289d4dd237fcfd6f2e72e1be7c4",
     "src/scene/castleinternalresourcewarmup.pas": "15c7e30a7b450b5848f16d84cb018ace51a54dab6394a2732f0947d1a819cf79",

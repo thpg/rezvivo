@@ -14,17 +14,21 @@ interval workouts offer more ways to ride.
 You can also train together on one screen with separate local rider profiles, devices
 and ride records.
 
-[Website](https://rezvivo.com) · [Features](#features) · [Watch videos](https://rezvivo.com/#videos) · [Download for Windows](https://rezvivo.com/download) · [Download for Android (experimental)](https://rezvivo.com/download#android) ·
+[Website](https://rezvivo.com) · [Features](#features) · [Videos](#videos) · [Screenshots](#screenshots) · [Download for Windows](https://rezvivo.com/download) · [Download for Android (experimental)](https://rezvivo.com/download#android) ·
 [Report an issue on the website](https://rezvivo.com/feedback) or
 [GitHub Issues](https://github.com/thpg/rezvivo/issues) · [License](LICENSE)
 
-## What's new in 0.7.3-alpha.1
+## What's new in 0.8.0-alpha.1
 
-- Turn on **Fantasy** in **Graphics** to ride under an aurora and a ringed planet. Six colour palettes fade into one another as you ride. Your power and cadence shape the light show, and twin trails follow your rear wheel.
-- With **Grass** enabled, giant flowers, curling ferns, luminous mushrooms and lantern trees grow beside the road. Butterflies take flight as you approach. Fantasy is off by default. The game remembers your choice between rides.
-- Riders are less likely to get stuck behind pedestrians on shared paths. We also fixed a crash that could occur when switching camera views.
+- **Start a ride from one screen.** Pick your route, workout, companions and time of day. The new route cards show a map or an illustration of the world you’re about to ride.
+- **See the ride in Anime.** Try illustrated skies, stylized riders and cheering crowds. Switch between Anime, Fantasy and the natural look from Graphics.
+- **Ride to the lighthouse.** Follow the stone wall around the headland, pass the coastal pines and watch the tower light up after sunset.
+- **Meet dogs along the way.** Some walk beside their owners. Others wait at the roadside and run alongside the group.
+- **Choose a camera shot.** Open Graphics and select Camera shots. Follow the wheels, ride alongside the group or watch the camera rise behind you. Automatic cuts can pick up spectators and dogs close to the riders.
 
-[Watch one minute of Fantasy in Krylatskoye](https://rezvivo.com/static/videos/0.7.3-alpha.1/fantasy.mp4) · [Download the MP4 on GitHub](https://github.com/thpg/rezvivo/releases/download/v0.7.3-alpha.1/rezvivo-fantasy.mp4)
+<a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.8.0-alpha.1/start.png"><img src="docs/screenshots/0.8.0-alpha.1/start-preview.webp" alt="New start menu and ride setup" width="900"></a>
+
+[More screenshots](#screenshots) · [Watch the five new videos](#videos) · [Release notes](https://github.com/thpg/rezvivo/releases/tag/v0.8.0-alpha.1)
 
 ## Features
 
@@ -47,9 +51,9 @@ Read the guide below or [browse all features on the website](https://rezvivo.com
 3. **Routes.** Import FIT and GPX files, create routes on the map, keep a personal library or
     choose from a server catalogue that checks for updates. Prepare routes in advance and check
     their cached data. REZVIVO remembers your last choice; a fresh installation starts with
-    Krylatskoye.
+    Krylatskoye Island.
 
-4. **Dream Worlds.** Ride and explore a castle island, a lighthouse island, a forested mountain,
+4. **Dream Worlds.** Ride and explore a castle island, Lighthouse Island with its coastal pines and stone sea wall, a forested mountain,
     a futuristic district, a red canyon or Demo-world, an environment showcase. You can also
     create your own Dream Worlds with an AI agent.
 
@@ -149,16 +153,18 @@ Read the guide below or [browse all features on the website](https://rezvivo.com
     poses, starts, stops and waiting. Pelvis, back, shoulders, arms and head take part, with
     breathing, effort expressions and small posture and grip changes. Walking, running,
     soft-tissue, hair and clothing motion, drift and stationary bicycle-turn animations are included.
+    Look out for dogs on walks or running beside the riders.
 
 </details>
 
 <details>
 <summary>Cameras, simulation and AI</summary>
 
-22. **Cameras and capture.** Use following, side, overview, cinematic and free cameras, with
-    overview shots while stopped. Save screenshots in the screenshots folder. Record 30 fps MP4
-    video with a virtual clock: slower rendering takes longer to record while preserving evenly
-    timed animation in the finished video.
+22. **Cameras and capture.** Choose **Graphics → Camera shots** for side views, portraits,
+    the wheels, nearby spectators and dogs, or a rising rear view. You can let the
+    camera switch automatically or move it freely. Save screenshots or record a 30 fps
+    MP4. A virtual clock keeps the recorded motion evenly timed even when a frame
+    takes longer to render.
 
 23. **FIT ride simulation.** Explore without sensors by replaying recorded power and cadence.
     Speed up, slow down, pause or rewind. Rewinding restores participant positions and recorded
@@ -184,11 +190,11 @@ Read the guide below or [browse all features on the website](https://rezvivo.com
     with tree, shrub and grass species from different regions. Architectural components add
     variety to buildings, alongside streetlights, fences, steps, signs, water and puddles.
 
-27. **Graphics and performance settings.** Full and Universal renderers, presets, FPS limits,
-    anti-aliasing, shadow quality and distance, and vegetation, hair and material detail. Auto
-    uses trial rendering and available GPU information to suggest settings; a live preview shows
-    FPS. Optional RTX shadows, RTX Screen and reflections require compatible hardware. The world
-    image cache is off by default: it may improve speed but can introduce artifacts.
+27. **Graphics and performance settings.** Choose the natural look, Anime or Fantasy.
+    In Fantasy, light responds to your power and cadence. Adjust the renderer, frame
+    limit, anti-aliasing, shadows and scene detail. Auto suggests settings based on
+    trial rendering and GPU information. RTX shadows, RTX Screen and reflections
+    require compatible hardware.
 
 28. **Sound.** Environmental ambience, wind, bicycle and road-impact sounds, workout cues and
     interface clicks, with separate volume controls for each group.
@@ -276,86 +282,135 @@ Related topics: [zwift-alternative](https://github.com/topics/zwift-alternative)
 
 ## Videos
 
-The Fantasy ride was recorded in a preview build of 0.7.3. The evening and winter rides show development builds based on 0.7.1-alpha.1. The other three rides were recorded in the published 0.7.1-alpha.1 build.
-Click a preview to play the video in your browser or download the MP4 from GitHub.
+The first five videos were recorded in **0.8.0-alpha.1**. The others show earlier versions.
+Select a preview to watch in your browser or use the GitHub link below it to download the MP4.
 
 <table>
   <tr>
+    <td align="center" width="50%">
+      <a href="https://rezvivo.com/static/videos/0.8.0-alpha.1/anime.mp4"><img src="docs/videos/0.8.0-alpha.1/anime-poster.webp" alt="A ride in Anime style" width="440"></a><br>
+      A ride in Anime style · 0:31<br>
+      <a href="https://github.com/thpg/rezvivo/releases/download/v0.8.0-alpha.1/rezvivo-anime.mp4">Download on GitHub</a>
+    </td>
+    <td align="center" width="50%">
+      <a href="https://rezvivo.com/static/videos/0.8.0-alpha.1/dogs.mp4"><img src="docs/videos/0.8.0-alpha.1/dogs-poster.webp" alt="Dogs on walks and in pursuit" width="440"></a><br>
+      Dogs on walks and in pursuit · 0:22<br>
+      <a href="https://github.com/thpg/rezvivo/releases/download/v0.8.0-alpha.1/rezvivo-dogs.mp4">Download on GitHub</a>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <a href="https://rezvivo.com/static/videos/0.8.0-alpha.1/lighthouse.mp4"><img src="docs/videos/0.8.0-alpha.1/lighthouse-poster.webp" alt="Lighthouse Island from day to night" width="440"></a><br>
+      Lighthouse Island from day to night · 0:34<br>
+      <a href="https://github.com/thpg/rezvivo/releases/download/v0.8.0-alpha.1/rezvivo-lighthouse.mp4">Download on GitHub</a>
+    </td>
+    <td align="center" width="50%">
+      <a href="https://rezvivo.com/static/videos/0.8.0-alpha.1/city-ride.mp4"><img src="docs/videos/0.8.0-alpha.1/city-ride-poster.webp" alt="New camera angles in Krylatskoye" width="440"></a><br>
+      New camera angles in Krylatskoye · 0:35<br>
+      <a href="https://github.com/thpg/rezvivo/releases/download/v0.8.0-alpha.1/rezvivo-city-ride.mp4">Download on GitHub</a>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <a href="https://rezvivo.com/static/videos/0.8.0-alpha.1/winter-camera.mp4"><img src="docs/videos/0.8.0-alpha.1/winter-camera-poster.webp" alt="A rising view of the snowy Fontanka" width="440"></a><br>
+      A rising view of the snowy Fontanka · 0:20<br>
+      <a href="https://github.com/thpg/rezvivo/releases/download/v0.8.0-alpha.1/rezvivo-winter-camera.mp4">Download on GitHub</a>
+    </td>
     <td align="center" width="50%">
       <a href="https://rezvivo.com/static/videos/0.7.3-alpha.1/fantasy.mp4"><img src="docs/videos/0.7.3-alpha.1/fantasy-poster.webp" alt="Fantasy in Krylatskoye, Moscow" width="440"></a><br>
       Fantasy in Krylatskoye, Moscow · 1:00<br>
       <a href="https://github.com/thpg/rezvivo/releases/download/v0.7.3-alpha.1/rezvivo-fantasy.mp4">Download on GitHub</a>
     </td>
+  </tr>
+  <tr>
     <td align="center" width="50%">
       <a href="https://rezvivo.com/static/videos/0.7.1-alpha.1/evening-lights.mp4?v=91f4cd2a44b0"><img src="docs/videos/0.7.1-alpha.1/evening-lights-poster.webp" alt="Evening lights on the Fontanka, Saint Petersburg" width="440"></a><br>
       Evening lights on the Fontanka, Saint Petersburg · 1:53<br>
       <a href="https://github.com/thpg/rezvivo/releases/download/v0.7.1-alpha.1/rezvivo-evening-lights.mp4">Download on GitHub</a>
     </td>
-  </tr>
-  <tr>
     <td align="center" width="50%">
       <a href="https://rezvivo.com/static/videos/0.7.1-alpha.1/winter-ride.mp4?v=7de0224d5893"><img src="docs/videos/0.7.1-alpha.1/winter-ride-poster.webp" alt="A winter morning in the Engadin, Switzerland" width="440"></a><br>
       A winter morning in the Engadin, Switzerland · 1:53<br>
       <a href="https://github.com/thpg/rezvivo/releases/download/v0.7.1-alpha.1/rezvivo-winter-ride.mp4">Download on GitHub</a>
     </td>
+  </tr>
+  <tr>
     <td align="center" width="50%">
       <a href="https://rezvivo.com/static/videos/0.7.1-alpha.1/pine-forest.mp4"><img src="docs/videos/0.7.1-alpha.1/pine-forest-poster.webp" alt="Play: riding through a pine forest" width="440"></a><br>
       Riding through a pine forest · 1:01<br>
       <a href="https://github.com/thpg/rezvivo/releases/download/v0.7.1-alpha.1/rezvivo-pine-forest.mp4">Download on GitHub</a>
     </td>
-  </tr>
-  <tr>
     <td align="center" width="50%">
       <a href="https://rezvivo.com/static/videos/0.7.1-alpha.1/birch-road.mp4"><img src="docs/videos/0.7.1-alpha.1/birch-road-poster.webp" alt="Play: a road among birch trees" width="440"></a><br>
       A road among birch trees · 0:50<br>
       <a href="https://github.com/thpg/rezvivo/releases/download/v0.7.1-alpha.1/rezvivo-birch-road.mp4">Download on GitHub</a>
-    </td>
-    <td align="center" width="50%">
-      <a href="https://rezvivo.com/static/videos/0.7.1-alpha.1/city-ride.mp4"><img src="docs/videos/0.7.1-alpha.1/city-ride-poster.webp" alt="Play: city riding with companions" width="440"></a><br>
-      City riding with companions · 1:45<br>
-      <a href="https://github.com/thpg/rezvivo/releases/download/v0.7.1-alpha.1/rezvivo-city-ride.mp4">Download on GitHub</a>
     </td>
   </tr>
 </table>
 
 ## Screenshots
 
-These screenshots are from REZVIVO 0.7.1-alpha.1. Click a preview to see it at full resolution.
+The first two shots show the new start menu and route selector. Select a preview to open
+the full-size screenshot from **0.8.0-alpha.1**.
 
 <table>
   <tr>
-    <td align="center" colspan="2">
-      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.7.1-alpha.1/group-climb.png"><img src="docs/screenshots/0.7.1-alpha.1/group-climb-preview.webp" alt="Climbing with bots" width="900"></a><br>
-      Climbing with bots
+    <td align="center" width="50%">
+      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.8.0-alpha.1/start.png"><img src="docs/screenshots/0.8.0-alpha.1/start-preview.webp" alt="New start menu and ride setup" width="440"></a><br>
+      New start menu and ride setup
+    </td>
+    <td align="center" width="50%">
+      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.8.0-alpha.1/routes.png"><img src="docs/screenshots/0.8.0-alpha.1/routes-preview.webp" alt="Choosing a route or a game world" width="440"></a><br>
+      Choosing a route or a game world
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.7.1-alpha.1/city-pair.png"><img src="docs/screenshots/0.7.1-alpha.1/city-pair-preview.webp" alt="Riding together in the city" width="440"></a><br>
-      Riding together in the city
+      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.8.0-alpha.1/anime.png"><img src="docs/screenshots/0.8.0-alpha.1/anime-preview.webp" alt="A cyclist in Anime style" width="440"></a><br>
+      A cyclist in Anime style
     </td>
     <td align="center" width="50%">
-      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.7.1-alpha.1/river-descent.png"><img src="docs/screenshots/0.7.1-alpha.1/river-descent-preview.webp" alt="Descending toward the river" width="440"></a><br>
-      Descending toward the river
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.7.1-alpha.1/forest-walk.png"><img src="docs/screenshots/0.7.1-alpha.1/forest-walk-preview.webp" alt="Explore the forest on foot" width="440"></a><br>
-      Explore the forest on foot
-    </td>
-    <td align="center" width="50%">
-      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.7.1-alpha.1/overtaking.png"><img src="docs/screenshots/0.7.1-alpha.1/overtaking-preview.webp" alt="Riders overtaking" width="440"></a><br>
-      Riders overtaking
+      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.8.0-alpha.1/lighthouse.png"><img src="docs/screenshots/0.8.0-alpha.1/lighthouse-preview.webp" alt="The coast road to the lighthouse" width="440"></a><br>
+      The coast road to the lighthouse
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.7.1-alpha.1/workout-library.png"><img src="docs/screenshots/0.7.1-alpha.1/workout-library-preview.webp" alt="Interval workout library" width="440"></a><br>
+      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.8.0-alpha.1/dogs.png"><img src="docs/screenshots/0.8.0-alpha.1/dogs-preview.webp" alt="A dog beside the road" width="440"></a><br>
+      A dog beside the road
+    </td>
+    <td align="center" width="50%">
+      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.8.0-alpha.1/group.png"><img src="docs/screenshots/0.8.0-alpha.1/group-preview.webp" alt="A group ride in Krylatskoye" width="440"></a><br>
+      A group ride in Krylatskoye
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.8.0-alpha.1/cameras.png"><img src="docs/screenshots/0.8.0-alpha.1/cameras-preview.webp" alt="Camera controls during a ride" width="440"></a><br>
+      Camera controls during a ride
+    </td>
+    <td align="center" width="50%">
+      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.8.0-alpha.1/coast.png"><img src="docs/screenshots/0.8.0-alpha.1/coast-preview.webp" alt="Evening on the coast" width="440"></a><br>
+      Evening on the coast
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.8.0-alpha.1/fantasy.png"><img src="docs/screenshots/0.8.0-alpha.1/fantasy-preview.webp" alt="Fantasy on Lighthouse Island" width="440"></a><br>
+      Fantasy on Lighthouse Island
+    </td>
+    <td align="center" width="50%">
+      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.8.0-alpha.1/snow.png"><img src="docs/screenshots/0.8.0-alpha.1/snow-preview.webp" alt="The Fontanka embankment in winter" width="440"></a><br>
+      The Fontanka embankment in winter
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.8.0-alpha.1/workouts.png"><img src="docs/screenshots/0.8.0-alpha.1/workouts-preview.webp" alt="Interval workout library" width="440"></a><br>
       Interval workout library
     </td>
     <td align="center" width="50%">
-      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.7.1-alpha.1/bike-fit.png"><img src="docs/screenshots/0.7.1-alpha.1/bike-fit-preview.webp" alt="Rider and bicycle fitting" width="440"></a><br>
+      <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.8.0-alpha.1/bikefit.png"><img src="docs/screenshots/0.8.0-alpha.1/bikefit-preview.webp" alt="Rider and bicycle fitting" width="440"></a><br>
       Rider and bicycle fitting
     </td>
   </tr>
@@ -444,6 +499,9 @@ Review the [distribution notes](PUBLICATION.md) before redistributing a binary p
 Android has independent release metadata in `rezvivo-osm-bckl/release-android.json`.
 Desktop metadata remains in `release.json`; the generated `GameBuildInfo` unit
 selects the matching version for the target platform.
+For the experimental Android package, pass `--public-trial` to
+`rezvivo-osm-bckl/tools/build-android.py` to disable app and native debugging
+while keeping the configured trial signing key.
 
 ## Repository layout
 

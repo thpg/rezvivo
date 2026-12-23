@@ -3,6 +3,7 @@ unit Osm3dManholeData;
 interface
 uses CastleVectors;
 const
+  MANHOLE_SHAPE_NAME = 'Manholes';
   MANHOLE_COUNT = 9;
   MANHOLE_IDS: array[0..8] of Integer = (10,9,5,2,8,3,16,15,13);
   { Full image footprint in metres, including any concrete surround.
@@ -22,8 +23,11 @@ type
   end;
   TManholeArray = array of TManhole;
 procedure ManholeAxes(const M:TManhole; out U,V:TVector3);
+function HasGrassSurround(const M:TManhole):Boolean;inline;
 implementation
 uses Math;
+function HasGrassSurround(const M:TManhole):Boolean;
+begin Result:=M.Kind in [6..MANHOLE_COUNT-1] end;
 procedure ManholeAxes(const M:TManhole; out U,V:TVector3);
 begin
   U:=Vector3(Cos(M.Rotation),0,Sin(M.Rotation));

@@ -8,6 +8,7 @@ type
   TVehicleCatalogue=class
   private
     FRoot:TGroupNode;
+    FParkedRigs:array[0..VEHICLE_PASSENGER_COUNT-1] of TGroupNode;
     FTemplates:array[0..VEHICLE_MODEL_COUNT-1]of TGroupNode;
     FParked:TParkedMeshes;
     FRigs:array[0..VEHICLE_MODEL_COUNT-1]of TVehicleRigDefinition;
@@ -23,7 +24,7 @@ procedure ReleaseVehicleCatalogue(var Catalogue:TVehicleCatalogue);
 function BuildVehicleBatch(const Cars:TTileVehicles;EastScale:Single):TAbstractChildNode;
 function VehicleRotation(const Car:TTileVehicle):TVector4;
 implementation
-uses SysUtils,Math,Generics.Collections,X3DLoad,Osm3dVehicleMaterial,Osm3dParkedContact;
+uses SysUtils,Math,Generics.Collections,X3DLoad,Osm3dVehicleMaterial,Osm3dParkedContact,Osm3dVehicleDetail,Osm3dParkedPrototype;
 var SharedCatalogue:TVehicleCatalogue;SharedUsers:Integer;CatalogueLock:TRTLCriticalSection;
 function AcquireVehicleCatalogue:TVehicleCatalogue;
 begin
@@ -55,6 +56,10 @@ begin
     FTemplates[I].AddChildren(LoadNode(VehicleAsset(I)));
     FRigs[I]:=ReadVehicleRig(ChangeFileExt(VehicleAsset(I),'.wheels.json'));
   end;
+  for I:=0 to High(FParkedRigs) do begin
+    FParkedRigs[I]:=StaticPassengerRig(FTemplates[I]);
+    if FParkedRigs[I]<>nil then FRoot.AddChildren(FParkedRigs[I]);
+  end;
 end;
 destructor TVehicleCatalogue.Destroy;
 begin
@@ -66,7 +71,12 @@ begin
   { Every node, including materials, carries a CGE Scene pointer. Copy once
     per scene, then USE-share inside that scene. GPU textures are URL-cached.
     Colour is an inherited numerical group effect, never another mesh. }
-  Result:=FTemplates[ModelId mod VEHICLE_MODEL_COUNT].DeepCopy as TGroupNode;
+  if not Dynamic and (ModelId<VEHICLE_PASSENGER_COUNT) and
+    (FParkedRigs[ModelId]<>nil) then
+    Result:=FParkedRigs[ModelId].DeepCopy as TGroupNode
+  else
+    Result:=FTemplates[ModelId mod VEHICLE_MODEL_COUNT].DeepCopy as TGroupNode;
+  AttachVehicleDetail(Result,ModelId mod VEHICLE_MODEL_COUNT,Dynamic);
   PrepareVehicleMaterials(Result,Dynamic,(ModelId mod VEHICLE_MODEL_COUNT)<VEHICLE_PASSENGER_COUNT);
 end;
 function TVehicleCatalogue.ParkedShell(ModelId:LongWord):TShapeNode;
@@ -106,7 +116,7 @@ var
   Catalogue: TVehicleCatalogue;
   Details: array[0..VEHICLE_MODEL_COUNT-1] of TGroupNode;
   Shells: array[0..VEHICLE_MODEL_COUNT-1] of TShapeNode;
-  Tones: array[0..VEHICLE_COLOR_COUNT-1] of TEffectNode;
+  Tone: TEffectNode;
   Index: TParkedIndex;
   Cells: array of TParkedCell;
   G, Parent: TGroupNode;
@@ -158,7 +168,6 @@ begin
   try
     FillChar(Details,SizeOf(Details),0);
     FillChar(Shells,SizeOf(Shells),0);
-    FillChar(Tones,SizeOf(Tones),0);
     G := TGroupNode.Create;
     Index := TParkedIndex.Create;
     SetLength(Cells,Length(Cars));
@@ -175,7 +184,6 @@ begin
         Details[M] := Catalogue.Template(M,Color);
         Shells[M] := Catalogue.ParkedShell(M);
       end;
-      if Tones[Color]=nil then Tones[Color] := CreateVehicleToneEffect(Color);
       if Shells[M]<>nil then
       begin
         CellIndex := CellFor(Car.Position);
@@ -191,7 +199,8 @@ begin
       X.MetadataString['castle.occlusionCategory'] := 'parked_vehicle';
       X.MetadataInteger['rezvivo.parkedModel'] := M+1;
       X.MetadataInteger['rezvivo.parkedColor'] := Color;
-      X.AddChildren(Tones[Color]);
+      Tone := CreateVehicleToneEffect(Color,Car.Seed);
+      X.AddChildren(Tone);
       X.AddChildren(Details[M]);
       if Shells[M]<>nil then
       begin
@@ -202,7 +211,7 @@ begin
         Cells[CellIndex].Distant.AddChildren(Proxy);
         Proxy.Translation := X.Translation;
         Proxy.Rotation := X.Rotation;
-        Proxy.AddChildren(Tones[Color]);
+        Proxy.AddChildren(Tone);
         Proxy.AddChildren(Shells[M]);
       end;
     end;

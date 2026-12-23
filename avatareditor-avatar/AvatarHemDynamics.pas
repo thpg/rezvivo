@@ -48,7 +48,7 @@ type
     FFrame:TMatrix4;
     FLastSpeed,FScale,FLength,FDensity,FBuild:Single;
     FTime,FRemainder:Double;
-    FValid,FVent:Boolean;
+    FValid,FVent,FBanded:Boolean;
     FLegA,FLegB:array[0..3]of TVector3;
     FLastLegA,FLastLegB:array[0..3]of TVector3;
     FLastLegValid:array[0..3]of Boolean;
@@ -68,10 +68,11 @@ type
     function LegCorrection(Index:Integer;const P,Outside:TVector3;out D:TVector3):Boolean;
     procedure Sew;
     procedure Step(const Forces:THemPositions);
+    procedure GatherAboveThighs(var Values:THemOffsets);
   public
     procedure CaptureSimulation(var State:THemSimulationState);
     procedure RestoreSimulation(const State:THemSimulationState);
-    constructor Create(Scale,LengthY,Density,Slack:Single;Vent:Boolean);
+    constructor Create(Scale,LengthY,Density,Slack:Single;Vent:Boolean;Banded:Boolean=False);
     procedure Reset;
     function RestPoint(Index:Integer):TVector3;
     procedure SetPose(const Targets:THemPositions);
@@ -100,15 +101,22 @@ begin L:=P.Length;Result:=P;if L>Limit then Result:=P*(Limit/L) end;
 function Smooth(A,B,X:Single):Single;
 begin Result:=EnsureRange((X-A)/(B-A),0.0,1.0);Result:=Result*Result*(3-2*Result) end;
 
-constructor TAvatarHemDynamics.Create(Scale,LengthY,Density,Slack:Single;Vent:Boolean);
+constructor TAvatarHemDynamics.Create(Scale,LengthY,Density,Slack:Single;Vent,Banded:Boolean);
 var Row,Side,Column,K,A:Integer;T,Y,Angle,Front,Back,RX,RZ,CZ,E:Single;
 begin
   inherited Create;FScale:=Scale;FLength:=LengthY*Scale;
-  FDensity:=EnsureRange(Density,120,600);FVent:=Vent;FBuild:=1;
+  FDensity:=EnsureRange(Density,120,600);FVent:=Vent;FBanded:=Banded;FBuild:=1;
   for Row:=0 to HemRows-1 do begin
-    FTravelLimit[Row]:=FScale*(0.014+0.010*Min(Row,HemTorsoRows));
-    if Row>HemTorsoRows then
-      FTravelLimit[Row]:=FTravelLimit[Row]+FLength*(Row-HemTorsoRows)/HemSkirtRows;
+    if Banded then begin
+      { An elastic welt follows the pelvis. Keep some give for the stride
+        and distribute the constraint over the rows above the edge. }
+      T:=(Row-HemTorsoRows)/HemSkirtRows;
+      FTravelLimit[Row]:=FScale*(0.020-0.014*Smooth(0,1,T));
+    end else begin
+      FTravelLimit[Row]:=FScale*(0.014+0.010*Min(Row,HemTorsoRows));
+      if Row>HemTorsoRows then
+        FTravelLimit[Row]:=FTravelLimit[Row]+FLength*(Row-HemTorsoRows)/HemSkirtRows;
+    end;
   end;
   for Row:=0 to HemRows-1 do for Side:=0 to 1 do for Column:=0 to HemColumns-1 do begin
     T:=Max(0,(Row-HemTorsoRows)/HemSkirtRows);
@@ -116,7 +124,7 @@ begin
     if Row>=HemTorsoRows then Y:=1.10-LengthY*T;
     OuterwearOpening(T,Vent,Front,Back);
     Angle:=Front+(Pi-Front-Back)*Column/(HemColumns-1);if Side=1 then Angle:=-Angle;
-    OuterwearSection(Slack,Y,RX,RZ,CZ);
+    OuterwearSection(Slack,Y,RX,RZ,CZ,Banded);
     E:=OuterwearSectionExponent(Y);
     RX:=RX*Scale;RZ:=RZ*Scale;
     K:=Row*HemRing+Side*HemColumns+Column;
@@ -389,11 +397,11 @@ begin
   end;
 end;
 procedure TAvatarHemDynamics.Step(const Forces:THemPositions);
-var Old:THemPositions;I,J,A,B,Row,Side:Integer;
+var Folds:THemPositions;I,J,A,B,Row,Side:Integer;
   Alpha,MassA,MassB,L,DL,Damping,Limit:Single;
   D,Force:TVector3;
 begin
-  Old:=FPosition;FPrevious:=FPosition;
+  FPrevious:=FPosition;
   for I:=HemRing to HemPoints-1 do FStepOutside[I]:=PointOutside(I);
   FillChar(FTouched,SizeOf(FTouched),0);
   for I:=0 to High(FEdges)do FEdges[I].Lambda:=0;
@@ -431,17 +439,34 @@ begin
       D:=Limited(FPosition[I]-FStepTarget[I],Limit);FPosition[I]:=FStepTarget[I]+D;
     end;
   end;
+  if FBanded then begin
+    { The lining and outer cloth bend together. Resist local compression
+      folds along the grain relative to the moving, fitted pattern. }
+    for I:=HemRing to HemPoints-1 do Folds[I]:=FPosition[I]-FStepTarget[I];
+    for I:=HemRing to HemPoints-HemRing-1 do begin
+      D:=Folds[I+HemRing];
+      if I>=2*HemRing then D:=D+Folds[I-HemRing];
+      FPosition[I]:=FPosition[I]+(D-Folds[I]*2)*0.28;
+    end;
+  end;
   { Distance constraints may move a contact point a few millimetres back
     into the pelvis. Finish on the body surface, as the dense GPU mesh
     does, so the cage does not leave that correction to the renderer. }
   for I:=HemRing to HemPoints-1 do begin
     ProjectBody(FPosition[I]);
+    if FBanded and (I<HemTorsoRows*HemRing) then begin
+      { The yoke sits on the shoulder seam. A loose torso proxy can
+        otherwise lift the back away from the shoulder blades. }
+      Row:=I div HemRing;
+      D:=FPosition[I]-FStepTarget[I];
+      FPosition[I]:=FStepTarget[I]+Limited(D,FScale*0.004*Row);
+    end;
     if FVent then ProjectLegs(I,True);
   end;
   Sew;
   Damping:=Exp(-5.2*StepTime)/StepTime;
   for I:=HemRing to HemPoints-1 do begin
-    FVelocity[I]:=Limited((FPosition[I]-Old[I])*Damping,4);
+    FVelocity[I]:=Limited((FPosition[I]-FPrevious[I])*Damping,4);
     if FTouched[I]then FVelocity[I]:=FVelocity[I]*0.72;
   end;
   FTime:=FTime+StepTime;
@@ -450,7 +475,10 @@ procedure TAvatarHemDynamics.Advance(Dt:Single;const Frame:TMatrix4;
   const Gravity,Wind,Travel:TVector3;Speed:Single);
 var Inverse,Change:TMatrix4;G,W,Accel:TVector3;I,Steps,Count:Integer;Blend:Single;
   GoalLegA,GoalLegB:array[0..3]of TVector3;
-  Forces:THemPositions;Air:Single;
+  Forces:THemPositions;Air,Carry,SpanSqr,Scale:Single;
+  Delta:TVector3;
+  function JumpSqr(K:Integer):Single;inline;
+  begin Result:=(FTarget[K]-FLastTarget[K]).LengthSqr end;
 begin
   if Dt<=0 then Exit;
   if Dt>0.25 then begin Reset;Dt:=StepTime end;
@@ -463,6 +491,21 @@ begin
     FPosition[I]:=Change.MultPoint(FPosition[I]);FPrevious[I]:=Change.MultPoint(FPrevious[I]);
     FVelocity[I]:=Change.MultDirection(FVelocity[I]);FLastTarget[I]:=Change.MultPoint(FLastTarget[I]);
   end;
+  { A new pose can arrive after culling or a change of stance. Estimate
+    the discontinuity at opposite sides of the chest and belt. Transport
+    the existing folds and the interpolation history with an abrupt pose.
+    Normal strides and shifts in support retain their inertia. }
+  I:=HemColumns div 2;
+  SpanSqr:=Max(Max(JumpSqr(I),JumpSqr(I+HemColumns)),
+    Max(JumpSqr(I+HemTorsoRows*HemRing),JumpSqr(I+HemTorsoRows*HemRing+HemColumns)));
+  { At low update rates the colliders have several substeps to catch up. }
+  Scale:=FScale*EnsureRange(60*Dt,1.0,2.5);
+  Carry:=Smooth(Sqr(0.021*Scale),Sqr(0.048*Scale),SpanSqr);
+  if Carry>0 then for I:=0 to HemPoints-1 do begin
+    Delta:=(FTarget[I]-FLastTarget[I])*Carry;
+    FPosition[I]:=FPosition[I]+Delta;FPrevious[I]:=FPrevious[I]+Delta;
+    FLastTarget[I]:=FLastTarget[I]+Delta;
+  end;
   FFrame:=Frame;G:=Inverse.MultDirection(Gravity);W:=Inverse.MultDirection(Wind);
   { Cloth runs at 120 Hz, so its colliders must travel through the same
     substeps instead of jumping to the final render-frame leg pose. }
@@ -471,6 +514,10 @@ begin
     if FLastLegValid[I]then begin
       FLastLegA[I]:=Change.MultPoint(FLastLegA[I]);
       FLastLegB[I]:=Change.MultPoint(FLastLegB[I]);
+      if Carry>0 then begin
+        FLastLegA[I]:=FLastLegA[I]+(GoalLegA[I]-FLastLegA[I])*Carry;
+        FLastLegB[I]:=FLastLegB[I]+(GoalLegB[I]-FLastLegB[I])*Carry;
+      end;
     end else begin FLastLegA[I]:=GoalLegA[I];FLastLegB[I]:=GoalLegB[I] end;
     FLastLegValid[I]:=FLegRadius[I]>0;
   end;
@@ -493,12 +540,35 @@ begin
   if Steps>0 then begin FLastTarget:=FTarget;FLastLegA:=GoalLegA;FLastLegB:=GoalLegB end;
   for I:=0 to 3 do if FLegRadius[I]>0 then PoseLeg(I,GoalLegA[I],GoalLegB[I]);
 end;
+procedure TAvatarHemDynamics.GatherAboveThighs(var Values:THemOffsets);
+var Flex,Lift,T,Front:Single;I,Row:Integer;Axis,Up:TVector3;
+begin
+  { A closed welt rides up over the lap. Once a thigh passes horizontal
+    radial contact alone can only send the edge through the leg or
+    between the knees. Gather the front progressively, in pelvis space. }
+  Flex:=-1;
+  for I:=0 to 1 do if FLegRadius[I]>0 then begin
+    Axis:=FHipInverse.MultDirection(FLegY[I]);
+    if Axis.Z>0 then Flex:=Max(Flex,Axis.Y);
+  end;
+  if Flex< -0.75 then Exit;
+  Lift:=(0.055*Smooth(-0.65,0.10,Flex)+0.056*Smooth(0.10,0.60,Flex))*FScale;
+  Up:=FHipFrame.MultDirection(Vector3(0,Lift,0));
+  for Row:=2 to HemRows-1 do begin
+    T:=EnsureRange((1.28-FRest[Row*HemRing].Y/FScale)/0.38,0.0,1.0);
+    for I:=Row*HemRing to (Row+1)*HemRing-1 do begin
+      Front:=Smooth(-0.133,0.050,FRest[I].Z/FScale)*(0.97+0.03*Smooth(0,0.10,Abs(FRest[I].X)/FScale));
+      Values[I-HemRing]:=Values[I-HemRing]+Up*(T*Front);
+    end;
+  end;
+end;
 procedure TAvatarHemDynamics.Offsets(out Values:THemOffsets);
 var I:Integer;T:Single;
 begin
   T:=EnsureRange(FRemainder/StepTime,0,1);
   for I:=0 to HemMovingPoints-1 do
     Values[I]:=FPrevious[I+HemRing]*(1-T)+FPosition[I+HemRing]*T-FTarget[I+HemRing];
+  if FBanded and FHipValid then GatherAboveThighs(Values);
 end;
 function TAvatarHemDynamics.MaxDisplacement:Single;
 var I:Integer;

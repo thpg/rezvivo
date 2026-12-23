@@ -45,7 +45,16 @@ uses
 type
   TIntUVMode = (iumNone, iumPlanar, iumBary);
 
+  { Unclipped local frame for a rectangular patch, in metres. }
+  TPlanarPanel = record
+    X,Z,UX,UZ,HalfU,HalfV:Single;
+  end;
+
   TIntCaptureLayer = record
+    { Path UV source for this strip and any junction fans covering it. }
+    RibbonMesh:TMesh;
+    Junction:Boolean;
+    Panels: array of TPlanarPanel;
     Mesh:   TMesh;              { источник границ и bary-UV }
     MatId:  Integer;
     ZIndex: Integer;            { информативно; порядок массива слоёв —
@@ -64,7 +73,7 @@ type
     Arcs, Blankets: Integer;
     DecimBlocks, DecimCoarseCells: Integer;
     DecimHeightRejected: Integer;
-    HoleTris: Integer;                 { выброшено кусков нутра под зданиями }
+    HoleTris: Integer;                 { omitted by explicit cutout layers }
     Ms: QWord;
     Fail: string;               { '' = ок; иначе причина пустого выхода }
     Warn: string;               { нефатальные аномалии (мусорные точки и пр.) }
@@ -80,10 +89,7 @@ function CaptureMeshBoundaryInt(var L: TIntCaptureLayer): Integer;
   Мешок колец живёт параллельно мешам ландюза: воркер пишет в свой,
   слияние конкатенирует. }
 const
-  { Слой-«дыра»: где он выигрывает peel, геометрия НЕ эмитится вовсе
-    (нутро под зданиями: крыша сверху, стены по периметру, видимое кольцо
-    отмостки снаружи). ZIndex дыры ставится выше площадных материалов и
-    ниже дорог — дорога сквозь футпринт не продырявится. }
+  { An explicit cutout omits geometry only where its material layer wins. }
   GROUND_MAT_HOLE = -1;
 
   { Запас клип-прямоугольника за край сетки (единиц решётки = 1 км при
@@ -113,6 +119,9 @@ procedure BagAppend(var Dst: TLatRingBag; const Src: TLatRingBag);
 { Слой карва из мешка (Rings копируются срезом; Mesh=nil). }
 procedure LayerFromBag(out L: TIntCaptureLayer; const Bag: TLatRingBag;
   AMatId, AZIndex: Integer; AUVMode: TIntUVMode; AInvUV: Single);
+procedure KeepPathSections(var L:TIntCaptureLayer; ARibbon:TMesh);
+procedure CapturePanelAxes(var L:TIntCaptureLayer);
+function PanelUV(const L:TIntCaptureLayer;PX,PZ:Single):TVector2;
 
 { Полный тракт по чанку. ALayers — по УБЫВАНИЮ ZIndex (верхние первыми).
   OutMeshes[i].Mesh — TMesh (каст от TObject контракта). }
@@ -128,17 +137,12 @@ procedure CarveGroundInt(
   AThreads: Integer = 1;
   const ARoadLevel: TBytes = nil;      { узловое поле NXL x NZL: кап уровня }
   ADecimMaxLevel: Integer = 0;         { 0 = RQT выкл; L = блоки до 2^L }
-  const AHoleMask: TBytes = nil;       { узловая маска NXL x NZL: ячейка с
-                                         4 узлами в маске НЕ эмитится вовсе
-                                         (нутро под зданиями) — ни одного
-                                         нового кольца/дуги, в отличие от
-                                         слоя-дыры }
   ASampler: TTerrainSampler = nil);   { required for height-safe decimation }
 
 implementation
 
 uses
-  Classes, Math, Osm3dWorkerPool, Osm3dGenerationProgress;
+  Classes, Math, Osm3dWorkerPool, Osm3dGenerationProgress, Osm3dRoadSurface;
 
 {$POINTERMATH ON}
 
@@ -389,12 +393,107 @@ end;
 procedure LayerFromBag(out L: TIntCaptureLayer; const Bag: TLatRingBag;
   AMatId, AZIndex: Integer; AUVMode: TIntUVMode; AInvUV: Single);
 begin
-  L.Mesh := nil;
+  L.Mesh := nil;L.RibbonMesh:=nil;L.Junction:=False;
   L.MatId := AMatId;
   L.ZIndex := AZIndex;
   L.UVMode := AUVMode;
   L.InvUV := AInvUV;
   L.Rings := Copy(Bag.Rings, 0, Bag.N);
+  L.Panels:=nil;
+end;
+
+procedure KeepPathSections(var L:TIntCaptureLayer; ARibbon:TMesh);
+var
+  Bag:TLatRingBag;
+  Mesh:TMesh;
+  I,N:Integer;
+  A,B,C,D:TScatterPoint;
+  AX,AZ,BX,BZ:Double;
+  function AtIndex(K:Integer):TScatterPoint;inline;
+  var P:TVector3;
+  begin
+    P:=Mesh.VertexAt[Mesh.IndexAt[K]].Position;
+    Result.X:=P.X;Result.Z:=P.Z;
+  end;
+begin
+  L.RibbonMesh:=ARibbon;
+  Mesh:=L.Mesh;
+  if (Mesh=nil) or L.Junction then Exit;
+  { Check the final strip after bridge clipping. A rebuilt outer boundary
+    loses the cross sections even on paths far away from the bridge. Without
+    these constraints all three corners can land on the outside of a bend,
+    stretching one texture column over the face. Keep the existing outline
+    and add only curved source quads. Never extend a trimmed end. }
+  Bag:=Default(TLatRingBag);
+  Bag.Rings:=L.Rings;Bag.N:=Length(Bag.Rings);
+  N:=Mesh.TriangleCount*3;I:=0;
+  while I+5<N do begin
+    if (Mesh.IndexAt[I]<>Mesh.IndexAt[I+3]) or
+       (Mesh.IndexAt[I+2]<>Mesh.IndexAt[I+4]) then begin
+      Inc(I,3);Continue;
+    end;
+    A:=AtIndex(I);B:=AtIndex(I+1);C:=AtIndex(I+2);D:=AtIndex(I+5);
+    Inc(I,6);
+    AX:=B.X-A.X;AZ:=B.Z-A.Z;
+    BX:=C.X-D.X;BZ:=C.Z-D.Z;
+    { Compare cross sections without normalising. Skip straight stretches
+      and rotations below one degree. }
+    if Sqr(AX*BZ-AZ*BX)>Sqr(0.0175)*(Sqr(AX)+Sqr(AZ))*(Sqr(BX)+Sqr(BZ)) then begin
+      { A constraint must not fill a hole or subtract an area. The two
+        opposite windings cancel during material selection, but their edges
+        participate in the same noding and constrained triangulation. }
+      BagAddRingWorld(Bag,[A,B,C,D],True);
+      BagAddRingWorld(Bag,[A,B,C,D],False);
+    end;
+  end;
+  if Bag.N=Length(L.Rings) then Exit;
+  SetLength(Bag.Rings,Bag.N);
+  L.Rings:=Bag.Rings;
+end;
+
+{ Preserve the original axes before clipping and parallel strip subdivision.
+  These patches are generated convex courts and bus-stop aprons. Their first
+  edge follows the facade or the rear wall of the shelter. }
+procedure CapturePanelAxes(var L:TIntCaptureLayer);
+var I,J,N:Integer; P:TPlanarPanel;DX,DZ,Len:Single;
+begin
+  N:=0;
+  SetLength(L.Panels,Length(L.Rings));
+  for I:=0 to High(L.Rings) do begin
+    if Length(L.Rings[I])<>4 then Continue;
+    P:=Default(TPlanarPanel);
+    for J:=0 to 3 do begin
+      P.X+=LatToWorld(L.Rings[I][J].X)*0.25;
+      P.Z+=LatToWorld(L.Rings[I][J].Z)*0.25;
+    end;
+    DX:=LatToWorld(L.Rings[I][1].X)-LatToWorld(L.Rings[I][0].X);
+    DZ:=LatToWorld(L.Rings[I][1].Z)-LatToWorld(L.Rings[I][0].Z);
+    Len:=Sqrt(DX*DX+DZ*DZ);
+    if Len<0.25 then Continue;
+    P.UX:=DX/Len; P.UZ:=DZ/Len;
+    for J:=0 to 3 do begin
+      DX:=LatToWorld(L.Rings[I][J].X)-P.X;
+      DZ:=LatToWorld(L.Rings[I][J].Z)-P.Z;
+      P.HalfU:=Max(P.HalfU,Abs(P.UX*DX+P.UZ*DZ)+0.06);
+      P.HalfV:=Max(P.HalfV,Abs(P.UX*DZ-P.UZ*DX)+0.06);
+    end;
+    L.Panels[N]:=P;
+    Inc(N);
+  end;
+  SetLength(L.Panels,N);
+end;
+
+function PanelUV(const L:TIntCaptureLayer;PX,PZ:Single):TVector2;
+var I:Integer;DX,DZ,U,V:Single;
+begin
+  for I:=0 to High(L.Panels) do with L.Panels[I] do begin
+    DX:=PX-X; DZ:=PZ-Z;
+    U:=DX*UX+DZ*UZ;
+    if Abs(U)>HalfU then Continue;
+    V:=DZ*UX-DX*UZ;
+    if Abs(V)<=HalfV then Exit(Vector2(U*L.InvUV,V*L.InvUV));
+  end;
+  Result:=Vector2(PX*L.InvUV,PZ*L.InvUV);
 end;
 
 { ─────────────── клиппинг колец к прямоугольнику сетки ───────────────
@@ -542,6 +641,7 @@ end;
 
 type
   TBaryIndex = record
+    Ribbon:Integer; { 1-based index, zero for an independent chart }
     Built: Boolean;
     MinX, MinZ: Single;
     CW, CH: Integer;                     { бакеты 4 м }
@@ -676,7 +776,7 @@ end;
 
 function LookupBaryUV(const B: TBaryIndex; WX, WZ: Single;
   out U, Vv: Single; out AWay: Int64; AWayFilter: Int64;
-  AMinDepth: Single = -1.0): Boolean;
+  NearStation: PSingle = nil): Boolean;
 const
   CELL = 4.0;
   EPS  = 1e-3;
@@ -730,6 +830,12 @@ begin
           bv := (d11*d20 - d01*d21) / den;
           bw := (d00*d21 - d01*d20) / den;
           bu := 1.0 - bv - bw;
+          if (NearStation<>nil) and
+             (Abs(bu*V[Ix[T*3]].UV.Y+bv*V[Ix[T*3+1]].UV.Y+
+                  bw*V[Ix[T*3+2]].UV.Y-NearStation^)>1.0) then
+          begin
+            E:=B.EntryNext[E];Continue;
+          end;
           depth := Min(bu, Min(bv, bw));
           { владелец = МАКСИМАЛЬНАЯ барицентрическая глубина среди всех
             кандидатов (не первый содержащий): на развязках из многих лент
@@ -744,9 +850,7 @@ begin
             best := depth; bestT := T;
             bestU := bu; bestV := bv; bestW := bw;
           end;
-          if (AWayFilter <> 0)
-             and (((AMinDepth <= -1.0) and (depth >= -EPS))
-                  or ((AMinDepth > -1.0) and (depth >= AMinDepth))) then
+          if (AWayFilter <> 0) and (depth >= -EPS) then
           begin
             U := bu * V[Ix[T*3]].UV.X + bv * V[Ix[T*3+1]].UV.X
                + bw * V[Ix[T*3+2]].UV.X;
@@ -760,10 +864,16 @@ begin
       end;
     end;
   { fallback: лучший по барицентрической глубине (клип к треугольнику) }
-  if (bestT >= 0)
-     and ((AMinDepth <= -1.0) or (best >= AMinDepth)) then
+  if bestT >= 0 then
   begin
-    bu := Max(0.0, bestU); bv := Max(0.0, bestV); bw := Max(0.0, bestW);
+    if NearStation<>nil then begin
+      { Continue the local tangent across a narrow fillet. Clamping all
+        outside vertices onto a single edge would flatten the texture. }
+      if best < -0.40 then Exit;
+      bu:=bestU;bv:=bestV;bw:=bestW;
+    end else begin
+      bu:=Max(0.0,bestU);bv:=Max(0.0,bestV);bw:=Max(0.0,bestW);
+    end;
     den := bu + bv + bw;
     if den > 0 then
     begin
@@ -819,7 +929,6 @@ type
     EdgePx: Integer;
     FlipX, FlipZ: Boolean;
     Lv: TBytes;                        { финальный уровень ячейки (0 = мелко) }
-    HoleCell: TBytes;                  { 1 = ячейка целиком под зданием }
     CellCls, WinLay: TBytes;           { класс: MatId / 254 terrain / 255 mixed }
     OutMeshes: TCarvedMatMeshArray;
     MDict: array of TLatticeVertexDict;
@@ -863,11 +972,12 @@ var
   CAEnt, CAExt: array of Int64;
   CAUsed: array of Boolean;
   CARing: TLatRing;
-  { UV-кэш (позиция решётки, владелец) -> UV: свежие вершины bary убили
-    словарный дедуп — кэш возвращает один lookup на уникальную пару }
+  { A junction and a road ribbon can share the way ID and material, but
+    encode different UVs at the same lattice point. Reuse an emitted vertex
+    only in its own layer and output mesh. No duplicate UV arrays needed. }
   UCKey: array of Int64;
   UCWay: array of Int64;
-  UCU, UCV: array of Single;
+  UCLayer: array of Integer;
   UCVtx: array of Integer;
   UCMesh: array of Integer;
   UCMask, UCN: Integer;
@@ -1216,7 +1326,7 @@ var
     LP: TLatticePoint;
     pos, nrm: TVector3;
     uv: TVector2;
-    lu, lv: Single;
+    lu, lv, ru, rv: Single;
     lay: Integer;
     triWay, dummyW: Int64;
     K2: Integer;
@@ -1225,6 +1335,72 @@ var
     ucSlot: Integer;
     cx, cz: Single;
     isBary: Boolean;
+
+    { At a closed path, a lattice point shared by the start and the end
+      has two possible stations. Split only inconsistent corners on the
+      affected face. Never change a cached vertex used by adjacent faces. }
+    procedure KeepLocalStation;
+    var I,Source:Integer; Mid,U,V,MinV,MaxV:Single; Corner:TMeshVertex; Delta:TVector3;
+        Id:Int64; St:array[0..2]of Single; Replacement:array[0..2]of TVector2;
+    begin
+      for I:=0 to 2 do St[I]:=EM.VertexAt[idx[I]].UV.Y;
+      MinV:=Min(St[0],Min(St[1],St[2]));MaxV:=Max(St[0],Max(St[1],St[2]));
+      if MaxV-MinV<=1.0 then Exit;
+      { Foot/cycle paths repeat every 10/8 m. A normal long face can
+        span a full period. Only repair implausible gradients. }
+      for I:=0 to 2 do begin
+        Delta:=EM.VertexAt[idx[I]].Position-EM.VertexAt[idx[(I+1) mod 3]].Position;
+        if Sqr(MaxV-MinV)*16<=Sqr(Delta.X)+Sqr(Delta.Z) then Exit;
+      end;
+      Source:=B.Bary[lay].Ribbon-1;
+      if not LookupBaryUV(B.Bary[Source],cx,cz,U,Mid,Id,triWay) then Exit;
+      for I:=0 to 2 do
+        if Abs(St[I]-Mid)>1.0 then begin
+          Corner:=EM.VertexAt[idx[I]];
+          if not LookupBaryUV(B.Bary[Source],Corner.Position.X,Corner.Position.Z,
+            U,V,Id,triWay,@Mid) then Exit;
+          if (U< -0.5) or (U>1.5) then Exit;
+          Replacement[I]:=Vector2(U,V);
+        end;
+      for I:=0 to 2 do
+        if Abs(St[I]-Mid)>1.0 then begin
+          Corner:=EM.VertexAt[idx[I]];
+          Corner.UV:=Replacement[I];idx[I]:=EM.AddVertex(Corner);
+        end;
+    end;
+
+    { The junction marker is a discrete property of the face. Two
+      overlapping patches of the same way may disagree at a shared corner.
+      Never interpolate the tag through the paint range or change the vertex
+      cached for the neighbouring face. }
+    procedure KeepJunctionTag;
+    var
+      I,MarkedCount:Integer;
+      Hidden:array[0..2] of Boolean;
+      HidePaint:Boolean;
+      U,V:Single;
+      Id:Int64;
+      Corner:TMeshVertex;
+    begin
+      MarkedCount:=0;
+      for I:=0 to 2 do begin
+        Hidden[I]:=EM.VertexAt[idx[I]].UV.X<ROAD_JUNCTION_UV_SHIFT*0.5;
+        if Hidden[I] then Inc(MarkedCount);
+      end;
+      if (MarkedCount=0) or (MarkedCount=3) then Exit;
+      if LookupBaryUV(B.Bary[lay],cx,cz,U,V,Id,triWay) then
+        HidePaint:=U<ROAD_JUNCTION_UV_SHIFT*0.5
+      else
+        HidePaint:=MarkedCount>=2;
+      for I:=0 to 2 do
+        if Hidden[I]<>HidePaint then begin
+          Corner:=EM.VertexAt[idx[I]];
+          if HidePaint then Corner.UV.X+=ROAD_JUNCTION_UV_SHIFT
+          else Corner.UV.X-=ROAD_JUNCTION_UV_SHIFT;
+          idx[I]:=EM.AddVertex(Corner);
+        end;
+    end;
+
   begin
     EM := B.OutMeshes[MeshI].Mesh;      { хойст: без пере-индексаций в ветках }
     lay := Integer(T.Tag) - 1;          { Tag: слой+1, 0 = терраин }
@@ -1235,8 +1411,7 @@ var
       UCMask := (1 shl 18) - 1;
       SetLength(UCKey, UCMask + 1);
       SetLength(UCWay, UCMask + 1);
-      SetLength(UCU, UCMask + 1);
-      SetLength(UCV, UCMask + 1);
+      SetLength(UCLayer, UCMask + 1);
       SetLength(UCVtx, UCMask + 1);
       SetLength(UCMesh, UCMask + 1);
       for q := 0 to UCMask do UCWay[q] := 0;   { 0 = пустой слот }
@@ -1286,55 +1461,44 @@ var
           ucK := (Int64(LP.X) shl 32) or Int64(Cardinal(LP.Z));
           {$push}{$Q-}{$R-}
           ucSlot := Integer((QWord(ucK) * QWord($9E3779B97F4A7C15)
-            + QWord(triWay) * QWord($D1B54A32D192ED03)) shr 40)
+            + QWord(triWay) * QWord($D1B54A32D192ED03)
+            + QWord(lay) * QWord($94D049BB133111EB)) shr 40)
             and UCMask;
           {$pop}
           while (UCWay[ucSlot] <> 0)
-                and ((UCKey[ucSlot] <> ucK) or (UCWay[ucSlot] <> triWay)) do
+                and ((UCKey[ucSlot] <> ucK) or (UCWay[ucSlot] <> triWay)
+                  or (UCLayer[ucSlot] <> lay) or (UCMesh[ucSlot] <> MeshI)) do
             ucSlot := (ucSlot + 1) and UCMask;
           if UCWay[ucSlot] <> 0 then
           begin
-            if UCMesh[ucSlot] = MeshI then
-            begin
-              idx[q] := UCVtx[ucSlot];
-              Continue;
-            end;
-            lu := UCU[ucSlot]; lv := UCV[ucSlot];
-            uv.X := lu; uv.Y := lv;
-            vi := EM.AddVertex(pos, nrm, uv);
-            UCVtx[ucSlot] := vi; UCMesh[ucSlot] := MeshI;
-            idx[q] := vi;
+            idx[q] := UCVtx[ucSlot];
             Continue;
           end;
         end;
-        { ТЕСТ «дротиков»: фолбэк НИКОГДА не берёт UV у чужой ленты.
-          Диагноз по дампу: на Т-стыке двух footway вершина треугольника,
-          чей центроид у ленты A, лежала вне полосы A → строгий lookup(A)
-          возвращал False → срабатывал lookup(fromWay=0), бравший
-          ПЕРПЕНДИКУЛЯРНУЮ ленту B с V≈54 рядом с V≈20 у соседней вершины →
-          при драпе текстура растягивалась в «дротик».
-          LookupBaryUV с фильтром triWay уже умеет клипнуть вершину к
-          ближайшему треугольнику СВОЕЙ ленты (глубинный fallback внутри),
-          но выходит с False при строгом первом проходе. Даём ему вернуть
-          этот клип: зовём с ослабленным порогом (AMinDepth=-1e9 → примет
-          любой лучший-по-глубине треугольник ленты владельца). Общий
-          lookup(0) остаётся ТОЛЬКО когда владельца нет (triWay=0). }
-        if triWay <> 0 then
+        { Remain on the selected owner even outside its source triangle.
+          LookupBaryUV already clips to the best match on this way. }
+        LookupBaryUV(B.Bary[lay],pos.X,pos.Z,lu,lv,dummyW,triWay);
+        { A mixed junction covers the continuing path, but the fan uses
+          just one approach tangent. Sample the original bend with exactly
+          the same owner and lattice point as the adjoining strip. Keep the
+          negative U tag of intentional unmarked junction fills intact.
+          Half a strip and one V period bound the correction. A return
+          leg of a closed route may share its way id and ground position
+          but be hundreds of metres away in texture space. }
+        if (B.Bary[lay].Ribbon>0) and (B.Bary[lay].Ribbon<>lay+1) and (triWay<>0) and
+           (lu>=ROAD_JUNCTION_UV_SHIFT*0.5) and
+           LookupBaryUV(B.Bary[B.Bary[lay].Ribbon-1],pos.X,pos.Z,ru,rv,dummyW,triWay,@lv) and
+           (Abs(ru-lu)<=0.5) then
         begin
-          if not LookupBaryUV(B.Bary[lay], pos.X, pos.Z, lu, lv,
-                              dummyW, triWay) then
-            LookupBaryUV(B.Bary[lay], pos.X, pos.Z, lu, lv,
-                         dummyW, triWay, -1.0e9);
-        end
-        else
-          LookupBaryUV(B.Bary[lay], pos.X, pos.Z, lu, lv, dummyW, 0);
+          lu:=ru;lv:=rv;
+        end;
         uv.X := lu; uv.Y := lv;
         vi := EM.AddVertex(pos, nrm, uv);
         if (ucSlot >= 0) and (UCN * 2 < UCMask) then
         begin
           UCKey[ucSlot] := (Int64(LP.X) shl 32) or Int64(Cardinal(LP.Z));
           UCWay[ucSlot] := triWay;
-          UCU[ucSlot] := lu; UCV[ucSlot] := lv;
+          UCLayer[ucSlot] := lay;
           UCVtx[ucSlot] := vi; UCMesh[ucSlot] := MeshI;
           Inc(UCN);
         end;
@@ -1410,7 +1574,9 @@ var
           uv.X := 0; uv.Y := 0;
           if (lay >= 0) and (lay <= High(B.Layers)) then
           begin
-            if B.Layers[lay].UVMode = iumPlanar then
+            if Length(B.Layers[lay].Panels)>0 then
+              uv:=PanelUV(B.Layers[lay],pos.X,pos.Z)
+            else if B.Layers[lay].UVMode = iumPlanar then
             begin
               uv.X := pos.X * B.Layers[lay].InvUV;
               uv.Y := pos.Z * B.Layers[lay].InvUV;
@@ -1427,6 +1593,8 @@ var
       end;
       idx[q] := vi;
     end;
+    if isBary and (B.Bary[lay].Ribbon>0) and (triWay<>0) then KeepLocalStation;
+    if isBary and B.Layers[lay].Junction then KeepJunctionTag;
     { winding-конвенция эмита старого тракта: CCW-в-XZ кусок кладётся как
       (0, J, J-1), т.е. по часовой в XZ — повторяем: (A, C, B). }
     B.OutMeshes[MeshI].Mesh.AddTriangle(idx[0], idx[2], idx[1]);
@@ -1537,7 +1705,7 @@ var
     ck0 := Iz0 * B.CellsX + Ix0;
     if B.CellCls[ck0] = 253 then
     begin
-      { нутро под зданием: блок не порождает ни одного треугольника }
+      { Whole block covered by an explicit cutout. }
       Inc(B.StatHole, ASz * ASz * 2);
       Exit;
     end;
@@ -1611,13 +1779,6 @@ begin
       if (ix = 0) and (B.Cancel <> nil) and B.Cancel^ then Exit;
       ck := iz * B.CellsX + ix;
       Inc(B.StatCells);
-      { нутро под зданием: ячейка не эмитится вовсе (крыша сверху, стены
-        по периметру); пограничные ячейки остаются обычными }
-      if (B.HoleCell <> nil) and (B.HoleCell[ck] <> 0) then
-      begin
-        Inc(B.StatHole, 2);
-        Continue;
-      end;
       { RQT: ячейка внутри крупного блока — эмитится только origin }
       if (B.Lv <> nil) and (B.Lv[ck] > 0) then
       begin
@@ -1903,7 +2064,6 @@ procedure CarveGroundInt(
   AThreads: Integer;
   const ARoadLevel: TBytes;
   ADecimMaxLevel: Integer;
-  const AHoleMask: TBytes;
   ASampler: TTerrainSampler);
 var
   t0: QWord;
@@ -1934,8 +2094,7 @@ var
   RingSign: Integer;
   a2ring: Int64;
   nB, bi: Integer;
-  LvA, ClsA, WinA, HoleA: TBytes;
-  hIx, hIz: Integer;             { пер-ячейковые уровни/классы }
+  LvA, ClsA, WinA: TBytes;
   UniCls, UniPrev: array of Int32;     { uniform-класс блока уровня L }
   MinRL, MinRLPrev: TBytes;            { min дорожного поля по блоку }
   DecMax, Lq, bw, bh, bx, bz, cix, ciz, cls0: Integer;
@@ -2102,19 +2261,6 @@ var
   begin
     if FlipZ then o := CellsZ - 1 - AIz else o := AIz;
     Result := Integer(Floor((AGrid.GPY0 + o * AGrid.PitchPx) / AEdgePx));
-  end;
-
-  { ячейка целиком под зданием: все 4 узла в узловой маске (флипы осей
-    как у дорожного поля — маска строится до нормализации) }
-  function HoleCellOf(const HM: TBytes; AIx, AIz: Integer): Boolean;
-  var nx0, nz0: Integer;
-  begin
-    if FlipX then nx0 := NXL - 2 - AIx else nx0 := AIx;
-    if FlipZ then nz0 := NZL - 2 - AIz else nz0 := AIz;
-    Result := (HM[nz0 * NXL + nx0] <> 0)
-      and (HM[nz0 * NXL + nx0 + 1] <> 0)
-      and (HM[(nz0 + 1) * NXL + nx0] <> 0)
-      and (HM[(nz0 + 1) * NXL + nx0 + 1] <> 0);
   end;
 
   { min узлового дорожного поля по 4 углам ячейки (в ИСХОДНЫХ индексах
@@ -2541,7 +2687,7 @@ begin
     SetLength(Bary, Length(ALayers));
     for I := 0 to High(ALayers) do
     begin
-      Bary[I].Built := False;
+      Bary[I].Built := False;Bary[I].Ribbon:=0;
       if ALayers[I].UVMode = iumBary then
       begin
         { сетку клипуем к bbox колец слоя (+64 м): убежавшие квады UV-меша
@@ -2572,6 +2718,15 @@ begin
         end;
       end;
     end;
+
+    { Resolve shared indices after layer sorting, before launching workers. }
+    for I:=0 to High(ALayers) do
+      if Bary[I].Built and (ALayers[I].RibbonMesh<>nil) then
+        for J:=0 to High(ALayers) do
+          if Bary[J].Built and (ALayers[I].MatId=ALayers[J].MatId)
+             and (ALayers[I].RibbonMesh=ALayers[J].Mesh) then begin
+            Bary[I].Ribbon:=J+1;Break;
+          end;
 
     { 3. кольца из канонических цепочек + bbox }
     SetLength(NRings, Length(ALayers));
@@ -2686,21 +2841,6 @@ begin
       DecMax := ADecimMaxLevel;
       if DecMax > 6 then DecMax := 6;
       LvA := nil; ClsA := nil; WinA := nil;
-      HoleA := nil;
-      if Length(AHoleMask) = NXL * NZL then
-      begin
-        SetLength(HoleA, CellCount);
-        hIx := 0; hIz := 0;
-        for I := 0 to CellCount - 1 do
-        begin
-          if HoleCellOf(AHoleMask, hIx, hIz) then
-            HoleA[I] := 1
-          else
-            HoleA[I] := 0;
-          Inc(hIx);
-          if hIx = CellsX then begin hIx := 0; Inc(hIz); end;
-        end;
-      end;
       if DecMax > 0 then
       begin
         SetLength(ClsA, CellCount);
@@ -2710,11 +2850,6 @@ begin
         for I := 0 to CellCount - 1 do
         begin
           LvA[I] := 0;
-          if (HoleA <> nil) and (HoleA[I] <> 0) then
-          begin
-            ClsA[I] := 253;            { нутро: класс «дыра» безусловно }
-            Continue;
-          end;
           run := Offs[I];
           itemN := Offs[I+1] - run;
           cls0 := 254;                     { terrain }
@@ -2868,7 +3003,6 @@ begin
         Bands[bi].Lv := LvA;
         Bands[bi].CellCls := ClsA;
         Bands[bi].WinLay := WinA;
-        Bands[bi].HoleCell := HoleA;
       end;
       GenerationProgress('Ground strips', 0, nB);
       if nB = 1 then

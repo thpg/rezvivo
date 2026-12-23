@@ -133,8 +133,96 @@ begin
     end;
   finally DS.Free;Projection.Free end;
 end;
+procedure TestDrivewayCrossing;
+var DS:TOSMDataset;Projection:TLocalProjection;Roads:TRoadMeshes;
+  Segs:TRoadCenterlineSegArray;K:TRoadKind;Reach:Single;I:Integer;
+  procedure Node(Id:Integer;X,Z:Single);
+  begin DS.AddNode(TOSMNode.Create(Id,Projection.Unproject(X,Z))) end;
+  procedure Way(Id:Integer;const Refs:array of Int64;const Kind,Width:string);
+  var W:TOSMWay;I:Integer;
+  begin
+    W:=TOSMWay.Create(Id);SetLength(W.NodeRefs,Length(Refs));
+    for I:=0 to High(Refs) do W.NodeRefs[I]:=Refs[I];
+    W.Tags.Add('highway',Kind);W.Tags.Add('width',Width);
+    if Kind='footway' then W.Tags.Add('footway','sidewalk')
+    else W.Tags.Add('surface','asphalt');
+    DS.AddWay(W);
+  end;
+begin
+  DS:=TOSMDataset.Create;Projection:=TLocalProjection.Create(TLatLon.Make(50,9));
+  try
+    Node(1,-30,0);Node(2,0,0);Node(3,30,0);
+    Node(4,0,3.10);Node(5,0,30);
+    Node(6,-30,3.10);Node(7,30,3.10);
+    Node(8,-10,3.10);Node(9,-10,30);
+    Way(1,[1,2,3],'residential','6.5');Way(2,[2,4,5],'service','3.5');
+    Way(3,[6,8,4,7],'footway','1.75');Way(4,[8,9],'footway','1.75');
+    Roads:=TRoadBuilder.BuildAll(DS,nil,Projection,Segs,nil,nil,True,True);
+    try
+      Check(Roads.JunctionRings[rkService].N=0,'crossing carved driveway into through lane');
+      Check(Roads.JunctionRings[rkFootway].N=1,'lost pedestrian T junction');
+      Check(Roads.JunctionRings[rkMinor].N=1,'lost driveway mouth');
+      Reach:=0;
+      for I:=0 to Roads.JunctionUV[rkMinor].VertexCount-1 do
+        Reach:=Max(Reach,Roads.JunctionUV[rkMinor].Vertices[I].Position.Z);
+      Check((Reach>3.9) and (Reach<5.5),'corner clipped by sidewalk node');
+      Writeln('PASS driveway crosses sidewalk, tangent reach ',Reach:0:2);
+    finally
+      Roads.Major.Free;Roads.Secondary.Free;Roads.Minor.Free;Roads.Service.Free;
+      Roads.Footway.Free;Roads.Cycleway.Free;Roads.Railway.Free;Roads.DirtPath.Free;Roads.SandPath.Free;
+      for K:=Low(TRoadKind) to High(TRoadKind) do begin Roads.UVMesh[K].Free;Roads.JunctionUV[K].Free end;
+    end;
+  finally DS.Free;Projection.Free end;
+end;
+procedure TestFootwayTransition;
+var DS:TOSMDataset;Projection:TLocalProjection;Roads:TRoadMeshes;
+    Segs:TRoadCenterlineSegArray;K:TRoadKind;Pass,I,N:Integer;P:TVector3;
+    MinX,MaxX,MaxGap:Single;
+  procedure Node(Id:Integer;X,Z:Single);
+  begin DS.AddNode(TOSMNode.Create(Id,Projection.Unproject(X,Z))) end;
+  procedure Way(Id,A,B:Integer;const Kind,Width:string;Reverse:Boolean);
+  var W:TOSMWay;
+  begin
+    W:=TOSMWay.Create(Id);SetLength(W.NodeRefs,2);
+    W.NodeRefs[Ord(Reverse)]:=A;W.NodeRefs[1-Ord(Reverse)]:=B;
+    W.Tags.Add('highway',Kind);W.Tags.Add('width',Width);W.Tags.Add('surface','asphalt');
+    if (Pass=5) and (Id=2) then W.Tags.Add('layer','1');
+    DS.AddWay(W);
+  end;
+begin
+  for Pass:=0 to 5 do begin
+    DS:=TOSMDataset.Create;Projection:=TLocalProjection.Create(TLatLon.Make(50,9));
+    try
+      Node(1,0,-20);Node(2,0,0);Node(3,2,12);Node(4,4,24);
+      Way(1,1,2,'service','4',Odd(Pass));
+      Way(2,2,3,'footway','2.2',Pass in [2,3]);
+      if Pass in [3,4] then Way(3,4,3,'footway','2.2',Odd(Pass));
+      Roads:=TRoadBuilder.BuildAll(DS,nil,Projection,Segs,nil,nil,True,True);
+      try
+        MinX:=100;MaxX:=-100;MaxGap:=0;N:=0;
+        for I:=0 to Roads.UVMesh[rkFootway].VertexCount-1 do begin
+          P:=Roads.UVMesh[rkFootway].Vertices[I].Position;
+          if Abs(P.Z)>0.42 then Continue;
+          MinX:=Min(MinX,P.X);MaxX:=Max(MaxX,P.X);
+          MaxGap:=Max(MaxGap,Abs(P.Z));Inc(N);
+        end;
+        Check((N>=2) and (MinX< -1.03) and (MaxX>1.03),'missing end width');
+        if Pass=5 then Check(MaxGap>0.1,'different layers were joined')
+        else Check(MaxGap<0.003,'triangular lawn between connected road and footway');
+        Check(Roads.JunctionRings[rkService].N=0,'invented motor junction');
+      finally
+        Roads.Major.Free;Roads.Secondary.Free;Roads.Minor.Free;Roads.Service.Free;
+        Roads.Footway.Free;Roads.Cycleway.Free;Roads.Railway.Free;Roads.DirtPath.Free;Roads.SandPath.Free;
+        for K:=Low(TRoadKind) to High(TRoadKind) do begin Roads.UVMesh[K].Free;Roads.JunctionUV[K].Free end;
+      end;
+    finally DS.Free;Projection.Free end;
+  end;
+  WriteLn('PASS angled footway ends and layer rules');
+end;
 begin
   DefaultFormatSettings.DecimalSeparator:='.';
+  TestFootwayTransition;
+  TestDrivewayCrossing;
   TestDirectedContinuation;
   ShapeTest;BuilderTest('asphalt','asphalt',4,3);
   BuilderTest('dirt','asphalt',8,2);BuilderTest('asphalt','dirt',8,2);

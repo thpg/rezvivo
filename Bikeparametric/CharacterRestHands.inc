@@ -48,24 +48,32 @@ begin
   end;
 end;
 
-procedure PoseFreeFingers(R:TTripoRig;const Prefix:string;Hand:PRestHand;Grip,Amount,Pointing:Single);
-const Relaxed:TFingerAngles=(
-  (50.7,66.3,50.7,0),(65,85,65,0),(67.6,88.4,67.6,0),
-  (72.8,95.2,72.8,0),(9.12,26.6,26.6,41.8));
-var I,J:Integer;Angles:TFingerAngles;
+procedure PoseFreeFingers(R:TTripoRig;const Prefix:string;Hand:PRestHand;
+  Grip,Amount,Pointing,Curl,Walking,ScreenReach:Single;const Frame:TGaitFrame);
+const
+  ScreenGrip:array[0..4]of Single=(0.024,0.67,0.72,0.75,0.33);
+var I,J:Integer;Angles,Goal:TFingerAngles;Fold:array[0..4]of Single;Touch:Single;
 begin
-  if (Hand=nil) or (Amount<=0.001) then begin
-    R.PoseFingers(Prefix,Grip*0.76+Pointing*0.21,Grip*0.78*(1-Pointing),
-      Grip+Pointing*0.35,Grip*1.04+Pointing*0.45,Grip*1.12+Pointing*0.47);
-    Exit;
-  end;
-  if Amount>=0.999 then R.PoseHandAngles(Prefix,Hand^.Bend)
-  else begin
+  if (Hand<>nil) and (Amount>=1) then begin R.PoseHandAngles(Prefix,Hand^.Bend);Exit end;
+  if Walking>=1 then Exit; { The gait pass already set this hand. }
+  Fold[0]:=Grip*0.78*(1-Pointing);Fold[1]:=Grip+Pointing*0.35;
+  Fold[2]:=Grip*1.04+Pointing*0.45;Fold[3]:=Grip*1.12+Pointing*0.47;
+  Fold[4]:=Grip*0.76+Pointing*0.21;
+  if Hand<>nil then Goal:=Hand^.Bend
+  else for I:=0 to 4 do for J:=0 to 3 do Goal[I,J]:=GaitLooseHand[I,J]*Curl;
+  for I:=0 to 4 do for J:=0 to 3 do
+    Angles[I,J]:=GaitClosedHand[I,J]*Fold[I]*(1-Amount)+Goal[I,J]*Amount;
+  if Walking>0 then begin
+    GaitHandAngles(Frame,2*Ord(Prefix='L_')-1,Goal);
     for I:=0 to 4 do for J:=0 to 3 do
-      Angles[I,J]:=Relaxed[I,J]*Grip*(1-Amount)+Hand^.Bend[I,J]*Amount;
-    if Pointing>0 then for I:=0 to 3 do for J:=0 to 2 do
-      if I=0 then Angles[I,J]:=Angles[I,J]*(1-Pointing)
-      else Angles[I,J]:=Angles[I,J]+Pointing*(Relaxed[I,J]*0.64-Angles[I,J]);
-    R.PoseHandAngles(Prefix,Angles);
+      Angles[I,J]:=Angles[I,J]+(Goal[I,J]-Angles[I,J])*Walking;
   end;
+  { Uncurl the index on approach. At the side seam this is the same
+    relaxed hand as that of someone walking without a phone. }
+  if ScreenReach>0 then begin
+    Touch:=ScreenReach*ScreenReach*(3-2*ScreenReach);
+    for I:=0 to 4 do for J:=0 to 3 do
+      Angles[I,J]:=Angles[I,J]+(GaitClosedHand[I,J]*ScreenGrip[I]-Angles[I,J])*Touch;
+  end;
+  R.PoseHandAngles(Prefix,Angles);
 end;

@@ -67,8 +67,8 @@ begin
           for J := 0 to 1023 do
           begin
             Bits := GrassHash(LongWord(Round(P.Seed))+LongWord(J)*$9e3779b9);
-            RX := ((J mod 32)+0.12+0.76*(Bits and 255)/255)/32-0.5;
-            RZ := ((J div 32)+0.12+0.76*((Bits shr 8)and 255)/255)/32-0.5;
+            RX := ((J mod 32)+0.02+0.96*(Bits and 255)/255)/32-0.5;
+            RZ := ((J div 32)+0.02+0.96*((Bits shr 8)and 255)/255)/32-0.5;
             if not GrassPointInside(P,RX,RZ) then Continue;
             Check((P.Base.X+RX <= LeftX+0.001) or (P.Base.X+RX >= RightX-0.001),
               'grass enters scaled road far from scene origin');
@@ -327,8 +327,8 @@ begin
       P:=A.Patches[I];Seed:=Round(P.Seed);
       for J:=0 to 1023 do begin
         Bits:=GrassHash(Seed+LongWord(J)*$9e3779b9);
-        RX:=((J mod 32)+0.12+0.76*(Bits and 255)/255)/32-0.5;
-        RZ:=((J div 32)+0.12+0.76*((Bits shr 8)and 255)/255)/32-0.5;
+        RX:=((J mod 32)+0.02+0.96*(Bits and 255)/255)/32-0.5;
+        RZ:=((J div 32)+0.02+0.96*((Bits shr 8)and 255)/255)/32-0.5;
         if not GrassPointInside(P,RX,RZ)then Continue;
         Check(Abs(P.Base.X+RX)>=1.9999,'blade root crosses road cutout');
         Y:=P.Base.Y+P.SlopeX*RX+P.SlopeZ*RZ;

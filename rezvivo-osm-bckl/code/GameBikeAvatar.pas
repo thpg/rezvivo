@@ -2,7 +2,7 @@
   GameBikeAvatar — loads a parametric bike+rider model from JSON
   and applies it to a TCastleScene for use as the player avatar.
 
-  The bike model is built facing +X.  The game physics system applies
+  The standalone model is built facing +X. The game physics system applies
   ModelBaseYRotation (-Pi/2) to Scene.Rotation, which maps -X to -Z
   (CGE forward).  So we rotate BikeRoot by 180 deg to flip +X to -X.
 
@@ -31,8 +31,8 @@ function LoadBikeAvatarFromJSON(const AJsonUrl: string;
   AScene: TCastleScene): TX3DRootNode;
 
 { Build a TBikeInstance with LOD from a JSON config file.
-  Bicycle groups and the rider share one scene. StripEnvironment and
-  ReorientBikeRoot are applied once to that scene root. }
+  The instance owns the orientation of its bicycle groups and rider.
+  Its main scene has no single top-level BikeRoot. }
 function LoadBikeInstanceFromJSON(const AJsonUrl: string;
   AOwner: TComponent;
   LOD3Dist: Single = 15.0;
@@ -296,17 +296,16 @@ end;
   TBikeInstance-based loading (with multi-LOD support)
   ═══════════════════════════════════════════════════════════════════ }
 
-{ Strip environment and reorient the unified bike scene. }
+{ Standalone BikeRoot correction is for BuildBikeRootNode only.
+  A unified instance has one nested root per subgroup and detail level.
+  Rotating one of those would separate the bike from the pose anchors. }
 procedure PostProcessBikeInstance(Inst: TBikeInstance);
 var
   S: TCastleScene;
 begin
   S := Inst.Scene;
   if (S <> nil) and (S.RootNode <> nil) then
-  begin
     StripEnvironmentNodes(S.RootNode);
-    ReorientBikeRoot(S.RootNode);
-  end;
 end;
 
 function DoBuildBikeInstance(AJson: TJSONObject; AOwner: TComponent;

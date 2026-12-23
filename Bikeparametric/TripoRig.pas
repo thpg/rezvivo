@@ -48,7 +48,7 @@ type
     BindLocal,BindWorld:array of TTripoMat4;
     Positions,Normals:array of TTripoVec3;
     ClothingRadiusX,ClothingRadiusZ:Single;
-    WaistSide,WaistFront:Single;
+    WaistSide,WaistFront,ThighSide:Single;
   end;
 
   TRigPoseState = record
@@ -97,7 +97,7 @@ type
     { Optional outerwear envelope, in normalized body metres. The walking
       arm solver leaves room for the garment; cycling grip IK is unchanged. }
     ClothingRadiusX,ClothingRadiusZ:Single;
-    WaistSide,WaistFront:Single;
+    WaistSide,WaistFront,ThighSide:Single;
     BendCache:  array of TTripoVec3;     { last bend (pole) direction per Mid joint, world
                                           frame; used by the stabilized IK to keep the
                                           elbow/knee from flipping side across the hint
@@ -238,6 +238,7 @@ begin
     Result.ClothingRadiusZ := ClothingRadiusZ;
     Result.WaistSide := WaistSide;
     Result.WaistFront := WaistFront;
+    Result.ThighSide := ThighSide;
     Result.BuildNameIndex;
     Result.ResetPose;
     Result.ComputePose;
@@ -266,6 +267,7 @@ begin
     Result.ClothingRadiusZ := ClothingRadiusZ;
     Result.WaistSide := WaistSide;
     Result.WaistFront := WaistFront;
+    Result.ThighSide := ThighSide;
     Result.FOrder := Copy(FOrder); Result.FOrderPos := Copy(FOrderPos);
     Result.FDescendantStart:=Copy(FDescendantStart);
     Result.FDescendantOrder:=Copy(FDescendantOrder);
@@ -881,8 +883,8 @@ function TTripoRig.FingerDelta(J: Integer; Grip,Hood: Single): TTripoMat4;
   lower. The same local rotations drive the CPU and the GPU bind bank.
   Other grips retain the authored curl, including walking and props. }
 const OnHood:TFingerAngles=(
-  (5,42.5,28,-5.5),(2,49.5,37.5,-4),(8.5,56.5,35.5,-6),
-  (22,55,35.5,-15),(20,37,32,59));
+  (5,40.75,28.25,-3.75),(3.75,50.25,37.5,-4),(9.5,56.75,35.75,-6.25),
+  (21,57,36.25,-15.5),(19.25,36.5,31.75,60.75));
 var S: string; A, Z: Single; Segment,Digit: Integer;
 begin
   Result := Mat4Identity;
@@ -1666,14 +1668,14 @@ begin
   State.Positions:=Copy(Positions);State.Normals:=Copy(Normals);
   State.BindLocal:=Copy(BindLocal);State.BindWorld:=Copy(BindWorld);
   State.ClothingRadiusX:=ClothingRadiusX;State.ClothingRadiusZ:=ClothingRadiusZ;
-  State.WaistSide:=WaistSide;State.WaistFront:=WaistFront;
+  State.WaistSide:=WaistSide;State.WaistFront:=WaistFront;State.ThighSide:=ThighSide;
 end;
 procedure TTripoRig.RestoreFit(const State:TRigFitState);
 begin
   Positions:=State.Positions;Normals:=State.Normals;
   BindLocal:=State.BindLocal;BindWorld:=State.BindWorld;
   ClothingRadiusX:=State.ClothingRadiusX;ClothingRadiusZ:=State.ClothingRadiusZ;
-  WaistSide:=State.WaistSide;WaistFront:=State.WaistFront;
+  WaistSide:=State.WaistSide;WaistFront:=State.WaistFront;ThighSide:=State.ThighSide;
 end;
 
 procedure TTripoRig.CaptureSimulation(var State:TRigPoseState);

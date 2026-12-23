@@ -19,6 +19,21 @@ type
     Always executed in the MAIN thread (wrapped by McpBridge). }
   TMcpCommandHandler = procedure(const AParams: TJSONObject; AResult: TJSONObject);
 
+  { Some commands have to capture application state on the main thread,
+    but can finish the reply on the requesting thread. A job must own all
+    of its input, with no references to live controls or GL resources. }
+  TMcpReplyJob = class
+    procedure Finish(Reply: TJSONObject); virtual; abstract;
+  end;
+
+  TMcpCommandResult = class(TJSONObject)
+  private
+    FJob: TMcpReplyJob;
+  public
+    destructor Destroy; override;
+    procedure Finish;
+  end;
+
   TMcpCommand = class
     Name: String;
     Description: String;
@@ -37,6 +52,9 @@ procedure RegisterMcpCommand(const AName, ADescription, AInputSchemaJson: String
   AHandler: TMcpCommandHandler);
 function FindMcpCommand(const AName: String): TMcpCommand;
 procedure McpCommandNames(AList: TStrings);
+
+{ Takes ownership. Synchronous direct calls without a session also work. }
+procedure CompleteMcpReply(Reply: TJSONObject; Job: TMcpReplyJob);
 
 implementation
 
@@ -171,6 +189,33 @@ begin
   GCommands.Free;
   GObjects.Free;
   GLock.Free;
+end;
+
+procedure CompleteMcpReply(Reply: TJSONObject; Job: TMcpReplyJob);
+begin
+  try
+    if Reply is TMcpCommandResult then begin
+      if TMcpCommandResult(Reply).FJob<>nil then
+        raise EMcpRegistryError.Create('Reply already has a completion job');
+      TMcpCommandResult(Reply).FJob:=Job;
+      Job:=nil;
+    end else Job.Finish(Reply);
+  finally Job.Free end;
+end;
+
+procedure TMcpCommandResult.Finish;
+var Job: TMcpReplyJob;
+begin
+  Job:=FJob;
+  FJob:=nil;
+  if Job<>nil then
+    try Job.Finish(Self) finally Job.Free end;
+end;
+
+destructor TMcpCommandResult.Destroy;
+begin
+  FJob.Free;
+  inherited;
 end;
 
 initialization

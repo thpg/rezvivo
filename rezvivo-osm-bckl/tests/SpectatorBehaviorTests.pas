@@ -399,13 +399,77 @@ begin
  Check(H>0.17,'jump has a real airborne apex');
  Writeln('PASS jump C2 boundaries/ballistic support/analytic derivatives');
 end;
+procedure CheckHandRelease(Fps:Integer);
+var S,Replay:TSpectatorState;I:Integer;Dt,Speed,Prev,Goal:Single;Greeted:Boolean;
+begin
+  Dt:=1/Fps;Speed:=1.4;Greeted:=False;
+  S:=Default(TSpectatorState);S.Action:=saWalk;S.Duration:=0.75;
+  S.Gesture:=WaitingGesture(1,0);S.Gesture.Rest:=0;
+  for I:=1 to 12*Fps do begin
+    Prev:=S.Gesture.Rest;Replay:=S;
+    StepPassingPerson(S,1,Dt,12,5.5,Speed,True);
+    StepPassingPerson(Replay,1,Dt,12,5.5,Speed,True);
+    Check(CompareMem(@S,@Replay,SizeOf(S)),'hand release diverged on replay');
+    if S.Action=saWave then Greeted:=True;
+    if PersonIsWalking(S.Action) then Goal:=1.4 else Goal:=0;
+    Speed:=Speed+EnsureRange((Goal-Speed)*4,-4,2)*Dt;
+    Check(Abs(S.Gesture.Rest-Prev)<2.65*Dt,'gesture skipped the final part of a stop');
+    Check((S.Gesture.Rest>=0) and (S.Gesture.Rest<=1),'gesture overshot its goal');
+    if Abs(S.RestRate)>0.3 then begin
+      Replay:=S;StepPassingPerson(Replay,1,0,12,5.5,Speed,True);
+      Check(CompareMem(@S,@Replay,SizeOf(S)),'pause advanced the gesture');
+    end;
+  end;
+  Check(Greeted and PersonIsWalking(S.Action) and (S.Gesture.Rest=0) and (S.RestRate=0),
+    'hands did not return to a cacheable walking pose');
+  S.Gesture:=WaitingGesture(3,0);S.Gesture.CheckWrist:=1;S.Duration:=30;S.Elapsed:=0;
+  StepPassingPerson(S,3,Dt,12,5,0.12,True);
+  Check(S.Gesture.CheckWrist>0.70,'watch hand fell in a single frame');
+  Writeln('PASS changing roles, stop and release fps=',Fps);
+end;
+
+procedure CheckLostVerge(Fps:Integer);
+var S:TSpectatorState;I:Integer;Dt,Last:Single;Action:TSpectatorAction;
+  function Amplitude:Single;
+  begin Result:=S.Gesture.Wave+S.Gesture.Clap+S.Gesture.Dance end;
+begin
+  Dt:=1/Fps;
+  for Action in [saWave,saLean,saClap,saDance,saJump]do begin
+    S:=Default(TSpectatorState);S.Action:=Action;S.Duration:=4;
+    S.Elapsed:=1.42-Dt;S.Gesture:=WaitingGesture(11,0);
+    StepPassingPerson(S,11,Dt,10,5,0,True);
+    Check(Amplitude>0.95,'missed the middle of the greeting');
+    if Action=saJump then Check(S.Gesture.Airborne and (S.JumpHeight>0.1),'missed the jump');
+    for I:=1 to 2*Fps do begin
+      Last:=Amplitude;
+      StepPassingPerson(S,11,Dt,10,5,Min(I*Dt*2,1.4),False);
+      Check(Abs(Amplitude-Last)<1.65*Dt,'gesture dropped on losing the verge');
+      if S.Action=saWalk then
+        Check((S.JumpHeight=0) and not S.Gesture.Airborne,'walker suspended in mid-air');
+      if (Action<>saJump) or (I*Dt>=0.5) then
+        Check(S.Action=saWalk,'waiting for the gesture blocked the route');
+    end;
+    Check(Amplitude=0,'unfinished greeting after walking away');
+  end;
+end;
+
 procedure CheckChangingRoles;
 var S,CopyState:TSpectatorState;I:Integer;SawGreeting,SawWalk:Boolean;
-    Seen:array[TWaitingPose] of Boolean;P:TWaitingPose;
+    Seen,SupportL,SupportR:array[TWaitingPose] of Boolean;P:TWaitingPose;
+    Cue:TCharacterCheer;
 begin
   FillChar(Seen,SizeOf(Seen),0);
   for I:=0 to 7 do Seen[WaitingGesture(I,0).WaitingPose]:=True;
   for P:=Low(P) to High(P) do Check(Seen[P],'a start group missed a waiting pose');
+  FillChar(SupportL,SizeOf(SupportL),0);FillChar(SupportR,SizeOf(SupportR),0);
+  for I:=0 to 511 do begin
+    Cue:=WaitingGesture(I,0);P:=Cue.WaitingPose;
+    if Cue.SupportSide>0.35 then SupportL[P]:=True;
+    if Cue.SupportSide< -0.35 then SupportR[P]:=True;
+    Check(Cue.SupportSide=WaitingGesture(I,4.0).SupportSide,'stance changed between samples');
+  end;
+  for P:=Low(P) to High(P) do
+    Check(SupportL[P] and SupportR[P],'support tied to the choice of waiting pose');
   S:=Default(TSpectatorState);S.Action:=saWalk;SawGreeting:=False;
   for I:=1 to 250 do StepPassingPerson(S,1,0.05,12,5,1.3,False);
   Check(PersonIsWalking(S.Action),'walker stopped without a verified shoulder');
@@ -550,6 +614,43 @@ begin
 end;
 
 
+procedure CheckPoseBudget;
+const Rates:array[0..4] of Integer=(24,30,60,90,144);
+var Picks:TSpectatorPosePicks;I,J,K,Fps,Tick,Cursor:Integer;
+  Hits:array[0..SpectatorCapacity-1] of Integer;
+  Debt,Interval,Remainder:array[0..SpectatorCapacity-1] of Single;
+begin
+  Picks.Count:=0;
+  OfferSpectatorPose(Picks,2,4,1/60,0.010,0);
+  Check(Picks.Count=0,'spent a request early');
+  for K:=0 to 4 do OfferSpectatorPose(Picks,K,4,0,0,0);
+  Check((Picks.Count=3) and (Picks.Items[2].Slot=2),'paused tie order');
+  for Fps in Rates do begin
+    FillChar(Hits,SizeOf(Hits),0);FillChar(Debt,SizeOf(Debt),0);
+    FillChar(Remainder,SizeOf(Remainder),0);Cursor:=0;
+    for I:=0 to High(Interval) do begin
+      if I<2 then Interval[I]:=1/60 else if I<7 then Interval[I]:=1/20 else Interval[I]:=1/8;
+    end;
+    for Tick:=1 to 5*Fps do begin
+      Picks.Count:=0;
+      for J:=0 to High(Debt) do begin
+        I:=(Cursor+J) mod SpectatorCapacity;Debt[I]:=Min(MaxSpectatorPoseDebt,Debt[I]+1/Fps);
+        OfferSpectatorPose(Picks,I,2+I,Interval[I],Debt[I],Remainder[I]);
+      end;
+      Check(Picks.Count<=3,'spectator pose budget exceeded');
+      for J:=0 to Picks.Count-1 do begin
+        K:=Picks.Items[J].Slot;
+        Check(Debt[K]>0,'duplicate pose');
+        Remainder[K]:=EnsureRange(Debt[K]+Remainder[K]-Interval[K],0,Interval[K]*0.75);
+        Inc(Hits[K]);Debt[K]:=0;Cursor:=(K+1) mod SpectatorCapacity;
+      end;
+    end;
+    for I:=0 to High(Hits) do Check(Hits[I]>0,'starved spectator');
+    Check(Hits[0]>Hits[20]*2,'near motion lost priority');
+    Writeln('PASS pose budget fps=',Fps,' active=',Hits[0],' quiet=',Hits[20]);
+  end;
+end;
+
 procedure CheckPoseIntervals;
 var C:TCharacterCheer;Quiet,Phone,Moving:Single;
 begin
@@ -565,6 +666,10 @@ begin
   Check(SpectatorPoseInterval(C,6,0)=Moving,'planting a hand is moving');
   C.GroundHand:=0;C.StepLift[1]:=0.012;
   Check(SpectatorPoseInterval(C,6,0)=Moving,'turn step is moving');
+  C.StepLift[1]:=0;C.Rest:=0.75;
+  Check(SpectatorPoseInterval(C,6,0)=Moving,'hand release lost priority after stopping');
+  Check((Moving<0.017) and (Phone<0.034) and (Quiet<0.051),'near motion cadence');
+  CheckPoseBudget;
   Writeln('PASS spectator idle, prop, turn, clap and rise cadence');
 end;
 
@@ -588,6 +693,8 @@ begin
 end;
 begin
  CheckVerge;CheckRestingCrowd;CheckConversationPair;CheckPoseIntervals;
+ CheckLostVerge(10);CheckLostVerge(30);CheckLostVerge(60);CheckLostVerge(144);
+ CheckHandRelease(10);CheckHandRelease(30);CheckHandRelease(60);CheckHandRelease(144);
  CheckPasserSelection;CheckShoulderSpacing;CheckTurning;CheckStanceDecisions;CheckChangingRoles;CheckRoadsideMixture;CheckLayout;CheckJumpMotion;CheckGestures;CheckRunLifecycle(10);CheckRunLifecycle(30);CheckRunLifecycle(144);
  CheckStartAndConversation(10);CheckStartAndConversation(30);CheckStartAndConversation(144);
  Writeln('PASS SpectatorBehaviorTests ',Checks,' synthetic layout/state checks');

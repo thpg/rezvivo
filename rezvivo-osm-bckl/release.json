@@ -1,8 +1,8 @@
 {
-  "version": "0.7.3-alpha.1",
-  "build": 31,
-  "file_version": "0.7.3.31",
+  "version": "0.8.0-alpha.1",
+  "build": 32,
+  "file_version": "0.8.0.32",
   "channel": "alpha",
   "neural_riders": false,
-  "notes": "Switch on Fantasy in Graphics to ride under an aurora among giant flowers and glowing mushrooms. Your power and cadence shape the light. Pedestrians make room on shared paths. A fix prevents crashes when you turn the camera."
+  "notes": "Choose a route and start riding from the new menu. Try Anime, ride past the lighthouse on the coast, or follow a dog running alongside you. Open Graphics to choose a camera angle or let the camera switch automatically."
 }

@@ -64,7 +64,7 @@ implementation
 uses SysUtils,Math,CastleFrustum,CastleBoxes,CastleShapes,CastleRectangles,
   CastleProjection,CastleGLUtils,CastleRenderContext,CastleApplicationProperties,
   CastleInternalResourceWarmup,CastleTimeUtils,CastleLog,Osm3dProfiler,FreezeDiagLog,RiderLod,
-  CastleShaderPreparation,CastleRenderOptions;
+  CastleShaderPreparation,CastleRenderOptions,GameBotShadow;
 const WarmSize=32;ScenesPerStep=1;VariantsPerStep=32;
   InitialShapeSlice=64;MaxShapeSlice=256;ResourceBudgetMS=8;
 type TSceneWarmAccess=class(TCastleScene);
@@ -164,7 +164,15 @@ var Frusta:array[0..CameraPrefetchMaxViews-1]of TFrustum;Vw:TCameraPrefetchView;
     { All LOD levels are warmed, so changing the current camera LOD must not
       restart a partially visited scene. Switch/visibility/tree edits must. }
     if Delegated then begin Revision:=0;Resources:=0 end
-    else begin Revision:=AScene.InternalAllLodShapesHash;Resources:=AScene.InternalResourceRevision end;
+    else begin
+      Revision:=AScene.InternalAllLodShapesHash;
+      { The depth proxy writes coordinates on every animated pose. This
+        bumps CGE's resource revision even though its single material and
+        program are immutable. Restart on activation or a graph change,
+        never between the two warm-up passes of the same active proxy. }
+      if AScene is TBotShadow then Resources:=Ord(TBotShadow(AScene).Active)
+      else Resources:=AScene.InternalResourceRevision;
+    end;
     for K:=0 to High(FProgress)do
       if FProgress[K].Identity=Id then begin
         Result:=K;
@@ -379,6 +387,7 @@ var I:Integer;X,Y:TCameraPrefetchView;
 begin
   Result:=False;
   if(A.Owner<>B.Owner)or(A.Owner=0)or(Follow and(not A.HasFollow or not B.HasFollow))or
+    ((not Follow)and(A.RearLiftTransition<>B.RearLiftTransition))or
     not CompareMem(@A.Projection,@B.Projection,SizeOf(A.Projection))then Exit;
   for I:=0 to CameraPrefetchViewCount-1 do begin
     if Follow then begin X:=A.FollowViews[I];Y:=B.FollowViews[I] end

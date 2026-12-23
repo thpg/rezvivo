@@ -153,6 +153,8 @@ type
 
 implementation
 
+uses Osm3dWorkerPool;
+
 type
   TLanduseJobItem = record
     MP:      TPolygonMultipolygon;
@@ -163,46 +165,43 @@ type
   TLanduseJobs = array of TLanduseJobItem;
   PLanduseJobs = ^TLanduseJobs;
 
-  TLanduseWorker = class(TThread)
+  TLanduseWorker = class
   private
     FJobs:       PLanduseJobs;
-    FNextJob:    PLongInt;
     FHM:         THeightmap;
     FProjection: TLocalProjection;
     FSampler:    TTerrainSampler;
     FMeshes:     TLanduseMeshes;
-    FException:  string;
-    FProcessed:  Integer;
     FCarveRaw:   Boolean;
     FIntRings:   Boolean;
-  protected
-    procedure Execute; override;
   public
-    constructor Create(AJobs: PLanduseJobs; ANextJob: PLongInt;
+    procedure Execute(First,Stop:Integer);
+    constructor Create(AJobs: PLanduseJobs;
       AHM: THeightmap; AProj: TLocalProjection; ASampler: TTerrainSampler;
       ACarveRaw: Boolean; AIntRings: Boolean);
     destructor Destroy; override;
     property Meshes:      TLanduseMeshes read FMeshes;
-    property WorkerError: string         read FException;
-    property Processed:   Integer        read FProcessed;
   end;
+  TLanduseBatches=array of TLanduseWorker;
+  PLanduseBatches=^TLanduseBatches;
 
-constructor TLanduseWorker.Create(AJobs: PLanduseJobs; ANextJob: PLongInt;
+procedure BuildLanduseBatch(Ctx:Pointer; Batch,First,Stop:Integer);
+begin
+  PLanduseBatches(Ctx)^[Batch].Execute(First,Stop);
+end;
+
+constructor TLanduseWorker.Create(AJobs: PLanduseJobs;
   AHM: THeightmap; AProj: TLocalProjection; ASampler: TTerrainSampler;
   ACarveRaw: Boolean; AIntRings: Boolean);
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1122);{$ENDIF}
-  inherited Create(True);
-  FreeOnTerminate := False;
+  inherited Create;
   FJobs       := AJobs;
-  FNextJob    := ANextJob;
   FHM         := AHM;
   FProjection := AProj;
   FSampler    := ASampler;
   FCarveRaw   := ACarveRaw;
   FIntRings   := AIntRings;
-  FException  := '';
-  FProcessed  := 0;
   FMeshes.CreateAll;
 end;
 
@@ -213,44 +212,34 @@ begin
   inherited;
 end;
 
-procedure TLanduseWorker.Execute;
+procedure TLanduseWorker.Execute(First,Stop:Integer);
 var
   Idx: LongInt;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(325);{$ENDIF}
-  try
-    while not Terminated do
-    begin
-      Idx := InterlockedIncrement(FNextJob^) - 1;
-      if Idx >= Length(FJobs^) then Break;
-
-      if FCarveRaw and FIntRings then
-        TLanduseBuilder.AppendMultipolygonToMesh(
-          FJobs^[Idx].MP, FJobs^[Idx].Kind,
-          FHM, FProjection,
-          FMeshes.Items[FJobs^[Idx].Kind],
-          FJobs^[Idx].UVScale,
-          FSampler,
-          nil,
-          FJobs^[Idx].OsmId,
-          FCarveRaw,
-          @FMeshes.IntRings[FJobs^[Idx].Kind])
-      else
-        TLanduseBuilder.AppendMultipolygonToMesh(
-          FJobs^[Idx].MP, FJobs^[Idx].Kind,
-          FHM, FProjection,
-          FMeshes.Items[FJobs^[Idx].Kind],
-          FJobs^[Idx].UVScale,
-          FSampler,
-          nil,
-          FJobs^[Idx].OsmId,
-          FCarveRaw);
-
-      Inc(FProcessed);
-    end;
-  except
-    on E: Exception do
-      FException := E.ClassName + ': ' + E.Message;
+  for Idx:=First to Stop-1 do
+  begin
+    if FCarveRaw and FIntRings then
+      TLanduseBuilder.AppendMultipolygonToMesh(
+        FJobs^[Idx].MP, FJobs^[Idx].Kind,
+        FHM, FProjection,
+        FMeshes.Items[FJobs^[Idx].Kind],
+        FJobs^[Idx].UVScale,
+        FSampler,
+        nil,
+        FJobs^[Idx].OsmId,
+        FCarveRaw,
+        @FMeshes.IntRings[FJobs^[Idx].Kind])
+    else
+      TLanduseBuilder.AppendMultipolygonToMesh(
+        FJobs^[Idx].MP, FJobs^[Idx].Kind,
+        FHM, FProjection,
+        FMeshes.Items[FJobs^[Idx].Kind],
+        FJobs^[Idx].UVScale,
+        FSampler,
+        nil,
+        FJobs^[Idx].OsmId,
+        FCarveRaw);
   end;
 end;
 
@@ -672,8 +661,6 @@ class function TLanduseBuilder.BuildAll(Dataset: TOSMDataset;
   LogProc: TLogProc;
   ACarveRaw: Boolean;
   AIntRings: Boolean): TLanduseMeshes;
-const
-  MAX_LANDUSE_WORKERS = 16;
 var
   Way: TOSMWay;
   Rel: TOSMRelation;
@@ -685,14 +672,11 @@ var
 
   Jobs:        TLanduseJobs;
   JobCount:    Integer;
-  Workers:     array of TLanduseWorker;
+  Batches:     TLanduseBatches;
   W:           Integer;
   K:           TLanduseMeshKind;
-  NumWorkers:  Integer;
-  NextJob:     LongInt;
-  ErrMsg:      string;
+  NumBatches:  Integer;
   TStart:      TDateTime;
-  TotalProc:   Integer;
 
   procedure PushJob(const AMP: TPolygonMultipolygon; AKind: TLanduseKind;
     AOsmId: Int64);
@@ -756,67 +740,31 @@ begin
   SetLength(Jobs, JobCount);
   if JobCount = 0 then Exit;
 
-  { Scale to hardware, capped at MAX_LANDUSE_WORKERS. }
-  NumWorkers := Min(MAX_LANDUSE_WORKERS, Max(1, TThread.ProcessorCount));
-  if NumWorkers > JobCount then NumWorkers := JobCount;
-
-  if LogProc <> nil then
-    LogProc(Format('  landuse: %d multipolygon jobs -> %d workers (%d logical CPUs)',
-      [JobCount, NumWorkers, TThread.ProcessorCount]));
-  if (LogProc <> nil) and ACarveRaw then
-    LogProc('  landuse: raw earcut mode (carve re-clips + drapes; pre-clip skipped)');
-
-  NextJob   := 0;
-  TStart    := Now;
-  ErrMsg    := '';
-  TotalProc := 0;
-
-  SetLength(Workers, NumWorkers);
+  { Identical polygon priority on every build, including when the pool
+    processes all batches on the caller under high CPU load. }
+  NumBatches:=OrderedBatchCount(JobCount);
+  TStart:=Now;
+  SetLength(Batches,NumBatches);
   try
-    for W := 0 to NumWorkers - 1 do
-    begin
-      Workers[W] := TLanduseWorker.Create(@Jobs, @NextJob,
-        HM, Projection, Sampler, ACarveRaw, AIntRings);
-      Workers[W].Start;
+    try
+      for W:=0 to NumBatches-1 do
+        Batches[W]:=TLanduseWorker.Create(@Jobs,HM,Projection,Sampler,ACarveRaw,AIntRings);
+      ParallelOrderedBatches(JobCount,@BuildLanduseBatch,@Batches);
+      for W:=0 to NumBatches-1 do
+        for K:=Low(TLanduseMeshKind) to High(TLanduseMeshKind) do begin
+          if (Batches[W].Meshes.Items[K]<>nil) and (Result.Items[K]<>nil) then
+            Result.Items[K].AppendMesh(Batches[W].Meshes.Items[K]);
+          BagAppend(Result.IntRings[K],Batches[W].Meshes.IntRings[K]);
+        end;
+    finally
+      for W:=0 to NumBatches-1 do Batches[W].Free;
     end;
-
-    { WaitFor blocks until termination — no busy-poll. Workers do all
-      jobs in parallel; we collect them serially after they're done. }
-    for W := 0 to NumWorkers - 1 do
-    begin
-      Workers[W].WaitFor;
-      if Workers[W].WorkerError <> '' then
-      begin
-        if ErrMsg <> '' then ErrMsg := ErrMsg + '; ';
-        ErrMsg := ErrMsg + Format('worker %d: %s',
-          [W, Workers[W].WorkerError]);
-      end;
-      Inc(TotalProc, Workers[W].Processed);
-    end;
-
-    for W := 0 to NumWorkers - 1 do
-      for K := Low(TLanduseMeshKind) to High(TLanduseMeshKind) do
-      begin
-        if (Workers[W].Meshes.Items[K] <> nil) and
-           (Workers[W].Meshes.Items[K].VertexCount > 0) and
-           (Result.Items[K] <> nil) then
-          Result.Items[K].AppendMesh(Workers[W].Meshes.Items[K]);
-        BagAppend(Result.IntRings[K], Workers[W].Meshes.IntRings[K]);
-      end;
-
-    if LogProc <> nil then
-      LogProc(Format('  landuse: %d jobs done across %d workers in %.1f s',
-        [TotalProc, NumWorkers, (Now - TStart) * 86400]));
-  finally
-    for W := 0 to NumWorkers - 1 do
-      if Workers[W] <> nil then
-        Workers[W].Free;
-  end;
-
-  if ErrMsg <> '' then
-  begin
+    if LogProc<>nil then
+      LogProc(Format('  landuse: %d jobs across %d batches in %.1f s',
+        [JobCount,NumBatches,(Now-TStart)*86400]));
+  except
     Result.FreeAll;
-    raise Exception.Create('Landuse worker error: ' + ErrMsg);
+    raise;
   end;
 end;
 

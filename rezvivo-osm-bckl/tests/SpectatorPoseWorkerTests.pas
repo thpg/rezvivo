@@ -2,6 +2,61 @@ program SpectatorPoseWorkerTests;
 {$mode objfpc}{$H+}
 uses {$ifdef unix}cthreads,{$endif} Classes,SysUtils,Math,CastleVectors,CastleQuaternions,TripoRig,AvatarGait,CharacterCheer,GameSpectatorPoses;
 
+procedure CheckReading(R:TTripoRig;Job:TSpectatorPoseJob);
+var I,J,H,B,Side,Kind:Integer;Frame:TGaitFrame;M:TTripoMat4;
+    Eye,Dir,Ray,Target:TTripoVec3;Yaw,Pitch,D:Single;
+begin
+  Job.Speed:=0;Job.Blend:=0;Job.Slope:=0;Job.HasGesture:=True;
+  H:=R.JointIndexByName('Head');
+  for Kind:=0 to 1 do for Side:=0 to 1 do for I:=0 to 31 do begin
+    Job.WatchVisible:=Kind=1;Job.WatchScale:=0.92+0.22*Side;
+    Job.Gesture:=Default(TCharacterCheer);
+    with Job.Gesture do begin
+      Rest:=1;Phase:=I*0.37;SupportSide:=Cos(Phase);
+      LookYaw:=0.52*Sin(Phase);LookPitch:=-0.08*Cos(Phase);
+      if Job.WatchVisible then CheckWrist:=1 else WaitingPose:=wpPhone;
+    end;
+    Job.Gesture.Side:=2*Side-1;
+    Job.Calculate;Job.Apply(R,Frame);
+    if not Job.Socket.Valid then raise Exception.Create('No display in hand');
+    if Job.WatchVisible then Target:=V3Add(Job.Socket.Position,V3Scale(Job.Socket.Front,0.02825*Job.WatchScale))
+    else Target:=V3Add(Job.Socket.Position,V3Add(V3Scale(Job.Socket.Up,0.0235),V3Scale(Job.Socket.Front,0.0054)));
+    Pitch:=Job.Face.Pitch;
+    for J:=0 to 1 do begin
+      if J=0 then B:=R.JointIndexByName('Face_EyeL') else B:=R.JointIndexByName('Face_EyeR');
+      M:=R.SkinMatrix[H];Eye:=R.JointWorldPos(B);
+      Dir:=V3Sub(Target,Eye);
+      if (V3Len(Dir)<0.20) or (V3Len(Dir)>0.42) then raise Exception.Create('Uncomfortable reading reach');
+      Yaw:=Job.Face.Yaw+(2*J-1)*Job.Face.Convergence;
+      M[12]:=0;M[13]:=0;M[14]:=0;
+      Ray:=Mat4MulPoint(M,V3(Sin(Yaw)*Cos(Pitch),-Sin(Pitch),Cos(Yaw)*Cos(Pitch)));
+      D:=V3Dot(Ray,Job.Socket.Front);
+      if D>-0.77 then raise Exception.Create('Display faces away from the reader');
+      { Both eye rays land near the centre, leaving room for the small
+        autonomous eye movements that are added during face evaluation. }
+      if V3Len(V3Sub(Dir,V3Scale(Ray,V3Dot(Dir,Job.Socket.Front)/D)))>0.006 then
+        raise Exception.Create('Gaze missed the display');
+    end;
+  end;
+  Job.Gesture.CheckWrist:=0;Job.Calculate;
+  if Job.Face.Convergence<>0 then raise Exception.Create('Kept reading a lowered watch');
+end;
+
+procedure CheckFittedReading(Body:TTripoRig);
+var R:TTripoRig;Job:TSpectatorPoseJob;Cache:TSpectatorPoseCache;J:Integer;
+begin
+  R:=Body.ClonePoseSkeleton;Cache:=TSpectatorPoseCache.Create;Job:=nil;
+  try
+    { Lengthen the torso while retaining the original inverse binds,
+      just like a fitted actor on the native skin path. }
+    J:=R.JointIndexByName('Spine01');
+    R.BindLocal[J][13]:=R.BindLocal[J][13]+0.065;
+    R.RecomputeBindWorld(True);
+    Job:=TSpectatorPoseJob.Create(R,Cache);
+    CheckReading(R,Job);
+  finally Job.Free;Cache.Free;R.Free end;
+end;
+
 var R:array[0..2] of TTripoRig;
   C:array[0..1] of TSpectatorPoseCache;
   J:array[0..2] of TSpectatorPoseJob;
@@ -88,7 +143,8 @@ begin
             if Pass=0 then Serial[K,I]:=J[I].Face
             else if (Serial[K,I].Enabled<>Enabled) or (Serial[K,I].Jaw<>Jaw)
               or (Serial[K,I].Smile<>Smile) or (Serial[K,I].Strain<>Strain)
-              or (Serial[K,I].Yaw<>Yaw) or (Serial[K,I].Pitch<>Pitch) then
+              or (Serial[K,I].Yaw<>Yaw) or (Serial[K,I].Pitch<>Pitch)
+              or (Serial[K,I].Convergence<>Convergence) then
                 raise Exception.Create('Worker and serial expressions differ');
           end;
           if J[I].CacheHit then Inc(Hits);
@@ -115,6 +171,7 @@ begin
       if SpectatorCacheEnabled and (Hits<700) then raise Exception.Create('Repeated poses missed the cache');
       Writeln('mode=',Pass,' poses=900 hits=',Hits,' ms=',GetTickCount64-Start);
     end;
+    CheckReading(R[0],J[0]);CheckReading(R[2],J[2]);CheckFittedReading(R[0]);
     J[0].ReadShadow:=False;J[0].Calculate;
     if J[0].ShadowPose.Scale<>0 then raise Exception.Create('Retained daytime shadow');
   finally

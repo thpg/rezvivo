@@ -60,6 +60,8 @@ function GrassHash(N: LongWord): LongWord;
 function GrassVertexTemplate(Grid,Vertex:Integer):TGrassVertexTemplate;
 function GrassCellSeed(X,Z: Integer): LongWord;
 function GrassHabitatAt(X,Z: Integer): Single;
+function GrassPatchHabitat(Kind:Single):Single;inline;
+procedure SetGrassCover(var Patch:TGrassPatch;Corners:Word);
 function WholeGrassPatch(X,Z,Kind: Integer): TGrassPatch;
 function GrassPointInside(const P: TGrassPatch; X,Z: Single): Boolean;
 function GrassSurfaceGLSL: string;
@@ -108,13 +110,20 @@ begin
       not resolve into a grid of blurred green squares at riding distance.
       Three noise samples nearby, only one beyond the clump LOD. }
     ' float grain=0.,clumps=0.;'+#10+
-    ' if(fine>0.)grain=(gcGrassNoise(p*4.,1023u)-.5)*fine;'+#10+
     ' if(coarse>0.)clumps=(gcGrassNoise(vec2(p.x-p.y,p.y+p.x)*.25,63u)-.5)*coarse;'+#10+
     ' vec2 soil=p*.0625+vec2(.34,-.28)*clumps;'+#10+
     ' float moisture=gcGrassNoise(soil,15u);'+#10+
-    ' float humid=smoothstep(.18,.83,moisture+.44*clumps);'+#10+
-    ' vec3 tint=mix(vec3(1.14,1.015,.87),vec3(.88,.96,1.095),humid);'+#10+
-    ' float depth=1.+.245*grain+.21*clumps+.165*(moisture-.5);'+#10+
+    ' if(fine>0.){'+#10+
+    '   // Do not align the fine tint with the four-metre grass carpet. The'+#10+
+    '   // clumps bend the lattice without another texture or noise lookup.'+#10+
+    '   // Each integer column preserves the 256 m origin wrap on both axes.'+#10+
+    '   vec2 patchUV=vec2(3.*p.x-2.*p.y,2.*p.x+4.*p.y);'+#10+
+    '   patchUV+=vec2(2.4,-1.7)*clumps+vec2(1.7,2.4)*moisture;'+#10+
+    '   grain=(gcGrassNoise(patchUV,255u)-.5)*fine;'+#10+
+    ' }'+#10+
+    ' float humid=smoothstep(.18,.83,moisture+.53*clumps+.13*grain);'+#10+
+    ' vec3 tint=mix(vec3(1.32,1.088,.866),vec3(.925,.984,1.047),humid);'+#10+
+    ' float depth=1.+.217*grain+.31*clumps+.127*(moisture-.5);'+#10+
     ' return tint*depth*vec3(.98,.943,1.045); }'+#10+
     'float gcSlopeRockMask(vec2 p,float normalUp){'+#10+
     ' float up=clamp(abs(normalUp),0.0,1.0);'+#10+
@@ -193,6 +202,27 @@ begin
   A:=Value(0,0)*(1-FX)+Value(1,0)*FX;B:=Value(0,1)*(1-FX)+Value(1,1)*FX;
   Result:=A*(1-FZ)+B*FZ;
 end;
+{ The unused 0.40625..0.46875 part of the fractional kind holds a
+  five-bit habitat value and four three-bit corner weights. At kind 7
+  a single-precision increment is exactly 2^-21. The integer family,
+  root seed, triangle, slope and the layout of the GPU buffer stay intact. }
+function GrassPatchHabitat(Kind:Single):Single;
+var F:Single;
+begin
+  F:=Kind-Trunc(Kind+0.5);
+  if F>=0.40625 then Exit((Trunc((F-0.40625)*2097152) shr 12)*(1/31));
+  Result:=EnsureRange(F*2.5,0.0,1.0);
+end;
+
+procedure SetGrassCover(var Patch:TGrassPatch;Corners:Word);
+var Family,Habitat:Integer;
+begin
+  if Corners=0 then Exit;
+  Family:=Trunc(Patch.Kind+0.5);
+  Habitat:=Round(31*GrassPatchHabitat(Patch.Kind));
+  Patch.Kind:=Family+0.40625+((Habitat shl 12) or (Corners and $fff))*(1/2097152);
+end;
+
 function WholeGrassPatch(X,Z,Kind: Integer): TGrassPatch;
 begin
   Result:=Default(TGrassPatch);Result.Base:=Vec(X+0.5,0,Z+0.5);

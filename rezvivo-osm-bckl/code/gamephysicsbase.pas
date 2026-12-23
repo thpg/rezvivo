@@ -76,9 +76,10 @@ type
     FRoadSlopeValid: Boolean;
     FRoadSlopeMissSec, FRoadSlopeMissM: Single;
     FFitSlopeMissSec, FFitSlopeMissM: Single;
+    function ConstrainWheelStep(const Position, Movement: TVector3): TVector3;
     procedure SampleWheelPair(const Dir:TVector3;
       HalfSpan,FrontX,FrontZ,RearX,RearZ:Single;
-      out FrontY,RearY:Single;out FSrc,RSrc:TGroundHitSource;out FHit,RHit:Boolean);
+      out FrontY,RearY:Single;out FSrc,RSrc:TGroundHitSource;out FHit,RHit:Boolean; MeshOnly:Boolean=False);
     procedure ResetSlopeTracking;
 
     function GroundHeightAtPosition(const Pos: TVector3): Single;
@@ -1157,7 +1158,7 @@ end;
 
 procedure TCustomActorPhysics.SampleWheelPair(const Dir:TVector3;
   HalfSpan,FrontX,FrontZ,RearX,RearZ:Single;
-  out FrontY,RearY:Single;out FSrc,RSrc:TGroundHitSource;out FHit,RHit:Boolean);
+  out FrontY,RearY:Single;out FSrc,RSrc:TGroundHitSource;out FHit,RHit:Boolean; MeshOnly:Boolean);
 var Front,Rear:TWheelRun;FT,RT:TWheelTouch;Source:TWheelSurface;
     Offset,Height,Pitch,Radius:Single;Leader:PWheelTrack;
 begin
@@ -1166,7 +1167,8 @@ begin
     and (FState.PhysicsLOD<>plMinimal) then begin
     Radius:=FState.ScaledWheelRadius;
     Source:=FState.WheelSurface;
-    if not Source.Active then begin
+    if MeshOnly then Source.Ray:=nil
+    else if not Source.Active then begin
       if Assigned(FState.GroundQuery) then Source.Ray:=FState.GroundQuery
       else if Assigned(FActor) and Assigned(FActor.Viewport) then Source.Ray:=@WheelRay;
     end;
@@ -1196,6 +1198,7 @@ begin
       Inc(FProfileFallbacks);
     end;
   end;
+  if MeshOnly then begin FHit:=False; RHit:=False; Exit end;
   { Unavailable profile or an actor without a tyre rig. A missing tile
     must keep the original two-wheel lease and retry rules. }
   FrontY:=FindGroundHeightAt(FrontX,FrontZ,FSrc,FHit);
@@ -1672,6 +1675,45 @@ begin
     Target:=Wanted;
     Result:=False;
   end;
+end;
+
+function TCustomActorPhysics.ConstrainWheelStep(const Position, Movement: TVector3): TVector3;
+var
+  Dir: TVector3;
+  D2: Double;
+  Arm,Front,Rear: Single;
+  FrontSrc,RearSrc: TGroundHitSource;
+  FrontOk,RearOk: Boolean;
+begin
+  Result:=ConstrainGroundMovement(Position,Movement);
+  if (Result.LengthSqr+1e-12>=Movement.LengthSqr) or not FWheelProfileValid or
+     not FSmoothedGroundYValid or not FState.WheelContactAtOrigin or
+     not Assigned(FState.WheelSurface.Collect) then Exit;
+
+  { A long display frame can cover several metres (fast playback or slow
+    rendering). The previous wheel support is still valid at the current
+    physical position. Refresh BOTH tyres there, from resident triangles
+    only, before leaving its radius. Never renew on a teleport, wait for a
+    worker, query a pending provider or validate the desired destination
+    across an untested gap. A miss clears FWheelProfileValid until the next
+    ordinary frame, so later substeps cannot keep polling the same gap. }
+  D2:=Sqr(Double(Position.X)-FGroundProbePosition.X)+Sqr(Double(Position.Z)-FGroundProbePosition.Z);
+  if (D2>Sqr(GroundPlaneRadius)+0.00001) or (D2<Sqr(GroundPlaneRadius*0.5)) then Exit;
+  Arm:=Max(0.1,FState.ModelHalfLength-FState.ScaledWheelInset);
+  Dir:=FState.ForwardDir;
+  SampleWheelPair(Dir,Arm,Position.X+Dir.X*Arm,Position.Z+Dir.Z*Arm,
+    Position.X-Dir.X*Arm,Position.Z-Dir.Z*Arm,Front,Rear,
+    FrontSrc,RearSrc,FrontOk,RearOk,True);
+  if not (FrontOk and RearOk) then Exit;
+
+  Front:=Front-FState.FrontWheelContactOffset;
+  Rear:=Rear-FState.RearWheelContactOffset;
+  FGroundProbePosition:=Position;
+  FGroundGradient:=Dir*((Front-Rear)/(2*Arm));
+  FGroundGradient.Y:=0;
+  FSmoothedGroundY:=(Front+Rear)*0.5;
+  FState.LastGroundY:=FSmoothedGroundY;
+  Result:=ConstrainGroundMovement(Position,Movement);
 end;
 
 function TCustomActorPhysics.ConstrainGroundMovement(

@@ -37,7 +37,7 @@ type
   TWorkoutPreview = class(TCastleUserInterface)
   private
     FWorkout:    TWorkoutFile;
-    FShowGrid:   Boolean;
+    FShowGrid, FLightPlayback: Boolean;
     FMaxPower:   Single;   { верхний край шкалы; 1.5 = 150% FTP }
     FFtpWatts:   Integer;  { FTP пользователя в ваттах }
     FHoverIndex: Integer;  { индекс сегмента под мышью, -1 = нет }
@@ -63,6 +63,7 @@ type
     procedure Update(const SecondsPassed: Single;
       var HandleInput: Boolean); override;
 
+    property LightPlayback: Boolean read FLightPlayback write FLightPlayback;
     property ShowGrid: Boolean read FShowGrid write FShowGrid;
     property MaxPower: Single  read FMaxPower write FMaxPower;
     property FtpWatts: Integer read FFtpWatts write FFtpWatts;
@@ -263,7 +264,7 @@ begin
   FTooltipLabel.Caption := Txt;
 
   { Прикидочная ширина: примерно 9 px на символ при FontScale 0.85,
-    плюс по 14 px полей с каждой стороны. С запасом, чтобы стрелка → 
+    плюс по 14 px полей с каждой стороны. С запасом, чтобы стрелка →
     и широкие символы тоже влезли. }
   TooltipW := Length(Txt) * 9.0 + 28;
   TooltipH := 28;
@@ -358,7 +359,7 @@ var
   LowPower, HighPower: Single;
   I: Integer;
   Seg: TWorkoutSegment;
-  Col, ShadowCol: TCastleColor;
+  Col, ShadowCol, Marker, Grid: TCastleColor;
   Playback, IsCurrent: Boolean;
 
   procedure DrawPart(const Amount, Light: Single);
@@ -367,7 +368,9 @@ var
     RightX := X + BarW * Amount - Inset;
     if RightX <= X + Inset then Exit;
     RightH := H1 + (H2-H1) * Amount;
-    C := Vector4(Col.X*Light, Col.Y*Light, Col.Z*Light, Col.W);
+    if Playback and FLightPlayback then
+      C := Vector4(1-(1-Col.X)*Light, 1-(1-Col.Y)*Light, 1-(1-Col.Z)*Light, Col.W)
+    else C := Vector4(Col.X*Light, Col.Y*Light, Col.Z*Light, Col.W);
     DrawPrimitive2D(pmTriangleFan,
       [Vector2(X+Inset, Y0+Inset), Vector2(RightX, Y0+Inset),
        Vector2(RightX, Y0+Max(Inset, RightH-Inset)),
@@ -385,12 +388,19 @@ begin
   if TotalDur<=0 then Exit;
   ChartBaseY := R.Bottom+4;
   Playback := FPlaybackIndex>=0;
+  Marker := White;
+  Grid := Vector4(1,1,1,0.15);
+  ShadowCol := Vector4(0,0,0,0.55);
+  if Playback and FLightPlayback then begin
+    Marker := MenuText;
+    Grid := MenuBorder;
+    ShadowCol := Vector4(0,0,0,0);
+  end;
   CursorX := R.Left+4;
   if FPlaybackIndex>=FWorkout.Segments.Count then CursorX:=CursorX+ChartW;
   if FShowGrid then
     DrawRectangle(FloatRectangle(R.Left+4, ChartBaseY+PowerToY(1,MaxBarH),
-      ChartW, 1), Vector4(1,1,1,0.15));
-  ShadowCol := Vector4(0,0,0,0.55);
+      ChartW, 1), Grid);
   TimeBefore := 0;
   for I:=0 to FWorkout.Segments.Count-1 do begin
     Seg := FWorkout.Segments[I];
@@ -413,31 +423,33 @@ begin
     Col:=WorkoutSegmentColor(Seg,FIntensity);
     if IsCurrent then
       DrawRectangle(FloatRectangle(X,ChartBaseY,BarW,MaxBarH),Vector4(1,1,1,0.05));
-    if Inset>0 then
+    if (Inset>0) and (ShadowCol.W>0) then
       DrawPrimitive2D(pmTriangleFan,
         [Vector2(X,Y0),Vector2(X+BarW,Y0),
          Vector2(X+BarW,Y0+H2),Vector2(X,Y0+H1)],ShadowCol);
     Brightness:=1;
-    if Playback and (I>=FPlaybackIndex) then Brightness:=0.38;
+    if Playback and (I>=FPlaybackIndex) then begin
+      if FLightPlayback then Brightness:=0.54 else Brightness:=0.38;
+    end;
     if I=FHoverIndex then Brightness:=Brightness*(1-HOVER_DARKEN);
     DrawPart(1,Brightness);
     if IsCurrent then begin
       Fraction:=EnsureRange(FPlaybackTime/Max(0.001,Seg.Duration),0.0,1.0);
       DrawPart(Fraction,1);
       CursorX:=X+BarW*Fraction;
-      DrawRectangle(FloatRectangle(X,ChartBaseY-2,BarW,2),Vector4(1,1,1,0.5));
+      DrawRectangle(FloatRectangle(X,ChartBaseY-2,BarW,2),Marker);
     end;
   end;
   if Playback then begin
-    DrawRectangle(FloatRectangle(R.Left+4,R.Bottom,ChartW,2),Vector4(1,1,1,0.15));
+    DrawRectangle(FloatRectangle(R.Left+4,R.Bottom,ChartW,2),Grid);
     if CursorX>R.Left+4 then
       DrawRectangle(FloatRectangle(R.Left+4,R.Bottom,CursorX-R.Left-4,2),MenuAccent);
     { The marker follows actual stage time: pause freezes it, skip jumps to the
       next stage, and restarting returns to the beginning without interpolation. }
-    DrawRectangle(FloatRectangle(CursorX-1,ChartBaseY,2,MaxBarH),White);
+    DrawRectangle(FloatRectangle(CursorX-1,ChartBaseY,2,MaxBarH),Marker);
     DrawPrimitive2D(pmTriangles,
       [Vector2(CursorX-4,R.Top),Vector2(CursorX+4,R.Top),
-       Vector2(CursorX,R.Top-5)],White);
+       Vector2(CursorX,R.Top-5)],Marker);
   end;
 end;
 

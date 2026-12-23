@@ -137,6 +137,11 @@ begin
  Check((A<>B)and(M<>N),'private stream and metadata');
  A.ReadBuffer(V,1);Check((V=1)and(B.Position=0),'independent cursors');
  M.Integers['revision']:=99;E:=CharacterExtra(Path,'sample');Check(E.Integers['revision']=1,'private metadata');FreeAndNil(E);
+ E:=CharacterExtraFields(Path,['sample','missing','sample']);
+ Check((E.Count=1)and(E.Objects['sample'].Integers['revision']=1),'selected header fields');
+ E.Objects['sample'].Integers['revision']:=42;FreeAndNil(E);
+ E:=CharacterExtraFields(Path,['sample']);
+ Check(E.Objects['sample'].Integers['revision']=1,'selected fields are private');FreeAndNil(E);
  After:=CharacterAssetStatistics;Check(After.HeaderReads=Before.HeaderReads+1,'header cached');
  Check((After.BlockReads=Before.BlockReads+1)and(After.BlockHits=Before.BlockHits+1),'block cached');
  ClearCharacterAssetLibrary;Check((A.Size=8)and(N.Integers['revision']=1),'leases survive cache clear');

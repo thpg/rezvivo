@@ -34,11 +34,13 @@ bool Context::reflect(const ReflectionCamera* camera,uint64_t expectedScene) {
     if(!active || active->id!=expectedScene || !reflectionPipeline) return false;
     Frame& f=acquireFrame();readTiming(f);
     f.scene=active;memcpy(f.views.mapped,camera,sizeof(*camera));
+    // Optional std430 tail of a single uint. The public input stays intact.
+    memcpy(static_cast<unsigned char*>(f.views.mapped)+sizeof(*camera),&worldMask,sizeof(worldMask));
     // Surface references carry the per-mesh opaque count since ABI 11.
     static_cast<ReflectionCamera*>(f.views.mapped)->depthRange[2]=parkedRange;
     VkWriteDescriptorSetAccelerationStructureKHR as{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};as.accelerationStructureCount=1;as.pAccelerationStructures=&active->tlas;
     VkDescriptorImageInfo ai{sampler,alpha.view,VK_IMAGE_LAYOUT_GENERAL},ni{sampler,reflectionNormal.view,VK_IMAGE_LAYOUT_GENERAL},di{sampler,reflectionDepth.view,VK_IMAGE_LAYOUT_GENERAL},oi{VK_NULL_HANDLE,reflectionOutput.view,VK_IMAGE_LAYOUT_GENERAL},atlas{sampler,reflectionAtlas.view,VK_IMAGE_LAYOUT_GENERAL};
-    VkDescriptorBufferInfo cb{active->parts.back()->cards.handle,0,active->parts.back()->cards.size},vb{f.views.handle,0,sizeof(*camera)},sb{active->surfaceRefs.handle,0,active->surfaceRefs.size};
+    VkDescriptorBufferInfo cb{active->parts.back()->cards.handle,0,active->parts.back()->cards.size},vb{f.views.handle,0,sizeof(*camera)+sizeof(worldMask)},sb{active->surfaceRefs.handle,0,active->surfaceRefs.size};
     VkWriteDescriptorSet writes[9]{};uint32_t slots[]={0,2,3,4,5,6,7,8,9};VkDescriptorType types[]={VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER};
     for(int i=0;i<9;++i){auto& w=writes[i];w.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;w.dstSet=f.set;w.dstBinding=slots[i];w.descriptorCount=1;w.descriptorType=types[i];}
     writes[0].pNext=&as;writes[1].pImageInfo=&ai;writes[2].pBufferInfo=&cb;writes[3].pBufferInfo=&vb;writes[4].pImageInfo=&ni;writes[5].pImageInfo=&di;writes[6].pImageInfo=&oi;writes[7].pBufferInfo=&sb;

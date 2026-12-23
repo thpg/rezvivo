@@ -7,10 +7,13 @@ uniform float uDistanceOverride;
 uniform vec4 uLodDistances;
 in vec3 vColor;
 in vec2 vBlade;
+in vec2 vStrip;
 flat in int vForm;
 in vec3 vBladeGain;
 flat in float vPopulation;
 in vec2 vSurfaceXZ;
+uniform float uGrassFall;
+in float vCanopy;
 in float vSlopeUp;
 flat in vec2 vBladeRange;
 flat in vec2 vWeedRange;
@@ -25,26 +28,65 @@ in vec2 vRoot;
 in vec3 vShadowRelative;
 /*__GRASS_SHADOW_LIBRARY__*/
 /*__GRASS_SURFACE_LIBRARY__*/
+// Soil and seasonal litter stay on the existing horizontal surface, with
+// the same subpixel footprint as the blades and no additional depth pass.
+vec3 gcForestBed(vec3 turf,vec2 p,float shelter,float fall,float footprint,float d){
+  if(shelter<.01 && fall<.01)return turf;
+  float small=1.-smoothstep(.012,.058,footprint);
+  float pile=gcGrassNoise(vec2(p.x+p.y,p.y-p.x),255u);
+  float grain=small>0.?gcGrassNoise(p*8.,2047u)-.5:0.;
+  float wear=smoothstep(.29,.98,shelter+.36*(pile-.5)+.22*grain);
+  float coverage=clamp(.057+.17*wear+fall*(.11+.63*shelter),0.,1.);
+  vec3 soil=vec3(.31,.237,.147)*(.77+.3*pile+.26*grain);
+  vec3 bed=mix(turf,soil,.81*wear);
+  vec3 mean=mix(vec3(.397,.293,.156),vec3(.71,.436,.132),fall);
+  bed=mix(bed,mean,coverage*(.13+.14*pile));
+  float detail=small*(1.-smoothstep(14.,42.,d));
+  if(detail<.01)return bed;
+  // Integer rotation keeps the 256 m world wrap continuous. Jitter angle,
+  // position and species independently of the live patch or its clip triangle.
+  vec2 q=mat2(4.,3.,-3.,4.)*p;
+  uvec2 id=uvec2(ivec2(floor(q)));
+  float hit=gcGrassHash(id,255u);
+  if(hit>coverage*(.38+1.12*pile))return bed;
+  float choice=gcGrassHash(id+uvec2(41,177),255u);
+  float shape=gcGrassHash(id+uvec2(522,39),255u);
+  vec2 pt=fract(q)-.5-.265*(vec2(choice,shape)-.5);
+  float angle=6.2831853*fract(51.14*choice+shape);
+  vec2 axis=vec2(cos(angle),sin(angle));
+  vec2 leaf=vec2(dot(pt,axis),dot(pt,vec2(-axis.y,axis.x)));
+  leaf/=vec2(.17+.16*shape,.063+.127*choice);
+  float halfWidth=1.-leaf.x*leaf.x;
+  if(choice>.64)halfWidth*=.72+.28*cos(leaf.x*10.);
+  float aa=clamp(footprint*21.,.055,1.);
+  float edgeDist=abs(leaf.y-.13*leaf.x*leaf.x)-halfWidth;
+  float mask=1.-smoothstep(-aa,aa,edgeDist);
+  float vein=(1.-smoothstep(.025,.11+aa,abs(leaf.y)))*(1.-aa);
+  vec3 pigment=mix(vec3(.49,.22,.076),vec3(.93,.68,.185),shape);
+  pigment=mix(vec3(.40,.29,.145),pigment,.33+.67*fall);
+  pigment*=.84+.12*sign(leaf.y)+.07*vein+.18*grain;
+  return mix(bed,pigment,.92*mask*detail);
+}
 out vec4 fragColor;
 float edge(vec2 a,vec2 b,vec2 p){vec2 d=b-a;return d.x*(p.y-a.y)-d.y*(p.x-a.x);}
 // Independent tests, shared by the baseline and reordered paths. Derivatives
 // are captured in main before either call; no implicit texture derivative is
 // allowed here, including when this rejects only part of a fragment quad.
-void rejectGrassCoverage(float lod,float visibility,float noise){
+float grassFade=1.0;
+void rejectGrassCoverage(float lod,float visibility){
   if(uBake==0 && uMode!=2){
-    if(uMode==0){if(noise>=(1.0-lod)*visibility*vPopulation)discard;}
-    // The horizontal canopy is a decal over terrain, not a silhouette.
-    // Screen-door fading against sand/soil exposes a regular moving grid.
-    else if(vSlice==3){if(visibility<=0.0)discard;}
-    else{if(1.0-noise>lod*visibility)discard;}
+    // Use the blend already enabled for the grass draw. Selecting a single
+    // opaque blade/card by screen pixel changes the pattern at every pan.
+    if(uMode==0)grassFade=(1.-lod)*visibility*vPopulation;
+    else if(vSlice==3)grassFade=visibility;
+    else grassFade=lod*visibility*(1.-vTopBlend);
+    if(grassFade<=.025)discard;
   }
   if(uMode!=0 || vForm>=4){
     vec3 e=vec3(edge(vAB.xy,vAB.zw,vRoot),edge(vAB.zw,vC,vRoot),edge(vC,vAB.xy,vRoot));
     if(!(all(greaterThanEqual(e,vec3(0)))||all(lessThanEqual(e,vec3(0)))))discard;
   }
   if(uMode!=0){
-    float angleNoise=fract(52.9829189*fract(dot(floor(gl_FragCoord.xy)+vec2(37,113),vec2(0.00583715,0.06711056))));
-    if(vSlice!=3 && angleNoise<vTopBlend)discard;
     if(vSlice!=3 && vUV.y>vWeedCard.x && vWeedCard.y<0.5)discard;
   }
 }
@@ -117,13 +159,25 @@ void main(){
   // in local blade coordinates, independent of resolution and camera roll.
   // Do not widen silhouettes in precomputed cards.
   float stemHalf=0.,bladeCover=1.;
+  // The host triangles do not describe the curved outline. Filter its
+  // veins and edge in leaf coordinates before the first discard.
+  vec2 leafPixel=vec2(0.);
+  if(vForm==4)leafPixel=max(fwidth(vBlade),vec2(.0001));
   if(uMode==0 && uBake==0){
     vec2 span=max(abs(dFdx(vBlade)),abs(dFdy(vBlade)));
+    float stripPixel=max(fwidth(vStrip.x),.00001);
     stemHalf=min(.42,.54*span.y);
     // Integrate a subpixel strip against the opaque terrain. Keep the
     // resolved centre of a leaf opaque and keep its existing depth.
     float inv=1./max(.0001,span.y);
     bladeCover=clamp(min(2.*inv,.5+(1.-abs(vBlade.y))*inv),.04,1.);
+    if(vStrip.y>=0.){
+      // Intersection of the actual strip with a one-pixel box. A blade
+      // narrower than the footprint can never fully cover this sample.
+      float left=max(-vStrip.y,vStrip.x-.5*stripPixel);
+      float right=min(vStrip.y,vStrip.x+.5*stripPixel);
+      bladeCover=clamp((right-left)/stripPixel,0.,1.);
+    }
     if(vForm==20 || (vForm>=7 && vForm<=11) || vForm==16)
       bladeCover=min(bladeCover,clamp(.092*inv,.11,1.));
     if(vForm==6 || vForm==14 || vForm==15 || vForm==22)
@@ -138,8 +192,7 @@ void main(){
     lod=smoothstep(vWeedRange.x,vWeedRange.y,d);
   float visibility=1.0-smoothstep(uLodDistances.z,uLodDistances.w,d);
   float vergeCover=1.;
-  float noise=fract(52.9829189*fract(dot(floor(gl_FragCoord.xy),vec2(0.06711056,0.00583715))));
-  if(uCheapRejects!=0)rejectGrassCoverage(lod,visibility,noise);
+  if(uCheapRejects!=0)rejectGrassCoverage(lod,visibility);
   // Reject transparent fragments before computing the roadside and
   // bedrock noise. Both atlas gradients were taken before any discard.
   vec4 c=vec4(vColor,1);
@@ -147,8 +200,8 @@ void main(){
     c=textureGrad(uAtlas,vec3(vUV,float(vKind*4+vSlice)),uvDx,uvDy);
     if(uMode==1 && vSlice!=3){
       float cover=c.a*smoothstep(0.025,min(0.75,max(0.075,vWeedCard.x*0.75)),vUV.y);
-      float alphaNoise=fract(52.9829189*fract(dot(floor(gl_FragCoord.xy)+vec2(79,23),vec2(0.06711056,0.00583715))));
-      if(alphaNoise>=cover)discard;
+      if(cover<.069)discard;
+      bladeCover=smoothstep(.04,.94,cover);
     }
   }
   if(uBake==0) {
@@ -164,6 +217,8 @@ void main(){
         // patch as soon as the first part of its soil becomes visible.
         vergeCover=growth*growth;
         if(vergeCover<=.002)discard;
+      }else if(uMode==1){
+        vergeCover=growth*growth;
       }else if(growth<.999 && (growth<=.001 ||
                growth<=gcGrassHash(uvec2(ivec2(floor(vSurfaceXZ*64.))),16383u)))discard;
     }else
@@ -172,9 +227,13 @@ void main(){
     // The terrain already contains the overhead grass/rock blend. A second
     // opaque carpet here would paint green over the exposed bedrock.
     if(uMode!=0 && vSlice==3 && rock>0.001)discard;
-    if(noise<rock)discard;
+    vergeCover*=1.-rock;
   }
-  if(uCheapRejects==0)rejectGrassCoverage(lod,visibility,noise);
+  if(uCheapRejects==0)rejectGrassCoverage(lod,visibility);
+  if(uBake==0 && uMode!=2){
+    bladeCover*=grassFade*vergeCover;
+    if(bladeCover<.037)discard;
+  }
   vec3 referenceLight=(vec3(0.55,0.64,0.50)+vec3(1,0.96,0.9)*(2.55*0.68))*0.55;
   if(uMode!=0){
     c.rgb/=max(c.a,0.00001);
@@ -265,16 +324,40 @@ void main(){
     if(vForm>=4 && vForm<20){
       float t=vBlade.x,s=abs(vBlade.y);
       if(vForm==4){
-        // A broad heart-shaped burdock leaf, with a narrow petiole at its root.
-        float lamina=clamp((t-.203)/.797,0.,1.);
-        float outline=pow(max(0.,sin(3.14159265*pow(lamina,.688))),.86);
-        outline*=.769+.046*sin(t*58.+vUV.y*5.)+.020*sin(t*101.+vBlade.y);
-        // The shared diagonal defines a ridge. Cut the tapered end
-        // inside its triangular outline so both edges can undulate.
-        float taper=(1.-t)*(1.26+.098*sin(37.*t+3.16*vBlade.y)+.109*vUV.x);
-        outline=min(outline,taper);
-        if(s>max(.019+.008*vUV.x,outline))discard;
-        relief*=mix(1.22,1.,smoothstep(.18,.28,t));
+        // A narrow petiole widens into two unequal rounded lobes.
+        // Taper within both edges of the diamond, all the way to the tip.
+        float v=vBlade.y;
+        // Both lobes start past the shoulder at t=.384, so the change
+        // in slope is at the petiole and never across the leaf blade.
+        float start=.403+.028*(1.-smoothstep(.0,.245,s))+.016*v;
+        float a=clamp((t-start)/(1.-start),0.,1.);
+        float sides=1.+(.071+.04*vUV.x)*v;
+        float detail=1.-smoothstep(.011,.055,leafPixel.x);
+        float rim=sin(38.*t+2.81*v+5.*vUV.y);
+        float fray=sin(96.*t+6.6*v+4.*vUV.x);
+        float width=sqrt(a)*(1.-a)*(1.46-.79*a)*sides;
+        width*=1.+.069*rim+.031*detail*fray;
+        float stem=(.019-.008*t+.004*vUV.x)*(1.-smoothstep(.38,.92,t));
+        float outline=max(stem,width);
+        if(s>outline)discard;
+        float uv=clamp(s/max(.001,outline),.0,1.);
+        float margin=max(.00001,leafPixel.y+.85*leafPixel.x);
+        if(uBake==0)bladeCover*=clamp(.5+(outline-s)/margin,.0,1.);
+        // Veins stay attached to the leaf when it moves. Fade secondary
+        // veins by their projected width and keep the midrib continuous.
+        float ribWidth=mix(.018,.004,smoothstep(.36,.94,t));
+        float centre=(1.-smoothstep(max(.0,ribWidth-.5*margin),ribWidth+.53*margin,s))
+                     *min(1.,2.*ribWidth/margin);
+        float branch=(t-.217*s-.168*s*s)*(7.3+1.94*vUV.x)+.33*v+vUV.y;
+        float mid=abs(fract(branch)-.5);
+        float raised=(1.-smoothstep(.006,.069+2.*margin,mid))*detail;
+        raised*=smoothstep(.015,.125,s)*(1.-smoothstep(.74,.984,uv));
+        float corrugation=cos(6.283185*branch)*.06*detail;
+        float curl=.105*uv*uv-.145*uv+.041*rim*uv;
+        float mottling=.039*sin(51.*v+17.*t+1.5*rim)*detail+.053*sin(14.*t-9.*v+3.*vUV.y);
+        float lobe=1.+curl+corrugation+mottling+.115*v;
+        float flesh=mix(1.16,lobe,smoothstep(.32,.435,t));
+        relief*=clamp(flesh+.205*raised+.285*centre,.67,1.47);
       }else if(vForm==5){
         float f=t+.049*sin(t*9.+vUV.y)+.043*vBlade.y;
         float tooth=abs(fract(f*(5.+2.*vUV.x)+.095*sin(t*37.))-.5)*2.;
@@ -321,14 +404,29 @@ void main(){
       }
     }
     if(vForm==3){
-      // A frond silhouette with paired leaflets, retaining a central rachis.
-      float leaflet=abs(fract(vBlade.x*7.0)-0.5)*2.0;
-      if(abs(vBlade.y)>mix(0.20,1.0,smoothstep(0.08,0.62,leaflet)))discard;
+      // Paired pinnae lean toward the tip. Their length and the
+      // stagger of the two sides vary in fixed leaf coordinates.
+      float pinna=vBlade.x*(6.55+2.2*vUV.y)-.57*bladeS+.21*step(0.,vBlade.y);
+      float id=fract(floor(pinna)*.618+vUV.y);
+      float lobe=abs(fract(pinna)-.5)*2.;
+      float tip=1.-smoothstep(.76,1.,vBlade.x);
+      float shape=(.65+.35*id)*(.18+.82*tip);
+      float margin=mix(.073,shape,1.-smoothstep(.19,.97,lobe));
+      float detail=1.-smoothstep(3.1,7.4,d);
+      if(bladeS>mix(.64+.27*tip,margin,detail))discard;
+      relief*=1.+detail*(.19*(1.-smoothstep(.025,.16,lobe))+.09*id-.107*bladeS);
     }
     float rootShade=mix(.59,1.07,smoothstep(.04,.77,bladeT));
     if(vForm!=0 && vForm!=23)rootShade=mix(.66,1.03,smoothstep(.04,.62,bladeT));
     if(vForm==14 || vForm==15)rootShade=1.0;
     c.rgb=vColor*(1.-.065*bladeS)*rootShade*vBladeGain;
+    // Small groups of sun-bleached tips on otherwise green plants.
+    // Keep the ground and card bakes unchanged, fade before their transition.
+    if(uBake==0 && (vForm==0 || vForm==23)) {
+      float tip=smoothstep(.32,.94,bladeT);
+      float straw=smoothstep(.71,.99,vUV.y)*tip*(1.-.71*vCanopy);
+      c.rgb*=mix(vec3(1.),vec3(1.39,1.156,.94),straw*(1.-lod));
+    }
     if(d<5.5 && (vForm<4 || vForm==23)){
       float closeGain=1.-smoothstep(1.3,5.5,d);
       float vein=1.-smoothstep(.018,.083,bladeS);
@@ -351,7 +449,9 @@ void main(){
       }
       c.rgb*=mix(vec3(1.),vec3(bulge)*vec3(.966+.345*tip,.965+.104*tip,1.056-.115*tip),closeGain);
     }
-    if(vForm==4 || vForm==5 || vForm==12 || vForm==13 || (vForm>=17 && vForm<20)){
+    if(vForm==4){
+      c.rgb*=mix(vec3(1.115,1.044,.838),vec3(.964,1.,1.129),smoothstep(.138,.418,vBlade.x));
+    }else if(vForm==5 || vForm==12 || vForm==13 || (vForm>=17 && vForm<20)){
       float vein=1.0-smoothstep(0.018,0.05,abs(vBlade.y));
       if(d<5.2){
         float v=vBlade.y,s=abs(v);
@@ -361,10 +461,6 @@ void main(){
         float wrinkles=.038*sin(vBlade.x*96.+v*29.)+.054*sin(vBlade.x*24.+v*5.);
         float rim=smoothstep(.57,.98,s);
         float crossLight=1.+(.5-adaxial)*.28+.09*raised+.21*rim+wrinkles;
-        if(vForm==4){
-          float fan=cos(17.*v+3.8*sin(5.*vBlade.x)+3.*vUV.y);
-          crossLight+=.108*fan+.204*raised+.076*rim;
-        }
         float leaf=clamp(.89*crossLight+.32*vein,.69,1.49);
         c.rgb*=mix(vec3(1.),leaf*vec3(.93,1.,1.15),1.-smoothstep(2.,5.2,d));
       }else c.rgb*=1.0+0.10*vein;
@@ -394,6 +490,16 @@ void main(){
   }
   if(uBake==0 || uBake==3){
     c.rgb*=gcGrassSurface(vSurfaceXZ,footprint);
+    if(uBake==0){
+      float exposure=mix(.72,1.,vCanopy);
+      c.rgb*=mix(vec3(1.),vec3(1.54,.927,.745),uGrassFall*exposure);
+      if(uMode!=0 && vSlice==3)
+        c.rgb=gcForestBed(c.rgb,vSurfaceXZ,vCanopy,uGrassFall,footprint,d);
+      else {
+        c.rgb*=mix(vec3(1.),vec3(1.09,.84,.72),vCanopy);
+        if(uMode!=0)bladeCover*=1.-.74*smoothstep(.38,1.,vCanopy);
+      }
+    }
   }
   fragColor=vec4(c.rgb,1);
 #ifdef GRASS_SHADOW
@@ -402,8 +508,6 @@ void main(){
     PLUG_fragment_modify(fragColor);
   }
 #endif
-  if(uMode==0 && uBake==0)fragColor.a=bladeCover;
-  // Side cards retain opaque coverage and depth. The ground decal uses
-  // a continuous blend and writes no depth.
-  if(uBake==0 && uMode==1 && vSlice==3)fragColor.a=clamp(visibility*c.a*vergeCover,0.0,1.0);
+  if(uBake==0 && uMode!=2)fragColor.a=clamp(bladeCover,0.,1.);
+  if(uBake==0 && uMode==1 && vSlice==3)fragColor.a*=c.a;
 }

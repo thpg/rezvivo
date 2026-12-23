@@ -495,7 +495,7 @@ begin
     end;
     C.PublishFit(P.Fit);C.EnsureNativeSkinReady;
     C.UpdateAppearance(0,0,FSimulation.AppearanceEffort,FSimulation.AppearancePhase,
-      FSimulation.AppearanceBreathPhase,FSimulation.AppearanceBreathLoad);
+      FSimulation.AppearanceBreathPhase,FSimulation.AppearanceBreathLoad,Activity<>caCycling);
     EndEvaluation;
     Dec(Old.Users);
   except

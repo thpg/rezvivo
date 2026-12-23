@@ -130,7 +130,8 @@ var
   B: TCacheBatch;
   T: TCacheTile;
   Root: TX3DRootNode;
-  Lod: TLODNode;
+  Lod, Fixtures: TLODNode;
+  FixtureDistance: Single;
   Group: TAbstractGroupingNode;
   Shape: TShapeNode;
   Placement: TTransformNode;
@@ -181,20 +182,35 @@ begin
        (T.Scene.RootNode = nil) or not T.Active then Continue;
     Root := T.Scene.RootNode;
     Lod := nil;
+    Fixtures := nil;
     for I := 0 to Root.FdChildren.Count - 1 do
-      if Root.FdChildren[I] is TLODNode then Lod := TLODNode(Root.FdChildren[I]);
-    if (Lod = nil) or (Lod.FdChildren.Count < 3) then Continue;
-    Li := SaveLod(Lod);
-    if Mode = 'lod' then
+      if Root.FdChildren[I] is TLODNode then
+      begin
+        if Root.FdChildren[I].X3DName='TileFixturesLOD' then Fixtures:=TLODNode(Root.FdChildren[I])
+        else Lod:=TLODNode(Root.FdChildren[I]);
+      end;
+    if (Lod=nil) or (Lod.FdChildren.Count<2) or (Lod.FdRange.Count<1) then Continue;
+    if (Fixtures=nil) and (Lod.FdRange.Count<2) then Continue;
+    if Mode='lod' then
     begin
-      Lod.FdRange.Send([PbrM, FullM]);
-      Lods[Li].Modified := True;
+      Li:=SaveLod(Lod);
+      if Fixtures=nil then Lod.FdRange.Send([PbrM,FullM])
+      else Lod.FdRange.Send([PbrM]);
+      Lods[Li].Modified:=True;
+      if Fixtures<>nil then
+      begin
+        Li:=SaveLod(Fixtures);
+        Fixtures.FdRange.Send([FullM]);
+        Lods[Li].Modified:=True;
+      end;
     end;
+    if Fixtures<>nil then FixtureDistance:=Fixtures.FdRange.Items[0]
+    else FixtureDistance:=Lod.FdRange.Items[1];
     P := Lod.FdCenter.Value;
     Row := TJSONObject.Create(['tile', T.Tile.ToString,
       'center_x', T.CenterX, 'center_z', T.CenterZ,
       'center_distance_m', (Camera-P).Length,
-      'pbr_m', Lod.FdRange.Items[0], 'full_m', Lod.FdRange.Items[1]]);
+      'pbr_m', Lod.FdRange.Items[0], 'full_m', FixtureDistance]);
     Rows.Add(Row);
     if not (Lod.FdChildren[0] is TAbstractGroupingNode) then Continue;
     Group := TAbstractGroupingNode(Lod.FdChildren[0]);

@@ -1,18 +1,23 @@
 unit GameViewConnectors;
 {$mode objfpc}{$H+}{$codepage UTF8}
 interface
-uses GameMenuTheme, Classes, SysUtils, CastleUIControls, CastleControls, GameMenuTile,
+uses GameMenuTheme,GameMenuKit, Classes, SysUtils, CastleUIControls, CastleControls, GameMenuTile,
   GameRouteLibraryData;
 type
   TConnectorsPage=class(TMenuEmbeddedPage)
   private
-    FStatus,FProgress,FUpload,FError:TCastleLabel;
+    FScroll:TMenuScrollView;
+    FBody:TMenuPanel;
+    FStatus,FProgress,FUpload,FError,FTitle,FIntro,FNote,FKeyLabel:TMenuLabel;
+    FLogged,FBusy:Boolean;
     FKey:TCastleEdit;
-    FConnect,FSync,FDisconnect:TCastleButton;
+    FConnect,FSync,FDisconnect,FHelp,FLogin:TMenuButton;
     FTask:TRouteTask;
     FUserId:Int64;
     FPoll:Single;
     FConnected:Boolean;
+    procedure ClickSignIn(Sender:TObject);
+    procedure AskDisconnect(Sender:TObject);
     procedure ClickConnect(Sender:TObject);
     procedure ClickSync(Sender:TObject);
     procedure ClickDisconnect(Sender:TObject);
@@ -23,45 +28,119 @@ type
   public
     constructor Create(AOwner:TComponent);override;
     destructor Destroy;override;
+    procedure Resize;override;
     procedure PageShown;override;
     procedure PageHidden;override;
     procedure Update(const SecondsPassed:Single;var HandleInput:Boolean);override;
   end;
 implementation
-uses GameWorkoutSchedule, UiTranslations, fpjson, CastleVectors, CastleURIUtils, CastleOpenDocument, VeloSiteAPI;
+uses Math,GameViewMenu,GameAccountChange,GameRideHistory,GameMenuSheets,
+  GameWorkoutSchedule,UiTranslations,fpjson,CastleOpenDocument,VeloSiteAPI;
 
 constructor TConnectorsPage.Create(AOwner:TComponent);
-var Col:TCastleVerticalGroup;Row:TCastleHorizontalGroup;L:TCastleLabel;B:TCastleButton;Background:TCastleRectangleControl;
-  function LabelText(const S:String;Size:Single):TCastleLabel;
-  begin Result:=TMenuLabel.Create(Self);BindUiText(Result, S);Result.FontSize:=Size;
-    Result.Color:=MenuText;Result.MaxWidth:=740;Col.InsertFront(Result);end;
-  function ButtonText(const S:String;Click:TNotifyEvent):TCastleButton;
-  begin Result:=TMenuButton.Create(Self);BindUiText(Result, S);Result.FontSize:=16;
-    Result.OnClick:=Click;Row.InsertFront(Result);end;
 begin
   inherited;FullSize:=True;
-  Background:=TCastleRectangleControl.Create(Self);Background.FullSize:=True;Background.Color:=MenuBackground;InsertBack(Background);
-  Col:=TCastleVerticalGroup.Create(Self);Col.Spacing:=18;Col.Anchor(hpLeft,20);Col.Anchor(vpTop,-24);InsertFront(Col);
-  L:=LabelText('Intervals.icu',23);
-  L:=LabelText(UiText('Connect Intervals.icu for routes, training schedule and smart-trainer uploads.'),16);
-  FStatus:=LabelText(UiText('Sign in to REZVIVO to connect a service.'),18);
-  L:=LabelText(UiText('Personal API key'),16);
-  FKey:=TMenuEdit.Create(Self);FKey.Name:='ConnectorApiKey';FKey.Text:='';FKey.Width:=480;FKey.PasswordChar:='*';Col.InsertFront(FKey);
-  Row:=TCastleHorizontalGroup.Create(Self);Row.Spacing:=10;Col.InsertFront(Row);
-  FConnect:=ButtonText(UiText('Connect'),@ClickConnect);
-  FSync:=ButtonText(UiText('Synchronize'),@ClickSync);
-  FDisconnect:=ButtonText(UiText('Disconnect'),@ClickDisconnect);
-  B:=ButtonText(UiText('Where to get the key'),@ClickSettings);
-  FUpload:=LabelText('',16);FUpload.Name:='IntervalsUploadStatus';
-  FProgress:=LabelText('',16);FError:=LabelText('',16);FError.Color:=MenuError;
-  L:=LabelText(UiText('Import starts with your latest rides and continues in the background.')+LineEnding+
-    UiText('Files without GPS are skipped. Disconnecting does not remove imported routes.'),16);
-  FSync.Exists:=False;FDisconnect.Exists:=False;
+  FScroll:=TMenuScrollView.Create(Self);
+  FScroll.FullSize:=True;FScroll.ScrollArea.AutoSizeToChildren:=False;InsertFront(FScroll);
+  FBody:=NewPanel(FScroll.ScrollArea,18);
+  FTitle:=NewText(FBody,'Intervals.icu',23,True);FTitle.CustomFont:=MenuHeading;
+  FIntro:=NewText(FBody,'',16);FIntro.Color:=MenuMuted;
+  BindUiText(FIntro,'Connect Intervals.icu for routes, training schedule and smart-trainer uploads.');
+  FStatus:=NewText(FBody,'',16,True);
+  FKeyLabel:=NewText(FBody,'',15,True);BindUiText(FKeyLabel,'Personal API key');
+  FKey:=TMenuEdit.Create(FBody);FKey.Name:='ConnectorApiKey';FKey.Text:='';
+  FKey.PasswordChar:='*';FKey.FontSize:=16;FBody.InsertFront(FKey);
+  FLogin:=NewButton(FBody,'ServiceSignIn','',@ClickSignIn,mbPrimary);
+  FConnect:=NewButton(FBody,'ConnectIntervals','',@ClickConnect,mbPrimary);
+  FSync:=NewButton(FBody,'SyncIntervals','',@ClickSync,mbPrimary);
+  FDisconnect:=NewButton(FBody,'DisconnectIntervals','',@AskDisconnect,mbDanger);
+  FHelp:=NewButton(FBody,'IntervalsHelp','',@ClickSettings,mbWhite);
+  FUpload:=NewText(FBody,'',15);FUpload.Name:='IntervalsUploadStatus';FUpload.Caption:='';
+  FProgress:=NewText(FBody,'',15);
+  FError:=NewText(FBody,'',15);FError.Color:=MenuError;
+  FNote:=NewText(FBody,'',14);FNote.Color:=MenuMuted;
 end;
+
+procedure TConnectorsPage.ClickSignIn(Sender:TObject);
+var Blocked:String;
+begin
+  Blocked:=RideHistoryForRider(0).AccountChangeError(False);
+  if Blocked=''then Blocked:=RiderAccountChangeError(0);
+  if Blocked<>''then begin FError.Caption:=UiText(Blocked);Resize;Exit end;
+  ViewMenu.OpenLocalRiderLogin(0);
+end;
+
+procedure TConnectorsPage.AskDisconnect(Sender:TObject);
+begin
+  if not FConnected then Exit;
+  ConfirmMenuAction(Self,Container,UiText('Disconnect'), 'Intervals.icu',
+    UiText('Disconnecting does not remove imported routes.'),UiText('Disconnect'),
+    @ClickDisconnect,0,True,'ConfirmDisconnect');
+end;
+
+procedure TConnectorsPage.Resize;
+var Pad,W,Y,BW:Single;Small:Boolean;
+  procedure Line(L:TMenuLabel;Gap:Single);
+  begin
+    L.Exists:=L.Caption<>'';
+    if not L.Exists then Exit;
+    L.MaxWidth:=W;AtTop(L,Pad,Y);Y:=Y+L.EffectiveHeight+Gap;
+  end;
+  procedure Pair(A,B:TMenuButton;const LeftTitle,RightTitle:String);
+  begin
+    Place(A,Pad,Y,BW,46);FitButton(A,UiText(LeftTitle));
+    if B<>nil then begin
+      if Small then begin Y:=Y+54;Place(B,Pad,Y,BW,46)end
+      else Place(B,Pad+BW+10,Y,BW,46);
+      FitButton(B,UiText(RightTitle));
+    end;
+    Y:=Y+62;
+  end;
+begin
+  inherited;
+  if FBusy or(FNote=nil)or(EffectiveWidth<=0)then Exit;
+  FBusy:=True;
+  try
+    FScroll.ScrollArea.Width:=Max(1,EffectiveWidth-10);
+    FBody.Width:=Min(900,FScroll.ScrollArea.Width);AtTop(FBody,0,2);
+    Pad:=IfThen(FBody.Width<405,14,24);W:=Max(1,FBody.Width-2*Pad);
+    Small:=W<440;Y:=Pad;
+    BW:=IfThen(Small,W,Min(244,(W-10)*0.5));
+    Line(FTitle,10);Line(FIntro,20);Line(FStatus,18);
+    FLogin.Exists:=not FLogged;
+    FKey.Exists:=FLogged and not FConnected;
+    FKeyLabel.Exists:=FKey.Exists;FConnect.Exists:=FKey.Exists;FHelp.Exists:=FKey.Exists;
+    FSync.Exists:=FLogged and FConnected;FDisconnect.Exists:=FSync.Exists;
+    FNote.Exists:=FLogged;
+    if FLogin.Exists then Pair(FLogin,nil,'Sign in','')
+    else if FKey.Exists then begin
+      Line(FKeyLabel,8);
+      FKey.Width:=Min(498,W);AtTop(FKey,Pad,Y);Y:=Y+FKey.EffectiveHeight+12;
+      Pair(FConnect,FHelp,'Connect','Where to get the key');
+    end else Pair(FSync,FDisconnect,'Synchronize','Disconnect');
+    Line(FError,14);Line(FUpload,12);Line(FProgress,12);
+    if FLogged then begin
+      FNote.Caption:=UiText('Import starts with your latest rides and continues in the background.')+
+        ' '+UiText('Files without GPS are skipped. Disconnecting does not remove imported routes.');
+      Line(FNote,0);
+    end;
+    FBody.Height:=Y+Pad;FScroll.ScrollArea.Height:=FBody.Height+16;
+  finally FBusy:=False end;
+end;
+
 destructor TConnectorsPage.Destroy;
 begin RouteDetach(FTask);inherited;end;
+
 procedure TConnectorsPage.PageShown;
-begin inherited;FUserId:=VeloSite.CachedProfile.Id;FPoll:=0;Refresh;end;
+begin
+  inherited;RouteDetach(FTask);FScroll.Scroll:=0;
+  FUserId:=VeloSite.CachedProfile.Id;FLogged:=(FUserId>0)and VeloSite.IsAuthorized;
+  FConnected:=False;FKey.Text:='';FError.Caption:='';FProgress.Caption:='';FUpload.Caption:='';
+  if FLogged then FStatus.Caption:=UiText('Loading...')else
+    FStatus.Caption:=UiText('Sign in to REZVIVO to connect a service.');
+  FPoll:=0;Resize;
+  if FLogged then Refresh;
+end;
 procedure TConnectorsPage.PageHidden;
 begin inherited;RouteDetach(FTask);FKey.Text:='';end;
 procedure TConnectorsPage.Request(const Method,Path,Body:String);
@@ -76,10 +155,10 @@ begin Request('GET','/connectors','');end;
 procedure TConnectorsPage.ClickConnect(Sender:TObject);
 var O:TJSONObject;
 begin
-  if Trim(FKey.Text)='' then begin BindUiText(FError, 'Enter the key from Settings → Developer Settings on Intervals.icu');Exit;end;
+  if Trim(FKey.Text)=''then begin FError.Caption:=UiText('Enter the key from Settings → Developer Settings on Intervals.icu');Resize;Exit end;
   O:=TJSONObject.Create(['api_key',Trim(FKey.Text)]);
   try FError.Caption:='';Request('POST','/connectors/intervals/key',O.AsJSON);finally O.Free;end;
-  FKey.Text:='';BindUiText(FStatus, 'Checking key…');
+  FKey.Text:='';FStatus.Caption:=UiText('Checking key…');Resize;
 end;
 procedure TConnectorsPage.ClickSync(Sender:TObject);
 begin FError.Caption:='';Request('POST','/connectors/intervals/sync','{}');end;
@@ -123,14 +202,15 @@ procedure TConnectorsPage.Update(const SecondsPassed:Single;var HandleInput:Bool
 var WasRead:Boolean;
 begin
   inherited;
-  if FUserId<>VeloSite.CachedProfile.Id then begin RouteDetach(FTask);FUserId:=VeloSite.CachedProfile.Id;FKey.Text:='';FStatus.Caption:='';FProgress.Caption:='';FUpload.Caption:='';FError.Caption:='';Refresh;end;
+  if(FUserId<>VeloSite.CachedProfile.Id)or(FLogged<>((FUserId>0)and VeloSite.IsAuthorized))then PageShown;
+  if not FLogged then Exit;
   if(FTask<>nil)and FTask.Done then
   begin
     FConnect.Enabled:=True;FSync.Enabled:=True;FDisconnect.Enabled:=True;
     WasRead:=FTask.Method='GET';
     if FTask.ErrorText<>''then FError.Caption:=FTask.ErrorText else if WasRead then ApplyState;
     if not WasRead and(FTask.ErrorText='')then WorkoutSchedule.ConnectionChanged;
-    FreeAndNil(FTask);FPoll:=0;if not WasRead then Refresh;
+    FreeAndNil(FTask);FPoll:=0;Resize;if not WasRead then Refresh;
   end;
   FPoll:=FPoll+SecondsPassed;if FPoll>5 then begin FPoll:=0;Refresh;end;
 end;

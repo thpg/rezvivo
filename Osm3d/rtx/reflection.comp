@@ -11,6 +11,7 @@ struct Card { vec4 origin;vec4 u;vec4 v;vec4 spare; };
 layout(std430,set=0,binding=3) readonly buffer Cards { Card cards[]; };
 layout(std430,set=0,binding=4) readonly buffer Camera {
     mat4 invProjection;mat4 invView;vec4 sun;vec4 horizon;vec4 zenith;vec4 depthRange;
+    uint worldMask[];
 };
 layout(set=0,binding=5) uniform sampler2D normalImage;
 layout(set=0,binding=6) uniform sampler2D depthImage;
@@ -22,6 +23,62 @@ layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Surfac
 layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer SurfaceUVs { SurfaceUV values[]; };
 layout(std430,set=0,binding=8) readonly buffer References { SurfaceReference references[]; };
 layout(set=0,binding=9) uniform sampler2D buildingAtlas;
+// The reflection camera uses a negative zenith.z for the lamp level.
+// Legacy viewers only send a non-negative sky colour in this field.
+// SurfaceUV carries the flat building seeds without another descriptor.
+float bldHash(vec2 p)
+{
+    vec3 h = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    h += dot(h, h.yzx + 33.33);
+    return fract((h.x + h.y) * h.z);
+}
+
+vec3 reflectedRooms(SurfaceUV u,vec2 uv,int matId,float lamps,float rayLength){
+    float flags=u.uv1.w;
+    if(flags<0. || (flags>=65536. && flags<131072.) || uv.y<=0. ||
+       (u.uv0.y==0. && u.uv1.y==0. && u.uv2.y==0.))return vec3(0.);
+    vec4 vBldSeed=vec4(u.uv2.z,flags,max(0.,u.uv2.w),max(0.,-1.-u.uv2.w));
+    float houseSeed = mod(vBldSeed.x,65536.0);
+    bool facade = vBldSeed.y >= 131072.0;
+    bool entrance = facade && mod(floor(vBldSeed.y/65536.0),2.0)>0.5;
+    bool authored = facade && mod(floor(vBldSeed.y/262144.0),2.0)>.5;
+    float doorBay = floor(vBldSeed.y/524288.0);
+    vec2 paneLo = (matId==1 || matId==4) ? vec2(0.3203125,0.2109375) : vec2(0.30859375,0.224609375);
+    vec2 paneHi = (matId==1 || matId==4) ? vec2(0.6796875,0.787109375) : vec2(0.693359375,0.77734375);
+    vec2 baseUV = uv;
+    float spacing=5.+mod(floor(houseSeed/4.),4.);
+    float centre=entrance ? doorBay : 2.+mod(floor(houseSeed/11.),3.);
+    float slot=mod(floor(baseUV.x)-centre,spacing);
+    bool autoFacade=facade && !authored && matId!=1;
+    bool balconyExit=false;
+    if (vBldSeed.w>.5 && baseUV.y>=1. && baseUV.y<24.)
+        balconyExit=mod(floor(vBldSeed.w*exp2(1.-floor(baseUV.y))),2.)>.5;
+    bool stair=autoFacade && vBldSeed.z>=8.4 && slot<.5;
+    bool upperBay=baseUV.y>=1.;
+    bool glazed=autoFacade && vBldSeed.z>=14. && upperBay &&
+        (slot==2. || (vBldSeed.z>=21. && spacing>=7. && slot==3.));
+    if(balconyExit) { paneLo=vec2(.246,.066);paneHi=vec2(.754,.798); }
+    else if(glazed) { paneLo=vec2(.124,.205);paneHi=vec2(.876,.830); }
+    else if(stair && upperBay) { paneLo=vec2(.238,.151);paneHi=vec2(.762,.843); }
+    // Approximate the angular footprint in bay units. Integrate the pane
+    // over a box so small changes of wave phase do not flash an entire room.
+    float w=clamp(rayLength*.0015,.018,.37);
+    vec2 local=fract(uv);
+    vec2 area=max(vec2(0.),min(local+w,paneHi)-max(local-w,paneLo))/(2.*w);
+    float pane=area.x*area.y;
+    if(pane<=0.)return vec3(0.);
+    float face=mod(flags,65536.);
+    vec2 faceSeed=vec2(mod(face,251.),floor(face/251.));
+    if(stair && upperBay) {
+        float hall=.56+.25*bldHash(faceSeed+vec2(floor(baseUV.x),.4));
+        return vec3(.82,.786,.65)*pane*hall*lamps;
+    }
+    vec2 id=floor(baseUV)+faceSeed;
+    float occupant=bldHash(id+vec2(8.31,2.77));
+    float on=smoothstep(.93-0.56*lamps,.98-0.56*lamps,occupant);
+    vec3 lamp=mix(vec3(1.,.59,.24),vec3(1.,.88,.64),bldHash(id+4.7));
+    return lamp*pane*on*lamps*(glazed?.79:1.);
+}
 void main() {
     ivec2 p=ivec2(gl_GlobalInvocationID.xy),size=imageSize(reflectionImage);
     if(any(greaterThanEqual(p,size)))return;
@@ -39,11 +96,15 @@ void main() {
     vec3 N=normalize(nm.xyz*2.-1.),V=normalize(invView[3].xyz-pos);
     if(dot(N,V)<0.)N=-N;
     vec3 ray=reflect(-V,N),origin=pos+N*.07;
-    rayQueryEXT q;rayQueryInitializeEXT(q,world,parkedRayFlags(depthRange.z),parkedRayMask(depthRange.z),origin,.03,ray,600.);
+    uint layers=worldMask.length()>0?worldMask[0]:0u;
+    rayQueryEXT q;rayQueryInitializeEXT(q,world,parkedRayFlags(depthRange.z,layers),parkedRayMask(depthRange.z,layers),origin,.03,ray,600.);
     while(rayQueryProceedEXT(q)) {
         if(rayQueryGetIntersectionTypeEXT(q,false)==gl_RayQueryCandidateIntersectionTriangleEXT){
-            if(depthRange.z>0.){
+            if(depthRange.z>0.||selectWorldLayer(layers)){
                 uint kind=rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q,false);
+                if(kind==3u && selectWorldLayer(layers) &&
+                   !layerAccepts(layers,rayQueryGetIntersectionPrimitiveIndexEXT(q,false),
+                      references[rayQueryGetIntersectionInstanceCustomIndexEXT(q,false)].range.w))continue;
                 if(kind!=2u){
                     if(kind!=1u||parkedInRange(rayQueryGetIntersectionObjectToWorldEXT(q,false),invView[3].xyz,depthRange.z))
                         rayQueryConfirmIntersectionEXT(q);
@@ -59,6 +120,8 @@ void main() {
     if(rayQueryGetIntersectionTypeEXT(q,true)==gl_RayQueryCommittedIntersectionNoneEXT)return;
     uint t=rayQueryGetIntersectionPrimitiveIndexEXT(q,true),g=rayQueryGetIntersectionGeometryIndexEXT(q,true);
     vec3 normal,albedo;
+    float lamps=max(0.,-zenith.z);
+    vec3 emitted=vec3(0.);
     if(g!=1u){
         SurfaceReference r=references[rayQueryGetIntersectionInstanceCustomIndexEXT(q,true)];
         if(t>=r.range.y)return;
@@ -81,13 +144,16 @@ void main() {
             vec2 at=(cell+mix(vec2(.012),vec2(.988),fract(uv)))/grid;
             vec3 paint=textureLod(buildingAtlas,at,0.).rgb;
             albedo=pow(paint*mix(vec3(1),albedo,u.uv1.z),vec3(2.2));
+            if(lamps>.001 && abs(normal.y)<.65 && (mat<6. || mat>=12.))
+                emitted=reflectedRooms(u,uv,int(mat),lamps,rayQueryGetIntersectionTEXT(q,true));
         }
     }
     else {normal=-ray;albedo=vec3(.16,.24,.085);}
     if(dot(normal,ray)>0.)normal=-normal;
     float lambert=max(dot(normal,sun.xyz),0.);
     vec3 ambient=mix(vec3(.23,.22,.19),vec3(.48,.53,.60),normal.y*.5+.5);
-    vec3 color=albedo*(ambient+vec3(1,.97,.92)*lambert*1.9);
+    vec3 color=albedo*(ambient+vec3(1,.97,.92)*lambert*1.9*(1.-lamps));
+    color+=emitted*vec3(3.35,1.44,.63);
     float distance=rayQueryGetIntersectionTEXT(q,true);
     color=mix(color,horizon.rgb,clamp(distance/1200.,0.,.35));
     imageStore(reflectionImage,p,vec4(clamp(color,vec3(0),vec3(3)),1));

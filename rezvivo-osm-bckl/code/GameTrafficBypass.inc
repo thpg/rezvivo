@@ -118,6 +118,19 @@ begin
   end
 end;
 
+function TLaneManager.WideBypassAllowed(AHandle:Integer):Boolean;
+var J:Integer;
+begin
+  Result:=False;
+  if (AHandle<0) or (AHandle>=FCount) then Exit;
+  J:=FRiders[AHandle].BypassBlocker;
+  { A queue can move while the bike is still turning out of a side street.
+    Going several metres outside the road is reserved for a static
+    obstruction such as a vehicle parked across a narrow track. }
+  Result:=(J>=0) and (J<FCount) and FRiders[J].Active and
+    (FRiders[J].Kind=tpkParkedVehicle);
+end;
+
 function TLaneManager.BypassProbe(AHandle:Integer;Dt:Single;out Horizon:Single;
   out KeepRight:Boolean;Replan:Boolean):Boolean;
 var J,L,Blocker:Integer;D,Right:TVector3;Gap,Across,Best,LongGap,Alignment,HalfRoad:Single;

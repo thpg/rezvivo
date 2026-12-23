@@ -1,11 +1,14 @@
 program PuddleCameraTests;
 {$mode objfpc}{$H+}
 uses SysUtils,Math,CastleVectors,CastleViewport,CastleCameras,CastleTransform,
-  X3DNodes,Osm3dRoadPuddles,GameCinematicCamera;
+  X3DNodes,Osm3dRoadPuddles,GameCinematicCamera,Osm3dCameraPrefetch;
 type TGround=class
-  Ready:Boolean;
+  Ready,Prepared:Boolean;
+  function Warm(const Request:TCameraPrefetchRequest):Boolean;
   function Query(X,Z,ReferenceY:Single;out Y:Single):Boolean;
 end;
+function TGround.Warm(const Request:TCameraPrefetchRequest):Boolean;
+begin Result:=Prepared and Request.HasFollow end;
 function TGround.Query(X,Z,ReferenceY:Single;out Y:Single):Boolean;
 begin Y:=0;Result:=Ready end;
 procedure Check(V:Boolean;const M:string);
@@ -28,10 +31,38 @@ end;
 procedure Reset;
 begin
   Camera.Enabled:=False;Ground.Ready:=True;
+  Camera.WarmupReady:=nil;Ground.Prepared:=False;
   Target.Direction:=Vector3(0,0,1);Target.Translation:=Vector3(-3,0,466);
   Camera.Setup(V,Target,nil);Camera.GroundQuery:=@Ground.Query;
   Camera.AutoSwitch:=False;Camera.PuddleReflections:=False;Camera.TargetSpeed:=7;
   Camera.Enabled:=True;Camera.Update(0);Camera.AutoSwitch:=True;
+end;
+procedure Bend(Hertz:Integer);
+var Step:Integer;T,Remaining:Single;Last:TVector3;
+  procedure MoveTarget(Progress:Single);
+  begin
+    Remaining:=Max(0,1-Progress);
+    Target.Translation:=Vector3(-3+6*Remaining*Remaining*Remaining,0,466+18.55*Progress);
+    Target.Direction:=Vector3(-18*Sqr(Remaining),0,18.55).Normalize;
+  end;
+begin
+  { Entry heading is about 44 degrees off the tangent at the large pool.
+    Extrapolating the entry heading used to start behind the opposite curb. }
+  Reset;MoveTarget(0);Camera.ResetAtTarget;SettleShot(Hertz);Camera.Update(1/Hertz);
+  Check(Camera.Mode=cmPuddle,'missed a clear reflection around the bend');
+  V.Camera.GetView(Last,Dir,Up);
+  Check((Last.X> -7.25)and(Last.X<7.25),'bend starts outside the street');
+  for Step:=1 to Hertz*3 do begin
+    T:=Step/(Hertz*2.85);MoveTarget(T);Camera.Update(1/Hertz);
+    Check(Camera.Mode=cmPuddle,'unexpected cut on curved approach');
+    V.Camera.GetView(P,Dir,Up);
+    Check((P.X> -7.25)and(P.X<7.25),'lens crossed the verge');
+    Check(Dir.Z>0.3,'pan back past a reflective surface');
+    Check((P-Last).Length<20/Hertz,'discontinuous puddle track');
+    Last:=P;
+  end;
+  Check((P.X< -4)and(P.X> -6.87),'lens did not align to street tangent');
+  WriteLn('PASS curved street reflection at ',Hertz,' fps');
 end;
 begin
   N:=RoadPuddleLayout(7,0,51382,14.5,False,Ellipses);
@@ -107,6 +138,43 @@ begin
     for I:=1 to 30 do Camera.Update(1/60);
     Check(Camera.Mode<>cmPuddle,'pending terrain never displays a guessed water shot');
     Ground.Ready:=True;Camera.Update(1/60);Check(Camera.Mode=cmPuddle,'ready terrain activates pending water shot');
+    { A moving landmark has a much shorter lifetime than a normal cut. }
+    for Phase:=0 to 2 do begin
+      case Phase of 0:Fps:=30;1:Fps:=60;else Fps:=120 end;
+      Reset;SettleShot(Fps);Camera.WarmupReady:=@Ground.Warm;
+      Serial:=Camera.ShotSerial;Camera.Update(1/Fps);
+      Check(Camera.PendingMode=Ord(cmPuddle),'cold wet view was not requested');
+      for I:=1 to Fps div 2 do begin
+        Target.Translation:=Target.Translation+Vector3(0,0,7/Fps);
+        Camera.Update(1/Fps);
+      end;
+      Check((Camera.Mode=cmMoto)and(Camera.ShotSerial=Serial),'cut before warm');
+      Ground.Prepared:=True;Camera.Update(1/Fps);
+      Check((Camera.Mode=cmPuddle)and(Camera.ShotSerial=Serial+1),'lost a valid delayed cut');
+      Reset;SettleShot(Fps);Camera.WarmupReady:=@Ground.Warm;
+      Camera.Update(1/Fps);Serial:=Camera.ShotSerial;
+      Check(Camera.PendingMode=Ord(cmPuddle),'no pending view');
+      { Travel below the camera teleport threshold, crossing the site
+        before the cold view is certified. }
+      for I:=1 to 5*Fps do begin
+        Target.Translation:=Target.Translation+Vector3(0,0,7/Fps);
+        Camera.Update(1/Fps);
+      end;
+      Check(Camera.PendingMode<>Ord(cmPuddle),'already passed a cold landmark');
+      Ground.Prepared:=True;Camera.Update(1/Fps);
+      Check((Camera.Mode<>cmPuddle) and (Camera.ShotSerial=Serial),'camera cut backwards');
+      Reset;SettleShot(Fps);Camera.WarmupReady:=@Ground.Warm;
+      Camera.Update(1/Fps);Camera.PuddleReflections:=False;Camera.Update(1/Fps);
+      Check(Camera.PendingMode<>Ord(cmPuddle),'deactivated option kept pending request');
+      Reset;SettleShot(Fps);Camera.WarmupReady:=@Ground.Warm;
+      Camera.Update(1/Fps);
+      for I:=1 to Fps*4 do begin
+        Camera.Update(1/Fps);if Camera.PendingMode<>Ord(cmPuddle) then Break;
+      end;
+      Check(Camera.PendingMode<>Ord(cmPuddle),'cold shot blocks director beyond its duration');
+      WriteLn('PASS moving wet view admission and expiry at ',Fps,' fps');
+    end;
+    Bend(30);Bend(60);Bend(120);
     T0:=GetTickCount64;
     for I:=1 to 100000 do FindRoadPuddle(Vector3(-3,0,466),Vector3(0,0,1),4,24,7.5,0,Selected);
     WriteLn('100000 sparse queries: ',GetTickCount64-T0,' ms');

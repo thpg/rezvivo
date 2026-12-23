@@ -32,6 +32,9 @@ rtx = rtx.split('const RTX_MATERIAL_GLSL =', 1)[1].split('\nimplementation', 1)[
 rtx = '\n'.join(m.group(1).replace("''", "'")
                 for m in re.finditer(r"^\s*'((?:[^']|''] )*)'", rtx, re.M))
 lighting = (osm/'shaders/scene_lighting.glsl').read_text(encoding='utf-8')
+emission = (osm.parent/'Bikeparametric/SceneDaylight.pas').read_text(encoding='utf-8-sig')
+emission = emission.split('SCREEN_EMISSION_GLSL =', 1)[1].split('RideHours:', 1)[0]
+lighting += '\n'.join(re.findall(r"^\s*'([^']*)'#10", emission, re.M)) + '\n'
 snow = (osm/'shaders/snow_surface.glsl').read_text(encoding='utf-8')
 for kind in ('material', 'detail'):
     vertex = (osm/f'shaders/building_{kind}.vs.glsl').read_text()

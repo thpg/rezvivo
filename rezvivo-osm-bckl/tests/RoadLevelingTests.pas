@@ -170,7 +170,87 @@ begin
     finally Sampler.Free end;
   finally HM.Free;P.Free end;
 end;
+{ The same two flat, wide roads sit on opposite sides of a sharp DEM
+  transition. Only an unmeasured, connected, paved link may redistribute
+  that rise over the free span. }
+procedure ShortLink;
+const N=56;
+type TProfile=array[0..N] of Single;
+var HM:THeightmap;P:TLocalProjection;Sampler:TTerrainSampler;
+    Segs:TRoadCenterlineSegArray;Fences:TFenceMeshes;
+    I,J:Integer;Base,Graded,Other:TProfile;PeakBefore,PeakAfter:Single;
+
+  procedure Arm(Index,Side,Dir:Integer);
+  begin
+    with Segs[Index] do begin
+      Width:=6; WayId:=20+Side;
+      X0:=10*Side;X1:=X0;Z0:=0;Z1:=40*Dir;
+      Traffic.NodeA:=10+Side;Traffic.NodeB:=80+Index;
+    end;
+  end;
+
+  procedure Measure(Mode:Integer;out Values:TProfile);
+  var M:TGroundCompositeMesh;V:TMeshVertex;K:Integer;X:Single;
+  begin
+    with Segs[4] do begin
+      WayId:=5;Width:=2.5;X0:=-10;X1:=10;Z0:=0;Z1:=0;
+      CanGradeLink:=Mode<>0;Traffic.NodeA:=9;Traffic.NodeB:=11;
+      if Mode=2 then begin X1:=-10;X0:=10;Traffic.NodeA:=11;Traffic.NodeB:=9 end;
+      if Mode=3 then Traffic.NodeB:=63;
+      if Mode=4 then Traffic.Layer:=1 else Traffic.Layer:=0;
+    end;
+    M:=TGroundCompositeMesh.Create;
+    try
+      V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);
+      for K:=0 to N do begin
+        X:=-7+K*0.25;
+        V.OsmId:=5;
+        if K=0 then V.OsmId:=19 else if K=N then V.OsmId:=21;
+        V.Position:=Vector3(X,0,0);M.AppendVertex(V,GROUND_MAT_ROAD_CYCLEWAY);
+      end;
+      V.OsmId:=19;V.Position:=Vector3(-10,0,0);M.AppendVertex(V,GROUND_MAT_ROAD_CYCLEWAY);
+      V.OsmId:=21;V.Position:=Vector3(10,0,0);M.AppendVertex(V,GROUND_MAT_ROAD_CYCLEWAY);
+      Check(LevelRoadsInComposite(M,Segs,nil,Fences,Sampler,P,nil,nil,nil),'link leveling skipped');
+      for K:=0 to N do Values[K]:=M.PositionOf(K).Y;
+      if Mode=1 then begin
+        Check(Abs(M.NormalOf(N div 2).X+(Values[N div 2+4]-Values[N div 2-4])*0.5)<0.03,
+          'link normal does not follow adjusted profile');
+      end;
+    finally M.Free end;
+  end;
+
 begin
+  P:=TLocalProjection.Create(TLatLon.Make(55,37));
+  { 128 pixels at z17, latitude 55. Align the DEM transition with X=0. }
+  HM:=THeightmap.Create(128,128,TLatLonBox.Make(54.999606,36.999313,55.000394,37.000687));
+  try
+    for I:=0 to 127 do for J:=0 to 127 do HM[I,J]:=102+1.6*Tanh((I-63.5)*0.45);
+    Sampler:=TTerrainSampler.Create(HM,P,1,17);
+    try
+      Fences:=Default(TFenceMeshes);SetLength(Segs,5);
+      Arm(0,-1,-1);Arm(1,-1,1);Arm(2,1,-1);Arm(3,1,1);
+      Measure(0,Base);Measure(1,Graded);
+      PeakBefore:=0;PeakAfter:=0;
+      for I:=1 to N do begin
+        PeakBefore:=Max(PeakBefore,Abs(Base[I]-Base[I-1])*4);
+        PeakAfter:=Max(PeakAfter,Abs(Graded[I]-Graded[I-1])*4);
+      end;
+      Writeln('Short link peak before=',PeakBefore:0:4,' after=',PeakAfter:0:4);
+      Check((Base[0]=Graded[0]) and (Base[N]=Graded[N]) and
+        (Abs(Base[N]-Base[0])>2.5),'moved the major road');
+      Check((PeakBefore>0.4) and (PeakAfter<0.31),'short link concentrates its rise');
+      Measure(2,Other);
+      for I:=0 to N do Check(Abs(Graded[I]-Other[I])<0.0001,'link depends on OSM direction');
+      for J:=3 to 4 do begin
+        Measure(J,Other);
+        for I:=0 to N do Check(Other[I]=Base[I],'unconnected path graded as a link');
+      end;
+    finally Sampler.Free end;
+  finally HM.Free;P.Free end;
+end;
+
+begin
+  ShortLink;
   BendOnGrade;
   Pavement(False);Pavement(True);Pavement(False,True);JoinedBranch;EndingNeighbour;EndingNeighbour(True);
   WriteLn('RoadLevelingTests: ',Checks,' checks passed');

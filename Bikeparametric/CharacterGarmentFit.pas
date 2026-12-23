@@ -14,6 +14,7 @@ uses Math;
 function Smooth(A,B,X:Single):Single;
 begin Result:=EnsureRange((X-A)/(B-A),0.0,1.0);Result:=Result*Result*(3-2*Result) end;
 
+{$I CharacterTopHems.inc}
 {$I CharacterTopEase.inc}
 {$I CharacterWaist.inc}
 
@@ -33,11 +34,11 @@ var Support,Next:TSections;
 begin
   if(Kind<1)or(Kind>4)or(Scale<=0)or(Length(Points)<>Length(Reference))then Exit;
   Anatomical:=(Length(BodyOffset)=Length(Points))and(Length(Points)>0);
-  Hem:=1.025;Slope:=0.45;
+  Hem:=TankHem;Slope:=0.25;
   case Kind of
-    2:begin Hem:=1.15;Slope:=0.45 end;
-    3:begin Hem:=0.981;Slope:=0.18 end;
-    4:begin Hem:=0.979;Slope:=0.13 end;
+    2:begin Hem:=CropHem;Slope:=0.45 end;
+    3:begin Hem:=ShirtHem;Slope:=0.18 end;
+    4:begin Hem:=SweatshirtHem;Slope:=0.13 end;
   end;
   Step:=(Top-Hem)/(Sections-1);CenterZ:=-0.035*Scale;
   for J:=0 to Planes-1 do begin
@@ -100,6 +101,7 @@ begin
     Y:=Bind.Y/Scale;
     if(Y<Hem-0.012)or(Y>1.43)then Continue;
     Blend:=(1-Smooth(0.155,0.205,Abs(Bind.X)/Scale))*(1-Smooth(1.34,1.43,Y));
+    if Y<1.126 then Blend:=Max(Blend,1-Smooth(0.195,0.225,Abs(Bind.X)/Scale));
     if Blend<=0 then Continue;
     T:=EnsureRange((Y-Hem)/Step,0.0,Sections-1.0);Lo:=Min(Sections-2,Floor(T));Hi:=Lo+1;T:=T-Lo;
     X:=Body.X;Z:=Body.Z-CenterZ;Radius:=Sqrt(X*X+Z*Z);
@@ -130,11 +132,17 @@ begin
           Ease:=Smooth(1.19,1.25,Y)*(1-Smooth(1.345,1.39,Y))*Smooth(0.38,0.72,Z);
           D:=D*(1-Ease)+(Limit+0.005*Scale-(Points[I].X*X+(Points[I].Z-CenterZ)*Z))*Ease;
         end;
+        { The neckline and straps lose most of the nominal ease at the cut.
+          Their actual separation from the fitted torso can be much smaller.
+          Keep that measured distance positive as the shoulders roll. }
+        if (Kind<=2) and (Y>1.26) then
+          D:=Max(D,(Body.X-Points[I].X)*X+(Body.Z-Points[I].Z)*Z+
+            Scale*0.004*Smooth(1.26,1.34,Y));
         { The waistband also fills the natural hollow above the pelvis.
           Add its actual displacement to the fitted donor, then constrain
           the outer panel along the local radial direction. Morph deltas
           are already in Body. Do not fit the wrist or the crop-top hem. }
-        if (Y<1.126)and(Abs(Bind.X)<0.19*Scale) then begin
+        if (Y<1.126)and(Abs(Bind.X)<0.207*Scale) then begin
           TailX:=Bind.X/Scale;TailZ:=Bind.Z/Scale;
           FitCharacterWaist(TailX,TailZ,Y);
           Gap:=Scale*(WaistEase+0.004);
@@ -142,7 +150,7 @@ begin
           { The lower rear panel also clears the folded top of the
             trousers when the hips flex. Taper to the side seams and
             the waist so the shirt never acquires a horizontal ledge. }
-          if Kind>=3 then Gap:=Gap+Scale*0.015*(1-Smooth(0.984,1.062,Y))*
+          if Kind<>2 then Gap:=Gap+Scale*0.015*(1-Smooth(0.984,1.062,Y))*
             Smooth(-0.06,0.26,-Z);
           D:=Max(D,(Body.X-Bind.X+TailX*Scale-Points[I].X)*X+
             (Body.Z-Bind.Z+TailZ*Scale-Points[I].Z)*Z+Gap*(1-Smooth(1.055,1.126,Y)));

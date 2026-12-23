@@ -2,10 +2,10 @@
   Find shared physical edges once during tile preparation. Distances to
   opposite-facing boundaries are interpolated separately, so a triangle
   spanning a whole strip does not fill its centre with shoulder material. }
-procedure PrepareAreaBorders(Comp:TGroundCompositeMesh; Target:Integer; var Style:TRoadSurfaceFloats);
+procedure PrepareAreaBorders(Comp:TGroundCompositeMesh; Target:Integer; var Style,Coord:TRoadSurfaceFloats);
 const CellSize=8; FarEdge=16;
 type
-  TEdge=record A,B:TVector3; Material,Side:Integer; Internal,TouchesLand:Boolean end;
+  TEdge=record A,B:TVector3; Material,Side,Corner:Integer; Internal,TouchesLand:Boolean end;
   TLink=record Edge,Next:Integer end;
 var
   Points:TBorderPoints;
@@ -20,17 +20,103 @@ var
   begin Result:=(QWord(LongWord(X)) shl 32) or LongWord(Y) end;
   function EndKey(U,V:Integer):QWord; inline;
   begin if U<V then Result:=PairKey(U,V) else Result:=PairKey(V,U) end;
+  function IsTarget(V:Integer):Boolean; inline;
+  begin
+    if Target=ROAD_STYLE_PAVERS then
+      Result:=(Comp.MatIdOf(V) in [GROUND_MAT_ROAD_FOOTWAY,GROUND_MAT_ROAD_CYCLEWAY]) and
+        (Style[V*4+2]=ROAD_STYLE_PAVERS)
+    else Result:=Comp.MatIdOf(V)=Target;
+  end;
   function IsSource(M:Integer):Boolean; inline;
   begin Result:=IsLooseLand(M) and (M<>Target) end;
+  procedure PreparePaverMargins;
+  { Both ends of a long diagonal at a junction can touch earth in unrelated
+    places. Interpolating a common zero there paints a stripe across paving.
+    Use the four existing distance fields (style.xy, coord.xy) as independent
+    channels. The two ends of an interior chord must never share a zero.
+    Evaluate connectivity here, once in the tile worker, not in the shader. }
+  const AllChannels=15;
+  var
+    Heads:array of Integer;
+    Used,Blocked:array of Byte;
+    N,U,V,W,H,Ch,Bit,Available,Reuse:Integer;
+    Line,Toward:TVector3;
+    Height:Single;
+    procedure ReadCorners(Idx:Integer);
+    var Base,Corner:Integer;
+    begin
+      Corner:=Edges[Idx].Corner mod 3;Base:=Edges[Idx].Corner-Corner;
+      U:=Matches[Indices[Base+Corner]];
+      V:=Matches[Indices[Base+(Corner+1) mod 3]];
+      W:=Indices[Base+(Corner+2) mod 3];
+    end;
+    procedure Connect(Src,Dst:Integer); inline;
+    begin
+      Inc(LinkCount);
+      Links[LinkCount].Next:=Heads[Src];Links[LinkCount].Edge:=Dst;
+      Heads[Src]:=LinkCount;
+    end;
+    procedure Mark(Id,Mask:Integer);
+    var L,Neighbor:Integer;
+    begin
+      if (Used[Id] and Mask)<>0 then Exit;
+      Used[Id]:=Used[Id] or Mask;
+      L:=Heads[Id];
+      while L<>0 do begin
+        Neighbor:=Links[L].Edge;
+        Blocked[Neighbor]:=Blocked[Neighbor] or Mask;
+        L:=Links[L].Next;
+      end;
+    end;
+    procedure LimitDistance(Idx,Channel:Integer; Distance:Single); inline;
+    var Offset:Integer;
+    begin
+      Offset:=Idx*4+(Channel and 1);
+      if Channel<2 then Style[Offset]:=Min(Style[Offset],Distance)
+      else Coord[Offset]:=Min(Coord[Offset],Distance);
+    end;
+  begin
+    SetLength(Heads,Length(Points)+1);
+    SetLength(Used,Length(Heads));SetLength(Blocked,Length(Heads));
+    SetLength(Links,EdgeCount*2+1);
+    for N:=0 to EdgeCount-1 do
+      if not Edges[N].TouchesLand then begin
+        ReadCorners(N);Connect(U,V);Connect(V,U);
+      end;
+    for N:=0 to EdgeCount-1 do begin
+      if not Edges[N].TouchesLand then Continue;
+      ReadCorners(N);H:=Matches[W];
+      Available:=AllChannels and not (Blocked[U] or Blocked[V] or Used[H]);
+      { On a very crowded fan omit this bit of weathering rather than
+        extending it across the path. Keep a continuous channel if possible. }
+      if Available=0 then Continue;
+      Reuse:=Available and (Used[U] or Used[V]);
+      if Reuse<>0 then Available:=Reuse;
+      Ch:=0;while (Available and (1 shl Ch))=0 do Inc(Ch);
+      Bit:=1 shl Ch;Mark(U,Bit);Mark(V,Bit);
+      if H<>0 then Blocked[H]:=Blocked[H] or Bit;
+      { Opposite altitude gives the fade a metric scale. Clamp thin slivers
+        so a few millimetres of pavement cannot darken an adjoining face. }
+      Line:=Edges[N].B-Edges[N].A;Toward:=Comp.PositionOf(W)-Edges[N].A;
+      Height:=Abs(Line.X*Toward.Z-Line.Z*Toward.X)/
+        Sqrt(Max(1e-8,Sqr(Line.X)+Sqr(Line.Z)));
+      LimitDistance(W,Ch,Max(0.7,Height));
+    end;
+    for N:=0 to Comp.VertexCount-1 do begin
+      if (Matches[N]=0) or not IsTarget(N) then Continue;
+      for Ch:=0 to 3 do
+        if (Used[Matches[N]] and (1 shl Ch))<>0 then LimitDistance(N,Ch,0);
+    end;
+  end;
 begin
   Count:=0;
   for I:=0 to Comp.VertexCount-1 do
-    if Comp.MatIdOf(I)=Target then Inc(Count);
+    if IsTarget(I) then Inc(Count);
   if Count=0 then Exit;
   AllocateBorderPoints(Points,Count);
   SetLength(Matches,Comp.VertexCount);
   for I:=0 to Comp.VertexCount-1 do
-    if Comp.MatIdOf(I)=Target then
+    if IsTarget(I) then
       Matches[I]:=ReserveBorderPoint(Points,Comp.PositionOf(I))+1;
   Count:=0;
   for I:=0 to Comp.VertexCount-1 do begin
@@ -60,7 +146,7 @@ begin
   try
     Indices:=Comp.Indices;EdgeCount:=0;LinkCount:=0;
     for Tri:=0 to Comp.TriangleCount-1 do begin
-      if Comp.MatIdOf(Indices[Tri*3])<>Target then Continue;
+      if not IsTarget(Indices[Tri*3]) then Continue;
       for J:=0 to 2 do begin
         A:=Indices[Tri*3+J];B:=Indices[Tri*3+(J+1) mod 3];C:=Indices[Tri*3+(J+2) mod 3];
         First:=Matches[A];Last:=Matches[B];
@@ -70,6 +156,7 @@ begin
         if EdgeCount=Length(Edges) then SetLength(Edges,Max(64,EdgeCount*2));
         E:=EdgeCount;Inc(EdgeCount);ByEnds.Add(Key,E);
         P:=Comp.PositionOf(A);Q:=Comp.PositionOf(B);
+        Edges[E].Corner:=Tri*3+J;
         Edges[E].A:=P;Edges[E].B:=Q;Edges[E].Material:=Points[First-1].Material;
         R:=Comp.PositionOf(C)-P;D:=Q-P;Cross:=D.X*R.Z-D.Z*R.X;
         Edges[E].Side:=Ord((D.Z-0.43*D.X)*Cross>=0);
@@ -88,6 +175,7 @@ begin
         end;
       end;
     end;
+    if Target=ROAD_STYLE_PAVERS then begin PreparePaverMargins;Exit end;
     for E:=0 to EdgeCount-1 do begin
       if not Edges[E].TouchesLand then Continue;
       Edge:=Edges[E];D:=Edge.B-Edge.A;
@@ -104,7 +192,7 @@ begin
     end;
     if Grid.Count=0 then Exit;
     for I:=0 to Comp.VertexCount-1 do begin
-      if Comp.MatIdOf(I)<>Target then Continue;
+      if not IsTarget(I) then Continue;
       P:=Comp.PositionOf(I);
       for Side:=0 to 1 do begin Dist[Side]:=FarEdge*FarEdge;Land[Side]:=-1 end;
       for X:=Floor(P.X/CellSize)-1 to Floor(P.X/CellSize)+1 do

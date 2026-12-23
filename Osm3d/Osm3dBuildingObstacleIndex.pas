@@ -8,7 +8,7 @@ unit Osm3dBuildingObstacleIndex;
 
   Data source: TBuildingShadowCaster footprints (foundation polygons) already
   built with buildings (Osm3dGeomBuildings). KeepGroundUnder casters (courtyards,
-  building=roof) are skipped — same policy as BuildHoleNodeMask.
+  building=roof) are skipped to keep the space underneath accessible.
 
   Structure:
     • flat array of obstacles (footprint XZ ring + BaseY/MaxY + AABB)

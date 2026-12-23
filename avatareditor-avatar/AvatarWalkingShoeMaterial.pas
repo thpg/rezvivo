@@ -4,13 +4,13 @@ interface
 uses X3DNodes,TripoRig;
 procedure ApplyWalkingShoe(Shape:TShapeNode;Rig:TTripoRig;Upper:Boolean);
 implementation
-uses CastleVectors,X3DFields,CastleRenderOptions,RiderShaderSharing;
+uses CastleVectors,X3DFields,CastleRenderOptions,RiderShaderSharing,RiderAnimeWardrobe;
 
 const
   WalkingVS=
     'attribute vec4 walkingRest;varying vec4 awRest;'+#10+
     'void PLUG_vertex_eye_space(const vec4 p,const vec3 n){awRest=walkingRest;}'+#10;
-  WalkingFS=
+  WalkingFS=AnimeShoeFS+#10+
     'varying vec4 awRest;'+#10+
     'float awLine(float d,float w,float a){'+#10+
     ' return 1.-smoothstep(w-a,w+a,abs(d));'+#10+
@@ -21,6 +21,7 @@ const
     ' return fract((p.x+p.y)*p.z);'+#10+
     '}'+#10+
     'void PLUG_main_texture_apply(inout vec4 c,const vec3 n){'+#10+
+    ' if(raDressed()){raClothColor=raSneaker(awRest);c.rgb=raClothColor;return;}'+#10+
     ' vec3 p=awRest.xyz;'+#10+
     ' float z=p.z,y=p.y,ax=abs(p.x-2.);'+#10+
     ' vec3 dp=fwidth(p);'+#10+
@@ -79,10 +80,43 @@ const
     '   c.rgb*=.98+.09*fine*rib-.22*cuff*mid-.45*(1.-smoothstep(130.,150.,y));'+#10+
     ' }else if(awRest.w<4.5){'+#10+
     '   c.rgb*=1.08+fine*.13*sin(3.83*p.x+2.01*z);'+#10+
-    ' }else{'+#10+
+    ' }else if(awRest.w<5.5){'+#10+
     '   float binding=awLine(y+.012*ax*ax-154.,.75,a);'+#10+
     '   float thread=mid*awLine(ax-20.,1.,a);'+#10+
     '   c.rgb*=.78-.30*binding+.16*thread+.07*fine*sin(3.*p.x);'+#10+
+    ' }else if(awRest.w<6.5){'+#10+
+    '   // Treat welt, facing and collar as panels on the rest last.'+#10+
+    '   // Stitching and scuffing fade below one display pixel.'+#10+
+    '   float welt=base-27.5-2.*(1.-smoothstep(-18.,125.,z));'+#10+
+    '   float toe=165.-z-.0057*p.x*p.x+.32*welt;'+#10+
+    '   float heel=z+32.-.21*welt-.13*ax+.024*max(0.,welt-51.)*max(0.,welt-51.);'+#10+
+    '   float randEdge=welt-10.-.0014*(z-76.)*(z-76.);'+#10+
+    '   float edge=min(min(toe,heel),randEdge);'+#10+
+    '   float instep=max(max(31.-ax,ax-40.),max(58.-z,88.-y-.18*z));'+#10+
+    '   float tongue=max(54.-z,ax-24.);'+#10+
+    '   float collar=y-204.-.11*z+.0015*(z+5.)*(z+5.);'+#10+
+    '   float cuff=smoothstep(-3.-a,4.+a,collar);'+#10+
+    '   float toeRubber=1.-smoothstep(-a,a,edge);'+#10+
+    '   float stitches=awLine(edge+3.1,.55,a)*smoothstep(-.56,.03,cos(1.70*(z+y)+.86*ax));'+#10+
+    '   float grain=(sand-.5)*.135+.056*sin(1.2*y+.82*z+.58*ax);'+#10+
+    '   float groove=awLine(collar-9.,1.24,a)+.7*awLine(welt-4.,.7,a);'+#10+
+    '   float relief=.61*awLine(edge,.79,a)+.50*awLine(collar,.97,a)+.34*awLine(instep,.82,a);'+#10+
+    '   float crust=(1.-.30*toeRubber-.38*cuff)*(1.-.28*(1.-smoothstep(-a,a,tongue))*smoothstep(85.,113.,y));'+#10+
+    '   crust*=max(.15,1.-mid*(relief+.35*groove-.35*stitches)+fine*grain);'+#10+
+    '   c.rgb*=vec3(1.11,1.02,.92)*crust*(.78+.22*smoothstep(-1.,8.,welt));'+#10+
+    ' }else if(awRest.w<8.5){'+#10+
+    '   float lip=awLine(base-22.,1.85,a);'+#10+
+    '   float gum=smoothstep(8.-a,12.+a,base);'+#10+
+    '   float flank=z+.24*y+.57*abs(p.x);'+#10+
+    '   float notch=awLine((fract(flank*.042)-.5)*23.81,2.7,a);'+#10+
+    '   float shadow=awLine(base-11.,1.36,a);'+#10+
+    '   vec3 tint=mix(vec3(.021,.022,.025),vec3(.074,.052,.037),gum);'+#10+
+    '   c.rgb*=tint*max(.15,1.+mid*(.56*lip-.71*shadow-.81*notch*(1.-gum))+.15*fine*(sand-.5));'+#10+
+    ' }else if(awRest.w<10.5){'+#10+
+    '   float plait=.52+.32*smoothstep(-.22,.54,cos(1.36*(p.x+.41*z+.29*y)));'+#10+
+    '   c.rgb*=vec3(.37,.26,.154)*(.68+fine*(plait-.68));'+#10+
+    ' }else{'+#10+
+    '   c.rgb*=vec3(.33,.216,.119);'+#10+
     ' }'+#10+
     ' c.rgb*=vec3(1.)-soil*vec3(.62,.85,1.);'+#10+
     '}'+#10+
@@ -137,7 +171,8 @@ begin
       Side:=Ord(P.X>0);
       Scale:=132/Ankle[Side][13];
       U:=UV.FdPoint.Items[I].X;
-      if Upper then begin if U>3.5 then Part:=5 else Part:=Ord(U>1.5) end
+      if U>5.5 then Part:=2*Trunc(U*0.5)
+      else if Upper then begin if U>3.5 then Part:=5 else Part:=Ord(U>1.5) end
       else if U>3.5 then Part:=4 else Part:=2+Ord(U>1.5);
       Attr.FdValue.Items.Add((P.X-Ankle[Side][12])*Scale*(2*Side-1));
       Attr.FdValue.Items.Add(P.Y*Scale);
@@ -151,6 +186,7 @@ begin
   E:=TEffectNode.Create('WalkingShoe');
   E.Language:=slGLSL;
   E.UniformMissing:=umIgnore;
+  BindAnimeOutfit(E,'');
   V:=TEffectPartNode.Create;V.ShaderType:=stVertex;V.Contents:=WalkingVS;
   F:=TEffectPartNode.Create;F.ShaderType:=stFragment;F.Contents:=WalkingFS;
   E.SetParts([V,F]);ShareRiderEffect(E);App.FdEffects.Add(E);

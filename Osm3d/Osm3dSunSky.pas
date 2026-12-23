@@ -79,6 +79,10 @@ begin
 '    float warm=rz_daylight.x,night=rz_daylight.y;'+#10+
 '    vec3 daylight=color.rgb;'+#10+
 '    float cloud=clamp(1.02-3.8*(daylight.b-daylight.r),0.,1.);'+#10+
+'    // Blue skylight between the clouds. Preserve the achromatic cloud tops,'+#10+
+'    // the common horizon radiance and the authored twilight gradient.'+#10+
+'    float clearSky=smoothstep(.04,.275,daylight.b-daylight.r)*smoothstep(.025,.30,h);'+#10+
+'    daylight*=mix(vec3(1.),vec3(.785,.922,1.036),clearSky);'+#10+
 '    vec3 horizon=rzHorizon(dot(r,L),rz_daylight);'+#10+
 '    // Retain cloud structure from both skyboxes. Desaturate towards the'+#10+
 '    // horizon where the view ray passes through a much longer air column.'+#10+

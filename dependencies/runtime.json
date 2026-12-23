@@ -168,9 +168,9 @@
   {
     "filename": "rezvivo_rtx.dll",
     "redistributed_in_git": false,
-    "bytes": 353280,
-    "sha256": "4dd41e0a96003be00ac35c64625f90a2e25d5179f4391e83416a3c4e3c91dbb8",
-    "version": "0.6.0-alpha.1",
+    "bytes": 353792,
+    "sha256": "1a4b89b4ff796698e4e0e5a7cca27771c4253c86061dac92ea9fd86bb4bc2ade",
+    "version": "0.8.0-alpha.1",
     "product": "REZVIVO Vulkan ray-query bridge",
     "upstream": "Osm3d/rtx",
     "license": "GPL-3.0-or-later",

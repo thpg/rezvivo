@@ -9,6 +9,8 @@ end;
 function TSurface.Ground(X,Z,R:Single;out Y:Single):Boolean;
 begin Inc(GroundCalls);Y:=0;X:=X-OriginX;Result:=Abs(X)<8;
  if Mode=5 then Result:=Abs(X)<20;
+ if Mode=8 then Result:=True;
+ if Mode=9 then Result:=(Abs(X)<1.9) or (Abs(X)>5.5) or (Z<10) or (Z>17);
  if Mode=7 then Result:=X>=-3.25;
  if Mode=1 then Result:=Abs(X)<1.01;
  if Mode=4 then Result:=Abs(X)<1.5; { water/unknown shoulder denied by semantic provider }
@@ -254,9 +256,98 @@ begin
     Check(M.BypassProbe(H,1,S,B,True),'confirmed blockage cannot replan')
   finally C.Free;R.Free;M.Free end
 end;
+procedure DynamicQueueEdge;
+var M:TLaneManager;A:TPhysicalAgent;S:TSurface;H,C:Integer;Car:TObject;
+begin
+  M:=TLaneManager.Create;A:=TPhysicalAgent.Create(nil);S:=TSurface.Create;Car:=TObject.Create;
+  try
+    M.SetRoad(4,1000);S.Mode:=9;
+    A.Path.LoadFromMemory([Vector3(0,0,0),Vector3(0,0,100),Vector3(0,0,200)],[4,4,4]);
+    A.State.WorldPosition:=Vector3(0,0,0);A.State.ForwardDir:=Vector3(0,0,1);
+    A.State.CurrentSpeed:=3;A.State.AutoMove:=True;A.State.AppliedPowerWatts:=200;
+    S.Half:=A.State.CollisionHalfSize;A.State.GroundQuery:=@S.Ground;
+    A.State.TraversableGroundQuery:=@S.Ground;A.State.PositionConstraint:=@S.Wall;
+    H:=RegisterTrafficAgent(M,A);C:=M.RegisterRider(Car);
+    M.SetParticipantShape(C,tpkVehicle,2.2,0.95,1.7);
+    M.SetRiderPose(C,Vector3(0,0,12),Vector3(1,0,0),6,0,0);
+    UpdateRiderTraffic(M,0.1);
+    Check(not M.WideBypassAllowed(H),'chose a remote path around a live queue');
+    Check(Abs(M.PlannedOffset(H))<=3.61,'directed into a remote side yard');
+  finally A.Free;S.Free;Car.Free;M.Free end
+end;
+procedure PinchedByTraffic(Fps:Integer;AtWorld:Boolean;StaleTarget:Boolean);
+const
+  CarX:array[0..3]of Single=(-0.9355,4.765,10.574,-4.536);
+  CarZ:array[0..3]of Single=(-1.878,-1.827,-1.827,1.193);
+var M:TLaneManager;A:TPhysicalAgent;S:TSurface;Controller:TPowerController;OldPlan:TTrafficIntent;
+    Cars:array[0..3]of TObject;H,Car,I,K:Integer;D,Origin,Heading:TVector3;
+    DT,SignDir,Travel,MinClear,Clear,MaxAcross:Single;Pose:TPathPosition;
+  function At(X,Z:Single):TVector3;
+  begin Result:=Origin+Vector3(X,0,Z) end;
+begin
+  M:=TLaneManager.Create;A:=TPhysicalAgent.Create(nil);S:=TSurface.Create;
+  FillChar(Cars,SizeOf(Cars),0);
+  try
+    { Recorded centre and heading on the first street, stopped vehicles on
+      both sides. A path checked before the oncoming queue is now obstructed. }
+    Origin:=TVector3.Zero;if AtWorld then Origin:=Vector3(-8174.39453,0,440.66705);
+    M.SetRoad(6.5,1000);S.OriginX:=Origin.X;S.Mode:=8;DT:=1/Fps;
+    A.Path.LoadFromMemory([At(-12,-0.454),At(0,-0.411),At(12,-0.367),
+      At(40,-0.265),At(90,-0.085),At(200,0.31)],[6.5,6.5,6.5,6.5,6.5,6.5]);
+    A.Path.CarrotWobbleEnabled:=False;A.Actor.Transform:=TCastleTransform.Create(nil);
+    A.State.GroundQuery:=@S.Ground;A.State.TraversableGroundQuery:=@S.Ground;
+    A.State.PositionConstraint:=@S.Wall;S.Half:=A.State.CollisionHalfSize;
+    A.State.PhysicsLOD:=plFull;A.RecreatePhysics(pmKinematicCurrent);A.InitializeAtStart;
+    Pose.Segment:=1;Pose.T:=0;A.TeleportToPath(Pose);
+    A.State.WorldPosition:=Origin;A.State.PrevWorldPosition:=Origin;
+    Heading:=Vector3(0.896,0,-0.443).Normalize;
+    A.State.ForwardDir:=Heading;A.State.CurrentYawRad:=ArcTan2(Heading.Z,Heading.X);
+    A.Actor.Transform.SetView(Origin,Heading,Vector3(0,1,0));
+    Controller:=TPowerController.Create;Controller.SetDesiredPower(326);Controller.SetAutoMove(True);A.SetController(Controller);
+    H:=RegisterTrafficAgent(M,A);
+    for K:=0 to High(Cars)do begin
+      Cars[K]:=TObject.Create;Car:=M.RegisterRider(Cars[K]);SignDir:=IfThen(K=3,1,-1);
+      M.SetParticipantShape(Car,tpkVehicle,2.18,0.980,1.55);
+      M.SetRiderPose(Car,At(CarX[K],CarZ[K]),Vector3(SignDir,0,0.004*SignDir).Normalize,6.5,1.5,0);
+    end;
+    M.SetRiderPose(H,Origin,Vector3(1,0,0.004).Normalize,6.5,0.411,0);
+    M.SetRiderHeading(H,Heading);
+    if StaleTarget then begin
+      { The exact original polyline was not logged. Inject an obsolete
+        direction into the measured gap to exercise the replan. }
+      OldPlan:=Default(TTrafficIntent);OldPlan.Count:=3;OldPlan.Ready:=True;
+      OldPlan.Points[0].Position:=Origin;OldPlan.Points[1].Position:=At(4,-3.3);
+      OldPlan.Points[1].Distance:=5.185;OldPlan.Points[2].Position:=At(15,-0.36);
+      OldPlan.Points[2].Distance:=16.57;
+      M.SetBypassTrajectory(H,OldPlan,7);
+    end;
+    MinClear:=10;MaxAcross:=0;
+    for I:=1 to Fps*8 do begin
+      UpdateRiderTraffic(M,DT);A.UpdateOffline(DT,Min(DT,1/60),6);
+      for K:=0 to High(Cars) do begin
+        D:=A.State.WorldPosition-At(CarX[K],CarZ[K]);
+        Clear:=TrafficBoxClearance(D.X,D.Z,A.State.CurrentYawRad,0.004,1.1,0.45,2.18,0.98);
+        MinClear:=Min(MinClear,Clear);
+      end;
+      Travel:=A.State.WorldPosition.X-Origin.X;
+      MaxAcross:=Max(MaxAcross,Abs(A.State.WorldPosition.Z-Origin.Z+0.411));
+      if Travel>=8 then Break;
+    end;
+    WriteLn('pinch fps=',Fps,' world=',AtWorld,' stale=',StaleTarget,' time=',I*DT:0:2,' x=',Travel:0:2,' clear=',MinClear:0:6,' max lateral=',MaxAcross:0:2);
+    Check(MinClear>=-0.0002,'swept bicycle crossed a stopped car');
+    Check(M.RecoveryCount=0,'disabled collisions to leave a stationary queue');
+    Check(MaxAcross<2.96,'left the road to escape the queue');
+    Check(Travel>=8,'stale bypass trapped the rider between two queues');
+  finally A.Actor.Transform.Free;A.Free;S.Free;M.Free;for K:=0 to High(Cars)do Cars[K].Free end;
+end;
 begin try
  ParkedOutsideBend;
- if ParamStr(1)='contact' then begin RecordedContact(30,1,False,True);RecordedContact(144,-1);RecordedContact(60,1,True)end
+ if ParamStr(1)='pinch' then begin
+   DynamicQueueEdge;
+   PinchedByTraffic(60,True,True);PinchedByTraffic(30,False,True);
+   PinchedByTraffic(144,True,True);PinchedByTraffic(60,True,False)
+ end
+ else if ParamStr(1)='contact' then begin RecordedContact(30,1,False,True);RecordedContact(144,-1);RecordedContact(60,1,True)end
  else if ParamStr(1)='far' then PhysicsPass(35,2,0,False,True)
  else if ParamStr(1)='cost' then PhysicsPass(12)
  else if ParamStr(1)='physics' then begin PhysicsPass(12);PhysicsPass(3)end

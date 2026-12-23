@@ -12,6 +12,8 @@ function TRtxShadow.GetScreenReady:Boolean;
 begin Result:=False end;
 function TRtxShadow.GetReflectionsReady:Boolean;
 begin Result:=False end;
+function TRtxShadow.TryIdleReflectionFrame(Screen:Boolean;Size:Integer):Boolean;
+begin Result:=False end;
 function TRtxShadow.ScreenSunRadius:Single;
 begin Result:=0 end;
 function TRtxShadow.ScreenRayCount:Integer;

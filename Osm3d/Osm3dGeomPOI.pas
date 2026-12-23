@@ -79,7 +79,7 @@ type
   TPOIInstance = record
     Kind:     TPOIKindExt;
     Position: TVector3;
-    Height: Single;       { lamp height in metres; zero = template default }
+    Height: Single;       { height in metres for lamps or pavement-mounted shelters, zero uses the default base }
     Rotation: Single;     { yaw about +Y (rad); road-facing lamps and stops }
   end;
   TPOIInstanceArray = array of TPOIInstance;
@@ -149,8 +149,10 @@ type
     class function BuildTrafficSignalBoxCapsMesh: TMesh;
 
     class procedure AppendMonument(Target: TMesh; const At: TVector3);
-    class procedure AppendBusStop(Target: TMesh; const At: TVector3);
-    class procedure AppendBench(Target: TMesh; const At: TVector3);
+    class procedure AppendStopPlinth(Target:TMesh;const At:TVector3);
+    class procedure AppendBusStop(Target:TMesh;const At:TVector3;Metal:TMesh=nil;Glazing:TMesh=nil;
+      WithPlinth:Boolean=True);
+    class procedure AppendBench(Target:TMesh;const At:TVector3;Metal:TMesh=nil);
     class procedure AppendBin(Target: TMesh; const At: TVector3);
     class procedure AppendPlaceOfWorship(Target: TMesh; const At: TVector3);
     class procedure AppendInfoBoard(Target: TMesh; const At: TVector3);
@@ -237,13 +239,20 @@ var
 
   procedure Face(const Nx, Ny, Nz: Single;
     const x0,y0,z0, x1,y1,z1, x2,y2,z2, x3,y3,z3: Single);
-  var N: TVector3; a, b, c, d: Integer;
+  var N: TVector3; a, b, c, d: Integer; FaceCode:Single;
   begin
     N := Vector3(Nx, Ny, Nz);
-    a := Target.AddVertex(Vector3(x0, y0, z0), N, MakeUV(AUMin, 0));
-    b := Target.AddVertex(Vector3(x1, y1, z1), N, MakeUV(AUMax, 0));
-    c := Target.AddVertex(Vector3(x2, y2, z2), N, MakeUV(AUMax, 1));
-    d := Target.AddVertex(Vector3(x3, y3, z3), N, MakeUV(AUMin, 1));
+    FaceCode:=0;
+    { Ranges 8..14 are seats, 16..20 are backs. +32 is the face
+      with bolts, +64 is the exposed end grain of a board. }
+    if AUMin>=8 then begin
+      if Nx<>0 then FaceCode:=64
+      else if ((AUMin<16)and(Ny>0)) or ((AUMin>=16)and(Nz>0)) then FaceCode:=32;
+    end;
+    a := Target.AddVertex(Vector3(x0, y0, z0), N, MakeUV(AUMin+FaceCode, 0));
+    b := Target.AddVertex(Vector3(x1, y1, z1), N, MakeUV(AUMax+FaceCode, 0));
+    c := Target.AddVertex(Vector3(x2, y2, z2), N, MakeUV(AUMax+FaceCode, 1));
+    d := Target.AddVertex(Vector3(x3, y3, z3), N, MakeUV(AUMin+FaceCode, 1));
     Target.AddQuad(a, b, c, d);
   end;
 
@@ -480,45 +489,74 @@ begin
     0.5, 0.4, 0.5);
 end;
 
-class procedure TPOIBuilderExt.AppendBusStop(Target: TMesh; const At: TVector3);
+class procedure TPOIBuilderExt.AppendStopPlinth(Target:TMesh;const At:TVector3);
+begin
+  AppendBox(Target,At+Vector3(0,-0.175,0),3.12,0.53,1.52,True,True,4,5);
+end;
+
+class procedure TPOIBuilderExt.AppendBusStop(Target:TMesh;const At:TVector3;
+  Metal,Glazing:TMesh;WithPlinth:Boolean);
+var I:Integer;
+  procedure Pane(X1,Z1,X2,Z2:Single);
+  var A:Integer;N:TVector3;
+  begin
+    if Glazing=nil then Exit;
+    N:=VecNormalize(Vector3(Z1-Z2,0,X2-X1));
+    A:=Glazing.AddVertex(At+Vector3(X1,0.28,Z1),N,Vector2(0,0));
+    Glazing.AddVertex(At+Vector3(X2,0.28,Z2),N,Vector2(1,0));
+    Glazing.AddVertex(At+Vector3(X2,2.24,Z2),N,Vector2(1,1));
+    Glazing.AddVertex(At+Vector3(X1,2.24,Z1),N,Vector2(0,1));
+    Glazing.AddQuad(A,A+1,A+2,A+3);
+  end;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1098);{$ENDIF}
-  { Platform 3 × 0.1 × 1.5 m, kerb at 0.15 m. }
-  AppendBox(Target,
-    Vector3(At.X, At.Y + 0.15, At.Z),
-    3.0, 0.10, 1.5);
-  { Two support posts. }
-  AppendCylinder(Target,
-    Vector3(At.X - 1.2, At.Y + 0.2, At.Z - 0.5),
-    0.05, 2.3, 6);
-  AppendCylinder(Target,
-    Vector3(At.X + 1.2, At.Y + 0.2, At.Z - 0.5),
-    0.05, 2.3, 6);
-  { Flat canopy over posts. }
-  AppendBox(Target,
-    Vector3(At.X, At.Y + 2.55, At.Z - 0.5),
-    3.0, 0.08, 1.2);
+  if Metal=nil then Metal:=Target;
+  { Open front (+Z), a recessed plinth extending into sloping ground,
+    a fascia matched to the stop name and a bench fixed to the slab. }
+  if WithPlinth then AppendStopPlinth(Target,At);
+  AppendBox(Target,At+Vector3(0,2.565,-0.01),3.28,0.055,1.62);
+  AppendBox(Metal,At+Vector3(0,2.352,0.675),3.24,0.405,0.13);
+  AppendBox(Metal,At+Vector3(0,2.404,-0.695),3.24,0.298,0.12);
+  for I:=-1 to 1 do begin
+    AppendBox(Metal,At+Vector3(I*1.45,1.15,-0.644),0.065,2.786,0.083);
+    AppendBox(Metal,At+Vector3(I*1.45,2.41,0),0.082,0.28,1.43);
+    if I=0 then Continue;
+    AppendBox(Metal,At+Vector3(I*1.45,1.13,0.355),0.06,2.738,0.066);
+    AppendBox(Metal,At+Vector3(I*1.45,0.28,-0.142),0.056,0.057,1.0);
+    AppendBox(Metal,At+Vector3(I*1.45,2.235,-0.142),0.056,0.057,1.0);
+    AppendBox(Target,At+Vector3(I*1.45,1.173,-0.142),0.026,0.052,1.0);
+    Pane(I*1.45,-0.648,I*1.45,0.35);
+    Pane(I*1.45,-0.644,0,-0.644);
+  end;
+  AppendBox(Metal,At+Vector3(0,0.28,-0.644),2.95,0.055,0.054);
+  AppendBox(Metal,At+Vector3(0,2.235,-0.644),2.95,0.055,0.054);
+  AppendBox(Target,At+Vector3(0,1.173,-0.644),2.9,0.052,0.026);
+  AppendBench(Target,At+Vector3(-0.15,0.09,-0.295),Metal);
 end;
 
 class procedure TPOIBuilderExt.AppendBin(Target: TMesh; const At: TVector3);
 begin
-  AppendCylinder(Target,At,0.22,0.65,8);
-  AppendBox(Target,Vector3(At.X,At.Y+0.72,At.Z),0.48,0.08,0.48);
+  AppendCylinder(Target,At-Vector3(0,0.08,0),0.19,0.16,10);
+  AppendCylinder(Target,At+Vector3(0,0.08,0),0.21,0.59,12);
+  AppendCylinder(Target,At+Vector3(0,0.635,0),0.229,0.048,12);
+  AppendBox(Target,At+Vector3(0,0.742,-0.16),0.052,0.17,0.045);
+  AppendCylinder(Target,At+Vector3(0,0.812,0),0.234,0.048,12);
 end;
 
-class procedure TPOIBuilderExt.AppendBench(Target: TMesh; const At: TVector3);
+class procedure TPOIBuilderExt.AppendBench(Target:TMesh;const At:TVector3;Metal:TMesh);
+var I:Integer;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1099);{$ENDIF}
-  { Seat 1.6 × 0.06 × 0.4 m at 0.45 m. }
-  AppendBox(Target,
-    Vector3(At.X, At.Y + 0.45, At.Z),
-    1.6, 0.06, 0.40);
-  AppendBox(Target,
-    Vector3(At.X - 0.6, At.Y + 0.22, At.Z),
-    0.08, 0.44, 0.30);
-  AppendBox(Target,
-    Vector3(At.X + 0.6, At.Y + 0.22, At.Z),
-    0.08, 0.44, 0.30);
+  if Metal=nil then Metal:=Target;
+  for I:=0 to 3 do
+    AppendBox(Target,At+Vector3(0,0.43,I*0.111-0.166),1.69,0.04,0.097,True,True,8+I*2,9+I*2);
+  for I:=0 to 2 do
+    AppendBox(Target,At+Vector3(0,0.62+I*0.113,-0.212),1.69,0.096,0.043,True,True,16+I*2,17+I*2);
+  for I:=-1 to 1 do if I<>0 then begin
+    AppendBox(Metal,At+Vector3(I*0.635,0.055,0),0.054,0.69,0.20);
+    AppendBox(Metal,At+Vector3(I*0.635,0.387,-0.013),0.069,0.052,0.466);
+    AppendBox(Metal,At+Vector3(I*0.635,0.628,-0.253),0.05,0.514,0.047);
+  end;
 end;
 
 class procedure TPOIBuilderExt.AppendPlaceOfWorship(Target: TMesh; const At: TVector3);

@@ -4,7 +4,7 @@ interface
 uses X3DNodes,TripoRig;
 procedure ApplyGarmentDrape(Shape:TShapeNode;Rig:TTripoRig;const Preset:string;Scale:Single);
 implementation
-uses SysUtils,CastleVectors,X3DFields,CastleRenderOptions,RiderShaderSharing;
+uses SysUtils,CastleVectors,X3DFields,CastleRenderOptions,RiderShaderSharing,AvatarWardrobeGeometry;
 const
   { A small reduced deformation basis, evaluated in the cached skin pass.
     Each Gaussian fold carries its analytic derivative: no six extra field
@@ -19,7 +19,7 @@ const
 procedure ApplyGarmentDrape(Shape:TShapeNode;Rig:TTripoRig;const Preset:string;Scale:Single);
 var App:TAppearanceNode;Geo:TAbstractComposedGeometryNode;Coord:TCoordinateNode;
   Attr:TFloatVertexAttributeNode;Eff:TEffectNode;VS:TEffectPartNode;P:TVector3;
-  I,L,R,ElbowL,ElbowR,Chest,Hip:Integer;Hem,Ease:Single;
+  I,L,R,ElbowL,ElbowR,Chest,Hip,ThighL,ThighR:Integer;Hem,Ease:Single;
   function MaterialAxis(Shoulder,Elbow:Integer):TVector3;
   var A,B:TTripoMat4;Axis:TTripoVec3;
   begin
@@ -37,6 +37,11 @@ begin
   Chest:=Rig.JointIndexByName('Spine02');Hip:=Rig.JointIndexByName('Pelvis');
   ElbowL:=Rig.JointIndexByName('L_Forearm');ElbowR:=Rig.JointIndexByName('R_Forearm');
   if(L<0)or(R<0)or(ElbowL<0)or(ElbowR<0)or(Chest<0)or(Hip<0)then Exit;
+  ThighL:=Rig.JointIndexByName('L_Thigh');ThighR:=Rig.JointIndexByName('R_Thigh');
+  if (ThighL<0)or(ThighR<0)then begin
+    if Preset='shorts' then Exit;
+    ThighL:=Hip;ThighR:=Hip;
+  end;
   Coord:=TCoordinateNode(Geo.Coord);
   Attr:=TFloatVertexAttributeNode.Create;Attr.NameField:='agRest';Attr.NumComponents:=3;
   for I:=0 to Coord.FdPoint.Count-1 do begin
@@ -44,12 +49,12 @@ begin
   end;
   Geo.FdAttrib.Add(Attr);
   for I:=0 to App.FdEffects.Count-1 do if App.FdEffects[I].X3DName='AvatarGarmentDrape'then Exit;
-  Hem:=1.025;Ease:=1;
-  if Preset='crop_top'then begin Hem:=1.15;Ease:=0.70 end;
-  if Preset='tank_top'then Ease:=0.72;
-  if Preset='tshirt'then Hem:=0.981;
-  if Preset='shorts' then begin Hem:=0.77;Ease:=-1 end;
-  if Preset='sweatshirt'then begin Hem:=0.979;Ease:=1.25 end;
+  Hem:=TankHem;Ease:=1;
+  if Preset='crop_top'then begin Hem:=CropHem;Ease:=0.53 end;
+  if Preset='tank_top'then Ease:=0.66;
+  if Preset='tshirt'then Hem:=ShirtHem;
+  if Preset='shorts' then begin Hem:=ShortsHem;Ease:=-1 end;
+  if Preset='sweatshirt'then begin Hem:=SweatshirtHem;Ease:=1.25 end;
   Eff:=TEffectNode.Create('AvatarGarmentDrape');Eff.Language:=slGLSL;Eff.UniformMissing:=umIgnore;
   Eff.InternalCacheVertexAnimation:=True;
   Eff.AddCustomField(TSFVec3f.Create(Eff,True,'agStyle',Vector3(Scale,Hem,Ease)));
@@ -63,18 +68,42 @@ begin
     ' vec3 r=agRest;float side=r.x<0.0?-1.0:1.0;int arm='+IntToStr(L)+';if(side<0.0)arm='+IntToStr(R)+';'+#10+
     ' mat3 chest=mat3(bodyJoint('+IntToStr(Chest)+')),pelvis=mat3(bodyJoint('+IntToStr(Hip)+'));'+#10+
     ' if(agStyle.z<0.){mat3 leg=mat3(skinMatrix);vec3 axis=normalize(leg*vec3(0,1,0));'+#10+
-    ' float bend=clamp(dot(axis,normalize(pelvis*vec3(0,0,1))),-.8,.8);vec2 cuff=agRamp(.765,.85,r.y);'+#10+
-    { In deep flexion the bare thigh and the cut panel use different
-      deformation maps. Keep the hem on the thigh and allow a little
-      extra room above the kneecap, without moving the joined seat. }
-    ' float flex=1.-smoothstep(.17,.79,dot(axis,normalize(pelvis*vec3(0,1,0))));'+#10+
-    ' float sleeve=flex*(1.-smoothstep(.778,.902,r.y))*smoothstep(.0001,.019,abs(r.x));'+#10+
-    ' float frontPanel=smoothstep(-.082,.071,r.z);'+#10+
-    ' vec3 fit=vec3(.13*(side*.118-r.x)+.008*side,-.060-.014*frontPanel,.006+.20*(.10-r.z));'+#10+
-    ' p.xyz+=agStyle.x*sleeve*(leg*fit);'+#10+
-    ' float a=side*r.x*45.+r.z*29.+bend*2.2;float h=(.0033+.0028*abs(bend))*(.55+.45*sin(a));'+#10+
-    ' vec3 grad=leg*(vec3(side*45.,0.,29.)*(.45*(.0033+.0028*abs(bend))*cos(a)*(1.-cuff.x))-vec3(0.,h*cuff.y,0.));'+#10+
-    ' p.xyz+=agStyle.x*(n*h*(1.-cuff.x)+axis*(.007*bend*(1.-cuff.x)));n=normalize(n-grad+n*dot(n,grad));return;}'+#10+
+    ' float bend=clamp(dot(axis,normalize(pelvis*vec3(0,0,1))),-.8,.8);vec2 cuff=agRamp(agStyle.y,agStyle.y+.098,r.y);'+#10+
+    { Read flexion from the thigh, independently of the pelvis weights
+      on the cloth. Both sides contribute at the centre seam in a squat. }
+    ' if(r.y>.746&&r.y<.996&&r.z>-.080){'+#10+
+    '  vec3 right=normalize(bodyJoint('+IntToStr(ThighR)+')[1].xyz);'+#10+
+    '  vec3 left=normalize(bodyJoint('+IntToStr(ThighL)+')[1].xyz);'+#10+
+    '  vec3 thigh=side>0.?left:right,forward=normalize(pelvis[2]),hipUp=normalize(pelvis[1]);'+#10+
+    '  vec2 cs=vec2(dot(right,hipUp),dot(left,hipUp));'+#10+
+    '  vec2 deep=1.-smoothstep(vec2(-.47),vec2(.42),cs);'+#10+
+    '  float folded=mix(.5*(deep.x+deep.y),side>0.?deep.y:deep.x,smoothstep(0.,.048,abs(r.x)));'+#10+
+    { Draw the compressed panel into the lap on a deep bend. }
+    '  if(folded>0.){'+#10+
+    '   float press=smoothstep(-.032,.065,r.z)*smoothstep(-.026,.050,abs(r.x))*folded;'+#10+
+    '   float gather=smoothstep(.746,.843,r.y)*(1.-smoothstep(.877,.969,r.y));'+#10+
+    '   float lap=smoothstep(.754,.821,r.y)*(1.-smoothstep(.849,.94,r.y));'+#10+
+    '   p.xyz+=agStyle.x*press*(.021*lap*forward-.083*gather*leg[2]);'+#10+
+    '   float seam=smoothstep(.752,.776,r.y)*(1.-smoothstep(.792,.820,r.y))*(1.-smoothstep(.0,.019,abs(r.x)));'+#10+
+    '   p.xyz+=agStyle.x*.027*folded*seam*smoothstep(-.080,-.005,r.z)*forward; }'+#10+
+    { Bridge the hip crease during a stride. Fade out at the waistband
+      and cuff, and tilt the normals by the slope of that same surface. }
+    '  float flex=smoothstep(.04,.55,-dot(thigh,forward))*smoothstep(-.02,.58,side>0.?cs.y:cs.x);'+#10+
+    '  vec2 lo=agRamp(.782,.905,r.y),hi=agRamp(.909,.996,r.y),outside=agRamp(.003,.084,abs(r.x));'+#10+
+    '  vec2 bias=agRamp(-.027,.073,r.z),panel=vec2(lo.x*(1.-hi.x),lo.y*(1.-hi.x)-lo.x*hi.y);'+#10+
+    '  float room=.023*flex;vec3 grad=leg*vec3(side*outside.y*bias.x*panel.x,outside.x*bias.x*panel.y,outside.x*bias.y*panel.x);'+#10+
+    '  p.xyz+=agStyle.x*room*(outside.x*bias.x*panel.x)*forward;'+#10+
+    '  n=normalize(n-(room*dot(n,forward))*(grad-n*dot(n,grad)));}'+#10+
+    ' float a=side*r.x*45.+r.z*29.+bend*2.2,amplitude=.0015+.0018*abs(bend);float h=amplitude*(.55+.45*sin(a));'+#10+
+    { Cloth gathers diagonally on the advancing thigh. Keep the centre
+      and hem fixed, so the two legs can move independently. }
+    ' vec3 g=vec3(0);float liftFold=0.;float panel=smoothstep(.011,.063,abs(r.x))*smoothstep(.759,.826,r.y);'+#10+
+    ' float shift=.015*uBodyProfile.x+.012*bend;'+#10+
+    ' agFold(r,vec3(side*.108,.847+shift,.091),vec3(14.,17.,12.),vec3(-side*36.,82.,11.),'+#10+
+    '   .53*side+bend*1.35,panel*(.0011+.0032*abs(bend)),liftFold,g);'+#10+
+    ' p.xyz+=agStyle.x*n*liftFold;'+#10+
+    ' vec3 grad=leg*(g+vec3(side*45.,0.,29.)*(.45*amplitude*cos(a)*(1.-cuff.x))-vec3(0.,h*cuff.y,0.));'+#10+
+    ' p.xyz+=agStyle.x*(n*h*(1.-cuff.x)+axis*((.006*bend+.008*smoothstep(.138,.186,abs(r.x))-.003)*(1.-cuff.x)));n=normalize(n-grad+n*dot(n,grad));return;}'+#10+
     ' vec3 up=normalize(chest*vec3(0,1,0)),front=normalize(pelvis*vec3(0,0,1));'+#10+
     ' float bend=clamp(dot(up,front),-.5,.9);'+#10+
     ' vec3 armAxis=normalize(mat3(bodyJoint(arm))*(side>0.0?agArmL:agArmR));'+#10+
@@ -93,15 +122,15 @@ begin
     ' float slack=agStyle.z*(1.0-.64*lift)*(1.0-.65*max(bend,0.0)*(1.0-frontPanel));'+#10+
     ' vec3 g=vec3(0);float h=0.0;float seam=smoothstep(.014,.075,ax);'+#10+
     ' agFold(r,vec3(side*.108,agStyle.y+.081+.013*phase,.005),vec3(12,13,6),'+#10+
-    '   vec3(side*(27.0+23.0*lift),91,12),.8*side+phase,(.008+.006*compression)*slack*seam,h,g);'+#10+
+    '   vec3(side*(42.+24.*lift),82.,17.),.94*side+phase,(.005+.006*compression)*slack*seam,h,g);'+#10+
     ' agFold(r,vec3(side*.139,1.258+.019*phase,-.035),vec3(13,9,7),'+#10+
-    '   vec3(-side*52.0,54.0,side*17.0),1.1-side*.45+phase,(.004+.010*lift)*agStyle.z*seam,h,g);'+#10+
+    '   vec3(-side*52.0,54.0,side*17.0),1.1-side*.45+phase,(.003+.007*lift)*agStyle.z*seam,h,g);'+#10+
     { Raising one arm takes up the shoulder ease diagonally. This longer
       fold remains legible on the coarse upper panel, including sleeveless tops. }
     ' agFold(r,vec3(side*.124,1.329+.016*phase,.052),vec3(10,15,9),'+#10+
-    '   vec3(-side*40.0,57.0,15.0),.7+phase,(.002+.010*lift)*agStyle.z*seam,h,g);'+#10+
-    ' agFold(r,vec3(0,agStyle.y+.056,.085),vec3(12,21,12),vec3(18,103,9),'+#10+
-    '   .9+phase,(.0035+.008*compression)*slack,h,g);'+#10+
+    '   vec3(-side*40.0,57.0,15.0),.7+phase,(.0018+.008*lift)*agStyle.z*seam,h,g);'+#10+
+    ' agFold(r,vec3(0,agStyle.y+.056,.085),vec3(12,21,12),vec3(-35.,86.,-16.),'+#10+
+    '   .9+phase,(.0023+.007*compression)*slack,h,g);'+#10+
     ' vec3 grad=frame*g;p.xyz+=n*h*agStyle.x;n=normalize(n-grad+n*dot(grad,n));'+#10+
     { On a relaxed short sleeve the front panel bridges the fold between
       the chest and the shoulder. Limit the transferred skin crease here;

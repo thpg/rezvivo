@@ -1,7 +1,7 @@
 layout(std430,set=0,binding=4) readonly buffer Camera {
     mat4 invProjection;mat4 invView;vec4 sun;vec4 focus;vec4 options;vec4 depthRange;
     vec4 solarU;vec4 solarV;vec4 solarDisk[8];
-    // Optional tail: surface-table device address, static TLAS count, pad.
+    // Optional tail: surface-table device address, static TLAS count, world mask.
     // The old host binds only the fixed prefix, so its array length is zero.
     uvec4 staticScene[];
 };

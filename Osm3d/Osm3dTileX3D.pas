@@ -110,7 +110,7 @@ type
     Kind:     TPOIKindExt;
     Position: TVector3;
     Rotation: Single;
-    Height: Single; { optional lamp height; zero uses template default }
+    Height: Single; { lamp or paved shelter height, zero uses template default }
   end;
   TTilePOIRecArray = array of TTilePOIRec;
 
@@ -225,6 +225,11 @@ type
 
     constructor Create;
     destructor Destroy; override;
+
+    { A generated tile can be mounted while the disk worker encodes it.
+      Capture all persistent data before any seam / contact edits. The
+      optional budget covers array payloads, excluding allocator headers. }
+    function CaptureForCache(MaxBytes: Int64): TTileModel;
 
     { Reset only the transient shadow state (silhouettes + mask). Used when
       the sun direction changes (mask must be rebuilt) without touching the
@@ -503,6 +508,83 @@ begin
   FTreeCount := 0;
   FRoadSegCount := 0;
   ClearShadow;
+end;
+
+function TTileModel.CaptureForCache(MaxBytes: Int64): TTileModel;
+var
+  I: Integer;
+  R: TTileMeshRec;
+  M: TMesh;
+  Bytes: Int64;
+begin
+  Result := nil;
+  { Check the size before taking ownership of any buffers. }
+  Bytes := Int64(FPOICount)*SizeOf(TTilePOIRec)
+    + Int64(FTreeCount)*SizeOf(TTileTreeRec)
+    + Int64(FRoadSegCount)*SizeOf(TTileRoadSeg)
+    + Int64(FMeshCount)*SizeOf(TTileMeshRec)
+    + Int64(Length(FacadeLayouts))*SizeOf(FacadeLayouts[0])
+    + Int64(Length(BuildingTints))*SizeOf(BuildingTints[0])
+    + Int64(Length(BuildingObstacles))*SizeOf(BuildingObstacles[0])
+    + Int64(Length(ModelInstances))*SizeOf(ModelInstances[0])
+    + Int64(Length(Manholes))*SizeOf(Manholes[0])
+    + Int64(Length(Vehicles))*SizeOf(Vehicles[0]);
+  for I := 0 to High(FacadeLayouts) do
+    with FacadeLayouts[I] do
+      Inc(Bytes, Int64(Length(Bays))*SizeOf(Bays[0]) +
+        Int64(Length(Cornices))*SizeOf(Cornices[0]));
+  for I := 0 to High(BuildingObstacles) do
+    Inc(Bytes, Int64(Length(BuildingObstacles[I].Footprint))*SizeOf(TVector3));
+  for I := 0 to FMeshCount-1 do
+  begin
+    R := FMeshes[I];
+    Inc(Bytes, Int64(R.Mesh.VertexCount)*SizeOf(TMeshVertex) +
+      Int64(R.Mesh.TriangleCount)*3*SizeOf(Cardinal) +
+      Int64(Length(R.MatIds))*SizeOf(R.MatIds[0]) +
+      Int64(Length(R.BorderIdx))*SizeOf(R.BorderIdx[0]) +
+      Int64(Length(R.WaterScale))*SizeOf(R.WaterScale[0]));
+  end;
+  if Bytes > MaxBytes then Exit;
+
+  Result := TTileModel.Create;
+  try
+    Result.TileId := TileId;
+    Result.GenHash := GenHash;
+    Result.Origin := Origin;
+    Result.Box := Box;
+    Result.BridgeSurfacesBaked := BridgeSurfacesBaked;
+    Result.SetPOIs(Copy(FPOIs, 0, FPOICount));
+    Result.SetTrees(Copy(FTrees, 0, FTreeCount));
+    Result.SetRoadSegs(Copy(FRoadSegs, 0, FRoadSegCount));
+    Result.ModelInstances := Copy(ModelInstances);
+    Result.Manholes := Copy(Manholes);
+    Result.Vehicles := Copy(Vehicles);
+    Result.BuildingTints := Copy(BuildingTints);
+    Result.FacadeLayouts := Copy(FacadeLayouts);
+    for I := 0 to High(FacadeLayouts) do
+    begin
+      Result.FacadeLayouts[I].Bays := Copy(FacadeLayouts[I].Bays);
+      Result.FacadeLayouts[I].Cornices := Copy(FacadeLayouts[I].Cornices);
+    end;
+    Result.BuildingObstacles := Copy(BuildingObstacles);
+    for I := 0 to High(BuildingObstacles) do
+      Result.BuildingObstacles[I].Footprint := Copy(BuildingObstacles[I].Footprint);
+    for I := 0 to FMeshCount-1 do
+    begin
+      R := FMeshes[I];
+      M := TMesh.Create(R.Mesh.Name);
+      try
+        M.AdoptGeometry(Copy(R.Mesh.Vertices), Copy(R.Mesh.Indices));
+        Result.AddCompositeMesh(R.Name, R.Material, M, Copy(R.MatIds), R.Solid);
+        M := nil;
+      finally M.Free end;
+      Result.SetBorderIdx(I, Copy(R.BorderIdx));
+      Result.SetWaterScale(I, Copy(R.WaterScale));
+    end;
+  except
+    FreeAndNil(Result);
+    raise;
+  end;
 end;
 
 procedure TTileModel.ClearShadow;
@@ -1831,7 +1913,7 @@ var
       R.Surface.BackwardLanes := EnsureRange(Round(W[1]), 0, 32);
       R.Surface.UVMin := W[2]; R.Surface.UVMax := W[3];
       R.Surface.UVScale := W[4]; R.Surface.Marked := Round(W[5]);
-      if Length(W)>=7 then R.Surface.Asphalt:=EnsureRange(Round(W[6]),ROAD_SURFACE_UNKNOWN,ROAD_SURFACE_SAND);
+      if Length(W)>=7 then R.Surface.Asphalt:=EnsureRange(Round(W[6]),ROAD_SURFACE_UNKNOWN,ROAD_SURFACE_PAVERS);
       if Length(W)>=8 then R.Surface.Condition:=EnsureRange(Round(W[7]),0,5);
       if (R.Surface.UVMax <= R.Surface.UVMin) or (W[4] <= 0) or (W[4] > 1000) then
         R.Surface := Default(TRoadSurfaceProfile);

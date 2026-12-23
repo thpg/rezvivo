@@ -51,7 +51,18 @@
 '}' + #10 +
 'vec3 fixedLamp(vec3 eye,vec3 ray,vec3 n,vec3 up,float pavement,vec4 source,vec4 foot,float power,bool sky,inout float glow,inout float dimming){'+#10+
 '    // Project the finite diffuser onto the view ray. Depth hides it behind walls.'+#10+
-'    float along=dot(source.xyz,ray); vec3 off=source.xyz-along*ray; float radial2=dot(off,off);'+#10+
+'    bool porch=source.w<0. && foot.w!=0.;'+#10+
+'    vec3 lens=source.xyz,axis=vec3(0.);'+#10+
+'    float rise=0.,depth=0.;'+#10+
+'    if(porch){'+#10+
+'        vec3 span=foot.xyz-source.xyz;'+#10+
+'        rise=dot(span,up);'+#10+
+'        axis=span-up*rise;'+#10+
+'        depth=length(axis);'+#10+
+'        axis/=max(depth,.01);'+#10+
+'        lens-=axis*(foot.w<0.?.02:.17);'+#10+
+'    }'+#10+
+'    float along=dot(lens,ray); vec3 off=lens-along*ray; float radial2=dot(off,off);'+#10+
 '    float r=abs(source.w),radius=max(source.w<0. ? .11 : .167,along*.001);' + #10 +
 '    float haze=source.w<0. ? .44+.004*max(0.,along):.89+.026*max(0.,along);' + #10 +
 '    float halo2=haze*haze;' + #10 +
@@ -93,5 +104,28 @@
 '    energy*=power;' + #10 +
 '    if(energy<.001)return vec3(0.);'+#10+
 '    if(source.w>0.&&fx_grid_view[3].w>0.)energy*=1.-smoothstep(42.,66.,length(eye));'+#10+
-'    return tint*energy*fx_visibility(eye,n,source.xyz,energy,source.w<0.?.05:.10,.0225,foot,up,false);'+#10+
+'    // The street fixture projects 0.38 m from its source. Exclude its housing' + #10 +
+'    // from depth samples, keeping the pole and the smaller wall lamps distinct.' + #10 +
+'    float housingSq=source.w<0. ? .15*.15 : .50*.50;'+#10+
+'    bool hostWall=false;'+#10+
+'    if(porch){'+#10+
+'        // Perspective-independent penumbra on the facade. The emitter is'+#10+
+'        // 17 cm out from the wall and 8 cm from the outer end of the canopy.'+#10+
+'        float z=-dot(toLamp,axis);'+#10+
+'        float h=-dot(toLamp,up);'+#10+
+'        energy*=smoothstep(-.216,-.18,z);'+#10+
+'        if(rise>.10 && h>0. && fx_shadow.x>.5 && fx_shadow.y>.5){'+#10+
+'            float t=min(1.,rise/max(h,.001));'+#10+
+'            float x=-dot(toLamp,cross(up,axis))*t;'+#10+
+'            float margin=min(min(.08-x,abs(foot.w)-.08+x),depth-.17-z*t);'+#10+
+'            float blur=.011+.095*(1.-t);'+#10+
+'            float roof=smoothstep(-blur,blur,margin)*smoothstep(rise-.012,rise+.016,h);'+#10+
+'            energy*=1.-.94*roof;'+#10+
+'            // Do not sample the same thin roof at discrete depth steps.'+#10+
+'            // Moving riders and bystanders still cast onto the wall.'+#10+
+'            hostWall=abs(z+.17)<.071;'+#10+
+'        }'+#10+
+'    }'+#10+
+'    vec4 post=source.w<0.?vec4(0.):foot;'+#10+
+'    return tint*energy*fx_visibility(eye,n,source.xyz,energy,source.w<0.?.05:.10,housingSq,post,up,false,hostWall);'+#10+
 '}'+#10

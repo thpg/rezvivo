@@ -47,9 +47,9 @@ procedure McpUnregisterPlayObjects;
 implementation
 
 uses Osm3dTripGarden, Osm3dSignalPriority, Osm3dAccessoryAtlas, GameAmbientPeopleProfile, GameNeuralRiders, GameVideoCapture, GameRiderVisibility, Osm3dWind, Osm3dSceneLighting, Osm3dShadowSchedule, AppRuntimePaths, GameTravel,GameTouchControls,GameGraphicsBenchmarkScene,GameAssistant,GameAssistantMcp,GameAssistantUI,GameAssistantVoice,GameMcpNavigation,
-  GameWorkoutPlayer, GameClientUpdate, GameAudio, GamePerformanceProbe, GameScreenFX, GameFarFieldProbe, GameRiderPoseProbe,
+  GameWorkoutPlayer, GameClientUpdate, GameAudio, GamePerformanceProbe, GameScreenFX, GameRideStyle, SceneDaylight, GameFarFieldProbe, GameRiderPoseProbe,
   Osm3dBuildingObstacleIndex, Osm3dRoadMaterial, Osm3dRoadCurbs, Osm3dGeoMath, Osm3dStreamingMap, Osm3dImpostorCache,
-  Classes, SysUtils, Math, base64,
+  Classes, SysUtils, Math, base64, GameScreenshotPng, CastleURIUtils,
   CastleWindow, CastleUIControls, CastleControls, CastleApplicationProperties, CastleImages, CastleTimeUtils,
   CastleVectors, CastleCameras, CastleGLShaders, CastleGLUtils, CastleLog, CastleRendererInternalShader,
   CastleScene, CastleShapes, CastleTransform, X3DNodes, X3DFields, CastleRenderOptions, CastleInternalRenderer, Osm3dRtxScreenState,
@@ -315,7 +315,8 @@ begin
   if Pos('view.', N) = 1 then
     Delete(N, 1, Length('view.'));
   if (N = 'devices') or (N = 'bikefit') or (N = 'events') or
-     (N='schedule')or(N='home')or(N='history')or(N='result')or(N='intervals')or(N='rider')or (N = 'training') or (N = 'profile') or (N='settings') or (N='connectors') or (N='route-library') or
+     (N='schedule')or(N='home')or(N='history')or(N='result')or(N='intervals')or(N='rider')or (N = 'training') or (N = 'profile') or (N='settings')or(N='graphics')or(N='sound')or(N='storage')or(N='controls')or
+     (N='catalog')or(N='participants')or(N='modes')or(N='room')or(N='connectors') or (N='route-library') or
      (N='routes') or (N='real-world') or (N='dream') or (N='dream-world') or (N='route-create') then
   begin
     EnsureMenuVisible;
@@ -863,6 +864,21 @@ begin
     Cine:=ViewPlay.CinematicCam.CaptureReplay;
     AResult.Add('camera_small_screen',ViewPlay.CinematicCam.SmallScreen);
     AResult.Add('helicopter_cooldown',Cine.HelicopterCooldown);
+    AResult.Add('auto_cuts',Cine.AutoSwitch);
+    AResult.Add('detail_kind',Ord(Cine.Shot.Detail.Subject.Kind));
+    AResult.Add('detail_id',UIntToStr(Cine.Shot.Detail.Subject.Id));
+    AResult.Add('detail_waiting',Ord(Cine.Details.Waiting));
+    AResult.Add('detail_wide',Cine.Shot.Detail.Wide);
+    AResult.Add('detail_on_lead',Cine.Shot.Detail.Subject.OnLead);
+    with Cine.Shot.Detail.Subject do begin
+      AResult.Add('detail_position',TJSONArray.Create([Position.X,Position.Y,Position.Z]));
+      AResult.Add('detail_facing',TJSONArray.Create([Facing.X,Facing.Y,Facing.Z]));
+      AResult.Add('detail_body',TJSONArray.Create([Body.X,Body.Y,Body.Z]));
+      AResult.Add('detail_active',Excited);
+      AResult.Add('detail_watching_group',WatchingGroup);
+      AResult.Add('detail_window_sec',Window);
+    end;
+    AResult.Add('shot_aim',TJSONArray.Create([Cine.Shot.Aim.X,Cine.Shot.Aim.Y,Cine.Shot.Aim.Z]));
     AResult.Add('encounter_kind',Ord(ViewPlay.CinematicCam.EncounterKind));
     AResult.Add('encounter_rider',ViewPlay.CinematicCam.EncounterRider);
     AResult.Add('encounter_cooldown',Cine.Encounters.Cooldown);
@@ -2344,8 +2360,8 @@ procedure TMcpEffectParts.RefreshSharedCode(Node: TX3DNode);
 begin
   if TEffectNode(Node).InternalSharedCodeKey <> '' then
   begin
-    { ChangedAll alone retains the old shared shader program. The key must
-      describe the new code before the renderer looks up that program. }
+    { Re-key the material without replacing any shape in a live
+      instance packet. The renderer checks the key at the next draw. }
     ShareRiderEffect(TEffectNode(Node));
     SharedCodeKey := TEffectNode(Node).InternalSharedCodeKey;
     Inc(SharedEffectsRefreshed);
@@ -2367,15 +2383,40 @@ var
   Responses, ResponseUpdate: TMFVec4f;
   ResponseValues, ResponseInput: TJSONArray;
   Response: TVector4;
+  ChangeProgram: Boolean;
+  SavedNotification: TX3DChange;
+  function ChangedFlag(const Key:string;const Current:Boolean):Boolean;
+  begin
+    Result:=(AParams.Find(Key)<>nil) and (AParams.Get(Key,Current)<>Current);
+  end;
 begin
   if (ViewPlay = nil) or (ViewPlay.Bike = nil) or
-     (ViewPlay.Bike.TripoRider = nil) then
+     (ViewPlay.Bike.ReadRider = nil) then
     raise Exception.Create('Active rider required');
-  S := ViewPlay.Bike.TripoRider.Scene;
+  S := ViewPlay.Bike.ReadRider.Scene;
+  { A diagnostic variant must go through the local pre-ride warmup just
+    like a skinning change. Plain measurements never invalidate a program. }
+  ChangeProgram := ChangedFlag('lighting',S.RenderOptions.Lighting) or
+    ChangedFlag('textures',S.RenderOptions.Textures) or
+    ChangedFlag('scene_lights',S.RenderOptions.ReceiveSceneLights) or
+    ChangedFlag('global_lights',S.RenderOptions.ReceiveGlobalLights);
+  if AParams.Find('environment')<>nil then begin
+    N:=S.RootNode.FindNode(TEnvironmentLightNode,'RiderEnv',[fnNilOnMissing]);
+    if N<>nil then ChangeProgram:=ChangeProgram or
+      ChangedFlag('environment',TEnvironmentLightNode(N).FdOn.Value);
+  end;
+  if AParams.Find('ground_shade')<>nil then begin
+    N:=S.RootNode.FindNode(TEffectNode,'RiderGroundShade',[fnNilOnMissing]);
+    if N<>nil then ChangeProgram:=ChangeProgram or ChangedFlag('ground_shade',TEffectNode(N).Enabled);
+  end;
+  if ChangeProgram or (AParams.Find('muscle_responses')<>nil) or
+     (AParams.Find('shader_file')<>nil) or (AParams.Find('self_occlusion')<>nil) then
+    S := ViewPlay.Bike.TripoRider.Scene;
   if AParams.Find('pose_capture')<>nil then
     RequireDeformedMeshBuffers:=AParams.Get('pose_capture',False);
   if AParams.Find('pose_dump') <> nil then
-    AResult.Add('pose_dump',DumpRiderPose(S,ViewPlay.MainViewport,AParams.Get('pose_dump','')));
+    AResult.Add('pose_dump',DumpRiderPose(S,ViewPlay.MainViewport,
+      ViewPlay.Bike.RiderWorldTransform,ViewPlay.Bike.CharacterActor,AParams.Get('pose_dump','')));
   N := S.RootNode.FindNode(TEffectNode, 'TripoGpuSkin', [fnNilOnMissing]);
   if (N <> nil) and (N.Field('uMuscleResponse', False) is TMFVec4f) then
   begin
@@ -2425,15 +2466,20 @@ begin
           if Length(ShaderCode) > 0 then
             ShaderStream.ReadBuffer(ShaderCode[1], Length(ShaderCode));
         finally ShaderStream.Free end;
+        ViewPlay.InvalidateRiderPrograms('rider diagnostic shader');
         for I := 0 to Parts.Count-1 do
         begin
           Part := TEffectPartNode(Parts[I]);
-          Part.Scene := S;
-          Part.Contents := ShaderCode;
+          { A URL normally reloads the scene. We replace source text
+            only. A topology refresh would free the cached actor shapes. }
+          SavedNotification:=Part.FdUrl.ChangeAlways;
+          try
+            Part.FdUrl.ChangeAlways:=chVisibleNonGeometry;
+            Part.Contents:=ShaderCode;
+          finally Part.FdUrl.ChangeAlways:=SavedNotification end;
         end;
         S.RootNode.EnumerateNodes(TEffectNode, EffectName,
           @Parts.RefreshSharedCode, False);
-        S.ChangedAll;
       end;
       if AParams.Find('save_shader_file') <> nil then
       begin
@@ -2451,14 +2497,15 @@ begin
       AResult.Add('shader_shared_code_key', Parts.SharedCodeKey);
     finally Parts.Free end;
   end;
+  if ChangeProgram then ViewPlay.InvalidateRiderPrograms('rider diagnostic material');
   if AParams.Find('lighting') <> nil then
     S.RenderOptions.Lighting := AParams.Get('lighting', True);
-  if ViewPlay.Bike.TripoRider.SelfOcclusion<>nil then
+  if ViewPlay.Bike.ReadRider.SelfOcclusion<>nil then
   begin
     if AParams.Find('self_occlusion')<>nil then
       ViewPlay.Bike.TripoRider.SelfOcclusion.Strength:=AParams.Get('self_occlusion',0.75);
-    AResult.Add('self_occlusion',ViewPlay.Bike.TripoRider.SelfOcclusion.Strength);
-    AResult.Add('self_occlusion_pose_samples',Int64(ViewPlay.Bike.TripoRider.SelfOcclusion.PoseSamples));
+    AResult.Add('self_occlusion',ViewPlay.Bike.ReadRider.SelfOcclusion.Strength);
+    AResult.Add('self_occlusion_pose_samples',Int64(ViewPlay.Bike.ReadRider.SelfOcclusion.PoseSamples));
   end;
   if AParams.Find('textures') <> nil then
     S.RenderOptions.Textures := AParams.Get('textures', True);
@@ -2484,18 +2531,19 @@ begin
   AResult.Add('textures', S.RenderOptions.Textures);
   AResult.Add('scene_lights', S.RenderOptions.ReceiveSceneLights);
   AResult.Add('global_lights', S.RenderOptions.ReceiveGlobalLights);
-  AResult.Add('lights', ViewPlay.Bike.TripoRider.LightDiag);
+  AResult.Add('lights', ViewPlay.Bike.ReadRider.LightDiag);
   N := S.RootNode.FindNode(TDirectionalLightNode, 'RiderKey', [fnNilOnMissing]);
-  if (N <> nil) and S.HasWorldTransform then
+  if (N <> nil) and (S.HasWorldTransform or (ViewPlay.Bike.CharacterActor<>nil)) then
   begin
-    SunWorld := S.WorldTransform.MultDirection(TDirectionalLightNode(N).Direction).Normalize;
+    SunWorld := ViewPlay.Bike.RiderWorldTransform.MultDirection(TDirectionalLightNode(N).Direction).Normalize;
     AResult.Add('sun_direction_world', TJSONArray.Create([SunWorld.X, SunWorld.Y, SunWorld.Z]));
     AResult.Add('sun_direction_error', (SunWorld - ViewPlay.Bike.ShadowSunWorldDir.Normalize).Length);
   end;
-  AResult.Add('ground_shade_level', ViewPlay.Bike.TripoRider.GroundShade);
+  AResult.Add('ground_shade_level', ViewPlay.Bike.ReadRider.GroundShade);
   AResult.Add('triangles', S.TrianglesCount);
   AResult.Add('vertices', S.VerticesCount);
-  Stats := ViewPlay.MainViewport.Statistics;
+  Stats := (ViewPlay.MainViewport as TOsmImpostorViewport).ScreenStatistics;
+  AResult.Add('screen_frames',Int64((ViewPlay.MainViewport as TOsmImpostorViewport).ScreenFrames));
   AResult.Add('draw_calls', Stats.DrawCalls);
   AResult.Add('shapes_rendered', Stats.ShapesRendered);
   AResult.Add('shapes_visible', Stats.ShapesVisible);
@@ -2529,7 +2577,16 @@ begin
   if AParams.Find('posterize')<>nil then FX.PosterizeEnabled:=AParams.Get('posterize',False);
   if AParams.Find('hatch')<>nil then FX.HatchEnabled:=AParams.Get('hatch',False);
   if AParams.Find('trip')<>nil then FX.TripEnabled:=AParams.Get('trip',False);
+  if AParams.Find('anime')<>nil then begin
+    if AParams.Get('anime',False)then FX.VisualStyle:=rvsAnime
+    else if FX.VisualStyle=rvsAnime then FX.VisualStyle:=rvsNatural;
+  end;
   if AParams.Count<>0 then ViewPlay.UpdateFxButtonColors;
+  AResult.Add('style',RideStyleKeys[FX.VisualStyle]);
+  AResult.Add('anime',FX.VisualStyle=rvsAnime);
+  AResult.Add('anime_active',FX.AnimeRunning);
+  { The portrait uniform belongs to the last rendered frame. }
+  AResult.Add('anime_portraits',AnimePortraitsActive);
   AResult.Add('trip',FX.TripEnabled);
   AResult.Add('trip_strength',FX.Trip.Motion.Strength);
   AResult.Add('trip_effort',FX.Trip.Motion.Effort);
@@ -2721,7 +2778,8 @@ begin
     AResult.Add('rider_scene_culling', ViewPlay.Bike.RiderScene.SceneFrustumCulling);
     AResult.Add('rider_occlusion_culling', ViewPlay.Bike.RiderScene.SceneOcclusionCulling);
   end;
-  Stats := ViewPlay.MainViewport.Statistics;
+  Stats := (ViewPlay.MainViewport as TOsmImpostorViewport).ScreenStatistics;
+  AResult.Add('screen_frames',Int64((ViewPlay.MainViewport as TOsmImpostorViewport).ScreenFrames));
   AResult.Add('draw_calls', Stats.DrawCalls);
   AResult.Add('shapes_rendered', Stats.ShapesRendered);
   AResult.Add('shapes_visible', Stats.ShapesVisible);
@@ -2798,55 +2856,80 @@ begin
   if DeviceService<>nil then AResult.Add('sim_time_sec',DeviceService.SimPositionSec);
 end;
 
-procedure CmdScreenshot(const AParams: TJSONObject; AResult: TJSONObject);
+type
+  TScreenReply = class(TMcpReplyJob)
+    Image: TRGBImage;
+    FileName: String;
+    InlinePng: Boolean;
+    destructor Destroy; override;
+    procedure Finish(Reply: TJSONObject); override;
+  end;
+
+destructor TScreenReply.Destroy;
+begin
+  Image.Free;
+  inherited;
+end;
+
+procedure TScreenReply.Finish(Reply: TJSONObject);
 var
-  Img: TRGBImage;
-  Path: String;
-  Ms: TMemoryStream;
-  B64: TStringStream;
+  Png: TMemoryStream;
+  Text: TMemoryStream;
+  Encoded: AnsiString;
   Enc: TBase64EncodingStream;
 begin
-  if (Application.MainWindow = nil) then
-    raise Exception.Create('No main window');
-  { SaveScreen делает перерисовку перед захватом (back buffer reliable
-    только до swap) — вызываем в главном потоке, GL-контекст валиден. }
-  Img := Application.MainWindow.SaveScreen;
+  Png:=nil;
+  if InlinePng then Png:=TMemoryStream.Create;
   try
-    Path := Trim(AParams.Get('path', ''));
-    if Path <> '' then
-      SaveImage(Img, Path);
-    if AParams.Get('inline', True) then
-    begin
-      Ms := TMemoryStream.Create;
+    EncodeScreenshotPng(Image,FileName,Png);
+    if InlinePng then begin
+      { FPC writes four base64 characters at a time. Avoid a growing
+        TStringStream copying the entire payload for every small write. }
+      Text:=TMemoryStream.Create;
       try
-        SaveImage(Img, 'image/png', Ms);
-        Ms.Position := 0;
-        B64 := TStringStream.Create('');
-        try
-          Enc := TBase64EncodingStream.Create(B64);
-          try
-            Enc.CopyFrom(Ms, Ms.Size);
-          finally
-            Enc.Free;  { финализирует base64-поток }
-          end;
-          { Специальные ключи: McpProtocol превратит их в image content item }
-          AResult.Add('_image_base64', B64.DataString);
-          AResult.Add('_image_mime', 'image/png');
-        finally
-          B64.Free;
-        end;
-      finally
-        Ms.Free;
-      end;
+        Text.Size:=((Png.Size+2) div 3)*4;
+        Enc:=TBase64EncodingStream.Create(Text);
+        try Enc.CopyFrom(Png,Png.Size) finally Enc.Free end;
+        SetString(Encoded,PAnsiChar(Text.Memory),Text.Position);
+        Reply.Add('_image_base64',Encoded);
+        Reply.Add('_image_mime','image/png');
+      finally Text.Free end;
     end;
-    AResult.Add('width', Img.Width);
-    AResult.Add('height', Img.Height);
-    if Path <> '' then
-      AResult.Add('path', Path);
-    AResult.Add('ok', True);
-  finally
-    Img.Free;
+    Reply.Add('ok',True);
+  finally Png.Free end;
+end;
+
+procedure CmdScreenshot(const AParams: TJSONObject; AResult: TJSONObject);
+var
+  Job: TScreenReply;
+  Path, Protocol: String;
+begin
+  if Application.MainWindow=nil then raise Exception.Create('No main window');
+  Job:=TScreenReply.Create;
+  try
+    { SaveScreen needs the main thread. The returned RGB rows have no
+      dependency on the back buffer or the lifetime of the current view. }
+    Job.Image:=Application.MainWindow.SaveScreen;
+    Job.InlinePng:=AParams.Get('inline',True);
+    AResult.Add('width',Job.Image.Width);
+    AResult.Add('height',Job.Image.Height);
+    Path:=Trim(AParams.Get('path',''));
+    if Path<>'' then begin
+      Protocol:=UriProtocol(Path);
+      if ((Protocol='') or (Protocol='file')) and
+        SameText(ExtractFileExt(Path),'.png') then
+        Job.FileName:=UriToFilenameSafe(Path);
+      if Job.FileName<>'' then Job.FileName:=ExpandFileName(Job.FileName)
+      else
+        { Keep the existing CGE protocol handlers on the application thread. }
+        SaveImage(Job.Image,Path);
+      AResult.Add('path',Path);
+    end;
+  except
+    Job.Free;
+    raise;
   end;
+  CompleteMcpReply(AResult,Job);
 end;
 
 { ── device.scan_* ──────────────────────────────────────────────────── }
@@ -3338,7 +3421,7 @@ begin
     '{"type":"object","properties":{"geometry":{"type":"boolean"},"reflection_diagnostics":{"type":"boolean"}}}',
     @CmdPerfState);
   RegisterMcpCommand('fx.configure','Inspect or temporarily compare screen effects in the active ride. Does not save settings.',
-    '{"type":"object","properties":{"enabled":{"type":"boolean"},"fixed_lamp_limit":{"type":"integer","minimum":0,"maximum":12},"softening":{"type":"integer","minimum":0,"maximum":2},"fog":{"type":"boolean"},"bloom":{"type":"boolean"},"tone":{"type":"boolean"},"kuwahara":{"type":"boolean"},"posterize":{"type":"boolean"},"hatch":{"type":"boolean"},"trip":{"type":"boolean"}}}',@CmdScreenFX);
+    '{"type":"object","properties":{"enabled":{"type":"boolean"},"fixed_lamp_limit":{"type":"integer","minimum":0,"maximum":12},"softening":{"type":"integer","minimum":0,"maximum":2},"fog":{"type":"boolean"},"bloom":{"type":"boolean"},"tone":{"type":"boolean"},"kuwahara":{"type":"boolean"},"posterize":{"type":"boolean"},"hatch":{"type":"boolean"},"trip":{"type":"boolean"},"anime":{"type":"boolean"}}}',@CmdScreenFX);
   RegisterMcpCommand('perf.render_stability',
     'Bounded consecutive viewport frames for flicker diagnostics. Readback affects timing; not an FPS benchmark.',
     '{"type":"object","properties":{"frames":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer"},"height":{"type":"integer"},"raw_path":{"type":"string"},"shadow_depth":{"type":"boolean"}}}',@CmdRenderStability);

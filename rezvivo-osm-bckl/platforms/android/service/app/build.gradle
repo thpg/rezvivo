@@ -3,6 +3,15 @@
   <plugins>
     <plugin>
 android {
+    // Preserve the trial signing identity when packaging for players.
+    if (project.findProperty('rezvivoPublicTrial') == 'true') {
+        buildTypes {
+            debug {
+                debuggable false
+                jniDebuggable false
+            }
+        }
+    }
     sourceSets {
         debug.manifest.srcFile 'src/rezvivo/AndroidManifest.xml'
         release.manifest.srcFile 'src/rezvivo/AndroidManifest.xml'

@@ -6,7 +6,10 @@ type TGarmentFrame=record
   Scale:Single;
   Shoulder,Elbow,Wrist:array[0..1]of TVec3;
   Hip,Knee,Ankle:array[0..1]of TVec3;
+  ThighJoint,CalfJoint,FootJoint:array[0..1]of Integer;
+  PelvisJoint,WaistJoint:Integer;
 end;
+function LegPanelAxis(const Frame:TGarmentFrame;Side:Integer;Y:Single;LongLeg:Boolean):TVec3;
 procedure InitGarmentFrame(Doc:TGlbDoc;out Frame:TGarmentFrame);
 procedure TailorOuterPoint(const Frame:TGarmentFrame;const Preset:string;var P:TVec3;const N:TVec3);
 procedure BuildWardrobeAccessory(Doc: TGlbDoc; const Preset,Color: string;
@@ -14,7 +17,7 @@ procedure BuildWardrobeAccessory(Doc: TGlbDoc; const Preset,Color: string;
 procedure AddOuterwearDetails(Doc:TGlbDoc;const Preset:string;Mesh:TJSONObject;Materials:TJSONArray);
 function WardrobeBindScale(Doc:TGlbDoc):Single;
 function GarmentClearanceDirection(const P,N:TVec3;Scale:Single):TVec3;
-procedure BuildLegPanels(Doc:TGlbDoc;Mesh:TJSONObject;Material:Integer;Shorts,Liner:Boolean);
+procedure BuildLegPanels(Doc:TGlbDoc;Mesh:TJSONObject;Material:Integer;Shorts,Liner:Boolean;const Footwear:string='');
 procedure AddJeansDetails(Doc:TGlbDoc;Mesh:TJSONObject;Materials:TJSONArray;Denim:Boolean=True);
 procedure AddOuterwearPanels(Doc:TGlbDoc;const Preset:string;Mesh:TJSONObject;Material:Integer);
 procedure TailorOuterWeights(Doc:TGlbDoc;Mesh:TJSONObject);
@@ -23,12 +26,16 @@ function OuterwearHemLength(const Preset:string):Single;
 function SummerGarmentMask(const Preset:string;const P:TVec3;Scale:Single):Single;
 function GarmentCutMask(const Preset:string;const P:TVec3;const Frame:TGarmentFrame):Single;
 procedure CutSummerGarment(Doc:TGlbDoc;Mesh:TJSONObject;const Preset:string);
-const SkirtHipSectionCount=9;
+{$I ../Bikeparametric/CharacterTopHems.inc}
+const
+  ShortsHem=0.726;
+  LinerHem=0.742;
+  SkirtHipSectionCount=9;
 procedure FitSkirtHipSections(const Points:array of TVec3;Scale:Single;var Sections:array of TVec3);
 procedure MeasureSkirtHipSections(Doc:TGlbDoc;Item:TJSONObject;var Sections:array of TVec3);
 procedure BuildShortSkirt(Doc:TGlbDoc;Mesh:TJSONObject;Material:Integer);
 procedure ShapeBareHandPalms(Doc:TGlbDoc;Mesh:TJSONObject);
-procedure FitBareSkinJoins(Doc:TGlbDoc);
+procedure FitBareSkinJoins(Doc:TGlbDoc;FitWrists:Boolean=True);
 function BareDigitPrimitives(Doc:TGlbDoc;Prims:TJSONArray):TJSONArray;
 procedure FitCharacterWaist(var X,Z:Single;Y:Single);
 
@@ -301,14 +308,17 @@ procedure InitGarmentFrame(Doc:TGlbDoc;out Frame:TGarmentFrame);
 var I:Integer;Side:string;
 begin
   Frame.Scale:=WardrobeBindScale(Doc);
+  Frame.PelvisJoint:=Palette(Doc,'Pelvis');Frame.WaistJoint:=Palette(Doc,'Waist');
   for I:=0 to 1 do begin
     if I=0 then Side:='R_'else Side:='L_';
     Frame.Shoulder[I]:=BindPoint(Doc,Palette(Doc,Side+'Upperarm'));
     Frame.Elbow[I]:=BindPoint(Doc,Palette(Doc,Side+'Forearm'));
     Frame.Wrist[I]:=BindPoint(Doc,Palette(Doc,Side+'Hand'));
-    Frame.Hip[I]:=BindPoint(Doc,Palette(Doc,Side+'Thigh'));
-    Frame.Knee[I]:=BindPoint(Doc,Palette(Doc,Side+'Calf'));
-    Frame.Ankle[I]:=BindPoint(Doc,Palette(Doc,Side+'Foot'));
+    Frame.ThighJoint[I]:=Palette(Doc,Side+'Thigh');Frame.CalfJoint[I]:=Palette(Doc,Side+'Calf');
+    Frame.Hip[I]:=BindPoint(Doc,Frame.ThighJoint[I]);
+    Frame.Knee[I]:=BindPoint(Doc,Frame.CalfJoint[I]);
+    Frame.FootJoint[I]:=Palette(Doc,Side+'Foot');
+    Frame.Ankle[I]:=BindPoint(Doc,Frame.FootJoint[I]);
   end;
 end;
 
@@ -355,13 +365,93 @@ begin
   end;
 end;
 
-procedure FitBareSkinJoins(Doc:TGlbDoc);
+procedure FitBareSkinJoins(Doc:TGlbDoc;FitWrists:Boolean);
 var Meshes,Prims,Mats:TJSONArray;Me,Prim,Attrs,Meta,Pbr,BasePbr:TJSONObject;
   M,I,J,K,C,Side,Bone:Integer;P,N,Joints,Weights:TFloats;Frame:TGarmentFrame;
   Axis:array[0..1] of TVec3;BoneLength:array[0..1] of Single;
   Arm,Twist1,Twist2,Hand:array[0..1] of Integer;Prefix:string;
   V,D,Radial,Normal:TVec3;BaseY,NeckZ,MinZ,MaxZ,S,T,Along,Blend,Radius,Tip,W1,W2,WH:Single;
+  Front,Throat,Cap:Single;
   Skin,Changed,JoinedHands:Boolean;
+  Thoracic,Cervical:Integer;
+  CollarBand:array of record Point,Normal:TVec3 end;
+  procedure FitStandingNeck(MeshIndex:Integer);
+  var Base:TJSONArray;Entry:TJSONObject;I,K,BandCount,Components:Integer;
+      Offset,Z,Support:Single;HeadNormals:TFloats;
+  begin
+    { The donor head includes the neck of a crouched rider. Taper only
+      its rear contour into the upright trapezius. Keep the cycling
+      primitive and the facial rig, vertex order and indices intact. }
+    Base:=ArrOf(WardrobeData(Doc),'baseMeshes');
+    for I:=0 to CountOf(Base)-1 do begin
+      Entry:=ObjAt(Base,I);
+      if IntOf(Entry,'mesh',-1)<>MeshIndex then Continue;
+      if IntOf(Entry,'standingNeckPosition',-1)>=0 then Exit;
+      BandCount:=0;
+      if IntOf(Attrs,'NORMAL',-1)>=0 then begin
+        HeadNormals:=WardrobeReadAcc(Doc,IntOf(Attrs,'NORMAL',-1),Components);
+        if (Components=3) and (Length(HeadNormals)=Length(P)) then
+          SetLength(CollarBand,Length(P) div 3);
+      end;
+      for K:=0 to Length(P) div 3-1 do begin
+        Offset:=(P[K*3+1]-BaseY)/S;Z:=(P[K*3+2]-NeckZ)/S;
+        Support:=(1-Smooth(-0.035,0.011,Z))*Smooth(0.012,0.054,Offset)*
+          (1-Smooth(0.052,0.099,Offset));
+        P[K*3+2]:=P[K*3+2]+S*0.0105*Support;
+        if (Offset>0.003) and (Offset<0.064) and (Length(CollarBand)>0) then begin
+          CollarBand[BandCount].Point:=V3(P[K*3],P[K*3+1],P[K*3+2]);
+          CollarBand[BandCount].Normal:=V3(HeadNormals[K*3],HeadNormals[K*3+1],HeadNormals[K*3+2]);
+          Inc(BandCount);
+        end;
+      end;
+      SetLength(CollarBand,BandCount);
+      Entry.Add('standingNeckPosition',Acc(Doc,P,3,'VEC3'));
+      Exit;
+    end;
+  end;
+  function CollarNormal(const Point,Fallback:TVec3):TVec3;
+  var I:Integer;Delta,Sum:TVec3;Distance,W,Len2:Single;
+  begin
+    { Match the normals of the scanned neck on the overlap. In particular,
+      the nape is not a cylinder. Do this once while tailoring the shirt. }
+    Result:=Fallback;
+    if (Point.Y<BaseY-0.010*S) or (Point.Y>BaseY+0.052*S) then Exit;
+    Sum:=V3(0,0,0);
+    for I:=0 to High(CollarBand) do begin
+      Delta:=V3Sub(Point,CollarBand[I].Point);
+      Distance:=Sqr(Delta.X)+Sqr(Delta.Y)+Sqr(Delta.Z);
+      if Distance>=Sqr(0.017*S) then Continue;
+      W:=1-Distance/Sqr(0.017*S);
+      Sum:=V3Add(Sum,V3Scale(CollarBand[I].Normal,W*W));
+    end;
+    Len2:=Sqr(Sum.X)+Sqr(Sum.Y)+Sqr(Sum.Z);
+    if Len2>0.0001 then Result:=V3Scale(Sum,1/Sqrt(Len2));
+  end;
+  procedure JoinCollar(First:Integer);
+  var I,ChestIndex,NeckIndex:Integer;W,T,Total:Single;
+  begin
+    { The donor follows the neck below the collarbone and switches back
+      to the chest at the head seam. Redistribute just these two weights
+      progressively from sternum to nape, keeping the clavicles free. }
+    ChestIndex:=-1;NeckIndex:=-1;
+    { A cut vertex can have fewer than four influences. Padding slots
+      reuse a joint index with zero weight. Never split the collar
+      between that spare slot and the actual thoracic influence. }
+    for I:=First to First+3 do if Weights[I]>0 then
+      if Round(Joints[I])=Thoracic then ChestIndex:=I
+      else if Round(Joints[I])=Cervical then NeckIndex:=I;
+    if (ChestIndex<0) or (NeckIndex<0) then Exit;
+    T:=Smooth(BaseY-0.207*S,BaseY-0.111*S,V.Y)*
+      (1-Smooth(0.055*S,0.146*S,Abs(V.X)));
+    Total:=Weights[ChestIndex]+Weights[NeckIndex];
+    { At the bottom of the head scan the first ring follows the chest.
+      Its next three rings add the cervical joint over 50 mm. The cut
+      and skin must use the finished height after the shoulder roll. }
+    W:=0.86*Smooth(BaseY+0.002*S,BaseY+0.052*S,P[K+1]);
+    Weights[NeckIndex]:=EnsureRange(Weights[NeckIndex]*(1-T)+W*Total*T,0.0,Total);
+    Weights[ChestIndex]:=Total-Weights[NeckIndex];
+    Changed:=True;
+  end;
   function Dot(const A,B:TVec3):Single;inline;
   begin Result:=A.X*B.X+A.Y*B.Y+A.Z*B.Z end;
 begin
@@ -378,7 +468,8 @@ begin
       Pbr:=ObjOf(ObjAt(Mats,I),'pbrMetallicRoughness');
       Pbr.Delete('baseColorFactor');Pbr.Add('baseColorFactor',ArrOf(BasePbr,'baseColorFactor').Clone);
     end;
-  BaseY:=1e6;NeckZ:=0;
+  Thoracic:=Palette(Doc,'Spine02');Cervical:=Palette(Doc,'NeckTwist01');
+  BaseY:=1e6;NeckZ:=0;MinZ:=0;MaxZ:=0;
   for M:=0 to CountOf(Meshes)-1 do if Pos('head_neck',LowerCase(ObjAt(Meshes,M).Get('name','')))=1 then begin
     Prim:=ObjAt(ArrOf(ObjAt(Meshes,M),'primitives'),0);if Prim=nil then Continue;
     Attrs:=ObjOf(Prim,'attributes');P:=WardrobeReadAcc(Doc,IntOf(Attrs,'POSITION',-1),C);
@@ -387,7 +478,9 @@ begin
     for J:=0 to Length(P) div 3-1 do if P[J*3+1]<BaseY+0.004*S then begin
       MinZ:=Min(MinZ,P[J*3+2]);MaxZ:=Max(MaxZ,P[J*3+2]);
     end;
-    NeckZ:=(MinZ+MaxZ)*0.5;Break;
+    NeckZ:=(MinZ+MaxZ)*0.5;
+    if (JoinedHands or not FitWrists) and (MaxZ>MinZ) then FitStandingNeck(M);
+    Break;
   end;
   for Side:=0 to 1 do begin
     if Side=0 then Prefix:='R_' else Prefix:='L_';
@@ -408,21 +501,57 @@ begin
       Changed:=False;
       for J:=0 to Length(P) div 3-1 do begin
         K:=J*3;V:=V3(P[K],P[K+1],P[K+2]);Side:=Ord(V.X>0);
-        if Skin and (V.Y>BaseY-0.017*S) and (Abs(V.X)<0.09*S) then begin
-          { The scan and the torso overlap vertically. End the torso inside
-            the scan instead of drawing two almost coincident neck surfaces. }
-          T:=Smooth(BaseY+0.005*S,BaseY+0.033*S,V.Y);Radius:=1-0.19*T;
-          P[K]:=V.X*Radius;P[K+2]:=NeckZ+(V.Z-NeckZ)*Radius;
-          { The scan's cervical rings have horizontal radial normals. The
-            shoulder donor points skyward here, leaving a bright collar. }
+        if (V.Y>BaseY-0.207*S) and (Abs(V.X)<0.146*S) then begin
+          { Roll the high shoulder into the collar on both layers. }
+          T:=Smooth(BaseY-0.067*S,BaseY+0.013*S,V.Y)*
+            Smooth(0.022*S,0.052*S,Abs(V.X))*(1-Smooth(0.052*S,0.143*S,Abs(V.X)));
+          P[K+1]:=V.Y+T*S*0.007;
+          JoinCollar(J*4);
+          if T>0 then Changed:=True;
+          if not Skin then begin
+            { Match the ribbing to the same cervical curve as the skin.
+              The binding stays outside the nape even with a raised arm. }
+            T:=(1-Smooth(0.026*S,0.073*S,Abs(V.X)))*Smooth(BaseY-0.085*S,BaseY-0.026*S,V.Y);
+            if V.Z<NeckZ then begin
+              Cap:=MinZ-S*(0.030-0.022*Smooth(BaseY-0.047*S,BaseY+0.063*S,V.Y));
+              P[K+2]:=V.Z+T*Min(0.0,Cap-V.Z);
+            end else begin
+              Cap:=MaxZ+0.014*S-0.10*(V.Y-BaseY);
+              P[K+2]:=V.Z+T*Max(0.0,Cap-V.Z);
+            end;
+            if T>0 then Changed:=True;
+          end;
+        end;
+        if Skin and (V.Y>BaseY-0.067*S) and (Abs(V.X)<0.09*S) then begin
+          { Fair the sternum into the lower neck. The final torso ring
+            ends inside the scan on all sides, including the nape. }
+          Front:=Smooth(0.004*S,0.026*S,V.Z-NeckZ)*(1-Smooth(0.018*S,0.054*S,Abs(V.X)));
+          Front:=Front*Smooth(BaseY-0.067*S,BaseY-0.037*S,V.Y);
+          Cap:=MaxZ+0.008*S-0.10*(V.Y-BaseY);
+          P[K+2]:=V.Z+Front*(Cap-V.Z);
+          T:=(1-Smooth(0.015*S,0.061*S,Abs(V.X)))*
+            (1-Smooth(NeckZ-0.028*S,NeckZ-0.009*S,V.Z))*
+            Smooth(BaseY-0.067*S,BaseY-0.029*S,V.Y);
+          Cap:=MinZ-S*(0.022-0.022*Smooth(BaseY-0.047*S,BaseY+0.063*S,V.Y));
+          P[K+2]:=P[K+2]+T*Min(0.0,Cap-P[K+2]);
+          Throat:=Sqrt(Sqr(V.X)+Sqr(P[K+2]-NeckZ));
+          Blend:=Smooth(BaseY-0.024*S,BaseY+0.014*S,P[K+1])*
+            (1-Smooth(0.049*S,0.077*S,Abs(V.X)));
+          Radius:=(MaxZ-MinZ)*0.5+S*(0.012-0.024*Smooth(BaseY-0.016*S,BaseY+0.048*S,P[K+1]));
+          Radius:=Radius+0.0040*S*(1-Smooth(NeckZ-0.032*S,NeckZ+0.016*S,V.Z))*
+            (1-Smooth(BaseY+0.018*S,BaseY+0.032*S,P[K+1]));
+          Radius:=1+Blend*(Radius/Max(0.001*S,Throat)-1);
+          P[K]:=V.X*Radius;P[K+2]:=NeckZ+(P[K+2]-NeckZ)*Radius;
           Radial:=V3(V.X,0,V.Z-NeckZ);
           Radial:=V3Scale(Radial,1/Max(0.0001,Sqrt(Dot(Radial,Radial))));
-          Blend:=Smooth(BaseY-0.016*S,BaseY+0.016*S,V.Y);
+          Radial:=CollarNormal(V3(P[K],P[K+1],P[K+2]),Radial);
+          Blend:=Smooth(BaseY-0.048*S,BaseY+0.006*S,V.Y);
           Normal:=V3Add(V3Scale(V3(N[K],N[K+1],N[K+2]),1-Blend),V3Scale(Radial,Blend));
           Normal:=V3Scale(Normal,1/Max(0.0001,Sqrt(Dot(Normal,Normal))));
           N[K]:=Normal.X;N[K+1]:=Normal.Y;N[K+2]:=Normal.Z;
           Changed:=True;Continue;
         end;
+        if not FitWrists then Continue;
         if Abs(V.X)<Abs(Frame.Elbow[Side].X) then Continue;
         D:=V3Sub(V,Frame.Wrist[Side]);Along:=Dot(D,Axis[Side]);T:=1+Along/Max(0.001,BoneLength[Side]);
         if (T<0.18) or (T>1.22) then Continue;
@@ -450,8 +579,8 @@ begin
       if not Changed then Continue;
       Attrs.Delete('JOINTS_0');Attrs.Add('JOINTS_0',Acc(Doc,Joints,4,'VEC4',True));
       Attrs.Delete('WEIGHTS_0');Attrs.Add('WEIGHTS_0',Acc(Doc,Weights,4,'VEC4'));
+      Attrs.Delete('POSITION');Attrs.Add('POSITION',Acc(Doc,P,3,'VEC3'));
       if Skin then begin
-        Attrs.Delete('POSITION');Attrs.Add('POSITION',Acc(Doc,P,3,'VEC3'));
         Attrs.Delete('NORMAL');Attrs.Add('NORMAL',Acc(Doc,N,3,'VEC3'));
       end;
     end;
@@ -468,6 +597,8 @@ begin
   { The garment rests on the shoulder. Full torso ease here raised the
     shoulder cap and chest by 19--27 mm before the envelope expansion. }
   Clearance:=0.006+0.4*(Slack-0.019);
+  if Pattern.Banded then
+    Clearance:=Clearance-0.0035*Smooth(1.48,1.53,Y)*(1-Smooth(-0.02,0.02,P.Z/S));
   P:=V3Add(P,V3Scale(Direction,Clearance*S));
   { A cloth envelope spans muscles and small donor folds. It is not an
     extrusion of skin normals; those produced sharp bulges at the elbow. }
@@ -481,8 +612,11 @@ begin
       T:=EnsureRange((D.X*Axis.X+D.Y*Axis.Y+D.Z*Axis.Z)/Sqr(Max(V3Len(Axis),1e-5)),0.0,1.0);
       C:=V3Add(C,V3Scale(Axis,T));D:=V3Sub(Original,C);L:=V3Len(D);
       if L>=Best then Continue;Best:=L;
-      if I=0 then Radius:=(0.066-0.013*T)*S else Radius:=(0.053-0.018*T)*S;
-      Radius:=Max(Radius,L+S*(0.006+0.006*(1-T)));
+      { Keep a continuous sleeve profile through the elbow. A loose
+        shell bridges small changes of muscle contour under the fabric. }
+      if I=0 then Radius:=(0.066-0.012*T)*S
+      else Radius:=(0.054-0.018*T+0.004*Sin(Pi*T))*S;
+      Radius:=Radius+Min(0.004*S,0.28*Max(0,L+0.008*S-Radius));
       if L>1e-6 then ArmPoint:=V3Add(C,V3Scale(D,Radius/L));
     end;
     P:=V3Add(V3Scale(P,1-Blend),V3Scale(ArmPoint,Blend));
@@ -505,8 +639,52 @@ end;
 procedure TailorOuterWeights(Doc:TGlbDoc;Mesh:TJSONObject);
 var Prims:TJSONArray;Attr:TJSONObject;P,J,W,BlendWeights:TFloats;
   I,V,K,C,Count,Hip,Waist,Best,N:Integer;S,T,WaistMix,Sum:Single;
+  Frame:TGarmentFrame;
+  Arm,Fore,Twist1,Twist2:array[0..1]of Integer;
+  Axis:array[0..1]of TVec3;
+  procedure ArmFrame(Index:Integer;const Prefix:string);
+  var Upper,Lower:TVec3;
+  begin
+    Arm[Index]:=Palette(Doc,Prefix+'Upperarm');Fore[Index]:=Palette(Doc,Prefix+'Forearm');
+    Twist1[Index]:=Palette(Doc,Prefix+'ForearmTwist01');Twist2[Index]:=Palette(Doc,Prefix+'ForearmTwist02');
+    Upper:=V3Sub(Frame.Elbow[Index],Frame.Shoulder[Index]);
+    Lower:=V3Sub(Frame.Wrist[Index],Frame.Elbow[Index]);
+    Axis[Index]:=V3Add(V3Scale(Upper,1/Max(V3Len(Upper),1e-6)),V3Scale(Lower,1/Max(V3Len(Lower),1e-6)));
+    Axis[Index]:=V3Scale(Axis[Index],1/Max(V3Len(Axis[Index])*S,1e-6));
+  end;
+  function SleeveWeights(Vertex:Integer):Boolean;
+  var Side,K,N:Integer;D:TVec3;Along,Influence,Blend,Total:Single;
+  begin
+    Result:=False;
+    if Abs(P[3*Vertex])<0.27*S then Exit;
+    Side:=Ord(P[3*Vertex]>0);
+    if (Arm[Side]<0)or(Fore[Side]<0)then Exit;
+    D:=V3Sub(V3(P[3*Vertex],P[3*Vertex+1],P[3*Vertex+2]),Frame.Elbow[Side]);
+    Along:=D.X*Axis[Side].X+D.Y*Axis[Side].Y+D.Z*Axis[Side].Z;
+    if Abs(Along)>=0.155 then Exit;
+    { Spread the bend over the sleeve, preserving the forearm's twist
+      distribution. A skin-tight crease folds a padded elbow into itself. }
+    Influence:=Smooth(-0.155,0.155,Along);
+    Blend:=1-Smooth(0.10,0.155,Abs(Along));
+    Total:=0;
+    for K:=Vertex*4 to Vertex*4+3 do begin
+      N:=Round(J[K]);
+      if (N=Fore[Side])or(N=Twist1[Side])or(N=Twist2[Side]) then Total:=Total+W[K];
+    end;
+    FillChar(BlendWeights[0],Count*SizeOf(Single),0);
+    BlendWeights[Arm[Side]]:=(1-Influence)*Blend;
+    if Total<0.02 then BlendWeights[Fore[Side]]:=Influence*Blend;
+    for K:=Vertex*4 to Vertex*4+3 do begin
+      N:=Round(J[K]);
+      BlendWeights[N]:=BlendWeights[N]+W[K]*(1-Blend);
+      if (Total>=0.02)and((N=Fore[Side])or(N=Twist1[Side])or(N=Twist2[Side]))then
+        BlendWeights[N]:=BlendWeights[N]+W[K]*Influence*Blend/Total;
+    end;
+    Result:=True;
+  end;
 begin
   S:=WardrobeBindScale(Doc);Hip:=Palette(Doc,'Pelvis');Waist:=Palette(Doc,'Waist');
+  InitGarmentFrame(Doc,Frame);ArmFrame(0,'R_');ArmFrame(1,'L_');
   Count:=CountOf(ArrOf(ObjAt(ArrOf(Doc.Root,'skins'),Doc.MainSkinIndex),'joints'));
   SetLength(BlendWeights,Count);Prims:=ArrOf(Mesh,'primitives');
   for I:=0 to CountOf(Prims)-1 do begin
@@ -515,13 +693,16 @@ begin
     J:=WardrobeReadAcc(Doc,IntOf(Attr,'JOINTS_0',-1),C);
     W:=WardrobeReadAcc(Doc,IntOf(Attr,'WEIGHTS_0',-1),C);
     for V:=0 to Length(P)div 3-1 do begin
-      T:=(1-Smooth(1.13,1.25,P[V*3+1]/S))*(1-Smooth(0.21,0.27,Abs(P[V*3])/S));
-      if T<=0 then Continue;
-      FillChar(BlendWeights[0],Count*SizeOf(Single),0);
-      for K:=0 to 3 do begin N:=Round(J[V*4+K]);BlendWeights[N]:=BlendWeights[N]+W[V*4+K]*(1-T)end;
-      WaistMix:=0.42*(1-Smooth(0,0.09,1.10-P[V*3+1]/S));
-      BlendWeights[Hip]:=BlendWeights[Hip]+T*(1-WaistMix);
-      BlendWeights[Waist]:=BlendWeights[Waist]+T*WaistMix;Sum:=0;
+      if not SleeveWeights(V) then begin
+        T:=(1-Smooth(1.13,1.25,P[V*3+1]/S))*(1-Smooth(0.21,0.27,Abs(P[V*3])/S));
+        if T<=0 then Continue;
+        FillChar(BlendWeights[0],Count*SizeOf(Single),0);
+        for K:=0 to 3 do begin N:=Round(J[V*4+K]);BlendWeights[N]:=BlendWeights[N]+W[V*4+K]*(1-T)end;
+        WaistMix:=0.42*(1-Smooth(0,0.09,1.10-P[V*3+1]/S));
+        BlendWeights[Hip]:=BlendWeights[Hip]+T*(1-WaistMix);
+        BlendWeights[Waist]:=BlendWeights[Waist]+T*WaistMix;
+      end;
+      Sum:=0;
       for K:=0 to 3 do begin
         Best:=0;for N:=1 to Count-1 do if BlendWeights[N]>BlendWeights[Best]then Best:=N;
         J[V*4+K]:=Best;W[V*4+K]:=BlendWeights[Best];Sum:=Sum+W[V*4+K];BlendWeights[Best]:=0;
@@ -530,6 +711,58 @@ begin
     end;
     Attr.Delete('JOINTS_0');Attr.Add('JOINTS_0',Acc(Doc,J,4,'VEC4',True));
     Attr.Delete('WEIGHTS_0');Attr.Add('WEIGHTS_0',Acc(Doc,W,4,'VEC4'));
+  end;
+end;
+
+procedure RegularizeSleeves(M:TMeshBuilder;Scale:Single);
+var First,Next:array of Integer;Changed:array of Boolean;
+  I,J,K,Face,Other,A,B,C,D:Integer;P,Q,R,S,N:TVec3;Before,After,L:Single;
+  function Point(V:Integer):TVec3;inline;
+  begin Result:=V3(M.Points[V*3],M.Points[V*3+1],M.Points[V*3+2]) end;
+  function Corner(E,Offset:Integer):Integer;inline;
+  begin Result:=M.Indices[(E div 3)*3+(E+Offset)mod 3] end;
+  function Dot(const U,V:TVec3):Single;inline;
+  begin Result:=U.X*V.X+U.Y*V.Y+U.Z*V.Z end;
+  function Cross(const U,V:TVec3):TVec3;inline;
+  begin Result:=V3(U.Y*V.Z-U.Z*V.Y,U.Z*V.X-U.X*V.Z,U.X*V.Y-U.Y*V.X) end;
+  function Quality(const X,Y,Z:TVec3):Single;
+  var U,V,W:TVec3;
+  begin
+    U:=V3Sub(Y,X);V:=V3Sub(Z,X);W:=V3Sub(Y,Z);
+    Result:=Dot(N,Cross(U,V))/Max(1e-12,Max(Dot(U,U),Max(Dot(V,V),Dot(W,W))));
+  end;
+begin
+  { Expanding a fitted sleeve can fold a thin triangle back on itself.
+    For two adjacent triangles, compare the smaller signed height/base
+    ratio before and after a diagonal flip. Keep seams and skin weights. }
+  SetLength(First,Length(M.Points) div 3);SetLength(Next,Length(M.Indices));
+  SetLength(Changed,Length(M.Indices) div 3);
+  for I:=0 to High(First)do First[I]:=-1;
+  for I:=0 to High(M.Indices)do begin
+    A:=M.Indices[I];Next[I]:=First[A];First[A]:=I;
+  end;
+  for I:=0 to High(M.Indices)do begin
+    Face:=I div 3;if Changed[Face]then Continue;
+    A:=M.Indices[I];if Abs(M.Points[A*3])<0.34*Scale then Continue;
+    B:=Corner(I,1);C:=Corner(I,2);J:=First[B];
+    while J>=0 do begin
+      if (J div 3<Face)and not Changed[J div 3]and(Corner(J,1)=A)then Break;
+      J:=Next[J];
+    end;
+    if J<0 then Continue;
+    Other:=J div 3;D:=Corner(J,2);if C=D then Continue;
+    K:=First[C];
+    while (K>=0)and(Corner(K,1)<>D)and(Corner(K,2)<>D)do K:=Next[K];
+    if K>=0 then Continue;
+    P:=Point(A);Q:=Point(B);R:=Point(C);S:=Point(D);
+    N:=Cross(V3Sub(Q,P),V3Sub(R,S));L:=V3Len(N);if L<1e-9 then Continue;
+    N:=V3Scale(N,1/L);Before:=Min(Quality(P,Q,R),Quality(Q,P,S));
+    if Before>=0.18 then Continue;
+    After:=Min(Quality(R,P,S),Quality(S,Q,R));
+    if After<Max(0.104,1.6*Before)then Continue;
+    M.Indices[3*Face]:=C;M.Indices[3*Face+1]:=A;M.Indices[3*Face+2]:=D;
+    M.Indices[3*Other]:=D;M.Indices[3*Other+1]:=B;M.Indices[3*Other+2]:=C;
+    Changed[Face]:=True;Changed[Other]:=True;
   end;
 end;
 
@@ -621,6 +854,7 @@ begin
           if(Sewn[A]<>Z)and(Z<>C)and(Sewn[A]<>C)then B.Triangle(Sewn[A],Z,C);
         end;
       end;
+      RegularizeSleeves(B,S);
       B.Finish(IntOf(Prim,'material',0));
       { A primitive completely below the cut may have no triangles. }
       B.Points:=nil;B.Normals:=nil;B.UV:=nil;B.Joints:=nil;B.Weights:=nil;B.Indices:=nil;
@@ -648,22 +882,36 @@ begin
   if L>1e-6 then Result:=V3Scale(Result,1/L)else Result:=N;
 end;
 
+function Neckline(X,Z:Single;Crew:Boolean):Single;inline;
+var Back,Front,Rise:Single;
+begin
+  { The front curves away from the throat. At the nape the same strip
+    sits higher and much flatter against the trapezius. Blend the cuts
+    around the shoulder rather than imposing the front U on the back. }
+  Back:=1-Smooth(-0.087,-0.001,Z);
+  if Crew then begin
+    Front:=1.418+0.055*Back;
+    Rise:=(0.117-0.085*Back)*Sqr(Min(1.0,X/0.106));
+  end else begin
+    Front:=1.402+0.058*Back;
+    Rise:=(0.125-0.091*Back)*Sqr(Min(1.0,X/0.101));
+  end;
+  Result:=Front+Rise;
+end;
+
 function SummerGarmentMask(const Preset:string;const P:TVec3;Scale:Single):Single;
 var X,Y,Z,Width,Neck,Hem:Single;
 begin
   X:=Abs(P.X)/Scale;Y:=P.Y/Scale;Z:=P.Z/Scale;
-  if Preset='shorts'then Exit(Y-0.77);
-  Hem:=1.025;if Preset='crop_top'then Hem:=1.15;
+  if Preset='shorts'then Exit(Y-ShortsHem);
+  Hem:=TankHem;if Preset='crop_top'then Hem:=CropHem;
   { One continuous cut around the armhole and neckline. The source is a
     sleeved jersey; upper-arm skin must be restored separately. }
   { The binding curves inward in front of the deltoid; the back panel
     covers the scapula higher than the front of the armhole. }
-  Width:=0.180-0.052*Smooth(1.26,1.42,Y)
+  Width:=0.180+0.052*(1-Smooth(1.06,1.23,Y))-0.052*Smooth(1.26,1.42,Y)
     -0.014*Smooth(-0.035,0.060,Z)*Smooth(1.25,1.36,Y);
-  Neck:=1.402+0.125*Sqr(Min(1.0,X/0.101));
-    { A sewn neckline is continuous across the shoulders. A step in Z
-      makes even a perfectly clipped edge jump by 35 mm. }
-    Neck:=Neck+0.035*(1-Smooth(-0.08,0.02,Z));
+  Neck:=Neckline(X,Z,False);
   Result:=Min(Y-Hem,Min(Width-X,Neck-Y));
 end;
 
@@ -676,17 +924,15 @@ begin
   Side:=0;if P.X>0 then Side:=1;
   if Preset='tshirt'then begin
     Axis:=V3Sub(Frame.Elbow[Side],Frame.Shoulder[Side]);
-    Stop:=V3Add(Frame.Shoulder[Side],V3Scale(Axis,0.72));Hem:=0.981;
+    Stop:=V3Add(Frame.Shoulder[Side],V3Scale(Axis,0.72));Hem:=ShirtHem;
   end else begin
     Axis:=V3Sub(Frame.Wrist[Side],Frame.Elbow[Side]);
-    Stop:=V3Sub(Frame.Wrist[Side],V3Scale(Axis,0.04));Hem:=0.979;
+    Stop:=V3Sub(Frame.Wrist[Side],V3Scale(Axis,0.04));Hem:=SweatshirtHem;
   end;
   L:=Max(1e-6,V3Len(Axis));Axis:=V3Scale(Axis,1/L);D:=V3Sub(Stop,P);
   { A crew neck and sleeve ends are cut from one continuous body surface.
     Sleeve planes follow the bind bones, not an axis-aligned jersey seam. }
-  { A curved neckline starts rising at the centre of the chest. A
-    plateau in this cut also imprints a square corner on the ribbing. }
-  Neck:=1.418+0.117*Sqr(Min(1.0,X/0.106))+0.031*(1-Smooth(-0.08,0.02,Z));
+  Neck:=Neckline(X,Z,True);
   { A shirt tail is longest at the back, with a shallow rise at the side seam. }
   Hem:=Hem+0.006*Smooth(0.08,0.16,X)-0.007*(1-Smooth(-0.105,-0.045,Z));
   Result:=Min(Y-Hem,Min(Neck-Y,(D.X*Axis.X+D.Y*Axis.Y+D.Z*Axis.Z)/S));
@@ -697,6 +943,33 @@ var OutMesh,Prim,Attrs,Generated,Metadata:TJSONObject;Prims:TJSONArray;B:TMeshBu
   P,UV,Joints,Weights,Indices,Mask,SourceMap:TFloats;Map:array of Integer;
   Edges:TStringList;I,J,K,C,A,Z,N,Count,BaseIndices:Integer;Poly:array[0..3]of Integer;S:Single;
   HasAnatomicalFit:Boolean;Frame:TGarmentFrame;
+  procedure AnchorTail;
+  var I,K,J:Integer;Y,T,Mix,Total:Single;
+  begin
+    { Drape the lower panel outside the belt. The donor skin also follows
+      the thighs. During a step that twists the hem and opens the sides. }
+    for I:=0 to Length(B.Points) div 3-1 do begin
+      Y:=B.Points[3*I+1]/S;
+      if (Y>=1.075) or (Abs(B.Points[3*I])>0.224*S) then Continue;
+      T:=1-Smooth(1.002,1.075,Y);Mix:=0.82*Smooth(0.894,1.004,Y);
+      if Y<=1.002 then begin
+        B.Joints[I*4]:=Frame.PelvisJoint;B.Joints[I*4+1]:=Frame.WaistJoint;
+        B.Weights[I*4]:=1-Mix;B.Weights[I*4+1]:=Mix;
+        B.Weights[I*4+2]:=0;B.Weights[I*4+3]:=0;
+        Continue;
+      end;
+      { Leave room for any spine influence above the belt. }
+      Total:=0;
+      for K:=I*4 to I*4+3 do begin
+        J:=Round(B.Joints[K]);
+        B.Weights[K]:=B.Weights[K]*(1-T);
+        if J=Frame.WaistJoint then B.Weights[K]:=B.Weights[K]+Mix*T
+        else if J=Frame.PelvisJoint then B.Weights[K]:=B.Weights[K]+(1-Mix)*T;
+        Total:=Total+B.Weights[K];
+      end;
+      if Total>0 then for K:=I*4 to I*4+3 do B.Weights[K]:=B.Weights[K]/Total;
+    end;
+  end;
   procedure BindEdge(A,Z,Third:Integer);
   var I,K,L,V,Q,PrevA,PrevZ,NextA,NextZ:Integer;PA,PZ,PC,D,Nrm,Inward,Point:TVec3;Len,Angle:Single;
   begin
@@ -792,6 +1065,7 @@ begin
         for K:=1 to Count-2 do if(Poly[0]<>Poly[K])and(Poly[K]<>Poly[K+1])and(Poly[0]<>Poly[K+1])then
           B.Triangle(Poly[0],Poly[K],Poly[K+1]);
       end;
+      if Preset='tank_top' then AnchorTail;
       { Turn the actual cut edge into a narrow sewn binding. The strip
         shares skin weights and donor correspondence, so it cannot lag
         behind its panel during arm or trunk motion. }
@@ -825,32 +1099,65 @@ begin
 end;
 
 procedure FitSkirtHipSections(const Points:array of TVec3;Scale:Single;var Sections:array of TVec3);
-var Metric:array of Single;I,Lo,Section,Pass:Integer;T,D:Single;
+type TSectionFit=record
+  Front,Back,Expansion,Spread:Single;
+end;
+var Bounds:array of TSectionFit;I,Lo,J,Pass:Integer;T,D,Depth,Width:Single;
 begin
-  SetLength(Metric,Length(Sections));
-  for I:=0 to High(Sections)do begin Sections[I]:=V3(0,0,-0.032*Scale);Metric[I]:=1 end;
+  for J:=0 to High(Sections)do Sections[J]:=V3(0,0,-0.032*Scale);
   if(Length(Sections)<2)or(Scale<=0)then Exit;
-  { Both neighbouring sections enclose each point. First fit independent
-    extents, then a common ellipse metric: a bbox-inscribed ellipse would
-    cut off the rear/lateral corners again. This same fitter accepts either
-    the authored surface or a character's final fitted rest surface. }
-  for Pass:=0 to 1 do for I:=0 to High(Points)do begin
-    if(Points[I].Y<0.725*Scale)or(Points[I].Y>1.025*Scale)then Continue;
-    T:=EnsureRange((1.025-Points[I].Y/Scale)/0.30,0.0,1.0)*High(Sections);
-    Lo:=Min(High(Sections)-1,Floor(T));
-    for Section:=Lo to Lo+1 do begin
-      if Pass=0 then begin
-        Sections[Section].X:=Max(Sections[Section].X,Abs(Points[I].X));
-        Sections[Section].Y:=Max(Sections[Section].Y,Abs(Points[I].Z-Sections[Section].Z));
-      end else begin
-        D:=Sqrt(Sqr(Points[I].X/Max(1e-6,Sections[Section].X))+
-          Sqr((Points[I].Z-Sections[Section].Z)/Max(1e-6,Sections[Section].Y)));
-        Metric[Section]:=Max(Metric[Section],D);
+  SetLength(Bounds,Length(Sections));
+  for J:=0 to High(Bounds)do begin
+    Bounds[J].Front:=-1e30;Bounds[J].Back:=1e30;Bounds[J].Expansion:=1;
+  end;
+  { Group by height in the pelvis frame. The liner ends in a narrow
+    inseam: those few vertices only constrain depth. Fitting an entire
+    ellipse to their width as well turns the seam into a rear spike. }
+  for Pass:=0 to 1 do begin
+    for I:=0 to High(Points)do begin
+      if(Points[I].Y<0.725*Scale)or(Points[I].Y>1.025*Scale)then Continue;
+      T:=EnsureRange((1.025-Points[I].Y/Scale)/0.30,0.0,1.0)*High(Sections);
+      Lo:=Min(High(Sections)-1,Floor(T));
+      for J:=Lo to Lo+1 do begin
+        if Pass=0 then begin
+          Sections[J].X:=Max(Sections[J].X,Abs(Points[I].X));
+          Bounds[J].Front:=Max(Bounds[J].Front,Points[I].Z);
+          Bounds[J].Back:=Min(Bounds[J].Back,Points[I].Z);
+        end else begin
+          { Below the pelvis the section spans two legs. The front and
+            rear panels bridge the space between them. Expand a rounded
+            capsule about that bridge, so the off-axis seat cannot inflate
+            the entire side of the skirt. See acSkirtContact. }
+          D:=Sqr(Max(0.0,Abs(Points[I].X)-Bounds[J].Spread)/
+            (Sections[J].X-Bounds[J].Spread))+Sqr((Points[I].Z-Sections[J].Z)/Sections[J].Y);
+          Bounds[J].Expansion:=Max(Bounds[J].Expansion,D);
+        end;
       end;
     end;
+    if Pass=0 then for J:=0 to High(Sections)do begin
+      Width:=WaistBodyX*Scale;Depth:=WaistBodyZ*Scale;
+      Bounds[J].Spread:=0.083*Scale*Smooth(0.12,0.68,J/High(Sections));
+      if J>0 then begin
+        Width:=Max(Width,Sections[J-1].X*0.94);
+        Depth:=Max(Depth,Sections[J-1].Y*0.93);
+      end;
+      { Missing rings between the pelvic lining and the legs inherit a
+        tapered support. A zero radius creates a ridge on the previous row. }
+      if Bounds[J].Front<Bounds[J].Back then begin
+        Sections[J]:=V3(Width,Depth,WaistAxisZ*Scale);
+        if J>0 then Sections[J].Z:=Sections[J-1].Z;
+        Continue;
+      end;
+      Sections[J].X:=Max(Width,Sections[J].X);
+      Sections[J].Y:=Max(Depth,(Bounds[J].Front-Bounds[J].Back)*0.5);
+      Sections[J].Z:=0.5*(Bounds[J].Front+Bounds[J].Back);
+    end;
   end;
-  for I:=0 to High(Sections)do begin
-    Sections[I].X:=Sections[I].X*Metric[I];Sections[I].Y:=Sections[I].Y*Metric[I];
+  for J:=0 to High(Sections)do begin
+    D:=Sqrt(Bounds[J].Expansion);
+    Sections[J].X:=Bounds[J].Spread+(Sections[J].X-Bounds[J].Spread)*D;
+    Sections[J].Y:=Sections[J].Y*D;
+    if J>0 then Sections[J].X:=Max(Sections[J].X,Sections[J-1].X-0.004*Scale);
   end;
 end;
 
@@ -863,7 +1170,7 @@ begin
   { The skirt spans both thighs, but the buttocks are mainly pelvis-bound.
     Fit their separate support from the referenced skin/liner vertices.
     This is asset preparation; no mesh scan or fitting runs per frame. }
-  Scale:=WardrobeBindScale(Doc);Count:=0;
+  Scale:=WardrobeBindScale(Doc);Count:=0;Points:=nil;
   Hip:=Palette(Doc,'Pelvis');Waist:=Palette(Doc,'Waist');
   N:=IntOf(Doc.NodeObj(Item.Get('node',-1)),'mesh',-1);
   Prims:=ArrOf(ObjAt(ArrOf(Doc.Root,'meshes'),N),'primitives');
@@ -892,7 +1199,7 @@ begin
 end;
 
 procedure BuildShortSkirt(Doc:TGlbDoc;Mesh:TJSONObject;Material:Integer);
-const Columns=48;Rows=16;
+const Columns=48;Rows=20;
 var B:TMeshBuilder;I,J,K:Integer;S,T,Y,A,RX,RZ,CZ,Fold,Waist,Turn:Single;
 begin
   S:=WardrobeBindScale(Doc);B:=TMeshBuilder.Create;B.Doc:=Doc;B.Mesh:=Mesh;
@@ -903,21 +1210,26 @@ begin
         part of this surface with the same skin weights and cloth motion. }
       if I<=2 then T:=0 else if I=3 then T:=0.039
       else T:=0.075+0.925*Min(I-4,Rows-6)/(Rows-6);
-      Turn:=0;if I=Rows-1 then Turn:=0.002 else if I=Rows then Turn:=0.008;
-      Y:=1.025-0.30*T+Turn;A:=2*Pi*J/Columns;
-      Waist:=1-Smooth(0,0.56,T);
-      RX:=0.191+(WaistBodyX+WaistEase-0.191)*Waist+0.006*T;
-      RZ:=0.137+(WaistBodyZ+WaistEase-0.137)*Waist;
-      CZ:=-0.032+(WaistAxisZ+0.032)*Waist;
-      { Broad irregular drape grows below the hip without a rigid flare. }
-      Fold:=0.007*Smooth(0.08,0.80,T)*(0.72*Sin(6*A+0.5)+0.28*Sin(10*A-0.8));
-      Fold:=Fold+0.0025*Sin(5*A+T*16)*Exp(-Sqr((T-0.32)/0.17));
+      Turn:=0;if I=Rows-1 then Turn:=-0.0017 else if I=Rows then Turn:=0.0043;
+      Y:=1.025-0.30*T+Turn;A:=2*Pi*(J mod Columns)/Columns;
+      Waist:=1-Smooth(0.035,0.56,T);
+      RX:=0.186+(WaistBodyX+WaistEase-0.186)*Waist+0.026*Sqr(T);
+      RZ:=0.123+(WaistBodyZ+WaistEase-0.123)*Waist+0.027*Sqr(T);
+      CZ:=WaistAxisZ-0.008*Sin(Pi*T)*Smooth(0.06,0.23,T);
+      { The grain drops from the hip. Leave a few unequal broad folds
+        along the bias and a little more length over the back panel. }
+      Fold:=Smooth(0.23,1.0,T)*(0.0127*Sin(6*A+0.9*T+0.4*Sin(3*A))+
+        0.0071*Sin(9*A-0.45*T)+0.0048*Sin(4*A-0.7*T));
+      Fold:=Fold+0.0016*Sin(5*A+T*16)*Exp(-Sqr((T-0.32)/0.17));
+      Y:=Y+Smooth(0.38,1.0,T)*(0.0020+0.0045*Cos(A)-0.003*Cos(4*A-0.28)+0.0021*Sin(7*A));
       if I=0 then begin Fold:=-0.0115;Y:=Y-0.0045 end;
       if I=1 then begin Fold:=-0.003;Y:=Y+0.0015 end;
       if I=3 then Fold:=Fold+0.0011;
-      if Turn>0 then Fold:=Fold-0.002;
+      { Turn under the hem without bringing the inner edge back through
+        the face of the cloth. Encode the return in the last two UV rows. }
+      if I=Rows-1 then Fold:=Fold-0.0028 else if I=Rows then Fold:=Fold-0.005;
       B.Mix:=0.82*(1-Smooth(0,0.42,T));
-      B.Vertex((RX+Fold)*S*Sin(A),Y*S,(CZ+(RZ+Fold)*Cos(A))*S,J/Columns,T);
+      B.Vertex((RX+Fold)*S*Sin(A),Y*S,(CZ+(RZ+Fold)*Cos(A))*S,J/Columns,T+0.01*Max(0,I-Rows+2));
     end;
     for I:=0 to Rows-1 do for J:=0 to Columns-1 do begin
       K:=I*(Columns+1)+J;B.Quad(K,K+Columns+1,K+Columns+2,K+1);
@@ -926,36 +1238,66 @@ begin
   finally B.Free end;
 end;
 
-procedure BuildLegPanels(Doc:TGlbDoc;Mesh:TJSONObject;Material:Integer;Shorts,Liner:Boolean);
-const Cols=32;BeltRow=40;Rows=BeltRow+2;SeatRow=32;
+{ The seam follows the cut from the fitted seat over the knee to the
+  shoe. Both the generated panels and the material need this same line. }
+function LegPanelAxis(const Frame:TGarmentFrame;Side:Integer;Y:Single;LongLeg:Boolean):TVec3;
+var Scale,KneeY,T:Single;EndPoint:TVec3;
+begin
+  Scale:=Frame.Scale;KneeY:=Frame.Knee[Side].Y/Scale;
+  if Y<KneeY then EndPoint:=Frame.Ankle[Side] else EndPoint:=Frame.Hip[Side];
+  T:=EnsureRange(Abs(Y-KneeY)/Max(0.01,Abs(EndPoint.Y/Scale-KneeY)),0.0,1.0);
+  Result:=V3Scale(V3Add(Frame.Knee[Side],V3Scale(V3Sub(EndPoint,Frame.Knee[Side]),T)),1/Scale);
+  { Keep the centre line close to the femur. A forward bend in the
+    pattern is amplified by skinning, especially on the advancing leg. }
+  if LongLeg then begin
+    Result.Z:=Result.Z-0.016*Smooth(0.125,0.287,Y)*(1-Smooth(KneeY-0.152,KneeY+0.038,Y));
+    Result.Z:=Result.Z+0.0031*Exp(-Sqr((Y-KneeY-0.002)/0.051));
+    Result.Z:=Result.Z+(-0.020+0.001*Smooth(0.847,0.999,Y)-Result.Z)*Smooth(KneeY,0.786,Y);
+    Exit;
+  end;
+  Result.Z:=Result.Z-0.019*Smooth(0.125,0.287,Y)*(1-Smooth(KneeY-0.085,KneeY+0.030,Y))
+    +0.018*Smooth(KneeY,KneeY+0.153,Y);
+  Result.Z:=Result.Z+(0.002-0.023*Smooth(0.702,0.904,Y)+
+    0.002*Smooth(0.847,0.999,Y)-Result.Z)*Smooth(0.655,0.798,Y);
+end;
+
+procedure BuildLegPanels(Doc:TGlbDoc;Mesh:TJSONObject;Material:Integer;Shorts,Liner:Boolean;const Footwear:string);
+const Cols=32;SeatRow=36;BeltRow=SeatRow+9;Rows=BeltRow+2;
 var B:TMeshBuilder;Frame:TGarmentFrame;Side,I,J,K,N,Hip,Waist,Thigh,Calf:Integer;
   S,A,Y,X,Z,CX,CZ,RX,RZ,Blend,SignX,Fold,KneeMix,HipMix,WaistMix:Single;
   Edge,Inner,Roundness,Alpha,Slant,Cuff,WaistFit,Slack:Single;FirstRow:Integer;
-  SeatY,HemY,Curve,Front,Turn:Single;
-  C:TVec3;Prefix:string;
+  SeatY,HemY,Curve,Front,Turn,KneeY,Span,Seat,Inside,Toe,HemLift,FootMix,Rise,CrossLeg:Single;
+  C:TVec3;OuterShorts,Tucked:Boolean;
 begin
   InitGarmentFrame(Doc,Frame);S:=Frame.Scale;
+  OuterShorts:=Shorts and not Liner;
+  Tucked:=(not Shorts) and (Footwear='boots');
   Hip:=Palette(Doc,'Pelvis');Waist:=Palette(Doc,'Waist');
   B:=TMeshBuilder.Create;B.Doc:=Doc;B.Mesh:=Mesh;
   try
-    FirstRow:=0;
-    if Shorts then FirstRow:=SeatRow-4;
-    SeatY:=0.837;HemY:=0.770;
-    if Liner then begin SeatY:=0.820;HemY:=0.741 end;
+    { Allow room for the tongue of a lace-up shoe. A low loafer takes
+      a gentler break. The return tucks inside both openings. }
+    Rise:=0.033;
+    if Footwear='loafers'then Rise:=0.008;
+    FirstRow:=-2;
+    if Shorts then FirstRow:=SeatRow-6;
+    if Shorts then SeatY:=0.820 else SeatY:=0.798;
+    HemY:=ShortsHem;
+    if Liner then HemY:=LinerHem;
     { Two leg panels meet along a continuous curved crotch seam. Their
       shared seam positions AND weights are identical. No bib pad, sock
       rim, skin caps or corrective topology remains in the garment. }
     for Side:=0 to 1 do begin
       SignX:=1;if Side=0 then SignX:=-1;
-      if Side=0 then Prefix:='R_'else Prefix:='L_';
-      Thigh:=Palette(Doc,Prefix+'Thigh');Calf:=Palette(Doc,Prefix+'Calf');
+      Thigh:=Frame.ThighJoint[Side];Calf:=Frame.CalfJoint[Side];
+      KneeY:=Frame.Knee[Side].Y/S;
       N:=Length(B.Points)div 3;
       for I:=FirstRow to Rows do for J:=0 to Cols do begin
         { Horizontal rows run from the inseam round the outside of each leg.
           Up to SeatRow these are complete rings. Above it the front and back
           open into two arcs with a common seam at X=0. This keeps the fabric
           continuous over the hips, without a diagonal crease up the thigh. }
-        Cuff:=0;Turn:=0;
+        Cuff:=0;Turn:=0;HemLift:=0;
         if I>=SeatRow then begin
           Y:=SeatY+(1.004-SeatY)*(Min(I,BeltRow)-SeatRow)/(BeltRow-SeatRow);
           if I=BeltRow+1 then begin Y:=1.0055;Turn:=0.0030 end;
@@ -963,36 +1305,100 @@ begin
         end
         else if Shorts then begin
           case SeatRow-I of
-            4:begin Y:=HemY+0.007;Cuff:=-0.0038 end;
-            3:begin Y:=HemY;Cuff:=-0.0012 end;
-            2:begin Y:=HemY+0.002;Cuff:= 0.0011 end;
-            else Y:=(HemY+SeatY)*0.5;
+            6:begin
+              if Liner then begin Y:=HemY+0.007;Cuff:=-0.0038 end
+              else begin Y:=HemY+0.009;Cuff:=-0.011 end;
+            end;
+            5:begin Y:=HemY;if Liner then Cuff:=-0.0012 else Cuff:=0.0006 end;
+            4:begin Y:=HemY+0.002;Cuff:= 0.0011 end;
+            else Y:=HemY+(SeatY-HemY)*(I-SeatRow+4)*0.25;
           end;
-        end else Y:=0.068+(SeatY-0.068)*I/SeatRow;
-        if Y*S<Frame.Knee[Side].Y then begin
-          Blend:=EnsureRange((Frame.Knee[Side].Y-Y*S)/Max(0.01,Frame.Knee[Side].Y-Frame.Ankle[Side].Y),0.0,1.0);
-          C:=V3Add(Frame.Knee[Side],V3Scale(V3Sub(Frame.Ankle[Side],Frame.Knee[Side]),Blend));
         end else begin
-          Blend:=EnsureRange((Y*S-Frame.Knee[Side].Y)/Max(0.01,Frame.Hip[Side].Y-Frame.Knee[Side].Y),0.0,1.0);
-          C:=V3Add(Frame.Knee[Side],V3Scale(V3Sub(Frame.Hip[Side],Frame.Knee[Side]),Blend));
+          { Spend rows on the cuff return and the knee arc. Keep the
+            long, lightly curved calf and thigh panels inexpensive. }
+          if Tucked and (I<=15) then begin
+            { The collar starts above the ankle joint and moves with the
+              calf. Leave the trouser hem inside the padded shaft and
+              release the fabric into two shallow folds above it. }
+            case I of
+              -2:begin Y:=0.205;Cuff:=-0.011 end;
+              -1:begin Y:=0.194;Cuff:=-0.006 end;
+              0..5:Y:=0.195+I*0.010;
+              else Y:=0.245+(KneeY-0.354)*(I-5)/10;
+            end;
+          end else case I of
+            -2:begin Y:=0.071;Cuff:=-0.036 end;
+            -1:begin Y:=0.149;Cuff:=-0.025 end;
+            0:begin Y:=0.107;Cuff:=-0.0075 end;
+            1:begin Y:=0.102;Cuff:=-0.0023 end;
+            2:begin Y:=0.104;Cuff:= 0.0007 end;
+            3..15:Y:=0.117+(KneeY-0.226)*(I-3)/12;
+            16..27:Y:=KneeY+0.109*(I-21)/6;
+            else Y:=KneeY+0.109+(SeatY-KneeY-0.109)*(I-27)/(SeatRow-27);
+          end;
+          { The hem rides higher over the instep and hangs down over the
+            heel. Keep the two vertices at the inseam coincident. }
+          if (not Tucked)and(I>=0)and(Y<0.260)then begin
+            Toe:=Cos(-Pi/2+2*Pi*(J mod Cols)/Cols);
+            HemLift:=(0.007*Toe+Rise*Smooth(-0.02,0.90,Toe))*(1-Smooth(0.120,0.260,Y));
+            Y:=Y+HemLift;
+          end;
         end;
-        CX:=Abs(C.X)/S;CZ:=C.Z/S-0.017*(1-Smooth(0.43,0.58,Y));
-        RX:=0.060+0.024*Smooth(0.49,0.80,Y);RZ:=0.064+0.035*Smooth(0.49,0.80,Y);
-        Blend:=Smooth(0.60,0.785,Y);
-        { Carry the side seam up from the high thigh. A short transition
-          directly under the waistband produces a shelf, especially in
-          profile when the pelvis is rotated under a planted foot. }
-        WaistFit:=Smooth(0.828,0.999,Y);
-        Edge:=0.188+0.002*(1-Smooth(0.747,0.868,Y));
+        { Keep the front of the exposed shorts continuous from cuff
+          to seat. As the thigh gets deeper, move its centre back.
+          Extending the lining axis here would push the cuff forward. }
+        WaistFit:=Smooth(0.847,0.999,Y);
+        if OuterShorts then begin
+          Seat:=Smooth(ShortsHem,0.864,Y);
+          Edge:=0.190+0.002*Seat;
+          Span:=0.090+0.015*Seat;
+          CZ:=0.003-0.012*Seat-0.010*WaistFit;
+          Inner:=0.020*(1-Smooth(0.748,SeatY,Y));
+          Roundness:=Smooth(SeatY,0.961,Y);
+        end else if Liner then begin
+          RX:=0.050+0.009*(1-Smooth(0.126,0.191,Y-HemLift))+0.010*Smooth(0.185,0.368,Y)+0.022*Smooth(KneeY-0.025,0.772,Y);
+          RZ:=0.052+0.022*(1-Smooth(0.112,0.218,Y-HemLift))+0.010*Smooth(0.185,0.355,Y)+0.031*Smooth(KneeY-0.042,0.754,Y);
+          Blend:=Smooth(0.655,0.798,Y);
+          Seat:=Smooth(0.759,0.897,Y);
+          Edge:=0.185+0.002*Seat;
+          Span:=0.085+0.019*Seat;
+          Inner:=0.016*(1-Smooth(0.760,SeatY,Y));
+          Roundness:=Smooth(SeatY,0.919,Y);
+        end else begin
+          RX:=0.052+0.009*(1-Smooth(0.126,0.191,Y-HemLift))+0.010*Smooth(0.185,0.368,Y)+0.011*Smooth(KneeY-0.015,0.81,Y);
+          RZ:=0.054+0.020*(1-Smooth(0.112,0.218,Y-HemLift))+0.011*Smooth(0.185,0.355,Y)+0.031*Smooth(KneeY-0.055,0.823,Y);
+          RZ:=RZ+0.0028*Exp(-Sqr((Y-KneeY-0.002)/0.045));
+          Blend:=Smooth(0.553,SeatY,Y);
+          Edge:=0.174+0.013*Smooth(0.504,0.865,Y);
+          Span:=0.084+0.023*Smooth(0.666,0.964,Y);
+          Inner:=0.020*(1-Smooth(0.583,SeatY,Y));
+          Roundness:=Smooth(SeatY,0.960,Y);
+        end;
         Edge:=Edge+(WaistBodyX+WaistEase-Edge)*WaistFit-Turn;
-        Inner:=0.011*(1-Smooth(HemY,SeatY,Y));
-        if Liner then Edge:=Edge-0.004;
-        Roundness:=Smooth(SeatY,0.925,Y);
-        CX:=CX+(0.5*(Edge+Inner)*(1-Roundness)-CX)*Blend;
-        CZ:=CZ+(-0.032+0.013*(1-Smooth(0.794,0.910,Y))+(WaistAxisZ+0.032)*WaistFit-CZ)*Blend;
-        RX:=RX+(Edge-CX-RX)*Blend;
-        RZ:=RZ+(0.117+0.009*Smooth(0.773,0.879,Y)+(WaistBodyZ+WaistEase-0.126)*WaistFit-RZ-Turn)*Blend;
-        if Liner then RZ:=RZ-0.004;
+        if Liner then Edge:=Edge-0.009*WaistFit;
+        if OuterShorts then begin
+          CX:=0.5*(Edge+Inner)*(1-Roundness);
+          RX:=Edge-CX;
+          RZ:=Span+(WaistBodyZ+WaistEase-Span)*WaistFit-Turn;
+        end else begin
+          C:=LegPanelAxis(Frame,Side,Y,not Shorts);
+          CX:=Abs(C.X);CZ:=C.Z;
+          CX:=CX+(0.5*(Edge+Inner)*(1-Roundness)-CX)*Blend;
+          if not Shorts then RX:=RX+(Edge-CX-RX)*Smooth(KneeY-0.123,KneeY+0.052,Y)
+          else RX:=RX+(Edge-CX-RX)*Blend;
+          RZ:=RZ+(Span+(WaistBodyZ+WaistEase-Span)*WaistFit-Turn-RZ)*Blend;
+          if Tucked and (Y<0.280) then begin
+            Toe:=1-Smooth(0.218,0.280,Y);
+            RX:=RX+(0.0445-RX)*Toe;RZ:=RZ+(0.0460-RZ)*Toe;
+          end;
+        end;
+        { The opaque lining is a fitted undershort. Its waistband sits
+          below the skirt and its front follows the thigh without the
+          extra room of the outer shorts. }
+        if Liner then begin
+          RZ:=RZ-0.009*WaistFit;
+          CZ:=CZ-0.007*(1-WaistFit);
+        end;
         { A section through the joined seat ends exactly on the centre
           plane. Keep both seam copies identical, including their weights.
           The first and last column on the leg differ only in UV. }
@@ -1001,36 +1407,105 @@ begin
         A:=(Pi+2*Alpha)*J/Cols-Alpha;
         if (I<=SeatRow)and(J=Cols) then A:=-Alpha;
         X:=CX+RX*Sin(A);
+        { At the end of the inseam the two tangent rings meet. Leave
+          space on both sides of their common vertex for thigh expansion
+          on broad builds. Keep the centre vertex welded. }
+        if OuterShorts and (I=SeatRow) then
+          X:=X+0.0038*(1-Smooth(0.002,0.024,X));
         if (I>=SeatRow)and((J=0)or(J=Cols))then X:=0;
         Slant:=Sin(A)+Side*0.8;
-        Fold:=0.0026*Sin((Y-0.115)*98+1.1*Slant)*Exp(-Sqr((Y-0.21)/0.07));
+        Fold:=0;
+        if not Shorts and (I<SeatRow) then begin
+          Fold:=0.0021*Sin((Y-0.115)*81+1.1*Slant)*Exp(-Sqr((Y-0.19)/0.095));
+          Fold:=Fold+0.0020*Sin(4*A+4.0*Y+0.6*Side)*Exp(-Sqr((Y-0.36)/0.22));
+        end;
         { Small extra length in the front panel drapes towards the inner
           seam. It is cut into the cloth, so animated folds stay attached. }
         Slack:=Smooth(0.012,0.066,X)*Smooth(0.69,0.78,Y)*(1-Smooth(0.864,0.964,Y));
+        if not Shorts then Slack:=Slack*0.32
+        else if OuterShorts then Slack:=Slack*0.44;
+        if Tucked and (Y<0.330) then begin
+          Fold:=Fold*Smooth(0.224,0.287,Y);
+          Fold:=Fold+0.0031*Sin((Y-0.238)*139+1.6*Slant)*Exp(-Sqr((Y-0.269)/0.029));
+        end;
         Fold:=Fold+Cuff+Slack*(0.0024*Sin(5*A+Slant+9*Y)+0.0017*Sin(8*A-15*Y));
         { The front panels span the fly rather than following two cylindrical
           thigh surfaces to the centre. The lining remains close to the body. }
         Curve:=0;
-        if not Liner then Curve:=0.42*Smooth(0.66,0.764,Y)*(1-Smooth(SeatY+0.015,0.935,Y));
+        if not Liner then Curve:=(0.16+0.20*Smooth(-0.15,0.60,Cos(A)))*
+          Smooth(0.66,0.764,Y)*(1-Smooth(SeatY+0.015,0.917,Y))*(1-0.8*Smooth(0.093,0.179,X));
+        if not Shorts then
+          Curve:=Curve+(0.068+0.21*Smooth(-0.15,0.6,Cos(A)))*Smooth(SeatY,0.898,Y)*(1-Smooth(0.91,1.00,Y));
+        if OuterShorts then
+          Curve:=Curve+(0.028+0.115*Smooth(-0.15,0.6,Cos(A)))*Smooth(SeatY,0.890,Y)*(1-Smooth(0.91,1.00,Y));
         Front:=Cos(A)*(1+Curve*Sqr(Sin(A)));
         X:=SignX*(X+Sin(A)*Fold);Z:=CZ+(RZ+Fold)*Front;
         if (I<=SeatRow)and((J=0)or(J=Cols)) then Z:=CZ;
         if (I>=SeatRow)and((J=0)or(J=Cols)) then begin
+          { Use the same signed meridian on both sides. Even a tiny
+            residual fold here splits the normal weld in the exported GLB. }
           X:=0;
           Front:=Cos(Alpha)*(1+Curve*Sqr(Sin(Alpha)));
-          if J=0 then Z:=CZ+RZ*Front else Z:=CZ-RZ*Front;
+          if J=Cols then Front:=-Front;
+          Z:=CZ+RZ*Front;
           if I=SeatRow then Z:=CZ;
         end;
-        K:=B.Vertex(X*S,Y*S,Z*S,(Pi+2*Alpha)*J/Cols*0.074,Y);
-        KneeMix:=Smooth(0.455,0.585,Y);
-        HipMix:=Smooth(SeatY,0.995,Y);
-        HipMix:=Max(HipMix,(1-Smooth(0.0,0.061,Abs(X)))*Smooth(HemY,SeatY,Y));
-        if (I>=BeltRow)or((I>=SeatRow)and((J=0)or(J=Cols)))then HipMix:=1;
+        K:=B.Vertex(X*S,Y*S,Z*S,(Pi+2*Alpha)*J/Cols*0.074,Y-HemLift);
+        { Spread compression over a longer panel behind the knee. A
+          narrow joint transition there lets the cloth turn inside out
+          in a seated pose. Keep both seam copies welded through the bend. }
+        if Shorts then Span:=0.167-0.041*Smooth(-0.84,0.18,Cos(A))
+        else Span:=0.202-0.134*Smooth(-0.88,0.10,Cos(A));
+        KneeMix:=Smooth(KneeY-Span,KneeY+Span,Y);
+        if (not Shorts)and(Span>0.087)and(Abs(Y-KneeY)<Span)then begin
+          { Flatten the steep middle of the smoothstep on the back panel.
+            Its linear middle joins quadratic ends with matching slopes. }
+          Inner:=Abs(Y-KneeY)/Span;
+          if Inner<0.66 then Blend:=Inner/1.66
+          else Blend:=0.5-Sqr(1-Inner)/(2*0.34*1.66);
+          if Y<KneeY then Blend:=-Blend;
+          KneeMix:=KneeMix+(0.5+Blend-KneeMix)*Smooth(0.087,0.171,Span);
+        end;
+        CrossLeg:=0;
+        { The inner seam borrows the calf weight slot. Only start sharing
+          after the very last calf influence, even behind a bent knee. }
+        if Shorts then Inside:=(1-Smooth(0.0,0.091,Abs(X)))*Smooth(0.755,SeatY,Y)
+        else Inside:=(1-Smooth(0.0,0.082,Abs(X)))*Smooth(KneeY+Max(0.167,Span),SeatY,Y);
+        if Liner then begin
+          HipMix:=Smooth(0.708,0.917,Y);
+          HipMix:=HipMix+(1-HipMix)*Inside;
+        end else begin
+          { Bring the inseam into the pelvis first. Keep the outer and
+            front panels bound to the femur up to the hip crease so an
+            advancing leg cannot acquire a second bend midway up. }
+          if Shorts then HipMix:=Smooth(0.684+0.099*Smooth(0.004,0.109,Abs(X)),0.991,Y)
+          else HipMix:=Smooth(0.649+0.127*Smooth(0.006,0.102,Abs(X)),0.996,Y);
+          { Join the two moving front panels before they reach the belt.
+            Pinning their common edge to the pelvis alone pulls a deep
+            crease between the thighs when a person sits. }
+          HipMix:=HipMix+0.25*(1-HipMix)*Inside;
+          CrossLeg:=0.5*Inside;
+        end;
+        if I>=BeltRow then HipMix:=1;
         WaistMix:=0.82*Smooth(0.894,1.004,Y);
+        if OuterShorts then
+          WaistMix:=WaistMix+(0.82*Smooth(0.848,1.004,Y)-WaistMix)*Smooth(-0.062,0.052,Z);
         B.Joints[K*4]:=Calf;B.Joints[K*4+1]:=Thigh;B.Joints[K*4+2]:=Hip;B.Joints[K*4+3]:=Waist;
         B.Weights[K*4]:=(1-KneeMix)*(1-HipMix);
         B.Weights[K*4+1]:=KneeMix*(1-HipMix);
         B.Weights[K*4+2]:=HipMix*(1-WaistMix);B.Weights[K*4+3]:=HipMix*WaistMix;
+        if CrossLeg>0 then begin
+          B.Joints[K*4]:=Frame.ThighJoint[1-Side];
+          B.Weights[K*4]:=CrossLeg*(1-HipMix);
+          B.Weights[K*4+1]:=(1-CrossLeg)*(1-HipMix);
+        end;
+        if not Tucked and (Y-HemLift<0.200) then begin
+          { Share the hem with the shoe as the heel lifts. In this part
+            of the calf the thigh, pelvis and waist weights are zero. }
+          FootMix:=0.90*(1-Smooth(0.120,0.200,Y-HemLift));
+          B.Joints[K*4+1]:=Frame.FootJoint[Side];
+          B.Weights[K*4]:=1-FootMix;B.Weights[K*4+1]:=FootMix;
+        end;
       end;
       for I:=0 to Rows-FirstRow-1 do for J:=0 to Cols-1 do begin
         K:=N+I*(Cols+1)+J;
@@ -1048,9 +1523,15 @@ begin
 end;
 
 procedure AddOuterwearPanels(Doc:TGlbDoc;const Preset:string;Mesh:TJSONObject;Material:Integer);
-const Columns=36;
+const
+  Columns=36;
+  { Outer welt, rounded fold, underside and a hidden lining return.
+    Reuse the last rows of the existing grid. }
+  WeltT:array[15..20]of Single=(0.89,0.96,0.983,1.0,0.995,0.745);
+  WeltInset:array[15..20]of Single=(0.000,0.001,0.001,0.003,0.008,0.080);
 var B:TMeshBuilder;I,J,K,Side,N,Waist,Rows,TopStart,TopCount,Column,TopColumn,C,V:Integer;
   S,T,A,RX,RZ,CZ,Y,E,Fold,LengthY,Slack,FrontVent,BackVent,NextLower:Single;
+  Inset:Single;
   LongHem:Boolean;Pattern:TOuterwearPattern;
   Angles,Points:TFloats;Prims:TJSONArray;
   procedure AddAngle(Value:Single);
@@ -1094,7 +1575,11 @@ begin
       for I:=1 to Rows do for J:=0 to Columns do begin
         { Spend rows around the hip/thigh contact, not on the nearly flat
           free hem. This removes large facets at a raised knee. }
-        if LongHem then begin
+        Inset:=0;
+        if Pattern.Banded then begin
+          if I<Low(WeltT) then T:=0.84*I/(Low(WeltT)-1)
+          else begin T:=WeltT[I];Inset:=WeltInset[I] end;
+        end else if LongHem then begin
           if I<=12 then T:=0.55*I/12 else T:=0.55+0.45*(I-12)/(Rows-12);
         end else T:=I/Rows;
         OuterwearOpening(T,LongHem,FrontVent,BackVent);
@@ -1103,7 +1588,8 @@ begin
         { Hip ease narrows towards the hem, matching the physical cage.
           Walking opens the panels through contact, not a permanent flare. }
         Y:=1.10-LengthY*T;
-        OuterwearSection(Slack,Y,RX,RZ,CZ);RX:=RX*S;RZ:=RZ*S;
+        OuterwearSection(Slack,Y,RX,RZ,CZ,Pattern.Banded);
+        RX:=(RX-Inset)*S;RZ:=(RZ-0.68*Inset)*S;
         E:=OuterwearSectionExponent(Y);
         Fold:=S*0.0025*T*Sin(A*8+T*1.8);
         B.Mix:=0.42*(1-Smooth(0.0,0.09,LengthY*T));
@@ -1111,6 +1597,7 @@ begin
           CZ*S+(RZ+Fold)*Sign(Cos(A))*Power(Abs(Cos(A)),E),J/Columns,T);
       end;
       T:=1/Rows;if LongHem then T:=0.55/12;
+      if Pattern.Banded then T:=0.84/(Low(WeltT)-1);
       OuterwearOpening(T,LongHem,FrontVent,BackVent);TopColumn:=0;Column:=0;
       while(TopColumn<TopCount-1)or(Column<Columns)do begin
         NextLower:=FrontVent+(Pi-FrontVent-BackVent)*(Column+1)/Columns;
@@ -1195,16 +1682,190 @@ begin
   Points:=nil;Normals:=nil;UV:=nil;Joints:=nil;Weights:=nil;Indices:=nil;
 end;
 {$I AvatarWalkingShoes.inc}
+{$I AvatarHikingBoots.inc}
+{ Follow the head scan above the ears. One horizontal section is enough
+  for a folded knit band. Measure it once when authoring the garment. }
+procedure BuildKnitCap(B:TMeshBuilder;const Head:TVec3;Scale:Single;MaterialIndex:Integer);
+const
+  Segments=56;
+  FoldRows=8;
+  CrownRows=11;
+  CentreZ=0.038;
+  SectionY=0.085;
+  BandY:array[0..FoldRows-1]of Single=(0.010,0.002,0,0.002,0.008,0.034,0.040,0.042);
+  BandR:array[0..FoldRows-1]of Single=(-0.010,-0.002,0.004,0.010,0.012,0.012,0.010,0.007);
+var
+  Radius,Measured:array[0..Segments-1]of Single;
+  DX,DZ:array[0..Segments-1]of Single;
+  I,J,K,Last,Pole:Integer;
+  Angle,C,S,A,H,R,Lower,Upper,F,Curve,Notch,Back,Fit,Shift,U,V:Single;
+
+  procedure MeasureScalp;
+  var Meshes,Prims:TJSONArray;Prim:TJSONObject;Positions,Tri:TFloats;
+      M,N,Q,First,Second,L,Channels,Step:Integer;
+      X0,X1,Z0,Z1,Y0,Y1,T,D,Across,VX,VZ:Single;
+      Found:Boolean;
+  begin
+    Meshes:=ArrOf(B.Doc.Root,'meshes');
+    for M:=0 to CountOf(Meshes)-1 do begin
+      if Pos('head_neck',LowerCase(StrOf(ObjAt(Meshes,M),'name','')))<>1 then Continue;
+      Prims:=ArrOf(ObjAt(Meshes,M),'primitives');
+      for N:=0 to CountOf(Prims)-1 do begin
+        Prim:=ObjAt(Prims,N);
+        Positions:=WardrobeReadAcc(B.Doc,IntOf(ObjOf(Prim,'attributes'),'POSITION',-1),Channels);
+        if Channels<>3 then Continue;
+        Tri:=WardrobeReadAcc(B.Doc,IntOf(Prim,'indices',-1),Channels);
+        if Channels<>1 then Continue;
+        X0:=0;Z0:=0;
+        for Q:=0 to Length(Tri)div 3-1 do begin
+          Found:=False;
+          for L:=0 to 2 do begin
+            if not ((Tri[3*Q+L]>=0) and (Tri[3*Q+L]<Length(Positions) div 3) and
+              (Tri[3*Q+(L+1)mod 3]>=0) and (Tri[3*Q+(L+1)mod 3]<Length(Positions) div 3)) then Break;
+            First:=3*Round(Tri[3*Q+L]);
+            Second:=3*Round(Tri[3*Q+(L+1)mod 3]);
+            Y0:=(Positions[First+1]-Head.Y)/Scale-SectionY;
+            Y1:=(Positions[Second+1]-Head.Y)/Scale-SectionY;
+            if (Y0<0)=(Y1<0)then Continue;
+            T:=Y0/(Y0-Y1);
+            X1:=(Positions[First]+T*(Positions[Second]-Positions[First])-Head.X)/Scale;
+            Z1:=(Positions[First+2]+T*(Positions[Second+2]-Positions[First+2])-Head.Z)/Scale-CentreZ;
+            if not Found then begin X0:=X1;Z0:=Z1;Found:=True;Continue end;
+            VX:=X1-X0;VZ:=Z1-Z0;
+            for Step:=0 to Segments-1 do begin
+              D:=DX[Step]*VZ-DZ[Step]*VX;
+              if Abs(D)<1e-8 then Continue;
+              Across:=(X0*DZ[Step]-Z0*DX[Step])/D;
+              if(Across< -1e-5)or(Across>1.00001)then Continue;
+              Measured[Step]:=Max(Measured[Step],(X0*VZ-Z0*VX)/D);
+            end;
+            Break;
+          end;
+        end;
+      end;
+    end;
+  end;
+
+begin
+  for J:=0 to Segments-1 do begin
+    Angle:=2*Pi*J/Segments-Pi;
+    DX[J]:=Sin(Angle);DZ[J]:=Cos(Angle);Measured[J]:=0;
+  end;
+  MeasureScalp;
+  { A smooth oval also supports imported heads lacking a closed scan. }
+  for J:=0 to Segments-1 do
+    if (Measured[J]<0.058) or (Measured[J]>0.120) then
+      Measured[J]:=1/Sqrt(Sqr(DX[J]/0.073)+Sqr(DZ[J]/0.097));
+  for J:=0 to Segments-1 do
+    Radius[J]:=0.5*Measured[J]+0.25*(Measured[(J+1)mod Segments]+Measured[(J+Segments-1)mod Segments]);
+  { The first rows roll under the hairline, the last rows close the crown.
+    The band rises above the eyebrows, dips behind the ears and turns
+    around the back of the head. All rows use the same head joint. }
+  for I:=0 to FoldRows+CrownRows-1 do for J:=0 to Segments-1 do begin
+    S:=DX[J];C:=DZ[J];Back:=Max(0,-C);
+    Lower:=0.062+0.026*C+0.005*Exp(-Sqr((C+0.18)/0.32))+0.006*Sqr(Back);
+    Upper:=Lower+0.042;
+    Fit:=Radius[J];Shift:=0;
+    U:=J/Segments*0.55;
+    if I<FoldRows then begin
+      H:=Lower+BandY[I];
+      R:=Fit+BandR[I]+0.003*Back-0.007*Sqr(Back)*(1-Smooth(0.034,0.075,H));
+      R:=R-0.005*Smooth(0.103,0.145,H);
+      V:=BandY[I]-0.042;
+    end else begin
+      F:=(I-FoldRows)/CrownRows;
+      A:=F*Pi*0.5;
+      Curve:=Sin(A);
+      H:=Upper+0.002+(0.198-Upper)*Curve;
+      Notch:=Sqr(C*S)*4*Smooth(0.2,0.85,F);
+      R:=(Fit+0.006+0.003*Back-0.005*Smooth(0.103,0.145,Upper))*Cos(A);
+      R:=R*(1-0.038*Notch);
+      Shift:=-0.012*Sqr(Curve);
+      V:=0.002+F*0.14;
+    end;
+    B.Vertex(Head.X+S*R*Scale,Head.Y+H*Scale,Head.Z+(CentreZ+Shift+C*R)*Scale,U,V);
+  end;
+  Last:=(FoldRows+CrownRows-1)*Segments;
+  for I:=0 to FoldRows+CrownRows-2 do for J:=0 to Segments-1 do begin
+    K:=I*Segments+(J+1)mod Segments;
+    B.Quad(I*Segments+J,K,K+Segments,(I+1)*Segments+J);
+  end;
+  Pole:=B.Vertex(Head.X,Head.Y+0.200*Scale,Head.Z+(CentreZ-0.012)*Scale,0.275,0.142);
+  for J:=0 to Segments-1 do B.Triangle(Last+J,Last+(J+1)mod Segments,Pole);
+  B.Finish(MaterialIndex);
+end;
 procedure BuildWardrobeAccessory(Doc:TGlbDoc;const Preset,Color:string;
   out Mesh:TJSONObject;out Materials:TJSONArray);
 var B:TMeshBuilder;Primary,Accent,Detail,I,J,K,N,S:Integer;
-  P,A0,A1:TVec3;CX,CZ,Top,Scale,RX,RZ,Theta,T,Y,Width,Height,Z,Spring:Single;
+  P:TVec3;CX,CZ,Top,Scale,RX,RZ,Theta,T:Single;
   Ys,Xs,Zs:array[0..12] of Single;
   IsHead:Boolean;
 const SideNames:array[0..1] of string=('L','R');
   ShoeZ:array[0..8] of Single=(-0.078,-0.072,-0.047,0,0.055,0.12,0.17,0.198,0.205);
-  ShoeW:array[0..8] of Single=(0.008,0.047,0.054,0.052,0.059,0.061,0.053,0.029,0.001);
-  ShoeH:array[0..8] of Single=(0.07,0.108,0.135,0.145,0.124,0.103,0.088,0.071,0.054);
+  ShoeW:array[0..8] of Single=(0.008,0.047,0.054,0.052,0.059,0.061,0.053,0.030,0.010);
+  ShoeH:array[0..8] of Single=(0.076,0.117,0.138,0.145,0.124,0.103,0.088,0.079,0.071);
+  function LeatherHeight(Row:Integer):Single;
+  begin
+    Result:=ShoeH[Row];
+    if Preset='loafers' then Result:=0.052+(Result-0.052)*0.78;
+  end;
+  procedure ShoeShell(Outsole:Boolean);
+  var I,J,K,Cap,Base:Integer;A,C,X,Y,Spring,Height:Single;
+    function SectionZ(Row:Integer):Single;
+    begin
+      Result:=ShoeZ[Row];
+      if Outsole then
+        Result:=Result+0.0025*Smooth(0.120,0.205,Result)-0.002*(1-Smooth(-0.078,-0.047,Result));
+      Result:=CZ+Result*Scale;
+    end;
+  begin
+    { Keep the bottom of the leather inside the welt right across the
+      toe box. Two elliptical tubes meet only on the centre line. }
+    for I:=0 to High(ShoeZ) do begin
+      Spring:=0.009*Smooth(0.10,0.205,ShoeZ[I]);
+      Height:=LeatherHeight(I);
+      for J:=0 to 31 do begin
+        A:=2*Pi*J/32;C:=Cos(A);X:=ShoeW[I]*Sin(A);
+        if Outsole then begin
+          X:=X*1.038;Y:=0.041+0.012*EnsureRange(C*2.7,-1.0,1.0);
+        end else if C<0 then begin
+          X:=X*(1+0.25*C*C);Y:=0.051+0.010*C;
+        end else Y:=0.051+(Height-0.051)*C;
+        B.Vertex(CX+X*Scale,(Y+Spring)*Scale,SectionZ(I),J/32,I/8);
+      end;
+    end;
+    for I:=0 to High(ShoeZ)-1 do for J:=0 to 31 do begin
+      K:=I*32;B.Quad(K+J,K+32+J,K+32+(J+1) mod 32,K+(J+1) mod 32)
+    end;
+    for I:=0 to 1 do begin
+      Base:=I*High(ShoeZ)*32;K:=Base*3+1;
+      Cap:=B.Vertex(CX,0.5*(B.Points[K]+B.Points[K+16*3]),SectionZ(I*High(ShoeZ)),0.5,I);
+      for J:=0 to 31 do
+        if I=0 then B.Triangle(Cap,Base+J,Base+(J+1)mod 32)
+        else B.Triangle(Cap,Base+(J+1)mod 32,Base+J);
+    end;
+  end;
+  procedure LoaferStrap;
+  var I,J,K,Base:Integer;A,F,Width,Height,Lift:Single;
+  begin
+    { Saddle follows the two adjacent vamp sections. Roll the edges
+      into the leather, with no floating rectangular corners. }
+    Base:=Length(B.Points) div 3;
+    for I:=0 to 4 do begin
+      F:=0.56+0.107*I;
+      Width:=ShoeW[3]+F*(ShoeW[4]-ShoeW[3]);
+      Height:=LeatherHeight(3)+F*(LeatherHeight(4)-LeatherHeight(3));
+      Lift:=0.0030*Smooth(0,1,Min(I,4-I))-0.0007;
+      for J:=0 to 14 do begin
+        A:=(J-7)*Pi/16;
+        B.Vertex(CX+(Width+Lift)*Sin(A)*Scale,
+          (0.051+(Height+Lift-0.051)*Cos(A))*Scale,CZ+F*ShoeZ[4]*Scale,J/14,I/4);
+      end;
+    end;
+    for I:=0 to 3 do for J:=0 to 13 do begin
+      K:=Base+I*15+J;B.Quad(K,K+15,K+16,K+1);
+    end;
+  end;
 begin
   IsHead:=(Preset='beanie') or (Preset='cap') or (Preset='bucket');
   Mesh:=TJSONObject.Create;Materials:=TJSONArray.Create;
@@ -1213,6 +1874,10 @@ begin
     Primary:=Material(Doc,Color,0.82);Materials.Add(Primary);
     Accent:=Material(Doc,'#e5dfd3',0.90);Materials.Add(Accent);
     Detail:=Material(Doc,'#303238',0.62);Materials.Add(Detail);
+    if Preset='boots' then begin
+      BuildHikingBoots(B,Primary,Accent);
+      Exit;
+    end;
     if Preset='sneakers' then begin
       BuildSneakers(B,Primary,Accent);
       Exit;
@@ -1223,10 +1888,7 @@ begin
       CX:=P.X;CZ:=P.Z+0.028*Scale;Top:=P.Y+0.173*Scale;
       RX:=0.100*Scale;RZ:=0.108*Scale;
       if Preset='beanie' then begin
-        for I:=0 to 12 do begin T:=I/12*Pi/2;Ys[I]:=Top-0.082*Scale+Sin(T)*0.148*Scale;Xs[I]:=Max(0.0001,RX*Cos(T));Zs[I]:=Max(0.0001,RZ*Cos(T)) end;
-        B.Lathe(CX,CZ,Ys,Xs,Zs);B.Finish(Primary);
-        B.Lathe(CX,CZ,[Top-0.092*Scale,Top-0.084*Scale,Top-0.045*Scale,Top-0.039*Scale],
-          [RX*1.01,RX*1.05,RX*1.05,RX*0.97],[RZ*1.01,RZ*1.05,RZ*1.05,RZ*0.97]);B.Finish(Primary);
+        BuildKnitCap(B,P,Scale,Primary);
       end else if Preset='cap' then begin
         for I:=0 to 12 do begin T:=I/12*Pi/2;Ys[I]:=Top-0.073*Scale+Sin(T)*0.112*Scale;Xs[I]:=Max(0.0001,RX*Cos(T));Zs[I]:=Max(0.0001,RZ*Cos(T)) end;
         B.Lathe(CX,CZ,Ys,Xs,Zs);B.Finish(Primary);
@@ -1250,49 +1912,10 @@ begin
         B.Joint:=Palette(Doc,SideNames[S]+'_Foot');B.SecondJoint:=Palette(Doc,SideNames[S]+'_Calf');B.Mix:=0;
         P:=BindPoint(Doc,B.Joint);Scale:=P.Y/0.132;
         CX:=P.X;CZ:=P.Z;
-        N:=0;
-        for I:=0 to 8 do for J:=0 to 31 do begin
-          Theta:=2*Pi*J/32;Width:=ShoeW[I]*Scale;Height:=ShoeH[I]*Scale;
-          if Preset='loafers' then Height:=Height*0.85;
-          Spring:=0.009*Scale*Smooth(0.10,0.205,ShoeZ[I]);
-          Y:=(Height+0.045*Scale)/2+Cos(Theta)*(Height-0.045*Scale)/2+Spring;
-          B.Vertex(CX+Width*Sin(Theta),Y,CZ+ShoeZ[I]*Scale,J/32,I/8);
-        end;
-        for I:=0 to 7 do for J:=0 to 31 do begin K:=I*32;B.Quad(K+J,K+32+J,K+32+(J+1) mod 32,K+(J+1) mod 32) end;
+        ShoeShell(False);
+        if Preset='loafers'then LoaferStrap;
         B.Finish(Primary);
-        { A rounded outsole with a modest toe spring, rather than a flat
-          slab extending through the front of the upper. }
-        for I:=0 to 8 do for J:=0 to 31 do begin
-          Theta:=2*Pi*J/32;Y:=Scale*(0.039+0.010*Cos(Theta)+0.009*Smooth(0.10,0.205,ShoeZ[I]));
-          Width:=ShoeW[I]*Scale*1.03;
-          B.Vertex(CX+Width*Sin(Theta),Y,CZ+ShoeZ[I]*Scale,J/32,I/8);
-        end;
-        for I:=0 to 7 do for J:=0 to 31 do begin K:=I*32;B.Quad(K+J,K+32+J,K+32+(J+1) mod 32,K+(J+1) mod 32) end;
-        B.Finish(Detail);
-        if Preset='boots' then begin
-          { Cuff weights gradually transfer from foot to calf. }
-          for I:=0 to 5 do for J:=0 to 47 do begin
-            Theta:=2*Pi*J/48;B.Mix:=I/5;
-            B.Vertex(CX+0.062*Scale*Cos(Theta),Scale*(0.105+I*0.029),
-              CZ+0.061*Scale*Sin(Theta),J/48,I/5);
-          end;
-          for I:=0 to 4 do for J:=0 to 47 do begin K:=I*48;B.Quad(K+J,K+48+J,K+48+(J+1) mod 48,K+(J+1) mod 48) end;
-          B.Finish(Primary);B.Mix:=0;
-        end;
-        if Preset<>'loafers' then begin
-          { Cross-lacing follows the instep, using small flattened cords.
-            No separate object, material or draw for each lace. }
-          for I:=0 to 4 do begin
-            A0:=V3(CX-0.031*Scale,Scale*(0.151-I*0.0072),CZ+Scale*(0.010+I*0.017));
-            A1:=V3(CX+0.031*Scale,Scale*(0.151-(I+1)*0.0072),CZ+Scale*(0.010+(I+1)*0.017));
-            B.Cord(A0,A1,0.0018*Scale);
-            A0.X:=CX+0.031*Scale;A1.X:=CX-0.031*Scale;
-            A0.Y:=A0.Y+0.0012*Scale;A1.Y:=A1.Y+0.0012*Scale;B.Cord(A0,A1,0.0018*Scale);
-          end;
-          B.Finish(Accent);
-        end else begin
-          B.Box(CX,0.111*Scale,CZ+0.03*Scale,0.09*Scale,0.006*Scale,0.022*Scale);B.Finish(Primary);
-        end;
+        ShoeShell(True);B.Finish(Detail);
       end;
     end;
   finally B.Free end;

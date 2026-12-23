@@ -30,7 +30,7 @@ varying vec2 vBldMetric;
 varying vec2 vBldSnowXZ;
 // Height shares a flat slot with the two per-face keys. Interpolating
 // footing and eave independently used to switch trim at exact floor limits.
-flat varying vec3 vBldSeed;
+flat varying vec4 vBldSeed;
 vec4 position_eye_to_world_space(vec4 p);
 vec3 direction_world_to_eye_space(vec3 d);
 vec3 direction_eye_to_world_space(vec3 d);
@@ -39,6 +39,8 @@ vec3 bldAlbedo=vec3(0), bldNormal=vec3(0,1,0), bldView=vec3(0,0,1), bldEnvironme
 vec3 bldSceneLinear=vec3(0); bool bldSceneValid=false;
 float bldRoughness=1.0, bldMetallic=0.0, bldCavity=1.0;
 vec4 rzBldRequest=vec4(0);
+uniform float rz_probe;
+float bldEyeDistance2=0.;
 
 uniform vec4 rz_daylight;
 uniform bool castle_ScreenEmission;
@@ -223,6 +225,8 @@ vec3 bldReflectedGlass(vec3 sky) {
     return rzEnvironment(sky);
 #else
     if(rz_available<.5 || rz_capture>.5) return sky;
+    float weight=rz_probe>.5 ? 1.-smoothstep(1444.,2304.,bldEyeDistance2) : 1.;
+    if(weight<=0.) return sky;
     vec2 uv=(gl_FragCoord.xy-rz_view.xy)/rz_view.zw;
     if(any(lessThan(uv,vec2(0))) || any(greaterThan(uv,vec2(1))))return sky;
     vec2 texel=1./vec2(textureSize(rz_reflection,0));
@@ -238,7 +242,7 @@ vec3 bldReflectedGlass(vec3 sky) {
     // The target stores premultiplied hit radiance. Normalise by coverage
     // before applying the glass response, including partial pixels.
     vec3 hit=(n.rgb+c.rgb)/max(n.a+c.a,.001);
-    return mix(sky,hit,c.a);
+    return mix(sky,hit,c.a*weight);
 #endif
 }
 
@@ -366,6 +370,106 @@ vec3 bldBrick(vec3 coat,vec2 uv,vec2 aa,vec2 seed,float lightness,float age) {
 
 // The below-grade extension has its own UV height (sometimes clamped).
 // Give its washed concrete a bonded joint, a top lip and splash at its base.
+// Windowless outbuildings. Exact wall span, all dimensions in metres.
+// The vertex flag for a doorway requires a support surface on this side.
+vec3 bldUtility(vec3 coat,vec2 p,vec2 px,float height,vec2 seed,float code,float age)
+{
+    float span=floor((code-65536.)/16.)/32.;
+    float style=mod(code,4.);
+    bool gate=style>=2.;
+    bool metal=mod(code,16.)>=8.;
+    bool access=mod(code,8.)>=4.;
+    float closeUp=1.-smoothstep(.11,.40,max(px.x,px.y));
+    float material=bldHash(seed+vec2(2.4,8.2));
+    float cap=height-p.y;
+    float corner=min(p.x,span-p.x);
+    vec3 graphite=mix(vec3(.21,.24,.25),coat*.62,.38);
+    float roll=1.-smoothstep(.05,.24,cap);
+    float ox=bldNoise(vec2(p.x*2.,p.y*.24)+seed);
+    coat*=bldRenderCoat(p,seed,px,age);
+    coat*=(1.-.13*roll-(.5-ox)*(.04+.13*age)*closeUp);
+    float wet=1.-smoothstep(-.05,.69,p.y+.21*(ox-.5));
+    coat*=1.-wet*(.074+.15*age);
+    if(metal) {
+        float rib=abs(fract(p.x/.171)-.5)*.171;
+        float crease=bldJoint(rib,.023,px.x);
+        float glint=bldJoint(rib-.024,.008,px.x);
+        coat*=1.+(.16*glint-.19*crease)*closeUp;
+    } else if(material>.53) {
+        vec2 brickSize=vec2(.269,.089);
+        vec2 cell=p/brickSize;
+        cell.x+=.5*mod(floor(cell.y),2.);
+        vec2 face=(.5-abs(fract(cell)-.5))*brickSize;
+        float sharp=1.-smoothstep(.025,.092,max(px.x,px.y));
+        float joint=max(bldJoint(face.x,.005,px.x),bldJoint(face.y,.005,px.y));
+        float batch=bldHash(floor(cell)+seed);
+        coat*=1.+((batch-.5)*.135-.21*joint)*sharp;
+        coat+=vec3(.024)*joint*sharp;
+    } else {
+        vec2 size=vec2(span/max(1.,floor(span/3.15+.5)),1.54);
+        vec2 q=vec2(p.x,cap-.32)/size;
+        vec2 edges=abs(fract(q+.5)-.5)*size;
+        float crack=max(bldJoint(edges.x,.012,px.x),bldJoint(edges.y,.013,px.y));
+        float lip=bldJoint(edges.y-.022,.01,px.y);
+        float panel=bldHash(floor(q)+seed)-.5;
+        coat*=1.+(.06*panel-.31*crack+.067*lip)*closeUp;
+    }
+    float drip=bldJoint(cap-.048,.046,px.y);
+    float bead=bldJoint(cap-.075,.009,px.y);
+    float cornerTrim=bldJoint(corner,.092,px.x);
+    coat=mix(coat,coat*.81+.028,cornerTrim);
+    coat=mix(coat,graphite*(1.+.42*bead),drip);
+
+    float n=style>2.5 ? max(1.,floor(span/3.38+.5)) : 1.;
+    float pitch=span/n;
+    float gateWidth=gate ? min(1.47,pitch*.5-.18) : .75;
+    float gateHeight=min(height-.20,gate ? 2.45 : 2.13);
+    vec2 h=px*.67;
+    if(access) {
+        vec2 pos=vec2((fract(p.x/pitch)-.5)*pitch,p.y);
+        float dx=abs(pos.x);
+        vec2 clearance=vec2(gateWidth-dx,gateHeight-p.y);
+        vec2 frame=smoothstep(-h,h,clearance);
+        vec2 inside=smoothstep(vec2(.072)-h,vec2(.072)+h,clearance);
+        float outer=frame.x*frame.y;
+        float panel=inside.x*inside.y;
+        float recess=1.-smoothstep(.066,.155,min(clearance.x,clearance.y));
+        float variation=bldHash(vec2(floor(p.x/pitch),12.)+seed);
+        vec3 steel=mix(vec3(.315,.349,.35),coat*.67,.51);
+        steel*=.85+variation*.29;
+        float seam=bldJoint(dx,.013,px.x);
+        float flange=bldJoint(dx-.042,.025,px.x);
+        float hinge=bldJoint(dx-(gateWidth-.097),.021,px.x)*
+            max(bldJoint(p.y-.38,.086,px.y),bldJoint(p.y-(gateHeight-.42),.086,px.y));
+        float bolt=bldRectangle(pos,vec2(.084,.885),vec2(.165,1.082),h);
+        float handle=bldRectangle(pos,vec2(.098,1.014),vec2(.27,1.043),h);
+        float kicker=bldJoint(p.y-.181,.018,px.y);
+        float centre=1.-smoothstep(.05,.16,dx);
+        steel*=1.-.31*recess-.14*wet-.23*centre-.16*kicker;
+        if(gate) {
+            float groove=abs(fract(pos.x/.089)-.5)*.089;
+            steel*=1.-.16*bldJoint(groove,.008,px.x)*closeUp;
+        }
+        steel*=1.-.78*seam+.22*flange+.34*hinge-.48*bolt;
+        steel+=vec3(.44,.42,.38)*handle;
+        vec3 cavity=mix(graphite*.44,steel,panel);
+        coat=mix(coat,cavity,outer);
+    }
+    // A louvred extractor above a door or high on a blank side.
+    if(span>2.5 && (!access || height>gateHeight+.89)) {
+        float vents=max(1.,floor(span/(access ? 7.3 : 5.3)+.45));
+        vec2 pos=vec2((fract(p.x/span*vents)-.5)*span/vents,cap-.65);
+        vec2 support=vec2(.49,.246)-abs(pos);
+        vec2 rim=smoothstep(-h,h,support);
+        vec2 pane=smoothstep(vec2(.05)-h,vec2(.05)+h,support);
+        float grille=abs(fract((pos.y+.193)/.064)-.5)*.064;
+        float slat=bldJoint(grille,.015,px.y);
+        vec3 vane=graphite*mix(.68,.30+.88*slat,1.-smoothstep(.025,.09,px.y));
+        coat=mix(coat,mix(graphite*1.22,vane,pane.x*pane.y),rim.x*rim.y);
+    }
+    return coat;
+}
+
 vec3 bldPlinth(vec3 c,vec2 m,vec2 pix,float aboveBase,vec2 seed,float age) {
     float px=max(pix.x,pix.y);
     float show=1.-smoothstep(.15,.83,px);
@@ -405,7 +509,7 @@ vec3 bldPlinth(vec3 c,vec2 m,vec2 pix,float aboveBase,vec2 seed,float age) {
 
 // Bituminous sheet on a flat deck. Its joints are in metres, with offsets
 // between adjacent rolls. Suppress subpixel relief at grazing angles.
-vec3 bldDeck(vec2 m,vec2 pixel,vec2 seed,float finish,float macro,float fine)
+vec3 bldDeck(vec2 m,vec2 pixel,vec2 seed,float finish,float macro,float fine,int matId,inout vec3 ns)
 {
     vec2 span=vec2(6.7+3.1*finish,1.05+.14*bldHash(seed+4.3));
     vec2 p=m/span;
@@ -416,11 +520,43 @@ vec3 bldDeck(vec2 m,vec2 pixel,vec2 seed,float finish,float macro,float fine)
     vec2 pix=max(pixel,vec2(.004));
     float joint=max(bldJoint(d.x,.019,pix.x),bldJoint(d.y,.019,pix.y));
     float panel=(bldHash(floor(p)+seed)-.5)*smoothstep(0.,1.,min(d.x/w.x,d.y/w.y));
-    float repairs=step(.90,bldHash(floor(p)+seed+3.1))*
-                  smoothstep(.015,.1,min(d.x,d.y))*smoothstep(.15,.55,macro);
-    float tone=1.+(macro-.5)*.16+(fine-.5)*.075;
-    tone+=(panel*.056-.225*joint-.085*repairs)*detail;
+    // Coarse water stains remain legible above the building. Filter
+    // mineral aggregate and bonding strips by their own metric footprint.
+    float px=max(pix.x,pix.y);
+    float tone=1.+(macro-.5)*.29+(fine-.5)*.134;
+    float aggregate=bldNoiseBand(px*9.);
+    float dust=bldNoiseBand(px*54.);
+    if(aggregate>0.) {
+        vec3 grit=bldNoiseSlope(m*mat2(7.2,5.4,-5.4,7.2)+seed);
+        tone+=.155*aggregate*(grit.x-.5);
+        ns.xy+=.027*aggregate*grit.yz;
+    }
+    if(dust>0.)tone+=.242*dust*(bldNoise(m*mat2(43.2,-32.4,32.4,43.2)+seed)-.5);
+    if(detail>0.) {
+        float film=(bldNoise(m*vec2(1.05,3.83)+seed+6.6)-.5)*bldNoiseBand(px*3.83);
+        float wash=smoothstep(.43,.88,macro+.27*film-.17*fine);
+        float edge=min(d.x,d.y);
+        float tar=1.-smoothstep(.017,.077+pix.y,d.y);
+        float overlap=bldJoint(d.y-.049,.009,pix.y);
+        float along=fract(p.x);
+        float repair=bldHash(floor(p)+seed+3.1);
+        vec2 delta=abs(vec2((along-.23-.50*repair)*span.x,(fract(p.y)-.49)*span.y));
+        vec2 patchEdge=vec2(.31+.35*finish,.29)-delta;
+        float seal=min(patchEdge.x,patchEdge.y)+.018*film;
+        float mended=smoothstep(-px,px,seal)*step(.855,repair)*
+                     smoothstep(.008,.11,edge)*(1.-smoothstep(.08,.38,px));
+        tone+=detail*(.097*panel-.223*joint+.064*overlap+.136*film-.18*wash
+                   -.22*mended-.095*tar*(1.+film)*(1.-smoothstep(.08,.34,pix.y)));
+        ns.y+=.078*overlap*(1.-smoothstep(.023,.12,pix.y));
+    }
     vec3 sheet=mix(vec3(.166,.174,.183),vec3(.274,.268,.252),finish);
+    // Flat decks with an explicit light or terracotta finish are not
+    // unweathered white polygons. Keep their palette, vary the coating
+    // less than the dark bitumen, and preserve the lap and seal profile.
+    if(matId==8 || matId==9) {
+        sheet=u_bld_fallback_rgb[matId]*mix(.77,.85,finish);
+        tone=mix(1.,tone,.81);
+    }
     return sheet*tone;
 }
 
@@ -431,6 +567,13 @@ void bldEvaluate(const vec3 toCamera)
 #else
     bool capture = rz_capture > .5;
 #endif
+    bldEyeDistance2=dot(toCamera,toCamera);
+    // Keep the correct opaque depth outside the glass range without
+    // evaluating rooms, mullions and window masks in the capture pass.
+    if(capture && rz_probe>.5 && bldEyeDistance2>=2304.) {
+        bldNormal=normalize(vBldNormalOS);
+        return;
+    }
     if(rz_scene.w>0. && !capture)bldSnowPixel=max(length(dFdx(vBldSnowXZ)),length(dFdy(vBldSnowXZ)));
     if (vBldSeed.y <= -1000000.0) {
         // Authored components share this material and all its shadow/reflection
@@ -551,19 +694,39 @@ void bldEvaluate(const vec3 toCamera)
     bool house = houseSeed > 0.5;
     bool facade = wall && vBldSeed.y >= 131072.0;
     bool entrance = facade && mod(floor(vBldSeed.y/65536.0),2.0)>0.5;
-    bool authored = facade && vBldSeed.y >= 262144.0;
+    bool authored = facade && mod(floor(vBldSeed.y/262144.0),2.0)>.5;
+    float doorBay = floor(vBldSeed.y/524288.0);
     vec2 paneLo = (matId==1 || matId==4) ? vec2(0.3203125,0.2109375) : vec2(0.30859375,0.224609375);
     vec2 paneHi = (matId==1 || matId==4) ? vec2(0.6796875,0.787109375) : vec2(0.693359375,0.77734375);
-    vec2 baseUV = vBldUV;
+    bool service=wall && vBldSeed.y>=65536. && !facade;
+    vec2 baseUV = vec2(vBldUV.x,service ? 0. : vBldUV.y);
+    // Keep facade sections anchored to complete bays. The layout is also
+    // consumed by automatic 3-D balcony trim in Osm3dBuildingFacade.
+    float spacing=5.+mod(floor(houseSeed/4.),4.);
+    float centre=entrance ? doorBay : 2.+mod(floor(houseSeed/11.),3.);
+    float slot=mod(floor(baseUV.x)-centre,spacing);
+    bool autoFacade=facade && !authored && matId!=1;
+    // The mask belongs to the emitted slabs. An omitted or cropped balcony
+    // must keep its regular window, including on an otherwise identical bay.
+    bool balconyExit=false;
+    if (vBldSeed.w>.5 && baseUV.y>=1. && baseUV.y<24.)
+        balconyExit=mod(floor(vBldSeed.w*exp2(1.-floor(baseUV.y))),2.)>.5;
+    bool stair=autoFacade && vBldSeed.z>=8.4 && slot<.5;
+    bool upperBay=baseUV.y>=1.;
+    bool glazed=autoFacade && vBldSeed.z>=14. && upperBay &&
+        (slot==2. || (vBldSeed.z>=21. && spacing>=7. && slot==3.));
+    if(balconyExit) { paneLo=vec2(.246,.066);paneHi=vec2(.754,.798); }
+    else if(glazed) { paneLo=vec2(.124,.205);paneHi=vec2(.876,.830); }
+    else if(stair && upperBay) { paneLo=vec2(.238,.151);paneHi=vec2(.762,.843); }
     vec2 du1 = dFdx(baseUV), du2 = dFdy(baseUV);
     // Use the entire negative interval. Leaving even the last millimetre
     // on the windowed atlas draws white dashes along a sloping foundation.
     // UV.v is deliberately collapsed to zero on blind walls. Repeating
     // the atlas border across a multi-storey surface creates vertical bars.
-    bool solidWall=wall && house && !facade && (vBldMetric.x<0. ||
+    bool skirt=vBldSeed.y== -1. || vBldMetric.x<0.;
+    bool solidWall=wall && house && !facade && (skirt ||
         (abs(baseUV.y)<.000001 && abs(du1.y)+abs(du2.y)<.000001));
-    bool plainDeck=!wall && house && (matId==6 || matId==7 || matId==10 || matId==11)
-        && vBldNormalOS.y>.9998;
+    bool plainDeck=!wall && house && vBldNormalOS.y>.9998;
     vec2 aa = max(abs(du1)+abs(du2),vec2(0.001));
     float windowPixels = 1.0/max(max(aa.x,aa.y),0.0001);
     float detail = smoothstep(6.0,26.0,windowPixels)*
@@ -632,21 +795,26 @@ void bldEvaluate(const vec3 toCamera)
     vec2 panePoint=(uv-paneLo)/(paneHi-paneLo);
     float surround=0.;
     float frameTone=1.;
+    float revealShadow=0.;
     // Parametric opening atlas: one coherent frame pattern per house, also
     // used by the prepared geometry catalogue. No extra texture fetch/draw.
     // Replace the OLD painted dividers and their normal map completely;
     // overlaying a new pattern would leave two incompatible window systems.
-    if (facade && !authored) {
+    if (facade && (!authored || balconyExit)) {
         float patternId=mod(floor(houseSeed+0.5),8.0);
         if (matId==1) patternId=3.0+mod(floor(houseSeed+0.5),4.0);
         vec4 pattern=u_bld_window_patterns[int(patternId)];
+        if(balconyExit)pattern=vec4(1.,0.,.76,0.);
+        else if(glazed)pattern=vec4(3.,0.,.77,0.);
+        else if(stair && upperBay)pattern=vec4(1.,1.,0.,0.);
         vec2 paneSize=paneHi-paneLo;
         vec2 pa=aa/paneSize;
         vec2 paneM=max(moduleSize*paneSize,vec2(.15));
         float nearPane=smoothstep(14.,42.,windowPixels)*detail;
         // The hole is on the outside wall. Intersect the plane of the sash
         // inside that fixed hole for both the reflection pass and the colour pass.
-        vec2 shift=-vec2(dot(T,V),dot(B,V))*(.118*nearPane/max(.22,abs(dot(V,N))));
+        float revealDepth=glazed ? .084 : (stair ? .192 : .145);
+        vec2 shift=-vec2(dot(T,V),dot(B,V))*(revealDepth*nearPane/max(.22,abs(dot(V,N))));
         panePoint+=shift/paneM;
         vec2 p=panePoint;
         float innerPane=bldRectangle(p,vec2(0.),vec2(1.),pa);
@@ -658,22 +826,29 @@ void bldEvaluate(const vec3 toCamera)
         if(pattern.x>.5){
             float cells=pattern.x+1.0;
             float d=abs(fract(p.x*cells+.5)-.5)/cells;
-            bars=max(bars,1.0-smoothstep(halfBar.x-pa.x,halfBar.x+pa.x,d));
+            bars=max(bars,bldJoint(d,halfBar.x,pa.x));
         }
         if(pattern.y>.5){
             float cells=pattern.y+1.0;
             float d=abs(fract(p.y*cells+.5)-.5)/cells;
-            bars=max(bars,1.0-smoothstep(halfBar.y-pa.y,halfBar.y+pa.y,d));
+            bars=max(bars,bldJoint(d,halfBar.y,pa.y));
         }
-        if(pattern.z>.01) bars=max(bars,1.0-smoothstep(halfBar.y-pa.y,halfBar.y+pa.y,abs(p.y-pattern.z)));
+        if(pattern.z>.01)bars=max(bars,bldJoint(abs(p.y-pattern.z),halfBar.y,pa.y));
         float lip=max(gasket.x,gasket.y)*nearPane;
-        glass=opening*innerPane*(1.-max(bars,lip));
+        // The hole and the sash coincide for distant windows. Multiplying
+        // their coverages at that distance erases the penumbra twice.
+        glass=opening*mix(1.,innerPane,nearPane)*(1.-max(bars,lip));
         // The frame protects the same area from wear in both passes.
         surround=bldRectangle(uv,paneLo-vec2(.035,.025),paneHi+vec2(.035,.025),aa);
         if(!capture) {
             // Remove all the old atlas normal map from the frame, including
             // the part outside the opening and the wall return.
-            color=mix(color,bldFrameColor(houseSeed),surround);
+            // The painted atlas and the sash may have different apparent
+            // widths in the last few mip levels. Soften their contrast before
+            // the building resolves to a few pixels per storey.
+            float distant=1.-smoothstep(4.,17.,windowPixels);
+            vec3 trim=mix(bldFrameColor(houseSeed),vec3(.562,.566,.552),distant*.48);
+            color=mix(color,trim,surround);
             ns=mix(ns,vec3(0,0,1),surround);
             bldRoughness=mix(bldRoughness,.64,surround);
             float top=smoothstep(1.-pa.y,1.+pa.y,p.y);
@@ -691,8 +866,28 @@ void bldEvaluate(const vec3 toCamera)
             float sill=smoothstep(margin.y-.045-pix.y,margin.y-.045+pix.y,down);
             float seam=down-margin.y;
             float contact=smoothstep(-pix.y,pix.y,seam)*(1.-smoothstep(.007,.088+pix.y,seam));
+            // Intersect a sun ray from the recessed sash with the exterior
+            // opening. Backlit walls get ambient occlusion only. The projected
+            // sill below the opening is independent of the view parallax.
+            vec3 sun=gc_SunDirToward;
+            float facing=dot(N,sun)*sign(dot(N,V));
+            float sunlit=smoothstep(.058,.37,facing)*smoothstep(.032,.21,sun.y)*
+                         (1.-smoothstep(.012,.19,rz_daylight.y))*nearPane;
+            vec2 slope=vec2(dot(T,sun),dot(B,sun))/max(.24,facing);
+            vec2 outside=p+slope*(revealDepth/paneM);
+            float through=bldRectangle(outside,vec2(0.),vec2(1.),pa+vec2(.023)/paneM);
+            revealShadow=sunlit*(1.-through);
+            float side=sign(p.x-.5)*slope.x;
+            float returnTone=clamp(.24*side,-.23,.23)*sunlit*(1.-innerPane)*(1.-top-low);
+            reveal-=returnTone;
             frameTone=mix(1.,mix(outer+.16*sill,reveal,opening),nearPane);
-            color*=1.-.41*sillWidth*contact*nearPane;
+            frameTone*=1.-.32*revealShadow*opening*innerPane;
+            float flight=clamp(seam/max(.14,slope.y),0.,.078);
+            float endDist=abs((uv.x-.5*(paneLo.x+paneHi.x))*moduleSize.x+flight*slope.x);
+            float width=.5*paneM.x+margin.x+.019;
+            float castMask=(1.-smoothstep(width-.018-pix.x,width+.018+pix.x,endDist))*
+                smoothstep(-pix.y,pix.y,seam)*(1.-smoothstep(-.012-pix.y,.023+pix.y,seam-.078*slope.y));
+            color*=1.-max(.41*sillWidth*contact*nearPane,.36*castMask*sunlit);
             bldCavity*=1.-(.19*sillWidth*contact+.11*opening*(1.-innerPane))*nearPane;
         }
     }
@@ -753,13 +948,19 @@ void bldEvaluate(const vec3 toCamera)
         float buildingHeight = vBldSeed.z;
         if (!capture) {
         if (solidWall) {
-            if (vBldMetric.x<0.) {
+            if (skirt) {
                 // Project along the wall. A metre never changes length when
                 // the camera moves, even with a collapsed UV on the skirt.
                 vec2 m=vec2(dot(vBldSnowXZ,vec2(N.z,-N.x)),vBldMetric.x);
                 color=bldPlinth(color,m,worldPixel,max(0.,baseUV.y*length(rawB)),seed,age);
             } else {
-                color*=bldWallFinish(metric,metricPixel,seed,macro,buildingHeight);
+                if(service)
+                    color=bldUtility(color,vec2(baseUV.x,footing),worldPixel,
+                        buildingHeight,seed,vBldSeed.y,age);
+                else {
+                    color*=bldWallFinish(metric,metricPixel,seed,macro,buildingHeight);
+                    color*=bldRenderCoat(metric,seed,worldPixel,age);
+                }
             }
         } else if (facade && !authored) {
             if(matId==4)
@@ -816,16 +1017,63 @@ void bldEvaluate(const vec3 toCamera)
             // Above the last sill there is no imaginary next floor to leak from.
             if (vBldMetric.y < length(rawB)*(1.0-paneLo.y) && uv.y>paneLo.y) streak=0.0;
             // The entrance replaces this window and has no sill to leak from.
-            if (entrance && runoffCell.x==0.0 && runoffCell.y==0.0) streak=0.0;
+            if (entrance && runoffCell.x==doorBay && runoffCell.y==0.0) streak=0.0;
             // Per-pane frame paint. Derivative smoothing avoids thin-line shimmer.
             float frame = bldRectangle(uv,paneLo-vec2(0.035,0.025),paneHi+vec2(0.035,0.025),aa)*nonGlass;
-            color=mix(color,bldFrameColor(houseSeed)*frameTone,frame);
+            vec3 sash=bldFrameColor(houseSeed)*frameTone;
+            float trimWeight=mix(.42,1.,smoothstep(4.,18.,windowPixels));
+            color=mix(color,sash,frame*trimWeight);
             float edge = min(min(uv.x-paneLo.x,paneHi.x-uv.x),
                              min(uv.y-paneLo.y,paneHi.y-uv.y));
             bldCavity *= 1.0-0.28*(1.0-smoothstep(0.0,0.055,edge))*glass;
         }
+        if(autoFacade && buildingHeight>6.) {
+            // Broad construction cues survive the loss of subpixel
+            // mullions. Joints inside the panel are filtered in wall UV.
+            float paint=nonGlass*(1.-surround);
+            float cap=1.-smoothstep(.24,.58,eave);
+            float base=1.-smoothstep(.63,.90,footing);
+            float top=1.-smoothstep(2.40,3.10,eave);
+            color*=1.-paint*(.10*cap+.11*base+.049*top);
+            float strip=abs(uv.x-.5);
+            if(stair){
+                float band=1.-smoothstep(.374-aa.x,.374+aa.x,strip);
+                float join=bldJoint(abs(strip-.391),.012,aa.x);
+                vec3 core=family<1.5 ? vec3(.71,.74,.78) : vec3(.79,.74,.68);
+                color*=mix(vec3(1.),core,band*paint)*(1.-.26*join*paint);
+                bldCavity*=1.-.108*band;
+            }
+            if(glazed){
+                float topShadow=smoothstep(.71-aa.y,.955+aa.y,uv.y);
+                float recess=1.-smoothstep(.415-aa.x,.415+aa.x,strip);
+                float outline=bldJoint(abs(strip-.421),.015,aa.x);
+                float lintel=bldJoint(uv.y-.938,.026,aa.y);
+                vec3 reveal=mix(vec3(.58,.59,.56),vec3(.39,.415,.445),step(1.5,family));
+                vec3 sill=mix(vec3(.50,.53,.52),vec3(.63,.60,.54),step(1.5,family));
+                color=mix(color,reveal,recess*paint*.61);
+                color=mix(color,sill,lintel*recess);
+                color*=1.-(.25*outline+.20*topShadow)*nonGlass;
+                bldCavity*=1.-recess*(.16+.38*topShadow);
+            }
+            // The first storey bears the weathering of the pavement and
+            // the underside of projecting floor slabs.
+            float floorLine=abs(baseUV.y-1.);
+            float first=1.-smoothstep(.935-aa.y,1.+aa.y,baseUV.y);
+            float edge=bldJoint(floorLine,.023,aa.y);
+            color*=1.-(.082*first+.174*edge)*paint;
+        }
         float dirt = clamp((splash*0.22+damp*0.16+underEave*0.13+streak*0.26)*age,0.0,0.40)*nonGlass;
         color *= 1.0-dirt;
+        if(autoFacade && detail>.001) {
+            // Different drying rates in the lower coat. Anchor the varying
+            // water line to the foundation, independent of screen derivatives.
+            float exposed=detail*nonGlass*(1.-surround)*smoothstep(.025,.16,footing);
+            float run=1.-smoothstep(.075,.31+.29*macro+.23*fine,footing);
+            float heel=exposed*run*(.044+.19*age);
+            vec3 deposit=mix(vec3(.86,.82,.95),vec3(.69,.86,1.12),fine);
+            color*=1.-deposit*heel;
+            bldCavity*=1.-.31*heel;
+        }
         color = mix(color,color*vec3(0.92,0.94,0.85),damp*age*0.26*nonGlass);
         // Old plaster fades and loses its coating locally, with a roughness change.
         bool plaster = matId==0 || matId==2 || matId>=12;
@@ -846,7 +1094,7 @@ void bldEvaluate(const vec3 toCamera)
         if (entrance) {
             // Replace a complete ground-floor window, from footing to its lintel.
             // These physical bounds also drive DoorBounds and the near geometry.
-            float doorCenter = (paneLo.x+paneHi.x)*0.5*moduleWidth;
+            float doorCenter = (doorBay+(paneLo.x+paneHi.x)*0.5)*moduleWidth;
             float halfWidth = max(1.10,(paneHi.x-paneLo.x+0.07)*moduleWidth)*0.5;
             float doorHeight = min(vBldSeed.z-0.30,
                                    max(2.30,(paneHi.y+0.025)*length(rawB)));
@@ -857,18 +1105,46 @@ void bldEvaluate(const vec3 toCamera)
                                                 vec2(halfWidth-0.065,doorHeight-0.065),doorAA);
             glass *= 1.0-door;
             if (!capture) {
-            vec2 panelUV = vec2((doorUV.x+halfWidth)/(2.0*halfWidth),doorUV.y/doorHeight);
-            vec2 panelAA = doorAA/vec2(2.0*halfWidth,doorHeight);
-            float leaves = halfWidth>0.80 ? 2.0 : 1.0;
-            panelUV.x = fract(panelUV.x*leaves);
-            panelAA.x *= leaves;
-            float panel = bldRectangle(panelUV,vec2(0.15,0.09),vec2(0.85,0.41),panelAA);
-            panel += bldRectangle(panelUV,vec2(0.15,0.56),vec2(0.85,0.91),panelAA);
-            vec3 paint = bldFrameColor(houseSeed)*vec3(0.57,0.60,0.61);
-            paint *= 0.83+0.17*panel;
-            float handle = bldRectangle(panelUV,vec2(0.74,0.465),vec2(0.87,0.485),panelAA);
-            paint = mix(paint,vec3(0.60,0.61,0.58),handle*detail);
-            color = mix(color,bldFrameColor(houseSeed),door);
+            // On a pair of leaves the pulls meet at the centre, with a
+            // common lock height in metres regardless of the storey height.
+            bool paired = halfWidth>.80;
+            float leafWidth=paired ? halfWidth : 2.*halfWidth;
+            vec2 leaf=vec2(paired ? halfWidth-abs(doorUV.x) : doorUV.x+halfWidth,doorUV.y);
+            vec2 panelUV=leaf/vec2(leafWidth,doorHeight);
+            vec2 panelAA=doorAA/vec2(leafWidth,doorHeight);
+            float panel=bldRectangle(panelUV,vec2(.141,.092),vec2(.859,.419),panelAA);
+            float glassDoor=bldRectangle(panelUV,vec2(.155,.536),vec2(.845,.914),panelAA);
+            vec3 paint=mix(vec3(.29,.32,.315),bldFrameColor(houseSeed),.52);
+            vec3 casing=paint*.59;
+            vec3 doorTint=mix(vec3(.16,.211,.228),vec3(.385,.452,.48),
+                              smoothstep(.49,.94,panelUV.y));
+            if (innerDoor>0.0 && detail>0.0) {
+                float groove=bldRectangle(panelUV,vec2(.12,.078),vec2(.88,.431),panelAA)-panel;
+                float trim=bldRectangle(panelUV,vec2(.134,.525),vec2(.866,.925),panelAA)-glassDoor;
+                float rain=smoothstep(.02,.24,footing);
+                float quiet=bldNoise(leaf*vec2(19.,5.)+houseSeed*.007);
+                paint*=.885+.125*quiet+.065*panel-.37*groove-.58*trim;
+                paint*=.87+.13*rain;
+                paint+=vec3(.065)*bldRectangle(panelUV,vec2(.14,.08),vec2(.86,.088),panelAA);
+                if (paired) paint*=.48+.52*smoothstep(-.005,doorAA.x+.016,abs(doorUV.x));
+                float shield=bldRectangle(leaf,vec2(.092,.055),vec2(leafWidth-.062,.19),doorAA);
+                paint=mix(paint,vec3(.43,.438,.424)*(.80+.15*rain+.11*quiet),shield);
+                vec2 pull=leaf-vec2(leafWidth-.128,1.052);
+                vec2 aa=max(vec2(.002),metricPixel*.64);
+                float plate=bldRectangle(pull,vec2(-.037,-.13),vec2(.037,.045),aa);
+                float shadow=bldRectangle(pull,vec2(-.148,-.045),vec2(.015,.006),aa);
+                float pin=1.-smoothstep(.007,.012+aa.x,length(pull+vec2(0.,.081)));
+                float bar=bldRectangle(pull,vec2(-.132,-.015),vec2(.019,.016),aa);
+                paint=mix(paint,vec3(.405,.41,.42)*(.98+.23*quiet),plate);
+                paint*=1.-.56*shadow-.72*pin;
+                paint=mix(paint,vec3(.71,.727,.73)*(.91+.31*smoothstep(-.009,.013,pull.y)),bar*detail);
+                float transom=doorHeight*.791;
+                float mullion=bldRectangle(leaf,vec2(.08,transom),vec2(leafWidth-.08,transom+.043),doorAA);
+                doorTint=mix(doorTint,paint*.58,mullion);
+                glassDoor*=1.-mullion;
+            }
+            paint=mix(paint,doorTint,glassDoor);
+            color=mix(color,casing,door);
             color = mix(color,paint,innerDoor);
             // Wall-mounted porch light beside the jamb, below the canopy.
             vec2 lp=doorUV-vec2(halfWidth+.20,doorHeight-.18);
@@ -876,7 +1152,14 @@ void bldEvaluate(const vec3 toCamera)
             float diffuser=bldRectangle(lp,vec2(-.092,-.115),vec2(.092,.102),doorAA);
             color=mix(color,vec3(.10,.12,.13),housing);
             color=mix(color,vec3(.69,.70,.64),diffuser);
-            bldEntryLight=vec3(1.,.85,.56)*diffuser*rz_daylight.z;
+            float canopy=bldRectangle(doorUV,vec2(-halfWidth-.29,doorHeight+.044),
+                                      vec2(halfWidth+.29,doorHeight+.19),doorAA);
+            float shade=bldRectangle(doorUV,vec2(-halfWidth-.24,doorHeight-.55),
+                                      vec2(halfWidth+.25,doorHeight+.053),doorAA);
+            color=mix(color,vec3(.258,.268,.266),canopy);
+            color*=1.-.33*shade*smoothstep(doorHeight-.52,doorHeight+.04,footing);
+            bldEntryLight=(vec3(1.,.85,.56)*diffuser+
+                vec3(.45,.365,.238)*glassDoor*innerDoor)*rz_daylight.z;
             // Remove the old pane's reflection and mullion normals as well as
             // its color; otherwise the window remains visible through the door.
             ns = mix(ns,vec3(0,0,1),door);
@@ -891,7 +1174,7 @@ void bldEvaluate(const vec3 toCamera)
         // mineral/metal reflectance with one stable finish per building.
         float finish=bldHash(seed+vec2(17.1,8.3));
         if (plainDeck) {
-            color=bldDeck(baseUV*4.,(abs(du1)+abs(du2))*4.,seed,finish,macro,fine);
+            color=bldDeck(baseUV*4.,(abs(du1)+abs(du2))*4.,seed,finish,macro,fine,matId,ns);
             bldMetallic=0.;
         }
         else if (matId==6) color*=mix(vec3(0.31,0.35,0.39),vec3(0.52,0.49,0.44),finish);
@@ -924,8 +1207,35 @@ void bldEvaluate(const vec3 toCamera)
         ray.xy /= max(vec2(moduleWidth,length(rawB))*(paneHi-paneLo),vec2(0.1));
         float transmission;
         vec3 room = bldRoom(pane,ray,roomSeed,detail,aa/(paneHi-paneLo),transmission);
-        bldWindowLight=roomLight(cellId,room,glass*transmission);
-        bldEnvironment=glass*bldGlazing(V,glassN,room*bldCavity,tilt.x*.5+.5);
+        if(stair && upperBay) {
+            // Shared stairwells have diffuse glazing and one light circuit.
+            float hall=.56+.25*bldHash(faceSeed+vec2(floor(baseUV.x),.4));
+            room=mix(room,vec3(.122,.149,.158),.6);
+            bldWindowLight=vec3(.82,.786,.65)*glass*hall*rz_daylight.z;
+        } else {
+            bldWindowLight=roomLight(cellId,room,glass*transmission);
+            if(glazed)bldWindowLight*=.79;
+        }
+        float glazeShade=1.;
+        if(autoFacade) {
+            // The deep upper and lateral returns cast a short soft shade
+            // on the glass, tied to the opening rather than the camera.
+            float lip=1.-smoothstep(.018,.19+aa.y,1.-pane.y);
+            float side=1.-smoothstep(.012,.114+aa.x,min(pane.x,1.-pane.x));
+            float resolved=smoothstep(4.,24.,windowPixels);
+            glazeShade-=resolved*(.32*lip+.13*side);
+            // The sun reaches only part of the room. Keep the environment
+            // reflection intact where the recess blocks direct illumination.
+            room*=1.-.47*revealShadow;
+            // Each room has a distinct light source. Resolve its falloff on
+            // the blind and curtain, without brightening mullions or unlit glass.
+            vec2 bulb=vec2(.5+.26*tilt.y,.69+.13*tilt.x);
+            vec2 offset=(pane-bulb)*vec2(.98,1.09);
+            float field=1./(1.+2.8*dot(offset,offset));
+            float glow=(.70+.48*field)*(1.-.19*lip-.14*side);
+            bldWindowLight=min(vec3(glass),bldWindowLight*mix(1.,glow,resolved));
+        }
+        bldEnvironment=glass*glazeShade*bldGlazing(V,glassN,room*bldCavity,tilt.x*.5+.5);
         bldAlbedo *= 1.0-glass*0.97;
         bldRoughness = mix(bldRoughness,0.16,glass);
         bldMetallic *= 1.0-glass;
@@ -939,7 +1249,11 @@ void PLUG_fragment_end(inout vec4 color) {
     if (rz_capture>.5) { color=rzBldRequest; return; }
     if (castle_ScreenEmission) {
         float lamp=max(bldEntryLight.r,bldWindowLight.r*smoothstep(.02,.3,bldWindowLight.r));
-        color.a=1.-clamp(lamp/max(color.r,.001),0.,1.);
+        color.a=rzPackLight(lamp/max(color.r,.001));
+        // Only actual glass reports a receiver. Leave lit rooms, frames
+        // and walls intact. The screen probe never reads the capture pass.
+        if(rz_probe>.5 && lamp<.0001 && rzBldRequest.a>.55 && bldEyeDistance2<2304.)
+            color.a=(bldEyeDistance2<289. ? 238. : 237.)/255.;
     }
 }
 

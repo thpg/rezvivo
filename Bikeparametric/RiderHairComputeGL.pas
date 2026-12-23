@@ -552,8 +552,10 @@ begin
     '    if(clock.x==0.0){clock.x=1.0;previousFrame=frame;clock.w=speed;}'#10 +
     '    if(abs(determinant(frame))>1e-20){mat4 inv=inverse(frame),change=inv*previousFrame;vec3 delta=change[3].xyz;'#10 +
     '     if(dot(delta,delta)>.25){for(int k=0;k<NP;k++){pos[k]=rest(k);prev[k]=rest(k);vel[k]=vec3(0);}}'#10 +
-    '     else for(int k=0;k<NP;k++){if(pinned(k)){pos[k]=rest(k);prev[k]=rest(k);vel[k]=vec3(0);}else{pos[k]=(change*vec4(pos[k],1)).xyz;prev[k]=(change*vec4(prev[k' +
-    '],1)).xyz;vel[k]=(change*vec4(vel[k],0)).xyz;}}'#10 +
+    '     else {float motion=dot(delta,delta)+.0169*max(0.,3.-change[0][0]-change[1][1]-change[2][2]);'#10 +
+    '     if(motion>.000196)change+=smoothstep(.000196,.0009,motion)*(mat4(1.)-change);'#10 +
+    '     for(int k=0;k<NP;k++){if(pinned(k)){pos[k]=rest(k);prev[k]=rest(k);vel[k]=vec3(0);}else{pos[k]=(change*vec4(pos[k],1)).xyz;prev[k]=(change*vec4(prev[k' +
+    '],1)).xyz;vel[k]=(change*vec4(vel[k],0)).xyz;}}}'#10 +
     '     vec3 gravity=(inv*vec4(inputs[ib+5].xyz,0)).xyz,wind=(inv*vec4(inputs[ib+6].xyz,0)).xyz;'#10 +
     '     vec3 acceleration=(inv*vec4(inputs[ib+7].xyz*clamp((speed-clock.w)/max(dt,.001),-8.0,8.0),0)).xyz;'#10 +
     '     clock.w=speed;clock.z+=dt;int steps=0;while(clock.z>=fixedStep&&steps<30){stepHair(fixedStep,gravity,wind,acceleration);clock.z-=fixedStep;steps++;}'#10 +

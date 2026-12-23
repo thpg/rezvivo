@@ -2,7 +2,7 @@ unit GamePedestrianAnimation;
 {$mode objfpc}{$H+}
 interface
 
-uses GameLocalLightShadows, GameDistantPeople,Classes, fpjson, CastleRenderInstance, GameHandFlagGeometry, GameHandFlagClips, GameHandFlagRender, GameRideFlags, CastleTransform, CastleScene, CastleViewport, CastleVectors, CastleBoxes,
+uses GameLocalLightShadows, GameDogBatch, GameDistantPeople,Classes, fpjson, CastleRenderInstance, GameHandFlagGeometry, GameHandFlagClips, GameHandFlagRender, GameRideFlags, CastleTransform, CastleScene, CastleViewport, CastleVectors, CastleBoxes,
   CharacterActors, CharacterCheer, GameAmbientPeopleProfile, GameSpectatorPoses,
   GameRiderShaderWarmup, RiderFace, RiderTripo, AvatarGait, TripoRig;
 
@@ -46,6 +46,7 @@ type
     function PoseCache(Actor:TCharacterActor):TSpectatorPoseCache;
   public
     Crowd:TDistantPeople;
+    Dogs:TDogBatch;
     constructor Create;
     destructor Destroy;override;
     procedure StartAt(const Position:TVector3);
@@ -59,6 +60,7 @@ type
     function NewActor(Owner:TComponent;const Definition:ICharacterDefinition;
       const Profile:TAmbientProfile):TCharacterActor;
     function Warm(Viewport:TCastleViewport;Warmup:TRiderShaderWarmup):Boolean;
+    function PreparedBatch(const Scene:TCastleScene):Boolean;
     procedure ContextLost;
   end;
 
@@ -113,10 +115,13 @@ type
     procedure Prepare(const Cue:TCharacterCheer;Dt,Speed,Facing,Slope,Phase,Distance:Single;Detail:Boolean;BasePhase:Single=-1;Still:Boolean=False);
     procedure Place(MoveRoot,TurnRoot:TCastleTransform;const Translation:TVector3;Yaw:Single;Planted:Boolean);
     procedure OfferLocalShadow(Shadows:TLocalLightShadows);
+    function PosePending:Boolean;inline;
     function NeedsStill(const Cue:TCharacterCheer;Distance:Single):Boolean;
     function Poll:Boolean;
+    function OutfitPoseReady(const Cue:TCharacterCheer;Speed,Facing,Slope,Phase,Distance:Single):Boolean;
     procedure Invalidate;
     procedure Apply;
+    function LeadPoint(out P:TVector3):Boolean;
     procedure Reset;
     procedure InvalidateFlagClip;
     procedure LocateFlag(Identity:Cardinal;const Position:TVector3);
@@ -141,6 +146,7 @@ begin
   PrepareFrameWorkers;
   FModelsRoot:=TCastleRootTransform.Create(nil);
   Crowd:=TDistantPeople.Create(nil);
+  Dogs:=TDogBatch.Create(nil);
   try
     Source:=Download('castle-data:/props/ride-countries.bin');
     try FMap:=TRideFlagMap.Create(Source) finally Source.Free end;
@@ -154,7 +160,7 @@ end;
 destructor TPedestrianModels.Destroy;
 var I:Integer;
 begin
-  Crowd.Free;FModelsRoot.Free;FClips.Free;FMap.Free;
+  Dogs.Free;Crowd.Free;FModelsRoot.Free;FClips.Free;FMap.Free;
   for I:=0 to High(FCaches) do FCaches[I].Cache.Free;
   inherited;
 end;
@@ -243,22 +249,32 @@ begin
 end;
 
 procedure TPedestrianModels.ResetOrigin;
-begin FStartKnown:=False;FStartFlag:=UciFlag;FWarmed:=Min(FWarmed,4) end;
+begin FStartKnown:=False;FStartFlag:=UciFlag;FWarmed:=Min(FWarmed,5) end;
 
 function TPedestrianModels.Warm(Viewport:TCastleViewport;Warmup:TRiderShaderWarmup):Boolean;
 var M:TCastleScene;Count:Integer;
 begin
-  Count:=4+Ord(FStartFlag<>UciFlag);
+  Count:=5+Ord(FStartFlag<>UciFlag);
   if FWarmed>=Count then Exit(True);
   case FWarmed of
     0:M:=PhoneModel;
     1:M:=FlagModel(UciFlag);
     2:M:=Crowd;
     3:M:=WatchModel;
+    4:M:=Dogs;
     else M:=FlagModel(FStartFlag);
   end;
   if Warmup.Step(Viewport,M,M,nil) then Inc(FWarmed);
   Result:=FWarmed=Count;
+end;
+
+function TPedestrianModels.PreparedBatch(const Scene:TCastleScene):Boolean;
+begin
+  { These two scenes retain one fixed shape and material. Animation only
+    streams the vertex/index arrays. A new pose cannot invalidate a shader
+    warmed by Warm above. ContextLost clears both certificates. }
+  Result:=(Scene<>nil) and (((FWarmed>=3) and (Scene=Crowd)) or
+    ((FWarmed>=5) and (Scene=Dogs)));
 end;
 
 procedure TPedestrianModels.ContextLost;
@@ -439,13 +455,19 @@ end;
 
 function ShowGesture(const Cue:TCharacterCheer;Distance:Single;ShowItem:Boolean):Boolean;inline;
 begin
-  Result:=ShowItem or ((Distance<65) and (Cue.Wave+Cue.Lean+Cue.Conversation+Cue.Dance+Cue.Clap>0.001)) or
+  Result:=Cue.LeadHand or ShowItem or ((Distance<65) and (Cue.Wave+Cue.Lean+Cue.Conversation+Cue.Dance+Cue.Clap>0.001)) or
     ((Distance<25) and (Cue.Rest>0.001)) or (Cue.Squat>0) or (Cue.Seat>0);
 end;
 
 function NeedsLocalShadow(Distance:Single):Boolean;inline;
 begin
-  Result:=(Distance<48) and ((DaylightPalette.Z>0.001) or (VehicleHeadlightPower>0.001));
+  Result:=(Distance<19) or
+    ((Distance<48) and ((DaylightPalette.Z>0.001) or (VehicleHeadlightPower>0.001)));
+end;
+
+function TPedestrianAnimator.PosePending:Boolean;
+begin
+  Result:=(FWorker<>nil) and FWorker.Pending;
 end;
 
 function TPedestrianAnimator.NeedsStill(const Cue:TCharacterCheer;Distance:Single):Boolean;
@@ -454,13 +476,13 @@ begin
   { The reaction clock is stopped. A newly visible actor, a late ground
     sample or a camera crossing an item/gesture range can still change
     the pose. An accepted static packet can otherwise live indefinitely. }
-  if (FWorker<>nil) and FWorker.Pending then Exit(False);
+  if PosePending then Exit(False);
   if not FPresented or (not FJob.ReadShadow and NeedsLocalShadow(Distance)) then Exit(True);
   if FPlacement.Planted and (not FJob.Placement.Planted or (FPlacement.Yaw<>FJob.Placement.Yaw)
     or ((FPlacement.Translation-FJob.Placement.Translation).LengthSqr>1e-10)) then Exit(True);
   Item:=ShowHandItem(Cue,Distance);
   Result:=(Item<>FJob.ShowItem) or (ShowGesture(Cue,Distance,Item)<>FJob.HasGesture) or
-    (Cue.WaitingPose<>FJob.Gesture.WaitingPose) or
+    (Cue.LeadHand<>FJob.Gesture.LeadHand) or (Cue.WaitingPose<>FJob.Gesture.WaitingPose) or
     (FJob.HasGesture and ((Cue.Phase<>FJob.Gesture.Phase) or
       (Cue.ActionTime<>FJob.Gesture.ActionTime) or (Cue.LookYaw<>FJob.Gesture.LookYaw) or
       (Cue.Conversation<>FJob.Gesture.Conversation) or
@@ -502,7 +524,7 @@ begin
   Job.Gesture:=Cue;
   { Snapshot lighting here. The pose worker does not read mutable scene state. }
   if Cue.WaitingPose=wpLookout then Job.Gesture.ShadeFade:=1-SunShadowWeight;
-  Job.WatchVisible:=Job.ShowItem and (Kind=hiWatch);
+  Job.WatchVisible:=Job.ShowItem and (Kind=hiWatch);Job.WatchScale:=FWatchScale;
   if Kind<>hiWatch then Job.Gesture.CheckWrist:=0;
   Job.HasGesture:=Detail and ShowGesture(Cue,Distance,Job.ShowItem);
   Job.Speed:=EnsureRange(Abs(Speed),0,8);Job.Slope:=Slope;
@@ -530,6 +552,18 @@ begin
   FDt:=FJob.Dt;FSpeed:=FJob.Velocity;FFacing:=FJob.Facing;FSlope:=FJob.Slope;
   Apply;
   Result:=True;
+end;
+
+{ The active outfit stays on screen until its replacement has a valid
+  packet for this person's current pose. Never wait for the back skeleton. }
+function TPedestrianAnimator.OutfitPoseReady(const Cue:TCharacterCheer;
+  Speed,Facing,Slope,Phase,Distance:Single):Boolean;
+begin
+  if Poll then Exit(True);
+  if PosePending then Exit(False);
+  Prepare(Cue,0,Speed,Facing,Slope,-1,Distance,True,Phase,True);
+  Result:=not PosePending;
+  if Result then Apply;
 end;
 
 procedure TPedestrianAnimator.Prepare(const Cue:TCharacterCheer;Dt,Speed,Facing,Slope,Phase,Distance:Single;Detail:Boolean;BasePhase:Single;Still:Boolean);
@@ -583,13 +617,23 @@ begin
   C:=FActor.ActiveEvaluation;
   if (C=nil) or (C.Face=nil) then Exit;
   if FJob.HasGesture then begin
-    with FJob.Face do C.Face.SetExpression(Enabled,Jaw,Smile,Strain,Yaw,Pitch);
+    with FJob.Face do C.Face.SetExpression(Enabled,Jaw,Smile,Strain,Yaw,Pitch,Convergence);
   end else C.Face.SetExpression(False,0,0,0,0,0);
 end;
 
 procedure TPedestrianAnimator.FullPose(Rig:TTripoRig;var Frame:TGaitFrame);
 begin
   PoseCharacterCheer(Rig,Frame,FJob.Gesture);Expression(Rig,Frame);
+end;
+
+function TPedestrianAnimator.LeadPoint(out P:TVector3):Boolean;
+var M:TMatrix4; V:TTripoVec3;
+begin
+  Result:=FPresented and FJob.Gesture.LeadHand and FJob.LeadSocket.Valid and FActor.HasWorldTransform;
+  if not Result then Exit;
+  M:=FActor.WorldTransform*FActor.InstanceModelTransform;
+  V:=FJob.LeadSocket.Position;
+  P:=M.MultPoint(Vector3(V.X,V.Y,V.Z));
 end;
 
 procedure TPedestrianAnimator.PublishHand;
@@ -649,9 +693,42 @@ begin
 end;
 
 procedure TPedestrianAnimator.OfferLocalShadow(Shadows:TLocalLightShadows);
+var Model:TMatrix4;Root,H,T,P:TVector3;Scale,Sn,Cs,GX,GZ,HeelLift,ToeLift:Single;I:Integer;
+  function Height(const V:TVector3):Single;
+  begin Result:=Root.Y+GX*(V.X-Root.X)+GZ*(V.Z-Root.Z) end;
+  procedure Support(V:TVector3;Radius,Lift:Single;const Axis:TVector3);
+  begin
+    if Lift>=0.105 then Exit;
+    V.Y:=Height(V);
+    Shadows.Ground.Offer(V,Radius*Scale,Axis,EnsureRange((0.105-Lift)/0.08,0.0,1.0));
+  end;
 begin
-  if FPresented and (FJob.ShadowPose.Scale>0) and FActor.HasWorldTransform then
-    Shadows.ConsiderPerson(FActor.WorldTransform*FActor.InstanceModelTransform,FJob.ShadowPose);
+  if not FPresented or (FJob.ShadowPose.Scale<=0) or not FActor.HasWorldTransform then Exit;
+  Model:=FActor.WorldTransform*FActor.InstanceModelTransform;
+  if Shadows.World then Shadows.ConsiderPerson(Model,FJob.ShadowPose);
+  if not Shadows.Ground.Active or (FMoveRoot=nil) or (FJob.Gesture.Flight>0) then Exit;
+  { Use only the published job. A change of feet, stance or role must not
+    move a contact ahead of the visible pose. Undo the slope rotation in
+    OrientSpectatorGround and project the actual shoe endpoints. }
+  Root:=FMoveRoot.WorldTranslation;
+  SinCos(FJob.Placement.Yaw,Sn,Cs);
+  GX:=Cs*FJob.Gesture.GroundX+Sn*FJob.Gesture.GroundZ;
+  GZ:=Cs*FJob.Gesture.GroundZ-Sn*FJob.Gesture.GroundX;
+  Scale:=FJob.ShadowPose.Scale*Model.MultDirection(Vector3(0,1,0)).Length;
+  for I:=0 to 1 do begin
+    H:=Model.MultPoint(FJob.ShadowPose.Sole[I,0]);T:=Model.MultPoint(FJob.ShadowPose.Sole[I,1]);
+    HeelLift:=H.Y-Height(H);ToeLift:=T.Y-Height(T);
+    P:=(H+T)*0.5+(T-H)*EnsureRange((HeelLift-ToeLift)*4,-0.36,0.36);
+    if (T-H).LengthSqr>0.0001 then Support(P,0.134,Min(HeelLift,ToeLift),(T-H).Normalize);
+  end;
+  if FJob.Gesture.Seat<=0 then Exit;
+  P:=Model.MultPoint(FJob.ShadowPose.Point[1]);
+  Support(P,0.244*FJob.Gesture.Seat,P.Y-Height(P)-0.165*Scale,TVector3.Zero);
+  if FJob.Gesture.GroundHand<=0 then Exit;
+  for I:=0 to 1 do begin
+    P:=Model.MultPoint(FJob.ShadowPose.Point[6+7*I]);
+    Support(P,0.079,P.Y-Height(P)-0.044*Scale,TVector3.Zero);
+  end;
 end;
 
 function TPedestrianAnimator.ItemVisible:Boolean;

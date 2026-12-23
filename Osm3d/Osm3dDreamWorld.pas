@@ -5,7 +5,9 @@ uses Classes,SysUtils,SyncObjs,fpjson,CastleVectors,Osm3dTileX3D,Osm3dGroundComp
   Osm3dBuildingComposite,Osm3dFenceComposite,Osm3dSoundscape;
 type
   TDreamPoints = array of TVector3;
+  TDreamStone = (dsPlain, dsStrata, dsDressed, dsParapet);
   TDreamMaterial = record
+    Stone:TDreamStone;
     Color:TVector3;
     Roughness,Metallic:Single;
     Walkable,Water,CastShadow:Boolean;
@@ -15,6 +17,9 @@ type
   end;
   TDreamTile = record
     Model:TTileModel;
+    { Resolved at load time. Material() keeps the original manifest values
+      for contact, validation and sound. }
+    SurfaceMaterials:array of TDreamMaterial;
     Soundscape:TSoundscapeField;
     Offset:TVector3;
     Directory:string;
@@ -29,7 +34,9 @@ type
     FGridX,FGridZ:Integer;
     FSurfCoast:TDreamPoints;
     FSurfNear,FSurfFar,FSurfHeightFade:Single;
+    procedure PrepareStone(Cancel:TThread);
     procedure BuildGround(Cancel:TThread);
+    function CutCrossingTerrain(const InvalidPoint:TVector3;Cancel:TThread):Boolean;
   public
     Id,Title,Description,ManifestPath:string;
     Revision,RoadCondition:Integer;
@@ -74,7 +81,7 @@ type
 function DreamWorldFiles(const Directory:string):TStringList;
 function DreamWorldText(Manifest:TJSONObject;const Field,Language,Default:string):string;
 implementation
-uses AppRuntimePaths, {$IFDEF MSWINDOWS}Windows,{$ENDIF}Math,jsonparser,Osm3dGeomMesh;
+uses AppRuntimePaths, {$IFDEF MSWINDOWS}Windows,{$ENDIF}Math,jsonparser,Osm3dGeomMesh,CastleTriangles,Generics.Collections;
 type TThreadAccess=class(TThread);
 function DreamWorldText(Manifest:TJSONObject;const Field,Language,Default:string):string;
 begin
@@ -115,7 +122,15 @@ begin
 end;
 constructor TDreamWorld.Create(const FileName:string;Cancel:TThread);
 var F:TFileStream;J:TJSONData;A:TJSONArray;O,R:TJSONObject;I,K:Integer;Path,Rel:string;
-    P,Q:TVector3;Measured:Double;M:TDreamMaterial;
+    P:TVector3;Measured:Double;M:TDreamMaterial;
+  function FirstInvalidPoint:Integer;
+  var N:Integer;Y:Single;
+  begin
+    for N:=0 to High(Points)do
+      if not GroundNearYAt(Points[N].X,Points[N].Z,Points[N].Y,Y) or
+        (Abs(Y-Points[N].Y)>0.20)then Exit(N);
+    Result:=-1;
+  end;
 begin
   inherited Create;ManifestPath:=ExpandFileName(FileName);
   FDirectory:=IncludeTrailingPathDelimiter(ExtractFilePath(ManifestPath));
@@ -195,6 +210,13 @@ begin
     end;
   end;
   CheckCancel(Cancel);BuildGround(Cancel);
+  I:=FirstInvalidPoint;
+  if (I>=0) and CutCrossingTerrain(Points[I],Cancel) then begin
+    BuildGround(Cancel);
+    I:=FirstInvalidPoint;
+  end;
+  if I>=0 then raise Exception.CreateFmt('Route is outside the baked surface at point %d',[I]);
+  PrepareStone(Cancel);
   for I:=0 to High(Tiles)do begin
     CheckCancel(Cancel);
     Tiles[I].Soundscape:=TSoundscapeField.Create(Tiles[I].Model,1,
@@ -205,11 +227,7 @@ begin
         Tiles[I].Soundscape.MaskMarineLand(Tiles[I].Model.Meshes[K].Mesh);
     end;
   end;
-  for I:=0 to High(Points)do begin
-    P:=Points[I];
-    if not GroundNearYAt(P.X,P.Z,P.Y,Q.Y)or(Abs(Q.Y-P.Y)>0.20)then
-      raise Exception.CreateFmt('Route is outside the baked surface at point %d',[I]);
-  end;
+
 end;
 function TDreamWorld.ModelFile(TileIndex,InstanceIndex:Integer):string;
 var Rel,Ext:string;
@@ -283,9 +301,11 @@ begin
   end;
   CheckCancel(Cancel);
 end;
+{$I osm3d_dream_stone.inc}
 function TDreamWorld.Material(const MeshName:string):TDreamMaterial;
 var Entries,Mats,O,M:TJSONObject;Name:string;
 begin
+  Result.Stone:=dsPlain;
   Result.Color:=Vector3(0.6,0.6,0.6);Result.Roughness:=0.9;Result.Metallic:=0;
   Result.Walkable:=False;Result.Water:=False;Result.CastShadow:=True;
   Result.GroundMaterial:=-1;Result.GrassMaterial:=-1;
@@ -307,10 +327,26 @@ begin
     (Result.GrassMaterial<-1)or(Result.GrassMaterial>=GROUND_MAT_COUNT)then
     raise Exception.Create('Invalid Dream World ground material');
   Name:=O.Get('material','');M:=Mats.Get(Name,TJSONObject(nil));if M=nil then Exit;
+  if (Result.GroundMaterial<0) and not Result.Water then Result.Stone:=DreamStoneKind(Name,MeshName);
+  if Result.Stone=dsStrata then M:=Mats.Get('sandstone',M);
   Result.Color:=Vec(M.Find('color'),Result.Color);
   Result.Roughness:=EnsureRange(M.Get('roughness',0.9),0.0,1.0);
   Result.Metallic:=EnsureRange(M.Get('metallic',0.0),0.0,1.0);
 end;
+{ Use exactly the same projected triangle and edge tolerance for both
+  ride heights and the roots of vegetation on a corrected surface. }
+function DreamSurfaceWeights(const A,B,C:TVector3; X,Z:Single; out U,V:Double):Boolean; inline;
+var Den:Double;
+begin
+  Den:=(B.Z-C.Z)*(A.X-C.X)+(C.X-B.X)*(A.Z-C.Z);
+  if Abs(Den)<1e-10 then Exit(False);
+  U:=((B.Z-C.Z)*(X-C.X)+(C.X-B.X)*(Z-C.Z))/Den;
+  V:=((C.Z-A.Z)*(X-C.X)+(A.X-C.X)*(Z-C.Z))/Den;
+  Result:=(U>=-0.00001) and (V>=-0.00001) and (U+V<=1.00001);
+end;
+
+{$I osm3d_dream_road_cut.inc}
+
 procedure TDreamWorld.BuildGround(Cancel:TThread);
 var I,J,K,T,N,X,Z,X0,X1,Z0,Z1,B:Integer;R:TTileMeshRec;V:TMeshVertexArray;Idx:TMeshIndexArray;
     P,A,C:TVector3;MaxX,MaxZ,LoX,LoZ,HiX,HiZ:Single;Counts:array of Integer;
@@ -350,7 +386,7 @@ begin
   for B:=0 to High(FBins)do SetLength(FBins[B],Counts[B]);
 end;
 function TDreamWorld.GroundNearYAt(X,Z,ReferenceY:Single;out Y:Single):Boolean;
-var BX,BZ,I,T:Integer;A,B,C:TVector3;Den,U,V,H,Distance,Best:Double;
+var BX,BZ,I,T:Integer;A,B,C:TVector3;U,V,H,Distance,Best:Double;
 begin
   Result:=False;Y:=ReferenceY;
   if(FGridX=0)or(FGridZ=0)then Exit;
@@ -358,10 +394,7 @@ begin
   if(BX<0)or(BX>=FGridX)or(BZ<0)or(BZ>=FGridZ)then Exit;Best:=1e30;
   for I:=0 to High(FBins[BZ*FGridX+BX])do begin
     T:=FBins[BZ*FGridX+BX][I];A:=FTriangles[T].A;B:=FTriangles[T].B;C:=FTriangles[T].C;
-    Den:=(B.Z-C.Z)*(A.X-C.X)+(C.X-B.X)*(A.Z-C.Z);if Abs(Den)<1e-10 then Continue;
-    U:=((B.Z-C.Z)*(X-C.X)+(C.X-B.X)*(Z-C.Z))/Den;
-    V:=((C.Z-A.Z)*(X-C.X)+(A.X-C.X)*(Z-C.Z))/Den;
-    if(U<-0.00001)or(V<-0.00001)or(U+V>1.00001)then Continue;
+    if not DreamSurfaceWeights(A,B,C,X,Z,U,V) then Continue;
     H:=U*A.Y+V*B.Y+(1-U-V)*C.Y;Distance:=Abs(H-ReferenceY);
     { Baked road embankments can cover the base terrain by ~60 cm. That
       buried terrain is not another traversable storey. Merge close support

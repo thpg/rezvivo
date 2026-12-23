@@ -14,6 +14,8 @@ type
     constructor Create(AOwner:TComponent);override;
     function Handle(const Event:TInputPressRelease;Root:TCastleUserInterface):Boolean;
     procedure Clear;
+    procedure FocusNamed(Root:TCastleUserInterface;const AName:String);
+    function SelectedName:String;
     procedure Render;override;
   end;
 implementation
@@ -54,6 +56,28 @@ begin
     P:=P.Parent;
   end;
 end;
+function TUiKeyboardNavigation.SelectedName:String;
+begin
+  if Available(FSelected)then Result:=FSelected.Name else Result:='';
+end;
+
+procedure TUiKeyboardNavigation.FocusNamed(Root:TCastleUserInterface;const AName:String);
+  function Find(N:TCastleUserInterface):TCastleUserInterface;
+  var I:Integer;
+  begin
+    Result:=nil;
+    if not N.Exists then Exit;
+    if(N.Name=AName)and Available(N)then Exit(N);
+    for I:=0 to N.ControlsCount-1 do begin
+      Result:=Find(N.Controls[I]);if Result<>nil then Exit;
+    end;
+  end;
+var C:TCastleUserInterface;
+begin
+  if(Root=nil)or(AName='')then Exit;
+  C:=Find(Root);if C<>nil then SelectControl(C);
+end;
+
 function TUiKeyboardNavigation.Handle(const Event:TInputPressRelease;Root:TCastleUserInterface):Boolean;
 var Items:TList;I,J,Index,Step:Integer;C,T:TCastleUserInterface;
   procedure Collect(N:TCastleUserInterface);
@@ -62,7 +86,8 @@ var Items:TList;I,J,Index,Step:Integer;C,T:TCastleUserInterface;
     if not N.Exists or(N=Self)then Exit;
     if N is TCastleButton then begin
       if not TCastleButton(N).Enabled then Exit;
-      if(TCastleButton(N).Caption<>'')or(N.ControlsCount=0)then Items.Add(N);
+      if(TCastleButton(N).Caption<>'')or(N.ControlsCount=0)or
+        ((N.Name<>'')and Assigned(TCastleButton(N).OnClick))then Items.Add(N);
     end;
     if N is TCastleEdit then begin if TCastleEdit(N).Enabled then Items.Add(N);Exit;end;
     if(N is TRideCarousel)or(N is TCastleCheckbox)then begin Items.Add(N);Exit;end;
@@ -116,7 +141,18 @@ begin
     Index:=Items.IndexOf(FSelected);
     if(Index<0)and(Container<>nil)and(Container.ForceCaptureInput is TCastleEdit)then
       Index:=Items.IndexOf(Container.ForceCaptureInput);
-    if Index<0 then begin if Step>0 then Index:=0 else Index:=Items.Count-1;end
+    if Index<0 then begin
+      if Step>0 then begin
+        Index:=0;
+        { A rider returning by keyboard should not have to cross the header.
+          Scope matters: a modal dialog must never start the ride behind it. }
+        for I:=0 to Items.Count-1 do begin
+          C:=TCastleUserInterface(Items[I]);
+          if (C.Name='ContinueSavedRide')or(C.Name='ResumeRideButton')then begin Index:=I;Break end;
+          if C.Name='QuickRide'then Index:=I;
+        end;
+      end else Index:=Items.Count-1;
+    end
     else Index:=(Index+Step+Items.Count)mod Items.Count;
     SelectControl(TCastleUserInterface(Items[Index]));Result:=True;
   finally Items.Free;end;

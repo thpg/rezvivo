@@ -5,106 +5,291 @@ unit Osm3dGeomSteps;
   underneath remains the filled foundation, not a second visible surface.
   Geometry, shadows and GPU contact queries use the same triangles. }
 interface
-uses Osm3dOsmData, Osm3dGeoMath, Osm3dGeomTerrain, Osm3dGroundComposite;
+uses Osm3dOsmData, Osm3dGeoMath, Osm3dGeomTerrain, Osm3dGroundComposite,
+  Osm3dGeomRoads;
 function IsStairWay(W:TOSMWay):Boolean;
 function AppendStairWays(D:TOSMDataset; P:TLocalProjection;
-  S:TTerrainSampler; C:TGroundCompositeMesh):Integer;
+  S:TTerrainSampler; C:TGroundCompositeMesh):Integer; overload;
+function AppendStairWays(D:TOSMDataset; P:TLocalProjection;
+  S:TTerrainSampler; C:TGroundCompositeMesh; const Ribbons:TStairRibbons):Integer; overload;
 
 implementation
-uses SysUtils,Math,CastleVectors,Osm3dGeomRoads,Osm3dGeomMesh;
+uses SysUtils,Math,Generics.Collections,CastleVectors,Osm3dGeomRoadJoints,Osm3dGeomMesh;
 
 function IsStairWay(W:TOSMWay):Boolean;
 begin
-  Result:=(W<>nil) and ((W.Tags.GetLower('highway')='steps') or
-    (W.Tags.GetLower('rezvivo:steps')='yes'));
-  if (W<>nil) and (W.Tags.GetLower('rezvivo:steps')='no') then Result:=False;
+  Result:=(W<>nil) and OsmWayHasSteps(W.Tags);
 end;
 
+{ Standalone mesh tools have no road pass. The game passes the actual
+  footprint from BuildAll, including constrained junctions and shoulders. }
 function AppendStairWays(D:TOSMDataset; P:TLocalProjection;
   S:TTerrainSampler; C:TGroundCompositeMesh):Integer;
-var W:TOSMWay;N:TOSMNode;Tmp:TGroundCompositeMesh;
-  Points,EdgesL,EdgesR:array of TVector3;Distances:array of Double;
-  I,K,Count,Valid:Integer;Total,Rise,Width,T,H,LowH,DX,DZ,L:Double;
-  A,B,V,Q,Across,Forward: TVector3;Params:TRoadParams;
-  procedure Quad(const A,B,C,D:TVector3);
-  var V:TMeshVertex;Normal:TVector3;Base:array[0..3] of Integer;
-    function Vert(const P:TVector3):Integer;
-    var U,Along:Single;Rel:TVector3;
+var W:TOSMWay;N:TOSMNode;I,K:Integer;V:TVector3;Params:TRoadParams;
+  Center:TRibbonVertexArray;Ribbons:TStairRibbons;Stats:TPolylineStats;
+begin
+  Result:=0;if (D=nil) or (P=nil) or (S=nil) or (C=nil) then Exit;
+  Ribbons:=nil;
+  for W in D.Ways.Values do begin
+    if not IsStairWay(W) or OsmWayIsBridge(W.Tags) or OsmWayIsTunnel(W.Tags) then Continue;
+    SetLength(Center,Length(W.NodeRefs));K:=0;
+    for I:=0 to High(W.NodeRefs) do begin
+      N:=D.FindNode(W.NodeRefs[I]);if N=nil then begin K:=0;Break end;
+      V:=NodePlanePos(D,N,P);
+      if (K>0) and (Hypot(V.X-Center[K-1].X,V.Z-Center[K-1].Z)<0.001) then Continue;
+      Center[K].X:=V.X;Center[K].Z:=V.Z;Inc(K);
+    end;
+    if K<2 then Continue;
+    SetLength(Center,K);ComputeRibbonAccumLen(Center);
+    Params:=TRoadBuilder.ParseRoadParams(W.Tags);
+    K:=Length(Ribbons);SetLength(Ribbons,K+1);Ribbons[K].Way:=W;
+    BuildSmoothRibbonEdges(Center,EnsureRange(Params.Width,0.5,15)*0.5,Ribbons[K].Edges,Stats);
+  end;
+  Result:=AppendStairWays(D,P,S,C,Ribbons);
+end;
+
+type
+  TFaceList=specialize TList<Integer>;
+  TFlightIndex=specialize TDictionary<Int64,Integer>;
+  TRampBand=record
+    Found:Boolean;
+    Bottom,Top:Single;
+  end;
+  TStepFace=(sfTread,sfRiser,sfLeft,sfRight);
+  TSection=record
+    Left,Right:TVector3;
+    Station,Floor:Double;
+  end;
+
+function BuildFlight(W:TOSMWay;const Edges:TRibbonEdgePointArray;
+  P:TLocalProjection;S:TTerrainSampler;Ground,Tmp:TGroundCompositeMesh;
+  Faces:TFaceList):Boolean;
+const
+  TreadSkin=0.009; { separation from the filled ramp in metres }
+  EndOverlap=0.004;
+var
+  Guide,Cuts:array of TSection;
+  Starts:array of Integer;
+  Bands:array of TRampBand;
+  Entry,Finish:Double;
+  I,J,K,Count,Valid,Used:Integer;
+  Total,Rise,Width,H,LowH,AlongA,AlongB,Previous:Double;
+  Params:TRoadParams;
+  UVScale:Single;
+  Ascending:Boolean;
+  procedure Quad(Face:TStepFace;const A,B,C,D:TVector3);
+  var V:TMeshVertex;Normal,N2:TVector3;Base:array[0..3] of Integer;
+    HaveA,HaveB:Boolean;
+    function Vert(const P:TVector3;Corner:Integer):Integer;
+    var U,Along:Single;
     begin
-      V.Position:=P;V.Normal:=Normal;Rel:=P-EdgesL[I];
-      U:=TVector3.DotProduct(Rel,Across)/(Width*2);
-      Along:=Total*I/Count+TVector3.DotProduct(Rel,Forward);
-      { XZ-only mapping is singular on a vertical riser. Every stair face
-        needs two independent texture axes for the procedural normal map. }
-      if Abs(Normal.Y)<0.5 then begin
-        if Abs(TVector3.DotProduct(Normal,Across))>0.5 then U:=(P.Y-LowH)/(Width*2)
-        else Along:=Total*I/Count+P.Y-LowH;
+      V.Position:=P;V.Normal:=Normal;
+      case Face of
+        sfTread: begin
+          U:=Ord(Corner>=2);
+          if Corner in [1,2] then Along:=AlongB else Along:=AlongA;
+        end;
+        sfRiser: begin
+          U:=Ord((Corner in [0,3])=Ascending);
+          Along:=AlongA+(P.Y-LowH);
+        end;
+        sfLeft,sfRight: begin
+          U:=(H-P.Y)/Max(Width*2,H-LowH+0.04);
+          if (Corner in [1,2])=(Face=sfLeft) then Along:=AlongB else Along:=AlongA;
+        end;
       end;
-      V.UV:=Vector2(U,Along/TRoadBuilder.ClassUVScaleY(Params));
+      V.UV:=Vector2(U,Along/UVScale);
       V.OsmId:=W.Id;Result:=Tmp.AppendVertex(V,GROUND_MAT_ROAD_FOOTWAY);
     end;
   begin
     Normal:=TVector3.CrossProduct(B-A,C-A);
-    if Normal.Length<1e-8 then Exit;
+    N2:=TVector3.CrossProduct(C-A,D-A);
+    HaveA:=Normal.Length>1e-8;HaveB:=N2.Length>1e-8;
+    { At a bevel only the outside corner advances. Keep the one real
+      triangle without an inverted or zero-area partner. }
+    if Face=sfTread then begin HaveA:=Normal.Y>1e-8;HaveB:=N2.Y>1e-8 end;
+    if not (HaveA or HaveB) then Exit;
+    if not HaveA then Normal:=N2;
     Normal:=Normal.Normalize;
-    Base[0]:=Vert(A);Base[1]:=Vert(B);Base[2]:=Vert(C);Base[3]:=Vert(D);
-    Tmp.AppendTriangle(Base[0],Base[1],Base[2]);Tmp.AppendTriangle(Base[0],Base[2],Base[3]);
+    Base[0]:=Vert(A,0);Base[2]:=Vert(C,2);
+    if HaveA then begin Base[1]:=Vert(B,1);Tmp.AppendTriangle(Base[0],Base[1],Base[2]) end;
+    if HaveB then begin Base[3]:=Vert(D,3);Tmp.AppendTriangle(Base[0],Base[2],Base[3]) end;
   end;
-  function AtHeight(const V:TVector3;H:Single):TVector3;
-  begin Result:=V;Result.Y:=H end;
-begin
-  Result:=0;if (D=nil) or (P=nil) or (S=nil) or (C=nil) then Exit;
-  Tmp:=TGroundCompositeMesh.Create('steps',0.99);
-  try
-    for W in D.Ways.Values do begin
-      if not IsStairWay(W) or OsmWayIsBridge(W.Tags) or OsmWayIsTunnel(W.Tags) then Continue;
-      SetLength(Points,Length(W.NodeRefs));SetLength(Distances,Length(W.NodeRefs));Valid:=0;Total:=0;Rise:=0;
-      for I:=0 to High(W.NodeRefs) do begin
-        N:=D.FindNode(W.NodeRefs[I]);if N=nil then begin Valid:=0;Break end;
-        V:=P.Project(N.Position,S.SampleAt(N.Position));
-        if Valid>0 then begin
-          L:=Hypot(V.X-Points[Valid-1].X,V.Z-Points[Valid-1].Z);
-          if L<0.001 then Continue;
-          Total+=L;Rise+=Abs(V.Y-Points[Valid-1].Y);
-        end;
-        Points[Valid]:=V;Distances[Valid]:=Total;Inc(Valid);
+  function AtHeight(const V:TVector3;Y:Single):TVector3;
+  begin Result:=V;Result.Y:=Y end;
+  function ReadGuide:Boolean;
+  var I:Integer;A,B,Mid,Prev:TVector3;Len:Double;
+  begin
+    Result:=False;Valid:=0;Total:=0;Rise:=0;Prev:=Vector3(0,0,0);
+    SetLength(Guide,Length(Edges));
+    for I:=0 to High(Edges) do begin
+      A:=Vector3(Edges[I].Left.X,0,Edges[I].Left.Z);
+      B:=Vector3(Edges[I].Right.X,0,Edges[I].Right.Z);
+      Mid:=(A+B)*0.5;
+      Mid.Y:=S.SampleAtXZ(P,Mid.X,Mid.Z);
+      if Valid>0 then begin
+        Len:=Hypot(Mid.X-Prev.X,Mid.Z-Prev.Z);
+        if Len<0.001 then Continue;
+        Total+=Len;Rise+=Abs(Mid.Y-Prev.Y);
       end;
-      if (Valid<2) or (Total<0.25) or (Rise<0.04) then Continue;
-      SetLength(Points,Valid);SetLength(Distances,Valid);
-      Params:=TRoadBuilder.ParseRoadParams(W.Tags);Width:=EnsureRange(Params.Width,0.5,15)*0.5;
-      Count:=StrToIntDef(W.Tags.GetLower('step_count'),0);
-      if Count<=0 then Count:=Round(Rise/0.16);
-      Count:=EnsureRange(Count,1,Min(2048,Max(1,Trunc(Total/0.12))));
-      SetLength(EdgesL,Count+1);SetLength(EdgesR,Count+1);K:=0;
-      for I:=0 to Count do begin
-        L:=Total*I/Count;
-        while (K<Valid-2) and (Distances[K+1]<L) do Inc(K);
-        T:=(L-Distances[K])/(Distances[K+1]-Distances[K]);
-        V:=Points[K]+(Points[K+1]-Points[K])*T;
-        DX:=Points[K+1].X-Points[K].X;DZ:=Points[K+1].Z-Points[K].Z;
-        H:=Hypot(DX,DZ);Q:=Vector3(-DZ/H*Width,0,DX/H*Width);
-        EdgesL[I]:=V+Q;EdgesR[I]:=V-Q;
-      end;
-      for I:=0 to Count-1 do begin
-        Across:=EdgesR[I]-EdgesL[I];Across.Y:=0;Across:=Across.Normalize;
-        Forward:=(EdgesL[I+1]+EdgesR[I+1])-(EdgesL[I]+EdgesR[I]);Forward.Y:=0;Forward:=Forward.Normalize;
-        H:=Max(EdgesL[I].Y,EdgesL[I+1].Y)+TRoadBuilder.ClassLift(rkFootway)+0.015;
-        LowH:=Min(EdgesL[I].Y,EdgesL[I+1].Y)+TRoadBuilder.ClassLift(rkFootway)+0.015;
-        { Winding is independent of the way direction or the sign of grade. }
-        Quad(AtHeight(EdgesL[I],H),AtHeight(EdgesL[I+1],H),AtHeight(EdgesR[I+1],H),AtHeight(EdgesR[I],H));
-        if EdgesL[I+1].Y>EdgesL[I].Y then
-          Quad(AtHeight(EdgesR[I],LowH),AtHeight(EdgesL[I],LowH),AtHeight(EdgesL[I],H),AtHeight(EdgesR[I],H))
-        else
-          Quad(AtHeight(EdgesL[I+1],LowH),AtHeight(EdgesR[I+1],LowH),AtHeight(EdgesR[I+1],H),AtHeight(EdgesL[I+1],H));
-        { Filled side faces meet the original ramp below the tread. }
-        A:=EdgesL[I];B:=EdgesL[I+1];A.Y-=0.04;B.Y-=0.04;
-        Quad(A,B,AtHeight(B,H),AtHeight(A,H));
-        A:=EdgesR[I];B:=EdgesR[I+1];A.Y-=0.04;B.Y-=0.04;
-        Quad(B,A,AtHeight(A,H),AtHeight(B,H));
-      end;
-      Inc(Result);
+      Guide[Valid].Left:=A;Guide[Valid].Right:=B;
+      Guide[Valid].Station:=Total;Guide[Valid].Floor:=Mid.Y;
+      Prev:=Mid;Inc(Valid);
     end;
+    Result:=(Valid>=2) and (Total>=0.25) and (Rise>=0.04);
+  end;
+  procedure DivideGuide;
+  var I,G:Integer;T,At:Double;A,B:TSection;
+  begin
+    { Merge riser positions and the original cross sections in a single
+      walk. An interior cut bends the tread without adding a step. }
+    SetLength(Cuts,Valid+Count+1);SetLength(Starts,Count+1);
+    Cuts[0]:=Guide[0];Starts[0]:=0;Used:=1;G:=1;
+    for I:=1 to Count do begin
+      At:=Total*I/Count;
+      while (G<Valid-1) and (Guide[G].Station<At-0.001) do begin
+        Cuts[Used]:=Guide[G];Inc(Used);Inc(G);
+      end;
+      A:=Guide[G-1];B:=Guide[G];
+      if Abs(B.Station-At)<=0.001 then begin
+        Cuts[Used]:=B;if G<Valid-1 then Inc(G);
+      end else begin
+        T:=(At-A.Station)/(B.Station-A.Station);
+        Cuts[Used].Left:=A.Left+(B.Left-A.Left)*T;
+        Cuts[Used].Right:=A.Right+(B.Right-A.Right)*T;
+        Cuts[Used].Station:=At;Cuts[Used].Floor:=A.Floor+(B.Floor-A.Floor)*T;
+      end;
+      Starts[I]:=Used;Inc(Used);
+    end;
+    for I:=0 to Used-1 do begin
+      Cuts[I].Left.Y:=Cuts[I].Floor-0.04;Cuts[I].Right.Y:=Cuts[I].Floor-0.04;
+      Cuts[I].Floor+=TreadSkin;
+    end;
+  end;
+  procedure FitDrapedBase;
+  var
+    F,I,J,K,First,Last,V0,V1:Integer;
+    Run,X0,X1,Y0,Y1,T,Y,Low,HighY:Double;
+  begin
+    { DrapeComposite has already levelled this surface. It has no separate
+      road lift. Clip each foundation edge to the tread interval using the
+      original ribbon station. Extrema of the clipped triangle occur at
+      its corners or at a crossing of one of these edges. }
+    SetLength(Bands,Count);Run:=Total/Count;
+    Entry:=MaxDouble;Finish:=MaxDouble;
+    for F in Faces do
+      for J:=0 to 2 do begin
+        V0:=Ground.Indices[F+J];V1:=Ground.Indices[F+(J+1) mod 3];
+        X0:=Ground.UVOf(V0).Y*UVScale;X1:=Ground.UVOf(V1).Y*UVScale;
+        Y0:=Ground.PositionOf(V0).Y;Y1:=Ground.PositionOf(V1).Y;
+        if X1<X0 then begin T:=X0;X0:=X1;X1:=T;T:=Y0;Y0:=Y1;Y1:=T end;
+        if (X0<0.025) and (X0>=-0.025) then Entry:=Min(Entry,Y0);
+        if Abs(X1-Total)<0.025 then Finish:=Min(Finish,Y1);
+        First:=Max(0,Floor((X0-EndOverlap)/Run));
+        Last:=Min(Count-1,Floor((X1+EndOverlap)/Run));
+        for K:=First to Last do begin
+          Low:=Y0;HighY:=Y1;
+          if X1-X0>0.00001 then begin
+            Y:=(Y1-Y0)/(X1-X0);
+            Low+=EnsureRange(K*Run-X0,0.0,X1-X0)*Y;
+            HighY+=EnsureRange((K+1)*Run-X1,X0-X1,0.0)*Y;
+          end;
+          if HighY<Low then begin T:=Low;Low:=HighY;HighY:=T end;
+          if not Bands[K].Found then begin
+            Bands[K].Found:=True;Bands[K].Bottom:=Low;Bands[K].Top:=HighY;
+          end else begin
+            Bands[K].Bottom:=Min(Bands[K].Bottom,Low);
+            Bands[K].Top:=Max(Bands[K].Top,HighY);
+          end;
+        end;
+      end;
+    { Standalone tools and clipped-away endpoints fall back to the
+      terrain profile. Close the exposed ends just below the ground. }
+    if Entry=MaxDouble then Entry:=Cuts[0].Floor else Entry-=EndOverlap;
+    if Finish=MaxDouble then Finish:=Cuts[Used-1].Floor else Finish-=EndOverlap;
+    for I:=0 to Count-1 do if Bands[I].Found then
+      for J:=Starts[I] to Starts[I+1] do begin
+        Cuts[J].Left.Y:=Min(Cuts[J].Left.Y,Bands[I].Bottom-0.025);
+        Cuts[J].Right.Y:=Cuts[J].Left.Y;
+      end;
+  end;
+  procedure Riser(const Edge:TSection;FromH,ToH:Double);
+  begin
+    if Abs(FromH-ToH)<0.0001 then Exit;
+    LowH:=Min(FromH,ToH);H:=Max(FromH,ToH);AlongA:=Edge.Station;
+    Ascending:=ToH>FromH;
+    if Ascending then
+      Quad(sfRiser,AtHeight(Edge.Right,LowH),AtHeight(Edge.Left,LowH),
+        AtHeight(Edge.Left,H),AtHeight(Edge.Right,H))
+    else
+      Quad(sfRiser,AtHeight(Edge.Left,LowH),AtHeight(Edge.Right,LowH),
+        AtHeight(Edge.Right,H),AtHeight(Edge.Left,H));
+  end;
+var Level:Double;A,B:TSection;
+begin
+  Result:=False;
+  if not ReadGuide then Exit;
+  Params:=TRoadBuilder.ParseRoadParams(W.Tags);
+  Width:=EnsureRange(Params.Width,0.5,15)*0.5;
+  UVScale:=TRoadBuilder.ClassUVScaleY(Params);
+  Count:=StrToIntDef(W.Tags.GetLower('step_count'),0);
+  if Count<=0 then Count:=Round(Rise/0.16);
+  Count:=EnsureRange(Count,1,Min(2048,Max(1,Trunc(Total/0.12))));
+  DivideGuide;FitDrapedBase;
+  Previous:=Entry;
+  for I:=0 to Count-1 do begin
+    K:=Starts[I];
+    if Bands[I].Found then Level:=Bands[I].Top+TreadSkin
+    else begin
+      Level:=Cuts[K].Floor;
+      for J:=K+1 to Starts[I+1] do Level:=Max(Level,Cuts[J].Floor);
+    end;
+    Riser(Cuts[K],Previous,Level);
+    Previous:=Level;H:=Level;
+    for J:=K to Starts[I+1]-1 do begin
+      A:=Cuts[J];B:=Cuts[J+1];
+      AlongA:=A.Station;AlongB:=B.Station;
+      LowH:=Min(A.Left.Y,B.Left.Y);
+      Quad(sfTread,AtHeight(A.Left,H),AtHeight(B.Left,H),AtHeight(B.Right,H),AtHeight(A.Right,H));
+      Quad(sfLeft,A.Left,B.Left,AtHeight(B.Left,H),AtHeight(A.Left,H));
+      Quad(sfRight,B.Right,A.Right,AtHeight(A.Right,H),AtHeight(B.Right,H));
+    end;
+  end;
+  Riser(Cuts[Used-1],Previous,Finish);
+  Result:=True;
+end;
+
+function AppendStairWays(D:TOSMDataset; P:TLocalProjection;
+  S:TTerrainSampler; C:TGroundCompositeMesh; const Ribbons:TStairRibbons):Integer;
+var
+  Tmp:TGroundCompositeMesh;
+  Base:array of TFaceList;
+  Owners:TFlightIndex;
+  I,F,V,Idx:Integer;
+begin
+  Result:=0;
+  if (D=nil) or (P=nil) or (S=nil) or (C=nil) or (Length(Ribbons)=0) then Exit;
+  { Collect the relevant face indices in one pass for all flights. }
+  Base:=nil;Owners:=nil;Tmp:=TGroundCompositeMesh.Create('steps',0.99);
+  try
+    Owners:=TFlightIndex.Create;
+    SetLength(Base,Length(Ribbons));
+    for I:=0 to High(Ribbons) do
+      if Ribbons[I].Way<>nil then begin
+        Owners.Add(Ribbons[I].Way.Id,I);Base[I]:=TFaceList.Create;
+      end;
+    for I:=0 to C.TriangleCount-1 do begin
+      F:=I*3;V:=C.Indices[F];
+      if (C.MatIdOf(V)=GROUND_MAT_ROAD_FOOTWAY) and
+         Owners.TryGetValue(C.OsmIdOf(V),Idx) then Base[Idx].Add(F);
+    end;
+    for I:=0 to High(Ribbons) do
+      if (Base[I]<>nil) and BuildFlight(Ribbons[I].Way,Ribbons[I].Edges,
+        P,S,C,Tmp,Base[I]) then Inc(Result);
     C.AppendRawComposite(Tmp);
-  finally Tmp.Free end;
+  finally
+    for I:=0 to High(Base) do Base[I].Free;
+    Owners.Free;Tmp.Free;
+  end;
 end;
 end.

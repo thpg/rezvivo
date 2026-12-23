@@ -13,10 +13,54 @@ const
     '' + #10 + '#ifndef GL_ES' + #10 + 'mat4 skinMatrix;' + #10 + '#endif' + #10 + ''+#10+
     '#endif'+#10+
     '#ifdef RIDER_GARMENT_SHAPE'+#10+'void riderGarmentDeform(inout vec3 p,inout vec3 n,mat3 frame);'+#10+'#endif'+#10+
+    '#ifdef RIDER_PORTRAIT_LIDS'+#10+
+    'void riderPortraitNormal(inout vec3 n,mat3 frame);'+#10+
+    '#endif'+#10+
     'void riderSurfaceDeform(inout vec3 p,inout vec3 n,mat3 frame){'+#10+
+    '#if defined(RIDER_PORTRAIT_LIDS) && (!defined(CASTLE_SHADOW_DEPTH) || defined(CASTLE_CACHE_DEFORMATION))'+#10+
+    ' riderPortraitNormal(n,frame);'+#10+
+    '#endif'+#10+
     '#ifdef RIDER_GARMENT_SHAPE'+#10+
     'riderGarmentDeform(p,n,frame);'+#10+'#endif'+#10+'}'+#10+
-    '#ifdef RIDER_SURFACE_RESPIRATION'+#10+
+    '#ifdef RIDER_PORTRAIT_SHAPE'+#10+
+    'uniform float rsAnimeFace;uniform vec4 raLook;'+#10+
+    '#ifdef RIDER_PORTRAIT_LIDS'+#10+
+    'uniform vec4 rsFace;'+#10+
+    '#endif'+#10+
+    'vec3 riderSurfaceOffset(){vec3 v=riderSurfaceDelta.xyz;'+#10+
+    '#ifdef RIDER_PORTRAIT_LIDS'+#10+
+    ' v.y-=riderSurfaceDelta.w*rsFace.x;'+#10+
+    '#endif'+#10+
+    ' return v*(vec3(1.)+raLook.w*vec3(.11,.285,.145))*rsAnimeFace;}'+#10+
+    '#ifdef RIDER_PORTRAIT_LIDS'+#10+
+    'attribute vec4 riderSkinRest;'+#10+
+    'uniform vec3 rsMouth,rsEyeL;'+#10+
+    '// Sculpt the planes in the rest pose. Both live and cached skinning'+#10+
+    '// will turn them with the head, including the actual moving jaw.'+#10+
+    'void riderPortraitNormal(inout vec3 n,mat3 frame){'+#10+
+    ' if(rsAnimeFace<.5)return;'+#10+
+    ' vec3 p=riderSkinRest.xyz;'+#10+
+    ' float y=p.y-rsMouth.y;'+#10+
+    ' float u=p.x/.068;'+#10+
+    ' float jaw=1.-smoothstep(-.044,.034,y);'+#10+
+    ' float cheek=1.-smoothstep(.0,.046,abs(y-.032));'+#10+
+    ' float weight=smoothstep(.002,.064,p.z)*smoothstep(-.066,-.036,y);'+#10+
+    ' weight*=1.-smoothstep(.065,.092,p.y-rsEyeL.y);'+#10+
+    ' // Wider by the zygoma, taper towards the chin. Curve the underside'+#10+
+    ' // up to the ear rather than drawing a fixed line across the cheek.'+#10+
+    ' float side=u*(.55+.53*u*u+.34*jaw-.12*cheek);'+#10+
+    ' float chin=y+.044+.005*smoothstep(.064,.072,rsEyeL.y-rsMouth.y)-.039*u*u;'+#10+
+    ' float below=1.-smoothstep(-.004,.016,chin);'+#10+
+    ' float lift=.14+.36*(y-.025)/.083-.09*jaw-.94*below;'+#10+
+    ' float front=max(.10,(p.z-.013)*12.6-.32*below);'+#10+
+    ' vec3 plane=normalize(vec3(side,lift,front));'+#10+
+    ' // Preserve the animated mouth position but leave the smile creases'+#10+
+    ' // out of the paint. Do this after the joint weight gradients.'+#10+
+    ' n=normalize(mix(n,normalize(frame*plane),weight*(.996-.4*below)));'+#10+
+    '}'+#10+
+    '#endif'+#10+
+    'vec3 riderSurfaceNormalOffset(){return vec3(0.0);}'+#10+
+    '#elif defined(RIDER_SURFACE_RESPIRATION)'+#10+
     'vec3 riderSurfaceOffset(){return vec3(riderSurfaceDelta.x,0.0,riderSurfaceDelta.y)*riderSurfaceAmount;}'+#10+
     'vec3 riderSurfaceNormalOffset(){vec3 n=normalize(castle_Normal);'+#10+
     'vec3 t=normalize(cross(n,abs(n.y)<0.9?vec3(0,1,0):vec3(1,0,0)));'+#10+
@@ -31,7 +75,11 @@ const
     '#ifdef RIDER_SURFACE_NATIVE_SKIN'+#10+
     'p.xyz+=mat3(skinMatrix)*riderSurfaceOffset();'+#10+
     '#if !defined(CASTLE_SHADOW_DEPTH) || defined(CASTLE_CACHE_DEFORMATION)'+#10+
-    'n+=mat3(skinMatrix)*riderSurfaceNormalOffset();'+#10+'#endif'+#10+
+    'n+=mat3(skinMatrix)*riderSurfaceNormalOffset();'+#10+
+    '#ifdef RIDER_PORTRAIT_LIDS'+#10+
+    'riderPortraitNormal(n,mat3(skinMatrix));'+#10+
+    '#endif'+#10+
+    '#endif'+#10+
     '#ifdef RIDER_GARMENT_SHAPE'+#10+
     'riderGarmentDeform(p.xyz,n,mat3(skinMatrix));'+#10+'#endif'+#10+
     '#endif'+#10+

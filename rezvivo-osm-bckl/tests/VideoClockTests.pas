@@ -9,6 +9,24 @@ begin
   C:=Default(TOfflineVideoClock); C.Start;
   Sim:=TSimPlaybackClock.Create;
   try
+    C.RequestRedraw;
+    Check(not C.TakeRedrawRequest,'no redraw between steps');
+    Check(C.BeginFrame>0,'begin pending frame');
+    C.RequestRedraw; C.RequestRedraw;
+    Check(C.TakeRedrawRequest and (C.BeginFrame=0),'retry without advancing');
+    Check(not C.TakeRedrawRequest,'coalesce all requests from one render');
+    C.RequestRedraw;
+    Check(C.TakeRedrawRequest and (C.BeginFrame=0),'second retry without advancing');
+    C.RequestRedraw;
+    Check(not C.TakeRedrawRequest,'slow worker must not block capture');
+    Check((C.Frames=0) and (Abs(C.Seconds-1/30)<1e-8),'same simulation time');
+    C.FrameSaved;
+    Check((C.Frames=1) and (C.BeginFrame>0),'next frame after retries');
+    Check(not C.TakeRedrawRequest,'no delay without stale geometry');
+    C.RequestRedraw;
+    Check(C.TakeRedrawRequest,'new frame has a new retry budget');
+    C.RequestRedraw; C.Stop; C.Start;
+    Check(not C.TakeRedrawRequest,'no stale request on restart');
     Sim.Duration:=3600; Sim.Start; Sum:=0; Tick:=0;
     for I:=1 to 900 do begin
       { Alternating fast render, 2-second stalls and duplicate updates. }

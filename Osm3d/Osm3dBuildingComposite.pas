@@ -9,7 +9,7 @@ unit Osm3dBuildingComposite;
 
 interface
 
-uses CastleEffectSharing, Osm3dStaticGeometry, Osm3dSceneLighting,
+uses CastleEffectSharing, Osm3dStaticGeometry, Osm3dSceneLighting, SceneDaylight,
   Classes,
   SysUtils,
   CastleImages,
@@ -22,7 +22,7 @@ uses CastleEffectSharing, Osm3dStaticGeometry, Osm3dSceneLighting,
   Osm3dGeomMesh,
   Osm3dGlslLib,
   Osm3dCompositeAtlas,    { TCompositeAtlasBase / TAtlasLayout — общая база атласов }
-  Osm3dGroundComposite, Osm3dGpuGround, Osm3dFacadeLayout,
+  Osm3dGroundComposite, Osm3dGpuGround, Osm3dFacadeLayout, Osm3dBuildingFacade,
   Osm3dBuildingTextures   { FACADE_TEX_DIR / ROOF_TEX_DIR + name helpers }
   {$IFDEF IAM_LIVE}, Osm3dIamLive{$ENDIF}
 ;
@@ -96,24 +96,25 @@ function BuildBuildingCompositeShape(Composite: TGroundCompositeMesh;
   Atlas: TBuildingAtlas; const SunDirToward: TVector3;
   out DetailGroup: TCollisionNode; LogProc: TLogProc;
   Ground:TGpuGroundTile=nil; GroundX:Single=0; GroundZ:Single=0;
-  const Layouts:TFacadeLayouts=nil; const Tints:TBuildingTints=nil): TShapeNode; overload;
+  const Layouts:TFacadeLayouts=nil; const Tints:TBuildingTints=nil;
+  PreparedFacade:TBuildingFacadeData=nil): TShapeNode; overload;
 
 { Coarse, conservative batch culling plus collision exclusion for near trims. }
 function BuildingDetailGroup(Shape: TShapeNode): TCollisionNode;
 
 const
   BUILDING_COMPOSITE_VS = {$I shaders/building_material.vs.glsl.inc};
-  BUILDING_COMPOSITE_FS = '#define PI 3.141592653589793' + #10 +
+  BUILDING_COMPOSITE_FS = SCREEN_EMISSION_GLSL + '#define PI 3.141592653589793' + #10 +
     SCENE_LIGHTING_GLSL + SNOW_SURFACE_GLSL + GLSL_PBR_HELPERS + {$I shaders/building_material.glsl.inc};
   BUILDING_DETAIL_VS = {$I shaders/building_detail.vs.glsl.inc};
-  BUILDING_DETAIL_FS = '#define PI 3.141592653589793' + #10 +
+  BUILDING_DETAIL_FS = SCREEN_EMISSION_GLSL + '#define PI 3.141592653589793' + #10 +
     SCENE_LIGHTING_GLSL + GLSL_PBR_HELPERS + {$I shaders/building_detail.glsl.inc};
 
 implementation
 
-uses Osm3dFixedLights,SceneDaylight,
+uses Math,Osm3dFixedLights,
   Osm3dRiderShadow,
-  Osm3dBuildingFacade, Osm3dArchitectureAtlas,
+  Osm3dArchitectureAtlas,
   Osm3dStudioSettings,   { EnableShaderAtomicCounters gate }
   Osm3dProfiler,         { PROF_COUNTER_HOUSES / _HOUSES_VS slots }
   Osm3dRtxMaterials, Osm3dSceneEffects;     { AttachCounterEffectFS / AttachCounterEffectVS }
@@ -422,11 +423,12 @@ function BuildBuildingCompositeInternal(Composite: TGroundCompositeMesh;
   Atlas: TBuildingAtlas; const SunDirToward: TVector3;
   out DetailGroup: TCollisionNode; WantDetails: Boolean; LogProc: TLogProc;
   Ground:TGpuGroundTile=nil; GroundX:Single=0; GroundZ:Single=0;
-  const Layouts:TFacadeLayouts=nil; const Tints:TBuildingTints=nil): TShapeNode;
+  const Layouts:TFacadeLayouts=nil; const Tints:TBuildingTints=nil;
+  PreparedFacade:TBuildingFacadeData=nil): TShapeNode;
 var
   Geo:        TIndexedFaceSetNode;
   Facade: TBuildingFacadeData;
-  LampPoints:TFixedLampPoints;LampCount:Integer;DoorLo,DoorHi:TVector2;LampPos:TVector3;
+  LampPoints,LampBases:TFixedLampPoints;LampCount:Integer;DoorLo,DoorHi:TVector2;LampPos,Support:TVector3;
   DetailGeos: TBuildingDetailGeometryArray;
   DetailShape: TShapeNode;
   DetailApp: TAppearanceNode;
@@ -451,15 +453,29 @@ begin
   if Atlas = nil then
     raise EInvalidOperation.Create('BuildBuildingCompositeShape: Atlas is nil');
 
-  Facade := TBuildingFacadeData.Create(Composite, WantDetails, Ground, GroundX, GroundZ,Layouts,Tints);
+  { A prepared facade is immutable and owned by the tile job. Both paths
+    attach X3D fields and create effects exclusively on the main thread. }
+  Facade:=PreparedFacade;
+  if Facade=nil then
+    Facade:=TBuildingFacadeData.Create(Composite,WantDetails,Ground,GroundX,GroundZ,Layouts,Tints)
+  else if Length(Facade.Info)<>4*Composite.VertexCount then
+    raise EArgumentException.Create('Prepared facade vertex count mismatch');
   try
     Geo := BuildBuildingIFS(Composite);
     if Geo = nil then Exit;
     Facade.AttachInfo(Geo);
+    LampPoints:=nil; LampBases:=nil;
     LampCount:=0;
     for I:=0 to High(Facade.Frames) do with Facade.Frames[I] do if DoorBounds(DoorLo,DoorHi) then begin
       LampPos:=Origin+U.Normalize*(DoorHi.X+0.20)+V.Normalize*(DoorHi.Y-0.18)+Normal*0.17;
       AppendFixedLamp(LampPoints,LampCount,LampPos,-4.6);
+      { A wall lamp needs no pole. Store its actual canopy in the same slot.
+        The separation from the light gives the outward axis and roof height. }
+      if Length(LampBases)<LampCount then SetLength(LampBases,Length(LampPoints));
+      Support:=LampPos+Normal*Max(0.25,CanopyDepth)+Vector3(0,CanopyRise,0);
+      LampBases[LampCount-1]:=Vector4(Support.X,Support.Y,Support.Z,DoorHi.X-DoorLo.X+0.56);
+      { A raised lens glows at its front. Painted fixtures glow on the wall. }
+      if RaisedLens then LampBases[LampCount-1].W:=-LampBases[LampCount-1].W;
     end;
     for I:=0 to High(Facade.AuthoredLampPositions) do
       AppendFixedLamp(LampPoints,LampCount,Facade.AuthoredLampPositions[I],-4.6);
@@ -481,7 +497,7 @@ begin
       end;
     end;
   finally
-    Facade.Free;
+    if PreparedFacade=nil then Facade.Free;
   end;
 
   App := TAppearanceNode.Create;
@@ -615,7 +631,7 @@ begin
 
   Result := TShapeNode.Create;
   Result.X3DName := 'AtlasBuildingComposite';
-  RegisterFixedLamps(Result,LampPoints);
+  RegisterFixedLamps(Result,LampPoints,LampBases);
   Result.Geometry   := Geo;
   Result.Appearance := App;
   CompactTileGeometry(Result);
@@ -649,10 +665,11 @@ end;
 function BuildBuildingCompositeShape(Composite: TGroundCompositeMesh;
   Atlas: TBuildingAtlas; const SunDirToward: TVector3;
   out DetailGroup: TCollisionNode; LogProc: TLogProc;
-  Ground:TGpuGroundTile; GroundX:Single; GroundZ:Single; const Layouts:TFacadeLayouts; const Tints:TBuildingTints): TShapeNode;
+  Ground:TGpuGroundTile; GroundX:Single; GroundZ:Single; const Layouts:TFacadeLayouts; const Tints:TBuildingTints;
+  PreparedFacade:TBuildingFacadeData): TShapeNode;
 begin
   Result := BuildBuildingCompositeInternal(Composite, Atlas, SunDirToward,
-    DetailGroup, True, LogProc, Ground, GroundX, GroundZ,Layouts,Tints);
+    DetailGroup, True, LogProc, Ground, GroundX, GroundZ,Layouts,Tints,PreparedFacade);
 end;
 
 end.

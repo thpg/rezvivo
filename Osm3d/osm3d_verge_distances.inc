@@ -6,19 +6,80 @@
   so a long, shallow triangle has the same profile as a finely split one.
   Also propagate through thin slivers, without a tile-sized distance texture. }
 function BakeVergeDistances(Comp:TGroundCompositeMesh;
-  var Style:TRoadSurfaceFloats):TVergeDistances;
+  var Coord,Style:TRoadSurfaceFloats;out GrassEdges:TGrassEdgeMasks):TVergeDistances;
 const FarLand=64.0; Margin=1.25;
   GrassMats=[GROUND_MAT_TERRAIN,GROUND_MAT_GRASS,GROUND_MAT_FOREST_FLOOR,
     GROUND_MAT_MANIC_GRASS,GROUND_MAT_GARDEN];
 var
+  HasTrail,HasShore:Boolean;
   Dist:TVergeDistances;
   RootCut:TVergeDistances; { optional, stores Margin minus the conservative root limit }
   Idx:TMeshIndexArray;
-  Marked:array of Boolean;
+  Marked,Wet:array of Boolean;
   CurbInfluence:array of Byte; { 0..255, seed and propagate with the closest edge }
   Frontier:array of Integer;
   I,J,K,N,A,B,C,M,U,V,W,Pass,Count:Integer;
   P,Q,R:TVector3; DX,DZ,L2,F,D:Single;
+
+  { Never infer an edge by joining two individually marked vertices.
+    That would cut straight across the grass between two paths at a fork.
+    The original mesh triangles retain their order, followed by any curbs. }
+  procedure MatchPathMargins;
+  type TEdges=specialize TDictionary<QWord,Byte>;
+  var Edges:TEdges;Tri,I0,A0,B0,C0:Integer;Mask:Byte;
+    function Key(L,R:Integer):QWord;inline;
+    begin
+      Result:=(QWord(Min(L,R)) shl 32) or LongWord(Max(L,R));
+    end;
+    procedure Corners;
+    begin
+      A0:=Comp.Verts[I0].PoolIdx;
+      B0:=Comp.Verts[Idx[Tri*3+1]].PoolIdx;
+      C0:=Comp.Verts[Idx[Tri*3+2]].PoolIdx;
+    end;
+  begin
+    Idx:=Comp.Indices;
+    Edges:=TEdges.Create;
+    try
+      for Tri:=0 to Comp.TriangleCount-1 do begin
+        I0:=Idx[Tri*3];
+        if (Comp.MatIdOf(I0)<>GROUND_MAT_ROAD_FOOTWAY) or
+           (Style[4*I0+2]<ROAD_STYLE_UNPAVED) then Continue;
+        Corners;
+        Edges.AddOrSetValue(Key(A0,B0),1);
+        Edges.AddOrSetValue(Key(B0,C0),1);
+        Edges.AddOrSetValue(Key(C0,A0),1);
+      end;
+      for Tri:=0 to Comp.TriangleCount-1 do begin
+        I0:=Idx[Tri*3];
+        if not (Comp.MatIdOf(I0) in GrassMats) then Continue;
+        Corners;
+        Mask:=Ord(Edges.ContainsKey(Key(A0,B0))) or
+             (Ord(Edges.ContainsKey(Key(B0,C0))) shl 1) or
+             (Ord(Edges.ContainsKey(Key(C0,A0))) shl 2);
+        if Mask=0 then Continue;
+        if Length(GrassEdges)=0 then SetLength(GrassEdges,Comp.TriangleCount);
+        GrassEdges[Tri]:=GrassEdges[Tri] or Mask;
+      end;
+    finally Edges.Free end;
+  end;
+
+  { A fan can meet the water at just one vertex. Continue the same
+    distances through ALL grass copies of the welded point, including
+    faces without a complete water edge. Keep these out of the road
+    colour channel. A real road or curb can still be closer. }
+  procedure MergeBankRoots;
+  var V:Integer;
+  begin
+    if not HasShore then Exit;
+    if Length(Result)=0 then begin
+      SetLength(Result,Comp.VertexCount);
+      for V:=0 to High(Result) do Result[V]:=FarLand;
+    end;
+    for V:=0 to High(Result) do
+      if (Style[4*V+3]<0) and (Comp.MatIdOf(V) in GrassMats) then
+        Result[V]:=Min(Result[V],Style[4*V+3]+(8.0-0.055));
+  end;
 
   procedure Extend(A,B,C:Integer);inline;
   var DA,DB,Along,Limit:Single;Weight:Integer;
@@ -53,16 +114,28 @@ var
     if D<Dist[C] then begin Dist[C]:=D;CurbInfluence[C]:=Weight end;
   end;
 begin
-  Result:=nil;
+  Result:=nil;GrassEdges:=nil;HasTrail:=False;Wet:=nil;Frontier:=nil;
   if Comp.TriangleCount=0 then Exit;
   SetLength(Marked,Comp.Pool.Count);Count:=0;
   for I:=0 to Comp.VertexCount-1 do begin
     M:=Comp.MatIdOf(I);
+    if M=GROUND_MAT_WATER then begin
+      if Length(Wet)=0 then SetLength(Wet,Comp.Pool.Count);
+      Wet[Comp.Verts[I].PoolIdx]:=True;
+      Continue;
+    end;
+    if (M=GROUND_MAT_ROAD_FOOTWAY) and (Style[I*4+2]>=ROAD_STYLE_UNPAVED) then HasTrail:=True;
     if not (M in [GROUND_MAT_GRAVEL,GROUND_MAT_ASPHALT,23..27,29,31]) or
        (Comp.OsmIdOf(I)=ROAD_CURB_OWNER) or (Comp.OsmIdOf(I)=ROAD_BUMP_OWNER) then Continue;
     Marked[Comp.Verts[I].PoolIdx]:=True;Inc(Count);
   end;
-  if Count=0 then Exit;
+  if Length(Wet)>0 then begin
+    BakeWaterBanks(Comp,Wet,Coord,Style,GrassEdges);
+    Wet:=nil;
+  end;
+  HasShore:=Length(GrassEdges)>0;
+  if HasTrail then MatchPathMargins;
+  if Count=0 then begin MergeBankRoots;Exit end;
   SetLength(Dist,Comp.Pool.Count);
   SetLength(CurbInfluence,Comp.Pool.Count);
   for I:=0 to High(Dist) do begin
@@ -104,4 +177,5 @@ begin
         with live grass, without adding a mesh attribute or tile payload. }
       Style[I*4+2]:=CurbInfluence[Comp.Verts[I].PoolIdx]*(1/255);
     end else Result[I]:=FarLand;
+  MergeBankRoots;
 end;

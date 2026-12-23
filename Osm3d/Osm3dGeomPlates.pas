@@ -73,13 +73,13 @@ const
   PLATE_STYLE_STOP = 10;       { стиль глифов остановки: серый фон, белый текст }
   PLATE_POI_EM         = 0.36; { кегль строки name POI в мире }
   PLATE_FENCE_EM       = 0.45; { кегль имени забора/тюрьмы на панели (крупнее POI) }
-  STOP_PLATE_BASE_H    = 2.20; { высота крепления таблички остановки над землёй, м }
+  STOP_PLATE_BASE_H    = 2.29; { высота крепления таблички остановки над землёй, м }
 
   { Палитра (sRGB → FS как emissive). Меняется здесь. }
   PLATE_BG_COLOR:   TVector3 = (X: 0.09; Y: 0.17; Z: 0.42);   { синий }
   PLATE_TEXT_COLOR: TVector3 = (X: 0.96; Y: 0.97; Z: 1.00);   { белый }
   PLATE_RED_COLOR:  TVector3 = (X: 0.82; Y: 0.10; Z: 0.12);   { красный (диагональ) }
-  PLATE_GRAY_COLOR: TVector3 = (X: 0.44; Y: 0.44; Z: 0.46);   { серый фон таблички остановки }
+  PLATE_GRAY_COLOR: TVector3 = (X: 0.105; Y: 0.168; Z: 0.213);   { серый фон таблички остановки }
 
   { POI plate palette: colour picked by HashInt64(nodeId) mod count; text auto-contrasts in the FS.
     IMPORTANT: changing the length means syncing pltPoiColor() + the u_plt_poiN uniforms in
@@ -158,6 +158,9 @@ type
     AnchorX, AnchorZ:   Single;
     VertStart, VertEnd: Integer;
     TriStart,  TriEnd:  Integer;
+    { Generation-only anchor. The tile stores just the finished mesh. }
+    IsStop:Boolean;
+    StopY,StopYaw:Single;
   end;
   TPlateTileAnchorArray = array of TPlateTileAnchor;
 
@@ -294,6 +297,7 @@ const
 implementation
 
 uses
+  fpjson, jsonparser, Osm3dArchitecture, Osm3dFacadeSign, Osm3dBuildingObstacleIndex,
   Osm3dGeomRoads;           { TRoadBuilder.ClassifyHighway / TRoadKind — приоритет дорог при дедупе табличек }
 
 type
@@ -353,6 +357,7 @@ begin
   Anchors[AnchorCount].VertEnd   := VEnd;
   Anchors[AnchorCount].TriStart  := TStart;
   Anchors[AnchorCount].TriEnd    := TEnd;
+  Anchors[AnchorCount].IsStop:=False;
   Inc(AnchorCount);
 end;
 
@@ -754,6 +759,57 @@ begin
   end;
 end;
 
+{ The plate task runs beside the building task. Index the source footprint
+  rings here without reading partially built casters from another worker. }
+procedure IndexStreetFronts(Index:TBuildingObstacleIndex; Dataset:TOSMDataset;
+  Projection:TLocalProjection);
+var
+  Casters:TBuildingShadowCasters;
+  W:TOSMWay;
+  Ring:TV3Array;
+  Count:Integer;
+  Kind:string;
+begin
+  Casters:=nil;
+  Count:=0;
+  for W in Dataset.Ways.Values do begin
+    if not W.IsClosed or not W.Tags.HasKey('building') then Continue;
+    Kind:=W.Tags.GetLower('building');
+    if (Kind='no') or (Kind='roof') or (Kind='carport') or
+       (TBuildingBuilder.ParseMinHeight(W.Tags)>4.8) then Continue;
+    if not BuildRing(W,Dataset,Projection,Ring) then Continue;
+    if Count=Length(Casters) then SetLength(Casters,Max(128,Count*2));
+    Casters[Count].Footprint:=Ring;
+    Casters[Count].MaxY:=10;
+    Ring:=nil;
+    Inc(Count);
+  end;
+  SetLength(Casters,Count);
+  Index.AddFromCasters(Casters,0);
+end;
+
+{ A party wall and the concealed part of a stepped wall are both unsuitable
+  for an address sign. Sample level with the mounting and again far enough
+  out to reject a narrow, inaccessible slot. Return the longest clear run. }
+function ClearFrontage(Index:TBuildingObstacleIndex; X,Z,UX,UZ,Len:Single;
+  out Start,Span:Single):Boolean;
+var I,Steps,First:Integer;Step,Along,PX,PZ,Lo,Hi:Single;
+begin
+  Start:=0;Span:=0;
+  Steps:=EnsureRange(Ceil(Len/0.55),2,1024);Step:=Len/Steps;
+  First:=0;
+  for I:=0 to Steps-1 do begin
+    Along:=(I+0.5)*Step;
+    PX:=X+Along*UX;PZ:=Z+Along*UZ;
+    if Index.TryQuery(PX-0.18*UZ,PZ+0.18*UX,Lo,Hi) or
+       Index.TryQuery(PX-1.10*UZ,PZ+1.10*UX,Lo,Hi) then First:=I+1
+    else if (I-First+1)*Step>Span+0.0001 then begin
+      Start:=First*Step;Span:=(I-First+1)*Step;
+    end;
+  end;
+  Result:=Span>1.1;
+end;
+
 { Выбрать лицевое РЕБРО контура (а не сторону OMBB — у непрямоугольных домов её
   угол висит в воздухе за стеной). Контур уже CCW, наружная нормаль ребра =
   cross(edgeDir, Up) = (-dz, dx)/len — то же соглашение, что у стен зданий, так
@@ -762,18 +818,17 @@ end;
   PLATE_MIN_EDGE_LEN); иначе самое длинное ребро. Возвращает мировые XZ концов
   (V0→V1), единичную наружную нормаль (Nx,Nz) и длину ELen. False — нет ребра. }
 function PickFacadeEdge(const Ring: TV3Array; const RoadPts: TV2Array;
-  const RoadGrid: TPtGrid;
+  const RoadGrid: TPtGrid; Fronts:TBuildingObstacleIndex;
   out V0x, V0z, V1x, V1z, Nx, Nz, ELen: Single): Boolean;
 var
-  N, I, J, BestI, LongI, NearIdx, K: Integer;
+  N, I, J, BestI, NearIdx, K: Integer;
   ex, ez, len, nx_, nz_, mx, mz, dirx, dirz, dl, score: Single;
-  bestScore, longLen, dx, dz, d2, best2: Single;
+  bestScore, run, start, dx, dz, d2, best2: Single;
 begin
   Result := False;
   N := Length(Ring);
   if N < 3 then Exit;
   BestI := -1; bestScore := -1.0e30;
-  LongI := -1; longLen := -1.0;
   for I := 0 to N - 1 do
   begin
     J := (I + 1) mod N;
@@ -781,13 +836,12 @@ begin
     ez := Ring[J].Z - Ring[I].Z;
     len := Sqrt(ex * ex + ez * ez);
     if len < 1.0e-3 then Continue;
-    if len > longLen then begin longLen := len; LongI := I; end;
-    if len < PLATE_MIN_EDGE_LEN then Continue;
+    if not ClearFrontage(Fronts,Ring[I].X,Ring[I].Z,ex/len,ez/len,len,start,run) then Continue;
     nx_ := -ez / len; nz_ := ex / len;          { наружная нормаль }
     if Length(RoadPts) > 0 then
     begin
-      mx := (Ring[I].X + Ring[J].X) * 0.5;
-      mz := (Ring[I].Z + Ring[J].Z) * 0.5;
+      mx:=Ring[I].X+ex*(start+0.5*run)/len;
+      mz:=Ring[I].Z+ez*(start+0.5*run)/len;
       if RoadGrid.Cols > 0 then
         NearIdx := GridNearest(RoadGrid, RoadPts, mx, mz)
       else
@@ -806,20 +860,16 @@ begin
       else score := 0.0;
     end
     else
-      score := len;                              { нет дорог — длинное ребро }
-    if score > bestScore then begin bestScore := score; BestI := I; end;
+      score:=run;
+    if run<PLATE_MIN_EDGE_LEN then score:=score-4;
+    if score>bestScore then begin
+      bestScore:=score;BestI:=I;
+      V0x:=Ring[I].X+ex*start/len;V0z:=Ring[I].Z+ez*start/len;
+      V1x:=V0x+ex*run/len;V1z:=V0z+ez*run/len;
+      ELen:=run;Nx:=nx_;Nz:=nz_;
+    end;
   end;
-  if BestI < 0 then BestI := LongI;              { ни одного длинного → длиннейшее }
-  if BestI < 0 then Exit;
-  J := (BestI + 1) mod N;
-  ex := Ring[J].X - Ring[BestI].X;
-  ez := Ring[J].Z - Ring[BestI].Z;
-  ELen := Sqrt(ex * ex + ez * ez);
-  if ELen < 1.0e-3 then Exit;
-  V0x := Ring[BestI].X; V0z := Ring[BestI].Z;
-  V1x := Ring[J].X;     V1z := Ring[J].Z;
-  Nx := -ez / ELen;     Nz := ex / ELen;
-  Result := True;
+  Result:=BestI>=0;
 end;
 
 { Мировая точка стены из локальных (U вдоль rightDir, Y мировая высота). }
@@ -865,13 +915,13 @@ begin
   if S = '' then Exit;
   IW := Atlas.ImageWidth;
   IH := Atlas.ImageHeight;
-  LineW := Atlas.Font.TextWidth(S) * SScale;
+  LineW := Atlas.TextWidth(S) * SScale;
 
   PenLx := 0;
   Iter.Start(S);
   while Iter.GetNext do
   begin
-    G := Atlas.Font.Glyph(Iter.Current, True);
+    G := Atlas.Glyph(Iter.Current);
     if G = nil then Continue;
 
     { Layout 1:1 with TCastleFont.Print (left = pen - G.X*scale, bottom = baseline - G.Y*scale).
@@ -978,12 +1028,12 @@ begin
   { нет ни высоты, ни этажей → оценка по площади контура (как фасад) }
   if (TotalH <= 0) and (Levels <= 0) then
   begin
-    Area   := Abs(PolygonSignedAreaXZ(Ring));            { real area — roof shape }
-    { same normal-proportion levels rule as Build, or the plate height would
-      no longer match the facade for long narrow buildings. }
-    Levels := EstimateLevelsFromArea(EffectiveAreaForLevels(Ring));
-    if not RoofShapeIsTagged(Way.Tags) then
-      RShape := EstimateRoofShapeFromArea(Area);
+    if UseSingleStoreyDefault(Way.Tags,Ring) then Levels:=1
+    else begin
+      Area:=Abs(PolygonSignedAreaXZ(Ring));
+      Levels:=EstimateLevelsFromArea(EffectiveAreaForLevels(Ring));
+      if not RoofShapeIsTagged(Way.Tags) then RShape:=EstimateRoofShapeFromArea(Area);
+    end;
   end;
 
   { крыша: плоская → 0; купол/лук/полуцилиндр → ≥8 м }
@@ -1048,10 +1098,98 @@ end;
 
 { Одна табличка на фасаде здания. True — геометрия выложена; CenX/CenZ —
   центроид (мировой XZ) для тайл-якоря. }
+{ Use the *actual* text and backing rectangle. Move the complete result,
+  including its padding, as one unit. The original 2 cm gap between letters
+  and the plate stays fixed along the normal even if the lettering shrinks. }
+function PlaceOnDetailedWall(Way:TOSMWay; Projection:TLocalProjection;
+  const Ring:TV3Array; Terrain:TTerrainSampler; HM:THeightmap;
+  const Ctx:TPlateHeightCtx; const B:TPlateBounds; Mesh:TMesh;
+  First:Integer; PRx,PRz,ERx,ERz:Single; const N:TVector3):Boolean;
+var Data:TJSONData; R:TArchitectureRecipe; Face:TArchFacade; Sign:TFacadeSign;
+    Source,Target,Delta,Axis,Normal,Pt:TVector3; Base,Scale,U,Depth:Single;
+    I,J:Integer;
+begin
+  Result:=True;
+  if (not B.HasAny) or (Way.Tags.Get(ARCHITECTURE_TAG)='') then Exit;
+  Data:=GetJSON(Way.Tags.Get(ARCHITECTURE_TAG));
+  try R:=ParseArchitecture(Data) finally Data.Free end;
+  ProjectArchitecture(R,Projection,Ring,nil);
+  Base:=Ctx.BaseY;
+  if R.HasGroundAnchor then begin
+    if Terrain<>nil then begin
+      Pt:=Projection.Project(R.GroundAnchor,0);
+      Base:=Terrain.SampleAtXZ(Projection,Pt.X,Pt.Z);
+    end else Base:=THeightmapSampler.SampleBilinear(HM,R.GroundAnchor);
+    Base:=Base+R.GroundOffset+BUILDING_FOUNDATION_LIFT_M+TBuildingBuilder.ParseMinHeight(Way.Tags);
+  end;
+  U:=(B.MinU+B.MaxU)*0.5;
+  Source:=Vector3(PRx+ERx*U,(B.MinY+B.MaxY)*0.5,PRz+ERz*U);
+  for I:=0 to High(R.Facades) do begin
+    Face:=R.Facades[I];
+    if not Face.Matches(Source,N) then Continue;
+    Axis:=Face.Axis;Normal:=Face.Normal;
+    Sign.X:=TVector3.DotProduct(Source-Face.A,Axis);
+    Sign.Y:=Source.Y-Ctx.BaseY;
+    Sign.W:=B.MaxU-B.MinU+2*PLATE_PAD_X;
+    Sign.H:=B.MaxY-B.MinY+2*PLATE_PAD_Y;
+    if not FitFacadeSign(Face,Ctx.WallH,Sign) then Exit(False);
+    Scale:=Sign.W/(B.MaxU-B.MinU+2*PLATE_PAD_X);
+    Target:=Face.A+Axis*Sign.X-Normal*Face.Inset;Target.Y:=Base+Sign.Y;
+    for J:=First to Mesh.VertexCount-1 do begin
+      Delta:=Mesh.VertexAt[J].Position-Source;
+      Depth:=TVector3.DotProduct(Delta,N);
+      U:=Delta.X*ERx+Delta.Z*ERz;
+      Pt:=Target+Axis*(U*Scale)+Normal*Depth;
+      Pt.Y:=Target.Y+Delta.Y*Scale;
+      Mesh.SetVertexPosition(J,Pt);
+      Mesh.SetVertexNormal(J,Normal);
+    end;
+    Exit;
+  end;
+end;
+
+{ Font metrics are not the bounds of the glyphs. Fit the backing and
+  letters together in the real spandrel, allowing a shorter one-storey
+  building to use a smaller sign without clipping either edge. }
+function FitPlainAddress(Mesh:TMesh;First:Integer;const Bounds:TPlateBounds;
+  const Ctx:TPlateHeightCtx; Windows:Boolean; EdgeX,EdgeZ,UX,UZ,Len,RightU:Single):Boolean;
+var I:Integer;
+    Bottom,Top,W,H,X,Y,U,V,Along,Factor,Lower,Upper,Gap:Single;
+    P:TVector3;
+begin
+  Result:=False;
+  if not Bounds.HasAny then Exit;
+  W:=Bounds.MaxU-Bounds.MinU+2*PLATE_PAD_X;
+  H:=Bounds.MaxY-Bounds.MinY+2*PLATE_PAD_Y;
+  Gap:=Min(0.35,Len*0.12);
+  Bottom:=Ctx.BaseY+PLATE_MIN_SIGN_TOP;
+  Top:=Ctx.EaveY-0.13;
+  if Windows then begin
+    Bottom:=Max(Bottom,Ctx.WinTopY+0.052);
+    if Ctx.Levels>1 then Top:=Min(Top,Ctx.BaseY+1.17*Ctx.FloorH);
+  end;
+  if (W<=0) or (H<=0) then Exit;
+  Factor:=Min(1.0,Min((Len-2*Gap)/W,(Top-Bottom)/H));
+  if Factor<0.32 then Exit;
+  U:=RightU+0.5*(Bounds.MaxU+Bounds.MinU);
+  V:=0.5*(Bounds.MaxY+Bounds.MinY);
+  Lower:=Gap+W*Factor*0.5;Upper:=Len-Lower;
+  X:=Max(Lower,Min(Upper,U));
+  Y:=Max(Bottom+H*Factor*0.5,Min(Top-H*Factor*0.5,V));
+  if (Factor=1)and(X=U)and(Y=V) then Exit(True);
+  for I:=First to Mesh.VertexCount-1 do begin
+    P:=Mesh.VertexAt[I].Position;
+    Along:=((P.X-EdgeX)*UX+(P.Z-EdgeZ)*UZ-U)*(Factor-1)+(X-U);
+    P.X:=P.X+Along*UX;P.Z:=P.Z+Along*UZ;
+    P.Y:=Y+(P.Y-V)*Factor;Mesh.SetVertexPosition(I,P);
+  end;
+  Result:=True;
+end;
+
 function AppendBuildingPlate(Mesh: TMesh; Way: TOSMWay; Dataset: TOSMDataset;
   HM: THeightmap; Projection: TLocalProjection; Terrain: TTerrainSampler;
   const RoadPts: TV2Array; const RoadGrid: TPtGrid; Atlas: TPlateGlyphAtlas;
-  const Street, Number: string; out CenX, CenZ: Single;
+  Fronts:TBuildingObstacleIndex; const Street, Number: string; out CenX, CenZ: Single;
   out Reason: string; Log: TLogProc): Boolean;
 var
   Ring: TV3Array;
@@ -1060,6 +1198,7 @@ var
   V0x, V0z, V1x, V1z, Nx, Nz, ELen: Single;
   ERx, ERz, PRx, PRz: Single;          { rightDir(XZ)=ребро V0→V1; PR=правый край }
   BaseY, EaveY, FloorH: Single;
+  FirstVertex,FirstTriangle:Integer;
   WinTopY, TopY, OverY, PlateTextH: Single;
   NumScale, StrScale, NumW, StrW, PlateW, AvailW, Sc, RightU, LeftU: Single;
   Levels: Integer;
@@ -1108,7 +1247,7 @@ begin
   end;
 
   { --- Лицевое ребро (реальная стена, не угол OMBB) --- }
-  if not PickFacadeEdge(Ring, RoadPts, RoadGrid, V0x, V0z, V1x, V1z, Nx, Nz, ELen) then
+  if not PickFacadeEdge(Ring, RoadPts, RoadGrid, Fronts, V0x, V0z, V1x, V1z, Nx, Nz, ELen) then
   begin
     Reason := 'facade';
     if Dbg then Log(Format('plate[%d] FAIL facade (ringN=%d roadPts=%d)',
@@ -1130,8 +1269,8 @@ begin
   HasStreet := StrS <> '';
   NumScale := PLATE_NUMBER_EM / Atlas.FontSizePx;
   StrScale := PLATE_STREET_EM / Atlas.FontSizePx;
-  NumW := Atlas.Font.TextWidth(NumS) * NumScale;
-  if HasStreet then StrW := Atlas.Font.TextWidth(StrS) * StrScale else StrW := 0;
+  NumW := Atlas.TextWidth(NumS) * NumScale;
+  if HasStreet then StrW := Atlas.TextWidth(StrS) * StrScale else StrW := 0;
   PlateW := Max(NumW, StrW) + 2 * PLATE_PAD_X;
 
   { Шире стены — уменьшить шрифт (до предела) и пересчитать. }
@@ -1142,8 +1281,8 @@ begin
     if Sc < PLATE_MIN_FONT_SCALE then Sc := PLATE_MIN_FONT_SCALE;
     NumScale := NumScale * Sc;
     StrScale := StrScale * Sc;
-    NumW := Atlas.Font.TextWidth(NumS) * NumScale;
-    if HasStreet then StrW := Atlas.Font.TextWidth(StrS) * StrScale else StrW := 0;
+    NumW := Atlas.TextWidth(NumS) * NumScale;
+    if HasStreet then StrW := Atlas.TextWidth(StrS) * StrScale else StrW := 0;
     PlateW := Max(NumW, StrW) + 2 * PLATE_PAD_X;
   end;
 
@@ -1209,6 +1348,7 @@ begin
     if HasStreet then StrBaselineY := StrBaselineY + OverY;
   end;
 
+  FirstVertex:=Mesh.VertexCount;FirstTriangle:=Mesh.TriangleCount;
   B.HasAny := False;
   { глифы — на волосок ближе фона (выигрывают глубину); оба непрозрачны.
     Стиль дома: белый текст на синем (VBias=0). }
@@ -1219,6 +1359,15 @@ begin
                PRx, PRz, ERx, ERz, N3, PLATE_GLYPH_OFFSET, STYLE_HOUSE_VBIAS, B);
 
   AppendBackplate(Mesh, PRx, PRz, ERx, ERz, N3, B, PLATE_BACK_OFFSET, PLATE_SENT_BLUE);
+  if ((Way.Tags.Get(ARCHITECTURE_TAG)='') and
+      not FitPlainAddress(Mesh,FirstVertex,B,Ctx,BuildingHasWindows(Way.Tags),
+        V0x,V0z,ERx,ERz,ELen,RightU)) or
+     not PlaceOnDetailedWall(Way,Projection,Ring,Terrain,HM,Ctx,B,Mesh,
+       FirstVertex,PRx,PRz,ERx,ERz,N3) then begin
+    Mesh.TruncateGeometry(FirstVertex,FirstTriangle);
+    Reason:='no_clear_wall';
+    Exit(False);
+  end;
   Result := B.HasAny;
   if not Result then Reason := 'glyph';
 
@@ -1473,7 +1622,7 @@ begin
 
     Name  := POIs[Pix].Name;
     Scale := PLATE_POI_EM / Atlas.FontSizePx;
-    LineW := Atlas.Font.TextWidth(Name) * Scale;
+    LineW := Atlas.TextWidth(Name) * Scale;
     PlateW := LineW + 2 * PLATE_PAD_X;
 
     { шире стены — уменьшить шрифт (до предела) }
@@ -1483,7 +1632,7 @@ begin
       Sc := AvailW / PlateW;
       if Sc < PLATE_MIN_FONT_SCALE then Sc := PLATE_MIN_FONT_SCALE;
       Scale := Scale * Sc;
-      LineW := Atlas.Font.TextWidth(Name) * Scale;
+      LineW := Atlas.TextWidth(Name) * Scale;
       PlateW := LineW + 2 * PLATE_PAD_X;
     end;
 
@@ -1670,7 +1819,7 @@ begin
   else Scale := PLACE_SIGN_EM / Atlas.FontSizePx;
   { Limit the complete panel, including both margins, without truncating
     the name or changing the road clearance or the post centre. }
-  TextW := Atlas.Font.TextWidth(Text) * Scale;
+  TextW := Atlas.TextWidth(Text) * Scale;
   if TextW <= 0 then Exit;
   if (PanelSentU=PLATE_SENT_BLUE) and (TextW>WATER_SIGN_WIDTH_M-2*PLATE_PAD_X) then begin
     Scale:=Scale*((WATER_SIGN_WIDTH_M-2*PLATE_PAD_X)/TextW);
@@ -2133,7 +2282,7 @@ begin
 
   { font: shrink toward a floor if the name is wider than the edge. }
   Scale := PLATE_FENCE_EM / Atlas.FontSizePx;
-  LineW := Atlas.Font.TextWidth(Name) * Scale;
+  LineW := Atlas.TextWidth(Name) * Scale;
   PlateW := LineW + 2 * PLATE_PAD_X;
   AvailW := BestLen - 2 * PLATE_EDGE_MARGIN;
   if (AvailW > 0.5) and (PlateW > AvailW) then
@@ -2141,7 +2290,7 @@ begin
     Sc := AvailW / PlateW;
     if Sc < PLATE_MIN_FONT_SCALE then Sc := PLATE_MIN_FONT_SCALE;
     Scale := Scale * Sc;
-    LineW := Atlas.Font.TextWidth(Name) * Scale;
+    LineW := Atlas.TextWidth(Name) * Scale;
     PlateW := LineW + 2 * PLATE_PAD_X;
   end;
 
@@ -2206,12 +2355,18 @@ begin
   Cx := PlacedPos.X; Cz := PlacedPos.Z;
   BaselineY := PlacedPos.Y + STOP_PLATE_BASE_H;
 
-  Scale := PLATE_POI_EM / Atlas.FontSizePx;
-  LineW := Atlas.Font.TextWidth(Name) * Scale;
+  { Keep the whole name legible inside the 3.24 m fascia, including
+    background padding. Only the glyph centre moves, not the tile anchor. }
+  LineW:=Atlas.TextWidth(Name);
+  if LineW<=0 then Exit;
+  Scale:=Min(0.208/Atlas.FontSizePx,2.88/LineW);
+  LineW:=LineW*Scale;
 
   { centre the text on the stop; PR is the right edge (U=0 origin). }
   PRx := Cx + EDx * (LineW * 0.5);
   PRz := Cz + EDz * (LineW * 0.5);
+  PRx:=PRx+N3.X*0.705;
+  PRz:=PRz+N3.Z*0.705;
 
   { fixed grey background + white text (dedicated slot, no per-id hashing). }
   SentU := PLATE_SENT_GRAY;
@@ -2229,6 +2384,9 @@ begin
 
   AppendPlateAnchor(Anchors, AnchorCount, Cx, Cz,
     VStart, Mesh.VertexCount, TStart, Mesh.TriangleCount);
+  Anchors[AnchorCount-1].IsStop:=True;
+  Anchors[AnchorCount-1].StopY:=PlacedPos.Y;
+  Anchors[AnchorCount-1].StopYaw:=Yaw;
   Inc(Made);
   Result := 1;
 end;
@@ -2266,6 +2424,7 @@ var
   StopP:    TVector3;
   StopYaw:  Single;
   StopPlates: Integer;
+  Fronts:TBuildingObstacleIndex;
   OwnIdx: Boolean;                 { индекс построен здесь (хост без общего) }
 
   function F6(V: Double): string;          { дот-сепаратор независимо от локали }
@@ -2311,7 +2470,9 @@ begin
   FencePlates := 0;
   StopPlates := 0;
   OwnIdx := False;
+  Fronts:=TBuildingObstacleIndex.Create;
   try
+    IndexStreetFronts(Fronts,Dataset,Projection);
     for Way in Dataset.Ways.Values do
     begin
       DbgWay := HasLog and (PlateDebugWayId <> 0) and (Way.Id = PlateDebugWayId);
@@ -2406,7 +2567,7 @@ begin
       VStart := Mesh.VertexCount;
       TStart := Mesh.TriangleCount;
       if AppendBuildingPlate(Mesh, Way, Dataset, HM, Projection, Terrain,
-                             SelPts, SelGrid, Atlas, Street, Number, CenX, CenZ, Reason, Log) then
+                             SelPts, SelGrid, Atlas, Fronts, Street, Number, CenX, CenZ, Reason, Log) then
       begin
         AppendPlateAnchor(Anchors, AnchorCount, CenX, CenZ,
           VStart, Mesh.VertexCount, TStart, Mesh.TriangleCount);
@@ -2491,6 +2652,7 @@ begin
     end;
   finally
     if OwnIdx then ARoadIdx.Free;   { свой индекс — наш; и на error-путях }
+    Fronts.Free;
     FreeStreetIndex(StreetIdx);
   end;
 end;

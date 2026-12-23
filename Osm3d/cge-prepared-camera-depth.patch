@@ -1,0 +1,37 @@
+--- a/src/scene/castleinternalrenderer_meshrenderer.inc
++++ b/src/scene/castleinternalrenderer_meshrenderer.inc
+@@ -1639,6 +1639,15 @@
+   Entry: TShaderProgramCache;
+   ShadowSlot: Integer;
+   I: Integer;
++
++  function CanBorrow(const P: TX3DShaderProgram): Boolean; inline;
++  begin
++    { A queued warmup link already has its code hash and depth flags.
++      Uniform owners and locations are valid only after link finalization.
++      Try another prepared variant or let the caller use its regular draw. }
++    Result := (P <> nil) and P.OpaqueDepthProgram and not P.LinkSubmitted;
++  end;
++
+ begin
+   Result := nil;
+   if not Shader.CameraDepthHash(Key) then Exit;
+@@ -1646,15 +1655,14 @@
+   if ShadowSlot <= High(TTotalRenderingPass) then
+   begin
+     Entry := Shape.ProgramCache[ShadowSlot];
+-    if (Entry <> nil) and Entry.MatchesHash(Key) and
+-       (Entry.ShaderProgram <> nil) and Entry.ShaderProgram.OpaqueDepthProgram then
++    if (Entry <> nil) and Entry.MatchesHash(Key) and CanBorrow(Entry.ShaderProgram) then
+       Exit(Entry.ShaderProgram);
+   end;
+   for I := 0 to RendererCache.ProgramCaches.Count - 1 do
+   begin
+     Entry := RendererCache.ProgramCaches[I];
+-    if (Entry.Hash = Key) and (Entry.ShaderProgram <> nil) and
+-       Entry.ShaderProgram.OpaqueDepthProgram then Exit(Entry.ShaderProgram);
++    if (Entry.Hash = Key) and CanBorrow(Entry.ShaderProgram) then
++      Exit(Entry.ShaderProgram);
+   end;
+ end;
+ 

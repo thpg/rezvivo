@@ -192,12 +192,20 @@ void main() {
         vec3 up=cross(tangent,side);
         n=side*cos(s*2.0*PI)+up*sin(s*2.0*PI);
         vec3 radial=n;
+        // Taper the final growth of broadleaf twigs. The attachment point
+        // and every child curve stay fixed, including in the shadow pass.
+        float tipSlope=0.0;
         float radius=mix(a.w,b.w,t);
+        if(c.w>.5 && (vSpecies<14 || vSpecies>=19)) {
+            float endPhase=max(0.,(t-.70)/.30);
+            radius-=b.w*.76*endPhase*endPhase;
+            tipSlope=-b.w*(1.52/.30)*endPhase;
+        }
         float branchLength=uPreparedFrames==1 ? aBranchFrame.w : length(c.xyz-a.xyz);
         bool structural=(c.w<.5 || a.w>.025) && (vSpecies<14 || vSpecies>=19);
         if(structural) {
             if(uPreparedFrames==0)branchLength=.5*(length(first)+length(last)+branchLength);
-            float theta=s*2.0*PI, drdt=b.w-a.w, drda=0.0;
+            float theta=s*2.0*PI, drdt=b.w-a.w+tipSlope, drda=0.0;
             float flare,rate;
             if(c.w<.5) {
                 rate=branchLength*3.5/max(.12,min(1.2,a.w*4.0));
@@ -211,9 +219,13 @@ void main() {
             drdt=drdt*(1.0+flare)-radius*flare*rate;
             radius*=1.0+flare;
             if(c.w>.5 && d.w>0.0) {
-                float x=clamp(t*branchLength/max(.002,d.w*.72),0.0,1.0);
-                float collar=x*x*(3.0-2.0*x);
-                drdt=drdt*collar+radius*6.0*x*(1.0-x)*branchLength/max(.002,d.w*.72);
+                // Keep the first ring inside the parent. A pinched point
+                // generated a visible conical kink on the underside of forks.
+                float rate0=branchLength/max(.002,d.w*1.6);
+                float x=clamp(t*rate0,0.,1.);
+                float baseWidth=min(.86,d.w*.74/max(.0001,a.w*1.26));
+                float collar=mix(baseWidth,1.0,x*x*(3.0-2.0*x));
+                drdt=drdt*collar+radius*(1.-baseWidth)*6.*x*(1.-x)*rate0;
                 radius*=collar;
             }
             vec3 around=-side*sin(theta)+up*cos(theta);
@@ -256,10 +268,18 @@ void main() {
             vec3 delta=p-a.xyz;
             vec3 parentRadial=delta-parent*dot(delta,parent);
             float r=length(parentRadial);
-            if(r>.0001)n=normalize(mix(parentRadial/r,n,smoothstep(d.w*.93,d.w*1.35,r)));
+            if(r>.0001) {
+                vec3 joined=mix(parentRadial/r,n,smoothstep(d.w*.85,d.w*1.84,r));
+                if(dot(joined,joined)>.0001)n=normalize(joined);
+            }
             vMaturity=1.0;
         }
-        if(c.w<.5 && t==0.0 && vSpecies<14) p.y=0.0;
+        // Bury the open root ring. A horizontal cut at y=0 exposes a
+        // slit on the downhill side, especially after the grass thins out.
+        if(c.w<.5 && t==0.0 && (vSpecies<14 || vSpecies>=19)) {
+            p.y=-min(.36,a.w*.93);
+            p.xz+=radial.xz*radius*.24;
+        }
         vUV=vec2(s,t*branchLength);
         vNeedleAxis=normalize(mat3(uModel)*tangent);
         // Reuse the procedural-pattern varying; wood needs radii/order instead.
@@ -417,19 +437,40 @@ void main() {
             right=vec3(sunLocal.z,0,-sunLocal.x);
             right=dot(right,right)>.00001 ? normalize(right) : vec3(1,0,0);
         }
+        // An upright far tree collapses to a horizontal line in an
+        // aerial view. Roll its upper silhouette towards the camera about
+        // the crown, with a projected depth taken from the tree profile.
+        // Ground views, root positions and shadow geometry stay unchanged.
+        vec3 toEye=uDepthOnly==1 ? uSunDirection : uEye-(uModel*vec4(farRoot,1)).xyz;
+        vec3 vertical=vec3(0,1,0), base=farRoot;
+        vec3 depthAxis=vec3(right.z,0,-right.x);
+        float overhead=0.;
+        if(uDepthOnly==0 && toEye.y>0.) {
+            float elevation=toEye.y*inversesqrt(max(1.e-5,dot(toEye,toEye)));
+            overhead=smoothstep(.285,.935,elevation);
+            if(overhead>0.) {
+                float pivot=mix(clamp(.47+.48*b.w,.28,.81),.45,float(vSpecies==4 || vSpecies==6 || vSpecies==7));
+                float breadth=clamp(b.z/max(.48,1.-b.w),.47,1.35);
+                float tilt=overhead*elevation;
+                vertical=vec3(0,sqrt(max(0.,1.-tilt*tilt)),0)+depthAxis*tilt*breadth;
+                base+=pivot*b.x*(vec3(0,1,0)-vertical);
+                // vShoot is otherwise unused on this primitive.
+                vShoot.xy=vec2(overhead,b.w);
+            }
+        }
         float width=b.x*b.z*1.18;
-        p=farRoot+right*(vUV.x-.5)*width+vec3(0,vUV.y*b.x*1.32,0);
+        p=base+right*(vUV.x-.5)*width+vertical*(vUV.y*b.x*1.32);
         if(uUseBakedLOD==1) {
             int age=vMaturity<.55 ? 0 : vMaturity<1.8 ? 1 : 2;
             vec3 frame=uLODFrames[age];
             if(uCardEnvelope!=0){
-                vec3 origin=farRoot-right*.5*b.x*frame.x+vec3(0,frame.y*b.x,0);
+                vec3 origin=base-right*.5*b.x*frame.x+vertical*(frame.y*b.x);
                 mat4 clip=uProjection*uView*uModel;
                 bool tight=envelopeFootprint(clip*vec4(origin,1),clip*vec4(right*b.x*frame.x,0),
-                    clip*vec4(0,(frame.z-frame.y)*b.x,0,0),uEnvelopeViewport,256.0);
+                    clip*vec4(vertical*((frame.z-frame.y)*b.x),0),uEnvelopeViewport,256.0);
                 vUV=tight?uEnvelopePoints[envelopeIndex(gl_VertexID)]:fullEnvelopeUV(gl_VertexID);
             }
-            p=farRoot+right*(vUV.x-.5)*b.x*frame.x+vec3(0,mix(frame.y,frame.z,vUV.y)*b.x,0);
+            p=base+right*(vUV.x-.5)*b.x*frame.x+vertical*(mix(frame.y,frame.z,vUV.y)*b.x);
             // Evaluate large-scale exposure in the physical bounds of the
             // crown. Atlas frames include different amounts of clear border.
             if(uDepthOnly==0) {
@@ -437,9 +478,15 @@ void main() {
                 vec3 sunLocal=normalize(transpose(mat3(uModel))*uSunDirection);
                 float y=(height-b.w)/max(.25,1.-b.w);
                 float x=(vUV.x-.5)*frame.x/max(.14,b.z*.56);
-                vCrownLight=vec2(y,x*dot(right,sunLocal)+(2.*y-1.)*sunLocal.y);
+                float exposure=x*dot(right,sunLocal)+(2.*y-1.)*dot(vertical,sunLocal);
+                vCrownLight=vec2(y,exposure+overhead*.53*sunLocal.y);
+                // Near the zenith, avoid a ninety-degree atlas switch when
+                // the camera crosses an individual trunk.
+                if(overhead>.80) {
+                    vec3 face=mat3(uModel)*(-depthAxis);
+                    toEye.xz=mix(toEye.xz,face.xz*toEye.y,smoothstep(.80,.98,overhead));
+                }
             }
-            vec3 toEye=uDepthOnly==1 ? uSunDirection : uEye-(uModel*vec4(farRoot,1)).xyz;
             float azimuth=atan(toEye.x,toEye.z)/(2.0*PI);
             // Seed selects a stable quarter turn; each age has four actual views.
             float viewPhase=fract(azimuth+d.x)*4.0;
@@ -536,7 +583,14 @@ void main() {
         float y=(local.y-uProfile.w)/max(.25,1.-uProfile.w);
         vec2 lateral=local.xz/max(.14,uProfile.z*.56);
         vec3 sunLocal=normalize(transpose(mat3(uModel))*uSunDirection);
-        vCrownLight=vec2(y,dot(lateral,sunLocal.xz)+(2.*y-1.)*sunLocal.y);
+        // A cluster on an overhanging spray sees a different amount of sky
+        // than the adjacent recess. Interpolate two folds in undeformed tree
+        // space: no per-fragment noise, new varying, or view-dependent phase.
+        vec2 arc=vec2(dot(local,vec3(3.9,2.4,-1.7)),dot(local,vec3(-2.2,5.1,4.7)));
+        vec2 lobe=abs(fract(arc+vec2(.17,.61))-.5)*4.-1.;
+        float shelter=dot(lobe,vec2(.42,.27));
+        vCrownLight=vec2(y+.14*shelter,
+            dot(lateral,sunLocal.xz)+(2.*y-1.)*sunLocal.y+shelter);
     }
     // Coverage belongs to the undeformed surface, never to the screen.
     if(uKind!=0 && uKind!=1 && uKind!=5)vObject=p;

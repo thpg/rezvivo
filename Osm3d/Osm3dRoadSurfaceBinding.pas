@@ -16,6 +16,7 @@ type
   public
     Coord,Style:TRoadSurfaceFloats;
     Verges:TVergeDistances;
+    GrassEdges:TGrassEdgeMasks;
     Requests:TRoadPageRequests;
     Puddles:TRoadPuddleSites;
     procedure Attach(Geo:TIndexedFaceSetNode);
@@ -32,7 +33,7 @@ procedure AttachRoadSurface(Geo: TIndexedFaceSetNode;
 implementation
 
 uses SysUtils, Math, Generics.Collections, Osm3dRoadSurface,
-  Osm3dGeomRoads, Osm3dRoadCurbs, Osm3dGeomMesh;
+  Osm3dGeomRoads, Osm3dRoadCurbs, Osm3dGeomMesh, Osm3dParkingPaint;
 
 type
   TWayInfo = record
@@ -153,7 +154,9 @@ end;
 
 {$I osm3d_pavement_borders.inc}
 {$I osm3d_foundation_contact.inc}
+{$I osm3d_water_banks.inc}
 {$I osm3d_verge_distances.inc}
+{$I osm3d_landing_strips.inc}
 
 { Carved land/road edges share XZ. Ignore the tiny layer-height bias and
   normals. Collect adjacent materials once, not by searching terrain per frame.
@@ -178,6 +181,8 @@ begin
   for I:=0 to Composite.VertexCount-1 do begin
     M:=Composite.MatIdOf(I);
     if Composite.OsmIdOf(I)=ROAD_CURB_OWNER then Continue;
+    if (M=GROUND_MAT_PAVEMENT) and (Composite.OsmIdOf(I)=ROAD_LANDING_OWNER) then
+      M:=LAND_RAISED_CURB; { a sealed edge without a raised contact }
     if (Composite.Verts[I].PoolIdx<Length(Composite.CurbFoot)) and
        Composite.CurbFoot[Composite.Verts[I].PoolIdx] then M:=LAND_RAISED_CURB;
     if (M>22) or (M=20) then Continue;
@@ -289,16 +294,20 @@ end;
 function PrepareRoadSurface(Composite:TGroundCompositeMesh;Model:TTileModel;
   const TileOrigin,GeometryOffset:TVector3;EastScale:Single;
   AreaCondition:Integer):TPreparedRoadSurface;
+const
+  SharedTrailPatch=-3;
 var
   Owners: TRoadOwnerArray;
   { Index+1 of the first road on this welded vertex, -1 for a contact
     with land, -2 for a boundary internal to a paved crossing. }
   RoadAt:array of Integer;
   PoolIndex,DirtCount,JoinCount:Integer;
-  Dirt:array of record Index:Integer;Bank:Boolean end;
+  LandingFaces:TLandingFaces;
+  LandingCount:Integer;
+  Dirt:array of record Index:Integer;Bank,Patch:Boolean end;
   Joins:array of record Next,Here,Across:Integer;Paired:Boolean end;
   LandSamples:TLandSamples;
-  HasRibbonBorders,HasArea,HasGravel,HasPaved,HasDirtCuts:Boolean;
+  HasRibbonBorders,HasArea,HasGravel,HasPaved,HasPavers,HasDirtCuts:Boolean;
   Unpaved:Integer;
   Ways: specialize TDictionary<Int64,TWayInfo>;
   RequestsByKey: specialize TDictionary<QWord,Integer>;
@@ -319,8 +328,14 @@ var
   Indices:TMeshIndexArray;
   Requests:TRoadPageRequests;
   RequestCount,LastRequest:Integer;
+  AreaRows:array[0..127]of record Row,Condition,Handle:Integer end;
+  AreaSlot,Wear:Integer;
   R:TRoadPageRequest;
   Puddles:TRoadPuddleCollector;
+  Parking:TParkingPaint;
+  Paint:array of record Index:Integer;UV:TVector2 end;
+  PaintCount:Integer;
+  LocalOffset:TVector3;
   { A cut between ways can be a single edge with grass at BOTH ends.
     Do not discard those contacts or open a road at an isolated touch. }
   procedure AddContact(A,B:Integer);
@@ -497,11 +512,15 @@ begin
   RequestCount:=0;LastRequest:=-1;
   Owners:=SurfaceOwners(Composite,Model,TileOrigin,GeometryOffset,EastScale);
   Indices:=Composite.Indices;
-  HasRibbonBorders:=False;HasArea:=False;HasGravel:=False;HasPaved:=False;
+  LandingFaces:=nil;LandingCount:=0;
+  HasRibbonBorders:=False;HasArea:=False;HasGravel:=False;HasPaved:=False;HasPavers:=False;
   Ways:=specialize TDictionary<Int64,TWayInfo>.Create;
   RequestsByKey:=specialize TDictionary<QWord,Integer>.Create;
   Puddles:=TRoadPuddleCollector.Create;
+  Parking:=nil;Paint:=nil;PaintCount:=0;LocalOffset:=GeometryOffset-TileOrigin;
   try
+    if (Model<>nil) and (Length(Model.Vehicles)>0) then
+      Parking:=TParkingPaint.Create(Model.Vehicles,EastScale);
     if Model<>nil then SetLength(NextSegment,Model.RoadSegCount);
     if Model<>nil then
       for I:=0 to Model.RoadSegCount-1 do
@@ -588,6 +607,13 @@ begin
          (W.Surface.Asphalt=ROAD_SURFACE_OTHER) and
          (Abs(W.Surface.UVScale-ROAD_UV_SCALE_Y_CONCRETE)<0.001) then
         W.Surface.Asphalt:=ROAD_SURFACE_CONCRETE;
+      { Timber and block paving have independent projections. They do
+        not need an asphalt page or an inferred concrete curb. }
+      if ((W.MatId=GROUND_MAT_ROAD_FOOTWAY) and (W.Surface.Asphalt=ROAD_SURFACE_WOOD)) or
+         ((W.MatId in [GROUND_MAT_ROAD_FOOTWAY,GROUND_MAT_ROAD_CYCLEWAY]) and
+          (W.Surface.Asphalt=ROAD_SURFACE_PAVERS)) then begin
+        Ways[Id]:=W;Continue;
+      end;
       // Sidewalk ribbons retain procedural asphalt, including legacy
       // footway profiles classified as dirt or paving. Keep old atlas data
       // intact so the legacy material switch still works. Explicit concrete
@@ -637,6 +663,13 @@ begin
         Coord[I*4+2]:=1; Coord[I*4+3]:=-2;
         Continue;
       end;
+      if (M=GROUND_MAT_PAVEMENT) and (Composite.OsmIdOf(I)=ROAD_LANDING_OWNER) then
+      begin
+        { No road pages. A sub-integer marks the local metre frame for
+          the warning strip. Apron contact still uses X and Y. }
+        Coord[I*4+3]:=-0.25;
+        Continue;
+      end;
       if M=GROUND_MAT_ASPHALT then
       begin
         // Flat areas have no lane direction. Use world Z/X, matching their
@@ -644,6 +677,12 @@ begin
         Coord[I*4]:=P.Z; Coord[I*4+1]:=P.X;
         Coord[I*4+2]:=16; Coord[I*4+3]:=-1;
         Style[I*4+2]:=16*AreaCondition;
+        if (Parking<>nil)and Parking.Project(Composite.PositionOf(I)+LocalOffset,Owners[I],UV) then begin
+          if PaintCount=Length(Paint) then SetLength(Paint,Max(128,PaintCount*2));
+          Paint[PaintCount].Index:=I*4;
+          Paint[PaintCount].UV:=UV;
+          Inc(PaintCount);
+        end;
         Continue;
       end;
       if not IsRibbonMaterial(M) or (Composite.OsmIdOf(I)=ROAD_CURB_OWNER) then Continue;
@@ -659,6 +698,23 @@ begin
       UV:=Composite.UVOf(I);
       Junction:=UV.X<ROAD_JUNCTION_UV_SHIFT*0.5;
       if Junction then UV.X-=ROAD_JUNCTION_UV_SHIFT;
+      if (M in [GROUND_MAT_ROAD_FOOTWAY,GROUND_MAT_ROAD_CYCLEWAY]) and
+         (W.Surface.Asphalt=ROAD_SURFACE_PAVERS) then begin
+        { A UV rim would draw a dirty arc straight across a fork.
+          Ignore the rim unless two endpoints share an actual land edge. }
+        HasPavers:=True;
+        Style[I*4]:=16;Style[I*4+1]:=16;
+        Coord[I*4]:=16;Coord[I*4+1]:=16;
+        Style[I*4+2]:=ROAD_STYLE_PAVERS;
+        Continue;
+      end;
+      if (M=GROUND_MAT_ROAD_FOOTWAY) and (W.Surface.Asphalt=ROAD_SURFACE_WOOD) then begin
+        Coord[I*4]:=UV.Y*ROAD_UV_SCALE_Y_FOOTWAY;
+        Coord[I*4+1]:=(UV.X-0.5)*W.Width;
+        Style[I*4+2]:=ROAD_STYLE_WOOD;
+        Style[I*4+3]:=Id and 255;
+        Continue;
+      end;
       Span:=W.Surface.UVMax-W.Surface.UVMin;
       if Span<=0.001 then Continue;
       ActualWidth:=W.Width;
@@ -709,36 +765,69 @@ begin
         Style[I*4]:=LandAt(LandSamples,Id,0,UV.Y);
         Style[I*4+1]:=LandAt(LandSamples,Id,1,UV.Y);
         Style[I*4+2]:=16*W.Surface.Condition+ROAD_STYLE_UNPAVED*Unpaved;
-        if Junction then Style[I*4+2]+=ROAD_STYLE_JUNCTION
-        else if not W.Bridge then begin
+        if Junction then Style[I*4+2]+=ROAD_STYLE_JUNCTION;
+        if not W.Bridge then begin
           if DirtCount=Length(Dirt) then SetLength(Dirt,Max(128,DirtCount*2));
-          Dirt[DirtCount].Index:=I; Dirt[DirtCount].Bank:=RoadAt[PoolIndex]=-1;Inc(DirtCount);
+          Dirt[DirtCount].Index:=I;
+          Dirt[DirtCount].Bank:=RoadAt[PoolIndex]=-1;
+          Dirt[DirtCount].Patch:=Junction;
+          Inc(DirtCount);
         end;
       end;
       Style[I*4+3]:=W.Seed;
     end;
-    { Reuse the welded-vertex lookup. The bank flag was saved above. }
-    for K:=0 to DirtCount-1 do RoadAt[Composite.Verts[Dirt[K].Index].PoolIdx]:=0;
+    { Reuse the welded-vertex lookup. A fork cut by the generator has
+      its own UV frame even when the owner is the same on both sides.
+      Remember every pool point incident on the patch, in either order. }
+    for K:=0 to DirtCount-1 do begin
+      PoolIndex:=Composite.Verts[Dirt[K].Index].PoolIdx;
+      if Dirt[K].Patch then RoadAt[PoolIndex]:=SharedTrailPatch
+      else if RoadAt[PoolIndex]<>SharedTrailPatch then RoadAt[PoolIndex]:=0;
+    end;
     for K:=0 to DirtCount-1 do begin
       I:=Dirt[K].Index;PoolIndex:=Composite.Verts[I].PoolIdx;
+      if RoadAt[PoolIndex]=SharedTrailPatch then Continue;
       RI:=RoadAt[PoolIndex]-1;
       if RI<0 then RoadAt[PoolIndex]:=I+1
       else if Owners[RI]<>Owners[I] then begin
         AddContact(I,RI); AddContact(RI,I);
       end;
     end;
-    for K:=0 to DirtCount-1 do SetDirtReach(K);
+    for K:=0 to DirtCount-1 do begin
+      if not Dirt[K].Patch then SetDirtReach(K);
+      I:=Dirt[K].Index;
+      { Both copies of a seam use the same world-space aggregate. Only
+        the interior carries the junction flag. An approaching ribbon
+        keeps its own bank and fades the blend towards its next section. }
+      if (RoadAt[Composite.Verts[I].PoolIdx]=SharedTrailPatch) and
+         (Coord[I*4+3]>0.5) then
+        Coord[I*4+3]:=Round(Coord[I*4+3])+0.25;
+    end;
     Joins:=nil;Dirt:=nil;
     RoadAt:=nil;
-    if HasArea then PrepareAreaBorders(Composite,GROUND_MAT_ASPHALT,Style);
-    if HasGravel then PrepareAreaBorders(Composite,GROUND_MAT_GRAVEL,Style);
-    if HasPaved then PrepareAreaBorders(Composite,GROUND_MAT_PAVEMENT,Style);
+    { An asphalt field spans many triangles but few 16 m rows. Avoid
+      allocating a registration key and taking the global road lock per
+      triangle. Only positive handles are cached for this preparation. }
+    FillChar(AreaRows,SizeOf(AreaRows),0);
+    if HasArea then PrepareAreaBorders(Composite,GROUND_MAT_ASPHALT,Style,Coord);
+    if HasGravel then PrepareAreaBorders(Composite,GROUND_MAT_GRAVEL,Style,Coord);
+    if HasPaved then PrepareAreaBorders(Composite,GROUND_MAT_PAVEMENT,Style,Coord);
+    if HasPavers then PrepareAreaBorders(Composite,ROAD_STYLE_PAVERS,Style,Coord);
     // Cover every page intersected by a triangle, including pages with no
     // original vertex inside. Clip its edges in s so priority bounds follow
     // the actual page footprint, even on long triangles.
     for Tri:=0 to Composite.TriangleCount-1 do
     begin
       V0:=Indices[Tri*3]; Profile:=Round(Coord[V0*4+3]);
+      if (Profile=0) and (Coord[V0*4+3]=-0.25) then begin
+        V1:=Indices[Tri*3+1];V2:=Indices[Tri*3+2];
+        if (Coord[V1*4+3]=-0.25) and (Coord[V2*4+3]=-0.25) then begin
+          if LandingCount=Length(LandingFaces) then
+            SetLength(LandingFaces,LandingCount*2+16);
+          LandingFaces[LandingCount]:=Tri;Inc(LandingCount);
+        end;
+        Continue;
+      end;
       if HasDirtCuts and (Style[V0*4+2]>=ROAD_STYLE_UNPAVED) then begin
         V1:=Indices[Tri*3+1];V2:=Indices[Tri*3+2];
         LimitDirtCut(V0,V1,V2);LimitDirtCut(V1,V2,V0);LimitDirtCut(V2,V0,V1);
@@ -765,7 +854,17 @@ begin
         if (MaxS-MinS>16384) or (MaxT-MinT>16384) then Continue;
         for AreaRow:=Floor(MinT/16) to Floor(MaxT/16) do
         begin
-          Profile:=RoadMaterialRegisterArea(AreaRow,Round(Style[V0*4+2]) div 16); if Profile=0 then Continue;
+          AreaSlot:=AreaRow and High(AreaRows);
+          Wear:=Round(Style[V0*4+2]) div 16;
+          with AreaRows[AreaSlot] do begin
+            if (Handle=0) or (Row<>AreaRow) or (Condition<>Wear) then begin
+              Handle:=RoadMaterialRegisterArea(AreaRow,Wear);
+              Row:=AreaRow;
+              Condition:=Wear;
+            end;
+            Profile:=Handle;
+          end;
+          if Profile=0 then Continue;
           for Block:=Floor(MinS/16) to Floor(MaxS/16) do
             if OverlapsCell(AreaA,AreaB,AreaC,AreaRow*16,Block*16,(AreaRow+1)*16,(Block+1)*16) then
             begin
@@ -808,9 +907,18 @@ begin
     if HasPaved then
       CalculateApron(Composite,Model,TileOrigin,GeometryOffset,EastScale,Coord);
     Result:=TPreparedRoadSurface.Create;
-    Result.Verges:=BakeVergeDistances(Composite,Style);
+    Result.Verges:=BakeVergeDistances(Composite,Coord,Style,Result.GrassEdges);
+    FitLandingStrips(Composite,LandingFaces,LandingCount,Coord);
+    { Area vertices always have (width,handle)=(16,-1). Reuse those two
+      constants only after paging, border and puddle calculations. The vertex
+      shader restores the pair before any fragment shading. }
+    for K:=0 to PaintCount-1 do begin
+      I:=Paint[K].Index;
+      Coord[I+2]:=Paint[K].UV.X-2048;
+      Coord[I+3]:=Paint[K].UV.Y;
+    end;
     Result.Coord:=Coord;Result.Style:=Style;Result.Requests:=Requests;Result.Puddles:=Puddles.Sites;
-  finally Puddles.Free;RequestsByKey.Free; Ways.Free end;
+  finally Parking.Free;Puddles.Free;RequestsByKey.Free; Ways.Free end;
 end;
 
 procedure TPreparedRoadSurface.Attach(Geo:TIndexedFaceSetNode);

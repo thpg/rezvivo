@@ -31,6 +31,7 @@ type
     FModelRodAngle: Single;
     FModelSurface, FSurface: TSeatSurface;
     function TryLoadModel: TX3DRootNode;
+    procedure BuildPost(Ctx:TBikeBuildContext);
     function ReadModelContact: Boolean;
     function ModelRotationZ(Skel: TBikeSkeleton; BoneAngZ: Single): Single;
   public
@@ -67,7 +68,8 @@ type
 
 implementation
 
-uses CastleScene, CastleTransform, CastleBoxes;
+uses CastleScene, CastleTransform, CastleBoxes, BikeMeshDetail,
+  BikeParametric_Frame, BikeSurfaceMaterial;
 
 const
   { Road defaults — единый источник для Create и fallback'ов ComputeBones. }
@@ -251,6 +253,71 @@ begin
   Result := LoadModelNode(FModelURL, '[Seat] ', 'saddle model', URL);
 end;
 
+{ The saddle moves along its rails. The collar and lamp remain on the
+  actual post axis, even at the ends of the adjustment range. All the
+  hardware shares the existing seatpost batch and crease angle. }
+procedure TSeatComponent.BuildPost(Ctx:TBikeBuildContext);
+var S:TBikeSkeleton;Frame:TFrameComponent;Base,Tip,Up,Side,Back,Pin,Color,Spec:TVector3;
+    R,Outer,Shine,LengthM,Offset:Single;Slices,I:Integer;Previous:TBikeSurfaceFinish;
+  function RoundSection(Size:Single):TVector2;
+  begin Result:=Vector2(Size,Size) end;
+  procedure ClampBolt(const Center:TVector3;HalfWidth:Single);
+  var P:TVector3;
+  begin
+    BikeDetailTube(Ctx,[Center-Side*HalfWidth,Center+Side*HalfWidth],
+      [RoundSection(0.00235)],Up,Color,Spec,Shine,8);
+    P:=Center+Side*(HalfWidth-0.0004);
+    BikeDetailTube(Ctx,[P,P+Side*0.00185],[RoundSection(0.00365)],Up,Color,Spec,Shine,6);
+  end;
+begin
+  S:=Ctx.Skeleton;Base:=Ctx.O(S['seat_tube_top']);
+  if S.HasBone('seatpost_clamp') then Tip:=Ctx.O(S['seatpost_clamp'])
+  else Tip:=Ctx.O(S['seatpost_top']);
+  Up:=Tip-Base;LengthM:=Up.Length;
+  if LengthM<0.0001 then Exit;
+  Up:=Up/LengthM;Side:=Vector3(0,0,1);Back:=TVector3.CrossProduct(Side,Up);
+  R:=SeatpostDia*S.MM*0.5;
+  Frame:=TFrameComponent(FindComponent(TFrameComponent));
+  Outer:=R+0.0048;
+  if Frame<>nil then Outer:=Max(R+0.0033,Frame.SeatTubeDia*S.MM*0.5+0.0021);
+  Previous:=Ctx.Finish;
+  if ClassicStyle then begin
+    Ctx.Finish:=bsfChrome;Color:=Ctx.Colors.Chrome;Spec:=Ctx.Colors.ChromeSpec;Shine:=0.88;
+  end else begin
+    Ctx.Finish:=bsfAnodized;Color:=Vector3(0.043,0.045,0.051);
+    Spec:=Vector3(0.18,0.19,0.20);Shine:=0.48;
+  end;
+  Ctx.BeginAccum(Ctx.Root);
+  try
+    Slices:=Min(20,Max(8,Ctx.LOD_CylSlices));
+    BikeDetailTube(Ctx,[Base,Tip],[RoundSection(R)],Side,Color,Spec,Shine,Slices);
+    if (Ctx.DetailLevel<1) or (LengthM<0.035) then Exit;
+    BikeDetailTube(Ctx,[Base-Up*0.0105,Base-Up*0.0092,Base+Up*0.0016,Base+Up*0.0031],
+      [RoundSection(Outer-0.001),RoundSection(Outer),RoundSection(Outer),
+       RoundSection(Outer-0.0016)],Side,Color,Spec,Shine,Slices);
+    if Ctx.DetailLevel<2 then Exit;
+    Pin:=Base+Back*(Outer+0.0038)-Up*0.0039;
+    for I:=0 to 1 do begin
+      Offset:=(2*I-1)*0.0046;
+      BikeDetailTube(Ctx,[Pin+Side*Offset-Back*0.0079,Pin+Side*Offset,
+        Pin+Side*Offset+Back*0.0035,Pin+Side*Offset+Back*0.0048],
+        [Vector2(0.004,0.0058),Vector2(0.0038,0.0055),Vector2(0.0034,0.0041),
+         Vector2(0.0031,0.0018)],Side,Color,Spec,Shine,8);
+    end;
+    ClampBolt(Pin,0.0089);
+    { The integrated saddle includes rail sections. Add the post head
+      under those rails, independently of the saddle's fore/aft offset. }
+    if FUseModel and SameText(ExtractFileName(FModelURL),'seat.glb') then begin
+      BikeDetailTube(Ctx,[Tip-Up*0.018,Tip-Up*0.009,Tip+Up*0.0009],
+        [RoundSection(R-0.00025),Vector2(0.0147,0.0192),Vector2(0.016,0.022)],
+        Side,Color,Spec,Shine,12);
+      ClampBolt(Tip-Up*0.006,0.0159);
+    end;
+  finally
+    Ctx.EndAccum;Ctx.Finish:=Previous;
+  end;
+end;
+
 procedure TSeatComponent.BuildGeometry(Ctx: TBikeBuildContext);
 var S: TBikeSkeleton; M: Single; SP: TVector3;
     SL, SW, RailZ, RailFront, RailRear, RailClampF, RailClampR: Single;
@@ -263,19 +330,7 @@ var S: TBikeSkeleton; M: Single; SP: TVector3;
 begin
   S := Ctx.Skeleton; M := S.MM; DL := Ctx.DetailLevel;
 
-  { Seatpost — drawn unless the glb already includes it (сессия только когда
-    цилиндр реально эмитится) }
-  if not (FUseModel and FModelHasPost) then
-  begin
-    Ctx.BeginAccum(Ctx.Root);
-    if S.HasBone('seatpost_clamp') then
-      Ctx.Add(Ctx.MakeCylinder(Ctx.O(S['seat_tube_top']), Ctx.O(S['seatpost_clamp']),
-        SeatpostDia/2*M, Ctx.Colors.Chrome, Ctx.Colors.ChromeSpec, 1.0))
-    else
-      Ctx.Add(Ctx.MakeCylinder(Ctx.O(S['seat_tube_top']), Ctx.O(S['seatpost_top']),
-        SeatpostDia/2*M, Ctx.Colors.Chrome, Ctx.Colors.ChromeSpec, 1.0));
-    Ctx.EndAccum;
-  end;
+  if not (FUseModel and FModelHasPost) then BuildPost(Ctx);
 
   { -- external saddle model: anchor its seat_rod bone onto the seatpost top, and
        (UseBoneAngle) match the rod's sagittal tilt to the bike's seatpost using the

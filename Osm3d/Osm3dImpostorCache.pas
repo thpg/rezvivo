@@ -11,7 +11,7 @@ interface
 
 uses Osm3dSceneViewport, CastleShaderPreparation, Classes, SysUtils, Math, fpjson, Generics.Collections, CastleVectors, CastleBoxes, CastleViewport, CastleFrustum,
   CastleTransform, CastleRectangles, {$ifdef OpenGLES}CastleGLES, RenderGLES{$else}CastleGL{$endif}, CastleInternalShapesRenderer, CastleSceneInternalShape,
-  CastleTimeUtils, CastleRenderOptions, Osm3dGpuTimer, GameFrameStatistics, Osm3dRtxShadow, CastleShapes, Osm3dReflectionCandidates, Osm3dFrameDepthReuse;
+  CastleTimeUtils, CastleRenderOptions, Osm3dGpuTimer, GameFrameStatistics, Osm3dRtxShadow, CastleShapes, Osm3dReflectionCandidates, Osm3dReflectionVisibility, Osm3dFrameDepthReuse;
 
 type
   TImpostorLayer = record
@@ -55,7 +55,10 @@ type
     FGridRejectedGroups:QWord;
     FExtraReflectionRoot:TCastleTransform;
     FReflectionActors,FReflectionPending:TCastleTransformList;
+    FCollectReflectionActors:TNotifyEvent;
+    FActorCollections,FActorRangeCull,FActorRangePass:QWord;
     FReflectionCandidates:TOsmReflectionCandidates;
+    FReceiverVisibility:TOsmReflectionVisibility;
     FLayers: array[0..4] of TImpostorLayer;
     FHistory:array[0..1]of TImpostorLayer;
     FHistoryCurrent,FHistoryRead:Integer;
@@ -183,7 +186,11 @@ type
     property ExtraReflectionRoot:TCastleTransform read FExtraReflectionRoot write SetExtraReflectionRoot;
     { Update a borrowed receiver set without graph mutations, ownership or
       notification churn for actors that remain in the scene. }
+    { Called synchronously on the render thread, after the visible-area
+      check. The ride owns both the provider and this child viewport. }
+    property OnCollectReflectionActors:TNotifyEvent read FCollectReflectionActors write FCollectReflectionActors;
     procedure BeginReflectionActors;
+    function ReflectionActorInRange(Root:TCastleTransform;Radius:Single):Boolean;
     procedure AddReflectionActor(Actor:TCastleTransform);
     procedure EndReflectionActors;
     { Keep the prepared vertex layout during live visibility switches. }
@@ -443,6 +450,7 @@ var I:Integer;
 begin
   inherited;
   FReflectionCandidates:=TOsmReflectionCandidates.Create(Self);
+  FReceiverVisibility:=TOsmReflectionVisibility.Create;
   FFreshDepth:=TOsmFrameDepthReuse.Create;
   FUseFreshDepth:=GetEnvironmentVariable('REZVIVO_LEGACY_WORLD_DEPTH')<>'1';
   {$ifndef OpenGLES}
@@ -484,6 +492,7 @@ begin
   FreeAndNil(FReflectionActors);FreeAndNil(FReflectionPending);
   if FContextHooked then ApplicationProperties.OnGLContextCloseObject.Remove(@ContextClose);
   ContextClose(nil);
+  FReceiverVisibility.Free;
   FFreshDepth.Free;
   FGPUTimer.Free;FGPUSamples.Free;FSubmitSamples.Free;FFrameSamples.Free;
   for I:=0 to High(FStageTimers) do begin FStageTimers[I].Free;FStageSamples[I].Free end;
@@ -504,6 +513,7 @@ begin
   FWorld:=Value;
   ResetParking;
   FReflectionCandidates.Clear;
+  FReceiverVisibility.Reset;
   if (FWorld<>nil)and(FWorld<>FExtraReflectionRoot) then FWorld.FreeNotification(Self);
   Invalidate;
 end;
@@ -519,6 +529,13 @@ end;
 
 procedure TOsmImpostorViewport.BeginReflectionActors;
 begin FReflectionPending.Clear end;
+
+function TOsmImpostorViewport.ReflectionActorInRange(Root:TCastleTransform;Radius:Single):Boolean;
+begin
+  Result:=not FReceiverVisibility.Enabled or not Root.HasWorldTransform or
+    ((Root.WorldTranslation-FReceiverVisibility.Eye).LengthSqr<=Sqr(Radius));
+  if Result then Inc(FActorRangePass) else Inc(FActorRangeCull);
+end;
 
 procedure TOsmImpostorViewport.AddReflectionActor(Actor:TCastleTransform);
 begin
@@ -634,6 +651,7 @@ begin
     A target resize must not free a CGE VAO/program captured by an outer scope. }
   if FRenderer<>nil then FRenderer.GLContextClose;
   FFreshDepth.ContextClose;
+  FReceiverVisibility.ContextClose;
   ReleaseTargets;
   if FDepthGridProgram<>0 then glDeleteProgram(FDepthGridProgram);
   FDepthGridProgram:=0;
@@ -696,6 +714,7 @@ begin
     ApplicationProperties.OnGLContextCloseObject.Add(@ContextClose);FContextHooked:=True;
   end;
   if FUseFreshDepth then FFreshDepth.PrepareProgram;
+  if FUseReflectionPreflight then FReceiverVisibility.PreparePrograms;
   if FUseActorDepth and FUseFreshDepth and (FRtx<>nil) then
     FRenderer.Renderer.PrepareCameraDepth;
   if not FEnabled then Exit;
@@ -1170,7 +1189,17 @@ var I:Integer;
     Result:=B.IsEmpty or Params.RenderingCamera.Frustum.Box3DCollisionPossibleSimple(B);
   end;
 begin
-  if not FUseReflectionPreflight then Exit(True);
+  { Opaque colour already contains *all* potential receivers, including
+    bicycles that are not on the previous capture list. Only enumerate
+    actors if this frame may actually use them. A cold fallback has to
+    collect first, as its coarse test uses the current actor bounds. }
+  if FUseReflectionPreflight and FReceiverVisibility.Enabled then
+    if not FReceiverVisibility.ShouldTrace then Exit(False);
+  if Assigned(FCollectReflectionActors) then begin
+    FCollectReflectionActors(Self);
+    Inc(FActorCollections);
+  end;
+  if not FUseReflectionPreflight or FReceiverVisibility.Enabled then Exit(True);
   Result:=FReflectionCandidates.HasCandidates(FWorld,Params.RenderingCamera.Frustum);
   if Result then Exit;
   { Moving models change their shape transforms every frame. Their root is
@@ -1714,10 +1743,15 @@ end;
 function TOsmImpostorViewport.PrepareLighting(const Params:TRenderParams;UseCache:Boolean):Boolean;
 var LightingMode:Integer;
 begin
+  { Issue no reflection capture or ray dispatch until the opaque colour
+    pass has actually shown receivers. Keep the shadow backend independent. }
+  FReceiverVisibility.BeginView(FUseReflectionPreflight and (FRtx<>nil) and
+    FRtx.ReflectionsReady and not UseCache,Params.RenderingCamera.View.Translation,
+    Params.RenderingCamera.View.Direction);
   if FRtx<>nil then begin FRtx.ReflectionRanges:=TVector3.Zero;FRtx.ReflectionPreflight:=@HasReflectionCandidates end;
   if not UseCache then begin
     if (FRtx<>nil) and ((FWorld<>nil)or(FExtraReflectionRoot<>nil)or
-       (FReflectionActors.Count>0)) then FRtx.RenderReflections(Params,@DrawReflectors)
+       (FReflectionActors.Count>0)or Assigned(FCollectReflectionActors)) then FRtx.RenderReflections(Params,@DrawReflectors)
     else SetRtxMaterialPass(False,0,Vector4(0,0,1,1));
   end;
   LightingMode:=Ord(RtxScreenExclusive) or (Ord((FRtx<>nil)and FRtx.ReflectionsReady) shl 1);
@@ -1776,6 +1810,7 @@ end;
 procedure TOsmImpostorViewport.EndScreenFrame(const Started:TTimerResult);
 var Finished:TTimerResult;
 begin
+  FReceiverVisibility.Sample;
   if FStabilityRemaining>0 then SampleStability;
   if FMeasuring then begin
     FGPUTimer.EndSample;Finished:=Timer;
@@ -1877,6 +1912,10 @@ begin
   Dest.Add('reflection_candidate_rebuilds',Int64(FReflectionCandidates.Rebuilds));
   Dest.Add('reflection_candidate_hits',Int64(FReflectionCandidates.Hits));
   Dest.Add('reflection_empty_views',Int64(FReflectionCandidates.EmptyViews));
+  FReceiverVisibility.Report(Dest);
+  Dest.Add('reflection_actor_collections',Int64(FActorCollections));
+  Dest.Add('reflection_actor_range_culled',Int64(FActorRangeCull));
+  Dest.Add('reflection_actor_range_passed',Int64(FActorRangePass));
   Dest.Add('extra_reflection_root',FExtraReflectionRoot<>nil);
   Dest.Add('enabled',FEnabled);Dest.Add('failed',FFailed);Dest.Add('error',FLastError);
   Dest.Add('world_assigned',FWorld<>nil);Dest.Add('frames',Int64(FFrames));

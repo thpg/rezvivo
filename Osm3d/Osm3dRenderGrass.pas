@@ -3,7 +3,7 @@ unit Osm3dRenderGrass;
 {$mode objfpc}{$H+}{$Q-}{$R-}
 interface
 uses {$IFDEF MSWINDOWS}Windows,{$ENDIF}Classes,SysUtils,Math,SyncObjs,CastleVectors,CastleBoxes,CastleFrustum,
-  CastleTransform,CastleRenderContext,{$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif},Osm3dGeomMesh,Osm3dGroundComposite,Osm3dTileX3D,GrassModel,GrassRenderer,Osm3dRiderShadow,Osm3dMotionPrefetch,Osm3dCameraPrefetch,
+  CastleTransform,CastleRenderContext,{$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif},Osm3dGeomMesh,Osm3dGroundComposite,Osm3dTileX3D,Osm3dGrassCover,GrassModel,GrassRenderer,Osm3dRiderShadow,Osm3dMotionPrefetch,Osm3dCameraPrefetch,
   Osm3dTripFlora,Osm3dTripGarden;
 type
   TGrassTriangle=packed record
@@ -15,6 +15,7 @@ type
   TPreparedGrassSource=record
     HadTriangles:Boolean; { preserve source-ID allocation, including density-zero legacy meshes }
     Triangles:TGrassTriangles;
+    Trees:TGrassTrees;
     Bounds:TBox3D;
   end;
   TPreparedGrassSources=array of TPreparedGrassSource;
@@ -100,13 +101,14 @@ function PrepareGrassSource(Mesh:TMesh;const TriMat:array of Integer;
   const Rules:TGrassSourceRules):TPreparedGrassSource;
 function PrepareGrassTileSource(Mesh:TMesh;const MatIds:array of Integer;
   OffX,OffZ:Single;ScaleX:Double;const Rules:TGrassSourceRules;
-  LegacyMaterial:Integer;const Verges:TVergeDistances=nil):TPreparedGrassSource;
-procedure PrepareBridgeGrass(var Source:TPreparedGrassSource;Model:TTileModel;
-  const Rec:TTileMeshRec;OffX,OffZ:Single;ScaleX:Double);
-procedure ClipBridgeGrass(var Source:TPreparedGrassSource;Model:TTileModel;
-  const Rec:TTileMeshRec;OffX,OffZ:Single;ScaleX:Double);
+  LegacyMaterial:Integer;const Verges:TVergeDistances=nil;
+  const GrassEdges:TGrassEdgeMasks=nil):TPreparedGrassSource;
+procedure PrepareGrassAtStructures(var Source:TPreparedGrassSource;Model:TTileModel;
+  const Rec:TTileMeshRec;OffX,OffZ:Single;ScaleX:Double;const Pads:TEntryPads=nil);
+procedure ClipGrassAtStructures(var Source:TPreparedGrassSource;Model:TTileModel;
+  const Rec:TTileMeshRec;OffX,OffZ:Single;ScaleX:Double;const Pads:TEntryPads=nil);
 implementation
-uses Generics.Collections,Osm3dSceneLighting, Osm3dRtxMaterials,CastleUriUtils,CastleLog,CastleApplicationProperties,Osm3dGlslLib,Osm3dWind,
+uses Generics.Collections,Osm3dManholeData,Osm3dGroundContacts,Osm3dSceneLighting, Osm3dRtxMaterials,CastleUriUtils,CastleLog,CastleApplicationProperties,Osm3dGlslLib,Osm3dWind,
   Osm3dGpuAccount,Osm3dRenderInstanced,Osm3dStudioSettings,Osm3dVegetationQuality,TreeMath,CastleTimeUtils,VegetationRenderOptions,GrassRoots
   {$ifndef OpenGLES},GL,GLExt{$endif}
   {$IFDEF TILE_MEM_PROFILE},Osm3dMemCensus{$ENDIF};
@@ -160,6 +162,7 @@ type
     Future,Follow:TGrassRegion;
     Box:TBox3D;
     Triangles:TGrassTriangles;
+    Trees:TGrassTrees;
     { The worker and both regions share one immutable source/index. }
     Spatial:TGrassSpatialIndex;
     constructor Create;
@@ -273,9 +276,57 @@ begin
 end;
 function PrepareGrassTileSource(Mesh:TMesh;const MatIds:array of Integer;
   OffX,OffZ:Single;ScaleX:Double;const Rules:TGrassSourceRules;
-  LegacyMaterial:Integer;const Verges:TVergeDistances):TPreparedGrassSource;
+  LegacyMaterial:Integer;const Verges:TVergeDistances;
+  const GrassEdges:TGrassEdgeMasks):TPreparedGrassSource;
 var Verts:TMeshVertexArray;Indices:TMeshIndexArray;I,N,A,B,C,M:Integer;
     Lo,Hi:TVector3;Legacy:Boolean;
+  function EdgeMask(Bits:Byte):Byte;inline;
+  begin Result:=(Bits or (Bits shr 3)) and 7 end;
+  { One signed distance plane per real path or shore edge. If two meet,
+    partition just that grass triangle along the angle bisector. An
+    island surrounded on all three sides meets at its incenter. The
+    original slope and world area are preserved without new GPU fields. }
+  procedure MarginFace(Bits:Byte);
+  var Mask:Byte;P,Q,R,Centre:TVector3;AB,BC,CA,Total:Single;
+    function Side(const U,V:TVector3):Single;
+    begin Result:=Hypot(U.X-V.X,U.Z-V.Z) end;
+    procedure Emit(const U,V:TVector3;Width:Single;Shore:Boolean);
+    var Height:Single;
+    begin
+      if Width<0.00001 then Exit;
+      Height:=Abs((Centre.X-U.X)*(V.Z-U.Z)-(Centre.Z-U.Z)*(V.X-U.X))/Width;
+      if Height<0.00001 then Exit;
+      with Result.Triangles[N] do begin
+        A:=U;B:=V;C:=Centre;Material:=M;
+        { A narrow footpath has a soft fringe. Leave the wet margin bare
+          right at the water, then restore patchy growth in about a metre. }
+        if Shore then begin
+          UpA:=-1.945;UpB:=UpA;UpC:=UpA-Height;
+        end else begin
+          UpA:=-2.335;UpB:=UpA;UpC:=UpA-1.72*Height;
+        end;
+      end;
+      Inc(N);
+    end;
+  begin
+    P:=Result.Triangles[N].A;Q:=Result.Triangles[N].B;R:=Result.Triangles[N].C;
+    Mask:=EdgeMask(Bits);
+    AB:=0;BC:=0;CA:=0;
+    if Mask and 1<>0 then AB:=Side(P,Q);
+    if Mask and 2<>0 then BC:=Side(Q,R);
+    if Mask and 4<>0 then CA:=Side(R,P);
+    Total:=AB+BC+CA;
+    if Total<0.00001 then begin Inc(N);Exit end;
+    case Mask of
+      1:Centre:=R;
+      2:Centre:=P;
+      4:Centre:=Q;
+      else Centre:=P+((Q-P)*CA+(R-P)*AB)*(1/Total);
+    end;
+    if AB>0 then Emit(P,Q,AB,(Bits and 8)<>0);
+    if BC>0 then Emit(Q,R,BC,(Bits and 16)<>0);
+    if CA>0 then Emit(R,P,CA,(Bits and 32)<>0);
+  end;
   function Accept(T:Integer):Boolean;
   begin
     A:=Indices[T*3];B:=Indices[T*3+1];C:=Indices[T*3+2];
@@ -295,7 +346,10 @@ begin
   Verts:=Mesh.Vertices;Indices:=Mesh.Indices;Legacy:=Length(MatIds)=0;
   if not Legacy and(Length(MatIds)<>Length(Verts))then
     raise EArgumentException.Create('Grass source material/vertex count mismatch');
-  N:=0;for I:=0 to Mesh.TriangleCount-1 do if Accept(I)then Inc(N);
+  N:=0;for I:=0 to Mesh.TriangleCount-1 do if Accept(I)then begin
+    Inc(N);
+    if (I<Length(GrassEdges)) and (EdgeMask(GrassEdges[I]) in [3,5,6,7]) then Inc(N,2);
+  end;
   Result.HadTriangles:=Legacy or(N>0);
   SetLength(Result.Triangles,N);if N=0 then Exit;N:=0;
   Lo:=Vector3(1e30,1e30,1e30);Hi:=Vector3(-1e30,-1e30,-1e30);
@@ -308,7 +362,11 @@ begin
       same affine slot to carry the signed distance instead. Negative
       values below -1 are reserved for this encoding. All three vertices
       switch together, never interpolate distance against a slope. }
-    if (Length(Verges)>=Length(Verts)) and
+    { Share each single bank distance with its neighbours. Corners
+      between several genuine shoreline or trail edges still need the
+      bisector split, otherwise three wet endpoints erase the interior. }
+    if not ((I<Length(GrassEdges)) and ((GrassEdges[I] and 56)<>0) and
+       (EdgeMask(GrassEdges[I]) in [3,5,6,7])) and (Length(Verges)>=Length(Verts)) and
        (Min(Verges[A],Min(Verges[B],Verges[C]))<1.25) and
        (Min(Result.Triangles[N].UpA,Min(Result.Triangles[N].UpB,Result.Triangles[N].UpC))>=0.88) then begin
       Result.Triangles[N].UpA:=-2-Verges[A];Result.Triangles[N].UpB:=-2-Verges[B];
@@ -316,15 +374,19 @@ begin
     end;
     Result.Triangles[N].Material:=M;
     with Result.Triangles[N]do begin GrassBoundsPoint(A,Lo,Hi);GrassBoundsPoint(B,Lo,Hi);GrassBoundsPoint(C,Lo,Hi);end;
-    Inc(N);
+    if (I<Length(GrassEdges)) and (GrassEdges[I]<>0) and
+       (Min(Result.Triangles[N].UpA,Min(Result.Triangles[N].UpB,Result.Triangles[N].UpC))>=0.88) then
+      MarginFace(GrassEdges[I])
+    else Inc(N);
   end;
+  if N<>Length(Result.Triangles) then SetLength(Result.Triangles,N);
   Result.Bounds:=Box3D(Lo-Vector3(1.5,0.1,1.5),Hi+Vector3(1.5,1.6,1.5));
 end;
 { Keep the boolean operation in tile space. At 317 km adding the world
   offset first rounds a local intersection to a 31 mm step. Translate the
   completed source only once, with the same projection as the ground. }
-procedure PrepareBridgeGrass(var Source:TPreparedGrassSource;Model:TTileModel;
-  const Rec:TTileMeshRec;OffX,OffZ:Single;ScaleX:Double);
+procedure PrepareGrassAtStructures(var Source:TPreparedGrassSource;Model:TTileModel;
+  const Rec:TTileMeshRec;OffX,OffZ:Single;ScaleX:Double;const Pads:TEntryPads);
 var I:Integer;Lo,Hi:TVector3;
   procedure Project(var P:TVector3);inline;
   begin
@@ -332,7 +394,7 @@ var I:Integer;Lo,Hi:TVector3;
     GrassBoundsPoint(P,Lo,Hi);
   end;
 begin
-  ClipBridgeGrass(Source,Model,Rec,0,0,1);
+  ClipGrassAtStructures(Source,Model,Rec,0,0,1,Pads);
   if Length(Source.Triangles)=0 then begin Source.Bounds:=TBox3D.Empty;Exit end;
   Lo:=Vector3(1e30,1e30,1e30);Hi:=Vector3(-1e30,-1e30,-1e30);
   for I:=0 to High(Source.Triangles) do with Source.Triangles[I] do begin
@@ -609,6 +671,7 @@ var I,Selected,X,Z,X0,X1,Z0,Z1,MinX,MinZ,N,K,C,Dest,Grid,BuildRadius:Integer;
     Counts,Offsets,Fills:array of Integer;
     CandidateIds:TGrassTriangleIds;
     Meadow:TTripMeadow;
+    Cover:TGrassCover;RowSize:Integer;
     SkipGrass:Boolean;
 begin
   Result:=TGrassResult.Create;Result.Id:=Job.Source.Id;Result.CameraX:=Job.CameraX;Result.CameraZ:=Job.CameraZ;
@@ -623,7 +686,9 @@ begin
   SkipGrass:=Job.Planting in [tbFlowersOnly,tbSnow];
   if Job.Planting<>tbNone then Meadow.Start(MinX,MinZ,Grid*CELL);
   if SkipGrass then P:=Default(TGrassPatch);
+  RowSize:=Grid*CELL+1;
   if not SkipGrass then begin
+    Cover:=BuildGrassCover(Job.Source.Trees,MinX,MinZ,Grid*CELL);
     SetLength(Counts,Grid*Grid*8);SetLength(Offsets,Length(Counts));SetLength(Fills,Length(Counts));
   end;
   if UseSpatialIndex then CandidateIds:=GrassSpatialCandidates(Job.Source,
@@ -665,6 +730,8 @@ begin
         P.AX:=T.A.X-P.Base.X;P.AZ:=T.A.Z-P.Base.Z;P.BX:=T.B.X-P.Base.X;P.BZ:=T.B.Z-P.Base.Z;P.CX:=T.C.X-P.Base.X;P.CZ:=T.C.Z-P.Base.Z;
         if Job.Planting<>tbNone then Meadow.Cover(P,X,Z);
         if SkipGrass or not PatchIntersects(P)then Continue;
+        if Length(Cover)>0 then
+          SetGrassCover(P,GrassCornerWeights(Cover,RowSize,(Z-MinZ)*RowSize+X-MinX,P));
         if N=Length(Raw)then begin SetLength(Raw,Max(2048,N*2));SetLength(CellId,Length(Raw));end;
         C:=(((Z-MinZ)div CELL)*GRID+(X-MinX)div CELL)*8+Round(P.Kind);Raw[N]:=P;CellId[N]:=C;Inc(Counts[C]);Inc(N);
       end;
@@ -781,6 +848,7 @@ begin
     Source.Id:=FNextId;Source.CenterX:=CX;Source.CenterZ:=CZ;
     Source.Box:=Prepared.Bounds;
     Source.Triangles:=Prepared.Triangles;Prepared.Triangles:=nil;
+    Source.Trees:=Prepared.Trees;
     FSources.Add(Source);Source:=nil;Prepared:=Default(TPreparedGrassSource);RebuildBox;
   finally if Source<>nil then Source.Release;end;
 end;
@@ -1097,7 +1165,7 @@ begin
   { LocalRender collects the world's shapes; their ground pixels do not exist
     yet. Draw at the start of the blending stage, after all opaque geometry
     but before water/shadow catchers. The canopy can then blend with actual
-    soil rather than the background. Blades/cards still write opaque depth. }
+    soil rather than the background. Live blades share the soil depth. }
   FRenderView:=Params.RenderingCamera.Matrix;
   FRenderCameraId:=PtrUInt(Params.RenderingCamera.Camera);
   Params.AddRenderEvent(@RenderAfterOpaque);
@@ -1336,6 +1404,9 @@ begin
   end;
   if WorldSnowCover>=0.95 then Exit;
   FRenderer.BeginFrame(P,V,M,Vec(Camera.X,Camera.Y,Camera.Z),Vec(Sun.X,Sun.Y,Sun.Z),VegetationWindNow,VegetationWindBaseSpeed/3);
+  FRenderer.SetSeason(WorldSeasonPhase);
+  if (GrassContactFrame.Camera=FRenderCameraId) and (GrassContactFrame.Count>0) then
+    FRenderer.SetGroundContacts(GrassContactFrame.Count,@GrassContactFrame.Rows[0]);
   FShadowBinding.Bind(1);glActiveTexture(GL_TEXTURE0);
   CurrentProfiles:=FRenderer.Profiles;
     for I:=0 to FSources.Count-1 do begin
@@ -1363,10 +1434,17 @@ begin
      { Sort already coalesced ranges, never split them into per-patch draws. }
      if VegetationDepthOrder and (FDrawRunCount>1) then SortRuns(0,FDrawRunCount-1);
      if VegetationAcceptedRoots and (FDrawRunCount>1) then MergeAccepted;
-     for I:=0 to FDrawRunCount-1 do with FDrawRuns[I] do begin
+     { Draw the canopy carpet first: it must never cover the live blades.
+       Each group still uses its original coalesced ranges and depth test.
+       A fraction of a blade cannot supply a full depth sample to the
+       fullscreen light and contact reconstruction. Keep the soil depth. }
+     for I:=0 to FDrawRunCount-1 do with FDrawRuns[I] do if Distant then
+       Inc(FDrawCalls,FRenderer.Draw(Buffer,First,Count,True,Kind,Depth,False,Distance));
+     glDepthMask(GL_FALSE);
+     for I:=FDrawRunCount-1 downto 0 do with FDrawRuns[I] do if not Distant then begin
        if Accepted then begin
          Inc(FDrawCalls,FRenderer.DrawAccepted(PatchTexture,RootBuffer,HeadBuffer,1024,RootFirst,RootCount,StableCount,HeadFirst,HeadCount,WeedCount,Kind,Depth,Distance));
-       end else Inc(FDrawCalls,FRenderer.Draw(Buffer,First,Count,Distant,Kind,Depth,False,Distance));
+       end else Inc(FDrawCalls,FRenderer.Draw(Buffer,First,Count,False,Kind,Depth,False,Distance));
      end;
   finally
     if FRenderer<>nil then FRenderer.EndFrame;

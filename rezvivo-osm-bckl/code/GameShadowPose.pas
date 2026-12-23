@@ -18,10 +18,12 @@ type
 
 { Coordinates are local to the same parent as the model. The raster proxy
   and local lights use the same animated skeleton and frame dimensions. }
-procedure ReadShadowPose(Bike:TBikeInstance; Character:TCharacterInstance; out Pose:TShadowPose);
+procedure ReadShadowPose(Bike:TBikeInstance; Character:TCharacterInstance; out Pose:TShadowPose;
+  Compact:Boolean=False);
 
 implementation
-procedure ReadShadowPose(Bike:TBikeInstance; Character:TCharacterInstance; out Pose:TShadowPose);
+procedure ReadShadowPose(Bike:TBikeInstance; Character:TCharacterInstance; out Pose:TShadowPose;
+  Compact:Boolean);
 var A,B,D:TVector3;
   function Joint(const Name:string;out P:TVector3):Boolean;
   begin
@@ -50,7 +52,13 @@ begin
   { A bike can already have its frame and wheels while the rider asset
     is absent. Clear a previous body pose and still update the bike. }
   Pose:=Default(TShadowPose);
-  if Character<>nil then begin
+  if (Character<>nil) and Compact then begin
+    { Keep wheel circles exact, use three capsules for the distant body.
+      Read only these joints. Missing joints must not shift segment IDs. }
+    Limb('Pelvis','Head',0.17);
+    Limb('R_Thigh','R_Foot',0.09);
+    Limb('L_Thigh','L_Foot',0.09);
+  end else if Character<>nil then begin
     Limb('Pelvis','Spine02',0.17);Limb('Spine02','NeckTwist01',0.18);
     Limb('R_Upperarm','R_Forearm',0.052);Limb('R_Forearm','R_Hand',0.040);
     Limb('L_Upperarm','L_Forearm',0.052);Limb('L_Forearm','L_Hand',0.040);
@@ -61,9 +69,11 @@ begin
     end;
   end;
   if (Bike<>nil)and not Bike.OnFoot then begin
-  Frame('bb','seat_tube_top',0.025);Frame('bb','head_tube_bottom',0.025);
-  Frame('seat_tube_top','head_tube_top',0.022);Frame('bb','rear_axle',0.018);
-  Frame('seat_tube_top','rear_axle',0.014);Frame('head_tube_bottom','front_axle',0.022);
+    if not Compact then begin
+      Frame('bb','seat_tube_top',0.025);Frame('bb','head_tube_bottom',0.025);
+      Frame('seat_tube_top','head_tube_top',0.022);Frame('bb','rear_axle',0.018);
+      Frame('seat_tube_top','rear_axle',0.014);Frame('head_tube_bottom','front_axle',0.022);
+    end;
     if Bike.BikeAnchor('rear_axle',Pose.Wheels[Pose.WheelCount]) then Inc(Pose.WheelCount);
     if Bike.BikeAnchor('front_axle',Pose.Wheels[Pose.WheelCount]) then Inc(Pose.WheelCount);
   end;

@@ -100,7 +100,7 @@ begin
         Slope:=Side*(0.18+0.91*T);Length:=0.045+0.041*T end;
       1:begin X:=Side*(0.184+0.079*T+0.033*AnchorX);Y:=1.057+0.122*T+0.026*AnchorY;
         Slope:=Side*(-0.19+0.74*T);Length:=0.085-0.020*T end;
-      2:begin X:=Side*(0.335+0.065*T);Y:=1.055+0.110*T;
+      2:begin X:=Side*(0.328+0.075*T);Y:=1.045+0.122*T;
         Slope:=Side*(-0.70+1.20*T);Length:=0.025+0.040*Rand end;
       else begin X:=Side*(0.055+0.080*T);Y:=1.055+0.080*T;
         Slope:=Side*(-0.16-0.26*T);Length:=0.037+0.020*Rand end;
@@ -116,6 +116,13 @@ begin
       Y:=Y-0.008;
     end;
   end;
+end;
+function PocketSupport(const U,Y:Single):Single;inline;
+begin
+  { The 1.70 m authored mesh uses the same canonical 1.8 m rest frame as
+    riderFabricRest and the construction atlas. Include both return walls. }
+  Result:=GarmentSmooth((Abs(U)-0.285)/0.025)*GarmentSmooth((Y-1.005)/0.020)*
+    GarmentSmooth((1.225-Y)/0.035);
 end;
 procedure GarmentHeight(const Recipe:TGarmentRecipe;X,Y:Single;out Broad,Fine:Single);
 var I:Integer;U,V,Along,H,Seam,Sewn:Single;F:TGarmentFold;
@@ -143,13 +150,36 @@ begin
     Free side panels retain geometric buckling. This is a band split at a
     sewn constraint, not a second wrinkle painted over the same height. }
   U:=X-GarmentPanelCircumference*Floor(X/GarmentPanelCircumference+0.5);
-  Sewn:=GarmentSmooth((Abs(U)-0.285)/0.025)*GarmentSmooth((Y-1.005)/0.020)*
-    GarmentSmooth((1.225-Y)/0.035);
+  Sewn:=PocketSupport(U,Y);
   Fine:=Fine+Broad*Sewn;Broad:=Broad*(1-Sewn);
 end;
+{ Precomputed positive half of the profile in the bake footprint.
+  exp(-t) = exp(-k/64) * exp(k/64-t), |k/64-t| <= 1/64.
+  The sixth-order remainder is below 5e-17. Leave the continuous sampler
+  independent so it can also be used to validate the atlas. }
+const FoldSteps=64;
+var FoldProfile:array[0..16*FoldSteps] of Double;
+
+procedure InitFoldProfile;
+var I:Integer;
+begin
+  for I:=0 to High(FoldProfile)do FoldProfile[I]:=Exp(-I/FoldSteps);
+end;
+
+function FoldExp(T:Double):Double;inline;
+var K:Integer;D:Double;
+begin
+  K:=Trunc(T*FoldSteps);
+  if Cardinal(K)>High(FoldProfile)then Exit(Exp(-T));
+  D:=K*(1.0/FoldSteps)-T;
+  Result:=FoldProfile[K]*(1+D*(1+D*(0.5+D*(1/6+D*(1/24+D*(1/120+D/720))))));
+end;
+
 procedure BakeGarmentHeight(const Recipe:TGarmentRecipe;out Broad,Fine:TGarmentHeights);
 const W=GarmentAtlasWidth;H=GarmentAtlasHeight;
-var F:TGarmentFold;I,X,Y,K,X0,X1,Y0,Y1:Integer;PX,PY,U,V,Along,Envelope,Value,Seam,Sewn:Single;
+var F:TGarmentFold;I,X,Y,K,X0,X1,Y0,Y1:Integer;PX,PY,U,V,Along,Envelope,Value,Seam,Sewn,Lower,Upper:Single;
+  Horizontal:array[0..W-1] of Single;
+  Column:Integer;
 begin
   { Rasterize each curve only over its footprint. Doubling atlas resolution
     must not turn bot creation into W*H*FoldCount exponential evaluations. }
@@ -165,25 +195,34 @@ begin
       PY:=F.Y+F.Slope*U+F.Curve*U*U;
       Y0:=Max(0,Floor((PY-4*F.Width-1)/0.48*H));
       Y1:=Min(H-1,Ceil((PY+5*F.Width-1)/0.48*H));
+      Column:=((X mod W)+W)mod W;
       for Y:=Y0 to Y1 do begin
         V:=(1+(Y+0.5)/H*0.48-PY)/F.Width;
         if(V< -4)or(V>5)then Continue;
-        Value:=Envelope*Exp(-0.5*V*V);
-        K:=Y*W+((X mod W)+W)mod W;
+        Value:=Envelope*FoldExp(0.5*V*V);
+        K:=Y*W+Column;
         if F.Broad then Broad[K]:=Broad[K]+Value
-        else Fine[K]:=Fine[K]+Value-Envelope*Exp(-0.5*Sqr(V-1.65))*0.42;
+        else Fine[K]:=Fine[K]+Value-Envelope*FoldExp(0.5*Sqr(V-1.65))*0.42;
       end;
     end;
+  end;
+  for X:=0 to W-1 do begin
+    PX:=((X+0.5)/W-0.5)*GarmentPanelCircumference;
+    Horizontal[X]:=GarmentSmooth((Abs(PX)-0.285)/0.025);
   end;
   for Y:=0 to H-1 do begin
     PY:=1+(Y+0.5)/H*0.48;
     Seam:=GarmentSmooth((PY-1.005)/0.035)*GarmentSmooth((1.455-PY)/0.07);
+    Lower:=GarmentSmooth((PY-1.005)/0.020);
+    Upper:=GarmentSmooth((1.225-PY)/0.035);
     for X:=0 to W-1 do begin
-      PX:=((X+0.5)/W-0.5)*GarmentPanelCircumference;K:=Y*W+X;
-      Sewn:=GarmentSmooth((Abs(PX)-0.285)/0.025)*GarmentSmooth((PY-1.005)/0.020)*GarmentSmooth((1.225-PY)/0.035);
+      K:=Y*W+X;
+      Sewn:=Horizontal[X]*Lower*Upper;
       Broad[K]:=Broad[K]*Seam;Fine[K]:=Fine[K]*Seam+Broad[K]*Sewn;
       Broad[K]:=Broad[K]*(1-Sewn);
     end;
   end;
 end;
+initialization
+  InitFoldProfile;
 end.

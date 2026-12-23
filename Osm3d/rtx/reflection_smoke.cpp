@@ -23,6 +23,8 @@ int wmain(int argc,wchar_t** argv){
 #define FN(n,ret,...) auto n=reinterpret_cast<ret(__cdecl*)(__VA_ARGS__)>(GetProcAddress(lib,#n));if(!n)return 4
  FN(rzrt_create,void*,const wchar_t*,uint32_t,uint32_t,uint32_t);FN(rzrt_destroy,void,void*);FN(rzrt_error,const char*);
  FN(rzrt_scene_materials,int,void*,const float*,uint32_t,const void*,uint32_t,uint64_t,const Surface*);
+ FN(rzrt_world_visibility,void,void*,uint32_t);
+ FN(rzrt_begin_building_range,int,void*);
  FN(rzrt_scene_begin,int,void*,int);FN(rzrt_mesh_begin,int,void*,uint32_t,uint32_t,uint32_t);FN(rzrt_mesh_end,int,void*);
  FN(rzrt_scene_chunk,int,void*,const float*,uint32_t,const Surface*);FN(rzrt_scene_commit,int,void*,const void*,uint32_t,uint64_t);
  FN(rzrt_cache_stat,uint64_t,void*,uint32_t);
@@ -196,7 +198,7 @@ int wmain(int argc,wchar_t** argv){
   return true;
  };
  int exitCode=0;
- for(int cycle=0;cycle<3;++cycle){
+ for(int cycle=0;cycle<(parkedOnly?3:4);++cycle){
   void* c=rzrt_create(argv[2],128,16,4);if(!c){puts(rzrt_error());exitCode=5;break;}
   if(parkedOnly){
    if(!testParked(c,cycle))exitCode=21;
@@ -208,6 +210,10 @@ int wmain(int argc,wchar_t** argv){
   Surface material[2]{};for(auto& s:material){s.n[2]=-1;s.c[0]=.7f;s.c[1]=.1f;s.c[2]=.1f;}
   auto uploadScene=[&](uint64_t id){
    if(cycle==0)return rzrt_scene_materials(c,xyz,2,nullptr,0,id,material)!=0;
+   if(cycle==3 && id==1){
+    return rzrt_scene_begin(c,0)&&rzrt_mesh_begin(c,2,0,0)&&rzrt_begin_building_range(c)&&
+      rzrt_scene_chunk(c,xyz,2,material)&&rzrt_mesh_end(c)&&rzrt_scene_commit(c,nullptr,0,id);
+   }
    if(cycle==2){
     // Exercise asynchronous BLAS compaction, without changing visible pixels.
     const uint32_t n=131074;
@@ -245,6 +251,18 @@ int wmain(int argc,wchar_t** argv){
    glBindTexture(GL_TEXTURE_2D,rzrt_reflection_texture(c,2));glGetTexImage(GL_TEXTURE_2D,0,GL_RGBA,GL_FLOAT,result.data());
    for(int y=0;y<height;++y)for(int x=0;x<width;++x){int i=(y*width+x)*4;bool hit=x<width/2;
     if(std::abs(result[i+3]-(hit?1.f:0.f))>.001f || (hit && result[i]<result[i+1]*2.f))++mismatches;}
+   if(cycle==3){
+    for(uint32_t mask : {98u,114u}){
+     rzrt_world_visibility(c,mask);
+     if(rzrt_reflect(c,&camera,1)!=1){exitCode=22;break;}
+     glBindTexture(GL_TEXTURE_2D,rzrt_reflection_texture(c,2));
+     glGetTexImage(GL_TEXTURE_2D,0,GL_RGBA,GL_FLOAT,result.data());
+     for(int y=0;y<height;++y)for(int x=0;x<width;++x){
+      bool hit=mask==114u && x<width/2;
+      if(std::abs(result[(y*width+x)*4+3]-(hit?1.f:0.f))>.001f)++mismatches;
+     }
+    }
+   }
    if(rzrt_reflect(c,&camera,999)!=0){exitCode=9;break;}
    rzrt_trace(c,zones.data(),1);++frames;
   }

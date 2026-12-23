@@ -108,7 +108,16 @@ type
     UVMaxX:        Single;
   end;
 
+  { Kept only until the terrain has been draped. Steps and ground must
+    share the same sides, including the turns between two risers. }
+  TStairRibbon = record
+    Way:TOSMWay;
+    Edges:TRibbonEdgePointArray;
+  end;
+  TStairRibbons = array of TStairRibbon;
+
   TRoadMeshes = record
+    StairRibbons:TStairRibbons;
     Major:     TMesh;
     Secondary: TMesh;
     Minor:     TMesh;
@@ -140,6 +149,14 @@ type
     по узлу >= 3: пересечения и Т-контакты; продолжения end-to-end и изломы
     одиночной дороги — НЕ развязки). Скругление в этих узлах подавляется. }
   TRoadJunctionIdArray = array of Int64;
+  TFootwayEnd = record
+    NodeId:Int64;
+    Normal:TVector2;
+    HalfWidth:Single;
+  end;
+  TFootwayEnds=array[0..1] of TFootwayEnd;
+  PFootwayEnds=^TFootwayEnds;
+  PPathEdges=^TRibbonEdgePointArray;
 
   TRoadCenterlineSeg = record
     X0, Z0: Single;
@@ -153,6 +170,9 @@ type
       O3RS v2 (BRIDGE_SNAP), чтобы снаппер предпочитал настил дороге под
       пролётом. }
     IsBridge: Boolean;
+    { Generation-only. A single straight, paved surface path with no
+      explicit longitudinal profile. Never stored in the tile or sidecar. }
+    CanGradeLink: Boolean;
     Surface: TRoadSurfaceProfile;
     Traffic: TTrafficRoadInfo;
   end;
@@ -195,7 +215,8 @@ type
       const AJunctionIds: TRoadJunctionIdArray = nil;
       ARawForCarve: Boolean = False;
       const AChainRefs: TRoadJunctionIdArray = nil;
-      Clearance:TSidewalkClearance = nil);
+      Clearance:TSidewalkClearance = nil; FootwayEnds:PFootwayEnds=nil;
+      SharedEdges:PPathEdges=nil; FitTextureEdges:Boolean=False);
 
     class function BuildAll(Dataset: TOSMDataset; HM: THeightmap;
       Projection: TLocalProjection;
@@ -206,6 +227,8 @@ type
       AIntRings: Boolean = False): TRoadMeshes;
   end;
 
+
+function OsmWayHasSteps(Tags:TOSMTags):Boolean;
 
 { True when a way carries a bridge=* tag with a truthy value (anything other
   than empty / no / false / 0). Single source of truth shared by:
@@ -299,7 +322,7 @@ function GroundSidewalk(Tags:TOSMTags):Boolean;
 
 implementation
 
-uses Osm3dRoadJunctions;
+uses Osm3dRoadJunctions, Osm3dWorkerPool, Osm3dMeasuredRoadHeight;
 
 { Streets-gl materialTable from getPathParamsFromTags.ts:3-21. }
 function ParseSurfaceMaterial(const Surface: string): TPathMaterial;
@@ -510,6 +533,11 @@ begin
     else Result.SurfaceKind:=ROAD_SURFACE_OTHER;
   end;
 
+  if (Result.Kind=rkFootway) and (Result.Material=pmWood) then
+    Result.SurfaceKind:=ROAD_SURFACE_WOOD;
+  if (Result.Kind in [rkFootway,rkCycleway]) and (SurfaceTag='paving_stones') then
+    Result.SurfaceKind:=ROAD_SURFACE_PAVERS;
+
   { Highway=path with surface=asphalt/concrete: keep rkFootway but
     promote material to pavement so it renders smooth.
     Highway=path/footway/cycleway with surface=sand: re-route to
@@ -687,6 +715,109 @@ begin
   if Length(Ord) > 1 then QS(0, High(Ord));
 end;
 
+type
+  TEdgeStations=array of record R,L:Single end;
+
+{ A bevel or a round join sweeps the outside edge while the centre and
+  the inside corner stay put. Constant centreline V at that join collapses
+  the whole fan onto a texture row. Bound the texture distance along each
+  edge instead. Approach the nominal station from both directions so the
+  correction stays local and does not depend on the OSM way direction.
+  Both passes obey the same slope bounds, as does their mean. }
+procedure FitPathStations(const Edges:TRibbonEdgePointArray;out Stations:TEdgeStations);
+const
+  MinScale=0.84;
+  MaxScale=1.28;
+var
+  I,N:Integer;
+  BackR,BackL:Single;
+  function Advance(const A,B:TXZ;Last,Goal:Single):Single;inline;
+  var D:Single;
+  begin
+    D:=Sqrt(Sqr(B.X-A.X)+Sqr(B.Z-A.Z));
+    Result:=EnsureRange(Goal,Last+MinScale*D,Last+MaxScale*D);
+  end;
+begin
+  Stations:=nil;
+  N:=High(Edges);
+  I:=1;
+  while (I<=N) and (Edges[I].AccumLen>Edges[I-1].AccumLen) do Inc(I);
+  if I>N then Exit;
+  SetLength(Stations,N+1);
+  Stations[0].R:=Edges[0].AccumLen;Stations[0].L:=Edges[0].AccumLen;
+  for I:=1 to N do begin
+    Stations[I].R:=Advance(Edges[I-1].Right,Edges[I].Right,Stations[I-1].R,Edges[I].AccumLen);
+    Stations[I].L:=Advance(Edges[I-1].Left,Edges[I].Left,Stations[I-1].L,Edges[I].AccumLen);
+  end;
+  BackR:=-Edges[N].AccumLen;BackL:=BackR;
+  for I:=N downto 0 do begin
+    if I<N then begin
+      BackR:=Advance(Edges[I+1].Right,Edges[I].Right,BackR,-Edges[I].AccumLen);
+      BackL:=Advance(Edges[I+1].Left,Edges[I].Left,BackL,-Edges[I].AccumLen);
+    end;
+    Stations[I].R:=(Stations[I].R-BackR)*0.5;
+    Stations[I].L:=(Stations[I].L-BackL)*0.5;
+  end;
+end;
+
+procedure EmitRibbonFootprint(const Edges:TRibbonEdgePointArray;
+  var Bag:TLatRingBag; AUVMesh:TMesh; OsmId:Int64;
+  UVScaleY,UVMinX,UVMaxX:Single; FitTextureEdges:Boolean);
+var
+  Stations:TEdgeStations;
+  LeftV0,LeftV1:Single;
+  J, n2, a, b, c, d: Integer;
+  Ring: array of TScatterPoint;
+  up: TVector3;
+  V0, V1: Single;
+  UseUV: Boolean;
+begin
+  n2 := Length(Edges);
+  SetLength(Ring, n2 * 2);
+  for J := 0 to n2 - 1 do
+  begin
+    Ring[J].X := Edges[J].Right.X;
+    Ring[J].Z := Edges[J].Right.Z;
+    Ring[n2 * 2 - 1 - J].X := Edges[J].Left.X;
+    Ring[n2 * 2 - 1 - J].Z := Edges[J].Left.Z;
+  end;
+  BagAddRingWorld(Bag, Ring, True);
+  if AUVMesh <> nil then
+  begin
+    up := Vector3(0, 1, 0);
+    UseUV := UVScaleY > 0;
+    AUVMesh.CurrentOsmId := OsmId;
+    Stations:=nil;
+    if FitTextureEdges and UseUV then FitPathStations(Edges,Stations);
+    for J := 0 to n2 - 2 do
+    begin
+      if Stations<>nil then begin
+        V0:=Stations[J].R/UVScaleY;LeftV0:=Stations[J].L/UVScaleY;
+        V1:=Stations[J+1].R/UVScaleY;LeftV1:=Stations[J+1].L/UVScaleY;
+      end else if UseUV then
+      begin
+        V0 := Edges[J    ].AccumLen / UVScaleY;
+        V1 := Edges[J + 1].AccumLen / UVScaleY;
+        LeftV0:=V0;LeftV1:=V1;
+      end
+      else
+      begin
+        V0 := 0; V1 := 0; LeftV0:=0; LeftV1:=0;
+      end;
+      a := AUVMesh.AddVertex(Vector3(Edges[J  ].Right.X, 0, Edges[J  ].Right.Z),
+        up, Vector2(UVMinX, V0));
+      b := AUVMesh.AddVertex(Vector3(Edges[J  ].Left.X,  0, Edges[J  ].Left.Z),
+        up, Vector2(UVMaxX, LeftV0));
+      c := AUVMesh.AddVertex(Vector3(Edges[J+1].Left.X,  0, Edges[J+1].Left.Z),
+        up, Vector2(UVMaxX, LeftV1));
+      d := AUVMesh.AddVertex(Vector3(Edges[J+1].Right.X, 0, Edges[J+1].Right.Z),
+        up, Vector2(UVMinX, V1));
+      AUVMesh.AddQuad(a, b, c, d);
+    end;
+    AUVMesh.CurrentOsmId := 0;
+  end;
+end;
+
 class procedure TRoadBuilder.AppendWayRibbon(Way: TOSMWay;
   Dataset: TOSMDataset; HM: THeightmap; Projection: TLocalProjection;
   Width, Lift, UVScaleY: Single;
@@ -699,7 +830,8 @@ class procedure TRoadBuilder.AppendWayRibbon(Way: TOSMWay;
   const AJunctionIds: TRoadJunctionIdArray;
   ARawForCarve: Boolean;
   const AChainRefs: TRoadJunctionIdArray;
-  Clearance:TSidewalkClearance);
+  Clearance:TSidewalkClearance;FootwayEnds:PFootwayEnds;
+  SharedEdges:PPathEdges; FitTextureEdges:Boolean);
 var
   N, I: Integer;
   Node: TOSMNode;
@@ -716,52 +848,31 @@ var
   SubRefs: TRoadJunctionIdArray;   { типизированный срез для рекурсии резки }
   lo, hi, mid: Integer;
 
-  procedure EmitIntRingAndUV;
-  var
-    J, n2, a, b, c, d: Integer;
-    Ring: array of TScatterPoint;
-    up: TVector3;
-    V0, V1: Single;
-    UseUV: Boolean;
+  procedure MeetRoadEnd(const Cap:TFootwayEnd;Endpoint,Adjacent,NodeIndex:Integer);
+  var E:TRibbonEdgePoint;NX,NZ,TX,TZ,D,W,L,CX,CZ,DR,DL,Limit:Double;
   begin
-    n2 := Length(Edges);
-    SetLength(Ring, n2 * 2);
-    for J := 0 to n2 - 1 do
-    begin
-      Ring[J].X := Edges[J].Right.X;
-      Ring[J].Z := Edges[J].Right.Z;
-      Ring[n2 * 2 - 1 - J].X := Edges[J].Left.X;
-      Ring[n2 * 2 - 1 - J].Z := Edges[J].Left.Z;
-    end;
-    BagAddRingWorld(ABag^, Ring, True);
-    if AUVMesh <> nil then
-    begin
-      up := Vector3(0, 1, 0);
-      UseUV := UVScaleY > 0;
-      AUVMesh.CurrentOsmId := Target.CurrentOsmId;
-      for J := 0 to n2 - 2 do
-      begin
-        if UseUV then
-        begin
-          V0 := Edges[J    ].AccumLen / UVScaleY;
-          V1 := Edges[J + 1].AccumLen / UVScaleY;
-        end
-        else
-        begin
-          V0 := 0; V1 := 0;
-        end;
-        a := AUVMesh.AddVertex(Vector3(Edges[J  ].Right.X, 0, Edges[J  ].Right.Z),
-          up, Vector2(UVMinX, V0));
-        b := AUVMesh.AddVertex(Vector3(Edges[J  ].Left.X,  0, Edges[J  ].Left.Z),
-          up, Vector2(UVMaxX, V0));
-        c := AUVMesh.AddVertex(Vector3(Edges[J+1].Left.X,  0, Edges[J+1].Left.Z),
-          up, Vector2(UVMaxX, V1));
-        d := AUVMesh.AddVertex(Vector3(Edges[J+1].Right.X, 0, Edges[J+1].Right.Z),
-          up, Vector2(UVMinX, V1));
-        AUVMesh.AddQuad(a, b, c, d);
-      end;
-      AUVMesh.CurrentOsmId := 0;
-    end;
+    if (Cap.HalfWidth<=0) or (Cap.NodeId<>Refs[NodeIndex]) then Exit;
+    E:=Edges[Endpoint];CX:=Center[NodeIndex].X;CZ:=Center[NodeIndex].Z;
+    { Project the two ends of the transverse edge onto the end plane of
+      the wider street. Move along the walking direction, leaving the
+      centre line, texture station and the motor surface untouched. }
+    TX:=E.Right.Z-E.Left.Z;TZ:=E.Left.X-E.Right.X;
+    W:=Hypot(TX,TZ);
+    if W<0.10 then Exit;
+    TX:=TX/W;TZ:=TZ/W;
+    NX:=Cap.Normal.X;NZ:=Cap.Normal.Y;
+    D:=TX*NX+TZ*NZ;
+    if Abs(D)<0.866 then Exit;
+    DR:=((CX-E.Right.X)*NX+(CZ-E.Right.Z)*NZ)/D;
+    DL:=((CX-E.Left.X)*NX+(CZ-E.Left.Z)*NZ)/D;
+    L:=Abs(Edges[Adjacent].AccumLen-E.AccumLen);
+    Limit:=Min(0.75,0.42*L);
+    if (Abs(DR)>Limit) or (Abs(DL)>Limit) then Exit;
+    E.Right.X:=E.Right.X+DR*TX;E.Right.Z:=E.Right.Z+DR*TZ;
+    E.Left.X:=E.Left.X+DL*TX;E.Left.Z:=E.Left.Z+DL*TZ;
+    if (Hypot(E.Right.X-CX,E.Right.Z-CZ)>Cap.HalfWidth-0.02) or
+       (Hypot(E.Left.X-CX,E.Left.Z-CZ)>Cap.HalfWidth-0.02) then Exit;
+    Edges[Endpoint]:=E;
   end;
 
   { Edge-based flat-quad fallback (no terrain sampler). Mirrors
@@ -896,12 +1007,12 @@ begin
       Move(Refs[0], SubRefs[0], I * SizeOf(Int64));
       AppendWayRibbon(Way, Dataset, HM, Projection, Width, Lift, UVScaleY,
         UVMinX, UVMaxX, Target, Sampler, Progress, ABag, AUVMesh,
-        AJunctionIds, ARawForCarve, SubRefs, Clearance);
+        AJunctionIds, ARawForCarve, SubRefs, Clearance,FootwayEnds,nil,FitTextureEdges);
       SetLength(SubRefs, N - I);
       Move(Refs[I], SubRefs[0], (N - I) * SizeOf(Int64));
       AppendWayRibbon(Way, Dataset, HM, Projection, Width, Lift, UVScaleY,
         UVMinX, UVMaxX, Target, Sampler, Progress, ABag, AUVMesh,
-        AJunctionIds, ARawForCarve, SubRefs, Clearance);
+        AJunctionIds, ARawForCarve, SubRefs, Clearance,FootwayEnds,nil,FitTextureEdges);
       Exit;
     end;
   end;
@@ -930,12 +1041,12 @@ begin
       Move(Refs[0], SubRefs[0], (I + 1) * SizeOf(Int64));
       AppendWayRibbon(Way, Dataset, HM, Projection, Width, Lift, UVScaleY,
         UVMinX, UVMaxX, Target, Sampler, Progress, ABag, AUVMesh,
-        AJunctionIds, ARawForCarve, SubRefs, Clearance);
+        AJunctionIds, ARawForCarve, SubRefs, Clearance,FootwayEnds,nil,FitTextureEdges);
       SetLength(SubRefs, N - I);
       Move(Refs[I], SubRefs[0], (N - I) * SizeOf(Int64));
       AppendWayRibbon(Way, Dataset, HM, Projection, Width, Lift, UVScaleY,
         UVMinX, UVMaxX, Target, Sampler, Progress, ABag, AUVMesh,
-        AJunctionIds, ARawForCarve, SubRefs, Clearance);
+        AJunctionIds, ARawForCarve, SubRefs, Clearance,FootwayEnds,nil,FitTextureEdges);
       Exit;
     end;
   end;
@@ -970,6 +1081,10 @@ begin
 
   if Length(Edges) < 2 then Exit;
   if Clearance<>nil then Clearance.Fit(Edges,Width,Way.Id);
+  if FootwayEnds<>nil then begin
+    MeetRoadEnd(FootwayEnds^[0],0,1,0);
+    MeetRoadEnd(FootwayEnds^[1],High(Edges),High(Edges)-1,N-1);
+  end;
 
   { int-first вход карва: контур ленты (джойнты уже разрешены в Edges)
     уходит кольцом от источника — мимо квантованного треугольного супа,
@@ -978,9 +1093,13 @@ begin
     сэмплера) складываются в лёгкий UV-меш материала — источник
     аналитической развёртки от центрлайна для bary-lookup. Сам меш ленты
     не строится: перекрёстки покрывает winding перекрывающихся колец. }
+  if (SharedEdges<>nil) and OsmWayHasSteps(Way.Tags) then SharedEdges^:=Edges;
   if ARawForCarve and (ABag <> nil) then
   begin
-    EmitIntRingAndUV;
+    EmitRibbonFootprint(Edges,ABag^,AUVMesh,Target.CurrentOsmId,UVScaleY,UVMinX,UVMaxX,FitTextureEdges);
+    if (SharedEdges<>nil) and (NoFillet<>nil) then
+      for I:=1 to N-2 do
+        if NoFillet[I] then begin SharedEdges^:=Edges;Break end;
     Exit;
   end;
 
@@ -999,9 +1118,10 @@ begin
   end;
 end;
 
-{ Parallel road build: ribbon generation is per-way independent (reads are read-only, writes go to
-  the way's own Target mesh), so the loop parallelizes like landuse — collect (way, params) jobs,
-  a worker pool builds into per-worker meshes + seg lists, concatenate on the main thread. }
+{ Store contiguous ranges of road jobs separately. A worker owns the
+  ribbons, UV triangles, rings and travel segments for one range. A shared
+  atomic cursor per road combined with per-thread output used to reorder
+  intersections and change the clipped mesh on repeated OSM builds. }
 type
   TRoadSource = record
     Way:TOSMWay;
@@ -1015,8 +1135,12 @@ type
       логическую дорогу — сквозной AccumLen (непрерывная разметка/UV),
       один владелец, скругление в узле склейки снова законно. nil =
       использовать Way.NodeRefs. }
-    Sidewalk:Boolean;
+    Sidewalk,HasSteps:Boolean;
     Clearance:TSidewalkClearance;
+    FootwayEnds:TFootwayEnds;
+    { Retain the edge pairs at interior path junctions until the merge.
+      Each worker writes only its own job. No edge data is copied. }
+    SharedEdges:TRibbonEdgePointArray;
     ChainRefs: array of Int64;
     { Rendering can join ways and reverse the ribbon. Keep the original
       direction, endpoint rules, speed and owner of each graph edge. }
@@ -1025,38 +1149,38 @@ type
   TRoadJobs = array of TRoadJob;
   PRoadJobs = ^TRoadJobs;
 
-  TRoadWorker = class(TThread)
+  TRoadWorker = class
   private
     FJobs:       PRoadJobs;
-    FNextJob:    PLongInt;          { shared atomic job cursor }
     FDataset:    TOSMDataset;
     FHM:         THeightmap;
     FProjection: TLocalProjection;
     FSampler:    TTerrainSampler;
     FLeftHand: Boolean;
-    FIntRings:   Boolean;
     FJunctionIds: TRoadJunctionIdArray;
-    FMeshes:     TRoadMeshes;       { thread-local 9 class meshes }
+    FMeshes:     TRoadMeshes;       { owned only by this batch }
     FSegs:       TRoadCenterlineSegArray;
     FSegCnt:     Integer;
-    FException:  string;
-    FProcessed:  Integer;
     FCarveRaw:   Boolean;
     procedure PushSeg(const APA, APB: TVector3; AWidth: Single; AWayId: Int64);
-  protected
-    procedure Execute; override;
   public
-    constructor Create(AJobs: PRoadJobs; ANextJob: PLongInt;
+    procedure Execute(First,Stop: Integer);
+    constructor Create(AJobs: PRoadJobs;
       ADataset: TOSMDataset; AHM: THeightmap; AProj: TLocalProjection;
-      ASampler: TTerrainSampler; ACarveRaw: Boolean; AIntRings: Boolean;
+      ASampler: TTerrainSampler; ACarveRaw,ALeftHand: Boolean;
       const AJunctionIds: TRoadJunctionIdArray);
     destructor Destroy; override;
     property Meshes:      TRoadMeshes read FMeshes;
     property Segs:        TRoadCenterlineSegArray read FSegs;
     property SegCnt:      Integer read FSegCnt;
-    property WorkerError: string read FException;
-    property Processed:   Integer read FProcessed;
   end;
+  TRoadBatches = array of TRoadWorker;
+  PRoadBatches = ^TRoadBatches;
+
+procedure BuildRoadBatch(Ctx:Pointer; Batch,First,Stop:Integer);
+begin
+  PRoadBatches(Ctx)^[Batch].Execute(First,Stop);
+end;
 
 { Kind -> the matching field of a TRoadMeshes record (the fields are named, not
   an array). Returns the class instance, so callers both read its counts and
@@ -1079,28 +1203,23 @@ begin
   end;
 end;
 
-constructor TRoadWorker.Create(AJobs: PRoadJobs; ANextJob: PLongInt;
+constructor TRoadWorker.Create(AJobs: PRoadJobs;
   ADataset: TOSMDataset; AHM: THeightmap; AProj: TLocalProjection;
-  ASampler: TTerrainSampler; ACarveRaw: Boolean; AIntRings: Boolean;
+  ASampler: TTerrainSampler; ACarveRaw,ALeftHand: Boolean;
   const AJunctionIds: TRoadJunctionIdArray);
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1453);{$ENDIF}
-  inherited Create(True);    { suspended — Start once fields are set }
-  FreeOnTerminate := False;
+  inherited Create;
   FJobs       := AJobs;
-  FNextJob    := ANextJob;
   FDataset    := ADataset;
   FHM         := AHM;
   FProjection := AProj;
   FSampler    := ASampler;
-  FLeftHand:=DatasetLeftHandTraffic(ADataset);
+  FLeftHand   := ALeftHand;
   FCarveRaw   := ACarveRaw;
-  FIntRings   := AIntRings;
   FJunctionIds := AJunctionIds;
-  FException  := '';
-  FProcessed  := 0;
   FSegCnt     := 0;
-  SetLength(FSegs, 1024);
+  SetLength(FSegs, 64);
   FMeshes.Major     := TMesh.Create('roads_major_mt');
   FMeshes.Secondary := TMesh.Create('roads_secondary_mt');
   FMeshes.Minor     := TMesh.Create('roads_minor_mt');
@@ -1152,7 +1271,7 @@ begin
   Inc(FSegCnt);
 end;
 
-procedure TRoadWorker.Execute;
+procedure TRoadWorker.Execute(First,Stop: Integer);
 var
   Idx,SourceIndex: Integer;
   Job: TRoadJob;
@@ -1178,6 +1297,12 @@ var
         PushSeg(PA, PB, Max(WayNodeWidth(Way,NI,Params.Width),
           WayNodeWidth(Way,NI+1,Params.Width)), Way.Id);
         FSegs[FSegCnt-1].RibbonId:=Job.Way.Id;
+        FSegs[FSegCnt-1].CanGradeLink:=(Length(SegRefs)=2) and
+          (Params.Kind in [rkCycleway,rkFootway]) and not Job.HasSteps and
+          (Params.SurfaceKind in [ROAD_SURFACE_ASPHALT,ROAD_SURFACE_CONCRETE]) and
+          not Way.HasPhotoProfile and AtStreetLevel(Way.Tags) and
+          not Way.Tags.HasKey('incline') and not Way.Tags.HasKey('ele') and
+          not Way.Tags.HasKey(MEASURED_ROAD_HEIGHT_TAG);
         FSegs[FSegCnt-1].Traffic:=Traffic;
         SetTrafficEndpoints(FSegs[FSegCnt-1].Traffic,NA,NB,0,0);
         with FSegs[FSegCnt-1].Surface do
@@ -1201,39 +1326,35 @@ var
   end;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1456);{$ENDIF}
-  try
-    while not Terminated do
+  for Idx:=First to Stop-1 do
+  begin
+    Job    := FJobs^[Idx];
+    Target := RoadMeshField(FMeshes, Job.Params.Kind);
+    if Target <> nil then
     begin
-      Idx := InterlockedIncrement(FNextJob^) - 1;
-      if Idx >= Length(FJobs^) then Break;
-      Job    := FJobs^[Idx];
-      Target := RoadMeshField(FMeshes, Job.Params.Kind);
-      if Target <> nil then
-      begin
-        { int-путь единственный: мешки колец и UV-меши передаются всегда;
-          AppendWayRibbon сам гейтится по ARawForCarve+ABag }
-        TRoadBuilder.AppendWayRibbon(Job.Way, FDataset, FHM, FProjection,
-          Job.Params.Width, TRoadBuilder.ClassLift(Job.Params.Kind),
-          TRoadBuilder.ClassUVScaleY(Job.Params),
-          Job.Params.UVMinX, Job.Params.UVMaxX,
-          Target, FSampler, nil,
-          @FMeshes.IntRings[Job.Params.Kind],
-          FMeshes.UVMesh[Job.Params.Kind],
-          FJunctionIds,
-          FCarveRaw,
-          Job.ChainRefs,Job.Clearance);
+      { int-путь единственный: мешки колец и UV-меши передаются всегда;
+        AppendWayRibbon сам гейтится по ARawForCarve+ABag }
+      TRoadBuilder.AppendWayRibbon(Job.Way, FDataset, FHM, FProjection,
+        Job.Params.Width, TRoadBuilder.ClassLift(Job.Params.Kind),
+        TRoadBuilder.ClassUVScaleY(Job.Params),
+        Job.Params.UVMinX, Job.Params.UVMaxX,
+        Target, FSampler, nil,
+        @FMeshes.IntRings[Job.Params.Kind],
+        FMeshes.UVMesh[Job.Params.Kind],
+        FJunctionIds,
+        FCarveRaw,
+        Job.ChainRefs,Job.Clearance,@Job.FootwayEnds,@Job.SharedEdges,
+        (Job.Params.Kind in [rkFootway,rkCycleway]) and
+        (Job.Params.SurfaceKind in [ROAD_SURFACE_OTHER,ROAD_SURFACE_PAVERS]) and not Job.HasSteps);
+      if Job.HasSteps or (Job.Params.Kind in [rkCycleway,rkFootway]) then
+        FJobs^[Idx].SharedEdges:=Job.SharedEdges;
 
-        if Length(Job.Sources)=0 then
-          AppendTravelWay(Job.Way,Job.Params)
-        else
-          for SourceIndex:=0 to High(Job.Sources) do
-            AppendTravelWay(Job.Sources[SourceIndex].Way,Job.Sources[SourceIndex].Params);
-      end;
-      Inc(FProcessed);
+      if Length(Job.Sources)=0 then
+        AppendTravelWay(Job.Way,Job.Params)
+      else
+        for SourceIndex:=0 to High(Job.Sources) do
+          AppendTravelWay(Job.Sources[SourceIndex].Way,Job.Sources[SourceIndex].Params);
     end;
-  except
-    on E: Exception do
-      FException := E.ClassName + ': ' + E.Message;
   end;
 end;
 
@@ -1247,14 +1368,21 @@ type
     Station,Sign,Angle:Single;
   end;
   TArms = array of TArm;
-  TNode = record Center:TVector2; Arms:TArms end;
+  TNode = record
+    Center:TVector2;
+    Arms:TArms;
+    DriveDegree:Integer;
+  end;
+const
+  Driving=[rkMajor,rkSecondary,rkMinor,rkService];
 var Nodes:array of TNode; Refs:TRoadJunctionIdArray;
   J,I,K,At,Side,A,B,C,Owner,Count,Accepted,MaterialCount,Scan,NextScan:Integer;
   P,Q,Prev,Delta:TVector3; Node,NextNode:TOSMNode; Station,Len,U,V,Sideways:Single;
   Tmp:TArm; Selected:TJunctionArms; Outline:TJunctionOutline;
   Params:TRoadParams; Kind:TRoadKind; Mesh:TMesh; SameSurface,Valid:Boolean;
-  Axis,Perp,Center,D,E:TVector2;
-  DotArm,CrossArm,Reach:Single;
+  Axis,Perp,Center,D:TVector2;
+  Reach,MinAcross,MaxAcross:Single;
+  FitPathWidth:Boolean;
   function JunctionIndex(Id:Int64):Integer;
   var L,R,M:Integer;
   begin
@@ -1264,32 +1392,127 @@ var Nodes:array of TNode; Refs:TRoadJunctionIdArray;
       else Exit(M);
     end;
   end;
-  function VisibleMaterial(const P:TRoadParams):TPathMaterial;
+  function JunctionMaterial(const P:TRoadParams):TPathMaterial;
   begin
     Result:=P.Material;
-    { The shared renderer uses procedural pavement for the footway bucket,
-      including legacy ways without a surface tag. Compare what is actually
-      rendered; otherwise identical grey paths keep an interior white edge.
-      Dedicated dirt/sand buckets and explicit concrete stay distinct. }
+    { A paved pedestrian crossing must keep its full rounded footprint
+      even when the approach switches between blocks and plain paving.
+      Use the winning way's own surface for the connecting patch. }
     if (P.Kind=rkFootway) and (P.Material<>pmConcrete) and
+      (P.SurfaceKind<>ROAD_SURFACE_WOOD) and
       (RoadUnpavedKind(P.SurfaceKind)=0) then Result:=pmAsphalt;
+  end;
+  function BranchReach(const Arm,Branch:TJunctionArm):Single;
+  var Along,Across:Single;
+  begin
+    Along:=Arm.Direction.X*Branch.Direction.X+Arm.Direction.Y*Branch.Direction.Y;
+    Across:=Abs(Arm.Direction.X*Branch.Direction.Y-Arm.Direction.Y*Branch.Direction.X);
+    if (Along>0) and (Across>0.05) then
+      Result:=(Arm.HalfWidth*Along+Branch.HalfWidth)/Across+0.1
+    else Result:=0;
+  end;
+  { At a mixed junction a straight polygon can extend outside the
+    smoothed through path. Keep the existing path if it already wins.
+    Where another strip competes for the same ground, give priority to
+    a slice of the source strip, including its original UV stations. }
+  function UseThroughPath:Boolean;
+  var
+    Main,Incoming,Outgoing,Middle,Index,First,Last:Integer;
+    Edges,Slice:TRibbonEdgePointArray;
+    LowerOnly:Boolean;
+    Best,Dist,StartS,EndS:Single;
+    function Extent(ArmIndex:Integer):Single;
+    var T:Integer;Arm:TJunctionArm;
+    begin
+      Arm:=Nodes[At].Arms[ArmIndex].Geometry;Result:=Max(1,Arm.HalfWidth);
+      for T:=0 to High(Nodes[At].Arms) do if Nodes[At].Arms[T].Job<>Main then
+        Result:=Max(Result,BranchReach(Arm,Nodes[At].Arms[T].Geometry));
+      Result:=Min(Result,0.9*Arm.Available);
+    end;
+    function AtLength(A,B:Integer;S:Single):TRibbonEdgePoint;
+    var T,D:Single;
+    begin
+      Result:=Edges[A];D:=Edges[B].AccumLen-Result.AccumLen;
+      if Abs(D)<1e-5 then Exit;
+      T:=EnsureRange((S-Result.AccumLen)/D,0,1);
+      Result.Right.X+=T*(Edges[B].Right.X-Result.Right.X);
+      Result.Right.Z+=T*(Edges[B].Right.Z-Result.Right.Z);
+      Result.Left.X+=T*(Edges[B].Left.X-Result.Left.X);
+      Result.Left.Z+=T*(Edges[B].Left.Z-Result.Left.Z);
+      Result.AccumLen:=S;
+    end;
+  begin
+    Result:=False;
+    if SameSurface or not (Kind in [rkCycleway,rkFootway]) then Exit;
+    Main:=Nodes[At].Arms[Owner].Job;Edges:=Jobs[Main].SharedEdges;
+    if Length(Edges)<3 then Exit;
+    Incoming:=-1;Outgoing:=-1;LowerOnly:=Kind=rkCycleway;
+    for Index:=0 to High(Nodes[At].Arms) do
+      with Nodes[At].Arms[Index] do
+        if Job=Main then begin
+          if Sign<0 then begin
+            if Incoming>=0 then Exit;
+            Incoming:=Index;
+          end else begin
+            if Outgoing>=0 then Exit;
+            Outgoing:=Index;
+          end;
+        end else if not (Jobs[Job].Params.Kind in [rkFootway,rkDirtPath,rkSandPath]) then
+          LowerOnly:=False;
+    if (Incoming<0) or (Outgoing<0) then Exit;
+    { Cycleways already sit above foot, sand and dirt layers. }
+    if LowerOnly and (MaterialCount=2) then Exit(True);
+    { Both arms must refer to the same interior station, not the seam
+      of a closed route or two visits of a self-intersecting path. }
+    if Abs(Nodes[At].Arms[Incoming].Station-Nodes[At].Arms[Outgoing].Station)>0.01 then Exit;
+    Middle:=-1;Best:=Sqr(0.03);
+    for Index:=1 to High(Edges)-1 do with Edges[Index] do begin
+      Dist:=Sqr((Right.X+Left.X)*0.5-Center.X)+Sqr((Right.Z+Left.Z)*0.5-Center.Y);
+      if Dist<Best then begin Best:=Dist;Middle:=Index end;
+    end;
+    if Middle<0 then Exit;
+    StartS:=Max(Edges[0].AccumLen,Edges[Middle].AccumLen-Extent(Incoming));
+    EndS:=Min(Edges[High(Edges)].AccumLen,Edges[Middle].AccumLen+Extent(Outgoing));
+    First:=Middle-1;Last:=Middle+1;
+    while (First>0) and (Edges[First].AccumLen>StartS) do Dec(First);
+    while (Last<High(Edges)) and (Edges[Last].AccumLen<EndS) do Inc(Last);
+    Slice:=Copy(Edges,First,Last-First+1);
+    Slice[0]:=AtLength(First,First+1,StartS);
+    Slice[High(Slice)]:=AtLength(Last,Last-1,EndS);
+    if Roads.JunctionUV[Kind]=nil then Roads.JunctionUV[Kind]:=TMesh.Create('junction_uv');
+    EmitRibbonFootprint(Slice,Roads.JunctionRings[Kind],Roads.JunctionUV[Kind],
+      Jobs[Main].Way.Id,TRoadBuilder.ClassUVScaleY(Params),Params.UVMinX,Params.UVMaxX,
+      (Params.SurfaceKind in [ROAD_SURFACE_OTHER,ROAD_SURFACE_PAVERS]) and not Jobs[Main].HasSteps);
+    Inc(Accepted);Result:=True;
   end;
   function AddVertex(const Point:TVector2):Integer;
   var W:TVector2;
   begin
     W:=Point-Center;
     Sideways:=W.X*Perp.X+W.Y*Perp.Y;
-    U:=Params.UVMinX+(Params.UVMaxX-Params.UVMinX)*(0.5+Sideways/(2*Nodes[At].Arms[Owner].Geometry.HalfWidth));
-    if SameSurface and (VisibleMaterial(Params) in [pmAsphalt,pmConcrete]) then
-      U:=EnsureRange(U,-2,3)+ROAD_JUNCTION_UV_SHIFT;
+    if FitPathWidth then
+      U:=ROAD_JUNCTION_UV_SHIFT+(Sideways-MinAcross)/(MaxAcross-MinAcross)
+    else begin
+      U:=Params.UVMinX+(Params.UVMaxX-Params.UVMinX)*(0.5+Sideways/(2*Nodes[At].Arms[Owner].Geometry.HalfWidth));
+      if SameSurface and (JunctionMaterial(Params) in [pmAsphalt,pmConcrete]) then
+        U:=EnsureRange(U,-2,3)+ROAD_JUNCTION_UV_SHIFT;
+    end;
     V:=(Nodes[At].Arms[Owner].Station+W.X*Axis.X+W.Y*Axis.Y)/TRoadBuilder.ClassUVScaleY(Params);
     Result:=Mesh.AddVertex(Vector3(Point.X,0,Point.Y),Vector3(0,1,0),Vector2(U,V));
   end;
 begin
   if (Projection=nil) or (Length(Ids)=0) then Exit;
   SetLength(Nodes,Length(Ids));Accepted:=0;
-  { One pass over the source nodes, no per-junction scan of all roads.
-    Jobs already own compatible continuation chains and the snap-way IDs. }
+  { The same mapped node can be both a crossing and a sample on the
+    driveway. Count only driving arms for the carriageway fillet. Work from
+    the joined chains, just as when collecting the arms below. }
+  for J:=0 to High(Jobs) do if Jobs[J].Params.Kind in Driving then begin
+    Refs:=Jobs[J].ChainRefs;if Refs=nil then Refs:=Jobs[J].Way.NodeRefs;
+    for I:=0 to High(Refs) do begin
+      At:=JunctionIndex(Refs[I]);
+      if At>=0 then Inc(Nodes[At].DriveDegree,Ord(I>0)+Ord(I<High(Refs)));
+    end;
+  end;
   for J:=0 to High(Jobs) do begin
     if Jobs[J].Params.Kind=rkRailway then Continue;
     Refs:=Jobs[J].ChainRefs;if Refs=nil then Refs:=Jobs[J].Way.NodeRefs;
@@ -1300,6 +1523,8 @@ begin
       if I>0 then Station+=Hypot(P.X-Prev.X,P.Z-Prev.Z);Prev:=P;
       At:=JunctionIndex(Refs[I]);
       if At<0 then Continue;
+      if (Nodes[At].DriveDegree>0) and
+         ((Nodes[At].DriveDegree<3) or not (Jobs[J].Params.Kind in Driving)) then Continue;
       Nodes[At].Center:=Vector2(P.X,P.Z);
       for Side:=-1 to 1 do begin
         if Side=0 then Continue;K:=I+Side;
@@ -1319,7 +1544,9 @@ begin
           a real junction or a meaningful turn, never at an arbitrary sample. }
         Scan:=K;D:=Nodes[At].Arms[Count].Geometry.Direction;
         while Nodes[At].Arms[Count].Geometry.Available<Max(20,Jobs[J].Params.Width*4) do begin
-          if JunctionIndex(Refs[Scan])>=0 then Break;
+          A:=JunctionIndex(Refs[Scan]);
+          if (A>=0) and ((Nodes[A].DriveDegree<>2) or
+             not (Jobs[J].Params.Kind in Driving)) then Break;
           NextScan:=Scan+Side;
           if (NextScan<0) or (NextScan>High(Refs)) then Break;
           NextNode:=Dataset.FindNode(Refs[NextScan]);if NextNode=nil then Break;
@@ -1349,7 +1576,7 @@ begin
     Params:=Jobs[Nodes[At].Arms[Owner].Job].Params;Kind:=Params.Kind;
     SameSurface:=True;MaterialCount:=0;SetLength(Selected,Count);
     for I:=0 to Count-1 do
-      if VisibleMaterial(Jobs[Nodes[At].Arms[I].Job].Params)=VisibleMaterial(Params) then begin
+      if JunctionMaterial(Jobs[Nodes[At].Arms[I].Job].Params)=JunctionMaterial(Params) then begin
         { Coincident arms cannot form a second corner. }
         if (MaterialCount>0) and
            (Abs(Nodes[At].Arms[I].Geometry.Direction.X-Selected[MaterialCount-1].Direction.X)+
@@ -1357,19 +1584,15 @@ begin
         Selected[MaterialCount]:=Nodes[At].Arms[I].Geometry;Inc(MaterialCount);
       end else SameSurface:=False;
     if MaterialCount<2 then Continue;
+    Center:=Nodes[At].Center;
+    if UseThroughPath then Continue;
     if not SameSurface then
-      for I:=0 to MaterialCount-1 do begin
-        D:=Selected[I].Direction;
-        for J:=0 to Count-1 do begin
-          if VisibleMaterial(Jobs[Nodes[At].Arms[J].Job].Params)=VisibleMaterial(Params) then Continue;
-          E:=Nodes[At].Arms[J].Geometry.Direction;
-          DotArm:=D.X*E.X+D.Y*E.Y;CrossArm:=Abs(D.X*E.Y-D.Y*E.X);
-          if (DotArm>0) and (CrossArm>0.05) then
+      for I:=0 to MaterialCount-1 do
+        for J:=0 to Count-1 do
+          if JunctionMaterial(Jobs[Nodes[At].Arms[J].Job].Params)<>JunctionMaterial(Params) then
             Selected[I].MinCut:=Max(Selected[I].MinCut,
-              (Selected[I].HalfWidth*DotArm+Nodes[At].Arms[J].Geometry.HalfWidth)/CrossArm+0.1);
-        end;
-      end;
-    SetLength(Selected,MaterialCount);Center:=Nodes[At].Center;
+              BranchReach(Selected[I],Nodes[At].Arms[J].Geometry));
+    SetLength(Selected,MaterialCount);
     Outline:=RoundedJunction(Center,Selected,SameSurface);if Length(Outline)<3 then Continue;
     { Do not emit inverted fans for nearly coincident/degenerate arms. }
     Valid:=True;
@@ -1382,7 +1605,27 @@ begin
     if Roads.JunctionUV[Kind]=nil then Roads.JunctionUV[Kind]:=TMesh.Create('junction_uv');
     Mesh:=Roads.JunctionUV[Kind];Mesh.CurrentOsmId:=Jobs[Nodes[At].Arms[Owner].Job].Way.Id;
     Axis:=Nodes[At].Arms[Owner].Geometry.Direction*Nodes[At].Arms[Owner].Sign;
-    Perp:=Vector2(-Axis.Y,Axis.X);A:=AddVertex(Center);
+    Perp:=Vector2(-Axis.Y,Axis.X);
+    { A plain path atlas clamps across the road. Fit the full junction
+      width before carving, otherwise a T junction samples just the last
+      column of the atlas on its entire side arm. Keep the road station
+      along the tangent and use the shared, unmarked junction chart.
+      Unpaved paths use U to measure distance to the verge. Their shared
+      interior is not a verge, including at the tip of a tight fork. }
+    FitPathWidth:=(Kind in [rkCycleway,rkFootway,rkDirtPath,rkSandPath]) and
+      not Params.IsMarked and ((Params.SurfaceKind in [ROAD_SURFACE_OTHER,ROAD_SURFACE_PAVERS]) or
+      (SameSurface and (RoadUnpavedKind(Params.SurfaceKind)>0)));
+    if FitPathWidth then begin
+      MaxAcross:=Nodes[At].Arms[Owner].Geometry.HalfWidth;
+      MinAcross:=-MaxAcross;
+      for I:=0 to High(Outline) do begin
+        Sideways:=(Outline[I].X-Center.X)*Perp.X+(Outline[I].Z-Center.Y)*Perp.Y;
+        MinAcross:=Min(MinAcross,Sideways);MaxAcross:=Max(MaxAcross,Sideways);
+      end;
+      { Guard one lattice step on either side of the final rounded cut. }
+      MinAcross-=1.0/64;MaxAcross+=1.0/64;
+    end;
+    A:=AddVertex(Center);
     B:=AddVertex(Vector2(Outline[High(Outline)].X,Outline[High(Outline)].Z));
     for I:=0 to High(Outline) do begin
       D:=Vector2(Outline[I].X,Outline[I].Z);C:=AddVertex(D);
@@ -1476,17 +1719,15 @@ class function TRoadBuilder.BuildAll(Dataset: TOSMDataset; HM: THeightmap;
   LogProc: TLogProc;
   ACarveRaw: Boolean;
   AIntRings: Boolean): TRoadMeshes;
-const
-  MAX_ROAD_WORKERS = 16;
 var
   Way: TOSMWay;
   Params: TRoadParams;
   Jobs: TRoadJobs;
-  JobCount: Integer;
-  Workers: array of TRoadWorker;
+  JobCount,StairCount: Integer;
+  Batches: TRoadBatches;
   Clearance:TSidewalkClearance;
-  NumWorkers, W, j: Integer;
-  NextJob: LongInt;
+  NumBatches, W, j: Integer;
+  LeftHand: Boolean;
   ErrMsg: string;
   TStart: TDateTime;
   K: TRoadKind;
@@ -1600,11 +1841,13 @@ var
 
   function CompatParams(ja, jb: Integer): Boolean;
   begin
+    if Jobs[ja].HasSteps or Jobs[jb].HasSteps then Exit(False);
     if Jobs[ja].Way.HasPhotoProfile or Jobs[jb].Way.HasPhotoProfile then Exit(False);
     with Jobs[ja].Params do
       Result := (Kind = Jobs[jb].Params.Kind)
         and (Jobs[ja].Sidewalk=Jobs[jb].Sidewalk)
         and (Material = Jobs[jb].Params.Material)
+        and ((SurfaceKind=ROAD_SURFACE_PAVERS)=(Jobs[jb].Params.SurfaceKind=ROAD_SURFACE_PAVERS))
         and (IsMarked = Jobs[jb].Params.IsMarked)
         and (EdgeOnly = Jobs[jb].Params.EdgeOnly)
         and (Abs(Width - Jobs[jb].Params.Width) <= 0.01)
@@ -1614,6 +1857,32 @@ var
 
   { жадное спаривание концов группы одного узла: лучшая встречность
     первой, каждый конец не более чем в одной паре, порог ~30° }
+  procedure MatchFootwayEnd(First,Second:Integer);
+  var W,R,Lo,Hi,Mid:Integer;Id:Int64;X,Z,PX,PZ:Single;
+  begin
+    if Jobs[First div 2].Params.Kind=rkFootway then begin W:=First;R:=Second end
+    else begin W:=Second;R:=First end;
+    if (Jobs[W div 2].Params.Kind<>rkFootway) or
+       not (Jobs[R div 2].Params.Kind in [rkMajor,rkSecondary,rkMinor,rkService]) or
+       (Jobs[W div 2].Params.Width>=Jobs[R div 2].Params.Width) then Exit;
+    if (Jobs[W div 2].Way.Tags.Get('layer')<>Jobs[R div 2].Way.Tags.Get('layer')) or
+       Jobs[W div 2].Way.Tags.HasKey('bridge') or Jobs[R div 2].Way.Tags.HasKey('bridge') or
+       Jobs[W div 2].Way.Tags.HasKey('tunnel') or Jobs[R div 2].Way.Tags.HasKey('tunnel') then Exit;
+    { Only a degree-two meeting of unlike ribbons. Crossing an existing
+      through road is a different case even if exactly two ways end here. }
+    Id:=EndN[W];Lo:=0;Hi:=High(JunctionIds);
+    while Lo<=Hi do begin
+      Mid:=(Lo+Hi) shr 1;
+      if JunctionIds[Mid]=Id then Exit;
+      if JunctionIds[Mid]<Id then Lo:=Mid+1 else Hi:=Mid-1;
+    end;
+    if not EndDir(R div 2,R and 1,X,Z) or not EndDir(W div 2,W and 1,PX,PZ) or
+       (X*PX+Z*PZ> -0.866) then Exit;
+    with Jobs[W div 2].FootwayEnds[W and 1] do begin
+      NodeId:=Id;Normal:=Vector2(X,Z); HalfWidth:=Jobs[R div 2].Params.Width*0.5;
+    end;
+  end;
+
   procedure GreedyPairEnds(AGrpLo, AGrpHi: Integer);
   const
     COS_MERGE = 0.866;
@@ -1653,7 +1922,9 @@ var
     cur, enterE, exitE, other, q, rn, SourceCount: Integer;
     RefsL: array of Int64;
     Acc: array of Int64;
+    FirstEnd:TFootwayEnd;
   begin
+    FirstEnd:=Jobs[AStart].FootwayEnds[AEnterEnd];
     Acc := nil; rn := 0; SourceCount:=0;
     cur := AStart; enterE := AEnterEnd;
     repeat
@@ -1687,11 +1958,16 @@ var
     until False;
     SetLength(Jobs[AStart].Sources,SourceCount);
     Jobs[AStart].ChainRefs := Copy(Acc, 0, rn);
+    if other<0 then begin
+      Jobs[AStart].FootwayEnds[1]:=Jobs[cur].FootwayEnds[exitE];
+      Jobs[AStart].FootwayEnds[0]:=FirstEnd;
+    end;
     Inc(ChainCount);
   end;
 begin
   JunctAll := nil; JunctN := 0;
   ChainCount := 0;
+  StairCount:=0;Result.StairRibbons:=nil;
   BridgeWays := nil; BridgeWidths := nil; BridgeN := 0;
   {$IFDEF IAM_LIVE}IamLiveTrack(1112);{$ENDIF}
   Result.Major     := TMesh.Create('roads_major');
@@ -1760,6 +2036,8 @@ begin
     if JobCount >= Length(Jobs) then SetLength(Jobs, Length(Jobs) * 2);
     Jobs[JobCount].Way    := Way;
     Jobs[JobCount].Params := Params;
+    Jobs[JobCount].HasSteps:=OsmWayHasSteps(Way.Tags);
+    if Jobs[JobCount].HasSteps then Inc(StairCount);
     Jobs[JobCount].Sidewalk:=(Params.Kind=rkFootway) and not Way.HasPhotoProfile and
       (Params.Material in [pmAsphalt,pmConcrete,pmCobblestone]) and
       not Way.IsClosed and GroundSidewalk(Way.Tags);
@@ -1833,6 +2111,7 @@ begin
         примыканиями может содержать пару концов одной дороги — жадное
         спаривание совместимых концов по лучшей встречности; X-узел,
         где обе дороги разрезаны, склеивает обе сквозные }
+      if JJ-JI=2 then MatchFootwayEnd(EndOrd[JI],EndOrd[JI+1]);
       if JJ - JI >= 2 then
         GreedyPairEnds(JI, JJ);
       JI := JJ;
@@ -1882,15 +2161,13 @@ begin
     Exit;
   end;
 
-  NumWorkers := Min(MAX_ROAD_WORKERS, Max(1, TThread.ProcessorCount));
-  if NumWorkers > JobCount then NumWorkers := JobCount;
+  NumBatches:=OrderedBatchCount(JobCount);
   if Assigned(LogProc) and ACarveRaw then
     LogProc('  roads: raw flat-quad mode (carve re-clips + drapes; pre-clip skipped)');
-  NextJob := 0;
   TStart  := Now;
   ErrMsg  := '';
 
-  SetLength(Workers, NumWorkers);
+  SetLength(Batches,NumBatches);
   Clearance:=nil;
   try
     for J:=0 to JobCount-1 do if Jobs[J].Sidewalk then begin
@@ -1898,25 +2175,19 @@ begin
       IndexSidewalkContext(Clearance,Jobs,Dataset,Projection);
       Break;
     end;
-    for W := 0 to NumWorkers - 1 do
-    begin
-      Workers[W] := TRoadWorker.Create(@Jobs, @NextJob, Dataset, HM,
-        Projection, Sampler, ACarveRaw, AIntRings, JunctionIds);
-      Workers[W].Start;
-    end;
-    for W := 0 to NumWorkers - 1 do
-    begin
-      Workers[W].WaitFor;
-      if Workers[W].WorkerError <> '' then
-      begin
-        if ErrMsg <> '' then ErrMsg := ErrMsg + '; ';
-        ErrMsg := ErrMsg + Format('worker %d: %s', [W, Workers[W].WorkerError]);
-      end;
+    LeftHand:=DatasetLeftHandTraffic(Dataset);
+    for W:=0 to NumBatches-1 do
+      Batches[W]:=TRoadWorker.Create(@Jobs,Dataset,HM,Projection,
+        Sampler,ACarveRaw,LeftHand,JunctionIds);
+    { Any helper can take any range. The pool joins all helpers, including
+      on an exception. Only this caller appends results, in source order. }
+    try
+      ParallelOrderedBatches(JobCount,@BuildRoadBatch,@Batches);
+    except
+      on E:Exception do ErrMsg:=E.ClassName+': '+E.Message;
     end;
 
-    { merge per-class meshes — reserve each Result mesh to its total across all
-      workers first (AppendMesh sets capacity to EXACTLY the new size, so without
-      this each class mesh reallocs once per contributing worker), then append }
+    { Reserve space for each class before concatenation. }
     KINDS[0] := rkMajor;     KINDS[1] := rkSecondary; KINDS[2] := rkMinor;
     KINDS[3] := rkService;   KINDS[4] := rkFootway;   KINDS[5] := rkCycleway;
     KINDS[6] := rkRailway;   KINDS[7] := rkDirtPath;  KINDS[8] := rkSandPath;
@@ -1926,9 +2197,9 @@ begin
       M := RoadMeshField(Result, K);
       if M = nil then Continue;
       vsum := 0; isum := 0;
-      for W := 0 to NumWorkers - 1 do
+      for W := 0 to NumBatches - 1 do
       begin
-        SrcM := RoadMeshField(Workers[W].Meshes, K);
+        SrcM := RoadMeshField(Batches[W].Meshes, K);
         Inc(vsum, SrcM.VertexCount);
         Inc(isum, SrcM.TriangleCount);
       end;
@@ -1936,47 +2207,58 @@ begin
       begin
         M.ReserveVertices(vsum);
         M.ReserveIndices(isum * 3);
-        for W := 0 to NumWorkers - 1 do
+        for W := 0 to NumBatches - 1 do
         begin
-          SrcM := RoadMeshField(Workers[W].Meshes, K);
+          SrcM := RoadMeshField(Batches[W].Meshes, K);
           if SrcM.VertexCount > 0 then M.AppendMesh(SrcM);
         end;
       end;
-      { int-first: слияние колец и UV-мешей воркеров }
-      for W := 0 to NumWorkers - 1 do
+      { int-first: слияние колец и UV-мешей в порядке исходных дорог }
+      for W := 0 to NumBatches - 1 do
       begin
-        BagAppend(Result.IntRings[K], Workers[W].Meshes.IntRings[K]);
-        if (Workers[W].Meshes.UVMesh[K] <> nil)
-           and (Workers[W].Meshes.UVMesh[K].VertexCount > 0)
+        BagAppend(Result.IntRings[K], Batches[W].Meshes.IntRings[K]);
+        if (Batches[W].Meshes.UVMesh[K] <> nil)
+           and (Batches[W].Meshes.UVMesh[K].VertexCount > 0)
            and (Result.UVMesh[K] <> nil) then
-          Result.UVMesh[K].AppendMesh(Workers[W].Meshes.UVMesh[K]);
+          Result.UVMesh[K].AppendMesh(Batches[W].Meshes.UVMesh[K]);
       end;
     end;
 
-    { concatenate per-worker centerline segments into ASegs }
+    { concatenate ordered centerline segments into ASegs }
     segTotal := 0;
-    for W := 0 to NumWorkers - 1 do Inc(segTotal, Workers[W].SegCnt);
+    for W := 0 to NumBatches - 1 do Inc(segTotal, Batches[W].SegCnt);
     SetLength(ASegs, segTotal);
     segPos := 0;
-    for W := 0 to NumWorkers - 1 do
-      for j := 0 to Workers[W].SegCnt - 1 do
+    for W := 0 to NumBatches - 1 do
+      for j := 0 to Batches[W].SegCnt - 1 do
       begin
-        ASegs[segPos] := Workers[W].Segs[j];
+        ASegs[segPos] := Batches[W].Segs[j];
         Inc(segPos);
       end;
 
     if Assigned(LogProc) then
-      LogProc(Format('road centerline segments: %d (%d jobs, %d workers, %0.1f s)',
-        [segTotal, JobCount, NumWorkers, (Now - TStart) * 86400]));
+      LogProc(Format('road centerline segments: %d (%d jobs, %d batches, %0.1f s)',
+        [segTotal, JobCount, NumBatches, (Now - TStart) * 86400]));
 
     { осевые мостов — только в снап-слой (IsBridge=True) }
     AppendBridgeSegs;
   finally
-    for W := 0 to NumWorkers - 1 do
-      if Workers[W] <> nil then Workers[W].Free;
+    for W := 0 to NumBatches - 1 do
+      Batches[W].Free;
     Clearance.Free;
   end;
 
+  if (ErrMsg='') and (StairCount>0) then begin
+    SetLength(Result.StairRibbons,StairCount);
+    StairCount:=0;
+    for J:=0 to JobCount-1 do
+      if Jobs[J].HasSteps and (Length(Jobs[J].SharedEdges)>=2) then begin
+        Result.StairRibbons[StairCount].Way:=Jobs[J].Way;
+        Result.StairRibbons[StairCount].Edges:=Jobs[J].SharedEdges;
+        Inc(StairCount);
+      end;
+    SetLength(Result.StairRibbons,StairCount);
+  end;
   if (ErrMsg='') and ACarveRaw then
     try
       BuildRoadJunctionPatches(Jobs,Dataset,Projection,JunctionIds,Result,LogProc);
@@ -1995,6 +2277,14 @@ begin
     SetLength(ASegs, 0);
     raise Exception.Create('Road worker error: ' + ErrMsg);
   end;
+end;
+
+function OsmWayHasSteps(Tags:TOSMTags):Boolean;
+var OverrideValue:String;
+begin
+  OverrideValue:=Tags.GetLower('rezvivo:steps');
+  Result:=(OverrideValue='yes') or
+    ((OverrideValue<>'no') and (Tags.GetLower('highway')='steps'));
 end;
 
 function OsmWayIsBridge(Tags: TOSMTags): Boolean;

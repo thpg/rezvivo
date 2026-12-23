@@ -247,7 +247,7 @@ var
 
 implementation
 
-uses RiderRuntimeAudit,CastleRendererInternalShader,CastleImages, CastleInternalShapesRenderer, CastleInternalRenderer,
+uses SceneDaylight, RiderRuntimeAudit,CastleRendererInternalShader,CastleImages, CastleInternalShapesRenderer, CastleInternalRenderer,
   CastleRenderOptions, RiderShaderSharing,CastleLog,RiderFace,RiderHair,CastleInternalResourceWarmup;
 
 function TCharacterRenderAsset.SelectTemplate(const Shapes:array of TGLShape):TCastleInstanceTemplate;
@@ -791,7 +791,13 @@ begin
 end;
 
 function TCharacterRenderFrame.PoseRevision:QWord;
-begin Result:=FRevision end;
+begin
+  { Instance draws use this revision instead of the scene's revision.
+    The same paused packet can be rendered with either facial shape.
+    Keep revision zero for meshes using the per-frame fallback. }
+  Result:=FRevision shl 1;
+  if (FRevision<>0) and AnimePortraitsActive then Inc(Result);
+end;
 procedure TCharacterRenderFrame.InstanceShapeRendered(const Source:TObject;
   const Instanced:Boolean);
 begin

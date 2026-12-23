@@ -243,7 +243,8 @@ begin
 end;
 
 procedure TRiderHairPhysics.Advance(Dt:Single;const Frame:TMatrix4;const Gravity,Wind,Travel:TVector3;Speed:Single);
-var Inverse,Change:TMatrix4; I,Steps:Integer;Delta,Accel,LocalGravity,LocalWind:TVector3;FixedStep:Single;
+var Inverse,Change:TMatrix4; I,Steps,C,R:Integer;Delta,Accel,LocalGravity,LocalWind:TVector3;
+  FixedStep,Motion,Carry:Single;
 begin
   FixedStep:=FState.StepSeconds;if FixedStep<=0 then begin SetDetail(0);FixedStep:=FState.StepSeconds end;
   if(Dt<=0)then Exit;
@@ -254,7 +255,19 @@ begin
   Delta:=Change.MultPoint(TVector3.Zero);
   if Delta.LengthSqr>0.25 then begin
     FState.Position:=FRest;FState.Previous:=FRest;FillChar(FState.Velocity,SizeOf(FState.Velocity),0);
-  end else
+  end else begin
+    { The hair solver renders the previous sample while it integrates the
+      next one. Reprojecting only the free points across a skipped pose
+      stretches the roots for a frame. Estimate travel on the scalp from
+      the translation and the chord of a rotation at 13 cm radius.
+      Carry the simulated shape with the head across discontinuities. }
+    Motion:=Delta.LengthSqr+0.0169*Max(0,3-Change.Data[0,0]-Change.Data[1,1]-Change.Data[2,2]);
+    if Motion>0.000196 then begin
+      Carry:=Min(1.0,(Motion-0.000196)/0.000704);
+      Carry:=Carry*Carry*(3-2*Carry);
+      for C:=0 to 3 do for R:=0 to 2 do
+        Change.Data[C,R]:=Change.Data[C,R]+Carry*(Ord(C=R)-Change.Data[C,R]);
+    end;
     for I:=0 to HairPointCount-1 do begin
       if FPinned[I]then begin
         FState.Position[I]:=FRest[I];FState.Previous[I]:=FRest[I];FState.Velocity[I]:=TVector3.Zero;Continue;
@@ -263,6 +276,7 @@ begin
       FState.Previous[I]:=Change.MultPoint(FState.Previous[I]);
       FState.Velocity[I]:=Change.MultDirection(FState.Velocity[I]);
     end;
+  end;
   FState.Frame:=Frame;
   LocalGravity:=Inverse.MultDirection(Gravity);
   LocalWind:=Inverse.MultDirection(Wind);

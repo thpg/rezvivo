@@ -54,10 +54,13 @@ type
   TRiderPoseExpressions=class
   private
     FNodes:array of TRiderPoseExpressionNode;
+    FNodeCount:Integer;
+    FIndex:array of Integer;
     FRoots:array of Integer;
     FSource:string;
     FPosition:Integer;
     FVariables:TStrings;
+    procedure Grow;
     function Node(Op:TRiderPoseOp;A:Integer=-1;B:Integer=-1;C:Integer=-1;Value:Single=0):Integer;
     procedure Space;
     function Take(Ch:Char):Boolean;
@@ -69,6 +72,7 @@ type
     function GetCount:Integer;
   public
     procedure Add(const Source:string;const Variables:TStrings);
+    procedure Finish;
     procedure Evaluate(const Inputs:array of Single;var Scratch:array of Single;
       var Outputs:array of Single);
     property NodeCount:Integer read GetNodeCount;
@@ -239,21 +243,64 @@ begin
   end;
 end;
 function TRiderPoseExpressions.GetNodeCount:Integer;
-begin Result:=Length(FNodes)end;
+begin Result:=FNodeCount end;
 function TRiderPoseExpressions.GetCount:Integer;
 begin Result:=Length(FRoots)end;
-function TRiderPoseExpressions.Node(Op:TRiderPoseOp;A,B,C:Integer;Value:Single):Integer;
-var I:Integer;
+{ The lookup table is transient. Evaluation traverses the compact nodes
+  in exactly the original insertion order, including for repeated terms. }
+{$push}{$Q-}{$R-}
+function ExpressionKey(Op:TRiderPoseOp;A,B,C:Integer;Value:Single):Cardinal;inline;
+var Bits:Cardinal;
 begin
-  { Hash-free exact interning is a model-load operation only. Repeated ramps
-    in spline controls become one arithmetic chain per pose, not per vertex. }
-  for I:=0 to High(FNodes)do
+  if Value=0 then Bits:=0 else Move(Value,Bits,SizeOf(Bits));
+  Result:=Ord(Op);
+  Result:=(Result xor Cardinal(A))*16777619;
+  Result:=(Result xor Cardinal(B))*16777619;
+  Result:=(Result xor Cardinal(C))*16777619;
+  Result:=(Result xor Bits)*16777619;
+  Result:=Result xor (Result shr 16);
+end;
+{$pop}
+
+procedure TRiderPoseExpressions.Grow;
+var I,Capacity,Index:Integer;
+begin
+  Capacity:=128;
+  while Capacity<=FNodeCount do Capacity:=Capacity*2;
+  SetLength(FNodes,Capacity);
+  SetLength(FIndex,Capacity*2);
+  FillChar(FIndex[0],Length(FIndex)*SizeOf(Integer),0);
+  for I:=0 to FNodeCount-1 do with FNodes[I] do begin
+    Index:=ExpressionKey(Op,A,B,C,Value) and High(FIndex);
+    while FIndex[Index]<>0 do Index:=(Index+1) and High(FIndex);
+    FIndex[Index]:=I+1;
+  end;
+end;
+
+function TRiderPoseExpressions.Node(Op:TRiderPoseOp;A,B,C:Integer;Value:Single):Integer;
+var I,Index:Integer;
+begin
+  if FNodeCount=Length(FNodes) then Grow;
+  Index:=ExpressionKey(Op,A,B,C,Value) and High(FIndex);
+  while FIndex[Index]<>0 do begin
+    I:=FIndex[Index]-1;
     if(FNodes[I].Op=Op)and(FNodes[I].A=A)and(FNodes[I].B=B)and
       (FNodes[I].C=C)and(FNodes[I].Value=Value)then Exit(I);
-  Result:=Length(FNodes);SetLength(FNodes,Result+1);
+    Index:=(Index+1) and High(FIndex);
+  end;
+  Result:=FNodeCount;
+  Inc(FNodeCount);
   FNodes[Result].Op:=Op;FNodes[Result].A:=A;FNodes[Result].B:=B;
   FNodes[Result].C:=C;FNodes[Result].Value:=Value;
+  FIndex[Index]:=Result+1;
 end;
+
+procedure TRiderPoseExpressions.Finish;
+begin
+  FIndex:=nil;
+  SetLength(FNodes,FNodeCount);
+end;
+
 procedure TRiderPoseExpressions.Space;
 begin while(FPosition<=Length(FSource))and(FSource[FPosition]<=' ')do Inc(FPosition)end;
 function TRiderPoseExpressions.Take(Ch:Char):Boolean;
@@ -345,7 +392,7 @@ procedure TRiderPoseExpressions.Evaluate(const Inputs:array of Single;var Scratc
 var I:Integer;N:TRiderPoseExpressionNode;A,B,C,T:Single;
 begin
   if(Length(Scratch)<NodeCount)or(Length(Outputs)<Count)then raise ERangeError.Create('Pose preparation output size');
-  for I:=0 to High(FNodes)do begin
+  for I:=0 to FNodeCount-1 do begin
     N:=FNodes[I];A:=0;B:=0;C:=0;
     if N.Op=poInput then begin Scratch[I]:=Inputs[N.A];Continue end;
     if N.A>=0 then A:=Scratch[N.A];if N.B>=0 then B:=Scratch[N.B];if N.C>=0 then C:=Scratch[N.C];

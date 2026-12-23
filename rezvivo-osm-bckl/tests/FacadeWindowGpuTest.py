@@ -69,14 +69,14 @@ void main(){
         p['u_bld_window_patterns'].write(np.tile(np.array([2.,2.,0.,0.],dtype='f4'),8).tobytes())
 
     def draw(self,mode=0,turn=0.,height=0.,distance=7.,night=0.,capture=False,
-             seed=15345.,key=196128.,base=0.,step=3.,v=1.,material=4,offset=0.):
+             seed=15345.,key=196128.,base=0.,step=3.,v=1.,material=4,offset=0.,storey=0.):
         p = self.p
         p['testOffset'].value = offset/self.size
         p['testMode'].value = mode
         p['testEye'].value = (turn,height,distance)
         p['rz_daylight'].value = (0.,0.,night,0.)
         p['rz_capture'].value = float(capture)
-        attrs = np.asarray([[material,x+offset/self.size,v*y,0.,0.,1.,base+step*y,9.-base-step*y,seed,key]
+        attrs = np.asarray([[material,x+offset/self.size,storey+v*y,0.,0.,1.,base+step*y,9.-base-step*y,seed,key]
                             for x,y in ((0,0),(2,0),(0,2))],dtype='f4')
         self.buf.write(attrs.tobytes())
         self.fb.clear(0,0,0,0)
@@ -170,7 +170,10 @@ def check_motion(src):
     def phase(mode, material, width=3.2, height=3.):
         w.p['pixelSize'].value = width, height
         # The crop is inside solid paint and clear of frames, belts and sills.
+        # Sample the second storey both in metres and in facade UV.
+        # Row zero carries the darker street-level finish.
         a, b = [w.draw(mode, material=material, base=3., step=height,
+                       storey=1. if material >= 12 or material < 6 else 0.,
                        offset=shift)[54:270,15:68,0] for shift in (0., .5)]
         residual = (a[:,:-1]+a[:,1:])*.5 - b[:,:-1]
         return residual.std(), a.std(), np.diff(a,axis=1).std(), a.mean()
@@ -231,6 +234,58 @@ def check_motion(src):
         assert relief[0] < .12 and relief[1] > .16, (material, relief)
     print('PASS half-pixel motion of plaster, brick and pitched roof', w.ctx.info['GL_RENDERER'])
     tex.release()
+    w.ctx.release()
+
+
+def check_deck(src):
+    '''Render a flat roof through the production material at subpixel offsets.'''
+    w = Wall(src, size=384)
+    w.p['testEye'].value = (.1, 4., 7.)
+    w.p['rz_capture'].value = 0.
+    w.p['rz_daylight'].value = (0., 0., 0., 0.)
+
+    def draw(span, shift, mode, material=7):
+        w.p['testMode'].value = mode
+        w.p['testOffset'].value = shift / w.size
+        w.p['pixelSize'].value = (span, span)
+        verts = []
+        for x, y in ((0, 0), (2, 0), (0, 2)):
+            u, v = (x + shift/w.size) * span, y * span
+            verts.append([material, u/4., v/4., 0., 1., 0., u, v, 15345., 0.])
+        w.buf.write(np.array(verts, dtype='f4').tobytes())
+        w.mesh.render(vertices=3)
+        return np.frombuffer(w.fb.read(components=4, dtype='f4'), dtype='f4').reshape(w.size, w.size, 4)
+
+    for span in (2., 12., 56., 220.):
+        a, b = [draw(span, t, 2)[:, :, :3] for t in (0., .5)]
+        n = draw(span, 0., 3)[:, :, :3]
+        assert np.isfinite(a).all() and np.isfinite(b).all() and np.isfinite(n).all()
+        intensity = float(a.mean())
+        residual = np.abs(b[:, :-1] - .5*(a[:, :-1]+a[:, 1:]))
+        rel = float(np.sqrt((residual**2).mean())/intensity)
+        contrast = float(a[:,:,0].std()/intensity)
+        slope = float(n[:,:,[0,2]].std())
+        assert .006 < intensity < .12 and rel < .025, (span, intensity, rel)
+        if span <= 12.:
+            assert .09 < contrast < .38 and .001 < slope < .062, (span, contrast, slope)
+        else:
+            assert slope < .002, (span, slope)
+        print('PASS flat deck', span, 'mean, motion, contrast, slope', np.round([intensity, rel, contrast, slope], 6))
+    palette = np.tile(np.array([.56, .54, .51], dtype='f4'), (16, 1))
+    palette[8], palette[9] = (.55, .30, .25), (.85, .82, .78)
+    w.p['u_bld_fallback_rgb'].write(palette.tobytes())
+    for material in (8, 9):
+        for span in (2., 12., 56., 220.):
+            a, b = [draw(span, t, 2, material)[:, :, :3] for t in (0., .5)]
+            mean = a.mean(axis=(0, 1), dtype=np.float64)
+            rel = np.sqrt(((b[:, :-1] - .5*(a[:, :-1]+a[:, 1:]))**2).mean())/mean.mean()
+            assert np.isfinite(a).all() and rel < .025, (material, span, rel)
+            assert .04 < a[:, :, 0].std()/mean[0] < .38
+            if material == 9:
+                assert .20 < mean[0] < .70 and .7 < mean[2]/mean[0] < 1.
+            else:
+                assert .06 < mean[0] < .33 and mean[2]/mean[0] < .34
+    print('PASS light and terracotta deck tint, filtered wear, four distances')
     w.ctx.release()
 
 
@@ -351,5 +406,6 @@ if __name__ == '__main__':
                         '--validator',str(args.validator),'--output',tmp],check=True)
         check(Path(tmp))
         check_motion(Path(tmp))
+        check_deck(Path(tmp))
         check_joint(Path(tmp))
         check_drain(Path(tmp))

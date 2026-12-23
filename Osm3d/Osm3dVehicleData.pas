@@ -17,6 +17,10 @@ const
   TRAFFIC_ROUNDABOUT = 2048;
   TRAFFIC_HEIGHT_VALID = 4096;
   VEHICLE_PARKED_ROADSIDE = 1;
+  VEHICLE_PARKED_GRID = 2;
+  VEHICLE_GRID_REVERSED = 4;
+  PARKING_BAY_WIDTH = 2.8;
+  PARKING_ROW_STEP = 11.5;
   TRAFFIC_NO_BUS = 8192;
   TRAFFIC_NO_HGV = 16384;
   TRAFFIC_YIELD_A = 32768;
@@ -58,6 +62,7 @@ function SelectTrafficVehicle(Seed:LongWord):LongWord;
 function VehicleFitsRoad(ModelId:LongWord;const Info:TTrafficRoadInfo;Width:Single):Boolean;
 function VehiclePaint(ColorId:LongWord):TVector3;
 function VehicleHash(Value:QWord):LongWord;inline;
+function ParkingOffset(Seed:LongWord;out Reverse:Boolean):TVector3;
 implementation
 function TrafficRight(const Forward:TVector3):TVector3;inline;
 begin
@@ -120,13 +125,25 @@ begin
 end;
 function SelectPassengerVehicle(Seed:LongWord):LongWord;
 begin
-  { Ordinary parking bays do not silently turn into bus/lorry depots. }
-  if Seed mod 20=0 then Result:=12 else Result:=(Seed shr 8)mod VEHICLE_PASSENGER_COUNT;
+  { The caller uses the low digits of the seed for occupancy and service
+    classes. Draw the body type independently, for ordinary urban traffic. }
+  case VehicleHash(Seed xor $9B9D37AD) mod 100 of
+    0..17: Result:=0;   { compact }
+    18..21:Result:=1;   { coupe }
+    22..38:Result:=2;   { hatchback }
+    39..47:Result:=3;   { minivan }
+    48..52:Result:=4;   { off-road }
+    53..56:Result:=5;   { pickup }
+    57..78:Result:=6;   { sedan }
+    79:    Result:=7;   { sports }
+    80..91:Result:=8;   { SUV }
+    else   Result:=9;   { wagon }
+  end;
 end;
 function SelectTrafficVehicle(Seed:LongWord):LongWord;
 begin
   case Seed mod 100 of
-    0..3:Result:=10; 4..8:Result:=11; 9..16:Result:=12;
+    0..3:Result:=10; 4..8:Result:=11; 9..16,20,40,60,80:Result:=12;
     17:Result:=13;18:Result:=14;19:Result:=15;
     else Result:=SelectPassengerVehicle(Seed);
   end;
@@ -160,4 +177,17 @@ begin
   Value:=Value xor(Value shr 27);Value:=Value*QWord($94D049BB133111EB);
   Result:=LongWord(Value xor(Value shr 31));
 end;
+{ Local offsets across, along and around the normal of a generated bay.
+  Keep them reproducible so the road worker can recover the undeformed grid
+  directly from a cached placement, without storing a second parking mesh. }
+function ParkingOffset(Seed:LongWord;out Reverse:Boolean):TVector3;
+var J:LongWord;
+begin
+  J:=VehicleHash(Seed xor $5EFC2149);
+  Result.X:=((J and 255)-127.5)*0.00084;
+  Result.Y:=(((J shr 8) and 255)-127.5)*0.00133;
+  Result.Z:=(((J shr 16) and 255)-127.5)*0.00017;
+  Reverse:=(J shr 24)<82;
+end;
+
 end.

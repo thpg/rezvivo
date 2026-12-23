@@ -22,6 +22,7 @@ def main(executable='third_person_navigation.exe'):
         ui = NativeUI(app)
         resize(ui, 1600, 900)
         app.call('app.switch_view', view='devices')
+        ui.click('DeviceAdvanced')
         wait_for(ui.controls, lambda cs: any(c['name'] == 'VirtualGearingEnabled' for c in cs))
         data = app.call('property_get', object='settings', path='VirtualGearingEnabled')
         report['default'] = data

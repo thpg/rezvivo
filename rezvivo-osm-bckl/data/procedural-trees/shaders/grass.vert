@@ -19,6 +19,9 @@ vec4 aBase,aSurface,aAB,aC;
 vec4 rootPatchTexel(int i){return texelFetch(uPatchTable,ivec2(i%uPatchTableWidth,i/uPatchTableWidth),0);}
 
 uniform vec3 uCamera,uSun;
+// Eye-relative metres. First two rows bound all nearby shoe or seat supports.
+uniform int uPressCount;
+uniform vec4 uPress[18];
 uniform vec4 uProfile[8];
 uniform vec4 uGrowth[8]; // broad leaves, rosettes, seed heads, dry blades
 uniform vec2 uWeeds[8]; // sparse plants per patch, maximum stalk height
@@ -34,10 +37,13 @@ uniform int uMode,uBake,uGrid,uSlice;
 uniform int uGeometryDetail;
 out vec3 vColor;
 out vec2 vBlade;
+out vec2 vStrip;
 flat out int vForm;
 out vec3 vBladeGain;
 flat out float vPopulation;
 out vec2 vSurfaceXZ;
+uniform float uGrassFall;
+out float vCanopy;
 out float vSlopeUp;
 flat out vec2 vBladeRange;
 flat out vec2 vWeedRange;
@@ -90,6 +96,7 @@ void main(){
     }
   }
 
+  vStrip=vec2(0.,-1.);
   vKind=int(aBase.w+0.5);vec4 profile=uProfile[vKind];
   float d=uDistanceOverride>=0.0?uDistanceOverride:distance(aBase.xyz,uCamera);
   // A following camera already sees the verge several metres ahead of it.
@@ -103,7 +110,14 @@ void main(){
   float weedHeight=uWeeds[vKind].x>0.0?max(profile.x,uWeeds[vKind].y):profile.x;
   vWeedRange=uLodDistances.xy*mix(0.8,1.0,clamp((weedHeight-0.09)/0.53,0.0,1.0));
   float variation=uVariation[vKind];
-  float community=uBake==0?clamp((aBase.w-float(vKind))*2.5,0.0,1.0):0.5;
+  float fraction=aBase.w-float(vKind);
+  // See SetGrassCover. The spare fractional range stores four shared
+  // canopy samples and the habitat used by both CPU and GPU root selection.
+  bool wooded=uBake==0 && fraction>=.40625;
+  uint canopy=uint(max(0.,fraction-.40625)*2097152.);
+  float community=wooded?float(canopy>>12u)*(1./31.):
+    (uBake==0?clamp(fraction*2.5,0.0,1.0):0.5);
+  vCanopy=0.;
   // Habitat changes the plant community and height, without removing the
   // entire low canopy and exposing broad bare patches between LODs.
   profile.x*=mix(1.0,mix(0.76,1.03,community),variation);
@@ -152,6 +166,10 @@ void main(){
     // (abundance / 4) times two plants matches the two live candidates.
     float cardAbundance=uWeeds[vKind].x*mix(0.25,1.65,smoothstep(0.2,0.8,community));
     vWeedCard=vec2(profile.x/canopyHeight,weedCardChoice<cardAbundance*0.25?1.0:0.0);
+    // Vary the profile of the same low tuft between cards. Do this before
+    // fitting its envelope. Preserve the authored height of individual herbs.
+    if(vWeedCard.y<.5 && uBake==0)
+      canopyHeight*=.77+.23*float((cardBits>>2u)&63u)/63.;
     // A high-weed atlas is cropped at a habitat-dependent height on ordinary
     // cards. Its convex hull cannot be rescaled to that lower UV interval;
     // keep the original rectangle there. Full plants use the union envelope.
@@ -268,7 +286,7 @@ void main(){
         // The quadrilateral folds slightly across its diagonal. Burdock
         // carries broad drooping leaves; thistle leaves climb the stalk.
         float length=h*(burdock?0.85:(species==8?0.30:0.26))*mix(0.8,1.1,fract(wr.x+float(section)*0.37));
-        float halfWidth=length*(burdock?0.39:(species==7?0.33:(species==4 || species==6?0.09:0.23)));
+        float halfWidth=length*(burdock?0.587:(species==7?0.33:(species==4 || species==6?0.09:0.23)));
         float t=uv.y,s=uv.x*2.0-1.0;
         float attachment=species==8?0.10+float(section-2)*0.09:0.22+float(section-2)*0.18;
         if(species==1){
@@ -277,18 +295,28 @@ void main(){
           if(section==3){length*=.409;halfWidth*=.46;}
           else{length*=.78;halfWidth*=.71;}
         }
+        float crowd=0.;
         if(burdock){
-          // Use the shared diagonal as an arch. Root and tip are the two
-          // opposite vertices. Even the reduced index set contains whole
-          // leaves, each anchored to the slope at the same rosette centre.
+          // A short, upright petiole shares the two shoulder vertices
+          // with the blade. Root and tip are the two opposite vertices.
+          // Keep the entire rosette attached to the slope.
           float left=uv.x-uv.y;
-          t=.5*(uv.x+uv.y);
+          t=.5*(uv.x+uv.y)-.116*abs(left);
           s=left;
           float age=fract(wr.x+.382*float(section));
-          float arch=.30+.21*age;
-          float rise=.079+.22*fract(wr.z+.618*float(section));
-          float lift=mix(rise*t,arch+.058*left,abs(left));
-          off=along*length*t+side*(halfWidth*left)+lean*lift;
+          // A young central leaf points up. The outer leaves spread
+          // farther from the root and their tips droop.
+          float bud=fract(wr.z+.618*float(section));
+          // Taller surrounding grass lifts the shoulder much more than
+          // the tip. Use the same height profile as the nearby blades.
+          crowd=clamp(profile.x/max(.001,h),.0,1.08);
+          float rise=.122+.650*bud*bud+.957*crowd*(1.-.37*bud*bud);
+          float hump=(.057+.041*age)*(1.-.56*bud);
+          float arch=.384*(.122+.650*bud*bud)+hump+1.037*crowd*(1.-.213*bud*bud);
+          float roll=(fract(wr.y+age*.709)-.5)*.136;
+          float lift=mix(rise*t,arch+roll*left,abs(left));
+          float reach=1.-.223*bud*bud;
+          off=(along*length*t+side*(halfWidth*left))*reach+lean*lift;
           y=h*lift;
         }else{
           off=along*(length*t)+side*(halfWidth*s)+lean*attachment;
@@ -305,9 +333,9 @@ void main(){
         else if(species==8)vForm=17;
         normal=vec3(-along.x,1.5,-along.y);
         if(burdock){
-          vec2 bend=along*(2.1*t-1.)-.21*side;
+          vec2 bend=along*(.95*t-.73+crowd*(.66*t-.41))+side*(.29*s-.12);
           normal=vec3(bend.x,1.16,bend.y);
-          albedo*=mix(vec3(.75,.85,.66),vec3(1.32,1.44,.83),fract(wr.x+.382*float(section)));
+          albedo*=mix(vec3(.62,.733,.89),vec3(.997,1.14,1.16),fract(wr.x+.382*float(section)));
         }else albedo*=vec3(0.90,0.96,1.24);
         if(species==8)albedo=mix(albedo,vec3(0.22,0.27,0.17),0.6);
       }
@@ -334,7 +362,7 @@ void main(){
     }
     uint bits=hash(uint(aSurface.z)+uint(blade)*0x9e3779b9u);
     vec4 rnd=vec4(bits&255u,(bits>>8u)&255u,(bits>>16u)&255u,bits>>24u)/255.0;
-    vec2 root=(vec2(cell)+mix(vec2(0.12),vec2(0.88),rnd.xy))/float(uGrid)-0.5;
+    vec2 root=(vec2(cell)+.02+.96*rnd.xy)/float(uGrid)-.5;
     // Related leaves grow in small plants rather than unrelated random strips.
     // A group's identity remains identical in all geometry detail levels.
     ivec2 group=cell/3;
@@ -346,9 +374,13 @@ void main(){
     fractions/=max(1.0,(fractions.x+fractions.y)/0.92);
     int form=plantChoice<fractions.x?1:(plantChoice<fractions.x+fractions.y?2:0);
     if(form==1 && vKind==1 && ((groupBits>>20u)&3u)!=0u)form=3;
-    vec2 plantRoot=(vec2(group)*3.0+vec2(1.5))/float(uGrid)-0.5;
-    plantRoot+=(vec2((groupBits>>16u)&255u,groupBits>>24u)/255.0-0.5)/float(uGrid);
-    root=mix(root,plantRoot,(form==0?0.28:0.78)*variation);
+    // Match GrassRoots.SelectGrassRoots. Do not shift partial groups
+    // beyond the final row/column and into an adjacent metre.
+    vec2 firstCell=vec2(group)*3.;
+    vec2 span=min(vec2(3.),float(uGrid)-firstCell);
+    vec2 centre=.06+.88*(vec2((groupBits>>16u)&255u,groupBits>>24u)/255.);
+    vec2 plantRoot=(firstCell+span*centre)/float(uGrid)-.5;
+    root=mix(root,plantRoot,(form==0?.12:.84)*variation);
     if(rnd.w>profile.z || !inside(root) || (uSlice>=0 && int(floor((root.y+0.5)*3.0))!=uSlice)){gl_Position=vec4(2,2,2,1);return;}
     // Extra canopy layers add leaves, not another full population of flowers.
     bool candidate=cell.x==flowerColumn && (row>=2 || uWeeds[vKind].x<=0.) && (uBake==0 || aSurface.w<=1.0);
@@ -362,11 +394,17 @@ void main(){
     vec2 bend=vec2(cos(yaw),sin(yaw));vec2 side=vec2(-bend.y,bend.x);
     float h=profile.x*mix(mix(0.72,0.42,variation),1.0,rnd.y);
     if(form==1)h*=.50+.22*rnd.z;else if(form==2)h*=.23+.14*rnd.z;else if(form==3)h*=0.80;
+    // Decouple azimuth, height and albedo from the row coordinate.
+    // Keep flower and seed-head geometry paired with their own stalks.
+    float maturity=fract(rnd.x*3.79+rnd.y*2.35+headChoice*1.35);
+    float tall=(!flower && !seedHead && form==0)?smoothstep(.115,.216,profile.x):0.;
+    h=mix(h,profile.x*mix(.41,1.04,maturity)*(.79+.32*headChoice),tall);
     // Broad gusts and quiet leaf motion. World phase is bounded for long rides.
     float phase=dot(mod(aBase.xz,256.0),vec2(0.17180585,0.12271846))+uTime*0.75;
     vec2 wind=vec2(1,0.35)*(sin(phase)+(uComplexity>=3 ? 0.22*sin(phase*2.0+root.y) : 0.0))*h*(uComplexity==0 ? 0.0 : uWind)*0.055;
     float spread=form==0?mix(.13,.61,rnd.w):(form==2?1.12:1.04);
     vec2 lean=bend*h*spread+wind;
+    lean+=tall*((root-plantRoot)*(.15+.46*rnd.y)+side*h*(headChoice-.5)*.49);
     p=aBase.xyz+vec3(root.x,dot(aSurface.xy,root)-0.002,root.y);
     float t,s;
     if(part==0){
@@ -380,8 +418,13 @@ void main(){
         // direction and a common wind. No change to root admission.
         float vigor=float((groupBits>>16u)&255u)/255.;
         float shade=1.-smoothstep(.115,.165,profile.x);
-        h*=mix(1.,.675+.45*vigor,shade);
-        lean*=mix(1.,1.02+.77*rnd.x,shade);
+        // A blade's grid jitter must not also predict its tip height.
+        // Shuffle that phase while preserving roots selected by the CPU.
+        float age=fract(.73*rnd.y+2.17*rnd.z+vigor);
+        float localHeight=profile.x*mix(mix(.72,.42,variation),1.,age);
+        h=mix(h,localHeight*(.64+.46*vigor),shade);
+        lean*=mix(1.,1.15+.87*rnd.x,shade);
+        lean+=shade*(root-plantRoot)*(.081+.21*age);
         albedo*=mix(vec3(1.),mix(vec3(.68,.75,.85),vec3(1.62,1.34,.83),vigor),shade);
       }
       if(form!=0 && uGeometryDetail==2 && j!=6)t=.20;
@@ -391,6 +434,7 @@ void main(){
       bool tuft=form==0 && d<5.4 && uGeometryDetail==0 && uBake==0;
       float leafWidth=form==0?1.0:(form==2?3.45:(form==3?3.16:2.30));
       float width=profile.y*leafWidth*mix(.57,1.15,rnd.w)*outline*mix(1.,2.,thinning);
+      width*=mix(1.,.67+.19*maturity,tall);
       // Resolve short leaves on the two lower pairs of an existing
       // blade. Keep the centre line and tip fixed as the sides contract.
       float layer=tuft ? (1.-smoothstep(1.25,5.4,d))*(1.-smoothstep(.325,.67,t)) : 0.;
@@ -398,9 +442,19 @@ void main(){
       float forward=form==0?t*t:t;
       float twist=(rnd.x-.5)*t;
       vec2 edgeAxis=side*(1.-.53*twist*twist)+bend*twist;
-      vec2 off=edgeAxis*(s*width*spreadWidth)+lean*forward;
+      float rasterWidth=width*spreadWidth;
+      if(uBake==0 && !tuft && form==0){
+        // Extend just the raster support. The taper and true half width are
+        // linear across each triangle, including the last pair and the tip.
+        float pixel=2.*d/max(1.,uProjection[1][1]*uEnvelopeViewport.y);
+        rasterWidth+=min(.74*pixel,2.1*width);
+        vStrip=vec2(s*rasterWidth,width);
+      }
+      vec2 off=edgeAxis*(s*rasterWidth)+lean*forward;
       float rise=form==0?t-(.025+.30*rnd.x)*t*t:(form==2?sin(t*2.16)*.79:t-(.35+.32*rnd.z)*t*t);
       if(form!=0)rise+=.057*(1.-s*s)*t;
+      off+=tall*side*h*t*(1.-t)*(.89*rnd.w-.44);
+      rise-=tall*t*t*(.14+.26*rnd.y)*t;
       if(form==0 && profile.x<.165 && uBake==0){
         float curve=(1.-smoothstep(.115,.165,profile.x))*t*t;
         off+=side*curve*(rnd.y-.5)*h*.56;
@@ -414,7 +468,8 @@ void main(){
       normal=vec3(bend.x,form==0?.23+t*(.74+rnd.y):1.24,bend.y);
       vBlade=vec2(t,s);vForm=tuft?23:form;
       vUV=vec2(1./spreadWidth,rnd.y);
-      albedo*=mix(.67,1.22,rnd.z);
+      albedo*=mix(.67,1.22,mix(rnd.z,maturity,tall));
+      albedo*=mix(vec3(1.),mix(vec3(.79,.92,.89),vec3(1.43,1.12,.86),headChoice),tall);
       float dry=smoothstep(1.-growth.w-.12,1.-growth.w+.12,headChoice);
       if(form==0)albedo=mix(albedo,albedo*vec3(1.81,1.07,1.33),dry);
       else albedo*=form==2?vec3(.69,.94,1.36):vec3(.82,.92,1.19);
@@ -488,13 +543,55 @@ void main(){
   if(uBake==0) vSlopeUp=aSurface.w==0.0 && aC.z==0.0 && aC.w==0.0
       ? inversesqrt(1.0+dot(aSurface.xy,aSurface.xy))
       : aSurface.w+dot(aC.zw,vRoot);
+  if(wooded){
+    vec4 corners=vec4(uvec4(canopy,canopy>>3u,canopy>>6u,canopy>>9u)&uvec4(7u))*(1./7.);
+    vec2 w=clamp(vRoot+.5,0.,1.);
+    vCanopy=mix(mix(corners.x,corners.y,w.x),mix(corners.z,corners.w,w.x),w.y);
+  }
+  if(uBake==0 && uMode==0){
+    // Low, sparse cover close to trunks. Shorten from the source plane
+    // without changing the horizontal positions or the wind phase.
+    // A tall herb needs undisturbed soil. Cull the whole plant at its
+    // single root on worn ground. Never leave just a leaf or blossom.
+    if(weedGeometry && vCanopy>.58){gl_Position=vec4(2,2,2,1);return;}
+    float thinning=smoothstep(.22,1.,vCanopy);
+    // Scale around the same embedded origin as the stalk and each leaf.
+    // Otherwise dry or shaded soil pulls the joint out of the surface.
+    float baseY=aBase.y+dot(aSurface.xy,vRoot)-.002;
+    float growth=clamp(.89+.22*community-.76*thinning-.11*uGrassFall,.095,1.);
+    p.y=mix(baseY,p.y,growth);
+    vPopulation*=1.-.73*smoothstep(.57,1.,vCanopy);
+  }
   // The worker repurposes normal-up on gentle roadside triangles. Shorten
   // blades at their root before projection, including the simplified LOD.
   if(vSlopeUp < -1. && uMode==0 && uBake==0){
     float clearance=-2.-vSlopeUp;
     if(clearance < -.002){gl_Position=vec4(2,2,2,1);return;}
-    float h=clamp(clearance*1.7,0.,1.);
-    p.y=mix(aBase.y+dot(aSurface.xy,vRoot)-.002,p.y,.39+.61*h);
+    // Entire plants share a stable, irregular wear gradient. A densely
+    // occupied footprint must not become a straight row of full-height stems.
+    vec2 r=abs(fract(vRoot*vec2(3.43,4.87)+fract(aSurface.z*vec2(1./1024.,1./16384.)))-.5);
+    float clump=r.x+r.y;
+    float h=smoothstep(.03,.45+.37*clump,clearance);
+    p.y=mix(aBase.y+dot(aSurface.xy,vRoot)-.002,p.y,.13+.87*h);
+  }
+  if(uBake==0 && uMode==0 && uPressCount>0 && d<21.){
+    float floorY=aBase.y+dot(aSurface.xy,vRoot);
+    vec3 rootPos=vec3(aBase.x+vRoot.x,floorY,aBase.z+vRoot.y);
+    vec3 q=mat3(uModel)*(rootPos-uCamera);
+    if(all(greaterThanEqual(q,uPress[0].xyz)) && all(lessThanEqual(q,uPress[1].xyz))){
+      float press=0.;
+      for(int i=0;i<16;i++){
+        if(i>=uPressCount)break;
+        vec4 c=uPress[i+2];
+        vec3 delta=q-c.xyz;
+        float d2=dot(delta,delta);
+        if(d2<4.*c.w*c.w)
+          press=max(press,1.-smoothstep(.48,3.8,d2/(c.w*c.w)));
+      }
+      // A low mat of bent stems. Keep each root anchored to its own slope.
+      p.y=mix(p.y,floorY+.002,press*.94);
+      albedo*=1.-.24*press;
+    }
   }
   // Evaluate root shading after interpolation. Computing it at vertices made
   // the 1/3/5-triangle levels have different mean brightness.

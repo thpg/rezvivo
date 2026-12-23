@@ -1,9 +1,9 @@
-{ Remove only source fragments within blade reach of a bridge. At an
+{ Remove grass within blade reach of a bridge or utility cover. At an
   approach, the road mesh often extends several metres past the mapped
   endpoints. Derive the footprint from actual triangles including those
   extensions. Reuse the grass spatial index on the much smaller deck set. }
-procedure ClipBridgeGrass(var Source:TPreparedGrassSource;Model:TTileModel;
-  const Rec:TTileMeshRec;OffX,OffZ:Single;ScaleX:Double);
+procedure ClipGrassAtStructures(var Source:TPreparedGrassSource;Model:TTileModel;
+  const Rec:TTileMeshRec;OffX,OffZ:Single;ScaleX:Double;const Pads:TEntryPads);
 const Above=0.22;Below=1.60;
 type
   TOwners=specialize TDictionary<Int64,Byte>;
@@ -24,6 +24,28 @@ var
   begin
     if Count=Length(Arr) then SetLength(Arr,Max(8,Count*2));
     Arr[Count]:=Face;Inc(Count);
+  end;
+  procedure Rectangle(P,U,W:TVector3);
+  var Face:TGrassTriangle;
+  begin
+    P.X:=P.X*ScaleX+OffX;P.Z:=P.Z+OffZ;
+    U.X:=U.X*ScaleX;W.X:=W.X*ScaleX;
+    if Abs(U.X*W.Z-W.X*U.Z)<0.00001 then Exit;
+    Face:=Default(TGrassTriangle);
+    Face.A:=P;Face.B:=P+U;Face.C:=P+U+W;Push(Deck.Triangles,N,Face);
+    Face.B:=P+W;Push(Deck.Triangles,N,Face);
+  end;
+  procedure AddSurround(const Lid:TManhole);
+  const Margin=0.035; { allow for grass leaning over the concrete }
+  var U,W:TVector3;
+  begin
+    { The other kinds are embedded only in paved surfaces. Use the same
+      tilted axes and physical dimensions as the rendered concrete. }
+    if not HasGrassSurround(Lid) or (Lid.Normal.Y<0.7) then Exit;
+    ManholeAxes(Lid,U,W);
+    U:=U*(0.5*MANHOLE_SIZES[Lid.Kind].X+Margin);
+    W:=W*(0.5*MANHOLE_SIZES[Lid.Kind].Y+Margin);
+    Rectangle(Lid.Position-U-W,U*2,W*2);
   end;
   procedure Subtract(const Grass,Cover:TGrassTriangle);
   var Poly,Rest,Cut:TPolygon;Left,Pos,Neg,Plane,F,H,Before:Integer;
@@ -94,17 +116,19 @@ var
     Tmp:=Parts;Parts:=Next;Next:=Tmp;Tmp:=nil;N:=M;
   end;
 begin
-  if (Model=nil) or (Rec.Mesh=nil) or (Length(Source.Triangles)=0)
-    or (Length(Rec.MatIds)<>Rec.Mesh.VertexCount) then Exit;
+  if (Model=nil) or (Rec.Mesh=nil) or (Length(Source.Triangles)=0) then Exit;
   Owners:=TOwners.Create;Deck:=nil;
   try
     for I:=0 to Model.RoadSegCount-1 do begin
       S:=Model.RoadSegs[I];
       if S.IsBridge and (S.WayId<>0) then Owners.AddOrSetValue(S.WayId,1);
     end;
-    if Owners.Count=0 then Exit;
+    if (Owners.Count=0) and (Length(Model.Manholes)=0) and (Length(Pads)=0) then Exit;
     V:=Rec.Mesh.Vertices;Idx:=Rec.Mesh.Indices;Deck:=TGrassSource.Create;N:=0;
+    for I:=0 to High(Model.Manholes) do AddSurround(Model.Manholes[I]);
+    for I:=0 to High(Pads) do with Pads[I] do Rectangle(Origin,Across,Along);
     T:=Default(TGrassTriangle);
+    if (Owners.Count>0) and (Length(Rec.MatIds)=Rec.Mesh.VertexCount) then
     for I:=0 to Rec.Mesh.TriangleCount-1 do begin
       A:=Idx[3*I];
       if not (Rec.MatIds[A] in [GROUND_MAT_ROAD_SAND..GROUND_MAT_ROAD_CYCLEWAY,

@@ -180,6 +180,7 @@ begin
     StopCapture;Exit;
   end;
   if (FEncoder=nil) or not FEncoder.Ready then Exit;
+  if OfflineVideoClock.TakeRedrawRequest then Exit;
   try
     TDrawableImage.BatchingFlush;
     Img:=SaveScreen_NoFlush(Container.PixelsRect,cbBack);

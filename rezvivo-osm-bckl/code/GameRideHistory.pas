@@ -7,7 +7,7 @@ type
   private
     FRiderIndex:Integer;
     FOwnerDir:String;
-    FCurrent,FLast,FPending:TJSONObject;
+    FCurrent,FLast,FPending,FUnrecorded:TJSONObject;
     FRestoreNeeded,FAccountHeld:Boolean;
     FLoad:TTrainingLoad;
     FFile:String;
@@ -39,6 +39,10 @@ type
     function LatestUnfinished:TJSONObject;
     property RestoreNeeded:Boolean read FRestoreNeeded;
     function List:TJSONArray;
+    { An unrecorded attempt may be shown once on the result screen. It is
+      never written to the activity list, exported or put on the upload queue. }
+    function DisplayResult:TJSONObject;
+    function HasRecordedTime:Boolean;
     property LastResult:TJSONObject read FLast;
   end;
 function RideHistoryForRider(Index:Integer=0):TRideHistory;
@@ -60,7 +64,7 @@ begin
     end;
   finally
     if FAccountHeld then begin EndRideAccount(FRiderIndex);FAccountHeld:=False;end;
-    FCurrent.Free;FPending.Free;FLast.Free;FLoad.Free;
+    FCurrent.Free;FPending.Free;FLast.Free;FUnrecorded.Free;FLoad.Free;
     inherited;
   end;
 end;
@@ -69,6 +73,7 @@ procedure TRideHistory.BeginRide(const Title,Route,World:String);
 var Id,Journal:String;Resume,Rider:TJSONData;Guard:TFileStream;SavedActive:Double;
 begin
   Finish;
+  FreeAndNil(FUnrecorded);
   BeginRideAccount(FRiderIndex);FAccountHeld:=True;
   try
   FOwnerDir:=RiderDataDir(FRiderIndex);
@@ -133,6 +138,7 @@ procedure TRideHistory.SetWorkout(const Title,Url:String);
 begin
   if FCurrent=nil then Exit;
   FCurrent.Strings['workout']:=Title;FCurrent.Strings['workout_url']:=Url;
+  FCurrent.Booleans['workout_timed']:=WorkoutPlayerForRider(FRiderIndex).InitialReferenceWatts<=0;
 end;
 
 procedure TRideHistory.RebaseDistance(Distance:Double);
@@ -196,6 +202,14 @@ begin
   FLastSave:=GetTickCount64;
 end;
 
+function TRideHistory.DisplayResult:TJSONObject;
+begin
+  if FUnrecorded<>nil then Result:=FUnrecorded else Result:=FLast;
+end;
+
+function TRideHistory.HasRecordedTime:Boolean;
+begin Result:=(FCurrent<>nil)and(FElapsed>0.1) end;
+
 procedure TRideHistory.Finish;
 var Log:TSensorLog;
 begin
@@ -205,7 +219,7 @@ begin
     FRestoreNeeded:=False;FreeAndNil(FCurrent);SensorLogForRider(FRiderIndex).Close(False);Exit;
   end;
   FRestoreNeeded:=False;FCurrent.Delete('resume');
-  if FElapsed>0.1 then begin
+  if HasRecordedTime then begin
     Log:=SensorLogForRider(FRiderIndex);
     if Log.IsOpen then begin
       Save(True);
@@ -220,7 +234,13 @@ begin
       end;end;
     end else Save(True);
     FreeAndNil(FLast);FLast:=FCurrent;FCurrent:=nil;
-  end else FreeAndNil(FCurrent);
+  end else begin
+    FreeAndNil(FUnrecorded);
+    FUnrecorded:=TJSONObject.Create(['account',FOwnerDir,'rider_key',FCurrent.Get('rider_key',''),
+      'title',FCurrent.Get('title',''),'date',FCurrent.Get('date',''),
+      'ride_time_seconds',FRideTime,'ui_unrecorded',True]);
+    FreeAndNil(FCurrent);
+  end;
   finally
     if FAccountHeld then begin EndRideAccount(FRiderIndex);FAccountHeld:=False;end;
   end;
@@ -232,6 +252,7 @@ begin
   Result:=False;if Activity=nil then Exit;Id:=Activity.Get('id','');
   if(Id='')or(ExtractFileName(Id)<>Id)or(Pos('..',Id)>0)then Exit;
   Result:=not Activity.Get('complete',False)and(Activity.Get('account','')=RiderDataDir(FRiderIndex))
+    and(Activity.Get('rider_key',LocalRider(FRiderIndex).Key)=LocalRider(FRiderIndex).Key)
     and(Activity.Find('resume') is TJSONObject)and
     FileExists(Activity.Get('journal',''))and FileExists(Activity.Get('journal','')+'.active');
 end;

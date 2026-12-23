@@ -12,7 +12,8 @@ type
   TFixedLampSelection=array[0..MaxRideFixedLights-1] of TVector4;
   { A read-only batch. The arrays live independently of the shape, so a
     worker can keep them while a streamed tile leaves the scene. The base
-    contains the foot of the shaft and its radius, or W=0 for other lights. }
+    stores the foot and signed radius. W<0 denotes a curved stem, W>0 a
+     straight one. W=0 for lights with no projecting arm. }
   { A batch contains either fixtures or solid slabs. Both share the same
     scene lifetime, bounds check and read-only transform snapshot. }
   TBeamWall=record
@@ -207,7 +208,7 @@ begin
       if N=Length(Items) then SetLength(Items,Max(32,N*2));
       Items[N].Light:=Vector4(P.X,P.Y,P.Z,V.W*Scale);
       Items[N].Base:=TVector4.Zero;
-      if (K<Length(Bases)) and (Bases[K].W>0) then begin
+      if (K<Length(Bases)) and (Bases[K].W<>0) then begin
         V:=Bases[K];P:=Transform.MultPoint(Vector3(V.X,V.Y,V.Z));
         Items[N].Base:=Vector4(P.X,P.Y,P.Z,V.W*Scale);
       end;

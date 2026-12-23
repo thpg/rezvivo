@@ -83,6 +83,7 @@ type
       FGarmentSupport:TRiderGarmentSupport;
       FOnGarmentStrain:TGarmentStrainEvent;
       FCalculatedStrain:TGarmentPanelStretch;
+    procedure FitJersey;
     procedure RefreshGarmentSupport;
     procedure SendConstants;
     procedure RefreshSurfaceGradients;
@@ -168,6 +169,38 @@ end;
 
 destructor TRiderBodyDeformation.Destroy;
 begin FGarmentSupport.Free;FInfo.Free;FLengths.Free;FDynamicValues.Free;FPreparedValues.Free;FPreparedScratch.Free;inherited end;
+
+procedure TRiderBodyDeformation.FitJersey;
+{$I RiderJerseyCentres.inc}
+const FirstPanel=6;
+var Panel,I,J,V,K:Integer; Signature:Cardinal; Words:PCardinal;
+begin
+  { The two sleeves and the chest share UV seam vertices. Only apply the
+    correction as a group when all three original bindings match. }
+  if (FTargetCount<>RiderBodyTargetCount) or
+     (High(FShapes)<FirstPanel+High(JerseyVertexStart)) then Exit;
+  for Panel:=0 to High(JerseyVertexStart) do begin
+    I:=Panel+FirstPanel;
+    if (FShapes[I].First<>JerseyVertexStart[Panel]) or
+       (Length(FShapes[I].Centre)<>JerseyVertexCount[Panel]) then Exit;
+    Words:=PCardinal(@FShapes[I].Centre[0]);
+    Signature:=2166136261;
+    for J:=0 to JerseyVertexCount[Panel]*4-1 do
+      Signature:=Cardinal(QWord(Signature xor Words[J])*16777619);
+    if Signature<>JerseyCentreSignature[Panel] then Exit;
+  end;
+  { SetBodyParameters and RefreshBind below will publish the corrected
+    centres and their normal gradients in the usual attributes. }
+  Panel:=0;
+  for I:=0 to High(JerseyLever) do begin
+    V:=JerseyLever[I,0];
+    while (Panel<High(JerseyVertexStart)) and (V>=JerseyVertexStart[Panel+1]) do Inc(Panel);
+    Dec(V,JerseyVertexStart[Panel]);
+    J:=Panel+FirstPanel;
+    for K:=0 to 2 do
+      FShapes[J].Centre[V].Data[K]:=FShapes[J].Centre[V].Data[K]+JerseyLever[I,K+1]*0.0001;
+  end;
+end;
 
 function TRiderBodyDeformation.Load(const Path:string;Skin:TSkinNode;Rig:TTripoRig):Boolean;
 var D:TMemoryStream; S,M,R:TJSONArray; O:TJSONObject; I,J,K,V,N,First:Integer;
@@ -261,6 +294,7 @@ begin
       end;
     end;
     if(First<>FBodyVertexCount)or(D.Position<>D.Size)then raise EReadError.Create('Incomplete rider deformation');
+    FitJersey;
     SetBodyParameters(DefaultRiderBody(1));RefreshBind;Result:=True;
   finally D.Free end;
 end;

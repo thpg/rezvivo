@@ -37,3 +37,5 @@ rezvivo-osm-bckl/data/speech/licenses/*.txt -whitespace
 rezvivo-osm-bckl/tools/video/*.txt -text -whitespace
 # Unified diffs require a literal space on empty context lines.
 Bikeparametric/cge-parallel-shader-warmup.patch -whitespace
+Osm3d/cge-rider-mesh-preparation.patch -whitespace
+Osm3d/cge-prepared-camera-depth.patch -whitespace

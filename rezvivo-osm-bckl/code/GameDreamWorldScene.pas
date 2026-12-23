@@ -18,6 +18,7 @@ type
     FUploaded,FGLStage,FSkyStep,FTextureStep:Integer;
     FWater:TWaterCompositeShader;
     FSky:TCastleBackground;
+    FHorizon:TEffectNode;
     FCoastal:Boolean;
     FProcedural:TOsmProceduralVegetation;
     FGrass:TGrassRenderer;
@@ -65,7 +66,7 @@ type
     function TakeVisual:TDreamWorldVisual;
   end;
 implementation
-uses Osm3dSceneLighting,Osm3dFixedLights,SceneDaylight,CastleEffectSharing,CastleApplicationProperties,SysUtils,Math,Generics.Collections,CastleVectors,CastleRenderOptions,CastleURIUtils,CastleImages,X3DLoad,X3DFields,CastleInternalRenderer,
+uses GameDreamCameraScene,Osm3dSceneLighting,Osm3dFixedLights,SceneDaylight,CastleEffectSharing,CastleApplicationProperties,SysUtils,Math,Generics.Collections,CastleVectors,CastleRenderOptions,CastleURIUtils,CastleImages,X3DLoad,X3DFields,CastleInternalRenderer,
   Osm3dTileX3D,Osm3dSceneAssembler,Osm3dRiderShadow,Osm3dGeomMesh,
   Osm3dGroundComposite,Osm3dRoadSurfaceBinding,Osm3dGeomVegetation,Osm3dStudioSettings,Osm3dImageCodecLock,GameCoastalSky,
   Osm3dBuildingComposite,Osm3dFenceComposite,Osm3dWorldVisibility;
@@ -130,9 +131,28 @@ begin
   if not Done then Exit(nil);Result:=FVisual;FVisual:=nil;
 end;
 
-procedure AttachShadow(App:TAppearanceNode;const Material:TDreamMaterial;const SurfaceName:string);
-var Shadow:TRiderShadowGroundEffect;P:TEffectPartNode;
+{$I GameDreamStone.glsl.inc}
+const DREAM_COAST_FS:AnsiString={$I GameDreamCoast.glsl.inc};
+
+function CoastFinish(const Name:string):Integer;
 begin
+  if Pos('cape_pine_bark',Name)>0 then Exit(1);
+  if (Pos('cape_pine_needles',Name)>0) or (Pos('cape_pine_spray',Name)>0) or
+     (Pos('cape_thicket',Name)>0) then Exit(2);
+  if (Pos('cape_rock',Name)>0) or (Pos('cape_wall',Name)>0) or
+    (Pos('cape_cliff',Name)=1) then Exit(3);
+  if (Pos('lighthouse_enamel',Name)>0) or (Pos('lighthouse_iron',Name)>0) then Exit(4);
+  Result:=0;
+end;
+
+procedure AttachShadow(App:TAppearanceNode;const Material:TDreamMaterial;const SurfaceName:string;
+  Finish:TDreamStone=dsPlain);
+var Shadow:TRiderShadowGroundEffect;P,Panel:TEffectPartNode;Rock:TImageTextureNode;
+    Functions,ApplyStone,CoastFunctions:AnsiString;CoastKind:Integer;
+begin
+  CoastKind:=CoastFinish(SurfaceName);
+  if Pos('cape_cliff',SurfaceName)=1 then Finish:=dsStrata
+  else if CoastKind=3 then Finish:=dsDressed;
   Shadow:=TRiderShadowGroundEffect.Create;Shadow.Language:=slGLSL;
   App.FdEffects.Add(Shadow);
   Shadow.SetShaderLibraries(['castle-shader:/EyeWorldSpace.glsl']);
@@ -144,15 +164,35 @@ begin
   Shadow.AddCustomField(TSFVec3f.Create(Shadow,True,'dream_base',Material.Color));
   Shadow.AddCustomField(TSFFloat.Create(Shadow,True,'dream_metal',Material.Metallic));
   Shadow.AddCustomField(TSFFloat.Create(Shadow,True,'dream_rough',Material.Roughness));
+  Functions:='';ApplyStone:='';Panel:=nil;
+  if Finish<>dsPlain then begin
+    Rock:=TImageTextureNode.Create;
+    Rock.SetUrl(['castle-data:/Osm3d/resources/textures/surfaces/rock_diffuse.png']);
+    Shadow.AddCustomField(TSFNode.Create(Shadow,True,'dream_rock',[TAbstractTexture2DNode],Rock));
+    if Finish=dsParapet then begin
+      Panel:=TEffectPartNode.Create;Panel.ShaderType:=stVertex;
+      Panel.Contents:=DREAM_STONE_VS;
+      Functions:='#define DREAM_PANEL'+#10;
+    end else Shadow.AddCustomField(TSFFloat.Create(Shadow,True,'dream_beds',Ord(Finish=dsStrata)));
+    Functions:=Functions+DREAM_STONE_FS;
+    ApplyStone:=' color.rgb*=dreamStone(gc_riderPosition,dream_normal);'+#10;
+  end;
+  CoastFunctions:='';
+  if CoastKind>0 then begin
+    BindAnimeMaterial(Shadow,'rz_anime');
+    Shadow.AddCustomField(TSFFloat.Create(Shadow,True,'cape_kind',CoastKind));
+    CoastFunctions:=DREAM_COAST_FS;
+    ApplyStone:=ApplyStone+' capeFinish(color.rgb,gc_riderPosition,dream_normal);'+#10;
+  end;
   P:=TEffectPartNode.Create;P.ShaderType:=stFragment;
-  P.Contents:=RIDER_SHADOW_GLSL+#10+
+  P.Contents:=RIDER_SHADOW_GLSL+#10+Functions+
     'vec4 position_eye_to_world_space(vec4 p);'+#10+
     'vec3 direction_eye_to_world_space(vec3 d);'+#10+
     'uniform vec3 dream_base; uniform float dream_metal, dream_rough;'+#10+
     '#ifndef RZ_SURFACE_UNIFORM'+#10+'#define RZ_SURFACE_UNIFORM'+#10+'uniform vec4 rz_surface;'+#10+'#endif'+#10+
     'uniform float dream_receives_snow; float dream_snow=0.;'+#10+
-    'vec3 dream_normal, dream_view, dream_albedo;'+#10+
-    'void PLUG_main_texture_apply(inout vec4 color,const vec3 normal) {'+#10+
+    'vec3 dream_normal, dream_view, dream_albedo;'+#10+CoastFunctions+
+    'void PLUG_main_texture_apply(inout vec4 color,const vec3 normal) {'+#10+ApplyStone+
     ' if(rz_surface.w>0. && dream_receives_snow>.5){'+#10+
     '   dream_snow=rz_surface.w*smoothstep(.31,.80,normalize(direction_eye_to_world_space(normal)).y);'+#10+
     '   color.rgb=mix(color.rgb,vec3(.75,.82,.88),dream_snow); }'+#10+
@@ -178,12 +218,25 @@ begin
     ' float metal=dream_metal*(1.-dream_snow);'+#10+
     ' color.rgb+=dream_albedo*diffuse*(1.0-metal)'+#10+
     '   +mix(vec3(0.04),dream_albedo,metal)*environment;'+#10+'}';
-  if (Pos('window',SurfaceName)>0) or (Pos('glass_',SurfaceName)=1) or
-     (Pos('lighthouse_lamp',SurfaceName)>0) or (Pos('fresnel',SurfaceName)>0) then begin
+  if (Pos('lighthouse_lamp',SurfaceName)>0) or (Pos('fresnel',SurfaceName)>0) then begin
+    { The light room has a continuous lens behind mullions. A facade
+      occupancy grid would split its glow into unrelated window cells. }
+    BindDaylight(Shadow);
+    P.Contents:=P.Contents+#10+'uniform vec4 rz_daylight;'+#10+
+      SCREEN_EMISSION_GLSL+'uniform bool castle_ScreenEmission;'+#10+
+      'void PLUG_fragment_end(inout vec4 c){'+#10+
+      ' float facing=abs(dot(dream_normal,dream_view));'+#10+
+      ' float rim=smoothstep(.12,.95,facing);'+#10+
+      ' float glow=rz_daylight.z*(.67+.33*rim);'+#10+
+      ' vec3 sky=mix(vec3(.10,.18,.23),vec3(.55,.74,.85),1.-rim);'+#10+
+      ' c.rgb=mix(mix(c.rgb,sky,.36),vec3(1.,.844,.472)+vec3(.06,.14,.42)*rim,glow);'+#10+
+      ' if(castle_ScreenEmission)c.a=rzPackLight(glow);'+#10+
+      '}';
+  end else if (Pos('window',SurfaceName)>0) or (Pos('glass_',SurfaceName)=1) then begin
     BindDaylight(Shadow);
     Shadow.AddCustomField(TSFFloat.Create(Shadow,True,'dream_glass_wall',Ord(Pos('glass_',SurfaceName)=1)));
     P.Contents:=P.Contents+#10+'uniform vec4 rz_daylight;'+#10+
-'uniform float dream_glass_wall; uniform bool castle_ScreenEmission;'+#10+
+SCREEN_EMISSION_GLSL+'uniform float dream_glass_wall; uniform bool castle_ScreenEmission;'+#10+
 'float dreamRoomHash(vec2 p){'+#10+
 '    vec3 h=fract(p.xyx*vec3(.1031,.1030,.0973));'+#10+
 '    h+=dot(h,h.yzx+33.33);'+#10+
@@ -209,10 +262,11 @@ begin
 '    vec3 lamp=mix(vec3(1.,.62,.34),vec3(.97,.90,.74),dreamRoomHash(id+3.8));'+#10+
 '    float emission=rz_daylight.z*power;'+#10+
 '    c.rgb=mix(c.rgb,lamp,emission);'+#10+
-'    if(castle_ScreenEmission)c.a=1.-emission;'+#10+
+'    if(castle_ScreenEmission)c.a=rzPackLight(emission);'+#10+
 '}';
   end;
-  Shadow.SetParts([P]);Shadow.SetGroundFragment(P);
+  if Panel<>nil then Shadow.SetParts([Panel,P]) else Shadow.SetParts([P]);
+  Shadow.SetGroundFragment(P);
 end;
 
 function GrassCopy(Source:TMesh;const Offset:TVector3):TMesh;
@@ -239,7 +293,7 @@ begin
 end;
 
 procedure TDreamWorldVisual.PrepareModelShape(Node:TX3DNode);
-var App:TAppearanceNode;Mat:TPhysicalMaterialNode;M:TDreamMaterial;
+var App:TAppearanceNode;Mat:TPhysicalMaterialNode;M:TDreamMaterial;SurfaceName:String;
 begin
   if not(Node is TShapeNode)then Exit;
   if not(TShapeNode(Node).Appearance is TAppearanceNode)then Exit;
@@ -251,7 +305,12 @@ begin
     silhouette. Opaque imported meshes join the same caster contract as tiles. }
   if App.ShadowCaster and (Mat.Transparency < 0.5) then
     MarkWorldShadowCaster(TShapeNode(Node));
-  AttachShadow(App,M,LowerCase(App.X3DName+Mat.X3DName));
+  SurfaceName:=LowerCase(App.X3DName+Mat.X3DName);
+  if (Pos('cape_pine_',SurfaceName)>0) or (Pos('cape_thicket',SurfaceName)>0) then
+    MarkWorldFoliage(TShapeNode(Node),False)
+  else if Pos('cape_wildflowers',SurfaceName)>0 then
+    MarkWorldFoliage(TShapeNode(Node),True);
+  AttachShadow(App,M,SurfaceName);
 end;
 
 procedure TDreamWorldVisual.QueueChunks(Root:TX3DRootNode;Parent:TCastleScene);
@@ -262,6 +321,9 @@ var I:Integer;Group,Wrapper:TTransformNode;Node:TAbstractChildNode;ChunkRoot:TX3
     Wrapper:=TTransformNode.Create;Wrapper.Translation:=Offset;ChunkRoot.AddChildren(Wrapper);
     Child.KeepExistingBegin;
     Source.RemoveChildren(Child);Wrapper.AddChildren(Child);Child.KeepExistingEnd;
+    if (Child is TTransformNode) and (Child.X3DName='DreamModelInstances') and
+       not TDreamCameraScene(FScene).IndexModelGroup(TTransformNode(Child),FCancel) then
+      ChunkRoot.MetadataBoolean['rezvivo.pickModel']:=True;
     FChunks.Add(nil);FChunkRoots.Add(ChunkRoot);FChunkParents.Add(Parent);ChunkRoot.X3DName:=Child.X3DName;
   end;
 begin
@@ -282,8 +344,9 @@ begin
   ApplicationProperties.OnGLContextCloseObject.Add(@ShaderContextClose);
   FChunks:=TList.Create;FCasterChunks:=TList.Create;FChunkParents:=TList.Create;
   FChunkRoots:=TList.Create;FTextureBindings:=TList.Create;FChunkTextures:=TList.Create;FTimings:=TJSONObject.Create;
-  FScene:=TCastleScene.Create(nil);FScene.Exists:=False;FWater:=TWaterCompositeShader.Create;
-  FSky:=CreateCoastalSky(nil);
+  FScene:=TDreamCameraScene.Create(nil);FScene.Exists:=False;FWater:=TWaterCompositeShader.Create;
+  FHorizon:=CreateCapeHorizon;
+  FSky:=CreateCoastalSky(nil,FHorizon);
   FGrass:=TGrassRenderer.Create(nil);FScene.Add(FGrass);FGrass.Exists:=False;
   FCasterScene:=TCastleScene.Create(nil);FCasterScene.Exists:=False;FCasterScene.ProcessEvents:=True;
   FCasterScene.Collides:=False;FScene.Add(FCasterScene);
@@ -374,7 +437,7 @@ var Root,CasterRoot:TX3DRootNode;Group,CastGroup:TTransformNode;Shape:TShapeNode
         CompositeIndices:=Comp.Indices;
         for L:=0 to High(FirstGroundTri) do begin
           if FirstGroundTri[L]<0 then Continue;
-          SubMesh:=World.Tiles[I].Model.Meshes[L];Desc:=World.Material(SubMesh.Name);
+          SubMesh:=World.Tiles[I].Model.Meshes[L];Desc:=World.Tiles[I].SurfaceMaterials[L];
           if (Desc.CastShadow<>Casts) or (SubMesh.Mesh.TriangleCount=0) then Continue;
           if Desc.GrassKind>=0 then Kind:=GROUND_MAT_COUNT+Desc.GrassKind else Kind:=Desc.GrassMaterial;
           Dist:=nil;
@@ -414,6 +477,8 @@ begin
     FProcedural.SunRayDirection:=-World.Sun;
     GrassRules:=CaptureGrassSourceRules;
     Mark('vegetation_setup_ms');
+    TDreamCameraScene(FScene).BuildCameraSurface(World,Cancel);
+    Mark('camera_surface_ms');
     for I:=0 to High(World.Tiles)do begin
       CheckCancelled;
       Group:=TTransformNode.Create;Group.Translation:=World.Tiles[I].Offset;Root.AddChildren(Group);
@@ -442,7 +507,7 @@ begin
         GroundCount[False]:=0;GroundCount[True]:=0;
         for J:=0 to World.Tiles[I].Model.MeshCount-1 do begin
           FirstGroundTri[J]:=-1;
-          CheckCancelled;R:=World.Tiles[I].Model.Meshes[J];M:=World.Material(R.Name);
+          CheckCancelled;R:=World.Tiles[I].Model.Meshes[J];M:=World.Tiles[I].SurfaceMaterials[J];
           if ((M.GrassMaterial>=0)or(M.GrassKind>=0)) and (M.GroundMaterial<0) then begin
             Grass:=GrassCopy(R.Mesh,World.Tiles[I].Offset);
             SetLength(GrassMats,Grass.TriangleCount);
@@ -487,7 +552,19 @@ begin
             P:=TEffectPartNode.Create;P.ShaderType:=stFragment;P.Contents:='// Dream World sunlight';E.SetParts([P]);
             E.AddCustomField(TSFVec3f.Create(E,True,'gc_SunDirToward',World.Sun));
             BindSolarDirection(E,TSFVec3f(E.Field('gc_SunDirToward')));ShareEffectProgram(E);App.FdEffects.Add(E);
-          end else AttachShadow(App,M,LowerCase(R.Name));
+          end else begin
+            if M.Stone=dsParapet then begin
+              SetLength(Values,R.Mesh.VertexCount*2);
+              for K:=0 to R.Mesh.VertexCount-1 do begin
+                Values[K*2]:=R.Mesh.VertexAt[K].UV.X;
+                Values[K*2+1]:=R.Mesh.VertexAt[K].UV.Y;
+              end;
+              A:=TFloatVertexAttributeNode.Create;A.NameField:='dreamPanel';
+              A.NumComponents:=2;A.SetValue(Values);
+              TIndexedFaceSetNode(Shape.Geometry).FdAttrib.Add(A);
+            end;
+            AttachShadow(App,M,LowerCase(R.Name),M.Stone);
+          end;
         end;
         AddGround(Builder,Group,False);
         AddGround(CastBuilder,CastGroup,True);
@@ -518,6 +595,7 @@ begin
     Mark('vegetation_ms');
     AddSceneLights(Root,-World.Sun,False);
     FCoastal:=World.Coastal;
+    TSFFloat(FHorizon.Field('cape_distant')).Value:=Ord(World.Id='lighthouse-island');
     if FCoastal then FSky.InternalBackgroundRenderer.InternalRootNode.EnumerateNodes(TImageTextureNode,@PreloadTexture,False);
     Root.EnumerateNodes(TImageTextureNode,@PreloadTexture,False);
     CasterRoot.EnumerateNodes(TImageTextureNode,@PreloadTexture,False);
@@ -603,6 +681,10 @@ begin
           Chunk:=TCastleScene.Create(nil);FChunks[FUploaded]:=Chunk;Chunk.Exists:=False;
           Chunk.Collides:=False;Chunk.CastShadows:=False;Chunk.ReceiveShadowVolumes:=False;
           ChunkRoot:=TX3DRootNode(FChunkRoots[FUploaded]);FChunkRoots[FUploaded]:=nil;
+          { All indexed meshes are tested on the parent. Only unsupported
+            imported shapes need a separate CGE collision tree. }
+          Chunk.Pickable:=ChunkRoot.MetadataBoolean['rezvivo.pickModel'];
+          Chunk.PreciseCollisions:=Chunk.Pickable;
           Chunk.Load(ChunkRoot,True);
           if WorldGeometryHidden then ApplyMountedVisibility(Chunk);
           FChunkTextures.Clear;FTextureStep:=0;

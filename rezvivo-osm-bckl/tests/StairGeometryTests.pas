@@ -2,12 +2,48 @@ program StairGeometryTests;
 {$mode objfpc}{$H+}
 uses SysUtils,Math,CastleVectors,fpjson,jsonparser,Osm3dGeoMath,Osm3dOsmData,
   Osm3dHeightmap,Osm3dGeomTerrain,Osm3dGeomSteps,Osm3dGroundComposite,Osm3dGeomMesh,
-  Osm3dEnvironmentLayout,Osm3dKnowledgeProperties;
+  Osm3dEnvironmentLayout,Osm3dKnowledgeProperties,Osm3dGeomRoads,Osm3dRoadSurface;
 var D:TOSMDataset;W:TOSMWay;P:TLocalProjection;H:THeightmap;S:TTerrainSampler;
   C,Copied:TGroundCompositeMesh;I,J,Run,Tops,Risers:Integer;A,B,V,N:TVector3;
   Q:TJSONData;T:string;MV:TMeshVertex;UA,UB,UC:TVector2;
 procedure Check(B:Boolean;const Text:string);
 begin if not B then raise Exception.Create(Text) end;
+procedure CheckLevelledBase;
+var R:TStairRibbons;G:TGroundCompositeMesh;F,J,K:Integer;
+  Blocks:array[0..3] of Integer;A,B,C:TVector3;H:Single;
+  function Corner(X,Z,U:Single):Integer;
+  var V:TMeshVertex;
+  begin
+    V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);V.OsmId:=W.Id;
+    V.Position:=Vector3(X,116+(Z-2)*0.05,Z);V.UV:=Vector2(U,(Z-2)/10);
+    Result:=G.AppendVertex(V,GROUND_MAT_ROAD_FOOTWAY);
+  end;
+begin
+  { The road is levelled well above the input heightmap. Four steps
+    must use the final ramp, including a cut in the middle of a face. }
+  R:=nil;SetLength(R,1);R[0].Way:=W;SetLength(R[0].Edges,2);
+  for K:=0 to 1 do with R[0].Edges[K] do begin
+    Left.X:=-6.5;Right.X:=-5;Left.Z:=2+K*16;Right.Z:=Left.Z;AccumLen:=K*16;
+  end;
+  G:=TGroundCompositeMesh.Create('ramp');
+  try
+    Blocks[0]:=Corner(-6.5,2,0);Blocks[1]:=Corner(-6.5,18,0);
+    Blocks[2]:=Corner(-5,18,1);Blocks[3]:=Corner(-5,2,1);
+    G.AppendTriangle(Blocks[0],Blocks[1],Blocks[2]);G.AppendTriangle(Blocks[0],Blocks[2],Blocks[3]);
+    Check(AppendStairWays(D,P,S,G,R)=1,'missing levelled stairway');
+    FillChar(Blocks,SizeOf(Blocks),0);
+    for F:=2 to G.TriangleCount-1 do begin
+      J:=F*3;
+      A:=G.PositionOf(G.Indices[J]);B:=G.PositionOf(G.Indices[J+1]);C:=G.PositionOf(G.Indices[J+2]);
+      if TVector3.CrossProduct(B-A,C-A).Y<0.0001 then Continue;
+      K:=Floor(((A.Z+B.Z+C.Z)/3-2)/4);
+      Check(InRange(K,0,3),'outside the flight');Inc(Blocks[K]);
+      H:=116+0.2*(K+1);
+      Check(InRange(A.Y-H,0.006,0.012),'tread floats above or intersects the levelled ramp');
+    end;
+    for K:=0 to 3 do Check(Blocks[K]=2,'a tread was dropped during draping');
+  finally G.Free end;
+end;
 begin
  D:=TOSMDataset.Create;P:=TLocalProjection.Create(TLatLon.Make(59.75,60.18));
  H:=THeightmap.Create(8,8,TLatLonBox.Make(59.75,60.18,59.7502,60.1802));
@@ -46,6 +82,43 @@ begin
     finally C.Free end;
     W.NodeRefs:=[2,1];
    end;
+   { Sparse OSM stairs may turn by more than the tread width. Projecting
+     across the first edge alone then sends the far corners outside the
+     atlas. Verify both directions, including risers and side faces. }
+   D.AddNode(TOSMNode.Create(3,TLatLon.Make(59.750075,60.180045)));
+   D.AddNode(TOSMNode.Create(4,TLatLon.Make(59.750125,60.180155)));
+   W.Tags.Add('width','1.5');W.Tags.Add('step_count','4');
+   for Run:=0 to 1 do begin
+    if Run=0 then W.NodeRefs:=[1,3,4,2] else W.NodeRefs:=[2,4,3,1];
+    C:=TGroundCompositeMesh.Create('bend');
+    try
+     Check(AppendStairWays(D,P,S,C)=1,'missing stair bend');
+     Check(C.TriangleCount>32,'long tread skipped intermediate ribbon sections');
+     Tops:=0;Risers:=0;
+     for I:=0 to C.VertexCount-1 do
+      Check(InRange(C.UVOf(I).X,-0.0001,1.0001),'stair UV outside atlas at bend');
+     for I:=0 to C.TriangleCount-1 do begin
+      UA:=C.UVOf(C.Indices[I*3]);UB:=C.UVOf(C.Indices[I*3+1])-UA;UC:=C.UVOf(C.Indices[I*3+2])-UA;
+      Check(Abs(UB.X*UC.Y-UB.Y*UC.X)>1e-8,'collapsed UV at stair bend');
+      A:=C.PositionOf(C.Indices[I*3]);B:=C.PositionOf(C.Indices[I*3+1]);V:=C.PositionOf(C.Indices[I*3+2]);
+      N:=TVector3.CrossProduct(B-A,V-A);
+      Check(N.Length>1e-8,'zero area at curved step');
+      if C.NormalOf(C.Indices[I*3]).Y>0.99 then begin
+       Inc(Tops);Check(N.Y>0,'inverted tread');
+       Check(Max(Abs(UB.X),Abs(UC.X))>0.999,'tread lost full width');
+       Check((Abs(A.Y-B.Y)<1e-5) and (Abs(A.Y-V.Y)<1e-5),'kink tilted a tread');
+      end else if Max(Abs(UB.X),Abs(UC.X))>0.999 then Inc(Risers);
+     end;
+     Check(Tops>8,'missing bends between four steps');
+     Check(Risers=8,'extra riser at an intermediate bend');
+    finally C.Free end;
+   end;
+   CheckLevelledBase;
+   W.Tags.Add('surface','wood');
+   Check(TRoadBuilder.ParseRoadParams(W.Tags).SurfaceKind=ROAD_SURFACE_WOOD,'wooden steps lost OSM surface');
+   Check(RoadUnpavedKind(ROAD_SURFACE_WOOD)=0,'timber treated as a dirt verge');
+   W.Tags.Add('surface','concrete');
+   Check(TRoadBuilder.ParseRoadParams(W.Tags).SurfaceKind=ROAD_SURFACE_CONCRETE,'concrete stairs became wood');
    W.Tags.Add('rezvivo:steps','no');Check(not IsStairWay(W),'explicit off ignored');
    C:=TGroundCompositeMesh.Create('disabled');try Check(AppendStairWays(D,P,S,C)=0,'disabled stairs still emitted') finally C.Free end;
    W.Tags.Add('highway','footway');W.Tags.Add('rezvivo:steps','yes');Check(IsStairWay(W),'sidewalk option ignored');
@@ -55,5 +128,5 @@ begin
   Q:=GetJSON('{"version":1,"boundary":[[60,59],[60.0001,59],[60.0001,59.0001],[60,59.0001]],"features":[{"id":"s","kind":"steps","points":[[60.00002,59.00002],[60.00002,59.00008]],"width_m":4,"step_count":24}]}');
   try T:=CanonicalEnvironmentLayout(Q,'terrain');Check(Pos('step_count',T)>0,'authoring count lost') finally Q.Free end;
  finally H.Free;P.Free;D.Free end;
- Writeln('PASS stairs: uphill, downhill, winding, normals, flat treads, budget, source ID, disable, sidewalk option, degenerate way, authoring');
+ Writeln('PASS stairs: levelled base, materials, bends, uphill, downhill, winding, normals, flat treads, budget, source ID, disable, sidewalk option, degenerate way, authoring');
 end.

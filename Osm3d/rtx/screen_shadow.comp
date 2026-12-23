@@ -106,19 +106,28 @@ struct SurfaceReference { uvec2 surface;uvec2 uv;uvec4 range; };
 layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Surfaces { Surface values[]; };
 layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer SurfaceTable { SurfaceReference refs[]; };
 
+bool worldAccepts(uvec4 scene,uint instance,uint primitive) {
+    return instance<scene.z && layerAccepts(scene.w,primitive,SurfaceTable(scene.xy).refs[instance].range.w);
+}
 bool wallReceiver(vec3 pos,float tolerance,out vec3 normal,out bool empty) {
     empty=false;
     if(staticScene.length()==0)return false;
     uvec4 scene=staticScene[0];
     if(scene.z==0u || all(equal(scene.xy,uvec2(0))))return false;
     // Only search the depth uncertainty interval along the camera ray.
-    // Mask 1 omits ground and actors. Reject tree cards by geometry index
+    // Omit ground and actors. Reject tree cards by geometry index
     // and parked prototypes by the same local-space bit as reflection.comp.
     vec3 dir=normalize(pos-invView[3].xyz);
     rayQueryEXT q;
-    rayQueryInitializeEXT(q,world,gl_RayFlagsOpaqueEXT,1,
-                          pos-dir*tolerance,0.,dir,2.*tolerance);
-    while(rayQueryProceedEXT(q)){}
+    bool selectLayer=selectWorldLayer(scene.w);
+    rayQueryInitializeEXT(q,world,selectLayer?gl_RayFlagsNoOpaqueEXT:gl_RayFlagsOpaqueEXT,
+                          rayWorldMask(scene.w)&~2u,pos-dir*tolerance,0.,dir,2.*tolerance);
+    while(rayQueryProceedEXT(q)){
+        if(rayQueryGetIntersectionTypeEXT(q,false)==gl_RayQueryCandidateIntersectionTriangleEXT &&
+           (rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q,false)!=3u ||
+            worldAccepts(scene,rayQueryGetIntersectionInstanceIdEXT(q,false),rayQueryGetIntersectionPrimitiveIndexEXT(q,false))))
+            rayQueryConfirmIntersectionEXT(q);
+    }
     empty=rayQueryGetIntersectionTypeEXT(q,true)==gl_RayQueryCommittedIntersectionNoneEXT;
     if(empty || rayQueryGetIntersectionGeometryIndexEXT(q,true)!=0u)return false;
     uint instance=rayQueryGetIntersectionInstanceIdEXT(q,true);
@@ -134,14 +143,17 @@ bool wallReceiver(vec3 pos,float tolerance,out vec3 normal,out bool empty) {
     return true;
 }
 
-float shadowRay(vec3 pos,vec3 direction,vec3 receiver,vec3 normal,float cardTolerance,out float blocker) {
+float shadowRay(vec3 pos,vec3 direction,vec3 receiver,vec3 normal,float cardTolerance,float cardMix,out float blocker) {
     rayQueryEXT q;float foliage=0.;blocker=options.y;
     // Contact hardening needs the nearest blocker, not any-hit traversal order.
-    rayQueryInitializeEXT(q,world,parkedRayFlags(sun.w),parkedRayMask(sun.w),pos,.001,direction,options.y);
+    uint layers=staticScene.length()>0?staticScene[0].w:0u;
+    rayQueryInitializeEXT(q,world,parkedRayFlags(sun.w,layers),parkedRayMask(sun.w,layers),pos,.001,direction,options.y);
     while(rayQueryProceedEXT(q)) {
         if(rayQueryGetIntersectionTypeEXT(q,false)==gl_RayQueryCandidateIntersectionTriangleEXT) {
-            if(sun.w>0.){
+            if(sun.w>0.||selectWorldLayer(layers)){
                 uint kind=rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q,false);
+                if(kind==3u && selectWorldLayer(layers) && !worldAccepts(staticScene[0],
+                   rayQueryGetIntersectionInstanceIdEXT(q,false),rayQueryGetIntersectionPrimitiveIndexEXT(q,false)))continue;
                 if(kind!=2u){
                     if(kind!=1u||parkedInRange(rayQueryGetIntersectionObjectToWorldEXT(q,false),invView[3].xyz,sun.w))
                         rayQueryConfirmIntersectionEXT(q);
@@ -175,7 +187,7 @@ float shadowRay(vec3 pos,vec3 direction,vec3 receiver,vec3 normal,float cardTole
     if(rayQueryGetIntersectionTypeEXT(q,true)!=gl_RayQueryCommittedIntersectionNoneEXT) {
         blocker=min(blocker,rayQueryGetIntersectionTEXT(q,true));return 1.;
     }
-    return foliage;
+    return foliage*cardMix;
 }
 // Evaluate the angular term over a short chord at a nearby vertical
 // crease. No extra ray. Keep the actual surface normal, hit distance
@@ -211,7 +223,7 @@ void main() {
     // With grazing sun even depth quantization can invert the light angle.
     // Identify the receiving wall before applying any shadow-ray bias.
     bool wallResolved=false;
-    float wallLight=1.;
+    float wallLight=1.,cardMix=1.;
     if(!smoothSurface && abs(n.y)<.23) {
         vec3 wall;
         bool empty;
@@ -227,10 +239,15 @@ void main() {
             n=wall;
             eyeNormal=transpose(mat3(invView))*n;
             wallLight=smoothstep(0.,.065,cosine);
-        } else if(empty && abs(dot(n,light))<.10) {
+        } else if(empty) {
+            // An unmodelled camera-facing vertical plane represents a
+            // volume of leaves. It already has its own canopy lighting.
+            vec3 right=normalize(vec3(invView[0].x,0,invView[0].z));
+            float facing=abs(dot(n,vec3(-right.z,0,right.x)));
+            cardMix=1.-.84*smoothstep(.957,.994,facing);
             // A glancing hit on geometry absent at the receiver must be
             // an external blocker. Preserve even a short projecting ledge.
-            wallResolved=true;
+            if(abs(dot(n,light))<.10)wallResolved=true;
         }
     }
     vec3 receiver=pos;
@@ -257,7 +274,7 @@ void main() {
             float radius=options.x*sqrt((float(i)+.5)/float(count));
             direction=normalize(light+radius*(u*cos(angle)+v*sin(angle)));
         }
-        float hit,c=shadowRay(pos,direction,receiver,n,cardTolerance,hit);coverage+=c;
+        float hit,c=shadowRay(pos,direction,receiver,n,cardTolerance,cardMix,hit);coverage+=c;
         if(c>.05)nearest=min(nearest,hit);
     }
     float penumbra=nearest<options.y?min(48.,nearest*options.x/pixelWorldSize(eye,size)):0.;

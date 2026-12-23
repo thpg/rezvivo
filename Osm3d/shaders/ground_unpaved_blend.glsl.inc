@@ -166,11 +166,11 @@
 '    float visible=1.-smoothstep(.039,.25,pixel);' + #10 +
 '    return vec3(1.)-visible*(occlusion*vec3(.317,.248,.18)+ice*vec3(.219,.193,.165));' + #10 +
 '}' + #10 +
-'vec3 gcPavedArea(vec3 color,vec2 world,float pixel,vec3 contact){' + #10 +
+'vec3 gcPavedSurface(vec3 color,vec2 world,vec2 paving,float pixel,vec3 contact,float scale){' + #10 +
 '    float washed=gcVergeNoise(world,1.,5783u);' + #10 +
 '    float dirt=gcVergeNoise(world,4.,1077u);' + #10 +
 '    float cover=1.-smoothstep(.10,.39,pixel);' + #10 +
-'    float stain=smoothstep(.43,.88,.61*dirt+.39*washed);' + #10 +
+'    float stain=smoothstep(.48,.92,.50*dirt+.50*washed);' + #10 +
 '    float grit=0.,grain=0.;' + #10 +
 '    float openSeam=0.;' + #10 +
 '    vec3 exposed=vec3(0.);' + #10 +
@@ -198,9 +198,37 @@
 '        }' + #10 +
 '    }' + #10 +
 '    vec3 chips=clamp(color-.50,vec3(-.14),vec3(.14));' + #10 +
-'    vec3 binder=mix(vec3(.282,.277,.266),vec3(.20,.193,.154),stain);' + #10 +
-'    vec3 surface=binder+chips*.34+.062*grit+.069*grain+(.041*washed-.021);' + #10 +
-'    surface=clamp((surface+exposed)*(1.-openSeam),vec3(.123),vec3(.407));' + #10 +
+'    vec3 binder=mix(vec3(.259,.254,.245),vec3(.219,.208,.184),stain);' + #10 +
+'    vec3 surface=binder+chips*.22+.068*grit+.078*grain+(.024*washed-.012);' + #10 +
+'    // Offset courses of concrete flags. The pavement UV follows the long' + #10 +
+'    // side of the court even if a tile edge cuts through the slabs.' + #10 +
+'    float slabPixel=pixel*scale;' + #10 +
+'    if(slabPixel<.19){' + #10 +
+'        vec2 p=paving*vec2(1.25,2.);' + #10 +
+'        p.x+=.50*mod(floor(p.y),2.);' + #10 +
+'        // Keep the 4096 m wrap of the ground, including the smaller blocks.' + #10 +
+'        vec3 piece=rp_stoneKey(ivec2(mod(floor(p),vec2(5120.,8192.)*scale)),0x92efe1u);' + #10 +
+'        vec2 d=(fract(p)-.5)*vec2(.80,.50);' + #10 +
+'        vec2 q=vec2(.40,.25)-abs(d);' + #10 +
+'        float side=min(q.x,q.y);' + #10 +
+'        float irregular=.0019*grit+.0014*grain;' + #10 +
+'        float dist=max(.0,side+irregular);' + #10 +
+'        float w=max(.0004,slabPixel);' + #10 +
+'        float depth=(.003+.0014*piece.y)*scale;' + #10 +
+'        float edge=1.-smoothstep(.0,depth+w*.78,dist);' + #10 +
+'        float bevel=1.-smoothstep(.002,.012+w*.72,dist);' + #10 +
+'        float contactEdge=1.-smoothstep(.002,.037+.61*w,dist);' + #10 +
+'        float facing=q.x<q.y?sign(d.x):sign(d.y);' + #10 +
+'        float dark=edge*min(1.,depth*1.6/w)*(.39+.22*washed);' + #10 +
+'        dark+=.073*contactEdge*min(1.,.026/w);' + #10 +
+'        vec3 shade=vec3((piece.x-.5)*.032)+vec3(.009,.002,-.009)*(piece.z-.5);' + #10 +
+'        float slant=.076*facing*(bevel-edge)*min(1.,.008/w);' + #10 +
+'        float visible=1.-smoothstep(.053,.19,w);' + #10 +
+'        surface=mix(surface,(surface+shade)*(1.-dark+slant),visible);' + #10 +
+'    }' + #10 +
+'    surface=(surface+exposed)*(1.-.85*openSeam);' + #10 +
+'    // Diffuse bounce from the sides of the break retains detail inside it.' + #10 +
+'    surface=clamp(max(surface,vec3(.122)+surface*.15),vec3(.121),vec3(.387));' + #10 +
 '    float reach=min(contact.x,contact.y);' + #10 +
 '    if(reach<.35 && pixel<.24 && rz_scene.w<1.){' + #10 +
 '        float fine=(1.-smoothstep(.04,.24,pixel))*(1.-rz_scene.w);' + #10 +
@@ -220,21 +248,32 @@
 '    }' + #10 +
 '    return mix(vec3(.259,.249,.23),surface,cover);' + #10 +
 '}' + #10 +
+'vec3 gcPavedArea(vec3 color,vec2 world,vec2 paving,float pixel,vec3 contact){' + #10 +
+'    return gcPavedSurface(color,world,paving,pixel,contact,1.);' + #10 +
+'}' + #10 +
+'// Staggered 200 x 125 mm blocks in a single frame across bends and forks.' + #10 +
+'vec3 gcPathPavers(vec2 world,float pixel,float edge){' + #10 +
+'    // Reduce before applying the 5 courses per metre to retain millimetres.' + #10 +
+'    world-=4096.*floor(world*(1./4096.)+.5);' + #10 +
+'    return gcPavedSurface(vec3(.5),world,world*4.,pixel,vec3(100.,edge,1.),4.);' + #10 +
+'}' + #10 +
 '// Along a walking path, collect silt in the seam between the thin border' + #10 +
 '// and the concrete. Coordinates stay in the same 4096 m cell as loose leaves.' + #10 +
-'vec3 gcWalkRim(vec3 color,vec2 world,float edge,float pixel,float drift){' + #10 +
-'    float rough=gcVergeNoise(world,8.,0xad73au);' + #10 +
-'    float grains=gcVergeNoise(world,128.,0xc41c7u);' + #10 +
-'    float nearFade=1.-smoothstep(.002,.018,pixel);' + #10 +
-'    float grit=mix(.5,grains,nearFade);' + #10 +
-'    float dirt=.087+.08*rough+.12*drift+.04*(grit-.5);' + #10 +
-'    float reach=1.-smoothstep(.019,dirt,edge);' + #10 +
-'    float lip=(1.-smoothstep(.003,.017+.024*rough,abs(edge-.099)));' + #10 +
-'    float cover=clamp(reach*(.33+.54*rough)+lip*(.31+.42*drift),0.,1.);' + #10 +
-'    float speck=smoothstep(.49,.81,grit+.21*(rough-.39));' + #10 +
-'    float chroma=.069+.054*rough+.064*(grit-.5)+.073*speck;' + #10 +
-'    vec3 dust=vec3(1.,.844,.621)*chroma;' + #10 +
+'vec3 gcWalkRim(vec3 color,vec2 world,float edge,vec2 dx,vec2 dy,float pixel,float drift){' + #10 +
 '    float density=(1.-smoothstep(.033,.09,pixel))*(1.-rz_scene.w);' + #10 +
+'    if(density<=0. || edge>=.32)return color;' + #10 +
+'    float rough=gcVergeNoise(world,8.,0xad73au);' + #10 +
+'    // Use the sand from the shoulder atlas, rotated away from the seam.' + #10 +
+'    // Its pre-wrap gradients remain valid inside this narrow branch.' + #10 +
+'    mat2 spin=mat2(1.125,.625,-.625,1.125);' + #10 +
+'    vec3 sand=raTile(vec2(1,1),false,spin*world,spin*dx,spin*dy);' + #10 +
+'    float grit=clamp(.5+2.35*(sand.g-.43),0.,1.);' + #10 +
+'    float dirt=.082+.077*rough+.12*drift+.067*(grit-.5);' + #10 +
+'    float reach=1.-smoothstep(.019,dirt,edge);' + #10 +
+'    float lip=1.-smoothstep(.003,.017+.024*rough,abs(edge-.099));' + #10 +
+'    float cover=clamp(reach*(.25+.52*rough)+lip*(.29+.37*drift),0.,1.);' + #10 +
+'    vec3 dust=vec3(1.,.844,.665)*(.075+.054*rough+.027*grit);' + #10 +
+'    dust=mix(dust,.59*gc_SRGBtoLINEAR(sand),.69);' + #10 +
 '    return mix(color,dust,cover*density);' + #10 +
 '}' + #10 +
 'void gcRoadVerge(vec2 world,vec2 dx,vec2 dy,float edge,float pixel,bool gravel,' + #10 +
@@ -277,6 +316,53 @@
 '        rough=mix(rough,.89,item.a);' + #10 +
 '        blend*=1.-item.a;' + #10 +
 '    }' + #10 +
+'}' + #10 +
+'// Material of a compacted trail. Two atlas bands with independent' + #10 +
+'// orientations share one 4096 m wrap. Keep the world phase through joins' + #10 +
+'// and cache changes. The kilometre-scale position never enters the UV.' + #10 +
+'vec3 gcTrailSurface(vec3 base,vec2 world,vec2 dx,vec2 dy,float pixel,float kind,' + #10 +
+'                    vec3 coord,float joinWeight) {' + #10 +
+'    if(pixel>=.142 || rz_scene.w>=1.)return base;' + #10 +
+'    float visibility=(1.-smoothstep(.036,.142,pixel))*(1.-rz_scene.w);' + #10 +
+'    bool soil=kind<1.5 || kind>4.5;' + #10 +
+'    float grain=gcVergeNoise(world,2.,0xcc8d3u)-.5;' + #10 +
+'    float drift=gcVergeNoise(world,.5,0xa8135u)-.5;' + #10 +
+'    float foot=(1.-smoothstep(1.9,3.8,coord.z))*(1.-joinWeight);' + #10 +
+'    float offset=coord.y+min(.21,.105*coord.z)*(drift+.31*grain);' + #10 +
+'    float shoulder=smoothstep(.12,.48,abs(offset)/max(.3,coord.z))*foot;' + #10 +
+'    float rub=foot*(1.-smoothstep(.06,.32+.1*drift,abs(offset)));' + #10 +
+'    mat2 bearing=mat2(.1875,.125,-.125,.1875);' + #10 +
+'    vec3 section=raTile(vec2(soil ? 1.:0.,1.),true,bearing*world,bearing*dx,bearing*dy);' + #10 +
+'    section-=soil ? vec3(.528,.465,.404) : vec3(.539,.515,.489);' + #10 +
+'    vec3 delta=section*vec3(.30,.28,.25);' + #10 +
+'    delta+=vec3(.016,.011,.003)*rub-vec3(.052,.048,.036)*shoulder;' + #10 +
+'    delta+=vec3(.024,.014,.005)*(grain+.91*drift)*(1.-.55*rub);' + #10 +
+'    float closeup=1.-smoothstep(.009,.051,pixel);' + #10 +
+'    if(closeup>.0){' + #10 +
+'        mat2 r=mat2(.8125,-.375,.375,.8125);' + #10 +
+'        vec3 chips=raTile(vec2(soil ? 1.:0.,1.),false,r*world,r*dx,r*dy);' + #10 +
+'        chips-=soil ? vec3(.501,.430,.368) : vec3(.503,.467,.429);' + #10 +
+'        delta+=closeup*chips*(.47+.23*shoulder-.19*rub+.09*grain);' + #10 +
+'    }' + #10 +
+'    return max(vec3(.045),base+clamp(delta,vec3(-.14),vec3(.17))*visibility);' + #10 +
+'}' + #10 +
+'// Let low grass and moss enter the compacted edge in irregular clumps.' + #10 +
+'// The irregular reach lives strictly inside the existing terrain join.' + #10 +
+'float gcTrailMargin(vec2 world,float edge,float pixel,bool footpath){' + #10 +
+'    if(edge>.29 || (!footpath && pixel>=.14))return 0.;' + #10 +
+'    float clump=gcVergeNoise(world,4.,0x71a1u);' + #10 +
+'    float micro=gcVergeNoise(world,32.,0x71a2u);' + #10 +
+'    micro=mix(micro,.5,smoothstep(.004,.035,pixel));' + #10 +
+'    float stem=gcVergeNoise(world,1.,0x7211u);' + #10 +
+'    float spread=.032+.092*stem+.077*clump+.053*(micro-.5);' + #10 +
+'    float growth=smoothstep(.23,.82,.39*stem+.61*clump+.54*(micro-.5));' + #10 +
+'    float fringe=1.-smoothstep(.004,spread,max(0.,edge));' + #10 +
+'    float tuft=(.22+.70*growth)*fringe*(1.-smoothstep(.023,.14,pixel));' + #10 +
+'    // A dirt footpath ends directly in turf. Run out the loose' + #10 +
+'    // bed inside the path, retaining the exact turf sample at the' + #10 +
+'    // common edge. Wider gravel roads have a real outer shoulder.' + #10 +
+'    if(footpath)tuft=mix(1.,tuft,smoothstep(.002,.021+.47*spread,edge));' + #10 +
+'    return tuft;' + #10 +
 '}' + #10 +
 'void gcLandTap(int mat,vec2 uv,vec2 dx,vec2 dy,float weight,bool grass,' + #10 +
 '    inout vec3 albedo,inout vec3 normal,inout vec4 mask) {' + #10 +

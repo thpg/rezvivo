@@ -9,6 +9,7 @@ type
     exact fitted limb/sole bind and gait inputs used to prepare it. }
   TGaitPrepared = record
     Duty, Travel, RunStart, SupportBase: Single;
+    RunDuty,StartZ,HalfWidth:Single;
     Speed,RunBlend,GroundSlope,Scale,Rate,Amount,Run,Pace,RunPace:Single;
     Forward,Lateral:TTripoVec3;
     WalkHeight: TGaitHeightCurve;
@@ -60,8 +61,21 @@ type
   { Actor-owned procedural gesture, evaluated before skin, cloth and hair.
     Never retain a mutable rig outside the actor's evaluation scope. }
   TCharacterGaitModifier=procedure(Rig:TTripoRig;var Frame:TGaitFrame)of object;
+const
+  { Local MCP, PIP, DIP and base spread, in the order used by PoseHandAngles.
+    The index and thumb trail the swing while the two outer fingers curl in. }
+  GaitLooseHand:TFingerAngles=(
+    (23,34,15,2.4),(28,41,18,-0.5),(32,47,21,-3.3),(36,52,23,-7.0),(15,22,12,41));
+  GaitClosedHand:TFingerAngles=(
+    (65,85,65,0),(65,85,65,0),(65,85,65,0),(65,85,65,0),(12,35,35,55));
+function LooseArmProportion(UpperLength,ForeLength,Scale:Single):Single;inline;
+procedure GaitHandAngles(const Frame:TGaitFrame;Side:Single;out Angles:TFingerAngles);
+procedure FitLooseArm(R:TTripoRig;const Shoulder,Lat,Fwd:TTripoVec3;
+  Side,Scale,UpperLength,ForeLength,Pace,Margin:Single;var Elbow,Hand:TTripoVec3);
 function GaitFrequency(Speed, Scale: Single; Running: Boolean;
   RunBlend:Single=-1): Single;
+procedure ClearHangingHand(R:TTripoRig;const Lateral,Forward:TTripoVec3;
+  Side,Scale,Allowance:Single;var Elbow,Hand:TTripoVec3);
 function AdvanceGaitPhase(Phase,Dt,Speed,Scale,RunBlend:Single):Single;
 function AvatarGaitScale(R: TTripoRig): Single;
 procedure AvatarGaitSole(R:TTripoRig;Foot:Integer;const Forward:TTripoVec3;
@@ -170,23 +184,111 @@ function Blend(A,B,T: Single): Single;
 begin Result:=A+(B-A)*EnsureRange(T,0.0,1.0) end;
 function Ease(T: Single): Single;
 begin T:=EnsureRange(T,0.0,1.0);Result:=T*T*(3-2*T) end;
-function Curve(T: Single; const Times,Values: array of Single): Single;
-var I: Integer;
+procedure ClearHangingHand(R:TTripoRig;const Lateral,Forward:TTripoVec3;
+  Side,Scale,Allowance:Single;var Elbow,Hand:TTripoVec3);
+var Hip:Integer;Local,Shift:TTripoVec3;X,Z,Near,Need,Gap,Soft:Single;
 begin
-  Result:=Values[High(Values)];
-  for I:=1 to High(Times) do if T<=Times[I] then
-    Exit(Blend(Values[I-1],Values[I],Ease((T-Times[I-1])/(Times[I]-Times[I-1]))));
+  { A wrist may clear the chest while the fingertips pass through the
+    moving hip. Measure from the pelvis, leaving the elbow free to bend.
+    Release the constraint smoothly as the arm swings past the garment. }
+  if R.ClothingRadiusX<=0 then Exit;
+  Hip:=R.JointIndexByName('Pelvis');if Hip<0 then Exit;
+  Local:=V3Sub(Hand,R.JointWorldPos(Hip));
+  Z:=Abs(V3Dot(Local,Forward)/Scale-0.017);
+  Near:=(1-Ease((Z-0.040)/0.268))*(1-Ease((Local.Y/Scale-0.14)/0.22));
+  X:=Side*V3Dot(Local,Lateral);
+  Need:=R.ClothingRadiusX+Scale*Allowance;
+  Gap:=Need-X;Soft:=Max(0,0.026*Scale-Abs(Gap));
+  Shift:=V3Scale(Lateral,Side*Near*(Max(0,Gap)+Soft*Soft/(0.104*Scale)));
+  Hand:=V3Add(Hand,Shift);Elbow:=V3Add(Elbow,V3Scale(Shift,0.43));
 end;
+
+function LooseArmProportion(UpperLength,ForeLength,Scale:Single):Single;inline;
+begin
+  { Relative reach, normalized to the range of the ambient skeletons.
+    Longer arms have a little more elbow flex and a shorter angular arc. }
+  Result:=EnsureRange(((UpperLength+ForeLength)/Max(0.1,Scale)-0.586)*28,-1.0,1.0);
+end;
+
+procedure GaitHandAngles(const Frame:TGaitFrame;Side:Single;out Angles:TFingerAngles);
+var Digit,Segment:Integer;Grip,Curl:Single;
+begin
+  { Keep the hand being lowered from a gesture continuous with the
+    moving wrist. Both paths sample exactly the same locomotion pose. }
+  Grip:=0.25+Frame.Run*0.39;
+  Curl:=0.94+Side*Frame.Amount*0.113*Sin(2*Pi*Frame.Phase-0.65);
+  for Digit:=0 to 4 do for Segment:=0 to 3 do
+    Angles[Digit,Segment]:=Blend(GaitClosedHand[Digit,Segment]*Grip,
+      GaitLooseHand[Digit,Segment]*Curl,1-Frame.Run);
+end;
+
+procedure FitLooseArm(R:TTripoRig;const Shoulder,Lat,Fwd:TTripoVec3;
+  Side,Scale,UpperLength,ForeLength,Pace,Margin:Single;var Elbow,Hand:TTripoVec3);
+var Local,Shift:TTripoVec3;Pelvis:Integer;Reach,Near,Gap,Soft,Flare:Single;
+  function DroppingY(const Origin,J:TTripoVec3;Length:Single):Single;
+  begin
+    Result:=Origin.Y-Sqrt(Max(0,Sqr(Length)-Sqr(J.X-Origin.X)-Sqr(J.Z-Origin.Z)));
+  end;
+begin
+  { A hanging hand sweeps across the thigh. Ease the clearance over the
+    swing, allowing for the skirt in rig units even on short legs. }
+  Pelvis:=R.JointIndexByName('Pelvis');
+  if (R.ClothingRadiusX>0) and (Pelvis>=0) then begin
+    Local:=V3Sub(Hand,R.JointWorldPos(Pelvis));
+    Reach:=Abs(V3Dot(Local,Fwd)/Scale-0.017);
+    Near:=1-0.34*Ease(Reach/0.29);
+    Flare:=Ease((R.ClothingRadiusX-0.203)/0.019);
+    Gap:=R.ClothingRadiusX+Scale*(Margin+(0.010+0.010*Pace*Pace)*Flare)
+      -Side*V3Dot(Local,Lat);
+    Soft:=Max(0,0.026*Scale-Abs(Gap));
+    Shift:=V3Scale(Lat,Side*Near*(Max(0,Gap)+Soft*Soft/(0.104*Scale)));
+    Elbow:=V3Add(Elbow,V3Scale(Shift,0.49));Hand:=V3Add(Hand,Shift);
+  end;
+  { Adjust the drop of BOTH segments before solving IK. A lateral push
+    on a nearly extended wrist would otherwise erase the elbow bend. }
+  Elbow.Y:=DroppingY(Shoulder,Elbow,UpperLength);
+  Hand.Y:=DroppingY(Elbow,Hand,ForeLength);
+end;
+
 function Hermite(A,B,DA,DB,T: Single): Single;
 begin Result:=(2*T*T*T-3*T*T+1)*A+(T*T*T-2*T*T+T)*DA+
   (-2*T*T*T+3*T*T)*B+(T*T*T-T*T)*DB end;
+
+{ Cubic slopes are shared by adjacent keys. A heel rolling onto the
+  forefoot should only stop on a plateau or at a reversal. }
+function Curve(T:Single;const Times,Values:array of Single;
+  FirstSlope:Single=0;LastSlope:Single=0):Single;
+var I: Integer;Span:Single;
+  function Slope(K:Integer):Single;
+  var A,B:Single;
+  begin
+    if K=0 then Exit(FirstSlope);
+    if K=High(Times)then Exit(LastSlope);
+    A:=(Values[K]-Values[K-1])/(Times[K]-Times[K-1]);
+    B:=(Values[K+1]-Values[K])/(Times[K+1]-Times[K]);
+    if A*B<=0 then Exit(0);
+    Result:=2*A*B/(A+B);
+  end;
+begin
+  if T<=Times[0] then Exit(Values[0]);
+  for I:=1 to High(Times) do if T<=Times[I] then begin
+    Span:=Times[I]-Times[I-1];
+    Exit(Hermite(Values[I-1],Values[I],Slope(I-1)*Span,Slope(I)*Span,(T-Times[I-1])/Span));
+  end;
+  Result:=Values[High(Values)];
+end;
 function GaitFrequency(Speed, Scale: Single; Running: Boolean;
   RunBlend:Single): Single;
+var Velocity,TimeScale:Single;
 begin
+  { Shorten the stride at an easy pace. At the brisk end of the walk
+    raise cadence before the trailing leg runs out of reach. }
+  TimeScale:=Sqrt(Max(Scale,0.1));
+  Velocity:=Speed/TimeScale;
   if RunBlend<0 then RunBlend:=Ord(Running);
-  Result:=Blend(EnsureRange(0.68+Speed/Max(Scale,0.1)*0.27,0.65,1.38),
-    EnsureRange(1.20+Speed/Sqrt(Max(Scale,0.1))*0.055,1.32,1.80),RunBlend);
-  Result:=Result/Sqrt(Max(Scale,0.1));
+  Result:=Blend(EnsureRange(0.565+Velocity*0.275+0.25*Max(0,Velocity-1.38),0.60,1.42),
+    EnsureRange(1.20+Velocity*0.055,1.32,1.80),RunBlend);
+  Result:=Result/TimeScale;
 end;
 
 function AdvanceGaitPhase(Phase,Dt,Speed,Scale,RunBlend:Single):Single;
@@ -293,6 +395,79 @@ begin
   R.SetJointDeltaQuat(J,QuatMul(QuatConj(Pre),Q));R.ComputePoseFrom(J);
 end;
 
+type
+  TGaitRotation=record Yaw,Roll,Lean:Single end;
+  TGaitTrunk=array[TGaitAxialRole]of TGaitRotation;
+const
+  GaitAxisNames:array[TGaitAxialRole]of string=
+    ('','Pelvis','Waist','Spine01','Spine02','NeckTwist01','Head');
+
+function AxisAngles(Yaw,Roll,Lean:Single):TGaitRotation;inline;
+begin Result.Yaw:=Yaw;Result.Roll:=Roll;Result.Lean:=Lean end;
+
+function BodyRotation(const Axis:TGaitRotation;const Fwd,Lat:TTripoVec3):TTripoVec4;inline;
+begin
+  Result:=QuatMul(QuatFromAxisAngle(0,1,0,DegToRad(Axis.Yaw)),
+    QuatMul(QuatFromAxisAngle(Fwd.X,Fwd.Y,Fwd.Z,DegToRad(Axis.Roll)),
+    QuatFromAxisAngle(Lat.X,Lat.Y,Lat.Z,DegToRad(Axis.Lean))));
+end;
+
+function LateralShift(Cycle,Scale,Move,Run:Single):Single;inline;
+begin
+  Result:=Blend(0.023,0.012,Run)*Scale*Move*Sin(Cycle-0.18*(1-Run));
+end;
+
+function PelvisAngles(Cycle,Pace,RunPace,Move,Run:Single):TGaitRotation;inline;
+begin
+  Result.Yaw:=-Blend(Blend(3.3,5.2,Pace),Blend(4,7,RunPace),Run)*Move*Cos(Cycle-0.19*(1-Run));
+  Result.Roll:=Blend(2.8,Blend(2.5,3.2,RunPace),Run)*Move*Sin(Cycle-0.21*(1-Run));
+  Result.Lean:=Blend(3.5*Move,Blend(2,4,RunPace),Run);
+end;
+
+function ThoraxYaw(Cycle,Pace,RunPace,Move,Run:Single):Single;inline;
+var Lag:Single;
+begin
+  Lag:=DegToRad(Blend(Blend(110,206,Pace),Blend(65,165,Max(Pace,Run)),Run));
+  Result:=-Blend(Blend(2.2,5.0,Pace),Blend(4.5,8,RunPace),Run)*Move*Cos(Cycle-Lag);
+end;
+
+function ShoulderTravel(P,RunPace,Move,Run:Single):Single;inline;
+begin
+  Result:=(1-Run)*1.25-Blend(3.0,Blend(6,10,RunPace),Run)*Move*Cos(2*Pi*P-0.12);
+end;
+
+function ShoulderLift(P,Move,Run:Single):Single;inline;
+begin
+  { The resting shoulder girdle settles as the last stride ends. }
+  Result:=Blend(-4.4+1.9*Move,0.6,Run)+Move*Blend(0.6,1.7,Run)*Sin(2*Pi*P-0.3);
+end;
+
+{ Pose the same spine in the full solver, axial LOD and read-only head
+  projection. In this bind pose the shoulders start behind the hips.
+  Recover the balance over the supporting foot through the whole chain.
+  Arm swing compensates the chest pitch so the arms still hang freely. }
+procedure TrunkAngles(const Setup:TGaitPrepared;Phase:Single;out Trunk:TGaitTrunk);
+var Cycle,Move,Run,Yaw,Roll,Lean:Single;Pelvis:TGaitRotation;
+begin
+  Cycle:=2*Pi*Phase;Move:=Setup.Amount;Run:=Setup.Run;
+  Pelvis:=PelvisAngles(Cycle,Setup.Pace,Setup.RunPace,Move,Run);
+  Yaw:=ThoraxYaw(Cycle,Setup.Pace,Setup.RunPace,Move,Run);
+  Roll:=-Pelvis.Roll*Blend(0.73,0.45,Run);
+  { The neutral rig carries both shoulders behind the hips. Support
+    the upper trunk at a stop too, fading into the walking inclination. }
+  Lean:=(1-Move)*(1-Run)*7.4+Move*Blend(9.0+Setup.Pace*3.6,Blend(3.5,7,Setup.RunPace),Run)+
+    Move*Blend(0.91,0.7,Run)*Sin(2*Cycle-0.4);
+  Trunk[garRest]:=AxisAngles(0,0,0);
+  Trunk[garPelvis]:=Pelvis;
+  Trunk[garWaist]:=AxisAngles(Blend(Pelvis.Yaw,Yaw,0.35),Pelvis.Roll*0.35,Lean*0.45);
+  Trunk[garSpine01]:=AxisAngles(Blend(Pelvis.Yaw,Yaw,0.72),Roll*0.5,Lean*0.78);
+  Trunk[garSpine02]:=AxisAngles(Yaw,Roll,Lean);
+  { Let the base of the neck travel with the chest. The head above
+    it counters the remaining pitch to keep the gaze near the horizon. }
+  Trunk[garNeck]:=AxisAngles(Yaw*0.28,Roll*0.25,Lean*Blend(0.58,0.35,Run));
+  Trunk[garHead]:=AxisAngles(Yaw*0.08,Roll*0.05,Move*0.6);
+end;
+
 procedure EvaluateAvatarGait(R: TTripoRig; Phase, Speed: Single; Running: Boolean;
   out Frame: TGaitFrame; RunBlend,GroundSlope:Single;SetupOnly:Boolean;
   out Setup:TGaitPrepared);
@@ -302,41 +477,42 @@ var Lat,Fwd,Up,Center,A,B,V,Target,Pole: TTripoVec3;
   Orient: array[0..1] of TTripoVec4;
   HeelOffset,ToeOffset: array[0..1] of TTripoVec3;
   HeelGround,ToeGround:array[0..1]of TTripoVec3;
-  Scale,LegLength,Rate,Duty,Move,Run,Travel,P,U,Pitch,Roll,
+  Scale,LegLength,Rate,Duty,Move,Run,Travel,P,U,Pitch,
   L1,L2,Reach,LimitY,MinY,HalfWidth,StartZ,MinKnee,
-  Cycle,Pace,PhaseLag,ChestRoll,ChestLean,HeelPlane,ToePlane,
+  Pace,ChestLean,HeelPlane,ToePlane,
   RunPace,RunDuty,SupportBase,FittedBase,Bob,Vel,Acc,SamplePhase,PlantPitch,RunStart: Single;
   I,K,Pass,FitSamples: Integer; Q,ChestQ: TTripoVec4;
   PreparedKey:TGaitPreparedKey;PreparedHash:QWord;
   Prepared:TGaitPrepared;UsePrepared,PreparedHit:Boolean;KeyJoint:Integer;
   RunTarget,RunContact: TTripoVec3;
   RunOrient:TTripoVec4;
-  function BodyRotation(Yaw,Tilt,Lean:Single):TTripoVec4;
+  Trunk:TGaitTrunk;Role:TGaitAxialRole;Joint:Integer;
+  function ReleaseSlope(IsRunning:Boolean):Single;inline;
   begin
-    Result:=QuatMul(QuatFromAxisAngle(0,1,0,DegToRad(Yaw)),
-      QuatMul(QuatFromAxisAngle(Fwd.X,Fwd.Y,Fwd.Z,DegToRad(Tilt)),
-      QuatFromAxisAngle(Lat.X,Lat.Y,Lat.Z,DegToRad(Lean))));
-  end;
-  procedure OrientBody(const Name: string; Yaw,Tilt,Lean: Single);
-  var Id: Integer; Rotation: TTripoVec4;
-  begin
-    Id:=R.JointIndexByName(Name);if Id<0 then Exit;
-    Rotation:=BodyRotation(Yaw,Tilt,Lean);
-    SetWorldRotation(R,Id,QuatMul(Rotation,Mat4ToQuat(R.BindWorld[Id])));
+    { Degrees of ankle rotation per unit stance, not per second. }
+    if IsRunning then Result:=Min(192.0,Travel/Scale*203)
+    else Result:=Min(330.0,Travel/Scale*305.0);
+    Result:=Result*Move;
   end;
   function RunningPitch(T:Single):Single;
   begin
     { Neutral mild rear/midfoot landing, rather than copying the particular
       forefoot strike of one elite runner. Push-off grows with speed. }
-    Result:=Curve(T,[0,0.18,0.55,1],[-6,0,5,Blend(43,53,RunPace)])*Move;
+    Result:=Curve(T,[0,0.18,0.56,1],[-6*Move,0,12*Move,Blend(43,53,RunPace)*Move],0,ReleaseSlope(True));
   end;
   function WalkingPitch(T:Single):Single;
+  var Strength:Single;
   begin
-    Result:=Curve(T,[0,0.17,0.65,0.82,1],[-12,0,0,20,48])*Move;
+    { Heel settles quickly, the sole stays flat through loading, and
+      the heel then rises progressively around the planted forefoot. }
+    Strength:=Move*Blend(0.17,1.0,Ease((Speed/Scale-0.15)/1.4));
+    Result:=Curve(T,[0,0.098,0.173,0.44,0.655,0.742,0.829,1],
+      [-21*Strength,-3.85*Strength,0,0,3.25*Strength,5.8*Strength,11.85*Strength,45.1*Strength],
+      21*13.0*Strength,ReleaseSlope(False));
   end;
   function WalkingKnee(T:Single):Single;
   begin
-    Result:=Blend(3,Curve(T,[0,0.10,0.22,0.40,0.5],[6,16,5,5,6]),Move);
+    Result:=Blend(3,Curve(T,[0,0.12,0.22,0.35,0.415,0.5],[11,23.0,16,5,5,24.0]),Move*Blend(0.45,1.0,Ease((Speed/Scale-0.2)/1.12)));
   end;
   procedure Plant(Index:Integer;Along,Angle,Clearance:Single;
     out Pos,Contact:TTripoVec3;out Rotation:TTripoVec4;RollAnchor:Boolean=True);
@@ -364,11 +540,10 @@ var Lat,Fwd,Up,Center,A,B,V,Target,Pole: TTripoVec3;
     if Id>=0 then Origin:=R.JointBindPos(Id)
     else Origin:=V3Scale(V3Add(R.JointBindPos(Upper[0]),R.JointBindPos(Upper[1])),0.5);
     C:=2*Pi*AtPhase;
-    Rot:=BodyRotation(-Blend(Blend(3.2,6.5,Pace),Blend(4,7,RunPace),Run)*Move*Cos(C),
-      Blend(2.5,Blend(2.5,3.2,RunPace),Run)*Move*Sin(C),Run*Blend(2,4,RunPace));
+    Rot:=BodyRotation(PelvisAngles(C,Pace,RunPace,Move,Run),Fwd,Lat);
     H:=V3Sub(R.JointBindPos(Upper[Index]),Origin);
     Result:=V3Add(Origin,QuatRotateV3(Rot,H));
-    Result:=V3Add(Result,V3Scale(Lat,Blend(0.018,0.012,Run)*Scale*Move*Sin(C)));
+    Result:=V3Add(Result,V3Scale(Lat,LateralShift(C,Scale,Move,Run)));
     if IncludeHeight then begin
       GaitBodyMotion(AtPhase,Duty,Rate,Scale,Move,Run,Frame.WalkHeight,B0,V0,A0);
       Result.Y:=Result.Y+SupportBase+B0;
@@ -385,7 +560,7 @@ var Lat,Fwd,Up,Center,A,B,V,Target,Pole: TTripoVec3;
     Result:=Pos.Y+Sqrt(Max(0.001,Reach2-V3Dot(D,D)))-Hip.Y;
   end;
   procedure FitWalkDuty;
-  var Desired,Low,High,Trial:Single;Iteration:Integer;
+  var Desired,Low,High,Trial,Fit:Single;Iteration:Integer;
     function RearFootCanStay(Candidate:Single):Boolean;
     var Side:Integer;AtPhase,LeadHeight,RearHeight,Knee:Single;
     begin
@@ -403,8 +578,14 @@ var Lat,Fwd,Up,Center,A,B,V,Target,Pole: TTripoVec3;
       end;
     end;
   begin
-    if (Run>=1)or(Move<0.001)then Exit;
-    Desired:=EnsureRange(0.68-Speed/Scale*0.035,0.58,0.68);
+    { At walking onset the nearly coincident feet make the rear reach
+      inequality ill-conditioned. Jumping straight from the minimum duty
+      to full support rewinds the foot through the first swing. Keep the
+      normal contact clock for short steps. The height fit always enforces
+      reach, including on slopes. }
+    Fit:=Ease((Speed/Scale-0.35)/0.42);
+    if (Run>=1)or(Fit<=0)then Exit;
+    Desired:=EnsureRange(0.673-Speed/Scale*0.040,0.58,0.68);
     if not RearFootCanStay(Desired)then begin
       { Double support ends before the trailing leg would force the new
         support knee into a crouch. Long legs do not enlarge the shoe,
@@ -414,14 +595,14 @@ var Lat,Fwd,Up,Center,A,B,V,Target,Pole: TTripoVec3;
         Trial:=(Low+High)*0.5;
         if RearFootCanStay(Trial)then Low:=Trial else High:=Trial;
       end;
-      Desired:=Low;
+      Desired:=Blend(Desired,Low,Fit);
     end;
     Duty:=Blend(Desired,RunDuty,Run);
     Travel:=Speed/Sqrt(1+Sqr(GroundSlope))*Duty/Rate;
   end;
   procedure BuildWalkHeight;
   var N,Side,SupportSide,Iteration:Integer;AtPhase,FootPhase,Knee,H,Ceiling,Delta,ContactPhase:Single;
-    Targets,Previous:TGaitHeightCurve;
+    Previous:TGaitHeightCurve;
     TakeoffHeight,LandingHeight:array[0..1]of Single;
   begin
     if Run>=1 then Exit;
@@ -464,17 +645,28 @@ var Lat,Fwd,Up,Center,A,B,V,Target,Pole: TTripoVec3;
       end;
       Frame.WalkHeight[N]:=H;
     end;
-    { Interpolate the contact heights instead of averaging across their
-      valleys. Averaging lifts the body past a leg's reach at handover;
-      compensating for that globally would crouch the whole cycle again.
-      The cyclic 1:4:1 system is diagonally dominant (contraction 1/2). }
-    Targets:=Frame.WalkHeight;
-    for Iteration:=1 to 12 do begin
+    { A change of supporting leg should not imprint a corner on the
+      pelvis path. Fair the cyclic control polygon, then reapply leg
+      reach locally in LowerWalkHeight before accepting the profile. }
+    for Iteration:=1 to 2 do begin
       Previous:=Frame.WalkHeight;
       for N:=0 to GAIT_HEIGHT_SAMPLES-1 do
-        Frame.WalkHeight[N]:=1.5*Targets[N]-0.25*(
+        Frame.WalkHeight[N]:=0.25*(Previous[(N+GAIT_HEIGHT_SAMPLES-1)mod GAIT_HEIGHT_SAMPLES]+
+          2*Previous[N]+Previous[(N+1)mod GAIT_HEIGHT_SAMPLES]);
+    end;
+  end;
+  procedure FairReachLimits;
+  var Previous:TGaitHeightCurve;N,Iteration:Integer;
+  begin
+    { A local reach limit must also slow the approach to it. Only lower
+      the neighbouring control points: the cubic basis is nonnegative,
+      so no stance that already fits can be lifted past the limit. }
+    for Iteration:=1 to 5 do begin
+      Previous:=Frame.WalkHeight;
+      for N:=0 to GAIT_HEIGHT_SAMPLES-1 do
+        Frame.WalkHeight[N]:=Min(Previous[N],0.25*(
           Previous[(N+GAIT_HEIGHT_SAMPLES-1)mod GAIT_HEIGHT_SAMPLES]+
-          Previous[(N+1)mod GAIT_HEIGHT_SAMPLES]);
+          2*Previous[N]+Previous[(N+1)mod GAIT_HEIGHT_SAMPLES]));
     end;
   end;
   procedure LowerWalkHeight(AtPhase,Delta:Single);
@@ -495,20 +687,30 @@ var Lat,Fwd,Up,Center,A,B,V,Target,Pole: TTripoVec3;
   end;
   procedure FootPath(Index:Integer;FootPhase:Single;IsRunning:Boolean;
     out Pos,Contact:TTripoVec3;out Rotation:TTripoVec4;out Angle:Single);
-  const Knots:array[0..4]of Single=(0,0.24,0.56,0.82,1);
-  var Points:array[0..4]of TTripoVec3;Tangents:array[0..4]of TTripoVec3;
-    N,Segment:Integer;T,Span,Theta,Knee,UpperLen,LowerLen,AtPhase,StartAlong,Takeoff,Landing:Single;
-    Hip,Rel,Unused:TTripoVec3;UnusedRot:TTripoVec4;
+  const WalkKnots:array[0..4]of Single=(0,0.268,0.475,0.744,1);
+        RunKnots:array[0..4]of Single=(0,0.305,0.56,0.82,1);
+  var Knots:array[0..4]of Single;Points:array[0..4]of TTripoVec3;Tangents:array[0..4]of TTripoVec3;
+    N,Segment:Integer;StepPace,T,Span,Theta,Knee,UpperLen,LowerLen,AtPhase,StartAlong,Takeoff,Landing:Single;
+    Hip,Rel,Unused,PivotOffset:TTripoVec3;UnusedRot:TTripoVec4;
+    Release,HeelRate,Tension:Single;
   begin
     if Move<0.001 then begin
       Angle:=0;Plant(Index,0,0,0,Pos,Contact,Rotation);Exit;
     end;
-    if IsRunning then begin StartAlong:=RunStart;Takeoff:=RunningPitch(1);Landing:=RunningPitch(0) end
-    else begin StartAlong:=StartZ;Takeoff:=WalkingPitch(1);Landing:=WalkingPitch(0) end;
+    if IsRunning then StartAlong:=RunStart else StartAlong:=StartZ;
     if FootPhase<Duty then begin
       if IsRunning then Angle:=RunningPitch(FootPhase/Duty)
       else Angle:=WalkingPitch(FootPhase/Duty);
       Plant(Index,StartAlong-Travel*FootPhase/Duty,Angle,0,Pos,Contact,Rotation);Exit;
+    end;
+    if IsRunning then begin
+      Knots:=RunKnots;Tension:=0.70;StepPace:=0;HeelRate:=0;
+      Takeoff:=RunningPitch(1);Landing:=RunningPitch(0);
+    end else begin
+      Knots:=WalkKnots;Tension:=1.145;
+      StepPace:=Ease((Speed/Scale-0.15)/1.53);
+      Takeoff:=WalkingPitch(1);Landing:=WalkingPitch(0);
+      HeelRate:=-Landing*13.0*(1-Duty)/Duty;
     end;
     T:=(FootPhase-Duty)/(1-Duty);
     Plant(Index,StartAlong-Travel,Takeoff,0,Points[0],Unused,UnusedRot);
@@ -527,9 +729,9 @@ var Lat,Fwd,Up,Center,A,B,V,Target,Pole: TTripoVec3;
           A fixed clearance above the ground makes a trailing leg stretch
           when the supporting hip rises, delaying recovery unnaturally. }
         case N of
-          1:begin Theta:=Blend(-2,4,Pace)*Move;Knee:=Blend(20,62,Pace)*Move end;
-          2:begin Theta:=Blend(6,22,Pace)*Move;Knee:=Blend(14,42,Pace)*Move end;
-          else begin Theta:=Blend(10,27,Pace)*Move;Knee:=Blend(5,14,Pace)*Move end;
+          1:begin Theta:=Blend(6,7.8,StepPace)*Move;Knee:=Blend(37,63.6,StepPace)*Move end;
+          2:begin Theta:=Blend(13,24.0,StepPace)*Move;Knee:=Blend(29,56.8,StepPace)*Move end;
+          else begin Theta:=Blend(15,30.0,StepPace)*Move;Knee:=Blend(4,23.0,StepPace)*Move end;
         end;
       end;
       AtPhase:=Frac(Duty+Knots[N]*(1-Duty)-Index*0.5+1);
@@ -549,15 +751,33 @@ var Lat,Fwd,Up,Center,A,B,V,Target,Pole: TTripoVec3;
     end;
     Tangents[0]:=V3Scale(Fwd,-Travel*(1-Duty)/Duty);
     Tangents[0].Y:=GroundSlope*V3Dot(Tangents[0],Fwd);Tangents[4]:=Tangents[0];
+    { At toe-off the heel is still rising. Carry the velocity of the ankle
+      around the loaded forefoot into the first unsupported interval. }
+    Release:=ReleaseSlope(IsRunning)*(1-Duty)/Duty;
+    PivotOffset:=QuatRotateV3(QuatFromAxisAngle(Lat.X,Lat.Y,Lat.Z,
+      DegToRad(Takeoff)-ArcTan(GroundSlope)),ToeOffset[Index]);
+    Tangents[0]:=V3Sub(Tangents[0],V3Scale(V3Cross(Lat,PivotOffset),DegToRad(Release)));
+    if not IsRunning then begin
+      PivotOffset:=QuatRotateV3(QuatFromAxisAngle(Lat.X,Lat.Y,Lat.Z,
+        DegToRad(Landing)-ArcTan(GroundSlope)),HeelOffset[Index]);
+      Tangents[4]:=V3Sub(Tangents[4],V3Scale(V3Cross(Lat,PivotOffset),DegToRad(HeelRate)));
+    end;
     for N:=1 to 3 do Tangents[N]:=V3Scale(V3Sub(Points[N+1],Points[N-1]),
-      0.70/(Knots[N+1]-Knots[N-1]));
+      Tension/(Knots[N+1]-Knots[N-1]));
     Segment:=0;while(Segment<3)and(T>Knots[Segment+1])do Inc(Segment);
     Span:=Knots[Segment+1]-Knots[Segment];T:=(T-Knots[Segment])/Span;
     Pos:=V3(Hermite(Points[Segment].X,Points[Segment+1].X,Tangents[Segment].X*Span,Tangents[Segment+1].X*Span,T),
       Hermite(Points[Segment].Y,Points[Segment+1].Y,Tangents[Segment].Y*Span,Tangents[Segment+1].Y*Span,T),
       Hermite(Points[Segment].Z,Points[Segment+1].Z,Tangents[Segment].Z*Span,Tangents[Segment+1].Z*Span,T));
-    Angle:=Curve((FootPhase-Duty)/(1-Duty),[0,0.26,0.67,1],
-      [Takeoff,12*Move,-5*Move,Landing]);
+    { The foot continues the toe roll while the heel rises behind the
+      knee. Let the sole turn with the recovering shin, then unwind as
+      it comes forwards. Both ends match the support pitch and rate. }
+    if IsRunning then
+      Angle:=Curve((FootPhase-Duty)/(1-Duty),[0,0.316,0.70,1],
+        [Takeoff,Blend(99,119,RunPace)*Move,26*Move,Landing],Release)
+    else
+      Angle:=Curve((FootPhase-Duty)/(1-Duty),[0,0.126,0.277,0.534,0.865,1],
+        [Takeoff,Takeoff*1.24,(7+38.2*StepPace)*Move,(1+2*StepPace)*Move,Landing*1.5,Landing],Release,HeelRate);
     { Pos already includes the ankle's rocker displacement. Applying it
       again while measuring clearance lifts the swing foot on a slope. }
     Plant(Index,V3Dot(V3Sub(Pos,Center),Fwd),Angle,0,Unused,Contact,Rotation,False);
@@ -568,23 +788,39 @@ var Lat,Fwd,Up,Center,A,B,V,Target,Pole: TTripoVec3;
   procedure ConstrainSwing(Index:Integer);
   var Hip,D,N,T,Before,H,Tip:TTripoVec3;Rot:TTripoVec4;
     LenA,LenB,NearReach,FarReach,Distance,Plane,NormalLength,HeightLimit,Along:Single;
+    Swing,Arch,Recovery,Softness,Guard,Delta:Single;
   begin
     if Frame.Feet[Index].Stance then Exit;
     Hip:=V3Add(R.JointWorldPos(Upper[Index]),Frame.Offset);
     Before:=Frame.Feet[Index].Ankle;D:=V3Sub(Before,Hip);
     LenA:=V3Len(V3Sub(R.JointBindPos(Mid[Index]),R.JointBindPos(Upper[Index])));
     LenB:=V3Len(V3Sub(R.JointBindPos(Foot[Index]),R.JointBindPos(Mid[Index])));
-    FarReach:=Sqrt(Sqr(LenA)+Sqr(LenB)+2*LenA*LenB*Cos(DegToRad(6)));
+    { At near extension small errors in ankle distance create a large
+      change in knee angle. Guide the unloaded leg along a rounded reach
+      limit and leave room for heel clearance before the next contact. }
+    Swing:=EnsureRange((Frame.Feet[Index].Phase-Duty)/(1-Duty),0,1);
+    Arch:=4*Swing*(1-Swing);
+    Recovery:=Ease(Swing/0.30)*(1-Ease((Swing-0.30)/0.67));
+    Guard:=Blend(2+Move*(4+4*Arch+Blend(12,34,Pace)*Recovery),
+      10+9*Arch+68*Recovery,Run);
+    FarReach:=Sqrt(Sqr(LenA)+Sqr(LenB)+2*LenA*LenB*Cos(DegToRad(Guard)));
     NearReach:=Sqrt(Sqr(LenA)+Sqr(LenB)+2*LenA*LenB*Cos(DegToRad(142)));
     Distance:=V3Len(D);
-    if Distance>0.00001 then D:=V3Scale(D,EnsureRange(Distance,NearReach,FarReach)/Distance);
+    Softness:=Scale*(Blend(0.0073,0.032,Run)*Arch+Blend(0.0005*Move,0.014,Run));
+    Delta:=Max(0,Softness-Abs(Distance-FarReach));
+    Delta:=Min(Distance,FarReach)-0.25*Delta*Delta/Max(Softness,1e-6);
+    if Distance>0.00001 then D:=V3Scale(D,Max(NearReach,Delta)/Distance);
     Rot:=QuatMul(Orient[Index],QuatConj(Mat4ToQuat(R.BindWorld[Foot[Index]])));
     H:=QuatRotateV3(Rot,HeelOffset[Index]);Tip:=QuatRotateV3(Rot,ToeOffset[Index]);
     HeightLimit:=-Min(H.Y-GroundSlope*V3Dot(H,Fwd),Tip.Y-GroundSlope*V3Dot(Tip,Fwd));
     N:=V3Add(V3Scale(Fwd,-GroundSlope),Up);NormalLength:=V3Len(N);N:=V3Scale(N,1/NormalLength);
-    Plane:=(HeightLimit-Hip.Y+GroundSlope*V3Dot(Hip,Fwd))/NormalLength;
+    Plane:=(HeightLimit-Hip.Y+GroundSlope*V3Dot(Hip,Fwd))/NormalLength+
+      Scale*Move*Blend(0.0045+0.0076*Pace,0.021,Run)*Sqr(Arch);
     Along:=V3Dot(D,N);
-    if Along<Plane then begin
+    Softness:=0.015*Scale*Arch;
+    Delta:=Max(0,Softness-Abs(Along-Plane));
+    if (Along<Plane)or(Delta>0)then begin
+      Plane:=Max(Along,Plane)+0.25*Delta*Delta/Max(Softness,1e-6);
       T:=V3Sub(D,V3Scale(N,Along));Distance:=V3Len(T);
       if Distance>0.00001 then T:=V3Scale(T,Min(1,Sqrt(Max(0,Sqr(FarReach)-Sqr(Plane)))/Distance));
       D:=V3Add(T,V3Scale(N,Plane));
@@ -595,21 +831,35 @@ var Lat,Fwd,Up,Center,A,B,V,Target,Pole: TTripoVec3;
       GroundSlope*V3Dot(Frame.Feet[Index].Ankle,Fwd)-HeightLimit);
     Frame.Feet[Index].Contact:=V3Add(Frame.Feet[Index].Contact,V3Sub(Frame.Feet[Index].Ankle,Before));
   end;
+  procedure RelaxHands;
+  var Angles:TFingerAngles;Side:Integer;
+  begin
+    if R.JointIndexByName('L_IndexMetacarpal')<0 then Exit;
+    for Side:=0 to 1 do begin
+      GaitHandAngles(Frame,1-2*Side,Angles);
+      R.PoseHandAngles(Sides[Side]+'_',Angles);
+    end;
+  end;
   procedure Arm(Index: Integer);
   var Clavicle,Shoulder,Elbow,Hand,IndexFinger,Little,Middle: Integer;
-    Swing,Flex,ArmSide,Angle,LA,LB,Elevation: Single;
-    S,E,H,D1,D2,Axis,Palm,Want,BindAxis,ArmFwd,ArmLat,ArmUp: TTripoVec3; HQ,CQ: TTripoVec4;
+    Swing,Flex,ArmSide,Angle,LA,LB,Elevation,Walk,Arc,Carry,Outward,ReachBias,Clearance: Single;
+    S,E,H,D1,D2,Axis,Palm,Want,BindAxis,ArmFwd,ArmLat,ArmUp,RawE,RawH:TTripoVec3;
+    HQ,CQ:TTripoVec4;
     procedure ClearGarment(var Point:TTripoVec3;LimbRadius:Single);
-    var Origin,Local:TTripoVec3;Z,X,Need,RZ:Single;
+    var Origin,Local:TTripoVec3;Z,X,Need,RZ,Feather,Soft:Single;
     begin
       if R.ClothingRadiusX<=0 then Exit;
       Origin:=R.JointWorldPos(R.JointIndexByName('Spine01'));
       Local:=V3Sub(Point,Origin);Z:=V3Dot(Local,ArmFwd)-0.025*Scale;
       RZ:=(R.ClothingRadiusZ+LimbRadius)*Scale;
-      if Abs(Z)>=RZ then Exit;
-      Need:=(R.ClothingRadiusX+LimbRadius)*Scale*Sqrt(Max(0,1-Sqr(Z/RZ)));
+      { Bound the torso ellipse by its central parabola. The elliptical
+        section itself has an infinite slope as the hand comes around
+        the front of the garment. Feather the onset of contact as well. }
+      Need:=(R.ClothingRadiusX+LimbRadius)*Scale*(1-0.5*Sqr(Z/RZ));
       X:=V3Dot(Local,ArmLat)*ArmSide;
-      if X<Need then Point:=V3Add(Point,V3Scale(ArmLat,(Need-X)*ArmSide));
+      Feather:=0.061*Scale;
+      Soft:=Max(0,Feather-Abs(Need-X));
+      Point:=V3Add(Point,V3Scale(ArmLat,ArmSide*(Max(0,Need-X)+Soft*Soft/(4*Feather))));
     end;
   begin
     Shoulder:=R.JointIndexByName(Sides[Index]+'_Upperarm');
@@ -617,13 +867,24 @@ var Lat,Fwd,Up,Center,A,B,V,Target,Pole: TTripoVec3;
     Hand:=R.JointIndexByName(Sides[Index]+'_Hand');
     if (Shoulder<0) or (Elbow<0) or (Hand<0) then Exit;
     ArmSide:=1-2*Index;P:=Frac(Phase+Index*0.5);
-    Swing:=-Cos(2*Pi*P)*Blend(Blend(14,21,Pace),Blend(25,39,RunPace),Run)*Move;
-    Flex:=Blend(7+Move*(7+5*Sin(2*Pi*P-0.18)),
-      Blend(78,88,RunPace)+Blend(9,15,RunPace)*Sin(2*Pi*P-0.2),Run);
+    { Keep the elbow behind the hand, with the forearm catching up
+      after the shoulder reverses. Carrying the upper arm back balances
+      the extra flexion so the wrist still passes the side seam. }
+    LA:=V3Len(V3Sub(R.JointBindPos(Elbow),R.JointBindPos(Shoulder)));
+    LB:=V3Len(V3Sub(R.JointBindPos(Hand),R.JointBindPos(Elbow)));
+    ReachBias:=LooseArmProportion(LA,LB,Scale);
+    Arc:=2*Pi*P;
+    Carry:=19.2+ArmSide*0.92+1.85*ReachBias+Move*(1.15*Pace-
+      (4.4+3.45*Pace)*Cos(Arc-0.24)+(1.45+1.6*Pace)*Cos(2*Arc-0.32));
+    Swing:=Blend(ChestLean-5.8-0.71*ReachBias+
+      Move*(1.23-Cos(Arc-0.02-0.14*Cos(Arc))*Blend(5,13,Pace)*(1-0.054*ReachBias)),
+      -Cos(Arc)*Blend(25,39,RunPace)*Move,Run);
+    Flex:=Blend(Carry,Blend(78,88,RunPace)+Blend(9,15,RunPace)*Sin(Arc-0.2),Run);
+    Outward:=0.148+Move*(0.022*Sin(Arc-0.67)+0.01*Cos(2*Arc-0.5));
     { The shoulder girdle follows the same swing as the arm. Its excursion
       is relative to the thorax, not a second world-space arm controller. }
-    Frame.ShoulderProtraction[Index]:=Blend(5.5,Blend(6,10,RunPace),Run)*Move*(-Cos(2*Pi*P-0.12));
-    Elevation:=Blend(-0.8,0.6,Run)+Move*Blend(0.6,1.7,Run)*Sin(2*Pi*P-0.3);
+    Frame.ShoulderProtraction[Index]:=ShoulderTravel(P,RunPace,Move,Run);
+    Elevation:=ShoulderLift(P,Move,Run);
     Clavicle:=R.JointIndexByName(Sides[Index]+'_Clavicle');
     if Clavicle>=0 then begin
       CQ:=QuatMul(QuatFromAxisAngle(Up.X,Up.Y,Up.Z,
@@ -633,19 +894,31 @@ var Lat,Fwd,Up,Center,A,B,V,Target,Pole: TTripoVec3;
     end;
     ArmFwd:=QuatRotateV3(ChestQ,Fwd);ArmLat:=QuatRotateV3(ChestQ,Lat);
     ArmUp:=QuatRotateV3(ChestQ,Up);
-    LA:=V3Len(V3Sub(R.JointBindPos(Elbow),R.JointBindPos(Shoulder)));
-    LB:=V3Len(V3Sub(R.JointBindPos(Hand),R.JointBindPos(Elbow)));
+    { Carry the elbow outside the rib cage while the wrist returns
+      towards the hip. The clearance at the wrist alone cannot keep the
+      upper arm out of the side panel during the backward swing. }
     D1:=V3Norm(V3Add(V3Add(V3Scale(ArmFwd,Sin(DegToRad(Swing))),
-      V3Scale(ArmUp,-Cos(DegToRad(Swing)))),V3Scale(ArmLat,ArmSide*Blend(0.065,0.09,Run))));
+      V3Scale(ArmUp,-Cos(DegToRad(Swing)))),V3Scale(ArmLat,ArmSide*Blend(Outward,0.17,Run))));
     D2:=V3Norm(V3Add(V3Add(V3Scale(ArmFwd,Sin(DegToRad(Swing+Flex))),
       V3Scale(ArmUp,-Cos(DegToRad(Swing+Flex)))),
-      V3Scale(ArmLat,ArmSide*Blend(0.02,-0.16*Max(0,Sin(DegToRad(Swing+Flex))),Run))));
+      V3Scale(ArmLat,ArmSide*Blend(-0.027,-0.18*Max(0,Sin(DegToRad(Swing+Flex))),Run))));
     S:=R.JointWorldPos(Shoulder);E:=V3Add(S,V3Scale(D1,LA));H:=V3Add(E,V3Scale(D2,LB));
-    { The point is the wrist, but the clearance must include the palm and
-      curled fingers. The working hand projects 34-37 mm inward while
-      walking and about 57 mm with the running grip (before normalization
-      by rig scale). Keep the same whole-hand envelope in GPU gait. }
-    ClearGarment(E,0.052);ClearGarment(H,Blend(0.055,0.070,Run));
+    if R.ClothingRadiusX>0 then begin
+      Walk:=1-Run;RawE:=E;RawH:=H;Clearance:=0;
+      if Walk<1 then begin
+        { During the transition the fingers are still low as the forearm
+          turns in. Leave room for the moving hem until the wrist rises. }
+        Clearance:=4*Run*Walk*(0.012+0.017*Ease((R.ClothingRadiusX-0.203)/0.019));
+        ClearGarment(E,0.052);ClearGarment(H,Blend(0.055,0.070,Run));
+        ClearHangingHand(R,Lat,Fwd,ArmSide,Scale,
+          0.038+0.006*Ease((R.ClothingRadiusX-0.203)/0.019)+Clearance,E,H);
+      end;
+      if Walk>0 then begin
+        FitLooseArm(R,S,Lat,Fwd,ArmSide,Scale,LA,LB,Pace,0.043+Clearance,RawE,RawH);
+        E:=V3Add(E,V3Scale(V3Sub(RawE,E),Walk));
+        H:=V3Add(H,V3Scale(V3Sub(RawH,H),Walk));
+      end;
+    end;
     R.SolveTwoBone(Shoulder,Elbow,Hand,H,V3Sub(E,S),False);
     Axis:=V3Norm(V3Sub(R.JointWorldPos(Hand),R.JointWorldPos(Elbow)));
     BindAxis:=V3Norm(V3Sub(R.JointBindPos(Hand),R.JointBindPos(Elbow)));
@@ -662,9 +935,19 @@ var Lat,Fwd,Up,Center,A,B,V,Target,Pole: TTripoVec3;
       { Index-to-little crossed with wrist-to-middle describes the BACK of
         the hand in this rig. Point it outwards: palms face the thighs and
         thumbs point forwards, rather than adding 180 degrees of pronation. }
-      Want:=V3Scale(ArmLat,ArmSide);Want:=V3Norm(V3Sub(Want,V3Scale(Axis,V3Dot(Want,Axis))));
+      Want:=V3Add(V3Scale(ArmLat,ArmSide),V3Scale(ArmFwd,
+        (1-Run)*(0.37+Move*0.155*Cos(Arc-0.94))));
+      Want:=V3Norm(V3Sub(Want,V3Scale(Axis,V3Dot(Want,Axis))));
       Angle:=ArcTan2(V3Dot(Axis,V3Cross(Palm,Want)),V3Dot(Palm,Want));
       HQ:=QuatMul(QuatFromAxisAngle(Axis.X,Axis.Y,Axis.Z,Angle),HQ);
+    end;
+    { The palm trails the distal forearm at each reversal. }
+    if Run<1 then begin
+      Angle:=DegToRad((1-Run)*(12.0+Move*(5.2*Sin(Arc-0.39)-1.9)));
+      HQ:=QuatMul(QuatFromAxisAngle(Lat.X,Lat.Y,Lat.Z,Angle),HQ);
+      { A small extension at the wrist leaves room for the curled fingers. }
+      Angle:=DegToRad(ArmSide*(1-Run)*(2.6+Move*1.35*Sin(Arc-0.65)));
+      HQ:=QuatMul(QuatFromAxisAngle(Fwd.X,Fwd.Y,Fwd.Z,Angle),HQ);
     end;
     SetWorldRotation(R,Hand,HQ);
     R.DistributeForearmTwist(Sides[Index]+'_');
@@ -694,17 +977,14 @@ begin
     length instead of letting an unreachable trailing foot drag the body. }
   RunDuty:=Min(EnsureRange(0.43-Speed/Sqrt(Scale)*0.018,0.20,0.44),
     LegLength*Rate/Max(Speed,0.1));
-  RunDuty:=EnsureRange(RunDuty,0.12,0.46);
-  Duty:=Blend(EnsureRange(0.68-Speed/Scale*0.035,0.58,0.68),RunDuty,Run);
+  { Leave a little extension in reserve for the last part of push-off. }
+  RunDuty:=EnsureRange(RunDuty*0.94,0.12,0.46);
+  Duty:=Blend(EnsureRange(0.673-Speed/Scale*0.040,0.58,0.68),RunDuty,Run);
   if Speed>0 then Frame.Cadence:=120*Rate;
   Frame.StepLength:=Speed/(2*Rate);
   { Host speed is measured along the ground, while the rig's forward axis
     is horizontal. Match the host's displacement also on hills. }
   Travel:=Speed/Sqrt(1+Sqr(GroundSlope))*Duty/Rate;
-  { A foot lands half a STEP ahead, not half the entire stance sweep.
-    Double support makes the latter too far forward: it forces a low
-    pelvis at landing and leaves the knee bent throughout midstance. }
-  StartZ:=Travel/(4*Duty);RunStart:=Travel*0.36;
   HalfWidth:=Scale*Blend(0.075,0.055,Run);
   Center:=V3Scale(V3Add(R.JointBindPos(Foot[0]),R.JointBindPos(Foot[1])),0.5);
   for I:=0 to 1 do begin
@@ -735,11 +1015,16 @@ begin
     PreparedHit:=FindPrepared(PreparedKey,PreparedHash,Prepared);
   end else Inc(PreparedStats.Bypasses);
   if PreparedHit then begin
-    Duty:=Prepared.Duty;Travel:=Prepared.Travel;RunStart:=Prepared.RunStart;
+    Duty:=Prepared.Duty;Travel:=Prepared.Travel;RunStart:=Prepared.RunStart;StartZ:=Prepared.StartZ;
     SupportBase:=Prepared.SupportBase;Frame.WalkHeight:=Prepared.WalkHeight;
     Frame.Duty:=Duty;
   end else begin
-  FitWalkDuty;Frame.Duty:=Duty;RunStart:=Travel*0.36;
+  { Place the landing foot half a step in front of the hip. The rest
+    ankle can sit farther back in a different rig. Using it as origin
+    shortens one reach and locks the other knee during double support. }
+  A:=V3Scale(V3Add(R.JointBindPos(Upper[0]),R.JointBindPos(Upper[1])),0.5);
+  StartZ:=Travel/(4*Duty)+(V3Dot(V3Sub(A,Center),Fwd)+(0.023-0.024*Pace)*Scale)*Move;
+  FitWalkDuty;Frame.Duty:=Duty;RunStart:=Travel*0.34;
   { Parametric limb fitting can move the rest ankle below the authored
     ground. Support must be allowed to RAISE the body as well as lower it;
     clamping to a negative rest offset leaves taller riders crouched even
@@ -749,6 +1034,7 @@ begin
   BuildWalkHeight;
   FitSamples:=16;if Run<1 then FitSamples:=64;
   for Pass:=Ord(Run>=1) to 1 do for I:=0 to 1 do begin
+    if (Pass=1)and(I=0)and(Run<1) then FairReachLimits;
     L1:=V3Len(V3Sub(R.JointBindPos(Mid[I]),R.JointBindPos(Upper[I])));
     L2:=V3Len(V3Sub(R.JointBindPos(Foot[I]),R.JointBindPos(Mid[I])));
     { First correct walking reach locally, then fit the residual clearance
@@ -756,14 +1042,14 @@ begin
       control points; this requires no posing, raycast or mesh work. }
     for K:=0 to FitSamples do begin
       U:=K/FitSamples;SamplePhase:=Frac(U*Duty-I*0.5+1);
-      MinKnee:=Blend(3,12,Run);
+      MinKnee:=Blend(3+Move*(2.8+6*Pace*Ease((U-0.72)/0.28)),15+10*U,Run);
       Reach:=Sqrt(Sqr(L1)+Sqr(L2)+2*L1*L2*Cos(DegToRad(MinKnee)));
       PlantPitch:=Blend(WalkingPitch(U),RunningPitch(U),Run);
       Plant(I,Blend(StartZ,RunStart,Run)-Travel*U,PlantPitch,0,Target,V,Q);
       A:=HipAtPhase(I,SamplePhase);
       V:=V3Sub(Target,A);V.Y:=0;
       LimitY:=Target.Y+Sqrt(Max(0.001,Sqr(Reach)-V3Dot(V,V)))-A.Y;
-      LimitY:=LimitY-Blend(0.001,0.004,Run)*Scale*Move;
+      LimitY:=LimitY-Blend(0.00055,0.004,Run)*Scale*Move;
       if Pass=0 then LowerWalkHeight(SamplePhase,LimitY)
       else FittedBase:=Min(FittedBase,LimitY);
     end;
@@ -771,6 +1057,7 @@ begin
   SupportBase:=FittedBase;
   end;
   Setup.Duty:=Duty;Setup.Travel:=Travel;Setup.RunStart:=RunStart;
+  Setup.RunDuty:=RunDuty;Setup.StartZ:=StartZ;Setup.HalfWidth:=HalfWidth;
   Setup.SupportBase:=SupportBase;Setup.WalkHeight:=Frame.WalkHeight;
   Setup.Speed:=Speed;Setup.RunBlend:=RunBlend;Setup.GroundSlope:=GroundSlope;
   Setup.Scale:=Scale;Setup.Rate:=Rate;Setup.Amount:=Move;Setup.Run:=Run;
@@ -779,7 +1066,7 @@ begin
   if SetupOnly then Exit;
   GaitBodyMotion(Phase,Duty,Rate,Scale,Move,Run,Frame.WalkHeight,Bob,Vel,Acc);
   Frame.VerticalVelocity:=Vel;Frame.VerticalAcceleration:=Acc;
-  Frame.Offset:=V3Scale(Lat,Blend(0.018,0.012,Run)*Scale*Move*Sin(2*Pi*Phase));
+  Frame.Offset:=V3Scale(Lat,LateralShift(2*Pi*Phase,Scale,Move,Run));
   Frame.Offset.Y:=SupportBase+Bob;
   for I:=0 to 1 do begin
     P:=Frac(Phase+0.5*I);
@@ -807,20 +1094,14 @@ begin
   { Faster gait increases pelvis/thorax counter-rotation. Distribute it
     along the spine, with a small phase lag and a stabilized head.
     Pontzer et al., J Exp Biol 2009, doi:10.1242/jeb.024927. }
-  Cycle:=2*Pi*Phase;Pace:=Ease((Speed/Scale-0.4)/1.7);
-  Frame.PelvisYaw:=-Blend(Blend(3.2,6.5,Pace),Blend(4,7,RunPace),Run)*Move*Cos(Cycle);
-  PhaseLag:=DegToRad(Blend(65,165,Max(Pace,Run)));
-  Frame.ShoulderYaw:=-Blend(Blend(3.0,7.0,Pace),Blend(4.5,8,RunPace),Run)*Move*Cos(Cycle-PhaseLag);
-  Roll:=Blend(2.5,Blend(2.5,3.2,RunPace),Run)*Move*Sin(Cycle);
-  ChestRoll:=-Roll*0.45;
-  ChestLean:=Move*Blend(1.2,Blend(3.5,7,RunPace),Run)+Move*Blend(0.3,0.7,Run)*Sin(2*Cycle-0.4);
-  OrientBody('Pelvis',Frame.PelvisYaw,Roll,Run*Blend(2,4,RunPace));
-  OrientBody('Waist',Blend(Frame.PelvisYaw,Frame.ShoulderYaw,0.35),Roll*0.35,ChestLean*0.45);
-  OrientBody('Spine01',Blend(Frame.PelvisYaw,Frame.ShoulderYaw,0.72),ChestRoll*0.5,ChestLean*0.78);
-  OrientBody('Spine02',Frame.ShoulderYaw,ChestRoll,ChestLean);
-  ChestQ:=BodyRotation(Frame.ShoulderYaw,ChestRoll,ChestLean);
-  OrientBody('NeckTwist01',Frame.ShoulderYaw*0.28,ChestRoll*0.25,ChestLean*0.35);
-  OrientBody('Head',Frame.ShoulderYaw*0.08,ChestRoll*0.05,Move*0.6);
+  TrunkAngles(Setup,Phase,Trunk);
+  Frame.PelvisYaw:=Trunk[garPelvis].Yaw;Frame.ShoulderYaw:=Trunk[garSpine02].Yaw;
+  ChestLean:=Trunk[garSpine02].Lean;ChestQ:=BodyRotation(Trunk[garSpine02],Fwd,Lat);
+  for Role:=garPelvis to garHead do begin
+    Joint:=R.JointIndexByName(GaitAxisNames[Role]);if Joint<0 then Continue;
+    if Role=garSpine02 then Q:=ChestQ else Q:=BodyRotation(Trunk[Role],Fwd,Lat);
+    SetWorldRotation(R,Joint,QuatMul(Q,Mat4ToQuat(R.BindWorld[Joint])));
+  end;
   { Height is fitted over the entire cycle, including walking double
     support. Releasing a supporting leg must not make the body jump up. }
   for I:=0 to 1 do begin
@@ -843,7 +1124,7 @@ begin
     Frame.Feet[I].KneeFlexion:=180-RadToDeg(ArcCos(EnsureRange(V3Dot(A,B),-1.0,1.0)));
     Frame.Feet[I].Error:=V3Len(V3Sub(R.JointWorldPos(Foot[I]),Target));
   end;
-  Arm(0);Arm(1);R.ApplyHandGrip(0.17+Run*0.2,0.17+Run*0.2);
+  Arm(0);Arm(1);RelaxHands;
   Frame.FootContactsValid:=True;
 end;
 
@@ -881,39 +1162,18 @@ begin Result:=CalculateGaitAxialFrame(Profile,Prepared,Phase).HeadSkin end;
 function CalculateGaitAxialFrame(const Profile:TGaitAxialProfile;
   const Prepared:TGaitPrepared;Phase:Single):TGaitAxialFrame;
 var I:Integer;World,Delta:TTripoMat4;Pre,Desired:TTripoVec4;
-  Cycle,Roll,ChestRoll,ChestLean,PelvisYaw,ShoulderYaw,PhaseLag,Yaw,Tilt,Lean:Single;
-  function Rotation(Y,T,L:Single):TTripoVec4;
-  begin
-    Result:=QuatMul(QuatFromAxisAngle(0,1,0,DegToRad(Y)),
-      QuatMul(QuatFromAxisAngle(Prepared.Forward.X,Prepared.Forward.Y,Prepared.Forward.Z,DegToRad(T)),
-      QuatFromAxisAngle(Prepared.Lateral.X,Prepared.Lateral.Y,Prepared.Lateral.Z,DegToRad(L))));
-  end;
+  Trunk:TGaitTrunk;
 begin
   Result:=Default(TGaitAxialFrame);
   if(Length(Profile.Nodes)=0)or(Prepared.Rate<=0)or(Prepared.Scale<=0)or
     IsNan(Phase)or IsInfinite(Phase)then raise EArgumentException.Create('Invalid gait axial input');
-  Phase:=Frac(Phase);Cycle:=2*Pi*Phase;
-  PelvisYaw:=-Blend(Blend(3.2,6.5,Prepared.Pace),Blend(4,7,Prepared.RunPace),Prepared.Run)*Prepared.Amount*Cos(Cycle);
-  PhaseLag:=DegToRad(Blend(65,165,Max(Prepared.Pace,Prepared.Run)));
-  ShoulderYaw:=-Blend(Blend(3.0,7.0,Prepared.Pace),Blend(4.5,8,Prepared.RunPace),Prepared.Run)*Prepared.Amount*Cos(Cycle-PhaseLag);
-  Roll:=Blend(2.5,Blend(2.5,3.2,Prepared.RunPace),Prepared.Run)*Prepared.Amount*Sin(Cycle);
-  ChestRoll:=-Roll*0.45;
-  ChestLean:=Prepared.Amount*Blend(1.2,Blend(3.5,7,Prepared.RunPace),Prepared.Run)+
-    Prepared.Amount*Blend(0.3,0.7,Prepared.Run)*Sin(2*Cycle-0.4);
+  TrunkAngles(Prepared,Frac(Phase),Trunk);
   World:=Mat4Identity;
   for I:=0 to High(Profile.Nodes)do begin
     Delta:=Mat4Identity;
     if Profile.Nodes[I].Role<>garRest then begin
-      case Profile.Nodes[I].Role of
-        garPelvis:begin Yaw:=PelvisYaw;Tilt:=Roll;Lean:=Prepared.Run*Blend(2,4,Prepared.RunPace)end;
-        garWaist:begin Yaw:=Blend(PelvisYaw,ShoulderYaw,0.35);Tilt:=Roll*0.35;Lean:=ChestLean*0.45 end;
-        garSpine01:begin Yaw:=Blend(PelvisYaw,ShoulderYaw,0.72);Tilt:=ChestRoll*0.5;Lean:=ChestLean*0.78 end;
-        garSpine02:begin Yaw:=ShoulderYaw;Tilt:=ChestRoll;Lean:=ChestLean end;
-        garNeck:begin Yaw:=ShoulderYaw*0.28;Tilt:=ChestRoll*0.25;Lean:=ChestLean*0.35 end;
-        garHead:begin Yaw:=ShoulderYaw*0.08;Tilt:=ChestRoll*0.05;Lean:=Prepared.Amount*0.6 end;
-        else begin Yaw:=0;Tilt:=0;Lean:=0 end;
-      end;
-      Desired:=QuatMul(Rotation(Yaw,Tilt,Lean),Mat4ToQuat(Profile.Nodes[I].BindWorld));
+      Desired:=QuatMul(BodyRotation(Trunk[Profile.Nodes[I].Role],Prepared.Forward,Prepared.Lateral),
+        Mat4ToQuat(Profile.Nodes[I].BindWorld));
       Pre:=Mat4ToQuat(Profile.Nodes[I].BindLocal);
       if I>0 then Pre:=QuatMul(Mat4ToQuat(World),Pre);
       Delta:=Mat4FromQuat(QuatMul(QuatConj(Pre),Desired));
@@ -929,20 +1189,9 @@ end;
 procedure ApplyGaitAxialPose(Rig:TTripoRig;const Prepared:TGaitPrepared;Phase:Single);
 const MaxAxialJoints=256;
 var Frame:TGaitFrame;Desired:array[0..MaxAxialJoints-1]of TTripoVec4;
-  HasDesired:array[0..MaxAxialJoints-1]of Boolean;Visited:array[0..MaxAxialJoints-1]of Byte;J,I,Id:Integer;Cycle,Roll,ChestRoll,ChestLean,ArmSide,P,Elevation:Single;
+  HasDesired:array[0..MaxAxialJoints-1]of Boolean;Visited:array[0..MaxAxialJoints-1]of Byte;J,I,Id:Integer;
+  ArmSide,P,Elevation:Single;Trunk:TGaitTrunk;Role:TGaitAxialRole;
   ChestQ,CQ:TTripoVec4;
-  function BodyRotation(Yaw,Tilt,Lean:Single):TTripoVec4;
-  begin
-    Result:=QuatMul(QuatFromAxisAngle(0,1,0,DegToRad(Yaw)),
-      QuatMul(QuatFromAxisAngle(Prepared.Forward.X,Prepared.Forward.Y,Prepared.Forward.Z,DegToRad(Tilt)),
-      QuatFromAxisAngle(Prepared.Lateral.X,Prepared.Lateral.Y,Prepared.Lateral.Z,DegToRad(Lean))));
-  end;
-  procedure Body(const Name:string;Yaw,Tilt,Lean:Single);
-  var K:Integer;
-  begin
-    K:=Rig.JointIndexByName(Name);if K<0 then Exit;
-    Desired[K]:=QuatMul(BodyRotation(Yaw,Tilt,Lean),Mat4ToQuat(Rig.BindWorld[K]));HasDesired[K]:=True;
-  end;
   procedure Visit(K:Integer);
   var Parent:Integer;Pre:TTripoVec4;
   begin
@@ -966,22 +1215,18 @@ begin
   if(Rig=nil)or(Rig.JointCount>MaxAxialJoints)then raise EArgumentException.Create('Unsupported gait axial rig');
   CalculateGaitBodyFrame(Prepared,Phase,Prepared.Speed,Prepared.RunBlend,Prepared.GroundSlope,Frame);
   FillChar(HasDesired,SizeOf(HasDesired),0);FillChar(Visited,SizeOf(Visited),0);
-  Phase:=Frac(Phase);Cycle:=2*Pi*Phase;
-  Roll:=Blend(2.5,Blend(2.5,3.2,Prepared.RunPace),Prepared.Run)*Prepared.Amount*Sin(Cycle);
-  ChestRoll:=-Roll*0.45;
-  ChestLean:=Prepared.Amount*Blend(1.2,Blend(3.5,7,Prepared.RunPace),Prepared.Run)+
-    Prepared.Amount*Blend(0.3,0.7,Prepared.Run)*Sin(2*Cycle-0.4);
-  Body('Pelvis',Frame.PelvisYaw,Roll,Prepared.Run*Blend(2,4,Prepared.RunPace));
-  Body('Waist',Blend(Frame.PelvisYaw,Frame.ShoulderYaw,0.35),Roll*0.35,ChestLean*0.45);
-  Body('Spine01',Blend(Frame.PelvisYaw,Frame.ShoulderYaw,0.72),ChestRoll*0.5,ChestLean*0.78);
-  Body('Spine02',Frame.ShoulderYaw,ChestRoll,ChestLean);
-  ChestQ:=BodyRotation(Frame.ShoulderYaw,ChestRoll,ChestLean);
-  Body('NeckTwist01',Frame.ShoulderYaw*0.28,ChestRoll*0.25,ChestLean*0.35);
-  Body('Head',Frame.ShoulderYaw*0.08,ChestRoll*0.05,Prepared.Amount*0.6);
+  Phase:=Frac(Phase);TrunkAngles(Prepared,Phase,Trunk);
+  ChestQ:=BodyRotation(Trunk[garSpine02],Prepared.Forward,Prepared.Lateral);
+  for Role:=garPelvis to garHead do begin
+    Id:=Rig.JointIndexByName(GaitAxisNames[Role]);if Id<0 then Continue;
+    if Role=garSpine02 then CQ:=ChestQ
+    else CQ:=BodyRotation(Trunk[Role],Prepared.Forward,Prepared.Lateral);
+    Desired[Id]:=QuatMul(CQ,Mat4ToQuat(Rig.BindWorld[Id]));HasDesired[Id]:=True;
+  end;
   for I:=0 to 1 do begin
     if I=0 then Id:=Rig.JointIndexByName('L_Clavicle')else Id:=Rig.JointIndexByName('R_Clavicle');
     if Id<0 then Continue;ArmSide:=1-2*I;P:=Frac(Phase+I*0.5);
-    Elevation:=Blend(-0.8,0.6,Prepared.Run)+Prepared.Amount*Blend(0.6,1.7,Prepared.Run)*Sin(2*Pi*P-0.3);
+    Elevation:=ShoulderLift(P,Prepared.Amount,Prepared.Run);
     CQ:=QuatMul(QuatFromAxisAngle(0,1,0,DegToRad(-ArmSide*Frame.ShoulderProtraction[I])),
       QuatFromAxisAngle(Prepared.Forward.X,Prepared.Forward.Y,Prepared.Forward.Z,DegToRad(ArmSide*Elevation)));
     Desired[Id]:=QuatMul(ChestQ,QuatMul(CQ,Mat4ToQuat(Rig.BindWorld[Id])));HasDesired[Id]:=True;
@@ -994,7 +1239,7 @@ end;
 
 procedure CalculateGaitBodyFrame(const Prepared:TGaitPrepared;
   Phase,Speed,RunBlend,Slope:Single;out Frame:TGaitFrame);
-var Bob,Vel,Acc,Cycle,PhaseLag,P:Single;I:Integer;
+var Bob,Vel,Acc,Cycle,P:Single;I:Integer;Pelvis:TGaitRotation;
 begin
   if(Prepared.Rate<=0)or(Prepared.Scale<=0)then
     raise EArgumentException.Create('Gait body frame setup invalid');
@@ -1012,15 +1257,16 @@ begin
   GaitBodyMotion(Phase,Prepared.Duty,Prepared.Rate,Prepared.Scale,Prepared.Amount,
     Prepared.Run,Prepared.WalkHeight,Bob,Vel,Acc);
   Frame.VerticalVelocity:=Vel;Frame.VerticalAcceleration:=Acc;
-  Frame.Offset:=V3Scale(Prepared.Lateral,Blend(0.018,0.012,Prepared.Run)*Prepared.Scale*Prepared.Amount*Sin(2*Pi*Phase));
-  Frame.Offset.Y:=Prepared.SupportBase+Bob;Cycle:=2*Pi*Phase;
-  Frame.PelvisYaw:=-Blend(Blend(3.2,6.5,Prepared.Pace),Blend(4,7,Prepared.RunPace),Prepared.Run)*Prepared.Amount*Cos(Cycle);
-  PhaseLag:=DegToRad(Blend(65,165,Max(Prepared.Pace,Prepared.Run)));
-  Frame.ShoulderYaw:=-Blend(Blend(3.0,7.0,Prepared.Pace),Blend(4.5,8,Prepared.RunPace),Prepared.Run)*Prepared.Amount*Cos(Cycle-PhaseLag);
+  Cycle:=2*Pi*Phase;
+  Frame.Offset:=V3Scale(Prepared.Lateral,LateralShift(Cycle,Prepared.Scale,Prepared.Amount,Prepared.Run));
+  Frame.Offset.Y:=Prepared.SupportBase+Bob;
+  Pelvis:=PelvisAngles(Cycle,Prepared.Pace,Prepared.RunPace,Prepared.Amount,Prepared.Run);
+  Frame.PelvisYaw:=Pelvis.Yaw;
+  Frame.ShoulderYaw:=ThoraxYaw(Cycle,Prepared.Pace,Prepared.RunPace,Prepared.Amount,Prepared.Run);
   for I:=0 to 1 do begin
     P:=Frac(Phase+0.5*I);Frame.Feet[I].Phase:=P;
     Frame.Feet[I].Stance:=(P<Prepared.Duty)or(Prepared.Amount<0.001);
-    Frame.ShoulderProtraction[I]:=Blend(5.5,Blend(6,10,Prepared.RunPace),Prepared.Run)*Prepared.Amount*(-Cos(2*Pi*P-0.12));
+    Frame.ShoulderProtraction[I]:=ShoulderTravel(P,Prepared.RunPace,Prepared.Amount,Prepared.Run);
   end;
   { AdvanceGaitDynamics uses phase/duty/height/amount, not posed ankle/contact.
     Contact positions, foot pitch/knee/error remain unavailable, explicitly. }

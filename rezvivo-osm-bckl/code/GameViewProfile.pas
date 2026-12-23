@@ -1,13 +1,5 @@
-{ GameViewProfile — вкладка «Профиль» главного меню.
-
-  Встроенная страница (TMenuEmbeddedPage): показывается в правой части
-  меню рядом с колонкой плашек, а не полноэкранным вью. Кнопка
-  ← Назад возвращает на вкладку «Маршруты». Дизайн бывшего
-  полноэкранного вью встраивается целиком (TCastleDesign FullSize).
-
-  Верхние вкладки: «Основное» (аккаунт, язык, графика), «Подключения»
-  (внешние сервисы), «Параметры райдера» (вес, FTP, пол).
-  Формы остаются живыми при переключении вкладок. }
+{ Each local rider has a separate form and asynchronous sync state.
+  Interface and rendering preferences live in GameViewSettings. }
 unit GameViewProfile;
 
 {$mode objfpc}{$H+}
@@ -15,16 +7,15 @@ unit GameViewProfile;
 
 interface
 
-uses GameMenuTheme,GameMenuDialog,
+uses GameMenuTheme,GameMenuKit,
   Classes, SysUtils, SyncObjs,
-  CastleComponentSerialize, CastleUIControls, CastleControls,
+  CastleUIControls, CastleControls,
   CastleVectors, CastleColors,
-  GameGraphicsUI, GameCacheUI, GameAudioUI,GameInputUI,
   VeloSiteAPI,
   GameMenuTile, GameViewConnectors, GameTrainingZonesUI;
 
 type
-  TProfileTab = (ptMain, ptConnections, ptRider, ptSettings);
+  TProfileTab = (ptMain, ptConnections, ptRider);
   TProfileAsyncAction = (paaIdle, paaPatch, paaLogout, paaRefresh, paaImportZones);
   TProfileAsyncState  = (pasIdle, pasRunning, pasSucceeded, pasFailed);
 
@@ -61,143 +52,65 @@ type
 
   TProfilePage = class(TMenuEmbeddedPage)
   private
-    FProfileIndex: Integer;
-    FDesign:       TCastleDesign;
-    FLabelTitle:   TCastleLabel;
-    FPageHeading:TCastleLabel;
-    FTabFlow:TMenuFlow;
-    FButtonBack:   TCastleButton;
-    FSettingsHost: TCastleUserInterface;
-    FSettingsScroll: TCastleScrollView;
-    FTabTiles: array[TProfileTab] of TMenuTile;
-    FActiveTab: TProfileTab;
-    FAutoSaveDelay: Single;
-    FProfileDirty: Boolean;
-    procedure ProfileEdited(Sender:TObject);
-  private
-    FMainContainer, FRiderContainer, FPreferencesContainer: TCastleVerticalGroup;
-    FRiderSection: TCastleUserInterface;
-    FConnectionsPage: TConnectorsPage;
-    FAccountOwner: TComponent;
-    { Владелец всего динамического UI страницы: у страницы нет
-      FreeAtStop, поэтому контент создаётся с owner=FContentOwner и
-      освобождается явно при перестроении (BuildAll) и в PageHidden. }
-    FContentOwner: TComponent;
-
-    FGraphics: TGraphicsPanel;
-    FGraphicsPreview:TGraphicsPreview;
-    FAudio: TAudioPanel;
-    FInput:TInputPanel;
-    FDiskCache: TDiskCachePanel;
-
-    { Language picker — dropdown: одна основная кнопка показывает текущий
-      выбор; клик открывает FLangPopupOverlay (затемнение на всю
-      страницу), внутри центрированная карта со списком языков. }
-    FLangHint:TCastleLabel;
-    FLangSectionLabel:    TCastleLabel;       { 'Interface language:' }
-    FLangCurrentButton:   TCastleButton;      { показывает текущий выбор, клик = открыть popup }
-    FLangPopupOverlay:    TMenuDialog;
-    FLangAutoButton:      TCastleButton;      { 'Auto' — внутри popup }
-    FLangButtons:         array of TCastleButton; { по языку — внутри popup }
-
-    FGenderSectionLabel: TCastleLabel;
-    FBtnGenderMale:      TCastleButton;
-    FBtnGenderFemale:    TCastleButton;
-
-    FProfileSection:  TCastleUserInterface;
-    FLabelStatus:     TCastleLabel;
-    FLabelPlan:       TCastleLabel;
-    FEditNickname:    TCastleEdit;
-    FEditWeight:      TCastleEdit;
-    FEditFtp:         TCastleEdit;
-    FButtonSave:      TCastleButton;
-    FButtonLogout:    TCastleButton;
-    FButtonGotoLogin: TCastleButton;
-    FLabelHint:       TCastleLabel;
-    FLabelRiderHint:  TCastleLabel;
-    FButtonRiderSave: TCastleButton;
-    FButtonImportZones: TCastleButton;
-    FZonesEditor: TTrainingZonesEditor;
-    FZonesExpanded:Boolean;
-    FZonesToggle:TCastleButton;
+    FProfileIndex:Integer;
+    FActiveTab:TProfileTab;
+    FLoaded,FProfileDirty,FZonesExpanded,FReflow:Boolean;
+    FAutoSaveDelay:Single;
+    FOwnerKey,FImportNickname,FImportWeight:String;
+    FInitialNickname,FInitialWeight,FInitialFtp:String;
+    FBackground:TProfileThread;
+    FHeading:TMenuLabel;
+    FBack:TMenuAction;
+    FTabs:array[TProfileTab]of TMenuAction;
+    FScroll:TMenuScrollView;
+    FProfileSection,FRiderSection:TMenuPanel;
+    FConnectionsPage:TConnectorsPage;
+    FLabelStatus,FLabelPlan,FLabelHint,FLabelRiderHint:TMenuLabel;
+    FNameLabel,FWeightLabel,FFtpLabel,FGenderLabel,FGenderHint:TMenuLabel;
+    FEditNickname,FEditWeight,FEditFtp:TMenuEdit;
+    FButtonSave,FButtonLogout,FButtonGotoLogin,FEvents:TMenuButton;
+    FButtonRiderSave,FButtonImportZones,FZonesToggle:TMenuButton;
+    FBtnGenderMale,FBtnGenderFemale:TMenuButton;
+    FZonesEditor:TTrainingZonesEditor;
+    function GetProfileTab:String;
+    procedure ClickTab(Sender:TObject);
+    procedure ClickBack(Sender:TObject);
+    procedure SelectTab(ATab:TProfileTab);
+    procedure LayoutProfile;
     procedure ToggleZones(Sender:TObject);
-  private
-    FImportNickname, FImportWeight: String;
-    FInitialNickname, FInitialWeight, FInitialFtp: String;
-
-    FBackground: TProfileThread;
-
-    procedure ClickBack(Sender: TObject);
-    procedure ClickTab(Sender: TObject);
-    procedure SelectTab(ATab: TProfileTab);
-
-    procedure ClickLangCurrent(Sender: TObject);   { открыть popup }
-    procedure ClickLangBg(Sender: TObject);        { закрыть popup (клик по затемнению) }
- { поглощает клик в области карты вне кнопок }
-    procedure ClickLanguage(Sender: TObject);      { выбор языка — закрывает popup }
-
-    procedure ClickGender(Sender: TObject);
-    procedure BuildGenderUI;
+    procedure ClickGender(Sender:TObject);
     procedure UpdateGenderButtons;
-
-    procedure ClickSave(Sender: TObject);
-    procedure ClickImportZones(Sender: TObject);
-    procedure ClickLogout(Sender: TObject);
-    procedure ClickGotoLogin(Sender: TObject);
-    procedure ClickEvents(Sender: TObject);
-
-    procedure BuildAll;
-    procedure BuildVeloSiteSection;
-    procedure BuildQualityUI;
-    procedure BuildLanguageUI;             { создаёт UI в Section }
-    procedure BuildLangPopup;              { создаёт overlay+card на каждый BuildAll }
-    procedure UpdateLangCurrentButton;     { обновляет caption главной кнопки }
-    procedure UpdateLanguageButtons;       { подсветка выбранного в popup-списке }
+    procedure ProfileEdited(Sender:TObject);
+    procedure ClickSave(Sender:TObject);
+    procedure AskImportZones(Sender:TObject);
+    procedure ClickImportZones(Sender:TObject);
+    procedure ClickLogout(Sender:TObject);
+    procedure ClickGotoLogin(Sender:TObject);
+    procedure ClickEvents(Sender:TObject);
+    procedure BuildForm;
     procedure RefreshFromCache;
-    procedure SetHint(const AText: String; AIsError: Boolean);
+    procedure SetHint(const AText:String;AIsError:Boolean);
     procedure HandleAsyncCompletion;
-    procedure SetProfileIndex(Value: Integer);
+    procedure SetProfileIndex(Value:Integer);
   public
-    property ProfileIndex: Integer read FProfileIndex write SetProfileIndex;
-    constructor Create(AOwner: TComponent); override;
+    property ProfileIndex:Integer read FProfileIndex write SetProfileIndex;
+    property TabName:String read GetProfileTab;
+    constructor Create(AOwner:TComponent);override;
     destructor Destroy;override;
     procedure ShowConnections;
     procedure ShowAccount;
     procedure ShowRider;
-    procedure ShowSettings;
-    function HandleBack: Boolean; override;
-    function KeyboardRoot:TCastleUserInterface;
-    procedure PageShown; override;
-    procedure PageHidden; override;
-    procedure Resize; override;
-    procedure Update(const SecondsPassed: Single;
-      var HandleInput: Boolean); override;
+    procedure PageShown;override;
+    procedure PageHidden;override;
+    procedure Resize;override;
+    procedure Update(const SecondsPassed:Single;var HandleInput:Boolean);override;
   end;
-
-var
-  ViewProfile: TProfilePage;
 
 implementation
 
-uses UiTranslations, Math,
-  CastleLog,
+uses UiTranslations, Math,StrUtils,GameMenuSheets,
   GameViewMenu, GameViewLogin,
   AppSettings, GameLocalization, GameUserData,GameRouteLibraryData,GameAccountChange,GameRideHistory;
-
-function LanguageMenuName(const Index: Integer): String;
-begin
-  { The bundled UI font covers Latin and Cyrillic. Keep other choices
-    readable instead of drawing a row of missing-glyph question marks. }
-  case SupportedLanguages[Index].Code of
-    'ja': Result := 'Japanese';
-    'ko': Result := 'Korean';
-    'zh-Hans': Result := 'Chinese (Simplified)';
-    'zh-Hant': Result := 'Chinese (Traditional)';
-    'ar': Result := 'Arabic';
-  else
-    Result := SupportedLanguages[Index].NativeName;
-  end;
-end;
 
 { ══════════════════════════════════════════════════════════════════
   TProfileThread
@@ -290,110 +203,32 @@ end;
   TProfilePage
   ══════════════════════════════════════════════════════════════════ }
 
-procedure TProfilePage.SetProfileIndex(Value: Integer);
+procedure TProfilePage.SetProfileIndex(Value:Integer);
 begin
-  if (Value < 0) or (Value >= LocalRiderCount) then raise ERangeError.Create('Invalid rider');
-  if Value = FProfileIndex then Exit;
-  if Assigned(FBackground) then raise EInvalidOperation.Create('Finish the profile request before selecting another rider');
-  if FProfileDirty then begin
-    ClickSave(nil);
-    if FProfileDirty or Assigned(FBackground) then raise EInvalidOperation.Create('Finish saving this rider before selecting another rider');
-  end;
-  FProfileIndex := Value;
-  if FDesign <> nil then RefreshFromCache;
+  if(Value<0)or(Value>=LocalRiderCount)then raise ERangeError.Create('Invalid rider');
+  if FLoaded and(Value<>FProfileIndex)then
+    raise EInvalidOperation.Create('Profile form belongs to another rider');
+  FProfileIndex:=Value;
 end;
 
-constructor TProfilePage.Create(AOwner: TComponent);
-var
-  Row: TMenuFlow;
-  Tab: TProfileTab;
-  Background: TCastleRectangleControl;
 const
-  Captions: array[TProfileTab] of String =
-    ('Account', 'Connections', 'Rider settings', 'Settings');
-  Names: array[TProfileTab] of String =
-    ('ProfileTabMain', 'ProfileTabConnections', 'ProfileTabRider', 'ProfileTabSettings');
-  Icons: array[TProfileTab] of String = ('profile', 'devices', 'bikefit', 'profile');
-  Widths: array[TProfileTab] of Single = (180, 210, 270, 240);
-  Colors: array[TProfileTab] of TCastleColor =
-    ((X:0.56; Y:0.52; Z:0.78; W:0.85),
-     (X:0.30; Y:0.58; Z:0.68; W:0.85),
-     (X:0.38; Y:0.62; Z:0.44; W:0.85),
-     (X:0.36; Y:0.52; Z:0.64; W:0.85));
+  TabNames:array[TProfileTab]of String=('ProfileTabMain','ProfileTabConnections','ProfileTabRider');
+  TabKeys:array[TProfileTab]of String=('Account','Connections','Rider settings');
+  TabSymbols:array[TProfileTab]of TMenuGlyphKind=(mgUser,mgLink,mgBicycle);
+
+constructor TProfilePage.Create(AOwner:TComponent);
+var Tab:TProfileTab;
 begin
   inherited;
-  FullSize := True;
-  Background := TCastleRectangleControl.Create(Self);
-  Background.FullSize := True;
-  Background.Color := MenuBackground;
-  InsertBack(Background);
-
-  { Дизайн бывшего полноэкранного вью встраиваем целиком. }
-  FDesign := TCastleDesign.Create(Self);
-  FDesign.FullSize := True;
-  FDesign.Border.Top := 84;
-  FDesign.Url := 'castle-data:/gameviewprofile.castle-user-interface';
-  LocalizeDesignedUi(FDesign);
-  TCastleRectangleControl(FDesign.DesignedComponent('Background')).Color:=MenuBackground;
-  InsertFront(FDesign);
-
-  FLabelTitle   := FDesign.DesignedComponent('LabelTitle') as TCastleLabel;
-  FLabelTitle.Color:=MenuText;
-  FButtonBack   := FDesign.DesignedComponent('ButtonBack') as TCastleButton;
-  FSettingsHost := FDesign.DesignedComponent('SettingsHost') as TCastleUserInterface;
-  FSettingsHost.Parent.RemoveControl(FSettingsHost);
-  FSettingsScroll := TMenuScrollView.Create(Self);
-  FSettingsScroll.FullSize := True;
-  FSettingsScroll.Border.Left := 20;
-  FSettingsScroll.Border.Right := 20;
-  FSettingsScroll.Border.Bottom := 12;
-  FDesign.InsertFront(FSettingsScroll);
-  FSettingsScroll.ScrollArea.InsertFront(FSettingsHost);
-  FSettingsHost.Anchor(hpLeft);
-
-  if Assigned(FLabelTitle) then
-    FLabelTitle.Exists := False;
-  if Assigned(FButtonBack) then
-    FButtonBack.Exists := False;
-
-  FPageHeading:=TMenuLabel.Create(Self);FPageHeading.CustomFont:=MenuFont(True);
-  BindUiText(FPageHeading,'Settings');FPageHeading.FontSize:=30;FPageHeading.Anchor(hpLeft,24);FPageHeading.Anchor(vpTop,-16);
-  FPageHeading.Exists:=False;InsertFront(FPageHeading);
-  Row := TMenuFlow.Create(Self);FTabFlow:=Row;
-  Row.Spacing := 10;
-  Row.Anchor(hpLeft, 20);
-  Row.Anchor(vpTop, -10);
-  InsertFront(Row);
-  for Tab := Low(TProfileTab) to High(TProfileTab) do
-  begin
-    FTabTiles[Tab] := TMenuTile.Create(Self);
-    FTabTiles[Tab].Name := Names[Tab];
-    FTabTiles[Tab].SetTileSize(Widths[Tab], 52);
-    FTabTiles[Tab].SetTitle(Captions[Tab]);
-    FTabTiles[Tab].SetTitleFontScale(1.0);
-    FTabTiles[Tab].SetBaseColor(Colors[Tab]);
-    FTabTiles[Tab].SetIconUrl('castle-data:/menu/icons/' + Icons[Tab] + '.png');
-    FTabTiles[Tab].Tag := Ord(Tab);
-    FTabTiles[Tab].OnTileClick := @ClickTab;
-    Row.InsertFront(FTabTiles[Tab]);
-  end;
+  FullSize:=True;
+  FHeading:=NewText(Self,'',30,True);FHeading.CustomFont:=MenuHeading;
+  FBack:=NewAction(Self,'ProfileBack',mgBack,UiText('Back'),@ClickBack,mbWhite);
+  for Tab:=Low(Tab)to High(Tab)do
+    FTabs[Tab]:=NewAction(Self,TabNames[Tab],TabSymbols[Tab],UiText(TabKeys[Tab]),
+      @ClickTab,mbWhite,Ord(Tab));
+  FScroll:=TMenuScrollView.Create(Self);
+  FScroll.FullSize:=True;FScroll.ScrollArea.AutoSizeToChildren:=False;InsertFront(FScroll);
 end;
-
-procedure TProfilePage.ShowRider;
-begin SelectTab(ptRider);end;
-
-procedure TProfilePage.Resize;
-var S:Single;
-begin
-  inherited;
-  S:=Max(0.65,Min(1,UIScale));
-  if FPageHeading<>nil then begin
-    FPageHeading.FontSize:=30/S;FPageHeading.Anchor(hpLeft,24/S);FPageHeading.Anchor(vpTop,-16/S);
-  end;
-end;
-
-procedure TProfilePage.ShowAccount;
-begin SelectTab(ptMain); end;
 
 destructor TProfilePage.Destroy;
 begin
@@ -401,428 +236,288 @@ begin
   inherited;
 end;
 
-procedure TProfilePage.ShowSettings;
-begin SelectTab(ptSettings); end;
-
-function TProfilePage.KeyboardRoot:TCastleUserInterface;
+function TProfilePage.GetProfileTab:String;
 begin
-  Result:=nil;
-  if Assigned(FLangPopupOverlay)and FLangPopupOverlay.Exists then Result:=FLangPopupOverlay;
-end;
-function TProfilePage.HandleBack: Boolean;
-begin
-  Result := Assigned(FLangPopupOverlay) and FLangPopupOverlay.Exists;
-  if Result then FLangPopupOverlay.Exists := False;
+  case FActiveTab of
+    ptRider:Result:='rider';
+    ptConnections:Result:='connectors';
+    else Result:='profile';
+  end;
 end;
 
-procedure TProfilePage.ClickTab(Sender: TObject);
+procedure TProfilePage.BuildForm;
+  function Field(Parent:TMenuPanel;const Id:String):TMenuEdit;
+  begin
+    Result:=TMenuEdit.Create(Parent);Result.Name:=Id;Result.FontSize:=17;
+    Result.OnChange:=@ProfileEdited;Parent.InsertFront(Result);
+  end;
+  function LabelFor(Parent:TMenuPanel;const Key:String):TMenuLabel;
+  begin
+    Result:=NewText(Parent,'',16,True);
+    BindUiText(Result,Key);
+  end;
+  function Button(Parent:TMenuPanel;const Id,Key:String;Event:TNotifyEvent;
+    Style:TMenuButtonStyle=mbWhite;Index:Integer=0):TMenuButton;
+  begin
+    Result:=NewButton(Parent,Id,'',Event,Style,Index);
+    BindUiText(Result,Key);
+  end;
 begin
-  SelectTab(TProfileTab((Sender as TMenuTile).Tag));
+  FProfileSection:=NewPanel(FScroll.ScrollArea,18);
+  FLabelStatus:=NewText(FProfileSection,'',18,True);FLabelStatus.Color:=MenuSuccess;
+  FLabelPlan:=NewText(FProfileSection,'',15);FLabelPlan.Color:=MenuMuted;
+  FNameLabel:=LabelFor(FProfileSection,'Nickname:');
+  FEditNickname:=Field(FProfileSection,'ProfileNickname');
+  FButtonSave:=Button(FProfileSection,'ProfileSave','Save',@ClickSave,mbPrimary);
+  FButtonLogout:=Button(FProfileSection,'ProfileSignOut','Sign out of account',@ClickLogout,mbDanger);
+  FButtonGotoLogin:=Button(FProfileSection,'ProfileSignIn','Sign in to sync',@ClickGotoLogin);
+  FLabelHint:=NewText(FProfileSection,'',15);FLabelHint.Color:=MenuMuted;
+  FEvents:=Button(FProfileSection,'AccountEvents','Events',@ClickEvents,mbWhite);
+
+  FRiderSection:=NewPanel(FScroll.ScrollArea,18);
+  FWeightLabel:=LabelFor(FRiderSection,'Weight (kg):');
+  FEditWeight:=Field(FRiderSection,'ProfileWeight');
+  FFtpLabel:=LabelFor(FRiderSection,'FTP (W):');
+  FEditFtp:=Field(FRiderSection,'ProfileFtp');
+  FGenderLabel:=LabelFor(FRiderSection,'Gender');
+  FBtnGenderMale:=Button(FRiderSection,'GenderMale','Male',@ClickGender);
+  FBtnGenderFemale:=Button(FRiderSection,'GenderFemale','Female',@ClickGender,mbWhite,1);
+  FGenderHint:=NewText(FRiderSection,'',14);FGenderHint.Color:=MenuMuted;
+  BindUiText(FGenderHint,'Used for the rider model in Bike fit and races. Saved locally.');
+  FZonesToggle:=Button(FRiderSection,'ProfileZones','Training zones',@ToggleZones);
+  FZonesEditor:=TTrainingZonesEditor.Create(FRiderSection);
+  FZonesEditor.Name:='ProfileTrainingZones';FZonesEditor.Exists:=False;
+  FZonesEditor.OnEdited:=@ProfileEdited;FRiderSection.InsertFront(FZonesEditor);
+  FButtonImportZones:=Button(FRiderSection,'ProfileImportZones','Import zones and FTP',@AskImportZones);
+  FButtonRiderSave:=Button(FRiderSection,'ProfileSaveRider','Save',@ClickSave,mbPrimary);
+  FLabelRiderHint:=NewText(FRiderSection,'',15);FLabelRiderHint.Color:=MenuMuted;
 end;
 
+procedure TProfilePage.ClickBack(Sender:TObject);
+begin ViewMenu.MenuBack end;
+
+procedure TProfilePage.ClickTab(Sender:TObject);
+begin SelectTab(TProfileTab(TComponent(Sender).Tag)) end;
+
+procedure TProfilePage.ShowAccount;
+begin SelectTab(ptMain) end;
+procedure TProfilePage.ShowRider;
+begin SelectTab(ptRider) end;
 procedure TProfilePage.ShowConnections;
-begin
-  SelectTab(ptConnections);
-end;
+begin SelectTab(ptConnections) end;
 
-procedure TProfilePage.SelectTab(ATab: TProfileTab);
-var Tab: TProfileTab;
+procedure TProfilePage.SelectTab(ATab:TProfileTab);
 begin
-  if Assigned(FLangPopupOverlay) then FLangPopupOverlay.Exists := False;
-  if Assigned(FConnectionsPage) and FConnectionsPage.Exists and
-     (ATab <> ptConnections) then
-  begin
+  { The sync service uses the main account. Other riders have their own
+    sign-in and zone imports, but cannot edit the primary rider's key. }
+  if(ATab=ptConnections)and(FProfileIndex<>0)then ATab:=ptMain;
+  if Assigned(FConnectionsPage)and FConnectionsPage.Exists and(ATab<>ptConnections)then begin
     FConnectionsPage.PageHidden;
-    FConnectionsPage.Exists := False;
+    FConnectionsPage.Exists:=False;
   end;
-  FActiveTab := ATab;
-  if (ATab = ptSettings) and (FGraphics <> nil) then FGraphics.Refresh;
-  if FDiskCache <> nil then FDiskCache.SetActive(ATab = ptSettings);
-  if FGraphicsPreview<>nil then begin
-    FGraphicsPreview.Exists:=ATab=ptSettings;
-    if ATab<>ptSettings then FGraphicsPreview.ReleaseScene;
-  end;
-  FSettingsScroll.Border.Right:=20;FSettingsScroll.Border.Top:=0;
-  FPageHeading.Exists:=ATab=ptSettings;FTabFlow.Exists:=ATab<>ptSettings;
-  FPageHeading.FontSize:=30/Max(0.65,Min(1,UIScale));
-  FDesign.Exists := ATab <> ptConnections;
-  if Assigned(FMainContainer) then FMainContainer.Exists := ATab = ptMain;
-  if Assigned(FRiderContainer) then FRiderContainer.Exists := ATab = ptRider;
-  if Assigned(FPreferencesContainer) then FPreferencesContainer.Exists := ATab = ptSettings;
-  if(FSettingsHost<>nil)and(FSettingsScroll<>nil)then begin
-    case ATab of
-      ptMain:FSettingsHost.Height:=370;
-      ptSettings:FSettingsHost.Height:=Max(380,FPreferencesContainer.EffectiveHeight);
-    else FSettingsHost.Height:=850;
-    end;
-    FSettingsScroll.ScrollArea.Height:=FSettingsHost.Height+16;
-  end;
-  if ATab = ptConnections then
-  begin
-    if FConnectionsPage = nil then
-    begin
-      FConnectionsPage := TConnectorsPage.Create(Self);
-      FConnectionsPage.Name := 'ProfileConnections';
-      FConnectionsPage.Border.Top := 84;
-      FConnectionsPage.Exists := False;
+  if FActiveTab<>ATab then FScroll.Scroll:=0;
+  FActiveTab:=ATab;
+  FScroll.Exists:=ATab<>ptConnections;
+  FProfileSection.Exists:=ATab=ptMain;
+  FRiderSection.Exists:=ATab=ptRider;
+  if ATab=ptConnections then begin
+    if FConnectionsPage=nil then begin
+      FConnectionsPage:=TConnectorsPage.Create(Self);
+      FConnectionsPage.Name:='ProfileConnections';
+      FConnectionsPage.Exists:=False;
       InsertFront(FConnectionsPage);
     end;
-    if not FConnectionsPage.Exists then
-    begin
-      FConnectionsPage.Exists := True;
-      FConnectionsPage.PageShown;
+    if not FConnectionsPage.Exists then begin
+      FConnectionsPage.Exists:=True;FConnectionsPage.PageShown;
     end;
   end;
-  for Tab := Low(TProfileTab) to High(TProfileTab) do begin
-    FTabTiles[Tab].Selected := Tab = ATab;
-    FTabTiles[Tab].Exists := (Tab = ptSettings) = (ATab = ptSettings);
-  end;
+  Resize;
 end;
 
 procedure TProfilePage.PageShown;
 begin
-  { Может вызываться повторно (вкладку свернули и открыли снова) —
-    как и бывший Start: весь динамический UI перестраивается BuildAll
-    заново (через пересоздание FContentOwner). }
-  if Assigned(FLabelTitle) then FLabelTitle.Exists := False;
-  if Assigned(FButtonBack) then FButtonBack.Exists := False;
-
-
-  FActiveTab := ptMain;
-  if FContentOwner=nil then BuildAll else HandleAsyncCompletion;
-
-  if RiderApi(FProfileIndex).IsAuthorized and not Assigned(FBackground) then
-  begin
-    SetHint(T('Loading profile...'), False);
-    FBackground := TProfileThread.Create(paaRefresh, FProfileIndex);
-    FBackground.Start;
+  inherited;
+  if FProfileSection=nil then BuildForm;
+  HandleAsyncCompletion;
+  if not FLoaded or (FOwnerKey<>RiderDataDir(FProfileIndex))or
+     (not FProfileDirty and not Assigned(FBackground))then RefreshFromCache;
+  FScroll.Scroll:=0;SelectTab(ptMain);
+  if RiderApi(FProfileIndex).IsAuthorized and not Assigned(FBackground)then begin
+    SetHint(T('Loading profile...'),False);
+    FBackground:=TProfileThread.Create(paaRefresh,FProfileIndex);FBackground.Start;
   end;
 end;
 
 procedure TProfilePage.PageHidden;
 begin
-  if FInput<>nil then FInput.CancelBinding(nil);
-  if FLangPopupOverlay<>nil then FLangPopupOverlay.Exists:=False;
-  if FDiskCache <> nil then FDiskCache.SetActive(False);
-  if FGraphicsPreview<>nil then begin FGraphicsPreview.Exists:=False;FGraphicsPreview.ReleaseScene end;
   if FProfileDirty then ClickSave(nil);
-  if Assigned(FConnectionsPage) and FConnectionsPage.Exists then
-  begin
-    FConnectionsPage.PageHidden;
-    FConnectionsPage.Exists := False;
+  if Assigned(FConnectionsPage)and FConnectionsPage.Exists then begin
+    FConnectionsPage.PageHidden;FConnectionsPage.Exists:=False;
   end;
-  { A network request owns no UI. Keep it until completion / next PageShown
-    so leaving the profile never waits for a slow server. }
-
+  inherited;
 end;
 
-procedure TProfilePage.ClickBack(Sender: TObject);
+procedure TProfilePage.RefreshFromCache;
+var P:TVeloSiteProfile;E:TVeloSiteEntitlements;Logged:Boolean;
 begin
-  ViewMenu.ShowRoutesPage;
+  P:=EffectiveRiderProfile(FProfileIndex);
+  E:=RiderApi(FProfileIndex).CachedEntitlements;
+  Logged:=RiderApi(FProfileIndex).IsAuthorized;
+  FOwnerKey:=RiderDataDir(FProfileIndex);
+  FButtonLogout.Exists:=Logged;FButtonLogout.Enabled:=True;
+  FButtonGotoLogin.Exists:=not Logged;FButtonImportZones.Exists:=Logged;
+  FButtonImportZones.Enabled:=True;FButtonSave.Enabled:=True;FButtonRiderSave.Enabled:=True;
+  FEvents.Exists:=FProfileIndex=0;
+  if not Logged then FLabelStatus.Caption:=T('Local profile — no account required')
+  else if P.Email<>''then FLabelStatus.Caption:=T('Signed in as ')+P.Email
+  else FLabelStatus.Caption:=T('Signed in (profile not loaded yet)');
+  if not E.HasAccess then FLabelPlan.Caption:=T('Free plan')
+  else if E.Source<>''then FLabelPlan.Caption:=T('Subscription active (')+E.Source+')'
+  else FLabelPlan.Caption:=T('Subscription active');
+  FEditNickname.Text:=P.Nickname;
+  if P.WeightKg>0 then FEditWeight.Text:=FormatFloat('0.0',P.WeightKg)else FEditWeight.Text:='';
+  if P.FtpW>0 then FEditFtp.Text:=IntToStr(P.FtpW)else FEditFtp.Text:='';
+  FInitialNickname:=FEditNickname.Text;FInitialWeight:=FEditWeight.Text;FInitialFtp:=FEditFtp.Text;
+  FZonesEditor.Load(P.TrainingZonesJSON,FEditFtp);
+  FZonesEditor.Exists:=FZonesExpanded;
+  UpdateGenderButtons;
+  FLabelHint.Caption:='';FLabelRiderHint.Caption:=T('Changes are saved automatically on this computer.');
+  FLabelRiderHint.Color:=MenuMuted;
+  FProfileDirty:=False;FLoaded:=True;
+  Resize;
 end;
 
-procedure TProfilePage.BuildAll;
-begin
-  if not Assigned(FSettingsHost) then Exit;
-
-  { Идемпотентность: BuildAll зовётся из каждого PageShown и из
-    ClickLanguage. ClearControls только отцепляет контролы (НЕ
-    освобождает их), поэтому сначала отцепляем, потом сносим владельца
-    FContentOwner — он освобождает весь динамический UI транзитивно. }
-  if Assigned(FLangPopupOverlay) then
-    RemoveControl(FLangPopupOverlay);
-  FLangPopupOverlay := nil;
-  FLangAutoButton   := nil;
-  SetLength(FLangButtons, 0);
-  FSettingsHost.ClearControls;
-  FreeAndNil(FContentOwner);
-  FAccountOwner := nil;
-  FContentOwner := TComponent.Create(Self);
-
-  { Обнуляем ссылки на уничтоженный контент — все они переназначаются
-    ниже при перестроении секций. }
-  FProfileSection    := nil;
-  FLabelStatus       := nil;
-  FLabelPlan         := nil;
-  FEditNickname      := nil;
-  FEditWeight        := nil;
-  FEditFtp           := nil;
-  FButtonSave        := nil;
-  FButtonLogout      := nil;
-  FButtonGotoLogin   := nil;
-  FLabelHint         := nil;
-  FLabelRiderHint    := nil;
-  FButtonRiderSave   := nil;
-  FLangSectionLabel  := nil;FLangHint:=nil;
-  FLangCurrentButton := nil;
-  FGenderSectionLabel := nil;
-  FBtnGenderMale     := nil;
-  FBtnGenderFemale   := nil;
-  FGraphics := nil;FGraphicsPreview:=nil;
-  FAudio := nil;
-  FInput := nil;
-  FDiskCache := nil;
-
-  { Контейнер покрывает все секции основной вкладки, чтобы нижние
-    кнопки графики оставались внутри области обработки кликов. }
-  FSettingsHost.Height := 850;
-  FSettingsScroll.ScrollArea.Height := 866;
-  FSettingsHost.VerticalAnchorParent := vpTop;
-  FSettingsHost.VerticalAnchorSelf := vpTop;
-  FSettingsHost.Translation := Vector2(0, -8);
-
-  FMainContainer := TCastleVerticalGroup.Create(FContentOwner);
-  FMainContainer.Name := 'ProfileMainContent';
-  FMainContainer.Spacing := 28;
-  FMainContainer.Anchor(hpLeft, 0);
-  FMainContainer.Anchor(vpTop, 0);
-  FSettingsHost.InsertFront(FMainContainer);
-  FRiderContainer := TCastleVerticalGroup.Create(FContentOwner);
-  FRiderContainer.Name := 'ProfileRiderContent';
-  FRiderContainer.Spacing := 28;
-  FRiderContainer.Anchor(hpLeft, 0);
-  FRiderContainer.Anchor(vpTop, 0);
-  FSettingsHost.InsertFront(FRiderContainer);
-  FPreferencesContainer := TCastleVerticalGroup.Create(FContentOwner);
-  FPreferencesContainer.Name := 'MenuPreferences';
-  FPreferencesContainer.Spacing := 28;
-  FPreferencesContainer.Anchor(hpLeft, 0);
-  FPreferencesContainer.Anchor(vpTop, 0);
-  FSettingsHost.InsertFront(FPreferencesContainer);
-
-  FProfileSection := TCastleUserInterface.Create(FContentOwner);
-  FProfileSection.Width := FSettingsHost.EffectiveWidth;
-  FProfileSection.Height := 284;
-  FMainContainer.InsertFront(FProfileSection);
-  FRiderSection := TCastleUserInterface.Create(FContentOwner);
-  FRiderSection.Width := FSettingsHost.EffectiveWidth;
-  FRiderSection.Height := 660;
-  FRiderContainer.InsertFront(FRiderSection);
-  BuildVeloSiteSection;
-
-  BuildGenderUI;
-  BuildLanguageUI;
-  FAudio := TAudioPanel.Create(FContentOwner);
-  FAudio.Width := FSettingsHost.EffectiveWidth;
-  FPreferencesContainer.InsertFront(FAudio);
-  FInput:=TInputPanel.Create(FContentOwner);
-  FInput.Width:=FSettingsHost.EffectiveWidth;FPreferencesContainer.InsertFront(FInput);
-  FDiskCache := TDiskCachePanel.Create(FContentOwner);
-  FDiskCache.Width := FSettingsHost.EffectiveWidth;
-  FPreferencesContainer.InsertFront(FDiskCache);
-  BuildQualityUI;
-  SelectTab(FActiveTab);
-end;
-
-procedure TProfilePage.BuildVeloSiteSection;
-var
-  Title, LabelN, LabelW, LabelF: TCastleLabel;
-  P: TVeloSiteProfile;
-  E: TVeloSiteEntitlements;
-  RowButtons: TCastleHorizontalGroup;
-  EventsButton:TMenuButton;
-begin
-  FProfileSection.ClearControls;
-  FRiderSection.ClearControls;
-  FreeAndNil(FAccountOwner);
-  FAccountOwner := TComponent.Create(FContentOwner);
-  FLabelStatus := nil; FLabelPlan := nil;
-  FEditNickname := nil; FEditWeight := nil; FEditFtp := nil;
-  FButtonSave := nil; FButtonRiderSave := nil;
-  FButtonLogout := nil; FButtonGotoLogin := nil;
-  FLabelHint := nil; FLabelRiderHint := nil;
-  FZonesEditor := nil; FButtonImportZones := nil;
-
-  Title := TMenuLabel.Create(FAccountOwner);
-  BindUiText(Title, 'Account');
-  Title.FontScale := 1.4;
-  Title.Color := MenuText;
-  Title.Anchor(hpLeft, 0);
-  Title.Anchor(vpTop, -4);
-  FProfileSection.InsertFront(Title);
-
-  Title := TMenuLabel.Create(FAccountOwner);
-  BindUiText(Title, 'Rider settings');
-  Title.FontScale := 1.4;
-  Title.Color := MenuText;
-  Title.Anchor(hpLeft, 0);
-  Title.Anchor(vpTop, -4);
-  FRiderSection.InsertFront(Title);
-
-  P := EffectiveRiderProfile(FProfileIndex);
-  E := RiderApi(FProfileIndex).CachedEntitlements;
-
-  FLabelStatus := TMenuLabel.Create(FAccountOwner);
-  FLabelStatus.FontScale := 1.0;
-  FLabelStatus.Color := MenuSuccess;
-  if not RiderApi(FProfileIndex).IsAuthorized then
-    BindUiText(FLabelStatus, 'Local profile — no account required')
-  else if P.Email <> '' then
-    FLabelStatus.Caption := T('Signed in as ') + P.Email
-  else
-    BindUiText(FLabelStatus, 'Signed in (profile not loaded yet)');
-  FLabelStatus.Anchor(hpLeft, 0);
-  FLabelStatus.Anchor(vpTop, -50);
-  FProfileSection.InsertFront(FLabelStatus);
-
-  FLabelPlan := TMenuLabel.Create(FAccountOwner);
-  FLabelPlan.FontScale := 0.95;
-  if E.HasAccess then
+procedure TProfilePage.LayoutProfile;
+var W,Gap,Y,X,Pad,BodyW,CW,BW,DH,HeaderH,RowW:Single;
+    Tab:TProfileTab;B:TMenuButton;Small,Short:Boolean;
+    LabelText,NameText:String;
+  procedure Line(L:TMenuLabel;const After:Single);
   begin
-    if E.Source <> '' then
-      FLabelPlan.Caption := T('Subscription active (') + E.Source + ')'
-    else
-      BindUiText(FLabelPlan, 'Subscription active');
-  end
-  else
-    BindUiText(FLabelPlan, 'Free plan');
-  FLabelPlan.Color := MenuAccent;
-  FLabelPlan.Anchor(hpLeft, 0);
-  FLabelPlan.Anchor(vpTop, -78);
-  FProfileSection.InsertFront(FLabelPlan);
-
-  LabelN := TMenuLabel.Create(FAccountOwner);
-  BindUiText(LabelN, 'Nickname:');
-  LabelN.FontScale := 1.0;
-  LabelN.Color := MenuText;
-  LabelN.Anchor(hpLeft, 0);
-  LabelN.Anchor(vpTop, -126);
-  FProfileSection.InsertFront(LabelN);
-
-  FEditNickname := TMenuEdit.Create(FAccountOwner);
-  FEditNickname.Name := 'ProfileNickname';
-  FEditNickname.Width := 360;
-  FEditNickname.Text := P.Nickname;
-  FEditNickname.OnChange:=@ProfileEdited;
-  FEditNickname.Anchor(hpLeft, 140);
-  FEditNickname.Anchor(vpTop, -126);
-  FProfileSection.InsertFront(FEditNickname);
-
-  LabelW := TMenuLabel.Create(FAccountOwner);
-  BindUiText(LabelW, 'Weight (kg):');
-  LabelW.FontScale := 1.0;
-  LabelW.Color := MenuText;
-  LabelW.Anchor(hpLeft, 0);
-  LabelW.Anchor(vpTop, -64);
-  FRiderSection.InsertFront(LabelW);
-
-  FEditWeight := TMenuEdit.Create(FAccountOwner);
-  FEditWeight.Name := 'ProfileWeight';
-  FEditWeight.Width := 100;
-  if P.WeightKg > 0 then
-    FEditWeight.Text := FormatFloat('0.0', P.WeightKg)
-  else
-    FEditWeight.Text := '';
-  FEditWeight.Anchor(hpLeft, 140);
-  FEditWeight.Anchor(vpTop, -64);
-  FRiderSection.InsertFront(FEditWeight);
-
-  LabelF := TMenuLabel.Create(FAccountOwner);
-  BindUiText(LabelF, 'FTP (W):');
-  LabelF.FontScale := 1.0;
-  LabelF.Color := MenuText;
-  LabelF.Anchor(hpLeft, 0);
-  LabelF.Anchor(vpTop, -114);
-  FRiderSection.InsertFront(LabelF);
-
-  FEditFtp := TMenuEdit.Create(FAccountOwner);
-  FEditFtp.Name := 'ProfileFtp';
-  FEditFtp.Width := 100;
-  if P.FtpW > 0 then
-    FEditFtp.Text := IntToStr(P.FtpW)
-  else
-    FEditFtp.Text := '';
-  FEditFtp.Anchor(hpLeft, 140);
-  FEditFtp.Anchor(vpTop, -114);
-  FRiderSection.InsertFront(FEditFtp);
-  FInitialNickname := FEditNickname.Text;
-  FInitialWeight := FEditWeight.Text;
-  FInitialFtp := FEditFtp.Text;
-  FEditFtp.OnChange:=@ProfileEdited;FEditWeight.OnChange:=@ProfileEdited;
-  FProfileDirty:=False;
-
-  RowButtons := TCastleHorizontalGroup.Create(FAccountOwner);
-  RowButtons.Spacing := 12;
-  RowButtons.Anchor(hpLeft, 0);
-  RowButtons.Anchor(vpTop, -186);
-  FProfileSection.InsertFront(RowButtons);
-
-  FButtonSave := TMenuButton.Create(FAccountOwner);
-  BindUiText(FButtonSave, 'Save');
-  FButtonSave.MinWidth := 200;
-  FButtonSave.PaddingHorizontal := 20;
-  FButtonSave.PaddingVertical := 10;
-  FButtonSave.OnClick := @ClickSave;
-  RowButtons.InsertFront(FButtonSave);
-
-  FButtonLogout := TMenuButton.Create(FAccountOwner);
-  BindUiText(FButtonLogout, 'Sign out of account');
-  FButtonLogout.MinWidth := 160;
-  FButtonLogout.PaddingHorizontal := 20;
-  FButtonLogout.PaddingVertical := 10;
-  FButtonLogout.OnClick := @ClickLogout;
-  RowButtons.InsertFront(FButtonLogout);
-  FButtonLogout.Exists:=RiderApi(FProfileIndex).IsAuthorized;
-  if not RiderApi(FProfileIndex).IsAuthorized then begin
-    FButtonGotoLogin:=TMenuButton.Create(FAccountOwner);
-    BindUiText(FButtonGotoLogin,'Sign in to sync');FButtonGotoLogin.OnClick:=@ClickGotoLogin;
-    FButtonGotoLogin.Name:='ProfileSignIn';RowButtons.InsertFront(FButtonGotoLogin);
+    L.Exists:=L.Caption<>'';
+    if not L.Exists then Exit;
+    L.MaxWidth:=CW;AtTop(L,Pad,Y);Y:=Y+L.EffectiveHeight+After;
   end;
+  procedure Section(Host:TMenuPanel);
+  begin
+    Place(Host,0,2,BodyW,Y+Pad);
+    FScroll.ScrollArea.Height:=Host.Height+18;
+  end;
+begin
+  W:=Max(1,EffectiveWidth);
+  Short:=EffectiveHeight<425;
+  HeaderH:=IfThen(Short,55,IfThen(W<680,68,82));
+  BW:=Min(120,Max(80,W*0.24));
+  Place(FBack,W-BW,(HeaderH-44)*0.5,BW,44);FBack.Define(mgBack,T('Back'));
+  NameText:=EffectiveRiderProfile(FProfileIndex).Nickname;
+  if (LocalRiderCount>1)then LabelText:=T('Rider')+' '+IntToStr(FProfileIndex+1)
+  else LabelText:=T('Profile');
+  if NameText<>''then LabelText:=LabelText+UiSeparator+NameText;
+  FHeading.FontSize:=IfThen(W<450,21,IfThen(Short,24,30));
+  FitText(FHeading,LabelText,W-BW-10);AtTop(FHeading,0,(HeaderH-FHeading.EffectiveHeight)/2);
+  Gap:=IfThen(W<480,4,10);X:=0;
+  if FProfileIndex=0 then BW:=Min(210,(W-2*Gap)/3)
+  else BW:=Min(210,(W-Gap)/2);
+  for Tab:=Low(Tab)to High(Tab)do begin
+    FTabs[Tab].Exists:=(Tab<>ptConnections)or(FProfileIndex=0);
+    if not FTabs[Tab].Exists then Continue;
+    LabelText:=T(TabKeys[Tab]);
+    if BW<164 then case Tab of
+      ptMain:LabelText:=T('Account');
+      ptRider:LabelText:=T('Rider');
+      ptConnections:LabelText:=T('Services');
+    end;
+    SelectMenuButton(FTabs[Tab],Tab=FActiveTab);
+    FTabs[Tab].FontSize:=IfThen(BW<95,11,IfThen(BW<164,13,15));
+    if BW<164 then begin
+      Place(FTabs[Tab],X,HeaderH,BW,54);
+      FTabs[Tab].Define(TabSymbols[Tab],LabelText,alStack,Tab=FActiveTab);
+    end else begin
+      Place(FTabs[Tab],X,HeaderH,BW,46);
+      FTabs[Tab].Define(TabSymbols[Tab],LabelText,alInline,Tab=FActiveTab);
+    end;
+    X:=X+BW+Gap;
+  end;
+  HeaderH:=HeaderH+FTabs[ptMain].Height+IfThen(Short,6,14);
+  if FConnectionsPage<>nil then FConnectionsPage.Border.Top:=HeaderH;
+  if FActiveTab=ptConnections then Exit;
+  FScroll.Border.Top:=HeaderH;
+  BodyW:=Min(900,Max(1,W-10));FScroll.ScrollArea.Width:=Max(1,W-10);
+  Pad:=IfThen(BodyW<405,14,24);
+  CW:=Max(1,BodyW-2*Pad);Y:=Pad;
+  Small:=CW<438;
+  if FActiveTab=ptMain then begin
+    FLabelStatus.FontSize:=IfThen(Small,16,19);
+    Line(FLabelStatus,8);Line(FLabelPlan,26);
+    Line(FNameLabel,8);
+    FEditNickname.Width:=Min(500,CW);AtTop(FEditNickname,Pad,Y);
+    Y:=Y+FEditNickname.EffectiveHeight+18;
+    if FButtonLogout.Exists then B:=FButtonLogout else B:=FButtonGotoLogin;
+    if Small then begin
+      Place(FButtonSave,Pad,Y,CW,46);Y:=Y+56;
+      Place(B,Pad,Y,CW,46);
+    end else begin
+      Place(FButtonSave,Pad,Y,174,46);
+      Place(B,Pad+186,Y,Min(280,CW-186),46);
+    end;
+    B.FontSize:=IfThen(CW<240,13,15);
+    Y:=Y+60;Line(FLabelHint,12);
+    if FEvents.Exists then begin Place(FEvents,Pad,Y,Min(174,CW),44);Y:=Y+44 end;
+    Section(FProfileSection);
+  end else begin
+    RowW:=Min(250,(CW-12)/2);
+    FWeightLabel.FontSize:=IfThen(RowW<120,13,16);
+    FFtpLabel.FontSize:=FWeightLabel.FontSize;
+    FWeightLabel.MaxWidth:=RowW;FFtpLabel.MaxWidth:=RowW;
+    AtTop(FWeightLabel,Pad,Y);AtTop(FFtpLabel,Pad+RowW+12,Y);
+    Y:=Y+Max(FWeightLabel.EffectiveHeight,FFtpLabel.EffectiveHeight)+8;
+    FEditWeight.Width:=RowW;FEditFtp.Width:=RowW;
+    AtTop(FEditWeight,Pad,Y);AtTop(FEditFtp,Pad+RowW+12,Y);
+    Y:=Y+FEditWeight.EffectiveHeight+20;
+    Line(FGenderLabel,8);
+    FBtnGenderMale.FontSize:=IfThen(RowW<98,13,15);
+    FBtnGenderFemale.FontSize:=FBtnGenderMale.FontSize;
+    Place(FBtnGenderMale,Pad,Y,RowW,44);
+    Place(FBtnGenderFemale,Pad+RowW+12,Y,RowW,44);
+    Y:=Y+52;Line(FGenderHint,20);
+    Place(FZonesToggle,Pad,Y,Min(258,CW),46);
+    FitButton(FZonesToggle,IfThen(FZonesExpanded,T('Hide training zones'),T('Training zones')));
+    Y:=Y+56;
+    if FZonesEditor.Exists then begin
+      FZonesEditor.Width:=CW;FZonesEditor.Arrange;AtTop(FZonesEditor,Pad,Y);
+      DH:=FZonesEditor.EffectiveHeight;
+      Y:=Y+DH+12;
+    end;
+    if FButtonImportZones.Exists then begin
+      Place(FButtonImportZones,Pad,Y,Min(360,CW),46);
+      FitButton(FButtonImportZones,T('Import zones and FTP'));
+      Y:=Y+56;
+    end;
+    Place(FButtonRiderSave,Pad,Y,Min(180,CW),46);
+    Y:=Y+58;Line(FLabelRiderHint,0);
+    Section(FRiderSection);
+  end;
+end;
 
-  EventsButton:=TMenuButton.Create(FAccountOwner);BindUiText(EventsButton,'Events');
-  EventsButton.OnClick:=@ClickEvents;EventsButton.Name:='AccountEvents';
-  EventsButton.Anchor(hpLeft,0);EventsButton.Anchor(vpTop,-274);FProfileSection.InsertFront(EventsButton);
+procedure TProfilePage.Resize;
+begin
+  inherited;
+  if FReflow or not FLoaded or (EffectiveWidth<=0)or(EffectiveHeight<=0)then Exit;
+  FReflow:=True;
+  try LayoutProfile finally FReflow:=False end;
+end;
 
-  FLabelHint := TMenuLabel.Create(FAccountOwner);
-  FLabelHint.Caption := '';
-  FLabelHint.FontScale := 0.95;
-  FLabelHint.Color := MenuSuccess;
-  FLabelHint.Anchor(hpLeft, 0);
-  FLabelHint.Anchor(vpTop, -240);
-  FProfileSection.InsertFront(FLabelHint);
+procedure TProfilePage.ToggleZones(Sender:TObject);
+begin
+  FZonesExpanded:=not FZonesExpanded;
+  FZonesEditor.Exists:=FZonesExpanded;Resize;
+end;
 
-  RowButtons := TCastleHorizontalGroup.Create(FAccountOwner);
-  RowButtons.Anchor(hpLeft, 0);
-  FZonesEditor := TTrainingZonesEditor.Create(FAccountOwner);
-  FZonesEditor.Name := 'ProfileTrainingZones';
-  FZonesEditor.Anchor(hpLeft,0);
-  FZonesEditor.Anchor(vpTop,-174);
-  FRiderSection.InsertFront(FZonesEditor);
-  FZonesEditor.Load(P.TrainingZonesJSON,FEditFtp);FZonesEditor.OnEdited:=@ProfileEdited;
-  FZonesToggle:=TMenuButton.Create(FAccountOwner);FZonesToggle.Name:='ProfileZones';
-  BindUiText(FZonesToggle,'Training zones (optional)');FZonesToggle.OnClick:=@ToggleZones;
-  FZonesToggle.Anchor(hpLeft,0);FZonesToggle.Anchor(vpTop,-174);FRiderSection.InsertFront(FZonesToggle);
-  FZonesEditor.Anchor(vpTop,-230);FZonesEditor.Exists:=FZonesExpanded;
-
-  RowButtons.Spacing := 12;
-  RowButtons.Anchor(vpTop, -550);
-  FRiderSection.InsertFront(RowButtons);
-  FButtonRiderSave := TMenuButton.Create(FAccountOwner);
-  FButtonRiderSave.Name := 'ProfileSaveRider';
-  BindUiText(FButtonRiderSave, 'Save');
-  FButtonRiderSave.MinWidth := 200;
-  FButtonRiderSave.PaddingHorizontal := 20;
-  FButtonRiderSave.PaddingVertical := 10;
-  FButtonRiderSave.OnClick := @ClickSave;
-  RowButtons.InsertFront(FButtonRiderSave);
-  FButtonImportZones := TMenuButton.Create(FAccountOwner);
-  FButtonImportZones.Name := 'ProfileImportZones';
-  BindUiText(FButtonImportZones, 'Replace zones and FTP from Intervals.icu');
-  FButtonImportZones.FontScale := 0.85;
-  FButtonImportZones.PaddingHorizontal := 12;
-  FButtonImportZones.PaddingVertical := 10;
-  FButtonImportZones.OnClick := @ClickImportZones;
-  RowButtons.InsertFront(FButtonImportZones);
-  FButtonImportZones.Exists:=RiderApi(FProfileIndex).IsAuthorized;
-  FLabelRiderHint := TMenuLabel.Create(FAccountOwner);
-  FLabelRiderHint.FontScale := 0.8;
-  FLabelRiderHint.MaxWidth := FSettingsHost.EffectiveWidth;
-  BindUiText(FLabelRiderHint, 'Changes are saved automatically on this computer.');
-  FLabelRiderHint.Color := MenuText;
-  FLabelRiderHint.Anchor(hpLeft, 0);
-  FLabelRiderHint.Anchor(vpTop, -608);
-  FRiderSection.InsertFront(FLabelRiderHint);
-  ToggleZones(nil);
+procedure TProfilePage.AskImportZones(Sender:TObject);
+begin
+  if (FBackground<>nil)or not RiderApi(FProfileIndex).IsAuthorized then Exit;
+  ConfirmMenuAction(Self,Container,T('Import zones and FTP'),LocalRider(FProfileIndex).DisplayName,
+    T('Replace the current training zones and FTP with the values from Intervals.icu?'),
+    T('Replace'),@ClickImportZones,FProfileIndex,False,'ConfirmZoneImport');
 end;
 
 procedure TProfilePage.SetHint(const AText: String; AIsError: Boolean);
@@ -836,6 +531,7 @@ procedure TProfilePage.SetHint(const AText: String; AIsError: Boolean);
 begin
   ApplyTo(FLabelHint);
   ApplyTo(FLabelRiderHint);
+  Resize;
 end;
 
 procedure TProfilePage.ClickEvents(Sender:TObject);
@@ -860,7 +556,7 @@ var
   FtpV: Integer;
   FS: TFormatSettings;
 begin
-  if not Assigned(FEditNickname) then Exit;
+  if not FLoaded or (FOwnerKey<>RiderDataDir(FProfileIndex))then Exit;
 
   Patch.Nickname := Trim(FEditNickname.Text);
   Patch.Weight := 0;
@@ -953,11 +649,6 @@ begin
   FBackground.Start;
 end;
 
-procedure TProfilePage.RefreshFromCache;
-begin
-  BuildVeloSiteSection;
-end;
-
 procedure TProfilePage.HandleAsyncCompletion;
 var
   Action: TProfileAsyncAction;
@@ -1007,12 +698,13 @@ begin
       end;
     paaLogout:
       begin
-        SetHint(T('You have signed out.'), False);
         RefreshFromCache;
+        SetHint(T('You have signed out.'), False);
       end;
     paaRefresh:
       begin
         { Do not discard a draft typed while the current profile was loading. }
+        if FProfileDirty then Exit;
         if Assigned(FEditNickname) and
           ((FEditNickname.Text<>FInitialNickname) or (FEditWeight.Text<>FInitialWeight) or
            (FEditFtp.Text<>FInitialFtp)) then Exit;
@@ -1026,126 +718,20 @@ begin
 end;
 
 procedure TProfilePage.ProfileEdited(Sender:TObject);
-begin FProfileDirty:=True;FAutoSaveDelay:=1.2;end;
+begin
+  FProfileDirty:=True;FAutoSaveDelay:=1.2;
+  if Sender=FZonesEditor then Resize;
+end;
 
 procedure TProfilePage.Update(const SecondsPassed: Single;
   var HandleInput: Boolean);
-var W,H,P:Single;
 begin
   inherited;
   HandleAsyncCompletion;
-  if (FActiveTab = ptSettings) and (FGraphics <> nil) then
-  begin
-    if (Container<>nil) and (Container.UnscaledHeight<690) then FDesign.Border.Top:=52
-    else FDesign.Border.Top:=84;
-    W:=FDesign.EffectiveWidthForChildren;H:=FDesign.EffectiveHeightForChildren;
-    FGraphicsPreview.Exists:=True;
-    if not FGraphicsPreview.Expanded then begin
-      FGraphicsPreview.Width:=W-40;FGraphicsPreview.Height:=48;
-      FGraphicsPreview.Anchor(hpRight,-20);FGraphicsPreview.Anchor(vpTop,-4);
-      FSettingsScroll.Border.Right:=20;FSettingsScroll.Border.Top:=60;
-    end else if (W>=1040) and (FDesign.RenderRect.Width>=950) then begin
-      P:=Min(720,W*0.44);
-      FGraphicsPreview.Width:=P;FGraphicsPreview.Height:=H-24;
-      FGraphicsPreview.Anchor(hpRight,-20);FGraphicsPreview.Anchor(vpTop,-4);
-      FSettingsScroll.Border.Right:=P+40;FSettingsScroll.Border.Top:=0;
-    end else begin
-      P:=Min(300,Max(190,H*0.37));
-      FGraphicsPreview.Width:=W-40;FGraphicsPreview.Height:=P;
-      FGraphicsPreview.Anchor(hpRight,-20);FGraphicsPreview.Anchor(vpTop,-4);
-      FSettingsScroll.Border.Right:=20;FSettingsScroll.Border.Top:=P+20;
-    end;
-    FSettingsHost.Width:=Max(220,FSettingsScroll.EffectiveWidthForChildren-16);
-    if FLangHint<>nil then begin
-      FLangHint.MaxWidth:=FSettingsHost.EffectiveWidth;
-      FLangHint.Parent.Width:=FSettingsHost.EffectiveWidth;
-      FLangHint.Parent.Height:=Max(130,100+FLangHint.EffectiveHeight);
-    end;
-    FGraphics.Width := FSettingsHost.EffectiveWidth;
-    FAudio.Width := FSettingsHost.EffectiveWidth;
-    FInput.Width := FSettingsHost.EffectiveWidth;
-    FDiskCache.Width := FSettingsHost.EffectiveWidth;
-    FSettingsHost.Height := Max(380, FPreferencesContainer.EffectiveHeight);
-    FSettingsScroll.ScrollArea.Height := FSettingsHost.Height + 16;
-  end;
   if FProfileDirty then begin
     FAutoSaveDelay:=FAutoSaveDelay-SecondsPassed;
     if FAutoSaveDelay<=0 then begin FAutoSaveDelay:=2;ClickSave(nil);end;
   end;
-  { Обновляем caption главной кнопки на каждом кадре. Это дешёво —
-    UpdateLangCurrentButton сравнивает с текущим Caption и меняет только
-    если что-то изменилось (например, watcher переключил применённый
-    язык после прихода профиля VeloSite). }
-  UpdateLangCurrentButton;
-  UpdateGenderButtons;
-end;
-
-{ ── Texture quality ──────────────────────────────────────────────── }
-
-{ ── Gender: male / female, локально как язык ── }
-
-procedure TProfilePage.BuildGenderUI;
-var
-  Section: TCastleUserInterface;
-  Title, Hint: TCastleLabel;
-  Group: TCastleHorizontalGroup;
-  VContainer: TCastleUserInterface;
-begin
-  Section := TCastleUserInterface.Create(FContentOwner);
-  Section.Width := FSettingsHost.EffectiveWidth;
-  Section.Height := 120;
-
-  Title := TMenuLabel.Create(FContentOwner);
-  BindUiText(Title, 'Gender');
-  Title.FontScale := 1.4;
-  Title.Color := MenuText;
-  Title.Anchor(hpLeft, 0);
-  Title.Anchor(vpTop, -4);
-  Section.InsertFront(Title);
-
-  FGenderSectionLabel := TMenuLabel.Create(FContentOwner);
-  BindUiText(FGenderSectionLabel, 'Rider:');
-  FGenderSectionLabel.FontScale := 1.0;
-  FGenderSectionLabel.Color := MenuText;
-  FGenderSectionLabel.Anchor(hpLeft, 0);
-  FGenderSectionLabel.Anchor(vpTop, -50);
-  Section.InsertFront(FGenderSectionLabel);
-
-  Group := TCastleHorizontalGroup.Create(FContentOwner);
-  Group.Spacing := 12;
-  Group.Anchor(vpTop, -50);
-  Group.Anchor(hpLeft, 240);
-  Section.InsertFront(Group);
-
-  FBtnGenderMale := TMenuButton.Create(FContentOwner);
-  BindUiText(FBtnGenderMale, 'Male');
-  FBtnGenderMale.MinWidth := 140;
-  FBtnGenderMale.PaddingHorizontal := 16;
-  FBtnGenderMale.PaddingVertical := 10;
-  FBtnGenderMale.Tag := 0;
-  FBtnGenderMale.OnClick := @ClickGender;
-  Group.InsertFront(FBtnGenderMale);
-
-  FBtnGenderFemale := TMenuButton.Create(FContentOwner);
-  BindUiText(FBtnGenderFemale, 'Female');
-  FBtnGenderFemale.MinWidth := 140;
-  FBtnGenderFemale.PaddingHorizontal := 16;
-  FBtnGenderFemale.PaddingVertical := 10;
-  FBtnGenderFemale.Tag := 1;
-  FBtnGenderFemale.OnClick := @ClickGender;
-  Group.InsertFront(FBtnGenderFemale);
-
-  Hint := TMenuLabel.Create(FContentOwner);
-  BindUiText(Hint, 'Used for the rider model in Bike fit and races. Saved locally.');
-  Hint.FontScale := 0.85;
-  Hint.Color := MenuMuted;
-  Hint.Anchor(hpLeft, 0);
-  Hint.Anchor(vpTop, -98);
-  Section.InsertFront(Hint);
-
-  VContainer := FRiderContainer;
-  VContainer.InsertFront(Section);
-  UpdateGenderButtons;
 end;
 
 procedure TProfilePage.ClickGender(Sender: TObject);
@@ -1171,201 +757,6 @@ begin
   Female := SameText(RiderSettings(FProfileIndex).GetGender, 'female');
   StyleSelected(FBtnGenderMale, not Female);
   StyleSelected(FBtnGenderFemale, Female);
-end;
-
-{ ── Language section: одна кнопка-открыватель в Section, popup в Self ── }
-
-procedure TProfilePage.BuildLanguageUI;
-var
-  Section, VContainer: TCastleUserInterface;
-  Title, Hint: TCastleLabel;
-  Group: TCastleHorizontalGroup;
-begin
-  Section := TCastleUserInterface.Create(FContentOwner);
-  Section.Width := FSettingsHost.EffectiveWidth;
-  Section.Height := 130;
-
-  Title := TMenuLabel.Create(FContentOwner);
-  BindUiText(Title, 'Language');
-  Title.FontScale := 1.4;
-  Title.Color := MenuText;
-  Title.Anchor(hpLeft, 0);
-  Title.Anchor(vpTop, -4);
-  Section.InsertFront(Title);
-
-  FLangSectionLabel := TMenuLabel.Create(FContentOwner);
-  BindUiText(FLangSectionLabel, 'Interface language:');
-  FLangSectionLabel.FontScale := 1.0;
-  FLangSectionLabel.Color := MenuText;
-  FLangSectionLabel.Anchor(hpLeft, 0);
-  FLangSectionLabel.Anchor(vpTop, -50);
-  Section.InsertFront(FLangSectionLabel);
-
-  { Кнопку оборачиваем в TCastleHorizontalGroup ровно так же, как
-    BuildQualityUI (это единственный паттерн, который доказанно ловит
-    клики в этой иерархии Section/VContainer/FSettingsHost — anchor'енные
-    напрямую в Section кнопки клики не получают). }
-  Group := TCastleHorizontalGroup.Create(FContentOwner);
-  Group.Spacing := 0;
-  Group.Anchor(vpTop, -50);
-  Group.Anchor(hpLeft, 240);
-  Section.InsertFront(Group);
-
-  FLangCurrentButton := TMenuButton.Create(FContentOwner);
-  FLangCurrentButton.Name:='ChooseLanguage';
-  BindUiText(FLangCurrentButton, 'English  v');      { v вместо ▼ — без UTF-8 warnings }
-  FLangCurrentButton.MinWidth := 240;
-  FLangCurrentButton.PaddingHorizontal := 16;
-  FLangCurrentButton.PaddingVertical := 10;
-  FLangCurrentButton.OnClick := @ClickLangCurrent;
-  Group.InsertFront(FLangCurrentButton);
-
-  Hint := TMenuLabel.Create(FContentOwner);
-  FLangHint:=Hint;
-  Hint.Caption := T('Auto = use language from your Rezvivo profile.'
-    + ' This choice is saved locally and does not change your Rezvivo profile.');
-  Hint.MaxWidth := FSettingsHost.EffectiveWidth;
-  Hint.FontScale := 0.85;
-  Hint.Color := MenuMuted;
-  Hint.Anchor(hpLeft, 0);
-  Hint.Anchor(vpTop, -98);
-  Section.InsertFront(Hint);
-
-  VContainer := FPreferencesContainer;
-  VContainer.InsertFront(Section);
-
-  { Popup пересоздаётся каждым BuildAll (owner=FContentOwner): перед
-    перестроением BuildAll отцепляет и обнуляет его, поэтому здесь он
-    всегда nil. Ветка с Assigned оставлена на случай прямого вызова
-    BuildLanguageUI в обход BuildAll. }
-  if not Assigned(FLangPopupOverlay) then
-    BuildLangPopup;
-
-  UpdateLangCurrentButton;
-end;
-
-procedure TProfilePage.BuildLangPopup;
-var Btn:TCastleButton;I:Integer;
-begin
-  FLangPopupOverlay:=TMenuDialog.Create(FContentOwner);
-  FLangPopupOverlay.PreferredWidth:=380;FLangPopupOverlay.PreferredHeight:=540;
-  FLangPopupOverlay.Exists:=False;
-  BindUiText(FLangPopupOverlay.Title,'Choose language');
-  FLangPopupOverlay.CloseButton.Name:='LanguageClose';
-  FLangPopupOverlay.CloseButton.OnClick:=@ClickLangBg;
-  FLangAutoButton:=TMenuButton.Create(FContentOwner);
-  BindUiText(FLangAutoButton,'Auto');FLangAutoButton.MinHeight:=44;
-  FLangAutoButton.Tag:=-1;FLangAutoButton.OnClick:=@ClickLanguage;
-  FLangPopupOverlay.Content.InsertFront(FLangAutoButton);
-  SetLength(FLangButtons,Length(SupportedLanguages));
-  for I:=Low(SupportedLanguages)to High(SupportedLanguages)do begin
-    Btn:=TMenuButton.Create(FContentOwner);Btn.Caption:=LanguageMenuName(I);
-    Btn.MinHeight:=44;Btn.Tag:=I;Btn.OnClick:=@ClickLanguage;
-    FLangPopupOverlay.Content.InsertFront(Btn);FLangButtons[I]:=Btn;
-  end;
-end;
-
-procedure TProfilePage.ClickLangCurrent(Sender: TObject);
-begin
-  if not Assigned(FLangPopupOverlay) then Exit;
-  UpdateLanguageButtons;     { обновить подсветку перед показом }
-  FLangPopupOverlay.Show(Container);
-end;
-
-procedure TProfilePage.ClickLangBg(Sender: TObject);
-begin
-  if Assigned(FLangPopupOverlay) then
-    FLangPopupOverlay.Exists := False;
-end;
-
-procedure TProfilePage.ClickLanguage(Sender: TObject);
-var
-  BtnTag: Integer;
-begin
-  BtnTag := (Sender as TCastleButton).Tag;
-  if BtnTag = -1 then
-    SetUserLanguage('')
-  else
-    SetUserLanguage(SupportedLanguages[BtnTag].Code);
-  if Assigned(FLangPopupOverlay) then
-    FLangPopupOverlay.Exists := False;
-  { Bound captions update in place; preserve unsaved profile fields. }
-  UpdateLangCurrentButton;
-  UpdateLanguageButtons;
-end;
-
-procedure TProfilePage.UpdateLangCurrentButton;
-var
-  Local, Applied, NewCaption: String;
-  I: Integer;
-begin
-  if not Assigned(FLangCurrentButton) then Exit;
-  Local := Settings.GetLanguage;
-  Applied := CurrentAppliedLanguage;
-  if Local = '' then
-    NewCaption := T('Auto') + ' (' + Applied + ')'
-  else
-  begin
-    NewCaption := Local;     { fallback — код }
-    for I := Low(SupportedLanguages) to High(SupportedLanguages) do
-      if SupportedLanguages[I].Code = Local then
-      begin
-        NewCaption := LanguageMenuName(I);
-        Break;
-      end;
-  end;
-  { Маркер dropdown'а — обычная буква 'v' вместо ▼ чтобы избежать
-    UTF-8 warnings 4104/4105 при компиляции под Windows. }
-  NewCaption := NewCaption + '  v';
-  if FLangCurrentButton.Caption <> NewCaption then
-    FLangCurrentButton.Caption := NewCaption;
-end;
-
-procedure TProfilePage.UpdateLanguageButtons;
-
-  procedure StyleSelected(B: TCastleButton; Selected: Boolean);
-  begin
-    SelectMenuButton(B, Selected);
-  end;
-
-var
-  LocalLang, AppliedLang, SelectedCode: String;
-  I: Integer;
-  AutoActive: Boolean;
-begin
-  LocalLang   := Settings.GetLanguage;
-  AppliedLang := CurrentAppliedLanguage;
-  AutoActive  := (LocalLang = '');
-
-  if AutoActive then
-    SelectedCode := AppliedLang
-  else
-    SelectedCode := LocalLang;
-
-  StyleSelected(FLangAutoButton, AutoActive);
-  for I := Low(SupportedLanguages) to High(SupportedLanguages) do
-    if I < Length(FLangButtons) then
-      StyleSelected(FLangButtons[I], SupportedLanguages[I].Code = SelectedCode);
-end;
-
-procedure TProfilePage.BuildQualityUI;
-begin
-  FGraphicsPreview:=TGraphicsPreview.Create(FContentOwner);
-  FGraphicsPreview.Exists:=False;FDesign.InsertFront(FGraphicsPreview);
-  FGraphics := TGraphicsPanel.Create(FContentOwner);
-  FGraphics.Preview:=FGraphicsPreview;
-  FGraphics.Width := FSettingsHost.EffectiveWidth;
-  FPreferencesContainer.InsertBack(FGraphics);
-end;
-
-procedure TProfilePage.ToggleZones(Sender:TObject);
-var Y:Single;
-begin
-  if Sender<>nil then FZonesExpanded:=not FZonesExpanded;
-  FZonesEditor.Exists:=FZonesExpanded;
-  if FZonesExpanded then Y:=610 else Y:=230;
-  FButtonRiderSave.Parent.Anchor(vpTop,-Y);FLabelRiderHint.Anchor(vpTop,-Y-58);
-  FRiderSection.Height:=Y+110;
 end;
 
 end.

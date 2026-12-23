@@ -24,6 +24,10 @@ int wmain(int argc,wchar_t** argv){
  SetPixelFormat(dc,ChoosePixelFormat(dc,&pf),&pf);HGLRC rc=wglCreateContext(dc);wglMakeCurrent(dc,rc);
  HMODULE lib=LoadLibraryW(argv[1]);if(!lib)return 3;
 #define FN(n,ret,...) auto n=reinterpret_cast<ret(__cdecl*)(__VA_ARGS__)>(GetProcAddress(lib,#n));if(!n)return 4
+ FN(rzrt_world_visibility,void,void*,uint32_t);
+ FN(rzrt_scene_begin,int,void*,int);FN(rzrt_begin_building_range,int,void*);FN(rzrt_mesh_begin,int,void*,uint32_t,uint32_t,uint32_t);
+ FN(rzrt_scene_chunk,int,void*,const float*,uint32_t,const TestSurface*);FN(rzrt_mesh_end,int,void*);
+ FN(rzrt_scene_commit,int,void*,const void*,uint32_t,uint64_t);
  FN(rzrt_scene_materials,int,void*,const float*,uint32_t,const void*,uint32_t,uint64_t,const TestSurface*);
  FN(rzrt_create,void*,const wchar_t*,uint32_t,uint32_t,uint32_t);FN(rzrt_destroy,void,void*);FN(rzrt_error,const char*);
  FN(rzrt_scene,int,void*,const float*,uint32_t,const void*,uint32_t,uint64_t);FN(rzrt_trace,int,void*,const Zone*,uint64_t);
@@ -44,7 +48,8 @@ int wmain(int argc,wchar_t** argv){
   // On the left a separate wall casts a normal shadow. On the right
   // the ray immediately goes back into the facade, whose base material
   // has already lost direct light. The screen pass must preserve its sky.
-  for(bool textured : {false,true}){
+  for(int mode=0;mode<3;++mode){
+   const bool textured=mode!=0,layered=mode==2;
    context=rzrt_create(argv[2],128,16,4);
    check(context!=nullptr);
    const float walls[]={
@@ -63,7 +68,18 @@ int wmain(int argc,wchar_t** argv){
     surfaces[i].n[i==4 || i==5 ? 0 : 2]=1.f;
     surfaces[i].n[3]=1.f;
    }
-   if(textured)check(rzrt_scene_materials(context,walls,8,nullptr,0,1,surfaces.data())>0);
+   if(layered){
+    check(rzrt_scene_begin(context,0)>0);
+    check(rzrt_mesh_begin(context,9,9,0)>0);
+    // Retain a street triangle well outside the rays so the mixed pass is exercised.
+    const float outside[]={10,0,2,11,0,2,11,1,2};
+    check(rzrt_scene_chunk(context,outside,1,surfaces.data())>0);
+    check(rzrt_begin_building_range(context)>0);
+    check(rzrt_scene_chunk(context,walls,8,surfaces.data())>0);
+    check(rzrt_mesh_end(context)>0);
+    check(rzrt_scene_commit(context,nullptr,0,1)>0);
+    rzrt_world_visibility(context,114u);
+   }else if(textured)check(rzrt_scene_materials(context,walls,8,nullptr,0,1,surfaces.data())>0);
    else check(rzrt_scene(context,walls,8,nullptr,0,1)>0);
    std::array<Zone,4> zones{};
    for(auto& z:zones){z.u[0]=2;z.v[1]=2;z.r[2]=1;z.r[3]=10;}
@@ -125,6 +141,21 @@ int wmain(int argc,wchar_t** argv){
         pass>=6 ? coverage<253 :
         pass>=4 ? coverage>53 : ((x<(pass<2?26:18)&&coverage<253)||(x>=38&&coverage>53)))
       throw std::runtime_error("facade self shadow regression");
+    }
+    if(layered && pass==0){
+     // The same TLAS must give both states on the immediately following trace.
+     const auto first=samples;
+     for(uint32_t mask : {98u,114u,98u,114u}){
+      rzrt_world_visibility(context,mask);
+      check(rzrt_screen_trace(context,&camera,1)>0);
+      glBindTexture(GL_TEXTURE_2D,rzrt_screen_texture(context,1));
+      glGetTexImage(GL_TEXTURE_2D,0,GL_RED,GL_UNSIGNED_BYTE,samples.data());
+      if(mask==98u){
+       if(samples[row+16]>1 || samples[row+48]>1)
+        throw std::runtime_error("hidden building still casts shadows");
+      }else if(samples!=first)throw std::runtime_error("building shadows not restored");
+     }
+     puts("PASS building masks and round trips on one acceleration structure");
     }
    }
    rzrt_destroy(context);context=nullptr;

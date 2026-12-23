@@ -39,13 +39,17 @@ interface
 uses
   Classes, SysUtils, Math,
   CastleVectors, CastleTransform, CastleViewport, CastleCameras, CastleLog,
-  GamePath, DebugLog, Osm3dRoadPuddles, GameCameraEncounters, GameCameraTracking,
+  GamePath, DebugLog, Osm3dRoadPuddles, GameCameraEncounters, GameCameraTracking, GameCameraDetails,
+  GameCameraRiderClearance,
   Osm3dCameraPrefetch;
 
 type
   TCameraMode = (cmMoto, cmHelicopter, cmRoadside, cmReverse, cmLowTrack,
     cmOrbit, cmStandShot, cmPuddle, cmFrontQuarterLeft, cmFrontQuarterRight,
-    cmRiderPass, cmInteraction);
+    cmRiderPass, cmInteraction,
+    { Append only. Recorded views and the camera API use the ordinals. }
+    cmCrane, cmRideBy, cmPortrait, cmWheel, cmSpectator, cmDog);
+  TCameraHeadQuery = function(out WorldHead:TVector3):Boolean of object;
 
   { Optional terrain-height provider. Filled AY with the world Y of the
     terrain mesh at (X, Z); returns True on success, False when the query
@@ -71,13 +75,18 @@ type
     RoadsideAnchor, StandAnchor: TVector3;
     OrbitAngle, OrbitDir, OrbitRadius, StandHeight: Single;
     Puddle: TRoadPuddleSite;
-    PuddleEntryPosition: TVector3;
+    PuddleTrackAxis: TVector3;
     PuddleDuration: Single;
+    Detail:TDetailShot;
+    Age:Single;
+    Head,Aim:TVector3;
     Subject:TCameraRider;
     Partner:TCameraRider;
     PairView:TVector3;
     PairDistance:Single;
-    LensLift:Single;
+    LensLift,RiseFloor,GuardDrop:Single;
+    Guard:TPeopleLensState;
+    LostView:Boolean;
     EventSerial:QWord;
     EncounterKind:TCameraEncounterKind;
     CloseSide:Single;
@@ -124,6 +133,7 @@ type
     PathPos: TPathPosition;
     PuddleCooldown, PuddleScan: Single;
     LastPuddleGroup: QWord;
+    Details:TDetailSequence;
     Encounters:TCameraEncounterTracker;
     ShotAge:Single;
     HelicopterCooldown:Single;
@@ -181,6 +191,9 @@ type
     FPuddleReflections: Boolean;
     FPuddleCooldown, FPuddleScan: Single;
     FLastPuddleGroup: QWord;
+    FDetails:TDetailSequence;
+    FDetailProvider:TDetailProvider;
+    FHeadQuery:TCameraHeadQuery;
     FEncounters:TCameraEncounterTracker;
     FShotAge:Single;
     FRiderShotsEnabled:Boolean;
@@ -220,6 +233,7 @@ type
     procedure ResetTracking;
     procedure SetEnabled(const Value: Boolean);
     procedure SetAutoSwitch(const Value:Boolean);
+    procedure SetRiderShotsEnabled(const Value:Boolean);
     procedure SetExternalDirector(const Value:Boolean);
     function BuildShot(M:TCameraMode):TCameraShotState;
     procedure ConfigureForecast(ATarget:TCastleTransform;APath:TGamePath;
@@ -259,6 +273,7 @@ type
     procedure FrameShot(var P, D: TVector3);
     procedure FrameLocalGroup(var P,D:TVector3);
     procedure SetGroupRadius(Value:Single);
+    procedure AlignCrane(const T,F:TVector3;var Lens:TVector3);
     procedure SmoothHeight(var P: TVector3);
     procedure AdjustForGroup(var P, D: TVector3);
     procedure KeepRiderInFrame(var P, D: TVector3);
@@ -271,15 +286,23 @@ type
     function PickStationary: TCameraMode;
     procedure PlaceStandShot;
     procedure TryPuddleShot;
+    function FindDetail(Kind:TDetailKind;Id:QWord;Manual:Boolean;out Subject:TDetailSubject;
+      Foreground:PDetailForeground=nil;Continuing:Boolean=False):Boolean;
+    function StartDetail(Kind:TDetailKind;Manual:Boolean):Boolean;
+    procedure TryDetailShot;
+    procedure UpdatePortrait(var Shot:TCameraShotState;Dt:Single);
+    function DetailScale:Single;
+    function WaitingFor:TDetailKind;
     procedure TryRiderShot(const Dt:Single);
     procedure TryInteractionShot;
     procedure PrepareInteraction(const A,B:TCameraRider;Kind:TCameraEncounterKind;Serial:QWord);
     function FindSubject(Id:Int64;out Rider:TCameraRider):Boolean;
     procedure PrepareRiderShot(const Rider:TCameraRider;Kind:TCameraEncounterKind);
-    function RefreshSubject(var Shot:TCameraShotState):Boolean;
+    function RefreshSubject(var Shot:TCameraShotState;Admitting:Boolean=False):Boolean;
     function SubjectPosition:TVector3;
     function ClearShotPath(const AFrom,ATo:TVector3):Boolean;
     function CloseShotSafe(const P:TVector3):Boolean;
+    procedure AnticipateRiders(var P,D:TVector3);
     procedure KeepLensOutsideRiders(var P,D:TVector3);
     function GetEncounterKind:TCameraEncounterKind;
     function GetEncounterRider:Int64;
@@ -318,8 +341,13 @@ type
     { Stable event ID, renewed only for a new physical interaction. Id 0 is
       the player; the others are the same IDs supplied to AddNearbyRider. }
     procedure OfferInteraction(Serial:QWord;FirstId,SecondId:Int64);
+    property DetailProvider:TDetailProvider read FDetailProvider write FDetailProvider;
+    property HeadQuery:TCameraHeadQuery read FHeadQuery write FHeadQuery;
+    property WaitingDetail:TDetailKind read WaitingFor;
+    procedure ChooseShot(M:TCameraMode);
     procedure NextMode;
     procedure PresentManualShot;
+    procedure LensMotion(var Velocity,Aim:TVector3);
     procedure ForceMode(M: TCameraMode);
 
     { Lift an EXTERNAL camera position above the terrain under it — for the
@@ -357,7 +385,7 @@ type
     property TargetSpeed: Single read FTargetSpeed write FTargetSpeed;
     property TargetPitchDeg: Single read FTargetPitchDeg write FTargetPitchDeg;
     property PuddleReflections: Boolean read FPuddleReflections write FPuddleReflections;
-    property RiderShotsEnabled:Boolean read FRiderShotsEnabled write FRiderShotsEnabled;
+    property RiderShotsEnabled:Boolean read FRiderShotsEnabled write SetRiderShotsEnabled;
     { Current display size, not a graphics preset or an Android-only flag.
       Manual ForceMode remains available even while automatic flight is rare. }
     property SmallScreen:Boolean read FSmallScreen write FSmallScreen;
@@ -367,9 +395,14 @@ type
   end;
   {$M-}
 
+const
+  { These shots own a short sequence. A shared screen must not change the
+    selected local rider in the middle of a manual camera move. }
+  TimedCameraShots = [cmCrane,cmRideBy,cmPortrait,cmWheel,cmSpectator,cmDog];
+
 implementation
 
-uses CastleProjection, GameCameraRiderClearance, GameFollowFraming;
+uses CastleProjection, GameFollowFraming;
 
 const
   { Moto — the main REAR VIEW: close behind and low, the whole rider+bike
@@ -447,6 +480,10 @@ const
     degenerates, and the frame shows only ground with the rider gone. Capping
     the pitch keeps the horizon in view and the up vector valid. ~58 deg. }
   MaxLookDownSin = 0.85;
+  RoadsideDetails = [cmSpectator,cmDog];
+  DetailModes = [cmPortrait,cmWheel,cmRideBy,cmSpectator,cmDog];
+  SafeReturnModes = [cmPuddle,cmRiderPass,cmInteraction,cmSpectator,cmDog];
+  ProtectedViews = [cmFrontQuarterLeft,cmFrontQuarterRight,cmRiderPass,cmInteraction,cmCrane,cmPortrait,cmWheel,cmRideBy,cmSpectator,cmDog];
   DetailShotMinHold = 4.0; { Let the previous composition read before a detail cut. }
   SmallScreenFlightGap = 120.0; { seconds outside the aerial shot }
 
@@ -478,6 +515,7 @@ begin
   Result.PathPos:=FPathPos;
   Result.PuddleCooldown:=FPuddleCooldown;Result.PuddleScan:=FPuddleScan;
   Result.LastPuddleGroup:=FLastPuddleGroup;
+  Result.Details:=FDetails;
   Result.Encounters:=FEncounters;Result.ShotAge:=FShotAge;
   Result.HelicopterCooldown:=FHelicopterCooldown;
   Result.LastInteraction:=FLastInteraction;
@@ -518,6 +556,7 @@ begin
   FPathPos:=Saved.PathPos;
   FPuddleCooldown:=Saved.PuddleCooldown;FPuddleScan:=Saved.PuddleScan;
   FLastPuddleGroup:=Saved.LastPuddleGroup;
+  FDetails:=Saved.Details;
   FEncounters:=Saved.Encounters;FShotAge:=Saved.ShotAge;
   FHelicopterCooldown:=Saved.HelicopterCooldown;
   FLastInteraction:=Saved.LastInteraction;
@@ -594,6 +633,21 @@ begin
   FAutoSwitch:=Value;CancelPlannedShot;
 end;
 
+procedure TCinematicCamera.SetRiderShotsEnabled(const Value:Boolean);
+begin
+  if FRiderShotsEnabled=Value then Exit;
+  FRiderShotsEnabled:=Value;
+  if Value then Exit;
+  FDetails.Waiting:=dkNone;
+  if FPlanned and (FPlannedShot.Mode in ProtectedViews-[cmCrane]) then CancelPlannedShot;
+  if FPending and (FPendingShot.Mode in ProtectedViews-[cmCrane]) then begin
+    FPending:=False;FPendingDuration:=0;FForecastClock:=0;
+  end;
+  if FEnabled and (FShot.Mode in ProtectedViews-[cmCrane]) then begin
+    FManualPreview:=True;ForceMode(cmMoto);
+  end;
+end;
+
 procedure TCinematicCamera.SetExternalDirector(const Value:Boolean);
 begin
   if FExternalSubjectDirector=Value then Exit;
@@ -629,6 +683,7 @@ begin
   C.FTarget:=FForecastTarget;C.FViewport:=FViewport;C.FPath:=APath;C.FPathPos:=Cursor;
   C.FTracking:=Default(TCameraTrackingState);
   UpdateCameraTracking(C.FTracking,P,D,Speed,0);
+  C.FDetails:=FDetails;
   C.FShot:=Shot;C.FCamPos:=FCamPos+(P-Origin);C.FCamDir:=FCamDir;
   C.FTargetSpeed:=Speed;C.FTargetPitchDeg:=Pitch;C.FGroupRadius:=Radius;
   C.FGroundQuery:=nil;C.FForecastOnly:=True;C.FPreparingShot:=True;C.FProbeReady:=True;
@@ -677,7 +732,7 @@ end;
 procedure TCinematicCamera.PlanShot(M:TCameraMode;Seconds:Single;ATarget:TCastleTransform;
   APath:TGamePath;Speed,Pitch,Radius:Single;External:Boolean);
 begin
-  if(ATarget=nil)or(FViewport=nil)or(M in[cmPuddle,cmRiderPass,cmInteraction])then Exit;
+  if(ATarget=nil)or(FViewport=nil)or(M in[cmPuddle,cmRiderPass,cmInteraction,cmDog,cmSpectator])then Exit;
   Seconds:=EnsureRange(Seconds,0,CameraPrefetchLeadSeconds);
   if FPlanned and(FPlanTarget=ATarget)and(FPlanPath=APath)and
     (FPlannedShot.Mode=M)and(FPlanExternal=External)then begin
@@ -759,9 +814,20 @@ begin
   FForecast.Projection:=FViewport.Camera.ProjectionMatrix;
   FForecast.SecondsToCut:=Lead;FForecast.PlannedCut:=FPending or FPlanned;
   FForecast.HasFollow:=True;FForecast.FollowOnly:=False;
+  FForecast.RearLiftTransition:=FPending and not FRetargetCutPending and
+    (FGroupRadius=0) and
+    (((FShot.Mode=cmMoto) and (Shot.Mode=cmCrane)) or
+     ((FShot.Mode=cmCrane) and (Shot.Mode=cmMoto)));
   for I:=0 to High(FForecast.Views)do begin
     After:=I*CameraPrefetchTravelSeconds/(CameraPrefetchViewCount-1);
     ConfigureForecast(Target,Path,Lead+After,Speed,Pitch,Radius,Shot);C:=FForecastCamera;
+    { Predict the motion inside the new shot. Waiting in the warm-up
+      queue never advances its crane or dolly. }
+    C.FShot.Age:=Shot.Age+After;
+    if not FForecast.PlannedCut then C.FShot.Age:=C.FShot.Age+Lead;
+    if Shot.Mode in RoadsideDetails then
+      C.FShot.Detail.Anchor.Position:=Shot.Detail.Anchor.Position+
+        Shot.Detail.Subject.Velocity*Min(Lead+After,1.5);
     if Shot.Mode=cmOrbit then C.FShot.OrbitAngle:=Shot.OrbitAngle+
       DegToRad(OrbitDegPerSec)*Shot.OrbitDir*After;
     C.ComputeMode(Shot.Mode,FForecast.Views[I].Position,
@@ -814,6 +880,12 @@ begin
     cmFrontQuarterRight:Result:='front-quarter-right';
     cmRiderPass:Result:='rider-pass';
     cmInteraction:Result:='interaction';
+    cmCrane:Result:='crane';
+    cmRideBy:Result:='ride-by';
+    cmPortrait:Result:='portrait';
+    cmWheel:Result:='wheel';
+    cmSpectator:Result:='spectator';
+    cmDog:Result:='dog';
   else
     Result := '?';
   end;
@@ -979,6 +1051,7 @@ begin
   FExternalGround.Valid:=False;
   Inc(FShotSerial);
   FRetargetCutPending:=False;
+  FShot:=Default(TCameraShotState);
   FShot.Mode := cmMoto;
   FShot.CameraGround.Valid := False;
   FShot.LookGround.Valid := False;
@@ -992,6 +1065,7 @@ begin
   FHeightReady := False;
   FModeTimer := ModeDuration(cmMoto);
   FPuddleCooldown:=0;FPuddleScan:=0;FLastPuddleGroup:=0;
+  FDetails:=Default(TDetailSequence);
   FEncounters:=Default(TCameraEncounterTracker);FShotAge:=0;
   FEncounters.Cooldown:=4;
   FInteraction:=0;FLastInteraction:=0;
@@ -1049,17 +1123,25 @@ begin
     cmFrontQuarterLeft,cmFrontQuarterRight:Result:=4.5+Random*1.5;
     cmRiderPass:if FShot.EncounterKind=ceOncoming then Result:=2.8 else Result:=3.6;
     cmInteraction:if FShot.EncounterKind=ceSupport then Result:=3.5 else Result:=2.8;
+    cmCrane:Result:=CraneTime+0.7;
+    cmRideBy:Result:=TrackingTime+0.2;
+    cmPortrait:Result:=PortraitTime;
+    cmWheel:Result:=WheelTime;
+    cmSpectator:Result:=FShot.Detail.Subject.Window;
+    cmDog:Result:=3.8;
     else Result := 15;
   end;
 end;
 
 function TCinematicCamera.PickMovingShot: TCameraMode;
-const DefaultWeight:array[TCameraMode]of Integer=(30,15,20,20,10,0,0,0,14,14,0,0);
+const DefaultWeight:array[TCameraMode]of Integer=(30,12,16,16,10,0,0,0,11,11,0,0,11,12,9,6,0,0);
 var R,Total: Integer;M:TCameraMode;Weight:array[TCameraMode]of Integer;
   function Allowed(Mode:TCameraMode):Boolean;
   begin
     Result:=(Weight[Mode]>0)and(Mode<>FShot.Mode)and
-      (FRiderShotsEnabled or not(Mode in[cmFrontQuarterLeft,cmFrontQuarterRight]));
+      (FRiderShotsEnabled or not(Mode in[cmFrontQuarterLeft,cmFrontQuarterRight,cmPortrait,cmWheel,cmRideBy]));
+    if (Mode in [cmHelicopter,cmCrane]) and (FShot.Mode in [cmHelicopter,cmCrane]) then Result:=False;
+    if (Mode in DetailModes) and ((FShot.Mode in DetailModes) or (FGroupRadius>0)) then Result:=False;
     if(FShot.Mode in[cmFrontQuarterLeft,cmFrontQuarterRight])and
       (Mode in[cmFrontQuarterLeft,cmFrontQuarterRight])then Result:=False;
   end;
@@ -1070,6 +1152,7 @@ begin
       overview, but reduce its selection weight fivefold and prevent clusters. }
     if FHelicopterCooldown>0 then Weight[cmHelicopter]:=0
     else Weight[cmHelicopter]:=3;
+    if FHelicopterCooldown>0 then Weight[cmCrane]:=0 else Weight[cmCrane]:=2;
   end;
   { No mandatory return behind the rider. Exclude the current shot so every
     cut changes the view; stationary orbit modes remain a separate scenario. }
@@ -1314,7 +1397,7 @@ end;
 { ── Camera computations ── }
 
 procedure TCinematicCamera.TryPuddleShot;
-var S:TRoadPuddleSite;Fwd,Side,Outward,Delta:TVector3;Ahead:Single;
+var S:TRoadPuddleSite;Fwd,Side,Axis,Outward,Delta:TVector3;Ahead:Single;
 begin
   if not FPuddleReflections or not FAutoSwitch or FStationary or FPending or
     (FTargetSpeed<1.5) or (FPuddleCooldown>0) or (FShotAge<DetailShotMinHold) or
@@ -1328,16 +1411,23 @@ begin
   Ahead:=TVector3.DotProduct(Delta,Fwd);
   Outward:=S.Outward;
   if Outward.LengthSqr<0.1 then begin
+    { Open asphalt has no street axis. }
+    Axis:=Fwd;
     Outward:=Side;if TVector3.DotProduct(Delta,Side)<0 then Outward:=-Outward;
+  end else begin
+    Axis:=S.Along;
+    if TVector3.DotProduct(Axis,Fwd)<0 then Axis:=-Axis;
+    if TVector3.DotProduct(Axis,Fwd)<0.60 then Exit; { crossing street }
   end;
   CancelPlannedShot;FPendingDuration:=0;
   FPendingShot:=Default(TCameraShotState);FPendingShot.Mode:=cmPuddle;
   FPendingShot.Puddle:=S;
   FPendingShot.PuddleDuration:=EnsureRange(Ahead/FTargetSpeed+0.65,2.8,4.5);
-  FPendingShot.PuddleEntryPosition:=TrackingPosition;
-  { Look from the carriageway, across the wet surface toward its surroundings.
-    Never place the lens beyond the curb inside buildings or vegetation. }
-  FPendingShot.RoadsideAnchor:=S.Position-Outward*1.35-Fwd*Ahead+Vector3(0,0.55,0);
+  FPendingShot.PuddleTrackAxis:=Axis;
+  if TVector3.DotProduct(Outward,Side)<0 then FPendingShot.CloseSide:=-1.55
+  else FPendingShot.CloseSide:=1.55;
+  { Stay inside the edge at the site, even when the approach was a bend. }
+  FPendingShot.RoadsideAnchor:=S.Position-Outward*1.65;
   { A failed terrain probe must not enqueue the same shot every frame. }
   FPuddleCooldown:=3;
   FPending:=True;FPendingAge:=0;TryPendingShot;
@@ -1345,7 +1435,8 @@ end;
 
 function TCinematicCamera.SubjectPosition:TVector3;
 begin
-  if FShot.Mode=cmRiderPass then Result:=FShot.Subject.Position
+  if FShot.Mode in RoadsideDetails then Result:=FShot.Detail.Anchor.Position
+  else if FShot.Mode=cmRiderPass then Result:=FShot.Subject.Position
   else if FShot.Mode=cmInteraction then Result:=(FShot.Subject.Position+FShot.Partner.Position)*0.5
   else Result:=TrackingPosition;
 end;
@@ -1373,8 +1464,8 @@ begin
   Result:=False;
 end;
 
-function TCinematicCamera.RefreshSubject(var Shot:TCameraShotState):Boolean;
-var R:TCameraRider;
+function TCinematicCamera.RefreshSubject(var Shot:TCameraShotState;Admitting:Boolean):Boolean;
+var R:TCameraRider;Detail:TDetailSubject;Lens,Aim,View:TVector3;
   function Refresh(var Subject:TCameraRider):Boolean;
   begin
     Result:=FindSubject(Subject.Id,R);
@@ -1382,6 +1473,20 @@ var R:TCameraRider;
     if Result then Subject:=R;
   end;
 begin
+  if Shot.Mode in RoadsideDetails then begin
+    if not FindDetail(Shot.Detail.Subject.Kind,Shot.Detail.Subject.Id,True,Detail,nil,
+      not Admitting) then Exit(False);
+    if not UpdateDetail(Shot.Detail,Detail,FFrameDT) then Exit(False);
+    if Shot.Mode=cmSpectator then begin
+      { Also check where the face is relative to the lens. During a
+        sharp turn the rider and the camera can be on different sides. }
+      FrameDetail(Shot.Detail,Shot.Age,DetailScale,Lens,Aim);
+      View:=Lens-Aim;View.Y:=0;
+      if TVector3.DotProduct(Detail.Facing,View)<0.32*View.Length then Exit(False);
+    end;
+    Exit(True);
+  end;
+  if Shot.Mode=cmPortrait then UpdatePortrait(Shot,FFrameDT);
   if not(Shot.Mode in[cmRiderPass,cmInteraction])then Exit(True);
   Result:=Refresh(Shot.Subject);
   if Result and(Shot.Mode=cmInteraction)then Result:=Refresh(Shot.Partner)and
@@ -1404,7 +1509,8 @@ end;
 function TCinematicCamera.CloseShotSafe(const P:TVector3):Boolean;
 var Focus:TVector3;
 begin
-  Focus:=SubjectPosition+Vector3(0,0.95,0);
+  if FShot.Mode in DetailModes then Focus:=FShot.Aim
+  else Focus:=SubjectPosition+Vector3(0,0.95,0);
   { The destination has already passed the terrain/clearance probes. A cut
     needs a clear view of its subject, not a flyable path from the old lens. }
   Result:=ClearShotPath(P,Focus);
@@ -1413,13 +1519,70 @@ begin
       ClearShotPath(P,FShot.Partner.Position+Vector3(0,1,0));
 end;
 
+procedure TCinematicCamera.AnticipateRiders(var P,D:TVector3);
+var Lens:TPeopleLensPath;I:Integer;V,Aim:TVector3;Dt,Lift,Floor,Previous:Single;
+  procedure Offer(const Feet,Fwd:TVector3;Speed:Single;Walker:Boolean);
+  var Offset:TVector3;
+  begin
+    { Three overlapping samples cover the corners of the final safety box
+      as well as a helmet. No broad-phase search beyond the camera list. }
+    if (Abs(Feet.X-P.X)>30) or (Abs(Feet.Z-P.Z)>30) then Exit;
+    Lens.Offer(Feet,Fwd,Speed,2.22,False);
+    if Walker then Exit;
+    Offset:=Fwd*0.68;
+    Lens.Offer(Feet-Offset,Fwd,Speed,2.22,False);
+    Lens.Offer(Feet+Offset,Fwd,Speed,2.22,False);
+  end;
+begin
+  if not (FShot.Mode in TimedCameraShots) then Exit;
+  { This filter belongs to the individual shot and its replay checkpoint.
+    A pending shot is sampled from its start, without advancing the filter. }
+  Dt:=FFrameDT;
+  if FPreparingShot then begin
+    Dt:=0;FShot.Guard:=Default(TPeopleLensState);FShot.RiseFloor:=0;FShot.GuardDrop:=0;
+  end;
+  Aim:=FShot.Aim;V:=TrackingDirection*FTargetSpeed;
+  LensMotion(V,Aim);
+  Previous:=FShot.Guard.Lift;
+  Lens.Start(FShot.Guard,P,V,Dt,0,False);
+  { A cyclist's near edge reaches us before their centre. During the
+    ascent, do not rely on clearance that will be gained only by the
+    predicted time of closest approach. Keep the downhill prediction. }
+  if FShot.Mode=cmCrane then Lens.Velocity.Y:=Min(0.0,Lens.Velocity.Y);
+  if FShot.Mode in RoadsideDetails then
+    Offer(FTarget.Translation,FTarget.Direction,FTargetSpeed,False);
+  for I:=0 to FRiderCount-1 do with FRiders[I] do
+    Offer(Position,Direction,Speed,OnFoot);
+  Lift:=Lens.Resolve(FShot.Guard,Dt);
+  if FShot.Mode=cmCrane then begin
+    { Let the normal rise catch the safety lift. Do not dip when the
+      overtaking rider drops out of the near field. }
+    Floor:=TrackingPosition.Y;
+    if Lift>0.001 then FShot.RiseFloor:=Max(FShot.RiseFloor,P.Y+Lift-Floor);
+    Lift:=Max(Lift,FShot.RiseFloor+Floor-P.Y);
+  end else if not Lens.Cut and (Dt>0) and (Lift<Previous) then begin
+    { Ease back down to a wheel or face after an overtake. Limit only the
+      release. Full clearance is still mandatory on the way up. }
+    FShot.GuardDrop:=Min(3.0,FShot.GuardDrop+12*Dt);
+    Lift:=Max(Lift,Previous-FShot.GuardDrop*Dt);
+    FShot.Guard.Lift:=Lift;
+  end else if Lens.Cut or (Dt>0) then FShot.GuardDrop:=0;
+  if Lift<=0.0001 then Exit;
+  P.Y:=P.Y+Lift;
+  D:=Aim-P;
+  if D.LengthSqr>0.00001 then D:=D.Normalize else D:=TrackingDirection;
+  ClampDownPitch(D,MaxLookDownSin);
+end;
+
 procedure TCinematicCamera.KeepLensOutsideRiders(var P,D:TVector3);
 var I,Pass:Integer;R:TCameraRider;FromP,Focus:TVector3;Top,Dt,Lift:Single;
   Lifted:Boolean;
 begin
+  AnticipateRiders(P,D);
   { A small safety cut, held for the rest of this shot. Releasing the offset
     every frame would make a drafting rider push the camera up and down. }
-  Focus:=P+D*Max(2,(SubjectPosition+Vector3(0,1,0)-P).Length);
+  if FShot.Mode in DetailModes then Focus:=FShot.Aim
+  else Focus:=P+D*Max(2,(SubjectPosition+Vector3(0,1,0)-P).Length);
   P.Y:=P.Y+FShot.LensLift;Lifted:=False;
   for Pass:=0 to FRiderCount+1 do begin
     { A safety lift used to re-aim at the nearby rider, tilting the road
@@ -1444,6 +1607,12 @@ begin
         { Composition uses the stable anchor; collision safety uses the real
           rider, including a genuine lateral move during the camera delay. }
         R.Position:=FTarget.Translation;R.Direction:=FTarget.Direction;
+        { A portrait is mounted above the front wheel of its OWN bike.
+          It is safe ahead of the face and above the bars. Retain the
+          full swept box for every other rider and for unsafe positions. }
+        if (FShot.Mode=cmPortrait) and (P.Y>R.Position.Y+0.98) and
+           (TVector3.DotProduct(P-FShot.Aim,R.Direction)>0.42) and
+           (TVector3.DotProduct(P-R.Position,R.Direction)>0.56) then Continue;
       end else R:=FRiders[I];
       if CameraCrossesRider(FromP,P,R,Dt)then Top:=Max(Top,R.Position.Y+2.8);
     end;
@@ -1516,7 +1685,8 @@ procedure TCinematicCamera.TryInteractionShot;
 var A,B:TCameraRider;
 begin
   if not FAutoSwitch or not FRiderShotsEnabled or(FInteraction=0)or
-    (FInteraction=FLastInteraction)or(FShotAge<0.8)or(FShot.Mode=cmInteraction)then Exit;
+    (FInteraction=FLastInteraction)or(FShotAge<0.8)or FPending or
+    (FShot.Mode in [cmCrane,cmInteraction,cmRideBy,cmPortrait,cmWheel,cmSpectator,cmDog]) then Exit;
   if not FindSubject(FInteractionA,A)or not FindSubject(FInteractionB,B)then Exit;
   if((A.Position-B.Position).Length>3)or
     (((A.Position+B.Position)*0.5-TrackingPosition).Length>22)then Exit;
@@ -1538,12 +1708,42 @@ begin
     (FShotAge>=DetailShotMinHold)and
     (FShot.Mode in[cmMoto,cmReverse,cmLowTrack,cmFrontQuarterLeft,cmFrontQuarterRight]),Kind,
     FRiderShotsEnabled and FAutoSwitch and not FPending and(FShotAge>=1.2)and
-    not(FShot.Mode in[cmPuddle,cmRiderPass,cmInteraction]));
+    not(FShot.Mode in SafeReturnModes) and not(FShot.Mode in [cmCrane,cmWheel,cmPortrait,cmRideBy]));
   if Index>=0 then begin
     if Kind=cePedestrian then begin
       FindSubject(0,Player);PrepareInteraction(Player,FRiders[Index],Kind,0);
     end else PrepareRiderShot(FRiders[Index],Kind);
   end;
+end;
+
+procedure TCinematicCamera.AlignCrane(const T,F:TVector3;var Lens:TVector3);
+var LP:TPathPosition;Center,Back,Delta,Near,Far:TVector3;
+  Distance,Bend,Weight,RangeSq:Single;
+begin
+  if (FPath=nil) or (FPath.PointCount<2) then Exit;
+  { Keep the lens over the lane on bends. Preserve the deliberate
+    lateral move on straight roads. Avoid snapping to the centre line
+    at route ends, sharp hairpins or when riding off the route. }
+  Center:=FPath.RoadCenterAt(FPathPos);
+  Delta:=Center-T;Delta.Y:=0;RangeSq:=Delta.LengthSqr;
+  if RangeSq>=64 then Exit;
+  Distance:=TVector3.DotProduct(T-Lens,F);
+  if Distance<=4 then Exit;
+  LP:=FPathPos;FPath.AdvanceFollow(LP,-Distance);
+  Back:=FPath.RoadCenterAt(LP);Delta:=Center-Back;Delta.Y:=0;
+  Bend:=TVector3.DotProduct(Delta,F)/Distance;
+  Weight:=EnsureRange((Bend-0.42)/0.42,0,1)*EnsureRange((64-RangeSq)/48,0,1)*
+          EnsureRange((Abs(Delta.X*F.Z-Delta.Z*F.X)-0.25)/1.8,0,1)*
+          EnsureRange(3-Delta.Length/Distance*2,0,1);
+  if Weight<=0 then Exit;
+  Weight:=Sqr(Weight)*(3-2*Weight);
+  { A short symmetric chord avoids following each tiny turn of the GPX.
+    Preserve the deliberate vertical lift instead of inheriting map noise. }
+  FPath.AdvanceFollow(LP,-2.5);Near:=FPath.RoadCenterAt(LP);
+  FPath.AdvanceFollow(LP,5);Far:=FPath.RoadCenterAt(LP);
+  if (Far-Near).LengthSqr<36 then Back:=Back*0.5+(Near+Far)*0.25;
+  Back.Y:=Lens.Y;
+  Lens:=Lens+(Back-Lens)*Weight;
 end;
 
 procedure TCinematicCamera.ComputeMode(M: TCameraMode; out P, D, U: TVector3);
@@ -1569,6 +1769,19 @@ begin
   LookAt := TPos + Vector3(0, 1.2, 0);
 
   case M of
+    cmCrane:
+    begin
+      FrameCrane(TPos,Fwd,Side,FShot.Age,FShot.CloseSide,DegToRad(FTargetPitchDeg),P,LookAt);
+      AlignCrane(TPos,Fwd,P);
+    end;
+    cmRideBy:
+      FrameTracking(TPos,Fwd,Side,FShot.Age,FShot.CloseSide,DegToRad(FTargetPitchDeg),DetailScale,P,LookAt);
+    cmPortrait:
+      FramePortrait(TPos,Fwd,Side,FShot.Head,FShot.Age,FShot.CloseSide,DegToRad(FTargetPitchDeg),DetailScale,P,LookAt);
+    cmWheel:
+      FrameWheel(TPos,Fwd,Side,FShot.Age,DegToRad(FTargetPitchDeg),DetailScale,P,LookAt);
+    cmSpectator,cmDog:
+      FrameDetail(FShot.Detail,FShot.Age,DetailScale,P,LookAt);
     cmInteraction:
     begin
       TPos:=SubjectPosition;
@@ -1678,15 +1891,27 @@ begin
 
     cmPuddle:
     begin
-      { Travel alongside the rider throughout the shot. A fixed roadside
-        anchor used to stop the camera for several seconds at the puddle. }
-      P:=FShot.RoadsideAnchor+(TPos-FShot.PuddleEntryPosition);
+      { Travel in the rider's lane on approach. Near the site ease into
+        a parallel track along the actual road tangent. Projecting the
+        entry heading all the way around a bend could put the lens in trees
+        on the opposite verge. Both tracks keep moving with the rider. }
+      HDir:=FShot.PuddleTrackAxis;
+      HLen:=TVector3.DotProduct(FShot.RoadsideAnchor-TPos,HDir);
+      P:=FShot.RoadsideAnchor-HDir*(HLen+1.25);
+      HLen:=EnsureRange((HLen-4.0)/12.0,0.0,1.0);
+      HLen:=HLen*HLen*(3-2*HLen);
+      P:=P+(TPos+Side*FShot.CloseSide-Fwd*1.25-P)*HLen;
+      P.Y:=TPos.Y+0.55;
       if GroundYRemembered(P.X,P.Z,False,FShot.CameraGround,GY) then begin
         { Another level, embankment or obstruction is not a usable low shot. }
         if FPreparingShot and(Abs(GY-FShot.Puddle.Position.Y)>0.6)then FProbeReady:=False;
         P.Y:=GY+0.55;
       end;
+      { Let the reflection slide under the lens. Avoid whipping around
+        to look backwards once the centre has passed. }
       LookAt:=FShot.Puddle.Position;
+      HLen:=2.8-TVector3.DotProduct(LookAt-P,HDir);
+      LookAt:=LookAt+HDir*(0.5*(HLen+Sqrt(Sqr(HLen)+1.0)));
       LookSrc:='puddle:reflection';
     end;
 
@@ -1747,6 +1972,7 @@ begin
     end;
   end;
 
+  FShot.Aim:=LookAt;
   { Clamp the camera above ground FIRST, then aim. If we aimed before
     clamping, a clamp that lifts P (e.g. on a descent, where the ground
     behind the rider sits higher than the rider) would leave the look
@@ -2016,16 +2242,169 @@ begin
   end;
 end;
 
-procedure TCinematicCamera.NextMode;
+function TCinematicCamera.DetailScale:Single;
+var Fov:TVector2;HalfAngle:Single;
 begin
-  { Standing rider: manual cycling picks the next stationary shot (mostly a
-    fresh static angle, sometimes a short orbit arc) — the broadcast cutaways
-    assume motion. }
-  if FStationary then
-    ForceMode(PickStationary)
-  else
-    ForceMode(PickMovingShot);
+  Result:=1;
+  if (FViewport=nil) or (FViewport.Camera=nil) or
+     (FViewport.Camera.ProjectionType<>ptPerspective) then Exit;
+  Fov:=FViewport.Camera.Perspective.EffectiveFieldOfView;
+  HalfAngle:=0.5*Min(Fov.X,Fov.Y);
+  if HalfAngle>0.01 then Result:=EnsureRange(0.43/Max(0.1,Tan(HalfAngle)),1.0,2.4);
+end;
+
+procedure TCinematicCamera.UpdatePortrait(var Shot:TCameraShotState;Dt:Single);
+var H,Offset,F,S:TVector3;Pitch:Single;
+begin
+  { Use the head of the actual rider, including body lean. Retain the
+    offset in the filtered bike axes for the predictive camera. }
+  F:=TrackingDirection;S:=TVector3.CrossProduct(F,Vector3(0,1,0));
+  H:=Vector3(0.32,1.42,0);
+  if Assigned(FHeadQuery) and FHeadQuery(Offset) and
+     ((Offset-FTarget.Translation).LengthSqr<6.25) and
+     (Offset.Y-FTarget.Translation.Y>0.72) then begin
+    Offset:=Offset-TrackingPosition;
+    H:=Vector3(TVector3.DotProduct(Offset,F),Offset.Y,TVector3.DotProduct(Offset,S));
+  end else begin
+    Pitch:=DegToRad(FTargetPitchDeg);
+    H:=Vector3(0.32*Cos(Pitch)-1.42*Sin(Pitch),1.42*Cos(Pitch)+0.32*Sin(Pitch),0);
+  end;
+  if Shot.Head.Y<0.1 then Shot.Head:=H
+  else if Dt>0 then Shot.Head:=Shot.Head+(H-Shot.Head)*(1-Exp(-11*Dt));
+end;
+
+function TCinematicCamera.WaitingFor:TDetailKind;
+begin
+  Result:=FDetails.Waiting;
+end;
+
+function TCinematicCamera.FindDetail(Kind:TDetailKind;Id:QWord;Manual:Boolean;
+  out Subject:TDetailSubject;Foreground:PDetailForeground;Continuing:Boolean):Boolean;
+var Search:TDetailSearch;
+begin
+  Result:=False;
+  if (FTarget=nil) or not Assigned(FDetailProvider) or not FRiderShotsEnabled or
+     (FGroupRadius>0) then Exit;
+  Search:=Default(TDetailSearch);
+  Search.Origin:=FTarget.Translation;Search.Forward:=TrackingDirection;
+  Search.Continuing:=Continuing;
+  Search.Wanted:=Kind;Search.LockId:=Id;Search.Manual:=Manual;
+  Search.Foreground:=Foreground;
+  Search.SkipFan:=FDetails.LastFan;Search.SkipDog:=FDetails.LastDog;
+  Search.Speed:=Abs(FTargetSpeed);
+  FDetailProvider(Search);
+  Subject:=Search.Best;
+  Result:=Subject.Kind<>dkNone;
+end;
+
+function TCinematicCamera.StartDetail(Kind:TDetailKind;Manual:Boolean):Boolean;
+var Target:TDetailSubject; Shot:TCameraShotState; S:TVector3;
+  Crowd:TDetailForeground;
+begin
+  Result:=False;
+  Crowd.Count:=0;
+  if not FindDetail(Kind,0,Manual,Target,@Crowd) then Exit;
+  Shot:=Default(TCameraShotState);
+  if Target.Kind=dkDog then Shot.Mode:=cmDog else Shot.Mode:=cmSpectator;
+  if not UpdateDetail(Shot.Detail,Target,0) then Exit;
+  S:=TVector3.CrossProduct(Target.Facing,Vector3(0,1,0));
+  { Film from the road side of the verge. Dogs on leads need separation
+    from their owner and a clear side view of the legs. }
+  if TVector3.DotProduct(S,TrackingPosition-Target.Position)<0 then
+    Shot.Detail.Side:=-1 else Shot.Detail.Side:=1;
+  { A chasing dog runs towards the rider's wheel. Shoot from the outer
+    verge to keep the approaching bicycle clear of this knee-high lens. }
+  if (Target.Kind=dkDog) and not Target.OnLead then begin
+    S:=TVector3.CrossProduct(TrackingDirection,Vector3(0,1,0));
+    if TVector3.DotProduct(S,Target.Position-TrackingPosition)<0 then
+      Shot.Detail.Side:=-1 else Shot.Detail.Side:=1;
+  end;
+  Shot.Detail.Wide:=FDetails.WideFan or (Target.Height<1.17) or
+    (Target.Velocity.LengthSqr>0.5);
+  if Target.Kind=dkFan then begin
+    { Plan the pan once from the approaching rider's path. Start closer
+      to the incoming direction, end looking across the road. }
+    PlanSpectatorPan(Shot.Detail,FTarget.Translation,TrackingDirection,Abs(FTargetSpeed));
+    if not FitSpectatorView(Shot.Detail,Crowd,DetailScale) then Exit;
+  end;
+  CancelPlannedShot;
+  FPendingShot:=Shot;FPendingDuration:=0;
+  FPending:=True;FPendingAge:=0;FForecastClock:=0;
+  TryPendingShot;
+  Result:=True;
+end;
+
+procedure TCinematicCamera.TryDetailShot;
+begin
+  if (FDetails.Scan>0) or not Assigned(FDetailProvider) or not FRiderShotsEnabled or
+     FPending or FRetargetCutPending or (FGroupRadius>0) then Exit;
+  if FDetails.Waiting<>dkNone then begin
+    FDetails.Scan:=0.22;
+    StartDetail(FDetails.Waiting,True);
+    Exit;
+  end;
+  if not FAutoSwitch or FExternalSubjectDirector or FStationary or
+     (FTargetSpeed<0.85) or (FShotAge<DetailShotMinHold) or
+     (FDetails.Cooldown>0) or
+     not (FShot.Mode in [cmMoto,cmReverse,cmLowTrack,cmFrontQuarterLeft,cmFrontQuarterRight]) then Exit;
+  FDetails.Scan:=0.25;
+  StartDetail(dkNone,False);
+end;
+
+procedure TCinematicCamera.ChooseShot(M:TCameraMode);
+var Wanted:TDetailKind;
+begin
+  if not FEnabled or (FTarget=nil) then Exit;
+  if not FRiderShotsEnabled and (M in ProtectedViews-[cmCrane]) then Exit;
+  Wanted:=dkNone;
+  if M=cmSpectator then Wanted:=dkFan else if M=cmDog then Wanted:=dkDog;
+  if (Wanted<>dkNone) and (Wanted=FDetails.Waiting) then begin
+    FDetails.Waiting:=dkNone;
+    if FPending and (FPendingShot.Mode=M) then begin
+      FPending:=False;CancelPlannedShot;
+    end;
+    Exit;
+  end;
+  FDetails.Waiting:=Wanted;
   FManualPreview:=True;
+  if Wanted=dkNone then ForceMode(M)
+  else begin
+    FDetails.Scan:=0.25;
+    if FPending and (FPendingShot.Mode in RoadsideDetails) then FPending:=False;
+    StartDetail(Wanted,True);
+  end;
+end;
+
+procedure TCinematicCamera.LensMotion(var Velocity,Aim:TVector3);
+begin
+  if FShot.Mode in DetailModes then Aim:=FShot.Aim;
+  if FShot.Mode in RoadsideDetails then Velocity:=FShot.Detail.Subject.Velocity
+  else if FShot.Mode in [cmStandShot,cmRoadside,cmPuddle] then Velocity:=TVector3.Zero;
+end;
+
+procedure TCinematicCamera.NextMode;
+const Sequence:array[0..12] of TCameraMode=(cmMoto,cmCrane,cmRideBy,cmPortrait,
+  cmSpectator,cmDog,cmWheel,cmReverse,cmLowTrack,cmFrontQuarterLeft,
+  cmHelicopter,cmRoadside,cmFrontQuarterRight);
+var I,J:Integer; M,Current:TCameraMode;
+begin
+  Current:=FShot.Mode;
+  if FPending then Current:=FPendingShot.Mode;
+  if Current=cmStandShot then Current:=cmRoadside;
+  I:=0;
+  while (I<High(Sequence)) and (Sequence[I]<>Current) do Inc(I);
+  FDetails.Waiting:=dkNone;
+  FManualPreview:=True;
+  for J:=1 to Length(Sequence) do begin
+    M:=Sequence[(I+J) mod Length(Sequence)];
+    if FStationary and (M=cmRoadside) then M:=cmStandShot;
+    if not FRiderShotsEnabled and (M in [cmFrontQuarterLeft,cmFrontQuarterRight,cmRideBy,
+       cmWheel,cmPortrait,cmSpectator,cmDog]) then Continue;
+    if (FGroupRadius>0) and (M in DetailModes) then Continue;
+    if M=cmSpectator then begin if StartDetail(dkFan,True) then Exit;Continue end;
+    if M=cmDog then begin if StartDetail(dkDog,True) then Exit;Continue end;
+    ForceMode(M);Exit;
+  end;
 end;
 
 { A paused FIT clock freezes tracking, shot timers and automatic editing.
@@ -2050,6 +2429,8 @@ begin
     FShot := Default(TCameraShotState);
     FShot.Mode := M;
     if M=cmFrontQuarterLeft then FShot.CloseSide:=-1 else FShot.CloseSide:=1;
+    if FDetails.LeftSide and (M in [cmCrane,cmRideBy,cmPortrait]) then FShot.CloseSide:=-1;
+    if M=cmPortrait then UpdatePortrait(FShot,0);
     if M = cmRoadside then PlaceRoadsideCamera;
     if M = cmStandShot then PlaceStandShot;
     if M = cmOrbit then
@@ -2070,6 +2451,7 @@ var I,Best:Integer;Distance,Nearest:Single;
 begin
   if not Assigned(FTarget) or not Assigned(FViewport) then Exit;
   if M in[cmPuddle,cmInteraction]then Exit;
+  if M in RoadsideDetails then begin ChooseShot(M);Exit end;
   { Leaving a stationary scenario may already display Moto because its
     StandShot never passed preparation. There is no new view to warm. }
   if(M=cmMoto)and(FShot.Mode=cmMoto)and not FRetargetCutPending then begin
@@ -2077,7 +2459,7 @@ begin
     FModeTimer:=ModeDuration(cmMoto);Exit;
   end;
   if(M=cmMoto)and not FRetargetCutPending and TryReturnToFollow then Exit;
-  if(M in[cmFrontQuarterLeft,cmFrontQuarterRight,cmRiderPass])and not FRiderShotsEnabled then Exit;
+  if(M in[cmFrontQuarterLeft,cmFrontQuarterRight,cmRiderPass,cmPortrait,cmWheel,cmRideBy])and not FRiderShotsEnabled then Exit;
   if M=cmRiderPass then begin
     Best:=-1;Nearest:=18;
     for I:=0 to FRiderCount-1 do begin
@@ -2121,14 +2503,38 @@ end;
 procedure TCinematicCamera.TryPendingShot;
 var
   Active: TCameraShotState;
-  P, D, U,Offset: TVector3;
+  P, D, U,Offset,Fwd: TVector3;
+  Ahead:Single;
   FollowRequest:TCameraPrefetchRequest;
 begin
   if not FPending then Exit;
   if(FPendingShot.Mode=cmMoto)and not FRetargetCutPending and TryReturnToFollow then Exit;
   if(FPendingShot.Mode=cmInteraction)and(FPendingShot.EncounterKind=ceSupport)and
     (FInteraction<>FPendingShot.EventSerial)then begin FPending:=False;Exit end;
-  if not RefreshSubject(FPendingShot)then begin FPending:=False;Exit end;
+  if not RefreshSubject(FPendingShot,True) or
+    ((FPendingShot.Mode in RoadsideDetails) and (FPendingAge>1.8)) then begin
+    FPending:=False;CancelPlannedShot;
+    FDetails.Scan:=0.4;
+    Exit;
+  end;
+  if FPendingShot.Mode=cmPuddle then begin
+    { This moving close-up only exists during the approach. Let a slow
+      warmup miss it instead of blocking the director for a full timeout
+      or cutting backwards to a puddle the rider has already passed. }
+    Offset:=FPendingShot.Puddle.Position-TrackingPosition;Offset.Y:=0;
+    Fwd:=TrackingDirection;Fwd.Y:=0;
+    if Fwd.LengthSqr>0.01 then Fwd:=Fwd.Normalize else Fwd:=Vector3(0,0,0);
+    Ahead:=TVector3.DotProduct(Offset,Fwd);
+    if not FAutoSwitch or not FPuddleReflections or (FTargetSpeed<1.5) or
+       (Ahead<Max(3.0,FTargetSpeed*0.75)) or
+       (Offset.LengthSqr-Sqr(Ahead)>Sqr(8.5)) or
+       (FPendingAge>=FPendingShot.PuddleDuration-0.8) then begin
+      FPending:=False;FPendingDuration:=0;CancelPlannedShot;
+      Exit;
+    end;
+    { Keep the 0.65 s tail after arrival even if admission is delayed. }
+    FPendingDuration:=Min(FPendingShot.PuddleDuration,Ahead/FTargetSpeed+0.65);
+  end;
   if(FPendingShot.Mode=cmRoadside)and(FTargetSpeed>StillExitSpeed)then begin
     { A prepared fixed point can be obsolete by the time its resources are
       ready. Reposition the candidate BEFORE a cut, never show a lost group
@@ -2148,7 +2554,9 @@ begin
     ComputeMode(FShot.Mode, P, D, U);
     FrameShot(P, D);
     KeepLensOutsideRiders(P,D);
-    if((FGroupRadius>0)or(FShot.Mode in[cmFrontQuarterLeft,cmFrontQuarterRight,cmRiderPass,cmInteraction]))and
+    if (FShot.Mode=cmPuddle) and not ClearShotPath(P,FShot.Puddle.Position) then
+      FProbeReady:=False;
+    if((FGroupRadius>0)or(FShot.Mode in ProtectedViews))and
       not CloseShotSafe(P)then FProbeReady:=False;
     FPendingShot := FShot;
   finally
@@ -2162,7 +2570,7 @@ begin
     FForecast.Views[0].Position:=P;FForecast.Views[0].Direction:=D;
     FForecast.Views[0].Up:=U;PublishCameraPrefetch(FForecast);
     if not FWarmupReady(FForecast)then FProbeReady:=False;
-    if FPendingShot.Mode in[cmRoadside,cmStandShot,cmPuddle]then begin
+    if FPendingShot.Mode in[cmRoadside,cmStandShot,cmPuddle,cmSpectator,cmDog]then begin
       FollowRequest:=FForecast;FollowRequest.FollowOnly:=True;
       if not FWarmupReady(FollowRequest)then FProbeReady:=False;
       { Admission reserves the far end too. A certificate for only today's
@@ -2187,7 +2595,17 @@ begin
     else FModeTimer:=ModeDuration(FShot.Mode);
     if(FShot.Mode in[cmRoadside,cmPuddle])then FModeTimer:=Min(FModeTimer,4.5);
     FPendingDuration:=0;FPlanned:=False;FForecastClock:=0;
-    if FShot.Mode=cmHelicopter then FHelicopterCooldown:=SmallScreenFlightGap;
+    if FShot.Mode in [cmHelicopter,cmCrane] then FHelicopterCooldown:=SmallScreenFlightGap;
+    if FShot.Mode in [cmCrane,cmRideBy,cmPortrait] then FDetails.LeftSide:=not FDetails.LeftSide;
+    if FShot.Mode in RoadsideDetails then begin
+      if FShot.Mode=cmDog then FDetails.LastDog:=FShot.Detail.Subject.Id
+      else begin
+        FDetails.LastFan:=FShot.Detail.Subject.Id;
+        FDetails.WideFan:=not FDetails.WideFan;
+      end;
+      FDetails.Cooldown:=18;
+      FDetails.Waiting:=dkNone;
+    end;
     if FShot.Mode=cmPuddle then begin
       FLastPuddleGroup:=FShot.Puddle.Group;FPuddleCooldown:=35;
     end;
@@ -2278,7 +2696,10 @@ end;
 procedure TCinematicCamera.FrameShot(var P, D: TVector3);
 begin
   if FGroupRadius>0 then begin FrameLocalGroup(P,D);Exit end;
-  if FShot.Mode=cmPuddle then Exit; { water and reflected scenery are the subject }
+  { These shots deliberately frame a face, an animal or a wheel. Fitting
+    the entire bicycle would undo the requested close composition. }
+  if (FShot.Mode=cmPuddle) or (FShot.Mode in DetailModes) then Exit;
+  if FShot.Mode=cmCrane then begin KeepRiderInFrame(P,D);Exit end;
   if not(FShot.Mode in[cmFrontQuarterLeft,cmFrontQuarterRight,cmRiderPass,cmInteraction])then
     AdjustForGroup(P, D);
   if FShot.Mode = cmHelicopter then ClampDownPitch(D, HeliMaxDownSin)
@@ -2291,7 +2712,7 @@ end;
 procedure TCinematicCamera.Update(const DT: Single);
 var
   TP, TD, TU: TVector3;
-  FirstFrame:Boolean;
+  FirstFrame,ReturnToRider:Boolean;
   NextShot:TCameraMode;
 begin
   if not FEnabled then Exit;
@@ -2308,7 +2729,10 @@ begin
     if FRetargetCutPending then begin UpdateRetargetView(DT);Exit end;
   end;
   FShotAge:=FShotAge+DT;
-  if FShot.Mode<>cmHelicopter then
+  FShot.Age:=FShotAge;
+  FDetails.Cooldown:=Max(0.0,FDetails.Cooldown-DT);
+  FDetails.Scan:=Max(0.0,FDetails.Scan-DT);
+  if not (FShot.Mode in [cmHelicopter,cmCrane]) then
     FHelicopterCooldown:=Max(0,FHelicopterCooldown-DT);
   FPuddleCooldown:=Max(0,FPuddleCooldown-DT);FPuddleScan:=Max(0,FPuddleScan-DT);
 
@@ -2335,19 +2759,21 @@ begin
     if (not FStationary) and (FStillTime >= StillEnterDelay) then
     begin
       FStationary := True;
-      if FShot.Mode<>cmInteraction then ForceMode(cmStandShot);
+      if not FPending and not (FShot.Mode in TimedCameraShots+[cmInteraction]) then
+        ForceMode(cmStandShot);
     end
     else if FStationary and (FTargetSpeed > StillExitSpeed) then
     begin
       FStationary := False;
       FStillTime := 0;
-      if FShot.Mode<>cmInteraction then ForceMode(cmMoto);
+      if not FPending and not (FShot.Mode in TimedCameraShots+[cmInteraction]) then
+        ForceMode(cmMoto);
     end;
   end;
 
   { A pending expensive cut must not pause the lifetime of a fixed camera.
     Return through its independently prepared corridor before the group leaves. }
-  if FAutoSwitch and(FTargetSpeed>StillExitSpeed)and
+  if (FTargetSpeed>StillExitSpeed)and
     (FShot.Mode in[cmRoadside,cmStandShot,cmPuddle])and
     ((FShotAge>=4.25)or
       (((FCamPos-TrackingPosition).Length>40)and
@@ -2359,15 +2785,16 @@ begin
 
   SyncPathPosition;
 
-  if not RefreshSubject(FShot)then begin
+  if not RefreshSubject(FShot) and not FPending then begin
     { A disappearing subject ends the shot with a prepared cut. Never
       retain a pointer to a bot that may have despawned. }
     ForceMode(cmMoto);
   end;
-  if not FRiderShotsEnabled and(FShot.Mode in[cmFrontQuarterLeft,cmFrontQuarterRight,cmRiderPass,cmInteraction])then
+  if not FRiderShotsEnabled and not FPending and (FShot.Mode in ProtectedViews) and (FShot.Mode<>cmCrane) then
     ForceMode(cmMoto);
   if not FirstFrame and(DT>0)then TryInteractionShot;
   if not FirstFrame and(DT>0)then TryRiderShot(DT);
+  if not FirstFrame and(DT>0)then TryDetailShot;
   if FShot.Mode=cmInteraction then begin
     if FShot.EncounterKind=ceSupport then begin
       if(FInteraction=FShot.EventSerial)and(FShotAge<4.5)then FModeTimer:=Max(FModeTimer,0.7)
@@ -2377,7 +2804,6 @@ begin
   end;
 
   if(FShot.Mode=cmPuddle)and not FPuddleReflections then ForceMode(cmMoto);
-  if FPending and(FPendingShot.Mode=cmPuddle)and not FPuddleReflections then FPending:=False;
   if not FirstFrame and(DT>0)then TryPuddleShot;
 
   { Auto-switch: Moto → cutaway → Moto → ... While the rider stands, the
@@ -2386,10 +2812,12 @@ begin
   if FAutoSwitch and not FPending then
   begin
     FModeTimer := FModeTimer - DT;
+    ReturnToRider:=(FShot.Mode in SafeReturnModes) or
+      (FExternalSubjectDirector and (FShot.Mode in TimedCameraShots));
     if(FModeTimer<=CameraPrefetchLeadSeconds)and not FPlanned and
-      (not FExternalSubjectDirector or(FShot.Mode in[cmPuddle,cmRiderPass,cmInteraction]))then begin
+      (not FExternalSubjectDirector or ReturnToRider)then begin
       if(FShot.Mode=cmInteraction)and FStationary then NextShot:=cmStandShot
-      else if FShot.Mode in[cmPuddle,cmRiderPass,cmInteraction]then NextShot:=cmMoto
+      else if ReturnToRider then NextShot:=cmMoto
       else if FStationary then NextShot:=PickStationary else NextShot:=PickMovingShot;
       PlanShot(NextShot,Max(0,FModeTimer),FTarget,FPath,FTargetSpeed,FTargetPitchDeg,FGroupRadius,False);
     end;
@@ -2400,7 +2828,7 @@ begin
     begin
       if FPlanned and not FPlanExternal then CommitPlannedShot
       else if(FShot.Mode=cmInteraction)and FStationary then ForceMode(cmStandShot)
-      else if FShot.Mode in[cmPuddle,cmRiderPass,cmInteraction]then
+      else if ReturnToRider then
         ForceMode(cmMoto)
       else if FExternalSubjectDirector then
         FModeTimer:=1
@@ -2417,17 +2845,26 @@ begin
     TryPendingShot;
   end;
 
+  { An obstructed tracking shot is over. While preparing the return,
+    keep the last safe view. Resuming the abandoned pan when a gap
+    opens would apply the entire hidden movement in a single frame. }
+  if FShot.LostView and FPending and (FPendingShot.Mode=cmMoto) then begin
+    UpdateForecast(DT);
+    Exit;
+  end;
+  FShot.LostView:=False;
   { Compute camera for current mode }
   ComputeMode(FShot.Mode, TP, TD, TU);
   FrameShot(TP, TD);
   KeepLensOutsideRiders(TP,TD);
 
-  if((FGroupRadius>0)or(FShot.Mode in[cmFrontQuarterLeft,cmFrontQuarterRight,cmRiderPass,cmInteraction]))and
+  if((FGroupRadius>0)or(FShot.Mode in ProtectedViews))and
     not CloseShotSafe(TP)then begin
     FModeTimer:=0;
     { An obstruction invalidates even a manually selected close-up. Queue
       the existing safe follow shot, including when AutoSwitch is disabled. }
     if not FPending then ForceMode(cmMoto);
+    FShot.LostView:=FPending and (FPendingShot.Mode=cmMoto) and (FShot.Mode in TimedCameraShots);
     { ForceMode has either committed a safe view or retained the last one
       while probing. Do not overwrite it with this frame's obstructed shot. }
     TP:=FCamPos;TD:=FCamDir;TU:=FCamUp;

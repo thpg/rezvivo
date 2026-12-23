@@ -22,11 +22,11 @@ procedure ApplyAmbientPortrait(C:TCharacterInstance;const Profile:TAmbientProfil
 function AmbientProfile(Index:Integer):TAmbientProfile;
 function SelectAmbientProfile(Kind:TAmbientKind;Seed:Cardinal):TAmbientProfile;
 function AmbientPoolProfile(Slot:Integer;Seed:Cardinal;Winter:Boolean=False):TAmbientProfile;
-function SpectatorProfileFor(const Base:TAmbientProfile;Seed:Cardinal):TAmbientProfile;
+function SpectatorProfileFor(const Base:TAmbientProfile;Seed:Cardinal;Slot:Integer):TAmbientProfile;
 function AmbientNextDelay(Seed:Cardinal;Encounter:Integer):Single;
 function AmbientCanAppear(RiderDistance,CameraDistance:Single;InCamera:Boolean):Boolean;
 implementation
-uses Math;
+uses Math,RiderAnimeWardrobe;
 type TEntry=record
   Name:string[32];Sex,Height,Weight,Composition:Single;
   Hair:TRiderHairStyle;Skin,HairColor,Clothes,Outfit:Byte;
@@ -213,31 +213,44 @@ const Iris:array[0..7,0..2] of Single=(
   (0.022,0.014,0.010),(0.050,0.069,0.042),(0.050,0.088,0.149),(0.071,0.030,0.016));
   Palette:array[0..AmbientCatalogCount-1] of Byte=(
     0,1,6,4,3,7,5,0, 2,7,4,1,0,3,6,1, 0,5,2,7,1,4,0,3, 5,0,6,7,2,0,3,1);
-var I,J:Integer;Brow:TVector4;
+  { Linear accents for the iris and the sheen on the hair. Choose by
+    identity so walking to the roadside or changing outfits keeps the
+    same face. A zero weight leaves the default anime portrait intact. }
+  Accent:array[0..7,0..2]of Single=(
+    (0.28,0.15,0.84),(0.06,0.60,0.65),(0.15,0.38,0.91),(0.94,0.46,0.09),
+    (0.78,0.16,0.46),(0.18,0.66,0.46),(0.50,0.20,0.89),(0.88,0.24,0.11));
+var I,J:Integer;Brow,AnimeLook:TVector4;
 begin
   I:=Profile.CatalogIndex;
   if (I<0) or (I>=AmbientCatalogCount) then Exit;
   J:=Palette[I];
   Brow:=Vector4(0.45+0.35*Profile.Body.EyeTilt,0.0195+0.0018*Profile.Body.HeadShape,
     1.03+0.23*Profile.Body.CheekBreadth,0.72-0.26*Profile.Colors[csHair].X);
-  C.SetPortrait(Vector3(Iris[J,0],Iris[J,1],Iris[J,2]),Brow);
+  AnimeLook:=TVector4.Zero;
+  if Profile.Body.Sex>=0.5 then
+    AnimeLook:=Vector4(Accent[J,0],Accent[J,1],Accent[J,2],1);
+  C.SetPortrait(Vector3(Iris[J,0],Iris[J,1],Iris[J,2]),Brow,AnimeLook);
+  SetAnimeOutfit(C.Scene.RootNode,AnimeLook);
 end;
 
 function SelectAmbientProfile(Kind:TAmbientKind;Seed:Cardinal):TAmbientProfile;
 begin Result:=AmbientProfile(Integer(Seed mod (AmbientCatalogCount div 2))*2+Ord(Kind)) end;
-procedure ColdWeatherOutfit(var Person:TAmbientProfile);
+procedure ColdWeatherOutfit(var Person:TAmbientProfile;Slot:Integer);
 begin
-  { Three existing bundled wardrobe recipes. Keep the person's body,
-    palette, activity and hair instead of substituting a winter identity. }
+  { Balance outer layers and hats within each group. Moving walkers can
+    wear boots; runners retain their trainers. Keep the same body and hair. }
   Person.Winter:=True;
   Person.Headwear:=rhwNone;
   Person.Outfit[0]:='sweatshirt';Person.Outfit[1]:='trousers';
   Person.Outfit[2]:='';Person.Outfit[3]:='sneakers';Person.Outfit[4]:='';
-  case (Person.CatalogIndex+Person.CatalogIndex div 4) mod 4 of
-    0:begin
+  case Slot mod 8 of
+    0,2,6,7:begin
       Person.Outfit[0]:='tshirt';Person.Outfit[1]:='jeans';Person.Outfit[2]:='jacket';
+      if (Slot mod 8) in [0,6] then begin
+        Person.Outfit[3]:='boots';Person.Outfit[4]:='beanie';
+      end;
     end;
-    2:begin
+    1,3:begin
       Person.Outfit[1]:='jeans';Person.Outfit[4]:='beanie';
     end;
   end;
@@ -250,31 +263,47 @@ begin
   { Pair authored groups with different silhouettes, including for seed zero.
     Sex and activity roles still repeat W-walk/M-run/M-walk/W-run. }
   Result:=AmbientProfile((Integer(Seed mod 8)xor(((Slot div 4)*2)mod 8))*4+Slot mod 4);
-  if Winter then ColdWeatherOutfit(Result);
+  if Winter then ColdWeatherOutfit(Result,Slot);
 end;
-function SpectatorProfileFor(const Base:TAmbientProfile;Seed:Cardinal):TAmbientProfile;
+function SpectatorProfileFor(const Base:TAmbientProfile;Seed:Cardinal;Slot:Integer):TAmbientProfile;
 const Tops:array[0..10,0..2] of Single=((0.54,0.25,0.18),(0.25,0.41,0.55),(0.64,0.57,0.43),
   (0.18,0.36,0.30),(0.48,0.24,0.36),(0.75,0.73,0.66),(0.28,0.32,0.41),(0.46,0.53,0.46),
   (0.73,0.48,0.25),(0.40,0.52,0.60),(0.25,0.24,0.26));
-  Bottoms:array[0..5,0..2] of Single=((0.15,0.20,0.27),(0.29,0.27,0.23),(0.22,0.27,0.24),
-  (0.25,0.28,0.33),(0.34,0.31,0.28),(0.19,0.17,0.21));
-var Choices:array[0..AmbientCatalogCount-1]of Integer;I,J,N:Integer;P:TAmbientProfile;Match:Boolean;
+  Bottoms:array[0..7,0..2] of Single=((0.065,0.115,0.19),(0.28,0.22,0.16),(0.118,0.176,0.133),
+   (0.20,0.29,0.40),(0.40,0.34,0.25),(0.095,0.083,0.11),(0.22,0.13,0.125),(0.064,0.075,0.095));
+  Shoes:array[0..8,0..2] of Single=((0.095,0.11,0.14),(0.29,0.22,0.16),(0.54,0.53,0.48),
+    (0.18,0.25,0.31),(0.28,0.16,0.16),(0.72,0.70,0.64),(0.17,0.18,0.17),
+    (0.39,0.38,0.34),(0.22,0.25,0.22));
+  { Families 0 and 2 (relative to the ride seed) are the eight walkers
+    and runners. The other six provide one distinct face and build for
+    each of the 24 spectators, retaining the sex and activity of the rig. }
+  Families:array[0..5]of Integer=(5,1,6,3,7,4);
+  ColdTops:array[0..12,0..2]of Single=((0.45,0.135,0.12),(0.14,0.25,0.32),
+    (0.66,0.46,0.23),(0.23,0.30,0.20),(0.64,0.58,0.52),(0.255,0.14,0.23),
+    (0.19,0.39,0.39),(0.49,0.23,0.16),(0.12,0.145,0.19),(0.40,0.49,0.56),
+    (0.33,0.20,0.18),(0.52,0.54,0.41),(0.16,0.24,0.39));
+var I,J,Family,Role:Integer;ColorKey:Cardinal;
 begin
-  N:=0;
-  for I:=0 to AmbientCatalogCount-1 do begin
-    P:=AmbientProfile(I);
-    if Base.Winter then ColdWeatherOutfit(P);
-    Match:=(P.Body.Sex>=0.5)=(Base.Body.Sex>=0.5);
-    for J:=0 to High(P.Outfit)do Match:=Match and(P.Outfit[J]=Base.Outfit[J]);
-    if Match then begin Choices[N]:=I;Inc(N)end;
-  end;
-  Result:=Base;
-  if N=0 then Exit;
-  Result:=AmbientProfile(Choices[Seed mod Cardinal(N)]);
-  if Base.Winter then ColdWeatherOutfit(Result);
-  I:=Seed mod Length(Tops);J:=(Seed div 2+Seed mod 3) mod Length(Bottoms);
+  Role:=Base.CatalogIndex mod 4;
+  Family:=Families[(Slot div 4+Role*2+Integer((Seed shr 8) mod 6)) mod 6];
+  Result:=AmbientProfile((Family xor Integer(Seed mod 8))*4+Role);
+  Result.Outfit:=Base.Outfit;
+  Result.Winter:=Base.Winter;
+  ColorKey:=Cardinal(QWord(Seed)+QWord(Slot)*7);
+  I:=ColorKey mod Length(Tops);
+  J:=((ColorKey div 11) mod 31+ColorKey mod 73) mod Length(Bottoms);
   Result.Colors[csJersey]:=Vector3(Tops[I,0],Tops[I,1],Tops[I,2]);
   Result.Colors[csShorts]:=Vector3(Bottoms[J,0],Bottoms[J,1],Bottoms[J,2]);
+  I:=(Integer(Seed mod Length(Shoes))+Slot*5) mod Length(Shoes);
+  Result.Colors[csBoots]:=Vector3(Shoes[I,0],Shoes[I,1],Shoes[I,2]);
+  if Base.Winter then begin
+    Result.Headwear:=Base.Headwear;
+    I:=(Integer(Seed mod Length(ColdTops))+Slot) mod Length(ColdTops);
+    Result.Colors[csJersey]:=Vector3(ColdTops[I,0],ColdTops[I,1],ColdTops[I,2]);
+    if Base.Outfit[1]='jeans' then
+      Result.Colors[csShorts]:=Result.Colors[csShorts]*0.39+Vector3(0.026,0.053,0.098);
+    Result.Colors[csBoots]:=Result.Colors[csBoots]*0.72;
+  end;
   if Result.Body.Sex<0.5 then Exit;
   for I:=0 to High(FemaleSpectatorPhysiques)do
     if FemaleSpectatorPhysiques[I].CatalogIndex=Result.CatalogIndex then begin

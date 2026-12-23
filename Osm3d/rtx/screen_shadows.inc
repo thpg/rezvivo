@@ -71,7 +71,7 @@ void Context::prepareSolar(Frame& f,const ReflectionCamera& camera){
     // f.scene retains exactly this TLAS and its material table until the
     // fence retires. Dynamic instances are appended after its static prefix.
     out.surfaceRefs=f.scene->surfaceRefs.address;
-    out.staticCount=uint32_t(f.scene->rayInstances.size());out.reserved=0;
+    out.staticCount=uint32_t(f.scene->rayInstances.size());out.worldMask=worldMask;
 }
 bool Context::screenTrace(const ReflectionCamera* camera,uint64_t expectedScene) {
     if(!active || active->id!=expectedScene || !screenPipeline || !screenFilterPipeline)return false;

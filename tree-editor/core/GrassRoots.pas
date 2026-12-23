@@ -67,7 +67,7 @@ var Blade,Row,Col,GX,GZ,FlowerCol,Kind,Form,N,H,Stable,Phase:Integer;
 begin
   Result:=Default(TGrassRootSelection);if not(Grid in[16,32])then Exit;
   Seed:=Trunc(Patch.Seed);Kind:=Trunc(Patch.Kind+0.5);
-  Community:=EnsureRange((Patch.Kind-Kind)*2.5,0.0,1.0);
+  Community:=GrassPatchHabitat(Patch.Kind);
   Habitat:=1+(0.22+(1.78-0.22)*Smooth(0.2,0.8,Community)-1)*Profile.Variation;
   FX:=Profile.Broadleaf*Habitat;FY:=Profile.Rosettes*Habitat;
   T:=Max(1.0,(FX+FY)/0.92);FX:=FX/T;FY:=FY/T;
@@ -81,16 +81,18 @@ begin
       Bits:=GrassHash(Seed+LongWord(Blade)*$9e3779b9);
       RX:=(Bits and 255)/255;RY:=((Bits shr 8)and 255)/255;
       RZ:=((Bits shr 16)and 255)/255;RW:=(Bits shr 24)/255;
-      RootX:=(Col+(0.12+(0.88-0.12)*RX))/Grid-0.5;
-      RootZ:=(Row+(0.12+(0.88-0.12)*RY))/Grid-0.5;
+      RootX:=(Col+(0.02+0.96*RX))/Grid-0.5;
+      RootZ:=(Row+(0.02+0.96*RY))/Grid-0.5;
       GX:=Col div 3;GZ:=Row div 3;
       GroupBits:=GrassHash(Seed xor LongWord(GX+GZ*Grid)*$85ebca6b);
       Choice:=(GroupBits and 65535)/65535;
       if Choice<FX then Form:=1 else if Choice<FX+FY then Form:=2 else Form:=0;
       if(Form=1)and(Kind=1)and(((GroupBits shr 20)and 3)<>0)then Form:=3;
-      PlantX:=(GX*3+1.5)/Grid-0.5+(((GroupBits shr 16)and 255)/255-0.5)/Grid;
-      PlantZ:=(GZ*3+1.5)/Grid-0.5+((GroupBits shr 24)/255-0.5)/Grid;
-      if Form=0 then T:=0.28*Profile.Variation else T:=0.78*Profile.Variation;
+      { Match grass.vert. Disperse tussocks within the group. The last
+        group is only one or two cells wide, so always use its real span. }
+      PlantX:=(GX*3+Min(3,Grid-GX*3)*(0.06+0.88*(((GroupBits shr 16)and 255)/255)))/Grid-0.5;
+      PlantZ:=(GZ*3+Min(3,Grid-GZ*3)*(0.06+0.88*((GroupBits shr 24)/255)))/Grid-0.5;
+      if Form=0 then T:=0.12*Profile.Variation else T:=0.84*Profile.Variation;
       RootX:=RootX*(1-T)+PlantX*T;RootZ:=RootZ*(1-T)+PlantZ*T;
       Admit:=(RW<=Profile.Density+0.000001)and SafeInside(Patch,RootX,RootZ);
       if(Abs(Choice-FX)<0.00001)or(Abs(Choice-FX-FY)<0.00001)then

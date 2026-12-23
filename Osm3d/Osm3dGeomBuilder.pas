@@ -28,7 +28,7 @@ uses
   Osm3dGeomBuildings, Osm3dGroundOpenings,
   Osm3dGeomFences,
   Osm3dCarveGround,
-  Osm3dGeomRoads, Osm3dRoadSurface, Osm3dTrafficHeights, Osm3dParking, Osm3dBuildingObstacleIndex,
+  Osm3dGeomRoads, Osm3dRoadSurface, Osm3dTrafficHeights, Osm3dParking, Osm3dYardPaving, Osm3dBuildingObstacleIndex,
   Osm3dGroundComposite,
   Osm3dGeomBridges, Osm3dGeomSteps,
   Osm3dGeomTunnels,
@@ -88,7 +88,7 @@ type
       const ATunnelRamps: TTunnelApproachSegArray;
       const AFences: TFenceMeshes;
       Sampler: TTerrainSampler = nil;
-      Projection: TLocalProjection = nil);
+      Projection: TLocalProjection = nil; Crossings: TCrossingPlan = nil);
 
     { Set dist-field bounds from the composite mesh's XZ extent so the
       raster covers exactly the area sampled in the FS. Linear pass. }
@@ -129,10 +129,7 @@ type
     property TotalTris:  Integer read FTotalTris;
   end;
 
-{ CPU generation primitives; shared by the builder and geometry regression
-  probes. Neither function touches scene state or a graphics context. }
-function BuildHoleNodeMask(const Casters:TBuildingShadowCasters;
-  Sampler:TTerrainSampler;Projection:TLocalProjection):TBytes;
+{ CPU geometry shared with generation probes. }
 function BuildBuildingBasesMesh(const Casters:TBuildingShadowCasters;
   UVScale:Single;ABag:PLatRingBag=nil):TMesh;
 const
@@ -165,7 +162,7 @@ uses
   Osm3dUrbanTerrain,
   Osm3dRoadProfile, { продольное сглаживание профиля дорог на HM }
   Osm3dWaterLevel, Osm3dMeasuredRoadHeight, Osm3dGenerationProgress, Osm3dGroundSurfaceQuery,
-  Osm3dRoadsideLighting, Osm3dPitchEquipment;
+  Osm3dRoadsideLighting, Osm3dPitchEquipment, Osm3dStreetFurniture;
 
 var
   { Diagnostic: total carve/capture pool threads live across ALL concurrent block
@@ -325,6 +322,11 @@ type
   TJunctionBlend = record X,Z,Radius:Single end;
   TJunctionBlends = array of TJunctionBlend;
 
+  TLinkGrade = record
+    WayId, RibbonId: Int64;
+    X,Z,UX,UZ,Half,Span,H0,H1,Cross0,Cross1: Single;
+  end;
+  TLinkGrades = array of TLinkGrade;
   TLevelCtx = record
     Comp:         TGroundCompositeMesh;
     Sampler:      TTerrainSampler;
@@ -336,6 +338,8 @@ type
     JoinedEnds:   TLvlIntArr;                { bit 0: A shared; bit 1: B shared by ground segments }
     Junctions: TJunctionBlends;
     JunctionGrid: TLvlGrid;
+    LinkGrades: TLinkGrades;
+    LinkGrid: TLvlGrid;
     RoadOwner:    array of Int64;            { per welded vertex; same owner for geometry and normals }
     BridgeSegs:   TRoadCenterlineSegArray;   { только IsBridge-сегменты — «есть ли настил над точкой» }
     { Остаточный FIT-офсет узловой сети дорог в концах A/B каждого сегмента
@@ -417,6 +421,45 @@ begin
     bd := Sqrt((APX - qx)*(APX - qx) + (APZ - qz)*(APZ - qz));
     bhalf := ABr[B].Width * 0.5 + BRIDGE_UNDER_MARGIN_M;
     if bd <= bhalf then Exit(True);
+  end;
+end;
+
+{ Join the two pavement EDGES. A distance-weighted terrain envelope for
+  two parallel roads tends to hold the link level at the ends and put
+  nearly all its rise into a few metres in the middle. Integrate a linear
+  grade with short, rounded transitions instead. Use the same function for
+  positions, verge and normal samples. }
+function LinkHeight(const G:TLinkGrade; Along, Across:Single):Single;
+var Ease,T,A,B:Single;
+begin
+  Ease:=Min(1.0,G.Span*0.1);
+  if Along<Ease then T:=Sqr(Along)/(2*Ease)
+  else if Along>G.Span-Ease then T:=G.Span-Ease-Sqr(G.Span-Along)/(2*Ease)
+  else T:=Along-Ease*0.5;
+  T:=T/(G.Span-Ease);
+  Across:=EnsureRange(Across,-G.Half,G.Half);
+  A:=G.H0+Across*G.Cross0; B:=G.H1+Across*G.Cross1;
+  Result:=A+T*(B-A);
+end;
+
+const LINK_VERGE_M=2.5;
+procedure ApplyLinkGrade(c:PLevelCtx; Cell:Integer; X,Z:Single; Owner:Int64; var H:Single);
+var Idx:Integer; G:^TLinkGrade; Across,Along,Blend:Single;
+begin
+  for Idx in c^.LinkGrid[Cell] do begin
+    G:=@c^.LinkGrades[Idx];
+    if (Owner<>0) and (Owner<>G^.WayId) and (Owner<>G^.RibbonId) then Continue;
+    Along:=(X-G^.X)*G^.UX+(Z-G^.Z)*G^.UZ;
+    if (Along<=0) or (Along>=G^.Span) then Continue;
+    Across:=(Z-G^.Z)*G^.UX-(X-G^.X)*G^.UZ;
+    Blend:=1-Max(0.0,Abs(Across)-G^.Half)/LINK_VERGE_M;
+    if Blend<=0 then Continue;
+    { Main-road vertices retain their owner and are excluded above.
+      Fade only the outer bank. A second fade on the paved link itself
+      reintroduces the DEM step at its first sample next to the junction. }
+    if Owner=0 then Blend:=Min(Blend,Min(Along,G^.Span-Along)/0.6);
+    H:=H+Blend*Blend*(3-2*Blend)*(LinkHeight(G^,Along,Across)-H);
+    Exit;
   end;
 end;
 
@@ -888,11 +931,122 @@ begin
     if Result > natY then
       Result := natY;
   end;
+  if Length(c^.LinkGrades)>0 then ApplyLinkGrade(c,cidx,PX,PZ,AOwner,Result);
   { Якорь стыка настила — последним, поверх кап-гейта: у торца моста полотно
     обязано выйти ровно на кромку настила, даже если шапка сегмента подхода
     попала под гейт «не строить выше». }
   ApplyJoints;
   AApplied := True;
+end;
+
+{ Only a link between two wider, through pavements qualifies. Require
+  shared OSM nodes on the same layer and a near-normal crossing. A map
+  overlap, a T junction, steps or a nearby path are not height anchors. }
+function TryLinkGrade(c:PLevelCtx; Link:Integer; out G:TLinkGrade):Boolean;
+var S:^TRoadCenterlineSeg; Len,A,B,X,Z,T,H,Previous,Peak,Error:Single; FitY:Double;
+    I:Integer; Applied:Boolean;
+  function Landing(X0,Z0:Single; Node:Int64; out Inset,Y,Slope:Single):Boolean;
+  var CX,CZ,Cell,J,K:Integer; R:^TRoadCenterlineSeg;
+      Dx,Dz,D,Cross,W,L,Rt:Single; Sides:Byte; Anchor:Int64; Ok:Boolean;
+  begin
+    Result:=False;
+    if Node=0 then Exit;
+    CX:=Floor((X0-c^.GMinX)/c^.CELL);CZ:=Floor((Z0-c^.GMinZ)/c^.CELL);
+    if (CX<0) or (CZ<0) or (CX>=c^.GW) or (CZ>=c^.GH) then Exit;
+    Cell:=CZ*c^.GW+CX; Sides:=0;Inset:=0;Anchor:=0;
+    for K:=0 to c^.GridN[Cell]-1 do begin
+      J:=c^.Grid[Cell][K];
+      { Keep tunnel portals under the dedicated approach solver. }
+      if J>=c^.RampStart then Exit;
+      R:=@c^.Segs[J];
+      if (J=Link) or R^.IsBridge or (R^.Traffic.Layer<>S^.Traffic.Layer) then Continue;
+      Dx:=R^.X1-R^.X0;Dz:=R^.Z1-R^.Z0;
+      if R^.Traffic.NodeA=Node then W:=RoadWidthAt(R^.Surface,R^.Width,0)
+      else if R^.Traffic.NodeB=Node then begin
+        W:=RoadWidthAt(R^.Surface,R^.Width,1);
+        Dx:=-Dx;Dz:=-Dz;
+      end else Continue;
+      if W<Max(3.0,S^.Width*1.35) then Continue;
+      D:=Sqrt(Dx*Dx+Dz*Dz);
+      if D<0.01 then Continue;
+      Cross:=(G.UX*Dz-G.UZ*Dx)/D;
+      if Abs(Cross)<0.95 then Exit;
+      if Cross<0 then begin
+        if (Sides and 1)<>0 then Exit;
+        Sides:=Sides or 1;
+      end else begin
+        if (Sides and 2)<>0 then Exit;
+        Sides:=Sides or 2;
+      end;
+      Inset:=Max(Inset,0.5*W/Abs(Cross));
+      if (Anchor=0) or (R^.WayId<Anchor) then Anchor:=R^.WayId;
+    end;
+    if (Sides<>3) or (Anchor=0) then Exit;
+    Y:=RoadLeveledHeightAt(c,X0,Z0,False,Ok,Anchor);
+    if not Ok then Exit;
+    L:=RoadLeveledHeightAt(c,X0+G.UZ*G.Half,Z0-G.UX*G.Half,False,Ok,Anchor);
+    if not Ok then Exit;
+    Rt:=RoadLeveledHeightAt(c,X0-G.UZ*G.Half,Z0+G.UX*G.Half,False,Ok,Anchor);
+    Slope:=(Rt-L)/(2*G.Half);
+    Result:=Ok and (Abs(Slope)<0.16);
+  end;
+begin
+  Result:=False;
+  S:=@c^.Segs[Link];
+  if S^.IsBridge or (S^.Width<0.7) or (S^.Width>4) or (S^.WayId=0) then Exit;
+  Len:=Sqrt(Sqr(S^.X1-S^.X0)+Sqr(S^.Z1-S^.Z0));
+  if (Len<8) or (Len>40) then Exit;
+  G.UX:=(S^.X1-S^.X0)/Len; G.UZ:=(S^.Z1-S^.Z0)/Len;
+  G.Half:=S^.Width*0.5; G.WayId:=S^.WayId; G.RibbonId:=S^.RibbonId;
+  if not Landing(S^.X0,S^.Z0,S^.Traffic.NodeA,A,G.H0,G.Cross0) or
+     not Landing(S^.X1,S^.Z1,S^.Traffic.NodeB,B,G.H1,G.Cross1) then Exit;
+  G.Span:=Len-A-B;
+  if G.Span<5 then Exit;
+  G.X:=S^.X0+G.UX*A; G.Z:=S^.Z0+G.UZ*A;
+  { Leave normal profiles alone. Require a steep section and a significant
+    discrepancy with the edge-to-edge grade. Exclude measured ride data. }
+  Peak:=0; Error:=0; Previous:=G.H0;
+  for I:=1 to 12 do begin
+    T:=I*G.Span/12; X:=G.X+T*G.UX; Z:=G.Z+T*G.UZ;
+    if (c^.FitLayer<>nil) and c^.FitLayer.Active and
+      c^.FitLayer.RoadTargetGeo(c^.Projection.Unproject(X,Z),FitY) then Exit;
+    if PointUnderBridge(c^.BridgeSegs,X,Z) then Exit;
+    H:=RoadLeveledHeightAt(c,X,Z,False,Applied,S^.WayId);
+    if not Applied then Exit;
+    Error:=Max(Error,Abs(H-LinkHeight(G,T,0)));
+    Peak:=Max(Peak,Abs(H-Previous)*12/G.Span);
+    Previous:=H;
+  end;
+  Result:=(Error>0.12) and (Peak>Max(0.15,1.30*Abs(G.H1-G.H0)/G.Span));
+end;
+
+procedure IndexLinkGrades(var C:TLevelCtx);
+var I,J,X,Z,X0,X1,Z0,Z1,Cell,N:Integer; G:TLinkGrade; Reach:Single;
+    Profiles:TLinkGrades;
+begin
+  Profiles:=nil;
+  { Sample all links before publishing any profiles to the workers. }
+  N:=0;
+  for I:=0 to C.RampStart-1 do
+    if C.Segs[I].CanGradeLink and TryLinkGrade(@C,I,G) then begin
+      if N=Length(Profiles) then SetLength(Profiles,Max(4,N*2));
+      Profiles[N]:=G; Inc(N);
+    end;
+  if N=0 then Exit;
+  SetLength(Profiles,N);
+  C.LinkGrades:=Profiles;
+  SetLength(C.LinkGrid,C.GW*C.GH);
+  for J:=0 to High(Profiles) do begin
+    G:=Profiles[J]; Reach:=G.Half+LINK_VERGE_M;
+    X0:=Max(0,Floor((G.X+Min(0.0,G.UX*G.Span)-Reach-C.GMinX)/C.CELL));
+    X1:=Min(C.GW-1,Floor((G.X+Max(0.0,G.UX*G.Span)+Reach-C.GMinX)/C.CELL));
+    Z0:=Max(0,Floor((G.Z+Min(0.0,G.UZ*G.Span)-Reach-C.GMinZ)/C.CELL));
+    Z1:=Min(C.GH-1,Floor((G.Z+Max(0.0,G.UZ*G.Span)+Reach-C.GMinZ)/C.CELL));
+    for Z:=Z0 to Z1 do for X:=X0 to X1 do begin
+      Cell:=Z*C.GW+X;N:=Length(C.LinkGrid[Cell]);
+      SetLength(C.LinkGrid[Cell],N+1); C.LinkGrid[Cell][N]:=J;
+    end;
+  end;
 end;
 
 function LeveledHeightAt(c: PLevelCtx; PX, PZ: Single;
@@ -1490,6 +1644,7 @@ begin
         ctx.RoadOwner[PoolIndex] := Owner;
     end;
   finally RoadIds.Free end;
+  IndexLinkGrades(ctx);
   GenerationParallelFor('Road leveling', PoolN, @LevelRange, @ctx);
 
   { OSM barriers were extruded against the sampler before road leveling and
@@ -1525,6 +1680,7 @@ begin
   GenerationParallelFor('Road normals', PoolN, @LevelNormalsRange, @ctx);
   Composite.LevelDirtJoins;
   Composite.LevelPathCorners;
+  Composite.RepairPathUV;
   Result := True;
 
   if Assigned(LogProc) then
@@ -2070,56 +2226,6 @@ begin
 end;
 
 
-{ Узловая маска нутра: узлы сетки, лежащие строго внутри какого-либо
-  футпринта. Ячейка с 4 узлами в маске целиком невидима (крыша/стены). }
-function BuildHoleNodeMask(const Casters: TBuildingShadowCasters;
-  Sampler: TTerrainSampler; Projection: TLocalProjection): TBytes;
-var
-  GX, GZ, ix, iz, ix0, ix1, iz0, iz1, i, k: Integer;
-  fx, fz, minx, maxx, minz, maxz: Double;
-  ax, az: Single;
-  ctr: TVector3;
-begin
-  Result := nil;
-  if (Sampler = nil) or (Projection = nil) or (Length(Casters) = 0) then Exit;
-  GX := Sampler.GridX; GZ := Sampler.GridZ;
-  if (GX < 2) or (GZ < 2) then Exit;
-  SetLength(Result, GX * GZ);   { обнулён }
-  for i := 0 to High(Casters) do
-  begin
-    if Length(Casters[i].Footprint) < 3 then Continue;
-    { Дворы (мультиполигоны с inner-кольцами) и навесы (building=roof):
-      земля под ними ВИДИМА — двор просматривается сверху сквозь вырез,
-      навес насквозь под крышей. Такие футпринты в маску не попадают:
-      карв/дециматор оставляют композит земли целым. Флаг ставит
-      TBuildingBuilderExt.Build (Osm3dGeomBuildings). }
-    if Casters[i].KeepGroundUnder then Continue;
-    minx := 1e30; maxx := -1e30; minz := 1e30; maxz := -1e30;
-    for k := 0 to High(Casters[i].Footprint) do
-      if Sampler.WorldToCellFrac(Projection,
-           Casters[i].Footprint[k].X, Casters[i].Footprint[k].Z, fx, fz) then
-      begin
-        if fx < minx then minx := fx;  if fx > maxx then maxx := fx;
-        if fz < minz then minz := fz;  if fz > maxz then maxz := fz;
-      end;
-    if maxx < minx then Continue;
-    ix0 := Trunc(minx);     if ix0 < 0 then ix0 := 0;
-    iz0 := Trunc(minz);     if iz0 < 0 then iz0 := 0;
-    ix1 := Trunc(maxx) + 1; if ix1 > GX - 1 then ix1 := GX - 1;
-    iz1 := Trunc(maxz) + 1; if iz1 > GZ - 1 then iz1 := GZ - 1;
-    for iz := iz0 to iz1 do
-      for ix := ix0 to ix1 do
-      begin
-        if Result[iz * GX + ix] <> 0 then Continue;
-        if not Sampler.NodePositionXZ(ix, iz, ax, az) then Continue;
-        ctr.X := ax; ctr.Y := 0; ctr.Z := az;
-        if PointInPolygonXZ(ctr, Casters[i].Footprint) and
-          not InBuildingGroundOpening(ctr,Casters[i].GroundOpenings) then
-          Result[iz * GX + ix] := 1;
-      end;
-  end;
-end;
-
 const
   BUILDING_BASE_EXPAND_M  = 0.7;    { ширина отмостки вокруг контура, м }
   BUILDING_BASE_MITER_CAP = 3.0;    { предел длины митра = CAP*EXPAND (острые углы) }
@@ -2459,13 +2565,14 @@ procedure TGeometryBuilder.BuildGroundComposite(var AInput: TSceneInput;
   const ATunnelRamps: TTunnelApproachSegArray;
       const AFences: TFenceMeshes;
   Sampler: TTerrainSampler = nil;
-  Projection: TLocalProjection = nil);
+  Projection: TLocalProjection = nil; Crossings: TCrossingPlan = nil);
 var
   CBuilder:  TGroundCompositeBuilder;
   Composite: TGroundCompositeMesh;
   Layout:    TGroundAtlasLayout;
   K:         TLanduseMeshKind;
   RKf:       TRoadKind;
+  JunctionZ: Integer;
   MatId:     TGroundMaterialId;
   UVTable:   TUVSourceCtxArray;
   OutMeshes: TCarvedMatMeshArray;
@@ -2478,8 +2585,8 @@ var
   SrcTris:   Integer;
   qi:        Integer;
   BasesMesh: TMesh;      { отмостки домов — захватываются как pavement }
-  BasesBag,PassageBag: TLatRingBag;
-  HoleMask: TBytes;
+  BasesBag,PassageBag,ApronBag,DriveBag,LandingBag: TLatRingBag;
+  LandingMesh: TMesh;
   tStep:     QWord;      { per-step wall-clock (ms) for the composite log line }
   msWeld, msFinalize, msDrape, msLevel,
   msSmooth: Int64;
@@ -2562,6 +2669,8 @@ var
       LayerFromBag(IntLayers[IntLayerN], Roads.IntRings[AKind],
         AMatId, GROUND_MATERIALS[AMatId].ZIndex, iumBary, 0);
       IntLayers[IntLayerN].Mesh := Roads.UVMesh[AKind];
+      if AKind in [rkCycleway,rkFootway] then
+        KeepPathSections(IntLayers[IntLayerN],Roads.UVMesh[AKind]);
       Inc(IntLayerN);
     end;
     CaptureLayer(M, AMatId);
@@ -2594,6 +2703,7 @@ begin
     image; the render-side atlas is built once on the main thread
     (TCachedAssemblyResources.EnsureAtlas / the chunk assembler). }
 
+  LandingMesh:=nil;
   CBuilder := TGroundCompositeBuilder.Create('ground_composite');
   CBuilder.LogProc := FLogProc;
   try
@@ -2606,7 +2716,6 @@ begin
  UVTable[0] is the terrain's planar context; the int capture
  appends one context per overlay triangle. }
       UVTable := nil; OutMeshes := nil;
-      HoleMask := nil;
       SetLength(UVTable, 1);
       UVTable[0].Mode        := usmPlanar;
       if GROUND_MATERIALS[GROUND_MAT_TERRAIN].UVScale > 0 then
@@ -2660,6 +2769,19 @@ begin
            and not TSurfaceTextures.GetDescriptor(Ord(K)).Stretch then
           AInput.Landuse.Items[K].Clear;   { вода в композите -> отдельный меш не нужен ни в каком режиме }
       end;
+      { Same footprint for paving and the physical kerb opening. The road
+        clips the overlap, bicycle lanes and water keep their priority. }
+      if Crossings<>nil then begin
+        LandingBag:=Default(TLatRingBag);
+        LandingMesh:=Crossings.BuildLandings(LandingBag);
+        if LandingBag.N>0 then begin
+          if IntLayerN>=Length(IntLayers) then SetLength(IntLayers,IntLayerN*2+8);
+          LayerFromBag(IntLayers[IntLayerN],LandingBag,GROUND_MAT_PAVEMENT,
+            GROUND_MATERIALS[GROUND_MAT_PAVEMENT].ZIndex,iumBary,0);
+          IntLayers[IntLayerN].Mesh:=LandingMesh;
+          Inc(IntLayerN);
+        end;
+      end;
       CaptureRoad(Roads.Railway,   rkRailway,   GROUND_MAT_ROAD_RAILWAY);
       CaptureRoad(Roads.DirtPath,  rkDirtPath,  GROUND_MAT_ROAD_DIRT);
       CaptureRoad(Roads.SandPath,  rkSandPath,  GROUND_MAT_ROAD_SAND);
@@ -2669,15 +2791,23 @@ begin
       CaptureRoad(Roads.Minor,     rkMinor,     GROUND_MAT_ROAD_MINOR);
       CaptureRoad(Roads.Secondary, rkSecondary, GROUND_MAT_ROAD_SECOND);
       CaptureRoad(Roads.Major,     rkMajor,     GROUND_MAT_ROAD_MAJOR);
-      { A shared footprint replaces overlapping ribbon ends before the terrain
-        is carved. At mixed-surface nodes the wider road owns the center;
-        narrow branches end exactly on its boundary, regardless of class. }
+      { Roadway junctions use the dominant ribbon, including across splits.
+        A pedestrian corner alongside a street must never carve the lane.
+        Above other walking surfaces, still below the asphalt of a driveway. }
       for RKf := Low(TRoadKind) to High(TRoadKind) do
         if Roads.JunctionRings[RKf].N>0 then begin
           if IntLayerN>=Length(IntLayers) then SetLength(IntLayers,IntLayerN*2+8);
+          if RKf in [rkMajor,rkSecondary,rkMinor,rkService] then
+            JunctionZ:=GROUND_MATERIALS[GROUND_MAT_ROAD_MAJOR].ZIndex+1
+          else
+            JunctionZ:=GROUND_MATERIALS[GROUND_MAT_ROAD_CYCLEWAY].ZIndex;
           LayerFromBag(IntLayers[IntLayerN],Roads.JunctionRings[RKf],
-            GROUND_MAT_FOR_ROAD[RKf],GROUND_MATERIALS[GROUND_MAT_ROAD_MAJOR].ZIndex+1,iumBary,0);
-          IntLayers[IntLayerN].Mesh:=Roads.JunctionUV[RKf];Inc(IntLayerN);
+            GROUND_MAT_FOR_ROAD[RKf],JunctionZ,iumBary,0);
+          IntLayers[IntLayerN].Mesh:=Roads.JunctionUV[RKf];
+          IntLayers[IntLayerN].Junction:=True;
+          if RKf in [rkCycleway,rkFootway] then
+            KeepPathSections(IntLayers[IntLayerN],Roads.UVMesh[RKf]);
+          Inc(IntLayerN);
         end;
       { River strips also always carved. In shader mode WaterRivers stays
         available (the assembler gates the separate animated shape on
@@ -2706,6 +2836,11 @@ begin
         BasesMesh := BuildBuildingBasesMesh(AInput.BuildingShadowCasters,
           GROUND_MATERIALS[GROUND_MAT_PAVEMENT].UVScale, @BasesBag);
         BasesMesh.Free;                        { пуст на int-пути }
+        ApronBag:=Default(TLatRingBag);
+        DriveBag:=Default(TLatRingBag);
+        AppendStopAprons(AInput.POIInstances,AInput.RoadSegments,ApronBag,FChunk.Dataset);
+        AppendYardPaving(FChunk.Dataset,Projection,Sampler,AInput.RoadSegments,
+          AInput.BuildingShadowCasters,ApronBag,DriveBag);
         if BasesBag.N > 0 then
         begin
           if IntLayerN >= Length(IntLayers) then
@@ -2716,12 +2851,29 @@ begin
             iumPlanar, LanduseInvUVOf(GROUND_MAT_PAVEMENT));
           Inc(IntLayerN);
         end;
-        { Нутро под зданиями: УЗЛОВАЯ МАСКА (float-стиль), не кольца —
-          кольца футпринтов надробили ячеек по периметрам всех зданий
-          больше, чем выбрасывало нутро (лог 10:02: +330k tris нетто).
-          Маска не добавляет нодеру ни одного сегмента: ячейки, все 4
-          узла которых внутри футпринта, просто не эмитятся; нутро
-          остаётся крупными RQT-блоками и выбрасывается бесплатно. }
+        if ApronBag.N>0 then
+        begin
+          if IntLayerN>=Length(IntLayers) then SetLength(IntLayers,IntLayerN*2+8);
+          LayerFromBag(IntLayers[IntLayerN],ApronBag,GROUND_MAT_PAVEMENT,
+            GROUND_MATERIALS[GROUND_MAT_PAVEMENT].ZIndex,
+            iumPlanar,LanduseInvUVOf(GROUND_MAT_PAVEMENT));
+          CapturePanelAxes(IntLayers[IntLayerN]);
+          Inc(IntLayerN);
+        end;
+        if DriveBag.N>0 then
+        begin
+          { An entrance belongs to the vehicle surface. Keep it below
+            mapped roads in the carve, with an open curb at the join. }
+          if IntLayerN>=Length(IntLayers) then SetLength(IntLayers,IntLayerN*2+8);
+          LayerFromBag(IntLayers[IntLayerN],DriveBag,GROUND_MAT_ASPHALT,
+            GROUND_MATERIALS[GROUND_MAT_PAVEMENT].ZIndex,
+            iumPlanar,LanduseInvUVOf(GROUND_MAT_ASPHALT));
+          Inc(IntLayerN);
+        end;
+        { Keep the height field continuous under foundations. Four covered
+          corners can belong to different houses or span a reentrant wall.
+          The same mesh must also work with the building layer hidden.
+          Ordinary terrain decimation coalesces flat interiors. }
         { A ground-level architectural opening retains terrain and receives
           paving through the same non-overlapping ground carve. No floor mesh
           or Y offset: drape/road leveling and grass material filtering apply
@@ -2736,8 +2888,6 @@ begin
             iumPlanar,LanduseInvUVOf(GROUND_MAT_PAVEMENT));
           Inc(IntLayerN);
         end;
-        HoleMask := BuildHoleNodeMask(AInput.BuildingShadowCasters,
-          Sampler, Projection);
       end;
 
       SetLength(UVTable, UVCount);
@@ -2801,7 +2951,7 @@ begin
         CarveGroundInt(Sampler.Grid, Projection, IntLayers,
           GROUND_MAT_TERRAIN, UVTable[0].InvUV, GEO_TILE_EDGE_PX,
           OutMeshes, IntStats, nPar,
-          RoadLevel, ili, HoleMask, Sampler);
+          RoadLevel, ili, Sampler);
         { bary-меши stretch-видов больше не нужны — снять отложенную
           очистку (см. захват выше), чтобы ассемблер не задвоил их
           отдельными плоскими шейпами. }
@@ -2835,7 +2985,7 @@ begin
           LogInfo(Format('  int-carve decim: %d merges rejected by terrain height error',
             [IntStats.DecimHeightRejected]));
         if IntStats.HoleTris > 0 then
-          LogInfo(Format('  int-carve hole: %d tris нутра под зданиями выброшено (маской, без дробления)',
+          LogInfo(Format('  int-carve cutouts: %d tris omitted',
             [IntStats.HoleTris]));
       end;
       LogInfo(Format('  carve: emitted %d material meshes in %.2f s',
@@ -3003,6 +3153,7 @@ begin
       msFinalize := Int64(GetTickCount64 - tStep);
     end;
   finally
+    LandingMesh.Free;
     CBuilder.Free;
   end;
 
@@ -3044,6 +3195,7 @@ begin
     tStep := GetTickCount64;
     if not LeveledNorm then
       SmoothCompositeNormals(Composite, Sampler, Projection);
+    if Crossings<>nil then Crossings.GradeLandings(Composite);
     msSmooth := Int64(GetTickCount64 - tStep);
 
     if AUDIT_GROUND_COMPOSITE then
@@ -3358,6 +3510,7 @@ var
   Roads:         TRoadMeshes;
   RoadSegs:      TRoadCenterlineSegArray;
   CrossingStats: TCrossingStats;
+  CrossingPlan: TCrossingPlan;
   SurfaceQuery: TGroundSurfaceQuery;
   BridgeSpecs:   TBridgeSpecArray;
   TunnelSpecs:   TBridgeSpecArray;   { общая с мостами запись (Osm3dGeomTunnels) }
@@ -3389,7 +3542,7 @@ var
     Obstacles:=TBuildingObstacleIndex.Create;
     try
       Obstacles.AddFromCasters(AInput.BuildingShadowCasters,0);
-      AInput.Vehicles:=BuildParkedVehicles(FChunk.Dataset,Proj,TerrainSampler,SurfaceQuery,RoadIdx,Obstacles);
+      AInput.Vehicles:=BuildParkedVehicles(FChunk.Dataset,Proj,TerrainSampler,SurfaceQuery,RoadIdx,Obstacles,AInput.GroundComposite);
       LogInfo(Format('Traffic: %d roads, %d parked vehicles',[Length(AInput.RoadSegments),Length(AInput.Vehicles)]));
     finally Obstacles.Free end;
   end;
@@ -3532,6 +3685,7 @@ begin
   WaterRivers := nil;
   Plates := nil;
   PlateAnchors := nil;
+  CrossingPlan:=nil;
   RoadIdx := nil;   { до try: finally делает FreeAndNil, мусор недопустим }
   TerrainSampler := nil;
   WaterLevels := nil;
@@ -3805,6 +3959,32 @@ begin
       LogInfo('Skipping roads (disabled or no dataset)');
     CheckGenerationCancelled;
 
+    if (FChunk.Dataset <> nil) and (FChunk.Heightmap <> nil) and
+       FSettings.GeneratePOI then
+    begin
+      LogInfo('Building POI instances...');
+      { Reset step timer: prior LogStep was minutes ago through unrelated
+        work, would skew the POI line to ~80 s instead of actual ~200 ms. }
+      FTStep := Now;
+      try
+        { Keep compact placement records in the cache. The assembler batches
+          their templates by material at tile load; AInput.POI stays nil. }
+        GenerationProgress('Map objects', 0, 0);
+        AInput.POIInstances := TPOIBuilderExt.BuildAllInstances(
+          FChunk.Dataset, FChunk.Heightmap, Proj, TerrainSampler,
+          RoadIdx);
+        AInput.POI := nil;
+        LogInfo(Format('  %d POI instances built in %.0f ms',
+          [Length(AInput.POIInstances), (Now - FTStep) * 86400000.0]));
+      except
+        on E: Exception do
+          LogError(Format('POI build FAILED: %s: %s',
+            [E.ClassName, E.Message]));
+      end;
+    end
+    else
+      LogInfo('Skipping POI (disabled or no dataset)');
+
     if FSettings.UseGroundComposition then
     begin
       TPhase := GetTickCount64;
@@ -3964,8 +4144,10 @@ begin
       CheckGenerationCancelled;
       LogInfo('Building ground composite (terrain + landuse + roads)...');
       try
+        if FSettings.GenerateRoads and (FChunk.Dataset<>nil) then
+          CrossingPlan:=TCrossingPlan.Create(FChunk.Dataset,Proj,AInput.RoadSegments);
         BuildGroundComposite(AInput, Roads, WaterRiverRings, TunnelRamps,
-          Fences, TerrainSampler, Proj);
+          Fences, TerrainSampler, Proj,CrossingPlan);
       except
         on E: Exception do
           LogError(Format('GroundComposite build FAILED: %s: %s',
@@ -3974,7 +4156,7 @@ begin
       CheckGenerationCancelled;
       if FSettings.GenerateRoads and (AInput.GroundComposite<>nil) then
         LogInfo(Format('Baked stair ways: %d', [AppendStairWays(
-          FChunk.Dataset,Proj,TerrainSampler,AInput.GroundComposite)]));
+          FChunk.Dataset,Proj,TerrainSampler,AInput.GroundComposite,Roads.StairRibbons)]));
       { Route-only: земляной композит (карвом = сплошная земля на весь тайл)
         пересобираем, оставляя только треугольники, у которых ХОТЯ БЫ одна
         вершина в коридоре маршрута — иначе тайл в отдельном кэше был бы
@@ -4069,38 +4251,12 @@ begin
     PublishOwnedMeshes;
     CheckGenerationCancelled;
 
-    if (FChunk.Dataset <> nil) and (FChunk.Heightmap <> nil) and
-       FSettings.GeneratePOI then
-    begin
-      LogInfo('Building POI instances...');
-      { Reset step timer: prior LogStep was minutes ago through unrelated
-        work, would skew the POI line to ~80 s instead of actual ~200 ms. }
-      FTStep := Now;
-      try
-        { Keep compact placement records in the cache. The assembler batches
-          their templates by material at tile load; AInput.POI stays nil. }
-        GenerationProgress('Map objects', 0, 0);
-        AInput.POIInstances := TPOIBuilderExt.BuildAllInstances(
-          FChunk.Dataset, FChunk.Heightmap, Proj, TerrainSampler,
-          RoadIdx);
-        AInput.POI := nil;
-        LogInfo(Format('  %d POI instances built in %.0f ms',
-          [Length(AInput.POIInstances), (Now - FTStep) * 86400000.0]));
-      except
-        on E: Exception do
-          LogError(Format('POI build FAILED: %s: %s',
-            [E.ClassName, E.Message]));
-      end;
-    end
-    else
-      LogInfo('Skipping POI (disabled or no dataset)');
-
     SurfaceQuery:=nil;
     try
       if FSettings.GenerateRoads then begin
         TPhase := GetTickCount64;
         AInput.RoadFurniture:=BuildCrossings(FChunk.Dataset,Proj,AInput.RoadSegments,
-          AInput.GroundComposite,CrossingStats,SurfaceQuery);
+          AInput.GroundComposite,CrossingStats,SurfaceQuery,CrossingPlan);
         if CrossingStats.Crossings>0 then
           LogInfo(Format('Crossings: %d, signs: %d, speed bumps: %d (%d ms)',
             [CrossingStats.Crossings,CrossingStats.Signs,CrossingStats.Bumps,
@@ -4114,6 +4270,10 @@ begin
       { Trees were sampled before road grading. Store roots on the final
         surface, reusing the surface index already needed for street details. }
       BuildVehicleLayer;
+      if (Length(AInput.POIInstances)>0) and (AInput.GroundComposite<>nil) then begin
+        if SurfaceQuery=nil then SurfaceQuery:=TGroundSurfaceQuery.Create(AInput.GroundComposite);
+        GroundStreetFurniture(SurfaceQuery,AInput.POIInstances,AInput.Plates,AInput.PlateTileAnchors);
+      end;
       AnchorVegetation(ATrees.Trees);
       AnchorVegetation(ATrees.Shrubs);
       if FSettings.GeneratePOI and FSettings.GenerateRoads and (FChunk.Heightmap<>nil)
@@ -4160,6 +4320,7 @@ begin
 
     Result := True;
   finally
+    CrossingPlan.Free;
     PublishOwnedMeshes;
     FreeAndNil(RoadIdx);   { единый индекс дорог блока (Osm3dOsmIndex) }
     TerrainSampler.Free;

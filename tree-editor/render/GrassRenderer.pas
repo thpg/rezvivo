@@ -23,6 +23,7 @@ type
     FPixelScale:Single;
     FPerspective,FAdaptiveDetail:Boolean;
     FTriangles:Int64;
+    FPressCount,FPress,FFall:GLint;
     FProj,FView,FModel,FCamera,FSun,FTime,FWind,FMode,FBake,FDistance,FGrid,FSlice,FProfile,FColors,FSampler: GLint;
     FLodDistances,FTopDistances,FBladeViewGain,FGrowth,FVariation,FWeeds: GLint;
     FProfiles: TGrassProfiles;
@@ -49,6 +50,8 @@ type
     procedure LoadAtlas(const Directory: string;Rebuild:Boolean=False);
     procedure BeginFrame(const Projection,View,Model: TTreeMat4;
       const Camera,Sun: TTreeVec3; Seconds,Wind: Single; Bake: Integer=0; DistanceOverride: Single=-1);
+    procedure SetSeason(Phase:Single);
+    procedure SetGroundContacts(Count:Integer;Rows:Pointer);
     function DrawSignature(Distant:Boolean;Kind:Integer;NearestDepth,RadialDistance:Single;GroundOnly:Boolean=False):Integer;
     function Draw(Buffer: GLuint; First,Count: Integer; Distant: Boolean; Kind:Integer=-1; NearestDepth:Single=0; GroundOnly:Boolean=False;RadialDistance:Single=-1):Integer;
     function DrawAccepted(PatchTexture,Roots,Heads:GLuint;TableWidth,First,Count,StableCount,HeadFirst,HeadCount,WeedCount,Kind:Integer;NearestDepth,RadialDistance:Single):Integer;
@@ -222,6 +225,9 @@ begin
   FEnvelopeViewport:=glGetUniformLocation(FProgram,'uEnvelopeViewport');FEnvelopeKind:=-1;
   FProfilesUploaded:=False;
   FProj:=glGetUniformLocation(FProgram,'uProjection');FView:=glGetUniformLocation(FProgram,'uView');FModel:=glGetUniformLocation(FProgram,'uModel');
+  FFall:=glGetUniformLocation(FProgram,'uGrassFall');
+  FPressCount:=glGetUniformLocation(FProgram,'uPressCount');
+  FPress:=glGetUniformLocation(FProgram,'uPress[0]');
   FCamera:=glGetUniformLocation(FProgram,'uCamera');FSun:=glGetUniformLocation(FProgram,'uSun');FTime:=glGetUniformLocation(FProgram,'uTime');
   FWind:=glGetUniformLocation(FProgram,'uWind');FMode:=glGetUniformLocation(FProgram,'uMode');FBake:=glGetUniformLocation(FProgram,'uBake');
   FDistance:=glGetUniformLocation(FProgram,'uDistanceOverride');
@@ -381,6 +387,21 @@ begin
   glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
   glGenerateMipmap(GL_TEXTURE_2D_ARRAY);glBindTexture(GL_TEXTURE_2D_ARRAY,0);FAtlasReady:=True;
 end;
+procedure TGrassPatchRenderer.SetSeason(Phase:Single);
+var Fall:Single;
+begin
+  Fall:=EnsureRange(1.0-Abs(Phase-0.51)/0.23,0.0,1.0);
+  glUniform1f(FFall,Fall*Fall*(3-2*Fall));
+end;
+
+procedure TGrassPatchRenderer.SetGroundContacts(Count:Integer;Rows:Pointer);
+begin
+  if (Count<=0) or (Rows=nil) then Exit;
+  Count:=Min(Count,16);
+  glUniform4fv(FPress,Count+2,Rows);
+  glUniform1i(FPressCount,Count);
+end;
+
 procedure TGrassPatchRenderer.BeginFrame(const Projection,View,Model:TTreeMat4;const Camera,Sun:TTreeVec3;Seconds,Wind:Single;Bake:Integer;DistanceOverride:Single);
 var K,J:Integer;P,Growth:array[0..31]of Single;Variation:array[0..7]of Single;Weeds:array[0..15]of Single;
     Colors:array[0..23]of Single;ViewGain:array[0..95]of Single;Viewport:array[0..3]of GLint;
@@ -399,6 +420,7 @@ begin
     Max(UpLength*0.35,Sqrt(Sqr(VerticalX)+Sqr(VerticalY)));
   FPerspective:=Abs(Projection[15])<0.5;
   glUseProgram(FProgram);glUniform1i(FComplexity,FFrameComplexity);glBindVertexArray(FVAO);
+  glUniform1i(FPressCount,0);glUniform1f(FFall,0);
   { Allow eight depth steps for rounding in the separately tessellated
     terrain and instanced patch projections, including float clip precision.
     A centimetre alone rounds onto the terrain at distant camera angles. }

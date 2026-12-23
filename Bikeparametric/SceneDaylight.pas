@@ -3,6 +3,20 @@ unit SceneDaylight;
 interface
 uses CastleVectors, X3DNodes, X3DFields;
 const
+  { Channel in the opaque screen target, not material opacity.
+    Zero light maps to 255. Reserve 235..254 for wet film, glass/paint,
+    pavement, water and actors. Compress only the faint half of the light
+    range. The inverse in the screen effect also accepts plain 255. }
+  SCREEN_EMISSION_GLSL =
+    '#ifndef RZ_SCREEN_EMISSION_GLSL'#10+
+    '#define RZ_SCREEN_EMISSION_GLSL'#10+
+    'float rzPackLight(float lamp){'#10+
+    '    float a=1.-clamp(lamp,0.,1.);'#10+
+    '    if(a<=.5)return a;'#10+
+    '    return lamp<=.00001 ? 1. : floor(a*213.+21.5)/255.;'#10+
+    '}'#10+
+    'float rzReadShade(float a){return min(1.,a+max(a-.5,0.)*(42./213.));}'#10+
+    '#endif'#10;
   RideHours:array[0..7] of Single=(12,16.5,18,19.5,23,4.75,6,8);
 type
   TRideBeam=record
@@ -26,16 +40,21 @@ procedure SetDaylightHour(Hour:Single; Transitioning:Boolean=False);
 procedure SetDaylightSeason(Phase:Single; Transitioning:Boolean=False);
 procedure BindDaylight(Effect:TEffectNode);
 procedure BindWinterKit(Effect:TEffectNode);
+{ A scene setting, independent of the buffered pose and the rider's wardrobe. }
+procedure BindAnimeMaterial(Effect:TEffectNode;const UniformName:String);
+procedure BindAnimePortrait(Effect:TEffectNode);
+procedure SetAnimePortraits(Enabled:Boolean);
+function AnimePortraitsActive:Boolean;
 procedure BindSolarDirection(Owner:TX3DNode;Field:TSFVec3f);
 procedure BindOutdoorLight(Light:TDirectionalLightNode;Key:Boolean);
 procedure BindLampEmission(Shape:TShapeNode;const Tint:TVector3);
 implementation
-uses Classes,Math,CastleEffectSharing,CastleRenderOptions;
+uses Classes,Math,CastleEffectSharing,CastleRenderOptions,CastleScene;
 type
   TBinding=class
     Owner:TX3DNode;
     Palette:TSFVec4f;
-    Thermal:TSFFloat;
+    Thermal,Portrait:TSFFloat;
     Direction:TSFVec3f;
     Light:TDirectionalLightNode;
     OriginalDirection,OriginalColor,EmissionTint:TVector3;
@@ -49,6 +68,7 @@ var Bindings:TList;Guard:TRTLCriticalSection;
     Interpolating,SeasonTransition:Boolean;
     SunHeightScale:Single=1;
     WinterKit:Single=0;
+    PaintedFaces:Boolean=False;
     HourNow:Single=12;CarLightNow:Single=0; PaletteNow:TVector4;
 
 function Ramp(A,B,X:Single):Single;
@@ -139,6 +159,49 @@ begin
     Effect.AddCustomField(B.Palette);RegisterBinding(B,Effect);
   finally LeaveCriticalSection(Guard) end;
 end;
+procedure BindAnimePortrait(Effect:TEffectNode);
+begin BindAnimeMaterial(Effect,'rsAnimeFace') end;
+
+procedure BindAnimeMaterial(Effect:TEffectNode;const UniformName:String);
+var B:TBinding;
+begin
+  EnterCriticalSection(Guard);
+  try
+    B:=TBinding.Create;
+    B.Portrait:=TSFFloat.Create(Effect,True,UniformName,Ord(PaintedFaces));
+    B.Portrait.InternalRenderPassUniform:=True;
+    Effect.AddCustomField(B.Portrait);
+    RegisterBinding(B,Effect);
+  finally LeaveCriticalSection(Guard) end;
+end;
+
+function AnimePortraitsActive:Boolean;
+begin Result:=PaintedFaces end;
+
+procedure SetAnimePortraits(Enabled:Boolean);
+var I:Integer;B:TBinding;Scene:TCastleScene;
+begin
+  { Render thread only. No iteration over actors on unchanged frames.
+    The same lock publishes the current value to newly prepared actors. }
+  if Enabled=PaintedFaces then Exit;
+  EnterCriticalSection(Guard);
+  try
+    PaintedFaces:=Enabled;
+    for I:=0 to Bindings.Count-1 do begin
+      B:=TBinding(Bindings[I]);
+      if B.Portrait=nil then Continue;
+      B.Portrait.Send(Ord(Enabled));
+      { A paused actor may have its deformed vertices cached even though
+        its material values are pass-local. Refresh only on style changes. }
+      if B.Owner.Scene is TCastleScene then begin
+        Scene:=TCastleScene(B.Owner.Scene);
+        if Scene.RenderOptions.CachedAnimationRevision<>0 then
+          Inc(Scene.RenderOptions.CachedAnimationRevision);
+      end;
+    end;
+  finally LeaveCriticalSection(Guard) end;
+end;
+
 procedure BindWinterKit(Effect:TEffectNode);
 var B:TBinding;
 begin
@@ -146,6 +209,9 @@ begin
   try
     B:=TBinding.Create;
     B.Thermal:=TSFFloat.Create(Effect,True,'rsWinterKit',WinterKit);
+    { Weather belongs to the scene pass. A paused or distant rider may
+      reuse a pose packet for minutes while the season continues to change. }
+    B.Thermal.InternalRenderPassUniform:=True;
     Effect.AddCustomField(B.Thermal);
     RegisterBinding(B,Effect)
   finally LeaveCriticalSection(Guard) end
@@ -168,8 +234,8 @@ begin
   TAppearanceNode(Shape.Appearance).FdEffects.Add(Effect);
   BindDaylight(Effect);
   Part:=TEffectPartNode.Create;Part.ShaderType:=stFragment;
-  Part.Contents:='uniform vec4 rz_daylight; uniform bool castle_ScreenEmission;'+#10+
-    'void PLUG_fragment_end(inout vec4 c){if(castle_ScreenEmission)c.a=1.-rz_daylight.z;}';
+  Part.Contents:=SCREEN_EMISSION_GLSL+'uniform vec4 rz_daylight; uniform bool castle_ScreenEmission;'+#10+
+    'void PLUG_fragment_end(inout vec4 c){if(castle_ScreenEmission)c.a=rzPackLight(rz_daylight.z);}';
   Effect.SetParts([Part]);ShareEffectProgram(Effect);
   EnterCriticalSection(Guard);
   try B:=TBinding.Create;B.Emission:=TSFColor(Mat.Field('emissiveColor'));

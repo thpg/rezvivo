@@ -44,8 +44,8 @@ function WaterShaderClock: Single;
 implementation
 
 uses
-  CastleEffectSharing, Osm3dRtxMaterials, Osm3dSunSky, Osm3dStudioSettings, Osm3dSceneLighting
-;
+  CastleEffectSharing, Osm3dRtxMaterials, Osm3dSunSky, Osm3dStudioSettings, Osm3dSceneLighting,
+  SceneDaylight;
 
 {
  GLSL SOURCES — embedded, no external files.
@@ -109,6 +109,21 @@ const
     'void PLUG_vertex_object_space(const in vec4 vertex_object,inout vec3 normal_object) {' + #10 +
     '  water_mat_id=materialId;' + #10 +
     '  water_data=vertex_object.xz; water_scale=waterScale;' + #10 +
+    '}' + #10;
+
+  WATER_SKY_GLSL: AnsiString =
+    '#ifndef RZ_DAYLIGHT_UNIFORM' + #10 +
+    '#define RZ_DAYLIGHT_UNIFORM' + #10 +
+    'uniform vec4 rz_daylight;' + #10 +
+    '#endif' + #10 +
+    SKY_AIR_GLSL +
+    '// The sky is already in display space. Precompensate the diffuse' + #10 +
+    '// dusk tint applied later to opaque surfaces. A neutral source also' + #10 +
+    '// prevents the night window recovery from lighting open sea.' + #10 +
+    'vec3 rzWaterHorizon(vec3 ray,vec3 sun){' + #10 +
+    '    vec3 haze=rzHorizon(dot(ray,sun),vec4(rz_daylight.x,0.,0.,0.));' + #10 +
+    '    vec3 tint=mix(vec3(1.),vec3(1.03,.81,.70),rz_daylight.x);' + #10 +
+    '    return mix(haze,vec3(.75,.79,.812),rz_daylight.y)/tint;' + #10 +
     '}' + #10;
 
   WATER_FRAGMENT_GLSL: AnsiString =
@@ -187,7 +202,7 @@ const
     '  // Bend a shared wave front. Include the displacement in the analytic' + #10 +
     '  // slope so that the highlight moves with its crest.' + #10 +
     '  vec3 b=vec3(-7.,12.,16.)*q.x+vec3(15.,-7.,-23.)*q.y-t*vec3(.31,.22,.46);' + #10 +
-    '  vec3 a=vec3(.006,.004,.0026);' + #10 +
+    '  vec3 a=vec3(.006,.004,.0026)*mix(1.7,1.,smoothstep(.12,.78,scale));' + #10 +
     '  vec3 c=cos(b)*a;' + #10 +
     '  vec2 bend=vec2(dot(c,vec3(-7.,12.,16.)),dot(c,vec3(15.,-7.,-23.)));' + #10 +
     '  vec2 wind=vec2(.8,.6);' + #10 +
@@ -211,18 +226,110 @@ const
     '  gWaterToCamera=position_eye_to_world_space(vec4(-vertex_eye.xyz,0.0)).xyz;' + #10 +
     '}' + #10 +
     '' + #10 +
+    '// Periodic scalar hash. A fracture is piecewise linear rather than the' + #10 +
+    '// smooth, closed contours of the noise used for wind and open water.' + #10 +
+    'float waterIceSeed(vec2 q){' + #10 +
+    '  vec3 h=fract(mod(q.xyx,256.)*vec3(.1031,.103,.0973));' + #10 +
+    '  h+=dot(h,h.yzx+33.33);' + #10 +
+    '  return fract((h.x+h.y)*h.z);' + #10 +
+    '}' + #10 +
+    '// Value is continuous. Use the local gradient only for stroke width.' + #10 +
+    'vec2 waterIceFault(vec2 q,float metres){' + #10 +
+    '  vec2 i=floor(q),f=fract(q);' + #10 +
+    '  vec2 x=vec2(1.,0.);' + #10 +
+    '  if(f.y>f.x){x=x.yx;f=f.yx;}' + #10 +
+    '  float a=waterIceSeed(i), b=waterIceSeed(i+x), c=waterIceSeed(i+1.);' + #10 +
+    '  vec2 gradient=vec2(b-a,c-b);' + #10 +
+    '  // Match stroke width on both sides of each shared edge.' + #10 +
+    '  float inside=smoothstep(0.,.09,min(1.-f.x,min(f.y,f.x-f.y)));' + #10 +
+    '  float inverseWidth=inversesqrt(mix(.36,max(.05,dot(gradient,gradient)),inside));' + #10 +
+    '  return vec2((a-.51+dot(f,gradient))*metres,inverseWidth);' + #10 +
+    '}' + #10 +
+    '// Reflection rays are traced at half the colour resolution. At grazing' + #10 +
+    '// angles, a single discontinuous hit can otherwise occupy a whole square.' + #10 +
+    '// Follow the ripple across the screen, keeping alpha premultiplied so a' + #10 +
+    '// miss returns sky. Use the same radiance texture, without new rays.' + #10 +
+    'vec3 rzRippleEnvironment(vec3 sky,float elevation) {' + #10 +
+    '  if(rz_available<.5 || rz_capture>.5)return sky;' + #10 +
+    '  vec2 uv=(gl_FragCoord.xy-rz_view.xy)/rz_view.zw;' + #10 +
+    '  if(any(lessThan(uv,vec2(0)))||any(greaterThan(uv,vec2(1))))return sky;' + #10 +
+    '  vec2 slope=vec2(dFdx(elevation),dFdy(elevation));' + #10 +
+    '  float crossSlope=slope.x*slope.y;' + #10 +
+    '  float turn=-.38*crossSlope/(abs(crossSlope)+.00001);' + #10 +
+    '  vec2 offset=vec2(1.,turn)*1.70/rz_view.zw;' + #10 +
+    '  vec4 centre=texture2D(rz_reflection,uv);' + #10 +
+    '  vec4 sides=(texture2D(rz_reflection,uv-offset)+texture2D(rz_reflection,uv+offset))*.5;' + #10 +
+    '  float variation=smoothstep(.003,.047,abs(slope.x)+abs(slope.y));' + #10 +
+    '  vec4 c=mix(centre,sides,.89*mix(.22,1.,variation));' + #10 +
+    '  return sky*(1.-c.a)+c.rgb;' + #10 +
+    '}' + #10 +
     'void PLUG_fragment_modify(inout vec4 fragment_color) {' + #10 +
     '  if (abs(water_mat_id-20.0)>=0.5) return;' + #10 +
     '  if(rz_surface.w>.55){' + #10 +
     '    // Solid ice has no wave normals or moving reflection requests.' + #10 +
     '    if(rz_capture>.5)return;' + #10 +
     '    vec2 iceXZ=water_data.xy;' + #10 +
-    '    float frost=waterNoise(waterCoordinates(iceXZ,.13));' + #10 +
-    '    float ridge=abs(waterNoise(waterCoordinates(iceXZ,.23))+.12*frost);' + #10 +
+    '    // Integer transforms stay continuous across wrapped map coordinates.' + #10 +
     '    float footprint=max(length(dFdx(iceXZ)),length(dFdy(iceXZ)));' + #10 +
-    '    float seam=(1.-smoothstep(.006,.028+.14*footprint,ridge))*(1.-smoothstep(.07,.65,footprint));' + #10 +
-    '    vec3 ice=mix(vec3(.47,.60,.69),vec3(.66,.77,.82),smoothstep(-.38,.42,frost));' + #10 +
-    '    ice=mix(ice,vec3(.86,.91,.93),seam*.56);' + #10 +
+    '    vec2 p=waterCoordinates(iceXZ,.0625);' + #10 +
+    '    float field=waterNoise(p);' + #10 +
+    '    vec2 wind=mat2(1.,-3.,1.,4.)*p;' + #10 +
+    '    float drift=waterNoise(wind+vec2(.82,-.46)*field)*(1.-smoothstep(.35,2.4,footprint));' + #10 +
+    '    float detail=1.-smoothstep(.17,1.5,footprint);' + #10 +
+    '    float grain=0.,powder=0.,split=0.,edge=0.,fleck=0.,dust=0.,frost=0.;' + #10 +
+    '    if (detail>.001) {' + #10 +
+    '      vec2 rough=mat2(3.,1.,-1.,3.)*wind;' + #10 +
+    '      grain=waterNoise(rough+vec2(drift,.62*field))*detail;' + #10 +
+    '      float fine=1.-smoothstep(.038,.24,footprint);' + #10 +
+    '      if(fine>.001)powder=waterNoise(rough*5.+.3*grain)*fine;' + #10 +
+    '      float close=1.-smoothstep(.009,.051,footprint);' + #10 +
+    '      if(close>.001){' + #10 +
+    '        // Trapped bubbles occur in small patches. Suppress subpixel detail.' + #10 +
+    '        vec2 mineral=waterCoordinates(iceXZ,2.);' + #10 +
+    '        vec2 q=mat2(3.,2.,-2.,3.)*mineral;' + #10 +
+    '        dust=waterNoise(q+vec2(.82,-.55)*powder)*close;' + #10 +
+    '        // Irregular clusters of trapped gas. Offset and warp the sparse' + #10 +
+    '        // seeds independently of the visible crystal pattern.' + #10 +
+    '        q=mat2(14.,-5.,5.,14.)*mineral+vec2(.45,-.66)*grain;' + #10 +
+    '        frost=waterNoise(q)*.91*(1.-smoothstep(.004,.019,footprint));' + #10 +
+    '        q+=vec2(.68*dust-.41*powder,.79*powder+.31*dust);' + #10 +
+    '        float bubble=waterIceSeed(floor(q));' + #10 +
+    '        if(bubble>.635){' + #10 +
+    '          vec3 pick=fract(vec3(11.13,18.48,33.15)*bubble);' + #10 +
+    '          vec2 z=fract(q)-.5-.39*(pick.xy-.5);' + #10 +
+    '          float radius=.052+.09*pick.z;' + #10 +
+    '          float w=min(.081,footprint*15.);' + #10 +
+    '          float blob=1.-smoothstep(max(.0,radius-w),radius+w+.012,length(z));' + #10 +
+    '          vec2 group=vec2(.142,.044)*sign(pick.yx-.5);' + #10 +
+    '          if(pick.z<.80)blob+=.72*(1.-smoothstep(.007,.065+w,length(z-group)));' + #10 +
+    '          if(pick.x>.66)blob+=.55*(1.-smoothstep(.003,.051+w,length(z+vec2(-group.y,group.x))));' + #10 +
+    '          fleck=blob*(.004/(.004+footprint))*smoothstep(-.04,.27,grain+.53*powder+dust)*(1.-smoothstep(.003,.01,footprint));' + #10 +
+    '        }' + #10 +
+    '      }' + #10 +
+    '      float fracture=1.-smoothstep(.033,.15,footprint);' + #10 +
+    '      if(fracture>.001){' + #10 +
+    '        vec2 s=waterIceFault(mat2(4.,2.,-2.,4.)*p,3.57771);' + #10 +
+    '        vec2 k=waterIceFault(mat2(13.,-9.,9.,13.)*p+vec2(13.7,23.1),1.01193);' + #10 +
+    '        float branch=(1.-smoothstep(.068,.39,abs(s.x)))*smoothstep(-.23,.23,powder+grain*.38);' + #10 +
+    '        vec2 tip=waterIceFault(mat2(37.,16.,-16.,37.)*p+vec2(4.1,3.8),.397);' + #10 +
+    '      float d=(s.x+.269*k.x+.093*tip.x+.021*powder+.009*dust)*s.y;' + #10 +
+    '        float w=max(.001,footprint*.63);' + #10 +
+    '        float mask=fracture*smoothstep(-.22,.19,drift-.52*field+.28*powder);' + #10 +
+    '        split=(1.-smoothstep(.001,.008+w,abs(d)))*(.024/(.024+w))*mask;' + #10 +
+    '        split+=branch*(1.-smoothstep(.001,.007+w,abs(k.x+.063*tip.x+.014*dust)*k.y))*(.010/(.010+w))*mask;' + #10 +
+    '        edge=(1.-smoothstep(.005,.019+w,abs(d-.011)))*(.014/(.014+w))*mask;' + #10 +
+    '      }' + #10 +
+    '    }' + #10 +
+    '    float wash=.79*field+.42*drift+.25*grain+.21*powder+.106*dust+.088*frost;' + #10 +
+    '    float veil=smoothstep(.04-.045*footprint,.24+.045*footprint,wash);' + #10 +
+    '    vec3 ice=mix(vec3(.34,.485,.554),vec3(.625,.749,.787),smoothstep(-.42,.34,field+.29*grain));' + #10 +
+    '    ice+=vec3(.121*grain+.092*powder+.054*drift+.094*dust+.118*frost);' + #10 +
+    '    ice=mix(ice,vec3(.88,.917,.947)+vec3(.061*grain+.092*powder+.093*dust+.103*frost),veil);' + #10 +
+    '    ice-=vec3(.134*edge*(1.-veil));' + #10 +
+    '    ice=mix(ice,vec3(.915,.952,.965),min(.96,split+.73*fleck)*(1.-veil));' + #10 +
+    '    vec3 view=gWaterToCamera*inversesqrt(max(.00001,dot(gWaterToCamera,gWaterToCamera)));' + #10 +
+    '    float grazing=1.-smoothstep(.025,.53,abs(view.y));' + #10 +
+    '    ice=mix(ice,vec3(.637,.731,.828),grazing*(.32-.21*veil));' + #10 +
     '    fragment_color=vec4(ice*(.74+.26*clamp(gc_SunDirToward.y,0.,1.)),1.);' + #10 +
     '    return;' + #10 +
     '  }' + #10 +
@@ -236,7 +343,27 @@ const
     '  float pixelMetres=max(length(pixelXZ.xy),length(pixelXZ.zw));' + #10 +
     '  float sea=0.25+1.5*clamp(sea_state,0.0,1.0);' + #10 +
     '  // Only cull the entire spectrum when even the longest crests are far away.' + #10 +
+    '  float ocean=smoothstep(.18,.90,scale);' + #10 +
     '  float broadFade=1.0-smoothstep(3.,16.,pixelMetres/scale);' + #10 +
+    '  // A long shallow footprint removes waves across one axis earlier' + #10 +
+    '  // than the other. Reduce the remaining streak contrast continuously.' + #10 +
+    '  float along=max(length(pixelXZ.xy),length(pixelXZ.zw));' + #10 +
+    '  float across=min(length(pixelXZ.xy),length(pixelXZ.zw));' + #10 +
+    '  // Over short waves, a shallow pixel footprint quickly suppresses all' + #10 +
+    '  // but a few parallel crests. Average the grazing reflection before' + #10 +
+    '  // they dominate the pond, at the same scale used for wave lengths.' + #10 +
+    '  float stretch=smoothstep(2.6,9.,along/max(across,.0001));' + #10 +
+    '  float filtered=stretch*smoothstep(mix(0.06,.7,ocean),mix(1.82,6.,ocean),along/scale);' + #10 +
+    '  // The footprint stretches as the view approaches the horizon.' + #10 +
+    '  // Integrate unresolved slopes into a rough reflection, but keep' + #10 +
+    '  // measurable crests for overhead and narrow inland views.' + #10 +
+    '  float oblique=ocean*stretch;' + #10 +
+    '  float farSea=oblique*smoothstep(.036,.51,along/scale);' + #10 +
+    '  float altitude=abs(gWaterToCamera.y)*inversesqrt(max(.00001,dot(gWaterToCamera,gWaterToCamera)));' + #10 +
+    '  float grazingSea=oblique*(1.-smoothstep(.012,0.188,altitude));' + #10 +
+    '  farSea=max(farSea,grazingSea*.89);' + #10 +
+    '  filtered=max(filtered,farSea);' + #10 +
+    '  broadFade*=1.-mix(.68,.55,ocean)*filtered-.29*farSea;' + #10 +
     '  float crest=0.0; vec3 n0=vec3(0,1,0);' + #10 +
     '  if (broadFade>0.001) {' + #10 +
     '    vec3 swell=waterSwell(p,t,scale,pixelXZ)*sea;' + #10 +
@@ -247,17 +374,20 @@ const
     '  float microFrequency=max(wave_size,0.05)/(0.55*max(sqrt(scale),0.12));' + #10 +
     '  float mt=time;' + #10 +
     '  float footprint=pixelMetres*microFrequency;' + #10 +
-    '  float microFade=1.0-smoothstep(0.08,0.5,footprint);' + #10 +
+    '  // Separate short wind waves and capillary ripples at sea. Keep local' + #10 +
+    '  // coordinates fixed so changing the view cannot move a wave.' + #10 +
+    '  float windScale=mix(.85,0.29,ocean),rippleScale=mix(2.1,1.58,ocean);' + #10 +
+    '  float microFade=1.0-smoothstep(0.08,0.5,footprint*mix(1.,0.309,ocean));' + #10 +
     '  vec3 detail=vec3(0);' + #10 +
     '  float glitterNoise=0.5;' + #10 +
     '  if (microFade>0.001) {' + #10 +
-    '    vec2 a=waterCoordinates(xz,0.85*microFrequency)+vec2(mt*0.55,mt*0.32);' + #10 +
-    '    vec2 b=waterCoordinates(xz,2.1*microFrequency)+vec2(-mt*0.4,mt*0.5);' + #10 +
-    '    vec3 fa=waterFbm(a,footprint*.85);' + #10 +
-    '    vec3 fb=waterFbm(b,footprint*2.1);' + #10 +
+    '    vec2 a=waterCoordinates(xz,windScale*microFrequency)+vec2(mt*0.55,mt*0.32);' + #10 +
+    '    vec2 b=waterCoordinates(xz,rippleScale*microFrequency)+vec2(-mt*0.4,mt*0.5);' + #10 +
+    '    vec3 fa=waterFbm(a,footprint*windScale);' + #10 +
+    '    vec3 fb=waterFbm(b,footprint*rippleScale);' + #10 +
     '    // Evaluate the derivatives with the height, without forward differences.' + #10 +
     '    vec2 slope=fa.yz*.085+fb.yz*.0945;' + #10 +
-    '    detail=vec3(-slope.x,0.,-slope.y)*1.25*(sea*.6+.4)*microFade;' + #10 +
+    '    detail=vec3(-slope.x,0.,-slope.y)*1.25*(sea*.6+.4)*microFade*mix(1.,0.835,ocean);' + #10 +
     '    glitterNoise=fb.x*.5+.5;' + #10 +
     '  }' + #10 +
     '  vec3 N=normalize(n0+detail);rzWaterRequest=vec4(N*.5+.5,1.0);' + #10 +
@@ -268,24 +398,34 @@ const
     '  float sunVisible=smoothstep(-0.03,0.02,L.y);' + #10 +
     '  vec3 deep=mix(vec3(0.02,0.045,0.075),vec3(0.015,0.09,0.11),daylight);' + #10 +
     '  vec3 shallow=mix(vec3(0.09,0.15,0.2),vec3(0.06,0.32,0.36),daylight);' + #10 +
-    '  vec3 horizon=mix(vec3(0.85,0.36,0.16),vec3(0.52,0.68,0.82),daylight);' + #10 +
+    '  float inland=(1.-smoothstep(.12,.77,scale))*daylight;' + #10 +
+    '  deep=mix(deep,vec3(.011,.072,.113),ocean*daylight);' + #10 +
+    '  shallow=mix(shallow,vec3(.051,.242,.291),ocean*daylight);' + #10 +
+    '  deep=mix(deep,vec3(.051,.105,.114),inland);' + #10 +
+    '  shallow=mix(shallow,vec3(.158,.288,.285),inland);' + #10 +
     '  vec3 zenith=mix(vec3(0.03,0.05,0.16),vec3(0.07,0.2,0.42),daylight);' + #10 +
     '  vec3 sun=mix(vec3(1,0.42,0.14),vec3(1,0.93,0.8),daylight)*mix(2.6,1.6,daylight)*sunVisible;' + #10 +
     '  // Crest transmission belongs to a grazing view through the wave.' + #10 +
     '  // From above, it must not paint a high-contrast checkerboard on deep sea.' + #10 +
     '  float transmission=1.0-smoothstep(0.2,0.85,max(V.y,0.0));' + #10 +
-    '  vec3 body=mix(deep,shallow,clamp(crest*0.35*mix(0.12,1.0,transmission)+0.45,0.0,1.0));' + #10 +
+    '  vec3 body=mix(deep,shallow,clamp(crest*0.35*mix(0.12,1.0,transmission)*(1.-.51*farSea)+0.45,0.0,1.0));' + #10 +
     '  body+=mix(shallow,sun,0.5)*pow(max(dot(V,L),0.0),3.0)*max(crest,0.0)*0.18*sunVisible*transmission;' + #10 +
     '  vec3 rawR=reflect(-V,N);vec3 R=rawR; R.y=max(R.y,0.04); R=normalize(R);' + #10 +
+    '  vec3 horizon=rzWaterHorizon(R,L);' + #10 +
     '  float oldSky=pow(max(R.y,0.0),0.42);' + #10 +
     '  // Filter the horizon angularly: an unresolved tilted normal must not' + #10 +
     '  // turn the full horizon contrast into a broad opaque stripe.' + #10 +
     '  float roughHorizon=smoothstep(-.08,.85,rawR.y);' + #10 +
     '  vec3 sky=mix(horizon,zenith,mix(oldSky,roughHorizon,rz_surface.z));' + #10 +
+    '  sky=mix(sky,horizon,grazingSea*0.62);' + #10 +
     '  float sr=max(dot(R,L),0.0);' + #10 +
     '  sky+=sun*(pow(sr,180.0)*0.18+rzSunDisc(R,L)*30.0);' + #10 +
     '  float fresnel=0.02+0.98*pow(1.0-clamp(dot(N,V),0.0,1.0),5.0);' + #10 +
-    '  vec3 color=mix(body,rzEnvironment(sky),fresnel);' + #10 +
+    '  float unresolved=max(filtered,.47*(1.-microFade));' + #10 +
+    '  unresolved=max(unresolved,ocean*smoothstep(.02,.39,footprint)*.38);' + #10 +
+    '  float flatF=pow(1.-clamp(V.y,0.,1.),5.);' + #10 +
+    '  fresnel=mix(fresnel,.023+.895*flatF,mix(0.81,.89,ocean)*unresolved);' + #10 +
+    '  vec3 color=mix(body,rzRippleEnvironment(sky,rawR.y),fresnel);' + #10 +
     '  vec3 H=normalize(L+V);' + #10 +
     '  float nh=max(dot(N,H),0.0);' + #10 +
     '  color+=sun*(pow(nh,500.0)*mix(0.4,3.4,glitterNoise)*microFade+pow(nh,48.0)*0.12);' + #10 +
@@ -328,11 +468,22 @@ begin
   { CGE prepends effect parts while assembling the final shader. Keep shared
     declarations/helpers and their callers in one part: a separate noise part
     placed water_skip_zero after its use in the linked ground shader. }
-  PartFrag.Contents   := RTX_MATERIAL_GLSL+SUN_DISC_GLSL+WATER_NOISE_GLSL+
+  PartFrag.Contents   := RTX_MATERIAL_GLSL+SUN_DISC_GLSL+WATER_SKY_GLSL+WATER_NOISE_GLSL+
     WATER_FRAGMENT_GLSL+#10+
-    'void PLUG_fragment_end(inout vec4 color){if(rz_capture>.5 && abs(water_mat_id-20.0)<.5)color=rzWaterRequest;}';
+    '#ifndef RZ_EMISSION_UNIFORM' + #10 +
+    '#define RZ_EMISSION_UNIFORM' + #10 +
+    'uniform bool castle_ScreenEmission;' + #10 +
+    '#endif' + #10 +
+    { Open-water material is also used for colour styling without an RTX probe. }
+    'void PLUG_fragment_end(inout vec4 color){' + #10 +
+    '  if(abs(water_mat_id-20.)<.5){' + #10 +
+    '    if(rz_capture>.5)color=rzWaterRequest;' + #10 +
+    '    else if(castle_ScreenEmission && rz_surface.w<=.55)color.a=235./255.;' + #10 +
+    '  }' + #10 +
+    '}';
   AttachRtxMaterial(Result);
   AttachSceneLighting(Result,False,True);
+  BindDaylight(Result);
 
   Result.SetParts([PartVertex, PartFrag]);
 
@@ -368,7 +519,10 @@ end;
 
 function WaterFilmGLSL: string;
 begin
-  Result :=
+  { CGE links ground and water as separate shader objects. A preprocessor
+    guard alone cannot prevent duplicate functions between objects. }
+  Result := StringReplace(StringReplace(WATER_SKY_GLSL,'rzHorizon',
+    'gpHorizon',[rfReplaceAll]),'rzWaterHorizon','gpWaterHorizon',[rfReplaceAll]) +
     'uniform float gp_time;' + #10 +
     'vec3 gpWaterFilmNormal(vec2 p,float pixelMetres,vec3 groundN){' + #10 +
     '    // Millimetric capillary ripples. No ocean swell or displacement on asphalt.' + #10 +
@@ -381,7 +535,7 @@ begin
     'vec3 gpWaterFilm(vec3 road,vec3 N,vec3 V,vec3 L){' + #10 +
     '    float daylight=smoothstep(0.0,.42,asin(clamp(L.y,-1.0,1.0)));' + #10 +
     '    vec3 R=reflect(-V,N);' + #10 +
-    '    vec3 sky=mix(vec3(.85,.36,.16),vec3(.52,.68,.82),daylight);' + #10 +
+    '    vec3 sky=gpWaterHorizon(R,L);' + #10 +
     '    sky=mix(sky,mix(vec3(.03,.05,.16),vec3(.07,.20,.42),daylight),pow(max(R.y,0.0),.42));' + #10 +
     '    float fresnel=.02+.98*pow(1.0-clamp(dot(N,V),0.0,1.0),5.0);' + #10 +
     '    // Transparent water: the darkened road and its markings remain underneath.' + #10 +

@@ -39,6 +39,8 @@ type
     class function AreaKind(Tags:TOSMTags): TArea; static;
   protected
     function IsInferred(I:Integer):Boolean;inline;
+    class function HomeBuilding(Tags:TOSMTags):Boolean;static;
+    procedure ConfirmNeighbourhood(I:Integer);
   public
     constructor Create(Purpose:TPlacementPurpose);
     destructor Destroy; override;
@@ -376,6 +378,15 @@ begin
     end;
   end;
   Result:=True;
+end;
+
+class function TPlacementMask.HomeBuilding(Tags:TOSMTags):Boolean;
+begin Result:=AreaKind(Tags)=arHome end;
+
+procedure TPlacementMask.ConfirmNeighbourhood(I:Integer);
+begin
+  { Still subject to positive exclusions, holes and priority arbitration. }
+  FItems[I].NearHome:=True;
 end;
 
 function TPlacementMask.IsInferred(I:Integer):Boolean;

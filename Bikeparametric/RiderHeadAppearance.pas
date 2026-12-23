@@ -206,9 +206,31 @@ end;
 procedure TRiderHeadAppearance.FitToRig(Rig:TTripoRig);
 var I,J,K,A,B,C:Integer;Geo:TIndexedTriangleSetNode;Coord:TCoordinateNode;Normals:TNormalNode;
   P,N:TVector3;V:^TFitVertex;
+  HeadJoint:Integer;
+  X,Y,Z,HalfWidth,Fit:Single;
 begin
   if Rig=nil then Exit;
   FLastFace:=Vector3(-1,-1,-1);
+  { The cap was authored around the base scalp. Measure the temples after
+    the body morph, once per fit, in the cap's 1.8 m reference space.
+    Keep the crown height, visor angle and the other headwear unchanged. }
+  if (FHeadNodes[rhwCap]<>nil) and (FScale>0.0001) then begin
+    HeadJoint:=Rig.JointIndexByName('Head');
+    HalfWidth:=0;
+    if HeadJoint>=0 then
+    for I:=0 to Min(Rig.VertexCount,Length(Rig.Joints))-1 do begin
+      if Rig.Joints[I][0]<>HeadJoint then Continue;
+      Y:=(Rig.Positions[I].Y-FHead.Y)/FScale;
+      if (Y<0.070)or(Y>0.121)then Continue;
+      Z:=(Rig.Positions[I].Z-FHead.Z)/FScale;
+      if (Z< -0.02)or(Z>0.102)then Continue;
+      X:=Abs((Rig.Positions[I].X-FHead.X)/FScale);
+      if (X>HalfWidth)and(X<0.093)then HalfWidth:=X;
+    end;
+    { 76 mm inside half-width, 4.5 mm for the lining and curved sides. }
+    Fit:=EnsureRange((HalfWidth+0.0045)/0.076,1.0,1.14);
+    FHeadNodes[rhwCap].Scale:=Vector3(Fit,1,1);
+  end;
   for I:=0 to High(FFits)do begin
     Geo:=FFits[I].Geometry;Coord:=TCoordinateNode(Geo.Coord);Normals:=TNormalNode(Geo.Normal);
     for J:=0 to High(FFits[I].Vertices)do begin
@@ -288,7 +310,7 @@ begin
       ' c.a=clamp((cover-0.30)/edge+0.5,0.0,1.0);if(c.a<0.12)discard;'+#10+
       ' rhAlbedo=rhColor*mix(0.45,1.12,a.r)*(0.88+0.24*rhSeed);c.rgb=rhAlbedo;}'+#10+
       'void PLUG_material_metallic_roughness(inout float m,inout float r){m=0.0;r=0.70;}'+#10+
-      RiderHairLightShader;
+      RiderHairLightShader(False);
   end;
   E.SetParts([V,F]);ShareRiderEffect(E);Sh.Appearance:=App;
 end;

@@ -5,7 +5,8 @@ uses Classes, CastleUIControls, CastleControls, CastleImages, CastleKeysMouse, G
 type
   TSceneElement=(seGround,seBuildings,seOther,seTrees,seGrass,seRiders,seCars);
   TSceneGlyph=(sgGround,sgBuildings,sgOther,sgTrees,sgGrass,sgRiders,sgCars,sgFog,sgBloom,sgTone,sgPoster,
-    sgKuwa,sgHatch,sgAnim,sgShadow,sgPath,sgWorldShadow,sgOcclusion,sgTreeModel,sgSeason,sgTimeOfDay,sgTrip,sgVideo);
+    sgKuwa,sgHatch,sgAnim,sgShadow,sgPath,sgWorldShadow,sgOcclusion,sgTreeModel,sgSeason,sgTimeOfDay,sgTrip,sgAnime,sgVideo,
+    sgCrane,sgAerial,sgFanShot,sgDogShot,sgWheelShot,sgFaceShot,sgRearShot,sgFrontShot);
   TSceneToolSection=(stsMain,stsAdvanced);
   TSceneQualityChange=procedure(Element:TSceneElement;Level:Integer)of object;
   TQualityTile=class(TMenuButton)
@@ -13,6 +14,8 @@ type
     FColour,FGray:TCastleImageControl;
     FLabel,FLevelLabel:TMenuLabel;
     FLevel,FColourSteps:Integer;
+    FShortShot,FShotTile:Boolean;
+    procedure ShortShot(Value:Boolean);
     procedure LoadGlyph(Glyph:TSceneGlyph);
   public
     Element:TSceneElement;
@@ -27,7 +30,12 @@ type
   end;
   TSceneQualityPanel=class(TCastleUserInterface)
   private
-    FToggle,FClose,FAdvancedButton:TMenuButton;
+    FToggle,FClose,FAdvancedButton,FShotButton,FAutoCuts:TMenuButton;
+    FTitle:TMenuLabel;
+    FShots:TMenuScrollView;
+    FShotTiles:array of TQualityTile;
+    FShowingShots,FShotsAuto,FPeopleShown:Boolean;
+    FVisibleShot,FPendingShot,FNextShot:Integer;
     FPanel:TMenuPanel;
     FScroll:TMenuScrollView;
     FContent:TCastleUserInterface;
@@ -35,7 +43,11 @@ type
     FTools:array of TQualityTile;
     FTiles:array[TSceneElement]of TQualityTile;
     FExpanded,FAdvancedOpen:Boolean;
-    FViewWidth,FViewHeight,FLeft,FTop,FButtonWidth,FButtonHeight:Single;
+    FViewWidth,FViewHeight,FLeft,FTop,FButtonWidth,FButtonHeight,FHudBottom:Single;
+    procedure ShotPageClick(Sender:TObject);
+    procedure ToggleAutoClick(Sender:TObject);
+    procedure RefreshShots;
+    procedure ChangePage(Shots:Boolean);
     procedure ToggleClick(Sender:TObject);
     procedure AdvancedClick(Sender:TObject);
     procedure TileClick(Sender:TObject);
@@ -44,12 +56,16 @@ type
     procedure PanelMotion(const Sender:TCastleUserInterface;const Event:TInputMotion;var Handled:Boolean);
   public
     OnQualityChange:TSceneQualityChange;
+    OnToggleAuto:TNotifyEvent;
     OnLayoutChanged:TNotifyEvent;
     constructor Create(AOwner:TComponent);override;
     procedure AttachAdvanced(Control,Diagnostics:TCastleUserInterface);
+    procedure AddShot(Glyph:TSceneGlyph;const ControlName,Title:string;Mode:Integer;Click:TNotifyEvent);
+    procedure IndicateShot(Active,Pending,Waiting:Integer;AutoCuts,PeopleShown:Boolean);
+    procedure Dismiss;
     function AddTool(Glyph:TSceneGlyph;const ControlName,Title:string;Click:TNotifyEvent;
       Section:TSceneToolSection=stsAdvanced):TQualityTile;
-    procedure Place(ViewWidth,ViewHeight,ALeft,ATop,ButtonWidth,ButtonHeight:Single);
+    procedure Place(ViewWidth,ViewHeight,ALeft,ATop,ButtonWidth,ButtonHeight,HudBottom:Single);
     procedure SetLevel(Element:TSceneElement;Value:Integer);
     function Level(Element:TSceneElement):Integer;
     property Expanded:Boolean read FExpanded;
@@ -95,6 +111,22 @@ var I,J,A,B:Integer;X,Y,L:Single;C,Sum:TVector4;
   end;
   procedure Paint(R,G,B:Single);
   begin C:=Vector4(R,G,B,1)end;
+  procedure RoadRider(Centre,Bottom,Scale:Single);
+  var OldX,OldY:Single;
+  begin
+    OldX:=X;OldY:=Y;
+    X:=(OldX-Centre)/Scale+0.5;Y:=(OldY-Bottom)/Scale;
+    if Disk(0.50,0.69,0.125) or Line(0.50,0.08,0.50,0.31,0.040)
+      or Line(0.36,0.44,0.64,0.44,0.029) then Paint(0.12,0.21,0.31);
+    if Line(0.50,0.36,0.50,0.51,0.113) or Line(0.41,0.56,0.31,0.39,0.041)
+      or Line(0.59,0.56,0.69,0.39,0.041) then Paint(0.08,0.69,0.72);
+    if (Glyph=sgFrontShot) and Disk(0.5,0.65,0.094) then Paint(1,0.73,0.47);
+    if Disk(0.5,0.75,0.126) and (Y>0.70) then Paint(0.98,0.98,0.98);
+    if Disk(0.5,0.32,0.061) then begin
+      if Glyph<>sgFrontShot then Paint(1,0.23,0.17) else Paint(1,0.93,0.63);
+    end;
+    X:=OldX;Y:=OldY;
+  end;
 begin
   Result:=TRGBAlphaImage.Create(Size,Size);
   for J:=0 to Size-1 do for I:=0 to Size-1 do begin
@@ -223,6 +255,24 @@ begin
           if Disk(0.67,0.62,0.13) then Paint(0.82,0.30,0.23);
           if Disk(0.67,0.62,0.057) then Paint(1,0.92,0.76);
         end;
+        sgAnime:begin
+          { Cut-paper sun, inked peaks and two planes of light on a golden hill. }
+          Paint(0.27+0.38*(1-Y),0.60+0.22*(1-Y),0.75+0.10*(1-Y));
+          if Disk(0.70,0.70,0.19) then Paint(1,0.84,0.62);
+          if Box(0.54,0.68,0.94,0.71) or Box(0.07,0.80,0.34,0.84) then Paint(1,0.95,0.84);
+          if Y<0.58-Abs(X-0.77)*0.63 then Paint(0.17,0.37,0.50);
+          if Y<0.75-Abs(X-0.36)*0.78 then begin
+            Paint(0.08,0.22,0.29);
+            if (X>0.36)and(Y>0.32)then Paint(0.22,0.57,0.61);
+            if Y>0.48+Abs(X-0.35)*0.54 then Paint(1,0.94,0.79);
+          end;
+          if Y<0.15+X*0.26 then Paint(0.97,0.69,0.21);
+          if Y<0.33-X*0.31 then Paint(0.04,0.14,0.18);
+          if Line(0.08,0.37,0.36,0.75,0.016)or Line(0.36,0.75,0.78,0.42,0.016)
+            then Paint(0.04,0.14,0.18);
+          if Line(0.55,0.25,0.88,0.33,0.015)then Paint(1,0.91,0.64);
+          if Line(0.11,0.12,0.88,0.12,0.017)then Paint(0.11,0.18,0.25);
+        end;
         sgTrip:begin
           { Ringed planet over a luminous, winding road. }
           Paint(0.13+0.38*(1-Y),0.08,0.35+0.29*(1-Y));
@@ -256,6 +306,61 @@ begin
             if (Glyph=sgSeason) and (X>0.50) then Paint(0.88,0.51,0.21)
             else Paint(0.20+0.16*X,0.48+0.14*Y,0.31);
           end;
+        end;
+        sgAerial:begin
+          if Y<0.44+0.12*Sin(X*7) then Paint(0.27,0.54,0.36);
+          if Y<0.34+0.15*Cos(X*5) then Paint(0.39,0.64,0.36);
+          if (Y<0.46) and (Abs(X-0.31-0.14*Sin(12*Y))<0.14-0.27*Y) then Paint(0.35,0.43,0.49);
+          if Disk(0.22,0.77,0.115) then Paint(1,0.73,0.23);
+          if Line(0.36,0.64,0.85,0.64,0.04) or Box(0.31,0.64,0.36,0.75) or
+             Box(0.85,0.64,0.90,0.75) or Disk(0.605,0.61,0.117) or
+             Box(0.20,0.74,0.47,0.78) or Box(0.74,0.74,0.99,0.78) then Paint(0.09,0.24,0.36);
+          if Disk(0.605,0.58,0.057) then Paint(0.2,0.81,0.86);
+        end;
+        sgCrane:begin
+          if Y<0.53+0.053*Sin(X*9) then Paint(0.33,0.58,0.34);
+          if (Y<0.52) and (Abs(X-0.35)<0.42-0.65*Y) then Paint(0.40,0.48,0.54);
+          if Disk(0.14,0.83,0.087) then Paint(1,0.73,0.23);
+          if Line(0.59,0.22,0.73,0.39,0.042) or Line(0.73,0.39,0.80,0.58,0.042)
+            or Line(0.80,0.58,0.80,0.86,0.042) or Line(0.65,0.70,0.80,0.86,0.041)
+            or Line(0.80,0.86,0.95,0.70,0.041) then Paint(0.08,0.25,0.41);
+          RoadRider(0.35,0.04,0.82);
+        end;
+        sgFanShot:begin
+          if Line(0.12,0.11,0.33,0.52,0.105) or Line(0.86,0.11,0.68,0.51,0.105) then Paint(1,0.51,0.19);
+          if Disk(0.31,0.62,0.112) or Disk(0.70,0.61,0.112) then Paint(0.63,0.36,0.22);
+          if Box(0.37,0.08,0.63,0.48) or Line(0.41,0.38,0.12,0.79,0.057)
+             or Line(0.59,0.38,0.88,0.79,0.057) then Paint(0.07,0.37,0.59);
+          if Disk(0.50,0.62,0.155) then Paint(0.13,0.20,0.29);
+          if Disk(0.50,0.56,0.132) or Disk(0.10,0.84,0.061) or Disk(0.90,0.84,0.061) then Paint(1,0.73,0.44);
+          if Box(0.39,0.20,0.61,0.25) then Paint(0.16,0.78,0.78);
+        end;
+        sgDogShot:begin
+          if Disk(0.5,0.51,0.35) then Paint(0.84,0.51,0.21);
+          if Line(0.31,0.72,0.18,0.44,0.123) or Line(0.69,0.72,0.82,0.44,0.123) then Paint(0.44,0.25,0.17);
+          if Disk(0.50,0.39,0.184) or (Abs(X-0.5)<0.045) and (Y>0.38) and (Y<0.842) then Paint(1,0.86,0.64);
+          if Disk(0.50,0.41,0.082) or Disk(0.347,0.54,0.047) or Disk(0.653,0.54,0.047) then Paint(0.11,0.17,0.24);
+          if Line(0.5,0.26,0.5,0.20,0.060) then Paint(0.94,0.33,0.32);
+        end;
+        sgWheelShot:begin
+          if Disk(0.46,0.45,0.39) and not Disk(0.46,0.45,0.33) then Paint(0.1,0.21,0.32);
+          if Line(0.46,0.11,0.46,0.79,0.009) or Line(0.12,0.45,0.8,0.45,0.009)
+             or Line(0.22,0.21,0.70,0.69,0.009) or Line(0.22,0.69,0.70,0.21,0.009) then Paint(0.34,0.44,0.53);
+          if Line(0.46,0.45,0.66,1,0.038) or Line(0.65,0.96,1,0.65,0.046) then Paint(0.10,0.43,0.75);
+          if Disk(0.46,0.45,0.063) then Paint(0.11,0.19,0.24);
+        end;
+        sgFaceShot:begin
+          if Disk(0.5,-0.16,0.47) then Paint(0.07,0.46,0.61);
+          if Disk(0.5,0.51,0.286) then Paint(1,0.72,0.47);
+          if Disk(0.5,0.59,0.34) and (Y>0.63) then Paint(0.98,0.99,1);
+          if Line(0.22,0.59,0.78,0.59,0.035) or Disk(0.366,0.54,0.103) or Disk(0.634,0.54,0.103) then Paint(0.10,0.22,0.39);
+          if Disk(0.39,0.57,0.03) or Disk(0.66,0.57,0.03) then Paint(0.47,0.86,0.98);
+          if Disk(0.50,0.424,0.11) and (Y<0.361) then Paint(0.61,0.22,0.16);
+        end;
+        sgRearShot,sgFrontShot:begin
+          if Y<0.54 then Paint(0.33,0.58,0.34);
+          if (Y<0.54) and (Abs(X-0.5)<0.45-0.67*Y) then Paint(0.40,0.48,0.54);
+          RoadRider(0.5,0,1);
         end;
         sgVideo:begin
           if Box(0.13,0.30,0.67,0.72) or ((X>0.65) and (X<0.88) and
@@ -340,14 +445,38 @@ begin
   if FLevel=0 then FLabel.Color:=MenuMuted else FLabel.Color:=MenuText;
 end;
 
+procedure TQualityTile.ShortShot(Value:Boolean);
+begin
+  if FShortShot=Value then Exit;
+  FShortShot:=Value;
+  if Value then begin
+    FLabel.Anchor(vpBottom,12);FLevelLabel.Anchor(vpBottom,1);
+  end else begin
+    FLabel.Anchor(vpBottom,17);FLevelLabel.Anchor(vpBottom,4);
+  end;
+end;
+
 procedure TQualityTile.Render;
-var R,D,S:TFloatRectangle;Q,X,Y:Integer;DrawImage:TDrawableImage;Size:Single;
+var R,D,S:TFloatRectangle;Q,X,Y:Integer;DrawImage:TDrawableImage;Size,Inset:Single;
 begin
   inherited;
-  R:=RenderRect;Size:=Min(R.Width-12*UIScale,R.Height-34*UIScale);
+  R:=RenderRect;
+  if FShortShot then begin
+    Inset:=3*UIScale;Size:=Min(R.Width-12*UIScale,R.Height-27*UIScale);
+  end else begin
+    Inset:=6*UIScale;Size:=Min(R.Width-12*UIScale,R.Height-34*UIScale);
+  end;
+  { Camera controls select one view. Their icons have no quality levels. }
+  if FShotTile then begin
+    Size:=Max(1,Size-2*UIScale);
+    D:=FloatRectangle(R.Left+(R.Width-Size)*0.5,R.Top-Inset-Size,Size,Size);
+    if Enabled then DrawImage:=FColour.DrawableImage else DrawImage:=FGray.DrawableImage;
+    DrawImage.Draw(D,FloatRectangle(0,0,GlyphSize,GlyphSize));
+    Exit;
+  end;
   for Q:=0 to 3 do begin
     X:=Q mod 2;Y:=1-Q div 2;
-    D:=FloatRectangle(R.Left+(R.Width-Size)*0.5+X*(Size*0.5),R.Top-6*UIScale-Size+Y*(Size*0.5),Size*0.5,Size*0.5);
+    D:=FloatRectangle(R.Left+(R.Width-Size)*0.5+X*(Size*0.5),R.Top-Inset-Size+Y*(Size*0.5),Size*0.5,Size*0.5);
     S:=FloatRectangle(X*64,Y*64,64,64);
     if Q<FColourSteps then DrawImage:=FColour.DrawableImage else DrawImage:=FGray.DrawableImage;
     DrawImage.Draw(D.Grow(-0.5*UIScale),S);
@@ -361,15 +490,29 @@ begin
 end;
 
 constructor TSceneQualityPanel.Create(AOwner:TComponent);
-var E:TSceneElement;Title:TMenuLabel;
+var E:TSceneElement;
 begin
   inherited;FullSize:=True;
   FToggle:=TMenuButton.Create(Self);FToggle.Name:='SceneQuality';FToggle.AutoSize:=False;
   BindUiText(FToggle,'Graphics');FToggle.OnClick:=@ToggleClick;InsertFront(FToggle);
   FPanel:=TMenuPanel.Create(Self);FPanel.Name:='SceneQualityPanel';FPanel.Exists:=False;InsertFront(FPanel);
   FPanel.OnPress:=@PanelPress;FPanel.OnMotion:=@PanelMotion;
-  Title:=TMenuLabel.Create(Self);Title.FontSize:=16;Title.CustomFont:=MenuFont(True);
-  BindUiText(Title,'Scene detail');Title.Anchor(hpLeft,14);Title.Anchor(vpTop,-12);FPanel.InsertFront(Title);
+  FTitle:=TMenuLabel.Create(Self);FTitle.FontSize:=16;FTitle.CustomFont:=MenuFont(True);
+  BindUiText(FTitle,'Scene detail');FTitle.Anchor(hpLeft,14);FTitle.Anchor(vpTop,-12);FPanel.InsertFront(FTitle);
+  FVisibleShot:=-1;FPendingShot:=-1;FNextShot:=-1;
+  FShotButton:=TMenuButton.Create(Self);FShotButton.Name:='CameraShots';
+  FShotButton.AutoSize:=False;FShotButton.AutoIcon:=False;FShotButton.Exists:=False;
+  FShotButton.Height:=30;FShotButton.Width:=94;FShotButton.FontSize:=12;
+  FShotButton.Anchor(hpRight,-46);FShotButton.Anchor(vpTop,-6);
+  BindUiText(FShotButton,'Angles');FShotButton.OnClick:=@ShotPageClick;
+  FPanel.InsertFront(FShotButton);
+  FShotsAuto:=True;FPeopleShown:=True;
+  FAutoCuts:=TMenuButton.Create(Self);FAutoCuts.Name:='CameraAutoCuts';
+  FAutoCuts.AutoSize:=False;FAutoCuts.AutoIcon:=False;FAutoCuts.Exists:=False;
+  FAutoCuts.Height:=30;FAutoCuts.FontSize:=12;FAutoCuts.Anchor(vpTop,-6);
+  FAutoCuts.OnClick:=@ToggleAutoClick;FPanel.InsertFront(FAutoCuts);
+  FShots:=TMenuScrollView.Create(Self);FShots.Exists:=False;
+  FShots.Anchor(hpLeft,8);FShots.Anchor(vpTop,-44);FPanel.InsertFront(FShots);
   FClose:=TMenuButton.Create(Self);FClose.Name:='SceneQualityClose';FClose.AutoIcon:=False;FClose.AutoSize:=False;
   FClose.Caption:='−';FClose.Tooltip:=UiText('Collapse');FClose.Width:=32;FClose.Height:=30;
   FClose.Anchor(hpRight,-8);FClose.Anchor(vpTop,-6);FClose.OnClick:=@ToggleClick;FPanel.InsertFront(FClose);
@@ -380,6 +523,87 @@ begin
   FAdvancedButton:=TMenuButton.Create(Self);FAdvancedButton.Name:='SceneQualityMore';FAdvancedButton.AutoSize:=False;FAdvancedButton.AutoIcon:=False;
   FAdvancedButton.Height:=28;FAdvancedButton.FontSize:=12;BindUiText(FAdvancedButton,'More controls');
   FAdvancedButton.OnClick:=@AdvancedClick;FContent.InsertFront(FAdvancedButton);
+end;
+
+procedure TSceneQualityPanel.AddShot(Glyph:TSceneGlyph;const ControlName,Title:string;
+  Mode:Integer;Click:TNotifyEvent);
+var Tile:TQualityTile;
+begin
+  Tile:=TQualityTile.Create(Self);
+  Tile.InitializeTool(Glyph,ControlName,Title);
+  Tile.FShotTile:=True;Tile.Tag:=Mode;Tile.OnClick:=Click;
+  if Glyph in [sgRiders,sgFaceShot,sgFanShot,sgDogShot,sgWheelShot] then Tile.Element:=seRiders;
+  SetLength(FShotTiles,Length(FShotTiles)+1);
+  FShotTiles[High(FShotTiles)]:=Tile;
+  FShots.ScrollArea.InsertFront(Tile);
+  FShotButton.Exists:=True;
+end;
+
+procedure TSceneQualityPanel.RefreshShots;
+var Tile:TQualityTile;HintText:string;
+begin
+  if FShotsAuto then BindUiText(FAutoCuts,'Auto cuts on')
+  else BindUiText(FAutoCuts,'Auto cuts off');
+  for Tile in FShotTiles do begin
+    Tile.Enabled:=FPeopleShown or (Tile.Element<>seRiders);
+    HintText:='';
+    if not Tile.Enabled then HintText:='People off'
+    else if Tile.Tag=FPendingShot then HintText:='Preparing shot'
+    else if Tile.Tag=FNextShot then HintText:='Waiting · cancel'
+    else if Tile.Tag=FVisibleShot then HintText:='On screen'
+    else if (Tile.Name='ShotSpectator') or (Tile.Name='ShotDog') then HintText:='When nearby';
+    Tile.ToolState(Tile.Enabled,HintText);
+    { Keep the current shot highlighted while another one is being prepared.
+      Reflect the actual camera, independently of focus or the last click. }
+    if Tile.Enabled and (Tile.Tag=FVisibleShot) then begin
+      if Tile.Style<>mbPrimary then Tile.Style:=mbPrimary;
+      Tile.FLabel.Color:=MenuSurface;Tile.FLevelLabel.Color:=MenuSurface;
+    end else begin
+      if Tile.Style<>mbSecondary then Tile.Style:=mbSecondary;
+      if Tile.Enabled and ((Tile.Tag=FPendingShot) or (Tile.Tag=FNextShot)) then
+        Tile.FLevelLabel.Color:=MenuWarning
+      else Tile.FLevelLabel.Color:=MenuMuted;
+    end;
+  end;
+end;
+
+procedure TSceneQualityPanel.IndicateShot(Active,Pending,Waiting:Integer;AutoCuts,PeopleShown:Boolean);
+begin
+  if (FVisibleShot=Active) and (FPendingShot=Pending) and (FNextShot=Waiting) and
+     (FShotsAuto=AutoCuts) and (FPeopleShown=PeopleShown) then Exit;
+  FShotsAuto:=AutoCuts;FPeopleShown:=PeopleShown;
+  FVisibleShot:=Active;FPendingShot:=Pending;FNextShot:=Waiting;
+  if FShowingShots then RefreshShots;
+end;
+
+procedure TSceneQualityPanel.ChangePage(Shots:Boolean);
+begin
+  if FShowingShots=Shots then Exit;
+  FShowingShots:=Shots;FAutoCuts.Exists:=Shots;
+  FScroll.Exists:=not Shots;FShots.Exists:=Shots;
+  if Shots then begin
+    BindUiText(FTitle,'Camera shots');BindUiText(FShotButton,'Graphics');
+    RefreshShots;
+  end else begin
+    BindUiText(FTitle,'Scene detail');BindUiText(FShotButton,'Angles');
+  end;
+  Arrange;
+  if Shots then FShots.Scroll:=0;
+end;
+
+procedure TSceneQualityPanel.ToggleAutoClick(Sender:TObject);
+begin
+  if Assigned(OnToggleAuto) then OnToggleAuto(Self);
+end;
+
+procedure TSceneQualityPanel.ShotPageClick(Sender:TObject);
+begin
+  ChangePage(not FShowingShots);
+end;
+
+procedure TSceneQualityPanel.Dismiss;
+begin
+  if FExpanded then ToggleClick(Self);
 end;
 
 procedure TSceneQualityPanel.AttachAdvanced(Control,Diagnostics:TCastleUserInterface);
@@ -407,7 +631,9 @@ begin Handled:=True end;
 
 procedure TSceneQualityPanel.ToggleClick(Sender:TObject);
 begin
-  FExpanded:=not FExpanded;FPanel.Exists:=FExpanded;Arrange;
+  FExpanded:=not FExpanded;FPanel.Exists:=FExpanded;
+  if not FExpanded then ChangePage(False);
+  Arrange;
   if Assigned(OnLayoutChanged)then OnLayoutChanged(Self);
 end;
 
@@ -433,17 +659,19 @@ begin FTiles[Element].SetLevel(Value)end;
 function TSceneQualityPanel.Level(Element:TSceneElement):Integer;
 begin Result:=FTiles[Element].Level end;
 
-procedure TSceneQualityPanel.Place(ViewWidth,ViewHeight,ALeft,ATop,ButtonWidth,ButtonHeight:Single);
+procedure TSceneQualityPanel.Place(ViewWidth,ViewHeight,ALeft,ATop,ButtonWidth,ButtonHeight,HudBottom:Single);
 begin
   if(FViewWidth=ViewWidth)and(FViewHeight=ViewHeight)and(FLeft=ALeft)and(FTop=ATop)and
-    (FButtonWidth=ButtonWidth)and(FButtonHeight=ButtonHeight)then Exit;
+    (FButtonWidth=ButtonWidth)and(FButtonHeight=ButtonHeight)and(FHudBottom=HudBottom)then Exit;
+  FHudBottom:=HudBottom;
   FViewWidth:=ViewWidth;FViewHeight:=ViewHeight;FLeft:=ALeft;FTop:=ATop;
   FButtonWidth:=ButtonWidth;FButtonHeight:=ButtonHeight;Arrange;
 end;
 
 procedure TSceneQualityPanel.Arrange;
-const Header=44;Footer=40;Gap=6;
-var Cols,Rows,I,N:Integer;W,H,X,Y,Tile,TileHeight,GridHeight,MaxH:Single;
+const Header=44;Footer=40;
+var Cols,Rows,I,N,ToolCols,MainCols:Integer;
+  W,H,X,Y,Tile,TileHeight,GridHeight,MaxH,Offset,Gap,ShotHeader:Single;
   BesideButton:Boolean;E:TSceneElement;
 
   procedure PlaceTile(Button:TQualityTile);
@@ -451,15 +679,20 @@ var Cols,Rows,I,N:Integer;W,H,X,Y,Tile,TileHeight,GridHeight,MaxH:Single;
     if not Button.Exists then Exit;
     Button.Width:=Tile;Button.Height:=TileHeight;
     Button.Anchor(hpLeft,(N mod Cols)*(Tile+Gap));
-    Button.Anchor(vpTop,-(N div Cols)*(TileHeight+Gap));Inc(N);
+    Button.Anchor(vpTop,-Offset-(N div Cols)*(TileHeight+Gap));Inc(N);
   end;
 
 begin
   if FViewWidth<=0 then Exit;
+  Gap:=6;ShotHeader:=Header;
   FToggle.Width:=FButtonWidth;FToggle.Height:=FButtonHeight;FToggle.FontSize:=12;
   FToggle.Anchor(hpLeft,FLeft);FToggle.Anchor(vpTop,-FTop);
-  { Three environment cards followed by two rows of scene elements. }
-  W:=Min(313,Max(180,FViewWidth-2*FLeft));Cols:=Max(2,Min(3,Floor((W-22)/94)));
+  { Keep the time, season and the two art styles together. No orphan car
+    tile when a fourth style control appears in the first row. }
+  W:=Min(412,Min(Max(313,0.405*FViewWidth),Max(180,FViewWidth-2*FLeft)));
+  ToolCols:=2;
+  if W>=398 then ToolCols:=4;
+  MainCols:=Max(2,Min(3,Floor((W-22)/94)));
   X:=FLeft;Y:=FTop+FButtonHeight+Gap;
   BesideButton:=FLeft+FButtonWidth+8+W<=FViewWidth;
   MaxH:=FViewHeight-Y-12;
@@ -467,12 +700,18 @@ begin
   MaxH:=Max(120,MaxH);
   { Preserve label width. Shorten only the icons to fit three rows between
     the metrics and the replay bar. Smaller viewports retain scrolling. }
+  Cols:=ToolCols;
   Tile:=(W-22-(Cols-1)*Gap)/Cols;
-  TileHeight:=Min(Tile,Max(66,Floor((MaxH-Header-Footer)/3)-Gap));N:=0;
+  TileHeight:=Min(93,Max(66,Floor((MaxH-Header-Footer)/(4 div ToolCols+6 div MainCols))-Gap));
+  N:=0;Offset:=0;
   for I:=0 to High(FTools) do if FTools[I].Parent=FContent then PlaceTile(FTools[I]);
+  Offset:=((N+Cols-1) div Cols)*(TileHeight+Gap);
+  N:=0;Cols:=MainCols;
+  Tile:=(W-22-(Cols-1)*Gap)/Cols;
   for E:=Low(E) to High(E) do PlaceTile(FTiles[E]);
   Rows:=(N+Cols-1) div Cols;
-  GridHeight:=Rows*(TileHeight+Gap);H:=Header+GridHeight+Footer;
+  GridHeight:=Offset+Rows*(TileHeight+Gap);H:=Header+GridHeight+Footer;
+  Offset:=0;
   if FAdvanced<>nil then begin
     N:=0;
     for I:=0 to High(FTools) do if FTools[I].Parent=FAdvanced then PlaceTile(FTools[I]);
@@ -484,6 +723,34 @@ begin
     if FAdvancedOpen then H:=H+FAdvanced.Height+6;
   end;
   FContent.Width:=W-22;FContent.Height:=H-Header;
+  if FShotButton.Exists then begin
+    FTitle.Exists:=(W>=268) and (not FShowingShots or (W>=390));
+    FShotButton.Width:=Min(94,Max(55,Floor((W-60)*0.43)));
+    FAutoCuts.Width:=W-60-FShotButton.Width;
+    if FTitle.Exists then FAutoCuts.Width:=Min(118,FAutoCuts.Width);
+    FAutoCuts.Anchor(hpRight,-52-FShotButton.Width);
+    if W<266 then FAutoCuts.FontSize:=9 else FAutoCuts.FontSize:=12;
+    if (W<350) or (FShowingShots and (W<406)) then FTitle.FontSize:=13 else FTitle.FontSize:=16;
+  end;
+  if FShowingShots then begin
+    { The replay bar uses the bottom of a short screen. When docked
+      beside the buttons, use the space up to the actual sensor strip.
+      Keep large tap targets and the scroll area on still smaller screens. }
+    if BesideButton and (FHudBottom>0) and (MaxH<295) then
+      MaxH:=Max(MaxH,Min(295,FViewHeight-FHudBottom-18));
+    if MaxH<269 then begin Gap:=4;ShotHeader:=40 end;
+    FShots.Anchor(vpTop,-ShotHeader);
+    N:=0;Cols:=MainCols;Offset:=0;
+    Tile:=(W-22-(Cols-1)*Gap)/Cols;
+    Rows:=(Length(FShotTiles)+Cols-1) div Cols;
+    TileHeight:=Min(107,Max(46,Floor((MaxH-ShotHeader-6+Gap)/Max(Rows,1))-Gap));
+    for I:=0 to High(FShotTiles) do begin
+      FShotTiles[I].ShortShot(TileHeight<68);PlaceTile(FShotTiles[I]);
+    end;
+    FShots.ScrollArea.Width:=W-22;
+    FShots.ScrollArea.Height:=Rows*(TileHeight+Gap)-Gap;
+    H:=ShotHeader+FShots.ScrollArea.Height+6;
+  end;
   H:=Min(H,MaxH);
   if Y+H>FViewHeight-12 then begin
     Y:=Max(12,FViewHeight-H-12);
@@ -491,6 +758,7 @@ begin
   end;
   FPanel.Width:=W;FPanel.Height:=H;FPanel.Anchor(hpLeft,X);FPanel.Anchor(vpTop,-Y);
   FScroll.Width:=W-16;FScroll.Height:=H-Header-8;
+  FShots.Width:=FScroll.Width;FShots.Height:=H-ShotHeader-6;
   FAdvancedButton.Width:=W-22;FAdvancedButton.Anchor(hpLeft,0);FAdvancedButton.Anchor(vpTop,-GridHeight);
   if FAdvanced<>nil then begin
     FAdvanced.Exists:=FAdvancedOpen;FAdvanced.Anchor(hpLeft,0);FAdvanced.Anchor(vpTop,-GridHeight-34);

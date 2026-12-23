@@ -22,6 +22,7 @@ type
     FLocalWarmIndex:Integer;
     FShaderCatalog:TWorldShaderCatalog;
     FCharacterShaderCatalog:TCharacterShaderCatalog;
+    FSteppingCatalog:TCharacterShaderCatalog;
     FReady,FWorldPrepared,FSharedPrepared:Boolean;
     FEpoch:QWord;
     FPreparationMs:array[TRidePreparationStage] of Double;
@@ -88,7 +89,13 @@ begin
   {$ifdef MSWINDOWS}EndCharacterImageCache;{$endif}
   FReady:=False;
   FreeAndNil(FShaderCatalog);
-  FreeAndNil(FCharacterShaderCatalog);
+  { Building a sample bicycle can service a queued stop in BuildYield.
+    Detach immediately. The active step still owns the partial model until
+    its constructor (including its exception cleanup) has returned. }
+  if (FCharacterShaderCatalog<>nil) and (FCharacterShaderCatalog=FSteppingCatalog) then begin
+    FCharacterShaderCatalog.Invalidate;
+    FCharacterShaderCatalog:=nil;
+  end else FreeAndNil(FCharacterShaderCatalog);
 end;
 
 procedure TRidePreparation.DetachLocal;
@@ -238,8 +245,18 @@ begin
     Exit;
   end;
   if (Scene.Dream<>nil) and not Scene.Dream.WarmPrograms(Scene.View) then Exit;
-  if Scene.SharedShadows then Result:=FCharacterShaderCatalog.Step(Scene.View,bsmNone)
-  else Result:=FCharacterShaderCatalog.Step(Scene.View,bsmCGE);
+  if (FCharacterShaderCatalog=nil) or (FSteppingCatalog<>nil) then Exit;
+  FSteppingCatalog:=FCharacterShaderCatalog;
+  try
+    if Scene.SharedShadows then Result:=FSteppingCatalog.Step(Scene.View,bsmNone)
+    else Result:=FSteppingCatalog.Step(Scene.View,bsmCGE);
+  finally
+    if FSteppingCatalog=FCharacterShaderCatalog then FSteppingCatalog:=nil
+    else begin
+      Result:=False;
+      FreeAndNil(FSteppingCatalog);
+    end;
+  end;
 end;
 
 procedure TRidePreparation.Step(const Scene:TRideSceneSources;Agent:TPhysicalAgent;

@@ -32,6 +32,8 @@ type
   private
     FNextRoad: TRoadGroundEffect;
     FMode: TSFFloat;
+    FSnowPrints: TMFVec4f;
+    FPrintRevision: QWord;
   public
     constructor Create(const AX3DName: string = ''; const ABaseUrl: string = ''); override;
     destructor Destroy; override;
@@ -51,7 +53,7 @@ function RoadMaterialDebug: string;
 
 implementation
 
-uses RenderComplexity, Math, Generics.Collections, IniFiles, {$ifdef OpenGLES}CastleGLES, RenderGLES{$else}CastleGL{$endif}, CastleApplicationProperties,
+uses Osm3dSnowPrints, RenderComplexity, Math, Generics.Collections, IniFiles, {$ifdef OpenGLES}CastleGLES, RenderGLES{$else}CastleGL{$endif}, CastleApplicationProperties,
   CastleTimeUtils, CastleLog, CastleFilesUtils, CastleUriUtils,
   CastleRenderOptions, CastleInternalRenderer, CastleRendererInternalShader,
   CastleRendererInternalTextureEnv, Osm3dRenderInstanced;
@@ -120,9 +122,11 @@ type
 var
   Lock: TRTLCriticalSection;
   Profiles: array of TProfile;
+  ProfileCount:Integer;
   ProfileMap: specialize TDictionary<string,Integer>;
   Attributes: TRoadCoordAttribute = nil;
   RoadRequestRevision: QWord = 0;
+  BoundPrintRevision: QWord = 0;
   Effects: TRoadGroundEffect = nil;
   CurrentMode: TRoadMaterialMode = rmmCached;
   Cache: TCache = nil;
@@ -196,7 +200,9 @@ begin
     '    }' + #10 +
     '    color=textureGrad(rp_color,at,gx,gy);' + #10 +
     '    normalData=textureGrad(rp_normal,at,gx,gy);' + #10 +
-    '    if(unpaved<.5)refine*=max(smoothstep(0.005,0.08,1.0-normalData.z),smoothstep(0.001,0.004,abs(surfaceHeight)));' + #10 +
+    '    // The 67 mm cache texel cannot decide whether a 6 mm seam is present.' + #10 +
+    '    bool slab=unpaved<.5 && mod(style.z,256.)>=128. && floor(mod(style.z,16.)*.5)==5.;' + #10 +
+    '    if(unpaved<.5 && !slab)refine*=max(smoothstep(0.005,0.08,1.0-normalData.z),smoothstep(0.001,0.004,abs(surfaceHeight)));' + #10 +
     '  } else { color=vec4(0); normalData=vec4(0.5,0.5,1.0,0.0); }' + #10 +
     '  // The page stores centimeters per texel. Resolve subtexel fractures' + #10 +
     '  // at screen resolution nearby, smoothly returning to cached relief.' + #10 +
@@ -221,6 +227,17 @@ begin
     '}' + #10;
 end;
 
+{ Lock is held. Profile zero means direct evaluation. Growing by one
+  would repeatedly copy all live lane layouts inside the render lock. }
+function ReserveRoadProfile:Integer;
+begin
+  Result:=ProfileCount;
+  if Result>=MaxProfiles then Exit(0);
+  if Result=Length(Profiles) then
+    SetLength(Profiles,Min(MaxProfiles,2*Result));
+  Inc(ProfileCount);
+end;
+
 function RoadMaterialRegister(AWay: Int64; AWidth: Single; MotorLanes: Integer; const Layout:TRoadLaneLayout; out Seed: Single; Condition: Integer; Concrete: Boolean; Unpaved: Integer): Integer;
 var Key: string; H: QWord; I:Integer;
 begin
@@ -238,9 +255,8 @@ begin
   EnterCriticalSection(Lock);
   try
     if ProfileMap.TryGetValue(Key,Result) then Exit;
-    Result := Length(Profiles);
-    if Result >= MaxProfiles then Exit(0); // direct, never a wrong cache entry
-    SetLength(Profiles,Result+1);
+    Result:=ReserveRoadProfile;
+    if Result=0 then Exit;
     Profiles[Result].Width := AWidth;
     Profiles[Result].Layout := Layout;
     Profiles[Result].MotorLanes := MotorLanes;
@@ -260,8 +276,8 @@ begin
   EnterCriticalSection(Lock);
   try
     if ProfileMap.TryGetValue(Key,Result) then Exit;
-    Result:=Length(Profiles); if Result>=MaxProfiles then Exit(0);
-    SetLength(Profiles,Result+1);
+    Result:=ReserveRoadProfile;
+    if Result=0 then Exit;
     Profiles[Result].Width:=16; Profiles[Result].Seed:=0;
     Profiles[Result].Origin:=(Row+0.5)*16;
     Profiles[Result].AreaRow:=Row; Profiles[Result].IsArea:=True;
@@ -324,12 +340,17 @@ end;
 
 constructor TRoadGroundEffect.Create(const AX3DName, ABaseUrl: string);
 const Names: array[0..4] of string = ('rp_color','rp_normal','rp_table','rp_layout','rp_height');
-var N: TRoadTextureNode; I: Integer;
+var N: TRoadTextureNode; I: Integer;Empty:TSnowPrintRows;
 begin
   inherited;
   AttachRenderComplexity(Self,rdWorld);
   FMode := TSFFloat.Create(Self,True,'rp_mode',Ord(CurrentMode));
   AddCustomField(FMode);
+  { Effects can be created on tile workers. Only the main render hook
+    takes the latest active print list. }
+  Empty:=Default(TSnowPrintRows);
+  FSnowPrints:=TMFVec4f.Create(Self,True,'gc_paw_marks',Empty);
+  AddCustomField(FSnowPrints);
   for I:=0 to 4 do
   begin
     N:=TRoadTextureNode.Create; N.Kind:=I;
@@ -340,6 +361,7 @@ begin
     // A worker may have constructed this effect while the UI switched mode.
     FMode.Value:=Ord(CurrentMode);
     FNextRoad:=Effects; Effects:=Self;
+    BoundPrintRevision:=0;
   finally LeaveCriticalSection(Lock) end;
 end;
 
@@ -462,12 +484,12 @@ procedure TCache.UploadLayouts;
 var OldTex,I,J,K,Rows,Columns,Capacity,MaxSize:Integer;
   Data:array of Single; Sum:Single;
 begin
-  if UploadedLayouts=Length(Profiles) then Exit;
+  if UploadedLayouts=ProfileCount then Exit;
   { Header followed by exact lane boundaries, four per texel. Allocation
     no longer scales with the narrowest lane anywhere in the session. }
   Columns:=1+(ROAD_MAX_LANES+4) div 4;
   Capacity:=Max(256,LayoutCapacity);
-  while Capacity<Length(Profiles) do Capacity:=Min(MaxProfiles,Capacity*2);
+  while Capacity<ProfileCount do Capacity:=Min(MaxProfiles,Capacity*2);
   glGetIntegerv(GL_MAX_TEXTURE_SIZE,@MaxSize);
   if (Columns>MaxSize) or (Capacity>MaxSize) then
     raise Exception.Create('Road lane table exceeds GL_MAX_TEXTURE_SIZE');
@@ -483,7 +505,7 @@ begin
       glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAX_LEVEL,0);
       LayoutColumns:=Columns; LayoutCapacity:=Capacity; UploadedLayouts:=0;
     end;
-    Rows:=Length(Profiles)-UploadedLayouts; SetLength(Data,Rows*Columns*4);
+    Rows:=ProfileCount-UploadedLayouts; SetLength(Data,Rows*Columns*4);
     for I:=0 to Rows-1 do
     with Profiles[UploadedLayouts+I].Layout do
     begin
@@ -496,7 +518,7 @@ begin
       end;
     end;
     glTexSubImage2D(GL_TEXTURE_2D,0,0,UploadedLayouts,Columns,Rows,GL_RGBA,GL_FLOAT,@Data[0]);
-    UploadedLayouts:=Length(Profiles);
+    UploadedLayouts:=ProfileCount;
   finally glBindTexture(GL_TEXTURE_2D,OldTex) end;
 end;
 
@@ -650,7 +672,7 @@ begin
       Dz:=Max(Max(R.MinZ-Focus.Z,Focus.Z-R.MaxZ),0.0);
       Distance:=Dx*Dx+Dz*Dz;
       Inc(RequestCount); ClosestSquared:=Min(ClosestSquared,Distance);
-      if (Distance>RadiusSquared) or (R.Profile<=0) or (R.Profile>=Length(Profiles)) then Continue;
+      if (Distance>RadiusSquared) or (R.Profile<=0) or (R.Profile>=ProfileCount) then Continue;
       Address:=PageAddress(R.Profile,R.Block);
       if not WantedByAddress.TryGetValue(Address,Index) or (Index>=WantedCount) or
          (Wanted[Index].Address<>Address) then begin
@@ -668,6 +690,22 @@ begin
   FocusPosition:=Focus; RequestRevision:=RoadRequestRevision; SelectionValid:=True; Settled:=False;
 end;
 
+procedure PublishSnowPrints;
+var E:TRoadGroundEffect;N:Integer;
+begin
+  if BoundPrintRevision=SnowPrintRevision then Exit;
+  N:=SnowPrintFirst+Round(SnowPrintRows[0].W);
+  E:=Effects;
+  while E<>nil do begin
+    if E.FPrintRevision<>SnowPrintRevision then begin
+      E.FSnowPrints.Send(Slice(SnowPrintRows,N));
+      E.FPrintRevision:=SnowPrintRevision;
+    end;
+    E:=E.FNextRoad;
+  end;
+  BoundPrintRevision:=SnowPrintRevision;
+end;
+
 procedure RoadMaterialRender(const Focus: TVector3);
 var
   I,J,Slot,BestP,BestB,Address: Integer;
@@ -682,6 +720,7 @@ begin
   if CurrentMode=rmmLegacy then Exit;
   EnterCriticalSection(Lock);
   try
+    PublishSnowPrints;
     if Attributes=nil then Exit;
     if Cache=nil then Cache:=TCache.Create;
     Cache.UploadLayouts;
@@ -775,7 +814,7 @@ function RoadMaterialDebug: string;
 begin
   EnterCriticalSection(Lock);
   try
-    Result:='mode='+RoadMaterialModeName+' profiles='+IntToStr(Length(Profiles)-1);
+    Result:='mode='+RoadMaterialModeName+' profiles='+IntToStr(ProfileCount-1);
     if Cache<>nil then
       Result:=Result+Format(' pages_generated=%d hits=%d misses=%d submit_ms=%.3f failed=%s',
         [Cache.Generated,Cache.Hits,Cache.Misses,Cache.LastSubmitMs,BoolToStr(Cache.Failed,True)])+
@@ -802,7 +841,8 @@ end;
 initialization
   InitCriticalSection(Lock);
   ProfileMap:=specialize TDictionary<string,Integer>.Create;
-  SetLength(Profiles,1);
+  ProfileCount:=1;
+  SetLength(Profiles,256);
   {$ifndef ANDROID}LoadPreference;{$endif}
   TTextureResource.RegisterClass(TRoadTextureResource);
 finalization

@@ -1,511 +1,577 @@
 unit GameViewStart;
 {$mode objfpc}{$H+}{$codepage UTF8}
 interface
-uses Classes,SysUtils,fpjson,CastleUIControls,CastleControls,GameMenuTile,GameMenuTheme;
+uses Classes,SysUtils,fpjson,CastleUIControls,CastleControls,GameMenuTile,GameMenuTheme,GameMenuKit,GameMenuRoutes;
 type
   TStartPage=class(TMenuEmbeddedPage)
   private
-    FEyebrow,FTitle,FHint:TCastleLabel;
-    FCards:array[1..2]of TMenuPanel;
-    FCardTitles,FCardHints:array[1..2]of TCastleLabel;
-    FCardIcons,FCardArrows:array[1..2]of TMenuGlyph;
-    FButtons:array[0..3]of TMenuButton;
+    FRoute:TMenuRoute;
+    FCover:TMenuCover;
+    FType,FDetails,FName1,FName2,FOptionsTitle,FRecoverName,FPlanName:TMenuLabel;
+    FSourceGlyph:TMenuGlyph;
+    FLaunch,FChange,FAbout,FSave,FInput,FRider:TMenuAction;
+    FOptions,FRecoveryPanel,FPlanPanel:TMenuPanel;
+    FOption:array[0..3]of TMenuAction;
+    FLine:array[1..3]of TMenuPanel;
     FRecovery:TJSONObject;
-    FContinue,FFinishSaved:TMenuButton;
-    FTodayOnly:TMenuButton;
-    FTodayKey,FTodayName,FScheduleLanguage:String;
+    FContinue,FFinishSaved,FTodayRide,FTodayOnly,FRepeat:TMenuButton;
+    FTodayKey,FTodayName,FScheduleLanguage,FOwnerKey,FFinishId:String;
     FScheduleRevision:QWord;
-    FLocalRidersTitle,FLocalRidersHint:TCastleLabel;
-    FLocalRidersMinus,FLocalRidersPlus:TMenuButton;
-    FLocalAccounts,FLocalSignIn:array[0..7]of TMenuButton;
-    FLocalRidersSignature:String;
-    FLocalRidersPoll,FRequiredHeight:Single;
-    procedure ClickRiderCount(Sender:TObject);
-    procedure ClickRiderAccount(Sender:TObject);
-    procedure ClickRiderSignIn(Sender:TObject);
+    FRequiredHeight,FViewportHeight,FStatusTick:Single;
+    FReadyGeneration:Cardinal;
+    FReflowing:Boolean;
     procedure UpdateToday;
-    procedure ClickTodayOnly(Sender:TObject);
     procedure ClickContinue(Sender:TObject);
     procedure ClickFinishSaved(Sender:TObject);
+    procedure FinishSaved(Sender:TObject);
     procedure ClickAction(Sender:TObject);
+    procedure UpdateRecording;
+    procedure OpenScene(Section:Integer);
+    procedure ChooseScene(Sender:TObject);
+    procedure LayoutCover(W,H:Single;Portrait:Boolean);
+    procedure RefreshRoute;
+    function IsExplore:Boolean;
+    procedure SetViewportHeight(Value:Single);
   public
     constructor Create(AOwner:TComponent);override;
     destructor Destroy;override;
     procedure RefreshLocalRiders;
     property RequiredHeight:Single read FRequiredHeight;
+    property ViewportHeight:Single read FViewportHeight write SetViewportHeight;
     procedure PageShown;override;
+    procedure PageHidden;override;
     procedure Update(const SecondsPassed:Single;var HandleInput:Boolean);override;
     procedure Resize;override;
-  end;
-  THistoryPage=class(TMenuEmbeddedPage)
-  private
-    FProfileIndex:Integer;
-    FOwnerKey,FHistorySignature:String;
-    FHistoryPoll:Single;
-    procedure SetProfileIndex(Value:Integer);
-    procedure ClickRider(Sender:TObject);
-    function CheckOwner:Boolean;
-  private
-    FScroll:TCastleScrollView;
-    FContent:TCastleUserInterface;
-    FOwner:TComponent;
-    FItems:TJSONArray;
-    FDetails:TJSONObject;
-    FLastWidth:Single;
-    procedure Build;
-    procedure ClickItem(Sender:TObject);
-    procedure ClickRepeat(Sender:TObject);
-    procedure ClickBack(Sender:TObject);
-    procedure ClickExport(Sender:TObject);
-    procedure ClickExportFit(Sender:TObject);
-    procedure ClickContinue(Sender:TObject);
-    procedure ClickFinishSaved(Sender:TObject);
-  public
-    property ProfileIndex:Integer read FProfileIndex write SetProfileIndex;
-    procedure Update(const SecondsPassed:Single;var HandleInput:Boolean);override;
-    constructor Create(AOwner:TComponent);override;
-    destructor Destroy;override;
-    procedure PageShown;override;
-    procedure ShowResult;
-    procedure Resize;override;
-    function HandleBack:Boolean;override;
   end;
 implementation
-uses GameRiderPalette,GameTravelUI, Math,CastleVectors,CastleColors,CastleWindow,CastleURIUtils,CastleApplicationProperties,UiTranslations,
+uses GameRideStyle,GameMenuSheets,GameViewCatalog,AppSettings,GameRideMenuStatus,GameReadyRoutes,GameTravel,GameTravelUI, Math,CastleVectors,CastleColors,CastleWindow,CastleURIUtils,CastleApplicationProperties,UiTranslations,
   CastleMessages,
-  GameViewMenu,GameUserData,GameRideHistory,WorkoutFile,GameSensorLog,FitFile,
+  GameViewMenu,GameUserData,GameRideHistory,WorkoutFile,
   RideUploadQueue,VeloSiteAPI,GameWorkoutSchedule,GameViewSchedule;
+
+const
+  SeasonTitles:array[0..3]of String=('Spring','Summer','Autumn','Winter');
+  PhaseTitles:array[0..7]of String=('Noon 12:00','Afternoon 16:30','Sunset 18:00',
+    'Dusk 19:30','Night 23:00','Predawn 04:45','Dawn 06:00','Morning 08:00');
+  PhaseShort:array[0..7]of String=('Day','Afternoon','Sunset','Dusk','Night','Predawn','Dawn','Morning');
+  OptionIcons:array[0..3]of TMenuGlyphKind=(mgBicycle,mgTraining,mgGroup,mgSun);
+  OptionLabels:array[0..3]of String=('Travel mode','Workout','Participants','Atmosphere');
+  OptionNames:array[0..3]of String=('TravelMode','QuickIntervals','Participants','Atmosphere');
 
 constructor TStartPage.Create(AOwner:TComponent);
 var I:Integer;
-const Captions:array[0..3]of String=('Just ride','Intervals','Choose a route','Repeat last workout');
-      Names:array[0..3]of String=('QuickRide','QuickIntervals','ChooseRoute','RepeatWorkout');
 begin
   inherited;FullSize:=True;
-  FEyebrow:=TMenuLabel.Create(Self);BindTravelText(FEyebrow, 'YOUR NEXT RIDE');FEyebrow.Color:=MenuMuted;InsertFront(FEyebrow);
-  FTitle:=TMenuLabel.Create(Self);BindTravelText(FTitle, 'Where will you ride today?');FTitle.CustomFont:=MenuFont(True);InsertFront(FTitle);
-  FHint:=TMenuLabel.Create(Self);BindTravelText(FHint, 'A ride, a workout, a new route. Start with what feels right.');FHint.Color:=MenuMuted;InsertFront(FHint);
+  FRecoveryPanel:=NewPanel(Self);
+  FRecoverName:=NewText(FRecoveryPanel,'',16,True);
+  FContinue:=NewButton(FRecoveryPanel,'ContinueSavedRide','',@ClickContinue,mbPrimary);
+  FFinishSaved:=NewButton(FRecoveryPanel,'FinishSavedRide','',@ClickFinishSaved,mbDanger);
+  FRecoveryPanel.Exists:=False;
+  FCover:=TMenuCover.Create(Self);FCover.Illustrations:=ViewMenu.Art;InsertFront(FCover);
+  FSourceGlyph:=NewSymbol(FCover,mgMountain,MenuLime);
+  FType:=NewText(FCover,'',14,True);FType.Color:=White;
+  FDetails:=NewText(FCover,'',16,True);FDetails.Color:=White;
+  FName1:=NewText(FCover,'',52,True);FName1.CustomFont:=MenuHeading;FName1.Color:=White;
+  FName2:=NewText(FCover,'',52,True);FName2.CustomFont:=MenuHeading;FName2.Color:=White;
+  FLaunch:=NewAction(FCover,'QuickRide',mgPlay,'',@ClickAction,mbStart,0);
+  FChange:=NewAction(FCover,'ChooseRoute',mgRoute,'',@ClickAction,mbNight,1);
+  FInput:=NewAction(FCover,'RideInput',mgKeys,'',@ClickAction,mbGhost,2);
+  FInput.CustomTextColor:=White;FInput.CustomColorFocused:=MenuNight;FInput.CustomColorPressed:=MenuAccent;
+  FAbout:=NewAction(FCover,'AboutRoute',mgInfo,'',@ClickAction,mbNight,3);
+  FSave:=NewAction(FCover,'FavoriteRoute',mgFavorite,'',@ClickAction,mbNight,4);
+  FOptionsTitle:=NewText(Self,'',21,True);FOptionsTitle.CustomFont:=MenuHeading;
+  FRider:=NewAction(Self,'RiderAndBike',mgBicycle,'',@ClickAction,mbGhost,5);
+  FRider.CustomTextColor:=MenuAccent;
+  FOptions:=NewPanel(Self,18);
   for I:=0 to 3 do begin
-    FButtons[I]:=TMenuButton.Create(Self);FButtons[I].Name:=Names[I];FButtons[I].AutoSize:=False;
-    FButtons[I].AutoIcon:=False;FButtons[I].Tag:=I;if I in [0,3]then BindTravelText(FButtons[I],Captions[I]);
-    FButtons[I].OnClick:=@ClickAction;
-    if I in [1,2]then begin
-      FCards[I]:=TMenuPanel.Create(Self);InsertFront(FCards[I]);
-      FCardIcons[I]:=TMenuGlyph.Create(Self);FCardIcons[I].Color:=MenuAccent;
-      if I=1 then FCardIcons[I].Kind:=mgTraining else FCardIcons[I].Kind:=mgWorld;
-      FCards[I].InsertFront(FCardIcons[I]);
-      FCardArrows[I]:=TMenuGlyph.Create(Self);FCardArrows[I].Kind:=mgArrow;FCards[I].InsertFront(FCardArrows[I]);
-      FCardTitles[I]:=TMenuLabel.Create(Self);BindUiText(FCardTitles[I],Captions[I]);FCardTitles[I].CustomFont:=MenuFont(True);FCards[I].InsertFront(FCardTitles[I]);
-      FCardHints[I]:=TMenuLabel.Create(Self);FCardHints[I].Color:=MenuMuted;
-      if I=1 then BindUiText(FCardHints[I],'Ready workouts or your own')else BindUiText(FCardHints[I],'Real roads and dream worlds');
-      FCards[I].InsertFront(FCardHints[I]);
-      FButtons[I].Caption:='';FButtons[I].FullSize:=True;FButtons[I].CustomColorNormal:=Vector4(0,0,0,0);
-      FButtons[I].CustomColorFocused:=Vector4(0.4,0.8,0.9,0.06);FButtons[I].CustomColorPressed:=Vector4(0.4,0.8,0.9,0.12);
-      FCards[I].InsertFront(FButtons[I]);
-    end else InsertFront(FButtons[I]);
+    FOption[I]:=NewAction(FOptions,OptionNames[I],OptionIcons[I],'',@ClickAction,mbGhost,6+I);
+    FOption[I].CustomTextColor:=MenuText;
+    if I>0 then begin FLine[I]:=NewPanel(FOptions,0);FLine[I].Color:=MenuBorder;FLine[I].Stroke.W:=0 end;
   end;
-  FTodayOnly:=TMenuButton.Create(Self);FTodayOnly.Name:='TodayWorkoutOnly';
-  FTodayOnly.AutoSize:=False;FTodayOnly.AutoIcon:=False;FTodayOnly.Style:=mbGhost;
-  BindUiText(FTodayOnly,'Workout only');FTodayOnly.OnClick:=@ClickTodayOnly;
-  FTodayOnly.Exists:=False;FCards[1].InsertFront(FTodayOnly);
-  FButtons[0].Style:=mbPrimary;
-  FButtons[3].Style:=mbGhost;
-  FContinue:=TMenuButton.Create(Self);FContinue.Name:='ContinueSavedRide';FContinue.AutoSize:=False;
-  BindUiText(FContinue,'Continue saved ride');FContinue.OnClick:=@ClickContinue;InsertFront(FContinue);
-  FFinishSaved:=TMenuButton.Create(Self);FFinishSaved.Name:='FinishSavedRide';FFinishSaved.AutoSize:=False;
-  BindUiText(FFinishSaved,'Finish saved ride');FFinishSaved.OnClick:=@ClickFinishSaved;InsertFront(FFinishSaved);
-  FContinue.Exists:=False;FFinishSaved.Exists:=False;
-  FLocalRidersTitle:=TMenuLabel.Create(Self);FLocalRidersTitle.Color:=MenuText;InsertFront(FLocalRidersTitle);
-  FLocalRidersHint:=TMenuLabel.Create(Self);FLocalRidersHint.Color:=MenuMuted;InsertFront(FLocalRidersHint);
-  FLocalRidersMinus:=TMenuButton.Create(Self);FLocalRidersMinus.Name:='LocalRidersDecrease';
-  FLocalRidersMinus.AutoSize:=False;FLocalRidersMinus.AutoIcon:=False;FLocalRidersMinus.Caption:='-';
-  FLocalRidersMinus.Tag:=-1;FLocalRidersMinus.OnClick:=@ClickRiderCount;InsertFront(FLocalRidersMinus);
-  FLocalRidersPlus:=TMenuButton.Create(Self);FLocalRidersPlus.Name:='LocalRidersIncrease';
-  FLocalRidersPlus.AutoSize:=False;FLocalRidersPlus.AutoIcon:=False;FLocalRidersPlus.Caption:='+';
-  FLocalRidersPlus.Tag:=1;FLocalRidersPlus.OnClick:=@ClickRiderCount;InsertFront(FLocalRidersPlus);
-  for I:=0 to High(FLocalAccounts)do begin
-    FLocalAccounts[I]:=TMenuButton.Create(Self);FLocalAccounts[I].AutoSize:=False;FLocalAccounts[I].AutoIcon:=False;
-    FLocalAccounts[I].Name:='LocalRiderAccount'+IntToStr(I+1);FLocalAccounts[I].Tag:=I;
-    FLocalAccounts[I].Style:=mbGhost;FLocalAccounts[I].OnClick:=@ClickRiderAccount;InsertFront(FLocalAccounts[I]);
-    FLocalSignIn[I]:=TMenuButton.Create(Self);FLocalSignIn[I].AutoSize:=False;FLocalSignIn[I].AutoIcon:=False;
-    FLocalSignIn[I].Name:='LocalRiderSignIn'+IntToStr(I+1);FLocalSignIn[I].Tag:=I;
-    FLocalSignIn[I].OnClick:=@ClickRiderSignIn;BindUiText(FLocalSignIn[I],'Sign in');InsertFront(FLocalSignIn[I]);
-  end;
-  RefreshLocalRiders;
+  FPlanPanel:=NewPanel(Self);FPlanPanel.Exists:=False;
+  FPlanName:=NewText(FPlanPanel,'',16,True);
+  FTodayRide:=NewButton(FPlanPanel,'TodayWorkout3D','',@ClickAction,mbPrimary,10);
+  FTodayOnly:=NewButton(FPlanPanel,'TodayWorkoutOnly','',@ClickAction,mbWhite,11);
+  FRepeat:=NewButton(Self,'RepeatWorkout','',@ClickAction,mbGhost,12);FRepeat.Exists:=False;
 end;
+
 destructor TStartPage.Destroy;
-begin FRecovery.Free;inherited;end;
+begin FRoute.Free;FRecovery.Free;inherited end;
+
+function TStartPage.IsExplore:Boolean;
+begin Result:=(Settings.TravelMode<>travelBicycle)or Settings.ExploreBicycle end;
+
+procedure TStartPage.RefreshRoute;
+begin
+  FreeAndNil(FRoute);FReadyGeneration:=ReadyRoutes.Generation;
+  if not IsExplore then FRoute:=CurrentMenuRoute;
+  if Assigned(FRoute)then FCover.WorldId:=FRoute.ArtId else FCover.WorldId:='';
+end;
+
+procedure TStartPage.PageShown;
+begin
+  inherited;
+  FOwnerKey:=RiderDataDir(0);FreeAndNil(FRecovery);
+  if not ViewMenu.SessionUnderneath then FRecovery:=RideHistory.LatestUnfinished;
+  FRecoveryPanel.Exists:=FRecovery<>nil;
+  FRepeat.Exists:=UserPreference('last_workout')<>'';
+  RefreshRoute;
+  WorkoutSchedule.Tick;UpdateToday;
+  Resize;
+end;
+
+procedure TStartPage.PageHidden;
+var Details:TRouteDetailsSheet;
+begin
+  Details:=TRouteDetailsSheet(FindComponent('SelectedRouteDetails'));
+  if Details<>nil then Details.Dismiss;
+  inherited;
+end;
+
 procedure TStartPage.ClickContinue(Sender:TObject);
 begin
+  if FOwnerKey<>RiderDataDir(0)then begin PageShown;Exit end;
   try if FRecovery<>nil then ViewMenu.ResumeActivity(FRecovery);
   except on E:Exception do MessageOK(Application.MainWindow,
     UiText('Continue saved ride')+': '+E.Message);end;
 end;
+
 procedure TStartPage.ClickFinishSaved(Sender:TObject);
 begin
+  if(FRecovery=nil)or(FOwnerKey<>RiderDataDir(0))then Exit;
+  FFinishId:=FRecovery.Get('id','');
+  ConfirmMenuAction(Self,Container,UiText('Finish saved ride?'),
+    MenuRiderName(0)+UiSeparator+FRecovery.Get('title','')+UiSeparator+
+      FormatWorkoutDuration(FRecovery.Get('seconds',0.0)),
+    UiText('The result will stay in history. This ride cannot be resumed after finishing.'),
+    UiText('Finish ride'),@FinishSaved);
+end;
+
+procedure TStartPage.FinishSaved(Sender:TObject);
+begin
+  if not Exists or(FOwnerKey<>RiderDataDir(0))or(FRecovery=nil)or
+    (FFinishId='')or(FRecovery.Get('id','')<>FFinishId)then Exit;
   try RideHistory.CompleteSaved(FRecovery);UploadQueue.Scan;PageShown;
   except on E:Exception do MessageOK(Application.MainWindow,
     UiText('Could not finish saved ride')+': '+E.Message);end;
 end;
-procedure TStartPage.PageShown;
-begin
-  inherited;FreeAndNil(FRecovery);
-  if not ViewMenu.SessionUnderneath then FRecovery:=RideHistory.LatestUnfinished;
-  FContinue.Exists:=FRecovery<>nil;FFinishSaved.Exists:=FRecovery<>nil;
-  WorkoutSchedule.Tick;UpdateToday;
-  FButtons[3].Exists:=UserPreference('last_workout')<>'';RefreshLocalRiders;Resize;
-end;
-procedure TStartPage.ClickTodayOnly(Sender:TObject);
-begin StartScheduledWorkout(FTodayKey,True);end;
+
 procedure TStartPage.UpdateToday;
 var E:TJSONObject;
 begin
   FScheduleRevision:=WorkoutSchedule.Revision;FScheduleLanguage:=UiLanguage;E:=WorkoutSchedule.Today;
-  FTodayKey:='';
+  FTodayKey:='';FTodayName:='';
   if E<>nil then begin
-    FTodayKey:=WorkoutSchedule.EventKey(E);
-    BindUiText(FCardTitles[1],'Today''s workout');
-    FTodayName:=E.Get('name','');
-    if E.Get('duration',0)>0 then FTodayName:=FTodayName+' · '+FormatWorkoutDuration(E.Get('duration',0));
-  end else begin
-    BindUiText(FCardTitles[1],'Intervals');BindUiText(FCardHints[1],'Ready workouts or your own');
+    FTodayKey:=WorkoutSchedule.EventKey(E);FTodayName:=E.Get('name','');
+    if E.Get('duration',0)>0 then FTodayName:=FTodayName+UiSeparator+FormatWorkoutDuration(E.Get('duration',0));
   end;
-  FTodayOnly.Exists:=E<>nil;Resize;
+  FPlanPanel.Exists:=FTodayKey<>'';
 end;
+
 procedure TStartPage.RefreshLocalRiders;
-var I,Count:Integer;Editable:Boolean;Sig:String;
-begin
-  Count:=LocalRiderCount;Editable:=ViewMenu.LocalRidersEditable;
-  Sig:=IntToStr(Count)+'|'+BoolToStr(Editable,True)+'|'+UiLanguage;
-  for I:=0 to Count-1 do begin
-    Sig:=Sig+'|'+LocalRider(I).DisplayName+'|'+BoolToStr(RiderApi(I).IsAuthorized,True);
-    if Count>1 then Sig:=Sig+'|'+RiderPaletteSignature(I);
-  end;
-  if Sig=FLocalRidersSignature then Exit;
-  FLocalRidersSignature:=Sig;
-  FLocalRidersTitle.Caption:=UiText('Local riders')+': '+IntToStr(Count);
-  if Editable then FLocalRidersHint.Caption:=UiText('Each rider has their own avatar, bicycle and account.')
-  else FLocalRidersHint.Caption:=UiText('Finish the ride to change local riders.');
-  FLocalRidersMinus.Enabled:=Editable and(Count>1);
-  FLocalRidersPlus.Enabled:=Editable and(Count<MaxLocalRiders);
-  for I:=0 to High(FLocalAccounts)do begin
-    FLocalAccounts[I].Exists:=I<Count;FLocalSignIn[I].Exists:=False;
-    if I>=Count then Continue;
-    FLocalAccounts[I].Caption:=IntToStr(I+1)+'. '+LocalRider(I).DisplayName+'  |  '+UiText('Profile');
-    FLocalSignIn[I].Exists:=not RiderApi(I).IsAuthorized;
-    if Count>1 then begin
-      ApplyRiderMenuButtonPalette(FLocalAccounts[I],I);
-      ApplyRiderMenuButtonPalette(FLocalSignIn[I],I);
-    end else begin
-      FLocalAccounts[I].Style:=mbGhost;FLocalSignIn[I].Style:=mbSecondary;
-    end;
-  end;
-  Resize;
-end;
+begin Resize end;
 
-procedure TStartPage.ClickRiderCount(Sender:TObject);
+procedure TStartPage.SetViewportHeight(Value:Single);
 begin
-  if not ViewMenu.LocalRidersEditable then Exit;
-  SetLocalRiderCount(EnsureRange(LocalRiderCount+TComponent(Sender).Tag,1,MaxLocalRiders));
-  ViewMenu.LocalRidersChanged;
+  if Abs(Value-FViewportHeight)<0.1 then Exit;
+  FViewportHeight:=Value;Resize;
 end;
-
-procedure TStartPage.ClickRiderAccount(Sender:TObject);
-begin ViewMenu.OpenLocalRiderProfile(TComponent(Sender).Tag) end;
-procedure TStartPage.ClickRiderSignIn(Sender:TObject);
-begin ViewMenu.OpenLocalRiderLogin(TComponent(Sender).Tag) end;
 
 procedure TStartPage.Update(const SecondsPassed:Single;var HandleInput:Boolean);
+var Changed:Boolean;Details:TRouteDetailsSheet;
 begin
   inherited;
-  if(FScheduleRevision<>WorkoutSchedule.Revision)or(FScheduleLanguage<>UiLanguage)then UpdateToday;
-  FLocalRidersPoll:=FLocalRidersPoll+SecondsPassed;
-  if FLocalRidersPoll>=1 then begin FLocalRidersPoll:=0;RefreshLocalRiders end;
-end;
-procedure TStartPage.Resize;
-var S,W,Top,TitleY,HintY,ButtonY,CardY,CardW,CardH,RidersY,AccountWidth:Single;I:Integer;Compact,ShortLayout:Boolean;
-begin
-  inherited;if FButtons[3]=nil then Exit;S:=Max(0.65,Min(1,UIScale));
-  Compact:=(Container<>nil) and ((Container.UnscaledWidth<1180) or (Container.UnscaledHeight<690));
-  ShortLayout:=Compact and (Container.UnscaledHeight<560);
-  W:=Min(580/S,Max(360/S,(EffectiveWidth-48/S)*0.51));
-  W:=Min(W,EffectiveWidth-48/S);Top:=Max(24/S,Min(96/S,EffectiveHeight*0.12));
-  if EffectiveHeight<720/S then Top:=24/S;
-  if Compact and ((EffectiveWidth<700/S) or ShortLayout) then W:=EffectiveWidth-48/S;
-  FEyebrow.Exists:=not Compact;
-  FEyebrow.FontSize:=12/S;FEyebrow.Anchor(hpLeft,24/S);FEyebrow.Anchor(vpTop,-Top);
-  TitleY:=Top+38/S;if Compact then TitleY:=12/S;
-  FTitle.FontSize:=Min(52/S,W*0.115);FTitle.MaxWidth:=W;
-  if Compact then FTitle.FontSize:=32/S;if ShortLayout then FTitle.FontSize:=28/S;
-  FTitle.Anchor(hpLeft,24/S);FTitle.Anchor(vpTop,-TitleY);
-  HintY:=TitleY+FTitle.EffectiveHeight+IfThen(Compact,10,24)/S;
-  FHint.FontSize:=16/S;FHint.MaxWidth:=W-8/S;FHint.Anchor(hpLeft,24/S);FHint.Anchor(vpTop,-HintY);
-  FHint.Exists:=not (ShortLayout and (FContinue.Exists or FButtons[3].Exists));
-  ButtonY:=HintY+FHint.EffectiveHeight+IfThen(Compact,14,28)/S;
-  if not FHint.Exists then ButtonY:=HintY;
-  if(FContinue<>nil)and FContinue.Exists then begin
-    FContinue.Width:=(W-12/S)/2;FContinue.Height:=44/S;FContinue.FontSize:=15/S;
-    FContinue.Anchor(hpLeft,24/S);FContinue.Anchor(vpTop,-ButtonY);
-    FFinishSaved.Width:=FContinue.Width;FFinishSaved.Height:=44/S;FFinishSaved.FontSize:=15/S;
-    FFinishSaved.Anchor(hpLeft,24/S+FContinue.Width+12/S);FFinishSaved.Anchor(vpTop,-ButtonY);
-    ButtonY:=ButtonY+60/S;
+  Changed:=False;
+  if Assigned(FRoute)and FRoute.Poll then Changed:=True;
+  if (FReadyGeneration<>ReadyRoutes.Generation)then begin
+    FReadyGeneration:=ReadyRoutes.Generation;
+    if Assigned(FRoute)and(FRoute.Kind=rmkReal)then begin RefreshRoute;Changed:=True end;
   end;
-  FButtons[0].Width:=Min(244/S,W);FButtons[0].Height:=54/S;FButtons[0].FontSize:=18/S;
-  FButtons[0].Anchor(hpLeft,24/S);FButtons[0].Anchor(vpTop,-ButtonY);
-  CardY:=ButtonY+IfThen(Compact,66,88)/S;CardW:=(W-16/S)/2;CardH:=IfThen(Compact,132,168)/S;
-  if ShortLayout and (EffectiveWidth>660/S) then begin
-    CardY:=ButtonY;CardW:=(W-24/S)/3;
-    CardH:=Min(112/S,Max(76/S,EffectiveHeight-ButtonY-8/S-IfThen(FButtons[3].Exists,48,0)/S));
-    FButtons[0].Width:=CardW;FButtons[0].Height:=CardH;
+  if(FScheduleRevision<>WorkoutSchedule.Revision)or(FScheduleLanguage<>UiLanguage)then begin
+    UpdateToday;Changed:=True;
   end;
-  for I:=1 to 2 do begin
-    FCards[I].Width:=CardW;FCards[I].Height:=CardH;
-    FCards[I].Anchor(hpLeft,24/S+(I-1)*(CardW+16/S));FCards[I].Anchor(vpTop,-CardY);
-    if ShortLayout and (EffectiveWidth>660/S) then begin
-      FCards[I].Height:=CardH;FCards[I].Anchor(hpLeft,24/S+I*(CardW+12/S));
-    end;
-    FCardIcons[I].Width:=26/S;FCardIcons[I].Height:=26/S;
-    FCardIcons[I].Anchor(hpLeft,18/S);FCardIcons[I].Anchor(vpTop,-IfThen(Compact,12,20)/S);
-    FCardArrows[I].Width:=20/S;FCardArrows[I].Height:=20/S;
-    FCardArrows[I].Anchor(hpRight,-16/S);FCardArrows[I].Anchor(vpTop,-23/S);
-    FCardTitles[I].FontSize:=16/S;FCardTitles[I].MaxWidth:=CardW-32/S;
-    FCardTitles[I].Anchor(hpLeft,18/S);FCardTitles[I].Anchor(vpTop,-IfThen(Compact,48,66)/S);
-    FCardHints[I].Exists:=CardH>=100/S;
-    FCardHints[I].FontSize:=13/S;FCardHints[I].MaxWidth:=CardW-36/S;
-    FCardHints[I].Anchor(hpLeft,18/S);FCardHints[I].Anchor(vpTop,-(IfThen(Compact,48,66)/S+FCardTitles[I].EffectiveHeight+10/S));
+  if Changed then begin
+    Details:=TRouteDetailsSheet(FindComponent('SelectedRouteDetails'));
+    if Details<>nil then Details.RefreshDetails(FRoute);
+    Resize;
   end;
-  if FTodayOnly<>nil then begin
-    FTodayOnly.Width:=CardW-20/S;FTodayOnly.Height:=32/S;FTodayOnly.FontSize:=13/S;
-    FTodayOnly.Anchor(hpLeft,10/S);FTodayOnly.Anchor(vpBottom,4/S);
-    FButtons[1].Border.Bottom:=0;
-    if FTodayOnly.Exists then begin
-      FButtons[1].Border.Bottom:=38/S;
-      FCardTitles[1].FontSize:=14/S;FCardHints[1].FontSize:=12/S;
-      FCardHints[1].Caption:=MenuSummary(FTodayName,FCardHints[1].Font,CardW-36/S,2);
-      FCardTitles[1].Anchor(vpTop,-44/S);
-      FCardHints[1].Anchor(vpTop,-(44/S+FCardTitles[1].EffectiveHeight+8/S));
-    end;
-  end;
-  FButtons[3].Width:=W;FButtons[3].Height:=44/S;FButtons[3].FontSize:=14/S;
-  FButtons[3].Anchor(hpLeft,24/S);FButtons[3].Anchor(vpTop,-(CardY+CardH+8/S));
-  if FLocalSignIn[High(FLocalSignIn)]=nil then Exit;
-  RidersY:=CardY+CardH+24/S;
-  if FButtons[3].Exists then RidersY:=RidersY+44/S;
-  FLocalRidersTitle.FontSize:=18/S;FLocalRidersTitle.MaxWidth:=Max(40,W-100/S);
-  FLocalRidersTitle.Anchor(hpLeft,24/S);FLocalRidersTitle.Anchor(vpTop,-RidersY);
-  FLocalRidersMinus.Width:=40/S;FLocalRidersMinus.Height:=34/S;FLocalRidersMinus.FontSize:=18/S;
-  FLocalRidersMinus.Anchor(hpLeft,24/S+W-88/S);FLocalRidersMinus.Anchor(vpTop,-(RidersY-4/S));
-  FLocalRidersPlus.Width:=40/S;FLocalRidersPlus.Height:=34/S;FLocalRidersPlus.FontSize:=18/S;
-  FLocalRidersPlus.Anchor(hpLeft,24/S+W-40/S);FLocalRidersPlus.Anchor(vpTop,-(RidersY-4/S));
-  FLocalRidersHint.FontSize:=13/S;FLocalRidersHint.MaxWidth:=W;
-  FLocalRidersHint.Anchor(hpLeft,24/S);FLocalRidersHint.Anchor(vpTop,-(RidersY+36/S));
-  RidersY:=RidersY+36/S+FLocalRidersHint.EffectiveHeight+8/S;
-  for I:=0 to LocalRiderCount-1 do begin
-    AccountWidth:=W;if FLocalSignIn[I].Exists then AccountWidth:=Max(40,W-104/S);
-    FLocalAccounts[I].Width:=AccountWidth;FLocalAccounts[I].Height:=40/S;FLocalAccounts[I].FontSize:=14/S;
-    FLocalAccounts[I].Anchor(hpLeft,24/S);FLocalAccounts[I].Anchor(vpTop,-RidersY);
-    FLocalSignIn[I].Width:=96/S;FLocalSignIn[I].Height:=40/S;FLocalSignIn[I].FontSize:=14/S;
-    FLocalSignIn[I].Anchor(hpLeft,24/S+W-96/S);FLocalSignIn[I].Anchor(vpTop,-RidersY);
-    RidersY:=RidersY+46/S;
-  end;
-  FRequiredHeight:=RidersY+20/S;
-end;
-procedure TStartPage.ClickAction(Sender:TObject);
-begin case TComponent(Sender).Tag of
-  0:ViewMenu.QuickRide;1:if FTodayKey<>''then StartScheduledWorkout(FTodayKey,False)else ViewMenu.OpenTab('intervals');2:ViewMenu.OpenTab('routes');3:ViewMenu.RepeatWorkout;
-end;end;
-
-procedure THistoryPage.SetProfileIndex(Value:Integer);
-begin
-  if(Value<0)or(Value>=LocalRiderCount)then raise ERangeError.Create('Invalid rider');
-  if Value=FProfileIndex then Exit;
-  FProfileIndex:=Value;FreeAndNil(FDetails);FHistorySignature:='';
-  if FContent<>nil then PageShown;
-end;
-procedure THistoryPage.ClickRider(Sender:TObject);
-begin ProfileIndex:=TComponent(Sender).Tag;end;
-function THistoryPage.CheckOwner:Boolean;
-begin
-  Result:=(FProfileIndex<LocalRiderCount)and(FOwnerKey=RiderDataDir(FProfileIndex));
-  if Result and(FDetails<>nil)then Result:=FDetails.Get('account','')=FOwnerKey;
-  if not Result then begin FreeAndNil(FDetails);PageShown end;
-end;
-procedure THistoryPage.Update(const SecondsPassed:Single;var HandleInput:Boolean);
-var Sig:String;I:Integer;
-begin
-  inherited;FHistoryPoll:=FHistoryPoll+SecondsPassed;
-  if FHistoryPoll<0.5 then Exit;FHistoryPoll:=0;
-  if not CheckOwner then Exit;
-  Sig:=IntToStr(LocalRiderCount)+FOwnerKey+UiLanguage;
-  for I:=0 to LocalRiderCount-1 do begin
-    Sig:=Sig+'|'+LocalRider(I).DisplayName;
-    if LocalRiderCount>1 then Sig:=Sig+'|'+RiderPaletteSignature(I);
-  end;
-  if Sig<>FHistorySignature then begin FHistorySignature:=Sig;Build end;
+  FStatusTick:=FStatusTick+SecondsPassed;
+  if FStatusTick>0.5 then begin FStatusTick:=0;UpdateRecording end;
 end;
 
-constructor THistoryPage.Create(AOwner:TComponent);
-var Bg:TCastleRectangleControl;
+procedure TStartPage.UpdateRecording;
+var S,Shorter:String;D:TRideMenuStatus;
 begin
-  inherited;FullSize:=True;Bg:=TCastleRectangleControl.Create(Self);Bg.FullSize:=True;
-  Bg.Color:=MenuBackground;InsertBack(Bg);
-  FScroll:=TMenuScrollView.Create(Self);FScroll.FullSize:=True;FScroll.Border.AllSides:=16;InsertFront(FScroll);
-  FContent:=TCastleUserInterface.Create(Self);FScroll.ScrollArea.InsertFront(FContent);
-end;
-destructor THistoryPage.Destroy;
-begin FItems.Free;FDetails.Free;inherited;end;
-procedure THistoryPage.PageShown;
-var I:Integer;
-begin
-  inherited;
-  if FProfileIndex>=LocalRiderCount then FProfileIndex:=0;
-  if FOwnerKey<>RiderDataDir(FProfileIndex)then FreeAndNil(FDetails);
-  FOwnerKey:=RiderDataDir(FProfileIndex);
-  FreeAndNil(FItems);FItems:=RideHistoryForRider(FProfileIndex).List;
-  RideUploadQueueForRider(FProfileIndex).Scan;
-  for I:=FItems.Count-1 downto 0 do
-    if(FItems.Items[I]is TJSONObject)and(FItems.Objects[I].Get('account','')<>FOwnerKey)then FItems.Delete(I);
-  Build;
-end;
-procedure THistoryPage.ShowResult;
-begin
-  FOwnerKey:=RiderDataDir(FProfileIndex);FreeAndNil(FDetails);
-  if(RideHistoryForRider(FProfileIndex).LastResult<>nil)and
-    (RideHistoryForRider(FProfileIndex).LastResult.Get('account','')=FOwnerKey)then
-    FDetails:=RideHistoryForRider(FProfileIndex).LastResult.Clone as TJSONObject;
-  Build;
-end;
-procedure THistoryPage.Resize;
-begin inherited;if(FContent<>nil)and(Abs(FLastWidth-EffectiveWidth)>1)then Build;end;
-procedure THistoryPage.Build;
-var S,Y,W:Single;I,J:Integer;Selector:TMenuFlow;Journal,SyncText:String;Queue:TQueueItemArray;O:TJSONObject;B:TMenuButton;L:TCastleLabel;FS:TFormatSettings;
-  procedure Text(const Value:String;Size:Single);
-  begin L:=TMenuLabel.Create(FOwner);L.Caption:=Value;L.Color:=MenuText;L.FontSize:=Size/S;L.MaxWidth:=W;
-    L.Anchor(hpLeft,8);L.Anchor(vpTop,-Y);FContent.InsertFront(L);Y:=Y+Max(38/S,L.EffectiveHeight+16/S);end;
-  function Action(const Name,Caption:String;Click:TNotifyEvent):TMenuButton;
-  begin Result:=TMenuButton.Create(FOwner);Result.Name:=Name;BindUiText(Result,Caption);Result.FontSize:=17/S;
-    Result.Anchor(hpLeft,8);Result.Anchor(vpTop,-Y);Result.OnClick:=Click;FContent.InsertFront(Result);Y:=Y+58/S;end;
-begin
-  if FScroll.EffectiveWidth<100 then Exit;FLastWidth:=EffectiveWidth;FContent.ClearControls;
-  if FOwner<>nil then ApplicationProperties.FreeDelayed(FOwner);FOwner:=TComponent.Create(Self);
-  S:=Max(0.65,Min(1,UIScale));W:=FScroll.EffectiveWidth-32/S;Y:=8/S;
-  FS:=DefaultFormatSettings;FS.DecimalSeparator:='.';
-  Text(UiText('Rider'),18);
-  Selector:=TMenuFlow.Create(FOwner);Selector.Width:=W;Selector.Spacing:=8/S;
-  Selector.Anchor(hpLeft,8);Selector.Anchor(vpTop,-Y);FContent.InsertFront(Selector);
-  for I:=0 to LocalRiderCount-1 do begin
-    B:=TMenuButton.Create(FOwner);B.Name:='HistoryRider'+IntToStr(I);B.Tag:=I;
-    B.FontSize:=15/S;B.Caption:=Format(UiText('Rider %d'),[I+1])+': '+LocalRider(I).DisplayName;
-    B.Caption:=MenuEllipsis(B.Caption,B.Font,W-32/S);
-    B.OnClick:=@ClickRider;Selector.InsertFront(B);SelectMenuButton(B,I=FProfileIndex);
-    if LocalRiderCount>1 then ApplyRiderMenuButtonPalette(B,I,I=FProfileIndex);
-  end;
-  Selector.Arrange;Y:=Y+Selector.Height+16/S;
-  if FDetails<>nil then begin
-    O:=FDetails;Text(O.Get('title',''),25);Text(O.Get('workout',''),20);
-    Text(Format(UiText('%s · %.1f km · %.0f m ascent'),[FormatWorkoutDuration(O.Get('seconds',0.0)),O.Get('distance_m',0.0)/1000,O.Get('gain_m',0.0)]),20);
-    if O.Get('has_power',False)then begin
-      Text(Format(UiText('Average power: %.0f W'),[O.Get('avg_power',0.0)]),20);
-      Text(FormatFloat('0.0',O.Get('work_j',0.0)/1000,FS)+' '+UiText('kJ this ride'),20);
-      if O.Get('has_ftp',False)then Text('TSS '+FormatFloat('0.0',O.Get('tss',0.0),FS),20);
+  if Settings.TravelMode=travelBicycle then begin
+    D:=RideMenuStatus;
+    S:=RecordingCaption(D,False);
+    if D.Signal=msSimulation then Shorter:=UiText('Simulation')+' FIT'
+    else if D.Fresh then Shorter:=UiText('Recording available')
+    else if D.Signal=msStale then Shorter:=UiText('Waiting for power')
+    else begin
+      {$ifdef ANDROID}
+      Shorter:=UiText('Touch · Not recorded');
+      {$else}
+      Shorter:=UiText('W/S · Not recorded');
+      {$endif}
     end;
-    if O.Get('save_error','')<>'' then Text(UiText('Could not save: ')+O.Get('save_error',''),16)
-    else Text(UiText('Saved on this computer'),16);
-    if not O.Get('complete',False)then Text(UiText('Recovered unfinished ride'),16);
-    Journal:=O.Get('journal','');
-    if Journal<>''then begin
-      SyncText:=UiText('Sync pending');
-      if not RiderApi(FProfileIndex).IsAuthorized then SyncText:=UiText('Sign in to upload this ride');
-      Queue:=RideUploadQueueForRider(FProfileIndex).Snapshot;
-      for J:=0 to High(Queue)do if SameFileName(Queue[J].CsvPath,Journal)then
-        case Queue[J].Status of
-          usUploading:SyncText:=UiText('Syncing…');usDone:SyncText:=UiText('Synced');
-          usFailedQuota,usFailedClient,usFailedServer:SyncText:=UiText('Sync needs attention');
-        end;
-      if RideUploadConfirmed(Journal)then SyncText:=UiText('Synced');
-      Text(SyncText,16);
-    end;
-    if RideHistoryForRider(FProfileIndex).CanResume(O)then begin
-      Action('ContinueActivity','Continue saved ride',@ClickContinue);
-      Action('FinishSavedActivity','Finish saved ride',@ClickFinishSaved);
-    end else if (Journal<>'')and((O.Get('save_error','')<>'')or FileExists(Journal+'.active'))then
-      Action('RetrySavedActivity','Finish saved ride',@ClickFinishSaved);
-    Action('RepeatActivity','Repeat for everyone',@ClickRepeat);
-    if(Journal<>'')and(FileExists(Journal)or FileExists(ChangeFileExt(Journal,'.fit')))then
-      Action('ExportActivityFit','Export FIT',@ClickExportFit);
-    Action('ExportActivity','Export result',@ClickExport);
-    Action('BackToActivities','All rides',@ClickBack);
   end else begin
-    Text(UiText('My rides'),28);
-    if(FItems=nil)or(FItems.Count=0)then Text(UiText('Your completed rides will appear here'),18)
-    else for I:=0 to FItems.Count-1 do begin
-      O:=FItems.Objects[I];B:=Action('Activity'+IntToStr(I),O.Get('date','')+'  ·  '+O.Get('title','')+'  ·  '+FormatWorkoutDuration(O.Get('seconds',0.0)),@ClickItem);
-      B.Tag:=I;B.AutoSize:=False;B.Width:=W;B.Height:=46/S;B.Caption:=MenuEllipsis(B.Caption,B.Font,W-32/S);
+    S:=UiText('Free exploration');Shorter:=S;
+  end;
+  FInput.Define(mgKeys,S,alInline,False,'',True);
+  { Keep the recording state visible at large interface sizes. }
+  if FInput.TitleLabel.Caption<>S then begin
+    FInput.Define(mgKeys,Shorter,alInline,False,'',True);
+    if FInput.TitleLabel.Caption<>Shorter then
+      FInput.Define(mgKeys,Shorter,alInline);
+  end;
+  if FInput.TitleLabel.Caption<>S then FInput.Tooltip:=S else FInput.Tooltip:='';
+end;
+
+procedure TStartPage.LayoutCover(W,H:Single;Portrait:Boolean);
+var X,Y,Col,Size,StartW,ChooseW,BH,T,LabelWidth,Scale:Single;
+    Title,First,Second,S,LaunchText,OtherText:String;I,J:Integer;
+    Valid,TwoLines,Short,Compact:Boolean;
+  procedure PlaceMetrics(Limit,Top:Single);
+  begin
+    FitText(FDetails,FDetails.Caption,Limit);
+    if Assigned(FRoute)and FRoute.Data.Closed and FRoute.Data.HasAltitude and
+       not FRoute.Data.Invalid and(FDetails.Caption<>FRoute.Metrics)then
+      FitText(FDetails,RouteDistance(FRoute.Data.Distance)+UiSeparator+RouteAscent(FRoute.Data.Ascent),Limit);
+    AtTop(FDetails,X,Top);
+  end;
+  procedure ShallowCover;
+  var ButtonY,TitleY:Single;
+  begin
+    { Landscape phones at 125 or 150 percent. Keep the primary action
+      and recording state above the fold without scaling down the HUD. }
+    FCover.Kind:=ckLandscape;FCover.Radius:=14;
+    X:=EnsureRange(W*0.038,10.0,28.0);
+    FAbout.Define(mgInfo,UiText('About route'),alIcon);
+    Place(FAbout,W-X-96,6,44,44);
+    Place(FSave,W-X-44,6,44,44);
+    ButtonY:=H-98;
+    LabelWidth:=W-2*X-105;
+    FName2.Exists:=False;
+    FName1.FontSize:=EnsureRange(H*0.12,16.0,28.0);
+    TitleY:=Max(6,ButtonY-26-FName1.FontSize*1.14);
+    FType.Exists:=H>=180;FSourceGlyph.Exists:=FType.Exists;
+    if FType.Exists then begin
+      FType.FontSize:=11;
+      Place(FSourceGlyph,X,TitleY-25,18,18);
+      FitText(FType,S,LabelWidth-23);
+      if Assigned(FRoute)and(FType.Caption<>S)then FitText(FType,FRoute.Availability,LabelWidth-23);
+      AtTop(FType,X+23,TitleY-23);
+    end;
+    FitText(FName1,Title,LabelWidth);AtTop(FName1,X,TitleY);
+    if FName1.Caption<>Title then FName1.Tooltip:=Title;
+    FDetails.FontSize:=IfThen(H<180,11,13);
+    PlaceMetrics(LabelWidth,ButtonY-22);
+    StartW:=Min(178.0,(W-2*X-8)*0.46);
+    ChooseW:=Min(216.0,W-2*X-8-StartW);
+    FLaunch.FontSize:=IfThen(StartW<162,12,14);
+    FChange.FontSize:=IfThen(ChooseW<190,12,14);
+    Place(FLaunch,X,ButtonY,StartW,44);FLaunch.Define(mgPlay,LaunchText,alInline,True);
+    Place(FChange,X+StartW+8,ButtonY,ChooseW,44);FChange.Define(mgRoute,OtherText,alInline,True);
+    FInput.FontSize:=12;
+    Place(FInput,X,ButtonY+48,StartW+8+ChooseW,44);
+    UpdateRecording;
+  end;
+begin
+  Scale:=Max(0.01,UIScale);
+  Valid:=(FRoute=nil)or FRoute.CanRide;Short:=(H<300)and not Portrait;
+  if Assigned(FRoute)then begin
+    Title:=FRoute.Caption;
+    S:=FRoute.Source+UiGroupSeparator+FRoute.Availability;
+    if FRoute.Kind=rmkReal then FSourceGlyph.Kind:=mgRoute else FSourceGlyph.Kind:=mgMountain;
+    FDetails.Caption:=FRoute.Metrics;
+    LaunchText:=UiText('Start ride');OtherText:=UiText('Change route');
+    if not Valid then LaunchText:=UiText('Choose route');
+  end else begin
+    S:=UiText('Free exploration');FSourceGlyph.Kind:=mgWorld;
+    Title:=UiText(TravelTitles[Settings.TravelMode]);
+    if Settings.ExploreStartSet then begin
+      LaunchText:=UiText('Explore');FDetails.Caption:=Format('%.4f°, %.4f°',[Settings.ExploreLat,Settings.ExploreLon]);
+    end else begin LaunchText:=UiText('Pick starting point');FDetails.Caption:=UiText('Pick a point on the map') end;
+    OtherText:=UiText('Change route');
+  end;
+  FAbout.Exists:=FRoute<>nil;
+  FSave.Exists:=(FRoute<>nil)and Valid;
+  if FSave.Exists then begin
+    if FRoute.Favorite then begin FSave.CustomTextColor:=MenuLime;
+      FSave.Define(mgFavorite,UiText('Remove from favorites'),alIcon) end
+    else begin FSave.CustomTextColor:=White;FSave.Define(mgFavorite,UiText('Add to favorites'),alIcon) end;
+  end;
+  FLaunch.FontSize:=IfThen(W<1100,14,16);FChange.FontSize:=FLaunch.FontSize;
+  FName1.Tooltip:='';
+  FChange.Exists:=Valid;
+  FType.Exists:=True;FSourceGlyph.Exists:=True;
+  if (not Portrait)and(H<248)then begin ShallowCover;Exit end;
+  Compact:=Portrait and(H<365);
+  if Portrait then begin
+    FCover.Kind:=ckPortrait;FCover.Radius:=18;
+    X:=EnsureRange(W*0.05,12.0,22.0);Col:=W-2*X;
+    Size:=EnsureRange(W*0.070,19.0,30.0);LabelWidth:=Col;
+    BH:=IfThen(H<408,44,50);
+    Y:=H-2*BH-163;
+    FAbout.Define(mgInfo,UiText('About route'),alIcon);
+    if Compact then begin
+      Y:=H-201;
+      Place(FAbout,7,4,44,44);Place(FSave,57,4,44,44);
+      Size:=Min(Size,19);
+    end else begin
+      Place(FAbout,12,12,44,44);Place(FSave,64,12,44,44);
+    end;
+    if W<226 then begin
+      FLaunch.FontSize:=12;FChange.FontSize:=12;
+    end;
+    FType.FontSize:=IfThen(W<335,11,13);FDetails.FontSize:=IfThen(W<335,11,13);
+    ChooseW:=Col;StartW:=Col;FInput.FontSize:=IfThen(W<316,11,13);
+  end else begin
+    FCover.Kind:=ckHero;FCover.Radius:=Min(26,W*0.022);
+    X:=EnsureRange(W*0.044,18.0,62.0);Col:=Max(310,W*0.50);
+    Size:=EnsureRange(Min(H*0.14,W*0.052),28.0,76.0);
+    BH:=EnsureRange(H*0.128,44.0,60.0);LabelWidth:=Min(Col,W-X*2);
+    FAbout.FontSize:=13;
+    if(W>820)and not Short then begin
+      FAbout.Define(mgInfo,UiText('About route'),alInline,True);
+      Place(FAbout,W-226,H-61,154,44);
+    end else begin
+      FAbout.Define(mgInfo,UiText('About route'),alIcon);
+      Place(FAbout,W-116,H-58,44,44);
+    end;
+    Place(FSave,W-62,H-IfThen(Short or(W<=820),58,61),44,44);
+    FType.FontSize:=IfThen(W<820,12,14);
+    FDetails.FontSize:=IfThen(W<820,13,16);
+    StartW:=EnsureRange(W*0.17,173.0,214.0);
+    ChooseW:=EnsureRange(W*0.186,207.0,235.0);
+    FInput.FontSize:=IfThen(W<760,12,14);
+  end;
+  First:=Title;Second:='';FName1.FontSize:=Size;
+  if not Portrait and(FName1.Font.TextWidth(First)>LabelWidth*Scale)then begin
+    I:=Pos(' ',Title);J:=I;
+    while I>0 do begin
+      if Abs(I-Length(Title)*0.5)<Abs(J-Length(Title)*0.5)then J:=I;
+      I:=Pos(' ',Title,I+1);
+    end;
+    if J>0 then begin First:=Trim(Copy(Title,1,J-1));Second:=Trim(Copy(Title,J+1,MaxInt)) end;
+  end;
+  TwoLines:=Second<>'';
+  T:=Max(FName1.Font.TextWidth(First),FName1.Font.TextWidth(Second))/Scale;
+  if T>LabelWidth then Size:=Max(Min(Size,IfThen(Portrait,14,28)),Size*LabelWidth/T*0.99);
+  FName1.FontSize:=Size;FName2.FontSize:=Size;
+  FitText(FName1,First,LabelWidth);FitText(FName2,Second,LabelWidth);
+  FName2.Exists:=TwoLines;
+  if (FName1.Caption<>First)or(FName2.Caption<>Second)then FName1.Tooltip:=Title;
+  if not Portrait then begin
+    T:=Size*1.10*IfThen(TwoLines,2,1)+BH+IfThen(Short,113,151);
+    Y:=Max(12,(H-T)*0.5);
+  end;
+  FCover.CaptionTop:=Y;
+  Place(FSourceGlyph,X,Y-1,18,18);
+  FitText(FType,S,Max(10,LabelWidth-25));
+  if Portrait and Assigned(FRoute)and(FType.Caption<>S)then
+    FitText(FType,FRoute.Availability,LabelWidth-25);
+  AtTop(FType,X+25,Y);
+  Y:=Y+IfThen(Compact,18,IfThen(Portrait,24,IfThen(Short,22,32)));
+  AtTop(FName1,X,Y);
+  if TwoLines then begin Y:=Y+Size*1.03;AtTop(FName2,X,Y) end;
+  Y:=Y+Size*1.12+IfThen(Short,6,IfThen(Portrait,9,17));
+  if Compact then Y:=H-163
+  else if Portrait then Y:=H-2*BH-98;
+  PlaceMetrics(IfThen(Portrait,Col,Max(Col,380)),Y);
+  Y:=Y+IfThen(Compact,21,IfThen(Portrait,31,IfThen(Short,29,44)));
+  Place(FLaunch,X,Y,StartW,BH);
+  FLaunch.Define(mgPlay,LaunchText,alInline,True);
+  if Portrait then begin Y:=Y+BH+IfThen(Compact,6,9);Place(FChange,X,Y,ChooseW,BH)end
+  else Place(FChange,X+StartW+12,Y,ChooseW,BH);
+  FChange.Define(mgRoute,OtherText,alInline,True);
+  if Portrait then begin
+    Y:=Y+BH+IfThen(Compact,0,6);Place(FInput,X,Y,Col,44);
+  end else begin
+    Y:=Y+BH+6;
+    Place(FInput,X-6,Y,Min(W-X-148,Max(360,StartW+ChooseW)),42);
+  end;
+  UpdateRecording;
+end;
+
+procedure TStartPage.Resize;
+var W,H,V,Top,PanelHeight,Gap,TileW,TileH,Space,HeroH,TitleWidth,TextSize:Single;
+    I,Cols:Integer;Portrait,Mobile,Small,Icons,Shallow:Boolean;
+    Values:array[0..3]of String;
+    Inks,Bases:array[0..3]of TCastleColor;
+  procedure Banner(P:TMenuPanel;Heading:TMenuLabel;const Text,First,Second:String;B1,B2:TMenuButton);
+  var BW,BannerH:Single;
+  begin
+    Heading.FontSize:=IfThen(W<460,14,16);
+    if W<810 then begin
+      BW:=(W-36)*0.5;BannerH:=99;
+      FitText(Heading,Text,W-32);AtTop(Heading,16,13);
+      Place(B1,12,43,BW,44);Place(B2,24+BW,43,BW,44);
+    end else begin
+      BW:=188;BannerH:=72;
+      FitText(Heading,Text,W-BW*2-62);AtMiddle(Heading,17);
+      Place(B1,W-2*BW-24,13,BW,46);Place(B2,W-BW-12,13,BW,46);
+    end;
+    B1.FontSize:=IfThen(W<395,12,14);B2.FontSize:=B1.FontSize;
+    FitButton(B1,First);FitButton(B2,Second);
+    Place(P,0,Top,W,BannerH);Top:=Top+BannerH+12;
+  end;
+begin
+  inherited;
+  if FReflowing or(FRepeat=nil)or(EffectiveWidth<=0)then Exit;
+  FReflowing:=True;
+  try
+    W:=EffectiveWidthForChildren;V:=FViewportHeight;if V<=0 then V:=EffectiveHeight;
+    Shallow:=(W>=330)and(V<325)and(W>V*1.25)and((W<560)or(V<270));
+    Portrait:=(W<560)and not Shallow;Mobile:=W<800;Small:=V<475;
+    Space:=EnsureRange(V*0.028,9.0,24.0);
+    if (Portrait and(V<375))or Shallow then Space:=5;
+    Top:=Space;
+    if FRecoveryPanel.Exists then
+      Banner(FRecoveryPanel,FRecoverName,UiText('Unfinished ride')+UiSeparator+MenuRiderName(0)+UiSeparator+
+        FormatWorkoutDuration(FRecovery.Get('seconds',0.0)),UiText('Continue'),UiText('Finish saved ride'),FContinue,FFinishSaved);
+    if Mobile then Cols:=2 else Cols:=4;
+    if W<288 then Cols:=1;
+    TileH:=EnsureRange(V*0.15,78.0,112.0);if Mobile then TileH:=76;
+    if Mobile then Gap:=10 else Gap:=0;
+    PanelHeight:=(4 div Cols)*(TileH+Gap)-Gap;
+    H:=V-Top-PanelHeight-IfThen(Portrait,70,95);
+    if FPlanPanel.Exists then H:=H-IfThen(W<810,111,84);
+    if Shallow then HeroH:=EnsureRange(V-Space*2,148.0,247.0)
+    else if Portrait then HeroH:=EnsureRange(H,EnsureRange(V-Space*2,250.0,365.0),490.0)
+    else HeroH:=EnsureRange(H,IfThen(Small,252,304),Min(610.0,Max(350.0,W*0.41)));
+    Place(FCover,0,Top,W,HeroH);LayoutCover(W,HeroH,Portrait);
+    Top:=Top+HeroH+IfThen(Portrait,7,16);
+    if FPlanPanel.Exists then Banner(FPlanPanel,FPlanName,UiText('Today')+UiSeparator+FTodayName,
+      UiText('Ride in 3D'),UiText('Timer'),FTodayRide,FTodayOnly);
+    FRider.FontSize:=IfThen(W<440,12,14);
+    TitleWidth:=IfThen(Portrait,Min(159,W*0.46),215);
+    if W<390 then TitleWidth:=44;
+    Place(FRider,W-TitleWidth,Top,TitleWidth,44);
+    if TitleWidth<80 then FRider.Define(mgBicycle,UiText('Rider and bicycle'),alIcon)
+    else FRider.Define(mgBicycle,UiText('Rider and bicycle'));
+    FOptionsTitle.FontSize:=IfThen(Portrait or (W<500),16,21);
+    FitText(FOptionsTitle,UiText('Ride setup'),W-TitleWidth-6);
+    if FOptionsTitle.Caption<>UiText('Ride setup')then
+      FitText(FOptionsTitle,UiText('Parameters'),W-TitleWidth-6);
+    AtTop(FOptionsTitle,0,Top+IfThen(Portrait,12,9));
+    Top:=Top+IfThen(Portrait,48,54);
+    Place(FOptions,0,Top,W,PanelHeight);
+    FOptions.Color:=MenuSurface;FOptions.Stroke:=MenuBorder;
+    if Mobile then begin FOptions.Color:=Vector4(0,0,0,0);FOptions.Stroke.W:=0 end;
+    Values[0]:=UiText(TravelTitles[Settings.TravelMode]);
+    Values[1]:=ViewMenu.PlannedWorkout;
+    if LocalRiderCount=1 then Values[2]:=UiText('One rider')
+    else Values[2]:=IntToStr(LocalRiderCount)+UiSeparator+UiText('On this device');
+    Values[3]:=UiText(SeasonTitles[Round(Settings.GetTreeSeason*4)mod 4])+
+      UiSeparator+UiText(PhaseShort[Settings.GetRideDayPhase]);
+    if Settings.GetRideStyle<>rvsNatural then Values[3]:=UiText(RideStyleTitles[Settings.GetRideStyle])+UiSeparator+UiText(PhaseShort[Settings.GetRideDayPhase]);
+    Inks[0]:=MenuAccent;Bases[0]:=MenuSelected;
+    Inks[1]:=Vector4(0.23,0.35,0.88,1);Bases[1]:=Vector4(0.91,0.926,1,1);
+    Inks[2]:=Vector4(0.45,0.26,0.76,1);Bases[2]:=Vector4(0.946,0.917,0.993,1);
+    Inks[3]:=Vector4(0.78,0.34,0.028,1);Bases[3]:=Vector4(1,0.948,0.85,1);
+    TileW:=(W-Gap*(Cols-1))/Cols;Icons:=TileW>246;
+    TextSize:=EnsureRange(TileW*0.061,IfThen(TileW<159,11,13),16);
+    for I:=0 to 3 do begin
+      if I>0 then begin
+        FLine[I].Exists:=not Mobile;
+        Place(FLine[I],TileW*I,PanelHeight*0.24,1,PanelHeight*0.52);
+      end;
+      Place(FOption[I],(I mod Cols)*(TileW+Gap),(I div Cols)*(TileH+Gap),TileW,TileH);
+      if Mobile then FOption[I].Style:=mbWhite else FOption[I].Style:=mbGhost;
+      FOption[I].CustomTextColor:=MenuText;
+      if not Icons then Bases[I].W:=0;
+      FOption[I].FontSize:=TextSize;
+      FOption[I].Tint(Inks[I],Bases[I]);
+      FOption[I].Define(OptionIcons[I],Values[I],alOption,True,UiText(OptionLabels[I]),TileW>=228);
+      if FOption[I].Font.TextWidth(Values[I])>TileW*UIScale*0.68 then FOption[I].Tooltip:=Values[I];
+    end;
+    Top:=Top+PanelHeight+12;
+    if FRepeat.Exists then begin
+      Place(FRepeat,0,Top,Min(W,350),44);FitButton(FRepeat,UiText('Repeat last workout'));
+      Top:=Top+48;
+    end;
+    FRequiredHeight:=Top;
+  finally FReflowing:=False end;
+end;
+
+procedure TStartPage.OpenScene(Section:Integer);
+var D:TMenuSheet;I,Season,Hour:Integer;S:String;Style:TRideVisualStyle;
+  procedure Option(Id:Integer;const Title:String;Selected:Boolean);
+  var B:TMenuButton;
+  begin
+    B:=D.AddAction('SceneChoice'+IntToStr(Id),Title,@ChooseScene,mbWhite,Id);
+    if Selected then B.Style:=mbPrimary;
+  end;
+begin
+  D:=TMenuSheet.Create(Self);
+  if Section<>0 then
+  begin
+    BindUiText(D.CloseButton,'Back');
+    D.CloseButton.Tag:=0;
+    D.CloseButton.OnClick:=@ChooseScene;
+  end;
+  Season:=Round(Settings.GetTreeSeason*4)mod 4;Hour:=Settings.GetRideDayPhase;
+  case Section of
+    1:begin
+      S:=UiText('Season');
+      for I:=0 to 3 do Option(10+I,UiText(SeasonTitles[I]),I=Season);
+    end;
+    2:begin
+      S:=UiText('Time of day');
+      for I:=0 to 7 do Option(20+I,UiText(PhaseTitles[I]),I=Hour);
+    end;
+    3:begin
+      S:=UiText('Visual style');
+      for Style:=Low(TRideVisualStyle)to High(TRideVisualStyle)do
+        Option(30+Ord(Style),UiText(RideStyleTitles[Style]),Settings.GetRideStyle=Style);
+    end;
+    else begin
+      S:=UiText('Atmosphere');
+      Option(1,UiText('Season')+UiGroupSeparator+UiText(SeasonTitles[Season]),False);
+      Option(2,UiText('Time of day')+UiGroupSeparator+UiText(PhaseTitles[Hour]),False);
+      Option(3,UiText('Visual style')+UiGroupSeparator+UiText(RideStyleTitles[Settings.GetRideStyle]),False);
     end;
   end;
-  FContent.Width:=W;FContent.Height:=Max(100,Y);FScroll.ScrollArea.Height:=FContent.Height;
+  D.Open(Container,S);
 end;
-procedure THistoryPage.ClickItem(Sender:TObject);
-var I:Integer;
-begin if not CheckOwner then Exit;I:=TComponent(Sender).Tag;if(I<0)or(FItems=nil)or(I>=FItems.Count)then Exit;
-  FreeAndNil(FDetails);FDetails:=FItems.Objects[I].Clone as TJSONObject;Build;end;
-procedure THistoryPage.ClickBack(Sender:TObject);
-begin FreeAndNil(FDetails);Build;end;
-function THistoryPage.HandleBack:Boolean;
-begin Result:=FDetails<>nil;if Result then ClickBack(nil);end;
-procedure THistoryPage.ClickRepeat(Sender:TObject);
-begin if CheckOwner and(FDetails<>nil)then ViewMenu.RepeatActivity(FDetails);end;
-procedure THistoryPage.ClickContinue(Sender:TObject);
+
+procedure TStartPage.ChooseScene(Sender:TObject);
+var K:Integer;
 begin
-  if not CheckOwner then Exit;
-  try if FDetails<>nil then ViewMenu.ResumeActivity(FDetails,FProfileIndex);
-  except on E:Exception do MessageOK(Application.MainWindow,
-    UiText('Continue saved ride')+': '+E.Message);end;
+  K:=TComponent(Sender).Tag;TMenuSheet(TComponent(Sender).Owner).Dismiss;
+  if K<10 then begin OpenScene(K);Exit end;
+  case K of
+    10..13:Settings.SetTreeSeason((K-10)*0.25);
+    20..27:Settings.SetRideDayPhase(K-20);
+    30..30+Ord(High(TRideVisualStyle)):Settings.SetRideStyle(TRideVisualStyle(K-30));
+  end;
+  Resize;OpenScene(0);
 end;
-procedure THistoryPage.ClickFinishSaved(Sender:TObject);
+
+procedure TStartPage.ClickAction(Sender:TObject);
+var D:TRouteDetailsSheet;
 begin
-  if not CheckOwner then Exit;
-  try RideHistoryForRider(FProfileIndex).CompleteSaved(FDetails);RideUploadQueueForRider(FProfileIndex).Scan;FreeAndNil(FDetails);PageShown;
-  except on E:Exception do MessageOK(Application.MainWindow,
-    UiText('Could not finish saved ride')+': '+E.Message);end;
-end;
-procedure THistoryPage.ClickExport(Sender:TObject);
-var Url,Text:String;F:TFileStream;
-begin
-  if not CheckOwner or(FDetails=nil)then Exit;Url:='ride-result.json';
-  if not Application.MainWindow.FileDialog(UiText('Export result'),Url,False,'JSON|*.json')then Exit;
-  Text:=FDetails.FormatJSON;F:=TFileStream.Create(URIToFilenameSafe(Url),fmCreate);
-  try if Text<>''then F.WriteBuffer(Text[1],Length(Text));finally F.Free;end;
-end;
-procedure THistoryPage.ClickExportFit(Sender:TObject);
-var Url,Journal,FitPath:String;Records:TSensorSessionRecordArray;Writer:TFitFileWriter;Src,Dst:TFileStream;
-begin
-  if not CheckOwner or(FDetails=nil)then Exit;Journal:=FDetails.Get('journal','');FitPath:=ChangeFileExt(Journal,'.fit');
-  Url:='ride.fit';
-  if not Application.MainWindow.FileDialog(UiText('Export FIT'),Url,False,'FIT|*.fit')then Exit;
-  try
-    Url:=URIToFilenameSafe(Url);
-    if Url=''then raise Exception.Create(UiText('Choose a local file'));
-    if (Journal<>'')and SameFileName(ExpandFileName(Journal),ExpandFileName(Url))then
-      raise Exception.Create(UiText('Choose a different file name'));
-    { A retained journal is authoritative: an older cached FIT may predate
-      pause / interval export. Synced rides may only retain their FIT. }
-    if FileExists(Journal)then begin
-      Records:=TSensorLog.LoadSession(Journal);
-      Writer:=TFitFileWriter.Create;
-      try
-        if not Writer.SaveToFile(Records,Url)then raise Exception.Create(Writer.ErrorText);
-      finally Writer.Free;end;
-    end else if FileExists(FitPath)then begin
-      if not SameFileName(ExpandFileName(FitPath),ExpandFileName(Url))then begin
-        Src:=TFileStream.Create(FitPath,fmOpenRead or fmShareDenyNone);
-        try Dst:=TFileStream.Create(Url,fmCreate);try Dst.CopyFrom(Src,0);finally Dst.Free;end;finally Src.Free;end;
-      end;
-    end else raise Exception.Create(UiText('The ride file is missing'));
-    if Sender is TMenuButton then BindUiText(TMenuButton(Sender),'FIT saved');
-  except
-    on E:Exception do MessageOK(Application.MainWindow,
-      UiText('Could not export FIT')+': '+E.Message);
+  if FOwnerKey<>RiderDataDir(0)then begin PageShown;Exit end;
+  case TComponent(Sender).Tag of
+    0:if Assigned(FRoute)and not FRoute.CanRide then ViewMenu.OpenTab('catalog')else ViewMenu.QuickRide;
+    1:ViewMenu.OpenTab('catalog');
+    2:ViewMenu.OpenTab('devices');
+    3:if Assigned(FRoute)then begin
+      D:=TRouteDetailsSheet.Create(Self);D.Name:='SelectedRouteDetails';
+      D.Build(FRoute);
+      D.Open(Container,UiText('About route'));
+    end;
+    4:if Assigned(FRoute)then begin FRoute.Favorite:=not FRoute.Favorite;Resize end;
+    5:ViewMenu.OpenRiderBike(0);
+    6:ViewMenu.ShowModes;
+    7:ViewMenu.ShowWorkoutChoice;
+    8:ViewMenu.ShowParticipants;
+    9:OpenScene(0);
+    10:if FTodayKey<>''then StartScheduledWorkout(FTodayKey,False);
+    11:if FTodayKey<>''then StartScheduledWorkout(FTodayKey,True);
+    12:ViewMenu.RepeatWorkout;
   end;
 end;
 

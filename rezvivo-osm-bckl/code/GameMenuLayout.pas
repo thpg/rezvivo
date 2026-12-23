@@ -3,8 +3,8 @@ unit GameMenuLayout;
 interface
 type
   TMenuLayout = record
-    Compact: Boolean;
-    NavigationWidth, PageLeft, HeaderHeight, Margin: Single;
+    Compact,BottomNavigation,Footer: Boolean;
+    NavigationWidth, PageLeft, HeaderHeight, BottomHeight, Margin: Single;
   end;
 function MenuLayout(Width, Height: Single; TouchDevice, Session: Boolean): TMenuLayout;
 function MenuInterfaceScale(Width, Height, Dpi, Preference: Single; TouchDevice: Boolean): Single;
@@ -20,17 +20,18 @@ begin
 end;
 function MenuLayout(Width, Height: Single; TouchDevice, Session: Boolean): TMenuLayout;
 begin
-  Result.Compact:=(Width<1180) or (Height<690);
-  Result.Margin:=12;
-  Result.NavigationWidth:=Min(272,Max(200,Width-48));
-  if Result.Compact then begin
-    Result.PageLeft:=8;
-    if Width<660 then Result.HeaderHeight:=156 else Result.HeaderHeight:=108;
-    if Session then Result.HeaderHeight:=Result.HeaderHeight+48;
-  end else begin
-    Result.NavigationWidth:=EnsureRange(Width*0.14,214,244);
-    Result.PageLeft:=Result.NavigationWidth+16;
-    if Session then Result.HeaderHeight:=160 else Result.HeaderHeight:=124;
-  end;
+  Result:=Default(TMenuLayout);
+  Result.Compact:=(Width<1040)or(Height<640);
+  Result.BottomNavigation:=not Session and ((Width<550)or((Width<900)and(Height>540)))
+    and not ((Width>=360)and(Height<326)and(Width>Height*1.35));
+  Result.Footer:=not Session and not Result.BottomNavigation and (Height>=600);
+  Result.Margin:=EnsureRange(Width*0.044,10.0,66.0);
+  Result.NavigationWidth:=Min(Width,Min(444,Max(230,Width-32)));
+  if Session or(Height<490)then Result.HeaderHeight:=54
+  else if Result.Compact then Result.HeaderHeight:=62
+  else Result.HeaderHeight:=Min(80,Round(Height*0.09));
+  if Result.BottomNavigation then Result.BottomHeight:=60
+  else if Result.Footer then Result.BottomHeight:=Min(66,Round(Height*0.073));
+  if TouchDevice then Result.HeaderHeight:=Max(Result.HeaderHeight,56);
 end;
 end.

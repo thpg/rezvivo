@@ -5,7 +5,7 @@ unit Osm3dTilePreparation;
 interface
 
 uses CastleVectors, Osm3dGeoMath, Osm3dGeoTileGrid, Osm3dTileX3D,
-  Osm3dGroundComposite, Osm3dRoadCurbs, Osm3dRenderGrass;
+  Osm3dGroundComposite, Osm3dRoadCurbs, Osm3dRenderGrass, Osm3dVergeObjects;
 
 const
   { Must agree for index construction and every ground query. }
@@ -51,6 +51,7 @@ type
     ScaleX: Double;
     Ground: TPreparedTileGround;
     Grass: TPreparedGrassSources;
+    VergeObjects: TVergeObjectIndex;
   end;
   TPreparedTileCpuArray = array of TPreparedTileCpu;
 
@@ -58,7 +59,8 @@ type
 function PrepareTileGround(AModel: TTileModel; const Curbs: TCurbMesh;
   ScaleX: Double; CpuFieldRequired: Boolean): TPreparedTileGround;
 function PrepareTileGrass(Model: TTileModel; CenterX,CenterZ: Single;
-  ScaleX: Double; const Rules: TGrassSourceRules;const Verges:TTileVerges=nil): TPreparedGrassSources;
+  ScaleX: Double; const Rules: TGrassSourceRules;const Verges:TTileVerges=nil;
+  const Pads:TEntryPads=nil): TPreparedGrassSources;
 function PreparedTileCpuMatches(const Data:TPreparedTileCpu; Model:TTileModel;
   const TileId:TGeoTileId; Serial:QWord;const Origin:TLatLon;
   CenterX,CenterZ:Single;ScaleX:Double):Boolean;
@@ -68,18 +70,21 @@ function PrepareTileCpu(Model:TTileModel;const Curbs:TCurbMesh;Serial:QWord;
 
 implementation
 
-uses Math, Osm3dGeomMesh, Osm3dSceneMaterials, Osm3dGpuGround, Osm3dWaterProfile;
+uses Math, Osm3dManholeData, Osm3dGrassCover, Osm3dGeomMesh, Osm3dSceneMaterials, Osm3dGpuGround, Osm3dWaterProfile;
 
 function PrepareTileGrass(Model:TTileModel;CenterX,CenterZ:Single;
-  ScaleX:Double;const Rules:TGrassSourceRules;const Verges:TTileVerges):TPreparedGrassSources;
+  ScaleX:Double;const Rules:TGrassSourceRules;const Verges:TTileVerges;
+  const Pads:TEntryPads):TPreparedGrassSources;
 var I,N,LegacyMaterial:Integer;Rec:TTileMeshRec;Local:Boolean;
-    X,Z:Single;SX:Double;
+    X,Z,L:Single;SX:Double;Trees:TGrassTrees;Pos,Axis:TVector3;K,B:Integer;
 begin
   Result:=nil;if Model=nil then Exit;
-  Local:=False;X:=CenterX;Z:=CenterZ;SX:=ScaleX;
-  for I:=0 to Model.RoadSegCount-1 do if Model.RoadSegs[I].IsBridge then begin
-    Local:=True;X:=0;Z:=0;SX:=1;Break
-  end;
+  Local:=Length(Pads)>0;
+  for I:=0 to Model.RoadSegCount-1 do if Model.RoadSegs[I].IsBridge then begin Local:=True;Break end;
+  if not Local then
+    for I:=0 to High(Model.Manholes) do if HasGrassSurround(Model.Manholes[I]) then begin Local:=True;Break end;
+  if Local then begin X:=0;Z:=0;SX:=1 end
+  else begin X:=CenterX;Z:=CenterZ;SX:=ScaleX end;
   SetLength(Result,Model.MeshCount);N:=0;
   for I:=0 to Model.MeshCount-1 do begin
     Rec:=Model.Meshes[I];
@@ -87,19 +92,34 @@ begin
     if(Rec.Material=smkSurface)and(Length(Rec.MatIds)=Rec.Mesh.VertexCount)then begin
       if I<Length(Verges) then
         Result[N]:=PrepareGrassTileSource(Rec.Mesh,Rec.MatIds,X,Z,
-          SX,Rules,GROUND_MAT_GRASS,Verges[I])
+          SX,Rules,GROUND_MAT_GRASS,Verges[I].Distances,Verges[I].GrassEdges)
       else
         Result[N]:=PrepareGrassTileSource(Rec.Mesh,Rec.MatIds,X,Z,
           SX,Rules,GROUND_MAT_GRASS);
-      if Local then PrepareBridgeGrass(Result[N],Model,Rec,CenterX,CenterZ,ScaleX);
     end else if Rec.Material in[smkGrass,smkForest,smkScrub]then begin
       if Rec.Material=smkGrass then LegacyMaterial:=GROUND_MAT_GRASS
       else LegacyMaterial:=GROUND_MAT_FOREST_FLOOR;
-      Result[N]:=PrepareGrassTileSource(Rec.Mesh,[],CenterX,CenterZ,ScaleX,Rules,LegacyMaterial);
+      Result[N]:=PrepareGrassTileSource(Rec.Mesh,[],X,Z,SX,Rules,LegacyMaterial);
     end else Continue;
+    if Local then PrepareGrassAtStructures(Result[N],Model,Rec,CenterX,CenterZ,ScaleX,Pads);
     Inc(N);
   end;
   SetLength(Result,N);
+  if N>0 then begin
+    Trees:=GrassTrees(Model,CenterX,CenterZ,ScaleX);
+    { Walking beyond a landing presses a short irregular patch into the
+      turf. Reuse the low-growth/soil field, leaving the mapping untouched. }
+    B:=Length(Trees);
+    SetLength(Trees,B+2*Length(Pads));
+    for K:=0 to High(Pads) do with Pads[K] do begin
+      Pos:=Origin+Across*0.5+Along;
+      Axis:=Along;Axis.Y:=0;L:=Max(0.01,Axis.Length);Axis:=Axis*(1/L);
+      Pos.X:=Pos.X*ScaleX+CenterX;Pos.Z:=Pos.Z+CenterZ;
+      Trees[B+K*2]:=Vector4(Pos.X,Pos.Y,Pos.Z,1.53);
+      Trees[B+K*2+1]:=Vector4(Pos.X+Axis.X*0.87,Pos.Y,Pos.Z+Axis.Z*0.87,1.26);
+    end;
+    for I:=0 to N-1 do Result[I].Trees:=Trees;
+  end;
 end;
 function PreparedTileCpuMatches(const Data:TPreparedTileCpu;Model:TTileModel;
   const TileId:TGeoTileId;Serial:QWord;const Origin:TLatLon;
@@ -120,8 +140,9 @@ begin
   Result.ModelGenHash:=Model.GenHash;Result.Origin:=Origin;
   Result.CenterX:=CenterX;Result.CenterZ:=CenterZ;Result.ScaleX:=ScaleX;
   Result.GroundWasCpu:=CpuFieldRequired;
+  Result.VergeObjects:=BuildVergeObjects(Model,CenterX,CenterZ,ScaleX);
   Result.Ground:=PrepareTileGround(Model,Curbs,ScaleX,CpuFieldRequired);
-  if WithGrass then Result.Grass:=PrepareTileGrass(Model,CenterX,CenterZ,ScaleX,Rules,Curbs.Verges);
+  if WithGrass then Result.Grass:=PrepareTileGrass(Model,CenterX,CenterZ,ScaleX,Rules,Curbs.Verges,Curbs.EntryPads);
   Result.GrassPrepared:=WithGrass;Result.Ready:=True;
 end;
 

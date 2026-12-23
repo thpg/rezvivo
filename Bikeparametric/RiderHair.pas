@@ -101,6 +101,7 @@ type
     FStyle:TRiderHairStyle;
     FColor:TVector3;
     FColorField:TSFVec3f;
+    FAnimeLookField:TSFVec4f;
     FPointsField:TMFVec3f;
     FPoints:TVector3List;
     FDetailField:TSFFloat;
@@ -109,7 +110,7 @@ type
     FCoveredField:TSFFloat;
     FHead:TVector3;
     FScale:Single;
-    FHelmet,FCovered,FScalpAttached:Boolean;
+    FHelmet,FCovered,FScalpAttached,FKnitCap:Boolean;
     FMaskPath:String;
     FPhysicsTask:TRiderFrameTask;
     FStepFrame:TMatrix4;
@@ -147,6 +148,7 @@ type
       const Scale:Single;Helmet:Boolean);
     destructor Destroy; override;
     procedure Follow(const Matrix:TMatrix4);
+    procedure SetAnimeLook(const Value:TVector4);
     procedure InstallScalp(Root:TX3DNode;const MaskPath:String);
     procedure BindScene(Scene:TCastleScene);
     procedure BeginUpdate(Scene:TCastleScene;Dt,Speed:Single;ParentWorld:PMatrix4=nil);
@@ -161,6 +163,7 @@ type
     property Style:TRiderHairStyle read FStyle write SetStyle;
     property Color:TVector3 read FColor write SetColor;
     property Helmet:Boolean read FHelmet write SetHelmet;
+    procedure SetHeadCover(WithHelmet,WithCloth,KnitCap:Boolean);
     property Covered:Boolean write SetCovered;
   end;
 const SelectableHairStyles:array[0..8]of TRiderHairStyle=(rhsBald,rhsShort,rhsCurly,
@@ -180,7 +183,7 @@ var RiderWindWorld:TVector3=(X:1.2;Y:0;Z:0.35);
     RiderHairProbeFollow:Boolean=True;
     RiderHairProbeCoverage:Boolean=True;
 implementation
-uses SysUtils,Math,CastleTimeUtils,CastleRenderOptions,CastleRenderContext,RiderHairMaterial;
+uses SysUtils,Math,CastleTimeUtils,CastleRenderOptions,CastleRenderContext,RiderHairMaterial,SceneDaylight;
 type
   TRiderHairShape=class(TShapeNode)
   public
@@ -215,6 +218,9 @@ begin
   inherited Create;FHead:=Head;FScale:=Scale;FHelmet:=Helmet;FParent:=Parent;
   FRoot:=TMatrixTransformNode.Create('RiderProceduralHair');
   FEffect:=TEffectNode.Create('RiderHairScattering');FEffect.Language:=slGLSL;FEffect.UniformMissing:=umIgnore;
+  BindAnimePortrait(FEffect);
+  FAnimeLookField:=TSFVec4f.Create(FEffect,True,'raLook',TVector4.Zero);
+  FEffect.AddCustomField(FAnimeLookField);
   FColorField:=TSFVec3f.Create(FEffect,True,'rhColor',Vector3(0.055,0.024,0.011));
   FEffect.AddCustomField(FColorField);
   FHelmetField:=TSFFloat.Create(FEffect,True,'rhHelmet',Ord(Helmet));
@@ -506,9 +512,22 @@ begin
     if I>=0 then begin FPhysics.SetGuides(FData.Styles[I].Guides,FHelmet);SendPhysics end;
   end;
 end;
+procedure TRiderHair.SetHeadCover(WithHelmet,WithCloth,KnitCap:Boolean);
+begin
+  { The knit hat is a fixed part of this wardrobe. Pose restores can
+    switch the head slot, but the garment stays on the loaded mesh. }
+  FKnitCap:=KnitCap;
+  SetHelmet(WithHelmet or KnitCap);
+  SetCovered(WithCloth or KnitCap);
+end;
 procedure TRiderHair.SetCovered(Value:Boolean);
 begin
-  FCovered:=Value;FCoveredField.Send(Ord(Value));
+  FCovered:=Value or FKnitCap;
+  FCoveredField.Send(Ord(FCovered)+Ord(FKnitCap));
+end;
+procedure TRiderHair.SetAnimeLook(const Value:TVector4);
+begin
+  FAnimeLookField.Send(Value);
 end;
 procedure TRiderHair.SetColor(const Value:TVector3);
 var Linear:TVector3;I:Integer;C:Single;

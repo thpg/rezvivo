@@ -424,6 +424,8 @@ def main():
     parser.add_argument('--out', type=Path)
     parser.add_argument('--prepare-timeout', type=float, default=180)
     parser.add_argument('--self-test', action='store_true')
+    parser.add_argument('--anime', action='store_true',
+                        help='check the saved style across Focus and reopening the ride')
     parser.add_argument('--active-kill', action='store_true',
                         help='crash while moving; measure journal/checkpoint loss bounds')
     parser.add_argument('--active-seconds', type=float, default=37.37,
@@ -440,6 +442,20 @@ def main():
     write_json(out/'build.json', dict(exe_sha256=hashlib.sha256(
         (args.game/'third_person_navigation.exe').read_bytes()).hexdigest()))
     app = GameSession(args.game.resolve(), out/'profile', dict(fps_limit=30, msaa=0))
+    if args.anime:
+        settings = app.out/'settings.json'
+        config = json.loads(settings.read_text(encoding='utf-8-sig'))
+        config['ui'].update(ride_style='anime', ride_trip=False)
+        write_json(settings, config)
+
+    def verify_style(stage):
+        if not args.anime:
+            return
+        fx = wait_for(lambda: app.call('fx.configure'), lambda s: s.get('anime_portraits'),
+                      description='painted geometry '+stage)
+        assert fx['anime_active'] and fx['style']=='anime' and not fx['trip']
+        write_json(out/(stage+'-style.json'), fx)
+
     workouts = app.out/'accounts/0/workouts'
     workouts.mkdir()
     (workouts/'recovery-fixture.zwo').write_text(WORKOUT, encoding='utf-8')
@@ -456,9 +472,10 @@ def main():
             app.call('perf.capture', action='start')
             time.sleep(5)
             write_json(out/'world-timings.json', app.call('perf.capture', action='stop'))
+            verify_style('01-world')
             before = check.snapshot('01-world')
             assert before['perf']['viewport_visible'] and not before['perf']['focus']
-            assert before['perf']['draw_calls'] > 0
+            assert before['perf']['screen_frames'] > 0 and before['perf']['draw_calls'] > 0
             ui.key(0x73)  # F4, shared command service.
             wait_for(lambda: app.call('perf.state'), lambda s: s.get('focus'))
             time.sleep(1)
@@ -468,7 +485,7 @@ def main():
             write_json(out/'focus-timings.json', app.call('perf.capture', action='stop'))
             after = check.snapshot('03-focus-progress')
             assert not after['perf']['viewport_visible'], after['perf']
-            for key in ('branch_draws', 'branch_shadow_draws', 'vegetation_shadow_draws'):
+            for key in ('screen_frames', 'branch_draws', 'branch_shadow_draws', 'vegetation_shadow_draws'):
                 assert after['perf'][key] == focused['perf'][key], ('world draw during Focus', key)
             assert after['sim']['position_sec'] > focused['sim']['position_sec']+3
             assert after['workout']['elapsed'] > focused['workout']['elapsed']+3
@@ -479,6 +496,7 @@ def main():
             assert float(focus_rows[-1]['ElapsedSec']) > float(focus_rows[0]['ElapsedSec'])+5
             ui.key(0x73)
             wait_for(lambda: app.call('perf.state'), lambda s: s.get('viewport_visible') and not s.get('focus'))
+            verify_style('04-world-restored')
             check.snapshot('04-world-restored')
             # Keyboard commands reach exactly the same live workout as its buttons.
             reference = app.call('workout.inspect')['reference_watts']
@@ -518,6 +536,7 @@ def main():
             wait_for(lambda: app.call('workout.inspect'), lambda s: s.get('name') == WORKOUT_NAME and s['state'] == 3,
                      description='paused workout restored')
             time.sleep(3)
+            verify_style('06-after-resume')
             restored = check.snapshot('06-after-resume')
             restored_activity = restored['activity']
             assert restored_activity['id'] == before_crash['id']

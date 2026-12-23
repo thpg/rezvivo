@@ -28,6 +28,8 @@ def mobile_patches():
         'cge-native-rtx-instance-ranges.patch'))
     patches.append(ROOT.parent/'Bikeparametric/cge-character-warmup-catalog.patch')
     patches.append(ROOT.parent/'Osm3d/cge-screen-emission-coverage.patch')
+    patches.append(ROOT.parent/'Osm3d/cge-rider-mesh-preparation.patch')
+    patches.append(ROOT.parent/'Osm3d/cge-prepared-camera-depth.patch')
     return patches
 
 
@@ -97,6 +99,8 @@ def main():
     ap.add_argument('--engine-state',type=Path,help='Verify the exact contents of a reviewed integrated CGE snapshot')
     ap.add_argument('--compiler-option',action='append',default=[])
     ap.add_argument('--stage-only',action='store_true')
+    ap.add_argument('--public-trial',action='store_true',
+                    help='Use the trial signing configuration with Android debugging disabled')
     args=ap.parse_args()
     if args.native_manifest and not args.native_library:ap.error('--native-manifest requires --native-library')
     stage=args.out.resolve();stage.mkdir(parents=True,exist_ok=True)
@@ -176,6 +180,10 @@ def main():
         if expected_native_sha and file_sha256(native)!=expected_native_sha:
             raise ValueError('Android native library changed while being staged')
     else:run(command+['compile'],stage)
+    # CGE selects the existing signing configuration by build type.
+    # Gradle handles the independent debugging flag for the public APK.
+    if args.public_trial:
+        os.environ['ORG_GRADLE_PROJECT_rezvivoPublicTrial']='true'
     run(command+['--assume-compiled','--mode=debug','package'],stage)
 
 if __name__=='__main__':main()

@@ -3,14 +3,33 @@ Requires the newly built game. Owns the GPU mutex; no public server/deployment.
 CPU-only protocol assertions: python tests/RideRoomsMcpTest.py --self-test
 """
 import argparse
+import ctypes
 from http.server import BaseHTTPRequestHandler
 import json
 from pathlib import Path
 import tempfile
 import threading
 import time
-from McpHarness import GameSession, GPULock
+from McpHarness import GameSession, GPULock, write_sim_fit
 from RideRecoveryFocusMcpTest import NativeUI, wait_for
+
+
+def open_ride_room(ui):
+    ui.key(0x1B)
+    # Room access lives in the scrollable middle of the ride drawer.
+    point = (ctypes.c_long * 2)(200, ui.size()[1] // 2)
+    ui.user.SendMessageW(ui.hwnd, 0x0200, 0, (point[1] << 16) | point[0])
+    assert ui.user.ClientToScreen(ctypes.c_void_p(ui.hwnd), ctypes.byref(point))
+    for _ in range(16):
+        rows = {c['name']: c['rect'] for c in ui.controls()}
+        x, y, w, h = rows['RideWithFriend']
+        if y+h/2 > rows['EndRideButton'][1] + rows['EndRideButton'][3] + 10:
+            ui.click('RideWithFriend')
+            return
+        ui.user.SendMessageW(ui.hwnd, 0x020A, (-120 & 0xffff) << 16,
+                             (point[1] << 16) | (point[0] & 0xffff))
+        time.sleep(.15)
+    raise AssertionError('Cannot reach the room row')
 
 
 class Rooms:
@@ -99,6 +118,22 @@ def account(app, user):
         profile=dict(id=user,nickname=f'Room fixture {user}',locale='en'))),encoding='utf8')
 
 
+def sensor(app, watts):
+    # A recorded activity requires a live power sample. Leave the host at the
+    # start to exercise the guest wheel's nearest LOD in the shadow map.
+    fit = app.out / 'room-power.fit'
+    write_sim_fit(fit, watts=watts, cadence=85 if watts else 0)
+    app.setting('SimulationFitPath', str(fit))
+    app.setting('SimulationUseRoute', False)
+    app.setting('SimulationEnabled', True)
+
+
+def sealed_counts(app):
+    info = app.call('camera.sample')['warmup']['shader_library']
+    assert info['sealed'] and info['runtime_violations'] == 0, info
+    return tuple(info[k] for k in ('compiles', 'links', 'binary_loads', 'pipeline_creations'))
+
+
 def state(app): return app.call('perf.state')['room']
 
 
@@ -117,7 +152,11 @@ def snapshot(app, path):
 
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--self-test',action='store_true');parser.add_argument('--out');args=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument('--self-test',action='store_true');parser.add_argument('--out')
+    parser.add_argument('--prepare-timeout', type=int, default=120)
+    parser.add_argument('--guest-anime', action='store_true',
+                        help='use different local styles for the host and the late joiner')
+    args=parser.parse_args()
     if args.self_test:
         store=Rooms();world=dict(kind='dream',id='castle-island',title='Island',content_hash='a'*64)
         assert store.request('POST','/api/v1/relay/rooms',dict(world=world),0)[0]==401
@@ -140,28 +179,52 @@ def main():
     a=GameSession(game,out/'host',graphics={'fps_limit':30,'msaa':0},api_handler=api)
     b=GameSession(game,out/'guest',graphics={'fps_limit':30,'msaa':0},api_handler=api)
     account(a,42);account(b,43)
+    if args.guest_anime:
+        settings=b.out/'settings.json'
+        config=json.loads(settings.read_text(encoding='utf-8-sig'))
+        config['ui'].update(ride_style='anime',ride_trip=False)
+        settings.write_text(json.dumps(config),encoding='utf-8')
+
+    def check_styles():
+        if not args.guest_anime:
+            return
+        for client, expected in ((a,False),(b,True)):
+            fx=client.call('fx.configure')
+            assert fx['anime_active']==expected and fx['anime_portraits']==expected and not fx['trip'],fx
+            (client.out/'local-style.json').write_text(json.dumps(fx),encoding='utf-8')
+
     with GPULock(), a:
         ui_a=NativeUI(a)
+        sensor(a,0)
         a.call('dream.inspect',open=True,select=0)
-        wait_for(lambda:a.call('dream.inspect'),lambda d:d.get('page',{}).get('ready'),seconds=120,description='Dream ready')
-        ui_a.click('RideWithFriend');ui_a.click('RoomCreate')
+        wait_for(lambda:a.call('dream.inspect'),lambda d:d.get('page',{}).get('ready'),seconds=args.prepare_timeout,description='Dream ready')
+        ui_a.click('MenuProfile');ui_a.click('RoomFromAccount');ui_a.click('RoomCreate')
         host=wait_for(lambda:state(a),lambda s:s['active'] and not s['busy'],seconds=30,description='host create')
         snapshot(a,out/'host-room')
         assert any(c['name']=='RoomCopy' and c.get('enabled') for c in ui_a.controls())
         print('PASS host created private room',flush=True)
         ui_a.click('RoomRide')
-        wait_for(lambda:a.call('perf.state'),lambda s:s.get('active') and s.get('prep_done'),seconds=120,description='host ride')
-        a.call('ride.start')
+        wait_for(lambda:a.call('perf.state'),lambda s:s.get('active') and s.get('prep_done'),seconds=args.prepare_timeout,description='host ride')
+        a.call('sim.play');a.call('ride.start')
+        at_start=sealed_counts(a)
         with b:
-            ui_b=NativeUI(b);ui_b.click('RideWithFriend')
+            sensor(b,208)
+            ui_b=NativeUI(b);ui_b.click('Participants');ui_b.click('InviteFriend')
             b.rpc('tools/call', {'name':'ui.edit','arguments':{'name':'RoomCode','text':host['code']}});ui_b.click('RoomJoin')
             guest=wait_for(lambda:state(b),lambda s:s['active'] and not s['busy'],seconds=30,description='guest join')
             assert guest['content_hash']==host['content_hash'] and guest['start_slot']==1
             ui_b.click('RoomRide')
-            wait_for(lambda:b.call('perf.state'),lambda s:s.get('active') and s.get('prep_done'),seconds=120,description='guest ride')
+            wait_for(lambda:b.call('perf.state'),lambda s:s.get('active') and s.get('prep_done'),seconds=args.prepare_timeout,description='guest ride')
+            b.call('sim.play');b.call('ride.start')
             wait_for(lambda:state(a),lambda s:s.get('peers')==[43] and s.get('visual_count')==1,seconds=60,description='host sees guest')
             wait_for(lambda:state(b),lambda s:s.get('peers')==[42] and s.get('visual_count')==1,seconds=60,description='guest sees host')
+            for app in (a,b):
+                wait_for(lambda:state(app),lambda s:s['local_participants'][0]['journal_elapsed']>1,
+                         seconds=20,description='live activity')
             before_a,before_b=state(a),state(b)
+            assert sealed_counts(a)==at_start
+            joined=sealed_counts(b)
+            check_styles()
             log_a,log_b=activity(a,42),activity(b,43)
             snapshot(a,out/'host-connected');snapshot(b,out/'guest-connected')
             print('PASS two clients share one world and see one peer each',flush=True)
@@ -175,8 +238,10 @@ def main():
             wait_for(lambda:state(b),lambda s:s.get('peers')==[42] and not s['relay_error'],seconds=20,description='guest reconnected')
             assert activity(a,42)['file']==log_a['file'] and activity(b,43)['file']==log_b['file'],'network loss restarted local activity'
             assert a.call('perf.state')['active'] and b.call('perf.state')['active']
-            print('PASS reconnect preserves local activities and rider identities',flush=True)
-            ui_b.key(0x1B);ui_b.click('RideWithFriend');ui_b.click('RoomLeave')
+            check_styles()
+            assert sealed_counts(a)==at_start and sealed_counts(b)==joined
+            print('PASS reconnect preserves identities, recordings and prelinked shaders',flush=True)
+            open_ride_room(ui_b);ui_b.click('RoomLeave')
             wait_for(lambda:state(b),lambda s:not s['active'] and not s['busy'],description='leave')
             store.bad_hash=True;b.rpc('tools/call', {'name':'ui.edit','arguments':{'name':'RoomCode','text':host['code']}});ui_b.click('RoomJoin')
             mismatch=wait_for(lambda:state(b),lambda s:bool(s['error']) and not s['busy'],seconds=30,description='mismatch rejected')

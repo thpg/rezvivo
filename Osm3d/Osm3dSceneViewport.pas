@@ -13,6 +13,11 @@ type
     may move actors from the main colour pass to the final lit pass. }
   TOsmSceneViewport = class abstract(TCastleViewport)
   private
+    {$ifndef OpenGLES}
+    FAutoPoseRanges,FDensePoseBatch:Boolean;
+    {$endif}
+    FScreenStats:TRenderStatistics;
+    FScreenFrames:QWord;
     procedure RenderWorldColour(const Params:TRenderParams;UseCache:Boolean);
   protected
     FRtx:TRtxShadow;
@@ -31,6 +36,10 @@ type
   public
     constructor Create(AOwner:TComponent);override;
     destructor Destroy;override;
+    { CGE also uses the viewport for auxiliary and shadow passes.
+      Publish only completed camera frames for the in-game diagnostics. }
+    property ScreenStatistics:TRenderStatistics read FScreenStats;
+    property ScreenFrames:QWord read FScreenFrames;
     property Rtx:TRtxShadow read FRtx write FRtx;
     property NativePosePrograms:Boolean read FNativePosePrograms write FNativePosePrograms;
   end;
@@ -68,6 +77,9 @@ constructor TOsmSceneViewport.Create(AOwner:TComponent);
 begin
   inherited;
   FUseSharedActorPoses:=GetEnvironmentVariable('REZVIVO_RTX_CHARACTER_INSTANCES')<>'0';
+  {$ifndef OpenGLES}
+  FAutoPoseRanges:=GetEnvironmentVariable('REZVIVO_RTX_CHARACTER_INSTANCES')='';
+  {$endif}
   FDeferredBlending:=TShapesCollector.Create(True);
   FRiderCollector:=TShapesCollector.Create(True);
   FScreenRiders:=TCastleTransformList.Create(False);
@@ -126,11 +138,20 @@ begin
   SavePosePolicy(Saved);
   SavedOcclusion:=OcclusionCulling;
   try
-    RtxScreenExclusive:=(FRtx<>nil) and FRtx.ScreenShadows;
+    RtxScreenExclusive:=(FRtx<>nil) and FRtx.ScreenShadows and not FRtx.ReflectionOnly;
     if RtxScreenExclusive or FNativePosePrograms then begin
       UseCachedRiderMeshes:=True;
       RequireDeformedMeshBuffers:=True;
       ExportInstancePoseRanges:=FUseSharedActorPoses;
+      {$ifndef OpenGLES}
+      { Both paths are compiled during resource warmup. Keep the same
+        selection for depth, colour and ray input throughout this frame.
+        Only the native screen pass exports ranges to the ray collector. }
+      if FAutoPoseRanges and RtxScreenExclusive and not ResourceWarmupActive and FRtx.ScreenReady then begin
+        FDensePoseBatch:=FRtx.PreferSharedPoseRanges(FDensePoseBatch);
+        ExportInstancePoseRanges:=FDensePoseBatch;
+      end;
+      {$endif}
       if ExportInstancePoseRanges then UseCharacterDeformationCache:=True;
     end;
     if ResourceWarmupActive then begin
@@ -159,6 +180,8 @@ begin
       end;
       if RtxScreenExclusive then FRtx.CompositeScreenShadows;
       DrawScreenRiders(Params);
+      FScreenStats:=Params.Statistics;
+      Inc(FScreenFrames);
     finally
       FRidersCollected:=False;
       FRiderCollector.Clear;

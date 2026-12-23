@@ -10,7 +10,7 @@ from McpHarness import GameSession, GPULock, write_sim_fit
 from RideRecoveryFocusMcpTest import NativeUI, wait_for
 from RideRoomsMcpTest import account
 
-game = Path(__file__).resolve().parents[1]
+game = Path(sys.argv[2]).resolve() if len(sys.argv)>2 and __name__ == "__main__" else Path(__file__).resolve().parents[1]
 today = date.today().isoformat()
 zwo = '''<workout_file><name>Calendar tempo</name><sportType>bike</sportType><workout>
 <SteadyState Duration="10" PowerLow="0.55" PowerHigh="0.75"/>
@@ -90,6 +90,7 @@ def main():
         app.call('app.screenshot',path=str(out/'completed.png'),inline=False)
         print('PASS workout-only launch, FTP range target, actual completion',flush=True)
         ui.click('TrainingOnlyFinish')
+        ui.click('ConfirmFinish')
         app.call('app.switch_view',view='home')
         time.sleep(.6)
         assert not any(c['name']=='TodayWorkoutOnly' for c in ui.controls()), 'completed workout suggested again'
@@ -134,7 +135,7 @@ def main():
         (app.out/'settings.json').write_text(json.dumps(settings))
     with GPULock(),session as app:
         ui=NativeUI(app);app.call('app.switch_view',view='home')
-        ui.user.SetWindowPos(ctypes.c_void_p(ui.hwnd),None,60,60,1280,720,0x0040)
+        ui.user.SetWindowPos(ctypes.c_void_p(ui.hwnd),None,60,60,1280,720,0x0014)
         app.setting('Language','ru')
         wait_for(ui.controls,lambda cs:any(c['name']=='TodayWorkoutOnly' for c in cs),15,'offline suggestion')
         app.call('app.screenshot',path=str(out/'offline-home.png'),inline=False)

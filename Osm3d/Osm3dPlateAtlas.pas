@@ -26,7 +26,7 @@ uses
   Classes,
   SysUtils,
   CastleImages,
-  CastleVectors,
+  CastleVectors, CastleUnicode,
   CastleUriUtils,
   CastleRenderOptions,
   CastleTextureFontData,            { TTextureFontData / TGlyph }
@@ -49,6 +49,8 @@ type
     function FullPath(const ACacheDir: string): string;
   public
     constructor Create; reintroduce;
+    function Glyph(C:TUnicodeChar):TTextureFontData.TGlyph;
+    function TextWidth(const S:string):Integer;
 
     { Сохранить grayscale-изображение шрифта в PNG в ACacheDir (создаётся при
       отсутствии) и запомнить его file://-URL. Идемпотентно: если файл уже
@@ -176,6 +178,37 @@ begin
     Result := FFont.Image.Height
   else
     Result := 2048;
+end;
+
+function TPlateGlyphAtlas.Glyph(C:TUnicodeChar):TTextureFontData.TGlyph;
+begin
+  Result:=FFont.Glyph(C,False);
+  if Result<>nil then Exit;
+  { The embedded 3D subset omits Cyrillic IO. DejaVu Sans contains
+    identical Latin outlines for these shapes. Alias only glyph selection,
+    keeping map strings and existing atlas coordinates intact. }
+  case C of
+    $0401:C:=$00CB;
+    $0451:C:=$00EB;
+    $0400:C:=$00C8;
+    $0450:C:=$00E8;
+    $0405:C:=Ord('S');
+    $0455:C:=Ord('s');
+    $0408:C:=Ord('J');
+    $0458:C:=Ord('j');
+  end;
+  Result:=FFont.Glyph(C,True);
+end;
+
+function TPlateGlyphAtlas.TextWidth(const S:string):Integer;
+var Iter:TCastleStringIterator;G:TTextureFontData.TGlyph;
+begin
+  Result:=0;
+  Iter.Start(S);
+  while Iter.GetNext do begin
+    G:=Glyph(Iter.Current);
+    if G<>nil then Inc(Result,G.AdvanceX);
+  end;
 end;
 
 function TPlateGlyphAtlas.FontSizePx: Single;

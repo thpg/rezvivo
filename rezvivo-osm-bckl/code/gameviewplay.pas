@@ -5,18 +5,18 @@ unit GameViewPlay;
 
 interface
 
-uses GameRideRenderer, GameWheelContacts, GameVehicleShadows, Osm3dWheelProfile, CastleEffectSharing, Classes,fpjson,GameRideMap,GameRidePanel,GameRiderBadge,GameTravel,Osm3dGeoMath,RiderGroundTurn,GameRoadGuidance,GameRouteReturn,Osm3dTravelRoads,
+uses GameRideRenderer, GameWheelContacts, GameVehicleShadows, Osm3dWheelProfile, CastleEffectSharing, Classes,fpjson,GameRideMap,GameRidePanel,GameRiderBadge,GameTravel,Osm3dGeoMath,RiderGroundTurn,GameRoadGuidance,GameRouteReturn,Osm3dTravelRoads,Osm3dVergeObjects,
   CastleComponentSerialize, CastleUIControls, CastleControls,
   CastleKeysMouse, CastleViewport, CastleScene, CastleVectors, CastleCameras,
   CastleTransform, CastleInputs, CastleThirdPersonNavigation, CastleDebugTransform,
   CastleSceneCore, CastleColors, CastleShapes, X3DNodes, X3DFields,
   CastleQuaternions, CastleApplicationProperties, CastleRenderPrimitives,
-  GameWorkoutHud, GameWorkoutGates, GameTrainingFocus,GameTrainingWindow,GameUiNavigation,GameEnemy, GamePhysicalAgent, GameBotAgent, GameLocalBots, GameLocalBotProfile, GameWorld, GameLoopbackSession,
+  GameWorkoutHud, GameWorkoutGates, GameTrainingFocus,GameTrainingWindow,GameFocusLayout,GameUiNavigation,GameEnemy, GamePhysicalAgent, GameBotAgent, GameLocalBots, GameLocalBotProfile, GameWorld, GameLoopbackSession,
   GamePhysicsCommon, GameAgentControllers, GameAgentNetwork, GameMotionTrace, GameAmbientPeople, GameVehicleTraffic, GameVehicleAudioState, Osm3dVehicleData,
   TrainerData, GameRideClient, BikeParametric, GameBikeAvatar, RiderTripo,
   CastleTimeUtils,
   GameRemoteRiders, GameBLEHud, GameCameraControl, PBRTextureUnit,
-  GameCinematicCamera, GameCameraWarmup, GameRidePreparation, CastleShaderPreparation, CharacterGpuProgramPreparation, Osm3dCameraPrefetch, GameCameraTracking, GameCameraEncounters, GameCameraRiderClearance, GameFreeCamera, GameWalkingCamera, GameScreenFX, GameTrip, GameSimClock, GameSimReplay, GameSimCameraTrack,
+  GameCinematicCamera, GameCameraWarmup, GameRidePreparation, CastleShaderPreparation, CharacterGpuProgramPreparation, Osm3dCameraPrefetch, GameCameraTracking, GameCameraEncounters, GameCameraDetails, GameCameraRiderClearance, GameFreeCamera, GameWalkingCamera, GameScreenFX, GameTrip, GameSimClock, GameSimReplay, GameSimCameraTrack,
   GameOsmStreaming, FitFile, GpxFile, GameRideStart, GamePath,
   Osm3dRoadMaterial, Osm3dStudioSettings, Osm3dWorldVisibility, GameTouchControls, GameSceneQualityPanel,
   GameRiderPoseControl, GameLocalRiderRuntime, GameLocalRiderCamera, WorkoutFile, VeloSiteAPI,
@@ -144,6 +144,7 @@ type
     FPrograms:TRidePreparation;
     function CanPrepareRide:Boolean;
     function RenderSources:TRideSceneSources;
+    procedure GatherReflectionActors(Sender:TObject);
     procedure InvalidateShaderLibrary(const Reason:string);
     function LocalRiderResourcesReady:Boolean;
     procedure LocalWarmContextClose(Sender:TObject);
@@ -284,7 +285,7 @@ type
     FRiderScroll: TRidePanelScroll;
     FHasOtherRiders: Boolean;
     FAdminLayoutValid, FAdminLayoutShown: Boolean;
-    FAdminLayoutHeight,FAdminLayoutWidth,FAdminLayoutScale,FAdminSceneHeight: Single;
+    FAdminLayoutHeight,FAdminLayoutWidth,FAdminLayoutScale,FAdminSceneHeight,FAdminHudBottom: Single;
     FRiderListCount:Integer;
     FRiderInner: TCastleVerticalGroup;
     FRiderCards: array of TRiderCard;
@@ -358,7 +359,7 @@ type
       effect (fog / bloom / tonemap / posterize / kuwahara / hatch) }
     FFxBtnFog, FFxBtnBloom, FFxBtnTone, FFxBtnPoster, FFxBtnKuwa, FFxBtnHatch: TQualityTile;
     FFxBtnAnim, FFxBtnShad, FFxBtnWorldShad, FFxBtnOcclusion: TQualityTile;
-    FFxBtnTrees, FFxBtnTreeSeason, FFxBtnTime, FFxBtnTrip, FFxBtnVideo, FFxBtnPath: TQualityTile;
+    FFxBtnTrees, FFxBtnTreeSeason, FFxBtnTime, FFxBtnTrip, FFxBtnAnime, FFxBtnVideo, FFxBtnPath: TQualityTile;
     FFxPanel: TCastleRectangleControl;
     FSceneQualityPanel:TSceneQualityPanel;
     FMenuButton, FAssistantButton: TCastleButton;
@@ -420,6 +421,7 @@ type
     function PeopleFlagGeo(const Position:TVector3;out Lat,Lon:Double):Boolean;
     function FootwaySurface(X,Z,ReferenceY:Single;out Y:Single):Boolean;
     function SpectatorVergeSurface(X,Z,ReferenceY:Single;AllowFootway:Boolean;out Y:Single;out Available:Boolean):Boolean;
+    function NearbyVergeObjects(const Position:TVector3;Radius:Single):TVergeDiscs;
     function NearbyPeopleRoads(const Position:TVector3;Radius:Single):TTravelRoads;
     function NearbyParkedVehicles(const Position:TVector3;Radius:Single):TTileVehicles;
     procedure UpdateRiderSignals(Dt:Single);
@@ -440,6 +442,9 @@ type
     procedure SaveActivityCheckpoint;
     procedure OnFxToggleClick(Sender: TObject);
     procedure SceneQualityChanged(Element:TSceneElement;Quality:Integer);
+    procedure ChooseCameraShot(Sender:TObject);
+    procedure ToggleCameraAuto(Sender:TObject);
+    procedure ShowCameraChoice;
     procedure SceneQualityLayout(Sender:TObject);
     procedure ClickRecordVideo(Sender: TObject);
     function AdminPanelsVisible: Boolean;
@@ -471,6 +476,7 @@ type
       виджет всегда существует, но прячется когда sim не активен.
       RefreshSimPlayer вызывается в Update раз в кадр (дёшево). }
     procedure BuildSimPlayer;
+    procedure LayoutSimPlayer(const PanelWidth: Single);
     procedure RefreshSimPlayer;
     procedure ClickSimPause(Sender: TObject);
     procedure ClickSimReset(Sender: TObject);
@@ -496,6 +502,7 @@ type
       теневые маски) в контактную тень велосипеда. No-op, если стрим
       неактивен, время в FIT отсутствует или солнце ниже горизонта. }
     procedure ApplyWorldSunToBikeShadow(ABike: TBikeInstance);
+    procedure ConfigureRemoteLighting(Manager: TRemoteRidersManager);
     procedure ApplyTerrainSlopeToBikeShadow;
     { Per-frame Tripo pose for bots on the shared TBikeInstance pipeline. }
     procedure AnimateBotBikes(const SecondsPassed: Single);
@@ -555,6 +562,8 @@ type
     function CameraScenePrepared(Scene:TCastleScene):Boolean;
     procedure CameraResourcesInvalidated(Sender:TObject);
     function CameraShotClearPath(const AFrom,ATo:TVector3):Boolean;
+    function CameraHead(out WorldHead:TVector3):Boolean;
+    procedure OfferCameraDetails(var Search:TDetailSearch);
     procedure FeedCinematicBot(Id:Int64;Bot:TLocalBotAgent);
     procedure ApplyLeanSteerTestFrame(const SecondsPassed: Single);
   public
@@ -593,6 +602,7 @@ type
     property World: TGameWorld read FOfflineWorld;
     property Bike: TBikeInstance read FBikeInstance;
     procedure SetBikeGpuAnimation(const Enabled:Boolean);
+    procedure InvalidateRiderPrograms(const Reason:string);
     property RiderPoseManager: TRiderPoseManager read FPoseManager;
     property MenuButton: TCastleButton read FMenuButton;
     property ScreenFX: TScreenFX read FScreenFX;
@@ -731,8 +741,8 @@ uses Osm3dSignalPriority, Osm3dAccessoryAtlas, CharacterActors, AppRuntimePaths,
   GameRiderVisibility, CastleFrustum, CastleGLUtils, GameVectorMap,
   SysUtils, Math, jsonparser, CastleSoundEngine, CastleBoxes, CastleURIUtils, GameAudio, Osm3dSoundscape, {$IFDEF MSWINDOWS} Windows, MMSystem, {$ENDIF}
   GameVideoCapture, GameActivityAccounting, GameMenuTheme, GameRiderPalette, GameViewMenu, GameAssistantUI, GameDeviceService, BikeJSON, BikeParametric_Animation, GameSensorLog, DebugLog, RideUploadQueue, GameUserData, GameWorkoutPlayer, GameRideHistory, GameRideRecovery, GameDailyTraining,GameRideCommands,
-  Osm3dProfiler, GameMcpServer, AppSettings, GameGraphicsOptions, GameCoastalSky, SceneDaylight, Osm3dSceneLighting, Osm3dVegetationBudget, Osm3dWind, Osm3dCompositeShader, RiderHair,
-  Osm3dImpostorCache,Osm3dRtxMaterials,Osm3dSunSky,Osm3dStreamingMap,GameRideLayout,
+  Osm3dProfiler, GameMcpServer, AppSettings, GameRideStyle, GameGraphicsOptions, GameCoastalSky, SceneDaylight, Osm3dSceneLighting, Osm3dVegetationBudget, Osm3dWind, Osm3dCompositeShader, RiderHair,
+  Osm3dImpostorCache,Osm3dSunSky,Osm3dStreamingMap,GameRideLayout,
   EliteSterzoProtocol,GameHudZones,RenderComplexity,TreeRenderer,GrassRenderer;
 
 const
@@ -902,8 +912,10 @@ end;
 procedure TFpsSwapApplier.GraphicsChanged(Sender: TObject; Changed: TGraphicsOptions);
 begin
   { These live values change uniforms, visibility or atlas dimensions.
+    Both reflection variants and the visibility probe are prepared at
+    startup. Changing the reflection flag only updates the frame plan.
     ApplyShadowSettings separately prepares the shadow on/off transition. }
-  if ((Changed - [goFrameLimit,goShadowSize,goShadowFilter,goShadowDistance,
+  if ((Changed - [goFrameLimit,goShadowSize,goShadowFilter,goShadowDistance,goRtxReflections,
     goWorldComplexity,goRiderComplexity,goVegetationComplexity,
     goHair,goSoftening,goTextures])<>[]) and (ViewPlay<>nil) then begin
     if ViewPlay.HasActiveState then ViewPlay.InvalidateShaderLibrary('graphics settings changed');
@@ -1598,7 +1610,7 @@ end;
 
 procedure TViewPlay.ConnectLocalParticipants;
 var I,N:Integer;Rooms:TRideRooms;Info,Primary:TRideRoomInfo;WorldId:String;
-  Ids:array of Integer;R:TLocalRiderRuntime;Receiver:TRemoteRidersManager;Sun:TVector3;
+  Ids:array of Integer;R:TLocalRiderRuntime;Receiver:TRemoteRidersManager;
 begin
   if Length(FLocalRiders)<2 then Exit;
   for I:=1 to High(FLocalRiders)do RideRooms(I).Update;
@@ -1630,9 +1642,7 @@ begin
       R.Publisher.SetLaneManager(FLaneManager,FLaneManager.FindRider(R.Agent));
       R.Publisher.SetRidersVisible(FPerfRiders and not FFreeExplore);
       R.Publisher.SetAnimationEnabled(FPerfAnim);
-      if UseSharedRiderShadows then R.Publisher.SetShadowMode(bsmNone)
-      else R.Publisher.SetShadowMode(bsmCGE);
-      if CurrentSun(Sun)then R.Publisher.SetShadowSunWorld(Sun);
+      ConfigureRemoteLighting(R.Publisher);
     end;
     if(R.Publisher.RideClient=nil)or(R.Publisher.RideClient.LocalRiderId<>Info.RiderId)or
       (R.Publisher.RideClient.ServerUrl<>Info.RelayUrl)then
@@ -2937,6 +2947,7 @@ var Beams:TRideBeams;Bots:TBotHeadlights;BotCount,I:Integer;P,D,U:TVector3;
     UseShadows:Boolean;
 begin
   if FScreenFX=nil then Exit;
+  SetAnimePortraits(FScreenFX.AnimeRunning);
   Beams:=Default(TRideBeams);BotCount:=0;
   if FVehicleTraffic<>nil then Beams:=FVehicleTraffic.VisibleBeams;
   if DaylightPalette.Z>0.001 then begin
@@ -2948,7 +2959,9 @@ begin
       Beams[0]:=BicycleHeadlight(P,D,U);
     end;
   end;
-  FScreenFX.SetWorldSun(-FVisual.SkySun,Scene.Terrain and Scene.WorldReady);
+  FScreenFX.SetWorldSun(-FVisual.SkySun,Scene.Terrain and Scene.WorldReady,
+    Assigned(FDreamWorld) and FDreamWorld.Coastal,
+    Assigned(FDreamWorld) and (FDreamWorld.Id='lighthouse-island'));
   UseShadows:=Scene.Shadows and Scene.Terrain and Scene.WorldReady and
     not Scene.FocusOnly and not CliFlag('noshadow');
   if UseShadows and FScreenFX.Enabled and (FTravelMode<>travelFlight) then
@@ -2961,10 +2974,14 @@ begin
     FScreenFX.VehicleShadows:=FVehicleTraffic.Shadows
   else
     FScreenFX.VehicleShadows:=Default(TVehicleShadows);
-  FScreenFX.UpdateDaylight(Beams,Bots,BotCount,UseShadows and Scene.WorldShadows);
+  FScreenFX.UpdateDaylight(Beams,Bots,BotCount,UseShadows and Scene.WorldShadows,
+    Scene.ShadowPlan.Reflections);
   FScreenFX.BeginLocalShadows(UseShadows,Scene.WorldShadows,Beams,Bots,BotCount);
   if FScreenFX.LocalShadows.Enabled and Scene.Riders then begin
     FScreenFX.LocalShadows.Consider(Scene.Bike);
+    if FShadowTestBikes<>nil then
+      for I:=0 to FShadowTestBikes.Count-1 do
+        FScreenFX.LocalShadows.Consider(TBikeInstance(FShadowTestBikes[I]));
     for I:=1 to High(FLocalRiders) do FScreenFX.LocalShadows.Consider(FLocalRiders[I].Bike);
     if Scene.BotBikes<>nil then
       for I:=0 to Scene.BotBikes.Count-1 do
@@ -2972,9 +2989,10 @@ begin
     if Scene.Remote<>nil then
       for I:=0 to Scene.Remote.RemoteVisualCount-1 do
         FScreenFX.LocalShadows.Consider(Scene.Remote.BikeAtIndex(I));
-    if FScreenFX.LocalShadows.World and (Scene.People<>nil) then
-      Scene.People.OfferLocalShadows(FScreenFX.LocalShadows);
   end;
+  if Scene.Riders and (Scene.People<>nil) and
+     (FScreenFX.LocalShadows.World or FScreenFX.LocalShadows.Ground.Active) then
+    Scene.People.OfferLocalShadows(FScreenFX.LocalShadows);
   FScreenFX.LocalShadows.Publish;
 end;
 
@@ -3000,6 +3018,13 @@ begin
     FShadowAtlas.RtxSnapshot(Result);
   end;
 end;
+procedure TViewPlay.GatherReflectionActors(Sender:TObject);
+begin
+  { Resolve the live objects on demand. No pointers to frame-local records
+    or stack-based arrays survive PrepareRideFrame. }
+  if Sender=MainViewport then CollectRideReflectionActors(RenderSources,FLocalRiders);
+end;
+
 function TViewPlay.RenderSources:TRideSceneSources;
 begin
   Result:=Default(TRideSceneSources);
@@ -3011,6 +3036,7 @@ begin
   Result.Bike:=FBikeInstance;
   Result.LocalBots:=FLocalBots;
   Result.BotBikes:=FBotBikes;
+  Result.OnCollectReflectionActors:=@GatherReflectionActors;
   Result.TestBikes:=FShadowTestBikes;
   Result.Remote:=FRemoteRiders;
   Result.People:=FAmbientPeople;
@@ -3036,6 +3062,7 @@ begin
   FreezeDiagSetLocation('TViewPlay.Render: begin');
   if not FVisualValid then CaptureVisualState;
   Scene:=RenderSources;
+  PlanRideFrame(FVisual,Scene);
   {$if defined(MSWINDOWS) and not defined(OpenGLES)}
   if not LocalRiderResourcesReady then FPrograms.StartLocalCompute(Scene.Bike);
   {$endif}
@@ -3192,6 +3219,17 @@ begin
   end;
 end;
 
+procedure TViewPlay.ConfigureRemoteLighting(Manager: TRemoteRidersManager);
+var Sun: TVector3;
+begin
+  { Match the local bike before attaching a late joiner. Without this
+    assignment a Dream bike accepts the world's extra global lights. Both
+    the wheel material and its shadow then miss the prelinked programs. }
+  if CurrentSun(Sun) then Manager.SetShadowSunWorld(Sun);
+  if UseSharedRiderShadows then Manager.SetShadowMode(bsmNone)
+  else Manager.SetShadowMode(bsmCGE);
+end;
+
 procedure TViewPlay.ApplyWorldSunToBikeShadow(ABike: TBikeInstance);
 var
   SunDir: TVector3;
@@ -3249,7 +3287,6 @@ procedure TViewPlay.Start;
 var
   SL: TStringList;
   Labels: THudLabels;
-  WorldSun: TVector3;
   FogDistM: Single;
   FogClearM: Single;
   I: Integer;
@@ -3809,12 +3846,26 @@ begin
   end;
   FSceneQualityPanel:=TSceneQualityPanel.Create(FreeAtStop);
   FSceneQualityPanel.OnQualityChange:=@SceneQualityChanged;
+  FSceneQualityPanel.OnToggleAuto:=@ToggleCameraAuto;
   FSceneQualityPanel.OnLayoutChanged:=@SceneQualityLayout;
   FSceneQualityPanel.AttachAdvanced(FFxPanel,FBotPanel);
+  if FTravelMode=travelBicycle then begin
+    FSceneQualityPanel.AddShot(sgRearShot,'ShotFollow','Rear view',Ord(cmMoto),@ChooseCameraShot);
+    FSceneQualityPanel.AddShot(sgCrane,'ShotCrane','Rising shot',Ord(cmCrane),@ChooseCameraShot);
+    FSceneQualityPanel.AddShot(sgRiders,'ShotRideBy','Ride alongside',Ord(cmRideBy),@ChooseCameraShot);
+    FSceneQualityPanel.AddShot(sgFaceShot,'ShotPortrait','Rider portrait',Ord(cmPortrait),@ChooseCameraShot);
+    FSceneQualityPanel.AddShot(sgFanShot,'ShotSpectator','Spectators',Ord(cmSpectator),@ChooseCameraShot);
+    FSceneQualityPanel.AddShot(sgDogShot,'ShotDog','Dogs',Ord(cmDog),@ChooseCameraShot);
+    FSceneQualityPanel.AddShot(sgWheelShot,'ShotWheel','Wheel detail',Ord(cmWheel),@ChooseCameraShot);
+    FSceneQualityPanel.AddShot(sgFrontShot,'ShotFront','Front view',Ord(cmReverse),@ChooseCameraShot);
+    FSceneQualityPanel.AddShot(sgAerial,'ShotAerial','Aerial view',Ord(cmHelicopter),@ChooseCameraShot);
+  end;
   FFxBtnTreeSeason:=FSceneQualityPanel.AddTool(sgSeason,'FxSeason','Season',@OnFxToggleClick,stsMain);
   FFxBtnTime:=FSceneQualityPanel.AddTool(sgTimeOfDay,'FxTimeOfDay','Time of day',@OnFxToggleClick,stsMain);
   FFxBtnTrip:=FSceneQualityPanel.AddTool(sgTrip,'FxTrip','Fantasy',@OnFxToggleClick,stsMain);
   BindUiText(FFxBtnTrip,'Fantasy. Light follows your power and cadence.','Tooltip');
+  FFxBtnAnime:=FSceneQualityPanel.AddTool(sgAnime,'FxAnime','Anime',@OnFxToggleClick,stsMain);
+  BindUiText(FFxBtnAnime,'Anime. Ink outlines, painted clouds and cel shading.','Tooltip');
   FFxBtnFog:=FSceneQualityPanel.AddTool(sgFog,'FxFog','Fog',@OnFxToggleClick);
   FFxBtnBloom:=FSceneQualityPanel.AddTool(sgBloom,'FxBloom','Bloom',@OnFxToggleClick);
   FFxBtnTone:=FSceneQualityPanel.AddTool(sgTone,'FxTone','Tone',@OnFxToggleClick);
@@ -3846,18 +3897,7 @@ begin
   );
   FRemoteRiders.InitPathCumDist;
 
-  { Общее солнце сессии для теней удалённых райдеров — применится и к уже
-    построенным, и к каждому построенному позже. }
-  if Assigned(FOsmStreaming) and FOsmStreaming.Active
-     and FOsmStreaming.SunWorldDir(WorldSun) then
-    FRemoteRiders.SetShadowSunWorld(WorldSun);
-
-  { Массовка — капсульные тени: bsmCGE создавал бы отдельный теневой
-    источник (и теневой проход) на КАЖДОГО райдера. Капсулы дают силуэт
-    за ~60 юниформов на байк. }
-  if UseSharedRiderShadows then FRemoteRiders.SetShadowMode(bsmNone)
-  else FRemoteRiders.SetShadowMode(bsmCGE);
-  //FRemoteRiders.SetShadowMode(bsmCapsules);
+  ConfigureRemoteLighting(FRemoteRiders);
 
   { ── Apply PBR terrain texture ──
     Для стриминга (выбран FIT) пропускаем: террейн стримится из Osm3d.
@@ -3903,6 +3943,8 @@ begin
   FPrograms.AttachLocal;
   ApplicationProperties.OnGLContextCloseObject.Add(@LocalWarmContextClose);
   FCinematicCam.WarmupReady:=@FCameraWarmup.Ready;
+  FCinematicCam.HeadQuery:=@CameraHead;
+  FCinematicCam.DetailProvider:=@OfferCameraDetails;
   FLocalCamera:=TLocalRiderCamera.Create;FCameraLocalIndex:=0;
   FCinematicCam.Setup(MainViewport, AvatarTransform, FOfflineAvatar.Path);
   FCinematicCam.Enabled := True;   { start in AUTO (cinematic) mode; C cycles the ring }
@@ -3925,7 +3967,7 @@ begin
   { Optional optical softness. Legacy colour/stylization effects remain off;
     B bypasses the complete chain for an immediate before/after comparison. }
   FScreenFX := TScreenFX.Create(MainViewport);
-  FScreenFX.TripEnabled:=Settings.GetRideTrip;
+  FScreenFX.VisualStyle:=Settings.GetRideStyle;
   FScreenFX.FogEnabled:=False;
   FScreenFX.SofteningLevel:=Settings.GetGraphicsOption(Ord(goSoftening));
 
@@ -4108,6 +4150,7 @@ begin
   FreeAndNil(FLocalCamera);
   FreeAndNil(FFreeCam);
   FreeAndNil(FWalkingCam);
+  SetAnimePortraits(False);
   FreeAndNil(FScreenFX);
   { Free terrain preloaded processors }
   if Length(FTerrainProcessors) > 0 then
@@ -4282,7 +4325,7 @@ begin
     FOfflineAvatar,FLocalBots,Cardinal(GetTickCount64));
   FAmbientPeople.FlagGeoQuery:=@PeopleFlagGeo;
   FAmbientPeople.OnReady:=@AmbientCharacterPrepared;FAmbientPeople.RoadQuery:=@NearbyPeopleRoads;
-  FAmbientPeople.SetVergeSurface(@SpectatorVergeSurface);
+  FAmbientPeople.SetVergeSurface(@SpectatorVergeSurface,@NearbyVergeObjects);
   if FOsmStreaming<>nil then FAmbientPeople.FootwaySurface:=@FootwaySurface;
   FLocalBotLoading:=TCastleLabel.Create(FreeAtStop);
   FLocalBotLoading.FontSize:=20;FLocalBotLoading.Anchor(hpMiddle);FLocalBotLoading.Anchor(vpMiddle);
@@ -4336,10 +4379,15 @@ begin
   FVisualValid:=False;
 end;
 
+procedure TViewPlay.InvalidateRiderPrograms(const Reason:string);
+begin
+  FPrograms.InvalidateLocal(Reason);
+end;
+
 procedure TViewPlay.SetBikeGpuAnimation(const Enabled:Boolean);
 begin
   if (FBikeInstance=nil) or (FBikeInstance.GpuAnim=Enabled) then Exit;
-  FPrograms.InvalidateLocal('change rider skinning');
+  InvalidateRiderPrograms('change rider skinning');
   FBikeInstance.GpuAnim:=Enabled;
 end;
 
@@ -4350,6 +4398,7 @@ end;
 
 procedure TViewPlay.Pause;
 begin
+  SetAnimePortraits(False);
   FPrograms.Pause;
   inherited;
 end;
@@ -4394,6 +4443,43 @@ begin
   Logger.Info('[ViewPlay] ' + 'Bot remove_all requested');
 end;
 
+procedure TViewPlay.ShowCameraChoice;
+var Waiting:Integer;
+begin
+  if (FSceneQualityPanel=nil) or (FCinematicCam=nil) or not FSceneQualityPanel.Expanded then Exit;
+  if not FCinematicCam.Enabled then begin FSceneQualityPanel.IndicateShot(-1,-1,-1,FCinematicCam.AutoSwitch,FPerfRiders);Exit end;
+  case FCinematicCam.WaitingDetail of
+    dkFan:Waiting:=Ord(cmSpectator);
+    dkDog:Waiting:=Ord(cmDog);
+    else Waiting:=-1;
+  end;
+  FSceneQualityPanel.IndicateShot(Ord(FCinematicCam.Mode),FCinematicCam.PendingMode,Waiting,
+    FCinematicCam.AutoSwitch,FPerfRiders);
+end;
+
+procedure TViewPlay.ToggleCameraAuto(Sender:TObject);
+begin
+  if (FCinematicCam=nil) or (FTravelMode<>travelBicycle) then Exit;
+  FCinematicCam.AutoSwitch:=not FCinematicCam.AutoSwitch;
+  ShowCameraChoice;
+end;
+
+procedure TViewPlay.ChooseCameraShot(Sender:TObject);
+var Mode:TCameraMode;
+begin
+  if not (Sender is TQualityTile) or (FCinematicCam=nil) or (FTravelMode<>travelBicycle) then Exit;
+  Mode:=TCameraMode(TQualityTile(Sender).Tag);
+  if (FCameraMode<>pcmCinematic) or FChaseCamActive or FSimCameraReplaying then
+    SetCameraMode(pcmCinematic);
+  if FLocalCamera<>nil then FLocalCamera.BeginManualShot(FCinematicCam,FLocalCameraAgents);
+  FCinematicCam.ChooseShot(Mode);
+  ShowCameraChoice;
+  { Stay on the page if a requested subject has yet to appear. The same
+    button explicitly cancels that request. }
+  if (FCinematicCam.WaitingDetail=dkNone) or (FCinematicCam.PendingMode=Ord(Mode)) then
+    FSceneQualityPanel.Dismiss;
+end;
+
 procedure TViewPlay.SceneQualityLayout(Sender:TObject);
 begin FAdminLayoutValid:=False;UpdateAdminPanels end;
 
@@ -4409,9 +4495,10 @@ begin
       seGround:SetRenderComplexity(rdWorld,Settings.GetGraphicsOption(Ord(goWorldComplexity)));
       seTrees:if ProceduralVegetationActive and (Quality>0) then TreeRenderComplexity:=Quality-1;
     end;
-    { Grass and procedural trees use separate renderers. They have no
-      shape nodes in the ground, architecture or vehicle layer lists. }
-    if not (Layers[Element] in [wrlTrees,wrlGrass]) then begin
+    { Dream Worlds may also include hand-shaped trees and ground cover
+      in their static model batches. The streaming renderer handles the
+      procedural vegetation independently. }
+    if (FDreamVisual<>nil) or not (Layers[Element] in [wrlTrees,wrlGrass]) then begin
       if Assigned(FOsmStreaming)and(FOsmStreaming.Session<>nil)then
         FOsmStreaming.Session.Map.RefreshRenderVisibility
       else if FDreamVisual<>nil then FDreamVisual.RefreshRenderVisibility
@@ -4427,6 +4514,7 @@ begin
 end;
 
 procedure TViewPlay.OnFxToggleClick(Sender: TObject);
+var Style:TRideVisualStyle;
 begin
   if Sender = FFxBtnAnim then
     SetPerfAnim(not FPerfAnim)
@@ -4436,10 +4524,12 @@ begin
     SetOcclusionCulling(not MainViewport.OcclusionCulling)
   else if Sender = FFxBtnTrees then
     Settings.SetProceduralTrees(not ProceduralVegetationActive)
-  else if (Sender=FFxBtnTrip) and Assigned(FScreenFX) then begin
-    FScreenFX.TripEnabled:=not (FScreenFX.Enabled and FScreenFX.TripEnabled);
-    if FScreenFX.TripEnabled then FScreenFX.Enabled:=True;
-    Settings.SetRideTrip(FScreenFX.TripEnabled);
+  else if ((Sender=FFxBtnTrip) or (Sender=FFxBtnAnime)) and Assigned(FScreenFX) then begin
+    if Sender=FFxBtnAnime then Style:=rvsAnime else Style:=rvsFantasy;
+    if FScreenFX.Enabled and (FScreenFX.VisualStyle=Style) then Style:=rvsNatural;
+    FScreenFX.VisualStyle:=Style;
+    FScreenFX.Enabled:=True;
+    Settings.SetRideStyle(Style);
   end
   else if Sender=FFxBtnTime then begin
     FDayPhase:=(FDayPhase+1) mod Length(RideHours);Settings.SetRideDayPhase(FDayPhase);
@@ -4501,6 +4591,7 @@ begin
   if Assigned(FScreenFX) then
   begin
     Paint(FFxBtnTrip,   FScreenFX.Enabled and FScreenFX.TripEnabled);
+    Paint(FFxBtnAnime,  FScreenFX.Enabled and (FScreenFX.VisualStyle=rvsAnime));
     Paint(FFxBtnFog,    FScreenFX.FogEnabled);
     Paint(FFxBtnBloom,  FScreenFX.BloomEnabled);
     Paint(FFxBtnTone,   FScreenFX.ToneEnabled);
@@ -4560,7 +4651,7 @@ begin
   ShowPanels := AdminPanelsVisible and not FFocusMode and not FOsmPrepHold and
     (FSceneQualityPanel<>nil)and FSceneQualityPanel.Expanded;
   if FFxBtnVideo<>nil then FFxBtnVideo.Enabled:=not GameVideoBusy and not RidePreparationHeld;
-  LayoutHeight := 0;LayoutWidth:=0;
+  LayoutHeight := 0;LayoutWidth:=0;HudBottom:=0;
   if Container <> nil then begin
     LayoutHeight := Container.UnscaledHeight;LayoutWidth:=Container.UnscaledWidth;
   end;
@@ -4569,7 +4660,6 @@ begin
     { Keep the world below the fixed metrics panels, including multiple
       local riders and power-meter comparison rows. Refresh even when the
       outer layout did not change (e.g. focus mode or a device footer). }
-    HudBottom:=0;
     if(FRideMetricsHud<>nil)and FRideMetricsHud.Exists then
       HudBottom:=FRideMetricsHud.GridBottom;
     for I:=1 to High(FLocalRiders)do
@@ -4584,15 +4674,18 @@ begin
   SceneHeight:=LayoutHeight;
   if (FWorkoutHud<>nil) and FWorkoutHud.Exists then
     SceneHeight:=SceneHeight-FWorkoutHud.EffectiveHeight;
+  if (FSimPanel<>nil) and (LayoutWidth>0) and
+     (not FAdminLayoutValid or (LayoutWidth<>FAdminLayoutWidth)) then
+    LayoutSimPlayer(Math.Max(1.0,Math.Min(600.0,LayoutWidth-24)));
   if (FSimPanel<>nil) and FSimPanel.Exists then
     SceneHeight:=SceneHeight-FSimPanel.Height-12;
   if FAdminLayoutValid and (FAdminLayoutShown = ShowPanels) and
-     (FAdminSceneHeight=SceneHeight)and
+     (FAdminSceneHeight=SceneHeight)and(FAdminHudBottom=HudBottom)and
      (FAdminLayoutHeight = LayoutHeight) and(FAdminLayoutWidth=LayoutWidth)and
      (FAdminLayoutScale=UIScale)then Exit;
   FAdminLayoutValid := True;
   FAdminLayoutShown := ShowPanels;
-  FAdminLayoutHeight := LayoutHeight;FAdminSceneHeight:=SceneHeight;
+  FAdminLayoutHeight := LayoutHeight;FAdminSceneHeight:=SceneHeight;FAdminHudBottom:=HudBottom;
   FAdminLayoutWidth:=LayoutWidth;FAdminLayoutScale:=UIScale;
   L:=RideHudLayout(LayoutWidth,LayoutHeight);
   if(Length(FLocalRiders)>1)and(FRideMetricsHud<>nil)then begin
@@ -4638,7 +4731,7 @@ begin
   S:=1;MenuTop:=L.ButtonsTop;
   if FFocusMode then S:=TrainingFocusScale(UIScale);
   if FSceneQualityPanel<>nil then FSceneQualityPanel.Place(LayoutWidth,SceneHeight,L.Margin,
-    MenuTop+3*(L.ButtonHeight+L.ButtonGap),L.ButtonWidth,L.ButtonHeight);
+    MenuTop+3*(L.ButtonHeight+L.ButtonGap),L.ButtonWidth,L.ButtonHeight,HudBottom);
   if FMenuButton <> nil then begin
     FMenuButton.Width:=L.ButtonWidth/S;FMenuButton.Height:=L.ButtonHeight/S;FMenuButton.FontSize:=12/S;
     FMenuButton.Anchor(hpLeft,L.Margin/S);FMenuButton.Anchor(vpTop,-MenuTop/S);
@@ -4651,13 +4744,9 @@ begin
     FAssistantButton.Width:=L.ButtonWidth/S;FAssistantButton.Height:=L.ButtonHeight/S;FAssistantButton.FontSize:=12/S;
     FAssistantButton.Anchor(hpLeft,L.Margin/S);FAssistantButton.Anchor(vpTop,-(MenuTop+L.ButtonHeight+L.ButtonGap)/S);
   end;
-  if FFocusMode and(FMenuButton<>nil)and(FFocusButton<>nil)then begin
-    FMenuButton.Width:=100/S;FMenuButton.Height:=34/S;FMenuButton.FontSize:=13/S;
-    FFocusButton.Width:=210/S;FFocusButton.Height:=34/S;FFocusButton.FontSize:=13/S;
-    FFocusButton.Anchor(hpRight,-12/S);FFocusButton.Anchor(vpTop,-12/S);
-    FAssistantButton.Width:=136/S;FAssistantButton.Height:=28/S;FAssistantButton.FontSize:=13/S;
-    FAssistantButton.Anchor(hpRight,-12/S);FAssistantButton.Anchor(vpTop,-52/S);
-  end;
+  if FFocusMode and(FMenuButton<>nil)and(FFocusButton<>nil)and(FAssistantButton<>nil)then
+    PositionFocusButtons(FocusLayout(EffectiveWidth,EffectiveHeight,UIScale),
+      FMenuButton,FAssistantButton,FFocusButton);
   UpdateRiderListVisibility;
 end;
 
@@ -5225,7 +5314,7 @@ begin
     FRemoteRiders.OnProfileLog:=@ProfileLogLine;
     FRemoteRiders.Setup(MainViewport,SceneLevel,AvatarTransform,FActiveAvatarAgent.Path);
     FRemoteRiders.InitPathCumDist;
-    if UseSharedRiderShadows then FRemoteRiders.SetShadowMode(bsmNone);
+    ConfigureRemoteLighting(FRemoteRiders);
     FRoomStartApplied:=False;ConnectRideRoom;
     if Assigned(FRemoteRiders.RideClient) then
       FRemoteRiders.RideClient.OnRiderCountChanged := @RiderCountChanged;
@@ -5366,6 +5455,7 @@ var
   I: Integer;
 begin
   FPerfRiders := AOn;
+  if Assigned(FCinematicCam) then FCinematicCam.RiderShotsEnabled:=AOn and (FTravelMode=travelBicycle);
   { Exists всего корня BikeParametric (байк+райдер+тени), а не только
     TripoShowRider — иначе скрывался лишь человек, байк продолжал рисоваться. }
   if Assigned(FBikeInstance) then
@@ -5459,7 +5549,7 @@ procedure TViewPlay.SetPerfWorldLayer(Layer: TWorldRenderLayer; AOn: Boolean);
 begin
   if not SetWorldLayerVisible(Layer, AOn) then Exit;
   if not SessionAlive then Exit;
-  if Layer in [wrlBuildings, wrlOther, wrlGround, wrlVehicles] then
+  if (FDreamVisual<>nil) or (Layer in [wrlBuildings, wrlOther, wrlGround, wrlVehicles]) then
   begin
     if Assigned(FOsmStreaming) and (FOsmStreaming.Session <> nil) then
       FOsmStreaming.Session.Map.RefreshRenderVisibility
@@ -5480,8 +5570,8 @@ begin
     одного его мало: иначе sim.play / камера стартуют при avatarY=0, а потом
     земля монтируется → скачок ~сотни метров. FOsmPrepHold держится до
     RouteStartGroundY + InitializeAtStart + NotifyRiderPlaced. }
-  if (not Assigned(FOsmStreaming)) or (not FOsmStreaming.Active) then
-    Exit(True);
+  { Dream worlds skip OSM streaming but still prepare the character and
+    scene programs. Apply the same gate as the audio and simulation. }
   Result := not RidePreparationHeld;
 end;
 
@@ -5532,12 +5622,29 @@ begin
      (FOsmStreaming.Session<>nil) and (FOsmStreaming.Session.Map<>nil) and
      (Scene.Owner=FOsmStreaming.Session.Map) then
     Exit(TProfiledScene(Scene).MountReadyForRender);
+  if FPrograms.Ready and (FAmbientPeople<>nil) and
+     FAmbientPeople.IsPreparedScene(Scene) then Exit(True);
   Result:=(FVehicleTraffic<>nil)and FVehicleTraffic.IsPreparedScene(Scene);
 end;
 
 procedure TViewPlay.CameraResourcesInvalidated(Sender:TObject);
 begin
   if FVehicleTraffic<>nil then FVehicleTraffic.InvalidateResources;
+end;
+
+function TViewPlay.CameraHead(out WorldHead:TVector3):Boolean;
+var B:TBikeInstance;
+begin
+  B:=RiderBike(FCameraLocalIndex);
+  Result:=(B<>nil) and (B.Group<>nil) and B.Group.HasWorldTransform and
+    B.RiderJointPos('Head',WorldHead);
+  if Result then WorldHead:=B.Group.WorldTransform.MultPoint(WorldHead);
+end;
+
+procedure TViewPlay.OfferCameraDetails(var Search:TDetailSearch);
+begin
+  if FPerfRiders and (FAmbientPeople<>nil) and (FTravelMode=travelBicycle) and
+     not FFocusMode then FAmbientPeople.OfferCameraDetails(Search);
 end;
 
 function TViewPlay.CameraShotClearPath(const AFrom,ATo:TVector3):Boolean;
@@ -6058,7 +6165,7 @@ begin
         ThirdPersonNavigation.Avatar := nil;
 
       ThirdPersonNavigation.Exists := False;
-      FCinematicCam.RiderShotsEnabled:=FTravelMode=travelBicycle;
+      FCinematicCam.RiderShotsEnabled:=FPerfRiders and (FTravelMode=travelBicycle);
       FCinematicCam.ClearPathQuery:=nil;
       if(FOsmStreaming<>nil)and FOsmStreaming.Active then
         FCinematicCam.ClearPathQuery:=@CameraShotClearPath;
@@ -6101,8 +6208,11 @@ begin
         FCinematicCam.TargetSpeed := RiderAgent(FCameraLocalIndex).State.CurrentSpeed;
         FCinematicCam.TargetPitchDeg := RiderAgent(FCameraLocalIndex).State.CurrentModelPitch;
       end;
-      FCinematicCam.PuddleReflections:=(FShadowAtlas<>nil) and FShadowAtlas.RtxReflections
-        and RtxReflectionsAvailable;
+      { A shot looks ahead. The current view may contain dry pavement only,
+        and a cut deliberately invalidates the previous reflection texture.
+        Keep the shot available while the backend can produce reflections. }
+      FCinematicCam.PuddleReflections:=(FShadowAtlas<>nil) and
+        (FShadowAtlas.RtxBackend<>nil) and FShadowAtlas.RtxBackend.ReflectionsReady;
       if CameraDt>0 then FCinematicCam.Update(CameraDt)
       else FCinematicCam.PresentManualShot;
     end
@@ -6113,6 +6223,7 @@ begin
       ThirdPersonNavigation.Exists := True;
     end;
 
+    ShowCameraChoice;
     { 3a-cam2. Manual (following) camera terrain clamp: the third-person
       navigation orbits the avatar with NO terrain awareness — on a slope the
       "behind + above the rider" point lands INSIDE the hillside. Lift the
@@ -6674,6 +6785,8 @@ begin
   Shot:=0;
   if not FChaseCamActive then Shot:=FCinematicCam.ShotSerial;
   V:=FActiveAvatarAgent.State.ForwardDir*FActiveAvatarAgent.State.CurrentSpeed;
+  Aim:=P+D*EnsureRange((AvatarTransform.Translation+Vector3(0,1,0)-P).Length,2.0,12.0);
+  if not FChaseCamActive then FCinematicCam.LensMotion(V,Aim);
   Lens.Start(FPeopleLens,P,V,Dt,Shot,FChaseCamActive);
   if FAmbientPeople<>nil then FAmbientPeople.OfferCameraPeople(Lens);
   { Cinematic shots already sweep riders in KeepLensOutsideRiders. }
@@ -6693,9 +6806,7 @@ begin
   Lift:=Lens.Resolve(FPeopleLens,Dt);
   if Lift<=0 then Exit;
   if FChaseCamActive then
-    Aim:=FChaseTracking.Position+Vector3(0,FChaseAimHeight,0)
-  else
-    Aim:=P+D*EnsureRange((AvatarTransform.Translation+Vector3(0,1,0)-P).Length,2.0,12.0);
+    Aim:=FChaseTracking.Position+Vector3(0,FChaseAimHeight,0);
   P.Y:=P.Y+Lift;
   D:=Aim-P;
   if D.LengthSqr>0.00001 then MainViewport.Camera.SetView(P,D.Normalize,U);
@@ -6797,6 +6908,13 @@ var
 begin
   Result := inherited;
   if Result then Exit;
+  { The configured interval shortcut has priority during a workout. Otherwise
+    PageDown would be swallowed by virtual gearing even with ERG active. }
+  if(Container.ForceCaptureInput=nil)and MatchRideCommand(Event,Command)then begin
+    if Command=rcFocus then begin ClickTrainingFocus(nil);Exit(True);end;
+    if ExecuteRideCommand(Command)then Exit(True);
+  end;
+
   if (Container.ForceCaptureInput=nil)and(FTravelMode=travelBicycle)and
     (Event.IsKey(keyPageUp)or Event.IsKey(keyPageDown))and(DeviceService<>nil)and
     Settings.GetVirtualGearingEnabled then begin
@@ -6812,11 +6930,6 @@ begin
   if FFreeExplore and (Event.EventType=itKey) and
     (Event.Key in [keyW,keyS,keyA,keyD,keyArrowUp,keyArrowDown,keyArrowLeft,keyArrowRight,
       keyEqual,keyMinus,keyNumpadPlus,keyNumpadMinus]) then Exit(True);
-  if(Container.ForceCaptureInput=nil)and MatchRideCommand(Event,Command)then begin
-    if Command=rcFocus then begin ClickTrainingFocus(nil);Exit(True);end;
-    if ExecuteRideCommand(Command)then Exit(True);
-  end;
-
   if FSimCameraReplaying and (Container.ForceCaptureInput=nil) then
   begin
     if (FCameraMode=pcmFree) and
@@ -6896,9 +7009,10 @@ begin
   begin
     if FSimCameraReplaying and (FCameraMode=pcmCinematic) then
       SetCameraMode(pcmCinematic);
-    if Assigned(FCinematicCam) and FCinematicCam.Enabled then
-      FCinematicCam.NextMode
-    else
+    if Assigned(FCinematicCam) and FCinematicCam.Enabled then begin
+      if FLocalCamera<>nil then FLocalCamera.BeginManualShot(FCinematicCam,FLocalCameraAgents);
+      FCinematicCam.NextMode;
+    end else
       CycleGameFpsMode;
     Exit(true);
   end;
@@ -7250,7 +7364,7 @@ begin
       Row[48] := R.X; Row[49] := R.Y; Row[50] := R.Z;
     end;
     if Assigned(FBikeInstance) and Assigned(FBikeInstance.RiderScene) then begin
-      R := FBikeInstance.RiderScene.WorldTranslation;
+      R := FBikeInstance.RiderWorldTransform.MultPoint(TVector3.Zero);
       Row[51] := R.X; Row[52] := R.Y; Row[53] := R.Z;
     end;
     R := FActiveAvatarAgent.Actor.Transform.Direction;
@@ -7392,56 +7506,100 @@ begin
 end;
 
 procedure TViewPlay.BuildSimPlayer;
-  function Button(const AName,Text: String; X,W: Single; Click: TNotifyEvent): TCastleButton;
+  function Button(const AName,Text: String; Click: TNotifyEvent): TCastleButton;
   begin
     Result:=TMenuButton.Create(FreeAtStop); Result.Name:=AName;
     BindUiText(Result,Text); Result.OnClick:=Click;
-    Result.Anchor(hpLeft,X); Result.Anchor(vpTop,-6);
-    Result.AutoSize:=False; Result.Width:=W; Result.Height:=32;
-    Result.FontSize:=15;
+    Result.Anchor(vpTop,-6);
+    Result.AutoSize:=False; Result.Height:=32;
     FSimPanel.InsertFront(Result);
   end;
 begin
   FSimPanel:=TCastleRectangleControl.Create(FreeAtStop);
   FSimPanel.Name:='SimPlayer';
   FSimPanel.Color:=Vector4(0.05,0.05,0.10,0.88);
-  FSimPanel.FullSize:=False; FSimPanel.Width:=600; FSimPanel.Height:=78;
+  FSimPanel.FullSize:=False;
   FSimPanel.Anchor(hpLeft,12); FSimPanel.Anchor(vpBottom,12);
   FSimPanel.Exists:=False; InsertFront(FSimPanel);
-  FSimBtnReset:=Button('SimRestart','|<',6,38,@ClickSimReset);
-  FSimBtnBack:=Button('SimBack','-5 s',48,56,@ClickSimBack);
-  FSimBtnPause:=Button('SimPause','>',108,38,@ClickSimPause);
-  FSimBtnStep:=Button('SimStep','>|',150,38,@ClickSimStep);
-  FSimBtnSlow:=Button('SimSlower','<<',200,38,@ClickSimSlow);
-  FSimBtnFwd:=Button('SimFaster','>>',332,38,@ClickSimFwd);
+  FSimBtnReset:=Button('SimRestart','|<',@ClickSimReset);
+  FSimBtnBack:=Button('SimBack','-5 s',@ClickSimBack);
+  FSimBtnPause:=Button('SimPause','>',@ClickSimPause);
+  FSimBtnStep:=Button('SimStep','>|',@ClickSimStep);
+  FSimBtnSlow:=Button('SimSlower','<<',@ClickSimSlow);
+  FSimBtnFwd:=Button('SimFaster','>>',@ClickSimFwd);
   FSimBtnReset.Tooltip:=UiText('Return to the start');
   FSimBtnBack.Tooltip:=UiText('Rewind 5 seconds');
   FSimBtnPause.Tooltip:=UiText('Pause / resume');
   FSimBtnStep.Tooltip:=UiText('Advance one frame (1/60 s)');
   FSimBtnSlow.Tooltip:=UiText('Slower, down to 1 frame/s');
   FSimBtnFwd.Tooltip:=UiText('Faster, up to 8x');
-  FSimRate:=TCastleLabel.Create(FreeAtStop); FSimRate.FontSize:=14;
+  FSimRate:=TCastleLabel.Create(FreeAtStop); FSimRate.Name:='SimRate';
   FSimRate.Color:=Vector4(0.9,0.9,0.9,1);
-  FSimRate.Anchor(hpLeft,248); FSimRate.Anchor(vpTop,-15);
   FSimPanel.InsertFront(FSimRate);
-  FSimTime:=TCastleLabel.Create(FreeAtStop); FSimTime.FontSize:=14;
+  FSimTime:=TCastleLabel.Create(FreeAtStop); FSimTime.Name:='SimTime';
   FSimTime.Color:=Vector4(0.9,0.9,0.9,1);
-  FSimTime.Anchor(hpRight,-10); FSimTime.Anchor(vpTop,-15);
+  FSimTime.Anchor(hpRight,-10);
   FSimPanel.InsertFront(FSimTime);
   FSimSeek:=TCastleFloatSlider.Create(FreeAtStop); FSimSeek.Name:='SimSeek';
   FSimSeek.Min:=0; FSimSeek.Max:=1; FSimSeek.Value:=0;
   FSimSeek.DisplayValue:=False;
   FSimSeek.Tooltip:=UiText('Seek within the recorded ride');
-  FSimSeek.Width:=580; FSimSeek.Height:=24;
+  FSimSeek.Height:=24;
   FSimSeek.Anchor(hpLeft,10); FSimSeek.Anchor(vpBottom,6);
   FSimSeek.OnChange:=@ChangeSimSeek;
   FSimPanel.InsertFront(FSimSeek);
   FSimStatus:=TCastleLabel.Create(FreeAtStop); FSimStatus.Name:='SimStatus';
-  FSimStatus.FontSize:=14; FSimStatus.Color:=Vector4(0.95,0.8,0.5,1);
+  FSimStatus.Color:=Vector4(0.95,0.8,0.5,1);
   FSimStatus.Anchor(hpLeft,10); FSimStatus.Anchor(vpBottom,10);
   BindUiText(FSimStatus,'Simulation unavailable. Choose a valid FIT in Devices.');
   FSimStatus.Exists:=False;
   FSimPanel.InsertFront(FSimStatus);
+  FAdminLayoutValid:=False;
+end;
+
+procedure TViewPlay.LayoutSimPlayer(const PanelWidth: Single);
+var X,W,TextSize:Single;
+  procedure Place(const Btn:TCastleButton;LeftPos,BtnWidth:Single);
+  begin
+    Btn.Anchor(hpLeft,LeftPos);
+    Btn.Width:=BtnWidth;
+    Btn.FontSize:=TextSize;
+  end;
+  procedure Next(const Btn:TCastleButton;Extra:Single=0);
+  begin
+    Place(Btn,Round(X),Round(X+W+Extra)-Round(X));
+    X:=X+W+Extra+4;
+  end;
+begin
+  FSimPanel.Width:=PanelWidth;
+  FSimSeek.Width:=Math.Max(1.0,PanelWidth-20);
+  FSimStatus.MaxWidth:=FSimSeek.Width;
+  TextSize:=15;
+  if PanelWidth<548 then begin
+    { Keep all six controls and the full seek range. Move rate and time
+      below the buttons before computing the space for the shot grid. }
+    FSimPanel.Height:=96;
+    if PanelWidth<260 then TextSize:=11;
+    X:=6;
+    W:=Math.Max(1.0,(PanelWidth-2*X-5*4-8-16)/6);
+    Next(FSimBtnReset);Next(FSimBtnBack,16);
+    Next(FSimBtnPause);Next(FSimBtnStep);
+    X:=X+8;
+    Next(FSimBtnSlow);Next(FSimBtnFwd);
+    FSimRate.Anchor(hpLeft,10);FSimRate.Anchor(vpTop,-43);
+    FSimTime.Anchor(vpTop,-43);
+    FSimStatus.FontSize:=Math.Min(12.0,TextSize);
+  end else begin
+    FSimPanel.Height:=78;
+    Place(FSimBtnReset,6,38);Place(FSimBtnBack,48,56);
+    Place(FSimBtnPause,108,38);Place(FSimBtnStep,150,38);
+    Place(FSimBtnSlow,200,38);Place(FSimBtnFwd,332,38);
+    FSimRate.Anchor(hpLeft,248);FSimRate.Anchor(vpTop,-15);
+    FSimTime.Anchor(vpTop,-15);
+    FSimStatus.FontSize:=14;
+  end;
+  FSimTime.FontSize:=Math.Min(14.0,TextSize);
+  FSimRate.FontSize:=FSimTime.FontSize;
 end;
 
 procedure TViewPlay.RefreshSimPlayer;

@@ -4,20 +4,22 @@ interface
 uses UiTranslations, Classes, SysUtils, CastleUIControls, CastleControls, CastleColors, CastleFonts, CastleVectors, CastleRectangles;
 
 const
-  MenuBackground: TCastleColor = (X:0.941; Y:0.957; Z:0.973; W:1);
-  MenuSurface: TCastleColor = (X:0.992; Y:0.996; Z:1.000; W:1);
-  MenuBorder: TCastleColor = (X:0.765; Y:0.816; Z:0.855; W:1);
-  MenuText: TCastleColor = (X:0.086; Y:0.169; Z:0.239; W:1);
-  MenuMuted: TCastleColor = (X:0.306; Y:0.384; Z:0.451; W:1);
-  MenuAccent: TCastleColor = (X:0.000; Y:0.431; Z:0.510; W:1);
-  MenuInset: TCastleColor = (X:0.902; Y:0.937; Z:0.957; W:1);
-  MenuSelected: TCastleColor = (X:0.816; Y:0.914; Z:0.937; W:1);
+  MenuBackground: TCastleColor = (X:0.957; Y:0.969; Z:0.980; W:1);
+  MenuSurface: TCastleColor = (X:1.000; Y:1.000; Z:1.000; W:1);
+  MenuBorder: TCastleColor = (X:0.852; Y:0.890; Z:0.925; W:1);
+  MenuText: TCastleColor = (X:0.067; Y:0.161; Z:0.247; W:1);
+  MenuMuted: TCastleColor = (X:0.322; Y:0.404; Z:0.482; W:1);
+  MenuAccent: TCastleColor = (X:0.008; Y:0.424; Z:0.463; W:1);
+  MenuInset: TCastleColor = (X:0.925; Y:0.952; Z:0.969; W:1);
+  MenuSelected: TCastleColor = (X:0.852; Y:0.942; Z:0.944; W:1);
+  MenuLime: TCastleColor = (X:0.847; Y:0.992; Z:0.345; W:1);
+  MenuNight: TCastleColor = (X:0.030; Y:0.138; Z:0.199; W:1);
   MenuSuccess: TCastleColor = (X:0.000; Y:0.427; Z:0.263; W:1);
   MenuWarning: TCastleColor = (X:0.529; Y:0.329; Z:0.000; W:1);
   MenuError: TCastleColor = (X:0.686; Y:0.133; Z:0.192; W:1);
 
 type
-  TMenuButtonStyle = (mbSecondary, mbPrimary, mbDanger, mbGhost);
+  TMenuButtonStyle = (mbSecondary, mbPrimary, mbDanger, mbGhost, mbStart, mbNight, mbWhite);
   TMenuLabel = class(TCastleLabel)
   public
     constructor Create(AOwner:TComponent); override;
@@ -28,8 +30,12 @@ type
     procedure Render;override;
   end;
   TMenuScrollView=class(TCastleScrollView)
+  private
+    FUpdatedBounds:TFloatRectangle;
   public
     constructor Create(AOwner:TComponent);override;
+    procedure Update(const SecondsPassed:Single;var HandleInput:Boolean);override;
+    procedure RenderOverChildren;override;
   end;
   TMenuPanel = class(TCastleRectangleControl)
   public
@@ -40,7 +46,9 @@ type
   end;
   TMenuGlyphKind=(mgHome,mgWorld,mgMountain,mgTraining,mgHistory,mgSettings,
     mgArrow,mgBicycle,mgCalendar,mgAssistant,mgTrainer,mgPower,mgCadence,
-    mgHeart,mgSteering,mgFullscreen,mgWindow);
+    mgHeart,mgSteering,mgFullscreen,mgWindow,mgUser,mgGroup,mgRoute,mgSun,
+    mgPlay,mgNext,mgInfo,mgSignal,mgKeys,mgLogout,mgCheck,mgLoop,mgBack,mgFavorite,mgPlus,
+    mgSound,mgDownload,mgLink,mgScreen,mgClose,mgFinish,mgClock);
   TMenuGlyph=class(TCastleUserInterface)
   public
     Kind:TMenuGlyphKind;
@@ -80,6 +88,7 @@ type
     property Spacing: Single read FSpacing write FSpacing;
   end;
 
+function MenuHeading:TCastleAbstractFont;
 function MenuFont(const Bold:Boolean=False):TCastleAbstractFont;
 procedure DrawMenuPanel(const R:TFloatRectangle;const Radius:Single;const Color:TCastleColor);
 procedure StyleMenuButton(const B: TCastleButton);
@@ -96,7 +105,21 @@ uses Math, CastleGLUtils, CastleImages, CastleRenderOptions, CastleComponentSeri
   {$ifndef CASTLE_DESIGN_MODE}, GameAudio{$endif};
 
 var FontOwner:TComponent;
-    RegularFont,BoldFont:TCastleFont;
+    RegularFont,BoldFont,HeadingFont:TCastleFont;
+
+function MenuHeading:TCastleAbstractFont;
+begin
+  if HeadingFont=nil then begin
+    if FontOwner=nil then FontOwner:=TComponent.Create(nil);
+    HeadingFont:=TCastleFont.Create(FontOwner);
+    HeadingFont.OptimalSize:=76;
+    HeadingFont.LoadCharacters:='АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюяіІїЇєЄґҐ'+
+      'éèêëÉÈôöÖüÜßÁáíñàçâåÅėąšž…–—−·°×«»„“”';
+    HeadingFont.Url:='castle-data:/menu/fonts/Montserrat-Bold.ttf';
+    HeadingFont.Size:=20;
+  end;
+  Result:=HeadingFont;
+end;
 
 function MenuFont(const Bold:Boolean):TCastleAbstractFont;
   function Load(const Url:String):TCastleFont;
@@ -184,6 +207,24 @@ begin
   ScrollbarSlider.Color:=MenuMuted;
 end;
 
+procedure TMenuScrollView.Update(const SecondsPassed:Single;var HandleInput:Boolean);
+begin
+  inherited;
+  FUpdatedBounds:=RenderRect;
+end;
+
+procedure TMenuScrollView.RenderOverChildren;
+var Bounds:TFloatRectangle;
+begin
+  { CGE calculates scrollbar coordinates in Update. A resize or nested page
+    can move the viewport again before Render. Hide the stale slider for that
+    frame, so it cannot cross a card in the middle of the screen. }
+  Bounds:=RenderRect;
+  if (Abs(Bounds.Right-FUpdatedBounds.Right)<0.5)and
+     (Abs(Bounds.Bottom-FUpdatedBounds.Bottom)<0.5)and
+     (Abs(Bounds.Height-FUpdatedBounds.Height)<0.5)then inherited;
+end;
+
 constructor TMenuPanel.Create(AOwner:TComponent);
 begin inherited;Radius:=12;Color:=MenuSurface;Stroke:=MenuBorder;end;
 procedure TMenuPanel.Render;
@@ -198,6 +239,11 @@ constructor TMenuGlyph.Create(AOwner:TComponent);
 begin inherited;Width:=24;Height:=24;Color:=MenuMuted;end;
 procedure TMenuGlyph.Render;
 var R:TFloatRectangle;P:array of TVector2;I:Integer;A:Single;
+  procedure Circle(const X,Y,Rad:Single);
+  begin
+    DrawCircleOutline(Vector2(R.Left+X*R.Width/24,R.Bottom+(24-Y)*R.Height/24),
+      R.Width*Rad/24,R.Height*Rad/24,Color,Max(1.3,1.5*UIScale));
+  end;
   procedure Line(const XY:array of Single);
   var J:Integer;
   begin
@@ -208,6 +254,38 @@ var R:TFloatRectangle;P:array of TVector2;I:Integer;A:Single;
 begin
   R:=RenderRect;
   case Kind of
+    mgUser:begin Circle(12,7,4);Line([4,21,4.5,17.5,7,15,10,14,14,14,17,15,19.5,17.5,20,21]);end;
+    mgGroup:begin Circle(9,7,3.8);Line([2,21,2.5,17,6,14,12,14,15.5,17,16,21]);
+      Line([16,4,18,5,19,7,18,10,16,11]);Line([18,14,21,16,22,20]);end;
+    mgRoute:begin Circle(5,5,2.5);Circle(19,19,2.5);
+      Line([8,5,17,5,19,6,20,8.5,19,11,17,12,7,12,5,13,4,15.5,5,18,7,19,16,19]);end;
+    mgSun:begin Circle(12,12,5);for I:=0 to 7 do begin
+      A:=I*Pi/4;Line([12+Cos(A)*8,12+Sin(A)*8,12+Cos(A)*11,12+Sin(A)*11]);end;end;
+    mgPlay:DrawPrimitive2D(pmTriangles,[Vector2(R.Left+R.Width*0.23,R.Bottom+R.Height*0.06),
+      Vector2(R.Left+R.Width*0.91,R.Bottom+R.Height*0.50),
+      Vector2(R.Left+R.Width*0.23,R.Bottom+R.Height*0.94)],Color);
+    mgClose:begin Line([5,5,19,19]);Line([19,5,5,19]);end;
+    mgClock:begin Circle(12,13,8);Line([10,2,14,2]);Line([12,2,12,5]);Line([12,13,16,9]);end;
+    mgFinish:begin Line([5,21,5,4,10,3,15,5,20,4,20,14,15,15,10,13,5,14]);end;
+    mgNext:Line([9,5,16,12,9,19]);
+    mgBack:Line([15,5,8,12,15,19]);
+    mgInfo:begin Circle(12,12,9.5);Line([11,11,12.5,11,12.5,17]);Line([12,6,12,8]);end;
+    mgSignal:begin Circle(12,12,2);Line([7,7,5.5,10,5.5,14,7,17]);Line([17,7,18.5,10,18.5,14,17,17]);
+      Line([4,4,2,8,1.5,12,2,16,4,20]);Line([20,4,22,8,22.5,12,22,16,20,20]);end;
+    mgSound:begin Line([2,9,6,9,12,4,12,20,6,15,2,15,2,9]);
+      Line([15,8,17,10,17,14,15,16]);Line([18,5,21,9,21,15,18,19]);end;
+    mgDownload:begin Line([12,3,12,15]);Line([6,10,12,16,18,10]);
+      Line([3,14,3,19,4,20,20,20,21,19,21,14]);end;
+    mgLink:begin Line([9,10,15,4,17,3,20,4,21,7,20,9,15,14,12,14]);
+      Line([15,14,9,20,7,21,4,20,3,17,4,15,9,10,12,10]);end;
+    mgScreen:begin Line([3,4,21,4,22,5,22,16,21,17,3,17,2,16,2,5,3,4]);
+      Line([12,17,12,21]);Line([7,21,17,21]);end;
+    mgKeys:begin Line([2,5,22,5,22,19,2,19,2,5]);Line([8,16,16,16]);
+      for I:=0 to 3 do begin Line([5+I*4.4,8,6.3+I*4.4,8]);Line([5+I*4.4,12,6.3+I*4.4,12]);end;end;
+    mgLogout:begin Line([10,3,4,3,4,21,10,21]);Line([10,12,22,12]);Line([17,7,22,12,17,17]);end;
+    mgLoop:begin Line([3,12,3,9,5,6,8,5,19,5,16,2]);Line([19,5,16,9]);
+      Line([21,12,21,15,19,18,16,19,5,19,8,22]);Line([5,19,8,15]);end;
+    mgCheck:Line([3,12,9,18,21,5]);
     mgHome:begin Line([3,10,12,3,21,10]);Line([5,9,5,21,10,21,10,14,14,14,14,21,19,21,19,9]);end;
     mgWorld:begin
       DrawCircleOutline(Vector2(R.Left+R.Width/2,R.Bottom+R.Height/2),R.Width*0.40,R.Height*0.40,Color,1.5*UIScale);
@@ -253,10 +331,11 @@ begin
         R.Width*0.07,R.Height*0.07,Color,1.6*UIScale);
       Line([12,12,18,4,22,4]);Line([12,12,6,20,2,20]);
     end;
-    mgHeart:begin
+    mgPlus:begin Line([12,3,12,21]);Line([3,12,21,12]);end;
+    mgHeart,mgFavorite:begin
       Line([12,21,4,14,2,9,3,5,6,3,9,3,12,6,15,3,18,3,21,5,
         22,9,20,14,12,21]);
-      Line([4,11,8,11,10,8,13,15,15,11,20,11]);
+      if Kind=mgHeart then Line([4,11,8,11,10,8,13,15,15,11,20,11]);
     end;
     mgSteering:begin
       Line([3,4,3,9,8,9,12,12,16,9,21,9,21,4]);
@@ -291,6 +370,19 @@ procedure TMenuButton.SetStyle(const Value:TMenuButtonStyle);
 begin
   FStyle:=Value;StyleMenuButton(Self);
   case Value of
+    mbStart:begin
+      CustomColorNormal:=MenuLime;CustomColorFocused:=Vector4(0.91,1,0.54,1);
+      CustomColorPressed:=Vector4(0.74,0.9,0.23,1);CustomTextColor:=MenuText;
+      CustomFont:=MenuFont(True);
+    end;
+    mbNight:begin
+      CustomColorNormal:=MenuNight;CustomColorFocused:=Vector4(0.07,0.25,0.32,1);
+      CustomColorPressed:=MenuAccent;CustomTextColor:=White;CustomFont:=MenuFont(True);
+    end;
+    mbWhite:begin
+      CustomColorNormal:=MenuSurface;CustomColorFocused:=MenuInset;
+      CustomColorPressed:=MenuSelected;
+    end;
     mbPrimary:begin
       CustomColorNormal:=MenuAccent;CustomColorFocused:=Vector4(0.0,0.49,0.57,1);
       CustomColorPressed:=Vector4(0.0,0.35,0.43,1);CustomTextColor:=White;
@@ -471,13 +563,14 @@ end;
 procedure TMenuButton.Render;
 var C,Edge,SavedText:TCastleColor;R:TFloatRectangle;Radius:Single;
 begin
-  R:=RenderRect;Radius:=Min(8*UIScale,Min(R.Width,R.Height)*0.25);
+  R:=RenderRect;Radius:=Min(11*UIScale,Min(R.Width,R.Height)*0.25);
   if not Enabled then C:=CustomColorDisabled
   else if Pressed then C:=CustomColorPressed
   else if Focused then C:=CustomColorFocused else C:=CustomColorNormal;
   if C.W>0 then begin
     Edge:=MenuBorder;
-    if(FStyle=mbPrimary)or(Caption='')then Edge:=C
+    if FStyle=mbNight then Edge:=Vector4(0.41,0.54,0.59,1)
+    else if(FStyle in [mbPrimary,mbStart])or((Caption='')and(FStyle<>mbWhite))then Edge:=C
     else if Focused or(Toggle and Pressed)then Edge:=Vector4(0.28,0.57,0.64,C.W);
     Edge.W:=C.W;
     DrawMenuPanel(R,Radius,Edge);

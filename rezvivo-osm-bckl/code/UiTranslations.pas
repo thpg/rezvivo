@@ -5,6 +5,13 @@ interface
 
 uses Classes, SysUtils;
 
+{ Keep UTF-8 menu captions and user-provided names in the same string
+  type during concatenation. A Unicode literal promotes all operands. }
+const
+  UiSeparator: String = ' · ';
+  UiSectionSeparator: String = '  ·  ';
+  UiGroupSeparator: String = '   ·   ';
+
 function UiText(const Source: String): String;
 function UiLanguage: String;
 procedure SetUiLanguage(const Language, CatalogDirectory: String);

@@ -54,6 +54,12 @@ class GameSession:
         self.serial = 0
         self.incoming = queue.Queue()
         self.env = os.environ.copy()
+        # The hidden client can play a click before the first settings RPC
+        # and a second client may never send one. Keep the mixer alive for
+        # audio tests without opening a playback device on the desktop.
+        self.env['ALSOFT_DRIVERS'] = 'null'
+        if graphics is not None and 'world_cache' in graphics:
+            self.env['REZVIVO_TEST_WORLD_CACHE'] = str(int(graphics['world_cache']))
         self.env.update(REZVIVO_TEST_AUTH_FILE=str(self.out/'no-auth.json'),
                         REZVIVO_TEST_SETTINGS_FILE=str(self.out/'settings.json'),
                         REZVIVO_TEST_ACCOUNT_DIR=str(self.out/'accounts'),

@@ -192,12 +192,13 @@ procedure TestCachedBatch;
 const Kx = 0.731;
 var M, Loaded: TTileModel; Cache: TMemoryStream; Atlas: TAccessoryAtlas;
     Node: TGroupNode; Field: TSFVec4f; Count, I, P: Integer;
-    Legacy: array[0..2] of TMesh; Plain, Pole, Caps, Template: TMesh;
+    Legacy: array[0..2] of TMesh; Plain, Pole, Caps, Template, Steel, Struts: TMesh;
     Seg:TTileRoadSeg; Keys:TFloatVertexAttributeNode; U:TVector4;
     Poi: TTilePOIRec; At: TVector3; Cells: TVector4; SignalShape: TShapeNode;
 begin
   M := TTileModel.Create; Loaded := nil; Cache := TMemoryStream.Create;
   Atlas := TAccessoryAtlas.Create; Plain := TMesh.Create('expected plain');
+  Steel := TMesh.Create('expected steel');
   Pole := nil; Caps := nil;
   for P := 0 to 2 do Legacy[P] := TMesh.Create('expected legacy phase');
   try
@@ -217,7 +218,7 @@ begin
     Loaded.AddRoadSeg(Seg);
     Node := TGroupNode(BuildPoiBatchNode(Loaded, Kx, Atlas, Field, Count));
     Check(Count = M.POICount, 'batch instance count');
-    Check(Node.FdChildren.Count = 2, 'ONE plain plus ONE signal batch');
+    Check(Node.FdChildren.Count = 3, 'one plain, one metal and one signal batch');
     SignalShape := NamedShape(Node, 'OsmPoiSignalBatch');
     Keys:=TFloatVertexAttributeNode(TIndexedFaceSetNode(SignalShape.Geometry).FdAttrib[0]);
     Check((Keys.FdValue.Items[2]=$ABCDF0) and (Keys.FdValue.Items[3]=$1234),'exact 48-bit signal key');
@@ -243,6 +244,16 @@ begin
           try TPOIBuilderExt.AppendInstance(Legacy[P], Template, At, Poi.Rotation)
           finally Template.Free end;
         end;
+      end else if Poi.Kind = pkxBench then
+      begin
+        { Timber and steel share the instance transform but use different materials. }
+        Template := TMesh.Create('seat');
+        Struts := TMesh.Create('supports');
+        try
+          TPOIBuilderExt.AppendBench(Template, TVector3.Zero, Struts);
+          TPOIBuilderExt.AppendInstance(Plain, Template, At, Poi.Rotation);
+          TPOIBuilderExt.AppendInstance(Steel, Struts, At, Poi.Rotation);
+        finally Struts.Free; Template.Free end;
       end else
       begin
         Template := TPOIBuilderExt.BuildKindMesh(Poi.Kind);
@@ -251,10 +262,12 @@ begin
       end;
     end;
     GeometryMatches(NamedShape(Node, 'OsmPoiBatch'), Plain, 'cached other POI / poles / caps', False);
-    ExerciseScene(Node, Field, SignalShape, Legacy, Plain.TriangleCount + Legacy[0].TriangleCount);
+    GeometryMatches(NamedShape(Node, 'OsmStreetLampBatch'), Steel, 'bench supports', False);
+    ExerciseScene(Node, Field, SignalShape, Legacy,
+      Plain.TriangleCount + Steel.TriangleCount + Legacy[0].TriangleCount);
   finally
     for P := 0 to 2 do Legacy[P].Free;
-    Pole.Free; Caps.Free; Plain.Free; Atlas.Free; Cache.Free; Loaded.Free; M.Free;
+    Pole.Free; Caps.Free; Plain.Free; Steel.Free; Atlas.Free; Cache.Free; Loaded.Free; M.Free;
   end;
 end;
 

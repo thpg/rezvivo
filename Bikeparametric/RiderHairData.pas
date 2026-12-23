@@ -91,6 +91,8 @@ begin
   Mesh.Indices:=Indices;
 end;
 
+{$I RiderAnimeLocks.inc}
+
 constructor TRiderHairData.Create(const APath: String);
 var S:TFileStream; Magic:array[0..3]of Char; V,N,G,P,LC:LongWord;
   I,J,K,L:Integer; Name:array[0..15]of Char;Values:array[0..23]of Single;
@@ -137,7 +139,10 @@ begin
     if V=2 then begin
       S.ReadBuffer(LC,4);
       if LC<>HairLodCount then raise Exception.Create('Unsupported groom LOD count');
-      for J:=0 to HairLodCount-1 do ReadMesh(Scalp[J],True);
+      for J:=0 to HairLodCount-1 do begin
+        ReadMesh(Scalp[J],True);
+        AppendAnimeLocks(Scalp[J],J);
+      end;
     end;
     SetLength(Styles,N);
     for I:=0 to N-1 do begin
@@ -191,7 +196,7 @@ begin
   Result.FdAttrib.Add(U);
   for I:=0 to High(Mesh.Vertices)do begin
     V:=Mesh.Vertices[I];
-    if ScalpEase>0 then V.Position:=V.Position+V.Normal*ScalpEase;
+    if (ScalpEase>0)and(V.Bind.X= -1)then V.Position:=V.Position+V.Normal*ScalpEase;
     Co.FdPoint.Items.Add(V.Position);No.FdVector.Items.Add(V.Normal);UV.FdPoint.Items.Add(V.UV);
     B.FdValue.Items.Add(V.Bind.X);B.FdValue.Items.Add(V.Bind.Y);
     B.FdValue.Items.Add(V.Bind.Z);B.FdValue.Items.Add(V.Bind.W);

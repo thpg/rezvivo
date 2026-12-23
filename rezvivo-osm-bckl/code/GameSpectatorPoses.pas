@@ -31,7 +31,7 @@ type
     with the shared base gait. No scene nodes are read on a worker. }
   TPedestrianExpression = record
     Enabled:Boolean;
-    Jaw,Smile,Strain,Yaw,Pitch:Single;
+    Jaw,Smile,Strain,Yaw,Pitch,Convergence:Single;
   end;
 
   TSpectatorPoseJob = class
@@ -46,10 +46,10 @@ type
     Speed, Phase, Blend, Slope: Single;
     Gesture: TCharacterCheer;
     Face: TPedestrianExpression;
-    Socket:THandSocket;
+    Socket,LeadSocket:THandSocket;
     FlagPlayer:TFlagClipPlayer;
     ReadFlagClip,ReadShadow:Boolean;
-    FlagDt,FlagWidth:Single;
+    FlagDt,FlagWidth,WatchScale:Single;
     FlagParent,FlagModel:TMatrix4;
     FlagWind:TVector3;
     HasGesture, CacheHit, WatchVisible: Boolean;
@@ -143,7 +143,7 @@ end;
 constructor TSpectatorPoseJob.Create(Rig: TTripoRig; Cache: TSpectatorPoseCache);
 begin
   inherited Create;
-  FRig:=Rig.ClonePoseSkeleton;
+  FRig:=Rig.ClonePoseSkeleton;WatchScale:=1;
   BindPersonShadow(FRig,FShadowIndices);
   Joints:=TPreparedGaitJoints.Create(FRig);
   FCache:=Cache;
@@ -171,6 +171,7 @@ begin
       of the gait phase and let conversation or cheering take over. }
     Soft:=Rest*(1-Strength)*Sqr(0.5+0.5*Sin(Phase*0.78+1.6*Side));
     Result.Smile:=Strength*(0.49+0.13*Sin(Phase*0.87+Side))+Clap*0.15+Dance*0.22+0.21*Soft;
+    Result.Convergence:=0;
     Result.Yaw:=EyeYaw*(1-CheckWrist)*(1-Conversation);
     if Conversation>0 then
       Call:=Call*(1-Conversation)+Conversation*Speaker*
@@ -179,14 +180,53 @@ begin
     if WaitingPose=wpPhone then begin
       Call:=(0.22+0.78*Conversation)*Call;
       Result.Smile:=Result.Smile*(0.47+0.53*Wave);
-      Result.Yaw:=Result.Yaw+0.075*Side*Rest*(1-Wave);
-      Result.Pitch:=Result.Pitch+0.26*Rest*(1-Wave)*(1-Conversation);
+      { Initial glance as the hand rises. Lock on only once the object
+        is in front of the face and the arm has settled. }
+      Result.Pitch:=Result.Pitch+0.16*Rest*(1-Wave)*(1-Conversation)*(1-Dance);
     end;
     if WaitingPose=wpLookout then Call:=Call*0.58;
     Result.Jaw:=0.113*Strength*(1-Conversation+Conversation*Speaker)+0.69*Call;
     Result.Strain:=0.10*Call+0.14*Rest*Ord(WaitingPose=wpLookout)*(1-ShadeFade);
     Result.Enabled:=Strength+Abs(Result.Yaw)+Abs(Result.Pitch)+Result.Strain+Result.Smile>0.001;
   end;
+end;
+
+procedure LookAtItem(R:TTripoRig;const Cue:TCharacterCheer;const Item:THandSocket;
+  Watch:Boolean;WatchScale:Single;var Face:TPedestrianExpression);
+var H,A,B:Integer;Weight,X,Y,Z,HalfSpan,LeftYaw,RightYaw,Down:Single;
+    M:TTripoMat4;Target,L,Right,Dir:TTripoVec3;
+begin
+  if Watch then Weight:=Cue.Rest*Cue.CheckWrist
+  else if Cue.WaitingPose=wpPhone then
+    Weight:=Cue.Rest*(1-Cue.Wave)*(1-Cue.Conversation)*(1-Cue.Dance)*(1-Cue.Squat)
+  else Exit;
+  if Weight<=0.48 then Exit;
+  Weight:=EnsureRange((Weight-0.48)/0.52,0,1);Weight:=Sqr(Weight)*(3-2*Weight);
+  H:=R.JointIndexByName('Head');A:=R.JointIndexByName('Face_EyeL');B:=R.JointIndexByName('Face_EyeR');
+  if (H<0) or (A<0) or (B<0) then Exit;
+
+  { Positions in HandPhone and GameWristWatch are relative to the grip
+    and forearm respectively. Aim at the display, not the wrist joint. }
+  if Watch then Target:=V3Add(Item.Position,V3Scale(Item.Front,0.02825*WatchScale))
+  else Target:=V3Add(Item.Position,V3Add(V3Scale(Item.Up,0.0235),V3Scale(Item.Front,0.0054)));
+  { SkinMatrix is relative to the original, unfitted model. Its
+    translation already includes the body size correction. }
+  M:=R.SkinMatrix[H];L:=R.JointWorldPos(A);Right:=R.JointWorldPos(B);
+  Dir:=V3Sub(Target,V3Scale(V3Add(L,Right),0.5));
+  { Undo the posed head rotation. The face palette turns about each
+    eye's own bind pivot, so the two horizontal angles must differ. }
+  X:=M[0]*Dir.X+M[1]*Dir.Y+M[2]*Dir.Z;
+  Y:=M[4]*Dir.X+M[5]*Dir.Y+M[6]*Dir.Z;
+  Z:=M[8]*Dir.X+M[9]*Dir.Y+M[10]*Dir.Z;
+  if Z<=0.06 then Exit;
+  HalfSpan:=0.5*V3Len(V3Sub(L,Right));
+  LeftYaw:=ArcTan2(X-HalfSpan,Z);
+  RightYaw:=ArcTan2(X+HalfSpan,Z);
+  Down:=ArcTan2(-Y,Hypot(X,Z));
+  Face.Enabled:=True;
+  Face.Yaw:=Face.Yaw+Weight*(EnsureRange(0.5*(RightYaw+LeftYaw),-0.22,0.22)-Face.Yaw);
+  Face.Pitch:=Face.Pitch+Weight*(EnsureRange(Down,-0.19,0.30)-Face.Pitch);
+  Face.Convergence:=Weight*EnsureRange(0.5*(RightYaw-LeftYaw),0,0.14);
 end;
 
 procedure TSpectatorPoseJob.Calculate;
@@ -196,11 +236,16 @@ var Local, World:TFlagGrip;
 begin
   CacheHit:=FCache.BasePose(FRig,Speed,Phase,Blend,Slope,FFrame);
   Socket.Valid:=False;
+  LeadSocket.Valid:=False;
   if HasGesture then begin
     Face:=PrepareExpression(Gesture);
     PoseCharacterCheer(FRig,FFrame,Gesture);
+    { A wristwatch and a dog lead can be held by the same arm. Keep
+      both sockets even when the watch crosses its LOD boundary. }
+    if Gesture.LeadHand then LeadSocket:=HandSocket(FRig,Gesture);
     if WatchVisible then Socket:=WatchSocket(FRig,Gesture.Side)
     else if HandItemFor(Gesture.WaitingPose)<>hiNone then Socket:=HandSocket(FRig,Gesture);
+    if Socket.Valid and not Gesture.LeadHand then LookAtItem(FRig,Gesture,Socket,WatchVisible,WatchScale,Face);
   end else Face:=Default(TPedestrianExpression);
   if ReadFlagClip and Socket.Valid then begin
     Local:=FlagGrip(FlagModel.MultPoint(V(Socket.Position)),FlagModel.MultDirection(V(Socket.Up)),
@@ -252,4 +297,3 @@ initialization
     (GetEnvironmentVariable('REZVIVO_SPECTATOR_WORKERS')<>'0');
   SpectatorVerifyPoses:=GetEnvironmentVariable('REZVIVO_VERIFY_SPECTATOR_POSES')='1';
 end.
-

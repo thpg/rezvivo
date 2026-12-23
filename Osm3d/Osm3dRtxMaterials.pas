@@ -19,6 +19,7 @@ function IsRtxReflector(const Shape:TShape):Boolean;
 function IsRtxGround(const Shape:TShape):Boolean;
 function IsRtxWaterOnly(const Shape:TShape):Boolean;
 function RtxMaterialRevision:QWord;
+procedure SetRtxVisibilityProbe(Enabled:Boolean);
 function RtxReflectionCaptureActive:Boolean;
 function RtxReflectionsAvailable:Boolean;
 const RTX_MATERIAL_GLSL =
@@ -43,7 +44,7 @@ type
   end;
   TBinding=class
     Effect:TEffectNode;
-    Capture,Available,Time:TSFFloat;
+    Capture,Available,Time,Probe:TSFFloat;
     View:TSFVec4f;
     procedure Gone(const Node:TX3DNode);
     procedure Sync(const ACapture:Boolean;const AAvailable,WaterTime:Single;const AView:TVector4);
@@ -57,7 +58,7 @@ type
     procedure Refresh;
   end;
   TMaterialClasses=specialize TObjectDictionary<TAppearanceNode,TMaterialClass>;
-var Bindings:TList;TextureName:Cardinal;Lock:TRTLCriticalSection;Capturing:Boolean;CurrentView:TVector4;
+var ProbeEnabled:Boolean;Bindings:TList;TextureName:Cardinal;Lock:TRTLCriticalSection;Capturing:Boolean;CurrentView:TVector4;
   BindingRevision:QWord=1;
   AppliedRevision:QWord;
   AppliedTime:Single;
@@ -94,6 +95,7 @@ begin
   B:=TBinding.Create;B.Effect:=Effect;
   B.Capture:=TSFFloat.Create(Effect,True,'rz_capture',Ord(Capturing));Effect.AddCustomField(B.Capture);
   B.Available:=TSFFloat.Create(Effect,True,'rz_available',Ord((TextureName<>0) and not Capturing));Effect.AddCustomField(B.Available);
+  B.Probe:=TSFFloat.Create(Effect,True,'rz_probe',Ord(ProbeEnabled));Effect.AddCustomField(B.Probe);
   B.View:=TSFVec4f.Create(Effect,True,'rz_view',CurrentView);Effect.AddCustomField(B.View);
   Proxy:=TRtxTextureNode.Create;
   Effect.AddCustomField(TSFNode.Create(Effect,True,'rz_reflection',[TShaderTextureNode],Proxy));
@@ -107,12 +109,27 @@ begin
   B:=TBinding.Create;B.Effect:=Effect;
   B.Capture:=TSFFloat.Create(Effect,True,'rz_ground_capture',Ord(Capturing));Effect.AddCustomField(B.Capture);
   B.Available:=TSFFloat.Create(Effect,True,'gp_available',Ord((TextureName<>0) and not Capturing));Effect.AddCustomField(B.Available);
+  B.Probe:=TSFFloat.Create(Effect,True,'gp_probe',Ord(ProbeEnabled));Effect.AddCustomField(B.Probe);
   B.View:=TSFVec4f.Create(Effect,True,'gp_view',CurrentView);Effect.AddCustomField(B.View);
   B.Time:=TSFFloat.Create(Effect,True,'gp_time',CompositeShaderMaxClock);Effect.AddCustomField(B.Time);
   Proxy:=TRtxTextureNode.Create;
   Effect.AddCustomField(TSFNode.Create(Effect,True,'gp_reflection',[TShaderTextureNode],Proxy));
   Effect.AddDestructionNotification(@B.Gone);
   EnterCriticalSection(Lock);try Bindings.Add(B);Inc(BindingRevision);finally LeaveCriticalSection(Lock);end;
+end;
+{ The normal opaque colour pass can report visible receivers even when
+  reflection tracing is asleep. Independent of RTX texture availability. }
+procedure SetRtxVisibilityProbe(Enabled:Boolean);
+var I:Integer;
+begin
+  if ProbeEnabled=Enabled then Exit;
+  EnterCriticalSection(Lock);
+  try
+    ProbeEnabled:=Enabled;
+    for I:=0 to Bindings.Count-1 do
+      if TBinding(Bindings[I]).Probe<>nil then
+        TBinding(Bindings[I]).Probe.Send(Ord(Enabled));
+  finally LeaveCriticalSection(Lock) end;
 end;
 procedure TBinding.Sync(const ACapture:Boolean;const AAvailable,WaterTime:Single;const AView:TVector4);
 begin

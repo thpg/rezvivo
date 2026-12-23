@@ -27,7 +27,7 @@ uses
   Osm3dGeoMath,
   Osm3dGeomMesh, Osm3dFacadeLayout, Osm3dArchitecture, Osm3dCompoundRoof, Osm3dArchitectureVoids,
   Osm3dGeomUtils, Osm3dGroundOpenings,
-  Osm3dOsmData, Osm3dBuildingParts,
+  Osm3dOsmData, Osm3dBuildingParts, Osm3dServiceWall,
   Osm3dOsmTagUtils,
   Osm3dHeightmap,
   Osm3dGeomTerrain,
@@ -52,11 +52,8 @@ type
                                       well above this: foundation lift + min_height
                                       + uphill corner) }
     MaxY:      Single;              { highest point of building geometry (roof apex) }
-    KeepGroundUnder: Boolean;       { НЕ давить землю композита под футпринтом:
-                                      здания с внутренним двором (землю двора
-                                      видно сверху) и навесы building=roof
-                                      (землю видно под крышей). Читается в
-                                      BuildHoleNodeMask (Osm3dGeomBuilder). }
+    KeepGroundUnder: Boolean;       { Open courtyards and canopies do not
+                                      block the entire footprint. }
   end;
   TBuildingShadowCasters = array of TBuildingShadowCaster;
 
@@ -192,6 +189,9 @@ function ParseRoofShape(const Tags: TOSMTags): TRoofShape;
   таблички совпадала с фасадом, табличка повторяет ТОЧНО ту же логику числа
   этажей/формы крыши, что и Build. Тела — в implementation. }
 function ParseLevels(const Tags: TOSMTags): Integer;
+function UseSingleStoreyDefault(const Tags:TOSMTags;
+  const Footprint:array of TVector3):Boolean;
+function BuildingHasWindows(const Tags:TOSMTags):Boolean;
 function EstimateLevelsFromArea(Area: Single): Integer;
 { "Area" to feed EstimateLevelsFromArea when there are no height/levels tags —
   NOT the real footprint area, but an area re-derived for NORMAL proportions
@@ -410,6 +410,7 @@ type
       texture's plain V=0 band — the same trick the foundation strip
       below already uses — so no window panes appear. Set by Build. }
     NoWindows:        Boolean;
+    Service:          Byte; { optional windowless utility treatment }
     FacadeLayouts: TFacadeLayouts;
     Architecture: TArchFacades;
     Skirt:            TRoofSkirt;            { if HasSkirt — sub-walls are added beneath the overhang }
@@ -3283,6 +3284,7 @@ var
   SkirtY: Single;
   SkirtV0, SkirtV1, SkirtV2, SkirtV3: Integer;
   SkirtTilesV: Single;
+  ServiceV:Single;
   SkirtN: TVector3;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1084);{$ENDIF}
@@ -3393,10 +3395,16 @@ begin
         windowless row over the whole wall, so no panes appear. TilesU
         still drives U to keep the seam convention but is cosmetically
         irrelevant on a flat band. }
-      V0 := Target.AddVertex(Floor[I],       NormA, MakeUV(0,      0));
-      V1 := Target.AddVertex(Floor[Next],    NormB, MakeUV(TilesU, 0));
-      V2 := Target.AddVertex(EavePoly[Next], NormB, MakeUV(TilesU, 0));
-      V3 := Target.AddVertex(EavePoly[I],    NormA, MakeUV(0,      0));
+      ServiceV:=0;
+      if (P.Service<>SERVICE_NONE) and (WallH>=2.15) and not Smoothness[I]
+         and not Smoothness[Next] then begin
+        ServiceV:=-ServiceCode(P.Service,EdgeLen);
+        if ServiceV<>0 then TilesU:=EdgeLen;
+      end;
+      V0 := Target.AddVertex(Floor[I],       NormA, MakeUV(0,      ServiceV));
+      V1 := Target.AddVertex(Floor[Next],    NormB, MakeUV(TilesU, ServiceV));
+      V2 := Target.AddVertex(EavePoly[Next], NormB, MakeUV(TilesU, ServiceV));
+      V3 := Target.AddVertex(EavePoly[I],    NormA, MakeUV(0,      ServiceV));
     end
     else
     begin
@@ -4894,6 +4902,9 @@ begin
   { streets-gl isBuildingHasWindows → blank facade for the listed
     building types (garage/shed/silo/…) and explicit window=no. }
   WallParams.NoWindows := not BuildingHasWindows(Way.Tags);
+  WallParams.Service:=SERVICE_NONE;
+  if WallParams.NoWindows and (Way.Tags.Get(ARCHITECTURE_TAG)='') and
+     (Way.Tags.Get(FACADE_LAYOUT_TAG)='') then WallParams.Service:=ServiceKind(Way.Tags);
   WallParams.FacadeLayouts:=nil;
   WallParams.Architecture:=nil;
   if Way.Tags.Get(ARCHITECTURE_TAG)<>'' then begin
@@ -4942,6 +4953,7 @@ begin
       нормализовано EnsureCCWXZ к НЕположительному shoelace, значит
       внутреннему нужен ПОЛОЖИТЕЛЬНЫЙ — при отрицательном разворачиваем.
       Юбки (свеса) у двора нет: вырез форсирует плоскую крышу. }
+    WallParams.Service:=SERVICE_NONE;
     for IC := 0 to High(InnerRings) do
     begin
       IM := Length(InnerRings[IC]);

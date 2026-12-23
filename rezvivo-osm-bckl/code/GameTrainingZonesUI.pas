@@ -11,7 +11,10 @@ type
   TTrainingZonesEditor = class(TCastleUserInterface)
   private
     FRowsOwner: TComponent;
-    FScroll: TCastleScrollView;
+    FHead,FEmpty:array[0..1]of TCastleLabel;
+    FNumber:array[0..1,0..9]of TCastleLabel;
+    FActions:array[0..1,0..1]of TMenuButton;
+    FLastFtp:String;
     FNames, FMax: array[0..1, 0..9] of TCastleEdit;
     FRanges: array[0..1, 0..9] of TCastleLabel;
     FCount: array[0..1] of Integer;
@@ -29,12 +32,13 @@ type
     destructor Destroy; override;
     procedure Load(const AJSON: String; AFtp: TCastleEdit);
     function ReadChanges: String;
+    procedure Arrange;
     procedure Update(const SecondsPassed: Single; var HandleInput: Boolean); override;
   end;
 
 implementation
 
-uses UiTranslations, Math, jsonparser, CastleColors;
+uses UiTranslations,Math,jsonparser,GameMenuKit;
 
 const Keys: array[0..1] of String = ('heart_rate', 'power');
 
@@ -43,9 +47,6 @@ begin
   inherited;
   Width := 800;
   Height := 360;
-  FScroll := TMenuScrollView.Create(Self);
-  FScroll.FullSize := True;
-  InsertFront(FScroll);
 end;
 
 destructor TTrainingZonesEditor.Destroy;
@@ -72,88 +73,94 @@ begin
   FOriginal := FData.AsJSON;
 end;
 
+procedure TTrainingZonesEditor.Arrange;
+var G,I:Integer;W,CW,X,Y,YMax,NameW,BW,DY:Single;Side,Wrap:Boolean;
+begin
+  if FRowsOwner=nil then Exit;
+  W:=Max(150,Width);Side:=W>=748;
+  CW:=IfThen(Side,(W-26)/2,W);Wrap:=CW<326;
+  BW:=Min(144,(CW-6)/2);
+  NameW:=Min(200,CW-36-68-IfThen(Wrap,0,108));
+  X:=0;Y:=0;YMax:=0;
+  for G:=0 to 1 do begin
+    if(G=1)and Side then begin X:=CW+26;Y:=0 end;
+    FHead[G].MaxWidth:=CW;AtTop(FHead[G],X,Y);Y:=Y+FHead[G].EffectiveHeight+12;
+    if FCount[G]=0 then begin
+      FEmpty[G].MaxWidth:=CW;AtTop(FEmpty[G],X,Y);
+      Y:=Y+FEmpty[G].EffectiveHeight+12;
+    end;
+    for I:=0 to FCount[G]-1 do begin
+      AtTop(FNumber[G,I],X,Y+10);
+      FNames[G,I].Width:=NameW;AtTop(FNames[G,I],X+32,Y);
+      FMax[G,I].Width:=62;AtTop(FMax[G,I],X+40+NameW,Y);
+      DY:=Max(FNames[G,I].EffectiveHeight,FMax[G,I].EffectiveHeight);
+      if Wrap then begin
+        AtTop(FRanges[G,I],X+32,Y+DY+4);
+        Y:=Y+DY+28;
+      end else begin
+        AtTop(FRanges[G,I],X+108+NameW,Y+10);
+        Y:=Y+DY+8;
+      end;
+    end;
+    for I:=0 to 1 do begin
+      FActions[G,I].FontSize:=IfThen(BW<112,13,15);
+      Place(FActions[G,I],X+I*(BW+6),Y,BW,44);
+    end;
+    Y:=Y+64;YMax:=Max(Y,YMax);
+  end;
+  Height:=YMax;
+end;
+
 procedure TTrainingZonesEditor.BuildRows;
 var
-  G,I,N: Integer;
-  A: TJSONArray;
-  O: TJSONObject;
-  L: TCastleLabel;
-  B: TCastleButton;
-  X,Y: Single;
-  procedure LabelAt(const Text: String; AX,AY: Single; Scale: Single = 0.8);
+  G,I:Integer;
+  A:TJSONArray;
+  O:TJSONObject;
+  B:TMenuButton;
+  function TextLabel(const S:String;Size:Single;Strong:Boolean=False):TCastleLabel;
   begin
-    L := TMenuLabel.Create(FRowsOwner);
-    BindUiText(L, Text);
-    L.Color := MenuText;
-    L.FontScale := Scale;
-    L.Anchor(hpLeft,AX);
-    L.Anchor(vpTop,-AY);
-    FScroll.ScrollArea.InsertFront(L);
+    Result:=TMenuLabel.Create(FRowsOwner);Result.FontSize:=Size;Result.Caption:=S;
+    if Strong then Result.CustomFont:=MenuFont(True)else Result.Color:=MenuMuted;
+    InsertFront(Result);
+  end;
+  function Edit(const Id,Value:String):TCastleEdit;
+  begin
+    Result:=TMenuEdit.Create(FRowsOwner);Result.Name:=Id;Result.FontSize:=15;
+    Result.PaddingHorizontal:=6;Result.Text:=Value;
+    Result.OnChange:=@InputEdited;InsertFront(Result);
   end;
 begin
-  FScroll.ScrollArea.ClearControls;
+  ClearControls;
   FreeAndNil(FRowsOwner);
-  FRowsOwner := TComponent.Create(Self);
-  FillChar(FNames,SizeOf(FNames),0);
-  FillChar(FMax,SizeOf(FMax),0);
+  FRowsOwner:=TComponent.Create(Self);
+  FillChar(FNames,SizeOf(FNames),0);FillChar(FMax,SizeOf(FMax),0);
   FillChar(FRanges,SizeOf(FRanges),0);
-  N := 0;
-  for G := 0 to 1 do
-  begin
-    X := G*400;
-    A := FData.Arrays[Keys[G]];
-    FCount[G] := Min(A.Count,10);
-    N := Max(N,FCount[G]);
-    if G=0 then LabelAt(UiText('Heart rate zones · up to, bpm'),X,0,0.95)
-    else LabelAt(UiText('Power zones · up to, % FTP'),X,0,0.95);
-    for I := 0 to FCount[G]-1 do
-    begin
-      O := A.Objects[I];
-      Y := 38+I*40;
-      LabelAt('Z'+IntToStr(I+1),X,Y+5);
-      FNames[G,I] := TMenuEdit.Create(FRowsOwner);
-      FNames[G,I].Name := 'ZoneName'+IntToStr(G)+'_'+IntToStr(I+1);
-      FNames[G,I].Width := 166;
-      FNames[G,I].FontScale := 0.8;
-      FNames[G,I].Text := O.Get('name','Z'+IntToStr(I+1));
-      FNames[G,I].Anchor(hpLeft,X+30);
-      FNames[G,I].Anchor(vpTop,-Y);
-      FScroll.ScrollArea.InsertFront(FNames[G,I]);
-      FMax[G,I] := TMenuEdit.Create(FRowsOwner);
-      FMax[G,I].Name := 'ZoneMax'+IntToStr(G)+'_'+IntToStr(I+1);
-      FMax[G,I].Width := 62;
-      FMax[G,I].FontScale := 0.8;
-      FMax[G,I].Text := IntToStr(O.Get('max',0));
-      if (G=1) and (I=FCount[G]-1) then
-      begin
-        FMax[G,I].Text := '∞';
-        FMax[G,I].Enabled := False;
-      end;
-      FMax[G,I].Anchor(hpLeft,X+204);
-      FMax[G,I].Anchor(vpTop,-Y);
-      FScroll.ScrollArea.InsertFront(FMax[G,I]);
-      LabelAt('',X+275,Y+5,0.72);
-      FRanges[G,I] := L;FNames[G,I].OnChange:=@InputEdited;FMax[G,I].OnChange:=@InputEdited;
+  for G:=0 to 1 do begin
+    A:=FData.Arrays[Keys[G]];FCount[G]:=Min(A.Count,10);
+    if G=0 then FHead[G]:=TextLabel(UiText('Heart rate zones · up to, bpm'),15,True)
+    else FHead[G]:=TextLabel(UiText('Power zones · up to, % FTP'),15,True);
+    for I:=0 to FCount[G]-1 do begin
+      O:=A.Objects[I];
+      FNumber[G,I]:=TextLabel('Z'+IntToStr(I+1),14);
+      FNames[G,I]:=Edit('ZoneName'+IntToStr(G)+'_'+IntToStr(I+1),O.Get('name','Z'+IntToStr(I+1)));
+      if(G=1)and(I=FCount[G]-1)then begin
+        FMax[G,I]:=Edit('ZoneMax'+IntToStr(G)+'_'+IntToStr(I+1),'∞');
+        FMax[G,I].Enabled:=False;
+      end else FMax[G,I]:=Edit('ZoneMax'+IntToStr(G)+'_'+IntToStr(I+1),IntToStr(O.Get('max',0)));
+      FRanges[G,I]:=TextLabel('',13);
     end;
-    if FCount[G]=0 then LabelAt(UiText('No zones configured yet'),X,40);
-    for I := 0 to 1 do
-    begin
-      B := TMenuButton.Create(FRowsOwner);
-      B.Name := 'ZoneCount'+IntToStr(G)+'_'+IntToStr(I);
-      B.Tag := G*2+I;
-      if I=0 then BindUiText(B, '+ Zone') else BindUiText(B, '− Last');
-      B.FontScale := 0.8;
-      B.PaddingHorizontal := 10;
-      B.PaddingVertical := 5;
-      B.Enabled := ((I=0) and (FCount[G]<10)) or ((I=1) and (FCount[G]>0));
-      B.OnClick := @ChangeCount;
-      B.Anchor(hpLeft,X+I*110);
-      B.Anchor(vpTop,-(48+Max(1,FCount[G])*40));
-      FScroll.ScrollArea.InsertFront(B);
+    if FCount[G]=0 then FEmpty[G]:=TextLabel(UiText('No zones configured yet'),14);
+    for I:=0 to 1 do begin
+      B:=TMenuButton.Create(FRowsOwner);FActions[G,I]:=B;
+      B.Name:='ZoneCount'+IntToStr(G)+'_'+IntToStr(I);
+      B.Tag:=G*2+I;B.AutoSize:=False;B.AutoIcon:=False;
+      if I=0 then BindUiText(B,'+ Zone')else BindUiText(B,'− Last');
+      B.Enabled:=((I=0)and(FCount[G]<10))or((I=1)and(FCount[G]>0));
+      B.OnClick:=@ChangeCount;
+      InsertFront(B);
     end;
   end;
-  FScroll.ScrollArea.Height := 88+Max(N,1)*40;
-  Changed(nil);
+  Changed(nil);Arrange;
 end;
 
 procedure TTrainingZonesEditor.Capture;
@@ -208,7 +215,7 @@ procedure TTrainingZonesEditor.Changed(Sender: TObject);
 var G,I,Prev,V,Ftp: Integer; S: String;
 begin
   if FFtp=nil then Exit;
-  Ftp:=StrToIntDef(FFtp.Text,0);
+  FLastFtp:=FFtp.Text;Ftp:=StrToIntDef(FLastFtp,0);
   for G:=0 to 1 do
   begin
     Prev:=0;
@@ -256,7 +263,7 @@ end;
 procedure TTrainingZonesEditor.Update(const SecondsPassed: Single; var HandleInput: Boolean);
 begin
   inherited;
-  Changed(nil);
+  if(FFtp<>nil)and(FLastFtp<>FFtp.Text)then Changed(nil);
 end;
 
 procedure TTrainingZonesEditor.InputEdited(Sender:TObject);

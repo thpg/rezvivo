@@ -101,15 +101,19 @@ vec3 fineWood(vec3 base,float exposed) {
 vec3 canopyLight() {
     float height=smoothstep(-.07,1.05,vCrownLight.x);
     float exposed=smoothstep(-.84,.93,vCrownLight.y);
-    vec3 fill=mix(vec3(.48,.58,.70),vec3(.86,.88,.95),height);
-    vec3 sunlit=mix(vec3(.77,.85,.85),vec3(1.48,1.31,1.08),height);
+    vec3 fill=mix(vec3(.435,.53,.66),vec3(.80,.884,1.01),height);
+    vec3 sunlit=mix(vec3(.87,.916,.83),vec3(1.84,1.59,1.13),height);
     if(vSpecies==6){
         float open=smoothstep(.09,.79,vCrownLight.x+.16*vCrownLight.y);
         vec3 inner=mix(vec3(.27,.40,.48),vec3(.78,.93,.95),open);
         vec3 outer=mix(vec3(.84,.99,.96),vec3(1.90,1.82,1.31),open);
         return mix(mix(inner,outer,exposed),vec3(1.),.78*uWinterSnow);
     }
-    return mix(mix(fill,sunlit,exposed),vec3(1.),.78*uWinterSnow);
+    // Yellow-green transmission and blue skylight should not paint over
+    // red autumn pigments. Keep this response on both foliage LODs.
+    float green=smoothstep(.0,.09,uLeaf.g-uLeaf.r);
+    vec3 hue=mix(vec3(.936,.93,1.01),vec3(1.155,1.055,.946),green);
+    return mix(hue*mix(fill,sunlit,exposed),vec3(1.),.78*uWinterSnow);
 }
 // Thin-leaf transmission is strongest with the sun behind the leaf. Share the
 // same angular response with the prefiltered normal moments of the far atlas.
@@ -172,15 +176,19 @@ float surfaceThreshold(vec3 position,float footprint,uint seed) {
     else value=(value-.5*a)/(1.0-a);
     return clamp(value,1e-6,1.0);
 }
-// Many independent twig phases already provide stratification under MSAA.
-// Keep the spatial two-scale hash for large far cards and single-sample targets.
+// Every MSAA sample already has an independent position. Keep the same
+// threshold across a filtered canopy card; a second pixel hash turns
+// fractional 1/4-coverage steps into a crawling lattice in the sky.
 // On a one-sample target the almost transparent border of a filtered
 // spray or atlas produces full black isolated pixels against the sky.
 // Limit only this tail; keep its weight in the denser adjacent parts.
 // This is a coverage test, not a rescaling of premultiplied colours.
 float clusteredCoverage(float alpha,float thin) {
 #ifdef TREE_SAMPLE_MASK
-    if(uCoverageSamples>1)return alpha;
+    if(uCoverageSamples>1){
+        if(uKind!=3 || uDepthOnly!=0)return alpha;
+        return alpha*smoothstep(.008,.112,alpha)*(1.+.081*(1.-alpha));
+    }
 #endif
     float edge=mix(.19,.105,thin);
     float mid=mix(.17,.115,thin);
@@ -188,8 +196,18 @@ float clusteredCoverage(float alpha,float thin) {
 }
 float leafThreshold(vec3 position,float footprint,uint seed) {
 #ifdef TREE_SAMPLE_MASK
-    if(uCoverageSamples>1 && uKind!=3)return clamp(vPhase,.000001,.999999);
+    if(uCoverageSamples>1){
+        if(uKind==3)return .39+.18*clamp(vPhase,0.,1.);
+        return clamp(vPhase,.000001,.999999);
+    }
 #endif
+    // The alpha on a minified card already integrates many twigs.
+    // Vary the cut between trees, not per pixel inside the same card.
+    // Retain stratification for dense, overlapping near foliage.
+    if(uBakeMode==0 && uDepthOnly==0 && uCoverageSamples<=1) {
+        if(uKind==3)return .235+.098*vPhase;
+        return .185+.265*clamp(vPhase,0.,1.);
+    }
     return surfaceThreshold(position,footprint,seed);
 }
 // Stratified coverage uses the existing MSAA samples, without another pass
@@ -280,18 +298,29 @@ void main() {
     // All texture gradients precede any per-fragment discard. Otherwise LOD
     // crossfades can remove quad neighbours before implicit mip selection.
     foliageDx=dFdx(vUV);foliageDy=dFdy(vUV);
+    if(uKind==3 && uDepthOnly==0 && uBakeMode==0) {
+        float width=max(length(foliageDx),length(foliageDy));
+        float reduce=1.+(uCoverageSamples>1?.27:.57)*smoothstep(.0012,.011,width);
+        foliageDx*=reduce;foliageDy*=reduce;
+    }
     // A draw-uniform branch keeps derivatives valid across the whole quad.
     // MSAA twig coverage uses its fixed phase, never this spatial footprint;
     // opaque wood/fruit do not call leafThreshold at all.
     bool needsFootprint=uKind==1 || uKind==3 || uKind==5 || uKind==6;
 #ifdef TREE_SAMPLE_MASK
-    needsFootprint=needsFootprint && (uCoverageSamples<=1 || uKind==3);
+    needsFootprint=needsFootprint && (uCoverageSamples<=1);
 #endif
     float footprint=0.0;
     if(uFragmentWorkReuse==0 || needsFootprint)
         footprint=max(length(dFdx(vObject)),length(dFdy(vObject)));
     vec3 transitionPosition=vec3(vTransitionCoord.xy/vTransitionCoord.z,0);
+    // The two representations share a transition plane. Keep groups of
+    // adjacent twigs together instead of reseeding speckles between them.
     float transitionFootprint=vTransitionFootprint;
+    if(uCoverageSamples<=1 && uQuality>.35 && uQuality<.95) {
+        transitionFootprint*=1.93;
+        transitionPosition.xy=mat2(.922,.387,-.387,.922)*transitionPosition.xy;
+    }
     float transitionThreshold=0.0;
     if(uDepthOnly==0 && ((uQuality>.35 && uQuality<.95) ||
        ((uKind==5 || uKind==6) && uNeedleDetail>0.0 && uNeedleDetail<1.0) ||
@@ -369,6 +398,12 @@ void main() {
             // Recolour foliage before compositing. Bark never receives leaf tint.
             if(uSeasonLeaf>0.0001) foliage=lodTexel(uLODTexture,vLODLayer+12.0);
             woodCoverage=texel.a;
+        // A trunk seen from above is hidden below the crown. Attenuate its
+        // lower part before coverage so winter branches stay irregular.
+        if(vShoot.x>0.) {
+            float exposedStem=1.-smoothstep(-.30,.175,vCrownLight.x);
+            woodCoverage*=1.-vShoot.x*exposedStem;
+        }
             leafCoverage=foliage.a*uSeasonLeaf;
             coverage=leafCoverage+woodCoverage*(1.0-leafCoverage);
             if(uLODFruitLayer==1 && uFruitAmount>0.0) {
@@ -414,6 +449,11 @@ void main() {
                     leafRGB=relightLOD(leafRGB,vLODLayer+12.,true);
                 if(fruitCoverage>0.)fruitRGB=relightLOD(fruitRGB,vLODLayer+24.,false); }
             leafRGB*=canopyLight();
+        if(vShoot.x>0.){
+            float height=clamp(vCrownLight.x,0.,1.);
+            float cap=height*(1.-height)*4.;
+            leafRGB*=1.+vShoot.x*(.145*cap-.043);
+        }
             baked=((leafRGB*leafCoverage+baked*woodCoverage*(1.0-leafCoverage))*(1.0-fruitCoverage)+
                 fruitRGB*fruitCoverage)/max(coverage,.0001);
         } else baked*=uLeafRatio;
@@ -529,6 +569,10 @@ void main() {
         color*=.85+vPhase*.23;color=mix(color,vec3(.27,.25,.12),areole*.65);
     } else if(uKind==1 && (vShoot.x>1.0 ||
               ((vSpecies==13 || vSpecies==20) && vShoot.w>1.0))) {
+        if(uBakeMode==0 && uDepthOnly==0 && uCoverageSamples<=1) {
+            float nearFilter=1.+.23*smoothstep(.011,.09,max(length(foliageDx),length(foliageDy)));
+            foliageDx*=nearFilter;foliageDy*=nearFilter;
+        }
         float groupBlend=smoothstep(1.0,2.0,vShoot.w);
         vec4 spray=vec4(0);
         if(groupBlend<1.0) {
@@ -778,7 +822,8 @@ void main() {
             float t=clamp(dot(p-from,segment)/dot(segment,segment),0.0,1.0);
             branch=min(branch,length(p-from-segment*t));
         }
-        bool wood=trunk || branch<max(.002,barkWidth*.27);
+        bool wood=(trunk || branch<max(.002,barkWidth*.27)) &&
+            p.y>=vShoot.x*max(0.,start-.032);
         if(!foliage && !wood) discard;
         if(foliage) {
             float fleck=noise(vUV*vec2(45,60)+vPhase*27.0);
@@ -858,6 +903,13 @@ void main() {
     else if(uKind==1 || uKind==5 || uKind==6)color=foliageLighting(color,n,0.0)*ao;
     else color*=(.38+.58*max(0.0,dot(n,sun)))*ao;
     if(uKind==0 && vCrownLight.y>.001)color=fineWood(color,vCrownLight.y*.69);
+    if(uKind==0 && uBakeMode==0 && vObject.z<.5) {
+        // Put the root collar in contact with soil or snow even on a
+        // sloping patch. vUV.y is length along the trunk in metres.
+        float radius=min(.48,vObject.y);
+        float foot=1.-smoothstep(.015,.13+radius,vUV.y);
+        color*=mix(vec3(1.),mix(vec3(.415,.467,.412),vec3(.52,.56,.67),uWinterSnow),foot);
+    }
     if(uBakeMode==0 && (uKind==1 || uKind==5 || uKind==6))color*=canopyLight();
     if(uKind==7 && vFruit.w>=0.0 && vFruit.w!=12.0 && uBakeMode==0) {
         vec3 halfDirection=normalize(sun+normalize(uEye-vWorld));

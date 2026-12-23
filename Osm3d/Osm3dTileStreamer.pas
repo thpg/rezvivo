@@ -112,12 +112,6 @@ type
     { Internal worker-thread entry point — public only so the worker
       class can reach it; host code never calls these. }
     TStreamJobFunc = function: Boolean of object;
-    { Задание фон-сохранения: смонтированную модель пишем в кэш ПОСЛЕ монтажа
-      (в отдельном потоке), затем освобождаем. Очередь владеет моделью. }
-    TSaveJob = record
-      TileId: TGeoTileId;
-      Model:  TTileModel;
-    end;
   private type
     { The current and forecast camera use one metric/radius policy. Forecast
       queries only inspect it: they must not advance streaming or relax a
@@ -142,7 +136,7 @@ type
     TBlockGenState = (
       bgsIdle,           { never scheduled }
       bgsQueued,         { scheduled for generation (pending or in flight) }
-      bgsDone,           { generation finished, all tile files on disk }
+    bgsDone,           { generation finished, cache publication may still be pending }
       bgsFailed);        { generation failed }
 
     TStreamResultKind = (srkTileLoaded, srkBlockDone, srkBlockFailed);
@@ -156,11 +150,6 @@ type
       WithinUpload:    Boolean;       { inside UploadRadius this frame }
       LastWantedFrame: Int64;
       QueuedForUpload: Boolean;
-      { Модель родилась в ГЕНЕРАЦИИ и ещё не записана в кэш. Пока флаг
-        поднят, модель нельзя просто освободить — только через
-        EnqueueSave, иначе тайл потеряется и блок перегенерируется.
-        Загрузка с диска (ApplyTileLoaded) ставит False: копия уже там. }
-      NeedsSave:       Boolean;
       RetryFrame:      Int64;         { earliest frame to retry a failed load
                                         (mirror of TBlockSlot.RetryFrame) }
       destructor Destroy; override;
@@ -237,10 +226,12 @@ type
     FGenWorkers: array of TThread;
     FWakeIO:     TEvent;
     FWakeGen:    TEvent;
-    { Фон-сохранение в кэш ПОСЛЕ монтажа (модель уже сварена и прочитана). }
+    { At most one independent source snapshot, including the active write. }
     FSaveWorker: TThread;
     FWakeSave:   TEvent;
-    FSaveQueue:  specialize TQueue<TSaveJob>;
+    FSaveModel: TTileModel;
+    FSaveActive: Boolean;
+    FSavingId: TGeoTileId;
     FSaveLock:   TCriticalSection;
     FShutdown:   Boolean;             { also the generator cancel flag }
     FWorkersJoined:Boolean;
@@ -323,6 +314,9 @@ type
     procedure ApplyTileLoaded(AItem: TStreamResultItem);
     procedure ApplyBlockDone(AItem: TStreamResultItem);
     procedure ApplyBlockFailed(AItem: TStreamResultItem);
+    procedure SaveGenerated(Model: TTileModel);
+    procedure WriteSource(Model: TTileModel);
+    function SavePending(const AId: TGeoTileId): Boolean;
   public
     { Tunables (metres / seconds) — sensible defaults set in Create }
     UploadRadius:    Double;   { tiles inside -> mounted in CGE }
@@ -388,8 +382,6 @@ type
       (фон-ассемблер: модель живёт в job до монтажа). }
     procedure ReleaseUploadOwnership(const ATileId: TGeoTileId);
     procedure RetryUpload(const ATileId: TGeoTileId; var AModel: TTileModel);
-    { Поставить смонтированную модель на фон-сохранение (владение уходит сюда). }
-    procedure EnqueueSave(const ATileId: TGeoTileId; AModel: TTileModel);
     { Прогресс: ВОРКЕР сообщает фазу блока (потокобезопасно). }
     procedure SetBlockPhase(const ABlock: TBlockId; APhase: TBlockPhase;
       const Stage: string; Completed, Total: Int64);
@@ -479,17 +471,6 @@ type
     property Origin: TLatLon read FOrigin;
     property Frame:  Int64   read FFrame;
 
-    { Режим прогрева маршрута: тайлы генерируются для снапа и НЕ монтируются
-      (камера далеко), поэтому отложенное «сохранение после монтажа» для них
-      не срабатывает никогда. Когда флаг поднят, gen-воркер сохраняет каждый
-      сгенерированный тайл в кэш СРАЗУ (FCache.Save потокобезопасен). Флаг —
-      простой Boolean, пишется главным потоком, читается воркером; для булева
-      признака рваного значения нет, а точность до кадра не важна. }
-    { Тайл уже лежит в дисковом кэше? Хостам, монтирующим тайлы через
-      ассемблер (DrainAssembled), нужно перед EnqueueSave, чтобы не
-      переписывать заново то, что уже сохранено сразу при генерации
-      (ждущий тайл). Тонкая обёртка над FCache.Has (потокобезопасен). }
-    function AlreadyOnDisk(const ATileId: TGeoTileId): Boolean;
     { Main-thread diagnostic: requested local tiles not handed to the host yet. }
     function PendingVisibleTiles: Integer;
 
@@ -687,9 +668,8 @@ begin
   FShadowWorker := TStreamWorker.Create(@DoOneShadowJob, FWakeShadow);
   FShadowWorker.Start;
 
-  { Фон-сохранение: пишет в кэш смонтированные модели вне критического пути. }
+    { A separate writer takes immutable output from the generator. }
   FWakeSave  := TEvent.Create(nil, False, False, '');
-  FSaveQueue := specialize TQueue<TSaveJob>.Create;
   FSaveLock  := TCriticalSection.Create;
   FSaveWorker := TStreamWorker.Create(@DoOneSaveJob, FWakeSave);
   FSaveWorker.Start;
@@ -720,7 +700,7 @@ begin
 end;
 
 procedure TTileStreamer.JoinStoppedWorkers;
-var I,DI:Integer;SJob:TSaveJob;DItem:TStreamResultItem;Slot:TTileSlot;
+var I: Integer;
 begin
   { The reaper joins first, then the main thread destroys this owner.
     FPC Unix WaitFor performs pthread_join even after a previous WaitFor. }
@@ -730,38 +710,11 @@ begin
   if FShadowWorker<>nil then FShadowWorker.WaitFor;
   if FSaveWorker<>nil then FSaveWorker.WaitFor;
   FWorkersJoined:=True;
-  if FSaveQueue <> nil then
-    while FSaveQueue.Count > 0 do
-    begin
-      SJob := FSaveQueue.Dequeue;
-      if SJob.Model <> nil then
-      begin
-        try
-          FCache.Save(SJob.TileId, SJob.Model);
-        except
-        end;
-        SJob.Model.Free;
-      end;
-    end;
+  { A generation worker may have submitted the last snapshot after the
+    writer received its stop signal. Join both before draining it. }
+  if FSaveModel <> nil then DoOneSaveJob;
   if FResults <> nil then
-    while FResults.Count > 0 do
-    begin
-      DItem := FResults.Dequeue;
-      if DItem.Kind = srkBlockDone then
-        for DI := 0 to High(DItem.Tiles) do
-          if DItem.Tiles[DI] <> nil then
-            try
-              FCache.Save(DItem.Tiles[DI].TileId, DItem.Tiles[DI]);
-            except
-            end;
-      DItem.Free;   { модели освободит его деструктор }
-    end;
-  if FTiles<>nil then
-    for Slot in FTiles.Values do
-      if Slot.NeedsSave and(Slot.Model<>nil)then begin
-        try FCache.Save(Slot.Id,Slot.Model);except end;
-        Slot.NeedsSave:=False;
-      end;
+    while FResults.Count > 0 do FResults.Dequeue.Free;
 end;
 
 destructor TTileStreamer.Destroy;
@@ -795,12 +748,6 @@ begin
   end;
 
   { No workers left — safe to tear down everything else. }
-  { Оставшиеся в сейв-очереди модели: воркер остановлен — ДОЗАПИСЫВАЕМ
-    синхронно (несколько тайлов * десятки мс — приемлемая цена выхода),
-    иначе последние сгенерированные тайлы теряются и блоки
-    перегенерируются при следующем запуске. Ошибки записи глотаем —
-    выходу они помешать не должны. }
-  if FSaveQueue <> nil then FreeAndNil(FSaveQueue);
   if FSaveLock  <> nil then FreeAndNil(FSaveLock);
   if FWakeSave  <> nil then FreeAndNil(FWakeSave);
   FResults.Free;
@@ -1020,11 +967,9 @@ begin
   begin
     Log(Format('block %s generated — %d tiles [gen tid=%d]',
         [Blk.ToString, Length(Res.Tiles), Int64(GetCurrentThreadID)]));
-    { Сохранение в кэш решается в ApplyBlockDone (главный поток) per-tile
-      по фактическому признаку монтажа: тайл в радиусе загрузки едет на
-      монтаж и сохраняется после него; тайл, который ляжет ЖДАТЬ (дальний
-      префетч, прогревной пин), сохраняется там же сразу. Здесь, в
-      gen-воркере, ничего не пишем — состояние слота отсюда недоступно. }
+    { Preserve the generator result before any render-specific change
+      (neighbour border weld, contact triangles or vehicle enrichment). }
+    for I := 0 to High(Res.Tiles) do SaveGenerated(Res.Tiles[I]);
 
     { Превью-текстура пачки: ОДИН .ptex.png на весь блок (вместо per-tile
       .prev). Собираем id тайлов и пишем через фетчер ДО live-update — он
@@ -1174,40 +1119,121 @@ begin
   end;
 end;
 
-function TTileStreamer.DoOneSaveJob: Boolean;
-var Job: TSaveJob; Got: Boolean;
+procedure TTileStreamer.WriteSource(Model: TTileModel);
 begin
-  Got := False;
-  FSaveLock.Enter;
   try
-    if FSaveQueue.Count > 0 then begin Job := FSaveQueue.Dequeue; Got := True; end;
-  finally
-    FSaveLock.Leave;
-  end;
-  Result := Got;
-  if not Got then Exit;
-  if Job.Model <> nil then
-  begin
-    try
-      FCache.Save(Job.TileId, Job.Model);
-    except
-      on E: Exception do
-        Log('TileStreamer: async save failed for ' + Job.TileId.ToString
-            + ': ' + E.Message);
-    end;
-    Job.Model.Free;      { владение было у очереди — освобождаем после записи }
+    FCache.Save(Model.TileId, Model);
+  except
+    on E: Exception do
+      Log('TileStreamer: source save failed for ' + Model.TileId.ToString +
+        ': ' + E.Message);
   end;
 end;
 
-procedure TTileStreamer.EnqueueSave(const ATileId: TGeoTileId; AModel: TTileModel);
-var Job: TSaveJob;
+function TTileStreamer.SavePending(const AId: TGeoTileId): Boolean;
 begin
-  if AModel = nil then Exit;
-  Job.TileId := ATileId;
-  Job.Model  := AModel;   { владение переходит в сейв-очередь }
   FSaveLock.Enter;
-  try FSaveQueue.Enqueue(Job); finally FSaveLock.Leave; end;
-  if FWakeSave <> nil then FWakeSave.SetEvent;
+  try
+    Result := FSaveActive and FSavingId.Equals(AId);
+  finally
+    FSaveLock.Leave;
+  end;
+end;
+
+procedure TTileStreamer.SaveGenerated(Model: TTileModel);
+const
+  {$IFDEF ANDROID}
+  SnapshotLimit = 32 * 1024 * 1024;
+  {$ELSE}
+  SnapshotLimit = 128 * 1024 * 1024;
+  {$ENDIF}
+var
+  Snapshot: TTileModel;
+  Reserved: Boolean;
+begin
+  if (Model = nil) or (FCache = nil) then Exit;
+  { Reserve before copying. The writer holds the reservation until it
+    frees the last byte. No mesh copy, compression or I/O under this lock. }
+  FSaveLock.Enter;
+  try
+    if FSaveActive and FSavingId.Equals(Model.TileId) then Exit;
+    Reserved := not FSaveActive;
+    if Reserved then
+    begin
+      FSaveActive := True;
+      FSavingId := Model.TileId;
+    end;
+  finally
+    FSaveLock.Leave;
+  end;
+
+  if Reserved then
+  begin
+    Snapshot := nil;
+    try
+      { Keep the extra buffers below one eighth of current free RAM.
+        Unknown headroom is a reason to use the original worker. }
+      Snapshot := Model.CaptureForCache(Min(Int64(SnapshotLimit),
+        SystemFreeBytes div 8));
+    except
+      on E: Exception do
+        Log('TileStreamer: using generation worker for ' +
+          Model.TileId.ToString + ': ' + E.Message);
+    end;
+    if Snapshot <> nil then
+    begin
+      FSaveLock.Enter;
+      try
+        FSaveModel := Snapshot;
+      finally
+        FSaveLock.Leave;
+      end;
+      FWakeSave.SetEvent;
+      Exit;
+    end;
+  end;
+
+  { Multiple completed tiles, memory pressure or a very large tile.
+    This is still the generator thread, before PushBlockDone. Never
+    enqueue a borrowed mesh or postpone a write until after mounting. }
+  try
+    WriteSource(Model);
+  finally
+    if Reserved then
+    begin
+      FSaveLock.Enter;
+      try
+        FSaveActive := False;
+      finally
+        FSaveLock.Leave;
+      end;
+    end;
+  end;
+end;
+
+function TTileStreamer.DoOneSaveJob: Boolean;
+var Model: TTileModel;
+begin
+  FSaveLock.Enter;
+  try
+    Model := FSaveModel;
+    FSaveModel := nil;
+  finally
+    FSaveLock.Leave;
+  end;
+  Result := Model <> nil;
+  if not Result then Exit;
+  try
+    WriteSource(Model);
+  finally
+    Model.Free;
+    FSaveLock.Enter;
+    try
+      FSaveActive := False;
+    finally
+      FSaveLock.Leave;
+    end;
+  end;
 end;
 
 procedure TTileStreamer.SetBlockPhase(const ABlock: TBlockId; APhase: TBlockPhase;
@@ -1488,8 +1514,7 @@ begin
       if FFrame >= BSlot.RetryFrame then
         EnqueueGen(BSlot);
     bgsDone:
-      { File existence said miss yet the block is "done" — the file was
-        lost externally. Regenerate the block. }
+      { WantTile filters pending writes before looking up on disk. }
       EnqueueGen(BSlot);
     { bgsQueued: already pending or generating — nothing to do. }
   end;
@@ -1502,11 +1527,9 @@ var
   BKey:  Int64;
   BSlot: TBlockSlot;
 begin
-  { Как ScheduleBlockFor, но БЕЗ tile-slot: планируем ТОЛЬКО генерацию блока
-    (режим «весь коридор пути сразу»). Тайл-слот не создаётся, поэтому по
-    готовности блока ApplyBlockDone не найдёт для этого тайла ждущего слота
-    и сохранит его в кэш, тут же освободив (ветка «тайл не нужен стримингу»)
-    — коридор печётся на диск без удержания моделей в RAM. }
+  { Corridor generation needs no tile slot. The generator submits
+    the source even if the camera never reaches this block. }
+  if SavePending(AId) then Exit;
   Blk  := BlockOf(AId, FBlockSize);
   BKey := BlockKeyOf(Blk);
   if not FBlocks.TryGetValue(BKey, BSlot) then
@@ -1533,10 +1556,7 @@ begin
     bgsFailed:
       if FFrame >= BSlot.RetryFrame then
         EnqueueGen(BSlot);
-    { bgsDone: блок уже сгенерён В ЭТОЙ сессии — не перегенерируем (в отличие
-      от ScheduleBlockFor: тут вызывающий уже отсеял тайлы, лежащие на диске,
-      через FCache.Has, значит bgsDone = свежая генерация, файл на месте).
-      bgsQueued: уже в очереди/строится — ничего. }
+    { Completed and queued blocks already have a producer. }
   end;
 end;
 
@@ -1591,6 +1611,9 @@ begin
   { Дальнее превью даёт дерево (запрос суперов через хост-колбэки), а НЕ по-тайловый запрос здесь.
     Кэшированные вне upload-радиуса тайлы покрывает супер дерева. }
 
+  { Eviction or Clear may leave a save in flight. Leave the slot
+    retriable until the writer has published the file or reported failure. }
+  if (Slot.State in [tssUnknown, tssFailed]) and SavePending(AId) then Exit;
   case Slot.State of
     tssUnknown:
       if FCache.Has(AId) or FCache.HasReady(AId) then
@@ -1637,7 +1660,6 @@ begin
     Slot.Model  := AItem.Model;
     AItem.Model := nil;          { ownership transferred to the slot }
     Slot.State  := tssReadyInRAM;
-    Slot.NeedsSave := False;     { модель ПРОЧИТАНА с диска — копия уже там }
   end
   else
   begin
@@ -1680,48 +1702,10 @@ begin
     begin
       Slot.Model     := M;
       Slot.State     := tssReadyInRAM;
-      { Будет ли тайл смонтирован СРАЗУ? Монтаж происходит только для тайла
-        в радиусе загрузки (Pump: tssReadyInRAM + WantedNow + WithinUpload).
-        WithinUpload проставлен последним WantTile этого кадра.
-          • В радиусе → смонтируется скоро → сохранение отложим на после
-            монтажа (NeedsSave=True): модель сначала едет в сцену, тайл
-            показывается быстрее.
-          • НЕ в радиусе (прогревной пин, дальний префетч) → тайл ляжет
-            ЖДАТЬ, и отложенное «сохранение после монтажа» может не
-            наступить вовсе → пишем в кэш СРАЗУ (async), NeedsSave=False.
-        Это заменяет глобальный флаг прогрева точным per-tile признаком —
-        работает и вне прогрева. }
-      if Slot.WithinUpload then
-        Slot.NeedsSave := True    { смонтируется — сохраним после монтажа }
-      else
-      begin
-        { Ляжет ждать — сохраняем СРАЗУ, но владение НЕ отдаём: модель
-          остаётся в слоте (её ещё могут смонтировать/эвиктнуть). Пишем
-          синхронно на главном потоке — FCache.Save потокобезопасен;
-          таких тайлов в кадре единицы, а альтернатива (потеря →
-          перегенерация целого блока) заметно дороже. Метим NeedsSave=
-          False: файл уже на диске, повторно писать не нужно. }
-        try
-          if FCache <> nil then FCache.Save(M.TileId, M);
-        except
-          on E: Exception do
-            Log('TileStreamer: waiting-tile save failed for '
-              + M.TileId.ToString + ': ' + E.Message);
-        end;
-        Slot.NeedsSave := False;
-      end;
-      AItem.Tiles[I] := nil;     { ownership transferred to the slot }
-    end
-    else
-    begin
-      { Тайл блока сейчас не нужен стримингу вовсе (сплит-остаток ИЛИ
-        pregen дальнего коридора без tile-slot). На диске его ещё нет —
-        раньше он молча терялся с устаревшим «it is on disk», и когда
-        камера доезжала, блок bgsDone без файла перегенерировался
-        ЦЕЛИКОМ. Отдаём сейв-очереди: воркер запишет и освободит. }
-      EnqueueSave(M.TileId, M);
-      AItem.Tiles[I] := nil;     { владение ушло в сейв-очередь }
+      AItem.Tiles[I] := nil;  { slot owns this working copy }
     end;
+    { Unrequested results stay item-owned. No discarded or evicted
+      model is required for saving, even across a change of epoch. }
   end;
 
   { Сироты tssWaitingBlock: блок завершился УСПЕШНО, но какой-то его
@@ -1983,7 +1967,6 @@ end;
 
 procedure TTileStreamer.DrainResults;
 var
-  SaveI: Integer;
   Item: TStreamResultItem;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(979);{$ENDIF}
@@ -2004,18 +1987,8 @@ begin
           srkTileLoaded:  ApplyTileLoaded(Item);
           srkBlockDone:   ApplyBlockDone(Item);
           srkBlockFailed: ApplyBlockFailed(Item);
-        end
-      else if Item.Kind = srkBlockDone then
-        { Эпоха сменилась, но ГЕОМЕТРИЯ тайла от эпохи не зависит
-          (ключ кэша — гео+genhash): сгенерированное сохраняем, а не
-          выбрасываем — иначе труд воркера пропал и блок пере-генерится. }
-        for SaveI := 0 to High(Item.Tiles) do
-          if Item.Tiles[SaveI] <> nil then
-          begin
-            EnqueueSave(Item.Tiles[SaveI].TileId, Item.Tiles[SaveI]);
-            Item.Tiles[SaveI] := nil;   { владение — сейв-очереди }
-          end;
-      { stale epoch (не-blockdone) -> drop; destructor frees models }
+        end;
+      { Generation workers submitted all fresh tiles before publication. }
     finally
       Item.Free;
     end;
@@ -2283,15 +2256,6 @@ begin
             QueueReadyTileUpload(Slot)
           else if ColdEnough and (DNear > SceneUnloadRadius) then
           begin
-            { Несохранённая генерация не выбрасывается: сначала в
-              сейв-очередь (воркер запишет и освободит), иначе блок
-              позже перегенерируется. }
-            if Slot.NeedsSave and (Slot.Model <> nil) then
-            begin
-              EnqueueSave(Slot.Id, Slot.Model);
-              Slot.Model     := nil;
-              Slot.NeedsSave := False;
-            end;
             { Cold and very far — only now drop the RAM model; it stays
               on disk. A loaded-but-not-yet-mounted tile is kept until
               SceneUnloadRadius (not UnloadRadius): it is a prefetch
@@ -2390,19 +2354,7 @@ begin
   if not FTiles.TryGetValue(ATileId.ToKey, Slot) then Exit;
   Slot.State := tssUploaded;
   Slot.QueuedForUpload := False;
-  { Геометрия уже в сцене. Модель отдаём в фон-сохранение ТОЛЬКО если её
-    ещё нет на диске (NeedsSave). Ждущий тайл уже записан при генерации
-    (ApplyBlockDone) и имеет NeedsSave=False — его здесь лишь
-    освобождаем, без повторной записи. }
-  if Slot.Model <> nil then
-  begin
-    if Slot.NeedsSave then
-      EnqueueSave(ATileId, Slot.Model)   { поток сохранит и освободит }
-    else
-      Slot.Model.Free;                    { уже на диске — просто освобождаем }
-    Slot.Model := nil;             { владение отдано (сейв-очереди или free) }
-  end;
-  Slot.NeedsSave := False;
+  FreeAndNil(Slot.Model);
 end;
 
 procedure TTileStreamer.ReleaseUploadOwnership(const ATileId: TGeoTileId);
@@ -2412,9 +2364,7 @@ begin
   if not FTiles.TryGetValue(ATileId.ToKey, Slot) then Exit;
   Slot.State := tssMounting;
   Slot.QueuedForUpload := False;
-  { владение моделью переходит вызывающему — НЕ освобождаем, лишь забываем ссылку,
-    чтобы эвикт/повторная загрузка не тронули её, пока фон-ассемблер её читает.
-    Новый владелец (DrainAssembled) сам ставит её в сейв-очередь. }
+  { The caller owns the working model until the assembly job ends. }
   Slot.Model := nil;
 end;
 
@@ -2422,12 +2372,7 @@ procedure TTileStreamer.RetryUpload(const ATileId: TGeoTileId; var AModel: TTile
 var Slot: TTileSlot;
 begin
   if not FTiles.TryGetValue(ATileId.ToKey, Slot) or (Slot.State <> tssMounting) then Exit;
-  if Slot.NeedsSave and (AModel <> nil) then
-  begin
-    EnqueueSave(ATileId, AModel);
-    AModel := nil;
-  end;
-  Slot.NeedsSave := False;
+  FreeAndNil(AModel);
   Slot.State := tssFailed;
   Slot.RetryFrame := FFrame + TileFailCooldownFrames;
 end;
@@ -2458,17 +2403,10 @@ begin
        not (Slot.State in [tssUploaded, tssFailed]) then Inc(Result);
 end;
 
-function TTileStreamer.AlreadyOnDisk(const ATileId: TGeoTileId): Boolean;
-begin
-  Result := (FCache <> nil) and FCache.Has(ATileId);
-end;
-
 procedure TTileStreamer.Clear;
 var
   Slot:  TTileSlot;
   BSlot: TBlockSlot;
-  ClrItem: TStreamResultItem;
-  ClrI:    Integer;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(984);{$ENDIF}
   { Bump the epoch so any in-flight worker result is discarded when it
@@ -2486,19 +2424,7 @@ begin
   FResultLock.Enter;
   try
     while FResults.Count > 0 do
-    begin
-      ClrItem := FResults.Dequeue;
-      { Свежая генерация от эпохи не зависит (ключ кэша — гео+genhash):
-        сохранить, а не выбросить. Сейв-воркер жив во время Clear. }
-      if ClrItem.Kind = srkBlockDone then
-        for ClrI := 0 to High(ClrItem.Tiles) do
-          if ClrItem.Tiles[ClrI] <> nil then
-          begin
-            EnqueueSave(ClrItem.Tiles[ClrI].TileId, ClrItem.Tiles[ClrI]);
-            ClrItem.Tiles[ClrI] := nil;
-          end;
-      ClrItem.Free;
-    end;
+      FResults.Dequeue.Free;
   finally
     FResultLock.Leave;
   end;
@@ -2508,16 +2434,7 @@ begin
     FEvictQueue.Dequeue;
 
   for Slot in FTiles.Values do
-  begin
-    { Несохранённую генерацию — в сейв-очередь перед сбросом слота. }
-    if Slot.NeedsSave and (Slot.Model <> nil) then
-    begin
-      EnqueueSave(Slot.Id, Slot.Model);
-      Slot.Model     := nil;
-      Slot.NeedsSave := False;
-    end;
     Slot.Free;
-  end;
   FTiles.Clear;
 
   for BSlot in FBlocks.Values do

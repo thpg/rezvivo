@@ -8,13 +8,21 @@ type
     FProfileIndex:Integer;
     FTitle,FStep,FNext,FReference,FTrainerState:TCastleLabel;
     FChart:TWorkoutPreview;
+    FCard:TMenuPanel;
+    FDuration,FCountdown,FGoal,FIntensity:TCastleLabel;
+    FFocusInterior,FStepWidth:Single;
+
     FPause,FMinus,FPlus,FSkip,FRestart,FContinue,FFinish:TMenuButton;
     FWattsMinus,FWattsPlus:TMenuButton;
     FLastTarget:Integer;
     FLastDevice:Pointer;
     FLastSend:QWord;
     FHadControl:Boolean;
-    FFocusMode:Boolean;
+    FFocusMode,FSingleTimer,FIndividualFinish:Boolean;
+    procedure LayoutFocus;
+    procedure EndIntervals(Sender:TObject);
+    procedure ConfirmedFinish(Sender:TObject);
+    procedure RestartIntervals(Sender:TObject);
     procedure SetFocusMode(Value:Boolean);
     procedure SetProfileIndex(Value:Integer);
     function RiderDevices:TGameDeviceService;
@@ -37,13 +45,16 @@ type
     procedure Step(Seconds:Single;WorldReady:Boolean;ShowHud:Boolean=True);
     procedure Refresh(WorldReady,ShowHud,WasDone:Boolean);
     function ControlsTrainer:Boolean;
+    property SingleTimer:Boolean read FSingleTimer write FSingleTimer;
+    property IndividualFinish:Boolean read FIndividualFinish write FIndividualFinish;
     property ProfileIndex:Integer read FProfileIndex write SetProfileIndex;
     property FocusMode:Boolean read FFocusMode write SetFocusMode;
   end;
 implementation
 uses Math,CastleVectors,CastleColors,UiTranslations,WorkoutFile,
   GameDeviceSensor,GameDeviceTypes,GameUserData,DebugLog,
-  GameTrainerControl,GameRideCommands,GameWorkoutColors,GameTrainingWindow;
+  GameTrainerControl,GameRideCommands,GameWorkoutColors,GameTrainingWindow,
+  GameMenuSheets,GameRideMenuStatus,GameFocusLayout,GameMenuKit;
 
 function TWorkoutHud.RiderWeight:Single;
 begin Result:=EffectiveRiderProfile(FProfileIndex).WeightKg;if Result<=0 then Result:=75;end;
@@ -79,6 +90,11 @@ constructor TWorkoutHud.Create(AOwner:TComponent);
 begin
   inherited;Name:='WorkoutHud';WidthFraction:=1;Color:=Vector4(0.025,0.045,0.065,0.95);
   Anchor(hpLeft);Anchor(vpBottom);Exists:=False;FLastTarget:=-1;
+  FCard:=NewPanel(Self);FCard.CapturesEvents:=False;
+  FDuration:=NewText(Self,'',12);FDuration.Name:='WorkoutDuration';FDuration.Color:=MenuMuted;
+  FCountdown:=NewText(Self,'',18,True);FCountdown.Name:='WorkoutCountdown';FCountdown.Color:=MenuAccent;
+  FGoal:=NewText(Self,'',15,True);FGoal.Name:='WorkoutGoal';FGoal.Color:=MenuAccent;
+  FIntensity:=NewText(Self,'',13);FIntensity.Name:='WorkoutIntensity';
   FTitle:=LabelControl('WorkoutTitle');FStep:=LabelControl('WorkoutStep');FNext:=LabelControl('WorkoutNext');
   FReference:=LabelControl('WorkoutReference');FReference.Color:=White;
   FTrainerState:=LabelControl('WorkoutTrainerState');FTrainerState.Color:=White;
@@ -91,8 +107,8 @@ begin
   FWattsPlus:=Button('WorkoutPowerUp','+5 W',@ClickReference);FWattsPlus.Tag:=1;
   FSkip:=Button('WorkoutSkip','Skip interval',@ClickSkip);
   FRestart:=Button('WorkoutRestart','Restart workout',@ClickRestart);
-  FContinue:=Button('WorkoutContinue','Continue riding',@ClickContinue);
-  FFinish:=Button('WorkoutFinish','Finish ride',@ClickFinish);
+  FContinue:=Button('WorkoutContinue','End intervals',@ClickContinue);
+  FFinish:=Button('WorkoutFinish','Finish ride',@ClickFinish);FFinish.Style:=mbDanger;
   RefreshControls;Resize;
 end;
 
@@ -107,12 +123,97 @@ begin
   FHadControl:=False;FLastTarget:=-1;FLastDevice:=nil;FLastSend:=0;
 end;
 
+procedure TWorkoutHud.LayoutFocus;
+var L:TFocusLayout;
+    S,X,W,Inside,ChartHeight,Actions,Top:Single;
+    Power,Done:Boolean;
+
+  procedure LabelAt(C:TCastleLabel;Size,Left,TopY:Single);
+  begin
+    C.MaxWidth:=0;C.FontSize:=Size/S;
+    AtTop(C,(X+Left)/S,TopY/S);
+  end;
+
+  procedure Put(B:TMenuButton;Left,TopY,ButtonWidth,ButtonHeight:Single);
+  begin
+    B.FontSize:=13/S;
+    Place(B,(X+Left)/S,TopY/S,ButtonWidth/S,ButtonHeight/S);
+  end;
+
+  procedure Pair(First,Second:TMenuButton;TopY:Single);
+  begin
+    Put(First,14,TopY,(Inside-8)/2,40);
+    Put(Second,(W+8)/2,TopY,(Inside-8)/2,40);
+  end;
+
+  procedure Adjustment(Minus,Plus:TMenuButton;Caption:TCastleLabel;TopY:Single);
+  begin
+    Put(Minus,14,TopY,69,36);
+    Put(Plus,W-83,TopY,69,36);
+    Caption.FontSize:=13/S;
+    Caption.Anchor(hpMiddle,hpLeft,(X+W/2)/S);
+    Caption.Anchor(vpTop,-(TopY+10)/S);
+  end;
+
+begin
+  if Parent<>nil then L:=FocusLayout(Parent.EffectiveWidth,Parent.EffectiveHeight,UIScale)
+  else L:=FocusLayout(EffectiveWidth,660,UIScale);
+  S:=L.Scale;
+  if FIndividualFinish then begin
+    { In a group this card follows a scrollable grid of rider dashboards. }
+    S:=Max(TrainingFocusScale(UIScale),332/Max(1,EffectiveWidth));
+    W:=Min(560,EffectiveWidth*S-20);X:=(EffectiveWidth*S-W)/2;
+    Anchor(vpBottom);
+  end else begin
+    W:=L.WorkoutWidth;X:=L.WorkoutX;
+    Anchor(vpTop,-L.WorkoutY/S);
+  end;
+  Height:=FocusWorkoutHeight/S;
+  Inside:=W-28;
+  FFocusInterior:=Inside/S;FStepWidth:=(Inside-98)/S;
+  Color:=Vector4(0,0,0,0);
+  FCard.Radius:=14/S;FCard.Stroke:=Vector4(0,0,0,0);
+  Place(FCard,X/S,0,W/S,Height);
+  Done:=Player.State=wsFinished;
+  Power:=(Player.ReferenceWatts>0)and not Done;
+  FTitle.Color:=MenuText;FTitle.CustomFont:=MenuFont(True);
+  FStep.Color:=MenuText;FStep.CustomFont:=MenuFont(True);
+  FNext.Color:=MenuMuted;FReference.Color:=MenuText;
+  FTrainerState.Color:=MenuMuted;
+  LabelAt(FTitle,15,14,12);
+  LabelAt(FDuration,12,14,34);
+  LabelAt(FStep,17,14,61);
+  LabelAt(FCountdown,18,W-14,60);
+  FCountdown.Anchor(hpRight,hpLeft,(X+W-14)/S);
+  LabelAt(FGoal,14,14,86);
+  Actions:=368;
+  if not FSingleTimer then Actions:=Actions-46;
+  if Power then Actions:=Actions-84;
+  if not Done then Actions:=Actions-46;
+  ChartHeight:=Actions-158;
+  Place(FChart,(X+10)/S,107/S,(W-20)/S,ChartHeight/S);
+  LabelAt(FNext,13,14,Actions-46);
+  LabelAt(FTrainerState,12,14,Actions-24);
+  Top:=Actions;
+  if not Done then begin
+    Pair(FPause,FSkip,Top);Top:=Top+46;
+    if Power then begin
+      Adjustment(FWattsMinus,FWattsPlus,FReference,Top);Top:=Top+42;
+      Adjustment(FMinus,FPlus,FIntensity,Top);Top:=Top+42;
+    end;
+  end;
+  Put(FRestart,14,Top,(Inside-8)*0.38,40);
+  Put(FContinue,22+(Inside-8)*0.38,Top,(Inside-8)*0.62,40);
+  if not FSingleTimer then Put(FFinish,14,Top+46,Inside,40);
+end;
+
+
 procedure TWorkoutHud.Resize;
 var S,W,LeftX,ButtonY,ChartY,ButtonHeight,ChartHeight:Single;
   procedure Place(B:TMenuButton;X,Y,ButtonWidth:Single);
   begin
     B.Width:=ButtonWidth/S;B.Height:=ButtonHeight/S;
-    if FFocusMode then B.FontSize:=12/S else B.FontSize:=15/S;
+    B.FontSize:=15/S;
     B.Anchor(hpLeft,X/S);B.Anchor(vpBottom,Y/S);
   end;
   procedure Reserve(NeededWidth:Single);
@@ -130,29 +231,20 @@ var S,W,LeftX,ButtonY,ChartY,ButtonHeight,ChartHeight:Single;
 begin
   inherited;
   if FFinish=nil then Exit;
-  if FFocusMode then begin
-    S:=TrainingFocusScale(UIScale);W:=EffectiveWidth*S;ButtonHeight:=30;
-    Height:=408/S;
-    Place(FContinue,12,10,(W-32)/2);Place(FFinish,(W+8)/2,10,(W-32)/2);
-    Place(FRestart,12,46,W-160);Place(FMinus,W-140,46,60);Place(FPlus,W-72,46,60);
-    Place(FWattsMinus,12,82,68);Place(FWattsPlus,W-80,82,68);
-    FReference.FontSize:=13/S;FReference.Anchor(hpMiddle);FReference.Anchor(vpBottom,90/S);
-    Place(FPause,12,118,(W-32)/2);Place(FSkip,(W+8)/2,118,(W-32)/2);
-    FTrainerState.FontSize:=12/S;FTrainerState.MaxWidth:=(W-24)/S;
-    FTrainerState.Anchor(hpLeft,12/S);FTrainerState.Anchor(vpTop,-218/S);
-    FNext.FontSize:=12/S;FNext.MaxWidth:=(W-24)/S;
-    FNext.Anchor(hpLeft,12/S);FNext.Anchor(vpTop,-184/S);
-    FChart.Width:=(W-24)/S;FChart.Height:=64/S;
-    FChart.Anchor(hpLeft,12/S);FChart.Anchor(vpBottom,232/S);
-    FTitle.FontSize:=13/S;FTitle.MaxWidth:=(W-24)/S;
-    FTitle.Anchor(hpLeft,12/S);FTitle.Anchor(vpTop,-10/S);
-    FStep.FontSize:=15/S;FStep.MaxWidth:=(W-24)/S;
-    FStep.Anchor(hpLeft,12/S);FStep.Anchor(vpTop,-50/S);
-    Exit;
-  end;
+  FCard.Exists:=FFocusMode;
+  FDuration.Exists:=FFocusMode;
+  FGoal.Exists:=FFocusMode;
+  FCountdown.Exists:=FFocusMode;
+  FIntensity.Exists:=FFocusMode and FMinus.Exists;
+  FChart.LightPlayback:=FFocusMode;
+  if FFocusMode then begin LayoutFocus;Exit end;
+  Anchor(vpBottom);
+  if not FIndividualFinish then Color:=Vector4(0.025,0.045,0.065,0.95);
+  FTitle.CustomFont:=nil;FTitle.Color:=White;
+  FStep.CustomFont:=nil;FStep.Color:=White;
+  FNext.Color:=White;FReference.Color:=White;
   S:=Max(0.65,Min(1,UIScale));W:=EffectiveWidth*S;
   ButtonHeight:=44;ChartHeight:=76;
-  if FFocusMode then begin ButtonHeight:=52;ChartHeight:=150;end;
   { Keep every action directly on the panel. Wrap complete power-control groups
     when the window is narrow, and grow the panel to contain every hit target. }
   LeftX:=16;ButtonY:=12;
@@ -178,7 +270,6 @@ begin
   FTitle.FontSize:=14/S;FTitle.MaxWidth:=Max(100,(W-32)/S);
   FTitle.Anchor(hpLeft,16/S);FTitle.Anchor(vpTop,-10/S);
   if W<1000 then FStep.FontSize:=18/S else FStep.FontSize:=24/S;
-  if FFocusMode then FStep.FontSize:=28/S;
   FStep.MaxWidth:=Max(100,(W-32)/S);
   FStep.Anchor(hpLeft,16/S);FStep.Anchor(vpTop,-34/S);
   FChart.Width:=Max(20,(W-32)/S);FChart.Height:=ChartHeight/S;
@@ -186,7 +277,18 @@ begin
 end;
 
 procedure TWorkoutHud.SetFocusMode(Value:Boolean);
-begin if FFocusMode=Value then Exit;FFocusMode:=Value;Resize;end;
+begin
+  if FFocusMode=Value then Exit;
+  FFocusMode:=Value;
+  if FFocusMode then begin
+    BindUiText(FRestart,'Restart');BindUiText(FSkip,'Skip');
+    FPause.Style:=mbPrimary;
+  end else begin
+    BindUiText(FRestart,'Restart workout');BindUiText(FSkip,'Skip interval');
+    FPause.Style:=mbSecondary;
+  end;
+  RefreshControls;Resize;
+end;
 
 procedure TWorkoutHud.RefreshControls;
 var Done,Power:Boolean;
@@ -195,8 +297,11 @@ begin
   Power:=not Done and (Player.ReferenceWatts>0);
   FPause.Exists:=not Done;FSkip.Exists:=not Done;
   FWattsMinus.Exists:=Power;FWattsPlus.Exists:=Power;FReference.Exists:=Power;
-  FMinus.Exists:=Power;FPlus.Exists:=Power;
-  FRestart.Exists:=True;FContinue.Exists:=True;FFinish.Exists:=True;
+  FMinus.Exists:=Power;FPlus.Exists:=Power;FIntensity.Exists:=Power and FFocusMode;
+  FRestart.Exists:=True;FContinue.Exists:=True;FFinish.Exists:=not FSingleTimer;
+  if FIndividualFinish then BindUiText(FFinish,'End my ride')
+  else if LocalRiderCount>1 then BindUiText(FFinish,'Finish for everyone')
+  else BindUiText(FFinish,'Finish ride');
   if Player.State=wsPaused then BindUiText(FPause,'Resume') else BindUiText(FPause,'Pause');
   FMinus.Enabled:=Player.Intensity>0.25001;
   FPlus.Enabled:=Player.Intensity<1.49999;
@@ -215,11 +320,44 @@ begin if TComponent(Sender).Tag<0 then ExecuteRideCommand(rcPowerDown,FProfileIn
 procedure TWorkoutHud.ClickSkip(Sender:TObject);
 begin ExecuteRideCommand(rcSkip,FProfileIndex);RefreshControls;Resize;end;
 procedure TWorkoutHud.ClickRestart(Sender:TObject);
-begin Player.Restart;RefreshControls;Resize;end;
+begin
+  if Player.Plan=nil then Exit;
+  ConfirmMenuAction(Self,Container,UiText('Restart intervals?'),Player.Plan.Name,
+    UiText('Return to the first step. Ride time is preserved.'),UiText('Restart workout'),
+    @RestartIntervals,FProfileIndex,False,'ConfirmRestart');
+end;
+
+procedure TWorkoutHud.RestartIntervals(Sender:TObject);
+begin
+  if (TComponent(Sender).Tag<>FProfileIndex)or(Player.Plan=nil)then Exit;
+  Player.Restart;RefreshControls;Resize;
+end;
+
 procedure TWorkoutHud.ClickContinue(Sender:TObject);
-begin ReleaseTrainer;FChart.LoadWorkout(nil);Player.Stop;Exists:=False;end;
+begin
+  if Player.Plan=nil then Exit;
+  if Player.State=wsFinished then begin EndIntervals(nil);Exit end;
+  ConfirmMenuAction(Self,Container,UiText('End intervals?'),MenuRiderName(FProfileIndex),
+    UiText('This will release the workout target. The ride will continue.'),UiText('End intervals'),
+    @EndIntervals,FProfileIndex,False,'ConfirmEndIntervals');
+end;
+
+procedure TWorkoutHud.EndIntervals(Sender:TObject);
+begin
+  if (Sender<>nil)and(TComponent(Sender).Tag<>FProfileIndex)then Exit;
+  ReleaseTrainer;FChart.LoadWorkout(nil);Player.Stop;Exists:=False;
+end;
+
 procedure TWorkoutHud.ClickFinish(Sender:TObject);
-begin if Assigned(OnFinishRide)then OnFinishRide(Self);end;
+begin
+  if Assigned(OnFinishRide)then
+    AskRideFinish(Self,Container,FProfileIndex,not FIndividualFinish,@ConfirmedFinish);
+end;
+
+procedure TWorkoutHud.ConfirmedFinish(Sender:TObject);
+begin
+  if(TComponent(Sender).Tag=FProfileIndex)and Assigned(OnFinishRide)then OnFinishRide(Self);
+end;
 
 function TWorkoutHud.ControlsTrainer:Boolean;
 begin Result:=Player.NeedsTrainerControl;end;
@@ -259,49 +397,67 @@ begin
     RefreshControls;Resize;
   end;
   Done:=Player.State=wsFinished;S:=Player.Stage;
-  FTitle.Caption:=Player.Plan.Name+'  ·  '+Format(UiText('%s elapsed · %s remaining'),
-    [FormatWorkoutDuration(Player.Elapsed),
-     FormatWorkoutDuration(Max(0,Player.Plan.TotalDuration-Player.Position))]);
-  if FFocusMode then FTitle.Caption:=MenuEllipsis(UiText(Player.Plan.Name),FTitle.Font,
-    FTitle.MaxWidth*UIScale)+LineEnding+Format(UiText('%s elapsed · %s remaining'),
+  Status:=Format(UiText('%s elapsed · %s remaining'),
     [FormatWorkoutDuration(Player.Elapsed),FormatWorkoutDuration(Max(0,Player.Plan.TotalDuration-Player.Position))]);
+  if FFocusMode then begin
+    FitText(FTitle,UiText(Player.Plan.Name),FFocusInterior);
+    FitText(FDuration,Status,FFocusInterior);
+    FIntensity.Caption:=Format(UiText('Effort %d%%'),[Round(100*Player.Intensity)]);
+  end else FTitle.Caption:=UiText(Player.Plan.Name)+UiSectionSeparator+Status;
   FChart.SetPlayback(Player.Index,Player.StageTime,Player.VisualPowerScale);
   FReference.Caption:=Format(UiText('Base: %d W'),[Round(Player.ReferenceWatts)]);
   if Done then Status:=UiText('Workout complete')
-  else if Player.State=wsPaused then Status:=UiText('Paused')+' · '+UiText('Start pedaling')
+  else if Player.State=wsPaused then Status:=UiText('Paused')
   else if Player.SignalLost then Status:=UiText('Waiting for the power signal')
   else if not WorldReady then Status:=UiText('Preparing the ride…')
   else if Player.State=wsReady then Status:=UiText('Start pedaling')
   else if S<>nil then Status:=UiText(WorkoutSegmentKindName(S.Kind)) else Status:='';
   Goal:=UiText('Timed intervals');
   if Player.ReferenceWatts>0 then
-    Goal:=IntToStr(Round(Player.TargetWatts))+UiText(' W')+'  ·  '+
+    Goal:=IntToStr(Round(Player.TargetWatts))+UiText(' W')+UiSectionSeparator+
       IntToStr(Round(100*Player.Intensity))+'%';
   if (S<>nil)and(S.Kind=wskFreeRide)then Goal:=UiText('Free effort');
   if(S<>nil)and(S.Kind<>wskFreeRide)and(Player.InitialReferenceWatts>0)then
-    Goal:=Goal+'  ·  '+Format(UiText('Zone %d'),[
+    Goal:=Goal+UiSectionSeparator+Format(UiText('Zone %d'),[
       WorkoutPowerZone(Player.TargetWatts/Player.InitialReferenceWatts)]);
-  FStep.Caption:=Status;
-  if not Done then FStep.Caption:=IntToStr(Player.Index+1)+'/'+
-    IntToStr(Player.Plan.Segments.Count)+'  ·  '+FStep.Caption+'  ·  '+Goal+'  ·  '+
-    FormatWorkoutDuration(Ceil(Player.StageRemaining));
-  if FFocusMode and not Done then FStep.Caption:=IntToStr(Player.Index+1)+'/'+
-    IntToStr(Player.Plan.Segments.Count)+' · '+Status+LineEnding+Goal+' · '+
-    FormatWorkoutDuration(Ceil(Player.StageRemaining));
+  if FFocusMode then begin
+    if Done then begin
+      FitText(FStep,Status,FFocusInterior);
+      FGoal.Caption:='';FCountdown.Caption:='';
+    end else begin
+      FitText(FStep,IntToStr(Player.Index+1)+'/'+IntToStr(Player.Plan.Segments.Count)+
+        UiSeparator+Status,FStepWidth);
+      FitText(FGoal,Goal,FFocusInterior);
+      FCountdown.Caption:=FormatWorkoutDuration(Ceil(Player.StageRemaining));
+    end;
+  end else begin
+    FStep.Caption:=Status;
+    if not Done then FStep.Caption:=IntToStr(Player.Index+1)+'/'+
+      IntToStr(Player.Plan.Segments.Count)+UiSectionSeparator+FStep.Caption+UiSectionSeparator+Goal+UiSectionSeparator+
+      FormatWorkoutDuration(Ceil(Player.StageRemaining));
+  end;
   FNext.Caption:='';
   if(S<>nil)and(Player.Index+1<Player.Plan.Segments.Count)then begin
     Next:=Player.Plan.Segments[Player.Index+1];
     FNext.Caption:=UiText('Next: ')+UiText(WorkoutSegmentKindName(Next.Kind))+'  '+FormatWorkoutDuration(Next.Duration);
   end;
   Message:=Player.TextMessage;if Message<>'' then FNext.Caption:=Message;
-  if Done then BindUiText(FNext,'Your ride is still being recorded');
+  if Done then FNext.Caption:=UiText('Ride continues');
   FTrainerState.Caption:='';
-  if (RiderDevices<>nil) and not RiderDevices.IsSimulationActive then begin
+  if ControlsTrainer and (RiderDevices<>nil) and not RiderDevices.IsSimulationActive then begin
     TrainerState:=RiderDevices.ControlStatus;
     FTrainerState.Caption:=UiText(TrainerControlMessageKey(TrainerState.State));
-    if TrainerState.State in [tcsDenied,tcsTimeout,tcsFailed,tcsUnavailable,tcsUnsupported] then
+    if FFocusMode then begin
+      if TrainerState.State in [tcsDenied,tcsTimeout,tcsFailed,tcsUnavailable,tcsUnsupported] then
+        FTrainerState.Color:=MenuWarning
+      else FTrainerState.Color:=MenuMuted;
+    end else if TrainerState.State in [tcsDenied,tcsTimeout,tcsFailed,tcsUnavailable,tcsUnsupported] then
       FTrainerState.Color:=Vector4(1,0.65,0.35,1)
     else FTrainerState.Color:=White;
+  end;
+  if FFocusMode then begin
+    FitText(FNext,FNext.Caption,FFocusInterior);
+    FitText(FTrainerState,FTrainerState.Caption,FFocusInterior);
   end;
   RefreshControls;
   if Done<>WasDone then Resize;

@@ -8,6 +8,8 @@ function WardrobeReadAcc(Doc:TGlbDoc;Index:Integer;out Components:Integer):TWard
 function WardrobeData(Doc: TGlbDoc; CreateMissing: Boolean = False): TJSONObject;
 function WardrobeItems(Doc: TGlbDoc): TJSONArray;
 function WardrobeItem(Doc: TGlbDoc; const Id: string): TJSONObject;
+{ Finish a generated top whose wearer keeps cycling gloves. }
+procedure FitGlovedTop(Doc:TGlbDoc);
 procedure ChangeWardrobe(Doc: TGlbDoc; Params: TJSONObject);
 function WardrobeColor(const Hex: string): TVec3;
 procedure RebuildGarmentNormals(Doc:TGlbDoc;Mesh:TJSONObject);
@@ -322,6 +324,9 @@ begin
       if (Region='feet') and Feet then Hide:=True;
       if BareHands and ((Region='gloves') or (JoinedHands and (Region='digits'))) then Hide:=True;
       N:=TJSONObject(P.Clone);
+      if (Region='head') and (J=0) and Top and
+        (IntOf(O,'standingNeckPosition',-1)>=0) then
+        Put(ObjOf(N,'attributes'),'POSITION',TJSONIntegerNumber.Create(IntOf(O,'standingNeckPosition',-1)));
       if Hide then Put(N,'material',TJSONIntegerNumber.Create(HiddenMaterial));
       Visible.Add(N);
     end;
@@ -338,6 +343,14 @@ begin
     Put(N,'enabled',O.Find('helmetBeforeHat').Clone);O.Delete('helmetBeforeHat');
   end;
   Doc.RefreshHierarchy;
+end;
+
+procedure FitGlovedTop(Doc:TGlbDoc);
+begin
+  { Fit the shoulder and collar weights once, after cutting the top.
+    Gloves retain the original forearm weights and palm geometry. }
+  FitBareSkinJoins(Doc,False);
+  SyncVisibility(Doc);
 end;
 
 function NewMaterial(Doc: TGlbDoc; const Id,Hex: string): Integer;
@@ -513,6 +526,31 @@ function AddSummerBareBody(Doc:TGlbDoc;const Preset:string;Material:Integer;
 var Meta,Prim,Attr,OutAttr,Q:TJSONObject;P,N,J,W,UV,Idx,OutP,OutN,OutJ,OutW,OutUV,OutIdx,FitMap:TFloats;
   Map:array of Integer;C,I,K,V,D,Count:Integer;S,GarmentHem:Single;Top,Keep:Boolean;Point:TVec3;
   Frame:TGarmentFrame;
+  procedure FitBareKnee(Source,Dest:Integer;Y:Single);
+  var Side,K:Integer;Offset,Z,Front,Span,Share,T:Single;
+  begin
+    Side:=Ord(P[Source*3]>0);Offset:=Y-Frame.Knee[Side].Y/S;
+    if Abs(Offset)>=0.134 then Exit;
+    { Keep the patella attached to the femur and spread its rotation
+      across several rows. On the other side the popliteal crease
+      closes earlier. Retain the donor at both ends of this band. }
+    Z:=(P[Source*3+2]-Frame.Knee[Side].Z)/S;
+    Front:=EnsureRange((Z+0.055)/0.082,0,1);Front:=Front*Front*(3-2*Front);
+    Span:=0.069+0.044*Front;
+    Share:=EnsureRange(0.5+(Offset-0.008+0.023*Front)/(2*Span),0,1);
+    Share:=Share*Share*(3-2*Share);
+    T:=EnsureRange((0.134-Abs(Offset))/0.048,0,1);T:=T*T*(3-2*T);
+    Share:=Share*T;
+    for K:=Dest*4 to Dest*4+3 do begin
+      if (OutW[K]>0.02) and (Round(OutJ[K])<>Frame.ThighJoint[Side]) and
+        (Round(OutJ[K])<>Frame.CalfJoint[Side]) then Exit;
+      if Round(OutJ[K])=Frame.ThighJoint[Side] then Share:=Share+(1-T)*OutW[K];
+    end;
+    OutJ[Dest*4]:=Frame.ThighJoint[Side];OutJ[Dest*4+1]:=Frame.CalfJoint[Side];
+    Share:=EnsureRange(Share,0,1);
+    OutW[Dest*4]:=Share;OutW[Dest*4+1]:=1-Share;
+    OutW[Dest*4+2]:=0;OutW[Dest*4+3]:=0;
+  end;
   function Vertex(Source:Integer):Integer;
   var H:Integer;Y,X,Z,Radius,Blend:Single;
   begin
@@ -527,21 +565,50 @@ var Meta,Prim,Attr,OutAttr,Q:TJSONObject;P,N,J,W,UV,Idx,OutP,OutN,OutJ,OutW,OutU
     if Top and (Y<1.126) then begin
       X:=P[Source*3]/S;Z:=P[Source*3+2]/S;
       FitCharacterWaist(X,Z,Y);
+      { The concealed end of the torso shares the waistband frame.
+        Hip flexion otherwise brings a strip of abdomen through the fly. }
+      if Y<0.982 then begin
+        { Keep the whole belt contour, including the triangles that
+          straddle it. Tuck the hidden end deeper into the seat so that
+          a raised thigh cannot push through the front of the shorts. }
+        Blend:=EnsureRange((0.982-Y)/0.028,0,1);
+        Blend:=Blend*Blend*(3-2*Blend);
+        X:=X*(1-0.25*Blend);Z:=(Z+0.019)*(1-0.54*Blend)-0.019;
+      end;
       OutP[Result*3]:=S*X;OutP[Result*3+2]:=S*Z;
     end;
+    if Top and (Y>1.25) and ((Preset='crop_top') or (Preset='tank_top')) then begin
+      { Taper the concealed skin below the binding, retaining the exact
+        shoulder contour and its weights on the visible side of the cut. }
+      Blend:=GarmentCutMask(Preset,V3(P[Source*3],P[Source*3+1],P[Source*3+2]),Frame);
+      Blend:=EnsureRange((Blend-0.002)/0.029,0,1);
+      Blend:=S*0.008*Blend*Blend*(3-2*Blend)*EnsureRange((Y-1.25)/0.06,0,1);
+      for H:=0 to 2 do OutP[Result*3+H]:=OutP[Result*3+H]-OutN[Result*3+H]*Blend;
+    end;
     if not Top and (Y>GarmentHem-0.026) then begin
-      { Hide the anatomical overlap inside each cuff. The template and the
-        cycling donor have distinct thigh sections, especially forward of
-        the centre line; a shared skin colour cannot conceal penetration. }
-      Blend:=EnsureRange((Y-(GarmentHem-0.026))/0.052,0,1);
+      { Keep the visible thigh full up to the shorts cuff. Only taper
+        the overlap underneath it. The skirt lining needs extra clearance
+        at the front for the cycling donor. }
+      if Preset='shorts' then
+        Blend:=EnsureRange((Y-GarmentHem+0.011)/0.040,0,1)
+      else Blend:=EnsureRange((Y-(GarmentHem-0.026))/0.052,0,1);
       Blend:=Blend*Blend*(3-2*Blend);
       X:=OutP[Result*3]/S;Z:=OutP[Result*3+2]/S;
       Radius:=0.110;if X<0 then Radius:=-Radius;
       OutP[Result*3]:=(Radius+(X-Radius)*(1-0.22*Blend))*S;
+      if Preset='shorts' then Blend:=Blend*0.78;
       OutP[Result*3+2]:=(-0.018+(Z+0.018)*(1-0.29*Blend)-0.008*Blend)*S;
       OutP[Result*3+1]:=Min(Y,GarmentHem+0.026)*S;
     end;
     for H:=0 to 3 do begin OutJ[Result*4+H]:=J[Source*4+H];OutW[Result*4+H]:=W[Source*4+H]end;
+    if not Top then FitBareKnee(Source,Result,Y);
+    if Top and (Y<1.007) then begin
+      Blend:=EnsureRange((Y-0.894)/0.110,0,1);
+      Blend:=0.82*Blend*Blend*(3-2*Blend);
+      OutJ[Result*4]:=Frame.PelvisJoint;OutJ[Result*4+1]:=Frame.WaistJoint;
+      OutW[Result*4]:=1-Blend;OutW[Result*4+1]:=Blend;
+      OutW[Result*4+2]:=0;OutW[Result*4+3]:=0;
+    end;
     for H:=0 to 1 do OutUV[Result*2+H]:=UV[Source*2+H];
   end;
 begin
@@ -551,8 +618,8 @@ begin
   Top:=(Preset='crop_top')or(Preset='tank_top')or(Preset='tshirt')or(Preset='sweatshirt');
   if not Top and(Meta.Get('coverage','')='upper')then Exit;
   GarmentHem:=1.005;
-  if not Top then begin if Preset='shorts' then GarmentHem:=0.77 else GarmentHem:=0.742 end;
-  if Preset='tank_top'then GarmentHem:=1.025 else if Preset='crop_top'then GarmentHem:=1.15;
+  if not Top then begin if Preset='shorts' then GarmentHem:=ShortsHem else GarmentHem:=LinerHem-0.004 end;
+  if Preset='tank_top'then GarmentHem:=TankHem else if Preset='crop_top'then GarmentHem:=CropHem;
   P:=ReadAcc(Doc,IntOf(Attr,'POSITION',-1),C);N:=ReadAcc(Doc,IntOf(Attr,'NORMAL',-1),C);
   J:=ReadAcc(Doc,IntOf(Attr,'JOINTS_0',-1),C);W:=ReadAcc(Doc,IntOf(Attr,'WEIGHTS_0',-1),C);
   UV:=ReadAcc(Doc,IntOf(Attr,'TEXCOORD_0',-1),C);Idx:=ReadAcc(Doc,IntOf(Prim,'indices',-1),C);
@@ -565,7 +632,8 @@ begin
     for K:=0 to 2 do begin
       V:=Round(Idx[I*3+K]);Point:=V3(P[V*3],P[V*3+1],P[V*3+2]);
       if Top then Keep:=Keep or((Point.Y>0.925*S)and
-        ((GarmentCutMask(Preset,Point,Frame)<0.020)or
+        ((GarmentCutMask(Preset,Point,Frame)<0.020+
+            0.020*EnsureRange((Point.Y/S-1.28)/0.07,0.0,1.0))or
          (Point.Y<(GarmentHem+0.065)*S)))
       else Keep:=Keep or(Point.Y<(GarmentHem+0.019)*S);
     end;
@@ -613,6 +681,13 @@ begin
       Ease:=S*CharacterTopEase(Kind,Point.Y/S);
       { A ribbed cuff contracts to the wrist. The neckband follows the
         neck closely while retaining the ease over the shoulder. }
+      if Kind<3 then begin
+        Ease:=Ease*(1-0.79*EnsureRange((Point.Y/S-1.30)/0.092,0,1));
+        { Keep the turned edge of the binding above the trapezius.
+          A close armhole still uses the original narrow allowance. }
+        Ease:=Ease+0.0026*S*EnsureRange((Point.Y/S-1.368)/0.052,0,1)*
+          EnsureRange((0.115-Abs(Point.X)/S)/0.035,0,1);
+      end;
       if Kind=4 then
         Ease:=Ease*(1-0.72*EnsureRange((Abs(Point.X)/S-0.563)/0.07,0.0,1.0));
       if Kind>=3 then
@@ -753,7 +828,7 @@ begin
   finally M.Free;ClothMesh.Free;Mats.Free;Origins.Free;SourceMaps.Free end;
 end;
 
-procedure AddPreset(Doc: TGlbDoc; const Preset: string);
+procedure AddPreset(Doc: TGlbDoc; const Preset,Footwear: string);
 var Base,Prims,OutPrims,Mats,Origins: TJSONArray; I,J,K,C,MatI,Index,TailIndex: Integer;
   B,P,Attr,Q,M,Item: TJSONObject; Positions,Normals: TFloats;
   Slot,Name,Region,Id,Hex,BaseSlot: string; Clearance,Scale,BindScale,Pin,YMin,YMax,NormalLength,CollarBase: Single;
@@ -805,7 +880,7 @@ begin
     { A split at a material/UV boundary is still one sewn surface. Use the
       same clearance direction on both sides for every preset, including
       fitted shirts and trousers, not only loose outerwear. }
-    if Trousers then BuildLegPanels(Doc,M,MatI,False,False)
+    if Trousers then BuildLegPanels(Doc,M,MatI,False,False,Footwear)
     else begin
     Weld:=BuildWeldNormals(Doc,Base,BaseSlot);
     for I:=0 to Base.Count-1 do begin
@@ -1086,7 +1161,7 @@ begin
     end;
     SyncVisibility(Doc);Exit;
   end;
-  if Action='add' then begin AddPreset(Doc,Params.Get('preset','tshirt'));Exit end;
+  if Action='add' then begin AddPreset(Doc,Params.Get('preset','tshirt'),Params.Get('footwear',''));Exit end;
   if Action='import' then begin
     ImportClothing(Doc,Params.Get('path',''),Params.Get('slot','top'),
       Params.Get('name',ChangeFileExt(ExtractFileName(Params.Get('path','')),'')));Exit;

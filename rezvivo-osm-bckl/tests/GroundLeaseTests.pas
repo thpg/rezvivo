@@ -1,8 +1,8 @@
 program GroundLeaseTests;
 {$mode objfpc}{$H+}
-uses SysUtils,Math,CastleVectors,CastleTransform,GamePhysicsCommon,
+uses {$ifdef UNIX}cthreads,{$endif} SysUtils,Math,CastleVectors,CastleTransform,GamePhysicsCommon,
   GamePhysicsBase,GamePhysicsKinematic,GamePath,GameAgentControl,
-  GamePhysicalAgent,GameAgentControllers,DebugLog;
+  GamePhysicalAgent,GameAgentControllers,DebugLog,Osm3dWheelProfile;
 type
   TGround = class
     Available,OneWheel:Boolean;
@@ -11,6 +11,12 @@ type
     function Query(X,Z,ReferenceY:Single;out Y:Single):Boolean;virtual;
     function BlockTraffic(Tag:Pointer;const Position,Movement:TVector3;Reserve:Boolean):TVector3;
     procedure OnLog(const S:String);
+  end;
+  TResidentGround = class(TGround)
+    Sweeps: Integer;
+    Stamp: QWord;
+    function Sweep(var Patch:TWheelPatch):Boolean;
+    function Revision:QWord;
   end;
   TDelayedGround = class(TGround)
     FrameNumber:Integer;
@@ -290,5 +296,100 @@ begin
   Writeln('PASS bicycle height/pitch contact together at 30/60/144 Hz');
 end;
 
-begin MissingAndRecovery;ClipAndReplay;ReadyProvider;ShortPendingMomentum;AgentExtrapolation;DelayedProvider;BicycleContacts;
+procedure DormantBicycle;
+var G:TGround;A:TPhysicalAgent;N:QWord;
+begin
+  G:=TGround.Create;G.Available:=True;A:=TPhysicalAgent.Create(nil);
+  try
+    A.Actor.Transform:=TCastleTransform.Create(nil);
+    A.Path.LoadFromMemory([Vector3(0,0,0),Vector3(0,0,10000)],[0,0]);
+    A.Path.CarrotWobbleEnabled:=False;A.State.GroundQuery:=@G.Query;
+    A.State.ShadowPlaneWanted:=False;A.State.WheelContactAtOrigin:=True;
+    A.RecreatePhysics(pmKinematicCurrent);A.Initialize;A.InitializeAtStart(100);
+    A.Physics.SetWheelProbeHalfSpan(0.52,0.335);
+    A.Physics.UpdateVisualGroundPlacement(0);
+    Check(A.Physics.WheelProfileValid,'near riding bot must have wheel support');
+    N:=A.Physics.WheelProfileStats(True).Sweeps;
+    Check(N>0,'missing initial wheel sweep');
+    A.SetPhysicsLOD(plReduced);
+    A.Physics.UpdateVisualGroundPlacement(0);
+    Check(A.Physics.WheelProfileStats(True).Sweeps=N,'reduced mode dropped the road');
+    A.SetPhysicsLOD(plMinimal);
+    Check(not A.Physics.WheelProfileValid,'dormant bot retained wheel profile');
+    A.Physics.UpdateVisualGroundPlacement(0);
+    Check(A.Physics.WheelProfileStats(True).Sweeps=N,'dormant bot queried the road');
+    A.SetPhysicsLOD(plFull);
+    A.Physics.UpdateVisualGroundPlacement(0);
+    Check(A.Physics.WheelProfileValid and (A.Physics.WheelProfileStats(True).Sweeps=N+1),
+      'wheel history was not released on entering minimal mode');
+  finally A.Actor.Transform.Free;A.Free;G.Free end;
+end;
+
+function TResidentGround.Revision:QWord;
+begin Result:=Stamp end;
+
+function TResidentGround.Sweep(var Patch:TWheelPatch):Boolean;
+var A,B,C,D:TVector3;
+begin
+  Inc(Sweeps);
+  if not Available then Exit(False);
+  A:=Vector3(-20,100,-25);B:=Vector3(20,100,-25);
+  C:=Vector3(20,100,1000);D:=Vector3(-20,100,1000);
+  Patch.AddFace(A,B,C,Patch.Origin);
+  Patch.AddFace(C,A,D,Patch.Origin);
+  Result:=True;
+end;
+
+procedure LongDisplayFrame;
+var
+  G:TResidentGround;
+  A:TPhysicalAgent;
+  Control:TPowerController;
+  N,Raw:Integer;
+  S:Single;
+  R:TGroundTrackingReplay;
+begin
+  G:=TResidentGround.Create;G.Available:=True;G.Stamp:=1;
+  A:=TPhysicalAgent.Create(nil);
+  try
+    A.Actor.Transform:=TCastleTransform.Create(nil);
+    A.Path.LoadFromMemory([Vector3(0,0,0),Vector3(0,0,10000)],[0,0]);
+    A.Path.CarrotWobbleEnabled:=False;
+    A.State.GroundQuery:=@G.Query;
+    A.State.WheelSurface.Collect:=@G.Sweep;
+    A.State.WheelSurface.Epoch:=@G.Revision;
+    A.State.ShadowPlaneWanted:=False;A.State.WheelContactAtOrigin:=True;
+    A.RecreatePhysics(pmKinematicCurrent);A.Initialize;A.InitializeAtStart(100);
+    A.Physics.SetWheelProbeHalfSpan(0.52,0.335);
+    Control:=TPowerController.Create;Control.SetDesiredPower(190);
+    Control.SetAutoMove(True);A.SetController(Control);
+    A.UpdateOffline(1/60,1/60,4);
+    Check(A.Physics.WheelProfileValid,'no current pair on the loaded mesh');
+    A.State.CurrentSpeed:=13;
+    S:=A.State.CumulativeDistance;
+    Raw:=G.Calls;N:=G.Sweeps;
+    A.UpdateOffline(0.80,1/60,64);
+    Writeln('loaded 0.8 s: ',A.State.CumulativeDistance-S:0:3,' m, lost ',
+      A.Physics.GroundLeaseRejectedMeters:0:4,' m, sweeps ',G.Sweeps-N,' calls ',G.Calls-Raw);
+    Check(A.Physics.GroundLeaseLimitedSteps=0,'cached wheel surface causes a false stop');
+    Check((A.State.CumulativeDistance-S>9.2) and (A.State.CurrentSpeed>11),'loaded track lost momentum');
+    { Two independent road-grade samples are taken at frame end. }
+    Check((G.Calls-Raw<=2) and (G.Sweeps-N<=20),'loaded track polls every fixed step');
+    { Just the cached collision mesh can renew an intermediate plane.
+      A miss must never start polling the asynchronous height provider. }
+    G.Available:=False;Inc(G.Stamp);N:=G.Sweeps;Raw:=G.Calls;
+    R:=A.Physics.CaptureReplay;
+    A.UpdateOffline(0.80,1/60,64);
+    Check(A.State.CurrentSpeed<0.01,'missing surface retained propulsion');
+    Check(Abs(A.State.WorldPosition.Z-R.GroundProbePosition.Z)<=1.501,'new motion after crossing missing surface');
+    Check((G.Calls-Raw<=4)and(G.Sweeps-N<=4),'missing surface polled on every buffered step');
+    Check(A.Physics.GroundLeaseLimitedSteps>0,'unloaded area lost contact guard');
+    G.Available:=True;Inc(G.Stamp);S:=A.State.CumulativeDistance;
+    A.UpdateOffline(1/60,1/60,4);
+    A.UpdateOffline(0.36,1/60,32);
+    Check(A.State.CumulativeDistance>S,'no movement on recovery');
+  finally A.Actor.Transform.Free;A.Free;G.Free end;
+end;
+
+begin LongDisplayFrame;DormantBicycle;MissingAndRecovery;ClipAndReplay;ReadyProvider;ShortPendingMomentum;AgentExtrapolation;DelayedProvider;BicycleContacts;
   Writeln('ALL PASS ',Checks,' assertions');end.

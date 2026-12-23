@@ -4,7 +4,12 @@ interface
 uses Classes, SysUtils, fpjson, RiderTripo, RiderHeadAppearance,
   CastleUIControls, CastleControls, CastleVectors, GameMenuTheme;
 const
-  WardrobeBuildRevision='wardrobe-v25';
+  WardrobeBuildRevision='wardrobe-v30';
+  { The package key names an outfit. Also expire generated user meshes
+    on a change of tailoring without changing the address of every pack. }
+  WardrobeLocalCut='cut-31';
+  WinterFitRevision='winter-fit-1';
+  CollarFitRevision='collar-fit-1';
   WardrobeSlots:array[0..4]of string=('top','bottom','outer','feet','head');
 type TWardrobePresets=array[0..4]of string;
 { Finite material schemas for loading-time preparation. No user preference
@@ -44,7 +49,7 @@ type
 implementation
 uses Math, SyncObjs, md5, jsonparser, UiTranslations, GameUserData,
   GameRouteLibraryData, GltfCore, AvatarGlbIO, AvatarWardrobe, AvatarWardrobeGeometry, AvatarClothMotion, X3DNodes,
-  RiderHair, RiderOcclusion, RiderBodyParameters, RiderBodyMorph, RiderGarmentState, RiderRuntimeAudit,
+  RiderHair, RiderOcclusion, RiderBodyParameters, RiderBodyMorph, RiderTorsoFit, RiderGarmentState, RiderRuntimeAudit,
   GameWardrobeLod,GameWardrobePrebake;
 const
   SlotTitles:array[0..4]of string=('Top','Bottom','Outer layer','Footwear','Headwear');
@@ -115,18 +120,26 @@ end;
 function WardrobeRiderPathFor(const BasePath:string;const Presets:array of string;
   BareHands:Boolean):string;
 var O:TJSONObject;A:TJSONArray;I:Integer;Preset,Key,Dir:string;Info:TSearchRec;
+    WinterFit:Boolean;
 begin
-  Result:=BasePath;O:=TJSONObject.Create;
+  Result:=BasePath;O:=TJSONObject.Create;WinterFit:=False;
   try
     A:=TJSONArray.Create;O.Add('items',A);
     for I:=0 to High(WardrobeSlots)do begin
       Preset:='';if I<=High(Presets)then Preset:=Presets[I];
+      if (Preset='beanie') or (Preset='jacket') or (Preset='boots') then WinterFit:=True;
       if Preset<>''then A.Add(TJSONObject.Create(['slot',WardrobeSlots[I],'preset',Preset]));
     end;
     if((A.Count=0)and not BareHands)or(BasePath='')then Exit;
     if BareHands then O.Add('bareHands',True);
-    O.Add('base',BasePath);Key:=WardrobeBuildRevision+'|'+O.AsJSON;
-    if BareHands then Key:=Key+'|'+BarePalmRevision;
+    O.Add('base',BasePath);Key:=WardrobeBuildRevision+'|'+WardrobeLocalCut+'|'+O.AsJSON;
+    { Unchanged outfits can keep their cached meshes. Boots also bring
+      updated distance meshes for the tucked jeans. }
+    if WinterFit then Key:=Key+'|'+WinterFitRevision;
+    if BareHands then Key:=Key+'|'+BarePalmRevision
+    else if (Length(Presets)>0) and (Presets[0]<>'') and
+            ((Length(Presets)<=2) or (Presets[2]='')) then
+      Key:=Key+'|'+CollarFitRevision;
     if FindFirst(BasePath,faAnyFile,Info)=0 then begin
       Key:=Key+'|'+IntToStr(Info.Time)+'|'+IntToStr(Info.Size);FindClose(Info);
     end;
@@ -138,7 +151,7 @@ end;
 
 function PrepareWardrobeCore(const Path:string;AllowBundled:Boolean):string;
 var Doc:TGlbDoc;O,Item,P:TJSONObject;Items,Existing:TJSONArray;I:Integer;Temp:string;
-  HasOuter:Boolean;
+  HasOuter,HasTop:Boolean;Footwear:string;
 begin
   Result:=Path;
   if not SameText(ExtractFileExt(Path),'.wardrobe')then Exit;
@@ -162,15 +175,20 @@ begin
         try ChangeWardrobe(Doc,P) finally P.Free end;
       end;
       Items:=ArrOf(O,'items');
-      HasOuter:=False;
-      for I:=0 to CountOf(Items)-1 do
-        HasOuter:=HasOuter or(ObjAt(Items,I).Get('slot','')='outer');
+      HasOuter:=False;HasTop:=False;Footwear:='';
+      for I:=0 to CountOf(Items)-1 do begin
+        Item:=ObjAt(Items,I);
+        if Item.Get('slot','')='outer'then HasOuter:=True;
+        if Item.Get('slot','')='top'then HasTop:=True;
+        if Item.Get('slot','')='feet'then Footwear:=Item.Get('preset','');
+      end;
       for I:=0 to CountOf(Items)-1 do begin
         Item:=ObjAt(Items,I);
         { The jacket replaces the top. Keep its selection in the profile,
           without generating a second, entirely hidden garment underneath. }
         if HasOuter and(Item.Get('slot','')='top')then Continue;
         P:=TJSONObject.Create(['action','add','preset',Item.Get('preset','')]);
+        if Item.Get('slot','')='bottom'then P.Add('footwear',Footwear);
         try ChangeWardrobe(Doc,P) finally P.Free end;
       end;
       { Ordinary pedestrians have bare hands, not skin-coloured cycling
@@ -179,7 +197,8 @@ begin
       if O.Get('bareHands',False)then begin
         P:=TJSONObject.Create(['action','options','bareHands',True]);
         try ChangeWardrobe(Doc,P) finally P.Free end;
-      end;
+      end else if HasTop and not HasOuter then
+        FitGlovedTop(Doc);
       AttachWardrobeLod(Doc);
       Doc.SaveToFile(Temp);
       if not RenameFile(Temp,Result) and not FileExists(Result) then
@@ -316,6 +335,7 @@ begin
     Slot:=0;
     while(Slot<=High(WardrobeSlots))and(WardrobeSlots[Slot]<>Item.Get('slot',''))do Inc(Slot);
     if Slot>High(WardrobeSlots)then Continue;
+    if Item.Get('preset','')='beanie' then KnitCap:=True;
     Materials:=ArrOf(Item,'tintMaterials');
     if Materials=nil then Materials:=ArrOf(Item,'materials');
     Reference:=0;
@@ -388,14 +408,27 @@ begin
 end;
 
 procedure BindGarmentBodies(Rider:TTripoRiderScene;Doc:TGlbDoc);
-var Meshes,Nodes,Items,Prims,Origins,Maps:TJSONArray;Item,Prim,Attrs:TJSONObject;
-  M,I,J,N,K,C,First,Count,Skin,TopKind,PrimitiveTopKind:Integer;UsesSkin,FitSurface:Boolean;Source,Garment:TShapeNode;
-  TopScale:Single;Preset:string;
+var Meshes,Nodes,Items,Prims,Origins,Maps,BaseMeshes:TJSONArray;Item,Prim,Attrs:TJSONObject;
+  M,I,J,N,K,C,First,Count,Skin,TopKind,PrimitiveTopKind:Integer;UsesSkin,FitSurface,Outerwear:Boolean;Source,Garment:TShapeNode;
+  TopScale:Single;Preset:string;Panel:TClothingPanel;Bare:Boolean;
   RawMap:TWardrobeFloats;SourceMap,AnatomicalTemplate:TRiderMorphVectors;
 begin
   if Rider.BodyMorph=nil then Exit;
   Meshes:=ArrOf(Doc.Root,'meshes');Nodes:=ArrOf(Doc.Root,'nodes');
   Items:=WardrobeItems(Doc);Skin:=Doc.MainSkinIndex;First:=0;TopScale:=WardrobeBindScale(Doc);
+  { A wardrobe can contain both cuts. Only the active accessor decides
+    whether the existing standing correction is present. }
+  BaseMeshes:=ArrOf(WardrobeData(Doc),'baseMeshes');
+  for I:=0 to CountOf(BaseMeshes)-1 do begin
+    Item:=ObjAt(BaseMeshes,I);
+    K:=IntOf(Item,'standingNeckPosition',-1);
+    if K<0 then Continue;
+    M:=IntOf(Item,'mesh',-1);
+    if (M<0) or (M>=CountOf(Meshes)) then Continue;
+    Prim:=ObjAt(ArrOf(ObjAt(Meshes,M),'primitives'),0);
+    if IntOf(ObjOf(Prim,'attributes'),'POSITION',-1)=K then
+      Rider.BodyMorph.BindStandingNeck;
+  end;
   { Match the rig loader's mesh/primitive order. Clothing follows the same
     sex, build and weight morph as its donor without rebuilding a GLB. }
   for M:=0 to CountOf(Meshes)-1 do begin
@@ -403,13 +436,14 @@ begin
     for I:=0 to CountOf(Nodes)-1 do
       if(IntOf(ObjAt(Nodes,I),'mesh',-1)=M)and(IntOf(ObjAt(Nodes,I),'skin',-1)=Skin)then UsesSkin:=True;
     if not UsesSkin then Continue;
-    Origins:=nil;Maps:=nil;FitSurface:=False;TopKind:=0;
+    Origins:=nil;Maps:=nil;FitSurface:=False;Outerwear:=False;TopKind:=0;
     for I:=0 to CountOf(Items)-1 do begin
       Item:=ObjAt(Items,I);N:=Item.Get('node',-1);
       if IntOf(ObjAt(Nodes,N),'mesh',-1)=M then begin
         Origins:=ArrOf(Item,'sourceShapes');
         Maps:=ArrOf(Item,'sourceMaps');
-        FitSurface:=(Item.Get('slot','')='outer')or(Item.Get('preset','')='jeans')or Item.Get('surfaceFit',False);
+        Outerwear:=Item.Get('slot','')='outer';
+        FitSurface:=Outerwear or(Item.Get('preset','')='jeans')or Item.Get('surfaceFit',False);
         Preset:=Item.Get('preset','');
         if Preset='tank_top'then TopKind:=1 else if Preset='crop_top'then TopKind:=2
         else if Preset='tshirt'then TopKind:=3 else if Preset='sweatshirt'then TopKind:=4;
@@ -456,12 +490,17 @@ begin
             for K:=0 to High(SourceMap)do SourceMap[K]:=Vector3(RawMap[K*3],RawMap[K*3+1],RawMap[K*3+2]);
           end;
           PrimitiveTopKind:=0;
+          Bare:=(ObjOf(Prim,'extras')<>nil)and ObjOf(Prim,'extras').Get('wardrobeBareBody',False);
+          Panel:=cpDefault;
+          if Outerwear then Panel:=cpOuterwear
+          else if Bare and (TopKind>0) then Panel:=cpUpperSkin
+          else if not Bare and (Preset='shorts') then Panel:=cpShorts;
           if(ObjOf(Prim,'extras')<>nil)and ObjOf(Prim,'extras').Get('wardrobeAnatomicalFit',False)then
             PrimitiveTopKind:=TopKind;
           Rider.BodyMorph.BindGarmentSurface(TAbstractComposedGeometryNode(Garment.Geometry),First,Rider.Rig,
             (ObjOf(Prim,'extras')<>nil)and(ObjOf(Prim,'extras').Get('wardrobeBareBody',False)or
               ObjOf(Prim,'extras').Get('wardrobeAnatomicalFit',False)),AnatomicalTemplate,SourceMap,
-              PrimitiveTopKind,TopScale);
+              PrimitiveTopKind,TopScale,Panel);
         end;
       end;
       Inc(First,Count);

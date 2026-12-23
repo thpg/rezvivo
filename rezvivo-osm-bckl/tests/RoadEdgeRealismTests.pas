@@ -143,6 +143,147 @@ begin
   finally Mesh.Free;Prepared.Free;Model.Free;C.Free end;
 end;
 
+procedure CheckMaterialJoin;
+const S:array[0..3] of Single=(0,0.062,2.4,6);
+var M:TGroundCompositeMesh;Model:TTileModel;Curb:TCurbMesh;P:TVector3;
+    Pass,I,J,F,Id:Integer;Bottom,Top,Should:Single;
+  procedure Quad(A,B,W:Single;Mat:Integer);
+  var K,V0:Integer;V:TMeshVertex;
+  begin
+    V0:=M.VertexCount;V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);V.OsmId:=Mat;
+    for K:=0 to 3 do begin
+      V.Position:=Vector3(A+(B-A)*(K and 1),0,W*(K shr 1));
+      if Pass=1 then V.Position.X:=6-V.Position.X;
+      V.UV:=Vector2(K shr 1,V.Position.X/10);
+      M.AppendVertex(V,Mat);
+    end;
+    M.AppendTriangle(V0,V0+2,V0+1);M.AppendTriangle(V0+1,V0+2,V0+3);
+  end;
+begin
+  for Pass:=0 to 1 do begin
+    M:=TGroundCompositeMesh.Create;Model:=TTileModel.Create;Curb:=Default(TCurbMesh);
+    try
+      SetLength(Model.BuildingObstacles,3);
+      for I:=0 to 2 do with Model.BuildingObstacles[I] do begin
+        MinX:=6;MaxX:=8;MinZ:=8;MaxZ:=11;
+      end;
+      for J:=0 to 2 do begin
+        Quad(S[J],S[J+1],-6,GROUND_MAT_ROAD_MINOR+(J mod 2));
+        Quad(S[J],S[J+1],2,GROUND_MAT_GRASS);
+      end;
+      M.TrimArrays;F:=M.VertexCount;
+      Check(AppendUrbanRoadCurbs(M,Model,TVector3.Zero,1,Curb)>=3,'lost road material boundary');
+      for J:=1 to 2 do begin
+        Id:=0;Bottom:=1;Top:=0;
+        for I:=F to M.VertexCount-1 do begin
+          P:=M.PositionOf(I);if Pass=1 then P.X:=6-P.X;
+          if (Abs(P.X-S[J])>0.001) or (Abs(P.Z-ROAD_CURB_OFFSETS[3])>0.001) then Continue;
+          Id:=Id or (1 shl (M.MatIdOf(I)-GROUND_MAT_ROAD_MINOR));
+          Bottom:=Min(Bottom,P.Y);Top:=Max(Top,P.Y);
+        end;
+        Check(Id=3,'curb material transition was simplified away');
+        Should:=0.002+ROAD_CURB_HEIGHT*Min(1.0,S[J]/ROAD_CURB_DROP_RUN);
+        Check((Abs(Top-Should)<0.001) and (Abs(Bottom-Should)<0.001),
+          'curb lift resets at a change of road class');
+      end;
+    finally Model.Free;M.Free end;
+  end;
+end;
+
+procedure CheckUrbanContinuity;
+var M:TGroundCompositeMesh;Model:TTileModel;Curb:TCurbMesh;P:TVector3;
+    Pass,I,J,F,K:Integer;X,A,B,Nearest:Single;Crossed:Boolean;
+  procedure Quad(A,B,W:Single;Mat:Integer);
+  var K,V0:Integer;V:TMeshVertex;
+  begin
+    V0:=M.VertexCount;V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);V.OsmId:=Mat;
+    for K:=0 to 3 do begin
+      V.Position:=Vector3(A+(B-A)*(K and 1),0,W*(K shr 1));
+      if Odd(Pass) then V.Position.X:=-V.Position.X;
+      V.UV:=Vector2(K shr 1,V.Position.X/10);
+      M.AppendVertex(V,Mat);
+    end;
+    M.AppendTriangle(V0,V0+2,V0+1);M.AppendTriangle(V0+1,V0+2,V0+3);
+  end;
+begin
+  for Pass:=0 to 7 do begin
+    M:=TGroundCompositeMesh.Create;Model:=TTileModel.Create;Curb:=Default(TCurbMesh);
+    try
+      SetLength(Model.BuildingObstacles,6);
+      Nearest:=53;
+      if Pass in [2,3] then Nearest:=78; { long rural interval }
+      for I:=0 to 5 do with Model.BuildingObstacles[I] do begin
+        X:=Nearest+8*(I mod 3)+2;
+        if (I<3) or (Pass>=6) then X:=-X;
+        MinX:=X-2;MaxX:=X+2;MinZ:=60;MaxZ:=64;
+      end;
+      for J:=-22 to 22 do begin
+        X:=4*J;
+        Quad(X-2,X+2,-6,GROUND_MAT_ROAD_MINOR);
+        { A side road still opens the chain on both approaches. }
+        if (J=0) and (Pass in [4,5]) then Quad(X-2,X+2,12,GROUND_MAT_ROAD_MINOR)
+        else Quad(X-2,X+2,2,GROUND_MAT_GRASS);
+      end;
+      M.TrimArrays;F:=M.TriangleCount;
+      Check(AppendUrbanRoadCurbs(M,Model,TVector3.Zero,1,Curb)>0,'missing urban approach');
+      Crossed:=False;
+      for I:=F to M.TriangleCount-1 do begin
+        A:=1000;B:=-1000;
+        for K:=0 to 2 do begin
+          P:=M.PositionOf(M.Indices[I*3+K]);
+          if (P.Y<0.08) or (Abs(P.Z)>0.4) then Continue;
+          A:=Min(A,P.X);B:=Max(B,P.X);
+        end;
+        if (A<=0)and(B>=0) then Crossed:=True;
+      end;
+      Check(Crossed=(Pass<2),'short urban gap or real break '+IntToStr(Pass));
+    finally Model.Free;M.Free end;
+  end;
+end;
+
+procedure CheckPathAtRoadEnd;
+var M:TGroundCompositeMesh;Model:TTileModel;Curb:TCurbMesh;P:TVector3;
+    I,Pass,Parts:Integer;Blocked,Kept:Boolean;
+  procedure Quad(X0,X1,Z0,Z1,Y:Single;Surface:Integer;Crosses:Boolean);
+  var Start,K:Integer;V:TMeshVertex;
+  begin
+    Start:=M.VertexCount;V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);V.OsmId:=Surface;
+    for K:=0 to 3 do begin
+      V.Position:=Vector3(X0+(X1-X0)*(K and 1),Y,Z0+(Z1-Z0)*(K shr 1));
+      if Crosses then V.UV:=Vector2(K and 1,V.Position.Z/10)
+      else V.UV:=Vector2(K shr 1,V.Position.X/10);
+      M.AppendVertex(V,Surface);
+    end;
+    M.AppendTriangle(Start,Start+2,Start+1);M.AppendTriangle(Start+1,Start+2,Start+3);
+  end;
+begin
+  for Pass:=0 to 2 do begin
+    M:=TGroundCompositeMesh.Create;Model:=TTileModel.Create;Curb:=Default(TCurbMesh);
+    try
+      SetLength(Model.BuildingObstacles,3);
+      for I:=0 to 2 do with Model.BuildingObstacles[I] do begin
+        MinX:=6;MaxX:=8;MinZ:=8;MaxZ:=11;
+      end;
+      Quad(-5,5,-4,0,0,GROUND_MAT_ROAD_SERVICE,False);
+      Quad(-5,5,0,0.12,0,GROUND_MAT_GRASS,False);
+      { A narrow cut remnant at the end of the asphalt, a pavement along
+        the street and an elevated path must give different results. }
+      Quad(-1.1,1.1,0.12,4,3*Ord(Pass=2),GROUND_MAT_ROAD_FOOTWAY,Pass<>1);
+      Parts:=AppendUrbanRoadCurbs(M,Model,TVector3.Zero,1,Curb);
+      Blocked:=False;Kept:=False;
+      for I:=0 to High(Curb.Indices) do begin
+        P:=Curb.Positions[Curb.Indices[I]];
+        if (Abs(P.X)>1.5) and (P.Y>0.08) then Kept:=True;
+        if (Abs(P.X)<1.07) and (P.Y>0.012) then Blocked:=True;
+      end;
+      Check((Parts>0) and Kept,'transverse path removed lateral curb');
+      if Pass=0 then begin
+        Check((Parts>=2) and not Blocked,'curb covers a transverse walkway after a narrow cut');
+      end else Check(Parts=1,'parallel or elevated path breaks curb');
+    finally Model.Free;M.Free end;
+  end;
+end;
+
 procedure CheckDroppedSlope;
 const Span=1.18;
 var M:TGroundCompositeMesh;Model:TTileModel;Curb:TCurbMesh;P:TVector3;
@@ -190,6 +331,248 @@ begin
       Check(Ends=2*ROAD_CURB_ROWS,'wrong number of end sections');
     finally M.Free;Model.Free end;
   end;
+end;
+
+procedure CheckTrailPatch;
+var
+  Mesh:TGroundCompositeMesh;Model:TTileModel;Way:TTileRoadSeg;D:TPreparedRoadSurface;
+  Surface,First,I,Pool:Integer;
+  SharedWay,Reverse:Boolean;
+  Offset:Single;
+  procedure Arm(Patch:Boolean);
+  var N:Integer;Owner:Int64;
+    procedure Point(X,Z:Single);
+    var V:TMeshVertex;
+    begin
+      V:=Default(TMeshVertex);V.Position:=Vector3(X,0,Z);
+      V.Normal:=Vector3(0,1,0);V.OsmId:=Owner;
+      if Patch then V.UV:=Vector2(ROAD_JUNCTION_UV_SHIFT+0.2-Z*0.3,1.7+X*0.1)
+      else V.UV:=Vector2(-Z*0.5,X*0.1);
+      Mesh.AppendVertex(V,GROUND_MAT_ROAD_FOOTWAY);
+    end;
+  begin
+    Owner:=72+Ord(Patch and not SharedWay);
+    N:=Mesh.VertexCount;
+    Point(2,0);Point(2,-2);
+    if Patch then begin Point(3,-1);Mesh.AppendTriangle(N,N+2,N+1) end
+    else begin Point(0,-1);Mesh.AppendTriangle(N,N+1,N+2) end;
+  end;
+begin
+  { The patch has its own texture frame even when its geometry belongs to
+    the same OSM way. Only the two welded vertices on the approach and the
+    patch itself use the common aggregate. The far end keeps its own ruts. }
+  for Surface:=ROAD_SURFACE_DIRT to ROAD_SURFACE_SAND do
+    for SharedWay:=False to True do for Reverse:=False to True do begin
+      Mesh:=TGroundCompositeMesh.Create;Model:=TTileModel.Create;D:=nil;
+      try
+        Way:=Default(TTileRoadSeg);Way.Width:=2;Way.X1:=4;Way.Z0:=-1;Way.Z1:=-1;
+        Way.Surface.Asphalt:=Surface;Way.Surface.UVScale:=10;Way.Surface.UVMax:=1;
+        Way.WayId:=72;Model.AddRoadSeg(Way);
+        if not SharedWay then begin Way.WayId:=73;Model.AddRoadSeg(Way) end;
+        Arm(Reverse);Arm(not Reverse);Mesh.TrimArrays;
+        D:=PrepareRoadSurface(Mesh,Model,TVector3.Zero,TVector3.Zero,1);
+        Check(D<>nil,'trail patch not bound');
+        First:=3*Ord(Reverse);
+        for I:=0 to 5 do begin
+          Pool:=Round(D.Coord[I*4+3]);
+          Check(Pool>0,'trail patch lost material page');
+          Offset:=D.Coord[I*4+3]-Pool;
+          if I=First+2 then Check(Abs(Offset)<0.001,'blend reached plain trail')
+          else Check(Abs(Offset-0.25)<0.001,'trail patch has a hard seam');
+          Check(((Round(D.Style[I*4+2]) and ROAD_STYLE_JUNCTION)<>0)=
+            ((I<First) or (I>=First+3)),'junction flag escaped the patch');
+        end;
+      finally D.Free;Model.Free;Mesh.Free end;
+    end;
+end;
+
+procedure CheckPaverCorners;
+var M:TGroundCompositeMesh;Model:TTileModel;Way:TTileRoadSeg;
+    D:TPreparedRoadSurface;Mat:Integer;
+  procedure Point(X,Z:Single;Surface:Integer);
+  var V:TMeshVertex;
+  begin
+    V:=Default(TMeshVertex);V.Position:=Vector3(X,0,Z);
+    V.UV:=Vector2(-Z*0.5,X*0.1);V.Normal:=Vector3(0,1,0);
+    V.OsmId:=Surface;M.AppendVertex(V,Surface);
+  end;
+  function Midpoint(A,B:Integer):Single;
+  var I:Integer;
+  begin
+    Result:=16;
+    for I:=0 to 1 do begin
+      Result:=Min(Result,0.5*(D.Style[A*4+I]+D.Style[B*4+I]));
+      Result:=Min(Result,0.5*(D.Coord[A*4+I]+D.Coord[B*4+I]));
+    end;
+  end;
+begin
+  { All four corners genuinely touch soil. Both copies of the diagonal
+    through this paved junction must stay clean, including a split UV seam. }
+  for Mat in [GROUND_MAT_ROAD_FOOTWAY,GROUND_MAT_ROAD_CYCLEWAY] do begin
+    M:=TGroundCompositeMesh.Create;Model:=TTileModel.Create;D:=nil;
+    try
+      Way:=Default(TTileRoadSeg);Way.Width:=2;Way.X1:=4;Way.Z0:=-1;Way.Z1:=-1;
+      Way.WayId:=Mat;Way.Surface.Asphalt:=ROAD_SURFACE_PAVERS;
+      Way.Surface.UVScale:=10;Way.Surface.UVMax:=1;Model.AddRoadSeg(Way);
+      Point(0,0,Mat);Point(4,0,Mat);Point(4,-2,Mat);M.AppendTriangle(0,1,2);
+      Point(0,0,Mat);Point(4,-2,Mat);Point(0,-2,Mat);M.AppendTriangle(3,4,5);
+      Point(0,0,GROUND_MAT_GRASS);Point(4,0,GROUND_MAT_GRASS);
+      Point(4,-2,GROUND_MAT_GRASS);Point(0,-2,GROUND_MAT_GRASS);
+      Point(2,1,GROUND_MAT_GRASS);Point(5,-1,GROUND_MAT_GRASS);
+      Point(2,-3,GROUND_MAT_GRASS);Point(-1,-1,GROUND_MAT_GRASS);
+      M.AppendTriangle(7,6,10);M.AppendTriangle(8,7,11);
+      M.AppendTriangle(9,8,12);M.AppendTriangle(6,9,13);
+      M.TrimArrays;
+      D:=PrepareRoadSurface(M,Model,TVector3.Zero,TVector3.Zero,1);
+      Check((D<>nil) and (D.Style[2]=ROAD_STYLE_PAVERS),'missing block paving');
+      Check((Midpoint(0,1)<0.001) and (Midpoint(1,2)<0.001) and
+        (Midpoint(4,5)<0.001) and (Midpoint(5,3)<0.001),'paving lost perimeter');
+      Check((Midpoint(0,2)>0.21) and (Midpoint(3,4)>0.21),
+        'soil crossed internal paving diagonal');
+    finally D.Free;Model.Free;M.Free end;
+  end;
+end;
+
+procedure CheckEarthenFootway;
+var M:TGroundCompositeMesh;Model:TTileModel;Way:TTileRoadSeg;
+    D:TPreparedRoadSurface;Surface:Integer;
+  function Margin(V:Integer):Single;
+  begin
+    Result:=Min(Min(D.Style[V*4],D.Style[V*4+1]),Min(D.Coord[V*4],D.Coord[V*4+1]));
+  end;
+  procedure Point(X,Z:Single;Mat:Integer);
+  var V:TMeshVertex;
+  begin
+    V:=Default(TMeshVertex);V.Position:=Vector3(X,0,Z);
+    V.UV:=Vector2(-Z*0.5,X*0.1);
+    V.Normal:=Vector3(0,1,0);V.OsmId:=Mat;M.AppendVertex(V,Mat);
+  end;
+begin
+  { The same walking ribbon can be paved or a path through grass. Only
+    the latter owns a worn shoulder in the adjacent vegetation. }
+  for Surface:=ROAD_SURFACE_ASPHALT to ROAD_SURFACE_PAVERS do begin
+    if not (Surface in [ROAD_SURFACE_ASPHALT,ROAD_SURFACE_PAVERS]) and
+      (RoadUnpavedKind(Surface)=0) then Continue;
+    M:=TGroundCompositeMesh.Create;Model:=TTileModel.Create;D:=nil;
+    try
+      Way:=Default(TTileRoadSeg);Way.Width:=2;Way.X1:=4;Way.Z0:=-1;Way.Z1:=-1;
+      Way.WayId:=GROUND_MAT_ROAD_FOOTWAY;Way.Surface.Asphalt:=Surface;
+      Way.Surface.UVScale:=10;Way.Surface.UVMax:=1;Model.AddRoadSeg(Way);
+      Point(0,0,GROUND_MAT_ROAD_FOOTWAY);Point(4,0,GROUND_MAT_ROAD_FOOTWAY);
+      Point(0,-2,GROUND_MAT_ROAD_FOOTWAY);M.AppendTriangle(0,1,2);
+      Point(0,0,GROUND_MAT_GRASS);Point(4,0,GROUND_MAT_GRASS);
+      Point(1,0.64,GROUND_MAT_GRASS);M.AppendTriangle(3,5,4);
+      { A second trail touches only the point opposite CA. All three
+        lawn vertices now touch paths, but no other edge is shared. }
+      Point(1,0.64,GROUND_MAT_ROAD_FOOTWAY);Point(1.8,1.63,GROUND_MAT_ROAD_FOOTWAY);
+      Point(0.8,1.63,GROUND_MAT_ROAD_FOOTWAY);M.AppendTriangle(6,7,8);
+      M.TrimArrays;
+      D:=PrepareRoadSurface(M,Model,TVector3.Zero,TVector3.Zero,1);
+      if Surface in [ROAD_SURFACE_ASPHALT,ROAD_SURFACE_PAVERS] then begin
+        if Surface=ROAD_SURFACE_PAVERS then begin
+          Check((D<>nil) and (D.Style[2]=ROAD_STYLE_PAVERS) and (D.Style[10]=ROAD_STYLE_PAVERS),
+            'block paving style changed across triangle');
+          Check((D.Coord[2]=0) and (D.Coord[3]=0),'block paving borrowed a road page');
+          Check((Margin(0)<0.001) and (Margin(1)<0.001),
+            'block paving lost shared grass edge');
+          Check(Margin(2)>1.99,'a diagonal became a dirty border on block paving');
+          Check(Margin(6)>0.63,'point contact became a dirty border on block paving');
+        end;
+        Check((D<>nil) and (D.Style[2]<ROAD_STYLE_UNPAVED) and (Length(D.Verges)=0) and (Length(D.GrassEdges)=0),
+          'unworn sidewalk acquired a dirt verge');
+        Continue;
+      end;
+      Check((D<>nil) and (D.Style[2]>=ROAD_STYLE_UNPAVED),'unpaved footway material');
+      Check((Length(D.GrassEdges)=3) and (D.GrassEdges[1]=4),'footway must share only CA');
+      Check(Length(D.Verges)=0,'a path must not paint an asphalt shoulder');
+    finally D.Free;Model.Free;M.Free end;
+  end;
+end;
+
+procedure CheckTrailFork;
+var Mesh:TMesh;Source:TPreparedGrassSource;Edges:TGrassEdgeMasks;Mask,I,Expected:Integer;
+    Area,H,Shift:Single;Side:TGrassTriangle;
+begin
+  SetLength(Edges,1);
+  for Mask:=0 to 7 do for I:=0 to 1 do begin
+    Mesh:=TMesh.Create('trail fork');
+    try
+      Shift:=I*318000;
+      Mesh.AddVertex(Vector3(0,0,0),Vector3(0,1,0),TVector2.Zero);
+      Mesh.AddVertex(Vector3(0,0,4),Vector3(0,1,0),TVector2.Zero);
+      Mesh.AddVertex(Vector3(3,0,0),Vector3(0,1,0),TVector2.Zero);
+      Mesh.AddTriangle(0,1,2);
+      Edges[0]:=Mask;
+      Source:=PrepareGrassTileSource(Mesh,[],Shift,-Shift,1,CaptureGrassSourceRules,
+        GROUND_MAT_COUNT+6,nil,Edges);
+      Expected:=Max(1,Ord(Odd(Mask))+Ord(Odd(Mask shr 1))+Ord(Odd(Mask shr 2)));
+      Check(Length(Source.Triangles)=Expected,'a fork must have one plane per common edge');
+      Area:=0;
+      for Side in Source.Triangles do begin
+        H:=(Side.B.Z-Side.A.Z)*(Side.C.X-Side.A.X)-(Side.C.Z-Side.A.Z)*(Side.B.X-Side.A.X);
+        Check(H>0,'flipped triangle in a trail fork');
+        Area:=Area+H*0.5;
+        if Mask=0 then Check(Side.UpA>0,'internal lawn diagonal acquired an edge')
+        else begin
+          Check((Side.UpA< -2) and (Side.UpA=Side.UpB),'wrong root datum');
+          Check(Side.UpC< -3.25,'triangle centre has no grass');
+          if Mask=7 then Check(Abs((Side.UpA-Side.UpC)/1.72-1)<0.001,'inradius of enclosed lawn');
+        end;
+      end;
+      { For sides AB+CA the bisector intersects BC at (12/7,12/7).
+        At 318 km the nearest representable Single is (55/32,55/32).
+        Require precisely that rounding, with no error on the other cuts. }
+      if (I=1) and (Mask=5) then
+        Check(Abs(Area-3.5*(55/32))<0.001,'fork rounded outside its world grid cell')
+      else Check(Abs(Area-6)<0.001,'fork changed grass coverage');
+    finally Mesh.Free end;
+  end;
+end;
+
+procedure CheckShoreJunction;
+var Mesh:TMesh;Source:TPreparedGrassSource;Edges:TGrassEdgeMasks;
+    Mask,Faces,Bit,Edge,NWet,NGrass:Integer;
+    Side:TGrassTriangle;Area,Height,Plane:Single;
+begin
+  SetLength(Edges,1);
+  Mesh:=TMesh.Create('contact edges');
+  try
+    Mesh.AddVertex(Vector3(0,0,0),Vector3(0,1,0),TVector2.Zero);
+    Mesh.AddVertex(Vector3(0,0,4),Vector3(0,1,0),TVector2.Zero);
+    Mesh.AddVertex(Vector3(3,0,0),Vector3(0,1,0),TVector2.Zero);
+    Mesh.AddTriangle(0,1,2);
+    for Mask:=8 to 63 do begin
+      Edges[0]:=Mask;
+      Faces:=0;NWet:=0;
+      for Bit:=0 to 2 do begin
+        if (Mask and (9 shl Bit))<>0 then Inc(Faces);
+        if (Mask and (8 shl Bit))<>0 then Inc(NWet);
+      end;
+      Source:=PrepareGrassTileSource(Mesh,[],0,0,1,CaptureGrassSourceRules,
+        GROUND_MAT_COUNT+6,nil,Edges);
+      Check(Length(Source.Triangles)=Faces,'a shared wet edge must not become two plates');
+      Area:=0;NGrass:=0;
+      for Side in Source.Triangles do begin
+        if (Side.A.X=0) and (Side.B.X=0) then Edge:=8
+        else if (Side.A.Z=0) and (Side.B.Z=0) then Edge:=32 else Edge:=16;
+        Height:=(Side.B.Z-Side.A.Z)*(Side.C.X-Side.A.X)-(Side.C.Z-Side.A.Z)*(Side.B.X-Side.A.X);
+        Area:=Area+0.5*Height;
+        Height:=Height/Hypot(Side.B.X-Side.A.X,Side.B.Z-Side.A.Z);
+        Check((Height>0) and (Side.UpA=Side.UpB),'invalid slope at shoreline corner');
+        if (Mask and Edge)<>0 then begin
+          Check(Abs(Side.UpA+1.945)<0.0001,'wet edge lacks root clearance');
+          Plane:=Side.UpA-Height;
+        end else begin
+          Inc(NGrass);
+          Check(Abs(Side.UpA+2.335)<0.0001,'lost path profile alongside water');
+          Plane:=Side.UpA-1.72*Height;
+        end;
+        Check(Abs(Plane-Side.UpC)<0.001,'wrong margin width at corner');
+      end;
+      Check(NGrass=Faces-NWet,'wrong edge type');
+      Check(Abs(Area-6)<0.0001,'lost ground at a path beside water');
+    end;
+  finally Mesh.Free end;
 end;
 
 procedure CheckObliqueGrass;
@@ -280,6 +663,58 @@ begin
       Check(Surface.Verges[Land+Ord(not Reverse)]< -0.25,'lost other end');
     finally Surface.Free;M.Free;Model.Free end;
   end;
+end;
+
+procedure CheckLandingStrips(Reverse,Shifted:Boolean);
+var C:TGroundCompositeMesh;Model:TTileModel;B:TPreparedRoadSurface;
+  Offset:TVector3;Expected:array[0..11] of Integer;I,J:Integer;
+  procedure Landing(A,D,NearY,FarY:Single;Code:Integer;X:Single;Stretch:Single=1);
+  var N:Integer;
+    procedure Point(U,V:Single);
+    var Vertex:TMeshVertex;
+    begin
+      Vertex:=Default(TMeshVertex);
+      Vertex.Position:=Offset+Vector3(X+(U-A)*Stretch,0,V);
+      Vertex.Normal:=Vector3(0,1,0);Vertex.UV:=Vector2(U*0.1,V*0.1);
+      Vertex.OsmId:=ROAD_LANDING_OWNER;C.AppendVertex(Vertex,GROUND_MAT_PAVEMENT);
+    end;
+  begin
+    N:=C.VertexCount;Expected[N div 4]:=Code;
+    Point(A,NearY);Point(A,FarY);Point(D,FarY);Point(D,NearY);
+    if Reverse then begin
+      C.AppendTriangle(N,N+1,N+3);C.AppendTriangle(N+1,N+2,N+3);
+    end else begin
+      C.AppendTriangle(N,N+1,N+2);C.AppendTriangle(N,N+2,N+3);
+    end;
+  end;
+begin
+  Offset:=TVector3.Zero;if Shifted then Offset:=Vector3(20480,0,-22784);
+  C:=TGroundCompositeMesh.Create;Model:=TTileModel.Create;B:=nil;
+  try
+    C.ReserveForSlice(Length(Expected)*4,Length(Expected)*2);
+    Landing(-1.65,1.65,0,1.65,0,0);
+    Landing(-1.65,1.65,0.51,1.65,512,6);
+    Landing(-0.72,1.65,0,1.65,3,12);
+    Landing(-1.65,0.72,0,1.65,48,18);
+    Landing(-0.14,0.18,0,1.65,15,24);
+    Landing(-1.65,1.65,0.30,0.62,2048,30);
+    Landing(-1.65,1.65,0,0.8,1792,36);
+    Landing(-1.65,1.65,0,1.65,15,42,1.30);
+    { Distinct UV charts with a common world edge. }
+    Landing(-1.65,1.65,0,1.65,0,54);
+    Landing(-0.72,1.65,0,1.65,3,57.30);
+    Landing(-0.61,0.61,0.43,0.78,2048+256+3+48,63);
+    Landing(-1.65,1.65,1.55,1.65,15,69);
+    C.TrimArrays;
+    B:=PrepareRoadSurface(C,Model,Offset,TVector3.Zero,1);
+    Check(Length(B.Requests)=0,'landing requested a road page');
+    for I:=0 to C.VertexCount-1 do begin
+      J:=I div 4;
+      Check(B.Coord[I*4+3]=-0.25,'landing lost marker');
+      Check(B.Coord[I*4+2]=-Expected[J],'bad landing '+IntToStr(J)+
+        ' code '+FloatToStr(-B.Coord[I*4+2])+' expected '+IntToStr(Expected[J]));
+    end;
+  finally B.Free;C.Free;Model.Free end;
 end;
 
 procedure Paving(Shifted,Reverse:Boolean; Land:Integer; Lift,EastScale:Single);
@@ -463,7 +898,7 @@ begin
         if J=2 then begin A.Y:=3;B.Y:=3;C.Y:=3 end;
         UpA:=-2;UpB:=-6;UpC:=-2;Material:=GROUND_MAT_GRASS;
       end;
-      ClipBridgeGrass(Source,Model,Rec,63,13,1);
+      ClipGrassAtStructures(Source,Model,Rec,63,13,1);
       Area:=0;
       for I:=0 to High(Source.Triangles) do with Source.Triangles[I] do begin
         Area:=Area+0.5*Abs(TVector3.CrossProduct(B-A,C-A).Y);
@@ -474,6 +909,54 @@ begin
       end;
       if J=0 then Check(Abs(Area-4)<0.001,'bridge clipping lost the adjacent lawn')
       else Check(Abs(Area-8)<0.001,'high bridge or upper bank lost its grass');
+    end;
+  finally Rec.Mesh.Free;Model.Free end;
+end;
+
+procedure GrassAtCovers;
+var Model:TTileModel;Rec:TTileMeshRec;Source:TPreparedGrassSource;
+    I,J:Integer;Area,Removed:Single;V:TMeshVertex;P:TVector3;Pads:TEntryPads;
+begin
+  Model:=TTileModel.Create;Rec:=Default(TTileMeshRec);Rec.Mesh:=TMesh.Create('lawn');
+  try
+    V:=Default(TMeshVertex);SetLength(Rec.MatIds,3);
+    for I:=0 to 2 do begin
+      V.Position:=Vector3(8*(I mod 2),0,8*(I div 2));
+      Rec.Mesh.AddVertex(V);Rec.MatIds[I]:=GROUND_MAT_GRASS;
+    end;
+    Rec.Mesh.AddTriangle(0,2,1);
+    SetLength(Model.Manholes,1);
+    with Model.Manholes[0] do begin
+      Normal:=Vector3(0,1,0);Kind:=8;Rotation:=0.37;
+    end;
+    Source:=Default(TPreparedGrassSource);
+    Pads:=nil;
+    for J:=0 to 4 do begin
+      if J>=3 then begin
+        SetLength(Pads,1);
+        Pads[0].Origin:=Vector3(1,0.07+(J-3)*2.5,1);
+        Pads[0].Across:=Vector3(1.40,0,0);Pads[0].Along:=Vector3(0,0.15,1.20);
+      end;
+      Model.Manholes[0].Position:=Vector3(2,0.008+J*3,2);
+      if J=2 then Model.Manholes[0].Kind:=-1;
+      SetLength(Source.Triangles,1);
+      with Source.Triangles[0] do begin
+        A:=Vector3(63,0,13);B:=Vector3(71.8,0,13);C:=Vector3(63,0,21);
+        UpA:=-2;UpB:=-10.8;UpC:=-2;Material:=GROUND_MAT_GRASS;
+      end;
+      ClipGrassAtStructures(Source,Model,Rec,63,13,1.1,Pads);
+      Area:=0;
+      for I:=0 to High(Source.Triangles) do with Source.Triangles[I] do begin
+        Area:=Area+0.5*Abs(TVector3.CrossProduct(B-A,C-A).Y);
+        P:=(A+B+C)*(1/3);
+        if J=0 then Check(Sqr(P.X-65.2)+Sqr(P.Z-15)>0.25,'cover retained a grass root');
+        Check((Abs(UpA+A.X-61)<0.0001) and (Abs(UpB+B.X-61)<0.0001) and
+              (Abs(UpC+C.X-61)<0.0001),'cover changed verge field');
+      end;
+      Removed:=35.2-Area;
+      if J=0 then Check((Removed>1.8) and (Removed<2.8),'incorrect grass cutout at a tilted manhole surround')
+      else if J=3 then Check(Abs(Removed-1.10*1.40*1.20)<0.001,'tilted steps misaligned with the grass')
+      else Check(Abs(Removed)<0.001,'grass cut on a separate level');
     end;
   finally Rec.Mesh.Free;Model.Free end;
 end;
@@ -513,7 +996,10 @@ begin
   Paving(False,True,GROUND_MAT_GRAVEL,0,0.94);
   Paving(False,False,GROUND_MAT_WATER,0,1);
   Paving(True,False,GROUND_MAT_GRASS,0.18,1);
-  CheckDroppedSlope;CheckObliqueGrass;CheckClippedGrass;
+  CheckLandingStrips(False,False);CheckLandingStrips(True,False);
+  CheckLandingStrips(False,True);CheckLandingStrips(True,True);
+  CheckMaterialJoin;
+  CheckPathAtRoadEnd;CheckUrbanContinuity;GrassAtCovers;CheckDroppedSlope;CheckTrailPatch;CheckPaverCorners;CheckEarthenFootway;CheckTrailFork;CheckShoreJunction;CheckObliqueGrass;CheckClippedGrass;
   Railing;Covers;RoadsideSigns;UnderBridge;
   WriteLn('PASS RoadEdgeRealismTests checks=',Checks);
 end.

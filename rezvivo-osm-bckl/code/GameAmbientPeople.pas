@@ -1,9 +1,9 @@
 unit GameAmbientPeople;
 {$mode objfpc}{$H+}
 interface
-uses GameLocalLightShadows, Classes, SysUtils, CastleVectors, CastleScene, CastleTransform, CastleViewport,
+uses GameLocalLightShadows, GameDogs, Classes, SysUtils, CastleVectors, CastleScene, CastleTransform, CastleViewport,
   GamePedestrianAnimation, CharacterCheer, GamePhysicalAgent, GamePhysicsCommon, GamePath, GameLocalBots, GameAmbientPeopleProfile,
-  RiderTripo, CharacterActors, CharacterArchetypes, GameRiderShaderWarmup, GameBotShadow, GameRiderVisibility, GameCameraRiderClearance, Osm3dTravelRoads, GameSpectators, GameSpectatorBehavior, fpjson;
+  RiderTripo, CharacterActors, CharacterArchetypes, GameRiderShaderWarmup, GameBotShadow, GameRiderVisibility, GameCameraRiderClearance, GameCameraDetails, Osm3dTravelRoads, Osm3dVergeObjects, GameSpectators, GameSpectatorBehavior, fpjson;
 const AmbientModelCount=8; AmbientRoutePoints=64;
   AmbientPreparedCount=AmbientModelCount+SpectatorCapacity;
 type
@@ -26,7 +26,8 @@ type
     Serial:Integer;
     Route:TAmbientRoute;
     State:TAgentReplayState;
-    Phase,AnimationDebt:Single;
+    Phase,AnimationDebt,BreathLoad:Single;
+    BreathPhase:Double;
     Yield:TAmbientYield;
     Behavior:TSpectatorState;
     WatchYaw:Single;
@@ -37,6 +38,20 @@ type
     Serial:Integer;
     Slots:array[0..AmbientModelCount-1]of TAmbientSlotReplay;
     Spectators:TSpectatorReplay;
+    Dogs:TDogReplay;
+  end;
+  { A detached appearance has no agent, traffic state or scene membership.
+    Only the active one participates in regular pose and rendering work. }
+  TPedestrianOutfit=class
+    Profile:TAmbientProfile;
+    Model:TCharacterInstance; { borrowed if Definition is assigned }
+    Definition:ICharacterDefinition;
+    ResourceKey:string;
+    Actor:TCharacterActor;
+    Root:TCastleTransform;
+    Shadow:TBotShadow;
+    Animation:TPedestrianAnimator;
+    destructor Destroy;override;
   end;
   { Independent bounded population. Prepared definitions are shared with
     the spectator pool; pedestrians no longer displace cycling companions. }
@@ -51,19 +66,14 @@ type
     FPasserDebt:Single;
 
     FCompany:TLocalBots;
-    FProfiles:array[0..AmbientModelCount-1]of TAmbientProfile;
+    FLooks,FOffSeason:array[0..AmbientModelCount-1]of TPedestrianOutfit;
+    FWinter,FChangePending:Boolean;
     FAgents:array[0..AmbientModelCount-1]of TLocalBotAgent;
-    FCharacters:array[0..AmbientModelCount-1]of TCharacterInstance; { borrowed when Definition exists }
-    FDefinitions:array[0..AmbientModelCount-1]of ICharacterDefinition;
-    FResourceKeys:array[0..AmbientModelCount-1]of string;
-    FActors:array[0..AmbientModelCount-1]of TCharacterActor;
-    FRoots:array[0..AmbientModelCount-1]of TCastleTransform;
     FDetail,FFarBody:array[0..AmbientModelCount-1]of Boolean;
     FBreathPhase:array[0..AmbientModelCount-1]of Double;
     FBreathLoad:array[0..AmbientModelCount-1]of Single;
     FSun:TVector3;
     FHasSun:Boolean;
-    FShadows:array[0..AmbientModelCount-1]of TBotShadow;
     FWorker:TTripoGlbWorker;
     FWarmup:TRiderShaderWarmup;
     FWarmIndex:Integer;
@@ -78,12 +88,16 @@ type
     FSerials:array[0..AmbientModelCount-1]of Integer;
     FSpectators:TSpectators;
     FModels:TPedestrianModels;
-    FAnimation:array[0..AmbientModelCount-1] of TPedestrianAnimator;
+    FDogs:TStreetDogs;
+    FDogContext:TRiderVisibilityContext;
+    FDogView:Boolean;
     FBehavior:array[0..AmbientModelCount-1] of TSpectatorState;
     FWatchYaw:array[0..AmbientModelCount-1] of Single;
     FOnReady:TCharacterReady;
     FRoadQuery:TAmbientRoadQuery;
     FFootwaySurface:TGroundQueryFunc;
+    function LeadPoint(Index:Integer;out P:TVector3):Boolean;
+    procedure UpdateOutfits;
     procedure PrepareMotion(Index:Integer;Dt,Speed,Slope,Phase:Single;Still:Boolean=False);
     procedure SetFlagGeoQuery(Query:TFlagGeoQuery);
     procedure WarmupContextClose(Sender:TObject);
@@ -102,6 +116,7 @@ type
     destructor Destroy;override;
     procedure PrepareNext;
     function WarmResources:Boolean;
+    function IsPreparedScene(const Scene:TCastleScene):Boolean;
     procedure InvalidateResources;
     procedure ResetOnRoute(Lanes:TLaneManager;Avatar:TPhysicalAgent);
     procedure SetRenderEnabled(Enabled:Boolean);
@@ -111,6 +126,7 @@ type
     procedure Animate(Dt:Single;Enabled:Boolean);
     procedure RefreshPose(Character:TCharacterInstance);
     procedure OfferCameraPeople(var Lens:TPeopleLensPath);
+    procedure OfferCameraDetails(var Search:TDetailSearch);
     procedure BeginVisibility(const Context:TRiderVisibilityContext;Enabled:Boolean);
     procedure UpdateVisibility(const Context:TRiderVisibilityContext;Enabled:Boolean;PhysicsDt:Single);
     procedure OfferLocalShadows(Shadows:TLocalLightShadows);
@@ -130,7 +146,7 @@ type
     property PreparedCount:Integer read GetPreparedCount;
     property OnReady:TCharacterReady read FOnReady write FOnReady;
     property FlagGeoQuery:TFlagGeoQuery write SetFlagGeoQuery;
-    procedure SetVergeSurface(Query:TSpectatorSurfaceQuery);
+    procedure SetVergeSurface(Query:TSpectatorSurfaceQuery;Obstacles:TVergeQuery=nil);
     property RoadQuery:TAmbientRoadQuery read FRoadQuery write FRoadQuery;
     property FootwaySurface:TGroundQueryFunc read FFootwaySurface write FFootwaySurface;
     property ActiveAgent:TLocalBotAgent read GetActiveAgent;
@@ -318,6 +334,12 @@ begin
 end;
 
 
+destructor TPedestrianOutfit.Destroy;
+begin
+  Animation.Free;Shadow.Free;Actor.Free;
+  if Definition=nil then Model.Free;
+  Root.Free;inherited;
+end;
 constructor TAmbientPeople.Create(Owner:TComponent;Viewport:TCastleViewport;Level:TCastleScene;
   Avatar:TPhysicalAgent;Company:TLocalBots;Seed:Cardinal);
 var I:Integer;T,S:TCastleTransform;A:TLocalBotAgent;
@@ -329,20 +351,25 @@ begin
     Seed:=Cardinal(StrToQWordDef(GetEnvironmentVariable('REZVIVO_TEST_BOT_SEED'),Seed));
   FSeed:=Seed;FActive:=-1;FNextAt:=3+(Seed mod 4);FRenderEnabled:=True;FWarmup:=TRiderShaderWarmup.Create;
   FModels:=TPedestrianModels.Create;
-  if FViewport<>nil then FViewport.Items.Add(FModels.Crowd);
+  if FViewport<>nil then begin
+    FViewport.Items.Add(FModels.Crowd);
+    FViewport.Items.Add(FModels.Dogs);
+    FDogs:=TStreetDogs.Create(FSeed,FModels.Dogs);
+  end;
+  FWinter:=WorldSnowCover>0.18;
   FSpectators:=TSpectators.Create(Owner,Viewport,Avatar,Seed,FModels);
   ApplicationProperties.OnGLContextCloseObject.Add(@WarmupContextClose);
   for I:=0 to AmbientModelCount-1 do begin
-    { The eight shared garment definitions are immutable after prewarm. }
-    FProfiles[I]:=AmbientPoolProfile(I,Seed,WorldSnowCover>0.18);
+    FLooks[I]:=TPedestrianOutfit.Create;
+    FLooks[I].Profile:=AmbientPoolProfile(I,Seed,not FWinter);
     T:=TCastleTransform.Create(FOwner);T.Name:='AmbientPerson'+IntToStr(I);
     S:=TCastleTransform.Create(FOwner);S.Name:='AmbientPersonScene'+IntToStr(I);T.Add(S);
-    A:=TLocalBotAgent.Create(FOwner);FAgents[I]:=A;A.Name:=FProfiles[I].Name;
+    A:=TLocalBotAgent.Create(FOwner);FAgents[I]:=A;A.Name:=FLooks[I].Profile.Name;
     A.SetupActor(T,S,nil,Viewport,nil,Level);
     A.PowerControl:=TPowerController.Create;A.SetController(A.PowerControl);
     A.RecreatePhysics(pmKinematicCurrent);A.State.Walking:=True;A.State.WheelContactAtOrigin:=True;
-    A.State.AvatarMass:=FProfiles[I].Body.WeightKg;A.Physics.SetWheelProbeHalfSpan(0.18);
-    A.State.CollisionHalfWidth:=0.28;A.State.CollisionBodyHeight:=FProfiles[I].Body.HeightCm*0.01;
+    A.State.AvatarMass:=FLooks[I].Profile.Body.WeightKg;A.Physics.SetWheelProbeHalfSpan(0.18);
+    A.State.CollisionHalfWidth:=0.28;A.State.CollisionBodyHeight:=FLooks[I].Profile.Body.HeightCm*0.01;
     A.SetPhysicsLOD(plReduced);A.Initialize;
   end;
 end;
@@ -352,30 +379,36 @@ begin
   ApplicationProperties.OnGLContextCloseObject.Remove(@WarmupContextClose);
   Hide;FreeAndNil(FSpectators);FreeAndNil(FWorker);FreeAndNil(FWarmup);
   for I:=0 to AmbientModelCount-1 do begin
-    FreeAndNil(FAnimation[I]);FreeAndNil(FShadows[I]);FreeAndNil(FActors[I]);
-    if FDefinitions[I]=nil then FreeAndNil(FCharacters[I])else FCharacters[I]:=nil;
-    FDefinitions[I]:=nil;FreeAndNil(FRoots[I]);FreeAndNil(FAgents[I]);
+    FOffSeason[I].Free;FLooks[I].Free;FAgents[I].Free;
   end;
-  if (FViewport<>nil) and (FModels<>nil) then FViewport.Items.Remove(FModels.Crowd);
+  FreeAndNil(FDogs);
+  if (FViewport<>nil) and (FModels<>nil) then begin
+    FViewport.Items.Remove(FModels.Crowd);
+    FViewport.Items.Remove(FModels.Dogs);
+  end;
   FModels.Free;
   inherited;
 end;
 function TAmbientPeople.Character(Index:Integer):TCharacterInstance;
 begin
   Result:=nil;if(Index<0)or(Index>=AmbientModelCount)then Exit;
-  if FActors[Index]<>nil then Result:=FActors[Index].AcquireEvaluation else Result:=FCharacters[Index];
+  if FLooks[Index].Actor<>nil then Result:=FLooks[Index].Actor.AcquireEvaluation else Result:=FLooks[Index].Model;
 end;
 function TAmbientPeople.ReadCharacter(Index:Integer):TCharacterInstance;
 begin
   Result:=nil;if(Index<0)or(Index>=AmbientModelCount)then Exit;
-  if FActors[Index]<>nil then Result:=FActors[Index].ReadEvaluation else Result:=FCharacters[Index];
+  if FLooks[Index].Actor<>nil then Result:=FLooks[Index].Actor.ReadEvaluation else Result:=FLooks[Index].Model;
 end;
 function TAmbientPeople.GetPreparedCount:Integer;
 begin Result:=FIndex+FSpectators.PreparedCount end;
 
-procedure TAmbientPeople.SetVergeSurface(Query:TSpectatorSurfaceQuery);
+procedure TAmbientPeople.SetVergeSurface(Query:TSpectatorSurfaceQuery;Obstacles:TVergeQuery);
 begin
   FSpectators.VergeSurface:=Query;
+  if FDogs<>nil then begin
+    FDogs.VergeSurface:=Query;
+    FDogs.ObstacleQuery:=Obstacles;
+  end;
 end;
 function TAmbientPeople.AgentAt(Index:Integer):TLocalBotAgent;
 begin
@@ -388,19 +421,38 @@ var I:Integer;
 begin Result:=nil;for I:=0 to AmbientModelCount-1 do if FAgents[I].Spawned then Exit(FAgents[I])end;
 
 procedure TAmbientPeople.WarmupContextClose(Sender:TObject);
-begin FWarmIndex:=0;FModels.ContextLost;FSpectators.InvalidateResources end;
+begin
+  FWarmIndex:=0;FModels.ContextLost;FSpectators.InvalidateResources;
+  if FDogs<>nil then FDogs.Invalidate;
+end;
 
 procedure TAmbientPeople.InvalidateResources;
-begin FWarmIndex:=0;FModels.ContextLost;FWarmup.Finish;FSpectators.InvalidateResources end;
+begin
+  FWarmIndex:=0;FModels.ContextLost;FWarmup.Finish;FSpectators.InvalidateResources;
+  if FDogs<>nil then FDogs.Invalidate;
+end;
+
+function TAmbientPeople.IsPreparedScene(const Scene:TCastleScene):Boolean;
+begin
+  Result:=(FModels<>nil) and FModels.PreparedBatch(Scene);
+end;
 
 function TAmbientPeople.WarmResources:Boolean;
+var Look:TPedestrianOutfit;I:Integer;WarmRoot:TCastleTransform;
 begin
   Result:=False;if not FReady then Exit;
-  if FWarmIndex>=AmbientModelCount then Exit(FModels.Warm(FViewport,FWarmup) and FSpectators.WarmResources);
-  if(FCharacters[FWarmIndex]=nil)or FWarmup.Step(FViewport,
-    FAgents[FWarmIndex].Actor.Transform,FRoots[FWarmIndex],FCharacters[FWarmIndex].Scene,FActors[FWarmIndex])then
-    Inc(FWarmIndex);
-  Result:=FWarmIndex>=AmbientModelCount;
+  if FWarmIndex>=2*AmbientModelCount then Exit(FModels.Warm(FViewport,FWarmup) and FSpectators.WarmResources);
+  I:=FWarmIndex div 2;
+  { The spare outfit has no parent. Step must attach that very subtree
+    before calculating its world bounds, including after a context reset. }
+  if Odd(FWarmIndex) then begin
+    Look:=FOffSeason[I];WarmRoot:=Look.Root;
+  end else begin
+    Look:=FLooks[I];WarmRoot:=FAgents[I].Actor.Transform;
+  end;
+  if (Look.Model=nil) or FWarmup.Step(FViewport,WarmRoot,
+    Look.Root,Look.Model.Scene,Look.Actor) then Inc(FWarmIndex);
+  Result:=FWarmIndex>=2*AmbientModelCount;
   if Result then begin FWarmup.Finish;Result:=FModels.Warm(FViewport,FWarmup) and FSpectators.WarmResources end;
 end;
 
@@ -409,40 +461,41 @@ begin FModels.GeoQuery:=Query;FModels.ResetOrigin end;
 
 procedure TAmbientPeople.PrepareNext;
 var C:TCharacterInstance;A:TLocalBotAgent;
-  Path:string;Slot:TClothSlot;Advance:Boolean;Tick:QWord;Driver:TGpuRiderSkin;
+  I:Integer;Path:string;Slot:TClothSlot;Advance:Boolean;Tick:QWord;Driver:TGpuRiderSkin;
 begin
   if FReady or FPreparing then Exit;
   if FIndex>=AmbientModelCount then begin
     if FAvatar<>nil then FModels.StartAt(FAvatar.State.WorldPosition);
     if not FModels.Warm(FViewport,FWarmup) then Exit;
-    FSpectators.PrepareNext(FDefinitions[FSpectators.PreparedCount mod AmbientModelCount],
-      FProfiles[FSpectators.PreparedCount mod AmbientModelCount]);
+    I:=FSpectators.PreparedCount mod AmbientModelCount;
+    FSpectators.PrepareNext(FLooks[I].Definition,FOffSeason[I].Definition,
+      FLooks[I].Profile,FOffSeason[I].Profile);
     FReady:=FSpectators.PreparedCount>=SpectatorCapacity;
-    if FReady then begin FWarmIndex:=AmbientModelCount;FWarmup.Finish;FSpectators.Reset(FAvatar)end;
+    if FReady then begin FWarmIndex:=2*AmbientModelCount;FWarmup.Finish;FSpectators.Reset(FAvatar)end;
     Exit;
   end;
   FPreparing:=True;Tick:=GetTickCount64;
   try
-    C:=FCharacters[FIndex];A:=FAgents[FIndex];Advance:=True;
+    C:=FLooks[FIndex].Model;A:=FAgents[FIndex];Advance:=True;
     try
       case FStage of
         0:begin
-          Path:=WardrobeRiderPathFor(ResolveRiderGlbPath('castle-data:/avatars/RIDER.glb'),FProfiles[FIndex].Outfit,True);
-          FResourceKeys[FIndex]:=CharacterTopologyKey(CharacterResourceStamp(ResolveGlbFilesystemPath(Path)));
-          FDefinitions[FIndex]:=PreparedCharacterDefinitions.Acquire(FResourceKeys[FIndex]);
-          if FDefinitions[FIndex]<>nil then begin
-            FActors[FIndex]:=FModels.NewActor(FOwner,FDefinitions[FIndex],FProfiles[FIndex]);
-            C:=FActors[FIndex].AcquireEvaluation;FCharacters[FIndex]:=C;
-            for Slot:=Low(Slot)to High(Slot)do C.SetClothColor(Slot,FProfiles[FIndex].Colors[Slot]);
-            FActors[FIndex].CommitIfEvaluating;
+          Path:=WardrobeRiderPathFor(ResolveRiderGlbPath('castle-data:/avatars/RIDER.glb'),FLooks[FIndex].Profile.Outfit,True);
+          FLooks[FIndex].ResourceKey:=CharacterTopologyKey(CharacterResourceStamp(ResolveGlbFilesystemPath(Path)));
+          FLooks[FIndex].Definition:=PreparedCharacterDefinitions.Acquire(FLooks[FIndex].ResourceKey);
+          if FLooks[FIndex].Definition<>nil then begin
+            FLooks[FIndex].Actor:=FModels.NewActor(FOwner,FLooks[FIndex].Definition,FLooks[FIndex].Profile);
+            C:=FLooks[FIndex].Actor.AcquireEvaluation;FLooks[FIndex].Model:=C;
+            for Slot:=Low(Slot)to High(Slot)do C.SetClothColor(Slot,FLooks[FIndex].Profile.Colors[Slot]);
+            FLooks[FIndex].Actor.CommitIfEvaluating;
           end else begin
             FWorker:=TTripoGlbWorker.Create(Path);
-            C:=TCharacterInstance.Create;FCharacters[FIndex]:=C;
+            C:=TCharacterInstance.Create;FLooks[FIndex].Model:=C;
             C.ClothDyeMode:=cdmShader;
-            for Slot:=Low(Slot)to High(Slot)do C.StageClothColor(Slot,FProfiles[FIndex].Colors[Slot]);
+            for Slot:=Low(Slot)to High(Slot)do C.StageClothColor(Slot,FLooks[FIndex].Profile.Colors[Slot]);
           end;
-          FRoots[FIndex]:=TCastleTransform.Create(FOwner);
-          A.Actor.Scene.Add(FRoots[FIndex]);
+          FLooks[FIndex].Root:=TCastleTransform.Create(FOwner);
+          A.Actor.Scene.Add(FLooks[FIndex].Root);
         end;
         1:begin
           if FWorker<>nil then begin
@@ -450,7 +503,7 @@ begin
             if not C.LoadPrepared(FWorker.Prepared)then
               raise Exception.Create('Pedestrian model unavailable: '+C.LastError);
             FreeAndNil(FWorker);
-            C.ApplyBodyParameters(FProfiles[FIndex].Body);
+            C.ApplyBodyParameters(FLooks[FIndex].Profile.Body);
           end else C:=Character(FIndex);
           if C.Garment<>nil then C.Garment.ConfigureGarment(DefaultRiderGarment(FSeed+FIndex));
           C.Scene.Collides:=False;C.Scene.Pickable:=False;
@@ -460,13 +513,13 @@ begin
         end;
         2:begin
           C:=Character(FIndex);
-          ApplyAmbientPortrait(C,FProfiles[FIndex]);
-          C.HairStyle:=FProfiles[FIndex].Hair;
-          C.SetHeadAppearance(FProfiles[FIndex].Headwear,FProfiles[FIndex].Beard,rmNone);
-          C.SetHeadwearColor(FProfiles[FIndex].Colors[csJersey]);
+          ApplyAmbientPortrait(C,FLooks[FIndex].Profile);
+          C.HairStyle:=FLooks[FIndex].Profile.Hair;
+          C.SetHeadAppearance(FLooks[FIndex].Profile.Headwear,FLooks[FIndex].Profile.Beard,rmNone);
+          C.SetHeadwearColor(FLooks[FIndex].Profile.Colors[csJersey]);
           Driver:=nil;
           try
-            if FActors[FIndex]=nil then begin
+            if FLooks[FIndex].Actor=nil then begin
               Driver:=TGpuRiderSkin.Create(C,True);
               if not Driver.Build(nil) then
                 raise EInvalidOperation.Create('Unable to prepare pedestrian pose driver');
@@ -477,39 +530,44 @@ begin
           except Driver.Free;raise end;
           try
             C.Scene.RenderOptions.CachedAnimationRevision:=1;
-            FShadows[FIndex]:=TBotShadow.Create(FOwner);FRoots[FIndex].Add(FShadows[FIndex]);
-            FShadows[FIndex].UpdateCharacter(C);
+            FLooks[FIndex].Shadow:=TBotShadow.Create(FOwner);FLooks[FIndex].Root.Add(FLooks[FIndex].Shadow);
+            FLooks[FIndex].Shadow.UpdateCharacter(C);
             if Assigned(FOnReady)then FOnReady(C,A);
           except Driver.Free;raise end;
           { Definition takes both evaluator and driver, including on failure. }
-          if FActors[FIndex]=nil then begin
-            FCharacters[FIndex]:=nil;
-            FDefinitions[FIndex]:=TCharacterDefinition.Create(C,Driver);
-            FCharacters[FIndex]:=C;
-            PreparedCharacterDefinitions.Publish(FResourceKeys[FIndex],FDefinitions[FIndex]);
-            FActors[FIndex]:=FModels.NewActor(FOwner,FDefinitions[FIndex],FProfiles[FIndex]);
+          if FLooks[FIndex].Actor=nil then begin
+            FLooks[FIndex].Model:=nil;
+            FLooks[FIndex].Definition:=TCharacterDefinition.Create(C,Driver);
+            FLooks[FIndex].Model:=C;
+            PreparedCharacterDefinitions.Publish(FLooks[FIndex].ResourceKey,FLooks[FIndex].Definition);
+            FLooks[FIndex].Actor:=FModels.NewActor(FOwner,FLooks[FIndex].Definition,FLooks[FIndex].Profile);
           end;
-          FActors[FIndex].CommitIfEvaluating;
-          if FAnimation[FIndex]=nil then FAnimation[FIndex]:=TPedestrianAnimator.Create(FActors[FIndex],C,FModels,FProfiles[FIndex]);
-          FRoots[FIndex].Add(FActors[FIndex]);
+          FLooks[FIndex].Actor.CommitIfEvaluating;
+          if FLooks[FIndex].Animation=nil then FLooks[FIndex].Animation:=TPedestrianAnimator.Create(FLooks[FIndex].Actor,C,FModels,FLooks[FIndex].Profile);
+          FLooks[FIndex].Root.Add(FLooks[FIndex].Actor);
         end;
         3:begin
           Advance:=FWarmup.PrepareCompute(C);
-          if Advance then FViewport.PrepareResources(FRoots[FIndex],[]);
+          if Advance then FViewport.PrepareResources(FLooks[FIndex].Root,[]);
         end;
-        4:Advance:=FWarmup.Step(FViewport,A.Actor.Transform,FRoots[FIndex],C.Scene,FActors[FIndex]);
+        4:Advance:=FWarmup.Step(FViewport,A.Actor.Transform,FLooks[FIndex].Root,C.Scene,FLooks[FIndex].Actor);
       end;
       if Advance then Inc(FStage);
     except on E:Exception do begin
       FError:=E.ClassName+': '+E.Message;Logger.Warning('[AmbientPeople] '+FError);
-      FreeAndNil(FWorker);FWarmup.Finish;FreeAndNil(FShadows[FIndex]);
-      FreeAndNil(FAnimation[FIndex]);FreeAndNil(FActors[FIndex]);
-      if FDefinitions[FIndex]=nil then FreeAndNil(FCharacters[FIndex])else FCharacters[FIndex]:=nil;
-      FDefinitions[FIndex]:=nil;FreeAndNil(FRoots[FIndex]);FStage:=5;
+      FreeAndNil(FWorker);FWarmup.Finish;FreeAndNil(FLooks[FIndex].Shadow);
+      FreeAndNil(FLooks[FIndex].Animation);FreeAndNil(FLooks[FIndex].Actor);
+      if FLooks[FIndex].Definition=nil then FreeAndNil(FLooks[FIndex].Model)else FLooks[FIndex].Model:=nil;
+      FLooks[FIndex].Definition:=nil;FreeAndNil(FLooks[FIndex].Root);FStage:=5;
     end end;
     if FStage>=5 then begin
-      Inc(FIndex);FStage:=0;
-      if FReady then begin FWarmIndex:=AmbientModelCount;FWarmup.Finish end;
+      FStage:=0;
+      if FOffSeason[FIndex]=nil then begin
+        FOffSeason[FIndex]:=FLooks[FIndex];
+        if FOffSeason[FIndex].Root<>nil then A.Actor.Scene.Remove(FOffSeason[FIndex].Root);
+        FLooks[FIndex]:=TPedestrianOutfit.Create;
+        FLooks[FIndex].Profile:=AmbientPoolProfile(FIndex,FSeed,FWinter);
+      end else Inc(FIndex);
     end;
   finally FMaxPrepareMs:=Max(FMaxPrepareMs,GetTickCount64-Tick);FPreparing:=False end;
 end;
@@ -518,6 +576,7 @@ begin
   Hide;FModels.ResetOrigin;FLanes:=Lanes;FAvatar:=Avatar;FPasserDebt:=0;FPassers:=nil;
   if Avatar<>nil then FModels.StartAt(Avatar.State.WorldPosition);FClock:=0;FRetryAt:=0;FStarted:=False;FSerial:=0;
   FNextAt:=3+(FSeed mod 4);FSpectators.Reset(Avatar);
+  if FDogs<>nil then FDogs.Reset;
 end;
 procedure TAmbientPeople.Hide(Index:Integer);
 var A:TLocalBotAgent;H,I:Integer;
@@ -525,7 +584,8 @@ begin
   for I:=0 to AmbientModelCount-1 do begin
     if(Index>=0)and(I<>Index)then Continue;
     A:=FAgents[I];if (A=nil) or not A.Spawned then Continue;
-    if FAnimation[I]<>nil then FAnimation[I].Reset;
+    if FDogs<>nil then FDogs.RemoveOwner(I);
+    if FLooks[I].Animation<>nil then FLooks[I].Animation.Reset;
     FFarBody[I]:=False;
     FPlacement.Remove(A.Actor.Transform);A.Visible:=False;A.Spawned:=False;
     A.PowerControl.SetEnabled(False);A.State.CurrentSpeed:=0;
@@ -568,9 +628,9 @@ begin
   A.StartGroundPending:=True;A.StepDebt:=0;A.AnimationDebt:=0;
   A.State.GroundQuery:=FAvatar.State.GroundQuery;A.State.SlopeQuery:=FAvatar.State.GroundQuery;
   A.State.PositionConstraint:=FAvatar.State.PositionConstraint;
-  A.State.TravelTargetSpeed:=FProfiles[Index].Speed;A.State.AppliedPowerWatts:=0;
+  A.State.TravelTargetSpeed:=FLooks[Index].Profile.Speed;A.State.AppliedPowerWatts:=0;
   A.PowerControl.SetDesiredPower(0);A.PowerControl.SetEnabled(True);A.SetPhysicsLOD(plReduced);
-  FRoots[Index].Exists:=FRenderEnabled;FRoots[Index].Visible:=True;FDetail[Index]:=True;
+  FLooks[Index].Root.Exists:=FRenderEnabled;FLooks[Index].Root.Visible:=True;FDetail[Index]:=True;
   PlaceTrafficAgent(FLanes,A);AnimateCharacter(Index,0,0,0);
   FPlacement.Add(A.Actor.Transform);
 
@@ -584,7 +644,7 @@ var R,Walk:TAmbientRoute;A:TLocalBotAgent;P:TVector3;Ground,CameraDist,Dist,Star
     Pos.Segment:=0;Pos.T:=0;A.Path.AdvanceFollow(Pos,StartAt);
   end;
 begin
-  Result:=False;if not FReady or FAgents[Index].Spawned or(FCharacters[Index]=nil)or(FAvatar=nil)then Exit;
+  Result:=False;if not FReady or FAgents[Index].Spawned or(FLooks[Index].Model=nil)or(FAvatar=nil)then Exit;
   Reverse:=((FSeed+Cardinal(FSerial))mod 3)<>0;
   if not BuildRoute(Reverse,Ahead,R)then Exit;
   { Keep the cyclic follower's artificial closing corner behind the actor. }
@@ -612,17 +672,28 @@ begin
   Inc(FSerial);FSerials[Index]:=FSerial;
   FBehavior[Index]:=Default(TSpectatorState);FBehavior[Index].Action:=saWalk;
   FBehavior[Index].Clock:=FSerial*0.71;FBehavior[Index].Gesture:=WaitingGesture(FSeed+Cardinal(FSerial),FBehavior[Index].Clock);
-  FWatchYaw[Index]:=0;Attach(Index);Inc(FSpawned);Result:=True;
+  FWatchYaw[Index]:=0;
+  Attach(Index);
+  { Reserve the pedestrian line before evaluating the ground beside
+    the owner. Prior to placement this is still the road centre. }
+  if (FDogs<>nil) and (FLooks[Index].Profile.Kind=akWalker) then begin
+    FDogs.TryCompanion(Index,FSerial,A,R.Footway);
+    if FDogs.OnLead(Index) then with FBehavior[Index].Gesture do begin
+      WaitingPose:=wpEasy; Side:=-1; LeadHand:=True;
+    end;
+  end;
+  Inc(FSpawned);Result:=True;
 end;
 procedure TAmbientPeople.SetRenderEnabled(Enabled:Boolean);
 var I:Integer;
 begin
   FRenderEnabled:=Enabled;
   FModels.Crowd.Exists:=Enabled;
+  FModels.Dogs.Exists:=Enabled;
   { A rendering toggle must not discard route/pose/streaming state. In
     particular a paused scene cannot respawn a discarded population. }
   for I:=0 to AmbientModelCount-1 do
-    if FRoots[I]<>nil then FRoots[I].Exists:=Enabled;
+    if FLooks[I].Root<>nil then FLooks[I].Root.Exists:=Enabled;
   FSpectators.SetRenderEnabled(Enabled);
 end;
 procedure TAmbientPeople.SamplePassers;
@@ -652,11 +723,17 @@ begin
   FPasserDebt:=FPasserDebt-Dt;
   if Enabled and (FPasserDebt<=0) then begin SamplePassers;FPasserDebt:=0.08 end;
   FSpectators.Update(Dt,Enabled and((FCompany=nil)or(FCompany.RenderLimit<>0)),FPassers);
-  if not Enabled or((FCompany<>nil)and(FCompany.RenderLimit=0))then begin Hide;Exit end;
+  if not Enabled or((FCompany<>nil)and(FCompany.RenderLimit=0))then begin
+    Hide;
+    if FDogs<>nil then FDogs.Reset;
+    Exit;
+  end;
   if not FReady or(FAvatar=nil)or(Dt<=0)then Exit;
   if Abs(FAvatar.State.CurrentSpeed)>0.2 then FStarted:=True;
   if not FStarted then Exit;
   FClock:=FClock+Dt;
+  if FDogs<>nil then
+    FDogs.UpdateLoose(FAvatar,FPassers,TDogRoadQuery(FRoadQuery),FViewport.Camera.Translation,Dt);
   for I:=0 to AmbientModelCount-1 do if FAgents[I].Spawned then begin
     A:=FAgents[I];Dist:=(A.State.WorldPosition-FAvatar.State.WorldPosition).Length;
     CameraRelation(A.State.WorldPosition,CameraDist,InCamera);
@@ -666,7 +743,7 @@ begin
   end;
   if(FClock<FNextAt)or(FClock<FRetryAt)then Exit;
   Index:=-1;
-  for I:=0 to AmbientModelCount-1 do if not FAgents[I].Spawned and(FCharacters[I]<>nil)then begin Index:=I;Break end;
+  for I:=0 to AmbientModelCount-1 do if not FAgents[I].Spawned and(FLooks[I].Model<>nil)then begin Index:=I;Break end;
   if Index<0 then Exit;
   FRetryAt:=FClock+2;
   { Ahead of a chase camera, less than 100 m is deliberately rejected by
@@ -739,7 +816,14 @@ begin
   OnShoulder:=FRoutes[Index].Footway or (FYields[Index].Safe and
     (TVector3.DotProduct(A.State.WorldPosition-Center,Right)>=Width*0.5+0.06));
   StepPassingPerson(FBehavior[Index],Seed,Dt,Distance,WatchSpeed,
-    Abs(A.State.CurrentSpeed),OnShoulder);
+    Abs(A.State.CurrentSpeed),OnShoulder and ((FDogs=nil) or not FDogs.OnLead(Index)));
+  if (FDogs<>nil) and FDogs.OnLead(Index) then begin
+    { Keep the right hand free of phones, applause and flags. }
+    with FBehavior[Index].Gesture do begin
+      WaitingPose:=wpEasy; Side:=-1; LeadHand:=True;
+      Wave:=0; Clap:=0; Dance:=0; CheckWrist:=0;
+    end;
+  end;
   DesiredYaw:=0;
   if not PersonIsWalking(FBehavior[Index].Action) and (Abs(A.State.CurrentSpeed)<0.35) then
     DesiredYaw:=ArcTan2(ToRider.X*Dir.Z-ToRider.Z*Dir.X,ToRider.X*Dir.X+ToRider.Z*Dir.Z);
@@ -761,12 +845,13 @@ var A:TLocalBotAgent;Target:Single;I:Integer;
 begin
   if Dt<=0 then Exit;
   for I:=0 to AmbientModelCount-1 do if FAgents[I].Spawned then begin
-    A:=FAgents[I];Target:=FProfiles[I].Speed*(1+0.035*Sin(FClock*0.15+I*2));
+    A:=FAgents[I];Target:=FLooks[I].Profile.Speed*(1+0.035*Sin(FClock*0.15+I*2));
     if A.State.CumulativeDistance>FRoutes[I].Length-8 then Target:=0;
     if FAvatar.State.FreeTravel and((FAvatar.State.WorldPosition-A.State.WorldPosition).Length<2)then Target:=0;
     if not PersonIsWalking(FBehavior[I].Action) then Target:=0;
     A.State.TravelTargetSpeed:=Target;
     A.UpdateOffline(Dt,1/60,Max(4,Min(64,Ceil(Dt*60)+2)));
+    if FDogs<>nil then FDogs.UpdateCompanion(I,A,FRoutes[I].Footway,Dt);
   end;
 end;
 procedure TAmbientPeople.OfferLocalShadows(Shadows:TLocalLightShadows);
@@ -774,9 +859,10 @@ var I:Integer;
 begin
   if not FReady or not FRenderEnabled then Exit;
   FSpectators.OfferLocalShadows(Shadows);
-  for I:=0 to High(FAnimation) do
-    if FDetail[I] and (FAnimation[I]<>nil) and (FAgents[I]<>nil) and FAgents[I].Spawned and
-       FRoots[I].Exists and FRoots[I].Visible then FAnimation[I].OfferLocalShadow(Shadows);
+  if (FDogs<>nil) and FModels.Dogs.Visible and FModels.Dogs.Exists then FDogs.OfferLocalShadows(Shadows);
+  for I:=0 to High(FLooks) do
+    if FDetail[I] and (FLooks[I].Animation<>nil) and (FAgents[I]<>nil) and FAgents[I].Spawned and
+       FLooks[I].Root.Exists and FLooks[I].Root.Visible then FLooks[I].Animation.OfferLocalShadow(Shadows);
 end;
 
 procedure TAmbientPeople.SetSun(const Direction:TVector3);
@@ -784,9 +870,9 @@ var I:Integer;
 begin
   FSun:=Direction;FHasSun:=True;FSpectators.SetSun(Direction);
   for I:=0 to AmbientModelCount-1 do
-    if FCharacters[I]<>nil then begin
-      if FActors[I]<>nil then FActors[I].SetWorldSunDirection(FSun)
-      else FCharacters[I].SetWorldSunDirection(FSun);
+    if FLooks[I].Model<>nil then begin
+      if FLooks[I].Actor<>nil then FLooks[I].Actor.SetWorldSunDirection(FSun)
+      else FLooks[I].Model.SetWorldSunDirection(FSun);
     end;
 end;
 
@@ -794,83 +880,153 @@ procedure TAmbientPeople.PrepareMotion(Index:Integer;Dt,Speed,Slope,Phase:Single
 var Distance:Single;
 begin
   with FBehavior[Index].Turn do
-    FAnimation[Index].Place(FActors[Index],FAgents[Index].Actor.Scene,
+    FLooks[Index].Animation.Place(FLooks[Index].Actor,FAgents[Index].Actor.Scene,
       Vector3(Center.X*Cos(FWatchYaw[Index])-Center.Y*Sin(FWatchYaw[Index]),
         FBehavior[Index].JumpHeight,Center.X*Sin(FWatchYaw[Index])+Center.Y*Cos(FWatchYaw[Index]))*
-        Max(0.6,FAnimation[Index].GaitScale),ModelBaseYRotation+FWatchYaw[Index],
+        Max(0.6,FLooks[Index].Animation.GaitScale),ModelBaseYRotation+FWatchYaw[Index],
       FDetail[Index] and Initialized and (Abs(Speed)<0.12));
-  if FHasSun then FActors[Index].SetWorldSunDirection(FSun);
-  FActors[Index].BreathPhase:=FBreathPhase[Index];FActors[Index].BreathLoad:=FBreathLoad[Index];
+  if FHasSun then FLooks[Index].Actor.SetWorldSunDirection(FSun);
+  FLooks[Index].Actor.BreathPhase:=FBreathPhase[Index];FLooks[Index].Actor.BreathLoad:=FBreathLoad[Index];
   Distance:=(FAgents[Index].State.WorldPosition-FViewport.Camera.Translation).Length;
   if HandItemFor(FBehavior[Index].Gesture.WaitingPose)=hiFlag then
-    FAnimation[Index].LocateFlag(FSeed+Cardinal(FSerials[Index]),FAgents[Index].State.WorldPosition);
-  FAnimation[Index].Prepare(FBehavior[Index].Gesture,Dt,Speed,Pi/2,Slope,Phase,Distance,FDetail[Index],-1,Still);
+    FLooks[Index].Animation.LocateFlag(FSeed+Cardinal(FSerials[Index]),FAgents[Index].State.WorldPosition);
+  FLooks[Index].Animation.Prepare(FBehavior[Index].Gesture,Dt,Speed,Pi/2,Slope,Phase,Distance,FDetail[Index],-1,Still);
 end;
 
 procedure TAmbientPeople.AnimateCharacter(Index:Integer;Dt,Speed,Slope:Single;Phase:Single);
 var C:TCharacterInstance;
 begin
-  C:=FCharacters[Index];if C=nil then Exit;
-  if FActors[Index]<>nil then begin
-    if FAnimation[Index]=nil then begin
-      C:=FActors[Index].AcquireEvaluation;
-      try FAnimation[Index]:=TPedestrianAnimator.Create(FActors[Index],C,FModels,FProfiles[Index])
-      finally FActors[Index].CommitIfEvaluating end;
+  C:=FLooks[Index].Model;if C=nil then Exit;
+  if FLooks[Index].Actor<>nil then begin
+    if FLooks[Index].Animation=nil then begin
+      C:=FLooks[Index].Actor.AcquireEvaluation;
+      try FLooks[Index].Animation:=TPedestrianAnimator.Create(FLooks[Index].Actor,C,FModels,FLooks[Index].Profile)
+      finally FLooks[Index].Actor.CommitIfEvaluating end;
     end;
-    PrepareMotion(Index,Dt,Speed,Slope,Phase);FAnimation[Index].Apply;
-    FBreathPhase[Index]:=FActors[Index].BreathPhase;FBreathLoad[Index]:=FActors[Index].BreathLoad;
+    PrepareMotion(Index,Dt,Speed,Slope,Phase);FLooks[Index].Animation.Apply;
+    FBreathPhase[Index]:=FLooks[Index].Actor.BreathPhase;FBreathLoad[Index]:=FLooks[Index].Actor.BreathLoad;
     Exit;
   end;
   { Build the first definition from its source once. Every live person is
     instantiated from that definition and goes through TPedestrianAnimator. }
   try
-    if(FDefinitions[Index]<>nil)and(FDefinitions[Index].Definition.Extension<>nil)then
-      FDefinitions[Index].Definition.Extension.SetNativePose(True);
+    if(FLooks[Index].Definition<>nil)and(FLooks[Index].Definition.Definition.Extension<>nil)then
+      FLooks[Index].Definition.Definition.Extension.SetNativePose(True);
     C.AnimateLocomotion(Dt,Speed,Pi/2,Slope,Phase,FDetail[Index],FBreathPhase[Index],FBreathLoad[Index]);
     if FDetail[Index]then begin
       if FHasSun then C.SetWorldSunDirection(FSun);
       if C.Scene.RenderOptions.CachedAnimationRevision<>0 then
         Inc(C.Scene.RenderOptions.CachedAnimationRevision);
     end;
-    if FActors[Index]<>nil then FActors[Index].EndEvaluation;
-  finally if FActors[Index]<>nil then FActors[Index].CancelEvaluation end;
+    if FLooks[Index].Actor<>nil then FLooks[Index].Actor.EndEvaluation;
+  finally if FLooks[Index].Actor<>nil then FLooks[Index].Actor.CancelEvaluation end;
 end;
 
+function WalkSlope(A:TLocalBotAgent):Single;inline;
+begin
+  Result:=Tan(DegToRad(EnsureRange(A.State.CurrentGroundPitch,-40,40)));
+end;
+
+procedure TAmbientPeople.UpdateOutfits;
+var I:Integer;Winter:Boolean;A:TLocalBotAgent;Current,Next:TPedestrianOutfit;
+begin
+  if not FReady then Exit;
+  Winter:=WorldSnowCover>0.18;
+  if (FWinter=Winter) and not FChangePending then Exit;
+  FWinter:=Winter;
+  FChangePending:=not FSpectators.SelectOutfits(Winter);
+  for I:=0 to High(FLooks) do begin
+    Current:=FLooks[I];Next:=FOffSeason[I];A:=FAgents[I];
+    if (Next.Actor=nil) or (Current.Actor=nil) then Continue;
+    if Current.Profile.Winter=Winter then begin
+      if Next.Animation.PosePending then Next.Animation.Invalidate;
+      Continue;
+    end;
+    if A.Spawned and FDetail[I] then begin
+      Next.Actor.BreathPhase:=FBreathPhase[I];Next.Actor.BreathLoad:=FBreathLoad[I];
+      if FHasSun then Next.Actor.SetWorldSunDirection(FSun);
+      if FBehavior[I].Gesture.WaitingPose=wpFlag then
+        Next.Animation.LocateFlag(FSeed+Cardinal(FSerials[I]),A.State.WorldPosition);
+      if not Next.Animation.OutfitPoseReady(FBehavior[I].Gesture,A.State.CurrentSpeed,Pi/2,
+        WalkSlope(A),
+        Current.Actor.Simulation.GaitPhase,(A.State.WorldPosition-FViewport.Camera.Translation).Length) then begin
+        FChangePending:=True;Continue;
+      end;
+    end;
+    Next.Actor.Translation:=Current.Actor.Translation;
+    Next.Root.Exists:=Current.Root.Exists;Next.Root.Visible:=Current.Root.Visible;
+    Current.Animation.Reset;
+    A.Actor.Scene.Remove(Current.Root);A.Actor.Scene.Add(Next.Root);
+    FLooks[I]:=Next;FOffSeason[I]:=Current;
+  end;
+end;
 procedure TAmbientPeople.BeginAnimation(Dt:Single;Enabled:Boolean);
 var I:Integer;A:TLocalBotAgent;
 begin
+  UpdateOutfits;
   FSpectators.BeginAnimation(Dt,Enabled);
   if not Enabled then Exit;
   for I:=0 to High(FAgents) do if FAgents[I].Spawned then begin
     A:=FAgents[I];
-    if FDetail[I] and FAnimation[I].Poll then begin
-      FBreathPhase[I]:=FActors[I].BreathPhase;FBreathLoad[I]:=FActors[I].BreathLoad;
+    if FDetail[I] and FLooks[I].Animation.Poll then begin
+      FBreathPhase[I]:=FLooks[I].Actor.BreathPhase;FBreathLoad[I]:=FLooks[I].Actor.BreathLoad;
     end;
     if Dt<=0 then begin
-      if not FDetail[I] or not FAnimation[I].NeedsStill(FBehavior[I].Gesture,
+      if not FDetail[I] or not FLooks[I].Animation.NeedsStill(FBehavior[I].Gesture,
         (A.State.WorldPosition-FViewport.Camera.Translation).Length) then Continue;
     end;
-    PrepareMotion(I,Dt,A.State.CurrentSpeed,Tan(DegToRad(EnsureRange(A.State.CurrentGroundPitch,-40,40))),-1,Dt<=0);
-    if Dt<=0 then FAnimation[I].Apply;
+    PrepareMotion(I,Dt,A.State.CurrentSpeed,WalkSlope(A),-1,Dt<=0);
+    if Dt<=0 then FLooks[I].Animation.Apply;
   end;
 end;
+function TAmbientPeople.LeadPoint(Index:Integer;out P:TVector3):Boolean;
+var D:TVector3;
+begin
+  Result:=(Index>=0) and (Index<AmbientModelCount) and FAgents[Index].Spawned;
+  if not Result then Exit;
+  if FDetail[Index] and (FLooks[Index].Animation<>nil) and
+    FLooks[Index].Animation.LeadPoint(P) then Exit;
+  { Distant walkers have no live armature. Use the same height as their proxy. }
+  D:=FAgents[Index].State.ForwardDir;
+  P:=FAgents[Index].State.WorldPosition+D*0.17+
+    Vector3(-D.Z*0.29,FLooks[Index].Profile.Body.HeightCm*0.0052,D.X*0.29);
+end;
+
 procedure TAmbientPeople.Animate(Dt:Single;Enabled:Boolean);
 var I:Integer;
 begin
   FSpectators.Animate(Dt,Enabled);
-  if (Dt<=0) or not Enabled then Exit;
-  for I:=0 to High(FAgents) do if FAgents[I].Spawned then begin
-    FAnimation[I].Apply;
-    FBreathPhase[I]:=FActors[I].BreathPhase;FBreathLoad[I]:=FActors[I].BreathLoad;
+  if (Dt>0) and Enabled then for I:=0 to High(FAgents) do if FAgents[I].Spawned then begin
+    FLooks[I].Animation.Apply;
+    FBreathPhase[I]:=FLooks[I].Actor.BreathPhase;FBreathLoad[I]:=FLooks[I].Actor.BreathLoad;
   end;
+  if FDogs<>nil then
+    FDogs.Draw(FDogContext,FViewport.Camera.Translation,FDogView and FRenderEnabled,@LeadPoint);
 end;
 procedure TAmbientPeople.RefreshPose(Character:TCharacterInstance);
 var A:TLocalBotAgent;I:Integer;
 begin
-  for I:=0 to AmbientModelCount-1 do if FAgents[I].Spawned and(Character=FCharacters[I])then begin
+  for I:=0 to AmbientModelCount-1 do if FAgents[I].Spawned and(Character=FLooks[I].Model)then begin
     A:=FAgents[I];
-    AnimateCharacter(I,0,A.State.CurrentSpeed,Tan(DegToRad(EnsureRange(A.State.CurrentGroundPitch,-40,40))));
+    AnimateCharacter(I,0,A.State.CurrentSpeed,WalkSlope(A));
   end;
+end;
+
+procedure TAmbientPeople.OfferCameraDetails(var Search:TDetailSearch);
+var I:Integer;
+begin
+  if not FReady or not FRenderEnabled or ((FCompany<>nil) and (FCompany.RenderLimit=0)) then Exit;
+  if FDogs<>nil then FDogs.OfferCameraDetails(Search);
+  FSpectators.OfferCameraDetails(Search);
+  { A walker may cross the line of sight to a seated spectator. Sample
+    these neighbours only once when choosing a new spectator shot. }
+  if (Search.Foreground=nil) or (Search.Best.Kind<>dkFan) then Exit;
+  for I:=0 to AmbientModelCount-1 do
+    if (FLooks[I].Root<>nil) and FLooks[I].Root.ExistsInRoot and
+       (FAgents[I]<>nil) and FAgents[I].Spawned then
+      OfferForeground(Search,0,FLooks[I].Root.Translation,
+        FAgents[I].State.ForwardDir*FAgents[I].State.CurrentSpeed,
+        FLooks[I].Profile.Body.HeightCm*0.01);
 end;
 
 procedure TAmbientPeople.OfferCameraPeople(var Lens:TPeopleLensPath);
@@ -879,9 +1035,9 @@ begin
   if (FCompany<>nil)and(FCompany.RenderLimit=0) then Exit;
   FSpectators.OfferCameraPeople(Lens);
   for I:=0 to AmbientModelCount-1 do
-    if (FRoots[I]<>nil)and(FRoots[I].ExistsInRoot)and(FAgents[I]<>nil)and FAgents[I].Spawned then
-      Lens.Offer(FRoots[I].Translation,FAgents[I].State.ForwardDir,FAgents[I].State.CurrentSpeed,
-        FProfiles[I].Body.HeightCm*0.01,True);
+    if (FLooks[I].Root<>nil)and(FLooks[I].Root.ExistsInRoot)and(FAgents[I]<>nil)and FAgents[I].Spawned then
+      Lens.Offer(FLooks[I].Root.Translation,FAgents[I].State.ForwardDir,FAgents[I].State.CurrentSpeed,
+        FLooks[I].Profile.Body.HeightCm*0.01,True);
 end;
 
 procedure TAmbientPeople.BeginVisibility(const Context:TRiderVisibilityContext;Enabled:Boolean);
@@ -892,29 +1048,30 @@ end;
 procedure TAmbientPeople.UpdateVisibility(const Context:TRiderVisibilityContext;Enabled:Boolean;PhysicsDt:Single);
 var I:Integer;Needed,WasNeeded,RenderVisible:Boolean;P,D:TVector3;Phase:Single;
 begin
+  FDogView:=Enabled; FDogContext:=Context;
   FModels.Crowd.BeginView(FViewport);
   FSpectators.ApplyVisibility;
-  for I:=0 to AmbientModelCount-1 do if(FCharacters[I]<>nil)and(FRoots[I]<>nil)then begin
-    Needed:=Enabled and(FRoots[I].World<>nil)and FRoots[I].ExistsInRoot and
-      (not RiderVisibilityEnabled or Context.Visible(FRoots[I].WorldTranslation,
-        FProfiles[I].Body.HeightCm*0.01));
+  for I:=0 to AmbientModelCount-1 do if(FLooks[I].Model<>nil)and(FLooks[I].Root<>nil)then begin
+    Needed:=Enabled and(FLooks[I].Root.World<>nil)and FLooks[I].Root.ExistsInRoot and
+      (not RiderVisibilityEnabled or Context.Visible(FLooks[I].Root.WorldTranslation,
+        FLooks[I].Profile.Body.HeightCm*0.01));
     WasNeeded:=FDetail[I];
     RenderVisible:=Needed;
     if Needed and(FLanes<>nil)and(FAgents[I]<>nil)then
       RenderVisible:=FLanes.RecoveryModelVisible(FLanes.FindRider(FAgents[I]));
-    FFarBody[I]:=RenderVisible and (FActors[I]<>nil) and
-      FModels.Crowd.SelectFar(FRoots[I].WorldTranslation,FProfiles[I].Body.HeightCm*0.01,FFarBody[I]);
+    FFarBody[I]:=RenderVisible and (FLooks[I].Actor<>nil) and
+      FModels.Crowd.SelectFar(FLooks[I].Root.WorldTranslation,FLooks[I].Profile.Body.HeightCm*0.01,FFarBody[I]);
     if FFarBody[I] then begin
       P:=FAgents[I].State.WorldPosition;
       P.Y:=P.Y+FBehavior[I].JumpHeight;
-      D:=FRoots[I].WorldTransform.MultDirection(Vector3(0,0,1));
-      Phase:=FActors[I].Simulation.GaitPhase;
+      D:=FLooks[I].Root.WorldTransform.MultDirection(Vector3(0,0,1));
+      Phase:=FLooks[I].Actor.Simulation.GaitPhase;
       FModels.Crowd.AddBody(P,ArcTan2(D.X,D.Z),Phase,FAgents[I].State.CurrentSpeed,
-        FBehavior[I].Gesture,FProfiles[I]);
+        FBehavior[I].Gesture,FLooks[I].Profile);
     end;
     FDetail[I]:=RenderVisible and not FFarBody[I];
-    FRoots[I].Visible:=FDetail[I];
-    if WasNeeded and not FDetail[I] and (FAnimation[I]<>nil) then FAnimation[I].Invalidate;
+    FLooks[I].Root.Visible:=FDetail[I];
+    if WasNeeded and not FDetail[I] and (FLooks[I].Animation<>nil) then FLooks[I].Animation.Invalidate;
   end;
   FModels.Crowd.Publish;
 end;
@@ -924,14 +1081,15 @@ var Distance:Single;InCamera:Boolean;I:Integer;
 begin
   FSpectators.AppendShadowCasters(List);
   if FModels.Crowd.Visible and FModels.Crowd.Exists then List.Add(FModels.Crowd);
+  if FModels.Dogs.Visible and FModels.Dogs.Exists then List.Add(FModels.Dogs);
   for I:=0 to AmbientModelCount-1 do if FAgents[I].Spawned then begin
-    if not FRoots[I].Visible or not FRoots[I].Exists then Continue;
+    if not FLooks[I].Root.Visible or not FLooks[I].Root.Exists then Continue;
     CameraRelation(FAgents[I].State.WorldPosition,Distance,InCamera);
-    FShadows[I].Active:=not UseRtx and(Distance>24);
-    if(FActors[I]<>nil)and(FActors[I].CurrentFrame.GpuProducer<>nil)then FShadows[I].Active:=False;
-    FShadows[I].CastShadows:=not UseRtx;
-    if FShadows[I].Active then begin FShadows[I].UpdateCharacter(ReadCharacter(I));List.Add(FShadows[I])end
-    else List.Add(FRoots[I]);
+    FLooks[I].Shadow.Active:=not UseRtx and(Distance>24);
+    if(FLooks[I].Actor<>nil)and(FLooks[I].Actor.CurrentFrame.GpuProducer<>nil)then FLooks[I].Shadow.Active:=False;
+    FLooks[I].Shadow.CastShadows:=not UseRtx;
+    if FLooks[I].Shadow.Active then begin FLooks[I].Shadow.UpdateCharacter(ReadCharacter(I));List.Add(FLooks[I].Shadow)end
+    else List.Add(FLooks[I].Root);
   end;
 end;
 function TAmbientPeople.CaptureReplay:TAmbientReplay;
@@ -939,13 +1097,16 @@ var I:Integer;
 begin
   Result:=Default(TAmbientReplay);Result.Clock:=FClock;Result.NextAt:=FNextAt;
   Result.Started:=FStarted;Result.Serial:=FSerial;Result.Spectators:=FSpectators.CaptureReplay;
+  if FDogs<>nil then Result.Dogs:=FDogs.Replay;
   for I:=0 to AmbientModelCount-1 do begin
     Result.Slots[I].Active:=FAgents[I].Spawned;Result.Slots[I].Serial:=FSerials[I];
+    { The arm holding a lead also follows the breathing cycle. }
+    Result.Slots[I].BreathPhase:=FBreathPhase[I];Result.Slots[I].BreathLoad:=FBreathLoad[I];
     if not FAgents[I].Spawned then Continue;
     Result.Slots[I].Behavior:=FBehavior[I];Result.Slots[I].WatchYaw:=FWatchYaw[I];
     Result.Slots[I].Route:=FRoutes[I];Result.Slots[I].Yield:=FYields[I];
     Result.Slots[I].State:=FAgents[I].CaptureReplay;
-    if FActors[I]<>nil then Result.Slots[I].Phase:=FActors[I].Simulation.GaitPhase
+    if FLooks[I].Actor<>nil then Result.Slots[I].Phase:=FLooks[I].Actor.Simulation.GaitPhase
     else Result.Slots[I].Phase:=ReadCharacter(I).GaitPhase;
     Result.Slots[I].AnimationDebt:=FAgents[I].AnimationDebt;
   end;
@@ -959,16 +1120,20 @@ begin
     Refresh on the next BeforePhysics, after the lanes are restored. }
   FPassers:=nil;FPasserDebt:=0;
   FSpectators.RestoreReplay(State.Spectators);
+  if FDogs<>nil then FDogs.Restore(State.Dogs);
   for I:=0 to AmbientModelCount-1 do begin
     FSerials[I]:=State.Slots[I].Serial;
-    if not State.Slots[I].Active or(FCharacters[I]=nil)then Continue;
+    FBreathPhase[I]:=State.Slots[I].BreathPhase;FBreathLoad[I]:=State.Slots[I].BreathLoad;
+    if not State.Slots[I].Active or(FLooks[I].Model=nil)then Continue;
     FRoutes[I]:=State.Slots[I].Route;A:=FAgents[I];A.Path.SetLevelScene(nil);
     A.Path.LoadFromMemory(Slice(FRoutes[I].Points,FRoutes[I].Count),Slice(FRoutes[I].Widths,FRoutes[I].Count));A.Path.BakeWorldPoints;
     A.Path.UsePreparedCornerHints(False);A.Path.CarrotWobbleEnabled:=False;
     FBehavior[I]:=State.Slots[I].Behavior;FWatchYaw[I]:=State.Slots[I].WatchYaw;
     Attach(I);A.RestoreReplay(State.Slots[I].State);A.AnimationDebt:=State.Slots[I].AnimationDebt;
     FYields[I]:=State.Slots[I].Yield;
-    AnimateCharacter(I,0,A.State.CurrentSpeed,0,State.Slots[I].Phase);
+    { Use the same footing as a stationary refresh after a camera change.
+      A flat first pose shifts the arm and lead when the walker is on a slope. }
+    AnimateCharacter(I,0,A.State.CurrentSpeed,WalkSlope(A),State.Slots[I].Phase);
   end;
 end;
 function TAmbientPeople.ProbeSpawn(Kind:TAmbientKind;Ahead:Single):Boolean;
@@ -988,33 +1153,34 @@ begin
   Result.Add('character_cpu_evaluations',Int64(CharacterCpuEvaluations));
   Result.Add('warmup',FWarmup.Diagnostics);
   Result.Add('spectators',FSpectators.Diagnostics);
+  if FDogs<>nil then Result.Add('dogs',FDogs.Diagnostics);
   Result.Add('roaming_capacity',AmbientModelCount);
   Result.Add('distant_count',FModels.Crowd.CountVisible);
   for I:=0 to AmbientModelCount-1 do begin
     P:=FAgents[I].State.WorldPosition;
-    O:=TJSONObject.Create(['name',FProfiles[I].Name,'catalog_index',FProfiles[I].CatalogIndex,
-      'kind',Ord(FProfiles[I].Kind),'sex',FProfiles[I].Body.Sex,'speed',FAgents[I].State.CurrentSpeed,
+    O:=TJSONObject.Create(['name',FLooks[I].Profile.Name,'catalog_index',FLooks[I].Profile.CatalogIndex,
+      'kind',Ord(FLooks[I].Profile.Kind),'sex',FLooks[I].Profile.Body.Sex,'speed',FAgents[I].State.CurrentSpeed,
       'distance',FAgents[I].State.CumulativeDistance,'x',P.X,'y',P.Y,'z',P.Z,
-      'loaded',FCharacters[I]<>nil,'visible',FAgents[I].Spawned,'top',FProfiles[I].Outfit[0],
-      'bottom',FProfiles[I].Outfit[1],'outer',FProfiles[I].Outfit[2],'feet',FProfiles[I].Outfit[3]]);
+      'winter',FLooks[I].Profile.Winter,'loaded',FLooks[I].Model<>nil,'visible',FAgents[I].Spawned,'top',FLooks[I].Profile.Outfit[0],
+      'bottom',FLooks[I].Profile.Outfit[1],'outer',FLooks[I].Profile.Outfit[2],'feet',FLooks[I].Profile.Outfit[3]]);
     O.Add('role',PersonRoleName(FBehavior[I].Action));O.Add('action',SpectatorActionName(FBehavior[I].Action));
     O.Add('waiting_pose',WaitingPoseName(FBehavior[I].Gesture.WaitingPose));
-    if (FAnimation[I]<>nil) and FDetail[I] and FAgents[I].Spawned then FAnimation[I].DescribeFace(O);
-    O.Add('item_visible',(FAnimation[I]<>nil) and FDetail[I] and FAgents[I].Spawned and FAnimation[I].ItemVisible);
-    if (FAnimation[I]<>nil) and FAgents[I].Spawned and (FBehavior[I].Gesture.WaitingPose=wpFlag) then FAnimation[I].DescribeFlag(O);
+    if (FLooks[I].Animation<>nil) and FDetail[I] and FAgents[I].Spawned then FLooks[I].Animation.DescribeFace(O);
+    O.Add('item_visible',(FLooks[I].Animation<>nil) and FDetail[I] and FAgents[I].Spawned and FLooks[I].Animation.ItemVisible);
+    if (FLooks[I].Animation<>nil) and FAgents[I].Spawned and (FBehavior[I].Gesture.WaitingPose=wpFlag) then FLooks[I].Animation.DescribeFlag(O);
     O.Add('serial',FSerials[I]);O.Add('yielding',FYields[I].Hold>0);
     O.Add('shoulder_safe',FYields[I].Safe);O.Add('shoulder_pending',FYields[I].Pending);
     O.Add('using_footway',FRoutes[I].Footway);
     O.Add('lane_offset',FAgents[I].State.LaneOffset);
     O.Add('road_width',FAgents[I].Path.RoadWidthAt(FAgents[I].Path.Position));
-    O.Add('distant',FFarBody[I]);O.Add('shared_render',FActors[I]<>nil);
-    if FCharacters[I]<>nil then begin
+    O.Add('distant',FFarBody[I]);O.Add('shared_render',FLooks[I].Actor<>nil);
+    if FLooks[I].Model<>nil then begin
       O.Add('on_foot',True);
-      if FActors[I]<>nil then begin
-        O.Add('phase',FActors[I].Simulation.GaitPhase);
-        O.Add('gpu_pose',FActors[I].CurrentFrame.GpuProducer<>nil);
-        O.Add('gpu_ready',FActors[I].GpuRenderReady);
-        O.Add('camera_distance',FActors[I].LastCameraDistance);
+      if FLooks[I].Actor<>nil then begin
+        O.Add('phase',FLooks[I].Actor.Simulation.GaitPhase);
+        O.Add('gpu_pose',FLooks[I].Actor.CurrentFrame.GpuProducer<>nil);
+        O.Add('gpu_ready',FLooks[I].Actor.GpuRenderReady);
+        O.Add('camera_distance',FLooks[I].Actor.LastCameraDistance);
       end else O.Add('phase',ReadCharacter(I).GaitPhase);
     end;
     Rows.Add(O);

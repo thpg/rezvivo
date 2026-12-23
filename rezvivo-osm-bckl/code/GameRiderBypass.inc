@@ -4,7 +4,7 @@ procedure PlanRiderShoulder(Manager:TLaneManager;Handle:Integer;A:TPhysicalAgent
 const Extra:array[0..5]of Single=(0.8,1.6,3,5,9,15);
 var Horizon,Offset,HalfRoad,Target,Entry,ReturnAt,Finish,T,Y,SideY,ReferenceY,Step:Single;
   Center,Dir,Right,Previous,P,Edge,Requested,Allowed,Move,StartCenter,Correction,HalfSize:TVector3;
-  Cursor:TPathPosition;K,Side,Variant:Integer;Found,KeepRight:Boolean;Plan:TTrafficIntent;
+  Cursor:TPathPosition;K,Side,Variant:Integer;Found,KeepRight,AllowWide:Boolean;Plan:TTrafficIntent;
   function CheckSegment(const Destination:TVector3;FromContact:Boolean=False):Boolean;
   var N,J,Fore,Across:Integer;Start,Sample,SideDir:TVector3;Distance:Single;
   begin
@@ -90,7 +90,7 @@ var Horizon,Offset,HalfRoad,Target,Entry,ReturnAt,Finish,T,Y,SideY,ReferenceY,St
     end;
   end;
   function ClearPath(Candidate,EntryLength:Single):Boolean;
-  var N,J:Integer;
+  var N,J:Integer;Rejoin:Single;
   begin
     Result:=False;Previous:=A.State.WorldPosition;ReferenceY:=Previous.Y;
     Plan:=Default(TTrafficIntent);Plan.Count:=1;Plan.Ready:=True;
@@ -104,9 +104,14 @@ var Horizon,Offset,HalfRoad,Target,Entry,ReturnAt,Finish,T,Y,SideY,ReferenceY,St
     end;
     N:=Max(1,Ceil((ReturnAt-EntryLength)/3));
     for J:=1 to N do if not AddPoint(EntryLength+(ReturnAt-EntryLength)*J/N,Candidate)then Exit;
+    { Rejoin the directed lane instead of steering at the centre line
+      beside queued oncoming cars. Narrow paths still use the centre. }
+    Cursor:=A.Path.Position;A.Path.AdvanceFollow(Cursor,Finish);
+    Rejoin:=A.Path.TrafficWidthAt(Cursor);
+    if KeepRight and (Rejoin>=4.5) then Rejoin:=Rejoin*0.25 else Rejoin:=0;
     N:=Max(3,Ceil((Finish-ReturnAt)/2));
     for J:=1 to N do begin
-      T:=J/N;if not AddPoint(ReturnAt+(Finish-ReturnAt)*T,Candidate*(1-T))then Exit;
+      T:=J/N;if not AddPoint(ReturnAt+(Finish-ReturnAt)*T,Candidate+(Rejoin-Candidate)*T)then Exit;
     end;
     Result:=True;
   end;
@@ -123,18 +128,26 @@ begin
   Correction:=A.State.WorldPosition-StartCenter-Right*Offset;Correction.Y:=0;
   HalfRoad:=A.Path.RoadWidthAt(Cursor)*0.5;
   Found:=False;Target:=0;
+  AllowWide:=not KeepRight and Manager.WideBypassAllowed(Handle);
   for K:=-2 to High(Extra)do begin
     { Check the near verge before leaving a two-way street. Wait
       behind a motor queue if the right edge has no safe support. }
-    if Found or (KeepRight and (K>1)) then Break;
+    if Found or ((K>1) and not AllowWide) then Break;
     for Side:=0 to 1 do begin
       if KeepRight and (Side<>0) then Break;
       if K=-2 then Target:=HalfRoad*0.66
       else if K=-1 then Target:=Max(0,HalfRoad-HalfSize.X-0.2)
       else Target:=HalfRoad+Extra[K];
       if not KeepRight and ((Offset<0)xor(Side=1))then Target:=-Target;
-      for Variant:=0 to 2 do begin
+      { A shallow departure straightens the bike first. The old minimum
+        angle (about 27 degrees) swung its tail back into the opposite
+        queue and rejected a clear strip immediately in front of it. }
+      for Variant:=-1 to 2 do begin
         Entry:=Max(3,Abs(Target-Offset)*2);
+        if Variant<0 then begin
+          if (Entry>=Horizon-9) or (K>1) then Continue;
+          Entry:=Min(Max(6,Abs(Target-Offset)*5),Horizon-9);
+        end;
         if Variant=1 then Entry:=1.0 else if Variant=2 then Entry:=0.2;
         if ClearPath(Target,Entry)then begin Found:=True;Break end;
       end;

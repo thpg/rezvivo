@@ -42,7 +42,7 @@ uses Osm3dSceneLighting,
   Osm3dWaterShader,
   Osm3dCompositeShader,
   Osm3dBuildingTextures,
-  Osm3dBuildingComposite, Osm3dFacadeLayout, Osm3dArchitecture,
+  Osm3dBuildingComposite, Osm3dBuildingFacade, Osm3dFacadeLayout, Osm3dArchitecture,
   Osm3dGeomFences,
   Osm3dFenceComposite,
   Osm3dGeomPlates,
@@ -145,12 +145,40 @@ type
     BridgeUnderside:TMesh;
   end;
   TPreparedCachedGroundTile = array of TPreparedCachedGroundMesh;
+  TTreeGroundStats = record
+    Corrections,Misses:Integer;
+    Maximum:Single;
+  end;
+
+  { Completed numerical work for a cached tile. The same ordered mesh
+    streams feed both the worker and immediate assembly paths. No nodes,
+    appearances, GL objects or references to mutable settings here. }
+  TPreparedTileFeatures = class
+  public
+    Model:TTileModel; { identity only, owned by the job }
+    Center:TVector3;
+    ScaleX:Double;
+    BuildingsPrepared:Boolean;
+    Buildings:TGroundCompositeMesh;
+    Facade:TBuildingFacadeData;
+    Trees:TTileTreeRecArray;
+    Stats:TTreeGroundStats;
+    Soundscape:TSoundscapeField;
+    constructor Create(Mdl:TTileModel;const Meshes:TPreparedCachedGroundTile;
+      const Delta:TVector3;AKx:Double;Proj:TLocalProjection;PrepareBuildings:Boolean);
+    destructor Destroy;override;
+  end;
+
   TPreparedCachedGround = class
   private
     FTiles:array of TPreparedCachedGroundTile;
+    FFeatures:array of TPreparedTileFeatures;
   public
+    function Features(Index:Integer;Mdl:TTileModel;const Delta:TVector3;
+      AKx:Double):TPreparedTileFeatures;
     constructor Create(const Models:TTileModelArray;const Origin:TLatLon;
-      const ScaleX:array of Double;ManualScaleLat:Double;HeightmapZoom:Integer=13);
+      const ScaleX:array of Double;ManualScaleLat:Double;HeightmapZoom:Integer=13;
+      PrepareBuildings:Boolean=False);
     destructor Destroy;override;
     function TakeBridgeUnderside(TileIndex,MeshIndex:Integer):TMesh;
     function Take(TileIndex,MeshIndex:Integer;out Composite:TGroundCompositeMesh;
@@ -789,9 +817,17 @@ function BuildPoiBatchNode(Mdl: TTileModel; AKx: Double;
   Atlas: TAccessoryAtlas; out APhase: TSFVec4f;
   out InstanceCount: Integer;SignalGround:TGpuGroundTile=nil): TAbstractChildNode;
 
+{ Attach the two tile distance switches after all objects are built. }
+procedure WrapTileLOD(Root: TX3DRootNode; const ACenter: TVector3;
+  AKx: Double;
+  AGround: TAbstractChildNode;
+  const ABld: array of TShapeNode; const AWater: array of TAbstractChildNode;
+  ANearBuildingDetails: TAbstractChildNode;
+  APbrM, AFullM: Single; APrev: TTilePreviewData);
+
 implementation
 
-uses CastleBoxes,Osm3dFixedLights,SceneDaylight, CastleEffectSharing, RenderComplexity, Osm3dShadowSample, Osm3dGeoTileBlock, Osm3dRtxMaterials,
+uses CastleBoxes,Osm3dFixedLights,Osm3dFurnitureFinish,SceneDaylight, CastleEffectSharing, RenderComplexity, Osm3dShadowSample, Osm3dGeoTileBlock, Osm3dRtxMaterials,
   Osm3dGenerationProgress, Osm3dRoadsideFixtures;
 
 { Off by default: per-texture load tracing (see TCachedAssemblyResources.LogTex)
@@ -1235,7 +1271,9 @@ begin
     if Count>Length(Bases) then SetLength(Bases,Length(Points));
     { Only projecting arms cast the shaft away from the head. Park lamps
       sit directly on top. Their footprint is inside the base itself. }
-    if Kind in [pkxLampRoad,pkxLampDouble,pkxLampCurved] then
+    if Kind=pkxLampCurved then
+      Bases[Count-1]:=Vector4(Origin.X,Origin.Y,Origin.Z,-0.075)
+    else if Kind in [pkxLampRoad,pkxLampDouble] then
       Bases[Count-1]:=Vector4(Origin.X,Origin.Y,Origin.Z,0.095)
     else Bases[Count-1]:=TVector4.Zero;
   end;
@@ -1269,7 +1307,10 @@ var
   Lanes:IRoadsideLanes;
   SignalTemplate, SignalBatch: TMesh;
   SignalNode:Int64;
-  Plain, Caps, Lamps, LampLenses: TMesh;
+  Plain, Caps, Lamps, LampLenses, StopMetal, StopGlass, StopPlinth, Glass: TMesh;
+  GlassGeo:TAbstractGeometryNode;
+  GlassApp:TAppearanceNode;
+  GlassMat:TMaterialNode;
   Grp: TGroupNode;
   Shape: TShapeNode;
   Kind: TPOIKindExt;
@@ -1286,6 +1327,7 @@ begin
   for Kind := Low(TPOIKindExt) to High(TPOIKindExt) do begin Templates[Kind] := nil;Lenses[Kind]:=nil end;
   SignalTemplate := nil; SignalBatch := nil;
   Grp := nil;
+  StopMetal:=nil;StopGlass:=nil;StopPlinth:=nil;Glass:=nil;
   Plain := TMesh.Create('poi_material_batch');
   Lamps:=TMesh.Create('street_lamps');LampLenses:=TMesh.Create('lamp_lenses');
   try
@@ -1311,7 +1353,22 @@ begin
           end;
         end
         else
-          begin Templates[Kind] := TPOIBuilderExt.BuildKindMesh(Kind);Lenses[Kind]:=TPOIBuilderExt.BuildLampLens(Kind) end;
+        if Kind=pkxBusStop then begin
+          Templates[Kind]:=TMesh.Create('stop_template');
+          StopMetal:=TMesh.Create('stop_frame');
+          StopGlass:=TMesh.Create('stop_panes');
+          Glass:=TMesh.Create('stop_glass_batch');
+          StopPlinth:=TMesh.Create('stop_plinth');
+          TPOIBuilderExt.AppendStopPlinth(StopPlinth,TVector3.Zero);
+          TPOIBuilderExt.AppendBusStop(Templates[Kind],TVector3.Zero,StopMetal,StopGlass,False);
+        end else if Kind=pkxBench then begin
+          Templates[Kind]:=TMesh.Create('seat_boards');
+          Lenses[Kind]:=TMesh.Create('seat_steel');
+          TPOIBuilderExt.AppendBench(Templates[Kind],TVector3.Zero,Lenses[Kind]);
+        end else begin
+          Templates[Kind]:=TPOIBuilderExt.BuildKindMesh(Kind);
+          Lenses[Kind]:=TPOIBuilderExt.BuildLampLens(Kind)
+        end;
       end;
       { Match the old instance transform: scale the position's east coordinate
         between latitude bands, preserving the model's dimensions and yaw. }
@@ -1325,7 +1382,15 @@ begin
         AddStreetLightPoints(Kind,Lenses[Kind],Position,Poi.Rotation,TPOIBuilderExt.LampScale(Kind,Poi.Height),LampPoints,LampBases,LampCount);
         TPOIBuilderExt.AppendInstance(Lamps,Templates[Kind],Position,Poi.Rotation,TPOIBuilderExt.LampScale(Kind,Poi.Height));
         TPOIBuilderExt.AppendInstance(LampLenses,Lenses[Kind],Position,Poi.Rotation,TPOIBuilderExt.LampScale(Kind,Poi.Height));
-      end else TPOIBuilderExt.AppendInstance(Plain, Templates[Kind], Position, Poi.Rotation);
+      end else begin
+        TPOIBuilderExt.AppendInstance(Plain,Templates[Kind],Position,Poi.Rotation);
+        if Kind=pkxBusStop then begin
+          if Poi.Height=0 then TPOIBuilderExt.AppendInstance(Plain,StopPlinth,Position,Poi.Rotation);
+          TPOIBuilderExt.AppendInstance(Lamps,StopMetal,Position,Poi.Rotation);
+          TPOIBuilderExt.AppendInstance(Glass,StopGlass,Position,Poi.Rotation);
+        end else if Kind=pkxBench then
+          TPOIBuilderExt.AppendInstance(Lamps,Lenses[Kind],Position,Poi.Rotation);
+      end;
       Inc(InstanceCount);
       if (Kind = pkxTrafficSignal) and (Atlas <> nil) then begin
         SignalBatch.CurrentOsmId:=SignalNode;
@@ -1339,6 +1404,8 @@ begin
     if Shape <> nil then
     begin
       Shape.X3DName := 'OsmPoiBatch';
+      if (Templates[pkxBench]<>nil) or (Templates[pkxBusStop]<>nil) then
+        AttachFurnitureFinish(Shape,Plain);
       Grp.AddChildren(Shape);
     end;
     Shape:=TMeshToX3D.CreateShape(Lamps,smkStreetLamp,True);
@@ -1349,6 +1416,21 @@ begin
       SetLength(LampBases,LampCount);
       RegisterFixedLamps(Shape,LampPoints,LampBases);
       BindLampEmission(Shape,Vector3(1,0.83,0.59));Grp.AddChildren(Shape);
+    end;
+    { One thin double-sided sheet per panel. The painted frames use the
+      existing opaque metal batch. Glass must not cast an opaque shadow. }
+    if Glass<>nil then begin
+      GlassGeo:=TMeshToX3D.CreateGeometry(Glass,False,uvFromMesh);
+      if GlassGeo<>nil then begin
+        GlassMat:=TMaterialNode.Create;GlassMat.DiffuseColor:=Vector3(0.16,0.33,0.38);
+        GlassMat.SpecularColor:=Vector3(0.58,0.66,0.7);
+        GlassMat.Shininess:=0.55;GlassMat.Transparency:=0.76;
+        GlassApp:=TAppearanceNode.Create;GlassApp.Material:=GlassMat;
+        GlassApp.ShadowCaster:=False;GlassApp.AlphaMode:=amBlend;
+        Shape:=TShapeNode.Create;Shape.X3DName:='OsmStopGlass';
+        Shape.Appearance:=GlassApp;Shape.Geometry:=GlassGeo;
+        Grp.AddChildren(Shape);
+      end;
     end;
     if SignalBatch <> nil then
     begin
@@ -1364,7 +1446,7 @@ begin
   finally
     Grp.Free;
     Plain.Free;
-    Lamps.Free;LampLenses.Free;
+    Lamps.Free;LampLenses.Free;StopMetal.Free;StopGlass.Free;StopPlinth.Free;Glass.Free;
     for Kind := Low(TPOIKindExt) to High(TPOIKindExt) do begin Templates[Kind].Free;Lenses[Kind].Free end;
     SignalTemplate.Free; SignalBatch.Free;
   end;
@@ -5130,10 +5212,10 @@ begin
                     Encode(AlbedoSRGB.Z));
 end;
 
-{ LOD-обёртка тайла (этап II): A — полная геометрия как собрана (PBR по
-  настройке), B — те же ноды геометрии, здания с простым материалом,
-  C — земля+вода+здания-плэйн, D — пусто (заменяет UpdateDistanceCulling).
-  Геометрия в VRAM одна на все уровни (USE-шаринг нод). }
+{ One switch for the ground, water and building materials, another for
+  fixtures. Sharing an X3D node across two branches still builds two complete
+  CGE shape trees, including every wheel of every parked car. A separate
+  range keeps the same selection without duplicating inactive instances. }
 procedure WrapTileLOD(Root: TX3DRootNode; const ACenter: TVector3;
   AKx: Double;
   AGround: TAbstractChildNode;
@@ -5141,16 +5223,25 @@ procedure WrapTileLOD(Root: TX3DRootNode; const ACenter: TVector3;
   ANearBuildingDetails: TAbstractChildNode;
   APbrM, AFullM: Single; APrev: TTilePreviewData);
 var
-  LOD: TLODNode;
-  A, B, C: TGroupNode;
+  NearGroup, FarGroup, Fixtures: TGroupNode;
   Kids: array of TAbstractChildNode;
   PlainApp: TAppearanceNode;
   PlainMat: TUnlitMaterialNode;
-  Plains: array of TShapeNode;
+  Plain: TShapeNode;
   I, J: Integer;
   Ch: TAbstractChildNode;
-  IsBld: Boolean;
-  IsWater: Boolean;
+  NearOnly, HavePreview: Boolean;
+
+  procedure AddSwitch(const Name:String;Detail, Distant:TGroupNode;Range:Single);
+  var LOD:TLODNode;
+  begin
+    LOD:=TLODNode.Create(Name);
+    LOD.FdCenter.Send(Vector3(ACenter.X,0,ACenter.Z));
+    LOD.AddChildren(Detail);
+    LOD.AddChildren(Distant);
+    LOD.FdRange.Send([Range]);
+    Root.AddChildren(LOD);
+  end;
 
   { Размещённый превью-меш земли для уровней B/C. PreviewGroup отдаёт
     тайл-локальную ноду (центр в 0), а геометрия тайла уже в session-frame
@@ -5183,146 +5274,53 @@ begin
   end;
   Root.FdChildren.Clear;
 
-  A := TGroupNode.Create;
-  for I := 0 to High(Kids) do
-    A.AddChildren(Kids[I]);
-
-  { Unlit boxes (LOD levels B/C): CGE applies no lighting, EmissiveColor is
-    the final pixel. Brightness matched to level A (see BoxUnlitColor) so the
-    A->B switch keeps light walls light instead of darkening under the scene
-    light rig. }
-  PlainMat := TUnlitMaterialNode.Create;
-  PlainMat.EmissiveColor := BoxUnlitColor(PreviewBuildingColor);
-  PlainApp := TAppearanceNode.Create;
-  PlainApp.Material := PlainMat;
-  SetLength(Plains, Length(ABld));
-  for I := 0 to High(ABld) do
+  NearGroup:=TGroupNode.Create;
+  FarGroup:=TGroupNode.Create;
+  Fixtures:=TGroupNode.Create;
+  HavePreview:=(APrev<>nil) and APrev.HasTex and RenderRoadsActive and RenderLanduseActive;
+  { Both far ranges require the same full-resolution boundary. A missing
+    preview must never expose the sky through a visible base tile. }
+  if HavePreview then FarGroup.AddChildren(PlacedPreview(1));
+  PlainApp:=nil;
+  for I:=0 to High(Kids) do
   begin
-    Plains[I] := TShapeNode.Create;
-    Plains[I].Geometry   := ABld[I].Geometry;
-    Plains[I].Appearance := PlainApp;
+    Ch:=Kids[I];
+    if Ch=AGround then
+    begin
+      NearGroup.AddChildren(Ch);
+      if not HavePreview then FarGroup.AddChildren(Ch);
+      Continue;
+    end;
+    NearOnly:=Ch=ANearBuildingDetails;
+    if not NearOnly then
+      for J:=0 to High(AWater) do
+        if Ch=AWater[J] then begin NearOnly:=True;Break end;
+    if not NearOnly then
+      for J:=0 to High(ABld) do
+        if Ch=ABld[J] then
+        begin
+          if PlainApp=nil then
+          begin
+            PlainMat:=TUnlitMaterialNode.Create;
+            PlainMat.EmissiveColor:=BoxUnlitColor(PreviewBuildingColor);
+            PlainApp:=TAppearanceNode.Create;
+            PlainApp.Material:=PlainMat;
+          end;
+          Plain:=TShapeNode.Create;
+          Plain.Geometry:=ABld[J].Geometry;
+          Plain.Appearance:=PlainApp;
+          FarGroup.AddChildren(Plain);
+          NearOnly:=True;
+          Break;
+        end;
+    if NearOnly then NearGroup.AddChildren(Ch)
+    else Fixtures.AddChildren(Ch);
   end;
-
-  B := TGroupNode.Create;
-  { Preview ground = the coarse "supertile" surface (base ground + roads +
-    landuse + water baked into one texture) shown at far LOD. It is emitted
-    independently of AGround, so gate it with the SAME ground-render condition
-    as the composite — disabling ground rendering then also removes the
-    far-LOD supertiles. }
-  if (APrev <> nil) and RenderRoadsActive and RenderLanduseActive then
-    B.AddChildren(PlacedPreview(1));   { меш земли + prev-текстура (полный грид), без теней }
-  for I := 0 to High(Kids) do
-  begin
-    Ch := Kids[I];
-    if Ch = ANearBuildingDetails then Continue;
-    if (APrev <> nil) and (Ch = AGround) then Continue;  { землю-композит заменило превью }
-    { Шейдерная вода — только на уровне A (вблизи). На B/C воду рисует
-      запечённая prev-текстура, поэтому водные ноды сюда не кладём. }
-    IsWater := False;
-    for J := 0 to High(AWater) do
-      if Ch = AWater[J] then
-      begin
-        IsWater := True;
-        Break;
-      end;
-    if IsWater then Continue;
-    IsBld := False;
-    for J := 0 to High(ABld) do
-      if Ch = ABld[J] then
-      begin
-        B.AddChildren(Plains[J]);
-        IsBld := True;
-        Break;
-      end;
-    if not IsBld then
-      B.AddChildren(Ch);
-  end;
-
-  C := TGroupNode.Create;
-  if RenderRoadsActive and RenderLanduseActive then
-  begin
-    if APrev <> nil then
-      { Та же prev-текстура и ТА ЖЕ плотность сетки, что на уровне B.
-        Раньше здесь был Step=4: LOD переключается по-тайлово по дистанции,
-        и на кольце смены сосед B (Step=1, все вершины кромки) стыковался
-        с соседом C (Step=4, каждая 4-я вершина + хорды между ними) —
-        T-стыки, видимые разрывы на склонах. Диагностика подтвердила, что
-        сами ДАННЫЕ кромок соседних превью побитно равны (координаты и
-        CRC высот в [preview]-логе), т.е. единственным источником шва
-        между двумя превью оставалась разница плотностей. Экономия
-        Step=4 — ~1.9k треугольников на дальний тайл (сетка 33x33 — это
-        ~16 КБ вершин) — не стоит дефекта. }
-      C.AddChildren(PlacedPreview(1))
-    else if AGround <> nil then
-      C.AddChildren(AGround);
-  end;
-  { Вода только на уровне A — на C её даёт prev-текстура (см. RasterizeComposite). }
-  for I := 0 to High(Plains) do
-    C.AddChildren(Plains[I]);
-
-  { No empty far level. The atomic LOD cut can keep a BASE tile visible past
-    ABoxesM — a super refine is decided on the parent's NEAREST edge, but its
-    base children reach further, and camera altitude adds to CGE's 3D LOD
-    distance (an XZ-near tile can be 3D-far). The old 4th level D was an EMPTY
-    group, so such a tile rendered NOTHING past ABoxesM -> sky hole (which the
-    streaming-map repair then masked with a coarse stub: the "stub with trees
-    on top" case). Keep the coarse level C (preview mesh, or full ground when
-    no preview) active for everything past AFullM, so a far-but-still-shown
-    base tile always lands on ground. ABoxesM is no longer a cut-to-nothing. }
-  LOD := TLODNode.Create;
-  { вершины тайла в session-frame, Owner батча без Translation — центр
-    LOD обязан быть центром ТАЙЛА, иначе дистанция меряется от точки
-    старта сессии и все тайлы переключают уровни синхронно }
-  LOD.FdCenter.Send(Vector3(ACenter.X, 0, ACenter.Z));
-  LOD.AddChildren(A);
-  LOD.AddChildren(B);
-  LOD.AddChildren(C);
-  LOD.FdRange.Send([APbrM, AFullM]);
-  Root.AddChildren(LOD);
+  AddSwitch('TileSurfaceLOD',NearGroup,FarGroup,APbrM);
+  AddSwitch('TileFixturesLOD',Fixtures,TGroupNode.Create,AFullM);
 
   for I := 0 to High(Kids) do
     Kids[I].KeepExistingEnd;
-end;
-
-{ Walk the tile root's direct shapes for a named TSFFloat (wind uniforms on
-  the tile's shadow-mask effect). nil when absent. }
-function FindGroundEffectFloat(Root: TX3DRootNode; const AName: string): TSFFloat;
-var
-  Scope: TX3DNode;
-  I, E:  Integer;
-  Sh:    TShapeNode;
-  App:   TAppearanceNode;
-  Eff:   TEffectNode;
-  Fld:   TX3DField;
-begin
-  Result := nil;
-  if Root = nil then Exit;
-  Scope := TX3DNode(Root);
-  if (Root.FdChildren.Count = 1) and (Root.FdChildren[0] is TLODNode)
-     and (TLODNode(Root.FdChildren[0]).FdChildren.Count > 0) then
-    Scope := TLODNode(Root.FdChildren[0]).FdChildren[0];
-  if not (Scope is TAbstractGroupingNode) then Exit;
-  for I := 0 to TAbstractGroupingNode(Scope).FdChildren.Count - 1 do
-    begin
-      Sh := nil;
-      if TAbstractGroupingNode(Scope).FdChildren[I] is TShapeNode then
-        Sh := TShapeNode(TAbstractGroupingNode(Scope).FdChildren[I])
-      else if TAbstractGroupingNode(Scope).FdChildren[I] is TTransformNode then
-        with TTransformNode(TAbstractGroupingNode(Scope).FdChildren[I]) do
-          if (FdChildren.Count=1) and (FdChildren[0] is TShapeNode) then
-            Sh:=TShapeNode(FdChildren[0]);
-      if Sh=nil then Continue;
-      if not (Sh.Appearance is TAppearanceNode) then Continue;
-      App := TAppearanceNode(Sh.Appearance);
-      for E := 0 to App.FdEffects.Count - 1 do
-        if App.FdEffects[E] is TEffectNode then
-        begin
-          Eff := TEffectNode(App.FdEffects[E]);
-          Fld := Eff.Field(AName);
-          if (Fld <> nil) and (Fld is TSFFloat) then
-            Exit(TSFFloat(Fld));
-        end;
-    end;
 end;
 
 { Find all 3 wind uniforms in ONE tree walk (they share one effect). }
@@ -5338,7 +5336,7 @@ begin
   Result := False;  FT := nil;  FB := nil;  FG := nil;
   if Root = nil then Exit;
   Scope := TX3DNode(Root);
-  if (Root.FdChildren.Count = 1) and (Root.FdChildren[0] is TLODNode)
+  if (Root.FdChildren.Count > 0) and (Root.FdChildren[0] is TLODNode)
      and (TLODNode(Root.FdChildren[0]).FdChildren.Count > 0) then
     Scope := TLODNode(Root.FdChildren[0]).FdChildren[0];
   if not (Scope is TAbstractGroupingNode) then Exit;
@@ -5421,6 +5419,7 @@ begin
   Result.RecoverClampedRoadCells;
   Result.LevelDirtJoins(Rec.Mesh);
   Result.LevelPathCorners(Rec.Mesh);
+  Result.RepairPathUV(Rec.Mesh);
   { Now shift the (already welded, topology-final) shared vertices into the
     session-origin frame. Post-weld, so the weld never saw the large coords;
     render callers use zero Delta and keep the GPU geometry tile-local. }
@@ -5449,8 +5448,177 @@ begin
   Result:=TBridgeBuilder.BuildUnderside(Composite,Ways,Offset);
 end;
 
+{ Copy a cached plain mesh, shifting vertices by Delta into chunk
+  space. Returns a new TMesh the caller owns. }
+function ShiftedMeshCopy(Src: TMesh; const Delta: TVector3;
+  AKx: Double;RailModel:TTileModel=nil): TMesh;
+var
+  HiddenRails:TTriangleMask;
+  Verts: TMeshVertexArray;
+  Idxs:  TMeshIndexArray;
+  V, Tri: Integer;
+  Vtx:   TMeshVertex;
+begin
+  {$IFDEF IAM_LIVE}IamLiveTrack(808);{$ENDIF}
+  Result := TMesh.Create(Src.Name);
+  Verts := Src.Vertices;
+  Idxs  := Src.Indices;
+  Result.ReserveVertices(Length(Verts));
+  for V := 0 to High(Verts) do
+  begin
+    Vtx := Verts[V];
+    Vtx.Position.X := Vtx.Position.X * AKx + Delta.X;  { восток: метрика тайла → кадра }
+    Vtx.Position.Z := Vtx.Position.Z + Delta.Z;
+    Result.AddVertex(Vtx);
+  end;
+  Result.ReserveIndices(Src.TriangleCount * 3);
+  HiddenRails:=BridgeApproachMask(RailModel,Verts,Idxs);
+  for Tri := 0 to Src.TriangleCount - 1 do
+    if (Length(HiddenRails)=0) or not HiddenRails[Tri] then
+      Result.AddTriangle(Integer(Idxs[Tri*3]),
+      Integer(Idxs[Tri*3+1]), Integer(Idxs[Tri*3+2]));
+end;
+
+function IsPaletteBuilding(const Rec:TTileMeshRec):Boolean;inline;
+begin
+  Result:=((Rec.Material>=smkBuildingWall0) and (Rec.Material<=smkBuildingWall9)) or
+          ((Rec.Material>=smkBuildingRoof0) and (Rec.Material<=smkBuildingRoof5));
+end;
+
+procedure AppendPaletteBuilding(Builder:TGroundCompositeBuilder;const Rec:TTileMeshRec;
+  const Delta:TVector3;AKx:Double;RoofPhaseX,RoofPhaseZ:Single);
+var Plain:TMesh;V:TMeshVertexArray;I,Pal:Integer;Roof:Boolean;
+begin
+  Plain:=ShiftedMeshCopy(Rec.Mesh,Delta,AKx);
+  try
+    Roof:=Rec.Material>=smkBuildingRoof0;
+    if Roof then begin
+      Pal:=Ord(Rec.Material)-Ord(smkBuildingRoof0);
+      { A bounded geographic phase preserves the mip and normal precision. }
+      V:=Rec.Mesh.Vertices;
+      for I:=0 to High(V) do
+        Plain.SetVertexUV(I,MakeUV(V[I].Position.X*AKx/4.0+RoofPhaseX,
+                                   V[I].Position.Z/4.0+RoofPhaseZ));
+    end else Pal:=Ord(Rec.Material)-Ord(smkBuildingWall0);
+    Builder.Append(Plain,MaterialIdForBuilding(Pal,Roof));
+  finally Plain.Free end;
+end;
+
+procedure PlaceCachedTrees(Model:TTileModel;const Center:TVector3;ScaleX:Double;
+  Ground:TGpuGroundTile;var Trees:TTileTreeRecArray;Start:Integer;out Stats:TTreeGroundStats);
+var I:Integer;Height,Change:Single;
+begin
+  Stats:=Default(TTreeGroundStats);
+  for I:=0 to Model.TreeCount-1 do begin
+    Trees[Start+I]:=Model.Trees[I];
+    with Trees[Start+I] do begin
+      X:=X*ScaleX;
+      if Ground<>nil then
+        if Ground.SampleGeometry(X,Z,Y,False,Height) then begin
+          Change:=Abs(Height-Y); Stats.Maximum:=Max(Stats.Maximum,Change);
+          if Change>0.03 then Inc(Stats.Corrections);
+          Y:=Height;
+        end else Inc(Stats.Misses);
+      X:=X+Center.X;
+      Z:=Z+Center.Z;
+    end;
+  end;
+end;
+
+function FacadePanels(Mdl:TTileModel;const Delta:TVector3;AKx:Double):TFacadePanels;
+var M,T,K,Idx,N:Integer;Rec:TTileMeshRec;P,Lo,Hi,Normal:TVector3;V:TMeshVertex;
+begin
+  Result:=nil;
+  if Length(Mdl.FacadeLayouts)=0 then Exit;
+  N:=0;
+  for M:=0 to Mdl.MeshCount-1 do begin
+    Rec:=Mdl.Meshes[M];
+    if (Rec.Material<>smkPlate) or (Rec.Mesh=nil) then Continue;
+    { The solid backdrop has negative texture coordinates. Both triangles
+      of a rectangular panel span its full extents, unlike individual glyphs. }
+    for T:=0 to Rec.Mesh.TriangleCount-1 do begin
+      V:=Rec.Mesh.VertexAt[Rec.Mesh.IndexAt[T*3]];
+      if (V.UV.X> -0.99) or (V.UV.X<>V.UV.Y) or (Abs(V.Normal.Y)>0.1) then Continue;
+      Normal:=V.Normal;Lo:=V.Position;Hi:=Lo;
+      for K:=1 to 2 do begin
+        Idx:=Rec.Mesh.IndexAt[T*3+K];P:=Rec.Mesh.VertexAt[Idx].Position;
+        Lo.X:=Min(Lo.X,P.X);Lo.Y:=Min(Lo.Y,P.Y);Lo.Z:=Min(Lo.Z,P.Z);
+        Hi.X:=Max(Hi.X,P.X);Hi.Y:=Max(Hi.Y,P.Y);Hi.Z:=Max(Hi.Z,P.Z);
+      end;
+      Lo.X:=Lo.X*AKx;Hi.X:=Hi.X*AKx;
+      P:=Delta+(Lo+Hi)*0.5;
+      if (N>0) and TVector3.Equals(Result[N-1].Center,P) then Continue;
+      if N=Length(Result) then SetLength(Result,Max(32,N*2));
+      Result[N].Center:=P;Result[N].Normal:=Normal;
+      Result[N].HalfWidth:=0.5*Hypot(Hi.X-Lo.X,Hi.Z-Lo.Z);
+      Result[N].HalfHeight:=(Hi.Y-Lo.Y)*0.5;
+      Inc(N);
+    end;
+  end;
+  SetLength(Result,N);
+end;
+
+constructor TPreparedTileFeatures.Create(Mdl:TTileModel;const Meshes:TPreparedCachedGroundTile;
+  const Delta:TVector3;AKx:Double;Proj:TLocalProjection;PrepareBuildings:Boolean);
+var Ground:TGpuGroundTile;Builder:TGroundCompositeBuilder;
+    M:Integer;Rec:TTileMeshRec;RoofX,RoofZ:Single;
+begin
+  inherited Create;
+  Model:=Mdl; Center:=Delta; ScaleX:=AKx;
+  Ground:=nil; Builder:=nil;
+  try
+    for M:=0 to High(Meshes) do if Meshes[M].ContactIndex<>nil then
+      with Meshes[M] do begin
+        if Ground=nil then Ground:=TGpuGroundTile.Create;
+        Ground.AddPrepared(ContactIndex,Geometry.Positions,Geometry.CoordIdx,Geometry.MatIdValues);
+      end;
+    SetLength(Trees,Mdl.TreeCount);
+    PlaceCachedTrees(Mdl,Delta,AKx,Ground,Trees,0,Stats);
+    Soundscape:=TSoundscapeField.Create(Mdl,AKx,True,False);
+    if not PrepareBuildings then Exit;
+
+    RoofX:=Frac(-Mdl.Origin.Lon*Proj.MetersPerDegreeLon/4.0);
+    RoofZ:=Frac(Mdl.Origin.Lat*Proj.MetersPerDegreeLat/4.0);
+    Builder:=TGroundCompositeBuilder.Create('building_composite',0.999);
+    { Keep bridge undersides in their original position in the vertex stream.
+      The immediate path still owns them when the material atlas is absent. }
+    for M:=0 to High(Meshes) do begin
+      Rec:=Mdl.Meshes[M];
+      if (Rec.Mesh=nil) or (Rec.Mesh.TriangleCount=0) then Continue;
+      if Length(Rec.MatIds)=Rec.Mesh.VertexCount then begin
+        if Meshes[M].BridgeUnderside<>nil then
+          Builder.Append(Meshes[M].BridgeUnderside,MaterialIdForBuilding(2,False));
+      end else if IsPaletteBuilding(Rec) then
+        AppendPaletteBuilding(Builder,Rec,Delta,AKx,RoofX,RoofZ);
+    end;
+    Buildings:=Builder.Finalize(nil);
+    FreeAndNil(Builder);
+    if (Buildings<>nil) and (Buildings.TriangleCount>0) then
+      Facade:=TBuildingFacadeData.Create(Buildings,True,Ground,Delta.X,Delta.Z,
+        ScaleFacadeLayouts(Mdl.FacadeLayouts,AKx),Mdl.BuildingTints,FacadePanels(Mdl,Delta,AKx));
+    BuildingsPrepared:=True;
+  finally Builder.Free;Ground.Free end;
+end;
+
+destructor TPreparedTileFeatures.Destroy;
+begin
+  Facade.Free; Buildings.Free; Soundscape.Free;
+  inherited;
+end;
+
+function TPreparedCachedGround.Features(Index:Integer;Mdl:TTileModel;
+  const Delta:TVector3;AKx:Double):TPreparedTileFeatures;
+begin
+  Result:=nil;
+  if (Index<0) or (Index>=Length(FFeatures)) then Exit;
+  Result:=FFeatures[Index];
+  if (Result<>nil) and ((Result.Model<>Mdl) or (Result.ScaleX<>AKx) or
+    (Result.Center.X<>Delta.X) or (Result.Center.Z<>Delta.Z)) then Result:=nil;
+end;
+
 constructor TPreparedCachedGround.Create(const Models:TTileModelArray;
-  const Origin:TLatLon;const ScaleX:array of Double;ManualScaleLat:Double;HeightmapZoom:Integer);
+  const Origin:TLatLon;const ScaleX:array of Double;ManualScaleLat:Double;HeightmapZoom:Integer;
+  PrepareBuildings:Boolean);
 var T,M:Integer;Proj:TLocalProjection;Rec:TTileMeshRec;
     Grid:TGeoTileGrid;TileOrigin:TVector3;
 begin
@@ -5458,6 +5626,7 @@ begin
   if Length(ScaleX)<>Length(Models)then
     raise EArgumentException.Create('Ground preparation scale count mismatch');
   SetLength(FTiles,Length(Models));
+  SetLength(FFeatures,Length(Models));
   Proj:=TLocalProjection.Create(Origin,FrameScaleLat(ManualScaleLat,Origin.Lat));
   Grid:=nil;
   try
@@ -5484,6 +5653,8 @@ begin
          FTiles[T][M].BridgeUnderside:=BuildCachedBridgeUnderside(
            FTiles[T][M].Composite,Models[T],TileOrigin);
       end;
+      FFeatures[T]:=TPreparedTileFeatures.Create(Models[T],FTiles[T],TileOrigin,
+        ScaleX[T],Proj,PrepareBuildings);
     end;
   finally Grid.Free;Proj.Free end;
 end;
@@ -5491,6 +5662,7 @@ end;
 destructor TPreparedCachedGround.Destroy;
 var T,M:Integer;
 begin
+  for T:=0 to High(FFeatures) do FFeatures[T].Free;
   for T:=0 to High(FTiles)do for M:=0 to High(FTiles[T])do begin
     FTiles[T][M].Composite.Free;
     FTiles[T][M].RoadSurface.Free;
@@ -5580,8 +5752,8 @@ var
   TilePBRWall: array[0..BUILDING_PALETTE_SIZE-1] of TAppearanceNode;
   TilePBRRoof: array[0..5] of TAppearanceNode;
   T, M, P, TileCount, TreeCount, TreeCap: Integer;
-  TreeContactCount, TreeContactMisses: Integer;
-  TreeGroundY, TreeContactMax: Single;
+  TreeStats:TTreeGroundStats;
+  Ready:TPreparedTileFeatures;
   wFT, wFB, wFG: TSFFloat;   { per-tile wind fields (one walk) }
   wCnt: Integer;
   PoiK: TPOIKindExt;
@@ -6097,40 +6269,6 @@ var
     finally Arch.Free;Ordinary.Free end;
   end;
 
-  { Rebuild a per-tile TGroundCompositeMesh from a cached mesh record's
-    geometry + matId stream, shifting vertices from the tile's
-    conventional frame into this chunk's local frame (Delta). }
-  { Copy a cached plain mesh, shifting vertices by Delta into chunk
-    space. Returns a new TMesh the caller owns. }
-  function ShiftedMeshCopy(Src: TMesh; const Delta: TVector3;
-    AKx: Double;RailModel:TTileModel=nil): TMesh;
-  var
-    HiddenRails:TTriangleMask;
-    Verts: TMeshVertexArray;
-    Idxs:  TMeshIndexArray;
-    V, Tri: Integer;
-    Vtx:   TMeshVertex;
-  begin
-    {$IFDEF IAM_LIVE}IamLiveTrack(808);{$ENDIF}
-    Result := TMesh.Create(Src.Name);
-    Verts := Src.Vertices;
-    Idxs  := Src.Indices;
-    Result.ReserveVertices(Length(Verts));
-    for V := 0 to High(Verts) do
-    begin
-      Vtx := Verts[V];
-      Vtx.Position.X := Vtx.Position.X * AKx + Delta.X;  { восток: метрика тайла → кадра }
-      Vtx.Position.Z := Vtx.Position.Z + Delta.Z;
-      Result.AddVertex(Vtx);
-    end;
-    Result.ReserveIndices(Src.TriangleCount * 3);
-    HiddenRails:=BridgeApproachMask(RailModel,Verts,Idxs);
-    for Tri := 0 to Src.TriangleCount - 1 do
-      if (Length(HiddenRails)=0) or not HiddenRails[Tri] then
-        Result.AddTriangle(Integer(Idxs[Tri*3]),
-        Integer(Idxs[Tri*3+1]), Integer(Idxs[Tri*3+2]));
-  end;
-
   { Assemble one cached tile into its TX3DRootNode. }
   function BuildTileRoot(ModelIndex:Integer;Mdl: TTileModel; const Delta: TVector3;
     APrev: TTilePreviewData; AKx: Double; var CurbVertices:TCurbMesh; var GpuGround:TGpuGroundTile;
@@ -6165,9 +6303,8 @@ var
     BldComp:       TGroundCompositeMesh;
     BldShape: TShapeNode;
     BldDetailCollision: TCollisionNode;
-    UseBldComp:    Boolean;
-    BVRef:         TMeshVertexArray;
-    Bvi:           Integer;
+    UseBldComp,UseReadyBuildings:Boolean;
+    TileFacade:TBuildingFacadeData;
     RoofPhaseX,RoofPhaseZ:Single;
     { Трубы туннелей: та же бетонная геометрия стен, но в СВОЙ композит/
       шейп с ShadowCaster=False — подземная труба не отбрасывает тень на
@@ -6175,9 +6312,10 @@ var
     BldTunBuilder: TGroundCompositeBuilder;
     BldTunComp:    TGroundCompositeMesh;
     BldTunShape:   TShapeNode;
-    { Fence composite accumulation: all fence-material meshes of this tile
-      merge into ONE shape when the fence atlas is URL-ready. }
-    FncBuilder:    TGroundCompositeBuilder;
+    { Solid walls must write depth. The rail/chain batch keeps fractional
+      coverage even when the main framebuffer is single-sampled. }
+    FncBuilder:    array[Boolean] of TGroundCompositeBuilder;
+    OpenFence:     Boolean;
     FncComp:       TGroundCompositeMesh;
     FncShape:      TShapeNode;
     UseFncComp:    Boolean;
@@ -6244,16 +6382,17 @@ var
       single-use pixel nodes would break after the first tile). }
     UseBldComp := (ACache <> nil) and (ACache.BuildAtlas <> nil)
                   and (ACache.BuildAtlas.DiffuseUrl <> '');
-    BldBuilder := nil;
-    if UseBldComp then
-      BldBuilder := TGroundCompositeBuilder.Create('building_composite', 0.999);
+    { Settings and resource availability may have changed since queueing. }
+    UseReadyBuildings:=UseBldComp and (Ready<>nil) and Ready.BuildingsPrepared
+      and RenderBuildingsActive and RenderRoadsActive and RenderLanduseActive;
+    BldBuilder:=nil;
+    if UseBldComp and not UseReadyBuildings then
+      BldBuilder:=TGroundCompositeBuilder.Create('building_composite',0.999);
     BldTunBuilder := nil;   { лениво — только если в тайле есть трубы туннелей }
 
     UseFncComp := (ACache <> nil) and (ACache.FenceAtlas <> nil)
                   and (ACache.FenceAtlas.DiffuseUrl <> '');
-    FncBuilder := nil;
-    if UseFncComp then
-      FncBuilder := TGroundCompositeBuilder.Create('fence_composite', 0.999);
+    FncBuilder[False]:=nil;FncBuilder[True]:=nil;
 
     UsePltComp := (ACache <> nil) and (ACache.PlateAtlas <> nil)
                   and (ACache.PlateAtlas.Url <> '');
@@ -6352,7 +6491,7 @@ var
           else
             Underside:=BuildCachedBridgeUnderside(Comp,Mdl,Delta);
           try
-            if Underside<>nil then
+            if (Underside<>nil) and not UseReadyBuildings then
               if UseBldComp then
                 BldBuilder.Append(Underside,MaterialIdForBuilding(2,False))
               else
@@ -6373,9 +6512,10 @@ var
                end;
                PreparedRoad:=PrepareRoadSurface(Comp,Mdl,Delta,TVector3.Zero,AKx);
              end;
-            if Length(PreparedRoad.Verges)>0 then begin
+            if (Length(PreparedRoad.Verges)>0) or (Length(PreparedRoad.GrassEdges)>0) then begin
               if Length(CurbVertices.Verges)=0 then SetLength(CurbVertices.Verges,Mdl.MeshCount);
-              CurbVertices.Verges[Mi]:=PreparedRoad.Verges;
+              CurbVertices.Verges[Mi].Distances:=PreparedRoad.Verges;
+              CurbVertices.Verges[Mi].GrassEdges:=PreparedRoad.GrassEdges;
             end;
             PreparedRoad.Attach(CompShape.Geometry as TIndexedFaceSetNode);
             if WaterShadersActive then
@@ -6462,72 +6602,34 @@ var
           PlainCopy.Free;
         end;
       end
-      else if (Rec.Material >= smkBuildingWall0)
-          and (Rec.Material <= smkBuildingWall9) then
+      else if IsPaletteBuilding(Rec) then
       begin
-        Pal := Ord(Rec.Material) - Ord(smkBuildingWall0);
-        PlainCopy := ShiftedMeshCopy(Rec.Mesh, Delta, AKx);
+        if UseBldComp then
+        begin
+          if not UseReadyBuildings then
+            AppendPaletteBuilding(BldBuilder,Rec,Delta,AKx,RoofPhaseX,RoofPhaseZ);
+          Inc(TotBuilding);
+          Continue;
+        end;
+        PlainCopy:=ShiftedMeshCopy(Rec.Mesh,Delta,AKx);
         try
-          if UseBldComp then
-          begin
-            { Walls carry window/floor UV in the mesh (uvWallVertical copies
-              it verbatim), and the building FS uses the stored UV directly —
-              no UV bake needed. Append copies the mesh into the composite
-              pool, so PlainCopy can be freed right after. }
-            BldBuilder.Append(PlainCopy, MaterialIdForBuilding(Pal, False));
-            Inc(TotBuilding);
-          end
-          else
-          begin
+          if Rec.Material<=smkBuildingWall9 then begin
+            Pal:=Ord(Rec.Material)-Ord(smkBuildingWall0);
             BShape:=ExtractArchitectureFallback(PlainCopy);
             if BShape<>nil then begin Result.AddChildren(BShape);PushLod(LodBld,LodBldN,BShape) end;
             BShape := BuildBuildingShapeCached(PlainCopy,
               Rec.Material, uvWallVertical, Pal, False);
-            if BShape <> nil then
-            begin
-              Result.AddChildren(BShape);
-              PushLod(LodBld, LodBldN, BShape);
-              Inc(TotBuilding);
-            end;
-          end;
-        finally
-          PlainCopy.Free;
-        end;
-      end
-      else if (Rec.Material >= smkBuildingRoof0)
-          and (Rec.Material <= smkBuildingRoof5) then
-      begin
-        Pal := Ord(Rec.Material) - Ord(smkBuildingRoof0);
-        PlainCopy := ShiftedMeshCopy(Rec.Mesh, Delta, AKx);
-        try
-          if UseBldComp then
-          begin
-            { Roofs have no per-vertex UV in the mesh — the legacy path
-              derived it as (X,Z)/4 at shape-build time (uvRoofPlanar). The
-              composite stores per-vertex UV. Use cached local metres plus a
-              bounded geographic phase; world UVs lose mip/normal precision. }
-            BVRef := Rec.Mesh.Vertices;
-            for Bvi := 0 to High(BVRef) do
-              PlainCopy.SetVertexUV(Bvi,
-                MakeUV(BVRef[Bvi].Position.X * AKx / 4.0 + RoofPhaseX,
-                       BVRef[Bvi].Position.Z / 4.0 + RoofPhaseZ));
-            BldBuilder.Append(PlainCopy, MaterialIdForBuilding(Pal, True));
-            Inc(TotBuilding);
-          end
-          else
-          begin
+          end else begin
+            Pal:=Ord(Rec.Material)-Ord(smkBuildingRoof0);
             BShape := BuildBuildingShapeCached(PlainCopy,
               Rec.Material, uvRoofPlanar, Pal, True);
-            if BShape <> nil then
-            begin
-              Result.AddChildren(BShape);
-              PushLod(LodBld, LodBldN, BShape);
-              Inc(TotBuilding);
-            end;
           end;
-        finally
-          PlainCopy.Free;
-        end;
+          if BShape<>nil then begin
+            Result.AddChildren(BShape);
+            PushLod(LodBld,LodBldN,BShape);
+            Inc(TotBuilding);
+          end;
+        finally PlainCopy.Free end;
       end
       else if (Rec.Material >= smkFence0)
           and (Rec.Material <= smkFence5) then
@@ -6540,8 +6642,12 @@ var
             the pool, so FncPlain can be freed right after. With no atlas
             (UseFncComp=False) fences are simply skipped — the fence
             composite has no per-palette legacy fallback. }
-          if UseFncComp then
-            FncBuilder.Append(FncPlain, MaterialIdForFence(FncPal));
+          if UseFncComp then begin
+            OpenFence:=FncPal in [FENCE_MAT_CHAINLINK,FENCE_MAT_METAL];
+            if FncBuilder[OpenFence]=nil then
+              FncBuilder[OpenFence]:=TGroundCompositeBuilder.Create('fence_composite',0.999);
+            FncBuilder[OpenFence].Append(FncPlain,MaterialIdForFence(FncPal));
+          end;
         finally
           FncPlain.Free;
         end;
@@ -6601,24 +6707,29 @@ var
       end;
     end;
 
-    { Emit the merged building composite: ONE shape (one draw call) for
- every wall + roof of this tile, sampling the shared facade/roof atlas
- by per-vertex materialId. Skipped when the legacy per-palette path was
- taken (BldBuilder = nil) or nothing accumulated. Freeing BldComp after
- the shape is built is safe — BuildBuildingCompositeShape copies the
- geometry into X3D nodes (same lifetime pattern as the ground composite
- Comp.Free above). }
-    if BldBuilder <> nil then
+    { Attach the merged tile to X3D only here. Prepared meshes and facade
+      streams remain owned by their job, including on failure or cancellation. }
+    if UseReadyBuildings or (BldBuilder<>nil) then
     begin
-      BldComp := BldBuilder.Finalize(nil);
-      FreeAndNil(BldBuilder);
+      if UseReadyBuildings then BldComp:=Ready.Buildings
+      else begin
+        BldComp:=BldBuilder.Finalize(nil);
+        FreeAndNil(BldBuilder);
+      end;
       try
         if (BldComp <> nil) and (BldComp.TriangleCount > 0) then
         begin
-          BldShape := BuildBuildingCompositeShape(BldComp,
-            ACache.BuildAtlas, -ASunDir, BldDetailCollision, nil, GpuGround, Delta.X, Delta.Z,
-            ScaleFacadeLayouts(Mdl.FacadeLayouts,AKx),Mdl.BuildingTints);
-          if BldShape <> nil then
+          if UseReadyBuildings then TileFacade:=Ready.Facade
+        else TileFacade:=TBuildingFacadeData.Create(BldComp,True,GpuGround,Delta.X,Delta.Z,
+          ScaleFacadeLayouts(Mdl.FacadeLayouts,AKx),Mdl.BuildingTints,FacadePanels(Mdl,Delta,AKx));
+        try
+          BldShape:=BuildBuildingCompositeShape(BldComp,ACache.BuildAtlas,-ASunDir,
+            BldDetailCollision,nil,nil,0,0,nil,nil,TileFacade);
+          CurbVertices.EntryPads:=TileFacade.TileEntryPads(AKx);
+        finally
+          if not UseReadyBuildings then TileFacade.Free;
+        end;
+        if BldShape <> nil then
           begin
             BldShape.X3DName := 'AtlasBuildingComposite';
             Result.AddChildren(BldShape);
@@ -6631,7 +6742,7 @@ var
           end;
         end;
       finally
-        BldComp.Free;
+        if not UseReadyBuildings then BldComp.Free;
       end;
     end;
 
@@ -6660,20 +6771,17 @@ var
       end;
     end;
 
-    { One shape (one draw call) for all fences of this tile. Like the
-      building composite, BuildFenceCompositeShape copies geometry into
-      X3D nodes, so FncComp can be freed after the shape is built. }
-    if FncBuilder <> nil then
+    for OpenFence:=False to True do if FncBuilder[OpenFence]<>nil then
     begin
-      FncComp := FncBuilder.Finalize(nil);
-      FreeAndNil(FncBuilder);
       try
-        if (FncComp <> nil) and (FncComp.TriangleCount > 0) then
-        begin
-          FncShape := BuildFenceCompositeShape(FncComp,
-            ACache.FenceAtlas, -ASunDir, nil);
-          if FncShape <> nil then
-            Result.AddChildren(FncShape);
+        FncComp:=FncBuilder[OpenFence].Finalize(nil);
+      finally
+        FreeAndNil(FncBuilder[OpenFence]);
+      end;
+      try
+        if (FncComp<>nil) and (FncComp.TriangleCount>0) then begin
+          FncShape:=BuildFenceCompositeShape(FncComp,ACache.FenceAtlas,-ASunDir,nil,OpenFence);
+          if FncShape<>nil then Result.AddChildren(FncShape);
         end;
       finally
         FncComp.Free;
@@ -7220,41 +7328,32 @@ begin
         границе полос была бы щель ~3 м. Z (север) от метрики не зависит. }
       Kx := TileFrameScaleX(Models[T].TileId, Grid, FrameLat, AManualScaleLat);
 
+      Ready:=nil;
+      if PreparedGround<>nil then Ready:=PreparedGround.Features(T,Models[T],TileCtr,Kx);
       PrevT := nil;
       if T <= High(APreviews) then PrevT := APreviews[T];
       Result.Tiles[TileCount].Root:=BuildTileRoot(T,Models[T],TileCtr,PrevT,Kx,
         Result.Tiles[TileCount].CurbVertices,Result.Tiles[TileCount].GpuGround,
         Result.Tiles[TileCount].UploadPreview);
 
-      { Vegetation was generated on the DEM lattice before final road grading
-        and terrain decimation. Anchor it to the displayed mesh, including old
-        cached tiles. Reuse the assembly worker's contact index; no per-frame
-        raycasts, extra geometry copies, or new index on the render thread. }
-      TreeContactCount:=0;TreeContactMisses:=0;TreeContactMax:=0;
-      for M := 0 to Models[T].TreeCount - 1 do
-      begin
-        ATrees[TreeCount] := Models[T].Trees[M];
-        ATrees[TreeCount].X := ATrees[TreeCount].X * Kx;
-        if Result.Tiles[TileCount].GpuGround<>nil then
-          with ATrees[TreeCount] do begin
-            if Result.Tiles[TileCount].GpuGround.SampleGeometry(X,Z,Y,False,TreeGroundY) then begin
-              TreeContactMax:=Max(TreeContactMax,Abs(TreeGroundY-Y));
-              if Abs(TreeGroundY-Y)>0.03 then Inc(TreeContactCount);
-              Y:=TreeGroundY;
-            end else Inc(TreeContactMisses);
-          end;
-        { Both mesh and query use scaled tile-local XZ; only then translate. }
-        ATrees[TreeCount].X := ATrees[TreeCount].X + TileCtr.X;
-        ATrees[TreeCount].Z := ATrees[TreeCount].Z + TileCtr.Z;
-        Inc(TreeCount);
-      end;
-      if Assigned(LogProc) and (TreeContactCount>0) then
+      { Anchor to the final, decimated ground. If a visibility switch
+        changed after submission, use only ground in the assembled tile. }
+      if (Ready<>nil) and RenderRoadsActive and RenderLanduseActive then begin
+        for M:=0 to High(Ready.Trees) do ATrees[TreeCount+M]:=Ready.Trees[M];
+        TreeStats:=Ready.Stats;
+      end else
+        PlaceCachedTrees(Models[T],TileCtr,Kx,Result.Tiles[TileCount].GpuGround,
+          ATrees,TreeCount,TreeStats);
+      Inc(TreeCount,Models[T].TreeCount);
+      if Assigned(LogProc) and (TreeStats.Corrections>0) then
         LogProc(Format('  vegetation ground contact: %d/%d corrected, max=%.3f m, missing=%d',
-          [TreeContactCount,Models[T].TreeCount,TreeContactMax,TreeContactMisses]));
+          [TreeStats.Corrections,Models[T].TreeCount,TreeStats.Maximum,TreeStats.Misses]));
       if GpuGroundMode=ggCpu then FreeAndNil(Result.Tiles[TileCount].GpuGround);
-      { Build alongside geometry in the existing assembly worker. Mounting
-        a heavy city tile must not add an audio scan to the render thread. }
-      Result.Tiles[TileCount].Soundscape:=TSoundscapeField.Create(Models[T],Kx,True,False);
+      if (Ready<>nil) and (Ready.Soundscape<>nil) then begin
+        Result.Tiles[TileCount].Soundscape:=Ready.Soundscape;
+        Ready.Soundscape:=nil;
+      end else
+        Result.Tiles[TileCount].Soundscape:=TSoundscapeField.Create(Models[T],Kx,True,False);
       Result.Tiles[TileCount].CenterX   := TileCtr.X;
       Result.Tiles[TileCount].CenterZ   := TileCtr.Z;
       Result.Tiles[TileCount].TileId    := Models[T].TileId;

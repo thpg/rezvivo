@@ -137,7 +137,7 @@ begin
   SmoothRotateToDirection(Dir,Dt);
   StepDistance:=Abs(FState.CurrentSpeed)*Dt;
   Wanted:=FState.ForwardDir*(FState.CurrentSpeed*Cos(DegToRad(FState.CurrentGroundPitch))*Dt);
-  Safe:=ConstrainGroundMovement(FState.WorldPosition,Wanted);
+  Safe:=ConstrainWheelStep(FState.WorldPosition,Wanted);
   LengthBefore:=Wanted.Length;
   if Safe.LengthSqr+1e-12<Wanted.LengthSqr then FState.CurrentSpeed:=Min(OldSpeed,FState.CurrentSpeed);
   BeforeTraffic:=Safe.Length;
@@ -364,7 +364,7 @@ begin
   FState.MovementVelocity := FState.ForwardDir * (FState.CurrentSpeed * TanXZ);
   if Backing then FState.MovementVelocity:=-FState.MovementVelocity;
   WantedMove := FState.MovementVelocity * FixedDelta;
-  SafeMove := ConstrainGroundMovement(FState.WorldPosition, WantedMove);
+  SafeMove := ConstrainWheelStep(FState.WorldPosition, WantedMove);
   GroundMoveLength := SafeMove.Length;
   if SafeMove.LengthSqr + 1e-12 < WantedMove.LengthSqr then
   begin

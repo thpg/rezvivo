@@ -604,6 +604,7 @@ type
     procedure ResolveCrossings;
     function BypassProbe(AHandle:Integer;Dt:Single;out Horizon:Single;
       out KeepRight:Boolean;Replan:Boolean=False):Boolean;
+    function WideBypassAllowed(AHandle:Integer):Boolean;
     procedure SetBypassOffset(AHandle:Integer;Enabled:Boolean;Offset:Single);
     procedure SetBypassTrajectory(AHandle:Integer;const Path:TTrafficIntent;Offset:Single);
     function BypassTrajectory(AHandle:Integer;out Intent:TTrafficIntent;out Target:TVector3):Boolean;

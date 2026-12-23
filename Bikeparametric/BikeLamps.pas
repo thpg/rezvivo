@@ -15,7 +15,7 @@ const
   LampVS =
     'uniform vec3 bl_axis;varying vec3 bl_p;'#10+
     'void PLUG_vertex_object_space(inout vec4 p,inout vec3 n){bl_p=p.xyz*bl_axis;}'#10;
-  LampFS =
+  LampFS = SCREEN_EMISSION_GLSL+
     'uniform vec3 lamp_color;uniform vec4 rz_daylight;uniform bool castle_ScreenEmission;'#10+
     'varying vec3 bl_p;'#10+
     'void PLUG_fragment_end(inout vec4 c){'#10+
@@ -24,11 +24,41 @@ const
     ' float led=1.-smoothstep(.06,.68,r);'#10+
     ' float daylight=1.-.85*rz_daylight.y;'#10+
     ' vec3 rim=mix(vec3(.048,.053,.064),vec3(.20,.22,.24),smoothstep(.62,.95,r));'#10+
-    ' c.rgb+=daylight*mix(vec3(.058,.062,.071),rim,smoothstep(-.005,-.003,bl_p.x));'#10+
-    ' vec3 glass=lamp_color*(.16+.25*led+.12*smoothstep(.38,.60,r))*daylight;'#10+
+    ' float fore=step(.5,lamp_color.g);'#10+
+    ' float width=max(.002,max(fwidth(bl_p.y),fwidth(bl_p.z)));'#10+
+    ' float nearWeight=1.-smoothstep(.08,.26,width);'#10+
+    ' float u=bl_p.x;'#10+
+    ' vec2 p=bl_p.zy;'#10+
+    ' vec3 housing=mix(vec3(.058,.062,.071),rim,smoothstep(-.005,-.003,u));'#10+
+    ' float band=1.-smoothstep(.00035,.00115,abs(u+.009));'#10+
+    ' float switchEdge=length(vec2((u+.033)*200.,p.x*3.1));'#10+
+    ' float button=fore*smoothstep(.86,.95,p.y)*(1.-smoothstep(.91,1.,switchEdge));'#10+
+    ' housing*=1.-nearWeight*(.52*band+.66*button);'#10+
+    ' c.rgb+=daylight*housing;'#10+
+    ' // Front reflector, light shield and inset emitter. The rear lens is a'#10+
+    ' // vertical strip of three chips under one red microprism cover.'#10+
+    ' float radial=length(p);'#10+
+    ' float bright=.5+.4*smoothstep(-.56,.38,-p.y)+.11*p.x;'#10+
+    ' float bowl=smoothstep(.255,.34,radial)*(1.-smoothstep(.66,.735,radial));'#10+
+    ' float ring=1.-smoothstep(.012,.036+width,abs(radial-.72));'#10+
+    ' float chip=1.-smoothstep(.084,.135+width,max(abs(p.x),abs(p.y)));'#10+
+    ' vec3 front=vec3(.053,.06,.073)+vec3(.47,.52,.57)*(bright*bowl+.72*ring)'#10+
+    '    +lamp_color*(.15*(1.-smoothstep(.14,.20,radial))+.55*chip);'#10+
+    ' float facet=(1.-smoothstep(.02,.07,width))*(.5+.5*cos(radial*138.));'#10+
+    ' front*=1.-.13*facet*bowl;'#10+
+    ' vec2 cell=vec2(p.x,p.y-.415*clamp(floor(p.y/.415+.5),-1.,1.));'#10+
+    ' float diode=1.-smoothstep(.08,.19+width,length(cell));'#10+
+    ' vec3 rear=lamp_color*(.25+.39*diode+.14*ring+.088*facet)+vec3(.033,.014,.021);'#10+
+    ' float arc=length((p-vec2(-.21,.244))*vec2(.88,1.34));'#10+
+    ' float gleam=(1.-smoothstep(.018,.075+width,abs(arc-.44)))*smoothstep(.14,.46,p.y-.52*p.x);'#10+
+    ' vec3 lensTint=mix(rear,front,fore)+vec3(.36,.43,.48)*gleam;'#10+
+    ' vec3 simple=lamp_color*(.16+.25*led+.12*smoothstep(.38,.60,r));'#10+
+    ' vec3 glass=daylight*mix(simple,lensTint,nearWeight);'#10+
     ' vec3 onColor=lamp_color*(.74+.26*led)+vec3(.23)*led;'#10+
+    ' vec3 stopLens=lamp_color*(.61+.56*diode+.095*led)+vec3(.11,.255,.18)*diode;'#10+
+    ' onColor=mix(onColor,stopLens,nearWeight*(1.-fore))+.08*gleam*nearWeight;'#10+
     ' c.rgb=mix(c.rgb,mix(glass+c.rgb*.44,onColor,rz_daylight.z),lens);'#10+
-    ' if(castle_ScreenEmission)c.a=1.-lens*rz_daylight.z;'#10+
+    ' if(castle_ScreenEmission)c.a=rzPackLight(lens*rz_daylight.z);'#10+
     '}'#10;
 
 procedure BuildLight(Parent:TTransformNode;const Clamp,TubeAxis:TVector3;Front:Boolean;Detail:Integer);
@@ -96,6 +126,7 @@ var
 begin
   if Parent=nil then Exit;
   Seg:=6+2*EnsureRange(Detail,0,3);
+  if Detail>=2 then Seg:=Seg+4;
   Up:=Vector3(0,1,0);
   if Front then begin
     Aim:=Vector3(1,0,0);

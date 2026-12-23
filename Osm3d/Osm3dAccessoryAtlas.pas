@@ -16,7 +16,7 @@ unit Osm3dAccessoryAtlas;
 interface
 
 uses
-  SysUtils, CastleVectors, X3DNodes, X3DFields, Osm3dCompositeAtlas, Osm3dGeomMesh;
+  SysUtils, CastleVectors, X3DNodes, X3DFields, Osm3dCompositeAtlas, Osm3dGeomMesh, SceneDaylight;
 
 type
   { Cell index = sprite. Order is fixed so the blink logic can index it directly. }
@@ -71,12 +71,12 @@ const
 
   { This dedicated emissive texture contains an illuminated lens on a dark housing.
     Its active texels carry the intensity, including the pale center of each lens. }
-  TRAFFIC_SIGNAL_EMISSION_FS =
+  TRAFFIC_SIGNAL_EMISSION_FS = SCREEN_EMISSION_GLSL+
     'uniform bool castle_ScreenEmission;' + #10 +
     'void PLUG_fragment_end(inout vec4 color) {' + #10 +
     '  if (castle_ScreenEmission) {' + #10 +
     '    float peak = max(color.r, max(color.g, color.b));' + #10 +
-    '    color.a = 1.0 - smoothstep(0.36, 0.75, peak);' + #10 +
+    '    color.a = rzPackLight(smoothstep(0.36, 0.75, peak));' + #10 +
     '  }' + #10 +
     '}';
 

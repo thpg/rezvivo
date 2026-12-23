@@ -11,7 +11,9 @@ function CheerEase(T:Single):Single;inline;
 begin T:=EnsureRange(T,0,1);Result:=T*T*(3-2*T)end;
 
 function CheerMotion(const Cue:TCharacterCheer):TCheerMotion;
+const Strikes:array[0..8]of Single=(0.16,0.53,0.93,1.63,1.96,2.34,3.04,3.41,3.77);
 var T,Tempo,P,ArmPhase,HandPhase,Strength,Hold,Track,Contact,Finish,First,Second:Single;
+  I:Integer;
   function Strike(AtTime:Single):Single;inline;
   var Age:Single;
   begin
@@ -41,16 +43,23 @@ begin
   Result.Beat:=0;Result.Counter:=0;Result.Accent:=0;
   Result.ClapContact:=0;Result.ClapSpread:=0;Result.ClapHeight:=0;
   if Cue.Clap>0 then begin
-    if Cue.ActionLength<=0 then T:=Frac(T/2.95)*2.95;
-    Contact:=Max(Strike(0.16),Max(Strike(0.53),Strike(0.93)));
-    Contact:=Max(Contact,Max(Strike(1.63),Max(Strike(1.96),Strike(2.34))));
-    Contact:=Max(Contact,Max(Strike(3.04),Max(Strike(3.41),Strike(3.77))));
+    { Free sampling loops after the last rebound. Keep the slow height
+      and width variation on the unwrapped clock at the loop boundary. }
+    Track:=T;
+    if Cue.ActionLength<=0 then T:=Frac(T/4.24)*4.24;
+    { The rebound and the next closure may overlap. Combine the two
+      continuous envelopes without abruptly reversing the hand between
+      impacts. A fully closed pair of palms still has contact 1. }
+    Contact:=0;
+    for I:=0 to High(Strikes)do
+      if Abs(T-Strikes[I])<0.24 then
+        Contact:=Contact+(1-Contact)*Strike(Strikes[I]);
     Hold:=Max(CheerEase((T-0.93)/0.23)-CheerEase((T-1.36)/0.23),
               CheerEase((T-2.34)/0.26)-CheerEase((T-2.78)/0.22));
     Result.ClapContact:=Contact*Finish;
     Result.ClapSpread:=(1-Result.ClapContact)*(1-0.67*Hold)*
-      (0.77+0.20*Result.Energy+0.075*Sin(4.5*T));
-    Result.ClapHeight:=-0.14+0.088*Result.Energy+0.034*Sin(2.94*T)-0.055*Hold;
+      (0.77+0.20*Result.Energy+0.075*Sin(4.5*Track));
+    Result.ClapHeight:=-0.14+0.088*Result.Energy+0.034*Sin(2.94*Track)-0.055*Hold;
     Result.Accent:=Result.ClapContact*(0.6+0.35*Sin(4.4*T));
     Exit;
   end;

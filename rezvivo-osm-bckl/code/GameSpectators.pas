@@ -2,7 +2,7 @@ unit GameSpectators;
 {$mode objfpc}{$H+}
 interface
 uses GameLocalLightShadows, Classes,SysUtils,CastleVectors,CastleTransform,CastleViewport,
-  RiderFrameWorkers,GamePhysicalAgent,GamePath,GameRiderVisibility,GameCameraRiderClearance,GameAmbientPeopleProfile,
+  RiderFrameWorkers,GamePhysicalAgent,GamePath,GameRiderVisibility,GameCameraRiderClearance,GameCameraDetails,GameAmbientPeopleProfile,
   CastleScene,CastleBoxes,GamePedestrianAnimation,GameSpectatorBehavior,CharacterActors,CharacterCheer,RiderPosePreparation,AvatarGait,TripoRig,fpjson,GameRiderShaderWarmup;
 type
   TSpectatorSaved=record
@@ -53,19 +53,19 @@ type
     destructor Destroy;override;
   end;
   TSpectators=class
-  private const MaxPoseJobs=3;
   private
     FOwner:TComponent;
     FViewport:TCastleViewport;
     FAvatar:TPhysicalAgent;
     FSeed:Cardinal;
     FVergeSurface:TSpectatorSurfaceQuery;
-    FSlots:array[0..SpectatorCapacity-1]of TSpectatorSlot;
+    FSlots,FOffSeason:array[0..SpectatorCapacity-1]of TSpectatorSlot;
+    FOtherPrepared:Boolean;
     FSites:TSpectatorSites;
     FPopulation:TSpectatorPopulation;
     FPlacement:TCastleTransform;
     FModels:TPedestrianModels;
-    FAnimationSlots:array[0..MaxPoseJobs-1] of TSpectatorSlot;
+    FAnimationSlots:array[0..MaxSpectatorPoseJobs-1] of TSpectatorSlot;
     FAnimationCount:Integer;
     FWorkerJobs,FPreparedPoses,FBaseHits:QWord;
     FVisibilityContext:TRiderVisibilityContext;
@@ -79,6 +79,8 @@ type
     FHasSun:Boolean;
     FWarmup:TRiderShaderWarmup;
     procedure CalculateVisibility;
+    function PrepareSlot(S:TSpectatorSlot;const Definition:ICharacterDefinition;
+      const Profile:TAmbientProfile):Boolean;
     procedure Hide(Index:Integer);
     procedure Stream;
     procedure PrepareGround(Index:Integer);
@@ -89,7 +91,9 @@ type
   public
     constructor Create(Owner:TComponent;Viewport:TCastleViewport;Avatar:TPhysicalAgent;Seed:Cardinal;Models:TPedestrianModels);
     destructor Destroy;override;
-    procedure PrepareNext(const Definition:ICharacterDefinition;const Profile:TAmbientProfile);
+    procedure PrepareNext(const Definition,Other:ICharacterDefinition;
+      const Profile,OtherProfile:TAmbientProfile);
+    function SelectOutfits(Winter:Boolean):Boolean;
     procedure InvalidateResources;
     function WarmResources:Boolean;
     property VergeSurface:TSpectatorSurfaceQuery read FVergeSurface write FVergeSurface;
@@ -99,6 +103,7 @@ type
     procedure BeginAnimation(Dt:Single;Enabled:Boolean);
     procedure Animate(Dt:Single;Enabled:Boolean);
     procedure OfferCameraPeople(var Lens:TPeopleLensPath);
+    procedure OfferCameraDetails(var Search:TDetailSearch);
     procedure BeginVisibility(const Context:TRiderVisibilityContext;Enabled:Boolean);
     procedure ApplyVisibility;
     procedure AppendShadowCasters(List:TCastleTransformList);
@@ -176,26 +181,32 @@ begin
   end;
   FModels:=Models;
   FWarmup:=TRiderShaderWarmup.Create;
-  for I:=0 to SpectatorCapacity-1 do begin FSlots[I]:=TSpectatorSlot.Create;FSlots[I].Saved.Site:=-1 end;
+  for I:=0 to SpectatorCapacity-1 do begin
+    FSlots[I]:=TSpectatorSlot.Create;FSlots[I].Saved.Site:=-1;
+    FOffSeason[I]:=TSpectatorSlot.Create;FOffSeason[I].Saved.Site:=-1;
+  end;
 end;
 destructor TSpectators.Destroy;
 var I:Integer;
 begin
   FWarmup.Free;
-  for I:=0 to High(FSlots) do if FSlots[I]<>nil then begin Hide(I);FSlots[I].Free end;
+  for I:=0 to High(FSlots) do begin
+    if FSlots[I]<>nil then begin Hide(I);FSlots[I].Free end;
+    FOffSeason[I].Free;
+  end;
   FPopulation.Free;
   inherited;
 end;
-procedure TSpectators.PrepareNext(const Definition:ICharacterDefinition;const Profile:TAmbientProfile);
-var S:TSpectatorSlot;C:TCharacterInstance;Palette:TAmbientProfile;Slot:TClothSlot;
+function TSpectators.PrepareSlot(S:TSpectatorSlot;const Definition:ICharacterDefinition;
+  const Profile:TAmbientProfile):Boolean;
+var C:TCharacterInstance;Palette:TAmbientProfile;Slot:TClothSlot;
 begin
-  if FPrepared>=SpectatorCapacity then Exit;
-  S:=FSlots[FPrepared];
+  Result:=False;
   if Definition<>nil then begin
     if S.Root=nil then begin
     { Reuse the prepared garment definition. Body variants are cached by
       that definition; no GLB read or model clone per spectator. }
-    Palette:=SpectatorProfileFor(Profile,FSeed+Cardinal(FPrepared*7));S.Profile:=Palette;
+    Palette:=SpectatorProfileFor(Profile,FSeed,FPrepared);S.Profile:=Palette;
     S.Actor:=FModels.NewActor(FOwner,Definition,Palette);
     if FPopulation<>nil then S.Root:=S.Actor
     else begin
@@ -206,7 +217,13 @@ begin
     try
       ApplyAmbientPortrait(C,Palette);
       C.HairStyle:=Palette.Hair;C.SetHeadAppearance(Palette.Headwear,Palette.Beard,rmNone);
-      C.SetHeadwearColor(Palette.Colors[csJersey]);
+      if Palette.Outfit[4]='beanie' then
+        case FPrepared mod 3 of
+          0:C.SetHeadwearColor(Palette.Colors[csJersey]*0.5);
+          1:C.SetHeadwearColor(Vector3(0.46,0.405,0.325));
+          else C.SetHeadwearColor(Palette.Colors[csShorts]*0.68+Palette.Colors[csJersey]*0.24);
+        end
+      else C.SetHeadwearColor(Palette.Colors[csJersey]);
       for Slot:=Low(TClothSlot)to High(TClothSlot)do C.SetClothColor(Slot,Palette.Colors[Slot]);
       S.Animation:=TPedestrianAnimator.Create(S.Actor,C,FModels,Palette);
       S.GaitScale:=S.Animation.GaitScale;
@@ -222,8 +239,19 @@ begin
     C:=S.Actor.ReadEvaluation;
     if not FWarmup.Step(FViewport,S.Root,S.Root,C.Scene,S.Actor)then Exit;
   end;
-  Inc(FPrepared);
-  if FPrepared>=SpectatorCapacity then begin FWarmIndex:=FPrepared;FWarmup.Finish end;
+  Result:=True;
+end;
+procedure TSpectators.PrepareNext(const Definition,Other:ICharacterDefinition;
+  const Profile,OtherProfile:TAmbientProfile);
+begin
+  if FPrepared>=SpectatorCapacity then Exit;
+  if not FOtherPrepared then begin
+    FOtherPrepared:=PrepareSlot(FOffSeason[FPrepared],Other,OtherProfile);
+    Exit;
+  end;
+  if not PrepareSlot(FSlots[FPrepared],Definition,Profile) then Exit;
+  FOtherPrepared:=False;Inc(FPrepared);
+  if FPrepared>=SpectatorCapacity then begin FWarmIndex:=2*FPrepared;FWarmup.Finish end;
 end;
 procedure TSpectators.InvalidateResources;
 begin FWarmIndex:=0;FWarmup.Finish end;
@@ -231,12 +259,44 @@ function TSpectators.WarmResources:Boolean;
 var S:TSpectatorSlot;
 begin
   Result:=False;if FPrepared<SpectatorCapacity then Exit;
-  if FWarmIndex>=FPrepared then Exit(True);
-  S:=FSlots[FWarmIndex];
+  if FWarmIndex>=2*FPrepared then Exit(True);
+  if Odd(FWarmIndex) then S:=FOffSeason[FWarmIndex div 2] else S:=FSlots[FWarmIndex div 2];
   if(S.Actor=nil)or FWarmup.Step(FViewport,S.Root,S.Root,
     S.Actor.ReadEvaluation.Scene,S.Actor)then Inc(FWarmIndex);
-  Result:=FWarmIndex>=FPrepared;
+  Result:=FWarmIndex>=2*FPrepared;
   if Result then FWarmup.Finish;
+end;
+function TSpectators.SelectOutfits(Winter:Boolean):Boolean;
+var I:Integer;S,Next:TSpectatorSlot;P:TVector3;
+begin
+  Result:=False;if FPrepared<SpectatorCapacity then Exit;
+  Result:=True;
+  for I:=0 to High(FSlots) do begin
+    S:=FSlots[I];Next:=FOffSeason[I];
+    if (Next.Actor=nil) or (S.Actor=nil) then Continue;
+    if S.Profile.Winter=Winter then begin
+      if Next.Animation.PosePending then Next.Animation.Invalidate;
+      Continue;
+    end;
+    if S.Saved.Active and S.Saved.GroundReady and S.Detailed then begin
+      P:=S.Saved.Position;
+      if FHasSun then Next.Actor.SetWorldSunDirection(FSun);
+      if S.Saved.State.Gesture.WaitingPose=wpFlag then
+        Next.Animation.LocateFlag(FSeed+Cardinal(S.Saved.Site*13+S.Saved.Member),P);
+      if not Next.Animation.OutfitPoseReady(S.CurrentGesture,Abs(S.Saved.State.Speed),0,0,
+        S.Saved.Phase,(P-FViewport.Camera.Translation).Length) then begin Result:=False;Continue end;
+    end;
+    Next.Saved:=S.Saved;Next.Detailed:=S.Detailed;Next.FarBody:=S.FarBody;
+    Next.Root.Exists:=S.Root.Exists;Next.Root.Visible:=S.Root.Visible;
+    if S.Saved.Active and S.Saved.GroundReady then begin
+      FPlacement.Remove(S.Root);
+      P:=S.Saved.Position;P.Y:=P.Y+S.Saved.State.JumpHeight*Max(0.6,Next.GaitScale);
+      Next.Animation.Place(Next.Root,Next.Root,P,S.Saved.Yaw,Abs(S.Saved.State.Speed)<=0.12);
+      FPlacement.Add(Next.Root);
+    end;
+    S.Animation.Reset;S.Saved.Active:=False;
+    FSlots[I]:=Next;FOffSeason[I]:=S;
+  end;
 end;
 procedure TSpectators.Hide(Index:Integer);
 var S:TSpectatorSlot;
@@ -317,6 +377,70 @@ end;
 procedure TSpectators.Stream;
 var I,J,K,FreeSlot:Integer;D:Single;S:TSpectatorSlot;Taken,Woman:Boolean;
   Candidate:TRestPosture;
+  NewRest:array[0..7] of Integer;
+  RestCount:Integer;
+  function LowPoseFits(Index:Integer):Boolean;
+  begin
+    Result:=CanFoldLegs(FSlots[Index].Profile) and
+      ((FOffSeason[Index].Actor=nil) or CanFoldLegs(FOffSeason[Index].Profile));
+  end;
+  procedure ClearRestView(Index:Integer);
+  const
+    Shift:array[0..10] of Single=(0,0.65,-0.65,1.30,-1.30,2.4,-2.4,3.8,-3.8,5.1,-5.1);
+    Depth:array[0..2] of Single=(0,0.61,-0.54);
+    Approach:array[0..3] of Single=(4.5,8,12.5,17.0);
+  var Slot,Neighbor:TSpectatorSlot;
+      Views:array[0..High(Approach)] of TVector3;
+      H,L,A,B:Integer;
+      Road,Normal,Ray,Offset:TVector3;
+      SampleAt:TPathPosition;
+      Best,Cost,BestShift,BestDepth,Dist,R,Along,CrossGap,Back:Single;
+  begin
+    Slot:=FSlots[Index];
+    { A low spectator may be physically clear and still disappear behind a
+      nearer standing person from every rider view. Score a few sight lines
+      once, before sampling the ground or publishing the first body pose. }
+    with FSites[Slot.Saved.Site] do begin
+      if Count<2 then Exit;
+      for H:=0 to High(Approach) do begin
+        SampleAt:=FSites[Slot.Saved.Site].Position;
+        FAvatar.Path.AdvanceFollow(SampleAt,-Min(Approach[H],Distance));
+        Road:=FAvatar.Path.RoadCenterAt(SampleAt);
+        Ray:=FAvatar.Path.FollowDirectionXZ(SampleAt);
+        Normal:=Vector3(-Ray.Z,0,Ray.X);
+        Views[H]:=Road+Normal*(0.14*Width)-Ray*Max(0.0,Approach[H]-Distance);
+      end;
+    end;
+    Best:=1.0e6;BestShift:=0;BestDepth:=0;
+    for A:=0 to High(Shift) do for B:=0 to High(Depth) do begin
+      Back:=Depth[B];
+      if SpectatorShoulderOffset(FSites[Slot.Saved.Site],Slot.Saved.Member)+Back<
+        0.96*Max(1.0,Slot.GaitScale) then Continue;
+      Cost:=0.22*Abs(Shift[A])+0.41*Abs(Back);
+      if Cost>=Best then Continue;
+      SetHome(Slot,Shift[A],Back);
+      if DistanceXZSquared(Slot.Saved.Home,FSites[Slot.Saved.Site].Center)>Sqr(17) then Continue;
+      for L:=0 to High(FSlots) do begin
+        Neighbor:=FSlots[L];
+        if (L=Index) or not Neighbor.Saved.Active or
+           (Neighbor.Saved.Site<>Slot.Saved.Site) or (Neighbor.Saved.Side<>Slot.Saved.Side) then Continue;
+        Dist:=DistanceXZSquared(Slot.Saved.Home,Neighbor.Saved.Home);
+        if Dist<Sqr(1.09) then begin Cost:=1.0e7;Break end;
+        for H:=0 to High(Views) do begin
+          Ray:=Slot.Saved.Home-Views[H];
+          Offset:=Neighbor.Saved.Home-Views[H];
+          R:=Max(0.001,Sqr(Ray.X)+Sqr(Ray.Z));
+          Along:=(Offset.X*Ray.X+Offset.Z*Ray.Z)/R;
+          if (Along<0.08) or (Along>1.55) then Continue;
+          CrossGap:=Abs(Offset.X*Ray.Z-Offset.Z*Ray.X)/Sqrt(R);
+          Cost:=Cost+Sqr(Max(0.0,0.34+0.38*Along-CrossGap))*IfThen(Along<1,5.0,1.8);
+        end;
+        if Cost>=Best then Break;
+      end;
+      if Cost<Best then begin Best:=Cost;BestShift:=Shift[A];BestDepth:=Back end;
+    end;
+    SetHome(Slot,BestShift,BestDepth);
+  end;
 begin
   for I:=0 to SpectatorCapacity-1 do begin
     S:=FSlots[I];if not S.Saved.Active then Continue;
@@ -325,6 +449,7 @@ begin
   for I:=0 to High(FSites)do begin
     D:=DistanceXZSquared(FSites[I].Center,FAvatar.State.WorldPosition);
     if D>Sqr(170)then Continue;
+    RestCount:=0;
     for J:=0 to FSites[I].Count-1 do begin
       { Alternating road sides must not segregate the two sexes. WMMW gives
         equal numbers on each shoulder as well as in the whole start group. }
@@ -337,18 +462,22 @@ begin
           if(S.Saved.Site=I)and(S.Saved.Member=J)then Taken:=True;
         end else if (S.Actor<>nil) and ((S.Profile.Body.Sex>=0.5)=Woman) then
           if (FreeSlot<0) or ((Candidate<>rpStanding) and
-             not CanFoldLegs(FSlots[FreeSlot].Profile) and CanFoldLegs(S.Profile)) then FreeSlot:=K;
+             not LowPoseFits(FreeSlot) and LowPoseFits(K)) then FreeSlot:=K;
       end;
       if Taken or(FreeSlot<0)then Continue;
       S:=FSlots[FreeSlot];S.Saved:=Default(TSpectatorSaved);
       S.Saved.Active:=True;S.Saved.Site:=I;S.Saved.Member:=J;
-      if (Candidate<>rpStanding) and CanFoldLegs(S.Profile) then S.Saved.LowCandidate:=Candidate;
+      if (Candidate<>rpStanding) and LowPoseFits(FreeSlot) then S.Saved.LowCandidate:=Candidate;
       SetHome(S,0);
+      if (S.Saved.LowCandidate<>rpStanding) and (RestCount<Length(NewRest)) then begin
+        NewRest[RestCount]:=FreeSlot;Inc(RestCount);
+      end;
       S.Saved.WatchPosition:=FAvatar.State.WorldPosition;
       S.Saved.State.Clock:=(J*0.713+I*0.37);
       S.Saved.State.Gesture:=WaitingGesture(FSeed+Cardinal(I*13+J),S.Saved.State.Clock);
       S.Saved.Debt:=0.2;S.Root.Visible:=False;
     end;
+    for K:=0 to RestCount-1 do ClearRestView(NewRest[K]);
   end;
 end;
 procedure TSpectators.PrepareGround(Index:Integer);
@@ -637,11 +766,12 @@ begin
     if S.InGroup(Quality) and (S.Saved.State.Action in [saRun,saReturn,saWalk,saWalkBack]) then Runner:=I;
     Forecast:=0;
     if K>=0 then Forecast:=PassingYawChange(Passers[K],S.Saved.Position);
-    S.Saved.Debt:=Min(0.3,S.Saved.Debt+Dt);Place(I,Dt,Forecast);
+    S.Saved.Debt:=Min(MaxSpectatorPoseDebt,S.Saved.Debt+Dt);Place(I,Dt,Forecast);
   end;
 end;
 procedure TSpectators.BeginAnimation(Dt:Single;Enabled:Boolean);
 var K,I:Integer;S:TSpectatorSlot;Distance,Interval,Speed,Step:Single;Cue:TCharacterCheer;
+    Picks:TSpectatorPosePicks;
 begin
   FAnimationCount:=0;
   if not Enabled then Exit;
@@ -656,29 +786,34 @@ begin
       S.Saved.Phase:=S.Actor.Simulation.GaitPhase;
     end;
   end;
+  Picks.Count:=0;
   for K:=0 to SpectatorCapacity-1 do begin
-    I:=FAnimationCursor;FAnimationCursor:=(FAnimationCursor+1) mod SpectatorCapacity;S:=FSlots[I];
-    if not S.Saved.Active or not S.Saved.GroundReady or not S.Detailed then Continue;
+    I:=(FAnimationCursor+K) mod SpectatorCapacity;S:=FSlots[I];
+    if not S.Saved.Active or not S.Saved.GroundReady or not S.Detailed or
+       (S.Animation=nil) or S.Animation.PosePending then Continue;
     Distance:=(S.Saved.Position-FViewport.Camera.Translation).Length;
     if Dt<=0 then begin
-      Cue:=S.CurrentGesture;
-      if not S.Animation.NeedsStill(Cue,Distance) then Continue;
-      Step:=0;
-    end else begin
-      Interval:=SpectatorPoseInterval(S.Saved.State.Gesture,Distance,S.Saved.State.Speed);
-      if S.Saved.Debt+S.Saved.PoseRemainder<Interval then Continue;
-      Cue:=S.CurrentGesture;
-      { Retain the cadence overshoot separately. Give the gait, face and
-        cloth exactly the time since their last request, never the residue. }
+      if not S.Animation.NeedsStill(S.CurrentGesture,Distance) then Continue;
+      Interval:=0;
+    end else Interval:=SpectatorPoseInterval(S.Saved.State.Gesture,Distance,S.Saved.State.Speed);
+    OfferSpectatorPose(Picks,I,Distance,Interval,S.Saved.Debt,S.Saved.PoseRemainder);
+  end;
+  for K:=0 to Picks.Count-1 do begin
+    I:=Picks.Items[K].Slot;S:=FSlots[I];
+    FAnimationCursor:=(I+1) mod SpectatorCapacity;
+    Cue:=S.CurrentGesture;Interval:=Picks.Items[K].Interval;Distance:=Picks.Items[K].Distance;
+    Step:=0;
+    if Dt>0 then begin
+      { A busy slot keeps all its debt until it can accept a new packet.
+        Only the selected slots consume their cadence overshoot. }
       S.Saved.PoseRemainder:=EnsureRange(S.Saved.Debt+S.Saved.PoseRemainder-Interval,0,Interval*0.75);
-      Step:=S.Saved.Debt;
+      Step:=Min(0.30,S.Saved.Debt);
     end;
     Speed:=Abs(S.Saved.State.Speed);
     if Cue.WaitingPose=wpFlag then S.Animation.LocateFlag(FSeed+Cardinal(S.Saved.Site*13+S.Saved.Member),S.Saved.Position);
     S.Animation.Prepare(Cue,Step,Speed,0,0,-1,Distance,True,S.Saved.Phase,Dt<=0);
     if S.Animation.Queued then Inc(FWorkerJobs);
     FAnimationSlots[FAnimationCount]:=S;Inc(FAnimationCount);
-    if FAnimationCount=MaxPoseJobs then Break;
   end;
 end;
 
@@ -702,6 +837,36 @@ var I:Integer;
 begin
   for I:=0 to High(FDetailMask) do
     if FDetailMask[I] then FDetailMask[I]:=FVisibilityContext.Visible(FVisibilityPositions[I],2.1);
+end;
+
+procedure TSpectators.OfferCameraDetails(var Search:TDetailSearch);
+var S:TSpectatorSlot; Quality:Integer; C:TDetailSubject; Yaw:Single;
+begin
+  if Search.Wanted=dkDog then Exit;
+  Quality:=GetRenderComplexity(rdRider)+1;
+  C:=Default(TDetailSubject);C.Kind:=dkFan;
+  for S in FSlots do if S.InGroup(Quality) then begin
+    C.Id:=(QWord(Cardinal(S.Saved.Site)) shl 32) or (Cardinal(S.Saved.Member)+1);
+    if (Search.LockId<>0) and (C.Id<>Search.LockId) then Continue;
+    C.Position:=S.Root.Translation;
+    if (C.Position-Search.Origin).LengthSqr>Sqr(24.0) then Continue;
+    Yaw:=S.Saved.Yaw+0.7*S.Saved.State.Gesture.LookYaw;
+    C.Facing:=Vector3(Sin(Yaw),0,Cos(Yaw));
+    C.Height:=S.EyeHeight;
+    C.Body:=Vector3(Sin(S.Saved.Yaw),0,Cos(S.Saved.Yaw));
+    { The target may be the player or a rider chosen by the local
+      director. A greeting to another rider in their group also counts. }
+    C.WatchingGroup:=(S.Saved.State.WatchId<>0) and
+      ((S.Saved.WatchPosition-Search.Origin).LengthSqr<=Sqr(5.5));
+    with S.Saved.State do begin
+      C.CheerLeft:=Duration-Elapsed;
+      C.Excited:=((Action in [saWave,saLean,saJump,saDance,saClap]) and
+        (Max(Gesture.Wave,Max(Gesture.Dance,Gesture.Clap))>0.12) and
+        (Gesture.Conversation<0.25)) or ((Action=saRun) and (Speed>0.65));
+    end;
+    C.Velocity:=S.Saved.Forward*S.Saved.State.Speed;
+    OfferDetail(Search,C);
+  end;
 end;
 
 procedure TSpectators.OfferCameraPeople(var Lens:TPeopleLensPath);
@@ -814,6 +979,7 @@ begin
       'role',PersonRoleName(S.Saved.State.Action),'waiting_pose',WaitingPoseName(S.Saved.State.Gesture.WaitingPose),
       'greeting',S.Saved.State.Gesture.Wave,'item_visible',S.Detailed and S.Animation.ItemVisible,
       'catalog_index',S.Profile.CatalogIndex,'name',S.Profile.Name,'sex',S.Profile.Body.Sex,
+      'winter',S.Profile.Winter,'boots_luma',S.Profile.Colors[csBoots].Y,
       'top',S.Profile.Outfit[0],'bottom',S.Profile.Outfit[1],'outer',S.Profile.Outfit[2]]);
     if S.Detailed and (S.Animation<>nil) then S.Animation.DescribeFace(O);
     if S.Saved.State.Gesture.WaitingPose=wpFlag then S.Animation.DescribeFlag(O);

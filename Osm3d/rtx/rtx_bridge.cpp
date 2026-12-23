@@ -52,7 +52,7 @@ struct ScreenCamera {
     // Optional std430 tail of the private screen constants. ReflectionCamera
     // remains the public input and the prefix used by older shader binaries.
     uint64_t surfaceRefs;
-    uint32_t staticCount,reserved;
+    uint32_t staticCount,worldMask;
 };
 static_assert(offsetof(ScreenCamera,surfaceRefs)==352 && sizeof(ScreenCamera)==368,
               "Screen constants layout");
@@ -155,6 +155,7 @@ struct Scene {
     Buffer compactBuffer,compactGroundBuffer;
     VkAccelerationStructureKHR compactBlas{},compactGround{};VkQueryPool compactQuery{};
     VkCommandBuffer cmd{}; VkFence fence{};
+    uint32_t firstBuilding=UINT32_MAX;
     uint64_t id{},triangles{},cardCount{}; uint32_t opaqueCount{},groundCount{},groundOffset{}; LARGE_INTEGER start{};
     std::vector<std::shared_ptr<Scene>> parts;
     std::vector<ParkedPlacement> parked;
@@ -205,6 +206,8 @@ struct Context {
     std::map<uint64_t,std::weak_ptr<Scene>> identityCache;uint64_t uploadIdentity{},earlyMeshReuses{};
     // Catalogue IDs address immutable geometry for this device/context.
     std::array<std::shared_ptr<Scene>,32> parkedModels{};
+    // Zero retains the original visibility protocol for ABI 11 callers.
+    uint32_t worldMask{};
     bool parkedFilter{};
     float parkedRange{};
     int uploadingModel{-1};
@@ -643,6 +646,9 @@ Context::~Context() {
 API uint32_t __cdecl rzrt_version() { return 11; }
 // Optional ABI 11 extension. Older clients keep their original instance masks.
 // A negative limit hides even placements in the previous, still active TLAS.
+API void __cdecl rzrt_world_visibility(Context* c,uint32_t mask){
+    if(c)c->worldMask=mask;
+}
 API void __cdecl rzrt_parked_visibility(Context* c,float range){
     if(c){c->parkedFilter=true;c->parkedRange=range;}
 }

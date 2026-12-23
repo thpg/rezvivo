@@ -177,8 +177,11 @@ begin
       definitions; no GL or model publication is claimed by this CPU test. }
     for I:=0 to 23 do begin
       P:=AmbientPoolProfile(I mod AmbientModelCount,Seed);
-      F:=SpectatorProfileFor(P,Seed+Cardinal(I*7));
-      Q:=SpectatorProfileFor(P,Seed+Cardinal(I*7));
+      F:=SpectatorProfileFor(P,Seed,I);
+      Q:=SpectatorProfileFor(P,Seed,I);
+      Check(not Seen[F.CatalogIndex],'spectator duplicates a nearby face or a walker');
+      Seen[F.CatalogIndex]:=True;
+      Check(F.Kind=P.Kind,'spectator activity changed');
       Authored:=AmbientProfile(F.CatalogIndex);
       Check((Abs(F.Body.ShoulderWidth-Authored.Body.ShoulderWidth)<1e-5)and
         (Abs(F.Body.ShoulderSlope-Authored.Body.ShoulderSlope)<1e-5),
@@ -199,17 +202,21 @@ begin
   for Seed:=0 to 63 do for I:=0 to 23 do begin
     P:=AmbientPoolProfile(I mod AmbientModelCount,Seed,True);
     Q:=AmbientPoolProfile(I mod AmbientModelCount,Seed);
-    F:=SpectatorProfileFor(P,Seed+Cardinal(I*7));
+    F:=SpectatorProfileFor(P,Seed,I);
     Check((P.CatalogIndex=Q.CatalogIndex) and (P.Kind=Q.Kind) and (P.Hair=Q.Hair),
       'cold weather replaced the person');
     Check(P.Winter and F.Winter and not Q.Winter,'weather ignored');
+    Q:=SpectatorProfileFor(Q,Seed,I);
+    Check((F.CatalogIndex=Q.CatalogIndex) and (F.Hair=Q.Hair) and
+      (F.Body.HeightCm=Q.Body.HeightCm) and (F.Body.WeightKg=Q.Body.WeightKg),
+      'spectator changed identity on seasonal switch');
     Check((F.Outfit[0]='sweatshirt') or (F.Outfit[2]='jacket'),'short sleeves in snow');
     Check((F.Outfit[1]='jeans') or (F.Outfit[1]='trousers'),'bare knees in snow');
     Check((F.Body.Sex>=0.5)=(P.Body.Sex>=0.5),'winter actor changed definition sex');
     for J:=0 to High(P.Outfit)do Check(F.Outfit[J]=P.Outfit[J],'winter outfit changed topology');
   end;
   Check(RandSeed=SavedRng,'catalog and spectator selection leave global RNG untouched');
-  P:=AmbientPoolProfile(7,High(Cardinal));F:=SpectatorProfileFor(P,High(Cardinal));
+  P:=AmbientPoolProfile(7,High(Cardinal));F:=SpectatorProfileFor(P,High(Cardinal),23);
   Check((F.Body.Sex>=0.5)=(P.Body.Sex>=0.5),'high cardinal spectator seed');
   Writeln('PASS 64 balanced eight-person pools and 1536 compatible spectator selections');
 end;

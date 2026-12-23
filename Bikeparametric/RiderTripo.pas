@@ -37,7 +37,7 @@ unit RiderTripo;
 
 interface
 
-uses RiderFrameWorkers, RiderPosePreparation, CharacterRender, CharacterModelLibrary, AvatarGait, RiderDynamics, RiderShaderSharing, RiderScreenLighting, RiderLod, RiderBodyParameters, RiderBodyMorph, RiderCorrectiveData, RiderHandGrip, RiderClothShader, RiderFabricShader, RiderSkinShader, RiderFace, RiderHair, RiderHairPhysics, RiderOcclusion, RiderHeadAppearance,
+uses RiderFrameWorkers, RiderPosePreparation, CharacterRender, CharacterModelLibrary, AvatarGait, RiderDynamics, RiderShaderSharing, RiderScreenLighting, RiderLod, RiderBodyParameters, RiderBodyMorph, RiderCorrectiveData, RiderHandGrip, RiderClothShader, RiderFabricShader, RiderSkinShader, RiderFace, RiderHair, RiderHairPhysics, RiderOcclusion, RiderHeadAppearance, RiderHelmetFit,
   Classes, SysUtils, Types, Math, fpjson, jsonparser,
   CastleUtils, CastleVectors, CastleQuaternions, CastleScene, CastleTransform, X3DNodes,
   X3DFields, CastleBoxes, CastleImages, CastleRenderOptions, TripoRig,
@@ -297,6 +297,7 @@ type
   end;
 
   TRiderAppearanceAddon = class
+    KnitCap:Boolean;
     function SupportsGpuLocomotion:Boolean;virtual;
     { Cold transfer of the simple cloth spring to/from persistent GPU state.
       Components: time, drive, velocity, previous speed. No graph mutation. }
@@ -444,6 +445,7 @@ type
     { ── optional 'Helmet' accessory node, animated to follow the head ── }
     FHair: TRiderHair;
     FHeadAppearance:TRiderHeadAppearance;
+    FHelmetFit:TRiderHelmetFit;
     FHeadwear:TRiderHeadwear;
     FBeard:TRiderBeard;
     FMustache:TRiderMustache;
@@ -573,6 +575,7 @@ type
     procedure FreezeBootSkin;              { boot verts follow Foot/Toe only — constant Y }
     procedure BindShinToBoot;              { local ankle blend; calf stays on its own bones }
     procedure CreateHair;
+    procedure UpdateHairCover;
     procedure SetHairStyle(Value: TRiderHairStyle);
     procedure ApplyHairFollow(const Delta: TTripoMat4; GPU: Boolean);
     procedure CacheHelmet;                 { find optional 'Helmet' node, capture head-relative bind }
@@ -630,10 +633,10 @@ type
     procedure ReleaseSurfaceOverride;
     procedure RestoreReplay(const Saved: TRiderPoseReplay);
     procedure UpdateAppearance(const Dt, Speed: Single;const Effort:Single=0.7;const PedalPhase:Single=0;
-      const BreathPhase:Double=0;const BreathLoad:Single=0);
+      const BreathPhase:Double=0;const BreathLoad:Single=0;const OnFoot:Boolean=False);
     procedure SetFaceTime(const Value:Double);
     procedure HairDebugJson(Result: TJSONObject);
-    procedure SetPortrait(const IrisLinear:TVector3;const Brow:TVector4);
+    procedure SetPortrait(const IrisLinear:TVector3;const Brow,AnimeLook:TVector4);
     procedure SetHeadAppearance(Headwear:TRiderHeadwear;Beard:TRiderBeard;Mustache:TRiderMustache);
     procedure SetHeadwearColor(const Color:TVector3);
     function HeadWorldFrame:TMatrix4;
@@ -1108,7 +1111,7 @@ var
 
 implementation
 
-uses AppRuntimePaths, RiderGarmentState, BikeSeatSurface;
+uses CharacterAssetLibrary, AppRuntimePaths, RiderGarmentState, BikeSeatSurface;
 
 type
   TGpuHeadShapeCollector=class
@@ -1604,7 +1607,7 @@ begin
 end;
 
 procedure TCharacterInstance.UpdateAppearance(const Dt, Speed, Effort, PedalPhase: Single;
-  const BreathPhase:Double;const BreathLoad:Single);
+  const BreathPhase:Double;const BreathLoad:Single;const OnFoot:Boolean);
 var FaceDetail,FaceStrain: Single;FaceTime:Double;TorsoA,TorsoB:TVector3;
   Query:TRiderJointQuery;
   Stamp:TCharacterCpuStamp;
@@ -1668,7 +1671,7 @@ begin
   FaceDetail:=1;FaceStrain:=RiderFaceStrain(Effort);
   FaceTime:=0;if FSurfaceSkin<>nil then FaceTime:=FSurfaceSkin.Time+EnsureRange(Dt,0.0,0.25);
   if FFace<>nil then begin
-    FFace.Update(Dt,Effort,BreathPhase,BreathLoad,FaceTime);
+    FFace.Update(Dt,Effort,BreathPhase,BreathLoad,FaceTime,OnFoot);
     if FCorrectives<>nil then FCorrectives.SetFaceControls(FFace.Controls,FFace.EyeControls.X);
     if FFace.Valid then begin FaceDetail:=FFace.Visibility;FaceStrain:=FFace.Controls.Z end;
   end;
@@ -1778,6 +1781,7 @@ begin
   FreeAndNil(FSurfaceSkin);
   FreeAndNil(FCorrectives);
   FreeAndNil(FBodyMorph);
+  FreeAndNil(FHelmetFit);
   ResetGroundShadeEffect;
   { Free our pristine pixel copies of the MR textures. The texture NODES were
     never detached or replaced (only their image contents rewritten), so the
@@ -1881,7 +1885,7 @@ begin
   if Assigned(PreparedPose) or Assigned(Modifier) then
     AdvanceRiderBreathing(BreathLoad,BreathPhase,Dt,Effort);
   BeginCharacterCpu(Stamp);
-  UpdateAppearance(Dt,Speed,Effort,FGaitPhase,BreathPhase,BreathLoad);
+  UpdateAppearance(Dt,Speed,Effort,FGaitPhase,BreathPhase,BreathLoad,True);
   EndCharacterCpu(ccGaitAppearance,Stamp);
   BeginCharacterCpu(Stamp);
   EnsureNativeSkinReady;
@@ -1927,7 +1931,7 @@ begin
   FCorrectives.Body.SetDynamicsFrame(FGaitDynamics.Frame,TMatrix4.Identity,TVector3.Zero,Default(TSeatSurface),0);
   AdvanceRiderBreathing(BreathLoad,BreathPhase,Dt,Effort);
   FGpuLocomotionUpdate:=True;
-  try UpdateAppearance(Dt,Speed,Effort,FGaitPhase,BreathPhase,BreathLoad);
+  try UpdateAppearance(Dt,Speed,Effort,FGaitPhase,BreathPhase,BreathLoad,True);
   finally FGpuLocomotionUpdate:=False end;
   EnsureNativeSkinReady;
 end;
@@ -1948,7 +1952,7 @@ begin
   A.RegisterView(FLod,TRiderLodView);
   A.RegisterView(FFace,TRiderFaceView);
   A.RegisterView(FHair,TRiderHairView);
-  if FFabric<>nil then begin
+  if (FFabric<>nil)and(FFabric.AtlasTexture.Generation<>nil) then begin
     FFabric.AtlasTexture.Shared:=True;
     A.RegisterView(FFabric.AtlasTexture,TFabricAtlasView);
   end;
@@ -2407,6 +2411,7 @@ begin
   if FFabric<>nil then FFabric.RefreshRespiration(RiderContentRoot);
   if FLod<>nil then FLod.Invalidate;
   if FHeadAppearance<>nil then FHeadAppearance.FitToRig(FRig);
+  if FHelmetFit<>nil then FHelmetFit.Fit(P);
   FBodyParameters:=P;
   if FSurfaceSkin<>nil then FSurfaceSkin.SetBodyProfile(P);
   if FFabric<>nil then FFabric.SetBodySeed(RiderGarmentSeed(P));
@@ -3094,7 +3099,6 @@ procedure TCharacterInstance.ApplyLimbLengths(LegK, ArmK, ShoulderK, PelvisK, To
 
 const
   ShoulderForward = 0.027;
-  NeckBack = 0.014;
 var k, j, Parent: Integer; factor,ForwardShift: Single; LocalOffset,NodeOffset,Shift:TVector3;
 begin
   if (FRig = nil) or (not FLoaded) then Exit;
@@ -3141,7 +3145,7 @@ begin
           arm and neck pivots in body Z, mapped into their parent frames,
           before skinning, gaze and hand reach. }
         Shift:=TVector3.Zero;
-        if k=16 then ForwardShift:=-NeckBack
+        if k=16 then ForwardShift:=-RiderNeckBack
         else begin
           ForwardShift:=ShoulderForward;
           Shift:=FBoneWidthLocal[k]*FBodyParameters.ShoulderWidth;
@@ -3884,30 +3888,21 @@ end;
   в имени shape'а). Файл только читаем. }
 procedure TCharacterInstance.ReadDyePartNames(const AFileName: string);
 var
-  B: TBytes;
-  Js, Path: string;
-  BinOfs, BinLen, I: Integer;
-  Data: TJSONData;
-  Root, Ex: TJSONObject;
+  Path: string;
+  I: Integer;
+  Ex: TJSONObject;
   A: TJSONArray;
 begin
   SetLength(FDyePartNames, 0);
   Path := ResolveGlbFilesystemPath(AFileName);
   if (Path = '') or (not FileExists(Path)) then Exit;
-  B := LoadFileBytes(Path);
-  if not ExtractGltfJson(B, Js, BinOfs, BinLen) then Exit;
-  Data := nil;
   try
-    Data := GetJSON(Js);
+    Ex:=CharacterExtraFields(Path,['avatarPartNames']);
   except
-    Data := nil;
+    on E:EReadError do Exit;
+    on E:EJSONParser do Exit;
   end;
-  if Data = nil then Exit;
   try
-    if not (Data is TJSONObject) then Exit;
-    Root := TJSONObject(Data);
-    Ex := ObjOf(Root, 'extras');
-    if Ex = nil then Exit;
     A := ArrOf(Ex, 'avatarPartNames');
     if A = nil then Exit;
     SetLength(FDyePartNames, A.Count);
@@ -3916,7 +3911,7 @@ begin
     StartupLog(Format('[dye] avatarPartNames=%d from %s',
       [Length(FDyePartNames), ExtractFileName(Path)]));
   finally
-    Data.Free;
+    Ex.Free;
   end;
 end;
 
@@ -3951,7 +3946,7 @@ begin
   if SeparateFaceMaterial(U) then Exit(False);
   { Skin restored below short garments shares their mesh, but has an
     explicit skin material. It follows the actor's skin colour, not cloth. }
-  if Pos('part_skin - wardrobe',U)>0 then begin Slot:=csSkin;Exit end;
+  if (Pos('part_skin - wardrobe',U)>0) or (Pos('natural nail',U)>0) then begin Slot:=csSkin;Exit end;
   { Generated wardrobe owns explicit material-to-slot bindings. In particular,
     "garment" contains "arm" and must not be mistaken for exposed skin. }
   if Pos('avatarcloth_',U)>0 then Exit(False);
@@ -6020,7 +6015,8 @@ var
       MatLabel:=LowerCase(AApp.X3DName+' '+AApp.Material.X3DName);
       if Pos('anatomicalportrait',MatLabel)>0 then Key:=4
       else if Pos('part_skin - wardrobe',MatLabel)>0 then Key:=6
-      else if (Pos('skin -',MatLabel)>0) or (Pos('part_skin',MatLabel)>0) then Key:=5;
+      else if (Pos('skin -',MatLabel)>0) or (Pos('part_skin',MatLabel)>0) or
+        (Pos('natural nail',MatLabel)>0) then Key:=5;
     end;
     Has := False;
     Eff := nil;
@@ -6644,6 +6640,7 @@ begin
   FreeAndNil(FAppearanceAddon);
   FreeAndNil(FCorrectives);
   FreeAndNil(FBodyMorph);
+  FreeAndNil(FHelmetFit);
   FHelmetNode := nil;
   FHelmetMatsCached := False;
   SetLength(FHelmetMats, 0);
@@ -7327,6 +7324,7 @@ begin
   FreeAndNil(FAppearanceAddon);
   if Assigned(RiderAppearanceFactory)then
     FAppearanceAddon:=RiderAppearanceFactory(Self,AFileName);
+  UpdateHairCover;
   RefreshAppearanceColors;
 
   { Contact markers are NOT baked here on purpose: RiderArmLength / RiderLegLength /
@@ -7648,9 +7646,17 @@ begin
   SetHeadAppearance(FHeadwear,FBeard,FMustache);
 end;
 
-procedure TCharacterInstance.SetPortrait(const IrisLinear:TVector3;const Brow:TVector4);
+procedure TCharacterInstance.SetPortrait(const IrisLinear:TVector3;const Brow,AnimeLook:TVector4);
 begin
-  if FSurfaceSkin<>nil then FSurfaceSkin.SetPortrait(IrisLinear,Brow);
+  if FSurfaceSkin<>nil then FSurfaceSkin.SetPortrait(IrisLinear,Brow,AnimeLook);
+  if FHair<>nil then FHair.SetAnimeLook(AnimeLook);
+end;
+
+procedure TCharacterInstance.UpdateHairCover;
+begin
+  if FHair<>nil then
+    FHair.SetHeadCover(FHeadwear<>rhwNone,FHeadwear in [rhwBandana,rhwCap],
+      Assigned(FAppearanceAddon) and FAppearanceAddon.KnitCap);
 end;
 
 procedure TCharacterInstance.SetHeadAppearance(Headwear:TRiderHeadwear;Beard:TRiderBeard;Mustache:TRiderMustache);
@@ -7659,8 +7665,7 @@ begin
   Changed:=(FHeadwear<>Headwear)or(FBeard<>Beard)or(FMustache<>Mustache);
   FHeadwear:=Headwear;FBeard:=Beard;FMustache:=Mustache;
   if FHelmetNode<>nil then FHelmetNode.Visible:=Headwear=rhwHelmet;
-  if FHair<>nil then FHair.Helmet:=Headwear<>rhwNone;
-  if FHair<>nil then FHair.Covered:=Headwear in [rhwBandana,rhwCap];
+  UpdateHairCover;
   if FHeadAppearance<>nil then FHeadAppearance.Select(Headwear,Beard,Mustache);
   if Changed and(FScene<>nil)and Loaded then begin
     FScene.IncreaseTime(1E-6);
@@ -7902,6 +7907,7 @@ begin
       ExternalRoot := LoadNode(FilenameToUriSafe(Path));
       Anchor.FdChildren.Clear;
       Anchor.AddChildren(ExternalRoot);
+      FHelmetFit:=TRiderHelmetFit.Bind(ExternalRoot);
     end;
   finally
     FScene.EndChangesSchedule;
@@ -7910,34 +7916,22 @@ end;
 
 procedure TCharacterInstance.ReadHelmetPitchExtra(const AFileName: string);
 var
-  B: TBytes;
-  JsonStr: string;
-  BinOfs, BinLen: Integer;
-  Data: TJSONData;
   Root, Ex: TJSONObject;
   D: TJSONData;
 begin
   FHairMaskPath:='';FBaldHead:=False;FAuthorHeight:=RestHeight;
   if (AFileName = '') or (Pos('://', AFileName) > 0) then Exit;
   if not FileExists(AFileName) then Exit;
+  Root:=TJSONObject.Create;
   try
-    B := LoadFileBytes(AFileName);
-  except
-    Exit;
-  end;
-  if not ExtractGltfJson(B, JsonStr, BinOfs, BinLen) then Exit;
-  Data := GetJSON(JsonStr);
-  if not (Data is TJSONObject) then
-  begin
-    Data.Free;
-    Exit;
-  end;
-  Root := TJSONObject(Data);
-  try
+    try
+      Ex:=CharacterExtraFields(AFileName,['equipment','appearanceAuthoringHeight',
+        'avatarHeight','baldHead','hairMask','hairStyle','helmetPitchX','avatarHelmetPitchX']);
+    except
+      on E:EStreamError do Exit;
+    end;
+    Root.Add('extras',Ex);
     LoadEquipmentGraph(Root, AFileName);
-    D := Root.Find('extras');
-    if not (D is TJSONObject) then Exit;
-    Ex := TJSONObject(D);
     FAuthorHeight:=EnsureRange(Ex.Get('appearanceAuthoringHeight',Ex.Get('avatarHeight',FAuthorHeight)),0.5,3.0);
     FBaldHead:=Ex.Get('baldHead',False);
     { Shared avatars keep appearance dependencies as data URIs so a saved

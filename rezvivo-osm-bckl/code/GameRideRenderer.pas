@@ -29,14 +29,21 @@ type
     Bike:TBikeInstance;
     LocalBots:TLocalBots;
     BotBikes,TestBikes:TList;
+    OnCollectReflectionActors:TNotifyEvent;
     Remote:TRemoteRidersManager;
     People:TAmbientPeople;
     Traffic:TVehicleTraffic;
     WorldReady, Terrain, Riders, FocusOnly:Boolean;
     SharedShadows, Shadows, WorldShadows, PreparingPrograms:Boolean;
+    DrawWorld:Boolean;
+    ShadowPlan:TShadowPlan;
     FrontValid,RearValid:Boolean;
     Front,Rear:TVector3;
   end;
+
+procedure PlanRideFrame(const Frame:TRideVisualState;var Scene:TRideSceneSources);
+procedure CollectRideReflectionActors(const Scene:TRideSceneSources;
+  const Locals:array of TLocalRiderRuntime);
 
 function RideWheelContacts(const Frame: TRideVisualState; const Scene: TRideSceneSources;
   const Locals: array of TLocalRiderRuntime): TWheelContacts;
@@ -103,32 +110,32 @@ begin
       if Tile.Active then Result:=(Result xor Tile.MountGen)*16777619;
 end;
 
-function ShadowRevision(Tiles:QWord):QWord;
+function ShadowRevision(Tiles:QWord;ScreenRays:Boolean):QWord;
 begin
-  { Seasonal opacity belongs to the tree sources. Keep the static world
-    acceleration structure when only foliage changes. }
+  { Ray queries filter the fixed scene per frame. Legacy screen bridges
+    account for visibility in their mesh revisions. The raster cache
+    needs the layer revision here to invalidate its projected images. }
   Result:=Tiles xor QWord(Ord(RenderTreesActive)) xor
-    (QWord(Ord(ProceduralVegetationActive)) shl 1) xor
-    (QWord(Ord(WorldLayerVisible(wrlBuildings))) shl 6) xor
-    (QWord(Ord(WorldLayerVisible(wrlOther))) shl 7) xor
-    (QWord(Ord(WorldLayerVisible(wrlGround))) shl 8) xor
-    (QWord(WorldLayerQuality(wrlBuildings)) shl 9) xor
-    (QWord(WorldLayerQuality(wrlOther)) shl 12);
+    (QWord(Ord(ProceduralVegetationActive)) shl 1);
+  if not ScreenRays then Result:=Result xor WorldLayerRevision;
 end;
 
-procedure CollectReflections(const Scene:TRideSceneSources;
-  const Locals:array of TLocalRiderRuntime; Enabled:Boolean);
+procedure CollectRideReflectionActors(const Scene:TRideSceneSources;
+  const Locals:array of TLocalRiderRuntime);
 var I:Integer;
   procedure Add(Bike:TBikeInstance);
   begin
     if (Bike<>nil) and not Bike.OnFoot and (Bike.Scene<>nil) and
-      Bike.Group.Visible and Bike.Scene.ExistsInRoot and Bike.Scene.Visible then
+      Bike.Group.Visible and Bike.Scene.ExistsInRoot and Bike.Scene.Visible and
+       { Frame paint reaches 2.3 m. Allow another 2.3 m for the full
+         bike about its root. Only cull receivers, never ray casters. }
+       Scene.View.ReflectionActorInRange(Bike.Group,4.6) then
       Scene.View.AddReflectionActor(Bike.Scene);
   end;
 begin
   Scene.View.BeginReflectionActors;
   try
-    if not (Enabled and Scene.Riders) then Exit;
+    if not Scene.Riders then Exit;
     Add(Scene.Bike);
     for I:=1 to High(Locals) do Add(Locals[I].Bike);
     if Scene.BotBikes<>nil then
@@ -154,6 +161,8 @@ begin
     end else if Scene.Map<>nil then
       Scene.Map.AppendWorldShadowCasters(Atlas.WorldCasters);
   end;
+  { Reflection actors are registered independently, including at night. }
+  if Atlas.ReflectionOnly then Exit;
   if Scene.Riders then begin
     if Scene.Bike.Group.Visible then Atlas.Casters.Add(Scene.Bike.Group);
     for I:=1 to High(Locals) do begin
@@ -170,6 +179,16 @@ begin
   if Scene.Traffic<>nil then Scene.Traffic.AppendShadowCasters(Atlas.Casters);
 end;
 
+procedure PlanRideFrame(const Frame:TRideVisualState;var Scene:TRideSceneSources);
+begin
+  { The colour target and the shadow backend must use the same plan,
+    including the very first frame after a live switch. }
+  Scene.DrawWorld:=not Scene.FocusOnly and Scene.Terrain and Scene.WorldReady and
+    (Scene.View<>nil) and (Scene.View.Camera<>nil);
+  Scene.ShadowPlan:=GraphicsShadowPlan(Frame.Values,Scene.DrawWorld and Scene.SharedShadows and
+    Scene.Shadows and Frame.HaveSun and (Scene.Bike<>nil),Scene.WorldShadows);
+end;
+
 procedure SubmitShadows(const Frame:TRideVisualState;const Scene:TRideSceneSources;
   const Plan:TShadowPlan;Tiles:QWord;const Locals:array of TLocalRiderRuntime;
   var Atlas:TRiderShadowAtlas);
@@ -184,9 +203,13 @@ begin
     Exit;
   end;
   if Atlas=nil then Atlas:=TRiderShadowAtlas.Create;
-  Atlas.BeginFrame(Plan);
-  Atlas.RtxRevision:=ShadowRevision(Tiles);
-  CollectCasters(Atlas,Plan,Scene,Locals);
+  Atlas.BeginFrame(Plan,(SunShadowWeight<=0) and not Scene.PreparingPrograms);
+  if not Atlas.ReuseReflectionScene then begin
+    if (Scene.Dream=nil) and not Scene.View.ImpostorCache and
+       (Plan.Mode in [shCachedTrees,shRayAtlas,shRayScreen]) then Tiles:=MountedTiles(Scene.Map);
+    Atlas.RtxRevision:=ShadowRevision(Tiles,Plan.Mode=shRayScreen);
+    CollectCasters(Atlas,Plan,Scene,Locals);
+  end;
   { Keep the ground probe on the bicycle when a cinematic camera moves away. }
   Atlas.AvatarReceiver:=Scene.Riders and Scene.Bike.Group.Visible;
   if Scene.FrontValid then begin
@@ -203,7 +226,7 @@ end;
 procedure PrepareRideFrame(const Frame:TRideVisualState; const Scene:TRideSceneSources;
   const Locals:array of TLocalRiderRuntime; var Atlas:TRiderShadowAtlas);
 var View:TOsmImpostorViewport; Tiles,Revision:QWord;
-    Plan:TShadowPlan; DrawWorld:Boolean;
+    Plan:TShadowPlan;
 begin
   View:=Scene.View;
   View.ResolutionScale:=GraphicsResolutionScale(Frame.Values[goAntialiasing]);
@@ -213,9 +236,7 @@ begin
   View.NativePosePrograms:=Scene.SharedShadows and (Frame.Values[goWorldShadows]=3)
     and (Scene.Shadows or (Atlas<>nil));
   View.ImpostorCache:=Frame.Values[goWorldCache]<>0;
-  DrawWorld:=not Scene.FocusOnly and Scene.Terrain and Scene.WorldReady and (View.Camera<>nil);
-  Plan:=GraphicsShadowPlan(Frame.Values,DrawWorld and Scene.SharedShadows and
-    Scene.Shadows and Frame.HaveSun and (Scene.Bike<>nil),Scene.WorldShadows);
+  Plan:=Scene.ShadowPlan;
 
   Revision:=Frame.Revision;
   Tiles:=2166136261;
@@ -224,20 +245,26 @@ begin
     Revision:=Revision xor (QWord(Scene.Dream.RenderRevision) shl 32);
   end else begin
     View.WorldRoot:=Scene.Map;
-    if View.ImpostorCache or (Plan.Mode in [shCachedTrees,shRayAtlas,shRayScreen]) then
+    if View.ImpostorCache then begin
       Tiles:=MountedTiles(Scene.Map);
-    if View.ImpostorCache then Revision:=(Revision xor Tiles)*16777619;
+      Revision:=(Revision xor Tiles)*16777619;
+    end;
   end;
   View.WorldRevision(Revision);
   if Scene.Traffic<>nil then View.ExtraReflectionRoot:=Scene.Traffic.ReflectionRoot
   else View.ExtraReflectionRoot:=nil;
-  CollectReflections(Scene,Locals,Plan.Reflections);
+  if Plan.Reflections and Scene.Riders then
+    View.OnCollectReflectionActors:=Scene.OnCollectReflectionActors
+  else begin
+    View.OnCollectReflectionActors:=nil;
+    View.BeginReflectionActors;View.EndReflectionActors;
+  end;
   SetSkySun(Frame.SkySun);
   if not (Plan.Mode in [shRayAtlas,shRayScreen]) then
     SetRtxMaterialPass(False,0,Vector4(0,0,1,1));
   { Ground queries support physics even when the viewport is suppressed. }
   if Scene.Map<>nil then Scene.Map.RenderGpuGround;
-  if DrawWorld then RoadMaterialRender(Frame.CameraPosition);
+  if Scene.DrawWorld then RoadMaterialRender(Frame.CameraPosition);
   { Publish actor parameters once, before the first possible consumer.
     This includes the main viewport when there is no shadow pass. }
   FlushCharacterParameters;
@@ -247,6 +274,7 @@ end;
 procedure ReleaseRideRenderer(View:TOsmImpostorViewport;var Atlas:TRiderShadowAtlas);
 begin
   View.Rtx:=nil;
+  View.OnCollectReflectionActors:=nil;
   View.NativePosePrograms:=False;
   View.WorldRoot:=nil;
   View.ExtraReflectionRoot:=nil;

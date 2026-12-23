@@ -7,7 +7,9 @@ unit RiderBodyMorph;
 interface
 
 uses Classes, SysUtils, Math, fpjson, CastleVectors, X3DNodes,
-  TripoRig, RiderBodyParameters, CharacterSurfaceSearch, CharacterMorphLibrary;
+  TripoRig, RiderBodyParameters, RiderTorsoFit, CharacterSurfaceSearch, CharacterMorphLibrary;
+
+const RiderNeckBack = 0.014;
 
 type
   TRiderMorphVectors = TCharacterMorphVectors;
@@ -28,7 +30,8 @@ type
         Normal: TNormalNode;
         First: Integer;
         Position, Normals: TVectors;
-        FaceRegion:Boolean;
+        FaceRegion, Tailored:Boolean;
+        Panel:TClothingPanel;
         TopBodyOffset: TVectors;
         DeltaP, DeltaN: TRiderMorphFields;
         RestSurfaceNormals:TVectors;
@@ -38,7 +41,7 @@ type
     var
       FShapes: array of TShape;
       FLast: TRiderBodyParameters;
-      FApplied, FShinFit: Boolean;
+      FApplied, FShinFit, FStandingNeck: Boolean;
       FRevision: Cardinal;
       FBodyVertexCount: Integer;
       FTargetCount:Integer;
@@ -57,13 +60,14 @@ type
     destructor Destroy; override;
     function Load(const Path: string; Skin: TSkinNode; Rig: TTripoRig): Boolean;
     function Apply(const Value: TRiderBodyParameters; Rig: TTripoRig): Boolean;
+    procedure BindStandingNeck;
     procedure FitShins(Rig:TTripoRig);
     procedure BindGarment(Source,Garment:TAbstractComposedGeometryNode;
       RigFirst:Integer;Rig:TTripoRig;const SourceMap:TRiderMorphVectors=nil);
     procedure BindGarmentSurface(Garment:TAbstractComposedGeometryNode;
       RigFirst:Integer;Rig:TTripoRig;BareBody:Boolean=False;
       const TemplatePositions:TRiderMorphVectors=nil;const TemplateMap:TRiderMorphVectors=nil;
-      TopKind:Integer=0;TopScale:Single=1);
+      TopKind:Integer=0;TopScale:Single=1;Panel:TClothingPanel=cpDefault);
     procedure Measure(Rig:TTripoRig; out Height,Inseam:Single);
     function SeatedSupport(out Point:TVector3):Boolean;
     property Revision: Cardinal read FRevision;
@@ -118,6 +122,13 @@ begin
     Bindings[Index].Key := Key; Bindings[Index].Fields := Fields;
     Bindings[Index].Used := BindingSequence;
   finally LeaveCriticalSection(BindingGuard) end;
+end;
+
+procedure TRiderBodyMorph.BindStandingNeck;
+begin
+  if FStandingNeck then Exit;
+  FStandingNeck:=True;
+  FApplied:=False;
 end;
 
 procedure TRiderBodyMorph.CaptureFit(var State:TRiderMorphFitState);
@@ -248,7 +259,7 @@ end;
 procedure TRiderBodyMorph.BindGarmentSurface(Garment:TAbstractComposedGeometryNode;
   RigFirst:Integer;Rig:TTripoRig;BareBody:Boolean;
   const TemplatePositions:TRiderMorphVectors;const TemplateMap:TRiderMorphVectors;
-  TopKind:Integer;TopScale:Single);
+  TopKind:Integer;TopScale:Single;Panel:TClothingPanel);
 var I,J,K,V,N,R,Dest,Count,A,B:Integer;Point,Delta:TVector3;Total,T:Single;
   NearShape,NearVertex:array[0..2]of Integer;NearDistance,Weight:array[0..2]of Single;
   Key: string;
@@ -260,10 +271,11 @@ begin
   Count:=TCoordinateNode(Garment.Coord).FdPoint.Count;
   if(RigFirst<FBodyVertexCount)or(Count>Rig.VertexCount-RigFirst)then raise EReadError.Create('Invalid tailored garment binding');
   Dest:=Length(FShapes);SetLength(FShapes,Dest+1);
+  FShapes[Dest].Tailored:=True;FShapes[Dest].Panel:=Panel;
   FShapes[Dest].TopKind:=TopKind;FShapes[Dest].TopScale:=TopScale;
   with FShapes[Dest]do begin
     Geometry:=Garment;Coord:=TCoordinateNode(Garment.Coord);Normal:=TNormalNode(Garment.Normal);First:=RigFirst;
-    if BareBody and (Garment is TIndexedTriangleSetNode) then
+    if (BareBody or (Panel=cpShorts)) and (Garment is TIndexedTriangleSetNode) then
       RestSurfaceNormals:=SurfaceNormals(TIndexedTriangleSetNode(Garment),Coord);
     SetLength(Position,Count);SetLength(Normals,Count);
     for V:=0 to Count-1 do begin
@@ -456,12 +468,95 @@ begin
   Pos.Z:=Pos.Z+Band*Side*Rear;
 end;
 
+{ The fitted skeleton places the neck behind the upper thorax. In the
+  overlapping head shell that translation rises from zero to 14 mm
+  over only four rings. Ease the back of the neck into the trapezius
+  before skinning. The jaw and head anchor stay in place. }
+procedure FitNape(var P,N:TVector3;Standing:Boolean);
+const
+  BaseY=1.377;
+  TopY=1.423;
+  EndY=1.458;
+  RearZ=-0.064;
+  FrontZ=-0.003;
+var T,Weight,DWeight,Fade,DFade,Rear,DRear,DZ,DY,Side,SideY,ScaleZ:Single;
+    Curve,DCurve,Front,DFront:Single;
+  function Ease(const A,B,V:Single;out D:Single):Single;inline;
+  var U:Single;
+  begin
+    U:=EnsureRange((V-A)/(B-A),0,1);
+    D:=6*U*(1-U)/(B-A);
+    Result:=U*U*(3-2*U);
+  end;
+begin
+  if (P.Y>=EndY) or (P.Y<1.35) then Exit;
+  Weight:=Ease(BaseY,TopY,P.Y,DWeight);
+  Fade:=1-Ease(TopY,EndY,P.Y,DFade);
+  Rear:=1-Ease(RearZ,FrontZ,P.Z,DRear);
+  if Standing then begin
+    { Wardrobe GLBs already carry the upper taper of the standing neck.
+      Ease only the remaining change at the base, including on cached cuts. }
+    Curve:=Ease(1.371,1.411,P.Y,DCurve);
+    T:=0.0074*Curve-0.0061;
+    DY:=0.0074*DCurve;
+  end else begin
+    Curve:=Ease(1.377,1.416,P.Y,DCurve);
+    T:=RiderNeckBack*Weight-0.0072+0.0051*Curve;
+    DY:=RiderNeckBack*DWeight+0.0051*DCurve;
+  end;
+  DY:=(DY*Fade-T*DFade)*Rear;
+  DZ:=T*Fade;
+  { The side of the scan narrows before meeting the shoulder. Flare
+    into the upper trapezius, with a shallower taper under the ear. }
+  Side:=1+0.228*(1-Ease(1.388,1.426,P.Y,SideY))-0.025*Fade;
+  SideY:=-0.228*SideY+0.025*DFade;
+  ScaleZ:=1-DZ*DRear;
+  P.Z:=P.Z+DZ*Rear;
+  if Standing and (P.Y<1.410) and (P.Z> -0.024) then begin
+    { Continue the slope of the exposed sternum under the chin. Ease
+      out below the hyoid. Compose the two slope corrections. }
+    Front:=Ease(-0.024,0.008,P.Z,DFront);
+    T:=-0.0048*(1-Ease(1.375,1.410,P.Y,DCurve));
+    P.Z:=P.Z+T*Front;
+    DY:=DY*(1+T*DFront)+0.0048*DCurve*Front;
+    ScaleZ:=ScaleZ*(1+T*DFront);
+  end;
+  N.Y:=Side*ScaleZ*N.Y-SideY*P.X*ScaleZ*N.X-Side*DY*N.Z;
+  N.X:=ScaleZ*N.X;
+  N.Z:=Side*N.Z;
+  P.X:=Side*P.X;
+end;
+
+{ The portrait and bare shoulder are separate skins. Give the small
+  overlap a common tangent field on the root of the neck. Blend back
+  into the captured normals before the collarbone and above the nape. }
+procedure SmoothNeckJoin(const P:TVector3;var N:TVector3);
+var Z,R,Amount,H:Single;Ring:TVector3;
+  function Ease(const A,B,V:Single):Single;inline;
+  var U:Single;
+  begin
+    U:=EnsureRange((V-A)/(B-A),0,1);
+    Result:=U*U*(3-2*U);
+  end;
+begin
+  if (P.Y<1.349) or (P.Y>1.433) or (Abs(P.X)>0.073) then Exit;
+  H:=Ease(1.379,1.425,P.Y);
+  Z:=P.Z+0.032-0.009*H;
+  R:=Sqrt(Sqr(P.X)+Sqr(Z));
+  if (R<0.022) or (R>0.072) then Exit;
+  Amount:=Ease(1.349,1.374,P.Y)*(1-Ease(1.401,1.433,P.Y))*
+    (1-Ease(0.048,0.072,R));
+  Ring:=Vector3(P.X,R*(0.1+0.58*(1-H)*(1-Ease(-0.02,0.044,Z))),Z).Normalize;
+  N:=N*(1-Amount)+Ring*Amount;
+end;
+
 function TRiderBodyMorph.Apply(const Value: TRiderBodyParameters; Rig:TTripoRig):Boolean;
 var P:TRiderBodyParameters; C:TRiderBodyCoefficients;
   Started:QWord;
   Active:array[0..RiderBodyTargetCount-1]of Integer;
   ActiveCount,TargetIndex,I,V,K,R:Integer; Position,Normal,Axis,Rest,Fitted:TVector3; S:^TShape;
   SmoothNormals,FittedPoints:TVectors;Cosine,FaceScale:Single;
+  Torso:TTorsoFit;
   LE,RE,UpperLip,LowerLip:Integer;Eye,Mouth:TTripoVec3;Identity:Boolean;
   LipCenterY,LipCenterZ,LipScale:Single;
   { Warp the facial features in bind space. The rest-space Jacobian
@@ -540,6 +635,7 @@ begin
   for I:=0 to High(FShapes) do
   begin
     S:=@FShapes[I];
+    Torso:=TorsoFit(P,C[1],S^.Tailored,S^.Panel=cpOuterwear,S^.TopKind);
     for V:=0 to High(S^.Position) do
     begin
       Position:=S^.Position[V]; Normal:=S^.Normals[V];
@@ -549,8 +645,17 @@ begin
         Position:=Position+S^.DeltaP[K][V]*C[K];
         if Length(S^.DeltaN[K])<>0 then Normal:=Normal+S^.DeltaN[K][V]*C[K];
       end;
-      if Identity and S^.FaceRegion then FitFace(S^.Position[V],Position,Normal);
+      if S^.FaceRegion then begin
+        if Identity then FitFace(S^.Position[V],Position,Normal);
+        FitNape(Position,Normal,FStandingNeck);
+      end;
       FitUpperBack(Position,Normal);
+      { A shirt's support planes are calculated in the original fitting
+        frame. Its final contour is shaped after FitCharacterTop below. }
+      if S^.Panel in [cpShorts,cpUpperSkin] then
+        FitClothingPanel(S^.Panel,S^.TopScale,S^.Position[V],Position);
+      if S^.FaceRegion or (S^.Panel=cpUpperSkin) then SmoothNeckJoin(Position,Normal);
+      if S^.TopKind=0 then FitTorso(Torso,Position,Normal);
       Normal:=Normal.Normalize;
       S^.Coord.FdPoint.Items[V]:=Position;
       S^.Normal.FdVector.Items[V]:=Normal;
@@ -569,7 +674,18 @@ begin
       for V:=0 to High(FittedPoints)do FittedPoints[V]:=S^.Coord.FdPoint.Items[V];
       FitCharacterTop(FittedPoints,S^.Position,S^.TopKind,S^.TopScale,S^.TopBodyOffset);
       for V:=0 to High(FittedPoints)do begin
-        Position:=FittedPoints[V];S^.Coord.FdPoint.Items[V]:=Position;
+        Position:=FittedPoints[V];
+        if FStandingNeck and (S^.TopKind in [1,2]) then
+          FitClothingPanel(cpFrontBinding,S^.TopScale,S^.Position[V],Position);
+        Normal:=S^.Normal.FdVector.Items[V];
+        FitTorso(Torso,Position,Normal);
+        S^.Coord.FdPoint.Items[V]:=Position;
+        if (Torso.Side>0) and (Length(S^.RestSurfaceNormals)=0) then begin
+          Normal:=Normal.Normalize;
+          S^.Normal.FdVector.Items[V]:=Normal;
+          if S^.Geometry.InternalOriginalNormals<>nil then S^.Geometry.InternalOriginalNormals[V]:=Normal;
+          Rig.Normals[S^.First+V]:=V3(Normal.X,Normal.Y,Normal.Z);
+        end;
         if S^.Geometry.InternalOriginalCoords<>nil then S^.Geometry.InternalOriginalCoords[V]:=Position;
         Rig.Positions[S^.First+V]:=V3(Position.X,Position.Y,Position.Z);
       end;
@@ -586,6 +702,10 @@ begin
         if Cosine< -0.999 then Continue;
         Axis:=TVector3.CrossProduct(Rest,Fitted);Normal:=S^.Normals[V];
         Normal:=(Normal*Cosine+TVector3.CrossProduct(Axis,Normal)+Axis*(TVector3.DotProduct(Axis,Normal)/(1+Cosine))).Normalize;
+        if S^.Panel=cpUpperSkin then begin
+          SmoothNeckJoin(S^.Coord.FdPoint.Items[V],Normal);
+          Normal:=Normal.Normalize;
+        end;
         S^.Normal.FdVector.Items[V]:=Normal;
         if S^.TopKind>0 then begin
           { The donor normal still contains skin landmarks. For a fabric

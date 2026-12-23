@@ -1,0 +1,30 @@
+--- a/src/scene/castleinternalrenderer_renderer.inc
++++ b/src/scene/castleinternalrenderer_renderer.inc
+@@ -1583,7 +1583,12 @@
+       { If there is special texture like a normalmap, enable it. }
+       BumpMappingEnable(Shape, RenderOptions, BoundTextureUnits, TexCoordsNeeded, Shader);
+       SurfaceTexturesEnable(Shape, BoundTextureUnits, TexCoordsNeeded, Shader);
+-    end;
++    end else
++    if not RenderOptions.Textures then
++      { The joint palette is geometry, not a surface map. Dropping the
++        palette would switch an animated mesh to the full uniform array
++        even on a GPU that needs this data in a texture. }
++      EnableSkinJointTexture(BoundTextureUnits, Shader);
+ 
+     { Set alpha test state (shader and fixed-function) }
+     if AlphaTest then
+--- a/src/scene/castleinternalnormals.pas
++++ b/src/scene/castleinternalnormals.pas
+@@ -242,6 +242,11 @@
+       for I := 0 to vertices.Count - 1 do
+         VerticesFaces[I] := TIntegerList.Create;
+       Faces := TFaceList.Create;
++      { TStructList.Add increments Count directly. FPC otherwise reallocates
++        the whole array for each additional face. A valid indexed polygon
++        consumes at least three indices and one separator, except at EOF.
++        Malformed input with extra separators can still grow as before. }
++      Faces.Capacity := CoordIndex.Count div 4 + 1;
+ 
+       { calculate Faces and VerticesFaces contents }
+       CalculateFacesAndVerticesFaces;

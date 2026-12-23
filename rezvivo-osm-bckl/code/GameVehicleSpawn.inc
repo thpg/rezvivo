@@ -67,7 +67,7 @@ begin
     if Car.VisualModel<>Integer(Car.Placement.ModelId)then
       Car.Visual.Configure(FSceneTemplates[Car.Placement.ModelId],FCatalogue.Rig(Car.Placement.ModelId),Dim);
     Car.VisualModel:=Car.Placement.ModelId;
-    Car.Paint.Send(VehicleTone(Car.Placement.ColorId));
+    Car.Paint.Send(VehicleLivery(Car.Placement.ColorId,Car.Placement.Seed));
     Car.Visual.Reset(Speed);Car.FrameTravel:=0;Car.FrameYaw:=0;
     Car.Visual.PublishPlacement(P,Car.Placement.Yaw);
     Car.Switch.WhichChoice:=0;

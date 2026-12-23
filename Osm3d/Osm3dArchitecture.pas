@@ -1077,7 +1077,72 @@ procedure EmitArchitecturalParts(const R:TArchitectureRecipe; Base,Eave,Ridge:Si
   Mesh:TMesh; out Casters:TArchCasters);
 var E:TArchEmitter; F,I,J,K,L,V0:Integer; C:TArchComponent; P:TPoints2; Rads,Ys:TFloats;
     X,Y,Z,W,H,D,T,Rad,A0,A1:Single;
+    ExtraSpans:Integer;
+  procedure BeginCaster;
+  begin
+    V0:=Mesh.VertexCount;
+    E.MinP:=Vector3(1e20,1e20,1e20);E.MaxP:=Vector3(-1e20,-1e20,-1e20);
+  end;
+  procedure FinishCaster;
+  var Index:Integer;
+  begin
+    { Legacy projected shadows use coarse envelopes; the normal shadow
+      map / RTX use the same precise merged mesh as the colour pass. }
+    if (Mesh.VertexCount>V0) and (C.Kind<>acDamage) then begin
+      Index:=Length(Casters);SetLength(Casters,Index+1);
+      Casters[Index].Corners[0]:=Vector3(E.MinP.X,0,E.MinP.Z);Casters[Index].Corners[1]:=Vector3(E.MinP.X,0,E.MaxP.Z);
+      Casters[Index].Corners[2]:=Vector3(E.MaxP.X,0,E.MaxP.Z);Casters[Index].Corners[3]:=Vector3(E.MaxP.X,0,E.MinP.Z);
+      Casters[Index].BaseY:=E.MinP.Y;Casters[Index].MaxY:=E.MaxP.Y;
+      Casters[Index].BlocksGround:=(Y<=0.4) and (C.Kind in [acBlock,acColumn,acPilaster,acDrum]);
+    end;
+  end;
+  procedure CorniceSpans(const Face:TArchFacade);
+  var Gaps:TPoints2;I0,K0,N0:Integer;O:TArchOpening;
+      LeftEdge,RightEdge,Radius,Lower,Next,Last:Single;First:Boolean;
+    procedure Span(A,B:Single);
+    begin
+      if B-A<0.015 then Exit;
+      { Also bound the expansion of a repeated ornamental course in dense
+        facades. A missing trim is preferable to closing the opening. }
+      if not First then begin
+        if ExtraSpans<=0 then Exit;
+        Dec(ExtraSpans);
+      end;
+      First:=False;
+      BeginCaster;
+      E.Cornice((A+B)*0.5,Y,Z,B-A,H,D,C.Profile);
+      FinishCaster;
+    end;
+  begin
+    Next:=X-W*0.5;Last:=X+W*0.5;N0:=0;First:=True;
+    { Openings can arrive reversed, in separate rows or as repeated bays.
+      Subtract the union of intersected frames including the projecting sill.
+      Never bridge an opening with a coarse shadow caster either. }
+    Gaps:=nil;
+    for I0:=0 to High(Face.Openings) do begin
+      O:=Face.Openings[I0];
+      Lower:=O.Y-O.FrameWidth;
+      if not O.Door then Lower:=Min(Lower,O.Y-0.055);
+      if (Y+H<=Lower+0.001) or (Y>=O.Y+O.H+O.FrameWidth-0.001) then Continue;
+      Radius:=O.W*0.5+O.FrameWidth+0.002;
+      if not O.Door and (Y<O.Y) then Radius:=Radius+0.04;
+      LeftEdge:=O.X-Radius;RightEdge:=O.X+Radius;
+      if (LeftEdge>=Last) or (RightEdge<=Next) then Continue;
+      if N0=0 then SetLength(Gaps,Length(Face.Openings));
+      K0:=N0;
+      while (K0>0) and (Gaps[K0-1].X>LeftEdge) do begin
+        Gaps[K0]:=Gaps[K0-1];Dec(K0);
+      end;
+      Gaps[K0]:=Vector2(LeftEdge,RightEdge);Inc(N0);
+    end;
+    for I0:=0 to N0-1 do begin
+      Span(Next,Gaps[I0].X);
+      Next:=Max(Next,Gaps[I0].Y);
+    end;
+    Span(Next,Last);
+  end;
 begin
+  ExtraSpans:=512;
   Casters:=nil;E:=TArchEmitter.Create;
   try
     E.Mesh:=Mesh;
@@ -1088,8 +1153,8 @@ begin
         for J:=0 to C.Count-1 do begin
           X:=C.X+J*C.Step;Y:=C.Y;Z:=C.Z;W:=C.W;H:=C.H;D:=C.D;
           if C.Anchor=1 then Y:=Y+Eave-Base else if C.Anchor=2 then Y:=Y+Ridge-Base;
-          E.UV:=ArchitectureUV(C.Color,C.Roughness,C.Metallic);V0:=Mesh.VertexCount;
-          E.MinP:=Vector3(1e20,1e20,1e20);E.MaxP:=Vector3(-1e20,-1e20,-1e20);
+          E.UV:=ArchitectureUV(C.Color,C.Roughness,C.Metallic);
+          BeginCaster;
           case C.Kind of
             acBlock,acCanopy: E.Box(X-W*0.5,Y,X+W*0.5,Y+H,Z,Z+D);
             acPilaster: begin
@@ -1106,7 +1171,7 @@ begin
                 E.Box(X-Rad,Y+H*0.94,X+Rad,Y+H,Z,Z+2*Rad);
               end;
             end;
-            acCornice: E.Cornice(X,Y,Z,W,H,D,C.Profile);
+            acCornice: begin CorniceSpans(R.Facades[F]);Continue end;
             acPediment,acGableRoof: begin
               SetLength(P,3);P[0]:=Vector2(X-W*0.5,Y);P[1]:=Vector2(X+W*0.5,Y);P[2]:=Vector2(X,Y+H);E.Prism(P,Z,Z+D);
             end;
@@ -1138,15 +1203,7 @@ begin
             acCapital,acPedimentFrame,acDentilCourse,acRosette,acWallPanel,acQuoins:
               E.Decoration(C,X,Y,Z);
           end;
-          { Legacy projected shadows use coarse envelopes; the normal shadow
-            map / RTX use the same precise merged mesh as the colour pass. }
-          if (Mesh.VertexCount>V0) and (C.Kind<>acDamage) then begin
-            K:=Length(Casters);SetLength(Casters,K+1);
-            Casters[K].Corners[0]:=Vector3(E.MinP.X,0,E.MinP.Z);Casters[K].Corners[1]:=Vector3(E.MinP.X,0,E.MaxP.Z);
-            Casters[K].Corners[2]:=Vector3(E.MaxP.X,0,E.MaxP.Z);Casters[K].Corners[3]:=Vector3(E.MaxP.X,0,E.MinP.Z);
-            Casters[K].BaseY:=E.MinP.Y;Casters[K].MaxY:=E.MaxP.Y;
-            Casters[K].BlocksGround:=(Y<=0.4) and (C.Kind in [acBlock,acColumn,acPilaster,acDrum]);
-          end;
+          FinishCaster;
         end;
       end;
     end;

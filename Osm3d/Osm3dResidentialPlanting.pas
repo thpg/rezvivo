@@ -19,12 +19,25 @@ type
   TResidentialPlants = array of TResidentialPlant;
 
   TResidentialPlanting = class(TPlacementMask)
+  private type
+    TVerge=record
+      CenterX,CenterZ,AlongX,AlongZ,HalfRoad:Double;
+      Foot:array[0..1]of Double;
+      Key:Cardinal;
+      Next:Integer;
+      FirstHouse:Int64;
+      HasHome,InTown:Boolean;
+    end;
   private
+    FVergeCount:Integer;
+    FVerges:array of TVerge;
     FPlants:TResidentialPlants;
     FIncludeTrees,FIncludeShrubs: Boolean;
     procedure Propose(X,Z,H:Double; Seed:Cardinal; Shrub:Boolean;
       OutX:Single=0;OutZ:Single=0;AlternateOf:Integer=-1);
     procedure AlongWalls(Way:TOSMWay; const Ring:TPolygonRing);
+    procedure PlanVerge(X,Z,UX,UZ,HalfWidth:Double;Seed:Cardinal);
+    procedure MatchVerges(Dataset:TOSMDataset;Projection:TLocalProjection);
     procedure AlongStreet(Way:TOSMWay; Dataset:TOSMDataset; Projection:TLocalProjection);
   public
     constructor Create(Dataset:TOSMDataset; Projection:TLocalProjection;
@@ -105,6 +118,142 @@ begin
   end;
 end;
 
+procedure TResidentialPlanting.PlanVerge(X,Z,UX,UZ,HalfWidth:Double;Seed:Cardinal);
+begin
+  if FVergeCount=Length(FVerges) then SetLength(FVerges,Max(16,FVergeCount*2));
+  with FVerges[FVergeCount] do begin
+    CenterX:=X;CenterZ:=Z;AlongX:=UX;AlongZ:=UZ;
+    HalfRoad:=HalfWidth;Key:=Seed;
+    Foot[0]:=1e6;Foot[1]:=1e6;
+  end;
+  Inc(FVergeCount);
+end;
+
+procedure TResidentialPlanting.MatchVerges(Dataset:TOSMDataset;Projection:TLocalProjection);
+{ A speed-limited secondary street can have a wide grass strip even
+  where no garden polygon is mapped. Require two actual houses AND
+  a parallel public sidewalk on the side being planted. Index just the
+  proposed groups. Queries collect evidence, never bypass exclusions. }
+const Cell=48.0;HomeRadius=100.0;
+type TGrid=specialize TDictionary<Int64,Integer>;
+var Grid:TGrid;I,J,K,N,Side:Integer;Id:Int64;Way:TOSMWay;P,Q:TOSMNode;A,B:TVector3;
+    Home:Boolean;S:Cardinal;X,Z,R,NX,NZ,U,V,T,H:Double;
+    GridLeft,GridRight,GridTop,GridBottom,CX,CZ:Integer;
+  function CellKey(X,Z:Integer):Int64; inline;
+  begin Result:=(Int64(X) shl 32) or Cardinal(Z) end;
+  procedure MatchSegment;
+  var MinX,MaxX,MinZ,MaxZ,GX,GZ,Idx,Which:Integer;
+      AX,AZ,DX,DZ,L2,Radius,EX,EZ,Pos,Across,FromEdge,Dot:Double;
+    procedure Observe(Index:Integer);inline;
+    begin
+      with FVerges[Index] do begin
+        EX:=CenterX-AX;EZ:=CenterZ-AZ;
+        if Home then begin
+          Pos:=EnsureRange((EX*DX+EZ*DZ)/L2,0.0,1.0);
+          if Sqr(EX-Pos*DX)+Sqr(EZ-Pos*DZ)<=Sqr(HomeRadius) then begin
+            if not HasHome then begin HasHome:=True;FirstHouse:=Way.Id end
+            else if FirstHouse<>Way.Id then InTown:=True;
+          end;
+        end else begin
+          Dot:=AlongX*DX+AlongZ*DZ;
+          if Sqr(Dot)>0.88*L2 then begin
+            Pos:=(EX*AlongX+EZ*AlongZ)/Dot;
+            if (Pos>=0) and (Pos<=1) then begin
+              Across:=(Pos*DX-EX)*AlongZ-(Pos*DZ-EZ)*AlongX;
+              Which:=Ord(Across>0);
+              FromEdge:=Abs(Across)-HalfRoad;
+              if (FromEdge>=2.6) and (FromEdge<=18) then
+                Foot[Which]:=Min(Foot[Which],FromEdge);
+            end;
+          end;
+        end;
+      end;
+    end;
+  begin
+    AX:=A.X;AZ:=A.Z;DX:=B.X-AX;DZ:=B.Z-AZ;L2:=DX*DX+DZ*DZ;
+    if L2<0.0001 then Exit;
+    if Home then Radius:=HomeRadius else begin
+      if L2<36 then Exit;
+      Radius:=30;
+    end;
+    MinX:=Max(GridLeft,Floor((Min(A.X,B.X)-Radius)/Cell));
+    MaxX:=Min(GridRight,Floor((Max(A.X,B.X)+Radius)/Cell));
+    MinZ:=Max(GridTop,Floor((Min(A.Z,B.Z)-Radius)/Cell));
+    MaxZ:=Min(GridBottom,Floor((Max(A.Z,B.Z)+Radius)/Cell));
+    if (MinX>MaxX) or (MinZ>MaxZ) then Exit;
+    { Imported ways can extend well outside the tile. Bound a diagonal
+      query by the number of proposals even on a very sparse grid. }
+    if Int64(MaxX-MinX+1)*(MaxZ-MinZ+1)>Max(FVergeCount,128) then begin
+      for Idx:=0 to FVergeCount-1 do Observe(Idx);
+      Exit;
+    end;
+    for GZ:=MinZ to MaxZ do for GX:=MinX to MaxX do
+      if Grid.TryGetValue(CellKey(GX,GZ),Idx) then
+      while Idx>=0 do begin
+        Observe(Idx);
+        Idx:=FVerges[Idx].Next;
+      end;
+  end;
+  procedure Plant(Across,Station,Height:Double;Seed:Cardinal;Small:Boolean);
+  begin
+    Propose(X+NX*Across+U*Station,Z+NZ*Across+V*Station,Height,Seed,Small);
+    ConfirmNeighbourhood(ProposalCount-1);
+  end;
+begin
+  if FVergeCount=0 then Exit;
+  Grid:=TGrid.Create;
+  try
+    GridLeft:=High(Integer);GridTop:=High(Integer);
+    GridRight:=Low(Integer);GridBottom:=Low(Integer);
+    for I:=0 to FVergeCount-1 do with FVerges[I] do begin
+      CX:=Floor(CenterX/Cell);CZ:=Floor(CenterZ/Cell);
+      GridLeft:=Min(GridLeft,CX);GridRight:=Max(GridRight,CX);
+      GridTop:=Min(GridTop,CZ);GridBottom:=Max(GridBottom,CZ);
+      Id:=CellKey(CX,CZ);
+      if not Grid.TryGetValue(Id,Next) then Next:=-1;
+      Grid.AddOrSetValue(Id,I);
+    end;
+    for Way in Dataset.Ways.Values do begin
+      if (Way=nil) or (Length(Way.NodeRefs)<2) then Continue;
+      Home:=Way.IsClosed;
+      if Home then begin
+        if not Way.Tags.HasKey('building') or not HomeBuilding(Way.Tags) then Continue;
+      end else if not Way.Tags.HasKeyValue('highway','footway') or
+        Way.Tags.HasKeyValue('footway','crossing') or Way.Tags.HasKey('bridge') or
+        Way.Tags.HasKey('tunnel') or Way.Tags.HasKeyValue('access','private') or
+        Way.Tags.HasKeyValue('access','no') or
+        (Way.Tags.HasKey('layer') and not Way.Tags.HasKeyValue('layer','0')) then Continue;
+      for K:=1 to High(Way.NodeRefs) do begin
+        P:=Dataset.FindNode(Way.NodeRefs[K-1]);Q:=Dataset.FindNode(Way.NodeRefs[K]);
+        if (P=nil) or (Q=nil) then Continue;
+        A:=NodePlanePos(Dataset,P,Projection);B:=NodePlanePos(Dataset,Q,Projection);
+        MatchSegment;
+      end;
+    end;
+  finally Grid.Free end;
+  for I:=0 to FVergeCount-1 do with FVerges[I] do if InTown then
+    for J:=0 to 1 do if Foot[J]<100 then begin
+      Side:=2*J-1;U:=AlongX;V:=AlongZ;
+      NX:=Side*V;NZ:=-Side*U;
+      X:=CenterX+NX*HalfRoad;Z:=CenterZ+NZ*HalfRoad;
+      S:=PlacementMix(Key xor PlacementMix(74+J));
+      { Broad verges can support a crown between the lanes and the
+        sidewalk. On narrow strips keep the planting beyond the walk. }
+      if Foot[J]>=9.8 then R:=Foot[J]*(0.47+0.07*PlacementJitter(S,6))
+      else R:=Foot[J]+4.2+1.6*PlacementJitter(S,7);
+      if FIncludeTrees and (PlacementJitter(S,0)<0.48) then
+        Plant(R,-3.9,5.1+3.1*PlacementJitter(S,1),PlacementMix(S xor 21),False);
+      if not FIncludeShrubs or (PlacementJitter(S,2)<0.17) then Continue;
+      N:=2+Floor(2.4*PlacementJitter(S,3));
+      for K:=0 to N-1 do begin
+        T:=K*2.15+0.39*PlacementJitter(S,11+K);
+        H:=0.53+0.56*PlacementJitter(S,22+K);
+        Plant(R+0.8*PlacementJitter(S,31+K)-0.4,T,H,PlacementMix(S xor (91+K)),True);
+      end;
+    end;
+end;
+
+
 procedure TResidentialPlanting.AlongStreet(Way:TOSMWay; Dataset:TOSMDataset;
   Projection:TLocalProjection);
 var
@@ -114,10 +263,16 @@ var
   A,B,Swap:TOSMNode;
   P,Q:TVector3;
   Row,Key,Group:Cardinal;
+  Secondary:Boolean;Speed:Integer;
 begin
   if Way.IsClosed or (Length(Way.NodeRefs)<2) then Exit;
   Kind:=Way.Tags.GetLower('highway');
-  if (Kind<>'residential') and (Kind<>'living_street') and
+  Secondary:=Kind='secondary';
+  if Secondary then begin
+    Speed:=StrToIntDef(Way.Tags.Get('maxspeed'),0);
+    if (Speed<=0) or (Speed>60) or (Way.Tags.Get('name')='') or
+       (Way.Tags.HasKey('layer') and not Way.Tags.HasKeyValue('layer','0')) then Exit;
+  end else if (Kind<>'residential') and (Kind<>'living_street') and
      (Kind<>'tertiary') and (Kind<>'service') then Exit;
   if Way.Tags.HasKey('bridge') or Way.Tags.HasKey('tunnel') or
      Way.Tags.HasKey('ford') or Way.Tags.HasKey('service') or
@@ -142,6 +297,17 @@ begin
     HalfW:=0.5*Max(WayNodeWidth(Way,I-1,Width),WayNodeWidth(Way,I,Width));
     if (HalfW<1.0) or (HalfW>10.0) then Continue;
     U:=(Q.X-P.X)/L; V:=(Q.Z-P.Z)/L;
+    if Secondary then begin
+      if (L<32) or (HalfW<2.8) then Continue;
+      Row:=PlacementMix(Group xor PlacementKey(A.Id) xor PlacementKey(B.Id));
+      N:=Max(1,Round((L-15)/36));
+      for K:=0 to N-1 do begin
+        Key:=PlacementMix(Row xor PlacementMix(K+891));
+        T:=11+(K+0.29+0.42*PlacementJitter(Key,10))*(L-22)/N;
+        PlanVerge(P.X+U*T,P.Z+V*T,U,V,HalfW,Key);
+      end;
+      Continue;
+    end;
     { Only a subset of streets has groups of shade trees. Broken lines
       leave sightlines open at crossings and avoid rigid double avenues.
       Candidate points still require positive land-use evidence below. }
@@ -211,6 +377,7 @@ begin
       else AlongStreet(Way,Dataset,Projection);
     end;
   finally Ids.Free end;
+  MatchVerges(Dataset,Projection);
   if ProposalCount>0 then MaskMap(Dataset,Projection);
 end;
 

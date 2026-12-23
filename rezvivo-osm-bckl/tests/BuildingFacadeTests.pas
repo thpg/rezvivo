@@ -3,7 +3,7 @@ program BuildingFacadeTests;
 uses {$ifdef UNIX}cthreads,{$endif} SysUtils, Math, CastleVectors, X3DNodes, Osm3dGeomMesh,
   Osm3dGroundComposite, Osm3dBuildingFacade, Osm3dBuildingComposite,
   Osm3dTileBinary, Osm3dTileX3D, Osm3dSceneMaterials, Osm3dGpuGround,
-  Osm3dRoadCurbs, Osm3dArchitecture;
+  Osm3dRoadCurbs, Osm3dServiceWall, Osm3dArchitecture, Osm3dFacadeLayout;
 var Checks: Integer = 0;
 
 procedure Check(Condition: Boolean; const MessageText: string);
@@ -117,6 +117,8 @@ begin
       F:=D.Frames[I];
       if not F.DoorBounds(Lo,Hi) then Continue;
       Check(Hi.X-Lo.X>=1.10,'entrance has usable full width');
+      Check((F.CanopyDepth>=0.789) and (F.CanopyDepth<=0.87),'entrance canopy for shadow');
+      Check((F.CanopyRise>=0.259) and (F.CanopyRise<=0.371),'canopy is above diffuser');
       Check(Abs(Lo.Y)<0.001,'entrance reaches the footing');
       Check(Hi.Y>=2.30,'entrance has adult height');
       Check((Lo.X<0.30859375*F.U.Length) and (Hi.X>0.693359375*F.U.Length) and
@@ -400,9 +402,283 @@ begin
   finally D.Free; M.Free; Builder.Free; Model.Free end;
 end;
 
+procedure TestGarageGrade;
+const N=6; Span=20.28;
+var G,M:TGroundCompositeMesh;Ground:TGpuGroundTile;Geo:TIndexedFaceSetNode;
+  D:TBuildingFacadeData;I,Variant,Fronts:Integer;V:TMeshVertex;X,Datum:Single;
+begin
+  for Variant:=0 to 1 do begin
+    G:=TGroundCompositeMesh.Create('court',1);
+    M:=TGroundCompositeMesh.Create('garage',1);Ground:=TGpuGroundTile.Create;
+    D:=nil;Geo:=nil;
+    try
+      Wall(M,222,TVector3.Zero,Vector3(1,0,0),Span,3.8,0);
+      Wall(M,222,Vector3(0,-1.2,0),Vector3(1,0,0),Span,1.2,0.18);
+      for I:=0 to 3 do begin
+        M.Verts[I].UV.X:=M.Verts[I].UV.X*4;
+        M.Verts[I].UV.Y:=-ServiceCode(SERVICE_ROW,Span);
+        V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);
+        X:=-2+26*(I and 1);
+        V.Position:=Vector3(X,X*0.04-0.94,-1+7*(I shr 1));
+        if Variant=0 then G.AppendVertex(V,GROUND_MAT_PAVEMENT)
+        else G.AppendVertex(V,GROUND_MAT_WATER);
+      end;
+      G.AppendTriangle(0,2,1);G.AppendTriangle(1,2,3);
+      Geo:=BuildCompositeIFS(G,'gcUV','gcNormal',True,False);
+      Ground.Add(Geo,G.TriangleCount);
+      D:=TBuildingFacadeData.Create(M,True,Ground);
+      Fronts:=0;
+      for I:=0 to High(D.DetailVertices) do with D.DetailVertices[I] do begin
+        if Abs(Roughness-1.375)>0.001 then Continue;
+        if Normal.Z<0.99 then Continue;
+        Inc(Fronts);Datum:=Position.X*0.04-0.94;
+        if Color.Y<0.1 then
+          Check((Position.Y<=Datum) and (Position.Y>Datum-0.28),'gate clear of ground')
+        else Check((Position.Y>Datum+2.10) and (Position.Y<Datum+2.72),'gate too high');
+      end;
+      if Variant=0 then Check(Fronts=4*N,'missing stepped gates on sloping garage row')
+      else Check(Fronts=0,'garage face in water');
+    finally D.Free;Ground.Free;Geo.Free;G.Free;M.Free end;
+  end;
+end;
+
+procedure TestServiceFront;
+var M,G:TGroundCompositeMesh; D:TBuildingFacadeData; Ground:TGpuGroundTile;
+    Geo:TIndexedFaceSetNode;I,J,Code,Variant:Integer;
+    Height:Single;
+  procedure Strip(L,R,Z0,Z1:Single;Surface:Integer);
+  var I,K:Integer;V:TMeshVertex;
+  begin
+    V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);K:=G.VertexCount;
+    for I:=0 to 3 do begin
+      V.Position:=Vector3(L+(R-L)*(I and 1),0,Z0+(Z1-Z0)*(I shr 1));
+      if Variant=3 then V.Position.Y:=-0.11+0.15*V.Position.Z;
+      G.AppendVertex(V,Surface);
+    end;
+    G.AppendTriangle(K,K+2,K+1);G.AppendTriangle(K+1,K+2,K+3);
+  end;
+begin
+  Check(ServiceCode(2,1.5)=0,'bay too narrow');
+  Check(ServiceCode(1,150)=0,'long utility wall overflow');
+  Check(not ServiceBand(-1000001),'architecture band conflict');
+  for Variant:=0 to 4 do begin
+    G:=TGroundCompositeMesh.Create('yard',0.999);Ground:=TGpuGroundTile.Create;
+    M:=TGroundCompositeMesh.Create('utility',0.999);
+    D:=nil;Geo:=nil;
+    try
+      Height:=0.03;
+      if Variant=3 then Height:=0.83;
+      if Variant=4 then Height:=0.32;
+      for J:=0 to 1 do begin
+        Wall(M,99921,Vector3(J*12,Height,-J*8),Vector3(1-2*J,0,0),12,3,0);
+        if Variant<4 then Code:=ServiceCode(SERVICE_ROW,12)
+        else Code:=ServiceCode(SERVICE_HOUSE,12);
+        for I:=J*4 to J*4+3 do begin
+          M.Verts[I].UV.X:=M.Verts[I].UV.X*4;
+          M.Verts[I].UV.Y:=-Code;
+        end;
+      end;
+      if Variant=2 then Strip(-2,14,-4,5,GROUND_MAT_WATER)
+      else Strip(-2,14,-4,5,GROUND_MAT_GRASS);
+      if Variant=1 then Strip(-2,14,-14,-7,GROUND_MAT_ASPHALT)
+      else Strip(-2,14,-14,-7,GROUND_MAT_ROAD_MAJOR);
+      Geo:=BuildCompositeIFS(G,'gcUV','gcNormal',True,False);
+      Ground.Add(Geo,G.TriangleCount);
+      D:=TBuildingFacadeData.Create(M,True,Ground);
+      Check(Length(D.Frames)=0,'utility encoded as glazed facade');
+      for I:=0 to M.VertexCount-1 do begin
+        Check(Abs(D.Info[I*4]+D.Info[I*4+1]-3)<0.001,'utility story height');
+        Check((Round(D.Info[I*4+3]) and not SERVICE_DOOR)=Code,'utility dimensions');
+        Check(((Round(D.Info[I*4+3]) and SERVICE_DOOR)<>0)=
+          (((Variant in [0,4]) and (I<4)) or ((Variant=1) and (I>=4))),
+          Format('utility opening variant %d vertex %d',[Variant,I]));
+      end;
+      Check((Length(D.DetailVertices)>0)=(Variant in [0,1,4]),'opening needs a threshold');
+    finally D.Free;Ground.Free;Geo.Free;G.Free;M.Free end;
+  end;
+end;
+
+procedure TestApproach;
+var M,G:TGroundCompositeMesh; D:TBuildingFacadeData; Ground:TGpuGroundTile;
+    Geo:TIndexedFaceSetNode;Lo,Hi:TVector2; I,Entry,Variant:Integer; P:TVector3;
+    MinZ,MaxZ:Single;
+  procedure Strip(L,R,Z0,Z1:Single;Surface:Integer);
+  var I,K:Integer;V:TMeshVertex;
+  begin
+    V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);K:=G.VertexCount;
+    for I:=0 to 3 do begin
+      V.Position:=Vector3(L+(R-L)*(I and 1),0,Z0+(Z1-Z0)*(I shr 1));
+      if Variant=3 then V.Position.Y:=-0.11+0.15*V.Position.Z;
+      G.AppendVertex(V,Surface);
+    end;
+    G.AppendTriangle(K,K+2,K+1);G.AppendTriangle(K+1,K+2,K+3);
+  end;
+begin
+  for Variant:=0 to 3 do begin
+    G:=TGroundCompositeMesh.Create('ground',0.999);Ground:=TGpuGroundTile.Create;
+    M:=TGroundCompositeMesh.Create('tall',0.999);
+    Wall(M,99921,TVector3.Zero,Vector3(1,0,0),24,30,10);
+    if Variant=0 then begin
+      Strip(-3,7,-4,6,GROUND_MAT_WATER);
+      Strip(7,17,-4,1.9,GROUND_MAT_GRASS);
+      Strip(7,17,1.9,6,GROUND_MAT_ROAD_FOOTWAY);
+      Strip(17,30,-4,6,GROUND_MAT_ROAD_MAJOR);
+    end else if Variant=1 then Strip(-3,30,-4,6,GROUND_MAT_WATER)
+    else if Variant=2 then Strip(-3,30,-4,6,GROUND_MAT_ROAD_MAJOR)
+    else Strip(-3,30,-4,6,GROUND_MAT_GRASS);
+    Geo:=BuildCompositeIFS(G,'gcUV','gcNormal',True,False);
+    Ground.Add(Geo,G.TriangleCount);
+    D:=TBuildingFacadeData.Create(M,True,Ground);
+    try
+      Entry:=-1;
+      for I:=0 to High(D.Frames) do if D.Frames[I].Entrance then begin
+        Check(Entry<0,'one entrance');Entry:=I;
+      end;
+      if Variant=0 then begin
+        Check(Entry>=0,'accessible entrance on a tall wall');
+        Check(D.Frames[Entry].DoorBounds(Lo,Hi),'visible entrance');
+        Check((Lo.X>7)and(Hi.X<17),'door opens towards a footway');
+        Check((Trunc(D.Info[3]) div 524288)=Floor(Lo.X/D.Frames[Entry].U.Length),
+          'door bay matches the shader');
+        MinZ:=1e6;MaxZ:=-1e6;
+        for I:=0 to High(D.DetailVertices) do begin
+          P:=D.DetailVertices[I].Position;
+          if TVector3.Equals(P,D.DetailVertices[I].Anchor)and(P.Y<0.08)then begin
+            MinZ:=Min(MinZ,P.Z);MaxZ:=Max(MaxZ,P.Z);
+            Check((P.X>7)and(P.X<17),'landing crosses neither water nor carriageway');
+          end;
+        end;
+        Check((MinZ<0.1)and(MaxZ>=1.9)and(MaxZ<2.6),'short level approach reaches the footway');
+      end else if Variant=3 then begin
+        Check(Entry>=0,'slope lost a viable threshold');
+        Check(Length(D.EntryPads)=1,'missing grass exclusion for the inclined landing');
+        Check((D.EntryPads[0].Along.Z>0.9) and (D.EntryPads[0].Along.Y>0.06),
+          'entrance footprint does not follow the hill');
+        Check(Abs(D.TileEntryPads(1.12)[0].Origin.X*1.12-D.EntryPads[0].Origin.X)<0.001,
+          'grass footprint applies east scaling twice');
+        MinZ:=1e6;MaxZ:=-1e6;
+        for I:=0 to High(D.DetailVertices) do begin
+          P:=D.DetailVertices[I].Position;
+          if D.DetailVertices[I].Roughness=BUILDING_DETAIL_STEP then begin
+            Check((D.DetailVertices[I].Color.Z>0.0) and
+              (Abs(D.DetailVertices[I].Color.X)<=D.DetailVertices[I].Color.Z+0.001),
+              'landing material uses local metric coordinates');
+          end;
+          if TVector3.Equals(P,D.DetailVertices[I].Anchor) and (P.Y<0.24) and
+             (D.DetailVertices[I].Normal.Y>0.85) then begin
+            MinZ:=Min(MinZ,P.Z);MaxZ:=Max(MaxZ,P.Z);
+            Check((P.Y>-0.108+0.15*P.Z) and (P.Y<0.09+0.15*P.Z),
+              'landing floats above or vanishes under the rising verge');
+          end;
+        end;
+        Check((MinZ<0.1) and (MaxZ>0.85),'sloping lawn lost the entrance landing');
+      end else Check(Entry=-1,'do not build into water or across motor lanes');
+    finally D.Free;M.Free;Ground.Free;Geo.Free;G.Free end;
+  end;
+end;
+
+procedure TestMeasuredBalcony;
+var M:TGroundCompositeMesh;D:TBuildingFacadeData;Layouts:TFacadeLayouts;
+    I,J,Pass,K,PlateEnds:Integer;V:TBuildingDetailVertex;Levels:array[1..2] of Boolean;
+    Panels:TFacadePanels;
+begin
+  SetLength(Layouts,1);
+  with Layouts[0] do begin
+    OsmId:=6742;A:=Vector2(0,0);B:=Vector2(10.03,0);
+    SetLength(Bays,1);Bays[0].Width:=4;Bays[0].BalconyFloors:=6;
+    BalconyWidth:=0.75;BalconyDepth:=0.92;
+    SetLength(Cornices,1);Cornices[0]:=1;
+  end;
+  for Pass:=0 to 1 do begin
+    M:=TGroundCompositeMesh.Create('bay-and-skirt',0.999);
+    { The 90 cm foundation has 0.18 UV height and must never be treated
+      as a building with five-metre storeys. The last bay ends at a corner. }
+    for J:=0 to 1 do
+      if J=Pass then
+        Wall(M,6742,Vector3(0,9.1,0),Vector3(1,0,0),10.03,0.9,0.18)
+      else begin
+        for I:=0 to 1 do Wall(M,6742,Vector3(4*I,10,0),Vector3(1,0,0),4,12,3);
+        Wall(M,6742,Vector3(8,10,0),Vector3(1,0,0),2.03,12,3);
+      end;
+    SetLength(Panels,2);
+    for I:=0 to 1 do with Panels[I] do begin
+      Center:=Vector3(3+2*Abs(Pass-I),13.85,0.05);
+      Normal:=Vector3(0,0,1);HalfWidth:=1.06;HalfHeight:=0.30;
+    end;
+    D:=TBuildingFacadeData.Create(M,True,nil,0,0,Layouts,nil,Panels);
+    try
+      Check(D.AuthoredBalconies=4,'balcony spans a corner or a storey is missing');
+      FillChar(Levels,SizeOf(Levels),0);
+      for V in D.DetailVertices do begin
+        Check(V.Position.X<10.05,'balcony extends past measured wall');
+        if (V.Position.Z<0.90) or (V.Normal.Y<0.99) then Continue;
+        for I:=1 to 2 do if Abs(V.Position.Y-(10+4*(I+0.045)))<0.01 then Levels[I]:=True;
+      end;
+      Check(Levels[1] and Levels[2],'slab crosses glazed opening or moved with foundation');
+      K:=0;
+      for I:=0 to M.VertexCount-1 do if D.Info[I*4+3]< -1.5 then begin
+        Check(D.Info[I*4+3]= -4,'balcony openings on wrong storeys');
+        Check(Floor(D.Info[I*4+1]/512)=1200,'packed height drift');
+        Check(M.PositionOf(I).X<8.01,'balcony door beyond last full bay');
+        Inc(K);
+      end;
+      Check(K=8,'missing exit or exit outside real balcony');
+      PlateEnds:=0;
+      for I:=0 to Length(D.DetailIndices)div 4-1 do begin
+        V:=D.DetailVertices[D.DetailIndices[I*4]];
+        if (Abs(V.Roughness-0.87)>0.001) or (V.Position.Y>14.005) then Continue;
+        for J:=0 to 2 do begin
+          K:=D.DetailIndices[I*4+J];
+          if V.Position.X<3 then
+            Check(D.DetailVertices[K].Position.X<1.90,'cornice intersects the left plate')
+          else Check(D.DetailVertices[K].Position.X>6.10,'cornice intersects the right plate');
+        end;
+        PlateEnds:=PlateEnds or (1 shl Ord(V.Position.X>3));
+      end;
+      Check(PlateEnds=3,'neighbouring signs deleted the entire cornice');
+    finally D.Free;M.Free end;
+  end;
+end;
+
+procedure TestDenseEntrances;
+const Total=1200;
+var M,G:TGroundCompositeMesh;D:TBuildingFacadeData;Ground:TGpuGroundTile;
+    Geo:TIndexedFaceSetNode;V:TMeshVertex;I,K,Row,Column:Integer;P:TVector3;
+    Steps:array[0..Total-1] of Integer;Seen:array[0..Total-1] of Boolean;
+begin
+  G:=TGroundCompositeMesh.Create('ground',0.999);Ground:=TGpuGroundTile.Create;
+  V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);
+  for I:=0 to 3 do begin
+    V.Position:=Vector3(-10+660*(I and 1),0,-10+500*(I shr 1));
+    G.AppendVertex(V,0);
+  end;
+  G.AppendTriangle(0,2,1);G.AppendTriangle(1,2,3);
+  Geo:=BuildCompositeIFS(G,'gcUV','gcNormal',True,False);Ground.Add(Geo,G.TriangleCount);
+  M:=TGroundCompositeMesh.Create('raised-entrances',0.999);
+  FillChar(Steps,SizeOf(Steps),0);FillChar(Seen,SizeOf(Seen),0);
+  for I:=0 to Total-1 do
+    Wall(M,990000+I,Vector3((I mod 40)*16,0.804,(I div 40)*16),Vector3(1,0,0),12,8,2);
+  D:=TBuildingFacadeData.Create(M,True,Ground);
+  try
+    Check(Length(D.DetailIndices)div 4<=BUILDING_DETAIL_MAX_TRIANGLES,'dense steps bypassed the tile cap');
+    for I:=0 to High(D.Frames) do if D.Frames[I].Entrance then Seen[D.Frames[I].House]:=True;
+    for I:=0 to High(D.DetailVertices) do with D.DetailVertices[I] do
+      if (Roughness=BUILDING_DETAIL_STEP) and (Normal.Y>0.9) then begin
+        P:=Position;Column:=Floor(P.X/16);Row:=Floor(P.Z/16);K:=Column+40*Row;
+        Check((K>=0) and (K<Total),'stair outside footprint');
+        Check(TVector3.Equals(P,Anchor),'necessary steps disappear with trim');
+        Steps[K]:=Steps[K] or (1 shl Round(P.Y*5/0.804));
+      end;
+    for I:=0 to Total-1 do begin
+      Check(Seen[I],'valid door discarded on a dense tile');
+      Check(Steps[I]=$3e,'incomplete flight at a raised entrance');
+    end;
+  finally D.Free;M.Free;Ground.Free;Geo.Free;G.Free end;
+end;
+
 procedure TestEntrancesOnGround;
 var M,G:TGroundCompositeMesh; D:TBuildingFacadeData; Ground:TGpuGroundTile;
-    Geo:TIndexedFaceSetNode; V:TMeshVertex; I,J,N:Integer; MinY,MaxY,Y:Single;
+    Geo:TIndexedFaceSetNode; V:TMeshVertex; I,J,N,Rails:Integer; MinY,MaxY,Y:Single;
     Parts:TBuildingDetailGeometryArray;
 begin
   G:=TGroundCompositeMesh.Create('ground',0.999); Ground:=TGpuGroundTile.Create;
@@ -422,6 +698,13 @@ begin
         Inc(N);MinY:=Min(MinY,D.DetailVertices[I].Position.Y);MaxY:=Max(MaxY,D.DetailVertices[I].Position.Y);
       end;
     Check(N>0,'raised entrance has persistent steps');
+    Rails:=0;
+    for I:=0 to High(D.DetailVertices) do with D.DetailVertices[I] do
+      if (Abs(Roughness-0.44)<0.001) and (Normal.Y>0.5) and (Normal.Y<0.98) then begin
+        Check((Position.Y>0.37) and (Position.Y<1.56),'handrail slope or height');
+        Inc(Rails);
+      end;
+    Check(Rails=16,'two descending rails on each side of the entrance');
     Check(MinY<0,'steps embedded in ground');Check(Abs(MaxY-0.60)<0.001,'landing meets doorway threshold');
     Parts:=D.DetailGeometries;N:=0;
     for I:=0 to High(Parts) do begin
@@ -550,6 +833,41 @@ begin
   finally for J:=0 to 1 do begin D[J].Free;M[J].Free end end;
 end;
 
+procedure TestAuthoredPlinth;
+var M:TGroundCompositeMesh;D:TBuildingFacadeData;V:TMeshVertex;
+  I,K:Integer;Base,Drop:Single;
+begin
+  Base:=183.5;
+  for K:=0 to 1 do begin
+    Drop:=0.27+K*2.6;
+    M:=TGroundCompositeMesh.Create('authored-wall-plinth',0.999);
+    try
+      V:=Default(TMeshVertex);V.OsmId:=7845321;V.Normal:=Vector3(0,0,1);
+      V.UV:=ArchitectureUV($7AC0AD,0.84,0);
+      for I:=0 to 3 do begin
+        V.Position:=Vector3((I and 1)*12,Base+(I shr 1)*10,0);
+        M.AppendVertex(V,0);
+      end;
+      M.AppendTriangle(0,1,2);M.AppendTriangle(1,3,2);
+      for I:=0 to 3 do begin
+        V.Position:=Vector3((I and 1)*12,Base-(1-(I shr 1))*Drop,0);
+        V.UV:=Vector2((I and 1)*3,(I shr 1)*Min(0.18,Drop/3));
+        M.AppendVertex(V,0);
+      end;
+      M.AppendTriangle(4,5,6);M.AppendTriangle(5,7,6);M.TrimArrays;
+      D:=TBuildingFacadeData.Create(M,True);
+      try
+        for I:=4 to 7 do begin
+          Check(Abs(D.Info[I*4]-(M.PositionOf(I).Y-Base))<0.0001,'foundation relative to wall contact');
+          Check(D.Info[I*4+3]=-1,'foundation uses one material on both triangles');
+        end;
+        Check(Length(D.DetailVertices)=0,'no automatic windows on authored plinth');
+        Check(IsArchitectureUV(M.UVOf(0)),'authored finish retained');
+      finally D.Free end;
+    finally M.Free end;
+  end;
+end;
+
 procedure TestAuthoredWindowPanes;
 const Corner:array[0..5]of Integer=(0,1,2,0,2,3);
 var M:array[0..1]of TGroundCompositeMesh;D:array[0..1]of TBuildingFacadeData;
@@ -589,7 +907,7 @@ var Arg:Integer;
 begin
   try
     TestStableBuildings; TestDoorOpening; TestDrainage; TestExclusions; TestBudget; TestSpatialGroups;
-    TestEntrancesOnGround; TestCrossingCurbs; TestNarrowTerrainCurbs;TestAuthoredWeatherCoordinates;TestAuthoredWindowPanes;
+    TestGarageGrade; TestServiceFront; TestApproach; TestEntrancesOnGround; TestDenseEntrances; TestMeasuredBalcony; TestCrossingCurbs; TestNarrowTerrainCurbs;TestAuthoredWeatherCoordinates;TestAuthoredPlinth;TestAuthoredWindowPanes;
     for Arg:=1 to ParamCount do TestExistingCache(ParamStr(Arg));
     WriteLn('PASS: ',Checks,' building facade checks');
   except on E:Exception do begin WriteLn('FAIL: ',E.Message); Halt(1) end end;

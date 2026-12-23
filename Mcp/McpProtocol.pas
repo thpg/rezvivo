@@ -201,7 +201,7 @@ begin
   begin
     Item := TJSONObject.Create;
     Item.Add('type', 'image');
-    Item.Add('data', TJSONObject(AData).Strings['_image_base64']);
+    Item.Add('data', TMcpJSONString.Create(TJSONObject(AData).Strings['_image_base64']));
     Item.Add('mimeType', TJSONObject(AData).Get('_image_mime', 'image/png'));
     Content.Add(Item);
     TJSONObject(AData).Delete('_image_base64');
@@ -346,7 +346,7 @@ begin
     Params := TJSONObject(AParams.Clone)
   else
     Params := TJSONObject.Create;
-  ResObj := TJSONObject.Create;
+  ResObj := TMcpCommandResult.Create;
 end;
 
 destructor TCommandTask.Destroy;
@@ -503,6 +503,9 @@ begin
             CTask := nil;
             Exit;
           end;
+          { The bridge has finished and the transport owns the result again.
+            Any CPU-only work runs before returning the completed reply. }
+          TMcpCommandResult(CTask.ResObj).Finish;
           Result := ToolOk(CTask.ResObj);
           CTask.ResObj := nil;
         finally

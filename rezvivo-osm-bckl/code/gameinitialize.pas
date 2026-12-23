@@ -44,7 +44,7 @@ uses AppRuntimePaths, AvatarGait, SysUtils,
   GameViewMenu, GameViewPlay,
   GameViewDevices, GameViewBikeFit,
   GameViewTraining, GameViewWorkoutEditor,
-  GameViewProfile, GameViewEvents,
+  GameViewEvents,
   GameViewMapEditor,
   GameViewLogin,
   RideUploadQueue, VeloSiteAPI, GameOsmAccess,
@@ -177,7 +177,6 @@ begin
   ViewBikeFit  := TBikeFitPage.Create(Application);
   ViewTraining := TTrainingPage.Create(Application);
   ViewWorkoutEditor := TViewWorkoutEditor.Create(Application);
-  ViewProfile  := TProfilePage.Create(Application);
   ViewEvents   := TEventsPage.Create(Application);
   ViewMapEditor := TViewMapEditor.Create(Application);
   ViewLogin    := TViewLogin.Create(Application);

@@ -20,6 +20,9 @@ type
     SecondsToCut: Single;
     PlannedCut: Boolean;
     HasFollow, FollowOnly: Boolean;
+    { A pending change between the two rear tracking heights can keep
+      the live distant background. This never grants follow coverage. }
+    RearLiftTransition: Boolean;
     Projection:TMatrix4;
     Views, FollowViews: array[0..CameraPrefetchViewCount-1] of TCameraPrefetchView;
   end;
@@ -38,6 +41,11 @@ type
     Segments:array[0..CameraPrefetchMaxViews-3]of TCameraPrefetchSegment;
     Minimum,Maximum:TVector3;
   end;
+{ The primary and live tracking paths must stay together at every sample. }
+function CameraRiseTracksFollow(const Request:TCameraPrefetchRequest;
+  const LivePosition,LiveDirection:TVector3):Boolean;
+function CameraTileBeyondRise(const Path:TCameraPrefetchPath;
+  const CornerA,CornerB:TVector3):Boolean;
 { Build once per planning pass; thousands of trees share these segments. }
 function BuildCameraPrefetchPath(const Request:TCameraPrefetchRequest):TCameraPrefetchPath;
 function CameraPrefetchPathDistance(const Path:TCameraPrefetchPath;const Position:TVector3):Single;
@@ -100,7 +108,7 @@ begin
       { Keep retention/pins alive until the ordinary request TTL expires.
         A cancelled cut must not release the reserved return geometry. }
       Current.Views:=Current.FollowViews;Current.PlannedCut:=False;
-      Current.SecondsToCut:=0;Current.FollowOnly:=False;
+      Current.SecondsToCut:=0;Current.FollowOnly:=False;Current.RearLiftTransition:=False;
     end else begin Current:=Default(TCameraPrefetchRequest);PublishedAt:=0 end;
     Stats:=Default(TCameraPrefetchStats);
     ReadyValue:=False;ReadySerial:=0;ReadyOwner:=0;
@@ -164,6 +172,7 @@ function CameraPrefetchReady(Owner:PtrUInt;Serial:QWord):Boolean;
 var I:Integer;
 begin
   Result:=(Owner=ReadyOwner)and(Serial=ReadySerial)and ReadyValue and
+    (Current.RearLiftTransition=ReadyRequest.RearLiftTransition)and
     (GetTickCount64-PublishedAt<=1500)and
     CompareMem(@Current.Projection,@ReadyRequest.Projection,SizeOf(Current.Projection));
   if Result then for I:=0 to High(Current.Views)do
@@ -210,9 +219,43 @@ begin
 end;
 function CameraPrefetchCorridor(const Request:TCameraPrefetchRequest;Follow:Boolean):TCameraPrefetchRequest;
 begin
-  Result:=Request;Result.HasFollow:=False;Result.FollowOnly:=False;
+  Result:=Request;Result.HasFollow:=False;Result.FollowOnly:=False;Result.RearLiftTransition:=False;
   if Follow then Result.Views:=Request.FollowViews;
 end;
+function CameraRiseTracksFollow(const Request:TCameraPrefetchRequest;
+  const LivePosition,LiveDirection:TVector3):Boolean;
+var I:Integer;
+  function CloseView(const P,D:TVector3;const V:TCameraPrefetchView):Boolean;
+  begin
+    Result:=((P-V.Position).LengthSqr<=Sqr(4.0)) and
+      (TVector3.DotProduct(D,V.Direction)>=0.90);
+  end;
+begin
+  Result:=False;
+  if not Request.RearLiftTransition or not Request.PlannedCut or
+     (Request.SecondsToCut<>0) or not Request.HasFollow or Request.FollowOnly then Exit;
+  if not CloseView(LivePosition,LiveDirection,Request.Views[0]) or
+     not CloseView(LivePosition,LiveDirection,Request.FollowViews[0]) then Exit;
+  for I:=0 to High(Request.Views) do
+    if not CloseView(Request.Views[I].Position,Request.Views[I].Direction,
+      Request.FollowViews[I]) then Exit;
+  Result:=True;
+end;
+
+function CameraTileBeyondRise(const Path:TCameraPrefetchPath;
+  const CornerA,CornerB:TVector3):Boolean;
+const GuardM=1000.0;
+begin
+  { Use the rectangular bounds of both five-second paths, including
+    intervening segments. A large tile can extend right under the lens
+    even though its centre is several kilometres from the rider. }
+  Result:=(Path.Count>0) and
+    ((Min(CornerA.X,CornerB.X)>Path.Maximum.X+GuardM) or
+     (Max(CornerA.X,CornerB.X)<Path.Minimum.X-GuardM) or
+     (Min(CornerA.Z,CornerB.Z)>Path.Maximum.Z+GuardM) or
+     (Max(CornerA.Z,CornerB.Z)<Path.Minimum.Z-GuardM));
+end;
+
 function BuildCameraPrefetchPath(const Request:TCameraPrefetchRequest):TCameraPrefetchPath;
 var I,J,K:Integer;A,B:TVector3;L:Single;
 begin

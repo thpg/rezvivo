@@ -93,7 +93,7 @@ function SolidFenceWalls(Composite:TGroundCompositeMesh):TBeamWalls;
   (zero -> default). nil if empty. }
 function BuildFenceCompositeShape(Composite: TGroundCompositeMesh;
   Atlas: TFenceAtlas; const SunDirToward: TVector3;
-  LogProc: TLogProc = nil): TShapeNode;
+  LogProc:TLogProc=nil;Openwork:Boolean=False):TShapeNode;
 
 const
   { Vertex effect (mirror of BUILDING_COMPOSITE_VS) }
@@ -207,10 +207,6 @@ const
     '' + #10 +
     '    vec4 diffSample = textureGrad(u_fnc_atlas, atlasUV, gradX, gradY);' + #10 +
     '' + #10 +
-    '    /* ── Alpha cutout. Chain-link / railing holes are discarded;' + #10 +
-    '       opaque materials carry alpha 1.0 so this never fires. */' + #10 +
-    '    if (diffSample.a < u_fnc_alpha_cutoff) discard;' + #10 +
-    '' + #10 +
     '    vec3 albedoLin  = gc_SRGBtoLINEAR(diffSample.rgb);' + #10 +
     '    albedoLin = mix(albedoLin,' + #10 +
     '                    gc_SRGBtoLINEAR(u_fnc_fallback_rgb[matId]),' + #10 +
@@ -225,6 +221,8 @@ const
     '       (no tangent attribute) — same maths as the building FS. */' + #10 +
     '    vec3 N = normalize(vFncNormalOS);' + #10 +
     GLSL_COTANGENT_FRAME +
+    { Derivatives of the normal frame need both sides of each perforation. }
+    '    if (diffSample.a < u_fnc_alpha_cutoff) discard;' + #10 +
     '' + #10 +
     '    /* View vector — true per-fragment world view direction. */' + #10 +
     '    vec3 V = normalize(gFncToCamera);' + #10 +
@@ -249,7 +247,7 @@ const
     '    colorLin *= FNC_EXPOSURE;' + #10 +
     '    vec3 colorTM = colorLin / (colorLin + vec3(1.0));' + #10 +
     '    fragment_color.rgb = gc_LINEARtoSRGB(colorTM);' + #10 +
-    '    fragment_color.a   = 1.0;' + #10 +
+    '    fragment_color.a = (matId==1 || matId==2) ? diffSample.a : 1.;' + #10 +
     '}' + #10;
 
 implementation
@@ -443,7 +441,7 @@ end;
 
 function BuildFenceCompositeShape(Composite: TGroundCompositeMesh;
   Atlas: TFenceAtlas; const SunDirToward: TVector3;
-  LogProc: TLogProc): TShapeNode;
+  LogProc:TLogProc;Openwork:Boolean):TShapeNode;
 var
   Geo:        TIndexedFaceSetNode;
   Mat:        TUnlitMaterialNode;
@@ -470,6 +468,7 @@ begin
   Mat.EmissiveColor := Vector3(1.0, 1.0, 1.0);   { FS-emitted RGB passes through }
   App := TAppearanceNode.Create;
   App.Material := Mat;
+  if Openwork then App.AlphaMode:=amBlend;
 
   Effect := TEffectNode.Create;
   Effect.Language := slGLSL;
@@ -527,9 +526,10 @@ begin
     'u_fnc_metallic', MetalArr));
   Effect.AddCustomField(TSFFloat.Create(Effect, True,
     'u_fnc_tint_amount', 0.0));
-  { Alpha cutout threshold — chain-link / railing holes discarded. }
+  { Preserve fractional coverage of the mip-filtered rails in the blend
+    pass. A mixed legacy shape still uses its opaque cutout threshold. }
   Effect.AddCustomField(TSFFloat.Create(Effect, True,
-    'u_fnc_alpha_cutoff', 0.5));
+    'u_fnc_alpha_cutoff', IfThen(Openwork,0.008,0.5)));
 
   Sun := SunDirToward;
   if (Sun.X = 0) and (Sun.Y = 0) and (Sun.Z = 0) then

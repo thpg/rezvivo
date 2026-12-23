@@ -17,11 +17,12 @@ type
 { -1 = refresh rate of the current OpenGL display; 0 = unlimited. }
 var VegetationFrameTarget: Single = -1;
 procedure SetVegetationFrameLimit(Limit: Single; VSync: Boolean);
+function TreeReturnBudget(Limit, Allocated: Int64; Blocked: Boolean): Int64;
 function TreeCacheBudget(Used, Free, Total: Int64): Int64;
 { The renderer's 0.35..0.95 range is one complementary atlas/branch fade.
   Keep the distance curve linear here: the fragment shader applies smoothstep. }
 function TreeDistanceQuality(Distance, FadeStart, FadeEnd: Single): Single;
-function AdvanceTreeQuality(Current, Target, Seconds, FadeSeconds: Single): Single;
+function AdvanceTreeQuality(Current, Target, Seconds, FadeSeconds: Single; Distance: Single = 1E6): Single;
 implementation
 uses Math, Osm3dVegetationQuality;
 function TreeDistanceQuality(Distance, FadeStart, FadeEnd: Single): Single;
@@ -30,7 +31,7 @@ begin
   if Distance<=FadeStart then Exit(1);
   Result:=0.35+0.6*(FadeEnd-Distance)/Max(0.01,FadeEnd-FadeStart);
 end;
-function AdvanceTreeQuality(Current, Target, Seconds, FadeSeconds: Single): Single;
+function AdvanceTreeQuality(Current, Target, Seconds, FadeSeconds: Single; Distance: Single): Single;
 var Step:Single;
 begin
   { 0..0.35 draws exactly the same atlas. Do not waste fade time there or
@@ -40,12 +41,26 @@ begin
   if Current<Target then Result:=Min(Target,Current+Step)
   else Result:=Max(Target,Current-Step);
   if (Target=0) and (Result<=0.35) then Result:=0;
+  { A cut to a nearby tree, or a late mesh upload, can start an entire
+    billboard-to-wood transition directly in front of the camera. The two
+    silhouettes do not coincide at that distance. Use the completed mesh
+    in the foreground. Normal approaches finish their blend much earlier,
+    beyond 45 m even at the lowest setting. Keep the upload budget intact. }
+  if (Target>=0.95) and (Result<0.95) and (Distance<36) then
+    Result:=Max(Result,Target-0.65*Max(0,Distance-18)/18);
 end;
 procedure SetVegetationFrameLimit(Limit: Single; VSync: Boolean);
 begin
   if Limit>0 then VegetationFrameTarget:=Limit
   else if VSync then VegetationFrameTarget:=-1
   else VegetationFrameTarget:=0;
+end;
+function TreeReturnBudget(Limit, Allocated: Int64; Blocked: Boolean): Int64;
+begin
+  { Recently seen meshes are part of Allocated. Keep room for the live
+    neighbourhood and its next worker batch. A blocked upload always wins. }
+  if Blocked or (Allocated>=Limit-Max(Int64(16)*1024*1024,Limit div 10)) then Exit(0);
+  Result:=Min(Int64(48)*1024*1024,Limit div 4);
 end;
 function TreeCacheBudget(Used, Free, Total: Int64): Int64;
 var Reserve: Int64;

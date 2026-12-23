@@ -25,6 +25,13 @@ uses SysUtils, Classes;
 type
   { диапазонная задача: обработать полуинтервал [AStartIdx, AEndExcl) }
   TPoolRangeProc = procedure(Ctx: Pointer; AStartIdx, AEndExcl: Integer);
+  TOrderedBatchProc = procedure(Ctx: Pointer; Batch, First, Stop: Integer);
+
+{ Use an independent result slot per contiguous input range, then concatenate
+  slots 0..OrderedBatchCount(Count)-1. Slot boundaries depend only on the
+  input size. The pool can still balance work and limit admission as usual. }
+function OrderedBatchCount(Count: Integer): Integer;
+procedure ParallelOrderedBatches(Count: Integer; Proc: TOrderedBatchProc; Ctx: Pointer);
 
 const
   POOL_CPU_TARGET  = 0.80;   { добираем CPU сами лишь пока общая загрузка < 80% }
@@ -374,6 +381,44 @@ begin
       end;
     end;
   end;
+end;
+
+type
+  TOrderedWork = record
+    Count, Batches: Integer;
+    Proc: TOrderedBatchProc;
+    Ctx: Pointer;
+  end;
+  POrderedWork = ^TOrderedWork;
+
+function OrderedBatchCount(Count: Integer): Integer;
+begin
+  if Count<=0 then Exit(0);
+  Result:=1+(Count-1) div 4;
+  if Result>32 then Result:=32;  { limit temporary mesh storage }
+end;
+
+procedure ProcessOrderedRanges(Ctx:Pointer; First,Stop:Integer);
+var Work:POrderedWork; I,Start,Limit:Integer;
+begin
+  Work:=POrderedWork(Ctx);
+  Start:=Integer(Int64(Work^.Count)*First div Work^.Batches);
+  for I:=First to Stop-1 do begin
+    Limit:=Integer(Int64(Work^.Count)*(I+1) div Work^.Batches);
+    Work^.Proc(Work^.Ctx,I,Start,Limit);
+    Start:=Limit;
+  end;
+end;
+
+procedure ParallelOrderedBatches(Count: Integer; Proc: TOrderedBatchProc; Ctx: Pointer);
+var Work:TOrderedWork;
+begin
+  if (Count<=0) or not Assigned(Proc) then Exit;
+  Work.Count:=Count;
+  Work.Batches:=OrderedBatchCount(Count);
+  Work.Proc:=Proc;
+  Work.Ctx:=Ctx;
+  ParallelForPool(Work.Batches,@ProcessOrderedRanges,@Work,2);
 end;
 
 initialization

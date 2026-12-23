@@ -1,16 +1,5 @@
-{ GameViewMenu — главный экран приложения.
-
-  Меню — вертикальная колонка плашек (TMenuTile) слева, ведущих в
-  подэкраны: Маршруты, Устройства, Байкфит, Тренировки, Профиль,
-  События. Клик по плашке открывает страницу раздела: все разделы —
-  встроенные вкладки в правой части меню (TMenuEmbeddedPage в
-  FPageHost). Страница «Маршруты» открыта сразу после запуска (кроме
-  CLI-режимов --fitstats/--freeride).
-
-  Библиотека карт (data/maps + map.json) упразднена: FIT-маршруты
-  живут в [exe]/users/<ник>/routes/ и управляются страницей «Маршруты»
-  (GameViewMapEditor). Заезд запускается кнопкой «Ехать» на странице
-  «Маршруты» — стриминг по выбранному FIT (TRoutesPage.SelectedFitPath). }
+{ Main menu controller. The persistent shell, route selection and live ride
+  drawer are independent of the embedded pages and of the ride lifecycle. }
 unit GameViewMenu;
 
 { overflow/range-проверки выключены намеренно: хеши/упаковка битов рассчитывают на заворот }
@@ -20,11 +9,11 @@ unit GameViewMenu;
 
 interface
 
-uses GameMenuLayout, GameMenuTheme,
+uses GameMenuLayout, GameMenuTheme, GameMenuKit, GameMenuShell, GameViewCatalog,GameViewSettings,GameViewHistory,
   Classes, SysUtils, fpjson, WorkoutFile, GameViewStart,
   CastleComponentSerialize, CastleUIControls, CastleControls,
   CastleVectors, CastleColors, CastleKeysMouse, GameGlobeMap,
-  GameMenuTile,GameUiNavigation,GameRideRoomsUI,GameTravel,GameTravelSelector,GameExploreMap,
+  GameMenuTile,GameUiNavigation,GameRideRoomsUI,GameTravel,GameExploreMap,
   GameViewMapEditor,   { TRoutesPage — встроенная страница «Маршруты» }
   GameViewDevices,     { TDevicesPage — встроенная страница «Устройства» }
   GameViewBikeFit,     { TBikeFitPage — встроенная страница «Байкфит» }
@@ -32,9 +21,10 @@ uses GameMenuLayout, GameMenuTheme,
   GameViewTraining,    { TTrainingPage — встроенная страница «Тренировки» }
   GameViewRouteLibrary, GameViewSchedule,
   GameViewRouteCreator, GameViewDreamWorld,
-  GameViewProfile;     { TProfilePage — встроенная страница «Профиль» }
+  GameUserData, GameViewProfile;     { TProfilePage — встроенная страница «Профиль» }
 
 type
+  TRiderProfiles=array[0..MaxLocalRiders-1]of TProfilePage;
   TViewMenu = class(TCastleView)
   published
     Background: TCastleImageControl;
@@ -48,9 +38,25 @@ type
   private
     FKeyboard:TUiKeyboardNavigation;
     FGlobe: TGlobeMap;
-    FNavBackground: TCastleRectangleControl;
-    FTopBar:TCastleRectangleControl;
-    FTravelSelector:TTravelSelector;
+    FShell:TMenuShell;
+    FCanvas:TCastleRectangleControl;
+    FArt:TMenuIllustrations;
+    FReturnRoom:Boolean;
+    FChildScroll:Single;
+    FContextTab,FAccountKey:String;
+    FViaSettings:Boolean;
+    FQueuedWorkout:TWorkoutFile;
+    FQueuedReference:Double;
+    procedure ClickShell(Sender:TObject);
+    procedure AccountMenu;
+    procedure ClickAccountMenu(Sender:TObject);
+    procedure ClickMode(Sender:TObject);
+    procedure ClickRiders(Sender:TObject);
+    procedure ClickRiderAction(Sender:TObject);
+    procedure ClickQueue(Sender:TObject);
+    procedure ShowControls;
+    function CurrentPage:String;
+  private
     FWorldModeBar:TCastleHorizontalGroup;
     FWorldTrack,FWorldExplore:TMenuButton;
     FExplorePage:TExplorePage;
@@ -59,12 +65,6 @@ type
     procedure ShowWorldMode;
     procedure LaunchExplore(Sender:TObject);
   private
-    FVersionButton:TMenuButton;
-    FResumeButton, FEndRideButton, FDevicesSummary: TMenuButton;
-    FWindowModeButton: TMenuButton;
-    FWindowModeGlyph: TMenuGlyph;
-    FSessionLabel: TCastleLabel;
-    FRoomButton:TMenuButton;
     FRoomView:TViewRideRooms;
     procedure ClickWindowMode(Sender: TObject);
     procedure ClickRoom(Sender:TObject);
@@ -74,36 +74,31 @@ type
     procedure ClickVersion(Sender:TObject);
     procedure ClickResume(Sender: TObject);
     procedure ClickSettings(Sender: TObject);
-    procedure RefreshRideControls;
   private
-    FGlobeCredit: TCastleRectangleControl;
-    { Правая область сплита: сюда встраиваются страницы разделов.
-      FullSize с Border.Left = ширина колонки плашек. }
-    FPageHost:   TCastleUserInterface;
-    FPageScroll,FNavScroll: TCastleScrollView;
-    FNavPanel: TMenuPanel;
-    FMenuButton,FNavShade: TMenuButton;
-    FCompact,FNavigationOpen: Boolean;
-    procedure BuildNavigation;
-    procedure ClickNavigation(Sender:TObject);
-    procedure CloseNavigation;
+    FPageHost:TCastleUserInterface;
+    FPageScroll:TMenuScrollView;
+    procedure LayoutMenu;
+    procedure EnsureGlobe;
   private
     FPendingTab: String;
     FStartPage:TStartPage;
+    FCatalogPage:TCatalogPage;
     FHistoryPage:THistoryPage;
     FSchedulePage:TSchedulePage;
-    FTileSchedule:TMenuTile;
-    FTileHome,FTileHistory,FTileAssistant:TMenuTile;
     FPendingWorkout:TWorkoutFile;
     FPendingReference:Double;
     FLaunchPane:TCastleRectangleControl;
     FLaunchDevices:TDevicesPage;
+    FLaunchTitle,FLaunchHint:TMenuLabel;
+    FLaunchBack,FLaunchTimed:TMenuButton;
+    FWaitingOwner:String;
     FWaitingPower:Boolean;
     FPendingImport:String;
     FAutoRoute,FEndRequested:Boolean;
     FLaunchEditorWorkout:TWorkoutFile;
     FLaunchEditorReference:Double;
-    FChildReturnTab:String;
+    FChildReturnTab,FChildFocus,FFocusAfterOpen:String;
+    FRestoreAttempts:Integer;
     procedure ClickHome(Sender:TObject);
     procedure ClickHistory(Sender:TObject);
     procedure ClickAssistant(Sender:TObject);
@@ -111,66 +106,28 @@ type
     procedure LoadLastMap;
     procedure ApplyPendingWorkout;
     procedure ShowDevicePrompt;
+    procedure LayoutDevicePrompt;
     procedure CancelLaunch(Sender:TObject);
     procedure StartTimed(Sender:TObject);
     procedure CloseDevicePrompt;
     procedure ContinueWorkoutLaunch;
   private
-    FTileCol:    TCastleUserInterface;
     FRoutesPage: TRoutesPage;
     FDevicesPage: TDevicesPage;
     FBikeFitPage: TBikeFitPage;
     FEventsPage:  TEventsPage;
     FTrainingPage: TTrainingPage;
     FProfilePage:  TProfilePage;
+    FRiderProfiles:TRiderProfiles;
+    FSettingsPage:TSettingsPage;
 	FRouteLibraryPage: TRouteLibraryPage;
     FRouteCreatorPage: TRouteCreatorPage;
 
     FDreamPage: TDreamWorldPage;
-    FTileDream: TMenuTile;
-
-    FTileRoutes:   TMenuTile;
-    FTileDevices:  TMenuTile;
-    FTileBikeFit:  TMenuTile;
-    FLocalRiderTiles:array[0..7]of TMenuTile;
-    FLocalRiderNavSignature:String;
-    procedure RefreshLocalRiderNavigation;
-  private
-    FTileTraining: TMenuTile;
-    FTileProfile:  TMenuTile;
-    FTileEvents:   TMenuTile;
-
-
-    FProfilePollAccum: Single;
-
-    { Профиль вверху меню. Видна всегда: либо «Войти» (когда не
-      авторизован), либо ник + краткие данные (FTP, вес, метка
-      подписки) с кликом во вкладку «Профиль». Состояние меняется
-      асинхронно после RefreshProfile, поэтому пересоздаётся
-      из той же опросной петли что и dev pane. }
-    FProfilePane:        TCastleRectangleControl;
-    FProfileButton:      TCastleButton;
-    FProfileLabelName:   TCastleLabel;
-    FProfileLabelDetail: TCastleLabel;
-    FProfilePaneSig:     String;
-
-    { Кеш параметров, от которых зависит LayoutTiles: перераскладка
-      только когда что-то из этого реально изменилось. -1 = не считано. }
-    FLastLayoutW:   Single;
-    FLastLayoutH:   Single;
-
-    procedure BuildTiles;
-
-    procedure LayoutTiles;
-    { Скрыть текущую встроенную страницу (если открыта). }
+    FProfilePollAccum,FLastLayoutW,FLastLayoutH,FLastRequired:Single;
     procedure HideEmbeddedPage;
-    { Общий toggle встроенной страницы по плашке: ленивое создание
-      (owner FreeAtStop, Exists сразу гасим), повторный клик по той же
-      плашке сворачивает, клик при открытой другой странице — переключает. }
-    procedure TogglePage(var APage; AClass: TMenuEmbeddedPageClass;
-      ATile: TMenuTile);
-    procedure BuildProfilePane;
-    procedure LanguageChanged(Sender: TObject);
+    procedure TogglePage(var APage;AClass:TMenuEmbeddedPageClass);
+    procedure LanguageChanged(Sender:TObject);
 
     procedure ClickQuit(Sender: TObject);
 
@@ -182,6 +139,8 @@ type
     { ПОЛНОЕ завершение заезда (кнопка «Стоп» страницы «Маршруты»):
       стриминг стоп, запись FIT завершена, ресурсы play освобождены. }
     procedure StopSelectedRide(Sender: TObject);
+    procedure ConfirmedFinish(Sender:TObject);
+    function SessionRider:Integer;
     { Меню лежит поверх живой play-сессии (оверлей меню)? }
     procedure ClickTraining(Sender: TObject);
     procedure ClickProfile(Sender: TObject);
@@ -194,8 +153,16 @@ type
     procedure ClickRoutes(Sender: TObject);
 
 
-    procedure ClickProfilePane(Sender: TObject);
+
   public
+    property Art:TMenuIllustrations read FArt;
+    procedure ShowParticipants;
+    procedure ShowModes;
+    procedure ShowWorkoutChoice;
+    procedure QueueWorkout(Plan:TWorkoutFile;ReferenceWatts:Double);
+    procedure ClearWorkoutChoice;
+    function PlannedWorkout:String;
+    procedure OpenRiderBike(Index:Integer);
     function LocalRidersEditable:Boolean;
     procedure LocalRidersChanged;
     procedure OpenLocalRiderProfile(Index:Integer);
@@ -247,6 +214,9 @@ type
     { Открыть вкладку по имени ('routes','devices','bikefit','events',
       'training','profile'). Неизвестные имена — игнор с предупреждением
       в лог. Вызывает MCP и редактор тренировок при возврате. }
+    procedure MenuBack;
+    procedure FromSettings(const Tab:String);
+    procedure OpenRelated(const Tab:String);
     procedure OpenTab(const AName: String);
     function BikeFitPage: TBikeFitPage;
   published
@@ -258,23 +228,11 @@ var
 
 implementation
 
-uses AppRuntimePaths, GameTravelUI, UiTranslations, GameBuildInfo, GameClientUpdate,GameAccountChange,CastleMessages,
+uses GameMenuSheets,GameRideMenuStatus,GameMenuRoutes,AppRuntimePaths, GameTravelUI, UiTranslations, GameBuildInfo, GameClientUpdate,GameAccountChange,CastleMessages,
   Math, GameDeviceSensor, GameDeviceTypes, CastleApplicationProperties, CastleWindow, CastleLog, CastleURIUtils,
   GameViewPlay,GameViewTrainingOnly,GameAssistantUI,GameWindowMode,
   GameViewLogin,GameReadyRoutes,
-  GameDreamWorldScene, AppSettings, VeloSiteAPI, GameDeviceService, GameUserData, GameWorkoutPlayer, GameRideHistory, DebugLog, GameLocalization, GameRouteLibraryData, Osm3dDreamWorld,GameRideCommands,GameRideRooms;
-
-const
-  { Колонка плашек: размеры подгоняются под окно (LayoutTiles),
-    здесь — стартовые значения и пределы. }
-  TILE_W = 220;
-  TILE_H = 96;
-  TILES_COUNT = 7;
-  TILE_MIN_H = 56;
-  TILE_MAX_H = 150;
-  TILE_MIN_W = 240;
-  TILE_MAX_W = 340;
-  TILE_GAP = 6;
+  GameDreamWorldScene, AppSettings, VeloSiteAPI, GameDeviceService, GameWorkoutPlayer, GameRideHistory, DebugLog, GameLocalization, GameRouteLibraryData, Osm3dDreamWorld,GameRideCommands,GameRideRooms;
 
 { TViewMenu ------------------------------------------------------------------ }
 
@@ -330,100 +288,24 @@ var
   FCliFit: String;
   PendingTab: String;
   CliFreeRide: Boolean;
-  Credit: TCastleLabel;
-  CanvasBackground:TCastleRectangleControl;
 begin
   inherited;
   LocalizeDesignedUi(Self);
   ApplyUserInterfaceScale(Container);
   FKeyboard:=TUiKeyboardNavigation.Create(FreeAtStop);FKeyboard.Exists:=False;InsertFront(FKeyboard);
 
-  if Assigned(Background) then Background.Color := Vector4(1, 1, 1, 0);
-
-  FGlobe := nil;
-  FGlobeCredit := nil;
-  if not SessionUnderneath then
-  begin
-    FGlobe := TGlobeMap.Create(FreeAtStop);
-    FGlobe.BackgroundColor := MenuBackground;
-    FGlobe.Name := 'MenuGlobe';
-    FGlobe.FullSize := True;
-    InsertBack(FGlobe);
-    FGlobeCredit := TCastleRectangleControl.Create(FreeAtStop);
-    FGlobeCredit.Color := Vector4(0.04, 0.06, 0.09, 0.75);
-    FGlobeCredit.AutoSizeToChildren := True;
-    FGlobeCredit.Anchor(hpRight, -8);
-    InsertFront(FGlobeCredit);
-    Credit := TMenuLabel.Create(FGlobeCredit);
-    BindUiText(Credit, '© OpenStreetMap contributors · Natural Earth · Copernicus DEM');
-    Credit.FontSize := 11;
-    Credit.Color := White;
-    Credit.Padding := 4;
-    FGlobeCredit.InsertFront(Credit);
-  end;
-
-  if Assigned(LabelTitle) then begin
-    LabelTitle.Exists:=True;LabelTitle.Caption:='REZVIVO';LabelTitle.FontSize:=24;
-    LabelTitle.Color:=MenuText;
-    LabelTitle.Anchor(hpLeft,20);LabelTitle.Anchor(vpTop,-16);
-  end;
-  FVersionButton:=TMenuButton.Create(FreeAtStop);FVersionButton.Name:='ClientVersion';
-  FVersionButton.Caption:=ClientVersion;FVersionButton.AutoIcon:=False;FVersionButton.Style:=mbGhost;
-  FVersionButton.OnClick:=@ClickVersion;InsertFront(FVersionButton);
-  FNavBackground:=TCastleRectangleControl.Create(FreeAtStop);
-  FNavBackground.FullSize:=False;FNavBackground.HeightFraction:=1;
-  FNavBackground.Color:=MenuSurface;
-  FNavBackground.Anchor(hpLeft);FNavBackground.Anchor(vpTop);InsertBack(FNavBackground);
-  FTopBar:=TCastleRectangleControl.Create(FreeAtStop);FTopBar.WidthFraction:=1;
-  FTopBar.Color:=MenuBackground;FTopBar.Anchor(vpTop);InsertBack(FTopBar);
-  if not RideUnderneath then begin
-    CanvasBackground:=TCastleRectangleControl.Create(FreeAtStop);
-    CanvasBackground.FullSize:=True;CanvasBackground.Color:=MenuBackground;
-    InsertBack(CanvasBackground);
-  end;
-  FTravelSelector:=TTravelSelector.Create(FreeAtStop);
-  FTravelSelector.OnChange:=@TravelChanged;InsertFront(FTravelSelector);
-  FDevicesSummary:=TMenuButton.Create(FreeAtStop);FDevicesSummary.Name:='MenuDevicesStatus';
-  FDevicesSummary.AutoSize:=False;FDevicesSummary.AutoIcon:=False;
-  FDevicesSummary.OnClick:=@ClickDevices;InsertFront(FDevicesSummary);
-  FWindowModeButton:=TMenuButton.Create(FreeAtStop);FWindowModeButton.Name:='MenuWindowMode';
-  FWindowModeButton.AutoSize:=False;FWindowModeButton.AutoIcon:=False;
-  FWindowModeButton.Caption:='';FWindowModeButton.OnClick:=@ClickWindowMode;
-  FWindowModeButton.Exists:=GameFullScreenAvailable;InsertFront(FWindowModeButton);
-  FWindowModeGlyph:=TMenuGlyph.Create(FWindowModeButton);
-  FWindowModeGlyph.CapturesEvents:=False;FWindowModeGlyph.Color:=MenuText;
-  FWindowModeGlyph.Anchor(hpMiddle);FWindowModeGlyph.Anchor(vpMiddle);
-  FWindowModeButton.InsertFront(FWindowModeGlyph);
-  FResumeButton:=TMenuButton.Create(FreeAtStop);FResumeButton.Name:='ResumeRideButton';
-  FRoomButton:=TMenuButton.Create(FreeAtStop);FRoomButton.Name:='RideWithFriend';
-  FRoomButton.AutoSize:=False;FRoomButton.AutoIcon:=False;BindTravelText(FRoomButton, 'Ride with a friend');
-  FRoomButton.OnClick:=@ClickRoom;InsertFront(FRoomButton);
-  FResumeButton.AutoSize:=False;FResumeButton.AutoIcon:=False;
-  BindTravelText(FResumeButton, 'Return to ride');FResumeButton.OnClick:=@ClickResume;
-  FResumeButton.Style:=mbPrimary;InsertFront(FResumeButton);
-  FEndRideButton:=TMenuButton.Create(FreeAtStop);FEndRideButton.Name:='EndRideButton';
-  FEndRideButton.AutoSize:=False;FEndRideButton.AutoIcon:=False;
-  BindTravelText(FEndRideButton, 'Finish ride');FEndRideButton.OnClick:=@StopSelectedRide;
-  FEndRideButton.Style:=mbDanger;InsertFront(FEndRideButton);
-  FSessionLabel:=TMenuLabel.Create(FreeAtStop);FSessionLabel.Color:=MenuMuted;
-  BindTravelText(FSessionLabel, 'Ride continues while this menu is open');InsertFront(FSessionLabel);
-  RefreshRideControls;
-
-  if Assigned(ButtonQuit) then
-  begin
-    ButtonQuit.OnClick := @ClickQuit;
-    ButtonQuit.Exists  := ApplicationProperties.ShowUserInterfaceToQuit;
-  end;
-
-  { Сайдбар библиотеки карт упразднён — элементы дизайна прячем,
-    сам дизайн-файл не трогаем. TilesHost из дизайна тоже: колонка
-    плашек кладётся прямо на вью, вплотную к левому краю. }
-  if Assigned(MapSidebar) then MapSidebar.Exists := False;
-  if Assigned(ButtonMapEditor) then ButtonMapEditor.Exists := False;
-  if Assigned(TilesHost) then TilesHost.Exists := False;
-
-  { Правая область страниц: весь вью минус колонка плашек слева.
-    Сверху без отступа — вкладка идёт от края окна. }
+  if Assigned(Background)then Background.Exists:=False;
+  if Assigned(LabelTitle)then LabelTitle.Exists:=False;
+  if Assigned(ButtonQuit)then ButtonQuit.Exists:=False;
+  if Assigned(MapSidebar)then MapSidebar.Exists:=False;
+  if Assigned(ButtonMapEditor)then ButtonMapEditor.Exists:=False;
+  if Assigned(TilesHost)then TilesHost.Exists:=False;
+  FGlobe:=nil;
+  FCanvas:=TCastleRectangleControl.Create(FreeAtStop);
+  FCanvas.FullSize:=True;FCanvas.Color:=MenuBackground;InsertBack(FCanvas);
+  FArt:=TMenuIllustrations.Create(FreeAtStop);
+  FAccountKey:=RiderDataDir(0);FContextTab:='';FReturnRoom:=False;
+  FFocusAfterOpen:='';FRestoreAttempts:=0;
   FPageScroll:=TMenuScrollView.Create(FreeAtStop);FPageScroll.FullSize:=True;
   InsertFront(FPageScroll);FPageScroll.ScrollArea.AutoSizeToChildren:=False;
   FPageHost:=TCastleUserInterface.Create(FreeAtStop);FPageHost.WidthFraction:=1;
@@ -438,38 +320,21 @@ begin
   FWorldExplore:=TMenuButton.Create(FreeAtStop);FWorldExplore.Name:='WorldFreeExplore';
   FWorldExplore.AutoIcon:=False;FWorldExplore.Tag:=1;BindUiText(FWorldExplore,'Free exploration');
   FWorldExplore.OnClick:=@WorldModeChanged;FWorldModeBar.InsertFront(FWorldExplore);
-  FStartPage:=nil;FHistoryPage:=nil;FTileHome:=nil;FTileHistory:=nil;FTileAssistant:=nil;
-  FSchedulePage:=nil;FTileSchedule:=nil;
+  FStartPage:=nil;FCatalogPage:=nil;FHistoryPage:=nil;FSchedulePage:=nil;
   FRoutesPage := nil;
   FDreamPage := nil;
   FDevicesPage := nil;
   FBikeFitPage := nil;
   FEventsPage := nil;
   FTrainingPage := nil;
-  FProfilePage := nil;
+  FProfilePage:=nil;FRiderProfiles:=Default(TRiderProfiles);
+  FSettingsPage:=nil;FViaSettings:=False;
 	FRouteLibraryPage := nil;
     FRouteCreatorPage := nil;
 
-  FillChar(FLocalRiderTiles,SizeOf(FLocalRiderTiles),0);FLocalRiderNavSignature:='';
-  BuildTiles;
-  BuildNavigation;
-  BindTravelText(FTileBikeFit.TitleLabel,'Rider and bicycle');
-  RefreshLocalRiderNavigation;
-  BindTravelText(FTileHistory.TitleLabel,'My rides');
-
-  { Первая подгонка плашек под окно; дальше Update следит сам. }
-  FLastLayoutW := -1;
-  FLastLayoutH := -1;
-  LayoutTiles;
-
-  FProfilePollAccum := 0;
-
-  { Профиль-плашка вверху. Пересоздаётся когда меняется auth/профиль,
-    из той же опросной петли. }
-  FProfilePane := nil;
-  FProfilePaneSig := '';
-  BuildProfilePane;
-  LayoutTiles;
+  FShell:=TMenuShell.Create(FreeAtStop);FShell.OnSelect:=@ClickShell;InsertFront(FShell);
+  FLastLayoutW:=-1;FLastLayoutH:=-1;FLastRequired:=0;FProfilePollAccum:=0;
+  LayoutMenu;
   ObserveUiLanguage(FreeAtStop, @LanguageChanged);
 
   { Пакетный режим: --fitstats=<путь к FIT> — открыть страницу
@@ -498,9 +363,6 @@ begin
     GFreeRideCliPending := True;
   end;
 
-  { По умолчанию меню открывается сразу на странице «Маршруты». Кроме
-    CLI-режимов: --fitstats сам открыл страницу выше (и взвёл её
-    BatchMode), --freeride сразу уходит в игру. }
   if (BatchFitStatsPath = '') and (not CliFreeRide) and (not SessionUnderneath)
     and (FPendingTab = '') then
     ClickHome(nil);
@@ -509,275 +371,130 @@ begin
   if PendingTab <> '' then OpenTab(PendingTab);
 end;
 
-procedure TViewMenu.BuildTiles;
-var
-  Col: TCastleVerticalGroup;
-  RiderIndex:Integer;
-
-  function MakeTile(const ATitle: String; const ABaseColor: TCastleColor;
-    AClick: TNotifyEvent; const AIconUrl: String): TMenuTile;
-  begin
-    Result := TMenuTile.Create(FreeAtStop);
-    Result.SetTileSize(TILE_W, TILE_H);   { стартовый размер; LayoutTiles подгонит под окно }
-    Result.SetTitle(ATitle);
-    Result.SetBaseColor(ABaseColor);
-    Result.SetIconUrl(AIconUrl);
-    Result.OnTileClick := AClick;
-  end;
-
+procedure TViewMenu.EnsureGlobe;
 begin
-  { Одна вертикальная колонка вплотную к левому краю вью. Клик по
-    плашке открывает страницу раздела в FPageHost (встроенные вкладки). }
-  Col := TCastleVerticalGroup.Create(FreeAtStop);
-  Col.Spacing := TILE_GAP;
-  Col.Anchor(hpLeft, 8);
-  Col.Anchor(vpTop, -64);
-
-  FTileCol := Col;
-  InsertFront(Col);
-
-  FTileHome:=MakeTile(T('Home'),Vector4(0.25,0.5,0.4,1),@ClickHome,'native:home');Col.InsertFront(FTileHome);
-  FTileRoutes := MakeTile(
-    'Real World',
-    Vector4(0.36, 0.52, 0.78, 0.85),  { небесный }
-    @ClickRoutes,
-    'native:world');
-  Col.InsertFront(FTileRoutes);
-  FTileDream := MakeTile('Dream World',Vector4(0.39,0.35,0.61,0.90),
-    @ClickDream,'native:mountain');
-  Col.InsertFront(FTileDream);
-
-  FTileDevices := MakeTile(
-    T('Devices'),
-    Vector4(0.30, 0.58, 0.68, 0.85),  { бирюзовый }
-    @ClickDevices,
-    'castle-data:/menu/icons/devices.png');
-  FTileDevices.Exists:=False;
-
-  FTileTraining := MakeTile(
-    T('Training'),
-    Vector4(0.76, 0.42, 0.40, 0.85),  { терракотовый }
-    @ClickTraining,
-    'native:training');
-  Col.InsertFront(FTileTraining);
-  FTileSchedule:=MakeTile(T('Schedule'),MenuAccent,@ClickSchedule,'native:calendar');
-  Col.InsertFront(FTileSchedule);
-  for RiderIndex:=0 to High(FLocalRiderTiles)do begin
-    FLocalRiderTiles[RiderIndex]:=MakeTile(T('Rider and bicycle'),
-      Vector4(0.38,0.62,0.44,0.85),@ClickBikeFit,'native:bicycle');
-    FLocalRiderTiles[RiderIndex].Tag:=RiderIndex;
-    FLocalRiderTiles[RiderIndex].Name:='LocalRiderBike'+IntToStr(RiderIndex+1);
-    FLocalRiderTiles[RiderIndex].Exists:=RiderIndex<LocalRiderCount;
-    Col.InsertFront(FLocalRiderTiles[RiderIndex]);
-  end;
-  FTileBikeFit:=FLocalRiderTiles[0];
-
-  FTileProfile := MakeTile(
-    T('Settings'),
-    Vector4(0.56, 0.52, 0.78, 0.85),
-    @ClickSettings,
-    'native:settings');
-  InsertFront(FTileProfile);
-
-  FTileEvents := MakeTile(
-    T('Events'),
-    Vector4(0.72, 0.64, 0.38, 0.85),  { охра }
-    @ClickEvents,
-    'castle-data:/menu/icons/events.png');
-  FTileEvents.Exists:=False;
-  FTileHistory:=MakeTile(T('My rides'),Vector4(0.4,0.5,0.6,1),@ClickHistory,'native:history');Col.InsertFront(FTileHistory);
-  FTileAssistant:=MakeTile('Assistant',MenuAccent,@ClickAssistant,'native:assistant');
-  FTileAssistant.Name:='MenuAssistant';Col.InsertFront(FTileAssistant);
+  if(FGlobe<>nil)or SessionUnderneath then Exit;
+  FGlobe:=TGlobeMap.Create(FreeAtStop);
+  FGlobe.BackgroundColor:=MenuBackground;FGlobe.Name:='MenuGlobe';
+  FGlobe.FullSize:=True;FGlobe.Exists:=False;
+  InsertBack(FGlobe);
 end;
 
-procedure TViewMenu.BuildNavigation;
-  procedure Move(C:TCastleUserInterface);
-  begin if C=nil then Exit;C.Parent.RemoveControl(C);FNavPanel.InsertFront(C) end;
+function TViewMenu.CurrentPage:String;
 begin
-  FNavigationOpen:=False;
-  FNavShade:=TMenuButton.Create(FreeAtStop);FNavShade.FullSize:=True;
-  FNavShade.AutoIcon:=False;FNavShade.Caption:='';FNavShade.Exists:=False;
-  FNavShade.CustomBackground:=True;FNavShade.CustomColorNormal:=Vector4(0,0,0,0.6);
-  FNavShade.CustomColorFocused:=FNavShade.CustomColorNormal;
-  FNavShade.CustomColorPressed:=FNavShade.CustomColorNormal;
-  FNavShade.OnClick:=@ClickNavigation;InsertFront(FNavShade);
-  FNavPanel:=TMenuPanel.Create(FreeAtStop);FNavPanel.Color:=MenuBackground;
-  FNavPanel.HeightFraction:=1;FNavPanel.Anchor(hpLeft);InsertFront(FNavPanel);
-  Move(FNavBackground);Move(LabelTitle);Move(FVersionButton);Move(ButtonQuit);Move(FTileProfile);
-  FNavScroll:=TMenuScrollView.Create(FreeAtStop);FNavScroll.FullSize:=True;
-  FNavPanel.InsertFront(FNavScroll);
-  FTileCol.Parent.RemoveControl(FTileCol);FNavScroll.ScrollArea.InsertFront(FTileCol);
-  FMenuButton:=TMenuButton.Create(FreeAtStop);FMenuButton.Name:='MenuNavigation';
-  FMenuButton.AutoIcon:=False;FMenuButton.AutoSize:=False;
-  BindUiText(FMenuButton,'Menu');FMenuButton.OnClick:=@ClickNavigation;
-  InsertFront(FMenuButton);
+  if Assigned(FCatalogPage)and FCatalogPage.Exists then Exit('catalog');
+  if Assigned(FStartPage)and FStartPage.Exists then Exit('home');
+  if Assigned(FTrainingPage)and FTrainingPage.Exists then Exit('training');
+  if Assigned(FSchedulePage)and FSchedulePage.Exists then Exit('schedule');
+  if Assigned(FHistoryPage)and FHistoryPage.Exists then Exit('history');
+  if Assigned(FDreamPage)and FDreamPage.Exists then Exit('dream');
+  if Assigned(FRoutesPage)and FRoutesPage.Exists then Exit('routes');
+  if Assigned(FExplorePage)and FExplorePage.Exists then Exit('explore');
+  if Assigned(FRouteCreatorPage)and FRouteCreatorPage.Exists then Exit('route-create');
+  if Assigned(FRouteLibraryPage)and FRouteLibraryPage.Exists then Exit('route-library');
+  if Assigned(FDevicesPage)and FDevicesPage.Exists then Exit('devices');
+  if Assigned(FSettingsPage)and FSettingsPage.Exists then Exit('settings');
+  if Assigned(FProfilePage)and FProfilePage.Exists then Exit(FProfilePage.TabName);
+  if Assigned(FBikeFitPage)and FBikeFitPage.Exists then Exit('bikefit');
+  if Assigned(FEventsPage)and FEventsPage.Exists then Exit('events');
+  if SessionUnderneath then Exit('live');
+  Result:='home';
 end;
 
-procedure TViewMenu.ClickNavigation(Sender:TObject);
+procedure TViewMenu.LayoutMenu;
+var L:TMenuLayout;Page:String;W,H,Margin:Single;Session,Drawer:Boolean;ActiveTab:Integer;
 begin
-  FNavigationOpen:=not FNavigationOpen;LayoutTiles;
-end;
-procedure TViewMenu.CloseNavigation;
-begin
-  if not FNavigationOpen then Exit;
-  FNavigationOpen:=False;LayoutTiles;
+  if(FShell=nil)or(FPageScroll=nil)or(EffectiveWidth<=0)or(EffectiveHeight<=0)then Exit;
+  W:=EffectiveWidth;H:=EffectiveHeight;
+  if FLaunchPane<>nil then LayoutDevicePrompt;
+  Session:=SessionUnderneath;Page:=CurrentPage;Drawer:=Page='live';
+  L:=MenuLayout(W,H,{$ifdef ANDROID}True{$else}False{$endif},Session);
+  ActiveTab:=-1;
+  if Page='home'then ActiveTab:=Ord(mcStart)
+  else if(Page='routes')or(Page='dream')or(Page='catalog')or(Page='explore')or
+    (Page='route-library')or(Page='route-create')then ActiveTab:=Ord(mcRoutes)
+  else if(Page='training')or(Page='events')or(Page='schedule')then ActiveTab:=Ord(mcWorkouts)
+  else if Page='history'then ActiveTab:=Ord(mcHistory);
+  FShell.Arrange(L,W,H,ActiveTab,SessionRider,Session,Drawer,Session and not RideUnderneath);
+  FCanvas.Exists:=not Drawer and not((Page='routes')and(FGlobe<>nil));
+  FPageScroll.Exists:=not Drawer;
+  FLastLayoutW:=W;FLastLayoutH:=H;
+  if Drawer then Exit;
+  Margin:=IfThen(W<650,6,14);
+  if(Page='home')or(Page='catalog')or(Page='training')or(Page='settings')or
+    (Page='profile')or(Page='rider')or(Page='connectors')or(Page='devices')or(Page='history')or(Page='schedule')then Margin:=Max(L.Margin,(W-1620)*0.5);
+  FPageScroll.Border.Left:=Margin;FPageScroll.Border.Right:=Margin;
+  FPageScroll.Border.Top:=L.HeaderHeight;FPageScroll.Border.Bottom:=L.BottomHeight;
+  FPageScroll.ScrollArea.Width:=Max(1,W-FPageScroll.Border.TotalWidth);
+  H:=Max(1,H-FPageScroll.Border.TotalHeight);
+  if Page='home'then begin
+    if FStartPage<>nil then begin
+      FStartPage.ViewportHeight:=H;
+      if FStartPage.RequiredHeight>H+1 then FStartPage.Border.Right:=9
+      else FStartPage.Border.Right:=0;
+      FLastRequired:=FStartPage.RequiredHeight;
+    end;
+    H:=Max(H,FLastRequired);
+  end else if(Page='routes')and L.Compact then H:=Max(H,IfThen(W<520,540,350))
+  else if(Page='bikefit')and(W<760)then H:=Max(H,1040)
+  else if not((Page='catalog')or(Page='dream')or(Page='profile')or(Page='rider')or(Page='connectors')or(Page='explore')or
+    (Page='schedule')or(Page='history')or(Page='training')or(Page='devices')or(Page='settings'))then H:=Max(H,700);
+  if Page='explore'then FPageScroll.Scroll:=0;
+  FPageHost.Height:=H;FPageScroll.ScrollArea.Height:=H;
+  FPageScroll.EnableDragging:=Page<>'explore';
+  FWorldTrack.AutoSize:=False;FWorldExplore.AutoSize:=False;
+  FWorldTrack.Width:=Min(220,Max(80,(FPageScroll.ScrollArea.Width-24)/2));
+  FWorldExplore.Width:=FWorldTrack.Width;
+  FWorldTrack.Height:=42;FWorldExplore.Height:=42;
+  FWorldTrack.FontSize:=IfThen(W<520,13,16);
+  FWorldExplore.FontSize:=FWorldTrack.FontSize;
 end;
 
-procedure TViewMenu.LayoutTiles;
-var S,TileW,TileH,BottomInset,PageLeft,H,WindowModeSlot:Single; L:TMenuLayout;I:Integer;
-  procedure SizeTile(Tile:TMenuTile);
-  begin
-    if Tile=nil then Exit;Tile.SetTileSize(TileW,TileH,S);
-
-  end;
+procedure TViewMenu.ClickShell(Sender:TObject);
+var K:TMenuCommand;P:String;
 begin
-  if(EffectiveWidth<=0)or(EffectiveHeight<=0)then Exit;
-  S:=Max(0.65,Min(1,UIScale));BottomInset:=8;
-  if GameFullScreenAvailable then WindowModeSlot:=48 else WindowModeSlot:=0;
-  L:=MenuLayout(EffectiveWidth,EffectiveHeight,{$ifdef ANDROID}True{$else}False{$endif},SessionUnderneath);
-  FCompact:=L.Compact;
-  TileW:=L.NavigationWidth-24;
-  TileH:=Min(52/S,(EffectiveHeight-BottomInset-240/S-7*TILE_GAP)/8);
-  TileH:=Max(44/S,TileH);PageLeft:=L.PageLeft;
-  SizeTile(FTileHome);SizeTile(FTileHistory);SizeTile(FTileAssistant);SizeTile(FTileRoutes);SizeTile(FTileDream);SizeTile(FTileDevices);
-  for I:=0 to High(FLocalRiderTiles)do SizeTile(FLocalRiderTiles[I]);
-  SizeTile(FTileSchedule);SizeTile(FTileTraining);SizeTile(FTileProfile);SizeTile(FTileEvents);
-  if FTileCol<>nil then begin FTileCol.Anchor(vpTop,-100/S);FTileCol.Anchor(hpLeft,12/S);end;
-  if FTileProfile<>nil then begin FTileProfile.Anchor(hpLeft,12/S);FTileProfile.Anchor(vpBottom,BottomInset+58/S);end;
-  if FNavBackground<>nil then FNavBackground.Width:=TileW+24/S;
-  if LabelTitle<>nil then begin LabelTitle.FontScale:=1;LabelTitle.CustomFont:=MenuFont(True);LabelTitle.FontSize:=22/S;LabelTitle.Anchor(hpLeft,26/S);LabelTitle.Anchor(vpTop,-34/S);end;
-  if FVersionButton<>nil then begin FVersionButton.FontSize:=12/S;FVersionButton.Anchor(hpLeft,22/S);FVersionButton.Anchor(vpTop,-64/S);end;
-  if FPageHost<>nil then begin
-    FPageScroll.Border.Left:=PageLeft;
-    if SessionUnderneath then FPageScroll.Border.Top:=160/S else FPageScroll.Border.Top:=124/S;
-    FPageScroll.Border.Right:=24/S;
-    if FTopBar<>nil then FTopBar.Height:=FPageScroll.Border.Top;
-  end;
-  if FProfilePane<>nil then begin
-    FProfilePane.Exists:=not (FCompact and FNavigationOpen);
-    FProfilePane.Width:=230/S;FProfilePane.Height:=48/S;
-    FProfilePane.Anchor(hpRight,-24/S);FProfilePane.Anchor(vpTop,-12/S);
-    if(FProfileButton<>nil)and(FProfileButton.Caption<>'')then begin
-      FProfileButton.FontScale:=1;FProfileButton.FontSize:=14/S;
-      FProfileButton.AutoSize:=False;FProfileButton.Width:=84/S;FProfileButton.Height:=34/S;
+  K:=TMenuCommand(TComponent(Sender).Tag);
+  P:=CurrentPage;
+  if K=mcDevices then FViaSettings:=(P='settings')or(FViaSettings and(P='devices'))
+  else FViaSettings:=False;
+  if K in [mcStart,mcRoutes,mcWorkouts,mcHistory]then FContextTab:=''
+  else if(K in [mcDevices,mcSettings,mcKeys,mcSound,mcGraphics])and
+    (P<>'devices')and(P<>'profile')and(P<>'rider')and(P<>'connectors')and(P<>'settings')and(P<>'home')and(P<>'live')then FContextTab:=P;
+  case K of
+    mcStart:ClickHome(nil);
+    mcBack:ClickHome(nil);
+    mcRoutes:OpenTab('catalog');
+    mcWorkouts:ClickTraining(nil);
+    mcHistory:begin
+      ClickHistory(nil);
+      { A direct request for History opens the list, even after an unsaved ride. }
+      FHistoryPage.HandleBack;
     end;
-    if FProfileLabelName<>nil then begin FProfileLabelName.FontSize:=16/S;FProfileLabelName.FontScale:=1;end;
-    if FProfileLabelDetail<>nil then begin FProfileLabelDetail.FontSize:=12/S;FProfileLabelDetail.FontScale:=1;end;
+    mcDevices:ClickDevices(nil);
+    mcSettings:ClickSettings(nil);
+    mcGraphics:OpenTab('graphics');
+    mcSound:OpenTab('sound');
+    mcAccount:AccountMenu;
+    mcAssistant:ClickAssistant(nil);
+    mcKeys:ShowControls;
+    mcVersion:ClickVersion(nil);
+    mcDisplay:ClickWindowMode(nil);
+    mcQuit:ClickQuit(nil);
+    mcResume:ReturnToRide;
+    mcFinish:StopSelectedRide(nil);
+    mcRoom:ClickRoom(nil);
+    mcPeople:ShowParticipants;
+    mcModes:ShowModes;
+    mcBike:OpenRiderBike(0);
+    mcCalendar:ClickSchedule(nil);
+    mcEvents:ClickEvents(nil);
   end;
-  if FDevicesSummary<>nil then begin
-    FDevicesSummary.Width:=Min(250/S,Max(100,EffectiveWidth-PageLeft-(260+WindowModeSlot)/S));
-    FDevicesSummary.Height:=40/S;FDevicesSummary.FontSize:=14/S;
-    FDevicesSummary.Anchor(hpRight,-(270+WindowModeSlot)/S);FDevicesSummary.Anchor(vpTop,-16/S);
-  end;
-  if FWindowModeButton<>nil then begin
-    FWindowModeButton.Width:=40/S;FWindowModeButton.Height:=40/S;
-    FWindowModeButton.Anchor(hpRight,-270/S);FWindowModeButton.Anchor(vpTop,-16/S);
-    FWindowModeGlyph.Width:=24/S;FWindowModeGlyph.Height:=24/S;
-  end;
-  if FTravelSelector<>nil then begin FTravelSelector.Anchor(hpLeft,PageLeft);FTravelSelector.Anchor(vpTop,-16/S) end;
-  if FRoomButton<>nil then begin
-    FRoomButton.Width:=220/S;FRoomButton.Height:=40/S;FRoomButton.FontSize:=15/S;
-    FRoomButton.Anchor(hpLeft,PageLeft);FRoomButton.Anchor(vpTop,-64/S);
-  end;
-  if FResumeButton<>nil then begin
-    FResumeButton.Width:=190/S;FResumeButton.Height:=40/S;FResumeButton.FontSize:=16/S;
-    FResumeButton.Anchor(hpLeft,PageLeft);FResumeButton.Anchor(vpTop,-108/S);
-    FEndRideButton.Width:=190/S;FEndRideButton.Height:=40/S;FEndRideButton.FontSize:=16/S;
-    FEndRideButton.Anchor(hpRight,-16/S);FEndRideButton.Anchor(vpTop,-108/S);
-    FSessionLabel.FontSize:=14/S;FSessionLabel.Anchor(hpLeft,PageLeft+205/S);FSessionLabel.Anchor(vpTop,-120/S);
-    FSessionLabel.MaxWidth:=Max(60,EffectiveWidth-PageLeft-425/S);
-  end;
-  if ButtonQuit<>nil then begin
-    ButtonQuit.Anchor(hpLeft,28/S);ButtonQuit.Anchor(vpBottom,BottomInset+8);
-    ButtonQuit.FontSize:=14/S;BindUiText(ButtonQuit,'Close game');
-    if ButtonQuit is TMenuButton then TMenuButton(ButtonQuit).Style:=mbGhost;
-  end;
-  if FGlobeCredit<>nil then FGlobeCredit.Anchor(vpBottom,BottomInset);
-  if(FStartPage<>nil)and FStartPage.Exists and(FGlobe<>nil)then begin
-    FGlobe.Exists:=(EffectiveWidth-PageLeft>=700/S) and (EffectiveHeight>=560/S);FGlobe.SetActive(FGlobe.Exists);
-    FGlobe.Width:=Max(220/S,Min(800/S,(EffectiveWidth-PageLeft)*0.53));
-    FGlobe.Height:=Min(FGlobe.Width,EffectiveHeight*0.82);
-  end;
-  if FCompact then begin
-    if FMenuButton<>nil then begin
-      FMenuButton.Width:=92;FMenuButton.Height:=44;FMenuButton.FontSize:=16;
-      FMenuButton.Anchor(hpLeft,8);FMenuButton.Anchor(vpTop,-8);
-      SelectMenuButton(FMenuButton,FNavigationOpen);
-    end;
-    FPageScroll.Border.Left:=8;FPageScroll.Border.Right:=8;
-    FPageScroll.Border.Top:=L.HeaderHeight;FTopBar.Height:=L.HeaderHeight;
-    if FProfilePane<>nil then begin
-      FProfilePane.Width:=Min(180,EffectiveWidth-120);FProfilePane.Height:=44;
-      FProfilePane.Anchor(hpRight,-12);FProfilePane.Anchor(vpTop,-8);
-    end;
-    FTravelSelector.Anchor(hpLeft,108);FTravelSelector.Anchor(vpTop,-10);
-    FDevicesSummary.Width:=210;FDevicesSummary.Height:=40;FDevicesSummary.FontSize:=14;
-    FDevicesSummary.Anchor(hpLeft,108);FDevicesSummary.Anchor(vpTop,-60);
-    FWindowModeButton.Width:=40;FWindowModeButton.Height:=40;
-    FWindowModeButton.Anchor(hpLeft,330);FWindowModeButton.Anchor(vpTop,-60);
-    FWindowModeGlyph.Width:=24;FWindowModeGlyph.Height:=24;
-    FRoomButton.Width:=220;FRoomButton.Height:=40;FRoomButton.FontSize:=14;
-    FRoomButton.Anchor(hpLeft,330+WindowModeSlot);FRoomButton.Anchor(vpTop,-60);
-    if EffectiveWidth<660 then begin
-      FTravelSelector.Anchor(hpLeft,12);FTravelSelector.Anchor(vpTop,-60);
-      FDevicesSummary.Width:=(EffectiveWidth-36-WindowModeSlot)/2;FDevicesSummary.Anchor(hpLeft,12);FDevicesSummary.Anchor(vpTop,-108);
-      FWindowModeButton.Anchor(hpLeft,20+FDevicesSummary.Width);FWindowModeButton.Anchor(vpTop,-108);
-      FRoomButton.Width:=FDevicesSummary.Width;FRoomButton.Anchor(hpRight,-12);FRoomButton.Anchor(vpTop,-108);
-    end;
-    if SessionUnderneath then begin
-      FResumeButton.Width:=Min(190,(EffectiveWidth-36)/2);FEndRideButton.Width:=FResumeButton.Width;
-      FResumeButton.Anchor(hpLeft,12);FEndRideButton.Anchor(hpRight,-12);
-      FResumeButton.Anchor(vpTop,-L.HeaderHeight+44);FEndRideButton.Anchor(vpTop,-L.HeaderHeight+44);
-    end;
-    FSessionLabel.Exists:=False;
-    LabelTitle.Anchor(hpLeft,108);LabelTitle.Anchor(vpTop,-16);LabelTitle.FontSize:=18;
-    FVersionButton.Anchor(hpLeft,104);FVersionButton.Anchor(vpTop,-40);
-  end;
-  if FNavPanel<>nil then begin
-    FNavPanel.Width:=L.NavigationWidth;
-    FNavPanel.Exists:=not FCompact or FNavigationOpen;
-    FNavShade.Exists:=FCompact and FNavigationOpen;FMenuButton.Exists:=FCompact;
-    FNavScroll.Border.Top:=IfThen(FCompact,80,100)/S;
-    FNavScroll.Border.Bottom:=120/S;
-    FTileCol.Anchor(hpLeft,12/S);FTileCol.Anchor(vpTop);
-    FNavScroll.ScrollArea.Height:=Max(FNavScroll.EffectiveHeightForChildren,FTileCol.EffectiveHeight+8);
-  end;
-  if FPageScroll<>nil then begin
-    { Use the final parent dimensions. During Android DPI/orientation changes
-      the child render rectangle may still describe the previous frame. }
-    FPageScroll.ScrollArea.Width:=Max(1,EffectiveWidth-FPageScroll.Border.TotalWidth);
-    H:=Max(1,EffectiveHeight-FPageScroll.Border.TotalHeight);
-    { Pages with internal lists keep their full remaining viewport. Forms
-      and the bike editor get a scrollable canvas instead of clipped feet/buttons. }
-    if ((FStartPage<>nil) and FStartPage.Exists) or
-       ((FDreamPage<>nil) and FDreamPage.Exists) or
-       ((FProfilePage<>nil) and FProfilePage.Exists) or
-       ((FExplorePage<>nil) and FExplorePage.Exists) or
-       ((FSchedulePage<>nil) and FSchedulePage.Exists) or
-       ((FHistoryPage<>nil) and FHistoryPage.Exists) then begin
-      { These pages either fit the viewport or provide their own scrolling. }
-    end else if ((FRoutesPage<>nil) and FRoutesPage.Exists) and FCompact then begin
-      if EffectiveWidth<520 then H:=Max(H,540)else H:=Max(H,350);
-    end
-    else H:=Max(H,700);
-    { A map is an interactive viewport, not a tall form. Scrolling its parent
-      clips the globe and moves the pick coordinates outside the visible page. }
-    if (FExplorePage<>nil) and FExplorePage.Exists then FPageScroll.Scroll:=0;
-    if (FBikeFitPage<>nil) and FBikeFitPage.Exists and (EffectiveWidth<760) then H:=Max(H,1040);
-    if(FStartPage<>nil)and FStartPage.Exists then H:=Max(H,FStartPage.RequiredHeight);
-    FPageHost.Height:=H;FPageScroll.ScrollArea.Height:=H;
-    if FWorldModeBar<>nil then begin
-      FWorldTrack.AutoSize:=False;FWorldExplore.AutoSize:=False;
-      FWorldTrack.Width:=Min(220,Max(80,(FPageScroll.ScrollArea.Width-24)/2));
-      FWorldExplore.Width:=FWorldTrack.Width;
-      FWorldTrack.Height:=40;FWorldExplore.Height:=40;
-      FWorldTrack.FontSize:=IfThen(EffectiveWidth<520,14,18);
-      FWorldExplore.FontSize:=FWorldTrack.FontSize;
-    end;
-    FPageScroll.EnableDragging:=not ((FStartPage<>nil) and FStartPage.Exists);
-    if not FPageScroll.EnableDragging then FPageScroll.Scroll:=0;
-  end;
-  FLastLayoutW:=EffectiveWidth;FLastLayoutH:=EffectiveHeight;
+end;
+
+procedure TViewMenu.ShowControls;
+begin
+  TogglePage(FSettingsPage,TSettingsPage);
+  FSettingsPage.OpenSection(ssControls,True);
 end;
 
 procedure TViewMenu.ClickResume(Sender:TObject);
@@ -806,7 +523,7 @@ begin
   Container.PushView(FRoomView);
 end;
 procedure TViewMenu.RoomSignIn(Sender:TObject);
-begin OpenLocalRiderProfile(0);end;
+begin FReturnRoom:=True;OpenLocalRiderLogin(0) end;
 procedure TViewMenu.RoomChanged(Sender:TObject);
 begin if RideUnderneath then ViewPlay.ConnectRideRoom;end;
 procedure TViewMenu.LaunchRoom(Sender:TObject);
@@ -826,23 +543,6 @@ end;
 procedure TViewMenu.ClickVersion(Sender:TObject);
 begin ShowClientUpdates(Sender);end;
 
-procedure TViewMenu.RefreshRideControls;
-var HasRide:Boolean;Text:String;
-begin
-  HasRide:=SessionUnderneath;
-  FResumeButton.Exists:=HasRide;FEndRideButton.Exists:=HasRide;FSessionLabel.Exists:=HasRide and not FCompact;
-  if Assigned(DeviceService) and DeviceService.IsSimulationActive then Text:=UiText('Devices: simulation')
-  else if Assigned(DeviceService) and(DeviceService.HasSensor(skPower)or DeviceService.HasSensor(skHeartRate))then Text:=UiText('Devices connected')else Text:=UiText('Connect devices');
-  if FDevicesSummary.Caption<>Text then FDevicesSummary.Caption:=Text;
-  FWindowModeButton.Exists:=GameFullScreenAvailable;
-  if GameFullScreenActive then begin
-    FWindowModeGlyph.Kind:=mgWindow;Text:=UiText('Windowed mode (Alt+Enter)');
-  end else begin
-    FWindowModeGlyph.Kind:=mgFullscreen;Text:=UiText('Full screen (Alt+Enter)');
-  end;
-  if FWindowModeButton.Tooltip<>Text then FWindowModeButton.Tooltip:=Text;
-end;
-
 procedure TViewMenu.ClickWindowMode(Sender: TObject);
 begin
   ToggleGameFullScreen;
@@ -855,7 +555,7 @@ end;
 
 procedure TViewMenu.ClickDevices(Sender: TObject);
 begin
-  TogglePage(FDevicesPage, TDevicesPage, FTileDevices);
+  TogglePage(FDevicesPage, TDevicesPage);
 end;
 
 procedure TViewMenu.Stop;
@@ -873,27 +573,19 @@ begin
     ApplicationProperties.FreeDelayed(OldGlobe);
   end;
   CloseDevicePrompt;FreeAndNil(FPendingWorkout);
-  FillChar(FLocalRiderTiles,SizeOf(FLocalRiderTiles),0);
+  ClearWorkoutChoice;
   inherited;
-  FGlobeCredit := nil;
-  FPageHost := nil;FPageScroll:=nil;FNavScroll:=nil;FNavPanel:=nil;FMenuButton:=nil;FNavShade:=nil;
-  FProfilePane:=nil;FProfileButton:=nil;FProfileLabelName:=nil;FProfileLabelDetail:=nil;
-  FTileCol:=nil;FTileRoutes:=nil;FTileDream:=nil;FTileDevices:=nil;
-  FTileBikeFit:=nil;FTileTraining:=nil;FTileProfile:=nil;FTileEvents:=nil;
-  FTravelSelector:=nil;FWorldModeBar:=nil;FWorldTrack:=nil;FWorldExplore:=nil;FExplorePage:=nil;
-  FResumeButton:=nil;FEndRideButton:=nil;FDevicesSummary:=nil;FSessionLabel:=nil;FNavBackground:=nil;FTopBar:=nil;
-  FWindowModeButton:=nil;FWindowModeGlyph:=nil;
-  FVersionButton:=nil;
-  FRoomButton:=nil;FRoomView:=nil;
-  FStartPage:=nil;FHistoryPage:=nil;FTileHome:=nil;FTileHistory:=nil;FTileAssistant:=nil;
-  FSchedulePage:=nil;FTileSchedule:=nil;
+  FPageHost:=nil;FPageScroll:=nil;FShell:=nil;FCanvas:=nil;FArt:=nil;FKeyboard:=nil;
+  FWorldModeBar:=nil;FWorldTrack:=nil;FWorldExplore:=nil;FExplorePage:=nil;
+  FRoomView:=nil;FStartPage:=nil;FCatalogPage:=nil;FHistoryPage:=nil;FSchedulePage:=nil;
   FRoutesPage := nil;
   FDreamPage := nil;
   FDevicesPage := nil;
   FBikeFitPage := nil;
   FEventsPage := nil;
   FTrainingPage := nil;
-  FProfilePage := nil;
+  FProfilePage:=nil;FRiderProfiles:=Default(TRiderProfiles);
+  FSettingsPage:=nil;FViaSettings:=False;
   FRouteLibraryPage := nil;
   FRouteCreatorPage := nil;
 end;
@@ -909,46 +601,69 @@ function TViewMenu.PreviewPress(const Event:TInputPressRelease):Boolean;
 var Scope:TCastleUserInterface;
 begin
   Scope:=Self;
-  if FLaunchPane<>nil then Scope:=FLaunchPane
+  if Event.EventType in [itKey,itMouseButton]then FRestoreAttempts:=0;
+  if FLaunchPane<>nil then begin
+    if FLaunchDevices.KeyboardRoot<>nil then Scope:=FLaunchDevices.KeyboardRoot
+    else Scope:=FLaunchPane;
+  end
+  else if(FDevicesPage<>nil)and FDevicesPage.Exists and(FDevicesPage.KeyboardRoot<>nil)then Scope:=FDevicesPage.KeyboardRoot
   else if(FTrainingPage<>nil)and FTrainingPage.Exists and(FTrainingPage.KeyboardRoot<>nil)then Scope:=FTrainingPage.KeyboardRoot
-  else if(FProfilePage<>nil)and FProfilePage.Exists and(FProfilePage.KeyboardRoot<>nil)then Scope:=FProfilePage.KeyboardRoot
   else if(FBikeFitPage<>nil)and FBikeFitPage.Exists and(FBikeFitPage.KeyboardRoot<>nil)then Scope:=FBikeFitPage.KeyboardRoot;
   if(FKeyboard<>nil)and FKeyboard.Handle(Event,Scope)then Exit(True);
   Result:=inherited;
 end;
 procedure TViewMenu.RenderOverChildren;
 begin inherited;if FKeyboard<>nil then FKeyboard.Render;end;
+procedure TViewMenu.OpenRelated(const Tab:String);
+begin
+  FContextTab:=CurrentPage;OpenTab(Tab);
+end;
+
+procedure TViewMenu.FromSettings(const Tab:String);
+begin
+  FViaSettings:=True;
+  OpenTab(Tab);
+end;
+
+procedure TViewMenu.MenuBack;
+begin
+  if FLaunchPane<>nil then begin
+    if not FLaunchDevices.HandleBack then CancelLaunch(nil);
+    Exit;
+  end;
+  if Assigned(FCatalogPage)and FCatalogPage.Exists and FCatalogPage.HandleBack then Exit;
+  if Assigned(FSchedulePage)and FSchedulePage.Exists and FSchedulePage.HandleBack then Exit;
+  if Assigned(FHistoryPage)and FHistoryPage.Exists and FHistoryPage.HandleBack then Exit;
+  if Assigned(FRoutesPage) and FRoutesPage.Exists and FRoutesPage.CloseDetails then Exit;
+  if Assigned(FBikeFitPage) and FBikeFitPage.Exists and FBikeFitPage.HandleBack then Exit;
+  if Assigned(FSettingsPage)and FSettingsPage.Exists and FSettingsPage.HandleBack then Exit;
+  if Assigned(FDevicesPage) and FDevicesPage.Exists and FDevicesPage.HandleBack then Exit;
+  if Assigned(FTrainingPage) and FTrainingPage.Exists and FTrainingPage.HandleBack then Exit;
+  if FViaSettings and ((CurrentPage='devices')or((FProfilePage<>nil)and FProfilePage.Exists))then begin
+    FViaSettings:=False;ClickSettings(nil);
+  end else if SessionUnderneath then begin
+    if CurrentPage='live'then ReturnToRide else ClickHome(nil);
+  end else if (Assigned(FRouteCreatorPage)and FRouteCreatorPage.Exists)or
+    (Assigned(FRouteLibraryPage)and FRouteLibraryPage.Exists)or
+    (Assigned(FDreamPage)and FDreamPage.Exists)or(Assigned(FRoutesPage)and FRoutesPage.Exists)
+    or(Assigned(FExplorePage)and FExplorePage.Exists)then OpenTab('catalog')
+  else if (Assigned(FSchedulePage)and FSchedulePage.Exists)or
+    (Assigned(FEventsPage)and FEventsPage.Exists)then begin FContextTab:='';ClickTraining(nil) end
+  else if FContextTab<>''then begin
+    OpenTab(FContextTab);FContextTab:='';
+  end else if (FStartPage=nil)or not FStartPage.Exists then ClickHome(nil);
+end;
+
 function TViewMenu.Press(const Event:TInputPressRelease):Boolean;
 begin
-  if Event.IsKey(keyEscape) then begin
-    if FNavigationOpen then begin CloseNavigation;Exit(True) end;
-    if FLaunchPane<>nil then begin CancelLaunch(nil);Exit(True);end;
-    if Assigned(FSchedulePage)and FSchedulePage.Exists and FSchedulePage.HandleBack then Exit(True);
-    if Assigned(FHistoryPage)and FHistoryPage.Exists and FHistoryPage.HandleBack then Exit(True);
-    if Assigned(FRoutesPage) and FRoutesPage.Exists and FRoutesPage.CloseDetails then Exit(True);
-    if Assigned(FBikeFitPage) and FBikeFitPage.Exists and FBikeFitPage.HandleBack then Exit(True);
-    if Assigned(FProfilePage) and FProfilePage.Exists and FProfilePage.HandleBack then Exit(True);
-    if Assigned(FDevicesPage) and FDevicesPage.Exists and FDevicesPage.HandleBack then Exit(True);
-    if Assigned(FTrainingPage) and FTrainingPage.Exists and FTrainingPage.HandleBack then Exit(True);
-    if (Assigned(FRouteCreatorPage) and FRouteCreatorPage.Exists)or
-       (Assigned(FRouteLibraryPage) and FRouteLibraryPage.Exists)then begin ShowRoutesPage;Exit(True);end;
-    if (FStartPage=nil)or not FStartPage.Exists then ClickHome(nil)
-    else if SessionUnderneath then ReturnToRide;
-    Exit(True);
-  end;
+  if Event.IsKey(keyEscape)then begin MenuBack;Exit(True) end;
   Result:=inherited;
 end;
 
 procedure TViewMenu.OpenChildView(Child:TCastleView);
 begin
-  FChildReturnTab:='home';
-  if FTrainingPage<>nil then if FTrainingPage.Exists then FChildReturnTab:='training';
-  if FRoutesPage<>nil then if FRoutesPage.Exists then FChildReturnTab:='routes';
-  if FDreamPage<>nil then if FDreamPage.Exists then FChildReturnTab:='dream';
-  if FBikeFitPage<>nil then if FBikeFitPage.Exists then FChildReturnTab:='bikefit';
-  if FRouteLibraryPage<>nil then if FRouteLibraryPage.Exists then FChildReturnTab:='route-library';
-  if FProfilePage<>nil then if FProfilePage.Exists then FChildReturnTab:='profile';
-
+  FChildReturnTab:=CurrentPage;FChildScroll:=FPageScroll.Scroll;
+  FChildFocus:=FKeyboard.SelectedName;
   if(Child<>nil)and(Container.PendingFrontView=Self)then begin
     HideEmbeddedPage;
     Container.PushView(Child);
@@ -962,17 +677,26 @@ begin
   if(Container.CurrentViewStackCount>1)and
     (Container.CurrentViewStack[Container.CurrentViewStackCount-2]=Self)then begin
     Container.PopView(Child);
+    if FReturnRoom then begin
+      FReturnRoom:=False;OpenTab(Dest);ClickRoom(nil);Exit;
+    end;
     OpenTab(Dest);
+    if Dest=FChildReturnTab then begin
+      FPageScroll.Scroll:=FChildScroll;
+      FFocusAfterOpen:=FChildFocus;FRestoreAttempts:=4;
+    end;
     if(Dest='training')and(FTrainingPage<>nil)then FTrainingPage.RefreshLibrary;
   end else begin Container.View:=Self;OpenTab(Dest);end;
 end;
 
-procedure TViewMenu.ClickBikeFit(Sender: TObject);
-var Index:Integer;
+procedure TViewMenu.ClickBikeFit(Sender:TObject);
 begin
-  Index:=0;
-  if Sender is TMenuTile then Index:=TMenuTile(Sender).Tag
-  else if FBikeFitPage<>nil then Index:=FBikeFitPage.ProfileIndex;
+  if FBikeFitPage<>nil then OpenRiderBike(FBikeFitPage.ProfileIndex)
+  else OpenRiderBike(0);
+end;
+
+procedure TViewMenu.OpenRiderBike(Index:Integer);
+begin
   Index:=EnsureRange(Index,0,LocalRiderCount-1);
   if FBikeFitPage=nil then begin
     FBikeFitPage:=TBikeFitPage.Create(FreeAtStop);FBikeFitPage.Exists:=False;
@@ -980,7 +704,7 @@ begin
   end;
   if(FBikeFitPage.ProfileIndex<>Index)and FBikeFitPage.Exists then HideEmbeddedPage;
   FBikeFitPage.ProfileIndex:=Index;
-  TogglePage(FBikeFitPage,TBikeFitPage,FLocalRiderTiles[Index]);
+  TogglePage(FBikeFitPage,TBikeFitPage);
 end;
 
 function TViewMenu.LocalRidersEditable:Boolean;
@@ -989,45 +713,24 @@ begin
     not ((ViewTrainingOnly<>nil)and ViewTrainingOnly.SessionAlive);
 end;
 
-procedure TViewMenu.RefreshLocalRiderNavigation;
-var I,Count:Integer;Sig,Caption:String;
-begin
-  if FLocalRiderTiles[0]=nil then Exit;
-  Count:=LocalRiderCount;Sig:=IntToStr(Count)+'|'+UiLanguage;
-  for I:=0 to Count-1 do Sig:=Sig+'|'+LocalRider(I).DisplayName;
-  if Sig=FLocalRiderNavSignature then Exit;
-  FLocalRiderNavSignature:=Sig;
-  for I:=0 to High(FLocalRiderTiles)do begin
-    FLocalRiderTiles[I].Exists:=I<Count;
-    if I>=Count then Continue;
-    if Count=1 then BindTravelText(FLocalRiderTiles[I].TitleLabel,'Rider and bicycle')
-    else begin
-      Caption:=IntToStr(I+1)+'. '+LocalRider(I).DisplayName;
-      FLocalRiderTiles[I].SetTitle(Caption);
-      BindTravelText(FLocalRiderTiles[I],'Rider and bicycle','Tooltip');
-    end;
-  end;
-  FLastLayoutW:=-1;
-end;
-
 procedure TViewMenu.LocalRidersChanged;
 begin
-  RefreshLocalRiderNavigation;
   if FStartPage<>nil then FStartPage.RefreshLocalRiders;
-  LayoutTiles;
+  LayoutMenu;
 end;
 
 procedure TViewMenu.OpenLocalRiderProfile(Index:Integer);
 begin
   Index:=EnsureRange(Index,0,LocalRiderCount-1);
-  if FProfilePage=nil then begin
-    FProfilePage:=TProfilePage.Create(FreeAtStop);FProfilePage.Exists:=False;
-    FPageHost.InsertFront(FProfilePage);
+  if(FProfilePage<>nil)and FProfilePage.Exists and(FProfilePage.ProfileIndex<>Index)then HideEmbeddedPage;
+  if FRiderProfiles[Index]=nil then begin
+    FRiderProfiles[Index]:=TProfilePage.Create(FreeAtStop);
+    FRiderProfiles[Index].Exists:=False;
+    FRiderProfiles[Index].ProfileIndex:=Index;
+    FPageHost.InsertFront(FRiderProfiles[Index]);
   end;
-  if(FProfilePage.ProfileIndex<>Index)and FProfilePage.Exists then HideEmbeddedPage;
-  FProfilePage.ProfileIndex:=Index;
-  TogglePage(FProfilePage,TProfilePage,nil);FProfilePage.ShowAccount;
-  if FTileProfile<>nil then FTileProfile.Selected:=False;
+  FProfilePage:=FRiderProfiles[Index];
+  TogglePage(FProfilePage,TProfilePage);FProfilePage.ShowAccount;
 end;
 
 procedure TViewMenu.OpenLocalRiderLogin(Index:Integer);
@@ -1038,7 +741,7 @@ end;
 
 procedure TViewMenu.ClickDream(Sender:TObject);
 begin
-  TogglePage(FDreamPage,TDreamWorldPage,FTileDream);
+  TogglePage(FDreamPage,TDreamWorldPage);
   if FDreamPage<>nil then FDreamPage.OnStartRide:=@LaunchDreamRide;
   if FGlobe<>nil then begin FGlobe.SetActive(not FDreamPage.Exists);FGlobe.Exists:=not FDreamPage.Exists;end;
 end;
@@ -1093,8 +796,20 @@ begin
   Container.View := ViewPlay;
 end;
 
+function TViewMenu.SessionRider:Integer;
+begin
+  if Assigned(ViewTrainingOnly)and ViewTrainingOnly.SessionAlive then
+    Result:=Max(0,ViewTrainingOnly.FocusedIndex)
+  else Result:=0;
+end;
+
 procedure TViewMenu.StopSelectedRide(Sender:TObject);
-begin FinishRide;end;
+begin
+  if SessionUnderneath then AskRideFinish(FreeAtStop,Container,SessionRider,True,@ConfirmedFinish);
+end;
+
+procedure TViewMenu.ConfirmedFinish(Sender:TObject);
+begin if SessionUnderneath then FinishRide end;
 
 procedure TViewMenu.FinishRide;
 begin
@@ -1131,11 +846,11 @@ begin
 end;
 
 procedure TViewMenu.ClickSchedule(Sender:TObject);
-begin TogglePage(FSchedulePage,TSchedulePage,FTileSchedule);end;
+begin TogglePage(FSchedulePage,TSchedulePage);end;
 
 procedure TViewMenu.ClickTraining(Sender: TObject);
 begin
-  TogglePage(FTrainingPage, TTrainingPage, FTileTraining);
+  TogglePage(FTrainingPage, TTrainingPage);
 end;
 
 procedure TViewMenu.ClickProfile(Sender: TObject);
@@ -1146,13 +861,13 @@ end;
 
 procedure TViewMenu.ClickSettings(Sender:TObject);
 begin
-  OpenLocalRiderProfile(0);FProfilePage.ShowSettings;
-  if FTileProfile<>nil then FTileProfile.Selected:=True;
+  if (FSettingsPage<>nil)and FSettingsPage.Exists then FSettingsPage.OpenSection(ssOverview)
+  else TogglePage(FSettingsPage,TSettingsPage);
 end;
 
 procedure TViewMenu.ClickEvents(Sender: TObject);
 begin
-  TogglePage(FEventsPage, TEventsPage, FTileEvents);
+  TogglePage(FEventsPage, TEventsPage);
 end;
 
 procedure TViewMenu.ClickConnectors(Sender:TObject);
@@ -1162,9 +877,9 @@ begin
 end;
 
 procedure TViewMenu.ClickRouteLibrary(Sender:TObject);
-begin TogglePage(FRouteLibraryPage,TRouteLibraryPage,FTileRoutes);end;
+begin TogglePage(FRouteLibraryPage,TRouteLibraryPage);end;
 procedure TViewMenu.ClickRouteCreator(Sender:TObject);
-begin TogglePage(FRouteCreatorPage,TRouteCreatorPage,FTileRoutes);end;
+begin TogglePage(FRouteCreatorPage,TRouteCreatorPage);end;
 
 procedure TViewMenu.OpenCloudRoute(const FileName:String;AutoRide:Boolean);
 begin
@@ -1184,7 +899,6 @@ begin
 end;
 
 procedure TViewMenu.HideEmbeddedPage;
-var I:Integer;
 
   procedure HidePage(const APage: TMenuEmbeddedPage);
   begin
@@ -1196,7 +910,8 @@ var I:Integer;
   end;
 
 begin
-  CloseNavigation;
+  FFocusAfterOpen:='';FRestoreAttempts:=0;
+  if FKeyboard<>nil then FKeyboard.Clear;
   if FPageScroll<>nil then FPageScroll.Scroll:=0;
   FLastLayoutW:=-1;
   if FWorldModeBar<>nil then FWorldModeBar.Exists:=False;
@@ -1208,13 +923,9 @@ begin
     FRoutesPage.PageHidden;
     FRoutesPage.Exists := False;
   end;
-  HidePage(FStartPage);HidePage(FHistoryPage);HidePage(FSchedulePage);
-  if FTileSchedule<>nil then FTileSchedule.Selected:=False;
-  if(FTileHome<>nil)then FTileHome.Selected:=False;
-  if(FTileHistory<>nil)then FTileHistory.Selected:=False;
+  HidePage(FStartPage);HidePage(FCatalogPage);HidePage(FHistoryPage);HidePage(FSchedulePage);
   if(FDreamPage<>nil)and FDreamPage.AutoStart then FreeAndNil(FPendingWorkout);
   HidePage(FDreamPage);
-  if FGlobeCredit<>nil then FGlobeCredit.Exists:=False;
   if FGlobe<>nil then begin
     FGlobe.Exists:=False;FGlobe.SetActive(False);
   end;
@@ -1222,25 +933,16 @@ begin
   HidePage(FBikeFitPage);
   HidePage(FEventsPage);
   HidePage(FTrainingPage);
-  HidePage(FProfilePage);
+  HidePage(FProfilePage);HidePage(FSettingsPage);
 	HidePage(FRouteLibraryPage);
   HidePage(FRouteCreatorPage);
-  if Assigned(FTileDream) then FTileDream.Selected:=False;
-  if Assigned(FTileRoutes)   then FTileRoutes.Selected := False;
-  if Assigned(FTileDevices)  then FTileDevices.Selected := False;
-  for I:=0 to High(FLocalRiderTiles)do
-    if FLocalRiderTiles[I]<>nil then FLocalRiderTiles[I].Selected:=False;
-  if Assigned(FTileEvents)   then FTileEvents.Selected := False;
-  if Assigned(FTileTraining) then FTileTraining.Selected := False;
-  if Assigned(FTileProfile)  then FTileProfile.Selected := False;
 end;
 
-procedure TViewMenu.TogglePage(var APage; AClass: TMenuEmbeddedPageClass;
-  ATile: TMenuTile);
+procedure TViewMenu.TogglePage(var APage;AClass:TMenuEmbeddedPageClass);
 var
   P: TMenuEmbeddedPage;
 begin
-  CloseNavigation;
+  if FKeyboard<>nil then FKeyboard.Clear;
   P := TMenuEmbeddedPage(APage);
   if P = nil then
   begin
@@ -1251,22 +953,16 @@ begin
     FPageHost.InsertFront(P);
     TMenuEmbeddedPage(APage) := P;
   end;
-  if P.Exists then
-  begin
-    if Assigned(ATile) then ATile.Selected:=True;
-    Exit;
-  end;
+  if P.Exists then Exit;
   HideEmbeddedPage;   { свернуть другую открытую страницу }
   P.Exists := True;
   P.PageShown;
-  LayoutTiles;
-  if Assigned(ATile) then ATile.Selected := True;
+  LayoutMenu;
 end;
 
 procedure TViewMenu.SelectTravelMode(Mode:TTravelMode);
 begin
   Settings.TravelMode:=Mode;
-  if FTravelSelector<>nil then FTravelSelector.Refresh;
   TravelChanged(nil);
 end;
 procedure TViewMenu.StartExploration(Lat,Lon:Double);
@@ -1314,13 +1010,12 @@ begin
       FExplorePage:=TExplorePage.Create(FreeAtStop);FExplorePage.Border.Top:=48;
       FExplorePage.OnStart:=@LaunchExplore;FPageHost.InsertFront(FExplorePage);
     end;
-    FExplorePage.Exists:=True;LayoutTiles;FExplorePage.ShowMap;ShowWorldMode;
-    if FGlobeCredit<>nil then FGlobeCredit.Exists:=False;
-    if FTileRoutes<>nil then FTileRoutes.Selected:=True;
+    FExplorePage.Exists:=True;LayoutMenu;FExplorePage.ShowMap;ShowWorldMode;
     Exit;
   end;
   { Страница «Маршруты» — встроенная: показывается справа внутри
     главного меню, а не отдельным полноэкранным вью. }
+  EnsureGlobe;
   if FRoutesPage = nil then
   begin
     FRoutesPage := TRoutesPage.Create(FreeAtStop);
@@ -1336,15 +1031,12 @@ begin
   end;
   if FRoutesPage.Exists then
   begin
-    if Assigned(FTileRoutes) then FTileRoutes.Selected:=True;
     Exit;
   end;
   HideEmbeddedPage;   { свернуть другую открытую страницу }
   FRoutesPage.Exists := True;
-  if FGlobeCredit<>nil then FGlobeCredit.Exists:=False;
   if FGlobe<>nil then begin FGlobe.FullSize:=True;FGlobe.Anchor(hpLeft);FGlobe.Anchor(vpBottom);FGlobe.Exists:=True;FGlobe.SetActive(True);end;
-  LayoutTiles;FRoutesPage.PageShown;ShowWorldMode;
-  if Assigned(FTileRoutes) then FTileRoutes.Selected := True;
+  LayoutMenu;FRoutesPage.PageShown;ShowWorldMode;
 end;
 
 function TViewMenu.SelectedMapJsonUrl: String;
@@ -1383,7 +1075,21 @@ begin
     FPendingTab := N;
     Exit;
   end;
-  if N='home' then begin ClickHome(nil);Exit;end;
+  if (N='home')or(N='live')then begin ClickHome(nil);Exit;end;
+  if N='catalog'then begin TogglePage(FCatalogPage,TCatalogPage);Exit end;
+  if N='explore'then begin ClickRoutes(nil);Exit end;
+  if N='controls'then begin ShowControls;Exit end;
+  if (N='graphics')or(N='sound')or(N='storage')then begin
+    TogglePage(FSettingsPage,TSettingsPage);
+    if N='graphics'then FSettingsPage.OpenSection(ssGraphics,True)
+    else if N='sound'then FSettingsPage.OpenSection(ssSound,True)
+    else FSettingsPage.OpenSection(ssStorage,True);
+    Exit;
+  end;
+  if N='participants'then begin ShowParticipants;Exit end;
+  if N='modes'then begin ShowModes;Exit end;
+  if N='room'then begin ClickRoom(nil);Exit end;
+  if N='assistant'then begin ClickAssistant(nil);Exit end;
   if N='schedule' then begin ClickSchedule(nil);Exit;end;
   if N='history' then begin ClickHistory(nil);Exit;end;
   if N='result' then begin ClickHistory(nil);FHistoryPage.ShowResult;Exit;end;
@@ -1433,21 +1139,18 @@ end;
 
 procedure TViewMenu.ClickHome(Sender:TObject);
 begin
-  TogglePage(FStartPage,TStartPage,FTileHome);
-  if(FGlobe<>nil)and not RideUnderneath then begin
-    FGlobe.Border.AllSides:=0;FGlobe.Border.Left:=0;FGlobe.Border.Right:=0;
-    FGlobe.Border.Top:=0;FGlobe.Border.Bottom:=0;FGlobe.FullSize:=False;
-    FGlobe.ShowPlanet;
-    FGlobe.Anchor(hpRight,-16);FGlobe.Anchor(vpMiddle);FGlobe.Exists:=True;FGlobe.SetActive(True);
-    LayoutTiles;
-    if FGlobeCredit<>nil then FGlobeCredit.Exists:=FGlobe.Exists;
-  end;
+  FContextTab:='';FViaSettings:=False;
+  if SessionUnderneath then begin HideEmbeddedPage;LayoutMenu;Exit end;
+  if(FStartPage<>nil)and FStartPage.Exists then begin
+    FPageScroll.Scroll:=0;FStartPage.PageShown;
+  end else TogglePage(FStartPage,TStartPage);
 end;
+
 procedure TViewMenu.ClickHistory(Sender:TObject);
-begin TogglePage(FHistoryPage,THistoryPage,FTileHistory);end;
+begin TogglePage(FHistoryPage,THistoryPage);end;
 
 procedure TViewMenu.ClickAssistant(Sender:TObject);
-begin CloseNavigation;ShowAssistant(Container);end;
+begin FKeyboard.Clear;ShowAssistant(Container) end;
 procedure TViewMenu.LoadLastMap;
 var Kind:TRideMapKind;MapId:String;
 begin
@@ -1464,6 +1167,9 @@ begin
     Exit;
   end;
   RideHistory.CancelResume;
+  if (FQueuedWorkout<>nil)and(FAccountKey=RiderDataDir(0))then begin
+    StartWorkout(FQueuedWorkout,FQueuedReference);Exit;
+  end;
   FreeAndNil(FPendingWorkout);LoadLastMap;
 end;
 procedure TViewMenu.ResumeActivity(Activity:TJSONObject;ProfileIndex:Integer);
@@ -1509,8 +1215,7 @@ begin
     end;
     Exit;
   end;
-  if(ReferenceWatts>0)and(not Assigned(DeviceService)or not DeviceService.HasSensor(skPower)or
-    not DeviceService.Power.HasData or(DeviceService.Power.DataAgeSec>=3))then
+  if(ReferenceWatts>0)and not RideMenuStatus.Fresh then
     ShowDevicePrompt
   else ContinueWorkoutLaunch;
 end;
@@ -1541,24 +1246,51 @@ begin
   finally W.Free;end;
 end;
 procedure TViewMenu.RepeatActivity(Activity:TJSONObject);
-var W:TWorkoutFile;Route:String;
+var Plan:TWorkoutFile;World,Route,Url:String;Timer,Timed:Boolean;
+    Reference:Double;Issue:TMenuSheet;
+  procedure Missing(const Heading,Detail:String);
+  begin
+    Issue:=TMenuSheet.Create(FreeAtStop);
+    Issue.AddText(UiText(Detail));
+    Issue.Open(Container,UiText(Heading));
+  end;
 begin
-  if Activity=nil then Exit;Route:=Activity.Get('workout_url','');
-  if Route<>'' then begin
-    W:=TWorkoutFile.Create;
-    try if W.LoadFromUrl(Route)then begin StartWorkout(W,EffectiveRiderProfile.FtpW,
-      Activity.Get('world','')=TrainingOnlyWorld);Exit;end;
-    finally W.Free;end;
-  end;
+  if (Activity=nil)or SessionUnderneath or not CanLaunchRide then Exit;
+  World:=Activity.Get('world','');
+  Timer:=World=TrainingOnlyWorld;
   Route:=Activity.Get('route','');
-  if(Route<>'')and FileExists(Route)then begin
-    RememberRideMap(rmkReal,Route);
-    HideEmbeddedPage;
-    if RideUnderneath then begin ViewPlay.ResetRideToFit(Route);Container.PopView;end
-    else begin ViewPlay.PrepareDreamWorld(nil);ViewPlay.PrepareRouteTravel;ViewPlay.CurrentFitPath:=Route;Container.View:=ViewPlay;end;
-  end else begin
-    RememberRideMap(rmkDream,Activity.Get('world',FirstRideWorldId));QuickRide;
+  Url:=Activity.Get('workout_url','');
+  if not Timer then begin
+    if World<>''then begin
+      if not FileExists(MenuRoutePath(rmkDream,World))then begin
+        Missing('Route unavailable','This world is no longer installed. Choose another route.');Exit;
+      end;
+    end else if not FileExists(MenuRoutePath(rmkReal,Route))then begin
+      Missing('Route unavailable','The original route file is missing. Import it again or choose another route.');Exit;
+    end;
   end;
+  Plan:=nil;
+  try
+    if Timer or (Url<>'')then begin
+      Plan:=TWorkoutFile.Create;
+      if (Url='')or not Plan.LoadFromUrl(Url)then begin
+        Missing('Workout unavailable','The original workout file is missing. Select a plan from Workouts.');Exit;
+      end;
+    end;
+    { Replaying an activity must not silently use the last world or the plan
+      currently selected for Quick ride. Timed intervals stay timed. }
+    Timed:=Activity.Get('workout_timed',Timer and not Activity.Get('has_power',False));
+    if Timed then Reference:=0 else Reference:=Max(0,EffectiveRiderProfile.FtpW);
+    if not Timer then begin
+      if World<>''then RememberRideMap(rmkDream,World)
+      else RememberRideMap(rmkReal,Route);
+    end;
+    RideHistory.CancelResume;
+    if Settings.TravelMode<>travelBicycle then SelectTravelMode(travelBicycle);
+    Settings.ExploreBicycle:=False;
+    if Plan<>nil then StartWorkout(Plan,Reference,Timer)
+    else begin FreeAndNil(FPendingWorkout);LoadLastMap end;
+  finally FreeAndNil(Plan) end;
 end;
 procedure TViewMenu.AcceptFile(const FileName:String);
 begin
@@ -1570,24 +1302,48 @@ begin
     else Container.View:=Self;
 end;
 procedure TViewMenu.ShowDevicePrompt;
-var L:TCastleLabel;B:TMenuButton;
 begin
-  CloseDevicePrompt;FWaitingPower:=True;
+  CloseDevicePrompt;FWaitingPower:=True;FWaitingOwner:=RiderDataDir(0);
+  FKeyboard.Clear;
   FLaunchPane:=TCastleRectangleControl.Create(FreeAtStop);FLaunchPane.FullSize:=True;
   FLaunchPane.Color:=MenuBackground;InsertFront(FLaunchPane);
-  L:=TMenuLabel.Create(FLaunchPane);BindUiText(L,'Choose your trainer and start pedaling');
-  L.Color:=MenuText;L.FontSize:=24;L.Anchor(hpLeft,24);L.Anchor(vpTop,-22);FLaunchPane.InsertFront(L);
-  FLaunchDevices:=TDevicesPage.Create(FLaunchPane);FLaunchDevices.Border.Top:=80;FLaunchDevices.Border.Bottom:=90;
-  FLaunchPane.InsertFront(FLaunchDevices);FLaunchDevices.PageShown;
-  B:=TMenuButton.Create(FLaunchPane);B.Name:='CancelWorkoutLaunch';BindUiText(B,'Back');B.OnClick:=@CancelLaunch;
-  B.Anchor(hpLeft,24);B.Anchor(vpBottom,20);FLaunchPane.InsertFront(B);
-  B:=TMenuButton.Create(FLaunchPane);B.Name:='StartWithoutPower';BindUiText(B,'Start timed intervals');B.OnClick:=@StartTimed;
-  B.Anchor(hpRight,-24);B.Anchor(vpBottom,20);FLaunchPane.InsertFront(B);
+  FLaunchTitle:=NewText(FLaunchPane,UiText('Choose your trainer and start pedaling'),23,True);
+  FLaunchTitle.CustomFont:=MenuHeading;
+  FLaunchHint:=NewText(FLaunchPane,UiText('The workout starts as soon as power is received.'),15);
+  FLaunchHint.Color:=MenuMuted;
+  FLaunchDevices:=TDevicesPage.Create(FLaunchPane);FLaunchDevices.BeforeLaunch:=True;
+  FLaunchDevices.FullSize:=False;
+  FLaunchPane.InsertFront(FLaunchDevices);
+  FLaunchBack:=NewButton(FLaunchPane,'CancelWorkoutLaunch',UiText('Back'),@CancelLaunch,mbWhite);
+  FLaunchTimed:=NewButton(FLaunchPane,'StartWithoutPower',UiText('Start timed intervals'),@StartTimed,mbPrimary);
+  LayoutDevicePrompt;FLaunchDevices.PageShown;
 end;
+
+procedure TViewMenu.LayoutDevicePrompt;
+var Side,W,Y,BW:Single;Short:Boolean;
+begin
+  if FLaunchTimed=nil then Exit;
+  Side:=Max(12,Max(EffectiveWidth*0.044,(EffectiveWidth-1250)*0.5));
+  W:=Max(140,EffectiveWidth-2*Side);
+  Short:=EffectiveHeight<460;
+  FLaunchTitle.FontSize:=IfThen(Short,16,IfThen(W<600,19,25));
+  FLaunchTitle.MaxWidth:=W;Y:=IfThen(Short,6,16);AtTop(FLaunchTitle,Side,Y);
+  Y:=Y+FLaunchTitle.EffectiveHeight+6;
+  FLaunchHint.Exists:=not Short;FLaunchHint.MaxWidth:=W;AtTop(FLaunchHint,Side,Y);
+  if not Short then Y:=Y+FLaunchHint.EffectiveHeight+6;
+  Place(FLaunchDevices,Side,Y,W,EffectiveHeight-Y-IfThen(Short,56,70));
+  BW:=Min(135,W*0.3);
+  Y:=EffectiveHeight-IfThen(Short,51,61);
+  Place(FLaunchBack,Side,Y,BW,44);
+  Place(FLaunchTimed,Side+W-Min(W-BW-10,286),Y,Min(W-BW-10,286),44);
+  FitButton(FLaunchTimed,UiText('Start timed intervals'));
+end;
+
 procedure TViewMenu.CloseDevicePrompt;
 var Old:TCastleRectangleControl;
 begin
-  FWaitingPower:=False;
+  FWaitingPower:=False;FWaitingOwner:='';
+  FLaunchTitle:=nil;FLaunchHint:=nil;FLaunchBack:=nil;FLaunchTimed:=nil;
   if FLaunchDevices<>nil then FLaunchDevices.PageHidden;
   FLaunchDevices:=nil;Old:=FLaunchPane;FLaunchPane:=nil;
   if Old<>nil then begin Old.Exists:=False;RemoveControl(Old);ApplicationProperties.FreeDelayed(Old);end;
@@ -1595,7 +1351,10 @@ end;
 procedure TViewMenu.CancelLaunch(Sender:TObject);
 begin CloseDevicePrompt;FreeAndNil(FPendingWorkout);end;
 procedure TViewMenu.StartTimed(Sender:TObject);
-begin CloseDevicePrompt;FPendingReference:=0;ContinueWorkoutLaunch;end;
+begin
+  if FWaitingOwner<>RiderDataDir(0)then begin CancelLaunch(nil);Exit end;
+  CloseDevicePrompt;FPendingReference:=0;ContinueWorkoutLaunch;
+end;
 
 
 
@@ -1607,6 +1366,11 @@ var ImportPath:String;
 begin
   inherited;
   if not Active or (FPageScroll=nil) then Exit;
+  if (FKeyboard<>nil)and(FRestoreAttempts>0)and(FFocusAfterOpen<>'')then begin
+    FKeyboard.FocusNamed(Self,FFocusAfterOpen);
+    Dec(FRestoreAttempts);
+    if FKeyboard.SelectedName=FFocusAfterOpen then FRestoreAttempts:=0;
+  end;
   if FEndRequested then begin FinishRide;Exit;end;
   if FLaunchEditorWorkout<>nil then begin
     StartWorkout(FLaunchEditorWorkout,FLaunchEditorReference);
@@ -1636,8 +1400,8 @@ begin
   if (EffectiveWidth <> FLastLayoutW) or
      (EffectiveHeight <> FLastLayoutH) or
      (Abs(FPageScroll.ScrollArea.Width-Max(1,EffectiveWidth-FPageScroll.Border.TotalWidth))>0.1) or
-    ((FStartPage<>nil)and FStartPage.Exists and(FStartPage.RequiredHeight>FPageHost.Height+0.1)) then
-    LayoutTiles;
+    ((FStartPage<>nil)and FStartPage.Exists and(Abs(FStartPage.RequiredHeight-FLastRequired)>0.1)) then
+    LayoutMenu;
 
   { Прокручиваем очередь TThread.Queue. Без этого queued-вызовы
     (например, FlushPendingConnectionChanged в DeviceManager) копятся
@@ -1649,10 +1413,14 @@ begin
     ImportPath:=FPendingImport;FPendingImport:='';
     if SameText(ExtractFileExt(ImportPath),'.zwo') then begin
       ClickTraining(nil);FTrainingPage.ImportFile(ImportPath);
-    end else begin ShowRoutesPage;FRoutesPage.ImportFile(ImportPath);end;
+    end else begin
+      Settings.ExploreBicycle:=False;
+      if Settings.TravelMode<>travelBicycle then SelectTravelMode(travelBicycle);
+      ShowRoutesPage;FRoutesPage.ImportFile(ImportPath);
+    end;
   end;
-  if FWaitingPower and Assigned(DeviceService)and DeviceService.HasSensor(skPower)then
-    if DeviceService.Power.HasData and(DeviceService.Power.DataAgeSec<3)then begin
+  if FWaitingPower and(FWaitingOwner<>RiderDataDir(0))then begin CancelLaunch(nil);Exit end;
+  if FWaitingPower and RideMenuStatus.Fresh then begin
       CloseDevicePrompt;ContinueWorkoutLaunch;Exit;
     end;
 
@@ -1661,144 +1429,171 @@ begin
   if FProfilePollAccum >= POLL_INTERVAL_SEC then
   begin
     FProfilePollAccum := 0;
-    BuildProfilePane;
-    RefreshLocalRiderNavigation;
-    RefreshRideControls;
-  end;
-end;
-
-procedure TViewMenu.LanguageChanged(Sender: TObject);
-begin
-  if FTravelSelector<>nil then FTravelSelector.Refresh;
-  FLocalRiderNavSignature:='';RefreshLocalRiderNavigation;
-  BuildProfilePane;
-end;
-
-procedure TViewMenu.BuildProfilePane;
-var
-  P: TVeloSiteProfile;
-  E: TVeloSiteEntitlements;
-  Sig, Detail, NameStr: String;
-  HasProfile: Boolean;
-  S:Single;
-begin
-  { Сигнатура текущего состояния — если она не менялась, ничего не
-    делаем (дешёвая опросная петля). Включаем все поля, которые
-    отображаем, чтобы изменение веса/FTP/подписки на вкладке «Профиль»
-    тут же отразилось при возврате на «Маршруты». }
-  HasProfile := VeloSite.IsAuthorized and VeloSite.HasCachedProfile;
-  if HasProfile then
-  begin
-    P := EffectiveRiderProfile;
-    E := VeloSite.CachedEntitlements;
-    Sig := Format('1|%s|%d|%.1f|%s', [P.Nickname, P.FtpW, P.WeightKg,
-      BoolToStr(E.HasAccess, True)]);
-  end
-  else
-    Sig := '0';
-
-  Sig := Sig + '|' + UiLanguage;
-  if Sig = FProfilePaneSig then Exit;
-  S:=Max(0.65,Min(1,UIScale));
-  FProfilePaneSig := Sig;
-
-  if FProfilePane <> nil then
-  begin
-    RemoveControl(FProfilePane);
-    FreeAndNil(FProfilePane);
-    FProfileButton      := nil;
-    FProfileLabelName   := nil;
-    FProfileLabelDetail := nil;
-  end;
-
-  { Контейнер: тонкая полоса вверху окна, прибит к правому краю
-    (TopBar главного меню часто справа от заголовка). }
-  FProfilePane := TMenuPanel.Create(FreeAtStop);
-  FProfilePane.Color := MenuSurface;  { светлый слейт }
-  FProfilePane.FullSize := False;
-  FProfilePane.Anchor(hpRight, -24/S);
-  FProfilePane.Anchor(vpTop, -12/S);
-  FProfilePane.Width := 230/Max(0.65,Min(1,UIScale));
-  FProfilePane.Height := 48/Max(0.65,Min(1,UIScale));
-  InsertFront(FProfilePane);
-
-  if not HasProfile then
-  begin
-    { Гость — большая кнопка "Войти" }
-    FProfileButton := TMenuButton.Create(FProfilePane);
-    TMenuButton(FProfileButton).AutoIcon:=False;FProfileButton.FontSize:=14/S;
-    BindUiText(FProfileButton, 'Sign in');
-    FProfileButton.OnClick := @ClickProfilePane;
-    FProfileButton.Anchor(hpRight, -8);
-    FProfileButton.Anchor(vpMiddle, 0);
-    FProfilePane.InsertFront(FProfileButton);
-
-    FProfileLabelName := TMenuLabel.Create(FProfilePane);
-    BindUiText(FProfileLabelName, 'Guest');
-    FProfileLabelName.FontSize := 16/S;
-    FProfileLabelName.Color := MenuText;
-    FProfileLabelName.Anchor(hpLeft, 12);
-    FProfileLabelName.Anchor(vpMiddle, 0);
-    FProfilePane.InsertFront(FProfileLabelName);
-  end
-  else
-  begin
-    { Залогинен — ник сверху, детали под ним; вся плашка кликабельна
-      через невидимую кнопку поверх. }
-    NameStr := P.Nickname;
-    if NameStr = '' then NameStr := P.Email;
-    if NameStr = '' then NameStr := T('User');
-
-    if E.HasAccess then
-      NameStr := NameStr + '  ★';   { маркер активной подписки }
-
-    Detail := '';
-    if P.FtpW > 0 then
-      Detail := Format(T('FTP %d W'), [P.FtpW]);
-    if P.WeightKg > 0 then
-    begin
-      if Detail <> '' then Detail := Detail + '   ';
-      Detail := Detail + Format(T('%.1f kg'), [P.WeightKg]);
+    if FAccountKey<>RiderDataDir(0)then begin
+      FAccountKey:=RiderDataDir(0);ClearWorkoutChoice;
+      if Assigned(FStartPage)and FStartPage.Exists then FStartPage.PageShown;
     end;
-    if Detail = '' then
-      Detail := T('(no profile data)');
-
-    FProfileLabelName := TMenuLabel.Create(FProfilePane);
-    FProfileLabelName.Caption := NameStr;
-    FProfileLabelName.FontSize := 16/S;
-    FProfileLabelName.Color := MenuText;
-    FProfileLabelName.Anchor(hpLeft, 12);
-    FProfileLabelName.Anchor(vpTop, -6);
-    FProfilePane.InsertFront(FProfileLabelName);
-
-    FProfileLabelDetail := TMenuLabel.Create(FProfilePane);
-    FProfileLabelDetail.Caption := Detail;
-    FProfileLabelDetail.FontSize := 12/S;
-    FProfileLabelDetail.Color := MenuMuted;
-    FProfileLabelDetail.Anchor(hpLeft, 12);
-    FProfileLabelDetail.Anchor(vpBottom, 6);
-    FProfilePane.InsertFront(FProfileLabelDetail);
-
-    { Прозрачная кнопка поверх всей плашки — клик ведёт во вкладку
-      «Профиль». }
-    FProfileButton := TMenuButton.Create(FProfilePane);
-    FProfileButton.Caption := '';
-    FProfileButton.CustomBackground := True;
-    FProfileButton.OnClick := @ClickProfilePane;
-    FProfileButton.FullSize := True;
-    FProfileButton.CustomColorNormal:=Vector4(0,0,0,0);
-    FProfileButton.CustomColorFocused:=Vector4(0.5,0.8,0.9,0.06);
-    FProfileButton.CustomColorPressed:=Vector4(0.5,0.8,0.9,0.12);
-    FProfilePane.InsertFront(FProfileButton);
+    FShell.Refresh;
   end;
 end;
 
-procedure TViewMenu.ClickProfilePane(Sender: TObject);
+procedure TViewMenu.LanguageChanged(Sender:TObject);
 begin
-  if VeloSite.IsAuthorized then
-    OpenLocalRiderProfile(0)   { вкладка «Профиль» встроена в меню }
-  else
-    OpenLocalRiderLogin(0);
+  if not Assigned(FShell)then Exit;
+  if Assigned(FStartPage)and FStartPage.Exists then FStartPage.PageShown;
+  LayoutMenu;
 end;
 
+procedure TViewMenu.AccountMenu;
+var D:TMenuSheet;
+begin
+  D:=TMenuSheet.Create(FreeAtStop);
+  if not VeloSite.IsAuthorized then D.AddAction('SignIn',UiText('Sign in'),@ClickAccountMenu,mbPrimary,0);
+  D.AddAction('OpenProfile',UiText('Profile'),@ClickAccountMenu,mbWhite,1);
+  D.AddAction('RiderDetails',UiText('Rider parameters'),@ClickAccountMenu,mbWhite,2);
+  D.AddAction('LocalRiderBike1',UiText('Rider and bicycle'),@ClickAccountMenu,mbWhite,3);
+  D.AddAction('OpenServices',UiText('Connections'),@ClickAccountMenu,mbWhite,4);
+  D.AddAction('OpenParticipants',UiText('Participants'),@ClickAccountMenu,mbWhite,5);
+  D.AddAction('RoomFromAccount',UiText('Ride with a friend'),@ClickAccountMenu,mbWhite,6);
+  if not MenuLayout(EffectiveWidth,EffectiveHeight,False,False).Footer then begin
+    D.AddAction('MenuHelp',UiText('Assistant'),@ClickAccountMenu,mbWhite,7);
+    D.AddAction('VersionInfo',ClientVersion,@ClickAccountMenu,mbGhost,8);
+    if GameFullScreenAvailable then D.AddAction('DisplayMode',UiText('Full screen'),@ClickAccountMenu,mbGhost,9);
+    if ApplicationProperties.ShowUserInterfaceToQuit then D.AddAction('CloseApp',UiText('Quit'),@ClickAccountMenu,mbGhost,10);
+  end;
+  D.Open(Container,LocalRider(0).DisplayName);
+end;
+
+procedure TViewMenu.ClickAccountMenu(Sender:TObject);
+var K:Integer;
+begin
+  K:=TComponent(Sender).Tag;TMenuSheet(TComponent(Sender).Owner).Dismiss;
+  case K of
+    0:OpenLocalRiderLogin(0);
+    1:OpenLocalRiderProfile(0);
+    2:OpenTab('rider');
+    3:OpenRiderBike(0);
+    4:ClickConnectors(nil);
+    5:ShowParticipants;
+    6:ClickRoom(nil);
+    7:ClickAssistant(nil);
+    8:ClickVersion(nil);
+    9:ClickWindowMode(nil);
+    10:ClickQuit(nil);
+  end;
+end;
+
+procedure TViewMenu.ShowModes;
+var M:TTravelMode;D:TMenuSheet;B:TMenuButton;
+begin
+  D:=TMenuSheet.Create(FreeAtStop);
+  for M:=Low(TTravelMode)to High(TTravelMode)do if TravelAvailable(M)then begin
+    B:=D.AddAction('Mode_'+TravelIds[M],UiText(TravelTitles[M]),@ClickMode,mbWhite,Ord(M));
+    if M=Settings.TravelMode then B.Style:=mbPrimary;
+  end;
+  D.AddText(UiText('Use a bicycle for a track or workout. Walk and fly in free exploration.'));
+  D.Open(Container,UiText('Travel mode'));
+end;
+
+procedure TViewMenu.ClickMode(Sender:TObject);
+var M:TTravelMode;
+begin
+  M:=TTravelMode(TComponent(Sender).Tag);
+  TMenuSheet(TComponent(Sender).Owner).Dismiss;
+  if M<>travelBicycle then ClearWorkoutChoice;
+  if M=travelBicycle then Settings.ExploreBicycle:=False;
+  SelectTravelMode(M);
+  if(FStartPage<>nil)and FStartPage.Exists then FStartPage.PageShown;
+end;
+
+procedure TViewMenu.ShowParticipants;
+var D:TMenuSheet;I:Integer;S:String;B:TMenuButton;
+begin
+  D:=TMenuSheet.Create(FreeAtStop);
+  D.AddText(UiText('On this device')+UiSeparator+IntToStr(LocalRiderCount),True);
+  if LocalRidersEditable then begin
+    B:=D.AddAction('LocalRidersIncrease',UiText('Add rider'),@ClickRiders,mbPrimary,1);
+    B.Enabled:=LocalRiderCount<MaxLocalRiders;
+    if LocalRiderCount>1 then
+      D.AddAction('LocalRidersDecrease',UiText('Remove last rider'),@ClickRiders,mbWhite,-1);
+  end else D.AddText(UiText('The number of riders can be changed after the ride.'));
+  if not SessionUnderneath or RideUnderneath then
+    D.AddAction('InviteFriend',UiText('Ride with a friend'),@ClickRiderAction,mbWhite,99);
+  for I:=0 to LocalRiderCount-1 do begin
+    S:=IntToStr(I+1);
+    D.AddText(S+UiSeparator+LocalRider(I).DisplayName+UiGroupSeparator+DeviceCaption(RideMenuStatus(I),True),True);
+    D.AddAction('LocalRiderProfile'+S,UiText('Profile'),@ClickRiderAction,mbWhite,I);
+    D.AddAction('LocalRiderBike'+S,UiText('Rider and bicycle'),@ClickRiderAction,mbWhite,10+I);
+    if not RiderApi(I).IsAuthorized and LocalRidersEditable then
+      D.AddAction('LocalRiderSignIn'+S,UiText('Sign in'),@ClickRiderAction,mbWhite,20+I);
+  end;
+  D.Open(Container,UiText('Participants'));
+end;
+
+procedure TViewMenu.ClickRiders(Sender:TObject);
+var K:Integer;
+begin
+  K:=TComponent(Sender).Tag;TMenuSheet(TComponent(Sender).Owner).Dismiss;
+  if not LocalRidersEditable then Exit;
+  SetLocalRiderCount(EnsureRange(LocalRiderCount+K,1,MaxLocalRiders));
+  LocalRidersChanged;ShowParticipants;
+end;
+
+procedure TViewMenu.ClickRiderAction(Sender:TObject);
+var K:Integer;
+begin
+  K:=TComponent(Sender).Tag;TMenuSheet(TComponent(Sender).Owner).Dismiss;
+  case K of
+    0..7:OpenLocalRiderProfile(K);
+    10..17:OpenRiderBike(K-10);
+    20..27:OpenLocalRiderLogin(K-20);
+    99:ClickRoom(nil);
+  end;
+end;
+
+procedure TViewMenu.QueueWorkout(Plan:TWorkoutFile;ReferenceWatts:Double);
+var CopyPlan:TWorkoutFile;
+begin
+  if (Plan=nil)or SessionUnderneath then Exit;
+  CopyPlan:=Plan.Clone;
+  ClearWorkoutChoice;FQueuedWorkout:=CopyPlan;
+  FQueuedReference:=ReferenceWatts;FAccountKey:=RiderDataDir(0);
+  if Settings.TravelMode<>travelBicycle then SelectTravelMode(travelBicycle);
+  Settings.ExploreBicycle:=False;
+  ClickHome(nil);
+end;
+
+procedure TViewMenu.ClearWorkoutChoice;
+begin FreeAndNil(FQueuedWorkout);FQueuedReference:=0 end;
+
+function TViewMenu.PlannedWorkout:String;
+begin
+  if FQueuedWorkout=nil then Exit(UiText('No plan'));
+  Result:=UiText(FQueuedWorkout.Name);
+end;
+
+procedure TViewMenu.ShowWorkoutChoice;
+var D:TMenuSheet;
+begin
+  if FQueuedWorkout=nil then begin ClickTraining(nil);Exit end;
+  D:=TMenuSheet.Create(FreeAtStop);
+  D.AddText(UiText(FQueuedWorkout.Name),True);
+  if FQueuedReference>0 then D.AddText(Format(UiText('Base: %d W'),[Round(FQueuedReference)]))
+  else D.AddText(UiText('Timed intervals'));
+  D.AddAction('SelectOtherPlan',UiText('Choose another workout'),@ClickQueue,mbPrimary,1);
+  D.AddAction('OpenTimer',UiText('Start timer without 3D'),@ClickQueue,mbWhite,2);
+  D.AddAction('ClearPlan',UiText('Ride without a plan'),@ClickQueue,mbWhite,0);
+  D.Open(Container,UiText('Workout'));
+end;
+
+procedure TViewMenu.ClickQueue(Sender:TObject);
+var K:Integer;
+begin
+  K:=TComponent(Sender).Tag;TMenuSheet(TComponent(Sender).Owner).Dismiss;
+  case K of
+    0:begin ClearWorkoutChoice;ClickHome(nil) end;
+    1:ClickTraining(nil);
+    2:if FAccountKey=RiderDataDir(0)then StartWorkout(FQueuedWorkout,FQueuedReference,True);
+  end;
+end;
 end.

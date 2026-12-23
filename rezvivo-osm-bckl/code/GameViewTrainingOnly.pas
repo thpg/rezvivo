@@ -30,7 +30,7 @@ type
     FContent:TCastleUserInterface;
     FContentScroll:TCastleScrollView;
     FLayoutBusy:Boolean;
-    FMenu,FFinish,FAssistant:TMenuButton;
+    FMenu,FFinish,FAssistant,FChooseWorkout:TMenuButton;
     FKeyboard:TUiKeyboardNavigation;
     FPlan:TWorkoutFile;
     FReference:Double;
@@ -41,11 +41,14 @@ type
     procedure ClickMenu(Sender:TObject);
     procedure ClickAssistant(Sender:TObject);
     procedure ClickFinish(Sender:TObject);
+    procedure ClickChooseWorkout(Sender:TObject);
     procedure FinishRider(Index:Integer);
+    procedure EndSession(Sender:TObject);
   public
     procedure Prepare(Plan:TWorkoutFile;Reference:Double);
     procedure StartWorkoutForAll(Plan:TWorkoutFile;Reference:Double);
     procedure OpenMenu;
+    property FocusedIndex:Integer read FFocusedIndex;
     procedure Start;override;
     procedure Stop;override;
     procedure Resize;override;
@@ -60,8 +63,8 @@ var ViewTrainingOnly:TViewTrainingOnly;
 implementation
 uses SysUtils,Math,fpjson,CastleVectors,GameRiderPalette,UiTranslations,GameTrainingWindow,
   GameViewMenu,GameAssistantUI,GameDeviceService,GameWorkoutPlayer,GameUserData,GameRideHistory,
-  GameDailyTraining,GameSensorLog,GameActivityAccounting,GameRideCommands,
-  GameRouteLibraryData,TrainerData,RideUploadQueue,DebugLog;
+  GameDailyTraining,GameSensorLog,GameActivityAccounting,GameRideCommands,GameFocusLayout,GameMenuKit,
+  GameRouteLibraryData,TrainerData,RideUploadQueue,DebugLog,GameRideMenuStatus;
 
 procedure TViewTrainingOnly.Prepare(Plan:TWorkoutFile;Reference:Double);
 begin FreeAndNil(FPlan);if Plan<>nil then FPlan:=Plan.Clone;FReference:=Reference;end;
@@ -105,7 +108,7 @@ begin
   end;
   Background:=TCastleRectangleControl.Create(FreeAtStop);Background.FullSize:=True;
   Background.Color:=MenuBackground;InsertBack(Background);
-  FPanel:=TTrainingFocusPanel.Create(FreeAtStop);FPanel.Exists:=FParticipantCount=1;InsertFront(FPanel);
+  FPanel:=TTrainingFocusPanel.Create(FreeAtStop);FPanel.TimerOnly:=True;FPanel.Exists:=FParticipantCount=1;InsertFront(FPanel);
   if FParticipantCount>1 then begin
     FContentScroll:=TMenuScrollView.Create(FreeAtStop);
     FContentScroll.Anchor(hpLeft);FContentScroll.Anchor(vpTop,-88);InsertFront(FContentScroll);
@@ -121,10 +124,15 @@ begin
   FFinish.AutoSize:=False;FFinish.AutoIcon:=False;
   if FParticipantCount>1 then BindUiText(FFinish,'Finish for everyone')
   else BindUiText(FFinish,'Finish ride');
-  FFinish.OnClick:=@ClickFinish;InsertFront(FFinish);
+  FFinish.Style:=mbDanger;FFinish.OnClick:=@ClickFinish;InsertFront(FFinish);
   FAssistant:=TMenuButton.Create(FreeAtStop);FAssistant.Name:='TrainingOnlyAssistant';
   FAssistant.AutoSize:=False;FAssistant.AutoIcon:=False;BindUiText(FAssistant,'Assistant');
   FAssistant.OnClick:=@ClickAssistant;InsertFront(FAssistant);
+  FChooseWorkout:=TMenuButton.Create(FreeAtStop);
+  FChooseWorkout.Name:='TrainingOnlyChooseWorkout';FChooseWorkout.Style:=mbStart;
+  FChooseWorkout.AutoSize:=False;FChooseWorkout.AutoIcon:=False;
+  BindUiText(FChooseWorkout,'Choose workout');FChooseWorkout.OnClick:=@ClickChooseWorkout;
+  InsertFront(FChooseWorkout);FChooseWorkout.Exists:=False;
   FKeyboard:=TUiKeyboardNavigation.Create(FreeAtStop);
   try
     for I:=0 to FParticipantCount-1 do begin
@@ -132,6 +140,8 @@ begin
       FLocals[I].ResumeSim:=-1;
       FLocals[I].Owner:=TComponent.Create(FreeAtStop);
       FLocals[I].Hud:=TWorkoutHud.Create(FLocals[I].Owner);FLocals[I].Hud.ProfileIndex:=I;
+      FLocals[I].Hud.SingleTimer:=FParticipantCount=1;
+      FLocals[I].Hud.IndividualFinish:=FParticipantCount>1;
       FLocals[I].Hud.FocusMode:=True;FLocals[I].Hud.OnFinishRide:=@ClickFinish;
       FLocals[I].Hud.Exists:=False;
       if FContent<>nil then FContent.InsertFront(FLocals[I].Hud)else InsertFront(FLocals[I].Hud);
@@ -227,19 +237,26 @@ begin
   inherited;
   FillChar(FLocals,SizeOf(FLocals),0);FillChar(FSelectors,SizeOf(FSelectors),0);FParticipantCount:=0;
   FPanel:=nil;FGridHost:=nil;FContent:=nil;FContentScroll:=nil;
-  FMenu:=nil;FFinish:=nil;FAssistant:=nil;FKeyboard:=nil;
+  FMenu:=nil;FFinish:=nil;FAssistant:=nil;FChooseWorkout:=nil;FKeyboard:=nil;
 end;
 
 procedure TViewTrainingOnly.Resize;
-var S,SelectorY,GridRoom,TileWidth:Single;I,Columns,Rows,ActiveCount,Slot:Integer;
+var S,SelectorY,GridRoom,TileWidth:Single;L:TFocusLayout;I,Columns,Rows,ActiveCount,Slot:Integer;
 begin
   if FLayoutBusy then Exit;
   inherited;if FMenu=nil then Exit;S:=TrainingFocusScale(UIScale);
   FLayoutBusy:=True;
   try
+  if FParticipantCount=1 then begin
+    L:=FocusLayout(EffectiveWidth,EffectiveHeight,UIScale);
+    PositionFocusButtons(L,FMenu,FAssistant,FFinish);
+    if FChooseWorkout<>nil then
+      Place(FChooseWorkout,L.WorkoutX/L.Scale,(L.WorkoutY+30)/L.Scale,L.WorkoutWidth/L.Scale,50/L.Scale);
+    Exit;
+  end;
   FMenu.Width:=100/S;FMenu.Height:=34/S;FMenu.FontSize:=13/S;
   FMenu.Anchor(hpLeft,12/S);FMenu.Anchor(vpTop,-12/S);
-  FFinish.Width:=210/S;FFinish.Height:=34/S;FFinish.FontSize:=13/S;
+  FFinish.Width:=Max(60/S,Min(210/S,EffectiveWidth-134/S));FFinish.Height:=34/S;FFinish.FontSize:=13/S;
   FFinish.Anchor(hpRight,-12/S);FFinish.Anchor(vpTop,-12/S);
   FAssistant.Width:=136/S;FAssistant.Height:=28/S;FAssistant.FontSize:=13/S;
   FAssistant.Anchor(hpRight,-12/S);FAssistant.Anchor(vpTop,-52/S);
@@ -347,7 +364,10 @@ begin
       Accounting:=ActivityAccounting(True,False,Player.State in[wsReady,wsRunning,wsPaused],
         Player.State=wsRunning,Speed,Telemetry.ReadMeasuredPower);
     end;
-    RideHistoryForRider(Index).AdvanceRideTime(Player.Elapsed-WorkoutElapsed);
+    if Player.Elapsed>WorkoutElapsed then
+      RideHistoryForRider(Index).AdvanceRideTime(Player.Elapsed-WorkoutElapsed)
+    else if (Player.State in [wsIdle,wsFinished]) and Accounting.Running then
+      RideHistoryForRider(Index).AdvanceRideTime(Dt);
     if Metrics<>nil then begin
       Metrics.Labels.LabelRiderName.Caption:=LocalRider(Index).DisplayName;
       if Accounting.Power.Valid then Metrics.Labels.LabelPower.Caption:=IntToStr(Round(Data.InstantPower))
@@ -384,6 +404,7 @@ begin
   for I:=0 to FParticipantCount-1 do begin
     if FLocals[I].Finished then Continue;
     StepRider(I,SecondsPassed);
+    if FParticipantCount=1 then FChooseWorkout.Exists:=WorkoutPlayerForRider(I).State=wsIdle;
     if FSelectors[I]<>nil then FSelectors[I].Caption:=IntToStr(I+1)+'. '+LocalRider(I).DisplayName;
   end;
 end;
@@ -393,6 +414,11 @@ begin
   if Container.PendingFrontView<>Self then Exit;
   FPanel.SyncWindow(False);Container.PushView(ViewMenu);
 end;
+procedure TViewTrainingOnly.ClickChooseWorkout(Sender:TObject);
+begin
+  if Container.PendingFrontView<>Self then Exit;
+  ViewMenu.OpenTab('training');OpenMenu;
+end;
 procedure TViewTrainingOnly.ClickMenu(Sender:TObject);
 begin OpenMenu;end;
 procedure TViewTrainingOnly.ClickAssistant(Sender:TObject);
@@ -400,13 +426,18 @@ begin
   if Container.PendingFrontView<>Self then Exit;
   FPanel.SyncWindow(False);ShowAssistant(Container);
 end;
+procedure TViewTrainingOnly.EndSession(Sender:TObject);
+begin
+  if not FAlive or(Container.PendingFrontView<>Self)then Exit;
+  OpenMenu;ViewMenu.FinishRide;
+end;
+
 procedure TViewTrainingOnly.ClickFinish(Sender:TObject);
 var Index,Offset,I:Integer;
 begin
   if not FAlive or (Container.PendingFrontView<>Self) then Exit;
   if Sender=FFinish then begin
-    OpenMenu;
-    ViewMenu.FinishRide;
+    AskRideFinish(FreeAtStop,Container,FFocusedIndex,True,@EndSession);
     Exit;
   end;
   if not (Sender is TWorkoutHud) then Exit;

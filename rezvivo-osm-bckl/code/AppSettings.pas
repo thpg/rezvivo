@@ -23,7 +23,7 @@ unit AppSettings;
 interface
 
 uses
-  Classes, SysUtils, Math, syncobjs, GameGraphicsOptions, GameAudioOptions, GameTravel;
+  Classes, SysUtils, Math, syncobjs, GameGraphicsOptions, GameAudioOptions, GameTravel, GameRideStyle;
 
 type
   {$M+}
@@ -67,7 +67,7 @@ type
     FTrainingFocusOnTop: Boolean;
     FProceduralTrees: Boolean;
     FRideDayPhase:Integer;
-    FRideTrip:Boolean;
+    FRideStyle:TRideVisualStyle;
     FTreeSeason: Single;
     { Локально выбранный язык интерфейса игры. Пустая строка означает
       «не выбрано» — в этом случае GameLocalization берёт язык из профиля
@@ -176,8 +176,8 @@ type
     procedure SetProceduralTrees(AEnabled: Boolean);
     function GetRideDayPhase:Integer;
     procedure SetRideDayPhase(Value:Integer);
-    function GetRideTrip:Boolean;
-    procedure SetRideTrip(Value:Boolean);
+    function GetRideStyle:TRideVisualStyle;
+    procedure SetRideStyle(Value:TRideVisualStyle);
     function GetTreeSeason: Single;
     procedure SetTreeSeason(AValue: Single);
 
@@ -401,7 +401,7 @@ begin
   FAudio := AudioDefaults;
   FOcclusionCulling := True;
   FTrainingFocusOnTop := True;
-  FProceduralTrees := True; FTreeSeason := 0.25; FRideDayPhase:=0; FRideTrip:=False;
+  FProceduralTrees := True; FTreeSeason := 0.25; FRideDayPhase:=0; FRideStyle:=rvsNatural;
   FLanguage := '';
   FGender := 'male';
   FSelectedBikeJson := BikeFamilyId(bfRoad);
@@ -574,7 +574,8 @@ begin
           FProceduralTrees := TJSONObject(UiObj).Get('procedural_trees', True);
           if not FProceduralTrees then FGraphics[goTrees] := 0;
           FRideDayPhase:=EnsureRange(TJSONObject(UiObj).Get('ride_day_phase',0),0,7);
-          FRideTrip:=TJSONObject(UiObj).Get('ride_trip',False);
+          FRideStyle:=ReadRideStyle(TJSONObject(UiObj).Get('ride_style',''),
+            TJSONObject(UiObj).Get('ride_trip',False));
           FTreeSeason := WrapTreeSeason(TJSONObject(UiObj).Get('tree_season', 0.25));
           FLanguage       := TJSONObject(UiObj).Get('language', '');
           FGender         := TJSONObject(UiObj).Get('gender', '');
@@ -714,7 +715,8 @@ begin
       UiJson.Add('procedural_trees', FProceduralTrees);
     UiJson.Add('tree_season', FTreeSeason);
     UiJson.Add('ride_day_phase',FRideDayPhase);
-    UiJson.Add('ride_trip',FRideTrip);
+    UiJson.Add('ride_style',RideStyleKeys[FRideStyle]);
+    UiJson.Add('ride_trip',FRideStyle=rvsFantasy); { readable by pre-style builds }
     UiJson.Add('language', FLanguage);
     UiJson.Add('gender', FGender);
     UiJson.Add('selected_bike_json', FSelectedBikeJson);
@@ -1209,15 +1211,15 @@ begin
     FTrainingFocusOnTop:=AEnabled; SaveToFile;
   finally FLock.Leave; end;
 end;
-function TAppSettings.GetRideTrip:Boolean;
-begin FLock.Enter;try Result:=FRideTrip finally FLock.Leave end end;
+function TAppSettings.GetRideStyle:TRideVisualStyle;
+begin FLock.Enter;try Result:=FRideStyle finally FLock.Leave end end;
 
-procedure TAppSettings.SetRideTrip(Value:Boolean);
+procedure TAppSettings.SetRideStyle(Value:TRideVisualStyle);
 begin
   FLock.Enter;
   try
-    if FRideTrip=Value then Exit;
-    FRideTrip:=Value;
+    if FRideStyle=Value then Exit;
+    FRideStyle:=Value;
     SaveToFile;
   finally FLock.Leave end;
 end;

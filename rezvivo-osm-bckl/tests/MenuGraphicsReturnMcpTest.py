@@ -52,35 +52,45 @@ def main():
   capture('ride-before')
   app.call('app.switch_view',view='menu');time.sleep(2)
   ui.click('ResumeRideButton');capture('ride-menu-only')
-  stages=[('preview-only',None),('preset-low','GraphicsPreset_1'),('preset-high','GraphicsPreset_3')]
+  stages=[('preview-only',None),('preset-low','GraphicsPreset_0'),('preset-high','GraphicsPreset_3')]
   if EXTENDED:stages=[('softening',None),('no-effects',None)]
   if RTX:stages=[('rtx-preview',None),('raster-preview',None)]
   if FINAL:stages=[('preview-only',None)]
   for label,preset in stages:
-   app.call('app.switch_view',view='settings')
+   app.call('app.switch_view',view='graphics')
+   assert not app.call('graphics.preview')['active'], 'opening graphics must not load a world'
+   ui.click('ToggleGraphicsPreview')
    if preset:ui.click(preset)
    state=wait_for(lambda:app.call('graphics.preview'),lambda r:r.get('scene',{}).get('ready')or r.get('scene',{}).get('error'),180,'graphics preview')
    assert not state['scene'].get('error'),state
    if label=='softening':app.setting('GraphicsSoftening',2)
    if label=='no-effects':app.setting('GraphicsSoftening',0)
-   if label=='raster-preview':app.setting('GraphicsWorldShadows',1)
+   if label=='raster-preview':
+    app.setting('GraphicsWorldShadows',1)
+    app.setting('GraphicsShadowSize',1024)
+    state=wait_for(lambda:app.call('graphics.preview'),lambda r:r.get('scene',{}).get('ready')
+        and r['scene'].get('shadow_mode')==2,60,'cached trees ready')
    report[label+'-preview']=state;capture(label+'-menu')
-   if RTX:
-    ui.key(0x1B);time.sleep(.5);ui.key(0x1B)
-   else:ui.click('ResumeRideButton')
+   ui.key(0x1B);time.sleep(.4)  # Collapse preview
+   assert not app.call('graphics.preview')['active']
+   ui.key(0x1B);ui.click('ResumeRideButton')
    capture(label+'-ride')
   if EXTENDED:
-   app.call('app.switch_view',view='settings');time.sleep(1)
+   app.call('app.switch_view',view='graphics');time.sleep(1)
    resize(ui,1000,720);time.sleep(2)
-   ui.click('ResumeRideButton');capture('small-window')
-   app.call('app.switch_view',view='settings');time.sleep(1)
+   ui.key(0x1B);ui.click('ResumeRideButton');capture('small-window')
+   app.call('app.switch_view',view='graphics');time.sleep(1)
    resize(ui,1600,900);time.sleep(2)
-   ui.click('ResumeRideButton');capture('resize-ride')
-   app.call('app.switch_view',view='settings');time.sleep(1)
+   ui.key(0x1B);ui.click('ResumeRideButton');capture('resize-ride')
+   app.call('app.switch_view',view='graphics');time.sleep(1)
    ui.click('GraphicsAuto')
    wait_for(ui.controls,lambda cs:any(c.get('name')=='GraphicsAutoCancel'for c in cs),30,'Auto started')
    wait_for(ui.controls,lambda cs:not any(c.get('name')=='GraphicsAutoCancel'for c in cs),260,'Auto finished')
-   capture('auto-menu');ui.click('ResumeRideButton');capture('auto-ride')
+   results=wait_for(ui.controls,lambda cs:any(c.get('name')=='GraphicsAutoResult'
+      and c.get('caption') for c in cs),10,'Auto result')
+   summary=next(c['caption'] for c in results if c.get('name')=='GraphicsAutoResult')
+   assert 'FPS' in summary,summary
+   capture('auto-menu');ui.key(0x1B);ui.click('ResumeRideButton');capture('auto-ride')
   verify_captures(report)
   (OUT/'report.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
   print('REPRO_COMPLETE',flush=True)

@@ -19,6 +19,7 @@ type
     Position, Outer, OuterNext: TVector3;
     Vertex: Integer;
     Station: Double;
+    MaterialBreak: Boolean; { preserve position and UV at a change of road class }
   end;
   TCurbPath = array of TCurbPathPoint;
   TCurbPathIndices = array of Integer;
@@ -84,7 +85,12 @@ var Keep: array of Boolean; Stack: array of TRange;
 begin
   Result:=nil;N:=Length(Points);if N=0 then Exit;
   SetLength(Keep,N);Keep[0]:=True;Keep[N-1]:=True;
-  SetLength(Stack,N);Top:=-1;Push(0,N-1);
+  SetLength(Stack,N);Top:=-1;Prev:=0;
+  for I:=1 to N-2 do if Points[I].MaterialBreak then
+  begin
+    Keep[I]:=True;Push(Prev,I);Prev:=I;
+  end;
+  Push(Prev,N-1);
   while Top>=0 do
   begin
     A:=Stack[Top].A;B:=Stack[Top].B;Dec(Top);
@@ -99,6 +105,7 @@ begin
   Prev:=0;
   for I:=1 to N-2 do if Keep[I] then
   begin
+    if Points[I].MaterialBreak then begin Prev:=I;Continue end;
     Next:=I+1;while (Next<N-1) and not Keep[Next] do Inc(Next);
     if (Points[I].Station-Points[Prev].Station<CURB_BLOCK_LENGTH) or
        (Points[Next].Station-Points[I].Station<CURB_BLOCK_LENGTH) then

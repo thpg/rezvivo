@@ -6,7 +6,7 @@ unit Osm3dGpuGround;
 interface
 
 uses CastleShaderPreparation, Osm3dWheelProfile, Classes, SysUtils, Math, CastleVectors, CastleUtils, CastleScene, CastleShapes,
-  {$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif}, X3DNodes, Generics.Collections, Osm3dGpuTimer;
+  {$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif}, X3DNodes, Generics.Collections, Osm3dGpuTimer, Osm3dStaticGeometry;
 
 const
   GROUND_CONTACT_CURB=-2; { known solid curb, not an unknown atlas material }
@@ -32,6 +32,13 @@ type
       PositionCount,IndexCount:Integer;CurbStart:Cardinal);
   end;
   TGpuGroundPart = class
+  private
+    { Worker-only view. Dynamic array references keep numeric streams alive
+      without copying them or borrowing pointers into transient storage. }
+    FPositions:TStaticVec3Array;
+    FIndices:TStaticIndexArray;
+    FMaterials:TStaticFloatArray;
+    procedure UseIndex(Prepared:TPreparedGroundIndex);
   public
     Geometry: TIndexedFaceSetNode; { borrowed, owned by the assembled tile }
     SurfaceMaterial: TFloatVertexAttributeNode; { borrowed, resolved once }
@@ -60,6 +67,10 @@ type
     SceneReady:Boolean;
     constructor Create;
     destructor Destroy; override;
+    { CPU samples only. Keep this view local to the preparation task. }
+    procedure AddPrepared(Prepared:TPreparedGroundIndex;
+      const Positions:TStaticVec3Array;const Indices:TStaticIndexArray;
+      const Materials:TStaticFloatArray);
     procedure Add(const Geo:TIndexedFaceSetNode; CurbStart:Cardinal;
       Prepared:TPreparedGroundIndex=nil);
     { Worker-side access to the SAME indexed triangles, before any GL upload.
@@ -215,6 +226,15 @@ begin
   end;
 end;
 
+procedure TGpuGroundPart.UseIndex(Prepared:TPreparedGroundIndex);
+begin
+  FirstCurb:=Prepared.FirstCurb;
+  VertexCount:=Prepared.VertexCount;TriangleCount:=Prepared.TriangleCount;
+  Bins:=Prepared.Bins;MinX:=Prepared.MinX;MinZ:=Prepared.MinZ;
+  InvX:=Prepared.InvX;InvZ:=Prepared.InvZ;BinCount:=Prepared.BinCount;
+  BufferBytes:=Int64(Length(Bins))*4;
+end;
+
 procedure TGpuGroundPart.Build(const Geo:TIndexedFaceSetNode; CurbStart:Cardinal;
   Prepared:TPreparedGroundIndex);
 var I:Integer;Coord:TCoordinateNode;Owned:TPreparedGroundIndex;
@@ -236,10 +256,7 @@ begin
        (Int64(Prepared.TriangleCount)*4<>Geo.FdCoordIndex.Count)or
        (Prepared.FirstCurb<>CurbStart)then
       raise Exception.Create('GPU ground: prepared geometry mismatch');
-    VertexCount:=Prepared.VertexCount;TriangleCount:=Prepared.TriangleCount;
-    Bins:=Prepared.Bins;MinX:=Prepared.MinX;MinZ:=Prepared.MinZ;
-    InvX:=Prepared.InvX;InvZ:=Prepared.InvZ;BinCount:=Prepared.BinCount;
-    BufferBytes:=Int64(Length(Bins))*4;
+    UseIndex(Prepared);
   finally Owned.Free end;
 end;
 
@@ -248,10 +265,16 @@ var Coord:TCoordinateNode;A,B,C:TVector3;D,W0,W1,W2,Tol:Single;
 begin
   Result:=False;Y:=0;
   if T>=TriangleCount then Exit;
-  Coord:=TCoordinateNode(Geometry.Coord);
-  A:=Coord.FdPoint.Items[Geometry.FdCoordIndex.Items[T*4]];
-  B:=Coord.FdPoint.Items[Geometry.FdCoordIndex.Items[T*4+1]];
-  C:=Coord.FdPoint.Items[Geometry.FdCoordIndex.Items[T*4+2]];
+  if Geometry=nil then begin
+    A:=FPositions[FIndices[T*4]];
+    B:=FPositions[FIndices[T*4+1]];
+    C:=FPositions[FIndices[T*4+2]];
+  end else begin
+    Coord:=TCoordinateNode(Geometry.Coord);
+    A:=Coord.FdPoint.Items[Geometry.FdCoordIndex.Items[T*4]];
+    B:=Coord.FdPoint.Items[Geometry.FdCoordIndex.Items[T*4+1]];
+    C:=Coord.FdPoint.Items[Geometry.FdCoordIndex.Items[T*4+2]];
+  end;
   D:=(B.Z-C.Z)*(A.X-C.X)+(C.X-B.X)*(A.Z-C.Z);
   if Abs(D)<1e-9 then Exit;
   W0:=((B.Z-C.Z)*(LX-C.X)+(C.X-B.X)*(LZ-C.Z))/D;
@@ -262,17 +285,24 @@ begin
 end;
 
 function TGpuGroundPart.TriangleMaterial(T:Cardinal):Integer;
-var I,V,M:Integer;
+var I,V,M,N:Integer;
 begin
   Result:=-1;
   if(T>=FirstCurb)and(T<TriangleCount)then Exit(GROUND_CONTACT_CURB);
-  if (SurfaceMaterial=nil)or(SurfaceMaterial.NumComponents<>1)or(T>=TriangleCount)then Exit;
+  if T>=TriangleCount then Exit;
+  if (Geometry<>nil) and ((SurfaceMaterial=nil) or (SurfaceMaterial.NumComponents<>1)) then Exit;
   M:=-1;
   for I:=0 to 2 do begin
-    V:=Geometry.FdCoordIndex.Items[T*4+I];
-    if(V<0)or(V>=SurfaceMaterial.FdValue.Count)then Exit;
-    if I=0 then M:=Round(SurfaceMaterial.FdValue.Items[V])
-    else if Round(SurfaceMaterial.FdValue.Items[V])<>M then Exit;
+    if Geometry=nil then begin
+      V:=FIndices[T*4+I];
+      if (V<0) or (V>=Length(FMaterials)) then Exit;
+      N:=Round(FMaterials[V]);
+    end else begin
+      V:=Geometry.FdCoordIndex.Items[T*4+I];
+      if(V<0)or(V>=SurfaceMaterial.FdValue.Count)then Exit;
+      N:=Round(SurfaceMaterial.FdValue.Items[V]);
+    end;
+    if I=0 then M:=N else if N<>M then Exit;
   end;
   Result:=M;
 end;
@@ -295,6 +325,24 @@ begin
   P:=TGpuGroundPart.Create;
   try P.Build(Geo,CurbStart,Prepared);Parts.Add(P) except P.Free;raise end;
 end;
+procedure TGpuGroundTile.AddPrepared(Prepared:TPreparedGroundIndex;
+  const Positions:TStaticVec3Array;const Indices:TStaticIndexArray;
+  const Materials:TStaticFloatArray);
+var P:TGpuGroundPart;
+begin
+  if (Prepared=nil) or (Length(Positions)<>Prepared.VertexCount) or
+     (Length(Indices)<>Int64(Prepared.TriangleCount)*4) or
+     ((Length(Materials)<>0) and (Length(Materials)<>Length(Positions))) then
+    raise EArgumentException.Create('Ground contact view: prepared stream mismatch');
+  if (Prepared.TriangleCount=0) or (Length(Prepared.Bins)=0) then Exit;
+  P:=TGpuGroundPart.Create;
+  try
+    P.UseIndex(Prepared);
+    P.FPositions:=Positions; P.FIndices:=Indices; P.FMaterials:=Materials;
+    Parts.Add(P);
+  except P.Free;raise end;
+end;
+
 procedure TGpuGroundTile.CloseGpu;
 var P:TGpuGroundPart;
 begin PrepareFrame:=0;PrepareResult:=False;for P in Parts do P.CloseGpu end;

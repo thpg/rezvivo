@@ -986,6 +986,7 @@ type
     function ActiveShapeCount: Integer;
     function SubScene(Idx: Integer): TCastleScene;
     function RiderScene: TCastleScene;
+    function RiderWorldTransform:TMatrix4;
 
     { ── Load an authored Tripo-rigged glb as the cyclist. ──
       CGE skins it on the GPU; AnimateFrame drives its joints (legs->pedals,
@@ -4274,6 +4275,22 @@ begin
     Result.Add('gpu_spin', FGpuSpin.DebugJson)
   else
     Result.Add('gpu_spin', 'nil');
+end;
+
+function TBikeInstance.RiderWorldTransform:TMatrix4;
+var S:TCastleScene;
+begin
+  { A shared character definition has no parent. Its actor and published
+    model transform determine the exact world-space placement of this rider.
+    Reading it must not evaluate, mutate or resubmit the shared model. }
+  if FCharacterActor<>nil then begin
+    if FCharacterActor.HasWorldTransform then Result:=FCharacterActor.WorldTransform
+    else Result:=FCharacterActor.Transform;
+    Exit(Result*FCharacterActor.InstanceModelTransform);
+  end;
+  S:=RiderScene;
+  if S=nil then Exit(TMatrix4.Identity);
+  if S.HasWorldTransform then Result:=S.WorldTransform else Result:=S.Transform;
 end;
 
 function TBikeInstance.RiderScene: TCastleScene;

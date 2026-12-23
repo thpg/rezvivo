@@ -133,6 +133,13 @@ begin
   Result:=Available;
 end;
 
+function TViewPlay.NearbyVergeObjects(const Position:TVector3;Radius:Single):TVergeDiscs;
+begin
+  Result:=nil;
+  if (FOsmStreaming<>nil) and (FOsmStreaming.Session<>nil) and (FOsmStreaming.Session.Map<>nil) then
+    Result:=FOsmStreaming.Session.Map.NearbyVergeObjects(Position,Radius);
+end;
+
 function TViewPlay.NearbyPeopleRoads(const Position:TVector3;Radius:Single):TTravelRoads;
 var I,N,Count:Integer;Q:TVector3;T:Single;R:TTravelRoad;RoadPos:TPathPosition;
 begin

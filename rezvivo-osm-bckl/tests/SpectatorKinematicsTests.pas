@@ -10,7 +10,7 @@ const
 type
   TTrial=(turn,conversation,interrupt,applause,film,signal,shout,sit,stoop,stay,waitSeated,liftFromHand,clapOnSeat);
   TSample=record
-    Hand,Elbow,Foot:TTripoVec3;
+    Hand,Elbow,Foot,Knee,KneeStep,HandStep,ElbowStep:TTripoVec3;
     Rotation:TTripoVec4;
     Planted:Boolean;
   end;
@@ -25,6 +25,7 @@ var
   Tick,Frames,Seed,Mirror,YawIndex:Integer;
   Angle,MaxHandTurn,MaxHandSpeed,MaxElbowSpeed,MaxSlip,MaxSoleError,MaxPalmDrift,MinKneeClearance:Single;
   Old:array[0..1] of TSample;
+  MaxJumpDelta,MaxGestureDelta:Single;
 
   procedure Require(Value:Boolean;const What:string);
   begin
@@ -65,9 +66,21 @@ var
     P.Elbow:=ToWorld(V3Add(Joint(Side[I]+'Forearm'),Frame.Offset));
     P.Rotation:=Rig.JointWorldRot(Rig.JointIndexByName(Side[I]+'Hand'));
     P.Foot:=ToWorld(Frame.Feet[I].Ankle);
+    P.Knee:=ToWorld(V3Add(Joint(Side[I]+'Calf'),Frame.Offset));
+    P.KneeStep:=V3(0,0,0);P.ElbowStep:=P.KneeStep;P.HandStep:=P.KneeStep;
     P.Planted:=S.Gesture.StepLift[I]<0.00001;
     Require((Abs(P.Hand.Y)<3.0) and (Abs(P.Foot.Y)<2.0),'invalid joint');
     if Tick>0 then begin
+      P.KneeStep:=V3Sub(P.Knee,Old[I].Knee);
+      P.HandStep:=V3Sub(P.Hand,Old[I].Hand);
+      P.ElbowStep:=V3Sub(P.Elbow,Old[I].Elbow);
+      if Tick>1 then begin
+        if (Trial=interrupt) and (Seed=21) then
+          MaxJumpDelta:=Max(MaxJumpDelta,V3Len(V3Sub(P.KneeStep,Old[I].KneeStep)));
+        if Trial in [applause,conversation,interrupt] then
+          MaxGestureDelta:=Max(MaxGestureDelta,Max(V3Len(V3Sub(P.HandStep,Old[I].HandStep)),
+            V3Len(V3Sub(P.ElbowStep,Old[I].ElbowStep))));
+      end;
       D:=QuatMul(QuatConj(Old[I].Rotation),P.Rotation);
       A:=RadToDeg(2*ArcCos(EnsureRange(Abs(D.W),0,1)));
       MaxHandTurn:=Max(MaxHandTurn,A);
@@ -80,6 +93,11 @@ var
     end;
     Old[I]:=P;
     if not (Trial in [sit,stoop,stay,waitSeated,liftFromHand,clapOnSeat]) then Exit;
+    { A planted foot must still leave space for the calf behind the thigh,
+      including the transition from ground support to standing. }
+    V:=Joint(Side[I]+'Thigh');H:=Joint(Side[I]+'Calf');T:=Joint(Side[I]+'Foot');
+    Require(V3Len(V3Sub(V,T))>=0.38*(V3Len(V3Sub(V,H))+V3Len(V3Sub(H,T))),
+      'leg folded through shorts during low pose');
     if (S.Gesture.Seat>0.999) and (S.Gesture.Wave+S.Gesture.Clap<0.001) then begin
       { Closest point of the forearm segment to the supporting knee.
         Test the entire path to the ground, not just its two endpoints. }
@@ -205,6 +223,15 @@ var
       if S.Gesture.Clap>0.92 then begin
         Distance:=V3Len(V3Sub(Knuckles(0),Knuckles(1)))/Frame.Scale;
         Require(Distance>0.014,'palms crossed');
+        { Distance alone misses interpenetrating fingers since the hands
+          can be offset vertically while the fingertips cross sideways. }
+        if Distance<0.055 then begin
+          V:=V3Norm(V3Sub(Joint('L_Upperarm'),Joint('R_Upperarm')));
+          Require(V3Dot(V,V3Sub(Joint('L_Middle3'),Joint('R_Middle3')))>0.012,
+            'middle fingers crossed during applause');
+          Require(V3Dot(V,V3Sub(Joint('L_Index3'),Joint('R_Index3')))>0.012,
+            'index fingers crossed during applause');
+        end;
         if Apart and (Distance<0.049) then begin Apart:=False;Inc(Contacts) end;
         if Distance>0.145 then Apart:=True;
       end;
@@ -366,10 +393,137 @@ var
     Require(MaxWrist<0.090,'hand snap on gait entry');
   end;
 
+  procedure CheckLooseArms(WearSkirt:Boolean);
+  const
+    Duration=300;
+  var
+    N,I:Integer;Phase,Speed,X,Bend,Curl,MinBend,MaxBend,Peak,TipDelta:Single;
+    MinIdle,MaxIdle,MinCurl,MaxCurl:array[0..1]of Single;
+    Shoulder,Elbow,Hand,Knuckle,Tip,Arm,Forearm:TTripoVec3;
+    Prior,Step:array[0..1]of TTripoVec3;
+    Cue:TCharacterCheer;
+  begin
+    { Spontaneous stop, a quiet pause, and the first few strides.
+      Test the dressed rig after both the gait and spectator IK passes. }
+    Trial:=stay;Seed:=3+8*Ord(WearSkirt);
+    Rig.ClothingRadiusX:=0.203;Rig.ClothingRadiusZ:=0.143;
+    if WearSkirt then begin
+      Rig.ClothingRadiusX:=0.222;Rig.ClothingRadiusZ:=0.150;
+      Rig.ThighSide:=0.202;Rig.WaistSide:=0.167;Rig.WaistFront:=0.139;
+    end;
+    Phase:=0.37;Peak:=0;MinBend:=180;MaxBend:=0;
+    for I:=0 to 1 do begin
+      MinIdle[I]:=180;MaxIdle[I]:=0;MinCurl[I]:=180;MaxCurl[I]:=0;
+    end;
+    for N:=0 to Duration do begin
+      Tick:=N;
+      X:=EnsureRange((Abs(N*Dt-2.5)-0.58)/1.20,0,1);
+      Speed:=1.45*X*X*(3-2*X);
+      Phase:=AdvanceGaitPhase(Phase,Dt,Speed,AvatarGaitScale(Rig),0);
+      PoseAvatarGait(Rig,Phase,Speed,False,Frame,0,0);
+      Cue:=WaitingGesture(Seed,N*Dt+3);
+      X:=EnsureRange(1-Speed/0.85,0,1);Cue.Rest:=X*X*(3-2*X);
+      if Cue.Rest>0.001 then PoseCharacterCheer(Rig,Frame,Cue);
+      for I:=0 to 1 do begin
+        Shoulder:=Joint(Side[I]+'Upperarm');Elbow:=Joint(Side[I]+'Forearm');
+        Hand:=Joint(Side[I]+'Hand');Knuckle:=Joint(Side[I]+'Middle1');Tip:=Joint(Side[I]+'Middle3');
+        Arm:=V3Norm(V3Sub(Elbow,Shoulder));Forearm:=V3Norm(V3Sub(Hand,Elbow));
+        Bend:=RadToDeg(ArcCos(EnsureRange(V3Dot(Arm,Forearm),-1.0,1.0)));
+        MinBend:=Min(MinBend,Bend);MaxBend:=Max(MaxBend,Bend);
+        Require(V3Dot(V3Sub(Forearm,Arm),Frame.Forward)>0.12,'passive elbow points sideways');
+        if Speed=0 then begin
+          MinIdle[I]:=Min(MinIdle[I],Bend);MaxIdle[I]:=Max(MaxIdle[I],Bend);
+        end;
+        if Speed>1.3 then begin
+          Curl:=RadToDeg(ArcCos(EnsureRange(V3Dot(V3Norm(V3Sub(Knuckle,Hand)),
+            V3Norm(V3Sub(Tip,Knuckle))),-1.0,1.0)));
+          MinCurl[I]:=Min(MinCurl[I],Curl);MaxCurl[I]:=Max(MaxCurl[I],Curl);
+        end;
+        Tip:=V3Add(Tip,Frame.Offset);
+        if N>=2 then begin
+          TipDelta:=V3Len(V3Sub(V3Sub(Tip,Prior[I]),Step[I]));
+          Peak:=Max(Peak,TipDelta);
+        end;
+        if N>0 then Step[I]:=V3Sub(Tip,Prior[I]);
+        Prior[I]:=Tip;
+      end;
+    end;
+    Require((MinBend>11) and (MaxBend<36),'free arm too straight or too tense');
+    for I:=0 to 1 do begin
+      Require(MaxIdle[I]-MinIdle[I]>0.35,'idle elbow frozen');
+      Require((MinCurl[I]>18) and (MaxCurl[I]-MinCurl[I]>4),'walking fingers frozen');
+    end;
+    Require(Peak<0.007*Frame.Scale,'middle finger snaps at walking threshold');
+    Writeln(ExtractFileName(Model),' free elbow=',MinBend:0:1,'..',MaxBend:0:1,
+      ' middle finger second difference mm=',1000*Peak:0:2);
+    Rig.ClothingRadiusX:=0;Rig.ClothingRadiusZ:=0;
+    Rig.ThighSide:=0;Rig.WaistSide:=0;Rig.WaistFront:=0;
+  end;
+
+  procedure CheckGestureBraking;
+  var I,N,J:Integer;Speed,Phase,Dist,Peak:Single;Prior:array[0..1]of TTripoVec3;
+    Tip:TTripoVec3;Changed:Boolean;
+  const Cases:array[0..6]of Integer=(8,1,2,11,4,5,7);
+  begin
+    Trial:=stay;Peak:=0;
+    for J:=Low(Cases) to High(Cases)do begin
+      Seed:=Cases[J];Speed:=1.4;Phase:=0.69;Changed:=False;
+      S:=Default(TSpectatorState);S.Action:=saWalk;S.Duration:=0.75;S.Clock:=8.4;
+      S.Gesture:=WaitingGesture(Seed,S.Clock);S.Gesture.Rest:=0;
+      for N:=0 to 90 do begin
+        Tick:=N;
+        StepPassingPerson(S,Seed,Dt,12,5.5,Speed,True);
+        if S.Action<>saWalk then Speed:=Speed+EnsureRange(-Speed*4,-4,2)*Dt;
+        Phase:=AdvanceGaitPhase(Phase,Dt,Speed,AvatarGaitScale(Rig),0);
+        PoseAvatarGait(Rig,Phase,Speed,False,Frame,0,0);
+        if (S.Gesture.Rest>0.001) or (S.Gesture.WaitingPose in [wpPhone,wpFlag]) then
+          PoseCharacterCheer(Rig,Frame,S.Gesture);
+        for I:=0 to 1 do begin
+          Tip:=V3Add(Joint(Side[I]+'Middle3'),Frame.Offset);
+          if N>=52 then begin
+            Dist:=V3Len(V3Sub(Tip,Prior[I]))/Frame.Scale;
+            Peak:=Max(Peak,Dist);
+            Require(Dist<0.064,'fingertip jumped from walk to greeting');
+          end;
+          Prior[I]:=Tip;
+        end;
+        Changed:=Changed or not(S.Action in [saWalk,saIdle]);
+      end;
+      Require(Changed,'no greeting during braking fixture');
+    end;
+    Writeln(ExtractFileName(Model),' braking peak finger step mm=',Peak*1000:0:1);
+  end;
+
+  procedure CheckKneeArc(Speed,Limit:Single);
+  var I,N:Integer;Phase,Scale,Peak:Single;Knee,Step:TTripoVec3;
+    Prior,PriorStep:array[0..1] of TTripoVec3;
+  begin
+    { At 60 Hz a bent leg can turn suddenly even though its average
+      speed and ankle clearance are both correct. Measure changes in
+      displacement through several heel strikes, including cycle wrap. }
+    Phase:=0;Scale:=AvatarGaitScale(Rig);Peak:=0;
+    for N:=0 to 372 do begin
+      Tick:=N;PoseAvatarGait(Rig,Phase,Speed,Speed>2.5,Frame);
+      for I:=0 to 1 do begin
+        Knee:=V3Add(Joint(Side[I]+'Calf'),Frame.Offset);
+        if N>0 then begin
+          Step:=V3Sub(Knee,Prior[I]);
+          if N>1 then Peak:=Max(Peak,V3Len(V3Sub(Step,PriorStep[I])));
+          PriorStep[I]:=Step;
+        end;
+        Prior[I]:=Knee;
+      end;
+      Phase:=AdvanceGaitPhase(Phase,Dt,Speed,Scale,Ord(Speed>2.5));
+    end;
+    Writeln(ExtractFileName(Model),' gait_mps=',Speed:0:2,' knee_delta_mm=',1000*Peak:0:2);
+    Require((Peak>0) and (Peak<Limit),'knee arc discontinuity');
+  end;
+
 begin
   Rig:=TTripoRig.Create;
   try
     if not Rig.LoadFromFile(Model) then raise Exception.Create('Cannot load '+Model);
+    MaxJumpDelta:=0;MaxGestureDelta:=0;
     Frames:=0;MaxHandTurn:=0;MaxHandSpeed:=0;MaxElbowSpeed:=0;MaxSlip:=0;
     MaxSoleError:=0;MaxPalmDrift:=0;MinKneeClearance:=10;
     for Mirror:=-1 to 1 do if Mirror<>0 then begin
@@ -404,12 +558,17 @@ begin
       ' hand_mps=',MaxHandSpeed:0:2,' elbow_mps=',MaxElbowSpeed:0:2,
       ' pivot_mm=',MaxSlip*1000:0:3,' sole_mm=',MaxSoleError*1000:0:3,
       ' hand_support_mm=',MaxPalmDrift*1000:0:3,' knee_clearance_mm=',MinKneeClearance*1000:0:2);
+    Writeln('landing_delta_mm=',MaxJumpDelta*1000:0:2,' gesture_delta_mm=',MaxGestureDelta*1000:0:2);
+    Require((MaxJumpDelta>0.005) and (MaxJumpDelta<0.035),'knee snap on landing');
+    Require((MaxGestureDelta>0) and (MaxGestureDelta<0.030),'hand or elbow snap');
     Require(MaxHandTurn<20,'wrist snap');
     Require((MaxHandSpeed<4.8) and (MaxElbowSpeed<4.0),'arm discontinuity');
     Require(MaxSlip<0.0007,'double pivot translation');
     Require(MaxSoleError<0.002,'lost heel and toe contact');
     Require(MaxPalmDrift<0.005,'lost hand support');
     Require((MinKneeClearance>=0.085) and (MinKneeClearance<1),'forearm intersects knee');
+    CheckLooseArms(False);CheckLooseArms(True);CheckGestureBraking;
+    CheckKneeArc(0.43,0.020);CheckKneeArc(1.40,0.030);CheckKneeArc(3.55,0.045);
   finally Rig.Free end;
 end;
 

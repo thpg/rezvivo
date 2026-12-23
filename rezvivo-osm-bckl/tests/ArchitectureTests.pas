@@ -1,7 +1,7 @@
 program ArchitectureTests;
 {$mode objfpc}{$H+}
 uses SysUtils, Math, fpjson, jsonparser, CastleVectors, Osm3dGeoMath,
-  Osm3dGeomMesh, Osm3dArchitecture;
+  Osm3dGeomMesh, Osm3dArchitecture, Osm3dFacadeSign;
 var Checks:Integer;
 procedure Check(B:Boolean; const S:string);
 begin Inc(Checks);if not B then raise Exception.Create(S) end;
@@ -178,4 +178,81 @@ begin
     Geometry(M);
   finally J.Free;M.Free;P.Free end;
 end;
-begin Run;AllComponents;DecorationChecks;ReversedFacade;Writeln('PASS ',Checks) end.
+procedure ReflectionPaint;
+var I,K:Integer;RGB:Cardinal;D:TVector3;UV:TVector2;
+begin
+  Check(not ArchitectureAlbedo(Vector2(1,1),D),'atlas UV must use the texture');
+  Check(not ArchitectureAlbedo(Vector2(-1,ARCHITECTURE_UV_MARKER),D),'invalid payload');
+  Check(not ArchitectureAlbedo(Vector2($1000000,ARCHITECTURE_UV_MARKER),D),'RGB overflow');
+  for K:=0 to ARCH_ROOF_VENT do
+    for I:=0 to 255 do begin
+      RGB:=(Cardinal(I) shl 16) or (Cardinal(255-I) shl 8) or ((I*71) and $FF);
+      UV:=ArchitectureUV(RGB,(I and 7)/7,(I mod 3)/2,K);
+      Check(ArchitectureAlbedo(UV,D),'authored material must be flat in reflection');
+      Check(Abs(D.X-Power(I/255,2.2))<0.000002,'linear red');
+      Check(Abs(D.Y-Power((255-I)/255,2.2))<0.000002,'linear green');
+      Check(Abs(D.Z-Power((RGB and $FF)/255,2.2))<0.000002,'linear blue');
+    end;
+end;
+procedure InterruptedCornice;
+var R:TArchitectureRecipe;C:TArchCasters;M:TMesh;Z:Single;
+begin
+  R:=Default(TArchitectureRecipe);
+  SetLength(R.Facades,1);
+  with R.Facades[0] do begin
+    A:=Vector3(0,0,0);B:=Vector3(10,0,0);
+    SetLength(Openings,2);
+    { Deliberately unsorted. A large arch and a door cut the plinth. }
+    with Openings[0] do begin
+      X:=7.4;Y:=0.58;W:=2.15;H:=2.55;Rise:=1.075;FrameWidth:=0.055;
+    end;
+    with Openings[1] do begin
+      X:=1.8;Y:=0;W:=1.2;H:=2.4;Door:=True;FrameWidth:=0.075;
+    end;
+    SetLength(Components,2);
+    with Components[0] do begin
+      Kind:=acCornice;X:=5;Y:=0.48;Z:=0;W:=10;H:=0.36;D:=0.04;Count:=1;
+    end;
+    Components[1]:=Components[0];Components[1].Y:=3.38;
+    Components[1].H:=0.12;Components[1].D:=0.15;
+  end;
+  M:=TMesh.Create;
+  try
+    EmitArchitecturalParts(R,0,6.4,8,M,C);
+    Check(not Ray(M,7.89,0.732,True,Z),'cornice behind the window frame must stop at the reveal');
+    Check(not Ray(M,1.94,0.72,True,Z),'cornice must not bar a doorway');
+    Check(Ray(M,0.55,0.72,True,Z) and (Z>0.02),'first span remains');
+    Check(Ray(M,3.8,0.72,True,Z) and (Z>0.02),'middle span remains');
+    Check(Ray(M,9.3,0.72,True,Z) and (Z>0.02),'last span remains');
+    Check(Ray(M,7.4,3.475,True,Z) and (Z>0.10),'inter-storey projection remains');
+    Check(Length(C)=4,'coarse casters must also respect the openings');
+  finally M.Free end;
+end;
+procedure AddressPanel;
+var Sign,Before:TFacadeSign;Face:TArchFacade;I,J:Integer;Q:TArchOpening;
+begin
+  Face:=Default(TArchFacade);Face.A:=Vector3(0,0,0);Face.B:=Vector3(34,0,0);
+  Sign.X:=32.22;Sign.Y:=3.58;Sign.W:=2.56;Sign.H:=0.75;Before:=Sign;
+  Check(FitFacadeSign(Face,6.9,Sign) and (Abs(Sign.X-Before.X)<0.001) and
+    (Abs(Sign.Y-Before.Y)<0.001) and (Abs(Sign.W-Before.W)<0.001),'free address placement changed');
+  SetLength(Face.Openings,18);SetLength(Face.Components,1);
+  with Face.Components[0] do begin
+    Count:=1;Kind:=acCornice;X:=17;W:=34;Y:=3.38;H:=0.12;D:=0.15;
+  end;
+  for I:=0 to 1 do for J:=0 to 8 do with Face.Openings[I*9+J] do begin
+    X:=(J+0.5)*34/9;Y:=1.05+3.03*I;W:=1.45;H:=1.75;FrameWidth:=0.085;
+  end;
+  Check(FitFacadeSign(Face,6.9,Sign),'can fit the sign on a pier');
+  Check((Sign.W>=Before.W*0.50) and (Sign.W<=Before.W),'scale bounds');
+  Check(Abs(Sign.W*Before.H-Sign.H*Before.W)<0.0001,'text aspect ratio');
+  Check((Sign.Y+Sign.H/2<3.38) or (Sign.Y-Sign.H/2>3.5),'cornice splits number');
+  for Q in Face.Openings do
+    Check((Abs(Sign.X-Q.X)>(Sign.W+Q.W)*0.5+Q.FrameWidth) or
+      (Sign.Y-Sign.H/2>Q.Y+Q.H+Q.FrameWidth) or (Sign.Y+Sign.H/2<Q.Y-Q.FrameWidth),
+      'plate through window');
+  with Face.Components[0] do begin Y:=0;H:=7 end;
+  Sign:=Before;
+  Check(not FitFacadeSign(Face,6.9,Sign),'a filled face cannot carry an automatic sign');
+  Check(Sign.W=Before.W,'failed layout mutated source');
+end;
+begin AddressPanel;InterruptedCornice;ReflectionPaint;Run;AllComponents;DecorationChecks;ReversedFacade;Writeln('PASS ',Checks) end.

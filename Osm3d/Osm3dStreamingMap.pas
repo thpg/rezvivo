@@ -31,7 +31,7 @@ uses UiTranslations,
   Osm3dPrevTexFetcher,   { превью-текстуры по блокам (.ptex.png) }
   Osm3dWarmupOverlay,    { плоский прогрев маршрута — общий для студии и игры }
   Osm3dHeightmap,        { THeightmap / THeightmapSampler — source-height dump }
-  Osm3dTileX3D, Osm3dSoundscape, Osm3dTravelRoads, Osm3dVehicleData, Osm3dVehicleEnrichment,
+  Osm3dTileX3D, Osm3dSoundscape, Osm3dTravelRoads, Osm3dVergeObjects, Osm3dVehicleData, Osm3dVehicleEnrichment,
   Osm3dTilePreview,
   CastleRenderOptions,   { stVertex / stFragment для TEffectPartNode.ShaderType }
   Osm3dEffectUtils,   { ChainEffectApp — навесить блендинг-эффект на меш земли }
@@ -148,6 +148,7 @@ type
     HasMarineWater: Boolean; { captured before the source model is released }
     Soundscape: TSoundscapeField;
     TravelRoads:TTravelRoadIndex;
+    VergeObjects:TVergeObjectIndex;
     Vehicles:TTileVehicles;
     { Set once the snapped-route (green) cluster has been parented to
       this tile — guards against the completion sweep and a later
@@ -226,7 +227,7 @@ type
     BatchBorder: TBorderWorldMap;
     Assembled:   TAssembledScenes;
     PreparedGround:TPreparedCachedGround;
-    PrepareGround:Boolean;
+    PrepareGround,PrepareBuildings:Boolean;
     ManualScaleLat:Double;
     Trees:       TTileTreeRecArray;
     TAsm0:       QWord;
@@ -664,7 +665,7 @@ type
     procedure FreeRemainingAssembleJobs;
     procedure MountTileTrees(const ACenter: TVector3;
       const ATrees: TTileTreeRecArray);
-    procedure MountTileGrass(ACT: TCacheTile; AModel: TTileModel;const Verges:TTileVerges);
+    procedure MountTileGrass(ACT: TCacheTile; AModel: TTileModel;const Curbs:TCurbMesh);
 
     { Отладочные FIT-сферы — ОДИН запечённый меш на цвет (замена кластеров
       на тайл: тысячи TShapeNode давали тысячи draw-call и роняли FPS).
@@ -980,6 +981,7 @@ type
       under the deck, missing green Y (disappearing spheres), way flips.
       Optionally refreshes Y from resident tiles first. }
     function NearbyTravelRoads(const P:TVector3;Radius:Single):TTravelRoads;
+    function NearbyVergeObjects(const P:TVector3;Radius:Single):TVergeDiscs;
     function NearbyParkedVehicles(const P:TVector3;Radius:Single):TTileVehicles;
     function AnalyzeSnapPathJSON(ARefreshY: Boolean = True;
       ABridgeClearM: Single = 1.5): string;
@@ -2899,6 +2901,8 @@ begin
         end;
         CpuReady:=(I<Length(CpuData))and PreparedTileCpuMatches(CpuData[I],
           AModels[J],CT.Tile,CpuSerial,FOrigin,CT.CenterX,CT.CenterZ,TileScaleX(CT.Tile));
+        if CpuReady then CT.VergeObjects:=CpuData[I].VergeObjects
+        else CT.VergeObjects:=BuildVergeObjects(AModels[J],CT.CenterX,CT.CenterZ,TileScaleX(CT.Tile));
         CpuGroundNeeded:=not((GpuGroundMode=ggGpu)and(CT.GpuGround<>nil));
         if CpuReady and(not CpuGroundNeeded or CpuData[I].GroundWasCpu)then begin
           if not CpuGroundNeeded then begin
@@ -2922,7 +2926,7 @@ begin
             FGrassRenderer.AdoptSource(CpuData[I].Grass[GrassSourceIndex],CT.CenterX,CT.CenterZ);
           Inc(GrassAdopted);
         end else begin
-          MountTileGrass(CT, AModels[J],Assembled.Tiles[I].CurbVertices.Verges);
+          MountTileGrass(CT, AModels[J],Assembled.Tiles[I].CurbVertices);
           if FGrassRenderer<>nil then Inc(GrassFallback);
         end;
         Assembled.Tiles[I].CurbVertices:=Default(TCurbMesh);
@@ -3494,7 +3498,7 @@ begin
   Result := Result + #10 + '  => ' + verdict;
 end;
 
-procedure TOsm3dStreamingMap.MountTileGrass(ACT:TCacheTile;AModel:TTileModel;const Verges:TTileVerges);
+procedure TOsm3dStreamingMap.MountTileGrass(ACT:TCacheTile;AModel:TTileModel;const Curbs:TCurbMesh);
 var Prepared:TPreparedGrassSources;I:Integer;Rec:TTileMeshRec;
 begin
   if(FGrassRenderer=nil)or(ACT=nil)or(AModel=nil)then Exit;
@@ -3505,7 +3509,7 @@ begin
       LogMain(CompositeCarveDiag(Rec.Mesh,Rec.MatIds,ACT.CenterX,ACT.CenterZ));
   end;
   Prepared:=PrepareTileGrass(AModel,ACT.CenterX,ACT.CenterZ,
-    TileScaleX(AModel.TileId),CaptureGrassSourceRules,Verges);
+    TileScaleX(AModel.TileId),CaptureGrassSourceRules,Curbs.Verges,Curbs.EntryPads);
   FGrassRenderer.RemoveTile(ACT.CenterX,ACT.CenterZ);
   for I:=0 to High(Prepared)do FGrassRenderer.AdoptSource(Prepared[I],ACT.CenterX,ACT.CenterZ);
 end;
@@ -3619,6 +3623,17 @@ begin
     FreeAndNil(UploadPreview);
   end;
   FreeAndNil(TravelRoads);FreeAndNil(Soundscape);FreeAndNil(GpuGround);inherited;
+end;
+
+function TOsm3dStreamingMap.NearbyVergeObjects(const P:TVector3;Radius:Single):TVergeDiscs;
+var CT:TCacheTile; N:Integer;
+begin
+  Result:=nil;
+  if (FTileIndex=nil) or (Radius<=0) then Exit;
+  N:=0;
+  for CT in FTileIndex.Values do
+    CollectVergeObjects(CT.VergeObjects,P,Radius,Result,N);
+  SetLength(Result,N);
 end;
 
 function TOsm3dStreamingMap.NearbyTravelRoads(const P:TVector3;Radius:Single):TTravelRoads;
@@ -7273,7 +7288,33 @@ begin
 end;
 
 function TOsm3dStreamingMap.PrepareFutureCamera(const Request:TCameraPrefetchRequest;out FollowReady:Boolean):Boolean;
-var I,J,K,N,Role,SampleIndex:Integer;P:TVector3;Id:TGeoTileId;Tile:TCacheTile;CameraTiles:TGeoTileIdArray;
+const Primary=1;Follow=2;FollowStart=4;
+var I,J,K,N,Role,SampleIndex:Integer;P,D,U:TVector3;Id:TGeoTileId;Tile:TCacheTile;CameraTiles:TGeoTileIdArray;
+    Path:TCameraPrefetchPath;CheckedRise,SharedRise,Mounted:Boolean;
+    LiveTiles:TGeoTileIdArray;
+  function SharedDistantTile(const AId:TGeoTileId):Boolean;
+  var Box:TLatLonBox;A,B:TVector3;Index:Integer;
+  begin
+    if not CheckedRise then begin
+      CheckedRise:=True;
+      World.MainCamera.GetWorldView(P,D,U);
+      SharedRise:=CameraRiseTracksFollow(Request,P,D);
+      if SharedRise then begin
+        Path:=BuildCameraPrefetchPath(Request);
+        LiveTiles:=FStreamer.CameraUploadTiles(FProj.Unproject(P.X,P.Z));
+      end;
+    end;
+    if not SharedRise then Exit(False);
+    { The ordinary follow forecast can lie across a tile selection
+      boundary from the current lens, notably at the top of the lift. }
+    Index:=0;
+    while (Index<Length(LiveTiles)) and (LiveTiles[Index].ToKey<>AId.ToKey) do Inc(Index);
+    if Index=Length(LiveTiles) then Exit(False);
+    Box:=FCache.Grid.TileBox(AId);
+    A:=FProj.Project(TLatLon.Make(Box.MinLat,Box.MaxLon));
+    B:=FProj.Project(TLatLon.Make(Box.MaxLat,Box.MinLon));
+    Result:=CameraTileBeyondRise(Path,A,B);
+  end;
 begin
   Result:=True;FollowReady:=Request.HasFollow;
   if FDestroying or(World=nil)or(FCache=nil)or(FProj=nil)or(FStreamer=nil)or
@@ -7284,7 +7325,8 @@ begin
       a speculative cut evict the route needed to return to the riders. }
     for I:=CameraPrefetchTotalViews(Request)-1 downto 0 do begin
       SampleIndex:=I;P:=CameraPrefetchView(Request,SampleIndex).Position;
-      if I>=CameraPrefetchViewCount then Role:=2 else Role:=1;
+      if I>=CameraPrefetchViewCount then Role:=Follow else Role:=Primary;
+      if I=CameraPrefetchViewCount then Role:=Role or FollowStart;
       CameraTiles:=FStreamer.CameraUploadTiles(FProj.Unproject(P.X,P.Z));
       for J:=0 to High(CameraTiles)do begin
         Id:=CameraTiles[J];K:=0;
@@ -7300,12 +7342,21 @@ begin
     RefreshPinnedUnion;
   end;
   WantFutureCameraTiles;
-  for I:=0 to High(FFutureCameraPins)do
-    if not FTileIndex.TryGetValue(FFutureCameraPins[I].ToKey,Tile)or
-      (Tile.Scene=nil)or not Tile.Scene.MountReadyForRender then begin
-      if(FFutureCameraRoles[I]and 1)<>0 then Result:=False;
-      if(FFutureCameraRoles[I]and 2)<>0 then FollowReady:=False;
-    end;
+  CheckedRise:=False;SharedRise:=False;
+  for I:=0 to High(FFutureCameraPins)do begin
+    Mounted:=FTileIndex.TryGetValue(FFutureCameraPins[I].ToKey,Tile);
+    if Mounted and (Tile.Scene<>nil) and Tile.Scene.MountReadyForRender then Continue;
+    Role:=FFutureCameraRoles[I];
+    if (Role and Follow)<>0 then FollowReady:=False;
+    if (Role and Primary)=0 then Continue;
+    { Switching rear heights keeps the same streamed backdrop. Only an
+      absent distant tile shared with the live and follow views may finish
+      later. Keep every pin and request, require mounted scenes to be ready
+      and never certify the independent return path from this exception. }
+    if Request.RearLiftTransition and not Mounted and ((Role and FollowStart)<>0)
+       and SharedDistantTile(FFutureCameraPins[I]) then Continue;
+    Result:=False;
+  end;
 end;
 
 procedure TOsm3dStreamingMap.PurgeFarBatches(const ACamPos: TVector3);
@@ -8489,7 +8540,7 @@ begin
         if Job.PrepareGround and not Terminated then begin
           CpuStarted:=GetTickCount64;
           Job.PreparedGround:=TPreparedCachedGround.Create(Job.Models,
-            Job.CpuOrigin,Job.CpuScaleX,Job.ManualScaleLat,Job.CpuHeightmapZoom);
+            Job.CpuOrigin,Job.CpuScaleX,Job.ManualScaleLat,Job.CpuHeightmapZoom,Job.PrepareBuildings);
           if(GetTickCount64-CpuStarted>=20)or
             (GetEnvironmentVariable('REZVIVO_TILE_MOUNT_PROFILE')='1')then
             FMap.LogMain(Format('TILE_GROUND_PREPARE worker=1 serial=%d elapsed_ms=%d',
@@ -8595,6 +8646,7 @@ begin
   Job.CpuMode:=GpuGroundMode;Job.CpuGrass:=FGrassRenderer<>nil;Job.CpuOrigin:=FOrigin;
   Job.CpuHeightmapZoom:=FHeightmapZoom;
   Job.PrepareGround:=RenderRoadsActive and RenderLanduseActive;
+  Job.PrepareBuildings:=RenderBuildingsActive;
   Job.ManualScaleLat:=FManualScaleLat;
   SetLength(Job.CpuScaleX,N);
   for I:=0 to N-1 do if AModels[I]<>nil then
@@ -8694,13 +8746,9 @@ begin
   begin
     if not FTileIndex.ContainsKey(Job.Ids[I].ToKey) then Continue;
     FStreamer.MarkUploaded(Job.Ids[I]);
-    if Job.Models[I]<>nil then
-      if FStreamer.AlreadyOnDisk(Job.Ids[I])then
-        FreeAndNil(Job.Models[I])
-      else begin
-        FStreamer.EnqueueSave(Job.Ids[I],Job.Models[I]);
-        Job.Models[I]:=nil;
-      end;
+    { This model contains neighbour-specific seam adjustments. The
+      generator already submitted the independent cache source. }
+    FreeAndNil(Job.Models[I]);
     SwapGreenToDetail(Job.Ids[I]);
     Inc(FDiagMounted);
   end;

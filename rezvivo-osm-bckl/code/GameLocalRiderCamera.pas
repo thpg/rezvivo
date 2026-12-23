@@ -22,6 +22,7 @@ type
     constructor Create;
     destructor Destroy;override;
     procedure Reset;
+    procedure BeginManualShot(Camera:TCinematicCamera;const Agents:array of TPhysicalAgent);
     function Update(Dt:Single;Camera:TCinematicCamera;Viewport:TCastleViewport;
       const Agents:array of TPhysicalAgent):Integer;
     property SelectedIndex:Integer read FSelected;
@@ -51,6 +52,20 @@ begin
   FGroupShot:=False;FShotRadius:=0;
   FNextValid:=False;
 end;
+procedure TLocalRiderCamera.BeginManualShot(Camera:TCinematicCamera;const Agents:array of TPhysicalAgent);
+begin
+  if (Camera=nil) or (Length(Agents)<2) or (FSelected<0) or
+     (FSelected>High(Agents)) or not ValidAgent(Agents[FSelected]) then Exit;
+  FNextValid:=False;
+  Camera.CancelPlannedShot;
+  FDwell:=6;
+  if FGroupShot then begin
+    { There is no head, crank or lane on the virtual group centre. }
+    FGroupShot:=False;FShotRadius:=0;Camera.GroupRadius:=0;
+    Camera.Retarget(Agents[FSelected].Actor.Transform,Agents[FSelected].Path,True);
+  end;
+end;
+
 function TLocalRiderCamera.ValidAgent(A:TPhysicalAgent):Boolean;
 begin
   Result:=(A<>nil)and(A.State<>nil)and(A.Actor<>nil)and(A.Actor.Transform<>nil);
@@ -117,7 +132,7 @@ begin
   Camera.ExternalSubjectDirector:=True;
   { Finish short encounters before selecting another participant. Only the
     normal shot timer is managed here; event logic keeps its usual guards. }
-  if Camera.Mode in[cmPuddle,cmRiderPass,cmInteraction]then begin
+  if Camera.Mode in TimedCameraShots+[cmPuddle,cmRiderPass,cmInteraction]then begin
     if FNextValid then begin Camera.CancelPlannedShot;FNextValid:=False end;
     Camera.GroupRadius:=0;Result:=FSelected;Exit;
   end;

@@ -245,7 +245,8 @@ begin
       FWeightsSource := Lines.Text;
     finally Symbols.Free;Lines.Free end;
     if FPreparedExpressions<>nil then begin
-      SetLength(FPrepareScratch,FPreparedExpressions.NodeCount);
+      FPreparedExpressions.Finish;
+    SetLength(FPrepareScratch,FPreparedExpressions.NodeCount);
       SetLength(FPrepareWeights,FPreparedExpressions.Count);
       SetLength(FPrepareInputs,Rig.JointCount*3+7);
       FPreparedList.Count:=FPreparedExpressions.Count;

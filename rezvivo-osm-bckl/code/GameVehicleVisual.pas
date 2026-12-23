@@ -14,6 +14,7 @@ type
       Definition,RequestedDefinition:TVehicleRigDefinition;
       BodyCenter,Dimensions:TVector3;
       Placement,GroundPose,Body:TTransformNode;
+      Detail:TSwitchNode;
       Anchor,Steer,Spin:array[0..MaxVehicleWheels-1]of TTransformNode;
     end;
     var FModels:array of TPreparedModel;
@@ -21,7 +22,7 @@ type
     FDefinition:TVehicleRigDefinition;
     FPlacement,FGroundPose,FBody:TTransformNode;
     FAnchor,FSteer,FSpin:array[0..MaxVehicleWheels-1]of TTransformNode;
-    FModelChoice:TSwitchNode;
+    FModelChoice,FCabin:TSwitchNode;
     FPublishedSteerRotation,FPublishedSpinRotation:array[0..MaxVehicleWheels-1]of TVector4;
     FPhase:array[0..MaxVehicleWheels-1]of Double;
     FSteerAngle,FGroundResidual,FTravel:array[0..MaxVehicleWheels-1]of Single;
@@ -143,7 +144,7 @@ end;
 
 procedure TVehicleVisual.PrepareModel(Source:TGroupNode;const Definition:TVehicleRigDefinition;
   const Dimensions:TVector3);
-var I,Index:Integer;Body:TAbstractChildNode;Model:TPreparedModel;
+var I,Index:Integer;Body,Detail:TAbstractChildNode;Model:TPreparedModel;
   Wheels:array[0..MaxVehicleWheels-1]of TAbstractChildNode;
 begin
   if ModelIndex(Source,Definition,Dimensions)>=0 then Exit;
@@ -182,6 +183,13 @@ begin
     Model.GroundPose:=TTransformNode.Create;Model.Placement.AddChildren(Model.GroundPose);
     Model.Body:=TTransformNode.Create;Model.Body.Center:=Model.BodyCenter;
     Model.GroundPose.AddChildren(Model.Body);Model.Body.AddChildren(Body);
+    if Body<>Source then begin
+      Detail:=Source.FindNode(TShapeNode,'RV_CabinDetail',[fnNilOnMissing]) as TShapeNode;
+      if Detail<>nil then begin
+        Model.Detail:=TSwitchNode.Create;Model.Detail.WhichChoice:=0;
+        Model.Body.AddChildren(Model.Detail);Model.Detail.AddChildren(Detail);
+      end;
+    end;
     for I:=0 to Model.Definition.Count-1 do begin
       Model.Anchor[I]:=TTransformNode.Create;Model.GroundPose.AddChildren(Model.Anchor[I]);
       Model.Steer[I]:=TTransformNode.Create;Model.Anchor[I].AddChildren(Model.Steer[I]);
@@ -245,6 +253,7 @@ begin
     Rotate(FSteer[I],FPublishedSteerRotation[I]);
     Rotate(FSpin[I],FPublishedSpinRotation[I]);
   end;
+  FCabin:=FModels[Index].Detail;
   FModelChoice.WhichChoice:=Index;
 end;
 
@@ -380,6 +389,12 @@ begin
     Exit;
   end;
   Waking:=FSuspended;FSuspended:=False;WasContacts:=FContactsActive;WasSpin:=FSpinActive;
+  { Reuse the projected wheel size already computed for the tyres. A
+    13 px wheel corresponds to a plate only two to three pixels high. }
+  if FCabin<>nil then begin
+    if (WheelPixels>=15)and(FCabin.WhichChoice<>0) then FCabin.WhichChoice:=0
+    else if (WheelPixels<11)and(FCabin.WhichChoice=0) then FCabin.WhichChoice:=-1;
+  end;
   { Hysteresis is measured in physical output pixels, not arbitrary metres. }
   FSpinActive:=(WheelPixels>=5)or(FSpinActive and(WheelPixels>=3));
   FContactsActive:=(FDefinition.Count>0)and
@@ -474,6 +489,7 @@ function TVehicleVisual.Diagnostics:TJSONObject;
 var I:Integer;Rows:TJSONArray;W:TJSONObject;Hub:TVector3;
 begin
   Result:=TJSONObject.Create;Result.Add('wheel_count',FDefinition.Count);
+  Result.Add('cabin_detail',(FCabin<>nil) and (FCabin.WhichChoice=0));
   Result.Add('wheel_pixels',FPixels);Result.Add('wheel_animation',FSpinActive);
   Result.Add('suspension_contacts',FContactsActive);Result.Add('suspension_weight',FDetail);
   Result.Add('visual_suspended',FSuspended);

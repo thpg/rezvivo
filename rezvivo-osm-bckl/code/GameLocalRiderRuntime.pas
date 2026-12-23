@@ -215,7 +215,7 @@ begin
   View.InsertFront(Metrics);Metrics.SetGridSlot(FIndex,Count);Labels:=Metrics.Labels;
   Hud.SetLabels(Labels);
   WorkoutHud:=TWorkoutHud.Create(Owner);WorkoutHud.ProfileIndex:=FIndex;
-  WorkoutHud.OnFinishRide:=@FinishClick;View.InsertFront(WorkoutHud);
+  WorkoutHud.IndividualFinish:=True;WorkoutHud.OnFinishRide:=@FinishClick;View.InsertFront(WorkoutHud);
   Bike.AnimateFrame(Single(0));
 end;
 

@@ -22,7 +22,7 @@ var
   I,J,First,Corners:Integer;M:TManhole;U,V,P,N:TVector3;S,T,TX,TY,Angle:Single;
 begin
   Result:=nil;if Length(Points)=0 then Exit;
-  Shape:=TShapeNode.Create('Manholes');Geo:=TIndexedFaceSetNode.Create;
+  Shape:=TShapeNode.Create(MANHOLE_SHAPE_NAME);Geo:=TIndexedFaceSetNode.Create;
   Shape.Geometry:=Geo;
   Coord:=TCoordinateNode.Create;Normal:=TNormalNode.Create;UV:=TTextureCoordinateNode.Create;
   Geo.Coord:=Coord;Geo.Normal:=Normal;Geo.TexCoord:=UV;

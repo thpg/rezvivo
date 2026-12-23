@@ -423,8 +423,8 @@ var
   end;
 
   { ушить полость: Poly[0..wn-1] — простой CCW-многоугольник (цикл).
-    Ear-clip на целых предикатах; коллинеарная вершина отбрасывается
-    без эмита; страховка от зацикливания — веер. }
+    Ear-clip на целых предикатах сохраняет вершины на прямых участках
+    границы. Защита от зацикливания — веер. }
   procedure StitchPoly;
   var
     n2, i2, j2, ip, inx: Integer;
@@ -446,15 +446,11 @@ var
         Pb := T.Pts[Poly[i2]];
         Pc := T.Pts[Poly[inx]];
         a2 := Tri2Area(Pa, Pb, Pc);
-        if a2 = 0 then
-        begin
-          { коллинеарная вершина — просто выпадает из цикла }
-          for j2 := i2 to n2 - 2 do Poly[j2] := Poly[j2 + 1];
-          Dec(n2);
-          ear := True;
-          Break;
-        end;
-        if a2 < 0 then Continue;   { рефлексная — не ухо }
+        { A collinear vertex may be the endpoint of the NEXT constraint.
+          Clipping it away leaves an orphan in T.Pts. InsertPoint then
+          returns that index, with no adjacent triangle to cut. Keep it
+          until an adjacent convex ear can include it. }
+        if a2 <= 0 then Continue;
         blocked := False;
         for j2 := 0 to n2 - 1 do
         begin

@@ -211,6 +211,10 @@ begin
         if (W.Tags.Get('bridge','no')<>'no')or(W.Tags.Get('tunnel','no')<>'no') then Continue;
       end;
       ClassId:=SurfaceClass(Mat);if (ClassId<0)or(M.Normal.Y<0.9) then Continue;
+      { Broad paved lots have no kerb or corridor to interrupt the twelve
+        metre candidate lattice. Thin inferred covers only, independently
+        of the position, rotation and cover style selected from Seed. }
+      if (Mat=GROUND_MAT_ASPHALT) and ((Hash(GX xor $5FAD,GZ xor $3A8E) and 3)<>0) then Continue;
       if (ClassId=2)and((NearDist>12)or((Seed and 7)<>1)) then Continue;
       case ClassId of
         0:M.Kind:=(Seed shr 18)mod 4;

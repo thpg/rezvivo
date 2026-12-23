@@ -23,6 +23,7 @@ type
   public
     constructor Create(AOwner:TComponent); override;
     procedure ReleaseScene;
+    procedure Collapse;
     procedure Update(const SecondsPassed:Single;var HandleInput:Boolean); override;
     property Expanded:Boolean read GetExpanded;
     property Suspended:Boolean read FSuspended write FSuspended;
@@ -114,23 +115,26 @@ end;
 function TGraphicsPreview.GetExpanded:Boolean;
 begin
   Result:=FMode=1;
-  {$ifndef ANDROID}
-  if (FMode=0) and (Container<>nil) then
-    Result:=(Container.UnscaledWidth>=1180) and (Container.UnscaledHeight>=690);
-  {$endif}
 end;
+
+procedure TGraphicsPreview.Collapse;
+begin
+  FMode:=0;
+  ReleaseScene;
+end;
+
 procedure TGraphicsPreview.TogglePreview(Sender:TObject);
 begin
   if FIsWindow then begin Container.PopView(FWindow);Exit end;
-  if (Container<>nil) and (Container.UnscaledHeight<600) then begin
+  if (Container<>nil) and ((Container.UnscaledHeight<600)or
+     ((Parent<>nil)and(Parent.EffectiveHeight<430))) then begin
     if FWindow=nil then begin
       FWindow:=TGraphicsPreviewWindow.Create(Self);
       TGraphicsPreviewWindow(FWindow).FPreview.FWindow:=FWindow;
     end;
     Container.PushView(FWindow);Exit;
   end;
-  if GetExpanded then FMode:=2 else FMode:=1;
-  if not GetExpanded then ReleaseScene;
+  if GetExpanded then Collapse else FMode:=1;
 end;
 
 procedure TGraphicsPreview.ReleaseScene;

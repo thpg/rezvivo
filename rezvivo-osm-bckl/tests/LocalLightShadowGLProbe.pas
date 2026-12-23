@@ -1,9 +1,9 @@
 program LocalLightShadowGLProbe;
 {$mode objfpc}{$H+}
-uses SysUtils, Math, CastleWindow, CastleViewport, CastleCameras, CastleProjection,
+uses SysUtils, Math, CastleFilesUtils, CastleWindow, CastleViewport, CastleCameras, CastleProjection,
   CastleScene, CastleVectors, CastleImages, CastleLog, CastleRenderOptions,
   CastleTransform, X3DNodes, X3DFields, SceneDaylight, Osm3dFixedLights, GameScreenFX, GamePedestrianShadow,
-  GameLocalLightShadows;
+  GameLocalLightShadows, Osm3dGroundContacts, GameDogModels, GameDogMotion, GameDogShadow;
 
 type
   TSample=record Left,Right,Contact,Clear:Integer end;
@@ -15,6 +15,7 @@ var
   Root:TX3DRootNode;
   Scene:TCastleScene;
   Output:string;
+  Animal:TDogShadow;
 
 procedure Box(const Size,Position:TVector3;Floor:Boolean;WallAngle:Single=0);
 var T:TTransformNode; S:TShapeNode; A:TAppearanceNode; B:TBoxNode;
@@ -72,7 +73,8 @@ begin
 end;
 
 { Channel 1 is the bike, 2 the car, 3 both, 4 car plus a local bot. }
-function Sample(const Name:string;Lights:Integer;Shadows:Boolean;Channel:Integer=0;People:Integer=0):TSample;
+function Sample(const Name:string;Lights:Integer;Shadows:Boolean;Channel:Integer=0;People:Integer=0;Foot:Boolean=False;Dog:Boolean=False;
+  Pressure:Single=1;Underside:Boolean=False):TSample;
 var Beams:TRideBeams;Bots:TBotHeadlights;Img:TRGBImage;Count,Offered:Integer;
   function Red(X,Z:Single):Integer;
   var I,J,T:Integer;
@@ -100,8 +102,12 @@ begin
   FX.UpdateDaylight(Beams,Bots,Count);
   FX.BeginLocalShadows(Shadows,True,Beams,Bots,Count);
   for Offered:=0 to People-1 do AddPerson(Offered*0.25);
+  if Dog then FX.LocalShadows.ConsiderBody(Animal.Body);
+  if Foot then FX.LocalShadows.Ground.Offer(Vector3(0,0,-1.35),0.14,TVector3.Zero,Pressure);
+  if Underside then FX.LocalShadows.Ground.ShadeBody(Vector3(0,0,-1.35),Vector3(1,0,0),0.45,0.17);
   FX.LocalShadows.Publish;
-  Check(FX.LocalShadows.PersonCount=Ord(Shadows)*Min(People,PersonShadowLimit),
+  Check(FX.LocalShadows.GroundCount=(Ord(Foot)+Ord(Underside))*Ord(Shadows),'stale ground contact in '+Name);
+  Check(FX.LocalShadows.PersonCount=Ord(Shadows)*Min(People+Ord(Dog),PersonShadowLimit),
     'stale or truncated pedestrian shadow list');
   Img:=Window.SaveScreen;Img.Free;
   Img:=Window.SaveScreen;
@@ -174,11 +180,161 @@ begin
   end;
 end;
 
-var Empty,Unblocked,One,Two,Restored,Player,Car,Pair,BotPair,PlayerOpen,CarOpen:TSample;
+{ A porch casts onto its own wall even when its thin overhang has
+  already left the depth buffer. The fixture sits 8 cm from the right end. }
+procedure Porch;
+var P,B:TFixedLampPoints;Wall:TShapeNode;Flat,Cast,Off:TRGBImage;
+    Shadow,Open,Direct,Side,Dark,Shift:Integer;
+  function Draw(Count:Integer;Shadows:Boolean):TRGBImage;
+  var Beams:TRideBeams;Bots:TBotHeadlights;UntilTick:QWord;
+  begin
+    Beams:=Default(TRideBeams);Bots:=Default(TBotHeadlights);
+    FX.ProbeLampLimit:=Count;
+    UntilTick:=GetTickCount64+2500;
+    repeat
+      FX.UpdateDaylight(Beams,Bots,0,Shadows);
+      FX.BeginLocalShadows(Shadows,True,Beams,Bots,0);
+      FX.LocalShadows.Publish;
+      Result:=Window.SaveScreen;
+      if (Count=0) or (Result.PixelPtr(400,187)^.X>36) then Exit;
+      Result.Free;
+      Check(GetTickCount64<UntilTick,'porch light missing');
+      Sleep(2);
+    until False;
+  end;
+begin
+  Scene.Exists:=False;Root:=TX3DRootNode.Create;
+  Box(Vector3(11,7,0.10),Vector3(0,2,-0.05),False);
+  Wall:=TTransformNode(Root.FdChildren[0]).FdChildren[0] as TShapeNode;
+  SetLength(P,1);P[0]:=Vector4(0,0,0.22,-4.6);
+  SetLength(B,1);B[0]:=Vector4(0,0.26,1.01,2);
+  RegisterFixedLamps(Wall,P,B);
+  Scene:=TCastleScene.Create(Window);Scene.Load(Root,True);View.Items.Add(Scene);
+  Camera.ProjectionType:=ptOrthographic;Camera.Orthographic.Origin:=Vector2(0.5,0.5);
+  Camera.Orthographic.Width:=8;Camera.Orthographic.Height:=5;
+  Camera.SetView(Vector3(0,2,7),Vector3(0,0,-1),Vector3(0,1,0));
+  Off:=nil;Flat:=nil;Cast:=nil;
+  try
+    Off:=Draw(0,True);Flat:=Draw(1,False);Cast:=Draw(1,True);
+    SaveImage(Cast,Output+'porch.png');
+    Dark:=Off.PixelPtr(345,325)^.X;
+    Shadow:=Cast.PixelPtr(345,325)^.X;
+    Open:=Flat.PixelPtr(345,325)^.X;
+    Direct:=Cast.PixelPtr(345,192)^.X;
+    Side:=Cast.PixelPtr(506,325)^.X;
+    Writeln('porch ',Dark,' ',Shadow,' ',Open,' ',Direct,' ',Side);
+    Check(Shadow<=Dark+6,'porch leaks onto upper floor');
+    Check((Open>=Dark+12)and(Side>=Dark+10)and(Direct>=Dark+28),'lost porch illumination');
+    for Shift:=1 to 25 do
+      Check(Cast.PixelPtr(386+Shift*3,325)^.X+2>=Cast.PixelPtr(383+Shift*3,325)^.X,
+        'porch penumbra reverses direction');
+  finally Off.Free;Flat.Free;Cast.Free end;
+end;
+
+procedure CheckLimits;
+var I,Used,N:Integer;Contacts:TGroundContacts;Grass:TGrassContactFrame;
+    Rows:array[0..LocalShadowBaseRows-1] of TVector4;
+begin
+  Check(LocalShadowBikeRows(LocalShadowSmallBikes,LocalShadowBaseRows)+PersonShadowStride<=LocalShadowBaseRows,
+    'mobile shadow budget');
+  for I:=1 to LocalShadowBikeLimit do
+    Check(LocalShadowBikeRows(I,512)-LocalShadowBikeRows(I-1,512)=
+      IfThen(I<=LocalShadowDetailedBikes,LocalShadowStride,LocalShadowCompactStride),'bike pose offset');
+  Contacts.Start(1,Vector3(8000,12,9),TMatrix4.Identity,True);
+  Contacts.Offer(Vector3(8000,12,90),1);
+  Contacts.Offer(Vector3(8000,12,10),0.1);
+  Contacts.Offer(Vector3(8000,12,-99),0.1);
+  Used:=0;Contacts.Publish(Grass,Rows,Used,N);
+  Check((N=0) and (Grass.Count=0) and (Used=0),'behind camera or distant contact');
+  for I:=32 downto 1 do Contacts.Offer(Vector3(8000,12,9-I*0.25),0.11);
+  Used:=Length(Rows)-8;Contacts.Publish(Grass,Rows,Used,N);
+  Check((N=3) and (Used=Length(Rows)) and (Grass.Count=GroundContactLimit),'short uniform budget');
+  Check((Grass.Rows[2].Z=-0.25) and (Rows[High(Rows)-1].Z=-0.75),'nearest contacts');
+  Contacts.Publish(Grass,Rows,Used,N);
+  Check((N=0) and (Grass.Count=GroundContactLimit),'full lighting budget must preserve grass');
+  Contacts.Start(1,Vector3(8000,12,9),TMatrix4.Identity,True);
+  Contacts.ShadeBody(Vector3(8000,12,7),Vector3(1,0,0),0.37,0.16);
+  Used:=0;Contacts.Publish(Grass,Rows,Used,N);
+  Check((N=1) and (Used=4) and (Grass.Count=0) and (Rows[3].W<0),'floating body bent grass');
+  Contacts.Offer(Vector3(8000,12,7),0.10,Vector3(1,0,0),0.2);
+  Used:=0;Contacts.Publish(Grass,Rows,Used,N);
+  Check((N=2) and (Used=6) and (Grass.Count=1) and (Abs(Grass.Rows[2].W-0.02)<0.0001)
+    and (Abs(Rows[2].W-0.1)<0.0001) and (Abs(Rows[3].W-0.2)<0.0001)
+    and (Rows[5].W<0),'lifted foot shrank the penumbra');
+  Used:=Length(Rows)-4;Contacts.Publish(Grass,Rows,Used,N);
+  Check((N=1) and (Rows[High(Rows)].W>0),'foot has priority over soft shading');
+  Contacts.Reset;Contacts.Publish(Grass,Rows,Used,N);
+  Check((Grass.Camera=0) and (Grass.Count=0) and (N=0),'stale camera');
+end;
+
+procedure CheckPressure(const Reference:TSample);
+var S,Mid:TSample;
+begin
+  S:=Sample('firm',0,True,0,0,True);
+  Mid:=Sample('light',0,True,0,0,True,False,0.4);
+  Check((Mid.Clear>S.Clear+3) and (Mid.Clear<Reference.Clear-3),'paw pressure response');
+  S:=Sample('soft',0,True,0,0,False,False,1,True);
+  Check((S.Clear<Reference.Clear-3) and (S.Left>=Reference.Left-2)
+    and (S.Right>=Reference.Right-2),'body contact limits');
+end;
+
+procedure CheckDog(const Reference:TSample);
+var Models:TDogCatalogue;Pose:TDogPose;Motion:TDogMotion;S:TSample;
+  Neutral,Changed:TRGBImage;
+  Saved:TDogShadow;
+  procedure CheckSilhouette(const Name:string);
+  var X,Y,N:Integer;
+  begin
+    Sample(Name,2,True,0,0,False,True);
+    Changed:=Window.SaveScreen;
+    try
+      N:=0;
+      for Y:=0 to Integer(Neutral.Height)-1 do
+        for X:=0 to Integer(Neutral.Width)-1 do
+          if Abs(Integer(Neutral.PixelPtr(X,Y)^.X)-Integer(Changed.PixelPtr(X,Y)^.X))>8 then Inc(N);
+      WriteLn(Name,' changed pixels ',N);
+      Check(N>6,'missing articulated shadow of '+Name);
+      Check(N<Integer(Neutral.Width*Neutral.Height) div 50,'unrelated shadow changed with '+Name);
+    finally Changed.Free end;
+    Animal:=Saved;
+  end;
+begin
+  Models:=TDogCatalogue.Create;
+  try
+    Motion:=Default(TDogMotion);
+    PoseDog(Models.Models[dbShepherd],Motion,Pose);
+    PlaceDog(Pose.Bones,Vector3(0,0,-1.15),Vector3(1,0,0));
+    ReadDogShadow(Models.Models[dbShepherd],Pose,Motion,0,Animal);
+  finally Models.Free end;
+  S:=Sample('dog',2,True,0,0,False,True);
+  Check(S.Clear<Reference.Clear-15,'missing dog shadow under lamps');
+  Check((Abs(S.Left-Reference.Left)<=3) and (Abs(S.Right-Reference.Right)<=3),
+    'dog shadow affected unrelated pixels');
+  { Keep the body, endpoints and lamps fixed. A straight cylinder
+    from root to tip cannot respond to either of these changes. }
+  Saved:=Animal;
+  Neutral:=Window.SaveScreen;
+  try
+    Animal.Body.TailBend[0].Z+=0.12;
+    Animal.Body.TailBend[1].Z+=0.16;
+    CheckSilhouette('tail-bend');
+    Animal.Body.EarTip[0].Z-=0.115;
+    Animal.Body.EarTip[1].Z+=0.115;
+    CheckSilhouette('ears');
+  finally Neutral.Free end;
+  Sample('walkers',2,True,0,3,False,True);
+  S:=Sample('departed',2,True);
+  Check(Abs(S.Clear-Reference.Clear)<=2,'dog shadow after leaving');
+end;
+
+var Bare,Planted,Empty,Unblocked,One,Two,Restored,Player,Car,Pair,BotPair,PlayerOpen,CarOpen:TSample;
     Person,Vacant:TSample;Img:TRGBImage;
 begin
+  if FileExists('data/props/dogs.bin') then
+    ApplicationDataOverride:=IncludeTrailingPathDelimiter(ExpandFileName('data'));
   Output:=IncludeTrailingPathDelimiter(ExpandFileName(ParamStr(1)));ForceDirectories(Output);
   LogFileName:=Output+'render.log';InitializeLog;
+  CheckLimits;
   Window:=TCastleWindow.Create(nil);
   try
     Window.Visible:=False;Window.Width:=800;Window.Height:=500;
@@ -227,6 +383,7 @@ begin
       Check((Player.Left>Player.Right+14) and (Car.Right>Car.Left+14),'beam passed through obstacle');
       Check((Pair.Left>Car.Left+14) and (Pair.Right>Player.Right+14),'lost opposite beam');
       Check((Abs(Pair.Left-BotPair.Left)<3) and (Abs(Pair.Right-BotPair.Right)<3),'bot beam differs');
+      CheckDog(Two);
       Person:=Sample('person',2,True,0,1);
       { Also fill the short uniform array used before a context is available. }
       Sample('crowd',2,True,0,PersonShadowLimit+2);
@@ -235,7 +392,20 @@ begin
       Check((Abs(Person.Left-Two.Left)<=3) and (Abs(Person.Right-Two.Right)<=3),
         'person shadow affected unrelated pixels');
       Check(Abs(Vacant.Clear-Two.Clear)<=2,'person shadow after leaving');
+      FX.SetWorldSun(Vector3(0,1,0),True);FX.Enabled:=True;
+      SetDaylightHour(12);
+      Bare:=Sample('day-empty',0,True);
+      CheckPressure(Bare);
+      Planted:=Sample('day-foot',0,True,0,0,True);
+      Check(Planted.Clear<Bare.Clear-15,'missing contact in daylight');
+      Check(Abs(Planted.Left-Bare.Left)<2,'ground contact outside footprint');
+      Vacant:=Sample('day-clear',0,True);
+      Check(Abs(Vacant.Clear-Bare.Clear)<=2,'contact after leaving');
+      Vacant:=Sample('day-disabled',0,False,0,0,True);
+      Check(Abs(Vacant.Clear-Bare.Clear)<=2,'contact with shadows disabled');
+      FX.Enabled:=False;FX.SetWorldSun(Vector3(0,1,0),False);SetDaylightHour(23);
       Parapet;
+    Porch;
       SetDaylightHour(17.75);Check((SunShadowWeight>0) and (SunShadowWeight<1),'missing fade');
       SetDaylightHour(18);Check(SunShadowWeight=0,'evening horizon');
       SetDaylightHour(6);Check(SunShadowWeight=0,'morning horizon');

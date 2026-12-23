@@ -180,6 +180,42 @@ begin
   Writeln('PASS unpaved OSM tags and grade fallback');
 end;
 
+procedure CheckPathDiagonal;
+var C:TGroundCompositeMesh; Contact:TMesh; V:TMeshVertex;
+    Mode,I,N:Integer; A,B,D:TVector2;
+  procedure Point(X,Y,Z,U,W:Single);
+  begin
+    V:=Default(TMeshVertex);V.Position:=Vector3(X,Y,Z);
+    if (Mode=2) and (C.VertexCount=2) then V.Position.Y:=Y+0.125;
+    if (Mode=5) and (C.VertexCount=2) then V.Position.Z:=Z-0.60;
+    if Mode=1 then U:=1-U;
+    V.Normal:=Vector3(0,1,0);V.OsmId:=137;V.UV:=Vector2(U,W);
+    if (Mode=3) and (C.VertexCount=3) then V.OsmId:=42;
+    if (Mode=4) and (C.VertexCount=2) then V.UV.X:=0.16;
+    C.AppendVertex(V,GROUND_MAT_ROAD_FOOTWAY);Contact.AddVertex(V);
+  end;
+begin
+  for Mode:=0 to 5 do begin
+    C:=TGroundCompositeMesh.Create;Contact:=TMesh.Create('path');
+    try
+      Point(-0.6916,180.50105,0.0179,0.00079,30.40457);
+      Point(-2.8009,180.48386,0.6273,-0.00068,30.61587);
+      Point(-1.9728,180.49315,0.5804,-0.00013,30.53285);
+      Point(-4.3947,180.45688,-0.6383,0.35385,30.77509);
+      C.AppendTriangle(0,1,2);Contact.AddTriangle(0,1,2);
+      C.AppendTriangle(3,1,0);Contact.AddTriangle(3,1,0);
+      C.TrimArrays;N:=C.RepairPathUV(Contact);
+      Check(N=Ord(Mode<=1),'collapsed path UV or unsafe diagonal flip');
+      Check(C.RepairPathUV(Contact)=0,'path UV repair is not stable');
+      for I:=0 to 5 do Check(C.Indices[I]=Contact.Indices[I],'visual and wheel surface diverged');
+      if N<>0 then for I:=0 to 1 do begin
+        A:=C.UVOf(C.Indices[3*I]);B:=C.UVOf(C.Indices[3*I+1]);D:=C.UVOf(C.Indices[3*I+2]);
+        Check(Abs((B.X-A.X)*(D.Y-A.Y)-(B.Y-A.Y)*(D.X-A.X))>0.02,'collapsed cross-street texture');
+      end;
+    finally Contact.Free;C.Free end;
+  end;
+end;
+
 procedure CheckPathCorners;
 var Mode:Integer; Reverse,Cache:Boolean;
 
@@ -507,6 +543,63 @@ var Mode:Integer;Reverse,Cache:Boolean;
 begin
   for Mode:=0 to 14 do for Reverse:=False to True do for Cache:=False to True do Run;
   Writeln('PASS 60 dirt grade cases including contact mesh and reversed winding');
+end;
+
+procedure CheckJunctionUVIsolation;
+var L:TIntCaptureLayerArray;Grid:TTerrainGrid;Projection:TLocalProjection;
+    Meshes:TCarvedMatMeshArray;Stats:TCarveGroundStats;I,J,K,N,Inside,Outside:Integer;
+    Mat:Integer;M:TMesh;V:TMeshVertex;X,U:Single;
+  procedure Ribbon(Index:Integer;Left,Right,Shift:Single);
+  var R:^TIntCaptureLayer;
+    procedure Corner(I:Integer;PX,PZ:Single);
+    begin
+      R^.Rings[0][I].X:=LatQuant(PX);R^.Rings[0][I].Z:=LatQuant(PZ);
+      R^.Mesh.AddVertex(Vector3(PX,0,PZ),Vector3(0,1,0),Vector2(Shift+(PZ+1)*0.5,PX*0.1));
+    end;
+  begin
+    R:=@L[Index];R^.ZIndex:=30-Index;R^.UVMode:=iumBary;R^.MatId:=Mat;
+    SetLength(R^.Rings,1);SetLength(R^.Rings[0],4);
+    R^.Mesh:=TMesh.Create;R^.Mesh.CurrentOsmId:=349;
+    Corner(0,Left,-1);Corner(1,Right,-1);Corner(2,Right,1);Corner(3,Left,1);
+    R^.Mesh.AddTriangle(0,2,1);R^.Mesh.AddTriangle(0,3,2);
+  end;
+begin
+  { A crossing and the source ribbon have the same material, owner and
+    boundary positions. Their UV domains must never share a render vertex. }
+  Projection:=TLocalProjection.Create(TLatLon.Make(0,0));
+  try
+    Grid:=Default(TTerrainGrid);Grid.Valid:=True;Grid.WorldPx:=8388608;
+    Grid.GPX0:=4194302;Grid.GPY0:=4194302;
+    Grid.HMW:=5;Grid.HMH:=5;Grid.Step:=1;Grid.Subdiv:=1;Grid.PitchPx:=1;Grid.NX:=5;Grid.NZ:=5;
+    for N:=0 to 1 do begin
+      if N=0 then Mat:=GROUND_MAT_ROAD_FOOTWAY else Mat:=GROUND_MAT_ROAD_SERVICE;
+      SetLength(L,2);Ribbon(0,-2,2,ROAD_JUNCTION_UV_SHIFT);Ribbon(1,-7,7,0);
+      Inside:=0;Outside:=0;Meshes:=nil;
+      try
+        CarveGroundInt(Grid,Projection,L,GROUND_MAT_TERRAIN,1/8,256,Meshes,Stats,1);
+        Check(Stats.Fail='','junction carve failed '+Stats.Fail);
+        for I:=0 to High(Meshes) do if Meshes[I].MatId=Mat then begin
+          M:=Meshes[I].Mesh;
+          for J:=0 to M.TriangleCount-1 do begin
+            X:=0;
+            for K:=0 to 2 do X+=M.Vertices[M.Indices[J*3+K]].Position.X;
+            if Abs(X)<6 then begin Inc(Inside);U:=ROAD_JUNCTION_UV_SHIFT end
+            else begin Inc(Outside);U:=0 end;
+            for K:=0 to 2 do begin
+              V:=M.Vertices[M.Indices[J*3+K]];
+              Check(V.OsmId=349,'junction lost source way');
+              Check(Abs(V.UV.X-U-(V.Position.Z+1)*0.5)<0.02,'junction UV crosses layers');
+            end;
+          end;
+        end;
+        Check((Inside>1) and (Outside>1),'junction test needs interior and exterior triangles');
+      finally
+        for I:=0 to High(Meshes) do Meshes[I].Mesh.Free;
+        L[0].Mesh.Free;L[1].Mesh.Free;L:=nil;
+      end;
+    end;
+  finally Projection.Free end;
+  Writeln('PASS separate junction and ribbon UVs for a footway and a driveway');
 end;
 
 procedure CheckBoundaryCoverage;
@@ -879,7 +972,8 @@ begin
   CheckDirtGrade;
   CheckInsideVerge;
   CheckDirtPathMeeting;
-  CheckPathCorners;
+  CheckPathDiagonal;CheckPathCorners;
+  CheckJunctionUVIsolation;
   CheckBoundaryCoverage;
   CheckCachedGridCell(True,True,True);
   CheckCachedGridCell(False,True,True);

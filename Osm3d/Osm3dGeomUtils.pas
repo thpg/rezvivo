@@ -1936,11 +1936,60 @@ begin
   end;
 end;
 
+{ A node used by an unrelated stop can get attached to a kerbside
+  parking strip. Its two new edges can then cover the whole street.
+  Only repair the projected area if the remaining nodes are a narrow
+  strip on the opposite side of the restored edge. Keep the node, its
+  POI and all node references intact for the rest of the map. }
+procedure CheckStreetParkingRing(const Way:TOSMWay;Dataset:TOSMDataset;
+  var Ring:TPolygonRing);
+var I,J,A,B,N,Index:Integer;
+    Stop:TOSMNode;
+    DX,DZ,Len,Outward,X,Z,Side,Along,Width,Area2,PrevX,PrevZ:Double;
+    Valid:Boolean;
+begin
+  N:=Length(Ring);
+  if (N<5) or (N>256) or (Length(Way.NodeRefs)<>N+1) or
+     (Way.Tags.GetLower('parking')<>'street_side') or
+     (Way.Tags.GetLower('amenity')<>'parking') then Exit;
+  for I:=0 to N-1 do begin
+    Stop:=Dataset.FindNode(Way.NodeRefs[I]);
+    if (Stop=nil) or ((Stop.Tags.GetLower('highway')<>'bus_stop') and
+       (Stop.Tags.GetLower('public_transport')<>'platform') and
+       (Stop.Tags.GetLower('public_transport')<>'stop_position')) then Continue;
+    A:=(I+N-1) mod N;B:=(I+1) mod N;
+    DX:=Ring[B].X-Ring[A].X;DZ:=Ring[B].Z-Ring[A].Z;
+    Len:=Sqrt(DX*DX+DZ*DZ);
+    if Len<12 then Continue;
+    DX:=DX/Len;DZ:=DZ/Len;
+    Outward:=DX*(Ring[I].Z-Ring[A].Z)-DZ*(Ring[I].X-Ring[A].X);
+    if Abs(Outward)<22 then Continue;
+    Width:=0;Area2:=0;PrevX:=Ring[B].X-Ring[A].X;PrevZ:=Ring[B].Z-Ring[A].Z;
+    Valid:=True;
+    for J:=1 to N-3 do begin
+      Index:=(B+J) mod N;
+      X:=Ring[Index].X-Ring[A].X;Z:=Ring[Index].Z-Ring[A].Z;
+      Along:=DX*X+DZ*Z;Side:=DX*Z-DZ*X;
+      if (Along< -2) or (Along>Len+2) or (Abs(Side)>12) or
+         ((Side*Outward>0) and (Abs(Side)>0.25)) then begin Valid:=False;Break end;
+      Width:=Max(Width,Abs(Side));
+      Area2:=Area2+PrevX*Z-PrevZ*X;PrevX:=X;PrevZ:=Z;
+    end;
+    if not Valid or (Width<1.6) or (Len<3*Width) or
+       (Abs(Outward)<6*Width) or (Abs(Area2)<1.48*Width*Len) or
+       (Abs(Area2)>2.10*Width*Len) then Continue;
+    for J:=I to N-2 do Ring[J]:=Ring[J+1];
+    SetLength(Ring,N-1);
+    Exit;
+  end;
+end;
+
 function BuildMultipolygonFromWay(Way: TOSMWay; Dataset: TOSMDataset;
   Projection: TLocalProjection): TPolygonMultipolygon;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(407);{$ENDIF}
   Result.Outer := RingFromWay(Way, Dataset, Projection);
+  CheckStreetParkingRing(Way,Dataset,Result.Outer);
   SetLength(Result.Inners, 0);
 end;
 

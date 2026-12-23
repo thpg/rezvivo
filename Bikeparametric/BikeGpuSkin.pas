@@ -1735,6 +1735,7 @@ begin
             just as after the native corrective effect in walking mode. }
           J:=0;
           while(J<App.FdEffects.Count)and
+            (App.FdEffects[J].X3DName<>'AvatarDenim')and
             (App.FdEffects[J].X3DName<>'AvatarGarmentDrape')and
             (App.FdEffects[J].X3DName<>'AvatarFreeCloth')and
             (App.FdEffects[J].X3DName<>'AvatarSolvedCloth')do Inc(J);

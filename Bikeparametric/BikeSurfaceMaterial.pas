@@ -20,15 +20,17 @@ uses SysUtils, SceneDaylight, X3DFields, CastleRenderOptions, CastleEffectSharin
 var ReflectionShader:String;ReflectionBinder:TBikeReflectionBinder;
 const
   ReflectionFallback =
-    'vec3 bike_environment(vec3 fallback){return fallback;}'#10+
+    'vec3 bike_environment(vec3 fallback,float distance2,float rough){return fallback;}'#10+
     'bool bike_capturing(){return false;}'#10+
-    'void bike_capture(inout vec4 color,vec3 n){}'#10;
+    'void bike_capture(inout vec4 color,vec3 n,float distance2,float rough){}'#10;
   SurfaceFragment =
     'vec3 direction_eye_to_world_space(vec3 d);'#10+
     'uniform float bike_surface_f0,bike_surface_roughness;'#10+
     'uniform vec4 rz_daylight;'#10+
     'vec3 bike_surface_view=vec3(0,0,1),bike_surface_normal=vec3(0,1,0);'#10+
+    'float bike_surface_range2=1.e6;'#10+
     'void bike_surface_eye(vec4 p,vec3 n){'#10+
+    ' bike_surface_range2=dot(p.xyz,p.xyz);'#10+
     ' bike_surface_view=normalize(direction_eye_to_world_space(-p.xyz));'#10+
     ' bike_surface_normal=normalize(direction_eye_to_world_space(n));}'#10+
     'void PLUG_material_occlusion(inout vec4 color){'#10+
@@ -45,7 +47,7 @@ const
     ' environment+=vec3(1.05,1.08,1.13)*skyBand+vec3(.34)*cloud;'#10+
     ' environment=mix(environment,vec3(.27,.31,.36),bike_surface_roughness*bike_surface_roughness);'#10+
     ' environment*=light;'#10+
-    ' vec3 reflected=mix(environment,bike_environment(environment),.6+.32*clear);'#10+
+    ' vec3 reflected=mix(environment,bike_environment(environment,bike_surface_range2,bike_surface_roughness),.6+.32*clear);'#10+
     ' float nv=clamp(dot(bike_surface_normal,bike_surface_view),0.0,1.0);'#10+
     ' float fresnel=bike_surface_f0+(1.0-bike_surface_f0)*pow(1.0-nv,5.0);'#10+
     ' float coating=1.-step(.4,bike_surface_f0);'#10+
@@ -54,7 +56,7 @@ const
     ' color.rgb+=reflected*fresnel+light*(streak+facing*(.088*coating*(1.-clear)));'#10+
     '}'#10+
     { The application supplies capture output after gamma/fog/tone mapping. }
-    'void PLUG_fragment_end(inout vec4 color){bike_capture(color,bike_surface_normal);}'#10;
+    'void PLUG_fragment_end(inout vec4 color){bike_capture(color,bike_surface_normal,bike_surface_range2,bike_surface_roughness);}'#10;
   { Filter the fine flecks and small splash marks in the local coordinates
     of the coated tube. Their contrast vanishes before the pixel footprint
     reaches the spacing of the large flecks. }
@@ -127,9 +129,10 @@ const
     ' vec3 v=fract(p.xyx*vec3(.1031,.11369,.13787));'#10+
     ' v+=dot(v,v.zxy+31.71);return fract((v.x+v.z)*v.y);'#10+
     '}'#10+
-    'vec3 wbN=vec3(0,1,0),wbV=vec3(0,0,1);'#10+
+    'vec3 wbN=vec3(0,1,0),wbV=vec3(0,0,1);float wbRange2=1.e6;'#10+
     'void PLUG_fragment_eye_space(const vec4 p,inout vec3 n){'#10+
     ' wbV=normalize(direction_eye_to_world_space(-p.xyz));'#10+
+    ' wbRange2=dot(p.xyz,p.xyz);'#10+
     ' wbN=normalize(direction_eye_to_world_space(n));'#10+
     '#if !defined(GL_ES) || (__VERSION__ >= 300)'#10+
     ' vec3 q=wheelRest.xyz;'#10+
@@ -190,7 +193,7 @@ const
     ' vec3 sky=vec3(.55,.63,.74)*light, ground=vec3(.145,.132,.122)*light;'#10+
     ' float y=reflect(-wbV,wbN).y;'#10+
     ' vec3 env=mix(ground,sky,smoothstep(-.28,.34,y));'#10+
-    ' if(rubber<.5)env=mix(env,bike_environment(env),.44);'#10+
+    ' if(rubber<.5)env=mix(env,bike_environment(env,wbRange2,bike_surface_roughness),.44);'#10+
     ' vec3 diffuse=mix(ground,sky,.5+.47*wbN.y);'#10+
     ' float rim=1.-nv;rim*=rim;rim*=rim;'#10+
     ' if(bike_surface_f0>.3){'#10+
@@ -204,7 +207,7 @@ const
     '   c.rgb+=light*vec3(.082,.069,.055)*wheelDust;'#10+
     ' }'#10+
     ' c.rgb*=1.+wheelTexture;}'#10+
-    'void PLUG_fragment_end(inout vec4 c){bike_capture(c,wbN);}'#10;
+    'void PLUG_fragment_end(inout vec4 c){bike_capture(c,wbN,wbRange2,bike_surface_roughness);}'#10;
   PaintVertex =
     'varying vec3 bike_paint_position;'#10+
     'void PLUG_vertex_object_space(inout vec4 vertex,inout vec3 normal){'#10+

@@ -56,6 +56,8 @@ type
     InRange, Enabled, Compact, FutureOnly: Boolean;
     TargetBytes, BuiltBudget, DataBytes, GPUBytes: Int64;
     RetryAt, SettingsAt, LeafFraction, NeedleDetail: Single;
+    KeepUntil: QWord;
+    Returning: Boolean;
     BranchSides, BranchSegments: Integer;
     destructor Destroy; override;
   end;
@@ -136,7 +138,9 @@ type
     FMemory: TGLMemoryInfo;
     FCacheBudget, FDetailBytes, FFreeVram, FBlockedDetailBytes: Int64;
     FMemoryTime, FUploadTime, FTargetFPS: Single;
-    FLastRenderTick: QWord;
+    FLastRenderTick, FReturnHits: QWord;
+    FReturnBytes: Int64;
+    FReturnPending: Boolean;
     FLastColorFrame: Int64;
     FLastAtlasUploadFrame:Int64;
     FLastDetailUploadFrame:Int64;
@@ -597,7 +601,7 @@ begin
   if N>1 then Sort(0,N-1);
   ActiveCount:=Ceil(CurrentCount*FLoad.ActiveFraction);
   if VegetationDetail.TreeStableRange then ActiveCount:=N;
-  FSelectionHash:=0;
+  FSelectionHash:=0;FReturnPending:=False;
   for K:=0 to N-1 do begin
     C:=Candidates[K].Cell;I:=Candidates[K].Entry;Dist:=Candidates[K].Distance;
     FSelectionHash:=((FSelectionHash shl 5) or (FSelectionHash shr 27)) xor
@@ -617,6 +621,7 @@ begin
     D.TargetBytes:=(D.TargetBytes div 64)*64;
     D.Enabled:=not D.FutureOnly and((K<ActiveCount) or (Dist<=25));
     if D.Enabled then D.Wanted:=ProceduralTreeQuality(Dist);
+    if D.Returning and (D.Wanted>0.35) and (D.Quality=0) then FReturnPending:=True;
   end;
   FPlanTime:=FSeconds+FLoad.PlanInterval;
   FPlanMS:=FPlanMS+TimerSeconds(Timer,Started)*1000;
@@ -1204,11 +1209,40 @@ var Projection,View,Model:TTreeMat4;M,V:TMatrix4;Frustum:TFrustum;
     Instance:TreeModel.TTreeInstance;
     Target,OldQ,DetailDistance,LeafDistance,AdaptiveDetail:Single;
     Stats:TTreeRenderStats;Tick:QWord;OldLevel:Integer;
+    KeepBudget:Int64;
     OldProgram,OldVAO,OldBuffer,OldActive,OldTexture,OldNormalTexture,OldDepthFunc:GLint;OldRange:TDepthRange;
     OldPolygon:array[0..1]of GLint;Viewport:array[0..3]of GLint;
     WasDepth,WasBlend,WasCull,OldDepthMask:GLBoolean;
     VisibleCount,EntryCount,DrawIndex:Integer;Batch:TProceduralFarBatch;BatchOrigin:TTreeWorldPosition;
     FutureRequest:TCameraPrefetchRequest;
+  procedure KeepOrRelease(Index:Integer);
+  var Item:TProceduralDetail;
+  begin
+    Item:=FDetails[Index];
+    if Item.Returning and (Tick<Item.KeepUntil) and
+       (Item.GPUBytes<=KeepBudget-FReturnBytes) then Inc(FReturnBytes,Item.GPUBytes)
+    else ReleaseDetail(Index);
+  end;
+  procedure AdmitReturningCells;
+  var Item,First,Second:TProceduralDetail;
+  begin
+    { Reverse iteration for removal favours the farthest entries on a cut.
+      Spend the same two uploads on the nearest visible cells first. The
+      extra pass only runs while previously visible cells are returning. }
+    FReturnPending:=False;First:=nil;Second:=nil;
+    for Item in FDetails do
+      if Item.Returning and (Item.Wanted>0.35) and (Item.Quality=0) and
+         Item.Cell.Uploaded and not Item.Cell.Dirty and (Tick<Item.KeepUntil) and
+         Frustum.Box3DCollisionPossibleSimple(Item.Cell.Entries[Item.Entry].Bounds) then begin
+        if (First=nil) or (Item.Priority<First.Priority) then begin
+          if (First<>nil) and (Item.Cell<>First.Cell) then Second:=First;
+          First:=Item;
+        end else if (Item.Cell<>First.Cell) and
+          ((Second=nil) or (Item.Priority<Second.Priority)) then Second:=Item;
+      end;
+    if First<>nil then begin First.Cell.Dirty:=True;Dec(UploadBudget) end;
+    if Second<>nil then begin Second.Cell.Dirty:=True;Dec(UploadBudget);FReturnPending:=True end;
+  end;
   function CellKey(Cell:TProceduralCell):Int64;
   var P:TVector3;Bin:Integer;
   begin
@@ -1375,9 +1409,19 @@ begin
       FShared.Season:=WorldSeasonPhase;
       if ProceduralVegetationActive and (FSeconds>=FPlanTime) then Plan(LocalCamera,Frustum);
       PollDetails;
+      KeepBudget:=TreeReturnBudget(FCacheBudget,FDetailBytes,FBlockedDetailBytes>0);
+      FReturnBytes:=0;
       UploadBudget:=2;
+      if FReturnPending then AdmitReturningCells;
       for I:=FDetails.Count-1 downto 0 do begin
         D:=FDetails[I];OldQ:=D.Quality;
+        { A free-camera cut or a brief switch to the next rider can leave
+          the whole preloaded circle. Keep only the meshes actually seen
+          up close, in the existing cache, never in the worker queue.
+          Keep the normal tile/context lifetime and billboard membership. }
+        if not D.InRange and (OldQ=0) then begin
+          KeepOrRelease(I);Continue;
+        end;
         { Planning and generation may run slowly under load; the actual LOD
           blend follows today's camera every colour frame, never a stale
           0.25..1 s plan distance. This also serves off-screen cached trees. }
@@ -1402,7 +1446,11 @@ begin
         else D.Wanted:=0;
         Target:=Min(D.Wanted,D.BuiltQuality);
         if D.Renderer=nil then Target:=0;
-        D.Quality:=AdvanceTreeQuality(D.Quality,Target,FDelta,VegetationDetail.TreeFadeSeconds);
+        if not D.InRange then D.Returning:=(Tick<D.KeepUntil) and (D.Renderer<>nil);
+        if D.Returning and (Target>=0.95) and (Tick<D.KeepUntil) then
+          D.Quality:=Target
+        else
+          D.Quality:=AdvanceTreeQuality(D.Quality,Target,FDelta,VegetationDetail.TreeFadeSeconds,D.Distance);
         if (OldQ=0)<>(D.Quality=0) then begin
           { Admit at most two changed resident cells per frame. Defer the
             membership change itself, so there is neither a hole nor a
@@ -1413,7 +1461,10 @@ begin
         end;
         { FPS control changes drawing, not cache membership: restoring quality
           must reuse buffers instead of starting the generation queue again. }
-        if not D.InRange and (D.Quality=0) then ReleaseDetail(I);
+        if D.InRange and D.Returning and (D.Quality>0) then begin
+          D.Returning:=False;D.SettingsAt:=0;Inc(FReturnHits);
+        end;
+        if not D.InRange and (D.Quality=0) then KeepOrRelease(I);
       end;
       { Keep shadow and colour membership identical, including casters outside
         the viewer frustum. Never upload an unseen cell for the first time. }
@@ -1505,7 +1556,8 @@ begin
           D.Quality,VegetationWindNow,VegetationWindBaseSpeed*0.12,False,False,True,False,False,False);
         Stats:=D.Renderer.Stats;
         if Depth then Inc(FShadowDraws,Stats.DrawCalls) else begin
-          Inc(FDrawCalls,Stats.DrawCalls);Inc(FTriangles,Stats.Triangles);Inc(FCrownProxies,Stats.Proxies);
+          if (DetailDistance<=78) and (D.Quality>=0.95) then D.KeepUntil:=FLastRenderTick+14000;
+        Inc(FDrawCalls,Stats.DrawCalls);Inc(FTriangles,Stats.Triangles);Inc(FCrownProxies,Stats.Proxies);
           Inc(FFoliageShoots,Stats.Shoots);
         end;
     end;
@@ -1585,6 +1637,7 @@ begin
      FLoad.PlanInterval*1000,FLoad.UploadInterval*1000,FFoliageShoots,TreeClassificationErrors,Ord(not ProceduralVegetationActive),FPrefetchOffset.Length,FMotion.Speed,Queued,MissingClose,FBuildMS,FDetailUploadMS,FDetailUploadMaxMS,FLoad.UploadBudgetMS,FPlanMS,FQueueMS,MissingVisible,FError]);
   Result:=Result+Format(' arena_upload_bytes=%d arena_hits=%d atlas_pending=%d atlas_pending_bytes=%d atlas_upload_bytes=%d atlas_published=%d atlas_latency_ms=%.2f season_builds=%d season_hits=%d',
     [ArenaUploads,VegetationArenaHits,AtlasPendingCount,AtlasPendingMemory,VegetationAtlasUploadBytes,VegetationAtlasPublished,AtlasLatency*1000,VegetationTreeSeasonBuilds,VegetationTreeSeasonHits]);
+  Result:=Result+Format(' return_bytes=%d return_hits=%d',[FReturnBytes,FReturnHits]);
   Result:=Result+Format(' atlas_failures=%d atlas_last_error=%s',[FAtlasFailureCount,FAtlasLastError]);
   Result:=Result+Format(' arena_failures=%d arena_last_error=%s',[FArenaFailures,FArenaLastError]);
   Result:=Result+Format(' future_trees=%d future_ready=%d future_serial=%d future_batches=%d future_batch_bytes=%d',

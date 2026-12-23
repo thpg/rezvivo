@@ -3,8 +3,18 @@ unit GameSpectatorBehavior;
 interface
 uses CastleVectors,GamePath,CharacterCheer;
 const SpectatorCapacity=24;SpectatorCorridorSteps=5;SpectatorCorridorStep=4.0;
+  MaxSpectatorPoseJobs=3;
+  MaxSpectatorPoseDebt=0.60;
   SpectatorCullCenterY=1.16;SpectatorCullRadius=2.06;
 type
+  TSpectatorPosePick=record
+    Slot:Integer;
+    Distance,Interval,Priority:Single;
+  end;
+  TSpectatorPosePicks=record
+    Count:Integer;
+    Items:array[0..MaxSpectatorPoseJobs-1] of TSpectatorPosePick;
+  end;
   TSpectatorSurfaceQuery=function(X,Z,ReferenceY:Single;AllowFootway:Boolean;out Y:Single;out Available:Boolean):Boolean of object;
   TSpectatorAction=(saIdle,saWave,saJump,saLean,saRun,saReturn,saCooldown,saDance,saWalk,saWalkBack,saClap);
   TSpectatorPasser=record
@@ -15,7 +25,7 @@ TStanceTurn=record
     Foot:array[0..1] of Single;
     StepFrom,StepTo,Center:TVector2;
     Anchor:array[0..1] of TVector2;
-    Gaze,GazeRate,Progress,StartYaw,EndYaw:Single;
+    Gaze,GazeRate,PointRate,Progress,StartYaw,EndYaw:Single;
     { A persistent direction can warrant a new stance. Changes in gaze
       during the swing never move the landing spot. }
     Intent,Goal,Duration,Delay,Twist,LiftScale,TwistRate:Single;
@@ -33,7 +43,7 @@ TStanceTurn=record
     Turn:TStanceTurn;
     WatchId:QWord;
     Action:TSpectatorAction;
-    Elapsed,Duration,Travel,Speed,Clock,JumpHeight:Single;
+    Elapsed,Duration,Travel,Speed,Clock,JumpHeight,RestRate:Single;
     Reaction:Integer;
     RestPosture:TRestPosture;
     PostureProgress,SeatSupport,ReactionDelay:Single;
@@ -78,6 +88,9 @@ procedure StepPassingPerson(var State:TSpectatorState;Seed:Cardinal;Dt,Distance,
 function SpectatorDances(SiteSeed:Cardinal;Member:Integer;Terminal:Boolean):Boolean;
 function SpectatorActionName(Action:TSpectatorAction):string;
 procedure SpectatorJumpMotion(Cycle:Single;out Height,Velocity,Acceleration:Single);
+procedure OfferSpectatorPose(var Picks:TSpectatorPosePicks;Slot:Integer;
+  Distance,Interval,Debt,Remainder:Single);
+
 implementation
 uses Math;
 function Noise(Seed:Cardinal):Cardinal;
@@ -188,7 +201,7 @@ begin
   if Pivot then Result:=0.12 else Result:=0.21;
 end;
 
-procedure SettleTurnValue(var X,V:Single;Goal,Rate,Dt:Single);
+procedure SettleValue(var X,V:Single;Goal,Rate,Dt:Single);
 var Decay,Error,Start:Single;
 begin
   { Exact critically damped response for a constant goal. }
@@ -382,7 +395,7 @@ begin
     end;
     { Critical damping keeps the centre of mass moving continuously
       across contacts, even if a greeting interrupts the turn. }
-    SettleTurnValue(Balance,BalanceRate,Support,15.0,Dt);
+    SettleValue(Balance,BalanceRate,Support,15.0,Dt);
     Cue.StepWeight:=Balance;
     for I:=0 to 1 do Cue.HeelYaw[I]:=HeelYaw[I];
   end;
@@ -402,7 +415,7 @@ begin
     if Fixed or Returning then Want:=0
     else if Adjusting and Closing then Want:=0.08*Want;
     if Fixed then begin Twist:=0;TwistRate:=0 end
-    else SettleTurnValue(Twist,TwistRate,Want,10.5,Dt);
+    else SettleValue(Twist,TwistRate,Want,10.5,Dt);
     BodyYaw:=Mid+Twist*(MaxTwist/0.310);
     Center:=(Anchor[0]+Anchor[1])*0.5;
     SinCos(BodyYaw,Sn,Cs);
@@ -449,7 +462,7 @@ end;
 
 procedure FacePasser(var State:TSpectatorState;Seed:Cardinal;Dt,TargetYaw,HomeYaw:Single;
   Moving:Boolean;var BodyYaw:Single;Forecast:Single);
-var Error,P,Attention,Desired:Single;Fixed:Boolean;
+var Error,P,Attention,Desired,Rate:Single;Fixed:Boolean;
 begin
   if (Dt<=0) and (State.Turn.Initialized or (State.Turn.ReleaseTime>0)) then Exit;
   with State.Turn do begin
@@ -501,9 +514,12 @@ begin
     if State.Gesture.FollowPoint>0 then begin
       { Switching the tracked rider must not whip the pointing arm across the chest. }
       Error:=EnsureRange(AngleDelta(TargetYaw,BodyYaw),-1.2,1.2);
-      State.Gesture.RiderYaw:=State.Gesture.RiderYaw+
-        EnsureRange(Error-State.Gesture.RiderYaw,-2.3*Dt,2.3*Dt);
-    end;
+      { Lead with the eyes. Accelerate the forearm into the new bearing
+        and decelerate before reaching it, even on a change of target. }
+      Rate:=EnsureRange((Error-State.Gesture.RiderYaw)*8.5,-2.3,2.3);
+      PointRate:=PointRate+EnsureRange(Rate-PointRate,-14*Dt,14*Dt);
+      State.Gesture.RiderYaw:=EnsureRange(State.Gesture.RiderYaw+PointRate*Dt,-1.2,1.2);
+    end else PointRate:=0;
     State.Gesture.LookYaw:=EnsureRange(AngleDelta(Gaze,BodyYaw),-1.27,1.27);
     State.Gesture.EyeYaw:=EnsureRange(AngleDelta(Desired,Gaze)+0.15*State.Gesture.LookYaw,-0.30,0.30);
   end;
@@ -575,7 +591,9 @@ begin
   Result.Side:=1;if Odd(Seed xor (Seed shr 3)) then Result.Side:=-1;
   Result.Stagger:=(Integer((H shr 8) and 15)-7.5)*0.012;
   Result.StanceWidth:=0.023+((H shr 23) and 7)*0.008;
-  Result.SupportSide:=(Integer(((Seed and 7)*3) and 7)-3.5)/3.5;
+  { Select the load-bearing leg independently of the waiting pose.
+    The low three seed bits are already used for the activity. }
+  Result.SupportSide:=(Integer((H shr 27) and 31)-15.5)/15.5;
   Result.Phase:=Clock*(0.82+((H shr 16) and 7)*0.043)+(Seed mod 19)*0.41;
   Result.Tempo:=0.87+((H shr 20) and 15)*0.021;
   Result.Vigor:=0.62+((H shr 1) and 15)*0.025;
@@ -585,8 +603,9 @@ end;
 function SpectatorPoseInterval(const Cue:TCharacterCheer;Distance,Speed:Single):Single;
 var Active:Boolean;
 begin
-  Active:=Cue.Turning or (Abs(Speed)>0.01) or
+  Active:=Cue.Turning or Cue.Airborne or (Cue.Jump>0.001) or (Abs(Speed)>0.01) or
     (Cue.Wave+Cue.Lean+Cue.Clap+Cue.Dance+Cue.StepLift[0]+Cue.StepLift[1]+Cue.CheckWrist+Cue.Point>0.001) or
+    ((Cue.Rest>0.01) and (Cue.Rest<0.99)) or
     ((Cue.GroundHand>0) and (Cue.GroundHand<1)) or ((Cue.FreeHands>0) and (Cue.FreeHands<1)) or
     ((Cue.Squat>0) and (Cue.Squat<1)) or ((Cue.Seat>0) and (Cue.Seat<1)) or
     ((Distance<14) and (Max(Cue.Speaker,Cue.Nod)>0.001));
@@ -595,20 +614,42 @@ begin
     all over 100 ms. A flag, tapping fingers and a face in conversation
     still need intermediate poses while the rest of the body is quiet. }
   if Active then begin
-    if Distance<8 then Exit(1/36);
-    if Distance<17 then Exit(1/30);
+    if Distance<9 then Exit(1/60);
+    if Distance<21 then Exit(1/30);
     if Distance<33 then Exit(1/24);
     if Distance<65 then Exit(1/12);
   end;
   if (Cue.Conversation>0.001) or (Cue.WaitingPose in [wpPhone,wpFlag,wpLookout]) then begin
-    if Distance<9 then Exit(1/16);
+    if Distance<9 then Exit(1/30);
     if Distance<25 then Exit(1/12);
     if Distance<38 then Exit(1/9);
   end;
-  if Distance<5 then Exit(1/12);
-  if Distance<14 then Exit(1/10);
+  if Distance<8 then Exit(1/20);
+  if Distance<14 then Exit(1/12);
   if Distance<35 then Exit(1/8);
   Result:=0.25;
+end;
+
+procedure OfferSpectatorPose(var Picks:TSpectatorPosePicks;Slot:Integer;
+  Distance,Interval,Debt,Remainder:Single);
+var AtIndex,J:Integer;Pick:TSpectatorPosePick;
+begin
+  if Debt+Remainder+1e-6<Interval then Exit;
+  Pick.Slot:=Slot;Pick.Interval:=Interval;Pick.Distance:=Distance;
+  { Spend the same three requests first on the largest number of missed
+    intervals. Age overdue requests gradually, even below 30 fps. A hard
+    priority boost at 250 ms would monopolise a whole group of frames.
+    Equal priorities preserve the rotating input order. Interval
+    zero denotes a still requested by a camera change while paused. }
+  if Interval<=0 then Pick.Priority:=1
+  else if Debt>=MaxSpectatorPoseDebt then Pick.Priority:=64
+  else Pick.Priority:=(Debt+Remainder)/Interval+24*Max(0,Debt-0.35);
+  AtIndex:=Picks.Count;
+  while (AtIndex>0) and (Pick.Priority>Picks.Items[AtIndex-1].Priority) do Dec(AtIndex);
+  if AtIndex>=MaxSpectatorPoseJobs then Exit;
+  if Picks.Count<MaxSpectatorPoseJobs then Inc(Picks.Count);
+  for J:=Picks.Count-1 downto AtIndex+1 do Picks.Items[J]:=Picks.Items[J-1];
+  Picks.Items[AtIndex]:=Pick;
 end;
 
 function SpectatorRestPosture(Seed:Cardinal;Terminal:Boolean):TRestPosture;
@@ -635,9 +676,9 @@ begin
       at the knees, then sits back and eases a heel out. Reverse to stand. }
     StanceWidth:=0.092+0.022*Abs(SupportSide);Stagger:=Side*0.037;
     if State.RestPosture=rpSeated then begin
-      { Draw the heels in first. Load a hand on the ground beside the
-        hip before lifting the pelvis. The same contacts work in reverse. }
-      HeelDraw:=Ease((P-0.57)/0.35);
+      { Load the palm before drawing the feet in. Keep room between
+        the raised thighs and abdomen until the hip starts to lift. }
+      HeelDraw:=Ease((P-0.38)/0.30);
       GroundHand:=Ease((1-P)/0.212)*Ease((P-0.46)/0.25);
       Squat:=Ease(P/0.54);
       Seat:=Ease((P-0.435)/0.383);
@@ -671,29 +712,65 @@ begin
     and (RiderSpeed>0.6) and (Distance>=4) and (Distance<28);
 end;
 
+{ A passerby can start greeting just before coming to a complete stop.
+  Preserve the velocity of the blend through that change of role. This is
+  the exact critically damped response for a constant goal over one step.
+  Ground contacts still use the gait's own speed and support phase. }
+procedure SettleHands(var State:TSpectatorState;Previous,Dt:Single);
+begin
+  SettleValue(Previous,State.RestRate,State.Gesture.Rest,7.0,Dt);
+  State.Gesture.Rest:=EnsureRange(Previous,0,1);
+end;
+
 procedure StepPassingPerson(var State:TSpectatorState;Seed:Cardinal;Dt,Distance,RiderSpeed,Speed:Single;
   OnShoulder:Boolean);
 var Still:Single;
+  procedure WalkingHands;
+  const ReleaseTime=0.94;
+  var Old:TCharacterCheer;Fade:Single;
+  begin
+    Old:=State.Gesture;
+    State.Elapsed:=State.Elapsed+Dt;State.Clock:=State.Clock+Dt;
+    State.Gesture:=WaitingGesture(Seed,State.Clock);State.Gesture.Rest:=Still;
+    State.Gesture.CheckWrist:=Max(0.0,Old.CheckWrist-2.4*Dt);
+    SettleHands(State,Old.Rest,Dt);
+    { The verge can disappear halfway through a wave. Resume the route
+      immediately, letting the upper body finish over the first stride.
+      The ratio preserves the amplitude at interruption, even mid-rise. }
+    if (State.Elapsed<ReleaseTime) and (Old.Wave+Old.Clap+Old.Dance>0) then begin
+      Fade:=Ease((ReleaseTime-State.Elapsed)/ReleaseTime)/
+        Ease((ReleaseTime-State.Elapsed+Dt)/ReleaseTime);
+      with State.Gesture do begin
+        ActionTime:=Old.ActionTime+Dt;ActionLength:=Old.ActionLength;
+        Wave:=Old.Wave*Fade;Lean:=Old.Lean*Fade;
+        Clap:=Old.Clap*Fade;Dance:=Old.Dance*Fade;Jump:=Old.Jump*Fade;
+        Crouch:=Max(0.0,Old.Crouch-5*Dt);
+        ToeRoll:=Max(0.0,Old.ToeRoll-5*Dt);
+      end;
+    end;
+  end;
   procedure WalkAgain;
-  begin State.Action:=saWalk;State.Elapsed:=0;State.Duration:=27+Seed mod 13 end;
+  begin
+    State.Action:=saWalk;State.Elapsed:=0;State.Duration:=27+Seed mod 13;
+    State.JumpHeight:=0;
+  end;
 begin
   if Dt<=0 then Exit;
   Dt:=Min(Dt,0.1);
-  Still:=EnsureRange(1-Abs(Speed)/0.85,0,1);Still:=Still*Still*(3-2*Still);
+  Still:=Ease(1-Abs(Speed)/0.85);
   if State.Action=saWalk then begin
-    State.Elapsed:=State.Elapsed+Dt;State.Clock:=State.Clock+Dt;
-    State.Gesture:=WaitingGesture(Seed,State.Clock);State.Gesture.Rest:=Still;
+    WalkingHands;
     if OnShoulder and WantsRoadsideStop(State,Seed,Distance,RiderSpeed) then begin
       State.Action:=saIdle;State.Elapsed:=0;State.Duration:=0;
     end;
-  end else if not OnShoulder then WalkAgain
+  end else if not OnShoulder and not State.Gesture.Airborne then WalkAgain
   else if (State.Action=saIdle) and (Abs(Speed)>0.18) then begin
-    State.Clock:=State.Clock+Dt;State.Elapsed:=State.Elapsed+Dt;
-    State.Gesture:=WaitingGesture(Seed,State.Clock);State.Gesture.Rest:=Still;
+    WalkingHands;
     if State.Elapsed>3 then WalkAgain;
   end else begin
-    { The passerby has already seen the rider. Finish that greeting even if
-      the bike passes the shoulder while the walker is slowing down. }
+    { Finish an airborne arc before the first step, even if the verge was
+      lost. Otherwise the route would keep the height from mid-jump.
+      A rider passing during deceleration still gets a greeting. }
     StepSpectator(State,Seed,Dt,Min(Distance,22),Max(RiderSpeed,0.7),False,False,False,
       SpectatorDances(Seed,0,False));
     if (State.Action=saCooldown) and (State.Elapsed>1.3) then WalkAgain;
@@ -765,7 +842,7 @@ begin
     end;
   end;
   with State.Gesture do begin
-    Conversation:=Old.Conversation+EnsureRange(Goal-Old.Conversation,-2.4*Dt,1.3*Dt);
+    Conversation:=Old.Conversation+EnsureRange(Goal-Old.Conversation,-2.0*Dt,1.3*Dt);
     if Conversation<=0 then Exit;
     ConversationSide:=PeerSide;PeerYaw:=Yaw;PeerPitch:=Pitch;
     { Keep the road-side arm available for indicating the rider, without
@@ -787,7 +864,7 @@ procedure StepSpectator(var State:TSpectatorState;Seed:Cardinal;
   StartArea:Boolean;HasCompany:Boolean;Dances:Boolean;CanWalk:Boolean;Peer:PSpectatorPeer;SnowCovered:Boolean);
 var H:Cardinal;Envelope,P,Cycle,T,Y,V,A,Talk,OldWrist,Goal,Rise,Release:Single;
   Old:TCharacterCheer;
-  Waiting,Interested,StaySeated:Boolean;PreviousSpeed,ReactDistance:Single;
+  Waiting,Interested,StaySeated,AwaitRunner:Boolean;PreviousSpeed,ReactDistance:Single;
   procedure Change(Action:TSpectatorAction;Duration:Single);
   begin
     State.Action:=Action;State.Elapsed:=0;State.Duration:=Duration;State.Braking:=False;
@@ -797,7 +874,7 @@ var H:Cardinal;Envelope,P,Cycle,T,Y,V,A,Talk,OldWrist,Goal,Rise,Release:Single;
     { Stagger the start. Give a conversational hand time to settle before
       taking it up into another gesture. Only the replay clock advances it. }
     State.ReactionDelay:=0.06+((H shr 16) and 15)*0.044;
-    State.ReactionDelay:=Max(State.ReactionDelay,0.44*Max(State.Gesture.Conversation,
+    State.ReactionDelay:=Max(State.ReactionDelay,0.50*Max(State.Gesture.Conversation,
       State.Gesture.CheckWrist)+0.045);
     if Action=saClap then
       State.ReactionDelay:=Max(State.ReactionDelay,0.75*State.SeatSupport);
@@ -867,15 +944,15 @@ begin
     Goal:=Ease(Min((T-5)/0.85,(7.7-T)/0.80));
   end;
   State.Gesture.CheckWrist:=OldWrist+EnsureRange(Goal-OldWrist,-2.4*Dt,1.6*Dt);
+  { Wait for the rider to come level before accompanying them. }
+  AwaitRunner:=not Waiting and not Dances and CanRun and (Seed mod 4=0) and
+    (RiderSpeed<12) and (RiderDistance>=11);
   case State.Action of
     saIdle:if CanWalk and (RiderDistance>30) and (State.Elapsed>9+(Seed mod 7)) then begin
       if State.Travel>1 then Change(saWalkBack,0) else Change(saWalk,0);
-    end else if Interested and ((State.PostureProgress<=0) or StaySeated) and
+    end else if Interested and not AwaitRunner and ((State.PostureProgress<=0) or StaySeated) and
       (RiderDistance<ReactDistance) and ((RiderSpeed>0.45) or
       (Waiting and ((Seed and 7) in [3,4]) and (State.Elapsed>=0.6+(Seed mod 5)*0.83))) then begin
-      { A potential accompanying runner waits for the rider to come level.
-        Starting a wave at 25 m would put them in cooldown before that. }
-      if not Waiting and not Dances and CanRun and(Seed mod 4=0)and(RiderSpeed<12)and(RiderDistance>=11)then Exit;
       Inc(State.Reaction);H:=Noise(Noise(Seed+Cardinal(State.Reaction*173)));
       if StaySeated then begin
         if Odd(State.Reaction) then Greet(saWave,3.8) else Greet(saClap,3.25);
@@ -915,19 +992,27 @@ begin
           State.Gesture.VerticalVelocity:=V;
           State.Gesture.VerticalAcceleration:=A;
           State.Gesture.Airborne:=(Cycle>=0.32)and(Cycle<0.70);
-          if(Cycle>=0.20)and(Cycle<0.32)then
-            State.Gesture.ToeRoll:=Sin((Cycle-0.20)/0.12*Pi/2)
-          else if State.Gesture.Airborne then begin
+          if(Cycle>=0.20)and(Cycle<0.32)then begin
+            { The heel finishes rising as the body leaves the ground.
+              Carry the last part of the launch through the ankle. }
+            T:=(Cycle-0.20)/0.12;
+            State.Gesture.ToeRoll:=T*T*(0.45+0.55*T);
+          end else if State.Gesture.Airborne then begin
             T:=(Cycle-0.32)/0.38;
             State.Gesture.Flight:=Max(0.0001,Sin(Pi*T));
-            State.Gesture.ToeRoll:=1-T;
+            { Touch down on the forefoot with flexion still available in
+              both legs. Unrolling onto the heel takes up the first part
+              of the landing without altering the ballistic root. }
+            State.Gesture.ToeRoll:=1-0.42*Ease(T);
+          end else if (Cycle>=0.70)and(Cycle<0.82) then begin
+            T:=1-(Cycle-0.70)/0.12;
+            State.Gesture.ToeRoll:=0.58*T*T*T;
           end;
         end;
       end;
       if State.Elapsed>=State.Duration then Change(saCooldown,10+(Seed mod 7));
     end;
-    saRun:begin
-      if not CanRun then begin Change(saReturn,12);Exit end;
+    saRun:if not CanRun then Change(saReturn,12) else begin
       T:=Ease((State.Elapsed-0.24)/0.79)*Ease((State.Duration-State.Elapsed)/0.72);
       State.Speed:=Min(3.4,Max(2.4,RiderSpeed*0.85))*T;
       State.Gesture.Rest:=1-Ease(State.Speed/1.08);
@@ -961,6 +1046,7 @@ begin
       if State.Travel>1 then Change(saWalkBack,0) else Change(saWalk,0);
     end else if(State.Elapsed>=State.Duration)and((RiderDistance>30)or Waiting)then Change(saIdle,0);
   end;
+  if Old.Tempo>0 then SettleHands(State,Old.Rest,Dt);
 end;
 function SpectatorActionName(Action:TSpectatorAction):string;
 begin

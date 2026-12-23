@@ -13,6 +13,8 @@ type
     RetainedBytes, Evictions: QWord;
   end;
 function CharacterExtra(const Path, Key: string): TJSONObject;
+{ Private copies of selected scalar, array and object extras only. }
+function CharacterExtraFields(const Path:string;const Keys:array of string):TJSONObject;
 function CharacterDataBlock(const Path, Key: string;
   out Metadata: TJSONObject): TMemoryStream;
 { Independent cursor over retained immutable bytes, without copying them.
@@ -226,6 +228,30 @@ begin
     Retain(Result, Stamp);
   except
     D.Free; Result.Free; raise;
+  end;
+end;
+
+function CharacterExtraFields(const Path:string;const Keys:array of string):TJSONObject;
+var Source:TJSONObject; Value:TJSONData; K:Integer; A:TAsset;
+begin
+  Result:=TJSONObject.Create;
+  try
+    EnterCriticalSection(Guard);
+    try
+      A:=Acquire(Path);
+      Inc(Stats.ExtraReads);
+      Source:=ObjOf(A.Root,'extras');
+      if Source<>nil then
+        for K:=0 to High(Keys) do begin
+          Value:=Source.Find(Keys[K]);
+          if (Value<>nil) and (Result.Find(Keys[K])=nil) then
+            Result.Add(Keys[K],Value.Clone);
+        end;
+      TrimAssets;
+    finally LeaveCriticalSection(Guard) end;
+  except
+    Result.Free;
+    raise;
   end;
 end;
 

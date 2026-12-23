@@ -1,7 +1,7 @@
 unit GameViewDevices;
 {$mode objfpc}{$H+}{$codepage UTF8}
 interface
-uses Classes,SysUtils,CastleUIControls,CastleControls,GameMenuTile,GameMenuTheme;
+uses Classes,SysUtils,CastleUIControls,CastleControls,GameMenuTile,GameMenuTheme,GameUserData,GameMenuKit;
 type
   TDevicesPage=class(TMenuEmbeddedPage)
   private
@@ -14,13 +14,17 @@ type
     FPickerTitle:TCastleLabel;
     FPickerClose:TMenuButton;
     FPickerRider,FPickerRole:Integer;
-    FToolbar,FAdapters:TMenuFlow;
+    FAdapters:TMenuFlow;
+    FScan,FMore:TMenuButton;
+    FDone:TMenuAction;
+    FBusy:Boolean;
+    FRoles:array[0..MaxLocalRiders-1,0..5]of TMenuAction;
+    FLabels:array[0..MaxLocalRiders-1]of TMenuLabel;
+    FLastHint,FLastTitle:array[0..MaxLocalRiders-1,0..5]of String;
     FScroll:TCastleScrollView;
     FContent:TCastleUserInterface;
     FRows:TComponent;
     FStatus,FTitle:TCastleLabel;
-    FEmpty:TMenuPanel;
-    FEmptyTitle,FEmptyHint:TCastleLabel;
     FPoll,FLastWidth:Single;
     FSignature:String;
     FWheelEdit:TMenuEdit;
@@ -43,7 +47,8 @@ type
     procedure CloseRolePicker(Sender:TObject);
     procedure ChooseRoleDevice(Sender:TObject);
     procedure BuildPicker;
-    procedure BuildRole(RoleParent:TCastleUserInterface;Rider,Role:Integer;RoleWidth:Single;var Y:Single;AllDevices:Boolean);
+    procedure RefreshReadings;
+    procedure ClickBack(Sender:TObject);
     procedure GradeChanged(Sender:TObject);
     procedure GearChanged(Sender:TObject);
     procedure RefreshGrade;
@@ -61,9 +66,11 @@ type
     procedure SimulationFitPicked(const Path:String);
     procedure RefreshSimulation;
   public
+    BeforeLaunch:Boolean;
     constructor Create(AOwner:TComponent);override;
     destructor Destroy;override;
     function HandleBack:Boolean;override;
+    function KeyboardRoot:TCastleUserInterface;
     procedure PageShown;override;
     procedure PageHidden;override;
     procedure Resize;override;
@@ -73,7 +80,7 @@ var ViewDevices:TDevicesPage;
 implementation
 uses GameRiderPalette,Math,CastleColors,CastleVectors,UiTranslations,GameDeviceService,GameDeviceTypes,
   GameDeviceSensor,GameTransportBase,GameDeviceManager,AppSettings,TrainerData,
-  CastleWindow,CastleURIUtils,GameFilePicker,ZwiftControllerProtocol,GameUserData,CastleKeysMouse;
+  CastleWindow,CastleURIUtils,GameFilePicker,ZwiftControllerProtocol,GameViewMenu,GameRideMenuStatus,CastleKeysMouse;
 
 type
   TDevicePickerPanel=class(TMenuPanel)
@@ -88,8 +95,12 @@ type
     RiderIndex,Role,Action:Integer;
     Address,Provider:String;
   end;
-const RoleTitles:array[0..4]of String=('Trainer','Power meters','Cadence','Heart rate','Steering / buttons');
-  RoleGlyphs:array[0..4]of TMenuGlyphKind=(mgTrainer,mgPower,mgCadence,mgHeart,mgSteering);
+const
+  RoleTitles:array[0..5]of String=('Trainer','Power meter','Cadence','Heart rate',
+    'Steering / buttons','Second power meter');
+  RoleHints:array[0..5]of String=('Resistance and power','Primary source of watts',
+    'Pedal speed','Connect a heart rate sensor','Steering and gear controls','Extra channel in FIT and CSV');
+  RoleGlyphs:array[0..5]of TMenuGlyphKind=(mgTrainer,mgPower,mgCadence,mgHeart,mgSteering,mgSignal);
 function TDevicePickerPanel.Press(const Event:TInputPressRelease):Boolean;
 begin
   Result:=inherited;
@@ -130,18 +141,14 @@ begin
 end;
 
 constructor TDevicesPage.Create(AOwner:TComponent);
-var Bg:TCastleRectangleControl;B:TMenuButton;CB:TCastleCheckbox;I:Integer;P:TTransportProvider;
+var Bg:TCastleRectangleControl;CB:TCastleCheckbox;I:Integer;P:TTransportProvider;
 begin
   inherited;FullSize:=True;Bg:=TCastleRectangleControl.Create(Self);Bg.FullSize:=True;
   Bg.Color:=MenuBackground;InsertBack(Bg);
-  FTitle:=TMenuLabel.Create(Self);FTitle.CustomFont:=MenuFont(True);BindUiText(FTitle,'Devices');InsertFront(FTitle);
-  FEmpty:=TMenuPanel.Create(Self);FEmpty.Exists:=False;InsertFront(FEmpty);
-  FEmptyTitle:=TMenuLabel.Create(Self);FEmptyTitle.CustomFont:=MenuFont(True);BindUiText(FEmptyTitle,'Wake up your trainer');FEmpty.InsertFront(FEmptyTitle);
-  FEmptyHint:=TMenuLabel.Create(Self);FEmptyHint.Color:=MenuMuted;
-  BindUiText(FEmptyHint,'Turn the pedals to make your trainer discoverable. It will appear here. Heart rate and cadence sensors are optional.');FEmpty.InsertFront(FEmptyHint);
-  FToolbar:=TMenuFlow.Create(Self);FToolbar.Spacing:=10;InsertFront(FToolbar);
-  B:=TMenuButton.Create(Self);B.Name:='DeviceScan';BindUiText(B,'Search again');B.OnClick:=@ClickScan;FToolbar.InsertFront(B);
-  B:=TMenuButton.Create(Self);B.Name:='DeviceAdvanced';BindUiText(B,'Additional settings');B.OnClick:=@ClickAdvanced;FToolbar.InsertFront(B);
+  FTitle:=NewText(Self,'',30,True);FTitle.CustomFont:=MenuHeading;
+  FScan:=NewButton(Self,'DeviceScan','',@ClickScan);
+  FMore:=NewButton(Self,'DeviceAdvanced','',@ClickAdvanced);
+  FDone:=NewAction(Self,'DevicesDone',mgCheck,UiText('Done'),@ClickBack,mbPrimary);
   FSimulation:=TMenuPanel.Create(Self);FSimulation.Name:='DeviceSimulation';InsertFront(FSimulation);
   FSimCheck:=TCastleCheckbox.Create(Self);FSimCheck.Name:='SimulationEnabled';
   BindUiText(FSimCheck,'Simulation');FSimCheck.TextColor:=MenuText;FSimCheck.CheckboxColor:=MenuAccent;
@@ -153,6 +160,8 @@ begin
   BindUiText(FSimRoute,'Route FIT');FSimRoute.OnClick:=@UseRouteFit;FSimChoices.InsertFront(FSimRoute);
   FSimPick:=TMenuButton.Create(Self);FSimPick.Name:='SimulationPickFit';
   BindUiText(FSimPick,'Choose another FIT…');FSimPick.OnClick:=@PickSimulationFit;FSimChoices.InsertFront(FSimPick);
+  FSimRoute.AutoSize:=False;FSimRoute.AutoIcon:=False;FSimRoute.Height:=44;
+  FSimPick.AutoSize:=False;FSimPick.AutoIcon:=False;FSimPick.Height:=44;
   FSimFile:=TMenuLabel.Create(Self);FSimFile.Color:=MenuMuted;FSimulation.InsertFront(FSimFile);
   FGradePanel:=TMenuPanel.Create(Self);FGradePanel.Name:='TrainerGradePanel';InsertFront(FGradePanel);
   FGradeTitle:=TMenuLabel.Create(Self);FGradeTitle.Name:='TrainerGradeTitle';BindUiText(FGradeTitle,'Trainer gradient sensitivity');FGradePanel.InsertFront(FGradeTitle);
@@ -185,17 +194,18 @@ begin
   FWheelEdit.Width:=100;FWheelEdit.Height:=36;
   FWheelEdit.Text:=IntToStr(Settings.GetWheelCircumferenceMm);
   FWheelEdit.OnChange:=@WheelChanged;FAdapters.InsertFront(FWheelEdit);
-  FScroll:=TMenuScrollView.Create(Self);FScroll.FullSize:=True;FScroll.Border.Left:=16;FScroll.Border.Right:=16;FScroll.Border.Bottom:=16;InsertFront(FScroll);
-  FContent:=TCastleUserInterface.Create(Self);FScroll.ScrollArea.InsertFront(FContent);
+  FScroll:=TMenuScrollView.Create(Self);FScroll.FullSize:=True;FScroll.ScrollArea.AutoSizeToChildren:=False;FScroll.Border.Bottom:=8;InsertFront(FScroll);
+  FContent:=TCastleUserInterface.Create(Self);FContent.Anchor(vpTop);FScroll.ScrollArea.InsertFront(FContent);
   FAdvanced:=TCastleUserInterface.Create(Self);FAdvanced.FullSize:=True;FAdvanced.Border.Top:=180;
   FAdvanced.Border.Bottom:=10;FAdvanced.Exists:=False;InsertFront(FAdvanced);
   RemoveControl(FSimulation);RemoveControl(FGradePanel);RemoveControl(FAdapters);
   FSettingsScroll:=TMenuScrollView.Create(Self);FSettingsScroll.FullSize:=True;FAdvanced.InsertFront(FSettingsScroll);
-  FSettingsContent:=TCastleUserInterface.Create(Self);FSettingsScroll.ScrollArea.InsertFront(FSettingsContent);
+  FSettingsScroll.ScrollArea.AutoSizeToChildren:=False;
+  FSettingsContent:=TCastleUserInterface.Create(Self);FSettingsContent.Anchor(vpTop);FSettingsScroll.ScrollArea.InsertFront(FSettingsContent);
   FSettingsContent.InsertFront(FSimulation);FSettingsContent.InsertFront(FGradePanel);FSettingsContent.InsertFront(FAdapters);FAdapters.Exists:=True;
   FPicker:=TDevicePickerPanel.Create(Self);TDevicePickerPanel(FPicker).OnClose:=@CloseRolePicker;FPicker.FullSize:=True;FPicker.Exists:=False;InsertFront(FPicker);
   FPickerTitle:=TMenuLabel.Create(Self);FPickerTitle.CustomFont:=MenuFont(True);FPicker.InsertFront(FPickerTitle);
-  FPickerClose:=TMenuButton.Create(Self);BindUiText(FPickerClose,'Back');FPickerClose.OnClick:=@CloseRolePicker;FPicker.InsertFront(FPickerClose);
+  FPickerClose:=NewButton(FPicker,'DevicePickerDone','',@CloseRolePicker,mbPrimary);
   FPickerScroll:=TMenuScrollView.Create(Self);FPickerScroll.FullSize:=True;FPickerScroll.Border.Top:=110;FPickerScroll.Border.Left:=16;FPickerScroll.Border.Right:=16;FPickerScroll.Border.Bottom:=16;FPicker.InsertFront(FPickerScroll);
   FPickerContent:=TCastleUserInterface.Create(Self);FPickerScroll.ScrollArea.InsertFront(FPickerContent);
   RefreshSimulation;
@@ -203,72 +213,123 @@ end;
 destructor TDevicesPage.Destroy;
 begin SaveGrade;inherited;end;
 procedure TDevicesPage.PageShown;
-begin inherited;DeviceService.EnableContinuousScan;FSignature:='#refresh';Refresh;Layout;end;
-procedure TDevicesPage.PageHidden;
-begin SaveGrade;FPicker.Exists:=False;inherited;end;
-procedure TDevicesPage.Resize;
-begin inherited;if FAdvanced<>nil then begin Layout;FSignature:='#refresh';end;end;
-procedure TDevicesPage.Layout;
-var S,Y,H:Single;I:Integer;
 begin
-  S:=Max(0.65,Min(1,UIScale));FLastWidth:=EffectiveWidth;
-  FTitle.FontSize:=30/S;FTitle.Anchor(hpLeft,24/S);FTitle.Anchor(vpTop,-16/S);
-  FEmpty.Width:=Min(720/S,EffectiveWidth-48/S);FEmpty.Height:=180/S;
-  FEmpty.Anchor(hpLeft,24/S);
-  FEmptyTitle.FontSize:=21/S;FEmptyTitle.Anchor(hpLeft,24/S);FEmptyTitle.Anchor(vpTop,-24/S);
-  FEmptyHint.FontSize:=15/S;FEmptyHint.MaxWidth:=FEmpty.Width-48/S;
-  FEmptyHint.Anchor(hpLeft,24/S);FEmptyHint.Anchor(vpTop,-70/S);
-  FToolbar.Width:=EffectiveWidth-32/S;FToolbar.Anchor(hpLeft,16/S);FToolbar.Anchor(vpTop,-78/S);
-  for I:=0 to FToolbar.ControlsCount-1 do TCastleButton(FToolbar.Controls[I]).FontSize:=16/S;
-  FToolbar.Arrange;
-  Y:=0;
-  FSimulation.Width:=Max(200,EffectiveWidth-32/S);
-  FSimulation.Anchor(hpLeft,0);FSimulation.Anchor(vpTop,-Y);
-  FSimCheck.FontSize:=18/S;FSimCheck.Anchor(hpLeft,16/S);FSimCheck.Anchor(vpTop,-12/S);
-  FSimHint.FontSize:=14/S;FSimHint.MaxWidth:=FSimulation.Width-32/S;
-  FSimHint.Anchor(hpLeft,16/S);FSimHint.Anchor(vpTop,-48/S);
-  H:=48/S+FSimHint.EffectiveHeight+12/S;
-  if FSimChoices.Exists then begin
-    FSimChoices.Width:=FSimulation.Width-32/S;
-    FSimChoices.Anchor(hpLeft,16/S);FSimChoices.Anchor(vpTop,-H);
-    FSimRoute.FontSize:=15/S;FSimPick.FontSize:=15/S;FSimChoices.Arrange;
-    H:=H+FSimChoices.Height+10/S;
-    FSimFile.FontSize:=14/S;FSimFile.MaxWidth:=FSimulation.Width-32/S;
-    FSimFile.Anchor(hpLeft,16/S);FSimFile.Anchor(vpTop,-H);
-    H:=H+FSimFile.EffectiveHeight+16/S;
+  inherited;
+  FAdvanced.Exists:=False;FScroll.Exists:=True;FScroll.Scroll:=0;
+  if DeviceService<>nil then DeviceService.EnableContinuousScan;
+  FSignature:='#refresh';Layout;Refresh;
+end;
+procedure TDevicesPage.PageHidden;
+begin SaveGrade;FPicker.Exists:=False;inherited end;
+
+procedure TDevicesPage.Resize;
+begin
+  inherited;
+  if(FPickerContent<>nil)and Exists then begin
+    Layout;FSignature:='#refresh';FPoll:=1;
   end;
-  FSimulation.Height:=H;Y:=Y+H+16/S;
-  FGradePanel.Width:=FSimulation.Width;FGradePanel.Anchor(hpLeft,0);FGradePanel.Anchor(vpTop,-Y);
-  FGradeTitle.FontSize:=17/S;FGradeTitle.MaxWidth:=FGradePanel.Width-115/S;
-  FGradeTitle.Anchor(hpLeft,16/S);FGradeTitle.Anchor(vpTop,-12/S);
-  FGradeValue.FontSize:=17/S;FGradeValue.Anchor(hpRight,-16/S);FGradeValue.Anchor(vpTop,-12/S);
-  H:=Max(24/S,FGradeTitle.EffectiveHeight)+20/S;
-  FGradeSlider.Width:=FGradePanel.Width-32/S;FGradeSlider.Height:=26/S;
-  FGradeSlider.Anchor(hpLeft,16/S);FGradeSlider.Anchor(vpTop,-H);
-  H:=H+34/S;FGradeHint.FontSize:=13/S;FGradeHint.MaxWidth:=FGradePanel.Width-32/S;
-  FGradeHint.Anchor(hpLeft,16/S);FGradeHint.Anchor(vpTop,-H);
-  H:=H+FGradeHint.EffectiveHeight+12/S;
-  FGearCheck.FontSize:=15/S;FGearCheck.Anchor(hpLeft,16/S);FGearCheck.Anchor(vpTop,-H);
-  H:=H+30/S;FGearStatus.FontSize:=13/S;FGearStatus.MaxWidth:=FGradePanel.Width-32/S;
-  FGearStatus.Anchor(hpLeft,16/S);FGearStatus.Anchor(vpTop,-H);
-  FGradePanel.Height:=H+FGearStatus.EffectiveHeight+12/S;Y:=Y+FGradePanel.Height+12/S;
-  FStatus.FontSize:=17/S;FStatus.MaxWidth:=EffectiveWidth-32/S;FStatus.Anchor(hpLeft,16/S);FStatus.Anchor(vpTop,-Y);
-  FScroll.Border.Top:=Y+FStatus.EffectiveHeight+16/S;
-  FEmpty.Anchor(vpTop,-FScroll.Border.Top);
-  FAdapters.Width:=EffectiveWidth-32/S;FAdapters.Anchor(hpLeft,0);FAdapters.Anchor(vpTop,-FScroll.Border.Top);FAdapters.Arrange;
-  FAdvanced.Border.Top:=FScroll.Border.Top+FAdapters.Height+18/S;
-  FAdvanced.Border.Left:=16/S;FAdvanced.Border.Right:=16/S;
-  FSettingsContent.Width:=FSimulation.Width;
-  FSettingsContent.Height:=FScroll.Border.Top+FAdapters.Height+24/S;
-  FSettingsScroll.ScrollArea.Height:=FSettingsContent.Height;
-  Y:=FToolbar.Height+94/S;
-  FStatus.Anchor(vpTop,-Y);
-  FScroll.Border.Top:=Y+FStatus.EffectiveHeight+16/S;
-  FAdvanced.Border.Top:=FScroll.Border.Top;
-  FPickerTitle.FontSize:=19/S;FPickerTitle.MaxWidth:=EffectiveWidth-32/S;
-  FPickerTitle.Anchor(hpLeft,16/S);FPickerTitle.Anchor(vpTop,-12/S);
-  FPickerClose.FontSize:=15/S;FPickerClose.Anchor(hpLeft,16/S);FPickerClose.Anchor(vpTop,-Max(62/S,FPickerTitle.EffectiveHeight+24/S));
-  FPickerScroll.Border.Top:=Max(110/S,FPickerTitle.EffectiveHeight+72/S);
+end;
+
+function TDevicesPage.KeyboardRoot:TCastleUserInterface;
+begin if FPicker.Exists then Result:=FPicker else Result:=nil end;
+
+procedure TDevicesPage.ClickBack(Sender:TObject);
+begin ViewMenu.MenuBack end;
+
+procedure TDevicesPage.Layout;
+var S,Y,H,W,HH,BW,Gap:Single;I:Integer;Compact,Short:Boolean;Caption:String;
+begin
+  if FBusy or(FPickerContent=nil)or(EffectiveWidth<=0)then Exit;
+  FBusy:=True;
+  try
+    S:=Max(0.65,Min(1,UIScale));FLastWidth:=EffectiveWidth;
+    W:=Max(170,EffectiveWidth-10);Gap:=IfThen(W<420,6,12);
+    Short:=EffectiveHeight<465;Compact:=W<740;
+    HH:=IfThen(Short,56,IfThen(W<620,68,84));
+    BW:=IfThen(W<420,86,120);
+    FTitle.FontSize:=IfThen(W<390,21,IfThen(Compact,25,31));
+    FDone.Exists:=not BeforeLaunch or FAdvanced.Exists;
+    if not FDone.Exists then BW:=0;
+    Place(FDone,W-BW,(HH-44)/2,BW,44);
+    if not FAdvanced.Exists then begin
+      FDone.Style:=mbPrimary;FDone.Define(mgCheck,UiText('Done'));
+      Caption:=UiText('Devices');
+    end else begin
+      FDone.Style:=mbWhite;FDone.Define(mgBack,UiText('Back'));
+      Caption:=UiText('Additional settings');
+      if W<390 then Caption:=UiText('Settings');
+    end;
+    if FAdvanced.Exists then FitText(FTitle,Caption,W-BW-8)
+    else FitText(FTitle,Caption,IfThen(Compact,W-BW-8,W-BW-452));
+    AtTop(FTitle,0,(HH-FTitle.EffectiveHeight)*0.5);
+    FScan.Exists:=not FAdvanced.Exists;FMore.Exists:=FScan.Exists;
+    if Compact then begin
+      BW:=(W-Gap)/2;Place(FScan,0,HH,BW,44);Place(FMore,BW+Gap,HH,BW,44);
+      if not FAdvanced.Exists then HH:=HH+56;
+    end else begin
+      Place(FScan,W-BW-436,(HH-44)/2,188,44);
+      Place(FMore,W-BW-236,(HH-44)/2,224,44);
+    end;
+    FScan.FontSize:=IfThen(W<440,13,15);FMore.FontSize:=FScan.FontSize;
+    if W<440 then FitButton(FScan,UiText('Search'))else FitButton(FScan,UiText('Search again'));
+    if W<580 then FitButton(FMore,UiText('Settings'))else FitButton(FMore,UiText('Additional settings'));
+    FStatus.Exists:=not FAdvanced.Exists and not Short;
+    FStatus.FontSize:=IfThen(W<420,14,16);FStatus.MaxWidth:=W;
+    AtTop(FStatus,0,HH);
+    FScroll.Border.Top:=HH;
+    if FStatus.Exists then FScroll.Border.Top:=HH+FStatus.EffectiveHeight+18;
+    FScroll.ScrollArea.Width:=W;
+    FAdvanced.Border.Top:=HH;
+    FSettingsScroll.ScrollArea.Width:=W;
+    FSettingsContent.Width:=W;
+    FPickerTitle.FontSize:=IfThen(W<420,16,20);
+    FPickerTitle.MaxWidth:=Max(72,W-142);
+    AtTop(FPickerTitle,14,14);
+    FPickerClose.FontSize:=14;Place(FPickerClose,W-104,10,102,44);
+    FitButton(FPickerClose,UiText('Done'));
+    FPickerScroll.Border.Top:=Max(68,FPickerTitle.EffectiveHeight+28);
+    if not FAdvanced.Exists then Exit;
+    Y:=0;
+    FSimulation.Width:=W;AtTop(FSimulation,0,Y);
+    FSimCheck.FontSize:=17/S;AtTop(FSimCheck,16,12);
+    FSimHint.FontSize:=14/S;FSimHint.MaxWidth:=W-32;AtTop(FSimHint,16,50);
+    H:=50+FSimHint.EffectiveHeight+14;
+    if FSimChoices.Exists then begin
+      FSimChoices.Width:=W-32;AtTop(FSimChoices,16,H);
+      FSimRoute.FontSize:=15/S;FSimPick.FontSize:=15/S;
+      FSimRoute.Width:=Min(145,W-32);FSimPick.Width:=Min(235,W-32);
+      FitButton(FSimRoute,UiText('Route FIT'));FitButton(FSimPick,UiText('Choose another FIT…'));
+      FSimChoices.Arrange;H:=H+FSimChoices.Height+10;
+      FSimFile.FontSize:=14/S;FSimFile.MaxWidth:=W-32;
+      AtTop(FSimFile,16,H);H:=H+FSimFile.EffectiveHeight+16;
+    end;
+    FSimulation.Height:=H;Y:=H+14;
+    FGradePanel.Width:=W;AtTop(FGradePanel,0,Y);
+    FGradeTitle.FontSize:=16/S;FGradeTitle.MaxWidth:=Max(84,W-92);
+    AtTop(FGradeTitle,16,15);
+    FGradeValue.FontSize:=17/S;FGradeValue.Anchor(hpRight,-16);FGradeValue.Anchor(vpTop,-15);
+    H:=Max(24,FGradeTitle.EffectiveHeight)+22;
+    Place(FGradeSlider,16,H,W-32,32);
+    H:=H+44;FGradeHint.FontSize:=14;FGradeHint.MaxWidth:=W-32;
+    AtTop(FGradeHint,16,H);H:=H+FGradeHint.EffectiveHeight+14;
+    FGearCheck.FontSize:=IfThen(W<300,13,15);
+    if W<465 then FGearCheck.Caption:=UiText('Virtual shifting')
+    else FGearCheck.Caption:=UiText('Virtual shifting (Click / Play / Ride)');
+    AtTop(FGearCheck,16,H);
+    H:=H+Max(34,FGearCheck.EffectiveHeight+9);
+    FGearStatus.FontSize:=14;FGearStatus.MaxWidth:=W-32;
+    AtTop(FGearStatus,16,H);
+    FGradePanel.Height:=H+FGearStatus.EffectiveHeight+16;
+    Y:=Y+FGradePanel.Height+18;
+    FAdapters.Width:=W;AtTop(FAdapters,0,Y);
+    for I:=0 to FAdapters.ControlsCount-1 do
+      if FAdapters.Controls[I]is TCastleCheckbox then
+        TCastleCheckbox(FAdapters.Controls[I]).FontSize:=IfThen(W<380,14,16);
+    FWheelLabel.MaxWidth:=W;FWheelLabel.FontSize:=16;
+    FAdapters.Arrange;
+    FSettingsContent.Height:=Y+FAdapters.Height+24;
+    FSettingsScroll.ScrollArea.Height:=FSettingsContent.Height;
+  finally FBusy:=False end;
 end;
 procedure TDevicesPage.Update(const SecondsPassed:Single;var HandleInput:Boolean);
 begin
@@ -296,138 +357,130 @@ begin
     end;
   end;
   if Sig<>FSignature then begin FSignature:=Sig;Rebuild;if FPicker.Exists then BuildPicker;end;
-  FEmpty.Exists:=False;
-  BindUiText(FStatus,'Select devices for each rider. A device belongs to one rider.');
+  RefreshReadings;
 end;
 
-procedure TDevicesPage.BuildRole(RoleParent:TCastleUserInterface;Rider,Role:Integer;RoleWidth:Single;var Y:Single;AllDevices:Boolean);
-var I,N,DeviceRider:Integer;E:TGameDeviceEntry;C:TGameDeviceService;Card:TMenuPanel;B:TRiderDeviceButton;
-  L:TCastleLabel;Glyph:TMenuGlyph;RowsRoot:TCastleUserInterface;RowsScroll:TMenuScrollView;
-  S,RowY,BodyTop:Single;Selected,Compatible:Boolean;Text:String;
-  procedure AddChoice(const Caption:String;Action:Integer;Enabled:Boolean=True);
-  begin
-    B:=TRiderDeviceButton.Create(Card);B.RiderIndex:=Rider;B.Role:=Role;B.Action:=Action;
-    if E<>nil then begin B.Address:=E.DeviceInfo.Address;B.Provider:=E.DeviceInfo.ProviderName end;
-    B.Name:=Format('Rider%dRole%dAction%dRow%d',[Rider,Role,Action,Round(RowY)]);
-    B.Enabled:=Enabled;B.FontSize:=14/S;B.AutoSize:=False;B.Width:=RoleWidth-24/S;
-    B.AutoIcon:=False;
-    B.Caption:=MenuSummary(Caption,B.Font,Max(40,(B.Width-32/S)*UIScale),2);
-    B.Height:=Max(40/S,B.Font.TextHeight(B.Caption)/Max(0.01,UIScale)+16/S);
-    B.Anchor(hpLeft,12/S);B.Anchor(vpTop,-RowY);B.OnClick:=@ChooseRoleDevice;RowsRoot.InsertFront(B);
-    SelectMenuButton(B,Selected and(Action=0));
-    if LocalRiderCount>1 then ApplyRiderMenuButtonPalette(B,Rider,Selected and(Action=0));
-    RowY:=RowY+B.Height+6/S;
-  end;
+function DeviceOwnerCaption(const Index:Integer):String;
+var N:String;
 begin
-  S:=Max(0.65,Min(1,UIScale));C:=DeviceService.ForRider(Rider);E:=nil;Selected:=False;
-  if AllDevices then Card:=TMenuPanel.Create(FPickerRows)else Card:=TMenuPanel.Create(FRows);
-  if LocalRiderCount>1 then begin
-    Card.Color:=RiderPanelPalette(Rider).Surface;Card.Stroke:=RiderPanelPalette(Rider).Border;
+  Result:=Format(UiText('Rider %d'),[Index+1]);
+  N:=Trim(EffectiveRiderProfile(Index).Nickname);
+  if N<>''then Result:=Result+UiSeparator+N;
+end;
+
+procedure TDevicesPage.RefreshReadings;
+var R,Role:Integer;A:TMenuAction;C:TGameDeviceService;V:TDeviceSensor;
+    S:TRideMenuStatus;Hint,Text,Title,Metric:String;Ink,Base:TCastleColor;
+begin
+  if DeviceService=nil then Exit;
+  S:=RideMenuStatus;
+  if LocalRiderCount>1 then Text:=UiText('Select devices for each rider. A device belongs to one rider.')
+  else case S.Signal of
+    msSimulation:Text:=UiText('Data from FIT simulation');
+    msHeartOnly:Text:=UiText('Heart rate received. Connect a trainer or power meter to record power.');
+    msPower:Text:=RecordingCaption(S,False);
+    msStale:Text:=UiText('Waiting for power · Check devices');
+    else Text:=UiText('Turn the pedals to wake up the trainer, then choose a device below.');
   end;
-  Card.Width:=RoleWidth;Card.Anchor(vpTop,-Y);RoleParent.InsertFront(Card);
-  B:=TRiderDeviceButton.Create(Card);B.RiderIndex:=Rider;B.Role:=Role;B.AutoIcon:=False;
-  B.Name:=Format('Rider%dRole%dDevices',[Rider,Role]);
-  B.Caption:='';B.FontSize:=17/S;B.AutoSize:=False;B.Width:=RoleWidth-16/S;
-  B.Anchor(hpLeft,8/S);B.Anchor(vpTop,-8/S);B.Style:=mbGhost;
-  B.OnClick:=@OpenRolePicker;B.Enabled:=not AllDevices;Card.InsertFront(B);
-  Glyph:=TMenuGlyph.Create(Card);Glyph.Kind:=RoleGlyphs[Role];Glyph.Color:=MenuAccent;
-  if LocalRiderCount>1 then Glyph.Color:=RiderPanelPalette(Rider).Accent;
-  Glyph.Width:=32/S;Glyph.Height:=32/S;Glyph.Anchor(hpLeft,8/S);Glyph.Anchor(vpMiddle);
-  Glyph.CapturesEvents:=False;B.InsertFront(Glyph);
-  L:=TMenuLabel.Create(Card);L.Caption:=UiText(RoleTitles[Role]);L.CustomFont:=MenuFont(True);
-  L.FontSize:=17/S;L.MaxWidth:=RoleWidth-90/S;L.CapturesEvents:=False;
-  L.Anchor(hpLeft,52/S);L.Anchor(vpMiddle);B.InsertFront(L);
-  B.Height:=Max(52/S,L.EffectiveHeight+16/S);BodyTop:=B.Height+20/S;
-  RowsScroll:=nil;
-  if AllDevices then begin RowsRoot:=Card;RowY:=BodyTop end
-  else begin
-    RowsScroll:=TMenuScrollView.Create(Card);RowsScroll.Width:=RoleWidth;
-    RowsScroll.Anchor(vpTop,-BodyTop);Card.InsertFront(RowsScroll);
-    RowsRoot:=TCastleUserInterface.Create(Card);RowsRoot.Width:=RoleWidth;
-    RowsRoot.Anchor(vpTop);RowsScroll.ScrollArea.InsertFront(RowsRoot);RowY:=0;
-  end;
-  if AllDevices then AddChoice(UiText('None'),5);
-  if Role=0 then Text:=C.SelectedControlName else Text:=C.SelectedSensorName(RoleKind(Role));
-  if Text<>''then begin
-    L:=TMenuLabel.Create(Card);L.Caption:=UiText('Selected')+': '+Text;L.FontSize:=13/S;L.Color:=MenuAccent;L.MaxWidth:=RoleWidth-24/S;
-    L.Anchor(hpLeft,12/S);L.Anchor(vpTop,-RowY);RowsRoot.InsertFront(L);RowY:=RowY+L.EffectiveHeight+12/S;
-  end;
-  N:=0;
-  for I:=0 to DeviceService.Devices.Count-1 do begin
-    E:=DeviceService.Devices[I];if not VisibleDevice(E)then Continue;
-    Compatible:=FitsRole(E,Role);if not AllDevices and not Compatible then Continue;
-    DeviceRider:=DeviceService.DeviceOwner(E);Selected:=RoleSelected(C,E,Role);Text:=E.DisplayName;
-    if Selected then begin
-      if(Role=1)and C.IsSensorSelected(skPower,E)then Text:='✓ '+UiText('Primary')+': '+Text else Text:='✓ '+Text;
-    end;
-    if(DeviceRider>=0)and(DeviceRider<>Rider)then Text:=Text+' / '+Format(UiText('Rider %d'),[DeviceRider+1]);
-    if not Compatible then Text:=Text+' / '+UiText('Not compatible')
-    else if E.ConnectionState=gdcsConnected then Text:=Text+' / '+UiText('Connected')
-    else if E.ConnectionState=gdcsConnecting then Text:=Text+' / '+UiText('Connecting')else Text:=Text+' / '+UiText('Available');
-    AddChoice(Text,0,Compatible);Inc(N);
-    if Compatible then begin
-      if(Role=1)and C.IsPowerMeterSelected(E)and not C.IsSensorSelected(skPower,E)then AddChoice(UiText('Use as primary power'),4);
-      if Role=4 then begin
-        if C.IsSensorSelected(skSteering,E)then AddChoice(UiText('Center steering'),1);
-        if C.CanPairSteering(E)then begin
-          if C.IsSteeringCompanion(E)then AddChoice(UiText('Remove from steering pair'),2)else AddChoice(UiText('Add to steering pair'),2);
+  if FStatus.Caption<>Text then begin FStatus.Caption:=Text;Layout end;
+  for R:=0 to LocalRiderCount-1 do begin
+    C:=DeviceService.ForRider(R);if C=nil then Continue;
+    if FLabels[R]<>nil then
+      FitText(FLabels[R],DeviceOwnerCaption(R)+UiSeparator+DeviceCaption(RideMenuStatus(R),True),EffectiveWidth-10);
+    for Role:=0 to 5 do begin
+      A:=FRoles[R,Role];if A=nil then Continue;
+      Title:=UiText(RoleTitles[Role]);Hint:=UiText(RoleHints[Role]);Text:='';Metric:='';
+      V:=nil;
+      case Role of
+        0:begin
+          Text:=C.SelectedControlName;
+          if C.HasControlDevice then Metric:=UiText('Connected');
         end;
-        if E.DeviceInfo.SupportsShifting or IsZwiftControllerName(E.DeviceInfo.Name)then begin
-          if C.IsGearController(E)then AddChoice(UiText('Stop using for shifting'),3)else AddChoice(UiText('Use for shifting'),3);
+        5:begin
+          if C.ComparisonPowerLineCount>0 then begin
+            Text:=StringReplace(C.ComparisonPowerText,LineEnding,UiSectionSeparator,[rfReplaceAll]);
+            if C.ComparisonPowerLineCount>1 then Title:=UiText('Extra meters')+
+              UiSeparator+IntToStr(C.ComparisonPowerLineCount);
+          end;
+        end;
+        else begin
+          Text:=C.SelectedSensorName(RoleKind(Role));
+          V:=C.Sensor(RoleKind(Role));
+          if(V<>nil)then begin
+            if Text=''then Text:=V.DeviceName;
+            if V.HasData and(V.DataAgeSec<3)then case Role of
+              1:Metric:=IntToStr(Round(V.Instant))+UiText(' W');
+              2:Metric:=IntToStr(Round(V.Instant))+' '+UiText('rpm');
+              3:Metric:=IntToStr(Round(V.Instant))+' '+UiText('bpm');
+              4:Metric:=UiText('Connected');
+            end;
+          end;
         end;
       end;
+      if Text<>''then Hint:=Text;
+      if Metric<>''then Hint:=Metric+UiSeparator+Hint;
+      if (Text<>'')and(Metric='')and(Role in [0..3])then Hint:=UiText('No signal')+UiSeparator+Hint;
+      if (Hint=FLastHint[R,Role])and(Title=FLastTitle[R,Role])then Continue;
+      FLastHint[R,Role]:=Hint;FLastTitle[R,Role]:=Title;
+      if Metric<>''then begin Ink:=MenuSuccess;Base:=Vector4(0.87,0.96,0.90,1)end
+      else if LocalRiderCount>1 then begin
+        Ink:=RiderPanelPalette(R).Accent;Base:=RiderPanelPalette(R).Surface;
+      end else begin Ink:=MenuAccent;Base:=Vector4(0.89,0.955,0.95,1)end;
+      A.Define(RoleGlyphs[Role],Title,alRow,True,Hint,True);
+      A.Tint(Ink,Base);
     end;
   end;
-  if N=0 then begin
-    L:=TMenuLabel.Create(Card);L.Caption:=UiText('No devices yet. Search again or open the device list.');L.FontSize:=13/S;L.Color:=MenuMuted;L.MaxWidth:=RoleWidth-24/S;
-    L.Anchor(hpLeft,12/S);L.Anchor(vpTop,-RowY);RowsRoot.InsertFront(L);RowY:=RowY+L.EffectiveHeight+12/S;
-  end;
-  if RowsScroll<>nil then begin
-    RowsRoot.Height:=RowY;RowsScroll.ScrollArea.Height:=RowY;
-    RowsScroll.Height:=Min(220/S,Max(42/S,RowY));
-    Card.Height:=Max(168/S,BodyTop+RowsScroll.Height+10/S);
-  end else Card.Height:=RowY+8/S;
-  Y:=Y+Card.Height+12/S;
 end;
 
 procedure TDevicesPage.Rebuild;
-var R,Role,Columns,RowColumns,J:Integer;L:TCastleLabel;
-  S,W,Y,Gap,TileWidth,TileY,RowHeight:Single;
-  Hosts:array[0..2]of TCastleUserInterface;
+const Order:array[0..5]of Integer=(0,1,3,2,4,5);
+var R,Role,I,Col:Integer;LabelText:String;L:TMenuLabel;
+    W,Y,Gap,CW,RowH,Top,X:Single;Side:Boolean;A:TMenuAction;
+  procedure Heading(const Text:String;Left,W,YTop:Single;Size:Single);
+  begin
+    L:=TMenuLabel.Create(FRows);L.FontSize:=Size;L.CustomFont:=MenuFont(True);
+    FitText(L,Text,W);AtTop(L,Left,YTop);FContent.InsertFront(L);
+  end;
 begin
   FContent.ClearControls;FreeAndNil(FRows);FRows:=TComponent.Create(Self);
-  S:=Max(0.65,Min(1,UIScale));W:=Max(180,EffectiveWidth-48/S);Y:=0;
-  Gap:=12/S;Columns:=Min(3,Max(1,Floor((W+Gap)/(240/S+Gap))));
+  FillChar(FRoles,SizeOf(FRoles),0);FillChar(FLabels,SizeOf(FLabels),0);
+  W:=Max(175,EffectiveWidth-10);Side:=W>=730;Y:=0;
+  Gap:=IfThen(Side,EnsureRange(W*0.035,20.0,56.0),10);
+  CW:=IfThen(Side,(W-Gap)/2,W);
+  RowH:=IfThen(EffectiveHeight<500,60,72);
   for R:=0 to LocalRiderCount-1 do begin
-    L:=TMenuLabel.Create(FRows);L.Caption:=Format(UiText('Rider %d'),[R+1])+' / '+LocalRider(R).DisplayName;
-    L.FontSize:=22/S;L.CustomFont:=MenuFont(True);L.MaxWidth:=W;L.Anchor(vpTop,-Y);FContent.InsertFront(L);Y:=Y+L.EffectiveHeight+14/S;
-    Role:=0;
-    while Role<=4 do begin
-      RowColumns:=Min(Columns,5-Role);TileWidth:=(W-(RowColumns-1)*Gap)/RowColumns;RowHeight:=0;
-      for J:=0 to RowColumns-1 do begin
-        Hosts[J]:=TCastleUserInterface.Create(FRows);Hosts[J].Width:=TileWidth;
-        Hosts[J].Anchor(hpLeft,J*(TileWidth+Gap));Hosts[J].Anchor(vpTop,-Y);
-        FContent.InsertFront(Hosts[J]);TileY:=0;
-        BuildRole(Hosts[J],R,Role+J,TileWidth,TileY,False);
-        Hosts[J].Height:=TileY-12/S;RowHeight:=Max(RowHeight,Hosts[J].Height);
-      end;
-      { Match row heights even when one role has more discovered devices.
-        Long lists scroll inside the tile; every matching device stays present. }
-      for J:=0 to RowColumns-1 do begin
-        Hosts[J].Height:=RowHeight;
-        TMenuPanel(Hosts[J].Controls[0]).Height:=RowHeight;
-      end;
-      Y:=Y+RowHeight+Gap;Inc(Role,RowColumns);
+    if LocalRiderCount>1 then begin
+      LabelText:=DeviceOwnerCaption(R)+UiSeparator+DeviceCaption(RideMenuStatus(R),True);
+      Heading(LabelText,0,W,Y,18);FLabels[R]:=L;Y:=Y+36;
     end;
-    Y:=Y+16/S;
+    Top:=Y;
+    for Col:=0 to 1 do begin
+      if Side then begin X:=Col*(CW+Gap);Y:=Top end else X:=0;
+      if Col=0 then LabelText:=UiText('For the ride')else LabelText:=UiText('Optional');
+      Heading(LabelText,X,CW,Y,16);Y:=Y+32;
+      for I:=0 to 2 do begin
+        Role:=Order[Col*3+I];
+        A:=TMenuAction.Create(FRows);FRoles[R,Role]:=A;
+        A.Name:=Format('Rider%dRole%dDevices',[R,Role]);
+        A.Style:=mbWhite;A.Caption:='';A.Tag:=R*6+Role;
+        A.FontSize:=IfThen(CW<290,13,IfThen(CW<390,14.5,16));
+        A.OnClick:=@OpenRolePicker;Place(A,X,Y,CW,RowH);FContent.InsertFront(A);
+        FLastHint[R,Role]:='';FLastTitle[R,Role]:='';
+        Y:=Y+RowH+10;
+      end;
+      Y:=Y+10;
+    end;
+    Y:=Y+12;
   end;
-  FContent.Width:=W;FContent.Height:=Max(100,Y);FScroll.ScrollArea.Height:=FContent.Height;
+  FContent.Width:=W;FContent.Height:=Max(1,Y);
+  FScroll.ScrollArea.Height:=FContent.Height;
 end;
+
 procedure TDevicesPage.OpenRolePicker(Sender:TObject);
-var B:TRiderDeviceButton;
+var K:Integer;
 begin
-  B:=Sender as TRiderDeviceButton;FPickerRider:=B.RiderIndex;FPickerRole:=B.Role;
-  FPicker.Exists:=True;BuildPicker;
+  K:=TComponent(Sender).Tag;FPickerRider:=K div 6;FPickerRole:=K mod 6;
+  FPicker.Exists:=True;FPickerScroll.Scroll:=0;BuildPicker;
 end;
 procedure TDevicesPage.CloseRolePicker(Sender:TObject);
 begin FPicker.Exists:=False;end;
@@ -438,14 +491,96 @@ begin
   Result:=inherited HandleBack;
 end;
 procedure TDevicesPage.BuildPicker;
-var Y,W:Single;
+var
+  I,N,Other,Role:Integer;
+  W,Y,S:Single;
+  C:TGameDeviceService;E:TGameDeviceEntry;
+  Selected,IsMain,HasPrimary:Boolean;
+  Text,Id:String;
+
+  procedure Note(const Caption:String;Strong:Boolean=False);
+  var L:TMenuLabel;
+  begin
+    L:=TMenuLabel.Create(FPickerRows);
+    if Strong then L.CustomFont:=MenuFont(True)else L.Color:=MenuMuted;
+    L.FontSize:=15/S;L.MaxWidth:=W;L.Caption:=Caption;
+    AtTop(L,0,Y);FPickerContent.InsertFront(L);
+    Y:=Y+L.EffectiveHeight+14;
+  end;
+
+  procedure AddChoice(const Caption:String;Action:Integer;Enabled:Boolean=True);
+  var B:TRiderDeviceButton;
+  begin
+    B:=TRiderDeviceButton.Create(FPickerRows);
+    B.RiderIndex:=FPickerRider;B.Role:=Role;B.Action:=Action;
+    if E<>nil then begin B.Address:=E.DeviceInfo.Address;B.Provider:=E.DeviceInfo.ProviderName end;
+    B.Name:=Format('Rider%dRole%dAction%dRow%d',[FPickerRider,FPickerRole,Action,Round(Y)]);
+    B.Enabled:=Enabled;B.FontSize:=15/S;B.AutoSize:=False;B.AutoIcon:=False;
+    B.Style:=mbWhite;
+    if Selected and(Action=0)then begin
+      SelectMenuButton(B,True);
+      if LocalRiderCount>1 then ApplyRiderMenuButtonPalette(B,FPickerRider,True);
+    end;
+    B.Caption:=MenuSummary(Caption,B.Font,Max(40,(W-28)*UIScale),3);
+    Place(B,0,Y,W,Max(46/S,B.Font.TextHeight(B.Caption)/Max(0.01,UIScale)+20));
+    B.OnClick:=@ChooseRoleDevice;FPickerContent.InsertFront(B);
+    Y:=Y+B.Height+9;
+  end;
 begin
   if FPickerRider>=LocalRiderCount then begin FPicker.Exists:=False;Exit end;
   FPickerContent.ClearControls;FreeAndNil(FPickerRows);FPickerRows:=TComponent.Create(Self);
-  FPickerTitle.Caption:=Format(UiText('Rider %d'),[FPickerRider+1])+' / '+LocalRider(FPickerRider).DisplayName+' / '+UiText(RoleTitles[FPickerRole]);
-  W:=Max(180,EffectiveWidth-48/Max(0.65,Min(1,UIScale)));Y:=0;
-  BuildRole(FPickerContent,FPickerRider,FPickerRole,W,Y,True);
-  FPickerContent.Width:=W;FPickerContent.Height:=Y;FPickerScroll.ScrollArea.Height:=Y;Layout;
+  S:=Max(0.65,Min(1,UIScale));
+  W:=Min(875,Max(155,EffectiveWidth-44));Y:=0;
+  FPickerTitle.Caption:=UiText(RoleTitles[FPickerRole]);
+  C:=DeviceService.ForRider(FPickerRider);E:=nil;Selected:=False;N:=0;
+  Role:=FPickerRole;if Role=5 then Role:=1;
+  HasPrimary:=C.SelectedSensorName(skPower)<>'';
+  if LocalRiderCount>1 then Note(DeviceOwnerCaption(FPickerRider),True);
+  if Role=0 then Text:=C.SelectedControlName else Text:=C.SelectedSensorName(RoleKind(Role));
+  if FPickerRole=5 then begin
+    if not HasPrimary then Note(UiText('Select a primary power meter first.'))
+    else begin
+      Note(UiText('Select another meter for FIT and CSV. Select it again to remove it.'));
+      if C.ComparisonPowerLineCount>0 then Note(C.ComparisonPowerText,True);
+    end;
+  end else begin
+    if Text<>''then Note(UiText('Selected')+UiSeparator+Text,True);
+    if Role=1 then begin
+      Note(UiText('The primary meter controls your ride. Add another to record both readings.'));
+      if C.ComparisonPowerLineCount>0 then Note(C.ComparisonPowerText);
+      AddChoice(UiText('Disconnect all power meters'),5);
+    end else AddChoice(UiText('None'),5);
+  end;
+  for I:=0 to DeviceService.Devices.Count-1 do begin
+    E:=DeviceService.Devices[I];
+    if not VisibleDevice(E)or not FitsRole(E,Role)then Continue;
+    IsMain:=(Role=1)and C.IsSensorSelected(skPower,E);
+    if (FPickerRole=5)and(IsMain or not HasPrimary)then Continue;
+    Other:=DeviceService.DeviceOwner(E);
+    Selected:=RoleSelected(C,E,Role);Text:=E.DisplayName;
+    if IsMain then Text:=UiText('Primary')+UiSeparator+Text
+    else if Selected then Text:=UiText('Selected')+UiSeparator+Text;
+    if(Other>=0)and(Other<>FPickerRider)then Text:=Text+' / '+DeviceOwnerCaption(Other);
+    if E.ConnectionState=gdcsConnected then Id:=UiText('Connected')
+    else if E.ConnectionState=gdcsConnecting then Id:=UiText('Connecting')
+    else Id:=UiText('Available');
+    AddChoice(Text+UiSeparator+Id,0);Inc(N);
+    if(Role=1)and Selected and not IsMain then AddChoice(UiText('Use as primary power'),4);
+    if Role=4 then begin
+      if C.IsSensorSelected(skSteering,E)then AddChoice(UiText('Center steering'),1);
+      if C.CanPairSteering(E)then begin
+        if C.IsSteeringCompanion(E)then AddChoice(UiText('Remove from steering pair'),2)
+        else AddChoice(UiText('Add to steering pair'),2);
+      end;
+      if E.DeviceInfo.SupportsShifting or IsZwiftControllerName(E.DeviceInfo.Name)then begin
+        if C.IsGearController(E)then AddChoice(UiText('Stop using for shifting'),3)
+        else AddChoice(UiText('Use for shifting'),3);
+      end;
+    end;
+  end;
+  if(N=0)and((FPickerRole<>5)or HasPrimary)then Note(UiText('No compatible devices found yet.'));
+  FPickerContent.Width:=W;FPickerContent.Height:=Y;
+  FPickerScroll.ScrollArea.Height:=Y;Layout;
 end;
 procedure TDevicesPage.ChooseRoleDevice(Sender:TObject);
 var B:TRiderDeviceButton;C:TGameDeviceService;E:TGameDeviceEntry;I:Integer;Sensor:TDeviceSensor;
@@ -465,6 +600,8 @@ begin
   for I:=0 to DeviceService.Devices.Count-1 do
     if SameText(DeviceService.Devices[I].DeviceInfo.Address,B.Address)and SameText(DeviceService.Devices[I].DeviceInfo.ProviderName,B.Provider)then begin E:=DeviceService.Devices[I];Break end;
   if(E=nil)or not FitsRole(E,B.Role)then Exit;
+  if(FPickerRole=5)and(B.Role=1)and(B.Action=0)and
+    ((C.SelectedSensorName(skPower)='')or C.IsSensorSelected(skPower,E))then Exit;
   case B.Action of
     1:C.CenterSteering;
     2:if C.IsSteeringCompanion(E)then C.SelectSteeringCompanion(nil)else C.SelectSteeringCompanion(E);
@@ -492,7 +629,7 @@ begin DeviceService.StartScan;end;
 procedure TDevicesPage.ClickAdvanced(Sender:TObject);
 begin
   FAdvanced.Exists:=not FAdvanced.Exists;FScroll.Exists:=not FAdvanced.Exists;
-  FPicker.Exists:=False;Layout;
+  FPicker.Exists:=False;FSettingsScroll.Scroll:=0;Layout;
 end;
 procedure TDevicesPage.WheelChanged(Sender:TObject);
 var V:Integer;

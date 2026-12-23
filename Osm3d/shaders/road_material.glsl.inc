@@ -447,7 +447,7 @@
 '    float tone=0.45+0.045*mottle.x+0.025*(stain.x-0.5)+slabTone;' + #10 +
 '    float height=0.0012*(mottle.x-0.5);' + #10 +
 '    heightGradient=0.0012*0.21*mottle.yz;' + #10 +
-'    float grime=0.;' + #10 +
+'    float grime=0., aggregateShade=0., chipped=0.;' + #10 +
 '    if(path){' + #10 +
 '        float edge=max(0.,road.x*.5-abs(p.y));' + #10 +
 '        float soil=(1.-smoothstep(.035,.13+.27*stain.x,edge))*(.36+.64*mottle.x);' + #10 +
@@ -456,16 +456,25 @@
 '        float fine=1.-smoothstep(.017,.090,footprint);' + #10 +
 '        vec3 wash=rp_gritGradient(p*vec2(1.7,3.8),keySeed^0x9d937721u);' + #10 +
 '        grime=clamp(soil+.34*smoothstep(.55,.93,wash.x+.15*(stain.x-.5)),0.,1.);' + #10 +
-'        tone+=slabTone*1.10-.188-.075*grime-.015*(stain.x-.5)' + #10 +
+'        tone+=slabTone*1.38-.184-.069*grime-.015*(stain.x-.5)' + #10 +
 '             +.044*(fleck.x-.5)*fine+.019*(wash.x-.5);' + #10 +
+'        // Mineral colour belongs to the pour. Wash and wear cross its' + #10 +
+'        // edges, based on the same road coordinates in both detail paths.' + #10 +
+'        aggregateShade=((key.x-.5)*.81+.33*(stain.x-.5))*(1.-smoothstep(.10,.51,footprint));' + #10 +
+'        float grit=clamp(.65*fleck.x+.35*wash.x,0.,1.);' + #10 +
+'        chipped=smoothstep(.57,.84,grit)*fine;' + #10 +
 '        height+=.00049*(fleck.x-.5)*fine;' + #10 +
 '        heightGradient+=.00049*8.9*(fleck.yz*r)*fine;' + #10 +
 '    }' + #10 +
 '    float along=fract(grid.x)*pitch;' + #10 +
 '    if(along>pitch*0.5) along-=pitch;' + #10 +
-'    vec3 joint=rp_cavityGradient(along,0.008,footprint,vec2(1,0),vec2(0));' + #10 +
-'    float jointCover=rp_smoothCover(along,0.008,footprint);' + #10 +
-'    float halo=rp_smoothCover(along,0.035,footprint);' + #10 +
+'    // A narrow recessed joint with a mineral lip. Avoid one blurred,' + #10 +
+'    // uniform dark strip along the entire width of every pavement slab.' + #10 +
+'    float gap=path ? .0055+.0016*stain.x+.005*chipped : .008;' + #10 +
+'    float rim=path ? gap+.005+.013*mottle.x+.012*chipped : .035;' + #10 +
+'    vec3 joint=rp_cavityGradient(along,gap,footprint,vec2(1,0),vec2(0));' + #10 +
+'    float jointCover=rp_smoothCover(along,gap,footprint);' + #10 +
+'    float halo=rp_smoothCover(along,rim,footprint);' + #10 +
 '    // A longitudinal pour joint stays inside the road and scales with width.' + #10 +
 '    if(panels>1.5) {' + #10 +
 '        float boundary=clamp(floor(grid.y+0.5),1.0,panels-1.0);' + #10 +
@@ -473,11 +482,23 @@
 '        vec3 crossJoint=rp_cavityGradient(across,0.007,footprint,vec2(0,1),vec2(0));' + #10 +
 '        if(crossJoint.x>joint.x) joint=crossJoint;' + #10 +
 '        jointCover=max(jointCover,rp_smoothCover(across,0.007,footprint));' + #10 +
-'        halo=max(halo,rp_smoothCover(across,0.030,footprint));' + #10 +
+'        halo=max(halo,rp_smoothCover(across,path ? rim : .030,footprint));' + #10 +
 '    }' + #10 +
-'    if(path)grime=max(grime,halo*.77);' + #10 +
-'    tone-=0.17*jointCover+(0.016+0.020*wear+(path ? .037 : 0.))*halo;' + #10 +
-'    height-=0.005*joint.x; heightGradient-=0.005*joint.yz;' + #10 +
+'    if(path){' + #10 +
+'        float nearSlab=1.-smoothstep(.012,.065,footprint);' + #10 +
+'        float bevel=max(0.,halo-jointCover)*nearSlab;' + #10 +
+'        tone+=bevel*(.047+.079*chipped);' + #10 +
+'        float side=(.5-abs(fract(grid.y)-.5))*panelWidth;' + #10 +
+'        float breakage=smoothstep(.64,.94,key.z)*nearSlab;' + #10 +
+'        float corner=abs(along)+side*(.66+.78*key.y);' + #10 +
+'        float radius=.016+.045*key.x+.013*chipped;' + #10 +
+'        float broken=breakage*(1.-smoothstep(radius-.004,radius+.005+footprint,corner));' + #10 +
+'        jointCover=max(jointCover,broken*.74);' + #10 +
+'        grime=max(grime,max(halo*(.32+.49*stain.x),broken));' + #10 +
+'        tone-=.022*chipped*nearSlab;' + #10 +
+'    }' + #10 +
+'    tone-=0.17*jointCover+(0.016+0.020*wear+(path ? .019 : 0.))*halo;' + #10 +
+'    height-=0.005*joint.x; heightGradient-=(path ? .0034 : .005)*joint.yz;' + #10 +
 '    float cavity=joint.x*0.38;' + #10 +
 '    float chance=condition<0.5 ? 0.075 : max(0.0,condition-1.0)*0.05;' + #10 +
 '    if(key.z<chance) {' + #10 +
@@ -495,6 +516,7 @@
 '    }' + #10 +
 '    colorRough=vec4(vec3(clamp(tone,0.18,0.62))*vec3(1.015,1.005,0.977),' + #10 +
 '        0.89+0.035*stain.x+0.015*wear);' + #10 +
+'    colorRough.rgb+=aggregateShade*vec3(.027,.008,-.017);' + #10 +
 '    colorRough.rgb*=vec3(1.)-grime*vec3(.012,.058,.127);' + #10 +
 '    relief=vec3(height,cavity,0);' + #10 +
 '}' + #10 +
@@ -564,7 +586,13 @@
 '    float salt=(stain-.5)*.086+(coarse-.5)*.081+(block-.5)*.096;' + #10 +
 '    float wear=1.-smoothstep(.002,.021,min(abs(p.y-.148),abs(p.y-.36446)));' + #10 +
 '    vec3 concrete=vec3(.409,.396,.375)+salt+.117*grain+.122*lime+.126*pebble-.190*pit;' + #10 +
-'    concrete+=vec3(.028,.023,.014)*wear;' + #10 +
+'    // Local spalls interrupt the exposed lip. Their eroded interior' + #10 +
+'    // remains darker, the remaining rounded aggregate catches sunlight.' + #10 +
+'    float edge=1.-smoothstep(.003,.019+.009*stain,min(abs(p.y-.151),abs(p.y-.36446)));' + #10 +
+'    float spall=edge*fine*smoothstep(.56,.90,stain+.58*grain+.32*lip+.14*pebble);' + #10 +
+'    concrete+=vec3(.028,.023,.014)*wear*(1.-spall);' + #10 +
+'    concrete+=vec3(-.129,-.136,-.139)*spall+vec3(.062)*spall*pebble;' + #10 +
+'    slope+=spall*vec2(.31*grain+.15*pebble,.22*(stain-.52)-.12*pit);' + #10 +
 '    concrete*=mix(vec3(1.),vec3(.49,.446,.383),weather);' + #10 +
 '    float moss=smoothstep(.47,.92,weather+.31*grain+.39*pebble+lip*.22);' + #10 +
 '    concrete*=1.-vec3(.20,.13,.29)*moss;' + #10 +
