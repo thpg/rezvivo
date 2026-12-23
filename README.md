@@ -8,6 +8,10 @@ REZVIVO is an open-source app for indoor cycling and exploring OpenStreetMap in
 3D. Train on your smart trainer, or choose a place on the map and walk, cycle or
 fly using your keyboard. You can explore without a trainer or a prepared route.
 
+**[▶ Watch REZVIVO in action on YouTube · 2:00](https://www.youtube.com/watch?v=B3DfuqVWruA)**
+
+<a href="https://www.youtube.com/watch?v=B3DfuqVWruA"><img src="docs/screenshots/0.8.0-alpha.1/lighthouse-preview.webp" alt="Play the two-minute REZVIVO showcase on YouTube. A rider approaches the lighthouse on a coastal road." width="800"></a>
+
 Terrain, roads, buildings, water and vegetation are generated from OSM and
 elevation data, with map tiles loaded as you move. Handcrafted Dream Worlds and
 interval workouts offer more ways to ride.
