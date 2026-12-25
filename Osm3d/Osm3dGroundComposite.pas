@@ -776,8 +776,17 @@ const
  plug darkens the already-lit colour where the top-down coverage mask
  says shadow — transparent (operates on the real material), single
  (mask is a union), terrain-following (sampled at the fragment XZ). }
-  SHADOW_MASK_VS =
+  { GLES packs both vertex effects into a single translation unit.
+    Desktop GL can compile each effect separately. Each unit must see
+    the origin before its first use, exactly once, in either plug order. }
+  GROUND_ORIGIN_VS =
+    '#ifndef RZ_GROUND_ORIGIN_VS' + #10 +
+    '#define RZ_GROUND_ORIGIN_VS' + #10 +
     'uniform vec3 gc_ground_origin;' + #10 +
+    '#endif' + #10;
+
+  SHADOW_MASK_VS =
+    GROUND_ORIGIN_VS +
     'varying vec3 vSMPos;' + #10 +
     'void PLUG_vertex_object_space(' + #10 +
     '  const in vec4 vertex_object, const in vec3 normal_object)' + #10 +
@@ -841,8 +850,8 @@ const
     'uniform sampler2D gc_shadow_mask_tree;' + #10 +
     'uniform float     gc_shadow_texdim_tree;' + #10 +
     'varying vec3      vSMPos;' + #10 +
-    { WIND_GLSL functions (windSpeedAt/windBend), uniform-decl lines stripped
-      by BuildShadowMaskEffect (the 7 uniforms come from CGE custom fields). }
+    { BuildShadowMaskEffect injects the shared wind direction and time
+      plus a prototype. The ground material defines windBend. }
     '@WIND_FUNCS@' + #10 +
     '/* leaf-flutter noise -- same n2 as the canopy shader */' + #10 +
     'float n2w(vec2 p) { return 0.5*sin(p.x*1.7 + p.y*2.3) + 0.5*sin(p.x*3.1 - p.y*1.3); }' + #10 +
@@ -996,7 +1005,7 @@ begin
       unshaded (flat ground colour). Routing the mesh normal through a
       TFloatVertexAttributeNode (NumComponents=3, NameField='groundNormal')
       in BuildIndexedFaceSet delivers it reliably. }
-    'uniform vec3 gc_ground_origin;' + #10 +
+    GROUND_ORIGIN_VS +
     'attribute vec3  groundNormal;' + #10 +
     'uniform vec4 gc_ground_origin_low; /* XYZ: Double-origin residual, W: tile-local placement enabled */' + #10 +
     'vec4 position_eye_to_world_space(vec4 position_eye);' + #10 +

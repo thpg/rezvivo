@@ -1,4 +1,4 @@
-unit AvatarClothMotion;
+﻿unit AvatarClothMotion;
 {$mode objfpc}{$H+}
 interface
 uses Classes, SysUtils, Math, fpjson, X3DNodes, X3DFields, CastleVectors, AvatarGlbIO,
@@ -170,6 +170,7 @@ begin
     FPelvisRest:=Vector3(Bind[12],Bind[13],Bind[14]);
   end;
   FRig.ClothingRadiusX:=0;FRig.ClothingRadiusZ:=0;
+  FRig.HasSkirt:=False;
   MeasureLowerLayer;
   if Root<>nil then Root.EnumerateNodes(TShapeNode,@Visit,False);
   RefreshSurfaceBindings;
@@ -633,7 +634,7 @@ begin
       Sample their actual support points instead, retaining the sewn row
       coordinates and the existing cached GPU deformation. }
     S.Add('float row=clamp(acSkirtParam.y,0.0,1.0),y=(1.025-0.30*row)*acSkirtScale;');
-    S.Add('float freedom=1.0-smoothstep(0.879,1.025,y/acSkirtScale);if(freedom<0.0001)return;');
+    S.Add('float freedom=1.0-smoothstep(0.879,1.025,y/acSkirtScale);');
     S.Add('mat4 hip=acRigJoint(0);');
     S.Add('vec3 hx=hip[0].xyz,hy=hip[1].xyz,hz=hip[2].xyz,ix=cross(hy,hz),iy=cross(hz,hx),iz=cross(hx,hy);float det=dot(hx,ix);if(abs(det)<1e-8)return;mat3 invHip=transpose(mat3(ix,iy,iz))/det;');
     S.Add('vec3 a[2],b[2];');
@@ -647,19 +648,25 @@ begin
       the sewn U order around the waist and let each leg draw its own hem. }
     S.Add('float angle=fract(acSkirtParam.x)*6.283185307;vec2 dir=vec2(sin(angle),cos(angle));');
     S.Add('float side=smoothstep(-.72,.72,dir.x),hem=smoothstep(.24,1.0,row);');
+    { A horizontal cut through a raised thigh is unbounded at 90
+      degrees. Measure hip flexion once, then fade to a panel cut
+      across the lap. This also covers standing up and kneeling. }
+    S.Add('float upright=-.5*(normalize(b[0]-a[0]).y+normalize(b[1]-a[1]).y);');
+    S.Add('float lap=1.-smoothstep(.57,.91,upright);if(freedom+lap<.0001)return;');
+    S.Add('vec3 pin=p.xyz,baseN=n;');
     S.Add('vec2 lead=mix((b[0]-a[0]).xz,(b[1]-a[1]).xz,side)/acSkirtScale;');
     { As the thigh swings forwards, the available cloth length also
       limits its vertical drop. Recover the rise progressively, leaving
       the opposite side free to hang. No history or extra uniforms. }
     S.Add('float tension=clamp(dot(lead,dir),-.24,.46),pull=max(0.,tension);');
-    S.Add('float lift=hem*(.046*tension+.51*pull*pull+.007*sin(3.*angle+.7+4.*tension));');
+    S.Add('float lift=hem*(.037*tension+.45*pull*pull+.006*sin(3.*angle+.7+4.*tension));');
     S.Add('vec3 q=invHip*(p.xyz-hip[3].xyz);q.y+=acSkirtScale*lift;y+=acSkirtScale*lift;');
     S.Add('vec2 centre[2],radius[2],slope[2];');
     S.Add('for(int i=0;i<2;i++){');
     S.Add(' vec3 ab=b[i]-a[i],lateral=normalize(vec3(1.,0.,0.)-ab*(ab.x/max(dot(ab,ab),1e-8)));');
     S.Add(' vec3 depthAxis=normalize(cross(lateral,ab));');
     S.Add(' vec3 ca=a[i]+depthAxis*acSkirtLegOffsets.x,cb=b[i]+depthAxis*acSkirtLegOffsets.y;');
-    S.Add(' ab=cb-ca;float drop=max(.03*acSkirtScale,-ab.y),t=clamp((ca.y-y)/drop,.04,.90);');
+    S.Add(' ab=cb-ca;float drop=max(.163*acSkirtScale,-ab.y),t=clamp((ca.y-y)/drop,.04,.90);');
     S.Add(' centre[i]=ca.xz+ab.xz*t;slope[i]=clamp(ab.xz/drop,vec2(-1.3),vec2(1.3));');
     S.Add(' radius[i]=mix(acSkirtRadii.xz,acSkirtRadii.yw,t);}');
     S.Add('vec2 span=centre[1]-centre[0];float legMix=smoothstep(.22,.68,row);');
@@ -674,20 +681,191 @@ begin
     S.Add(' vec2 r=radius[i]*sn;float tilt=dot(r,slope[i])*legMix;');
     S.Add(' float h=dot(sn,centre[i])+sqrt(dot(r,r)+tilt*tilt);');
     S.Add(' contact=mix(contact,acSkirtMax(contact,h,.020*acSkirtScale),legMix);}');
-    S.Add('float phase=5.*angle+.7*row+2.6*tension;');
-    S.Add('float flute=9.*angle-.8*row-.5+1.4*tension;');
-    S.Add('float ease=.004+hem*(.009+.006*sin(phase)+.0035*sin(flute));');
-    S.Add('ease-=.25*max(0.,acSkirtParam.y-1.);');
+    { Carry the broad resting flutes around a moving thigh. The
+      contact envelope can swallow a fold, so let its loose part
+      drop below the contact and preserve the sewn edge even then. }
+    S.Add('float phase=6.*angle+.9*row+.4*sin(3.*angle);');
+    S.Add('float flute=9.*angle-.45*row,grainPhase=4.*angle-.7*row;');
+    S.Add('float slack=1.-.82*smoothstep(.04,.29,pull);');
+    S.Add('float cloth=sin(phase)+.61*sin(flute)+.36*sin(grainPhase);');
+    S.Add('float bias=sin(5.*angle+.6*row+3.1*tension);');
+    S.Add('float ease=.004+hem*(.010+slack*(.0054*cloth+.0024*bias));');
+    { V = 1.01 and 1.02 are the turned edge and the inner return.
+      Their normals point into the garment. Keep the two branches
+      consistent while interpolating between standing and seated. }
+    S.Add('float returnHem=max(0.,acSkirtParam.y-1.);');
+    S.Add('float hemTurn=smoothstep(.011,.019,returnHem);');
+    S.Add('ease-=.25*returnHem;');
     S.Add('float bound=contact+ease*acSkirtScale,height=dot(sn,q.xz);');
     S.Add('float push=acSkirtMax(bound,height,.023*acSkirtScale)-height;');
     S.Add('float pleat=rsAnimeFace*raOutfit.w*hem;');
+    S.Add('float loose=(1.-rsAnimeFace*raOutfit.w)*hem*slack;');
+    S.Add('push+=acSkirtScale*loose*(.0052+.0038*cloth+.0024*bias);');
+    S.Add('q.y-=acSkirtScale*loose*(.013+.004*cloth-.003*bias);');
     S.Add('push+=pleat*acSkirtScale*(.053+.008*cos(20.*angle));');
     S.Add('q.xz+=sn*(freedom*push);p.xyz=(hip*vec4(q,1.)).xyz;');
     S.Add('vec2 tangent=vec2(sn.y,-sn.x);');
     S.Add('float fall=dot(sn,mix(slope[0],slope[1],side));');
-    S.Add('vec2 grain=sn-tangent*((.15*cos(phase)+.16*cos(flute))*hem-.29*sin(20.*angle)*pleat);');
+    S.Add('float slopeFold=.31*cos(phase)+.24*cos(flute)+.089*cos(grainPhase);');
+    S.Add('vec2 grain=sn-tangent*(slopeFold*hem*slack-.29*sin(20.*angle)*pleat);');
     S.Add('vec3 outward=normalize(transpose(invHip)*vec3(grain.x,fall*hem+.05,grain.y));');
-    S.Add('n=normalize(mix(n,outward,(.45-.16*hem)*freedom));}');
+    S.Add('if(returnHem>.005){');
+    S.Add(' vec3 acrossEdge=mat3(hip)*vec3(dir.y,0.,-dir.x);');
+    S.Add(' vec3 downEdge=normalize(cross(acrossEdge,outward));');
+    S.Add(' outward=normalize(-outward+downEdge*mix(1.13,.37,hemTurn));}');
+    S.Add('n=normalize(mix(n,outward,(.43+.12*loose-.09*hem)*freedom));');
+    { Carry a continuous strip from the waistband over both knees.
+      Its side panels hang past the outer thighs. The shorter return
+      wraps the seat. The rolled edge keeps its own inward offset. }
+    S.Add('if(lap>.0001){');
+    S.Add(' float S=acSkirtScale;');
+    S.Add(' float spanX=dir.x,across=dir.y*inversesqrt(1.-.73*spanX*spanX);');
+    S.Add(' float top=smoothstep(-.78,.74,dir.y);');
+    S.Add(' vec3 sideAxis=normalize(hip[0].xyz);');
+    S.Add(' float blend=smoothstep(-.47,.47,spanX);');
+    S.Add(' vec3 root=mix(a[0],a[1],blend),knee=mix(b[0],b[1],blend);');
+    S.Add(' vec3 ab=knee-root;');
+    S.Add(' vec3 along=normalize(hip[0].xyz*ab.x+hip[1].xyz*ab.y+hip[2].xyz*ab.z);');
+    S.Add(' vec3 up=normalize(cross(along,sideAxis));');
+    S.Add(' vec3 base=(hip*vec4(root,1.)).xyz;');
+    S.Add(' vec3 gravityUp=vec3(0.,1.,0.);');
+    S.Add(' vec3 front=normalize(cross(sideAxis,gravityUp));');
+    S.Add(' vec3 hipUp=normalize(hip[1].xyz);');
+    S.Add(' float high=smoothstep(.03,.61,along.y);');
+    S.Add(' vec3 support=normalize(mix(up,gravityUp,.52*high));');
+    S.Add(' float t=mix(.082,.698+.144*high,top);');
+    S.Add(' vec2 r=mix(acSkirtRadii.xz,acSkirtRadii.yw,t);');
+    S.Add(' float shift=mix(acSkirtLegOffsets.x,acSkirtLegOffsets.y,t);');
+    S.Add(' float easeLap=(.010+.005*cloth*hem+.018*pleat)*S;');
+    S.Add(' float width=max(.073*S,r.x)+easeLap;');
+    S.Add(' float height=max(.080*S,r.y)+easeLap;');
+    S.Add(' vec3 lower=base+along*(t*length(ab));');
+    S.Add(' float back=smoothstep(.03,.89,-across);');
+    S.Add(' vec3 sideOut=sideAxis*spanX;');
+    S.Add(' lower+=sideOut*width+support*(across*height+shift);');
+    S.Add(' lower-=gravityUp*S*(.074*(1.-abs(across))+.026*back*high);');
+    S.Add(' float u=smoothstep(.0,.24,row),v=row;');
+    S.Add(' vec3 belt=pin+hipUp*(row*.30*S);');
+    S.Add(' vec3 waist=acSkirtHipSections[0];');
+    S.Add(' vec3 wp=vec3((waist.x+.014*S)*spanX,1.025*S,waist.z+(waist.y+.014*S)*dir.y);');
+    S.Add(' belt=mix(belt,(hip*vec4(wp,1.)).xyz,.87*smoothstep(.045,.43,row));');
+    S.Add(' float bulge=4.*v*(1.-v);');
+    S.Add(' vec3 target=mix(belt,lower,v);');
+    S.Add(' float freeFront=top*(1.-smoothstep(.0,.40,abs(spanX)));');
+    S.Add(' target+=S*hem*freeFront*(front*.005-gravityUp*.008);');
+    S.Add(' target+=S*bulge*(.025*sideOut-.074*back*front-.066*back*gravityUp+.048*top*support);');
+    S.Add(' target=mix(pin,target,u);');
+    { Support the panel on the nearer leg. Resolve the height in
+      the plane normal to the thigh even when its slope is vertical. }
+    S.Add(' vec3 clothAxis=normalize(up*across+sideOut);');
+    S.Add(' vec3 delta=target-base;');
+    S.Add(' float reach=clamp(dot(delta,along)/length(ab),.025,.94);');
+    S.Add(' vec3 nearest=base+reach*length(ab)*along;');
+    S.Add(' float heightAt=mix(acSkirtRadii.z,acSkirtRadii.w,reach);');
+    S.Add(' float widthAt=mix(acSkirtRadii.x,acSkirtRadii.y,reach);');
+    S.Add(' float legExtent=length(vec2(dot(clothAxis,up)*heightAt,dot(clothAxis,sideAxis)*widthAt));');
+    S.Add(' legExtent+=mix(acSkirtLegOffsets.x,acSkirtLegOffsets.y,reach)*dot(clothAxis,up);');
+    S.Add(' float gap=dot(target-nearest,clothAxis);');
+    S.Add(' float excess=acSkirtMax(0.,legExtent+.012*S-gap,.023*S);');
+    S.Add(' float overLeg=smoothstep(.25,.64,abs(spanX))*(1.-back)*smoothstep(.04,.44,row);');
+    S.Add(' target+=clothAxis*min(excess,.057*S)*overLeg;');
+    S.Add(' float spare=hem*(1.-.6*overLeg);');
+    S.Add(' float drape=1.5*row+6.*angle+1.15*sin(3.*angle+.31)+.75*along.y;');
+    S.Add(' float sag=.010*sin(drape)+.006*sin(flute);');
+    S.Add(' target+=S*spare*(sideOut*sag-gravityUp*(.009+.67*sag));');
+    { The upper panel rides the two rounded thigh sections. Resolve
+      support along the normal to the thigh, including when one knee
+      is raised higher than the other. The sides can still hang free. }
+    S.Add(' float lateral=abs(dot(delta,normalize(cross(up,along))));');
+    S.Add(' float radiusX=max(.087*S,widthAt+.009*S);');
+    S.Add(' float ratio=clamp(lateral/radiusX,0.,1.);');
+    S.Add(' float cap=sqrt(max(0.,1.-.91*ratio*ratio));');
+    S.Add(' float raised=heightAt*cap+mix(acSkirtLegOffsets.x,acSkirtLegOffsets.y,reach)+.023*S;');
+    S.Add(' float supportGap=dot(target-nearest,up);');
+    S.Add(' float amount=acSkirtMax(0.,raised-supportGap,.021*S);');
+    S.Add(' float touch=smoothstep(.10,.59,dir.y)*smoothstep(.0,.174,row);');
+    S.Add(' touch*=1.-smoothstep(.90,1.37,lateral/radiusX);');
+    S.Add(' target+=up*(touch*min(.098*S,amount)*(1.-.07*freeFront*freeFront*hem));');
+    { In a seated pose the projected leg normal can point back towards
+      the abdomen. Keep the centre pleat outside the waist and let it
+      dip between the knees as the support separates. }
+    S.Add(' vec3 anchor=(hip*vec4(wp,1.)).xyz;');
+    S.Add(' float middle=1.-smoothstep(.022,.074,abs(dot(target-anchor,sideAxis)+wp.x)/S);');
+    S.Add(' float room=dot(target-anchor,front);');
+    S.Add(' float clearance=acSkirtMax(0.,S*(.035*hem)-room,.012*S);');
+    S.Add(' target+=front*clearance*top*middle*high*smoothstep(.0,.078,row);');
+    { Seat the belt flat behind the shirt, then let the hem fall
+      into the gap between the knees as one continuous fold. }
+    S.Add(' float pinch=abs(spanX),bridge=high*smoothstep(.60,.81,dir.y);');
+    S.Add(' float band=bridge*(1.-smoothstep(.06,.301,row))*(1.-smoothstep(.38,.60,pinch));');
+    S.Add(' target-=.034*S*band*front;');
+    S.Add(' float cut=bridge*S*smoothstep(.29,1.,row);');
+    S.Add(' float centreFold=cut*(1.-smoothstep(.0,.32,pinch));');
+    S.Add(' target+=centreFold*(front*.032-gravityUp*.038);');
+    S.Add(' target-=sideAxis*cut*.008*sign(spanX)*smoothstep(.0,.125,pinch)*(1.-smoothstep(.125,.34,pinch));');
+    { A forearm cradling the knee takes up the lateral ease. Keep
+      the waist in place and let the loose return hang below it. }
+    S.Add(' float flank=high*smoothstep(-.12,.4,dir.y)*smoothstep(.53,.81,pinch)*smoothstep(.16,.76,row);');
+    S.Add(' target-=sideAxis*sign(spanX)*.009*S*flank;');
+    S.Add(' vec3 lapN=sideOut+support*across+along*(.057+.09*cloth-.081*sin(7.*angle-.69*row))-front*back*(1.-v);');
+    S.Add(' lapN+=front*(.54*freeFront*hem);lapN=normalize(lapN-(sideAxis*dir.y-support*spanX)*spare*(.38*cos(drape)+.24*cos(flute)));');
+    { Reconstruct the supporting plane in model space. The heel
+      landmarks match AvatarGaitSole. In SupportLegs both heels roll
+      around the same axis. Their relative angle cancels the grade,
+      leaving the common pitch, even when the leading foot changes.
+      tan(mean pitch)/chord(difference) for the .242/.195 m reaches is
+      4.65..4.765. The saturated end is the fully seated pose. }
+    S.Add(' mat4 rightSole=acRigJoint(5),leftSole=acRigJoint(6);');
+    S.Add(' vec3 footR=acRigPivot(5),footL=acRigPivot(6);');
+    S.Add(' vec3 heelR=(rightSole*vec4(footR.x,.029,footR.z-.078,1.)).xyz;');
+    S.Add(' vec3 heelL=(leftSole*vec4(footL.x,.029,footL.z-.078,1.)).xyz;');
+    S.Add(' vec3 ankleR=normalize(rightSole[1].xyz),ankleL=normalize(leftSole[1].xyz);');
+    S.Add(' float roll=min(.276,4.765*length(ankleL-ankleR));');
+    S.Add(' vec3 ground=normalize(ankleL+ankleR)+roll*normalize(leftSole[2].xyz+rightSole[2].xyz);');
+    { With the seat clear of the ground, the panel behind the thigh
+      drops from its waistband. Keep the lateral support from the two
+      legs and ease the rim back under the seat as it touches down. }
+    S.Add(' float air=min(dot(anchor-heelR,ground),dot(anchor-heelL,ground))/max(.50,ground.y)/S;');
+    S.Add(' float rearPanel=smoothstep(-.31,.80,-dir.y);');
+    S.Add(' float clear=smoothstep(.204,.401,air);');
+    S.Add(' float release=clear*smoothstep(.02,.36,row)*rearPanel;');
+    S.Add(' float lowerEdge=smoothstep(.12,1.,row);');
+    S.Add(' float billow=.021*smoothstep(.04,.42,row)+.002*bulge;');
+    S.Add(' float biasBack=.0033*sin(flute)+.0039*cos(drape);');
+    S.Add(' vec3 panelDrop=anchor-gravityUp*(S*row*(.289+.42*sag));');
+    S.Add(' panelDrop+=sideAxis*S*spanX*(.018*bulge+.029*row);');
+    S.Add(' panelDrop-=front*S*(billow+.011*lowerEdge*pinch+lowerEdge*biasBack);');
+    S.Add(' float pullBack=.37+.57*(1.-smoothstep(-.78,.09,along.y));');
+    S.Add(' float hemDrop=mix(.81,pullBack,smoothstep(.18,.92,row));');
+    S.Add(' target=mix(target,panelDrop,release*hemDrop);');
+    S.Add(' vec3 hanging=sideOut+front*dir.y+gravityUp*(.32-.59*row);');
+    S.Add(' hanging+=sideAxis*hem*(.20*cos(flute)+.14*sin(drape));');
+    S.Add(' lapN=normalize(mix(lapN,normalize(hanging),release*.945));');
+    { Allow room for the inside fold where the hem wraps around
+      the outside of a raised thigh. Move both layers together. }
+    S.Add(' float edgeRoom=smoothstep(.62,.98,row)*smoothstep(.62,.86,pinch)*smoothstep(-.35,.03,dir.y);');
+    S.Add(' target+=lapN*(.0026*S*edgeRoom);');
+    S.Add(' if(returnHem>.005){');
+    S.Add('  vec3 lineEdge=target-anchor;');
+    S.Add('  vec3 downEdge=lineEdge-lapN*dot(lineEdge,lapN);');
+    S.Add('  downEdge*=inversesqrt(max(dot(downEdge,downEdge),.0004*S*S));');
+    S.Add('  target+=S*(downEdge*mix(.0013,-.0031,hemTurn)-lapN*mix(.0017,.0032,hemTurn));');
+    S.Add('  lapN=normalize(-lapN+downEdge*mix(1.13,.37,hemTurn));');
+    S.Add(' }');
+    S.Add(' float floorY=min(dot(heelR-target,ground),dot(heelL-target,ground))/max(.50,ground.y);');
+    S.Add(' target.y+=acSkirtMax(0.,floorY+.0003*S,.018*S);');
+    S.Add(' float tuckSide=smoothstep(.57,.904,pinch)*smoothstep(.12,.67,row);');
+    S.Add(' float releaseSide=clear*tuckSide*(1.-.85*high);');
+    S.Add(' target-=sideOut*S*.011*releaseSide;');
+    { The rolled band has three coincident V rows. Ease the whole
+      roll inside the thigh when a high knee turns into the waist. }
+    S.Add(' float beltEase=high*(1.-smoothstep(.0,.147,row))*smoothstep(.28,.65,dir.y);');
+    S.Add(' target-=normalize(hz*dir.y+hx*spanX)*(.0035*S*beltEase);');
+    S.Add(' vec3 anchorN=mix(baseN,lapN,smoothstep(.025,.40,row));');
+    S.Add(' p.xyz=mix(p.xyz,target,lap);');
+    S.Add(' n=normalize(mix(n,anchorN,lap));');
+    S.Add('}');
+    S.Add('}');
     Result:=S.Text;
   finally S.Free end;
 end;
@@ -828,6 +1006,9 @@ begin
     if Pos('avatarcloth_'+Id,Name)>0 then begin Item:=ObjAt(Items,I);Break end;
   end;
   if Item=nil then Exit;
+  I:=Pos('_Primitive',Sh.X3DName);
+  if I>0 then PrimIndex:=StrToIntDef(Copy(Sh.X3DName,I+10,MaxInt),-1)
+  else PrimIndex:=-1;
   { Fabric belongs only on fabric, not on buttons, soles or metal trim.
     Imported cloth without a tint list uses its declared material list. }
   TintMaterials:=ArrOf(Item,'tintMaterials');
@@ -837,13 +1018,15 @@ begin
     MaterialName:=StrOf(ObjAt(ArrOf(FDoc.Root,'materials'),TintMaterials.Integers[I]),'name','');
     if(MaterialName<>'')and((App.X3DName=MaterialName)or(Mat.X3DName=MaterialName))then begin
       IsFabric:=True;
-      if ApplyAvatarFabric(Sh,Item.Get('preset',''),WardrobeBindScale(FDoc),FDoc)then Inc(FFabricSurfaces);
+      if ApplyAvatarFabric(Sh,Item.Get('preset',''),WardrobeBindScale(FDoc),FDoc,
+        (Item.Get('skirtPrimitive',-1)>=0)and(Item.Get('skirtPrimitive',-1)<>PrimIndex))then Inc(FFabricSurfaces);
       ApplyGarmentDrape(Sh,FRig,Item.Get('preset',''),WardrobeBindScale(FDoc));
       Break;
     end;
   end;
-  if (Item.Get('preset','')='sneakers') or (Item.Get('preset','')='boots') then
-    ApplyWalkingShoe(Sh,FRig,IsFabric);
+  if (Item.Get('preset','')='sneakers') or (Item.Get('preset','')='boots') or
+     (Item.Get('preset','')='loafers') then
+    ApplyWalkingShoe(Sh,FRig,IsFabric,Item.Get('preset','')='loafers');
   if not Item.Get('cloth',True) then Exit;
   Geo:=TAbstractComposedGeometryNode(Sh.Geometry);
   if not (Geo.Coord is TCoordinateNode) then Exit;
@@ -852,11 +1035,10 @@ begin
     corrective attributes so the sewn edges stay together during bending. }
   Outer:=Item.Get('slot','')='outer';Denim:=Item.Get('preset','')='jeans';
   Trousers:=Denim or(Item.Get('preset','')='trousers');
-  HasDonor:=False;Origins:=ArrOf(Item,'sourceShapes');I:=Pos('_Primitive',Sh.X3DName);
+  HasDonor:=False;Origins:=ArrOf(Item,'sourceShapes');
   SourceMaps:=ArrOf(Item,'sourceMaps');
-  PrimIndex:=StrToIntDef(Copy(Sh.X3DName,I+10,MaxInt),-1);
   BindSkirtFitSource(Coord,Item,PrimIndex);
-  if not Outer and not Trousers and (I>0) and (PrimIndex>=0) and (PrimIndex<CountOf(Origins))and
+  if not Outer and not Trousers and (PrimIndex>=0) and (PrimIndex<CountOf(Origins))and
     (Origins.Strings[PrimIndex]<>'')then begin
     SourceShape:=FRoot.FindNode(TShapeNode,Origins.Strings[PrimIndex],[fnNilOnMissing]) as TShapeNode;
     if (SourceShape<>nil) and (SourceShape.Geometry is TAbstractComposedGeometryNode) then begin
@@ -1023,6 +1205,7 @@ begin
     { The shared gait solver already keeps wrists/elbows outside clothing.
       Give it the skirt envelope as well; it applies body scale itself and
       carries these rest parameters into both CPU and GPU actor profiles. }
+    FRig.HasSkirt:=True;
     FRig.ClothingRadiusX:=Max(FRig.ClothingRadiusX,0.222);
     FRig.ClothingRadiusZ:=Max(FRig.ClothingRadiusZ,0.15);
     FSkirtScale:=WardrobeBindScale(FDoc);

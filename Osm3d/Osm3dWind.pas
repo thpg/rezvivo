@@ -94,9 +94,16 @@ const
     NB: a *true* constant (no ': AnsiString') so it is a constant expression and
     can be concatenated inside the shaders' own typed-constant initialisers —
     a typed constant cannot, FPC rejects it as "Illegal expression". }
-  WIND_GLSL =
+  { Ground and moving tree shadows both sample this pair. GLES combines
+    the effects, while desktop GL can compile them as separate units. }
+  WIND_FRAME_UNIFORMS_GLSL =
+    #10'#ifndef RZ_WIND_FRAME_UNIFORMS'#10 +
+    '#define RZ_WIND_FRAME_UNIFORMS'#10 +
     'uniform vec2  uWindDir;'#10 +        // normalised horizontal
     'uniform float uWindTime;'#10 +       // seconds
+    '#endif'#10;
+  WIND_GLSL =
+    WIND_FRAME_UNIFORMS_GLSL +
     'uniform float uWindBase;'#10 +       // current base speed (time-varied on CPU)
     'uniform float uWindGustMin;'#10 +
     'uniform float uWindGustMax;'#10 +

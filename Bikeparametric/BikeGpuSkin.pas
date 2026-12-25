@@ -75,7 +75,7 @@ type
     Arm:TGpuShArm;
     Shoulder,Grip:TTripoVec4;
     Root,Target,Hint:TTripoVec3;
-    Weight,Pron,Level:Single;
+    Weight,Pron,Level,WristLimit:Single;
   end;
   TGripSamples=array[0..1]of TGripSample;
   TCrankCycle=array[0..1,0..47]of TTripoVec3;
@@ -101,7 +101,8 @@ type
 
   { Immutable, bind-relative finger transforms. Blend through a half
     closure during transfers to keep knuckles round without extra uniforms. }
-  TGripBank=array[0..2]of array of TMatrix4;
+  { Bar, transition, brake hood and cylindrical bottle. }
+  TGripBank=array[0..3]of array of TMatrix4;
 
   TGpuRiderProfileState=class
   public
@@ -125,6 +126,7 @@ type
     FShClavicleDelta: array[0..1] of TTripoVec4;
     FShContacts: array[0..3] of TVector3;
     FPedalAxis:array[0..1] of TVector2;
+    FKneeCos:TVector2;
     FShHandQ,FShGripTarget:array[0..1] of TTripoVec4;
     FShHandTwist:array[0..1] of Single;
     FShDirty: Boolean;
@@ -160,6 +162,7 @@ type
     FGripBank:TGripBank;
     FHandMatrices:TMatrix4List;
     FCurrentHood:TVector2;
+    FCurrentBottleGrip:Single;
     FUHandForward: array[0..1] of TSFVec3f;
     FUsePosePalette,FPrepareGarment: Boolean;
     FUsePreparedPose,FPreparedValid,FNativePose,FDeferredPublication:Boolean;
@@ -219,6 +222,7 @@ type
     FShClavicleDelta: array[0..1] of TTripoVec4;
     FShContacts: array[0..3] of TVector3;
     FPedalAxis:array[0..1] of TVector2;
+    FKneeCos:TVector2;
     FShHandQ,FShGripTarget:array[0..1] of TTripoVec4;
     FShHandTwist:array[0..1] of Single;
     FShDirty: Boolean;                                 { конечности/перенос устарели — пересчитать в ShadowJoint }
@@ -234,7 +238,7 @@ type
     FLastVecs: array[0..7] of TVector3;
     FLastInvP: TMatrix4;
     FLastValid: Boolean;
-    procedure SelectHandMatrices(const Right,Left:Single);
+    procedure SelectHandMatrices(const Right,Left,Bottle:Single);
     procedure UploadBindUniforms;  { fill uGskRest / uBindT + FSh* from current Rig }
     { FK спины + голова + шлем (по FShDelta); зовётся каждый SendFrame }
     procedure UpdateShadowSpine;
@@ -469,12 +473,14 @@ begin
       Result.Data[c, r] := M[c * 4 + r];
 end;
 
-procedure TGpuRiderSkin.SelectHandMatrices(const Right,Left:Single);
+procedure TGpuRiderSkin.SelectHandMatrices(const Right,Left,Bottle:Single);
 var I,J,Side,K,C,R:Integer;T:Single;M:TMatrix4;H:TVector2;
 begin
   if (Length(FGripBank[0])=0) or (FUHandRest=nil) then Exit;
   H:=Vector2(EnsureRange(Right,0.0,1.0),EnsureRange(Left,0.0,1.0));
-  if (H.X=FCurrentHood.X) and (H.Y=FCurrentHood.Y) then Exit;
+  if (H.X=FCurrentHood.X) and (H.Y=FCurrentHood.Y) and
+    (FCurrentBottleGrip=Bottle) then Exit;
+  FCurrentBottleGrip:=Bottle;
   FCurrentHood:=H;
   FHandMatrices.Count:=Length(FGripBank[0]);
   FHandMatrices[0]:=TMatrix4.Identity;
@@ -486,6 +492,11 @@ begin
     if T>0 then
       for C:=0 to 3 do for R:=0 to 3 do
         M.Data[C,R]:=M.Data[C,R]+T*(FGripBank[K+1][I].Data[C,R]-M.Data[C,R]);
+    if (Side=0) and (Bottle>0) then begin
+      if Bottle>=1 then M:=FGripBank[3][I]
+      else for C:=0 to 3 do for R:=0 to 3 do
+        M.Data[C,R]:=M.Data[C,R]+Bottle*(FGripBank[3][I].Data[C,R]-M.Data[C,R]);
+    end;
     FHandMatrices[I]:=M;
   end;
   { The common renderer consumes already prepared joints. Only the
@@ -528,7 +539,8 @@ begin
   begin
     SetLength(HandMatrices, Rig.JointCount);
     for GripSample:=0 to High(FGripBank) do begin
-      Rig.ClosedHandMatrices(HandMatrices,GripSample*0.5);
+      if GripSample=3 then Rig.ClosedHandMatrices(HandMatrices,0,1)
+      else Rig.ClosedHandMatrices(HandMatrices,GripSample*0.5);
       { A saved body profile can still reference the last bind bank. }
       FGripBank[GripSample]:=nil;
       SetLength(FGripBank[GripSample],Length(FHandJointIndices));
@@ -537,7 +549,7 @@ begin
         FGripBank[GripSample][I]:=RestToCastle(HandMatrices[FHandJointIndices[I]]);
     end;
     FCurrentHood:=Vector2(-1,-1);
-    SelectHandMatrices(FShInPose.HandFrameR.Hood,FShInPose.HandFrameL.Hood);
+    SelectHandMatrices(FShInPose.HandFrameR.Hood,FShInPose.HandFrameL.Hood,FShInPose.BottleGrip);
   end;
   if (Length(Rig.BindWorld) <> Rig.JointCount) then Exit;
 
@@ -910,8 +922,15 @@ var
       SL.Add('  vec3 hint = gskAHINT + gskFLARE * uElbowPoleR;')
     else
       SL.Add('  vec3 hint = gskAHINT + gskFLARE * uElbowPoleL;');
-    if ArmOk[0]and ArmOk[1]then
-      SL.Add('  if(uScalars['+IntToStr(61+Side)+']>0.0)hint=mix(hint,vec3(0.0,-1.0,0.0)+normalize(gskAC0_A_HP-gskAC1_A_HP)*'+GNum(SideSign*0.35)+',smoothstep(0.0,1.0,3.0*uScalars['+IntToStr(61+Side)+']));');
+    if ArmOk[0]and ArmOk[1]then begin
+      SL.Add('  float freeReach=uScalars['+IntToStr(61+Side)+'];');
+      SL.Add('  if(freeReach>0.){');
+      SL.Add('    vec3 rightArm=normalize(gskAC0_A_HP-gskAC1_A_HP);');
+      SL.Add('    vec3 freePole=vec3(0.,-1.,0.)+rightArm*'+GNum(SideSign*0.35)+';');
+      SL.Add('    vec3 forwardPole=cross(vec3(0.,1.,0.),rightArm)+rightArm*'+GNum(SideSign*1.80)+';');
+      SL.Add('    freePole=mix(freePole,forwardPole,clamp(freeReach-1.,0.,1.));');
+      SL.Add('    hint=mix(hint,freePole,smoothstep(0.,1.,3.*freeReach));}');
+    end;
     SL.Add('  vec3 root = pSh;');
     SL.Add('  vec3 aim = tgt;');
     SL.Add('  float reach = ' + Pfx + 'L1 + ' + Pfx + 'L2;');
@@ -931,7 +950,7 @@ var
     SL.Add('    vec4 qEnat = qmul(qM, qmul(gskQConj(' + Pfx + 'MR), ' + Pfx + 'ER));');
     SL.Add('    pE = pM + mDir * ' + Pfx + 'L2;');
     SL.Add('    qE = gskGripOrientation(qEnat,uGripQ'+IntToStr(Side)+',mDir,uGskHandForward'+IntToStr(Side)+',');
-    SL.Add('      uScalars['+IntToStr(43+Side)+'],'+PronU+','+IntToStr(-SideSign)+'.0,uHandLevel);');
+    SL.Add('      uScalars['+IntToStr(43+Side)+'],'+PronU+','+IntToStr(-SideSign)+'.0,uHandLevel,uScalars['+IntToStr(61+Side)+']);');
     SL.Add('    vec3 newAim = tgt - gskQRot(qE, ' + Pfx + 'CT);');
     SL.Add('    if (length(newAim - requestedAim) < 1e-5) break;');
     { Wrist orientation feeds back into the target. Full corrections can
@@ -2013,6 +2032,7 @@ begin
   AngRad := FShInPedalDir * FShInPhase * 2 * Pi;
   Ca := Cos(AngRad);  Sa := Sin(AngRad);
 
+  FKneeCos:=Vector2(1,1);
   FPedalAxis[0]:=Vector2(1,0);
   FPedalAxis[1]:=Vector2(1,0);
   { ── ноги: зеркало EmitLegSolve (3 уточнения контакта + финальный IK) ── }
@@ -2070,6 +2090,9 @@ begin
         pM := V3Add(Root, V3Scale(UDir, L1));
         qMpre := QuatMul(qU, QuatMul(QuatConj(UR), MR));
         MDir := V3Norm(V3Sub(Aim, pM));
+        { Both directions are unit vectors from the solved leg. Keep this
+          contact in the same frame as the ankle, even with frozen cranks. }
+        FKneeCos.Data[Side]:=V3Dot(UDir,MDir);
         qM := QuatMul(QuatFromTo(QuatRotateV3(qMpre, AXE), MDir), qMpre);
         Aim := V3Add(pM, V3Scale(MDir, L2));
         if FUsePosePalette or FPrepareGarment then
@@ -2125,6 +2148,7 @@ begin
         Input[Side].Target:=Tgt;Input[Side].Hint:=Hint;
         Input[Side].Weight:=GripWeight;Input[Side].Pron:=Pron;
         Input[Side].Level:=FShInPose.HandLevel;
+        Input[Side].WristLimit:=RiderWristLimit(FShInPose.ElbowDown[Side]);
         Offset:=V3(0,0,0);
         if FForecast<>nil then FForecast.HandSeed(Side,Input[Side],Offset);
         SolveGrip(Input[Side],Side,Offset,Wrist);
@@ -2467,7 +2491,8 @@ var I:Integer;
 begin
   if not FCyclingPending then Exit;
   try if not FCyclingLocal then FCyclingTask.Finish finally FCyclingPending:=False end;
-  SelectHandMatrices(FShInPose.HandFrameR.Hood,FShInPose.HandFrameL.Hood);
+  if FShValid then FRider.SetSolvedKneeFlexion(FKneeCos.Y,FKneeCos.X);
+  SelectHandMatrices(FShInPose.HandFrameR.Hood,FShInPose.HandFrameL.Hood,FShInPose.BottleGrip);
   CountRiderWork(rwSpineFK);
   if FHasHelmetMatrix then FRider.ApplyHelmetSkinMatrix(FHelmetMatrix);
   if FCyclingChanges.Scalars then begin
@@ -2508,6 +2533,7 @@ begin
   S.FShClavicleDelta:=FShClavicleDelta;
   S.FShContacts:=FShContacts;
   S.FPedalAxis:=FPedalAxis;
+  S.FKneeCos:=FKneeCos;
   S.FShHandQ:=FShHandQ;
   S.FShGripTarget:=FShGripTarget;
   S.FShHandTwist:=FShHandTwist;
@@ -2563,6 +2589,7 @@ begin
   FShClavicleDelta:=S.FShClavicleDelta;
   FShContacts:=S.FShContacts;
   FPedalAxis:=S.FPedalAxis;
+  FKneeCos:=S.FKneeCos;
   FShHandQ:=S.FShHandQ;
   FShGripTarget:=S.FShGripTarget;
   FShHandTwist:=S.FShHandTwist;
@@ -2579,7 +2606,7 @@ begin
   FShInFreeR:=S.FShInFreeR;
   FShInFreeL:=S.FShInFreeL;
   FShInPose:=S.FShInPose;
-  SelectHandMatrices(FShInPose.HandFrameR.Hood,FShInPose.HandFrameL.Hood);
+  SelectHandMatrices(FShInPose.HandFrameR.Hood,FShInPose.HandFrameL.Hood,FShInPose.BottleGrip);
   FShInFootYaw:=S.FShInFootYaw;
   FLastValid:=S.LastValid;FNativePose:=S.NativePose;
   FPreparedValid:=False;

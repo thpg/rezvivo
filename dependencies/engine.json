@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/thpg/castle-engine.git",
   "branch": "rezvivo",
-  "commit": "9dbc6b2b67af16c6277d94a969103b8cd3b45ae0",
+  "commit": "9679b26cdbc6465f8ec3d51177c777a7321841bb",
   "upstream_repository": "https://github.com/castle-engine/castle-engine.git",
   "upstream_commit": "3ff3cf21a38183c5853b5c49fd3fe61569bb3c03",
   "modified_files": [
@@ -32,6 +32,10 @@
     {
       "path": "src/base_rendering/castlecomputeprogramcache.pas",
       "sha256_lf": "8060f6935c72f4c9c7e370d0bfb0a6c19dbb3a4d53ceb30177d3f1472bc22966"
+    },
+    {
+      "path": "src/base_rendering/castlegles.pas",
+      "sha256_lf": "4b2212314962a7c8340aaab906751b3b8221371d986a3a7ed09ce71e03a5062b"
     },
     {
       "path": "src/base_rendering/castleglimages_load_2d.inc",
@@ -167,7 +171,7 @@
     },
     {
       "path": "src/scene/castleinternalrenderer_meshrenderer.inc",
-      "sha256_lf": "361350fe97046f7ee4a1f8ba0260fed0659d1dc35887b804e021b7d51a0bad86"
+      "sha256_lf": "e735dcabf2c1e66a31dbedc37957cc45f5c098ffd4783995b2aa567677e2a683"
     },
     {
       "path": "src/scene/castleinternalrenderer_pass.inc",
@@ -215,7 +219,7 @@
     },
     {
       "path": "src/scene/castlerendererinternalshader.pas",
-      "sha256_lf": "b144de2354128893e129f0c4fe35dceb81745b409d62dc736513e1af47866762"
+      "sha256_lf": "3eaef9ad22de1db2fef29ca8bec12ab75899a61186e9c48f13d95c76bad4e3f4"
     },
     {
       "path": "src/scene/castlerendererinternalshader_hash.inc",

@@ -26,15 +26,73 @@ const
     'uniform float rsAnimeFace;uniform vec4 raLook;'+#10+
     '#ifdef RIDER_PORTRAIT_LIDS'+#10+
     'uniform vec4 rsFace;'+#10+
+    'attribute vec4 riderSkinRest;'+#10+
+    'uniform vec3 rsMouth,rsEyeL;'+#10+
     '#endif'+#10+
     'vec3 riderSurfaceOffset(){vec3 v=riderSurfaceDelta.xyz;'+#10+
     '#ifdef RIDER_PORTRAIT_LIDS'+#10+
-    ' v.y-=riderSurfaceDelta.w*rsFace.x;'+#10+
+    ' bool lip=riderSkinRest.y<rsMouth.y+.022;'+#10+
+    { Use the lip roll only as the mouth opens. A negative value
+      carries relaxation and effort for the cyclist. }
+    ' float roll=max(rsFace.z,0.);'+#10+
+    ' vec3 rest=vec3(0.);'+#10+
+    { Compress only the outer vermilion towards the mouth lining.
+      The incisors and the inner seal remain at their authored depth. }
+    ' if(rsFace.z<0. && lip){'+#10+
+    '   vec3 q=riderSkinRest.xyz-rsMouth;'+#10+
+    '   float w=(1.-smoothstep(.012,.029,abs(q.x)))*(1.-smoothstep(.008,.018,abs(q.y)));'+#10+
+    '   rest.z=max(-1.,rsFace.z)*.62*w*max(q.z-.0004,0.);'+#10+
+    { As the jaw drops during hard breathing, the lip corners draw
+      inward and follow it partway. Keep the centre and nose in place. }
+    '   if(rsFace.z< -1.){'+#10+
+    '     float x=abs(q.x);'+#10+
+    '     float breath=(-1.-rsFace.z)*smoothstep(.002,.026,x)*(1.-smoothstep(.026,.050,x));'+#10+
+    '     breath*=(1.-smoothstep(.007,.022,abs(q.y)))*smoothstep(-.032,-.011,q.z);'+#10+
+    '     rest.xy-=vec2(sign(q.x)*.00365,.00520)*breath;'+#10+
+    '   }'+#10+
+    ' }'+#10+
+    ' if(rsAnimeFace<.5){'+#10+
+    '   vec3 q=riderSkinRest.xyz-rsMouth;'+#10+
+    '   if(!lip){'+#10+
+    '     if(rsFace.x<=.08)return vec3(0.);'+#10+
+    '     // Roll the upper rim over the lower lid. Relieve the pinch near'+#10+
+    '     // the tear duct and follow the curve with the free lash tips.'+#10+
+    '     float x=abs(q.x);'+#10+
+    '     float nasal=1.-smoothstep(.00041,.0063,abs(x-.0217));'+#10+
+    '     float lid=smoothstep(.060,.064,q.y)*(1.-smoothstep(.067,.075,q.y))*smoothstep(-.018,-.012,q.z);'+#10+
+    '     float closing=smoothstep(.08,1.,rsFace.x);'+#10+
+    '     float hairs=clamp((-riderSkinRest.w-2.12)/.88,0.,1.);'+#10+
+    '     float tips=.00135*hairs*smoothstep(.060,.064,q.y);'+#10+
+    '     float centre=1.-smoothstep(.004,.012,abs(x-.030));'+#10+
+    '     return vec3(0.,.00174*nasal*lid+tips,(.0003*nasal+.00078*centre)*lid)*closing;'+#10+
+    '   }'+#10+
+    '   float x=abs(q.x);'+#10+
+    '   float lift=smoothstep(.005,.023,x)*(1.-smoothstep(.028,.046,x));'+#10+
+    '   lift*=smoothstep(-.015,-.004,q.z)*(1.-smoothstep(.003,.022,abs(q.y)));'+#10+
+    '   rest+=vec3(.00067*sign(q.x),.00234,0.)*(rsFace.y*lift);'+#10+
+    '   float rollField=riderSurfaceDelta.w;'+#10+
+    '   float rim=max(rollField,0.)*.52-min(rollField,0.)*1.72;'+#10+
+    '   return rest+vec3(0.,rim*roll,0.);'+#10+
+    ' }'+#10+
+    ' float weight=lip?roll:rsFace.x;'+#10+
+    ' v.y-=(lip ? -abs(riderSurfaceDelta.w) : riderSurfaceDelta.w)*weight;'+#10+
+    ' v+=rest;'+#10+
+    '#elif defined(RIDER_PORTRAIT_ENAMEL)'+#10+
+    ' if(rsAnimeFace<.5){'+#10+
+    '   // The lateral incisors are shorter than the central pair. Ease the'+#10+
+    '   // cutting edge towards each corner without moving the gum or tongue.'+#10+
+    '   float x=abs(riderEnamel.y);'+#10+
+    '   float side=smoothstep(.0042,.0101,x);'+#10+
+    '   float roundEdge=smoothstep(.0012,.00375,abs(riderSurfaceDelta.w)*6.25);'+#10+
+    '   float y=.00068*side+.00039*roundEdge-.00035*smoothstep(.010,.015,x);'+#10+
+    '   y*=riderEnamel.x*(1.-riderEnamel.w)*(1.-smoothstep(-.0014,.0025,riderEnamel.z));'+#10+
+    '   // Seat both arches behind the lips as they turn back towards the cheeks.'+#10+
+    '   float depth=.0002+.00193*smoothstep(.008,.019,x);'+#10+
+    '   return riderSurfaceDelta.w*vec3(1.,0.,-37.*riderEnamel.y)+vec3(0.,y,-depth);'+#10+
+    ' }'+#10+
     '#endif'+#10+
     ' return v*(vec3(1.)+raLook.w*vec3(.11,.285,.145))*rsAnimeFace;}'+#10+
     '#ifdef RIDER_PORTRAIT_LIDS'+#10+
-    'attribute vec4 riderSkinRest;'+#10+
-    'uniform vec3 rsMouth,rsEyeL;'+#10+
     '// Sculpt the planes in the rest pose. Both live and cached skinning'+#10+
     '// will turn them with the head, including the actual moving jaw.'+#10+
     'void riderPortraitNormal(inout vec3 n,mat3 frame){'+#10+

@@ -44,10 +44,27 @@ type
   TJointInf  = array[0..3] of Word;
   TWeightInf = array[0..3] of Single;
 
+  { Small immutable subset of the fitted lower garment. Pose workers
+    share these samples without keeping the mesh or any scene nodes. }
+  TSupportPoint=record
+    P:TTripoVec3;
+    Joints:TJointInf;
+    Weights:TWeightInf;
+    Flex:Single;
+  end;
+  TSupportPatch=array of TSupportPoint;
+  TRestSupport=record
+    Seat:TSupportPatch;
+    Knees:array[0..1] of TSupportPatch;
+    Sleeve,LegCloth:Single;
+  end;
+
   TRigFitState=record
     BindLocal,BindWorld:array of TTripoMat4;
     Positions,Normals:array of TTripoVec3;
     ClothingRadiusX,ClothingRadiusZ:Single;
+    HasSkirt:Boolean;
+    RestSupport:TRestSupport;
     WaistSide,WaistFront,ThighSide:Single;
   end;
 
@@ -97,6 +114,8 @@ type
     { Optional outerwear envelope, in normalized body metres. The walking
       arm solver leaves room for the garment; cycling grip IK is unchanged. }
     ClothingRadiusX,ClothingRadiusZ:Single;
+    HasSkirt:Boolean;
+    RestSupport:TRestSupport;
     WaistSide,WaistFront,ThighSide:Single;
     BendCache:  array of TTripoVec3;     { last bend (pole) direction per Mid joint, world
                                           frame; used by the stabilized IK to keep the
@@ -132,11 +151,11 @@ type
     function JointDescendsFrom(Child, Ancestor: Integer): Boolean;
     function ForearmTwistJoints(Forearm, Hand: Integer; out T1, T2: Integer): Boolean;
     procedure DistributeForearmTwist(const Side: string);
-    function FingerDelta(J: Integer; Grip: Single; Hood: Single=0): TTripoMat4;
-    procedure ApplyHandGrip(GripR, GripL: Single; HoodR: Single=0; HoodL: Single=0);
+    function FingerDelta(J: Integer; Grip: Single; Hood: Single=0; Bottle: Single=0): TTripoMat4;
+    procedure ApplyHandGrip(GripR, GripL: Single; HoodR: Single=0; HoodL: Single=0; BottleR: Single=0);
     procedure PoseHandAngles(const Prefix:string; const Angles:TFingerAngles);
     procedure PoseFingers(const Prefix:string;Thumb,Index,Middle,Ring,Little:Single);
-    procedure ClosedHandMatrices(out Matrices: array of TTripoMat4; Hood: Single=0);
+    procedure ClosedHandMatrices(out Matrices: array of TTripoMat4; Hood: Single=0; Bottle: Single=0);
     procedure BuildNameIndex;   { перестроить FNameKeys/FNameVals (из LoadFromFile) }
     procedure ResetPose;
     procedure SetJointDeltaQuat(J: Integer; const Q: TTripoVec4);
@@ -236,6 +255,8 @@ begin
     Result.BindWorld := Copy(BindWorld);
     Result.ClothingRadiusX := ClothingRadiusX;
     Result.ClothingRadiusZ := ClothingRadiusZ;
+    Result.HasSkirt := HasSkirt;
+    Result.RestSupport := RestSupport;
     Result.WaistSide := WaistSide;
     Result.WaistFront := WaistFront;
     Result.ThighSide := ThighSide;
@@ -265,6 +286,8 @@ begin
     Result.SkinMatrix := Copy(SkinMatrix); Result.BendCache := Copy(BendCache);
     Result.ClothingRadiusX := ClothingRadiusX;
     Result.ClothingRadiusZ := ClothingRadiusZ;
+    Result.HasSkirt := HasSkirt;
+    Result.RestSupport := RestSupport;
     Result.WaistSide := WaistSide;
     Result.WaistFront := WaistFront;
     Result.ThighSide := ThighSide;
@@ -877,14 +900,21 @@ begin
   ComputePoseFrom(Hand);
 end;
 
-function TTripoRig.FingerDelta(J: Integer; Grip,Hood: Single): TTripoMat4;
+function TTripoRig.FingerDelta(J: Integer; Grip,Hood,Bottle: Single): TTripoMat4;
 { Local MCP/PIP/DIP angles, then abduction at the base joint. On a
-  brake hood the index reaches the nose while the ulnar fingers wrap
-  lower. The same local rotations drive the CPU and the GPU bind bank.
+  brake hood start the wrap at the knuckles. The index rests by
+  the lever. The other fingers progressively close underneath it.
+  The same local rotations drive the CPU and the GPU bind bank.
   Other grips retain the authored curl, including walking and props. }
 const OnHood:TFingerAngles=(
-  (5,40.75,28.25,-3.75),(3.75,50.25,37.5,-4),(9.5,56.75,35.75,-6.25),
-  (21,57,36.25,-15.5),(19.25,36.5,31.75,60.75));
+  (27,25,29.25,14.5),(35.25,52.5,31.75,8),(54.25,45.75,29.5,11.75),
+  (55.75,48.5,23.5,-21),(20.25,36.75,28.75,57.75));
+  { Fit to the 62 mm waist and the flare below it. The thumb opposes the
+    fingers on the other side of the bottle. A partially relaxed bar fist
+    leaves the thumb inside the shell and the middle fingers in the air. }
+  AroundBottle:TFingerAngles=(
+    (34.5,38.5,21,0),(50.5,46.75,18.5,0.75),(43,44.25,15.5,-0.25),
+    (31.75,35.5,12,0),(56,44.5,0,7.5));
 var S: string; A, Z: Single; Segment,Digit: Integer;
 begin
   Result := Mat4Identity;
@@ -906,11 +936,15 @@ begin
     A:=A+(OnHood[Digit,Segment]-A)*Hood;
     if Segment=0 then Z:=Z+(OnHood[Digit,3]-Z)*Hood;
   end;
+  if Bottle>0 then begin
+    A:=A+(AroundBottle[Digit,Segment]-A)*Bottle;
+    if Segment=0 then Z:=Z+(AroundBottle[Digit,3]-Z)*Bottle;
+  end;
   if Grip<0 then Grip:=0 else if Grip>1 then Grip:=1;
   Result:=FingerRotation(S[1]='L',A*Grip,Z*Grip);
 end;
 
-procedure TTripoRig.ApplyHandGrip(GripR, GripL, HoodR, HoodL: Single);
+procedure TTripoRig.ApplyHandGrip(GripR, GripL, HoodR, HoodL, BottleR: Single);
 var J: Integer;
 begin
   if JointIndexByName('L_IndexMetacarpal') < 0 then Exit;
@@ -919,7 +953,7 @@ begin
        (Pos('_Ring', JointName[J]) > 0) or (Pos('_Little', JointName[J]) > 0) or
        (Pos('_Thumb', JointName[J]) > 0) then
     begin
-      if Copy(JointName[J], 1, 2) = 'R_' then Delta[J] := FingerDelta(J, GripR, HoodR)
+      if Copy(JointName[J], 1, 2) = 'R_' then Delta[J] := FingerDelta(J, GripR, HoodR, BottleR)
       else Delta[J] := FingerDelta(J, GripL, HoodL);
     end;
   ComputePose;
@@ -938,7 +972,7 @@ begin
   ComputePoseFrom(Hand);
 end;
 
-procedure TTripoRig.ClosedHandMatrices(out Matrices: array of TTripoMat4; Hood: Single);
+procedure TTripoRig.ClosedHandMatrices(out Matrices: array of TTripoMat4; Hood,Bottle: Single);
 var W: array of TTripoMat4; I, J, P: Integer; HasFingers: Boolean;
 begin
   SetLength(W, JointCount);
@@ -948,7 +982,7 @@ begin
   begin
     J := FOrder[I]; P := JointParent[J];
     W[J] := BindLocal[J];
-    if HasFingers then W[J] := Mat4Mul(W[J], FingerDelta(J, 1, Hood));
+    if HasFingers then W[J] := Mat4Mul(W[J], FingerDelta(J, 1, Hood, Bottle));
     if P >= 0 then W[J] := Mat4Mul(W[P], W[J]);
     Matrices[J] := Mat4Mul(W[J], Mat4Inverse(BindWorld[J]));
   end;
@@ -1668,6 +1702,8 @@ begin
   State.Positions:=Copy(Positions);State.Normals:=Copy(Normals);
   State.BindLocal:=Copy(BindLocal);State.BindWorld:=Copy(BindWorld);
   State.ClothingRadiusX:=ClothingRadiusX;State.ClothingRadiusZ:=ClothingRadiusZ;
+  State.HasSkirt:=HasSkirt;
+  State.RestSupport:=RestSupport;
   State.WaistSide:=WaistSide;State.WaistFront:=WaistFront;State.ThighSide:=ThighSide;
 end;
 procedure TTripoRig.RestoreFit(const State:TRigFitState);
@@ -1675,6 +1711,8 @@ begin
   Positions:=State.Positions;Normals:=State.Normals;
   BindLocal:=State.BindLocal;BindWorld:=State.BindWorld;
   ClothingRadiusX:=State.ClothingRadiusX;ClothingRadiusZ:=State.ClothingRadiusZ;
+  HasSkirt:=State.HasSkirt;
+  RestSupport:=State.RestSupport;
   WaistSide:=State.WaistSide;WaistFront:=State.WaistFront;ThighSide:=State.ThighSide;
 end;
 

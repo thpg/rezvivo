@@ -4,7 +4,7 @@ procedure PlanRiderShoulder(Manager:TLaneManager;Handle:Integer;A:TPhysicalAgent
 const Extra:array[0..5]of Single=(0.8,1.6,3,5,9,15);
 var Horizon,Offset,HalfRoad,Target,Entry,ReturnAt,Finish,T,Y,SideY,ReferenceY,Step:Single;
   Center,Dir,Right,Previous,P,Edge,Requested,Allowed,Move,StartCenter,Correction,HalfSize:TVector3;
-  Cursor:TPathPosition;K,Side,Variant:Integer;Found,KeepRight,AllowWide:Boolean;Plan:TTrafficIntent;
+  Cursor:TPathPosition;K,Side,Variant:Integer;Found,KeepRight,AllowWide,OnRoad:Boolean;Plan:TTrafficIntent;
   function CheckSegment(const Destination:TVector3;FromContact:Boolean=False):Boolean;
   var N,J,Fore,Across:Integer;Start,Sample,SideDir:TVector3;Distance:Single;
   begin
@@ -98,17 +98,22 @@ var Horizon,Offset,HalfRoad,Target,Entry,ReturnAt,Finish,T,Y,SideY,ReferenceY,St
     Plan.Points[0].RoadCenter.Y:=Previous.Y;Plan.Points[0].RoadHalfWidth:=HalfRoad;
     ReturnAt:=Max(EntryLength+2,Horizon-9);
     Finish:=ReturnAt+Max(6,Abs(Candidate)*2);
+    { An on-road move ends on an ordinary lane with the front wheel
+      past the obstruction. A moving bicycle ahead need not have cleared
+      a 17 m return corridor before we can even start steering. }
+    if OnRoad then ReturnAt:=Max(EntryLength+0.5,HalfSize.Z+0.8);
     N:=Max(1,Ceil(Sqrt(Sqr(EntryLength)+Sqr(Candidate-Offset))/2));
     for J:=1 to N do begin
       T:=J/N;if not AddPoint(EntryLength*T,Offset+(Candidate-Offset)*T)then Exit;
     end;
     N:=Max(1,Ceil((ReturnAt-EntryLength)/3));
     for J:=1 to N do if not AddPoint(EntryLength+(ReturnAt-EntryLength)*J/N,Candidate)then Exit;
+    if OnRoad then Exit(True);
     { Rejoin the directed lane instead of steering at the centre line
       beside queued oncoming cars. Narrow paths still use the centre. }
     Cursor:=A.Path.Position;A.Path.AdvanceFollow(Cursor,Finish);
     Rejoin:=A.Path.TrafficWidthAt(Cursor);
-    if KeepRight and (Rejoin>=4.5) then Rejoin:=Rejoin*0.25 else Rejoin:=0;
+    if Rejoin>=4.5 then Rejoin:=Rejoin*0.25 else Rejoin:=0;
     N:=Max(3,Ceil((Finish-ReturnAt)/2));
     for J:=1 to N do begin
       T:=J/N;if not AddPoint(ReturnAt+(Finish-ReturnAt)*T,Candidate+(Rejoin-Candidate)*T)then Exit;
@@ -128,14 +133,22 @@ begin
   Correction:=A.State.WorldPosition-StartCenter-Right*Offset;Correction.Y:=0;
   HalfRoad:=A.Path.RoadWidthAt(Cursor)*0.5;
   Found:=False;Target:=0;
+  OnRoad:=Manager.OnRoadBypass(Handle);
   AllowWide:=not KeepRight and Manager.WideBypassAllowed(Handle);
-  for K:=-2 to High(Extra)do begin
+  { Also try the middle and inner part of our own lane. At 7.5 m road
+    width the old first choice was only 0.9 m from a curbside spectator,
+    followed immediately by the opposite lane. }
+  for K:=-4 to High(Extra)do begin
+    if (K< -2) and not OnRoad then Continue;
+    if OnRoad and (K>=0) then Break;
     { Check the near verge before leaving a two-way street. Wait
       behind a motor queue if the right edge has no safe support. }
     if Found or ((K>1) and not AllowWide) then Break;
     for Side:=0 to 1 do begin
       if KeepRight and (Side<>0) then Break;
-      if K=-2 then Target:=HalfRoad*0.66
+      if K=-4 then Target:=HalfRoad*0.50
+      else if K=-3 then Target:=Max(HalfSize.X+0.20,HalfRoad*0.27)
+      else if K=-2 then Target:=HalfRoad*0.66
       else if K=-1 then Target:=Max(0,HalfRoad-HalfSize.X-0.2)
       else Target:=HalfRoad+Extra[K];
       if not KeepRight and ((Offset<0)xor(Side=1))then Target:=-Target;

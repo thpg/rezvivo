@@ -50,7 +50,7 @@ implementation
 uses Math, SyncObjs, md5, jsonparser, UiTranslations, GameUserData,
   GameRouteLibraryData, GltfCore, AvatarGlbIO, AvatarWardrobe, AvatarWardrobeGeometry, AvatarClothMotion, X3DNodes,
   RiderHair, RiderOcclusion, RiderBodyParameters, RiderBodyMorph, RiderTorsoFit, RiderGarmentState, RiderRuntimeAudit,
-  GameWardrobeLod,GameWardrobePrebake;
+  GameWardrobeLod,GameWardrobePrebake,CharacterRestSupport;
 const
   SlotTitles:array[0..4]of string=('Top','Bottom','Outer layer','Footwear','Headwear');
   OptionCount:array[0..4]of Integer=(5,5,5,4,4);
@@ -239,6 +239,8 @@ type
     procedure RestoreSimulation(const State:TObject);override;
   public
     Rider:TTripoRiderScene;
+    SeatFirst,SeatCount,LegFirst,LegCount:Integer;
+    Cover:TForearmCover;
     Tints:array of TWardrobeTint;
     procedure BindColors(Doc:TGlbDoc);
     procedure ApplyColor(Slot:Integer;const Color:TVector3;Enabled:Boolean);
@@ -296,6 +298,7 @@ begin Motion.Free;inherited end;
 procedure TWardrobeAppearance.RefreshBody;
 begin
   if Motion<>nil then Motion.RefreshSurfaceBindings;
+  BindRestSupport(Rider.Rig,SeatFirst,SeatCount,LegFirst,LegCount,Cover);
 end;
 procedure TWardrobeAppearance.Update(Dt,Speed:Single);
 var World:TMatrix4;Wind,A,B:TVector3;Query:TRiderJointQuery;
@@ -407,9 +410,9 @@ begin
   end;
 end;
 
-procedure BindGarmentBodies(Rider:TTripoRiderScene;Doc:TGlbDoc);
+procedure BindGarmentBodies(Rider:TTripoRiderScene;Doc:TGlbDoc;Appearance:TWardrobeAppearance);
 var Meshes,Nodes,Items,Prims,Origins,Maps,BaseMeshes:TJSONArray;Item,Prim,Attrs:TJSONObject;
-  M,I,J,N,K,C,First,Count,Skin,TopKind,PrimitiveTopKind:Integer;UsesSkin,FitSurface,Outerwear:Boolean;Source,Garment:TShapeNode;
+  M,I,J,N,K,C,First,Count,Skin,TopKind,PrimitiveTopKind,SkirtPanel:Integer;UsesSkin,FitSurface,Outerwear,Bottom:Boolean;Source,Garment:TShapeNode;
   TopScale:Single;Preset:string;Panel:TClothingPanel;Bare:Boolean;
   RawMap:TWardrobeFloats;SourceMap,AnatomicalTemplate:TRiderMorphVectors;
 begin
@@ -437,14 +440,19 @@ begin
       if(IntOf(ObjAt(Nodes,I),'mesh',-1)=M)and(IntOf(ObjAt(Nodes,I),'skin',-1)=Skin)then UsesSkin:=True;
     if not UsesSkin then Continue;
     Origins:=nil;Maps:=nil;FitSurface:=False;Outerwear:=False;TopKind:=0;
+    Bottom:=False;SkirtPanel:=-1;Preset:='';
     for I:=0 to CountOf(Items)-1 do begin
       Item:=ObjAt(Items,I);N:=Item.Get('node',-1);
       if IntOf(ObjAt(Nodes,N),'mesh',-1)=M then begin
         Origins:=ArrOf(Item,'sourceShapes');
         Maps:=ArrOf(Item,'sourceMaps');
         Outerwear:=Item.Get('slot','')='outer';
+        Bottom:=Item.Get('slot','')='bottom';SkirtPanel:=Item.Get('skirtPrimitive',-1);
         FitSurface:=Outerwear or(Item.Get('preset','')='jeans')or Item.Get('surfaceFit',False);
         Preset:=Item.Get('preset','');
+        if Outerwear then Appearance.Cover:=fcOuterwear
+        else if (Preset='sweatshirt') and (Appearance.Cover=fcSkin) then
+          Appearance.Cover:=fcSweatshirt;
         if Preset='tank_top'then TopKind:=1 else if Preset='crop_top'then TopKind:=2
         else if Preset='tshirt'then TopKind:=3 else if Preset='sweatshirt'then TopKind:=4;
       end;
@@ -454,6 +462,15 @@ begin
       Prim:=ObjAt(Prims,J);Attrs:=ObjOf(Prim,'attributes');
       if(Attrs=nil)or(Attrs.Find('JOINTS_0')=nil)then Continue;
       Count:=IntOf(ObjAt(ArrOf(Doc.Root,'accessors'),IntOf(Attrs,'POSITION',-1)),'count',0);
+      { Use the main sewn panel, or the fitted lining under a free hem. }
+      if Bottom and (J<>SkirtPanel) then begin
+        Bare:=(ObjOf(Prim,'extras')<>nil) and ObjOf(Prim,'extras').Get('wardrobeBareBody',False);
+        if Bare and (Count>Appearance.LegCount) then begin
+          Appearance.LegFirst:=First;Appearance.LegCount:=Count;
+        end else if not Bare and (Count>Appearance.SeatCount) then begin
+          Appearance.SeatFirst:=First;Appearance.SeatCount:=Count;
+        end;
+      end;
       if(J<CountOf(Origins))and(Origins.Strings[J]<>'')then begin
         SourceMap:=nil;
         if(J<CountOf(Maps))and(Maps.Integers[J]>=0)then begin
@@ -517,7 +534,7 @@ begin
   try
     A.Rider:=Rider;
     if not Doc.LoadFromFile(Path)then raise EReadError.Create('Cannot load clothing animation data');
-    BindGarmentBodies(Rider,Doc);
+    BindGarmentBodies(Rider,Doc,A);
     A.BindColors(Doc);
     { Keep the full editor mesh solver disabled during gameplay. The small
       hem cage uses the already solved joint query in both animation paths;

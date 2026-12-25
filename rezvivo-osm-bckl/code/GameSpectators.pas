@@ -216,7 +216,6 @@ begin
     C:=S.Actor.AcquireEvaluation;
     try
       ApplyAmbientPortrait(C,Palette);
-      C.HairStyle:=Palette.Hair;C.SetHeadAppearance(Palette.Headwear,Palette.Beard,rmNone);
       if Palette.Outfit[4]='beanie' then
         case FPrepared mod 3 of
           0:C.SetHeadwearColor(Palette.Colors[csJersey]*0.5);

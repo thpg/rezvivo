@@ -142,6 +142,9 @@ var
   Expr, JointName: string;
 
 const ContactKeys: array[0..2] of string = ('startDegrees', 'endDegrees', 'strength');
+      StockSquint = '(1.0-uRiderFaceShape.w)*min(1.0,0.35*uRiderFaceShape.y+0.75*uRiderFaceShape.z)';
+      CheekSquint = '(1.0-uRiderFaceShape.w)*min(1.0,0.49*uRiderFaceShape.y+'+
+        '0.39*uRiderFaceShape.y*uRiderFaceShape.y+0.75*uRiderFaceShape.z)';
 
   function JointMask(Index: Integer): Integer;
   var Name: String;
@@ -235,6 +238,12 @@ begin
           Symbols.AddObject(Variables.Names[K],TObject(PtrInt(J*3+Axis)));
         end;
         Expr := Control.Get('glsl', '0.0');
+        { Wardrobe caches and shipped portraits can still carry the old
+          curve. Let the cheeks engage mainly on a broad smile. Adapt the
+          stock expression once, before both CPU and GLSL preparation.
+          Keep authored expressions on other portraits intact. }
+        if (Expr = StockSquint) and (Control.Get('name','') = 'FaceShape_Squint') then
+          Expr := CheekSquint;
         if FPreparedExpressions<>nil then
           try FPreparedExpressions.Add(Expr,Symbols);
           except on E:EReadError do FreeAndNil(FPreparedExpressions) end;

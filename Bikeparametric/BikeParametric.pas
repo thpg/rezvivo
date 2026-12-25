@@ -33,7 +33,7 @@ uses
   RiderMotion, RiderDynamics, RiderAttention, RiderHandGrip, AvatarGait, RiderGroundTurn, RiderDrift, RiderFootSupport,
   RiderTripo, RiderBodyParameters, RiderCorrectiveData, GltfCore,   { authored Tripo rig + CGE native skinning (TTripoRiderScene) }
   RiderFrameWorkers, BikeGpuSkin,  { GPU-скин райдера: процедурная поза в вершинном шейдере (этап 2) }
-  BikeGpuSpin, BikeFamilies, BikeSurfaceMaterial; { GPU вращение и материалы велосипеда }
+  BikeGpuSpin, BikeFamilies, BikeHydration, RiderDrinking, BikeSurfaceMaterial; { GPU вращение и материалы велосипеда }
 
 { ═══════════════════════════════════════════════════════════════════
   PARAMETERS
@@ -371,6 +371,7 @@ type
     Supports single-LOD and automatic X3D LODNode-based multi-LOD builds. }
   {$M+}  { generate RTTI for the published section of this plain class }
   TBikePlaybackState = record
+    Drink: TDrinkState;
     Attention: TRiderAttentionFrame;
     PartnerContact:TRiderPartnerContact;
     BodyDynamics: TRiderDynamicsState;
@@ -544,11 +545,19 @@ type
     { ── cloth dye preset: цвета одежды райдера как свойство байк-инстанса.
       Стейджатся в КАЖДОГО загружаемого райдера до запечки текстуры
       (live-запечка на живой GL-сцене глушит рендер CGE — только загрузка). ── }
+    FPrepareLiveClothDye: Boolean;
     FDyePresetMode: TClothDyeMode;
     FDyePresetColor: array[TClothSlot] of TVector3;
     FDyePresetActive: array[TClothSlot] of Boolean;
     { live-перекраска рамы/ободьев: старый->новый цвет для матчей материалов }
     FBikeSkeleton: TBikeSkeleton;
+    FBottleFixture: TBottleFixture;
+    FDrink: TDrinkState;
+    FBottlePose: TBottleTransform;
+    FDrinkMouth: TVector3;
+    FDrinkLips, FDrinkGlance: Single;
+    FBottleAway: Boolean;
+    FBottleNode: TTransformNode;  { borrowed, owned by BSG_FRAME }
     FAnimAnchorsValid, FAnimAnchorsHaveBB: Boolean;
     FAnimBB, FAnimCrankR, FAnimCrankL, FAnimSaddle: TVector3;
     FAnimSeatTop, FAnimHeadTop: TVector3;
@@ -799,6 +808,8 @@ type
     function SteerPoint(const P: TVector3): TVector3;
     { Copy runtime flags + Preset/DetailLevel from this instance onto the
       given transient Builder. Called by every Build* method. }
+    procedure FinishFrameBuild;
+    procedure ApplyBottleTransform(const T: TBottleTransform; Away: Boolean);
     procedure ApplyRuntimeFlagsToBuilder(Builder: TBikeBuilder);
     { Read CrankCycleInterval from the Animation component (if present),
       falling back to the instance's previous FBaseCrankCycle value. }
@@ -819,6 +830,10 @@ type
     FUtrLastError: string;      { last logged UpdateTripoRider exception (dedup, '' = none) }
   public
     function CaptureReplay: TBikePlaybackState;
+    property BottleFixture: TBottleFixture read FBottleFixture;
+    property Drink: TDrinkState read FDrink;
+    function BeginDrink: Boolean;
+    procedure AdvanceDrink(Dt: Single; Interrupt: Boolean);
     procedure RestoreReplay(const Saved: TBikePlaybackState);
   public
     { ── Runtime-only flags (not serialized). Mirror of TBikeBuilder's
@@ -1016,6 +1031,7 @@ type
     { cdmShader — эффекты вешаются при LoadGlb (сцена ещё без байка).
       После MountBikeIntoRider RefreshShaderClothDye нельзя: FdEffects это
       chEverything и ChangedAll пересобирает весь байк (фриз nvoglv64). }
+    property PrepareLiveClothDye: Boolean read FPrepareLiveClothDye write FPrepareLiveClothDye;
     property ClothDyePresetMode: TClothDyeMode read FDyePresetMode write FDyePresetMode;
     { Live paint updates semantic material roles in place across all LODs.
       Equal RGB values never merge independent roles. FColors retains the
@@ -2628,10 +2644,11 @@ const
 function TBikeInstance.CaptureReplay: TBikePlaybackState;
 var Character:TTripoRiderScene;
 begin
-  { Checkpoint capture is an explicit CPU query. Synchronize detached motion
-    before serializing its breathing state; ordinary updates stay readback-free. }
+  { ReadCharacter joins detached walking work. Only on foot does the actor
+    own breathing. While cycling, UpdateTripoRider advances the bike clock,
+    and reading a stale actor value at each replay checkpoint resets it. }
   Character:=ReadCharacter;
-  if FCharacterActor<>nil then begin
+  if FOnFoot and (FCharacterActor<>nil) then begin
     FBreathPhase:=FCharacterActor.BreathPhase;
     FBreathLoad:=FCharacterActor.BreathLoad;
   end;
@@ -2648,6 +2665,7 @@ begin
   Result.GroundTurn:=FGroundTurn;
   Result.StopFooting:=FStopFooting;
   Result.Drift:=FDrift;
+  Result.Drink:=FDrink;
   Result.Phase:=FPhase;
   Result.WheelPhase:=FWheelPhase;
   Result.AccumTime:=FAccumTime;
@@ -2701,6 +2719,7 @@ begin
   FStopFooting:=Saved.StopFooting;
   FFootPatch[0].Clear;FFootPatch[1].Clear;
   FDrift:=Saved.Drift;
+  FDrink:=Saved.Drink;
   FPhase:=Saved.Phase;
   FWheelPhase:=Saved.WheelPhase;
   FAccumTime:=Saved.AccumTime;
@@ -3321,6 +3340,7 @@ var I: Integer;
     Dt: Double;
     CrankIntv, WheelIntv: Single;
     RequestedRate: Single;
+    Coasting: Boolean;
     P: TRiderPose;
 begin
   { BuildYield pumps the UI while subgroups are replaced. Do not collect or
@@ -3357,12 +3377,25 @@ begin
     Free-foot IK still handles the departure; the crank remains driven. }
   AdvanceRiderDrift(FDrift,Dt,FForwardSpeedMps,FBodyDynamicsInput.LateralAccel,
     FBodyDynamicsSituation and not FGroundTurn.Active and not P.Grounded);
-  if FGroundTurn.Active or FDrift.Frame.HoldCrank then FPedalRate:=0
-  else if IsFixedGear then FPedalRate := RequestedRate
-  else FPedalRate := AdvancePedalRate(FPedalRate, RequestedRate, Dt,
-    PedalContactsReady(P.Motion.Pedalling, P.LegFreeR, P.LegFreeL,
-      FBaseRiderPose.Grounded));
-  FPhase := Frac(FPhase + Dt * FPedalRate);
+  Coasting:=False;
+  if FGroundTurn.Active or FDrift.Frame.HoldCrank then begin
+    FPedalRate:=0;
+    FDrink.Coast:=Default(TDrinkBrake);
+  end else begin
+    { The crank, chain, cleats and both rider paths consume FPhase.
+      Wheel motion and sensor cadence are independent of this visual stop. }
+    if FDrink.Elapsed>0 then begin
+      EnsureAnimationAnchors;
+      Coasting:=CoastForDrink(FDrink,FAnimCrankR,FTripoPedalDir,Dt,FPhase,FPedalRate);
+    end;
+    if not Coasting then begin
+      if IsFixedGear and (FDrink.Elapsed<=0) then FPedalRate:=RequestedRate
+      else FPedalRate:=AdvancePedalRate(FPedalRate,RequestedRate,Dt,
+        PedalContactsReady(P.Motion.Pedalling,P.LegFreeR,P.LegFreeL,
+          FBaseRiderPose.Grounded));
+      FPhase:=Frac(FPhase+Dt*FPedalRate);
+    end;
+  end;
   if FDrift.Frame.HoldCrank then begin
     EnsureAnimationAnchors;
     if FAnimAnchorsHaveBB then
@@ -3397,7 +3430,8 @@ begin
   begin
     UpdateTripoRider(ElapsedSec);
     if FVisualDetailRequired then
-      FTripoRider.UpdateAppearance(Dt,FForwardSpeedMps,FRiderEffort,FRiderCrankPhase,FBreathPhase,FBreathLoad);
+      FTripoRider.UpdateAppearance(Dt,FForwardSpeedMps,FRiderEffort,FRiderCrankPhase,FBreathPhase,FBreathLoad,
+        False,FDrinkLips,FDrinkGlance);
   end;
   T1c := Timer;
   FDiagUtrd := FDiagUtrd * 0.95 + TimerSeconds(T1c, T0c) * 1000 * 0.05;
@@ -3449,6 +3483,46 @@ begin
   Result := ComponentsBarType(FComponents);
 end;
 
+procedure TBikeInstance.FinishFrameBuild;
+var
+  Frame: TFrameComponent;
+  S: TBikeSkeleton;
+  O,Axle,Down: TVector3;
+  Mountain: Boolean;
+  TopDepth,LengthDown,MinBase,Bolt,Depth: Single;
+begin
+  ActivateFrameAnim;
+  FBottleNode:=nil;
+  FBottleAway:=False;
+  FBottleFixture:=Default(TBottleFixture);
+  S:=FBikeSkeleton;
+  Frame:=TFrameComponent(Component(TFrameComponent));
+  if (Frame=nil) or (S=nil) or
+     ((FDisabled<>nil) and (FDisabled.IndexOf(Frame.ComponentName)>=0)) then Exit;
+  O:=Vector3(BikeCenterX(S),0,0);
+  Mountain:=IsMountainBikePreset(Preset);
+  TopDepth:=Frame.TopTubeDia*0.5*S.MM*EnsureRange(Frame.AeroTubeRatio,1,2.5);
+  if Mountain then TopDepth:=TopDepth+0.002;
+  Axle:=S['bb'];
+  Down:=S['down_tube_ht_jct']-Axle;
+  LengthDown:=Down.Length;
+  if LengthDown<0.37 then Exit;
+  MinBase:=0.130;
+  if S.HasBone('rear_shock_upper') and S.HasBone('rear_shock_lower') then begin
+    { Keep the 6 mm heel and a working gap above the 25 mm shock envelope. }
+    MinBase:=Max(MinBase,Max(TVector3.DotProduct(Down,S['rear_shock_upper']-Axle),
+      TVector3.DotProduct(Down,S['rear_shock_lower']-Axle))/LengthDown+0.039);
+  end;
+  Bolt:=Max(MinBase,BottleBaseStation)+BottleFloorToBolt;
+  Depth:=0.5*(BottleDownTubeDepth(Frame,Mountain,S.MM,Bolt/LengthDown)+
+    BottleDownTubeDepth(Frame,Mountain,S.MM,(Bolt+BottleBoltPitch)/LengthDown));
+  FBottleFixture:=FitBottle(Axle-O,S['down_tube_ht_jct']-O,
+    S['top_tube_seat_jct']-O,S['top_tube_ht_jct']-O,Depth,TopDepth,MinBase);
+  FBottleNode:=AttachBottle(FSubGroup[BSG_FRAME],FBottleFixture);
+  FBottlePose:=FBottleFixture.Home;
+  if FBottleNode=nil then FBottleFixture.Valid:=False;
+end;
+
 procedure TBikeInstance.Build(const AComps: TBikeComponentClassArray;
   const AColors: TBikeColors;
   ADisabled: TStringList);
@@ -3486,7 +3560,7 @@ begin
           CaptureSkeleton(Builder.Skeleton);   { retain anchors for the Tripo rider }
         FSubGroup[Sub].ClearChildren;
         FSubGroup[Sub].AddChildren(Root);
-        if Sub = BSG_FRAME then ActivateFrameAnim;
+        if Sub = BSG_FRAME then FinishFrameBuild;
         if Assigned(FOnSubSceneBuilt) then
           FOnSubSceneBuilt(Self, Sub, Builder);
         BuildYield;
@@ -3557,7 +3631,7 @@ begin
 
       FSubGroup[Sub].ClearChildren;
       FSubGroup[Sub].AddChildren(LodNode);
-      if Sub = BSG_FRAME then ActivateFrameAnim;
+      if Sub = BSG_FRAME then FinishFrameBuild;
       BuildYield;
     end;
   finally
@@ -3601,7 +3675,7 @@ begin
       FSubGroup[Sub].ClearChildren;
       FSubGroup[Sub].AddChildren(Root);
       NotifyBuildComplete(Sub);
-      if Sub = BSG_FRAME then ActivateFrameAnim;
+      if Sub = BSG_FRAME then FinishFrameBuild;
     finally
       Builder.Free;
     end;
@@ -3631,6 +3705,7 @@ begin
   if R = nil then Exit;
   { сеттеры не запекают вне загрузки (FDyeInLoad=False) — просто несём
     состояние; запечёт FinishLoadAfterGraph внутри LoadGlb/LoadPrepared }
+  R.PrepareLiveClothDye := FPrepareLiveClothDye;
   R.ClothDyeMode := FDyePresetMode;
   for S := Low(TClothSlot) to High(TClothSlot) do
   begin
@@ -3779,6 +3854,10 @@ begin
   FPedNodesValid := False;
   FSpinNodesValid := False;
   FreeAndNil(FGpuSpin);
+  FBottleNode:=nil;
+  FBottleFixture:=Default(TBottleFixture);
+  FBottleAway:=False;
+  FDrink:=Default(TDrinkState);
   for I := 0 to BSG_COUNT - 1 do
     FSubGroup[I].ClearChildren;
   if FShadowScene <> nil then
@@ -4025,6 +4104,7 @@ function TBikeInstance.AnimDebugJson: TJSONObject;
 
 var
   Arr: TJSONArray;
+  FaceState: TJSONObject;
   T: TTimeSensorNode;
   Character:TTripoRiderScene;
 begin
@@ -4065,6 +4145,12 @@ begin
   Result.Add('animation_enabled', FAnimationEnabled);
   if Character <> nil then
   begin
+    if Character.Face <> nil then
+    begin
+      FaceState := TJSONObject.Create;
+      Result.Add('face', FaceState);
+      Character.Face.DebugJson(FaceState);
+    end;
     Result.Add('pose_correctives_ready', (Character.Correctives <> nil) and
       Character.Correctives.Ready);
     Result.Add('native_skinning_shaders', Character.Scene.RenderOptions.SkinnedAnimationShaders);
@@ -4333,8 +4419,8 @@ begin
   { Place1 is on the rubber surface, the hand marker is in the palm.
     The two stock locators are asymmetric. Fit each one once in bar
     space so steering and interrupted transfers move the contact too. }
-  if Side='r' then Result:=Result+Vector3(0.0015,0.0128,-0.0015)
-  else Result:=Result+Vector3(0.0009,0.0118,-0.0069);
+  if Side='r' then Result:=Result+Vector3(0.0156,0.0141,0.0036)
+  else Result:=Result+Vector3(0.015,0.0127,-0.0105);
 end;
 
 procedure TBikeInstance.EnsureAnimationAnchors;
@@ -5043,7 +5129,7 @@ begin
   if not Wanted then begin FPartnerContact.Wanted:=False;Exit end;
   FPartnerContact.Rejected:=1;
   if(FGroup=nil)or not FGroup.HasWorldTransform or FGroundTurn.Active or
-    FDrift.Frame.Active or FOnFoot or FHandAnimating then begin
+    FDrift.Frame.Active or FOnFoot or FHandAnimating or (FDrink.Elapsed>0) then begin
     FPartnerContact.Wanted:=False;Exit;
   end;
   P:=FGroup.WorldInverseTransform.MultPoint(WorldPoint);FPartnerContact.Rejected:=2;
@@ -5080,10 +5166,36 @@ begin
   Result:=True;
 end;
 
+function TBikeInstance.BeginDrink: Boolean;
+begin
+  Result:=FBottleFixture.Valid and not FOnFoot and not FBaseRiderPose.Grounded
+    and (FBaseRiderPose.Motion.Standing<0.1) and (FTripoHandPosR>0)
+    and (FTripoHandPosL>0) and not PartnerContactActive and not RiderContactsChanging;
+  if Result then begin
+    FDrink:=Default(TDrinkState);
+    FDrink.Elapsed:=0.00001;
+  end;
+end;
+
+procedure TBikeInstance.AdvanceDrink(Dt: Single; Interrupt: Boolean);
+begin
+  if not FBottleFixture.Valid or FOnFoot then FDrink:=Default(TDrinkState)
+  else StepDrink(FDrink,Dt,Interrupt or FGroundTurn.Active or FDrift.Frame.Active);
+end;
+
+procedure TBikeInstance.ApplyBottleTransform(const T: TBottleTransform; Away: Boolean);
+begin
+  if (FBottleNode=nil) or (not Away and not FBottleAway) then Exit;
+  FBottleAway:=Away;
+  FBottlePose:=T;
+  FBottleNode.FdTranslation.Send(T.Base);
+  FBottleNode.FdRotation.Send(T.Rotation);
+end;
+
 function TBikeInstance.RiderContactsChanging: Boolean;
 var Character:TTripoRiderScene;
 begin
-  Result:=FGroundTurn.Active or FDrift.Frame.Active or FHandAnimating;
+  Result:=FGroundTurn.Active or FDrift.Frame.Active or FHandAnimating or (FDrink.Elapsed>0);
   if Result then Exit;
   if FCharacterActor<>nil then begin
     { Pose/social controllers ask this before visibility selects the hidden
@@ -5120,7 +5232,8 @@ begin
   end;
   UpdateTripoRider(FTripoPrevElapsed);
   if FTripoRider<>nil then FTripoRider.UpdateAppearance(0,FForwardSpeedMps,
-    FRiderEffort,FRiderCrankPhase,FBreathPhase,FBreathLoad);
+    FRiderEffort,FRiderCrankPhase,FBreathPhase,FBreathLoad,
+        False,FDrinkLips,FDrinkGlance);
   { RestoreReplay published the initial pose. This second, settled sample
     also has to reach the actor before a paused view or a joint readback
     can see it. Use the same steering and publication order as AnimateFrame. }
@@ -5202,6 +5315,7 @@ begin
   Result.Add('phase', FPhase); Result.Add('breath_phase', FBreathPhase);
   Result.Add('dynamics',BodyDynamicsDebugJson);
   Result.Add('crank_phase', FRiderCrankPhase);
+  Result.Add('breath_load',FBreathLoad);
   Result.Add('breaths_per_minute',RiderBreathsPerMinute(FBreathLoad)); Result.Add('effort', FRiderEffort); Result.Add('cadence', FMotionCadence);
   if(Character<>nil)and(Character.Lod<>nil)then Result.Add('lod',Character.Lod.DebugJson);
   Result.Add('gpu', FGpuAnim); Result.Add('last_error', FUtrLastError);
@@ -5215,6 +5329,13 @@ begin
   Result.Add('regrip',TJSONArray.Create([FAttention.HandRelease[0],FAttention.HandRelease[1]]));
   Result.Add('hand_slide_m',TJSONArray.Create([FAttention.HandSlide[0],FAttention.HandSlide[1]]));
   Result.Add('pose', FBaseRiderPose.Name);
+  Result.Add('drink_sec',FDrink.Elapsed);
+  Result.Add('bottle_attached',FBottleFixture.Valid and not FBottleAway);
+  if FBottleFixture.Valid then begin
+    V:=FBottlePose.Base; Result.Add('bottle_base',TJSONArray.Create([V.X,V.Y,V.Z]));
+    V:=FBottlePose.Axis; Result.Add('bottle_axis',TJSONArray.Create([V.X,V.Y,V.Z]));
+    V:=FDrinkMouth; Result.Add('mouth',TJSONArray.Create([V.X,V.Y,V.Z]));
+  end;
   Result.Add('pedal_rpm', FPedalRate * 60);
   Result.Add('stance_half_mm', GetRiderStanceHalf);
   Result.Add('foot_yaw_deg', FTripoFootYawDeg);
@@ -5409,6 +5530,9 @@ var
   FromFrameR,FromFrameL:TRiderGripFrame;
   ContactAttention:TRiderAttentionFrame;
   HiddenNumeric:Boolean;
+  Drinking: Boolean;
+  D: TDrinkFrame;
+  Bottle: TBottleTransform;
 
   procedure AdjustGrip(var Grip:TVector3; Idx,Side:Integer;const Frame:TRiderGripFrame);
   var Tangent:TVector3;
@@ -5655,8 +5779,17 @@ begin
   else FPartnerContact.Phase:=Max(0,FPartnerContact.Phase-Dt/0.5);
   FPartnerContact.Blend:=SmoothUnit((FPartnerContact.Phase-0.20)/0.80);
   ContactAttention:=FAttention;
+  FDrinkLips:=0;
+  FDrinkGlance:=0;
+  Drinking:=(FDrink.Elapsed>0) and FBottleFixture.Valid;
+  if Drinking then begin
+    D:=DrinkFrame(FDrink.Elapsed);
+    FDrinkLips:=D.Lips;
+    FDrinkGlance:=D.Glance;
+    DrinkGaze(D,ContactAttention);
+  end;
   JerseyReach:=0;
-  if not HiddenNumeric and(FTripoRider.Garment<>nil)and not(FGroundTurn.Active or FDrift.Frame.Active or
+  if not Drinking and not HiddenNumeric and(FTripoRider.Garment<>nil)and not(FGroundTurn.Active or FDrift.Frame.Active or
     PartnerContactActive or FHandAnimating)and(LivePose.Motion.Standing<0.1)and
     (FTripoHandPosR>0)and(FTripoHandPosL>0)then JerseyReach:=FTripoRider.Garment.AdjustReach;
   if FDrift.Frame.Active then ContactAttention:=Default(TRiderAttentionFrame);
@@ -5735,6 +5868,7 @@ begin
     FBodyDynamicsInput.HandR:=FBodyDynamicsInput.HandR*(1-0.65*ContactAttention.HandRelease[0]);
     FBodyDynamicsInput.HandL:=FBodyDynamicsInput.HandL*(1-0.65*ContactAttention.HandRelease[1]);
     FBodyDynamicsInput.HandL:=FBodyDynamicsInput.HandL*(1-JerseyReach);
+    if Drinking then FBodyDynamicsInput.HandR:=FBodyDynamicsInput.HandR*(1-D.OffBar);
     if FPartnerContact.Side=0 then FBodyDynamicsInput.HandR:=
       FBodyDynamicsInput.HandR*(1-FPartnerContact.Blend)
     else FBodyDynamicsInput.HandL:=FBodyDynamicsInput.HandL*(1-FPartnerContact.Blend);
@@ -5806,6 +5940,7 @@ begin
     for i:=0 to 1 do LivePose.ScapulaProtraction[i]:=
       LivePose.ScapulaProtraction[i]+ContactAttention.Shoulder[i];
   PelvicPitch:=0;
+  if Drinking and not HiddenNumeric then DrinkPosture(D,LivePose);
   if not HiddenNumeric then PelvicPitch:=FTripoRider.SplitHipHinge(LivePose);
   FPedalLeanDeg := Motion.BikeLean;
   FPedalSteerDeg := Motion.BikeSteer;
@@ -5956,7 +6091,8 @@ begin
   Rot4 := FTripoRider.OrientedRotationVec4(YawRad);
   BodyQ := QuatNormalize(QuatMul(RootQ, QuatFromAxisAngle(Rot4.X, Rot4.Y, Rot4.Z, Rot4.W)));
   if not FDrift.Frame.Active and
-    (Abs(FAttention.Yaw)+Abs(FAttention.Pitch)+Abs(FAttention.Roll)+Abs(FAttention.TorsoYaw)>0.00001)then begin
+    (Abs(ContactAttention.Yaw)+Abs(ContactAttention.Pitch)+Abs(ContactAttention.Roll)+
+      Abs(ContactAttention.TorsoYaw)>0.00001)then begin
     SeatV:=QuatRotateV3(QuatConj(BodyQ),V3(0,1,0));
     LivePose:=RiderAttentionPose(LivePose,FTripoRider.LeanAxis,ContactAttention,
       Vector3(SeatV.X,SeatV.Y,SeatV.Z));
@@ -6043,10 +6179,26 @@ begin
     Most reach stays in the arms; the rib cage follows part of the grip angle. }
   twistDeg:=EnsureRange(0.72*RadToDeg(ArcTan2(GripR.X-GripL.X,
     Max(0.18,Abs(GripR.Z-GripL.Z)))),-18.0,18.0)*(1-FPartnerContact.Blend);
+  if Drinking then twistDeg:=twistDeg*(1-D.OffBar);
   SeatV:=QuatRotateV3(QuatConj(BodyQ),V3(0,1,0));
   LivePose:=RiderTorsoTurnPose(LivePose,FTripoRider.LeanAxis,
     Vector3(SeatV.X,SeatV.Y,SeatV.Z),twistDeg);
-  FTripoRider.AdaptPoseReach(LivePose, GripR, GripL);
+  if Drinking then begin
+    { At the frame, the right arm sets a reach constraint. During the sip
+      it follows the head, so fit the support side first. }
+    if D.Offer>0 then begin
+      FTripoRider.AdaptPoseReach(LivePose,GripR,GripL,True);
+      FDrinkMouth:=FTripoRider.MouthAtPose(LivePose);
+    end else FDrinkMouth:=TVector3.Zero;
+    Bottle:=DrinkContact(D,FBottleFixture,FDrinkMouth,LivePose,GripR);
+    FFrameHandR:=LivePose.HandFrameR;
+    FFrameContacts[2]:=GripR;
+    if D.Offer<=0 then FTripoRider.AdaptPoseReach(LivePose,GripR,GripL);
+    ApplyBottleTransform(Bottle,D.Lift>0);
+  end else begin
+    if FBottleAway then ApplyBottleTransform(FBottleFixture.Home,False);
+    FTripoRider.AdaptPoseReach(LivePose,GripR,GripL);
+  end;
   FTripoRider.ApplyFramePose(LivePose);
   FTripoRider.ShoulderTwistDeg := 0;
   FFrameContacts[0] := AnkleR; FFrameContacts[1] := AnkleL;

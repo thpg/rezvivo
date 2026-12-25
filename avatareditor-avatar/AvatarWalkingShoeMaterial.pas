@@ -2,9 +2,9 @@ unit AvatarWalkingShoeMaterial;
 {$mode objfpc}{$H+}
 interface
 uses X3DNodes,TripoRig;
-procedure ApplyWalkingShoe(Shape:TShapeNode;Rig:TTripoRig;Upper:Boolean);
+procedure ApplyWalkingShoe(Shape:TShapeNode;Rig:TTripoRig;Upper:Boolean;Loafer:Boolean=False);
 implementation
-uses CastleVectors,X3DFields,CastleRenderOptions,RiderShaderSharing,RiderAnimeWardrobe;
+uses Math,CastleVectors,X3DFields,CastleRenderOptions,RiderShaderSharing,RiderAnimeWardrobe;
 
 const
   WalkingVS=
@@ -35,7 +35,41 @@ const
     ' vec3 q=fract(dustGrid)-.5;'+#10+
     ' float soil=(1.-smoothstep(7.,46.,base))*(.055+.055*fine*(sand-.5)+'+#10+
     '   .55*fine*smoothstep(.88,.975,sand)*(1.-smoothstep(.035,.22,dot(q,q))));'+#10+
-    ' if(awRest.w<.5){'+#10+
+    ' // Penny loafer. Work on the last so the moccasin seam crosses the'+#10+
+    ' // toe and the projecting saddle follows the vamp as the foot rolls.'+#10+
+    ' if(awRest.w>11.5){'+#10+
+    '   float side=abs(p.x);'+#10+
+    '   float lift=9.*smoothstep(100.,205.,z);'+#10+
+    '   float welt=y-lift-53.;'+#10+
+    '   if(awRest.w<12.5){'+#10+
+    '     float panel=z+20.-.43*welt-.10*side;'+#10+
+    '     float apron=length(vec2(side,1.04*max(0.,z-140.)))-44.5+.09*max(0.,95.-z);'+#10+
+    '     float mask=smoothstep(43.,62.,z)*smoothstep(5.,17.,welt);'+#10+
+    '     float saddle=max(abs(z-42.5)-11.8,9.-welt);'+#10+
+    '     float slot=length(vec2(max(0.,side-7.5),z-42.5))-2.3;'+#10+
+    '     float strap=1.-smoothstep(-a,a,saddle);'+#10+
+    '     float dash=.58+.42*fine*smoothstep(-.40,.26,cos((z+.95*y+side)*1.61));'+#10+
+    '     float flex=z-119.+.14*p.x+.003*side*side;'+#10+
+    '     float waves=(awLine(flex,1.45,a)+.6*awLine(flex+10.+.14*p.x,1.18,a)'+#10+
+    '       +.38*awLine(flex-15.,1.72,a))*smoothstep(13.,35.,welt);'+#10+
+    '     float shadow=.62*mask*awLine(apron,1.4,a)+.49*awLine(panel,.86,a)'+#10+
+    '       +.54*awLine(saddle,1.32,a)+.84*(1.-smoothstep(-a,a,slot))+.19*waves;'+#10+
+    '     float raised=.37*mask*awLine(apron+2.6,1.35,a)+dash*('+#10+
+    '       .92*mask*awLine(apron-2.8,.74,a)+.76*awLine(panel+3.1,.65,a)+.67*awLine(saddle+3.,.65,a));'+#10+
+    '     float grain=(sand-.5)*.11+.034*sin(2.4*y+1.6*side+.72*z);'+#10+
+    '     float leather=(.93-.21*strap-.14*(1.-smoothstep(-a,a,panel)))'+#10+
+    '       *(.40+.60*smoothstep(-2.,8.,welt))*(1.-.20*smoothstep(169.,205.,z));'+#10+
+    '     c.rgb*=vec3(1.05,.94,.86)*leather*max(.14,1.+mid*(raised-shadow)+fine*grain);'+#10+
+    '   }else{'+#10+
+    '     float trim=smoothstep(-10.-a,-8.+a,welt);'+#10+
+    '     float arch=smoothstep(-14.,13.,z)*(1.-smoothstep(43.,73.,z));'+#10+
+    '     float rib=awLine((fract((z+.24*p.x+.36*y)*.097)-.5)*10.3,1.06,a);'+#10+
+    '     float lug=1.-smoothstep(-19.-a,-17.+a,welt);'+#10+
+    '     float edge=.52*awLine(welt+2.6,1.1,a)-.68*awLine(welt+8.,1.,a);'+#10+
+    '     c.rgb*=mix(vec3(.57,.53,.51),vec3(2.32,1.62,1.07),trim)'+#10+
+    '       *max(.12,1.+mid*(edge-.46*rib*lug)-.59*arch*lug+.088*fine*(sand-.5));'+#10+
+    '   }'+#10+
+    ' }else if(awRest.w<.5){'+#10+
     '   float row=clamp((z-53.)/17.,0.,5.);'+#10+
     '   float off=ax-31.+1.6*row;'+#10+
     '   float eye=length(vec2(off,z-53.-17.*floor(row+.5)));'+#10+
@@ -120,10 +154,31 @@ const
     ' }'+#10+
     ' c.rgb*=vec3(1.)-soil*vec3(.62,.85,1.);'+#10+
     '}'+#10+
-    'void PLUG_material_metallic_roughness(inout float m,inout float r){m=0.;r=.84;}'+#10+
-    'void PLUG_rider_environment_specular(inout vec3 spec){spec*=.07;}'+#10;
+    'void PLUG_material_metallic_roughness(inout float m,inout float r){m=0.;r=(awRest.w>11.5 && awRest.w<12.5)?.62:.84;}'+#10+
+    'void PLUG_rider_environment_specular(inout vec3 spec){spec*=(awRest.w>11.5 && awRest.w<12.5)?.20:.07;}'+#10;
 
-procedure ApplyWalkingShoe(Shape:TShapeNode;Rig:TTripoRig;Upper:Boolean);
+
+{ The triangle fan closing each narrow end shares its edge with the
+  tread. Angle-weighted face normals there produce an X across the toe.
+  Reconstruct the bevel in last space once, also for cached GLBs. }
+procedure FinishWelt(Geo:TAbstractComposedGeometryNode;I:Integer;X,Y,Z:Single);
+var Normals:TNormalNode; K,T,EndZ,HalfWidth:Single;
+begin
+  if not (Geo.Normal is TNormalNode) then Exit;
+  Normals:=TNormalNode(Geo.Normal);
+  if I>=Normals.FdVector.Count then Exit;
+  if Z>197 then begin
+    K:=EnsureRange((Z-197)/10.5,0.0,1.0);EndZ:=1;HalfWidth:=10.4;
+    T:=(Y-50)/12;
+  end else if Z< -73 then begin
+    K:=EnsureRange((-73-Z)/7,0.0,1.0);EndZ:=-1;HalfWidth:=8.3;
+    T:=(Y-41)/12;
+  end else Exit;
+  Normals.FdVector.Items[I]:=(Normals.FdVector.Items[I]*(1-K)+
+    Vector3(0.35*X/HalfWidth,0.95*T*T*T,EndZ)*K).Normalize;
+end;
+
+procedure ApplyWalkingShoe(Shape:TShapeNode;Rig:TTripoRig;Upper,Loafer:Boolean);
 var
   Geo:TAbstractComposedGeometryNode;
   Coord:TCoordinateNode;
@@ -171,7 +226,11 @@ begin
       Side:=Ord(P.X>0);
       Scale:=132/Ankle[Side][13];
       U:=UV.FdPoint.Items[I].X;
-      if U>5.5 then Part:=2*Trunc(U*0.5)
+      if Loafer then begin
+        Part:=12+Ord(not Upper);
+        if not Upper then FinishWelt(Geo,I,(P.X-Ankle[Side][12])*Scale,
+          P.Y*Scale,(P.Z-Ankle[Side][14])*Scale);
+      end else if U>5.5 then Part:=2*Trunc(U*0.5)
       else if Upper then begin if U>3.5 then Part:=5 else Part:=Ord(U>1.5) end
       else if U>3.5 then Part:=4 else Part:=2+Ord(U>1.5);
       Attr.FdValue.Items.Add((P.X-Ankle[Side][12])*Scale*(2*Side-1));

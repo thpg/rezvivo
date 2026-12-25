@@ -24,6 +24,9 @@
 '    float clear=1.-smoothstep(.055,.105,fwidth(az));' + #10 +
 '    return mix(-.004,fringe,clear)*smoothstep(.27,.88,front)*(1.-.84*tied);' + #10 +
 '}' + #10 +
+'float raStrand(float d,float radius,float pixel){' + #10 +
+'    return (1.-smoothstep(radius-pixel,radius+pixel,abs(d)))*min(1.,radius/pixel);' + #10 +
+'}' + #10 +
 'void PLUG_lighting_apply(inout vec4 c,const vec4 v,const vec3 n){' + #10 +
 '    if(rsAnimeFace<.5||rhHairTie>.5)return;' + #10 +
 '    vec3 local=rhSurface-vec3(0.,.065,-.003);' + #10 +
@@ -64,6 +67,9 @@
 '        vec3 dye=accentHue*(.023+.050*peak)*deep;' + #10 +
 '        base+=dye;' + #10 +
 '        stroke+=accentHue*(.13+.125*deep);' + #10 +
+'        // The clipped scalp lies behind layered locks. A second' + #10 +
+'        // highlight there looks like a bright patch on the forehead.' + #10 +
+'        if(rhParam.x>=-1.5 && rhParam.x<0.)accent*=.08;' + #10 +
 '        if(rhParam.x< -1.5){' + #10 +
 '            // A brush stroke follows the curved cross section and tapers' + #10 +
 '            // independently on each lock. The line disappears at distance.' + #10 +
@@ -71,19 +77,42 @@
 '            float seedLock=rhParam.w;' + #10 +
 '            float inner=abs(u-.48+.15*(seedLock-.5));' + #10 +
 '            float px=clamp(fwidth(u),.005,.9);' + #10 +
-'            float band=rhSurface.y-.135-.007*(seedLock-.5)+.003*inner;' + #10 +
-'            float strokeAA=clamp(fwidth(band),.0004,.007);' + #10 +
-'            float tap=1.-smoothstep(.003-strokeAA,.006+strokeAA,abs(band)+.007*inner);' + #10 +
-'            float fine=1.-smoothstep(.014,.055+px,abs(u-.66+.09*seedLock));' + #10 +
-'            float seam=1.-smoothstep(.028,.053+px,min(u,1.-u));' + #10 +
-'            float fade=1.-smoothstep(.045,.34,px);' + #10 +
-'            float bright=smoothstep(.19,.27+px,u)*(1.-smoothstep(.63,.77+px,u));' + #10 +
-'            fibre=.76+.13*seedLock+.18*bright-.54*seam*fade;' + #10 +
-'            accent=(tap*(.58+.42*seedLock)+fine*.23*smoothstep(.045,.15,rhSurface.y))*fade;' + #10 +
-'            base+=accentHue*(.010+.018*t*seedLock);' + #10 +
+'            // Break a single broad reflection with the occlusion of' + #10 +
+'            // adjacent locks. Thin strokes taper towards the free tips.' + #10 +
+'            float band=rhSurface.y-.143-.012*(seedLock-.5)-.062*offset+.011*inner*inner;' + #10 +
+'            float strokeAA=clamp(fwidth(band)*.58,.00033,.007);' + #10 +
+'            float tooth=abs(fract(u*3.1+seedLock)-.5);' + #10 +
+'            float height=.0028+.0016*seedLock-.0022*tooth;' + #10 +
+'            float tap=1.-smoothstep(height-strokeAA,height+strokeAA,abs(band));' + #10 +
+'            float filament=raStrand(u-.29-.052*seedLock+.085*t,.024,px);' + #10 +
+'            float seam=1.-smoothstep(.028,.071+px,min(u,1.-u));' + #10 +
+'            float fade=1.-smoothstep(.080,.46,px);' + #10 +
+'            float bright=smoothstep(.11,.23+px,u)*(1.-smoothstep(.62,.85+px,u));' + #10 +
+'            float shadow=smoothstep(.1,.3,t)*(1.-smoothstep(.35,.76,t));' + #10 +
+'            float taper=smoothstep(.19,.57,t)*(1.-smoothstep(.52,.92,t));' + #10 +
+'            float arc=raStrand(u-.68+.14*t-.16*(seedLock-.5),.016,px);' + #10 +
+'            float edgeLight=1.-smoothstep(.045,.15+px,abs(u-.825));' + #10 +
+'            fibre=.64+.18*seedLock+.29*bright+.15*shadow-.61*seam*fade;' + #10 +
+'            fibre=mix(fibre,.90,1.-fade);' + #10 +
+'            float interrupted=smoothstep(.03,.16+px,inner)*smoothstep(.015,.104+px,min(u,1.-u));' + #10 +
+'            float facet=mix(.97,.08,step(.59,seedLock)*step(.50,u));' + #10 +
+'            float visible=smoothstep(.04,.34,seedLock)*(1.-smoothstep(.68,.94,seedLock));' + #10 +
+'            float scatter=.8+.2*sin(145.*rhSurface.x+10.*rhSurface.z);' + #10 +
+'            facet*=mix(.12,1.,visible)*scatter*(.33+.67*smoothstep(-.03,.095,rhSurface.z));' + #10 +
+'            accent=tap*(.62+.31*seedLock)*facet*(1.-.58*interrupted)*fade;' + #10 +
+'            accent+=((filament*.23+arc*.16)*taper+edgeLight*.16*shadow)*fade;' + #10 +
+'            base+=accentHue*(.008+.015*t*seedLock)+vec3(.001,.002,.008)*shadow;' + #10 +
+'            base+=vec3(.006,.009,.017)*shadow;' + #10 +
+'            stroke=mix(stroke,vec3(.414,.429,.335)+accentHue*.28,.69);' + #10 +
 '        }' + #10 +
 '    }' + #10 +
 '    vec3 paint=base*fibre+accent*stroke;' + #10 +
-'    c.rgb=mix(c.rgb,paint,.91);' + #10 +
+'    // A thin key on the upward, grazing face of the actual strand.' + #10 +
+'    float graze=abs(dot(normalize(n),normalize(v.xyz)));' + #10 +
+'    float rim=(1.-smoothstep(.16,.51,graze))*smoothstep(.026,.119,rhSurface.y);' + #10 +
+'    float lit=smoothstep(.12,.77,energy);' + #10 +
+'    float lightPlane=smoothstep(.04,.23,dot(n,vec3(-.72,.69,.07)));' + #10 +
+'    paint+=rim*lit*(.18+.82*lightPlane)*(.236*raLook.rgb+vec3(.472,.396,.289))*raLook.w;' + #10 +
+'    c.rgb=mix(c.rgb,paint,.935);' + #10 +
 '}' + #10 +
 ''

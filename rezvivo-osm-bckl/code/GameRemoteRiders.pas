@@ -526,6 +526,8 @@ begin
     if Inst.ShowShadow <> FShadowsVisible then
       Inst.ShowShadow := FShadowsVisible;
 
+    if Inst.HasTripoRider and Assigned(Inst.TripoRider.Face) then
+      Inst.TripoRider.Face.CyclingSeed:=Cardinal(FRemoteVisuals[Idx].RiderId) xor $9175B40D;
     FRemoteVisuals[Idx].BikeInst := Inst;
     { Колёсные пробы физики удалённого райдера — по реальным осям его байка
       (bbox сцены раздут теневым catcher'ом/rig'ом — пробы были в метрах

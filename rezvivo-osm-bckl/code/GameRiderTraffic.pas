@@ -287,7 +287,7 @@ end;
 
 procedure UpdateRiderTraffic(Manager: TLaneManager; Dt: Single);
 var I: Integer; A: TPhysicalAgent; Center, Dir, Right: TVector3; Width: Single;
-    Passage:TPathNarrowPassage;LocalIntent:TTrafficIntent;
+    Passage:TPathNarrowPassage;LocalIntent:TTrafficIntent;WasSteering:Boolean;
 begin
   if Manager=nil then Exit;
   for I:=0 to Manager.RiderCount-1 do begin
@@ -315,10 +315,16 @@ begin
   for I:=0 to Manager.RiderCount-1 do begin
     A:=TPhysicalAgent(Manager.RiderTag(I));if A=nil then Continue;
     if A.State.FreeTravel or(A.Path.PointCount>=2)then begin
+      WasSteering:=A.State.TrafficSteeringActive;
       PlanRiderShoulder(Manager,I,A,Dt);
       A.State.TrafficSteeringActive:=not A.State.FreeTravel and
         Manager.BypassTrajectory(I,LocalIntent,A.State.TrafficSteeringTarget);
       A.State.TrafficBacking:=A.State.TrafficSteeringActive and LocalIntent.BackOut;
+      { The ordinary direction filter is idle while the checked detour
+        steers the bike. Resume from its actual yaw, never from a cached
+        turn toward the obstacle or the verge before the detour. }
+      if WasSteering and not A.State.TrafficSteeringActive and not A.State.FreeTravel then
+        A.Path.SmoothedRouteDir:=A.State.ForwardDir;
       if A.State.TrafficSteeringActive then begin
         LocalIntent.Ready:=A.State.AutoMove and((A.State.CurrentSpeed>0.15)or(A.State.AppliedPowerWatts>0));
         Manager.SetTrafficIntent(I,LocalIntent);

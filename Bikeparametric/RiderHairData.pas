@@ -33,6 +33,8 @@ type
     Mesh: array[0..HairLodCount-1] of THairMesh;
   end;
   TRiderHairData = class
+  private
+    FPortrait:THairMesh;
   public
     Styles: array of THairStyleData;
     Scalp: array[0..HairLodCount-1] of THairMesh;
@@ -48,8 +50,43 @@ type
   only done when loading an avatar, outside the frame loop. }
 function LoadRiderHairData(const Path: String): TRiderHairData;
 implementation
-uses Math;
+uses Math, RiderCrown;
 var Cache: TStringList;
+
+{ The narrow cards in build_rider_grooms follow a second curve under
+  the helmet. Its smooth scalp arc makes a better centre line than the
+  12 mm lift authoring envelope sampled at only 2..5 segments. Blend
+  towards that curve once on load. Preserve the helmet fit exactly by
+  removing the same shift from the delta in guide space. }
+procedure FitLooseFibres(var Mesh:THairMesh;const Guides:THairGuides);
+var I,J,K:Integer;A,Blend:Single;Shift:TVector3;
+begin
+  for I:=0 to High(Mesh.Vertices) do with Mesh.Vertices[I] do begin
+    { Bind.Z=.58 marks the loose fibres. Skip solid braids and clumps. }
+    if Abs(Bind.Z-0.58)>0.001 then Continue;
+    J:=Round(Bind.X) div HairGuidePoints;
+    K:=Min(HairGuidePoints-2,Trunc(Bind.Y));A:=Bind.Y-K;
+    Shift:=HelmetDelta+Guides[J].Helmet[K]*(1-A)+Guides[J].Helmet[K+1]*A-Rest;
+    Blend:=0.88+0.07*Bind.W;
+    Shift:=Shift*Blend;
+    Position:=Position+Shift;
+    HelmetDelta:=HelmetDelta-Shift;
+  end;
+end;
+
+{ A shared scalp must also enclose the broader temple shapes. Give
+  the undercoat local clearance along its normals, without moving the
+  comb coordinates used by the hairline, the ear or the helmet brim. }
+procedure FitTemples(var Mesh:THairMesh);
+var I:Integer;Weight:Single;
+begin
+  for I:=0 to High(Mesh.Vertices) do with Mesh.Vertices[I] do begin
+    Weight:=1.0-Sqr((Abs(Rest.X)-0.062)/0.039)-Sqr((Rest.Y-0.104)/0.048)-
+      Sqr((Rest.Z-0.060)/0.061);
+    if Weight>0 then
+      Position:=Position+Normal*(0.0038*Weight*Weight*(3.0-2.0*Weight));
+  end;
+end;
 
 procedure GroupOpaqueHair(var Mesh:THairMesh;const Style:string);
 var
@@ -89,6 +126,45 @@ begin
         Inc(Front,3);
       end;
   Mesh.Indices:=Indices;
+end;
+
+{ Keep the original cap/helmet fit by storing the offset in the unused
+  guide coordinate. The shader applies it only on an uncovered crown. }
+procedure RefineCrown(const Source:THairMesh;out Dest:THairMesh);
+var
+  Points:array of TCrownPoint;
+  Edges:TCrownEdges;
+  Indices:TCrownIndices;
+  NV,I:Integer;
+  P,Q:^THairVertex;
+  M:THairVertex;
+begin
+  NV:=Length(Source.Vertices);
+  if (NV>4096) or (Length(Source.Indices)>24576) then begin Dest:=Source;Exit end;
+  SetLength(Points,NV);
+  for I:=0 to NV-1 do begin
+    P:=@Source.Vertices[I];
+    Points[I].Position:=P^.Position;Points[I].Normal:=P^.Normal;
+    if P^.Bind.X=-1 then Points[I].Height:=P^.Rest.Y else Points[I].Height:=-1;
+  end;
+  CrownTopology(Points,Source.Indices,0.00052,Edges,Indices);
+  if Length(Edges)=0 then begin Dest:=Source;Exit end;
+  Dest.Indices:=Indices;
+  Dest.Vertices:=Copy(Source.Vertices);
+  SetLength(Dest.Vertices,NV+Length(Edges));
+  for I:=0 to High(Edges) do begin
+    P:=@Source.Vertices[Edges[I].A];Q:=@Source.Vertices[Edges[I].B];
+    M:=P^;
+    M.Position:=(P^.Position+Q^.Position)*0.5;
+    M.Normal:=(P^.Normal+Q^.Normal).Normalize;
+    M.Rest:=(P^.Rest+Q^.Rest)*0.5;
+    M.UV:=(P^.UV+Q^.UV)*0.5;
+    M.GuideTangent:=(P^.GuideTangent+Q^.GuideTangent)*0.5;
+    M.StrandTangent:=(P^.StrandTangent+Q^.StrandTangent)*0.5;
+    M.HelmetDelta:=(P^.HelmetDelta+Q^.HelmetDelta)*0.5;
+    M.Bind.Y:=Edges[I].Rise;
+    Dest.Vertices[NV+I]:=M;
+  end;
 end;
 
 {$I RiderAnimeLocks.inc}
@@ -141,7 +217,18 @@ begin
       if LC<>HairLodCount then raise Exception.Create('Unsupported groom LOD count');
       for J:=0 to HairLodCount-1 do begin
         ReadMesh(Scalp[J],True);
+        FitTemples(Scalp[J]);
+        { Bind.W is a strand seed only on the separate lock geometry.
+          Mark the scalp that shares the head's triangles before adding
+          locks. Its clearance includes FitTemples, so thickness alone
+          cannot distinguish this mesh from a lower resolution cap. }
+        for I:=0 to High(Scalp[J].Vertices) do
+        begin
+          Scalp[J].Vertices[I].Bind.Y:=0;
+          Scalp[J].Vertices[I].Bind.W:=Ord(J=0);
+        end;
         AppendAnimeLocks(Scalp[J],J);
+        if J=0 then RefineCrown(Scalp[J],FPortrait);
       end;
     end;
     SetLength(Styles,N);
@@ -159,6 +246,7 @@ begin
       end;
       for J:=0 to Integer(LC)-1 do begin
         ReadMesh(Styles[I].Mesh[J],False);
+        if V=2 then FitLooseFibres(Styles[I].Mesh[J],Styles[I].Guides);
         GroupOpaqueHair(Styles[I].Mesh[J],Styles[I].Id);
       end;
       if V=1 then Styles[I].Mesh[3]:=Styles[I].Mesh[2];
@@ -214,7 +302,10 @@ function TRiderHairData.ScalpGeometry(Lod:Integer):TIndexedTriangleSetNode;
 { Low detail triangles chord across the curved skull. Lift only those
   meshes along the original normals, once, before sharing them. }
 const Ease:array[0..HairLodCount-1] of Single=(0,0.0025,0.0040,0.0055);
-begin Result:=MeshGeometry(Scalp[Lod],Ease[Lod]) end;
+begin
+  if Lod=0 then Result:=MeshGeometry(FPortrait)
+  else Result:=MeshGeometry(Scalp[Lod],Ease[Lod]);
+end;
 
 function LoadRiderHairData(const Path:String):TRiderHairData;
 var I:Integer;

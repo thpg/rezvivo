@@ -106,6 +106,88 @@ begin
   end;
 end;
 
+{ The inside participant sees the outside one exactly on the extension
+  of its current heading. The two guided paths are parallel arcs. }
+procedure SeparateLanesOnBend(InsideCar: Boolean; Radius, Lane: Single;
+  CutCorner, ShortPath: Boolean);
+var F: TFixture; A, B: Integer; Angle, T, V1, V2, Preferred: Single;
+  procedure PublishArc(Index: Integer; Outbound: Boolean);
+  var Intent: TTrafficIntent; I: Integer;
+      Side, StartAngle, Theta, S, SignDir, Shift, R, Long: Single;
+      P, D, Normal: TVector3;
+  begin
+    Side := Lane; StartAngle := 0; SignDir := 1;
+    if not Outbound then begin
+      Side := -Lane; StartAngle := Angle; SignDir := -1;
+    end;
+    Intent := Default(TTrafficIntent);
+    Intent.Ready := True;
+    Intent.DesiredSpeed := F.Actors[Index].Speed;
+    Intent.Count := 58;
+    if ShortPath and not Outbound then Intent.Count := 7;
+    if F.Actors[Index].Kind = tpkRider then Intent.PlannedOffset := Lane;
+    for I := 0 to Intent.Count - 1 do begin
+      S := (I - 4) * 0.5;
+      if I = 57 then S := 120;
+      R := Radius - Side;
+      Theta := StartAngle + SignDir * S / R;
+      Long := (Theta - EnsureRange(Theta, 0, Pi/2)) * R;
+      Theta := EnsureRange(Theta, 0, Pi/2);
+      D := Vector3(Cos(Theta), 0, Sin(Theta));
+      Normal := Vector3(-D.Z, 0, D.X);
+      P := Vector3(0, 0, Radius) - Normal * Radius + D * Long;
+      Shift := Side;
+      if CutCorner and not Outbound then
+        Shift := Side + 2 * Lane * EnsureRange(S / 3, 0, 1);
+      Intent.Points[I].Distance := S;
+      Intent.Points[I].RoadCenter := P;
+      Intent.Points[I].Position := P + Normal * Shift;
+      Intent.Points[I].RoadHalfWidth := 3.75;
+      if I = 4 then begin
+        F.Manager.SetRiderPose(F.Actors[Index].Handle, Intent.Points[I].Position,
+          D * SignDir, 7.5, Intent.PlannedOffset, F.Actors[Index].Speed);
+        F.Manager.SetRiderHeading(F.Actors[Index].Handle, D * SignDir);
+        if F.Actors[Index].Kind = tpkRider then F.Manager.SetCompanyLine(F.Actors[Index].Handle, True, Lane);
+      end;
+    end;
+    F.Manager.SetTrafficIntent(F.Actors[Index].Handle, Intent);
+  end;
+begin
+  F := TFixture.Create;
+  try
+    F.Manager.SetRoad(7.5, 4000);
+    Angle := ArcCos((Radius - Lane) / (Radius + Lane));
+    if InsideCar then begin
+      A := F.Add(Vector3(0,0,0), Vector3(1,0,0), tpkVehicle, 7);
+      B := F.Add(Vector3(0,0,0), Vector3(-1,0,0), tpkRider, 5.2);
+    end else begin
+      B := F.Add(Vector3(0,0,0), Vector3(-1,0,0), tpkVehicle, 7);
+      A := F.Add(Vector3(0,0,0), Vector3(1,0,0), tpkRider, 5.2);
+    end;
+    PublishArc(A, True);
+    PublishArc(B, False);
+    F.Manager.ResolveCrossings;
+    T := F.Manager.PredictionConflictTime(F.Actors[A].Handle, F.Actors[B].Handle);
+    V1 := F.Manager.TrafficLimit(F.Actors[A].Handle);
+    V2 := F.Manager.TrafficLimit(F.Actors[B].Handle);
+    F.Manager.Update(1/60);
+    if InsideCar then Preferred := F.Manager.PlannedOffset(F.Actors[B].Handle)
+    else Preferred := F.Manager.PlannedOffset(F.Actors[A].Handle);
+    if ShortPath then
+      Check(V1 < F.Actors[A].Speed, 'assumed clearance beyond an incomplete intent')
+    else if CutCorner then begin
+      Check((T>=0) and (T<1), 'missed vehicle entering the bicycle lane on a turn');
+      Check(V1 < F.Actors[A].Speed, 'ignored a cut across the inner lane');
+    end else begin
+      Check(T<0, 'rotating the box across half a second invented contact on a bend');
+      Check((V1>90) and (V2>90), 'following brake on separate curved lanes');
+      Check(Abs(Preferred-Lane)<0.01, 'a tangent sent a cyclist into opposing traffic');
+    end;
+  finally
+    F.Free;
+  end;
+end;
+
 procedure EarlyAvoidanceLeavesUserAlone;
 var F: TFixture; UserOffset, BotOffset: Single; Before, After: TLaneReplayState;
 begin
@@ -170,6 +252,64 @@ begin
     Check(not F.Manager.IsRecovering(F.Actors[0].Handle), 'distant conflict enabled overlap recovery');
     Check(F.Manager.RecoveryCount = 0, 'prediction alone counted as a recovered jam');
     Writeln('PASS early prediction kinds=', Ord(KindA), '/', Ord(KindB), ' seconds=', T:0:3);
+  finally F.Free end;
+end;
+
+procedure ClimbForecast;
+var F:TFixture; I:Integer; T,V:Single;
+begin
+  { A long preview can find a real future conflict at the intended pace.
+    It must not brake two already slow participants at each refresh while
+    their current closing speed still leaves ample stopping distance. }
+  F:=TFixture.Create;
+  try
+    F.Add(Vector3(0,0,0),Vector3(1,0,0),tpkRider,2.5);
+    F.Add(Vector3(52,0,0),Vector3(-1,0,0),tpkVehicle,3.2);
+    F.Actors[0].DesiredSpeed:=7;F.Actors[1].DesiredSpeed:=12;
+    F.Manager.SetFreeMotion(F.Actors[0].Handle,True);
+    for I:=1 to 12 do begin
+      F.Tick(0.25);
+      T:=F.Manager.PredictionConflictTime(F.Actors[0].Handle,F.Actors[1].Handle);
+      Check((T>1) and (T<10),'lost the advance prediction');
+      V:=F.Manager.TrafficLimit(F.Actors[0].Handle);
+      Check(V>=2.5,'forecast of possible acceleration braked a slow rider on a clear approach');
+      Check(F.Manager.TrafficLimit(F.Actors[1].Handle)>=3.2-0.001,'distant bicycle stalled an oncoming car');
+      F.Actors[0].Position.X:=F.Actors[0].Position.X+2.5*0.25;
+      F.Actors[1].Position.X:=F.Actors[1].Position.X-3.2*0.25;
+    end;
+    F.Actors[1].Position:=F.Actors[0].Position+Vector3(3.55,0,0);
+    F.Tick(0.25);
+    Check(F.Manager.TrafficLimit(F.Actors[0].Handle)<0.2,'close head-on blockage lost its stop');
+    F.Manager.UnregisterRider(F.Actors[1].Handle);
+    F.Manager.Update(1/60);
+    Check(F.Manager.TrafficLimit(F.Actors[0].Handle)>5,'removed obstruction left a stale speed limit');
+    Writeln('PASS long preview without repeated false braking, real stop, immediate release');
+  finally F.Free end;
+end;
+
+procedure TurnedPedestrian;
+var F:TFixture; Heading,Step,Turn,Accepted:TVector3;Gap:Double;
+begin
+  { Measured in a route replay. The walker faces diagonally while the
+    cyclist passes on the left. The two measured bodies are disjoint. }
+  F:=TFixture.Create;
+  try
+    Heading:=Vector3(0.289,0,-0.957).Normalize;
+    F.Add(Vector3(0,0,0),Heading,tpkRider,3.4);
+    F.Add(Vector3(1.34,0,-0.40),Vector3(0.924,0,-0.383),tpkPedestrian,0);
+    F.Actors[1].WillMove:=False;F.Publish;
+    Gap:=TrafficBoxClearance(-1.34,0.40,ArcTan2(Heading.Z,Heading.X),
+      ArcTan2(-0.383,0.924),1.1,0.45,0.35,0.30);
+    Check(Gap>0.20,'invalid passing clearance in fixture');
+    Step:=F.Attempt(0,2,False);
+    Check(Step.Length>1.999,'turning a pedestrian sideways blocked a clear bicycle sweep');
+    Turn:=Vector3(0.305,0,-0.952).Normalize;
+    Accepted:=F.Manager.ConstrainHeading(F.Actors[0].Tag,F.Actors[0].Position,Heading,Turn,False);
+    Check((Turn-Accepted).Length<0.0001,'pedestrian outside the body prevented a clear steering arc');
+    F.Actors[1].Position:=Heading*1.65;F.Publish;
+    Step:=F.Attempt(0,2,False);
+    Check(Step.Length<0.4,'rider did not stop for pedestrian directly ahead');
+    Writeln('PASS diagonal roadside pedestrian and genuine contact');
   finally F.Free end;
 end;
 
@@ -1028,6 +1168,13 @@ end;
 
 begin
   try
+    SeparateLanesOnBend(False, 7.0, 1.65, False, False);
+    SeparateLanesOnBend(True, 7.0, 1.65, False, False);
+    SeparateLanesOnBend(False, 5.0, 1.30, False, False);
+    SeparateLanesOnBend(True, 5.0, 1.30, False, False);
+    SeparateLanesOnBend(False, 19.0, 1.65, False, False);
+    SeparateLanesOnBend(False, 7.0, 1.65, True, False);
+    SeparateLanesOnBend(False, 7.0, 1.65, False, True);
     EarlyConflict(tpkRider, tpkRider, 5, 5);
     EarlyConflict(tpkRider, tpkVehicle, 5, 8);
     EarlyConflict(tpkPedestrian, tpkVehicle, 1.4, 8);
@@ -1037,6 +1184,8 @@ begin
     ExactRecordedPair(30, True);
     ExactRecordedPair(144, False);
     MovingPairDoesNotGhost;
+    TurnedPedestrian;
+    ClimbForecast;
     FasterFollowerConvoy;
     TimeSeparatedCrossingArrivals;
     RiderRestartsIntoGap;

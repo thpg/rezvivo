@@ -8,6 +8,9 @@ procedure FitCharacterTop(var Points:TCharacterMorphVectors;
   const Reference:TCharacterMorphVectors;Kind:Integer;Scale:Single;
   const BodyOffset:TCharacterMorphVectors=nil);
 
+procedure FitStandingNeckband(Kind:Integer; Scale:Single;
+  const Bind:TVector3; var P:TVector3);
+
 implementation
 uses Math;
 
@@ -17,6 +20,41 @@ begin Result:=EnsureRange((X-A)/(B-A),0.0,1.0);Result:=Result*Result*(3-2*Result
 {$I CharacterTopHems.inc}
 {$I CharacterTopEase.inc}
 {$I CharacterWaist.inc}
+
+procedure FitStandingNeckband(Kind:Integer; Scale:Single;
+  const Bind:TVector3; var P:TVector3);
+var X,Y,Z,Upper,Back,Side,Corner,Depth,Drop:Single;
+begin
+  if (Scale<=0) or (Bind.Y<1.38*Scale) or (Abs(Bind.X)>0.115*Scale) then Exit;
+  X:=Abs(Bind.X)/Scale; Y:=Bind.Y/Scale; Z:=Bind.Z/Scale;
+  { The cut is made on a cycling torso. In an upright pose the two
+    rear corners stand above the trapezius. Draw the back of the band
+    towards the nape, then let its sides settle along the shoulder.
+    Both layers of the binding follow the same smooth displacement. }
+  Upper:=Smooth(1.397,1.482,Y)*(1-Smooth(0.074,0.115,X));
+  Back:=1-Smooth(-0.094,-0.052,Z);
+  Side:=Smooth(0.022,0.058,X);
+  Corner:=Smooth(0.007,0.041,X)*(1-Smooth(0.044,0.072,X));
+  if Kind<=2 then begin
+    Upper:=Upper*0.88;
+    Depth:=0.0032+0.0061*Corner;
+    Drop:=0.0015+0.0040*Side+0.0017*Corner;
+  end else begin
+    { Sleeves pull the shoulder panel tight. Only the raised portion
+      of the binding has spare fabric. Fade into the shoulder over the
+      anatomical slope, leaving the sleeve cap in its fitted position. }
+    Upper:=Upper*(0.06+0.94*Smooth(1.437,1.478,Y-0.012*Side+0.006*Back))*
+      (1-Smooth(0.038,0.082,X))*(0.54+0.46*Back);
+    Depth:=0.0052+0.0067*Corner;
+    Drop:=0.003+0.0059*Side+0.0030*Corner;
+    { Ease the two high points of the cut into a continuous arc. }
+    P.Y:=P.Y-Scale*0.0038*Smooth(1.465,1.489,Y)*(1-Smooth(0.047,0.070,X))*
+      (1-Smooth(-0.078,-0.041,Z));
+  end;
+  P.Y:=P.Y-Scale*Upper*Drop;
+  P.Z:=P.Z+Scale*Upper*Back*Depth;
+  P.X:=P.X*(1-Upper*Side*0.034);
+end;
 
 procedure FitCharacterTop(var Points:TCharacterMorphVectors;
   const Reference:TCharacterMorphVectors;Kind:Integer;Scale:Single;

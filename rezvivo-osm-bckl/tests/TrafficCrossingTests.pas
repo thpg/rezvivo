@@ -59,6 +59,83 @@ begin
  end;
  Safe;Inc(Steps);
 end;
+{ The rider re-enters the road from the right edge. The two paths cross
+  at an angle on a tight curve, but the trailing car is on the same road.
+  The car and bicycle sample their common axis at different intervals. }
+procedure SharedBend;
+const Width=7.5; Edge=3.22; Side=1.875;
+var F:TFixture;Bike,Car,K,Turn,Order,Offset,Mode,Branch:Integer;
+    Radius,Gap,Target,BikeSpeed:Single;
+  procedure Publish(A:Integer;IsBike:Boolean);
+  var T:TTrafficIntent;I:Integer;S,Station,Angle,Blend,Shift,Step:Single;
+      P,D,C,Right:TVector3;
+  begin
+    T:=Default(TTrafficIntent);T.Ready:=True;T.Count:=30;
+    if IsBike then begin
+      Step:=2.45;T.DesiredSpeed:=7;T.PlannedOffset:=Target;
+    end else begin
+      Step:=3;T.DesiredSpeed:=2.55;
+    end;
+    for I:=0 to T.Count-1 do begin
+      S:=(I-5)*Step;
+      Station:=S;
+      if not IsBike then Station:=Station-Gap;
+      Angle:=Turn*EnsureRange(Station/Radius,-0.75,0.75);
+      D:=Vector3(Cos(Angle),0,Sin(Angle));
+      Right:=Vector3(-D.Z,0,D.X);
+      C:=Vector3(Turn*Radius*D.Z,0,Turn*Radius*(1-D.X))+
+        D*(Station-Turn*Angle*Radius);
+      { Preserve the same local intersection but join from a side road
+        or leave on a separate arm outside the crossing. }
+      if not IsBike then begin
+        if Branch=1 then C.X:=C.X+Max(0.0,1.5-Station)*0.75;
+        if Branch=2 then C.X:=C.X+Max(0.0,Station-6.0)*0.75;
+      end;
+      if IsBike then begin
+        Blend:=EnsureRange(S/(10.0+BikeSpeed*0.65),0,1);
+        Shift:=Edge+(Target-Edge)*Sqr(Blend)*(3-2*Blend);
+      end else Shift:=Side;
+      P:=C+Right*Shift;
+      T.Points[I].Position:=P;T.Points[I].Distance:=S;
+      T.Points[I].RoadHalfWidth:=Width*0.5;
+      T.Points[I].RoadCenter:=C;
+      if (Branch=3) and not IsBike and (Station<1.5) then
+        T.Points[I].RoadHalfWidth:=0;
+      if I=5 then
+        F.M.SetRiderPose(F.A[A].H,P,D,Width,IfThen(IsBike,Edge,0),F.A[A].V);
+    end;
+    F.M.SetTrafficIntent(F.A[A].H,T);
+  end;
+var X:TLaneReplayState;
+begin
+
+ for Order:=0 to 1 do for Turn:=-1 to 1 do for K:=0 to 2 do
+ for Offset:=0 to 1 do for Mode:=0 to 1 do for Branch:=0 to 3 do begin
+   if (Branch>0) and ((Turn<>1) or (K<>1) or (Offset<>0) or (Mode<>1)) then Continue;
+   F:=TFixture.Create;try
+     BikeSpeed:=Mode*3.0;Gap:=9.5+K;Radius:=5+K*2;Target:=-1.12+Offset*1.49;
+     Bike:=Order;Car:=1-Order;
+     if Car=0 then F.Add(Vector3(0,0,0),Vector3(1,0,0),tpkVehicle,2.18,0.97,1.55,2.55);
+     F.Add(Vector3(0,0,0),Vector3(1,0,0),tpkRider,1.10,0.45,1.75,BikeSpeed);
+     if Car=1 then F.Add(Vector3(0,0,0),Vector3(1,0,0),tpkVehicle,2.18,0.97,1.55,2.55);
+     Publish(Bike,True);Publish(Car,False);
+     F.M.ResolveCrossings;
+     X:=F.M.CaptureReplay;
+     if Branch=0 then begin
+       Check(not X[Bike].CrossingSeen and not X[Car].CrossingSeen,
+         'same-road lane change scheduled as a junction');
+       Check((F.M.JunctionLimit(Bike)>20) and (F.M.JunctionLimit(Car)>20),
+         'lane change must leave following to the traffic predictor');
+     end else begin
+       Check(X[Bike].CrossingSeen and X[Car].CrossingSeen,
+         'side road, fork or incomplete approach lost junction '+IntToStr(Branch));
+       Check(Min(F.M.JunctionLimit(Bike),F.M.JunctionLimit(Car))<20,
+         'conflicting approach must be held');
+     end;
+   finally F.Free end;
+ end;
+ Writeln('PASS same-road bends and distinct approach/departure in both registration orders');
+end;
 procedure Pack(FPS:Integer;ReverseOrder:Boolean);
 var F:TFixture;I,N,Car:Integer;
 begin F:=TFixture.Create;try
@@ -367,6 +444,7 @@ begin
  if (ParamStr(1)='')or(ParamStr(1)='convoy')then begin Convoy(10);Convoy(30);Convoy(144)end;
  if (ParamStr(1)='')or(ParamStr(1)='roadedge')then RoadEdgeStop;
  if (ParamStr(1)='')or(ParamStr(1)='compression')then Compression;
+ if (ParamStr(1)='')or(ParamStr(1)='sharedbend')then SharedBend;
  if (ParamStr(1)='')or(ParamStr(1)='rules')then begin JoiningTurn;PriorityRules;ManeuverRules;ExactTailRelease end;
  if (ParamStr(1)='')or(ParamStr(1)='occupied')then begin OccupiedReadyLoss(False);OccupiedReadyLoss(True)end;
  if (ParamStr(1)='')or(ParamStr(1)='cost')then Cost;

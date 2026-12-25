@@ -1,0 +1,62 @@
+diff --git a/src/base_rendering/castlegles.pas b/src/base_rendering/castlegles.pas
+index 4b080db..72bbe34 100644
+--- a/src/base_rendering/castlegles.pas
++++ b/src/base_rendering/castlegles.pas
+@@ -264,4 +264,5 @@ const
+   GL_POLYGON_OFFSET_FACTOR = $8038;
+   GL_TEXTURE_BINDING_2D = $8069;
++  {$ifdef ANDROID}GL_TEXTURE_INTERNAL_FORMAT = $1003;{$endif}
+   GL_SAMPLE_BUFFERS = $80A8;
+   GL_SAMPLES = $80A9;
+@@ -793,4 +794,5 @@ var
+   glProgramBinary: procedure(prog:TGLuint; binaryFormat:TGLenum; binary:pointer; length:TGLsizei); {$ifdef windows}stdcall;{$else}cdecl;{$endif}
+   glProgramParameteri: procedure(prog:TGLuint; pname:TGLenum; value:TGLint); {$ifdef windows}stdcall;{$else}cdecl;{$endif}
++  {$ifdef ANDROID}glGetTexLevelParameteriv: procedure(target:TGLenum; level:TGLint; pname:TGLenum; params:PGLint); cdecl;{$endif}
+   glInvalidateFramebuffer: procedure(target:TGLenum; numAttachments:TGLsizei; attachments:PGLenum); {$ifdef windows}stdcall;{$else}cdecl;{$endif}
+   glInvalidateSubFramebuffer: procedure(target:TGLenum; numAttachments:TGLsizei; attachments:PGLenum; x:TGLint; y:TGLint;
+@@ -1708,4 +1710,5 @@ begin
+   glProgramBinary := nil;
+   glProgramParameteri := nil;
++  {$ifdef ANDROID}glGetTexLevelParameteriv := nil;{$endif}
+   glInvalidateFramebuffer := nil;
+   glInvalidateSubFramebuffer := nil;
+@@ -2018,4 +2021,5 @@ begin
+   Pointer({$ifndef FPC}@{$endif} glProgramBinary) := MyGetProcAddress('glProgramBinary');
+   Pointer({$ifndef FPC}@{$endif} glProgramParameteri) := MyGetProcAddress('glProgramParameteri');
++  {$ifdef ANDROID}Pointer({$ifndef FPC}@{$endif} glGetTexLevelParameteriv) := MyGetProcAddress('glGetTexLevelParameteriv');{$endif}
+   Pointer({$ifndef FPC}@{$endif} glInvalidateFramebuffer) := MyGetProcAddress('glInvalidateFramebuffer');
+   Pointer({$ifndef FPC}@{$endif} glInvalidateSubFramebuffer) := MyGetProcAddress('glInvalidateSubFramebuffer');
+diff --git a/src/scene/castleinternalrenderer_meshrenderer.inc b/src/scene/castleinternalrenderer_meshrenderer.inc
+index 63b1e95..4aa2560 100644
+--- a/src/scene/castleinternalrenderer_meshrenderer.inc
++++ b/src/scene/castleinternalrenderer_meshrenderer.inc
+@@ -665,8 +665,22 @@ var
+         glGetTexLevelParameteriv(Target,0,GL_TEXTURE_INTERNAL_FORMAT,@Format);
+         {$else}
++        {$ifdef ANDROID}
++        { Object names change with the upload order. Only level formats
++          are stable across different material instances and GL contexts. }
++        if GLVersion.AtLeast(3,1) and Assigned(glGetTexLevelParameteriv) then
++          glGetTexLevelParameteriv(Target,0,GL_TEXTURE_INTERNAL_FORMAT,@Format);
++        if Format=0 then begin
++          { Never let an unavailable format masquerade as an unbound
++            texture or a reusable draw from another context. }
++          if ResourceWarmupCapture<>nil then ResourceWarmupCapture.Add('!');
++          Result:=Result+',object-'+IntToStr(Name);
++          Exit;
++        end;
++        {$else}
+         { GLES 2 has no level-format query. Be conservative there: the same
+           texture object is reusable; distinct objects may warm separately. }
+         Format:=Name;
+         {$endif}
++        {$endif}
+       end;
+       Result:=Result+','+IntToStr(Format);
+@@ -793,5 +807,5 @@ begin
+         ProgramKey:='';
+         if WarmKeys<>nil then ProgramKey:=WarmProgram.WarmupKeyPrefix
+-        {$ifndef OpenGLES}
++        {$if not defined(OpenGLES) or defined(ANDROID)}
+         else if (CustomShaders<>nil)and(CurrentMeshShader=CustomShaders.Shader[Shader.AlphaTest])then begin
+           { The shadow override owns both the executable and its drawn layouts.

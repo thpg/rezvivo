@@ -17,7 +17,7 @@ type
   end;
   TCharacterMorphDefinition = record
     VertexCount, TargetCount, InseamVertex: Integer;
-    HasInseamPoint, ShinFit: Boolean;
+    HasInseamPoint, ShinFit, FittedNeckline: Boolean;
     InseamPoint: TVector3;
     InseamDelta: array[0..RiderBodyTargetCount-1] of TVector3;
     HasSeatPoint: Boolean;
@@ -68,6 +68,7 @@ begin
     Shapes := ArrOf(Info,'shapes'); Targets := ArrOf(Info,'targets');
     D.VertexCount := Info.Get('vertices',0);
     D.ShinFit := Info.Get('shinFit',0)=1;
+    D.FittedNeckline := Info.Get('cervicalProfileRevision',0)>=1;
     if (Shapes=nil) or (Targets=nil) or
       not (Targets.Count in [5,RiderBodyTargetCount]) or (D.VertexCount<=0) then
       raise EReadError.Create('Invalid rider body shape header');

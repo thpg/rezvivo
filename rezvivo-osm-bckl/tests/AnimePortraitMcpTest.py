@@ -46,6 +46,30 @@ def mae(a, b, rect):
     return sum(ImageStat.Stat(ImageChops.difference(a, b).crop(rect)).mean) / 3
 
 
+def sprint_opening(image):
+    """Fixed front camera, helmet and power. Follow the dark lower lip.
+    Raised corners over a wide opening read as a grin in this pose,
+    even when the numeric smile control is close to zero.
+    """
+    rgb = image.load()
+    border = []
+    for x in range(563, 670):
+        support = [y for y in range(611, 644) if rgb[x, y][0] < 115 and rgb[x, y][1] < 80]
+        if support:
+            border.append((x, min(support), max(support)))
+    assert len(border) >= 48, 'missing lip in sprint'
+    span = border[-1][0] - border[0][0] + 1
+    ends = border[:4] + border[-4:]
+    tip = sum((top+bottom)/2 for _, top, bottom in ends) / len(ends)
+    bottom = max(row[2] for row in border)
+    # A flat orange fill on the lower dental arch used to cover almost
+    # the entire opening, even during heavy breathing with relaxed lips.
+    bright = sum(r > 185 and g < 121 and b < 109
+                 for x in range(601, 631) for y in range(625, 633)
+                 for r,g,b in (rgb[x,y],))
+    return dict(width=span, corner_rise=bottom-tip, bright_fill=bright)
+
+
 def cheek_shading(image):
     """Fixed backlit portrait. Look for an extra border *inside* the cheek.
     Skip the silhouette, hair, ink and mouth. The old face mask dropped
@@ -139,13 +163,44 @@ def exercise(app, args, out):
     loads = {}
     for key, effort, load in [('start',0,0), ('ftp',1,1), ('sprint',1.5,1.4), ('recovery',0,0)]:
         state = expression(t=0, manual=False, effort=effort, load=load)['sample_face']
-        loads[key] = {k: state[k] for k in ('jaw','smile','strain')}
-        capture(app, out/f'auto-{key}.png')
-    assert loads['start']['smile'] > .55 and loads['start']['strain'] == 0, loads
-    assert loads['start']['smile'] > loads['ftp']['smile'] > loads['sprint']['smile'] > .28, loads
+        loads[key] = {k: state[k] for k in ('jaw','smile','strain','relaxed_lips')}
+        pose = capture(app, out/f'auto-{key}.png')
+        if key == 'sprint':
+            sprint = sprint_opening(pose)
+            assert 51 <= sprint['width'] <= 71 and 1 < sprint['corner_rise'] < 10, sprint
+            assert sprint['bright_fill'] < 35, sprint
+    assert .31 < loads['start']['smile'] < .46 and loads['start']['strain'] == 0, loads
+    assert loads['start']['jaw'] == 0 and loads['start']['relaxed_lips'] > .98, loads
+    assert loads['ftp']['jaw'] < .01 and loads['sprint']['jaw'] > .30, loads
+    assert loads['start']['smile'] > loads['ftp']['smile'] > loads['sprint']['smile'] > .12, loads
     assert loads['sprint']['strain'] > loads['ftp']['strain'] > .07, loads
     assert loads['sprint']['jaw'] > loads['ftp']['jaw'] > loads['start']['jaw'], loads
     assert loads['recovery'] == loads['start'], loads
+
+    # Same effort and crank angle throughout. Exercise time and pose-cache
+    # updates independently of changes in power and breathing. A replay seek
+    # must return exactly to the relaxed expression, in either style.
+    moods = {}
+    mouth = (541, 583, 656, 642)
+    for mode in ('natural', 'anime'):
+        set_style(mode == 'anime')
+        series, shots = {}, {}
+        for name, when in [('calm', .4), ('attentive', 5.38), ('warm', 10.7),
+                           ('exhale', 16.12), ('broad', 26), ('return', .4)]:
+            face_state = expression(t=when, manual=False)['sample_face']
+            assert not face_state['manual'] and face_state['visibility'] > .98, face_state
+            series[name] = {k: face_state[k] for k in ('jaw', 'smile', 'strain', 'relaxed_lips')}
+            shots[name] = capture(app, out/f'{mode}-{name}.png')
+        assert series['calm'] == series['return'], series
+        assert .28 < series['calm']['smile'] < .46 and series['calm']['jaw'] < .005, series
+        assert series['attentive']['smile'] < .26 and series['attentive']['strain'] > .16, series
+        assert .47 < series['warm']['smile'] < .6 and series['warm']['jaw'] < .005, series
+        assert .04 < series['exhale']['jaw'] < .11 and series['exhale']['relaxed_lips'] > .98, series
+        assert series['broad']['smile'] > .61 and series['broad']['relaxed_lips'] < .02, series
+        rgb = {k: mae(shots['calm'], im, mouth) for k, im in shots.items()}
+        assert rgb['broad'] > 1.2 and rgb['return'] < .2, (mode, rgb)
+        moods[mode] = dict(controls=series, mouth_mae=rgb)
+    assert moods['natural']['controls'] == moods['anime']['controls'], moods
     camera(app, target, [-.24, -.085, -.37])
     expression()
     capture(app, out/'three-quarters.png')
@@ -181,9 +236,43 @@ def exercise(app, args, out):
             assert light['valid_rows'] >= 10, light
             assert light['contour_rows'] < .4*light['valid_rows'], light
             assert abs(light['cheek']-light['neck']) < 33, light
+    # Choose a visible companion and turn the camera to its face. A sample
+    # of an off-camera actor correctly reports zeros and proves nothing.
+    roster = app.call('bots.local')
+    bot = next(row for row in roster['bots'] if row['visible'] and row['model_loaded'])
+    def bot_sample(when):
+        return app.call('bike.motion_sample', bot_index=bot['index'], pose_index=0,
+                        time=10, face_time=when, effort=.56, breath=.21, breath_load=.71,
+                        cadence=80, phase=.29, manual_face=False, deterministic=True)
+
+    x, y, z = bot_sample(.4)['sample']['joints']['Head']
+    px, py, pz = bot['position']
+    dx, _, dz = bot['heading']
+    target = [px + dx*(x+.067) - dz*z, py + y+.049, pz + dz*(x+.067) + dx*z]
+    camera(app, target, [dx*.78, -.125, dz*.78])
+    capture(app, out/'companion-warmup.png')
+    controls = {}
+    try:
+        for policy in (0, 1):
+            app.call('bots.local', probe_pose_cache_policy=policy)
+            sequence = []
+            for when in (.4, 5.38, 10.7, .4):
+                actor = bot_sample(when)['sample_face']
+                assert actor['visibility'] > .98 and not actor['manual'], actor
+                sequence.append({k: actor[k] for k in ('jaw', 'smile', 'strain', 'relaxed_lips')})
+                capture(app, out/f'companion-{policy}-{len(sequence)}.png')
+            assert sequence[0] == sequence[-1], sequence
+            assert len({round(entry['smile'], 3) for entry in sequence}) > 1, sequence
+            controls[str(policy)] = sequence
+    finally:
+        app.call('bots.local', probe_pose_cache_policy=roster['pose_cache_policy'])
+    assert controls['0'] == controls['1'], controls
+    rider = moods['anime']['controls']
+    assert any(abs(sample['smile'] - rider[key]['smile']) > .03 for sample, key in
+               zip(controls['0'], ('calm', 'attentive', 'warm'))), controls
     after = shader_counts(app)
     eyes = dict(natural=opening(plain), anime=opening(anime), closed=opening(blink))
-    save(out/'result.json', dict(counts=initial, after=after, rgb_mae=errors, eye_rows=eyes, automatic=loads, spectator=crowd))
+    save(out/'result.json', dict(counts=initial, after=after, rgb_mae=errors, eye_rows=eyes, automatic=loads, sprint=sprint, cycling=moods, companion=controls, spectator=crowd))
     assert min(eyes['anime']) > max(eyes['natural']) + 7, eyes
     assert min(eyes['anime']) > max(eyes['closed']) + 8, eyes
     assert initial == after, (initial, after)

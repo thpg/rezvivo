@@ -675,6 +675,7 @@ procedure PoseDog(const Model: TDogModel; const State: TDogMotion; out Pose: TDo
 var G: TDogStride;
   H, Clock, P, A, B, Sway, Bounce, Fast, Breath, Alert, Pull, Look, Nod, Roll,
   Yaw, Bob, Bank, Curve, RaiseTail, Support, Tilt, Slope, Blink, Wink, Flutter, Sniff, Lower, Terrain: Single;
+  EarBeat, EarPitch, EarYaw, EarRoll, Pant, TipSwing: Single;
   I: Integer;
   Here, Anchor: TVector3;
 begin
@@ -753,17 +754,25 @@ begin
   end;
   { Front paws first. Hind feet can tuck in behind them at a ledge. }
   for I:=0 to 3 do Leg(Model,State,G,I,Pose);
+  { Keep the mouth together on a quiet walk. Opening the jaw, panting
+    and extending the tongue must agree during the transition to a run. }
+  Pant:=Saturate(Ease((Alert-0.35)/0.65)+0.29*G.Trot+0.56*Fast)*(1-Sniff);
   Pose.Bones[4]:=Follow(Pose.Bones[3],Model.Rest[4],
-    -(0.017+0.044*Curve+0.13*Alert+0.081*G.Moving)*(1-0.81*Sniff),0,0);
+    -(0.004+0.009*Curve+Pant*(0.206+0.041*Curve)),0,0);
   { The foot chains have no separate toe mesh. Spare terminal slot 18
     moves the tip of the tongue with the lower jaw. }
   Anchor:=Model.Nose;
   Anchor.Y:=Anchor.Y-H*0.055;
   Anchor.Z:=Anchor.Z-H*0.047;
+  { The tip follows the vertical stride with a small delay. Keep the
+    resting tongue tucked inside the mouth, including during a sniff. }
+  TipSwing:=Fast*Sin(P-0.86);
   Pose.Bones[DogTongueBone]:=Follow(Pose.Bones[4],Anchor,
-    -(0.15+0.52*Curve)*(Alert+0.27*G.Moving),0.062*Sin(Clock*2)+0.077*Fast*Sin(P+0.93),0.076*Fast*Sin(P-0.86));
+    -(0.394+0.284*Curve+0.102*TipSwing)*Pant,
+    (0.062*Sin(Clock*2)+0.077*Fast*Sin(P+0.93))*Pant,0.094*TipSwing);
   Pose.Bones[DogTongueBone].Offset:=Pose.Bones[DogTongueBone].Offset+
-    Pose.Bones[4].Z*(H*(0.043*Alert-0.042*Sniff));
+    Pose.Bones[4].Z*(H*(0.061*Pant-0.015-0.023*Sniff))+
+    Pose.Bones[4].Y*(H*0.011*Pant);
   { A brief fast closure and longer reopening. Offset the two gaps
     within the period, so a group of animals cannot blink in unison. }
   Wink:=Frac(Clock/8.63)*8.63;
@@ -773,16 +782,40 @@ begin
   Pose.Bones[DogUpperLid]:=Pose.Bones[3];
   Pose.Bones[DogLowerLid]:=Pose.Bones[3];
   Pose.Bones[DogUpperLid].Offset:=Pose.Bones[3].Offset+
-    (Pose.Bones[3].Z*0.235-Pose.Bones[3].Y*0.658)*(Blink*Model.EyeRadius);
+    (Pose.Bones[3].Z*0.185-Pose.Bones[3].Y*0.758)*(Blink*Model.EyeRadius);
   Pose.Bones[DogLowerLid].Offset:=Pose.Bones[3].Offset+
-    (Pose.Bones[3].Z*0.221+Pose.Bones[3].Y*0.369)*(Blink*Model.EyeRadius);
+    (Pose.Bones[3].Z*0.170+Pose.Bones[3].Y*0.405)*(Blink*Model.EyeRadius);
+  { Local +Y reaches upright ear tips, -Y reaches the hanging ones.
+    Air drag and head bob therefore have different signs and amplitudes.
+    Keep the ear roots with the skull and the two folds out of phase. }
   for I:=5 to 6 do
   begin
     A:=I*2-11;
-    Flutter:=0.096*Fast*Sin(P-0.42+A*0.37)+0.051*Sin(Clock*5.19+A)*Sqr(Curve);
-    Pose.Bones[I]:=Follow(Pose.Bones[3],Model.Rest[I],
-      Flutter-0.045*G.Moving-0.21*Fast+(0.04+0.094*G.Trot)*Sin(2*P+0.32*A)*G.Moving,
-      A*(0.043*Sin(Clock*2.41+A)-0.1*Alert),A*0.089*Sin(Clock*1.63+A));
+    Flutter:=0.035*Sin(Clock*5.19+A)*Sqr(Curve);
+    EarBeat:=G.Moving*Sin(2*P-0.42+A*0.32);
+    case Model.Breed of
+      dbShepherd,dbCorgi:
+        begin
+          EarPitch:=0.18*Fast-0.036*Alert+Flutter
+            +EarBeat*(0.024+0.026*G.Trot)+0.048*Fast*Sin(P+A*0.26);
+          EarYaw:=A*(0.062*Sin(Clock*2.41+A)-0.07*Alert+0.12*Fast);
+          EarRoll:=A*(0.061*Alert-0.073*Fast+0.036*Sin(Clock*1.63+A));
+        end;
+      dbCollie:
+        begin
+          EarPitch:=-0.047*Fast+Flutter+0.085*EarBeat+0.08*Fast*Sin(P-0.9+A*0.31);
+          EarYaw:=A*(0.104*Fast-0.087*Alert+0.041*Sin(Clock*2.41+A));
+          EarRoll:=A*(0.107*Alert+0.065*EarBeat-0.081*Fast*Sin(P+A*0.26));
+        end;
+      dbLabrador:
+        begin
+          EarPitch:=-0.124*Fast+0.031*EarBeat+0.046*Fast*Sin(P-1.11+A*0.34);
+          EarYaw:=A*(0.046*Fast+0.017*EarBeat);
+          EarRoll:=A*(0.012+0.031*G.Moving+0.037*EarBeat+
+            0.110*Fast*(1.+Sin(P-1.08+A*0.21)));
+        end;
+    end;
+    Pose.Bones[I]:=Follow(Pose.Bones[3],Model.Rest[I],EarPitch,EarYaw,EarRoll);
   end;
   Anchor:=DogPoint(Pose.Bones[0],Model.Rest[7]);
   RaiseTail:=0.07+0.22*G.Moving+0.18*Alert;

@@ -430,14 +430,14 @@ const
     // Painted details and the two overlapping neck surfaces share this
     // tag. Keep local light and cast shadows, skip only the crease filter.
 '      bool portrait=abs(surface.a-'+PortraitSurfaceTag+'/255.)<.44/255.;'+#10+
+'      bool softSurface=!sky && (portrait || abs(surface.a-'+ActorSurfaceTag+'/255.)<.44/255.);'+#10+
 '      if(fx_view_sun.w>.5 && !sky && -eye.z<78. && eye.z<0. && !portrait){'+#10+
-'        float recess=fx_contact_shade(p,depth,-eye.z);'+#10+
+'        float recess=fx_contact_shade(p,depth,-eye.z,softSurface);'+#10+
 '        col*=1.-vec3(1.,.968,.934)*recess*f;'+#10+
 '      }'+#10+
 '      if(daylight){'+#10+
 '        vec3 normal=cross(dFdx(eye),dFdy(eye));normal*=inversesqrt(max(dot(normal,normal),1.e-15));'+#10+
 '        if(dot(normal,-eye)<0.)normal=-normal;'+#10+
-'        bool softSurface=!sky && (portrait || abs(surface.a-'+ActorSurfaceTag+'/255.)<.44/255.);'+#10+
 '        if(softSurface && fx_daylight.z>.001 && -eye.z<22.)normal=fx_actor_normal(p,eye,normal);'+#10+
 '        float pavement=-1.;'+#10+
 '        if(!sky && fx_daylight.z>.001 && dot(normal,up)>.62 && dot(eye,up)<.06)'+#10+

@@ -51,7 +51,8 @@ end;
 procedure PoseFreeFingers(R:TTripoRig;const Prefix:string;Hand:PRestHand;
   Grip,Amount,Pointing,Curl,Walking,ScreenReach:Single;const Frame:TGaitFrame);
 const
-  ScreenGrip:array[0..4]of Single=(0.024,0.67,0.72,0.75,0.33);
+  ScreenGrip:TFingerAngles=((6,9,3,1.8),(49,75,31,1.4),(55,79,38,-0.2),
+    (57,76,40,-2),(22,24,12,37));
 var I,J:Integer;Angles,Goal:TFingerAngles;Fold:array[0..4]of Single;Touch:Single;
 begin
   if (Hand<>nil) and (Amount>=1) then begin R.PoseHandAngles(Prefix,Hand^.Bend);Exit end;
@@ -73,7 +74,7 @@ begin
   if ScreenReach>0 then begin
     Touch:=ScreenReach*ScreenReach*(3-2*ScreenReach);
     for I:=0 to 4 do for J:=0 to 3 do
-      Angles[I,J]:=Angles[I,J]+(GaitClosedHand[I,J]*ScreenGrip[I]-Angles[I,J])*Touch;
+      Angles[I,J]:=Angles[I,J]+(ScreenGrip[I,J]-Angles[I,J])*Touch;
   end;
   R.PoseHandAngles(Prefix,Angles);
 end;

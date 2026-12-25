@@ -5,7 +5,7 @@ unit RiderLod;
 interface
 uses Classes,SysUtils,Math,fpjson,CastleVectors,CastleScene,CastleRenderOptions,
   CastleRenderContext,CastleTransform,CastleTimeUtils,CastleSceneCore,CastleShapes,
-  X3DNodes,X3DFields,CastleRenderInstance,CharacterRenderView;
+  X3DNodes,X3DFields,CastleRenderInstance,CharacterRenderView,RiderCrown;
 type
   TRiderLodViewState=record
     Level:Integer;
@@ -25,6 +25,7 @@ type
         Source:TShapeNode;
         Shapes:array[1..2]of TShapeNode;
         Maps:array[1..2]of array of Cardinal;
+        Crown:TCrownEdges;
       end;
       TMembership=record
         Shape:TAbstractShapeNode;
@@ -247,6 +248,14 @@ begin
         end;
         CopyVertices(FParts[N],K,True);
         Inc(FTriangles[K],IC div 3);Inc(FVertices[K],Q);
+      end;
+      { Split only the close mesh after validating and copying the authored
+        LODs. Neither the rig nor either reduced level indexes the new vertices. }
+      if Pos('Head_Neck',S.X3DName)=1 then begin
+        IC:=G.FdIndex.Count;
+        BuildScalp(G,FParts[N].Crown);
+        Inc(FTriangles[0],(G.FdIndex.Count-IC) div 3);
+        Inc(FVertices[0],Length(FParts[N].Crown));
       end;
     end;
     { All source metadata/morphs are already bound. Derived shapes do not own
@@ -584,8 +593,11 @@ begin
   try
     FScene.BeginChangesSchedule;
     try
-      for I:=0 to High(FParts)do if FParts[I].Source<>nil then
+      for I:=0 to High(FParts)do if FParts[I].Source<>nil then begin
+        if Length(FParts[I].Crown)<>0 then
+          FitScalp(TIndexedTriangleSetNode(FParts[I].Source.Geometry),FParts[I].Crown);
         for K:=1 to 2 do if FParts[I].Shapes[K]<>nil then CopyVertices(FParts[I],K,False);
+      end;
       for I:=0 to High(FBatches)do begin
         FBatches[I].Valid:=BatchParentsCompatible(I)and
           RiderMergeCompatible(FBatches[I].Source[0],FBatches[I].Source[1]);

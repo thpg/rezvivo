@@ -89,7 +89,7 @@ type
 procedure ApplyRiderFabric(Root: TX3DNode);
 
 implementation
-uses ActorScreenMaterial, RenderComplexity, SysUtils, Math, RiderLod, RiderSurfaceMotion,RiderConstructionAtlas,RiderShoeMaterial,
+uses ActorScreenMaterial, SceneDaylight, RenderComplexity, SysUtils, Math, RiderLod, RiderSurfaceMotion,RiderConstructionAtlas,RiderShoeMaterial,
   CharacterTextureIdentity, CastleInternalRenderer;
 type
   TGarmentAtlas = class(TInterfacedObject,IGarmentAtlas)
@@ -245,7 +245,7 @@ const
     'uniform float rz_complexity;' + #10 +
     'varying vec3 rfPosition;' + #10 +
     'varying vec3 rfRestMetric;' + #10 +
-    'varying vec2 rfUV;uniform float rfRegion;' + #10 +
+    'varying vec2 rfUV;uniform float rfRegion,rfAnime;' + #10 +
     'uniform vec4 rfProfile; // spacing, height, roughness, weave kind' + #10 +
     'uniform sampler2D rfFoldAtlas,rfConstruction;' + #10 +
     '#ifdef RF_CHEST_PRINT' + #10 +
@@ -283,6 +283,7 @@ const
     '  if(rfProfile.w<2.5) return wave.x*0.85+wave.y*0.15;' + #10 +
     '  return (wave.x+wave.y+wave.x*wave.y)*0.33;' + #10 +
     '}' + #10 +
+    {$I RiderKitFolds.glsl.inc} + #10 +
     'void PLUG_fragment_eye_space(const vec4 v, inout vec3 n) {' + #10 +
     '  if(rz_complexity<0.5)return;' + #10 +
     '  if(rz_complexity<1.5){rfDetail=rfWeave(rfUV);return;}' + #10 +
@@ -306,7 +307,7 @@ const
     '  vec3 p=rfPosition;float fold=0.0,compressedFold=0.0,rfGarmentGain=1.0;float ax=abs(p.x);' + #10 +
     '  if(rfRegion<2.5){' + #10 +
     '    vec2 chart=rfPanel(p);float offset=0.0,rows=512.0;' + #10 +
-    '    if(rfRegion>0.5 && rfRegion<1.5){' + #10 +
+    '    if(rfRegion<1.5 && (rfRegion>.5 || (ax>.163 && p.y>1.331))){' + #10 +
     '      vec3 a=vec3(ax,p.y,p.z)-vec3(0.165001,1.434600,-0.084599);' + #10 +
     '      vec3 axis=normalize(vec3(0.283588,-0.039295,-0.017460));' + #10 +
     '      vec3 up=normalize(vec3(0,1,0)-axis*axis.y);' + #10 +
@@ -340,20 +341,11 @@ const
     '    float low=rfRidge(p.y-1.032,.010);' + #10 +
     '    rfTailor=rear*(.116*tape-.32*opening+.090*pocket-.18*pocket*rfRidge(across,.0045))-.115*low;' + #10 +
     '    h+=.00062*rear*(tape-.47*opening);' + #10 +
-    '    // Underarm pull fans out towards the lower edge of the shoulder blade.' + #10 +
-    '    // The existing panel shear and circumferential strain steer the short' + #10 +
-    '    // creases. No time-based wave or view-relative phase.' + #10 +
     '    vec3 strain=rfStrain(p);' + #10 +
-    '    float side=arc-.295;' + #10 +
-    '    float guide=p.y-1.284-.35*side-.65*side*side+.041*strain.z;' + #10 +
-    '    float blade=rfBell((side-.026)/.069);' + #10 +
-    '    float tension=1.-smoothstep(1.00,1.11,strain.y);' + #10 +
-    '    float fan=rfRidge(guide,.009)-.54*rfRidge(guide+.014,.013)+.54*rfRidge(guide-.032-.19*side,.011);' + #10 +
     '    float hem=p.y-1.067+.39*(arc-.325)+.076*strain.z;' + #10 +
     '    float gather=rfRidge(hem,.009)-.52*rfRidge(hem-.016,.011);' + #10 +
-    '    h+=(.39+.61*tension)*(.00189*blade*fan+.00139*rfBell((arc-.307)/.060)*gather);' + #10 +
-    '    rfTailor+=.062*blade*fan*tension;' + #10 +
-    '    rfGarmentGain*=1.0+.11*rear;' + #10 +
+    '    h+=.00131*rfBell((arc-.307)/.060)*gather;' + #10 +
+    '    rfGarmentGain*=(1.0+.11*rear)*(1.-.18*rfBell((p.y-1.11)/.099));' + #10 +
     '  }else if(rfRegion<1.5){' + #10 +
     '    float axilla=(1.0-smoothstep(0.24,0.36,abs(p.x)))*(1.0-smoothstep(1.40,1.45,p.y));' + #10 +
     '    float sleeve=p.y+ax*0.45;' + #10 +
@@ -439,7 +431,34 @@ const
     '    rfGloveKnit=mix(braid,knit,mesh);' + #10 +
     '    rfPiping=.32*binding+.41*stitch+.26*flap;' + #10 +
     '    h+=.000085*rfGloveKnit+.00055*(binding+stitch)+.00085*flap-.0006*rfRidge(edge,.00155);' + #10 +
+    { Fingerless glove. The four knuckles sit on an arc in the
+      hand bind frame. Move the fabric with that frame, right through
+      a transfer. Fade the double seam before it aliases. }
+    '    if(rfAnime<.5){' + #10 +
+    '      float y=w.y-.004;' + #10 +
+    '      float knuckle=t-.095+11.1*y*y;' + #10 +
+    '      float bridge=face*smoothstep(.011,.026,t)*(1.-smoothstep(.096,.117,t));' + #10 +
+    '      float knuckles=rfBell(knuckle/.014)*bridge;' + #10 +
+    '      float finger=rfFold(288.*(y+.003*t)-2.94);' + #10 +
+    '      float knurl=knuckles*(.48+.52*finger);' + #10 +
+    '      float knurlGap=rfRidge(knuckle+.013,.0034)*(.64-.36*finger)*bridge;' + #10 +
+    '      float axle=across+.025+.12*t;' + #10 +
+    '      float cord=face*rfRidge(axle,.00105)*(1.-smoothstep(.050,.083,t));' + #10 +
+    '      float ridge=knuckle+.025+.21*y;' + #10 +
+    '      float row=bridge*(rfRidge(ridge,.0011)+.67*rfRidge(ridge+.004,.00075));' + #10 +
+    '      float cut=smoothstep(.001,.036,t)*(1.-smoothstep(.047,.079,t))*face;' + #10 +
+    '      float pinch=rfPleat(t-.017+.81*y,.0044)*cut+.54*rfPleat(t-.030-.48*y,.0038)*cut;' + #10 +
+    '      float thumb=face*rfRidge(t-.016-.92*across,.002)*smoothstep(.013,.029,across);' + #10 +
+    '      float scallop=rfRidge(knuckle-.007+.0019*finger,.0014)*bridge;' + #10 +
+    '      h+=.00134*knurl-.00081*knurlGap+.00037*(cord+row+scallop)+.00076*pinch;' + #10 +
+    '      rfPiping+=.145*row+.24*cord;' + #10 +
+    '      float close=1.-smoothstep(.0008,.0043,max(aa,fwidth(across)));' + #10 +
+    '      rfTailor+=close*(.16*knurl-.20*knurlGap-.26*scallop+.14*pinch-.20*thumb-.13*mesh);' + #10 +
+    '      rfTailor-=.19*smoothstep(.073,.106,t);' + #10 +
+    '    }' + #10 +
     '  }' + #10 +
+    '  if(rfAnime<.5 && rfRegion<2.5)' + #10 +
+    '    rfKitRelief(p,compression,h,compressedFold);' + #10 +
     '  h+=rfProfile.y*0.65*rfMeso;' + #10 +
     '  vec3 dpdx=dFdx(v.xyz), dpdy=dFdy(v.xyz), N=normalize(n);' + #10 +
     // The yarn direction follows the deformed UV surface, including cached
@@ -455,7 +474,7 @@ const
     '  vec2 dh=vec2(dFdx(h),dFdy(h))+rfGarmentGain*vec2(dFdx(fold),dFdy(fold))+compression*vec2(dFdx(compressedFold),dFdy(compressedFold));' + #10 +
     '  vec3 grad=r1*dh.x+r2*dh.y;' + #10 +
     '  if(det*det>1e-12*dot(dpdx,dpdx)*dot(dpdy,dpdy)) {' + #10 +
-    '    grad/=det; grad*=min(1.0,0.45/max(length(grad),1e-8));' + #10 +
+    '    grad/=det; grad*=inversesqrt(1.+dot(grad,grad)/.2025);' + #10 +
     '    n=normalize(N-grad);' + #10 +
     '  }' + #10 +
     '}' + #10 +
@@ -509,10 +528,34 @@ const
     '      c.rgb=mix(c.rgb,vec3(.077,.086,.093),.65*tooth*front);' + #10 +
     '    }' + #10 +
     '  }' + #10 +
+    // Ink the raglan seam and gather the fabric over the clavicle. The
+    // stripe stops at the shoulder and never covers a custom chest print.
+    '  if(rfAnime>.5 && rfRegion<1.5){' + #10 +
+    '    vec3 p=rfPosition;float x=abs(p.x);' + #10 +
+    '    float aa=clamp(.65*fwidth(p.y)+.4*fwidth(x),.0004,.018);' + #10 +
+    '    float fade=smoothstep(.102,.133,x)*(1.-smoothstep(.247,.312,x));' + #10 +
+    '    float shoulder=p.y-1.446+.69*(x-.112)+.18*(p.z-.029);' + #10 +
+    '    float tape=1.-smoothstep(.015-aa,.015+aa,abs(shoulder));' + #10 +
+    '    float piping=1.-smoothstep(.0022-aa,.0022+aa,abs(shoulder-.019));' + #10 +
+    '    c.rgb=mix(c.rgb,c.rgb*.31+vec3(.002,.007,.024),tape*fade);' + #10 +
+    '    c.rgb+=fade*piping*vec3(.075,.12,.16);' + #10 +
+    '    float line=p.y-1.423-.22*x+.12*p.z;' + #10 +
+    '    float dart=1.-smoothstep(.002-aa,.005+aa,abs(line));' + #10 +
+    '    float ridge=1.-smoothstep(.003-aa,.008+aa,abs(line-.009));' + #10 +
+    '    float fold=smoothstep(.039,.080,x)*(1.-smoothstep(.146,.178,x));' + #10 +
+    '    c.rgb*=1.+fold*smoothstep(-.012,.03,p.z)*(.53*ridge-.38*dart);' + #10 +
+    '  }' + #10 +
     '  if(rfRegion>2.5 && rfRegion<3.5)c.rgb*=1.+rfRib-rfBand;' + #10 +
     '  if(rfRegion>3.5 && rfRegion<4.5){' + #10 +
     '    c.rgb*=mix(1.,.52,rfCuff)*(1.+.21*rfGloveKnit);' + #10 +
-    '    c.rgb=mix(c.rgb,vec3(.34),min(.48,rfPiping));' + #10 +
+    '    c.rgb=mix(c.rgb,vec3(.335,.349,.362),min(.47,rfPiping));' + #10 +
+    '  }' + #10 +
+    '}' + #10 +
+    'void PLUG_lighting_apply(inout vec4 c,const vec4 v,const vec3 n){' + #10 +
+    '  if(rfAnime>.5 && rfRegion<1.5){' + #10 +
+    '    float side=abs(dot(n,normalize(v.xyz)));' + #10 +
+    '    float edge=smoothstep(.037,.184,side)*(1.-smoothstep(.214,.403,side));' + #10 +
+    '    c.rgb*=1.24+.80*edge-.44*(1.-smoothstep(.036,.101,side));' + #10 +
     '  }' + #10 +
     '}' + #10 +
     'void PLUG_material_metallic_roughness(inout float m,inout float r) {' + #10 +
@@ -569,7 +612,7 @@ const
     '      float shadowL=nv*length(vec3(at*dot(t,L),ab*dot(b,L),nl));' + #10 +
     '      float visibilityAniso=0.5/max(shadowV+shadowL,1e-5);' + #10 +
     '      float fresnel=0.04+0.96*pow(1.0-clamp(dot(V,H),0.0,1.0),5.0);' + #10 +
-    '      spec=vec3(fresnel*ndf*visibilityAniso);' + #10 +
+    '      float brdf=fresnel*ndf*visibilityAniso;spec=vec3(brdf/(1.+3.7*brdf));' + #10 +
     '    }' + #10 +
     '  }' + #10 +
     '  float invAlpha=1.0/max(rfProfile.z*rfProfile.z,0.25);' + #10 +
@@ -654,6 +697,32 @@ begin
   Result:=Sqrt(Ratios[M])*Scale;
 end;
 
+{ Extra ease over the knuckles in the flat glove pattern. The back spans
+  several phalanges with different weights. When the fingers curl on the
+  drops, its large triangles otherwise cut into the smaller knuckle arcs.
+  Fit once in the authoring frame, before the body morph takes its copy.
+  Leave the palm contact surface and open finger edges in place. }
+function RiderGloveEase(const P:TVector3):TVector3;
+var W:TVector3; Side,Along,Depth,Offset,Weight:Single;
+  function Ease(const A,B,V:Single):Single;inline;
+  var T:Single;
+  begin
+    T:=EnsureRange((V-A)/(B-A),0.0,1.0);
+    Result:=T*T*(3-2*T);
+  end;
+begin
+  Result:=P;
+  W:=Vector3(Abs(P.X),P.Y,P.Z)-Vector3(0.660737,1.386307,0.000286);
+  Along:=0.913382*W.X+0.407104*W.Z;
+  Depth:=-0.407104*W.X+0.913382*W.Z;
+  Offset:=Along-0.091+10*Sqr(W.Y-0.005);
+  Weight:=Ease(-0.032,-0.012,Offset)*Ease(0.028,0.010,Offset)*
+    Ease(0.052,0.036,Abs(W.Y))*Ease(0.004,-0.005,Depth);
+  if Weight<=0 then Exit;
+  if P.X<0 then Side:=-1 else Side:=1;
+  Result:=P+Vector3(0.407104*Side,0,-0.913382)*(0.002*Weight);
+end;
+
 procedure TRiderFabric.Visit(Node: TX3DNode);
 var Sh:TShapeNode; App:TAppearanceNode; Mat:TPhysicalMaterialNode;
   Geo:TAbstractComposedGeometryNode; Coord:TCoordinateNode;
@@ -661,7 +730,7 @@ var Sh:TShapeNode; App:TAppearanceNode; Mat:TPhysicalMaterialNode;
   Profile:TVector4; P,Q:TVector3; Nm:String; I:Integer;
   UVNode:TX3DNode;UV:TTextureCoordinateNode;D:TVector2;
   UVScale,Region:Single;Morph:TFloatVertexAttributeNode;Breath:TSFFloat;
-  procedure AddRestCoordinates;
+  procedure AddRestCoordinates(const FitGlove:Boolean=False);
   var K:Integer;
   begin
     for K:=0 to Geo.FdAttrib.Count-1 do
@@ -670,6 +739,10 @@ var Sh:TShapeNode; App:TAppearanceNode; Mat:TPhysicalMaterialNode;
     Attr:=TFloatVertexAttributeNode.Create;Attr.NameField:='riderFabricRest';Attr.NumComponents:=3;
     for K:=0 to Coord.FdPoint.Count-1 do begin
       P:=Coord.FdPoint.Items[K]*FScale;
+      if FitGlove then begin
+        P:=RiderGloveEase(P);
+        Coord.FdPoint.Items[K]:=P/FScale;
+      end;
       Attr.FdValue.Items.Add(P.X);Attr.FdValue.Items.Add(P.Y);Attr.FdValue.Items.Add(P.Z);
     end;
     Geo.FdAttrib.Add(Attr);
@@ -750,7 +823,7 @@ begin
   Coord:=TCoordinateNode(Geo.Coord);
   { An independent immutable attribute survives CGE's deformation buffer cache.
     Reading castle_Vertex here would make the weave swim on cached poses. }
-  AddRestCoordinates;
+  AddRestCoordinates(Region=4);
   UVNode:=Geo.TexCoord;
   if(UVNode is TMultiTextureCoordinateNode)and(TMultiTextureCoordinateNode(UVNode).FdTexCoord.Count>0)then
     UVNode:=TMultiTextureCoordinateNode(UVNode).FdTexCoord[0];
@@ -791,6 +864,7 @@ begin
   Mat.Metallic:=0;Mat.Roughness:=Profile.Z;
   Eff:=TEffectNode.Create('RiderProceduralFabric');
   AttachRenderComplexity(Eff,rdRider);
+  BindAnimeMaterial(Eff,'rfAnime');
   Eff.Language:=slGLSL;Eff.UniformMissing:=umIgnore;
   Breath:=TSFFloat.Create(Eff,True,'riderSurfaceAmount',0);Eff.AddCustomField(Breath);
   SetLength(FBreathFields,Length(FBreathFields)+1);FBreathFields[High(FBreathFields)]:=Breath;

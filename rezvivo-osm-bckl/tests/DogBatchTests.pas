@@ -82,6 +82,34 @@ begin
     end;
 end;
 
+procedure CheckCatalogueChange(const Path: String);
+var
+  V: TDogViews;
+  Source: TStream;
+  Other: TDogCatalogue;
+  Full: Integer;
+begin
+  { Same view, different vertex and index buffers. Reusing the cached
+    topology when going from the coarse model back to the full one
+    would write past the end of the worker arrays. }
+  V:=Default(TDogViews);
+  V.Count:=1;
+  V.Items[0]:=Animal(1,dbShepherd,ddMedium,False);
+  G.Build(Dogs,V);
+  Full:=G.VertexCount;
+  Source:=TFileStream.Create(Path,fmOpenRead or fmShareDenyWrite);
+  try Other:=TDogCatalogue.Create(Source) finally Source.Free end;
+  try
+    with Other.Models[dbShepherd] do Mesh[ddMedium]:=Mesh[ddFar];
+    G.Build(Other,V);
+    Check(G.VertexCount<Full,'catalogue change kept the old vertex count');
+    Check(G.TriangleCount=Length(Other.Models[dbShepherd].Mesh[ddFar].Indices) div 3,
+      'catalogue change kept the old indices');
+    G.Build(Dogs,V);
+    Check(G.VertexCount=Full,'full model was truncated on return');
+  finally Other.Free end;
+end;
+
 procedure CheckPin;
 var V,U: TDogViews; I,Start,Stop,K: Integer; A,B: TVector3;
 begin
@@ -313,6 +341,7 @@ begin
     G:=TDogGeometry.Create;
     ContactTests;
     PaletteTests;
+    CheckCatalogueChange(Path);
     CheckPin;
     CheckLeadMotion;
     Transitions;

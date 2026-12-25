@@ -27,7 +27,7 @@ var
   DesiredLine,BikeSpeed,RearSpeed,FollowCap,PassTime,OutTime,InTime,LateralRate:Single;
   LastBike,MergeAt,Finish,OwnLaneAt,Sight,TrafficTime,CatchDistance,GapAtMerge:Single;
   PeerSpeed,PeerRadius,SweepMin,SweepMax,ReturnTime,EndGap:Single;
-  Observation:TCyclePassBike;
+  Observation:TCyclePassBike;LateralMove:Single;
   Borrow,CanStart,CanMerge,CanDropBehind:Boolean;
 
   function PeerOnRoad(B:Integer;Behind,Ahead:Single;out Along,Side,HeadingDot:Single):Boolean;
@@ -75,17 +75,28 @@ begin
     if not PeerOnRoad(J,25,Sense+40,Gap,Across,Alignment)or(Alignment<0.85)then Continue;
     RearGap:=FRiders[A].HalfLength+FRiders[J].HalfLength+2+0.65*FRiders[J].Speed;
     if(Gap< -RearGap)or((Gap<0)and(Pass.Phase=cpFollowing))then Continue;
+    { Do not turn a cyclist in a separate lane into the leader of this
+      car. In particular a bike waiting on the left to cross a granted
+      motor lane must not stop that motor or be asked to move across it.
+      Test the entire return to the native line and reserve any movement
+      towards it. Junctions and collision sweeps still check both paths. }
+    LateralMove:=0;
+    if not FRiders[J].FreeMotion and (FRiders[J].Intent.Count>=2) and
+       (FRiders[J].Speed>0.25) then
+      LateralMove:=(FRiders[J].Intent.PlannedOffset-FRiders[J].ActualOffset)*Alignment;
+    Margin:=FRiders[A].HalfWidth+FRiders[J].HalfWidth+SideSpace;
+    if (Across+Max(0.0,LateralMove)<=Min(Current,0.0)-Margin) or
+       ((Pass.Phase=cpFollowing) and
+        (Across+Min(0.0,LateralMove)>=Max(Current,0.0)+Margin)) then Continue;
     Closing:=Cruise-FRiders[J].Speed;
     if (Pass.Phase=cpFollowing)and((Closing<1.0)or(Gap>Sense+35))then Continue;
     if ((Gap<=Max(18.0,Closing*7+10))or((Pass.Phase<>cpFollowing)and(Gap<Sense)))and
       (FRiders[A].Speed>0.5)and((FRiders[A].Speed>=FRiders[J].Speed-0.5)or(Pass.Phase<>cpFollowing))then
       if not FRiders[J].FreeMotion and not FRiders[J].ManualSteering then
         FRiders[J].YieldUntil:=FCrossingClock+0.9;
-    Observation.Handle:=J;Observation.Gap:=Gap;Observation.Offset:=Across;
-    if not FRiders[J].FreeMotion and(FRiders[J].Intent.Count>=2)and(FRiders[J].Speed>0.25)then
-      { Reserve any intended movement towards the car. Credit rightward
-        yielding only to the extent that the bicycle has actually moved. }
-      Observation.Offset:=Across+Min(0.0,FRiders[J].Intent.PlannedOffset-FRiders[J].ActualOffset)*Alignment;
+    { Credit rightward yielding only to the extent already achieved. }
+    Observation.Handle:=J;Observation.Gap:=Gap;
+    Observation.Offset:=Across+Min(0.0,LateralMove);
     if N=Length(FPassBikes)then SetLength(FPassBikes,N+8);
     I:=N;
     while(I>0)and(FPassBikes[I-1].Gap>Gap)do begin
@@ -213,4 +224,3 @@ begin
   if Pass.Phase=cpPassing then StartReturn;
   if(N>0)then Pass.SpeedLimit:=Min(FollowCap,FollowingCap(FPassBikes[0].Handle,FPassBikes[0].Gap));
 end;
-

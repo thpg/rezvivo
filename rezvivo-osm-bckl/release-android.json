@@ -1,7 +1,7 @@
 {
-  "version": "0.8.1-alpha.1",
-  "build": 35,
+  "version": "0.8.2-alpha.1",
+  "build": 36,
   "platform": "android",
   "channel": "alpha",
-  "notes": "Spectators on slopes now hold their pose smoothly when they stop to cheer. Coastal pines and shrubs on Lighthouse Island have softer, more natural outlines, even when viewed from above. Android remains experimental."
+  "notes": "Riders reach for a water bottle, coast while their hand is low and return it to the frame. This update also refines bike frames, rider posture, faces, clothing, dogs and translucent details in Anime mode. Android remains experimental."
 }

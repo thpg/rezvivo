@@ -303,7 +303,7 @@ begin
     Bike.SetRiderDynamicsSituation(S.PowerW,S.LateralAccel,0,Agent.State.CurrentModelPitch)
   else Bike.SetRiderDynamicsSituation(S.PowerW,S.LateralAccel,
     Agent.State.CurrentTurnAngle,Agent.State.CurrentModelPitch);
-  if Pose<>nil then Pose.Update(Seconds,S);
+  if Pose<>nil then Pose.Update(Seconds,S,Agent.Path);
   PrepareRiderFooting(Bike,Agent);
   Bike.AnimateFrame(Seconds);
   if Agent.Actor.RiderOwnsLean then begin

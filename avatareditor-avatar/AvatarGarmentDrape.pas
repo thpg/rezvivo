@@ -121,16 +121,45 @@ begin
     ' float phase=clamp(1.8*uBodyProfile.y-1.3*uBodyProfile.x,-1.0,1.0);'+#10+
     ' float slack=agStyle.z*(1.0-.64*lift)*(1.0-.65*max(bend,0.0)*(1.0-frontPanel));'+#10+
     ' vec3 g=vec3(0);float h=0.0;float seam=smoothstep(.014,.075,ax);'+#10+
-    ' agFold(r,vec3(side*.108,agStyle.y+.081+.013*phase,.005),vec3(12,13,6),'+#10+
-    '   vec3(side*(42.+24.*lift),82.,17.),.94*side+phase,(.005+.006*compression)*slack*seam,h,g);'+#10+
+    { Relative rotation between the pelvis and ribcage moves the crest
+      along the waist. The compressed side carries more material as
+      weight transfers onto the stance leg. Work in bind metres. }
+    ' vec3 across=normalize(pelvis[0]);'+#10+
+    ' float twist=clamp(dot(normalize(chest[2]),across),-.34,.34);'+#10+
+    ' float roll=clamp(dot(up,across),-.19,.19);'+#10+
+    ' float bias=side*(roll+.44*frontPanel*twist);'+#10+
+    ' float bunching=smoothstep(-.133,.138,bias);'+#10+
+    ' float nearBelt=agStyle.y+.078+.014*phase-.07*bias;'+#10+
+    ' agFold(r,vec3(side*.113,nearBelt,.032),vec3(9,15,7),'+#10+
+    '   vec3(side*(34.+18.*lift),83.,12.),.36*side+phase+5.7*bias,'+#10+
+    '   (.0024+.0048*bunching+.004*compression)*slack*seam,h,g);'+#10+
+    ' agFold(r,vec3(side*.127,nearBelt+.076,.033),vec3(10,11,7),'+#10+
+    '   vec3(-side*(20.+18.*bunching),63.,19.),.64+2.7*bias,'+#10+
+    '   (.0018+.0037*bunching)*slack*seam,h,g);'+#10+
     ' agFold(r,vec3(side*.139,1.258+.019*phase,-.035),vec3(13,9,7),'+#10+
     '   vec3(-side*52.0,54.0,side*17.0),1.1-side*.45+phase,(.003+.007*lift)*agStyle.z*seam,h,g);'+#10+
     { Raising one arm takes up the shoulder ease diagonally. This longer
       fold remains legible on the coarse upper panel, including sleeveless tops. }
     ' agFold(r,vec3(side*.124,1.329+.016*phase,.052),vec3(10,15,9),'+#10+
     '   vec3(-side*40.0,57.0,15.0),.7+phase,(.0018+.008*lift)*agStyle.z*seam,h,g);'+#10+
-    ' agFold(r,vec3(0,agStyle.y+.056,.085),vec3(12,21,12),vec3(-35.,86.,-16.),'+#10+
-    '   .9+phase,(.0023+.007*compression)*slack,h,g);'+#10+
+    ' agFold(r,vec3(0,agStyle.y+.056,.085),vec3(12,21,12),vec3(-11.+97.*twist,86.,-16.),'+#10+
+    '   .9+phase+twist*2.7,(.0024+.007*compression)*slack,h,g);'+#10+
+    { As the thighs meet the abdomen they push up the front tail.
+      The compressed length gathers across the abdomen. A cropped
+      top and the back panel remain free. }
+    ' if(agStyle.y<1.10&&r.y<1.304&&r.z>-.07&&ax<.19){'+#10+
+    '  vec3 hips=normalize(pelvis[1]);'+#10+
+    '  vec3 thighs=normalize(bodyJoint('+IntToStr(ThighL)+')[1].xyz)+normalize(bodyJoint('+IntToStr(ThighR)+')[1].xyz);'+#10+
+    '  float sit=(1.-smoothstep(-.43,.28,.5*dot(hips,thighs)))*smoothstep(-.07,.041,r.z)*(1.-smoothstep(.096,.19,ax));'+#10+
+    '  vec2 tail=agRamp(1.001,1.30,r.y);float u=1.-tail.x;'+#10+
+    '  vec3 drawAxis=normalize(up+hips);'+#10+
+    '  p.xyz+=agStyle.x*sit*u*(.010*drawAxis-.002*front);'+#10+
+    '  vec3 panel=vec3(r.x,r.y+.009*sin(25.*r.x+1.1)+.46*r.x*r.x,r.z);'+#10+
+    '  agFold(panel,vec3(-.034,1.075,.088),vec3(7,12,10),vec3(8.,137.,-13.),phase,.006*sit*u,h,g);'+#10+
+    '  agFold(panel,vec3(.045,1.168,.085),vec3(6,9,10),vec3(-16.,109.,-8.),1.4*twist,.009*sit*u,h,g);'+#10+
+    '  agFold(panel,vec3(-.085,1.21,.062),vec3(12,9,11),vec3(39.,92.,-13.),.7,.007*sit*u,h,g);'+#10+
+    '  g.x+=g.y*(.225*cos(25.*r.x+1.1)+.92*r.x)*sit;'+#10+
+    '  g.y*=1.+.38*sit*u; }'+#10+
     ' vec3 grad=frame*g;p.xyz+=n*h*agStyle.x;n=normalize(n-grad+n*dot(grad,n));'+#10+
     { On a relaxed short sleeve the front panel bridges the fold between
       the chest and the shoulder. Limit the transferred skin crease here;

@@ -53,6 +53,7 @@ var I:Integer;C:PTrafficCrossing;
 begin
   if(AHandle<0)or(AHandle>=FCount)then Exit;
   FForecastNext:=0;
+  if AHandle<Length(FForecast) then FForecast[AHandle].TouchUntil:=0;
   FRiders[AHandle].Intent.Count:=0;FRiders[AHandle].CrossingTicket:=0;
   ClearRecovery(AHandle);
   FRiders[AHandle].CrossingSeen:=False;
@@ -139,6 +140,48 @@ begin
     S:=S+Step;P:=Q;Dir:=NextDir;
   end;
   Result:=True;
+end;
+
+{ The queue log needs two completely stopped participants. A lone
+  powered bicycle moving at 2 km/h never met that condition. Record only
+  unusually slow, constrained travel, with no names or world coordinates. }
+procedure TLaneManager.LogRideBrake(State:TPhysicsState;SteeringLimit,GroundWait:Single);
+var A,B,Kind,JunctionPeer:Integer;F:^TTrafficForecast;D:TVector3;
+    Gap,Side,Preview,Junction,Contact:Single;Reason:String;
+begin
+  if (FCrossingClock<FNextBrakeLog) or (State=nil) or not State.AutoMove or
+     State.Walking or State.FreeTravel or (State.CumulativeDistance<20) or
+     (State.AppliedPowerWatts<90) or (State.CurrentSpeed>1.2) then Exit;
+  A:=FindRider(State.TrafficTag);
+  if (A<0) or (A>=Length(FForecast)) or not FForecast[A].Valid then Exit;
+  F:=@FForecast[A];Preview:=F^.SpeedLimit;
+  if (State.TrafficSpeedLimit>1.5) and (SteeringLimit>1.5) and
+     (F^.TouchUntil<=FCrossingClock) and not State.TrafficSteeringActive and
+     (State.ObstacleWaitSeconds<0.2) and (GroundWait<=0) then Exit;
+  FNextBrakeLog:=FCrossingClock+5;
+  Junction:=JunctionHold(A,JunctionPeer);B:=-1;Reason:='obstacle';
+  if F^.TouchUntil>FCrossingClock then begin Reason:='contact';B:=F^.TouchPeer end
+  else if GroundWait>0 then Reason:='ground'
+  else if (SteeringLimit<1.5) and (SteeringLimit<State.TrafficSpeedLimit) then Reason:='bend'
+  else if FRiders[A].RecoveryActive then begin Reason:='recovery';B:=FRiders[A].RecoveryPeer end
+  else if F^.FollowingPeer>=0 then begin Reason:='following';B:=F^.FollowingPeer end
+  else if Junction<1.5 then begin Reason:='junction';B:=JunctionPeer end
+  else if Preview<1.5 then begin Reason:='preview';B:=F^.LimitPeer end
+  else if State.TrafficSteeringActive then begin Reason:='detour';B:=FRiders[A].BypassBlocker end
+  else if FRiders[A].PassageKey<>0 then Reason:='passage';
+  Kind:=-1;Gap:=0;Side:=0;Contact:=-1;
+  if (B>=0) and (B<FCount) and (B<>A) and FRiders[B].Active and FRiders[B].PoseValid then begin
+    D:=FRiders[B].WorldPosition-FRiders[A].WorldPosition;
+    Kind:=Ord(FRiders[B].Kind);Gap:=TVector3.DotProduct(D,FRiders[A].ForwardDir);
+    Side:=D.Z*FRiders[A].ForwardDir.X-D.X*FRiders[A].ForwardDir.Z;
+    Contact:=ContactTimeLeft(A,B);
+  end;
+  WritelnLog('Ride brake',Format('time=%.2f m=%.1f W=%.0f kmh=%.2f slope_deg=%.2f reason=%s '+
+    'traffic_mps=%.2f turn_mps=%.2f junction_mps=%.2f preview_mps=%.2f '+
+    'detour=%d peer=%d kind=%d ahead_m=%.2f right_m=%.2f ttc_s=%.2f reserve_J=%.0f',
+    [FCrossingClock,State.CumulativeDistance,State.AppliedPowerWatts,State.CurrentSpeed*3.6,
+     State.CurrentSlopeAngle,Reason,State.TrafficSpeedLimit,SteeringLimit,Junction,Preview,Ord(State.TrafficSteeringActive),
+     B,Kind,Gap,Side,Contact,State.BrakeEnergy.Joules]));
 end;
 
 procedure TLaneManager.LogStoppedTraffic;
@@ -270,6 +313,46 @@ var A,B,I,J,OldStride,NewStride:Integer;C:PTrafficCrossing;
     end
   end;
 
+  { A lane change on a bend can cross the motor's line at a large
+    angle. Compare the road axes, not the two steered headings. Walk
+    measured metres along each axis: the inner lane has a shorter arc
+    and the rider and vehicle sample their paths at different stations. }
+  function RoadSample(const Plan:TTrafficIntent;Segment,Step:Integer;
+    Origin:TVector3;out Point:TVector3):Boolean;
+  var N:Integer;D:TVector3;Remaining,Len:Single;
+  begin
+    Result:=False;Remaining:=7;
+    N:=Segment;if Step<0 then Dec(N);
+    while (N>=0) and (N<Plan.Count) do begin
+      if Plan.Points[N].RoadHalfWidth<=0 then Exit;
+      D:=Plan.Points[N].RoadCenter-Origin;D.Y:=0;Len:=D.Length;
+      if Len>=Remaining then begin
+        Point:=Origin+D*(Remaining/Len);Exit(True)
+      end;
+      Remaining:=Remaining-Len;Origin:=Plan.Points[N].RoadCenter;Inc(N,Step);
+    end;
+  end;
+
+  function SameRoadStream:Boolean;
+  const ToleranceSq=1.0;
+  var Step:Integer;X,Y,D:TVector3;
+  begin
+    Result:=False;
+    if not (((FRiders[A].Kind=tpkRider) and (FRiders[B].Kind=tpkVehicle)) or
+             ((FRiders[B].Kind=tpkRider) and (FRiders[A].Kind=tpkVehicle))) or
+       FRiders[A].Intent.BackOut or FRiders[B].Intent.BackOut or
+       (TVector3.DotProduct(RoadDirA,RoadDirB)<0.8) then Exit;
+    D:=RoadA-RoadB;D.Y:=0;if D.LengthSqr>ToleranceSq then Exit;
+    Step:=-1;
+    repeat
+      if not RoadSample(FRiders[A].Intent,I,Step,RoadA,X) or
+         not RoadSample(FRiders[B].Intent,J,Step,RoadB,Y) then Exit;
+      D:=X-Y;D.Y:=0;if D.LengthSqr>ToleranceSq then Exit;
+      Inc(Step,2);
+    until Step>1;
+    Result:=True;
+  end;
+
   function RiderClearsBeforeCar(Rider,Car:Integer;RiderExit,CarEntry:Single):Boolean;
   const ReserveSteps=4; { 2 s at the existing half-second forecast resolution }
   var K:Integer;
@@ -387,6 +470,11 @@ begin
         RightA:=Vector3(-RoadDirA.Z,0,RoadDirA.X);RightB:=Vector3(-RoadDirB.Z,0,RoadDirB.X);
         AngleA:=TVector3.DotProduct(DA/LA,RightB);AngleB:=TVector3.DotProduct(DB/LB,RightA);
         if(Abs(AngleA)<0.15)or(Abs(AngleB)<0.15)then Continue;
+        { Only a common approach AND departure is ordinary following.
+          A side road that merges here and a vehicle that turns across a
+          rider still need junction admission. Timed and contact sweeps
+          remain active for lane changes on the same road. }
+        if (HalfA>0) and (HalfB>0) and SameRoadStream then Continue;
         ShiftA:=TVector3.DotProduct(RoadB-PointB,RightB)/AngleA;
         ShiftB:=TVector3.DotProduct(RoadA-PointA,RightA)/AngleB;
         CosAngle:=Abs(TVector3.DotProduct(DA/LA,RoadDirB));

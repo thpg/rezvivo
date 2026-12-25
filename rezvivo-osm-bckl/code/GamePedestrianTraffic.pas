@@ -3,6 +3,8 @@ unit GamePedestrianTraffic;
 interface
 uses CastleVectors, GamePhysicsCommon;
 const PedestrianShoulderExtra=1.0;
+      PedestrianStopBeforeEnd=8.0;
+function PedestrianApproachingEnd(Remaining,WalkSpeed:Single):Boolean;
 function PedestrianEdge(Width:Single):Single;
 { Predict from the normal edge line, not the already yielding position. This
   prevents returning into a cyclist as soon as the avoidance starts working. }
@@ -12,6 +14,12 @@ function ProbePedestrianShoulder(State:TPhysicsState;const Center,Forward:TVecto
   Width:Single;out Ready:Boolean):Boolean;
 implementation
 uses Math;
+function PedestrianApproachingEnd(Remaining,WalkSpeed:Single):Boolean;
+begin
+  { The lateral controller needs forward travel. Reserve terrain probe
+    time and the natural walk onto the verge before the final stop. }
+  Result:=Remaining<=PedestrianStopBeforeEnd+Max(10.0,4.0*WalkSpeed);
+end;
 function PedestrianEdge(Width:Single):Single;
 begin Result:=Max(0,Width*0.5-0.36) end;
 function PedestrianConflict(const Position,Direction:TVector3;Speed:Single;

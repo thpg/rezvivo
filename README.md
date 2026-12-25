@@ -22,7 +22,16 @@ and ride records.
 [Report an issue on the website](https://rezvivo.com/feedback) or
 [GitHub Issues](https://github.com/thpg/rezvivo/issues) · [License](LICENSE)
 
-## What's new in 0.8.1-alpha.1
+## What's new in 0.8.2-alpha.1
+
+- Cars and cyclists now check for collisions along the curve of each lane. Riders can resume sooner when the way clears, and pedestrians with dogs make room earlier.
+- On a steady stretch, riders can take a drink. Watch the right hand reach down, bring the bottle to the lips and return it to the cage. The pedals pause on both reaches while the wheels keep rolling. Trainer readings and recorded power stay unchanged.
+- The cage sits lower and closer to the down tube. The rear stays curve around the tyre and meet the seat tube individually. The heel of each cycling shoe has a slimmer, rounder profile. The cleat and pedal positions are unchanged.
+- Rider expressions, shoulders, elbows and knees move more naturally. Dogs have more defined muzzles and ears.
+- In Anime mode, the translucent bottle stays visible against the sky.
+- Android uses less memory when preparing crowds. This patch also fixes ground shading on affected devices and keeps the touch controls above the replay bar.
+
+### Highlights from 0.8.1
 
 - Spectators who stop on a slope to cheer no longer jerk between poses.
 - The coastal pines and shrubs on Lighthouse Island have more natural outlines. Watch the branches against the evening sky as you approach the lighthouse.
@@ -39,7 +48,7 @@ and ride records.
 
 <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.8.0-alpha.1/start.png"><img src="docs/screenshots/0.8.0-alpha.1/start-preview.webp" alt="New start menu and ride setup" width="900"></a>
 
-[More screenshots](#screenshots) · [Watch the rides](#videos) · [Release notes](https://github.com/thpg/rezvivo/releases/tag/v0.8.1-alpha.1)
+[More screenshots](#screenshots) · [Watch the rides](#videos) · [Release notes](https://github.com/thpg/rezvivo/releases/tag/v0.8.2-alpha.1)
 
 ## Features
 

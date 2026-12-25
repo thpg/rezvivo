@@ -4,15 +4,21 @@ interface
 uses Classes,SysUtils,fpjson,CastleVectors,CastleScene,CastleTransform,X3DNodes,
   GameWorkoutGateGuide,GameWorkoutPlayer,GamePhysicalAgent,GamePhysicsCommon;
 type
-  TWorkoutGateVisual=class
+  { Both the hidden shader catalogue and a live gate use the same nodes.
+    Geometry belongs to the X3D root. These fields only track mutable values. }
+  TWorkoutGateGeometry=class
   private
-    FOwner:TComponent;
-    FParent:TCastleTransform;
-    FScene:TCastleScene;
     FFrame,FFilm,FDetail,FBanner:TUnlitMaterialNode;
     FFrameColors:TColorNode;
     FFrameShade:array of Single;
     FLabel:TTextNode;
+    procedure AppendGeometry(Root:TX3DRootNode);
+  end;
+  TWorkoutGateVisual=class(TWorkoutGateGeometry)
+  private
+    FOwner:TComponent;
+    FParent:TCastleTransform;
+    FScene:TCastleScene;
     FCaption:String;
     FGroundTime,FGroundOffset:Single;
     FLastColor:TVector3;
@@ -37,6 +43,7 @@ type
     procedure Step(Player:TWorkoutPlayer;Agent:TPhysicalAgent;Seconds:Single;WorldReady:Boolean);
     function Diagnostics:TJSONObject;
   end;
+procedure AddWorkoutGateSample(Root:TX3DRootNode);
 implementation
 uses Math,CastleColors,CastleFonts,GameMenuTheme,UiTranslations,WorkoutFile;
 
@@ -55,9 +62,9 @@ begin FScene.Free;inherited;end;
 procedure TWorkoutGateVisual.Hide;
 begin FScene.Exists:=False;FGroundTime:=0;FGroundOffset:=0;end;
 
-procedure TWorkoutGateVisual.Build;
+procedure TWorkoutGateGeometry.AppendGeometry(Root:TX3DRootNode);
 const Sides=8;
-var Root:TX3DRootNode;Path:array[0..7]of TVector3;
+var Path:array[0..7]of TVector3;
     P,C:array of TVector3;Index:array of LongInt;
     I,J,N,A,B,K:Integer;Angle,Shade,X:Single;D,Normal:TVector3;
     Coords:TCoordinateNode;Colors:TColorNode;Mesh:TIndexedTriangleSetNode;
@@ -79,7 +86,6 @@ var Root:TX3DRootNode;Path:array[0..7]of TVector3;
     Tr:=TTransformNode.Create;Tr.Translation:=Vector3(0,Y,0.205);Tr.AddChildren(Sh);Root.AddChildren(Tr);
   end;
 begin
-  Root:=TX3DRootNode.Create;
   FFrame:=Material;FFilm:=Material;FDetail:=Material;FBanner:=Material;
   FBanner.EmissiveColor:=Vector3(0.025,0.045,0.065);
   Path[0]:=Vector3(-3,-0.45,0);Path[1]:=Vector3(-3,2.9,0);
@@ -135,6 +141,25 @@ begin
   AddShape(Mesh,FDetail);
   Brand:=LabelAt(3.54,0.12);Brand.FdString.Send(['REZVIVO']);
   FLabel:=LabelAt(3.23,0.23);
+end;
+
+procedure AddWorkoutGateSample(Root:TX3DRootNode);
+var Sample:TWorkoutGateGeometry;
+begin
+  { A workout can be selected in an already running ride. Warm the text
+    with nonempty glyphs, plus the coloured and translucent arch meshes. }
+  Sample:=TWorkoutGateGeometry.Create;
+  try
+    Sample.AppendGeometry(Root);
+    Sample.FLabel.FdString.Send(['2 - 15s - 235 W']);
+  finally Sample.Free end;
+end;
+
+procedure TWorkoutGateVisual.Build;
+var Root:TX3DRootNode;
+begin
+  Root:=TX3DRootNode.Create;
+  AppendGeometry(Root);
   FScene.Load(Root,True);
 end;
 
@@ -221,6 +246,8 @@ begin
     'crossing_elapsed',FGuide.CrossingElapsed,'crossing_plane_error_m',FGuide.CrossingPlaneError]);
   Result.Add('upcoming',PoseJson(FGuide.Upcoming));
   Result.Objects['upcoming'].Add('rendered',FUpcoming.Scene.Exists);
+  if FUpcoming.Scene.Exists then
+    Result.Objects['upcoming'].Add('render_y',FUpcoming.Scene.Translation.Y);
   Result.Add('passed',PoseJson(FGuide.Passed));
   Result.Objects['passed'].Add('rendered',False);
   Result.Add('crossing_point',TJSONArray.Create([FGuide.CrossingPoint.X,FGuide.CrossingPoint.Y,FGuide.CrossingPoint.Z]));

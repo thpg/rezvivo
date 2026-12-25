@@ -88,13 +88,144 @@ begin
   end;
 end;
 
+{ Measure the animated vertices in the head's frame. On a slope or
+  during a glance, world-space measurements include the neck motion. }
+procedure TestHead(const Model: TDogModel);
+var
+  M: TDogMotion;
+  P: TDogPose;
+  K,I,J: Integer;
+  Tip: array[5..6] of Integer;
+  Trail,Travel: array[5..6] of Single;
+  First: array[5..6] of TVector3;
+  D,V,Root: TVector3;
+  Distance,Best,Jaw,Close,Bend,LowBend,HighBend: Single;
+begin
+  M:=Default(TDogMotion);
+  M.Speed:=0.88;
+  M.Excitement:=0.17;
+  M.Clock:=1.81;
+  PoseDog(Model,M,P);
+  Close:=TVector3.DotProduct(P.Bones[DogLowerLid].Offset-
+    P.Bones[DogUpperLid].Offset,P.Bones[3].Y);
+  Check(Close>Model.EyeRadius,'blink does not cover the cornea');
+  M.Clock:=2.17;
+  PoseDog(Model,M,P);
+  Check((P.Bones[DogUpperLid].Offset-P.Bones[DogLowerLid].Offset).Length<0.00001,
+    'lids remain closed');
+  Check(Abs(TVector3.DotProduct(P.Bones[4].Z,P.Bones[3].Y))<0.035,
+    'jaw hangs open on a quiet walk');
+  Check(Abs(TVector3.DotProduct(P.Bones[DogTongueBone].Z,P.Bones[4].Y))<0.001,
+    'tongue bends on a quiet walk');
+
+  { Use the distal end of the actual ear, also for the hanging ears
+    where the highest point belongs to the fold near the root. }
+  for I:=5 to 6 do with Model.Mesh[ddNear] do begin
+    Tip[I]:=-1;
+    Best:=0;
+    for J:=0 to High(Vertices) do
+      if (Palette[Vertices[J].Blend].Bone[0]=I) and
+         (Palette[Vertices[J].Blend].Weight[0]=255) then begin
+        Distance:=(Vertices[J].Position-Model.Rest[I]).LengthSqr;
+        if Distance>Best then begin
+          Tip[I]:=J;
+          Best:=Distance;
+        end;
+      end;
+    Check(Tip[I]>=0,'ear without a moving tip');
+    Trail[I]:=0;
+    Travel[I]:=0;
+  end;
+  M.Excitement:=1;
+  M.Speed:=5.5;
+  LowBend:=1;
+  HighBend:=0;
+  for K:=0 to Samples-1 do begin
+    M.Phase:=K/Samples;
+    M.Clock:=0.25+M.Phase;
+    M.Look:=0.72*Sin(M.Phase*2*Pi);
+    M.Nod:=0.25*Cos(M.Phase*2*Pi);
+    PoseDog(Model,M,P);
+    Jaw:=-TVector3.DotProduct(P.Bones[4].Z,P.Bones[3].Y);
+    Check((Jaw>0.14) and (Jaw<0.35),'jaw at a run');
+    Bend:=-TVector3.DotProduct(P.Bones[DogTongueBone].Z,P.Bones[4].Y);
+    Check((Bend>0.25) and (Bend<0.79),'tongue outside panting range');
+    LowBend:=Min(LowBend,Bend);
+    HighBend:=Max(HighBend,Bend);
+    for I:=5 to 6 do with Model.Mesh[ddNear] do begin
+      Root:=DogPoint(P.Bones[3],Model.Rest[I]);
+      Check((Root-Joint(Model,P,I)).Length<0.00001,'detached ear root');
+      V:=Vertices[Tip[I]].Position;
+      D:=DogWeightedPoint(P.Bones,Palette[Vertices[Tip[I]].Blend],V)
+        -DogPoint(P.Bones[3],V);
+      D:=Vector3(TVector3.DotProduct(D,P.Bones[3].X),
+                 TVector3.DotProduct(D,P.Bones[3].Y),
+                 TVector3.DotProduct(D,P.Bones[3].Z));
+      if K=0 then First[I]:=D;
+      Travel[I]:=Max(Travel[I],(D-First[I]).Length);
+      Trail[I]:=Trail[I]+D.Z;
+    end;
+  end;
+  Check(HighBend-LowBend>0.055,'rigid tongue at a run');
+  for I:=5 to 6 do begin
+    Check(Travel[I]>0.003,'immobile ear during stride');
+    if Model.Breed<>dbCollie then
+      Check(Trail[I]/Samples< -0.003,'running ears pushed forward');
+  end;
+  M.Sniff:=1;
+  PoseDog(Model,M,P);
+  Check(Abs(TVector3.DotProduct(P.Bones[4].Z,P.Bones[3].Y))<0.035,
+    'jaw remains open while sniffing');
+  Check(Abs(TVector3.DotProduct(P.Bones[DogTongueBone].Z,P.Bones[4].Y))<0.001,
+    'tongue remains extended while sniffing');
+end;
+
+{ Compare the geometry with its smooth normals at the pupil. A fold
+  here can leave the light reflection round but warp the iris into
+  a wedge. Use the same 1024 px panel as the eye shader in GameDogBatch. }
+procedure TestCornea(const Mesh: TDogMesh);
+var
+  I: Integer;
+  A,B,C: TDogVertex;
+  N,Face: TVector3;
+  Seen: array[Boolean] of Boolean;
+
+  function InPupil(const V: TDogVertex): Boolean; inline;
+  var U,W: Single;
+  begin
+    U:=Frac(V.UV.X*2)*1024-48;
+    W:=Frac((1-V.UV.Y)*2)*1024-976;
+    Result:=Sqr(U)+Sqr(W)<Sqr(11);
+  end;
+
+begin
+  Seen[False]:=False;
+  Seen[True]:=False;
+  for I:=0 to Mesh.BodyIndices div 3-1 do begin
+    A:=Mesh.Vertices[Mesh.Indices[3*I]];
+    if not InPupil(A) then Continue;
+    B:=Mesh.Vertices[Mesh.Indices[3*I+1]];
+    C:=Mesh.Vertices[Mesh.Indices[3*I+2]];
+    if not (InPupil(B) and InPupil(C)) then Continue;
+    Seen[A.Position.X>0]:=True;
+    Face:=TVector3.CrossProduct(B.Position-A.Position,C.Position-A.Position);
+    N:=A.Normal+B.Normal+C.Normal;
+    Check(TVector3.DotProduct(Face,N)>0.90*Face.Length*N.Length,
+      'fold or degenerate face over pupil');
+  end;
+  Check(Seen[False] and Seen[True],'missing corneal surface');
+end;
+
 procedure Test(C: TDogCatalogue);
 var D: TDogBreed; Detail: TDogDetail; J: Integer; S: Single;
 begin
   for D:=Low(D) to High(D) do begin
-    for Detail:=ddNear to ddMedium do
+    TestHead(C.Models[D]);
+    for Detail:=ddNear to ddMedium do begin
+      TestCornea(C.Models[D].Mesh[Detail]);
       Check(Length(C.Models[D].Mesh[Detail].Indices)>
         Length(C.Models[D].Mesh[Succ(Detail)].Indices),'LOD not simplified');
+    end;
     for J:=0 to High(Strides) do begin
       S:=Strides[J];
       if D=dbCorgi then S:=Min(5.6,S*0.68);

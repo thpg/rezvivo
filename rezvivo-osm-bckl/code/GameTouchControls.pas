@@ -28,12 +28,14 @@ type
   private
     FMode:TTravelMode;
     FEnabled,FFlying:Boolean;
-    FLayoutWidth,FLayoutHeight:Single;
+    FLayoutWidth,FLayoutHeight,FBottomInset:Single;
     FStick,FPrimary,FSecondary,FLook:TTravelTouchPad;
     FCamera:TMenuButton;
+    procedure LayoutControls;
   public
     constructor Create(AOwner:TComponent);override;
     procedure Configure(Mode:TTravelMode;Available,CanMove,FreeCamera:Boolean);
+    procedure SetBottomInset(Value:Single);
     procedure Reset;
     procedure Resize;override;
     function Movement:TVector2;
@@ -149,10 +151,24 @@ begin
     travelBicycle:begin FPrimary.SetCaption('+ W');FSecondary.SetCaption('Brake') end;
   end;
 end;
+procedure TTravelTouchControls.SetBottomInset(Value:Single);
+begin
+  Value:=Max(0,Value);
+  if not FEnabled or (Abs(FBottomInset-Value)<0.5) then Exit;
+  { Showing/hiding the workout or replay moves the thumb origins without
+    changing the dimensions of the window. Release the old touches first. }
+  Reset;
+  FBottomInset:=Value;
+  LayoutControls;
+end;
 procedure TTravelTouchControls.Resize;
-var Size,Margin,RightInset:Single;L:TRideHudLayout;
 begin
   inherited;
+  LayoutControls;
+end;
+procedure TTravelTouchControls.LayoutControls;
+var Size,Margin,RightInset,Available:Single;L:TRideHudLayout;
+begin
   if FCamera=nil then Exit;
   if (Abs(EffectiveWidth-FLayoutWidth)>0.5) or
      (Abs(EffectiveHeight-FLayoutHeight)>0.5) then begin
@@ -161,8 +177,10 @@ begin
     Reset;FLayoutWidth:=EffectiveWidth;FLayoutHeight:=EffectiveHeight;
   end;
   { Logical units include physical-DPI scaling; never grow with a wide screen. }
-  Size:=Min(144,Min(EffectiveWidth*0.34,EffectiveHeight*0.40));
-  Size:=Max(80,Size);Margin:=20;
+  Available:=Max(0,EffectiveHeight-FBottomInset);
+  Size:=Max(80,Min(144,Min(EffectiveWidth*0.34,Available*0.40)));
+  Margin:=FBottomInset+20;
+  if (FBottomInset>0) and (Available<300) then Margin:=FBottomInset+8;
   { Leave the rider list and mini-map usable. Touch actions occupy the
     bottom strip immediately to their left on short landscape screens. }
   RightInset:=0;
@@ -174,9 +192,18 @@ begin
   FStick.Anchor(hpLeft,20);FStick.Anchor(vpBottom,Margin);
   FPrimary.Anchor(hpRight,-Max(20,RightInset));FPrimary.Anchor(vpBottom,Margin);
   FSecondary.Anchor(hpRight,-(Max(20,RightInset)+72));FSecondary.Anchor(vpBottom,Margin);
-  FCamera.Anchor(hpRight,-Max(20,RightInset));FCamera.Anchor(vpBottom,Margin+80);
-  FLook.Width:=Max(80,EffectiveWidth*0.52-RightInset);FLook.Height:=Max(44,EffectiveHeight-200);
-  FLook.Anchor(hpRight,-RightInset);FLook.Anchor(vpBottom,100);
+  if (FBottomInset>0) and (Available<264) and
+     (EffectiveWidth-Max(20,RightInset)>Size+276) then begin
+    { On a short landscape screen use the gap between the thumbs. }
+    FCamera.Anchor(hpRight,-(Max(20,RightInset)+148));
+    FCamera.Anchor(vpBottom,Margin+10);
+  end else begin
+    FCamera.Anchor(hpRight,-Max(20,RightInset));
+    FCamera.Anchor(vpBottom,Margin+80);
+  end;
+  FLook.Width:=Max(80,EffectiveWidth*0.52-RightInset);
+  FLook.Height:=Max(44,Available-200);
+  FLook.Anchor(hpRight,-RightInset);FLook.Anchor(vpBottom,FBottomInset+100);
 end;
 function TTravelTouchControls.Movement:TVector2;
 begin if Exists and FStick.Exists then Result:=FStick.Axis else Result:=TVector2.Zero end;

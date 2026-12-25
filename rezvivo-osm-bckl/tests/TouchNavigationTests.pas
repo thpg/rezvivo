@@ -53,6 +53,25 @@ begin
     Check((UI.VerticalAxis=0)and(UI.Movement.LengthSqr=0),'menu/focus loss cancels all input');
     UI.Configure(travelWalk,True,True,False);
     Check(not UI.Fast,'mode change never resumes stale fingers');
+    UI.Configure(travelBicycle,True,True,False);
+    C.EventPress(InputMouseButton(B,buttonLeft,2,[]));
+    Check(UI.PowerAxis=1,'press before opening replay');
+    UI.SetBottomInset(108);
+    Check(UI.PowerAxis=0,'release touch when the replay opens');
+    Check((Action.RenderRect.Bottom>=108) and (Stick.RenderRect.Bottom>=108) and
+      (UI.CameraButton.RenderRect.Bottom>=108) and (Look.RenderRect.Bottom>=108),
+      'replay does not cover the thumb controls');
+    C.EventPress(InputMouseButton(Action.RenderRect.Center,buttonLeft,3,[]));
+    UI.SetBottomInset(108);
+    Check(UI.PowerAxis=1,'unchanged footer keeps a held finger');
+    UI.SetBottomInset(290);
+    Check((UI.PowerAxis=0) and (Stick.RenderRect.Bottom>=290) and
+      (UI.CameraButton.RenderRect.Bottom>=290) and
+      (UI.CameraButton.RenderRect.Right<Action.RenderRect.Left-72) and
+      (UI.CameraButton.RenderRect.Left>Stick.RenderRect.Right),
+      'camera fits between the thumbs with both footers visible');
+    UI.SetBottomInset(0);
+    Check((Action.RenderRect.Center-B).LengthSqr<1e-4,'restoring original touch layout');
     Writeln('PASS multitouch, independent capture, outside release, sensor priority, mode/focus reset');
   finally C.Free end;
 end.

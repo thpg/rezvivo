@@ -3,6 +3,7 @@ unit GameAmbientPeopleProfile;
 interface
 uses CastleVectors, RiderBodyParameters, RiderHair, RiderHeadAppearance, RiderTripo;
 const AmbientCatalogCount=32;
+  ShareCrowdFits={$ifdef ANDROID}True{$else}False{$endif};
 type
   TAmbientKind=(akWalker,akRunner);
   TAmbientProfile=record
@@ -14,6 +15,7 @@ type
     Hair:TRiderHairStyle;
     Headwear:TRiderHeadwear;
     Beard:TRiderBeard;
+    Mustache:TRiderMustache;
     Colors:array[TClothSlot]of TVector3;
     Outfit:array[0..4]of string;
     Speed:Single;
@@ -21,8 +23,10 @@ type
 procedure ApplyAmbientPortrait(C:TCharacterInstance;const Profile:TAmbientProfile);
 function AmbientProfile(Index:Integer):TAmbientProfile;
 function SelectAmbientProfile(Kind:TAmbientKind;Seed:Cardinal):TAmbientProfile;
-function AmbientPoolProfile(Slot:Integer;Seed:Cardinal;Winter:Boolean=False):TAmbientProfile;
-function SpectatorProfileFor(const Base:TAmbientProfile;Seed:Cardinal;Slot:Integer):TAmbientProfile;
+function AmbientPoolProfile(Slot:Integer;Seed:Cardinal;Winter:Boolean=False;
+  SharedFits:Boolean=ShareCrowdFits):TAmbientProfile;
+function SpectatorProfileFor(const Base:TAmbientProfile;Seed:Cardinal;Slot:Integer;
+  SharedFits:Boolean=ShareCrowdFits):TAmbientProfile;
 function AmbientNextDelay(Seed:Cardinal;Encounter:Integer):Single;
 function AmbientCanAppear(RiderDistance,CameraDistance:Single;InCamera:Boolean):Boolean;
 implementation
@@ -163,7 +167,15 @@ begin
     Result.Body.ArmLengthCm:=Result.Body.HeightCm*Reach;
     Result.Body.PelvisWidth:=Pelvis;Result.Body.ThighSize:=Thigh;Result.Body.CalfSize:=Calf;
   end;
-  Result.Hair:=E.Hair;Result.Headwear:=rhwNone;Result.Beard:=rbNone;
+  Result.Hair:=E.Hair;Result.Headwear:=rhwNone;
+  { Grooming belongs to the individual. Keep it when changing outfit,
+    activity, season or the actor slot used to draw the person. }
+  case Index of
+    1,9:Result.Beard:=rbStubble;
+    2,22:begin Result.Beard:=rbFull;Result.Mustache:=rmClassic end;
+    14:Result.Beard:=rbShort;
+    18:begin Result.Beard:=rbShort;Result.Mustache:=rmClassic end;
+  end;
   Result.Colors[csSkin]:=Skin[E.Skin];Result.Colors[csHair]:=Hair[E.HairColor];
   Result.Colors[csJersey]:=Cloth[E.Clothes];
   Result.Colors[csShorts]:=Cloth[(E.Clothes+3)mod Length(Cloth)]*(0.30+0.15*(Index mod 3));
@@ -225,12 +237,14 @@ begin
   if (I<0) or (I>=AmbientCatalogCount) then Exit;
   J:=Palette[I];
   Brow:=Vector4(0.45+0.35*Profile.Body.EyeTilt,0.0195+0.0018*Profile.Body.HeadShape,
-    1.03+0.23*Profile.Body.CheekBreadth,0.72-0.26*Profile.Colors[csHair].X);
+    1.03+0.23*Profile.Body.CheekBreadth+0.16*(1-Profile.Body.Sex),0.72-0.26*Profile.Colors[csHair].X);
   AnimeLook:=TVector4.Zero;
   if Profile.Body.Sex>=0.5 then
     AnimeLook:=Vector4(Accent[J,0],Accent[J,1],Accent[J,2],1);
   C.SetPortrait(Vector3(Iris[J,0],Iris[J,1],Iris[J,2]),Brow,AnimeLook);
   SetAnimeOutfit(C.Scene.RootNode,AnimeLook);
+  C.HairStyle:=Profile.Hair;
+  C.SetHeadAppearance(Profile.Headwear,Profile.Beard,Profile.Mustache);
 end;
 
 function SelectAmbientProfile(Kind:TAmbientKind;Seed:Cardinal):TAmbientProfile;
@@ -256,16 +270,31 @@ begin
   end;
 end;
 
-function AmbientPoolProfile(Slot:Integer;Seed:Cardinal;Winter:Boolean):TAmbientProfile;
+function AmbientPoolProfile(Slot:Integer;Seed:Cardinal;Winter,SharedFits:Boolean):TAmbientProfile;
 begin
   { Woman walker / man runner / man walker / woman runner. Every four
     slots are balanced without changing an authored identity afterwards. }
   { Pair authored groups with different silhouettes, including for seed zero.
     Sex and activity roles still repeat W-walk/M-run/M-walk/W-run. }
   Result:=AmbientProfile((Integer(Seed mod 8)xor(((Slot div 4)*2)mod 8))*4+Slot mod 4);
-  if Winter then ColdWeatherOutfit(Result,Slot);
+  { A garment combination needs a whole rig and a GPU driver. On phones
+    keep the eight walkers' and runners' fitted bodies, with at most three
+    summer and two winter meshes shared by the whole crowd. Assign clothes
+    before looking up the mesh so a second copy is never loaded. }
+  if Winter then begin
+    if not SharedFits then ColdWeatherOutfit(Result,Slot)
+    else if (Slot mod 8) in [0,2,6] then ColdWeatherOutfit(Result,0)
+    else ColdWeatherOutfit(Result,4);
+  end else if SharedFits then begin
+    if Result.Kind=akRunner then begin
+      if (Seed and 8)=0 then Result.Outfit[0]:='tshirt' else Result.Outfit[0]:='tank_top';
+      Result.Outfit[1]:='shorts';
+    end else if Slot>=4 then
+      Result.Outfit:=AmbientProfile(Integer(Seed mod 8)*4+Slot mod 4).Outfit;
+  end;
 end;
-function SpectatorProfileFor(const Base:TAmbientProfile;Seed:Cardinal;Slot:Integer):TAmbientProfile;
+function SpectatorProfileFor(const Base:TAmbientProfile;Seed:Cardinal;Slot:Integer;
+  SharedFits:Boolean):TAmbientProfile;
 const Tops:array[0..10,0..2] of Single=((0.54,0.25,0.18),(0.25,0.41,0.55),(0.64,0.57,0.43),
   (0.18,0.36,0.30),(0.48,0.24,0.36),(0.75,0.73,0.66),(0.28,0.32,0.41),(0.46,0.53,0.46),
   (0.73,0.48,0.25),(0.40,0.52,0.60),(0.25,0.24,0.26));
@@ -304,6 +333,9 @@ begin
       Result.Colors[csShorts]:=Result.Colors[csShorts]*0.39+Vector3(0.026,0.053,0.098);
     Result.Colors[csBoots]:=Result.Colors[csBoots]*0.72;
   end;
+  { Reuse the fitted stream already bound to this outfit and role.
+    Appearance, animation, props and per-instance colours stay individual. }
+  if SharedFits then begin Result.Body:=Base.Body;Exit end;
   if Result.Body.Sex<0.5 then Exit;
   for I:=0 to High(FemaleSpectatorPhysiques)do
     if FemaleSpectatorPhysiques[I].CatalogIndex=Result.CatalogIndex then begin

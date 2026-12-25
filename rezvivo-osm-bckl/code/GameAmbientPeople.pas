@@ -515,8 +515,6 @@ begin
         2:begin
           C:=Character(FIndex);
           ApplyAmbientPortrait(C,FLooks[FIndex].Profile);
-          C.HairStyle:=FLooks[FIndex].Profile.Hair;
-          C.SetHeadAppearance(FLooks[FIndex].Profile.Headwear,FLooks[FIndex].Profile.Beard,rmNone);
           C.SetHeadwearColor(FLooks[FIndex].Profile.Colors[csJersey]);
           Driver:=nil;
           try
@@ -739,7 +737,7 @@ begin
     A:=FAgents[I];Dist:=(A.State.WorldPosition-FAvatar.State.WorldPosition).Length;
     CameraRelation(A.State.WorldPosition,CameraDist,InCamera);
     if(Dist>320)or((Dist>180)and(CameraDist>100)and not InCamera)or
-      ((A.State.CumulativeDistance>FRoutes[I].Length-9)and not InCamera and(CameraDist>50))then Hide(I)
+      ((A.State.CumulativeDistance>FRoutes[I].Length-PedestrianStopBeforeEnd-1)and not InCamera and(CameraDist>50))then Hide(I)
     else PlanTraffic(I,Dt);
   end;
   if(FClock<FNextAt)or(FClock<FRetryAt)then Exit;
@@ -781,7 +779,9 @@ begin
   Distance:=ToRider.Length;
   Watching:=not PersonIsWalking(FBehavior[Index].Action);
   FYields[Index].Hold:=Max(0,FYields[Index].Hold-Dt);
-  if Risk or Watching or WantsRoadsideStop(FBehavior[Index],Seed,Distance,WatchSpeed) then
+  if Risk or Watching or WantsRoadsideStop(FBehavior[Index],Seed,Distance,WatchSpeed) or
+     PedestrianApproachingEnd(FRoutes[Index].Length-A.State.CumulativeDistance,
+       FLooks[Index].Profile.Speed) then
     FYields[Index].Hold:=1.8;
   FYields[Index].ProbeDelay:=Max(0,FYields[Index].ProbeDelay-Dt);
   if FYields[Index].Safe and(((Center-FYields[Index].SafeCenter).LengthSqr>9)or
@@ -847,7 +847,7 @@ begin
   if Dt<=0 then Exit;
   for I:=0 to AmbientModelCount-1 do if FAgents[I].Spawned then begin
     A:=FAgents[I];Target:=FLooks[I].Profile.Speed*(1+0.035*Sin(FClock*0.15+I*2));
-    if A.State.CumulativeDistance>FRoutes[I].Length-8 then Target:=0;
+    if A.State.CumulativeDistance>FRoutes[I].Length-PedestrianStopBeforeEnd then Target:=0;
     if FAvatar.State.FreeTravel and((FAvatar.State.WorldPosition-A.State.WorldPosition).Length<2)then Target:=0;
     if not PersonIsWalking(FBehavior[I].Action) then Target:=0;
     A.State.TravelTargetSpeed:=Target;

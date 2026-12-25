@@ -65,7 +65,7 @@ const
   { Local MCP, PIP, DIP and base spread, in the order used by PoseHandAngles.
     The index and thumb trail the swing while the two outer fingers curl in. }
   GaitLooseHand:TFingerAngles=(
-    (23,34,15,2.4),(28,41,18,-0.5),(32,47,21,-3.3),(36,52,23,-7.0),(15,22,12,41));
+    (23,34,15,1.4),(28,41,18,-0.3),(32,47,21,-1.7),(36,52,23,-4.0),(15,22,12,41));
   GaitClosedHand:TFingerAngles=(
     (65,85,65,0),(65,85,65,0),(65,85,65,0),(65,85,65,0),(12,35,35,55));
 function LooseArmProportion(UpperLength,ForeLength,Scale:Single):Single;inline;
@@ -428,18 +428,18 @@ function ThoraxYaw(Cycle,Pace,RunPace,Move,Run:Single):Single;inline;
 var Lag:Single;
 begin
   Lag:=DegToRad(Blend(Blend(110,206,Pace),Blend(65,165,Max(Pace,Run)),Run));
-  Result:=-Blend(Blend(2.2,5.0,Pace),Blend(4.5,8,RunPace),Run)*Move*Cos(Cycle-Lag);
+  Result:=-Blend(Blend(2.4,5.65,Pace),Blend(4.5,8,RunPace),Run)*Move*Cos(Cycle-Lag);
 end;
 
 function ShoulderTravel(P,RunPace,Move,Run:Single):Single;inline;
 begin
-  Result:=(1-Run)*1.25-Blend(3.0,Blend(6,10,RunPace),Run)*Move*Cos(2*Pi*P-0.12);
+  Result:=(1-Run)*1.25-Blend(3.45,Blend(6,10,RunPace),Run)*Move*Cos(2*Pi*P-0.12*Run);
 end;
 
 function ShoulderLift(P,Move,Run:Single):Single;inline;
 begin
   { The resting shoulder girdle settles as the last stride ends. }
-  Result:=Blend(-4.4+1.9*Move,0.6,Run)+Move*Blend(0.6,1.7,Run)*Sin(2*Pi*P-0.3);
+  Result:=Blend(-4.4+1.9*Move,0.6,Run)+Move*Blend(0.97,1.7,Run)*Sin(2*Pi*P-0.3);
 end;
 
 { Pose the same spine in the full solver, axial LOD and read-only head
@@ -455,8 +455,8 @@ begin
   Roll:=-Pelvis.Roll*Blend(0.73,0.45,Run);
   { The neutral rig carries both shoulders behind the hips. Support
     the upper trunk at a stop too, fading into the walking inclination. }
-  Lean:=(1-Move)*(1-Run)*7.4+Move*Blend(9.0+Setup.Pace*3.6,Blend(3.5,7,Setup.RunPace),Run)+
-    Move*Blend(0.91,0.7,Run)*Sin(2*Cycle-0.4);
+  Lean:=(1-Move)*(1-Run)*7.4+Move*Blend(11.15+Setup.Pace*4.25,Blend(3.5,7,Setup.RunPace),Run)+
+    Move*Blend(1.16,0.7,Run)*Sin(2*Cycle-0.4);
   Trunk[garRest]:=AxisAngles(0,0,0);
   Trunk[garPelvis]:=Pelvis;
   Trunk[garWaist]:=AxisAngles(Blend(Pelvis.Yaw,Yaw,0.35),Pelvis.Roll*0.35,Lean*0.45);
@@ -465,7 +465,11 @@ begin
   { Let the base of the neck travel with the chest. The head above
     it counters the remaining pitch to keep the gaze near the horizon. }
   Trunk[garNeck]:=AxisAngles(Yaw*0.28,Roll*0.25,Lean*Blend(0.58,0.35,Run));
-  Trunk[garHead]:=AxisAngles(Yaw*0.08,Roll*0.05,Move*0.6);
+  { Keep the gaze stable through weight transfer. A small delayed nod
+    follows each landing. It is relative to world up, so inclination
+    of the chest cannot drive the face into the ground. }
+  Trunk[garHead]:=AxisAngles(Yaw*0.08,Roll*(0.05+0.12*(1-Run)),
+    Move*(0.6+(1-Run)*(1.21+0.73*Sin(2*Cycle-1.11)+0.16*Sin(Cycle+0.73))));
 end;
 
 procedure EvaluateAvatarGait(R: TTripoRig; Phase, Speed: Single; Running: Boolean;
@@ -874,10 +878,10 @@ var Lat,Fwd,Up,Center,A,B,V,Target,Pole: TTripoVec3;
     LB:=V3Len(V3Sub(R.JointBindPos(Hand),R.JointBindPos(Elbow)));
     ReachBias:=LooseArmProportion(LA,LB,Scale);
     Arc:=2*Pi*P;
-    Carry:=19.2+ArmSide*0.92+1.85*ReachBias+Move*(1.15*Pace-
-      (4.4+3.45*Pace)*Cos(Arc-0.24)+(1.45+1.6*Pace)*Cos(2*Arc-0.32));
+    Carry:=19.2+ArmSide*0.92+1.85*ReachBias+Move*(2.6+1.25*Pace-
+      (4.9+3.6*Pace)*Cos(Arc-0.54)+(1.17+1.3*Pace)*Cos(2*Arc-0.82));
     Swing:=Blend(ChestLean-5.8-0.71*ReachBias+
-      Move*(1.23-Cos(Arc-0.02-0.14*Cos(Arc))*Blend(5,13,Pace)*(1-0.054*ReachBias)),
+      Move*(-0.37-Cos(Arc-0.14-0.10*Cos(Arc))*Blend(6.6,14.4,Pace)*(1-0.054*ReachBias)),
       -Cos(Arc)*Blend(25,39,RunPace)*Move,Run);
     Flex:=Blend(Carry,Blend(78,88,RunPace)+Blend(9,15,RunPace)*Sin(Arc-0.2),Run);
     Outward:=0.148+Move*(0.022*Sin(Arc-0.67)+0.01*Cos(2*Arc-0.5));
@@ -936,17 +940,17 @@ var Lat,Fwd,Up,Center,A,B,V,Target,Pole: TTripoVec3;
         the hand in this rig. Point it outwards: palms face the thighs and
         thumbs point forwards, rather than adding 180 degrees of pronation. }
       Want:=V3Add(V3Scale(ArmLat,ArmSide),V3Scale(ArmFwd,
-        (1-Run)*(0.37+Move*0.155*Cos(Arc-0.94))));
+        (1-Run)*(0.37+Move*0.201*Cos(Arc-0.98))));
       Want:=V3Norm(V3Sub(Want,V3Scale(Axis,V3Dot(Want,Axis))));
       Angle:=ArcTan2(V3Dot(Axis,V3Cross(Palm,Want)),V3Dot(Palm,Want));
       HQ:=QuatMul(QuatFromAxisAngle(Axis.X,Axis.Y,Axis.Z,Angle),HQ);
     end;
     { The palm trails the distal forearm at each reversal. }
     if Run<1 then begin
-      Angle:=DegToRad((1-Run)*(12.0+Move*(5.2*Sin(Arc-0.39)-1.9)));
+      Angle:=DegToRad((1-Run)*(12.0+Move*(6.7*Sin(Arc-0.58)-2.65)));
       HQ:=QuatMul(QuatFromAxisAngle(Lat.X,Lat.Y,Lat.Z,Angle),HQ);
       { A small extension at the wrist leaves room for the curled fingers. }
-      Angle:=DegToRad(ArmSide*(1-Run)*(2.6+Move*1.35*Sin(Arc-0.65)));
+      Angle:=DegToRad(ArmSide*(1-Run)*(2.6+Move*1.68*Sin(Arc-0.77)));
       HQ:=QuatMul(QuatFromAxisAngle(Fwd.X,Fwd.Y,Fwd.Z,Angle),HQ);
     end;
     SetWorldRotation(R,Hand,HQ);

@@ -71,7 +71,10 @@ begin
   Delta:=RiderPosition-Here;
   Error:=TVector3.DotProduct(Delta,Result.Forward)*Near;
   Result.Position:=Result.Position+Result.Forward*Error;
-  Result.Position.Y:=Result.Position.Y+Delta.Y*Near;
+  { Route elevations may be relative or all zero. Anchor the profile
+    to the rider's road contact throughout the approach. This leaves only
+    a local terrain residual for the visual's cached ground correction. }
+  Result.Position.Y:=RiderPosition.Y+(Result.Position.Y-Here.Y);
   Result.Width:=EnsureRange(Route.RoadWidthAt(Cursor)+1.0,5.0,22.0);
   Right:=Vector3(Result.Forward.Z,0,-Result.Forward.X);
   Side:=TVector3.DotProduct(Delta,Right);

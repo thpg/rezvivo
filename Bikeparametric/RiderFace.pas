@@ -31,6 +31,8 @@ type
   TFaceSimulationState = record
     View:TRiderFaceViewState;
     OverrideExpression,WasActive,Suspended,Gpu:Boolean;
+    CyclingSeed:Cardinal;
+    RelaxLips:Single;
     Requested,Controls,EyeControls:TVector3;
     RequestedGaze:TVector2;
     RequestedConvergence,Convergence:Single;
@@ -53,6 +55,8 @@ type
     FRestPivot:array[0..RiderFaceJointCount-1]of TTripoVec3;
     FHeadDelta:TMatrix4;
     FValid,FGpu,FOverride,FWasActive,FSuspended:Boolean;
+    FCyclingSeed:Cardinal;
+    FRelaxLips:Single;
     FRequested,FControls,FEyeControls:TVector3;
     FRequestedGaze:TVector2;
     FRequestedConvergence,FConvergence:Single;
@@ -76,7 +80,7 @@ type
     constructor Create(Scene:TCastleScene;Rig:TTripoRig;Height:Single;const JointNodes:array of TTransformNode);
     destructor Destroy;override;
     procedure Update(Dt,Effort:Single;BreathPhase:Double;BreathLoad:Single;FaceTime:Double=0;
-      OnFoot:Boolean=False);
+      OnFoot:Boolean=False; Drink:Single=0; Glance:Single=0);
     procedure Follow(const HeadDelta:TMatrix4);
     procedure AttachGpu(Effect:TEffectNode);
     procedure DetachGpu;
@@ -93,6 +97,8 @@ type
     property Revision:QWord read FRevision;
     property Gpu:Boolean read FGpu write SetGpu;
     property Suspended:Boolean read FSuspended write FSuspended;
+    property CyclingSeed:Cardinal read FCyclingSeed write FCyclingSeed;
+    property RelaxLips:Single read FRelaxLips;
     property Controls:TVector3 read FControls;
     property EyeControls:TVector3 read FEyeControls;
     function GeometricEyes:Boolean;
@@ -101,7 +107,7 @@ function RiderFaceVisibility(Distance,Facing,Pixels:Single):Single;
 function RiderFaceStrain(Effort:Single):Single;
 function RiderFaceBlink(Time:Double):Single;
 implementation
-uses Math,SysUtils,CastleRenderOptions,CastleRenderContext,CastleQuaternions;
+uses Math,SysUtils,CastleRenderOptions,CastleRenderContext,CastleQuaternions,RiderCyclingExpression;
 function TRiderFace.NeedsNativeFacialPose:Boolean;
 begin
   { The far compute gait currently owns neutral facial joints. Preserve the
@@ -116,9 +122,45 @@ end;
 function Ramp(A,B,X:Single):Single;
 begin Result:=EnsureRange((X-A)/(B-A),0,1);Result:=Result*Result*(3-2*Result) end;
 function RiderFaceBlink(Time:Double):Single;
+const
+  { Uneven intervals, including a light second blink. Keeping the clock
+    absolute lets the same glance survive a seek, LOD change or replay. }
+  Centre:array[0..6] of Single=(1.85,5.08,9.94,10.32,14.61,18.16,23.04);
+  Amplitude:array[0..6] of Single=(1,0.96,1,0.71,1,0.95,1);
+var T,D:Double;I:Integer;
 begin
-  Result:=EnsureRange(1-Abs(Frac(Time/5.7)*5.7-1.85)/0.105,0,1);
-  Result:=Result*Result*(3-2*Result);
+  T:=Time-26.8*Floor(Time/26.8);
+  for I:=Low(Centre) to High(Centre) do begin
+    D:=T-Centre[I];
+    if D< -0.084 then Break;
+    if D<0.152 then begin
+      { Fast downstroke, a short hold and a slower release. }
+      if D<0 then Result:=Ramp(-0.084,-0.006,D)
+      else Result:=1-Ramp(0.010,0.152,D);
+      Exit(Result*Amplitude[I]);
+    end;
+  end;
+  Result:=0;
+end;
+
+function FocusOffset(Time:Double):TVector2;
+const
+  { Changes of fixation in radians. A gaze can settle for several
+    strides without locking the iris to the exact centre of the eye. }
+  Horizontal:array[0..11] of Single=(0,-0.013,0.007,0.017,-0.005,0.006,
+    0.024,0.008,-0.018,-0.022,0.007,-0.004);
+  Vertical:array[0..11] of Single=(0,0.003,0.009,-0.002,0,0.006,
+    -0.004,-0.002,0.006,0.010,-0.004,0.002);
+  Hold:array[0..11] of Single=(0.33,0.08,0.51,0.12,0.24,0.07,
+    0.39,0.15,0.06,0.22,0.45,0.10);
+var K,N:Integer;S,T:Single;
+begin
+  T:=Time-8.16*Floor(Time/8.16);
+  K:=Min(High(Horizontal),Trunc(T/0.68));
+  N:=(K+1) mod Length(Horizontal);
+  S:=Ramp(0.68*K+Hold[K],0.68*K+Hold[K]+0.081,T);
+  Result:=Vector2(Horizontal[K]+(Horizontal[N]-Horizontal[K])*S,
+    Vertical[K]+(Vertical[N]-Vertical[K])*S);
 end;
 function TRiderFace.GeometricEyes:Boolean;
 begin Result:=FValid and(FCount=RiderFaceJointCount) end;
@@ -256,19 +298,25 @@ begin
 end;
 procedure TRiderFace.Evaluate;
 var I,C,R:Integer;Shift:array[0..RiderFaceJointCount-1]of TVector3;
-  A,BrowAngle,LidAngle,Smile,Strain,Sign,Yaw:Single;Jaw,D,Turn:TTripoMat4;Pivot:TTripoVec3;M:TMatrix4;Q,Rotation:TQuaternion;
+  A,BrowAngle,LidAngle,Smile,Strain,Sign,Yaw,Cheer:Single;Jaw,D,Turn:TTripoMat4;Pivot:TTripoVec3;M:TMatrix4;Q,Rotation:TQuaternion;
 begin
   Inc(FRevision);
   if not FValid then Exit;
   Inc(FEvaluations);A:=DegToRad(16)*FControls.X;Smile:=FControls.Y;Strain:=FControls.Z;
   for I:=0 to RiderFaceJointCount-1 do Shift[I]:=TVector3.Zero;
-  Shift[1]:=Vector3(0,0.0008*Smile-0.0010*Strain,0.0004*Smile-0.0008*Strain)*FScale;
-  Shift[2]:=Vector3(0,-0.001*Smile+0.0020*Strain,0.0005*Smile-0.0008*Strain)*FScale;
+  { Opening the jaw lifts the upper lip during a cheer. A relaxed
+    smile at cruising power should still keep both lips together.
+    Let the commissures relax as the jaw opens. This preserves a soft
+    upper arch instead of turning a shout into an exaggerated V. }
+  Cheer:=EnsureRange((FControls.X-0.058)/0.28,0.0,1.0);
+  Cheer:=Cheer*Cheer*(3-2*Cheer);
+  Shift[1]:=Vector3(0,(-0.00022+0.0105*Cheer)*Smile-0.0010*Strain,0.0002*Smile-0.0008*Strain)*FScale;
+  Shift[2]:=Vector3(0,(0.0010-0.0040*Cheer)*Smile+0.0020*Strain,0.0008*Smile-0.0008*Strain)*FScale;
   for I:=0 to 1 do begin
     Sign:=1-2*I;
-    Shift[3+I]:=Vector3(Sign*(0.006*Smile+0.0005*Strain),0.006*Smile-0.0060*Strain,-0.001*Smile-0.0012*Strain)*FScale;
-    Shift[5+I]:=Vector3(Sign*(0.001*Smile-0.0008*Strain),0.004*Smile+0.0035*Strain,0.001*Smile+0.0015*Strain)*FScale;
-    Shift[7+I]:=Vector3(-Sign*0.0025*Strain,0.0012*Smile-0.0060*Strain,0.0010*Strain)*FScale;
+    Shift[3+I]:=Vector3(Sign*(0.0071*Smile+0.0005*Strain),(0.0053-0.0012*Cheer)*Smile-0.0060*Strain,-0.0015*Smile-0.0012*Strain)*FScale;
+    Shift[5+I]:=Vector3(Sign*(0.001*Smile-0.0008*Strain),0.0052*Smile+0.0035*Strain,0.0022*Smile+0.0015*Strain)*FScale;
+    Shift[7+I]:=Vector3(-Sign*0.0025*Strain,0.0019*Smile-0.0060*Strain,0.0010*Strain)*FScale;
   end;
   Pivot:=FRestPivot[0];
   Jaw:=Mat4FromQuat(TripoRig.QuatFromAxisAngle(1,0,0,A));
@@ -290,11 +338,11 @@ begin
     end;
     if I in [9..14]then begin
       if I in [9,11]then LidAngle:=DegToRad(37)*(FEyeControls.X+
-        (1-FEyeControls.X)*(Strain*0.30-Smile*(1-Strain)*0.083));
+        (1-FEyeControls.X)*(Strain*0.265-(0.061*FVisibility+Smile*0.036)*(1-Strain)));
       { A small lower-lid rise follows the cheek. The lid still reaches
         exactly the same endpoint at full closure. }
       if I in [10,12]then LidAngle:=-DegToRad(12)*(FEyeControls.X+
-        (1-FEyeControls.X)*(Strain*0.65+Smile*(1-Strain)*0.12));
+        (1-FEyeControls.X)*(Strain*0.60+Smile*(1-Strain)*0.156));
       if I<13 then begin
         Turn:=Mat4FromQuat(TripoRig.QuatFromAxisAngle(1,0,0,LidAngle));
         Rotation:=CastleQuaternions.QuatFromAxisAngle(Vector3(1,0,0),LidAngle,True);
@@ -324,21 +372,10 @@ begin
   end;
   if FGpu and(FPalette<>nil)then begin FPalette.Send(FMatrices);Inc(FUploads) end;
 end;
-{ Cycling uses the same face joints as the editor and spectators. A relaxed
-  smile stays visible at cruising power. Close to a sprint the cheeks relax,
-  the mouth opens with each breath and the brow takes over. The two slow
-  variations use replay time and the existing, smoothed effort signal. }
-function CyclingExpression(Jaw,Exertion:Single;Time:Double):TVector3;
-var Smile,Variation,Focus:Single;
-begin
-  Variation:=0.083*Sin(0.82*Time+0.6)+0.041*Sin(1.43*Time-0.8);
-  Focus:=Ramp(0.30,1.0,Exertion);
-  Smile:=0.727-0.340*Focus+(1-0.73*Focus)*Variation;
-  Result:=Vector3(0.042+Jaw*(0.54+0.32*Exertion),Smile,Exertion*(0.20+0.23*Exertion));
-end;
 procedure TRiderFace.Update(Dt,Effort:Single;BreathPhase:Double;BreathLoad:Single;FaceTime:Double;
-  OnFoot:Boolean);
-var Target,EyeTarget:TVector3;Jaw,Load,Strain,Step,Convergence:Single;Active,Reactivated:Boolean;
+  OnFoot:Boolean; Drink,Glance:Single);
+var Target,EyeTarget:TVector3;Jaw,Load,Strain,Step,Convergence,PreviousRelax:Single;Active,Reactivated:Boolean;
+  Ride:TCyclingExpression;Fixation:TVector2;
 begin
   if not FValid or FSuspended then Exit;
   if (FLastSeen<>0)and(GetTickCount64-FLastSeen>300)then FTargetVisibility:=0;
@@ -351,28 +388,58 @@ begin
   if not Active and not FWasActive then Exit;
   if FActive<>nil then if Active<>FWasActive then FActive.Send(Ord(Active));
   FWasActive:=Active;
+  PreviousRelax:=FRelaxLips; FRelaxLips:=0;
   if not Active then begin Inc(FRevision);FControls:=TVector3.Zero;FEyeControls:=TVector3.Zero;FConvergence:=0;ResetNodes;Exit end;
   if FOverride then Target:=FRequested
   else begin
     Load:=EnsureRange((BreathLoad-0.20)/1.15,0,1);
     Jaw:=Load*(0.25+0.23*(0.5+0.5*Sin(BreathPhase*2*Pi)));
-    Strain:=RiderFaceStrain(Effort);
-    if OnFoot then Target:=Vector3(Jaw,0,Strain)
-    else Target:=CyclingExpression(Jaw,Strain,FaceTime);
+    if OnFoot then Target:=Vector3(Jaw,0,RiderFaceStrain(Effort))
+    else begin
+      { Power falls faster than ventilation after a sprint. Keep the
+        exhale until the existing breathing envelope has recovered.
+        Both inputs are in FTP units and already part of each replay. }
+      Strain:=RiderFaceStrain(Max(Effort,BreathLoad));
+      Ride:=SampleCyclingExpression(FCyclingSeed,FaceTime,Jaw,Strain);
+      Target:=Vector3(Ride.Jaw,Ride.Smile,Ride.Strain);
+      FRelaxLips:=Ride.RelaxLips*FVisibility;
+      FaceTime:=Ride.EyeTime;
+    end;
   end;
   { Expressions follow the existing smoothed breathing/load, visibility alone
     fades at the camera boundary. No independent clock that breaks rewind. }
+  { A manually reconstructed sprint has the same lip support as an
+    automatic one. This never changes a spectator's expression. }
+  if FOverride and not OnFoot then
+    FRelaxLips:=FVisibility*Ramp(0.15,0.37,Target.Z)*(1-Ramp(0.30,0.53,Target.Y));
+  if Drink>0 then begin
+    { Release the breathing expression while the nozzle is between the
+      lips. Preserve the ordinary blink and the smoothed visibility. }
+    Target.X:=Target.X+(0.31-Target.X)*Drink;
+    Target.Y:=Target.Y*(1-Drink);
+    Target.Z:=Target.Z*(1-Drink*0.8);
+    FRelaxLips:=FRelaxLips*(1-Drink);
+  end;
   Target:=Target*FVisibility;
   EyeTarget:=TVector3.Zero;Convergence:=0;
   if GeometricEyes then begin
+    Fixation:=Vector2(0,0);
+    if not FOverride or (OnFoot and (FRequestedConvergence<0.01)) then
+      Fixation:=FocusOffset(FaceTime);
     EyeTarget:=Vector3(RiderFaceBlink(FaceTime),
-    FRequestedGaze.X+0.035*Sin(FaceTime*0.31)*Sin(FaceTime*0.73),FRequestedGaze.Y+0.012*Sin(FaceTime*0.43));
+      FRequestedGaze.X+Fixation.X+0.011*Sin(FaceTime*0.31)*Sin(FaceTime*0.73),
+      FRequestedGaze.Y+Fixation.Y+0.005*Sin(FaceTime*0.43));
     { The upper lid follows a downward gaze. Preserve a full blink and
       keep an eye looking straight ahead entirely open. }
     EyeTarget.X:=EyeTarget.X+(1-EyeTarget.X)*Max(0,FRequestedGaze.Y)*0.70;
+    if Glance>0 then begin
+      EyeTarget.Y:=EyeTarget.Y-0.048*Glance;
+      EyeTarget.Z:=EyeTarget.Z+0.155*Glance;
+      EyeTarget.X:=EyeTarget.X+(1-EyeTarget.X)*0.12*Glance;
+    end;
     EyeTarget:=EyeTarget*FVisibility;Convergence:=FRequestedConvergence*FVisibility;
   end;
-  if not Reactivated and (Convergence=FConvergence) and((Target-FControls).LengthSqr<1e-12)and((EyeTarget-FEyeControls).LengthSqr<1e-12)then begin
+  if not Reactivated and (PreviousRelax=FRelaxLips) and (Convergence=FConvergence) and((Target-FControls).LengthSqr<1e-12)and((EyeTarget-FEyeControls).LengthSqr<1e-12)then begin
     { CPU body posing resets joint nodes each frame. Reapply a held facial
       expression there; the GPU palette can remain unchanged. }
     if not FGpu then Evaluate;
@@ -406,6 +473,7 @@ begin
   Result.Add('facing',FFacing);Result.Add('pixels',FPixels);Result.Add('evaluations',Int64(FEvaluations));
   Result.Add('uploads',Int64(FUploads));Result.Add('jaw',FControls.X);Result.Add('smile',FControls.Y);
   Result.Add('strain',FControls.Z);Result.Add('manual',FOverride);Result.Add('joints',FCount);
+  Result.Add('relaxed_lips',FRelaxLips);
   Result.Add('geometric_eyes',GeometricEyes);Result.Add('blink',FEyeControls.X);
   if FValid then begin
     Q:=CastleQuaternions.QuatFromAxisAngle(FRestR[0]).Conjugate*
@@ -419,6 +487,7 @@ var I:Integer;
 begin
   State.Gpu:=FGpu;
   State.OverrideExpression:=FOverride;
+  State.CyclingSeed:=FCyclingSeed; State.RelaxLips:=FRelaxLips;
   State.WasActive:=FWasActive;
   State.Suspended:=FSuspended;
   State.Requested:=FRequested;State.RequestedGaze:=FRequestedGaze;
@@ -437,6 +506,7 @@ begin
   { Pose-node values were restored with the packet. Do not reset them here. }
   FGpu:=State.Gpu;
   FOverride:=State.OverrideExpression;
+  FCyclingSeed:=State.CyclingSeed; FRelaxLips:=State.RelaxLips;
   FWasActive:=State.WasActive;
   FSuspended:=State.Suspended;
   FRequested:=State.Requested;FRequestedGaze:=State.RequestedGaze;

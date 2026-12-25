@@ -1,4 +1,4 @@
-unit AvatarDenimMaterial;
+﻿unit AvatarDenimMaterial;
 {$mode objfpc}{$H+}
 interface
 uses X3DNodes,TripoRig,AvatarGlbIO;
@@ -19,36 +19,69 @@ const
     ' float sx=sign(p.x),x=abs(p.x),knee=p.y-.525;'+#10+
     ' vec2 rear=adSmooth(-.079,-.004,p.z),front=adSmooth(-.019,.051,p.z),mask=adSmooth(.013,.066,x);'+#10+
     ' vec3 d=vec3(x-.114,knee,p.z+.022);'+#10+
-    ' float compressed=1.-rear.x,weight=.00125+.0023*bend;'+#10+
+    ' float compressed=1.-rear.x,weight=.0015+.00165*smoothstep(.02,.85,bend);'+#10+
     ' vec4 fold=vec4(0.),k=vec4(0.);'+#10+
+    ' // The cloth bridges the narrow sides of the knee. Reduce the spare'+#10+
+    ' // length when the front is pulled tight or the back folds onto itself.'+#10+
+    ' vec2 release=adSmooth(.115,.227,p.y),rise=adSmooth(.325,.52,p.y),fall=adSmooth(.53,.806,p.y);'+#10+
+    ' float pull=smoothstep(.03,.81,bend),tension=1.-.52*pull;'+#10+
+    ' float extra=.0046*release.x+.0048*rise.x;'+#10+
+    ' fold.w=extra*(1.-fall.x)*tension;'+#10+
+    ' fold.y=((.0046*release.y+.0048*rise.y)*(1.-fall.x)-extra*fall.y)*tension;'+#10+
     ' if(abs(knee)<.22){'+#10+
-    '  adRidge(d+vec3(0,.057,0),vec3(.21,1.,-.16),.037,weight,99.,.34*sx,k);'+#10+
-    '  adRidge(d-vec3(0,.063,0),vec3(-.26,1.,.12),.046,weight*.84,84.,-.5*sx,k);'+#10+
+    '  adRidge(d+vec3(0,.039,0),vec3(.39,1.,-.24),.036,weight,99.,.34*sx,k);'+#10+
+    '  adRidge(d-vec3(0,.051,0),vec3(-.38,1.,.24),.044,weight*.92,86.,-.4*sx,k);'+#10+
     '  fold+=k*compressed;fold.z-=k.w*rear.y;'+#10+
-    '  adRidge(d-vec3(0,.067,0),vec3(.42,1.,-.22),.042,.0008+.0010*bend,90.,1.3,fold);'+#10+
-    '  float pull=clamp(bend*1.6,0.,1.);'+#10+
-    '  adRidge(d+vec3(0,.082,0),vec3(.51,1.,.17),.041,.0015-.0009*pull,104.,1.6*sx,fold);'+#10+
+    '  adRidge(d-vec3(0,.078,0),vec3(.46,1.,-.22),.044,.0018-.0009*pull,76.,1.3+.38*sx,fold);'+#10+
+    '  adRidge(d+vec3(0,.070,0),vec3(.55,1.,.24),.048,.0021-.0010*pull,92.,1.6*sx,fold);'+#10+
     ' }'+#10+
     ' if(p.y>.66){'+#10+
     '  vec4 lap=vec4(0.);'+#10+
     '  d.y=p.y-.832;'+#10+
-    '  float gather=.00080+.0017*smoothstep(.02,.38,hip);'+#10+
+    '  float gather=.0011+.0015*smoothstep(.02,.38,hip);'+#10+
     '  adRidge(d,vec3(.34,1.,.095),.051,gather,112.,.42*sx,lap);'+#10+
     '  adRidge(d-vec3(0.,.023,0.),vec3(-.39,1.,.08),.041,.00082+.00054*hip,89.,1.1,lap);'+#10+
     '  fold+=lap*front.x;fold.z+=lap.w*front.y;'+#10+
     ' }'+#10+
     ' if(p.y<.32){'+#10+
     '  d.y=p.y-.142;'+#10+
-    '  adRidge(d,vec3(.32,1.,.17),.053,.0033,91.,.55*sx,fold);'+#10+
-    '  adRidge(d-vec3(0,.056,0),vec3(-.27,1.,-.35),.061,.0026,74.,.3-.42*sx,fold);'+#10+
+    '  adRidge(d,vec3(.46,1.,.13),.055,.0041,86.,.55*sx,fold);'+#10+
+    '  adRidge(d-vec3(0,.056,0),vec3(-.39,1.,-.49),.066,.0031,68.,.3-.42*sx,fold);'+#10+
     ' }'+#10+
     ' fold.x*=sx;return (fold*mask.x+vec4(fold.w*mask.y*sx,0.,0.,0.))*stiff;}';
 
   DenimFS=
     'varying vec4 adRest;uniform float adDenim;'+#10+
     'float adSeam=0.0,adStitch=0.0,adWear=0.0;'+#10+
-    'float adLine(float d,float w){float aa=max(fwidth(d),.00025);return 1.0-smoothstep(w-aa,w+aa,abs(d));}'+#10+
+    'float adLine(float d,float w){float aa=max(.66*fwidth(d),.00025);return min(1.,w/aa)*(1.-smoothstep(abs(w-aa),w+aa,abs(d)));}'+#10+
     'float adSegment(vec2 p,vec2 a,vec2 b){vec2 v=b-a;return length(p-a-v*clamp(dot(p-a,v)/dot(v,v),0.0,1.0));}'+#10+
+    ' // Soft ridges between the load-bearing folds. Evaluate the continuous'+#10+
+    ' // surface before filtering it, to keep derivatives of derivatives out.'+#10+
+    ' float adPucker(float d,float w){'+#10+
+    '   float t=clamp(d/w,-5.,5.);'+#10+
+    '   return 2.2*t*exp2(-1.85*t*t);'+#10+
+    ' }'+#10+
+    ' float adPleats(vec3 r,float front,float back,float s){'+#10+
+    '   float t=abs(r.x)-.108,z=r.z+.019,sy=sign(r.x);'+#10+
+    '   float hollow=1.-smoothstep(-.105,.050,r.z);'+#10+
+    '   float k=r.y-.521-.010*sy;'+#10+
+    '   float flank=smoothstep(.011,.079,abs(r.x))*(1.-.56*front);'+#10+
+    '   float fan=.00093*adPucker(k+.029+.54*t-.24*z,.014)'+#10+
+    '     +.00115*adPucker(k-.012-.38*t+.31*z,.016)'+#10+
+    '     +.00070*adPucker(k-.047-.45*t+.12*z,.011);'+#10+
+    '   float hip=r.y-.806+.007*sy-.16*sy*t;'+#10+
+    '   float thigh=.00080*adPucker(hip+.005-.34*t-.43*z,.012)'+#10+
+    '     +.00079*adPucker(hip+.046-.52*t+.29*z,.017)'+#10+
+    '     +.00053*adPucker(hip-.034+.31*t+.09*z,.012);'+#10+
+    '   float ankle=r.y-.181+.007*sy;'+#10+
+    '   float stack=.0012*adPucker(ankle+.048+.34*t+.12*z,.011)'+#10+
+    '     +.0011*adPucker(ankle+.006-.41*t-.35*z,.012)'+#10+
+    '     +.00094*adPucker(ankle-.044+.58*t+.32*z,.018);'+#10+
+    '   float drift=.022*sin(26.*r.y+sy);'+#10+
+    '   float hang=adPucker(s-.044+drift,.019)*smoothstep(.20,.39,r.y)*(1.-smoothstep(.72,.86,r.y));'+#10+
+    '   return (fan*flank*(.83+.47*hollow)+stack*smoothstep(.106,.152,r.y)'+#10+
+    '     +thigh*smoothstep(.018,.083,abs(r.x))*(1.-.38*back)+.00092*hang)*mix(.60,1.,adDenim);'+#10+
+    ' }'+#10+
     'void PLUG_fragment_eye_space(const vec4 p,inout vec3 n){'+#10+
     ' vec3 r=adRest.xyz;float x=abs(r.x),y=r.y;vec2 q=vec2(x,y);'+#10+
     ' float front=smoothstep(-.02,.045,r.z),back=1.0-smoothstep(-.085,-.025,r.z);'+#10+
@@ -64,26 +97,43 @@ const
     ' bd=mix(adSegment(q,vec2(.041,.933),vec2(.143,.925)),bd,adDenim);'+#10+
     ' float yoke=adSegment(q,vec2(0,.961),vec2(.187,.992));'+#10+
     ' float side=adRest.w;float sideMask=smoothstep(.131,.156,x)*(1.0-smoothstep(.965,1.005,y));'+#10+
-    ' float seams=max(waist,max(front*adLine(min(fly,min(pocket,coin)),.0018),back*adLine(min(bd,yoke),.0018)));'+#10+
-    ' seams=max(seams,adLine(side,.00135)*sideMask*(1.-smoothstep(.002,.007,fwidth(side))));'+#10+
-    ' seams=max(seams,adLine(y-.113,.0015));adSeam=seams;'+#10+
+    ' float fd=min(fly,min(pocket,coin));'+#10+
+    ' float foldover=min(bd,yoke);'+#10+
+    ' float pocketMouth=adSegment(q,vec2(.041,.956),vec2(.143,.946));'+#10+
+    ' float seam=max(front*adLine(fd,.00185),back*adLine(foldover,.0021));'+#10+
+    ' float panels=max(adLine(side,.00174),.44*adLine(side-.005,.00130))*sideMask;'+#10+
+    ' float sideFade=1.-smoothstep(.004,.016,fwidth(side));'+#10+
+    ' float hem=adLine(y-.113,.0016);'+#10+
+    ' adSeam=max(max(waist,hem),max(seam*(.72-.17*back),panels*sideFade));'+#10+
     ' float stitchDist=min(abs(bd-.0045),abs(bd-.0075));'+#10+
-    ' float stitches=max(back*adLine(stitchDist,.00055),front*adLine(abs(min(pocket,fly)-.0045),.00055));'+#10+
-    ' stitches=max(stitches,.75*adLine(abs(y-.967)-.004,.00055));'+#10+
+    ' float stitches=max(back*adLine(stitchDist,.00068),front*adLine(abs(fd-.0045),.00072));'+#10+
+    ' stitches=max(stitches,.84*adLine(min(abs(abs(y-.967)-.004),abs(y-.119)),.00076));'+#10+
+    ' stitches=max(stitches,sideMask*sideFade*adLine(side-.0033,.00079));'+#10+
     ' float threadPhase=(x+y)*235.0,foot=fwidth(threadPhase);'+#10+
     ' float dash=.63+.37*cos(6.2831853*threadPhase)*exp2(-8.0*foot*foot);adStitch=stitches*dash;'+#10+
     ' float kneeWear=(y-.56)/.11,thighWear=(y-.74)/.18;'+#10+
     ' float faded=(exp(-kneeWear*kneeWear)*.16+exp(-thighWear*thighWear)*.09)*front*adDenim;'+#10+
     ' float warp=sin(r.x*271.0+sin(y*27.0)*.7),slub=sin(r.x*613.0+y*3.0);'+#10+
     ' float fadeFilter=exp2(-8.0*pow(fwidth(r.x*98.0),2.0));'+#10+
-    ' adWear=faded+.020*warp*fadeFilter+.014*slub*fadeFilter;'+#10+
-    ' float h=.0007*seams+.00025*stitches;'+#10+
+    ' float pucker=0.;'+#10+
+    ' float px=max(max(fwidth(y),fwidth(r.x)),fwidth(r.z));'+#10+
+    ' float detail=1.-smoothstep(.003,.016,px);'+#10+
+    ' // No derivative in the discarded branch. The support ends after'+#10+
+    ' // the gradient weight reaches zero, with room for a pixel quad.'+#10+
+    ' if(px<.030)pucker=adPleats(r,front,back,side);'+#10+
+    ' float joint=.0018*exp2(-19000.*side*side)*sideMask;'+#10+
+    ' float facing=max(exp2(-17300.*fd*fd)*front,exp2(-15400.*foldover*foldover)*back);'+#10+
+    ' float cut=.0007*exp2(-19500.*(y-.113)*(y-.113));'+#10+
+    ' float h=joint+.00099*facing+cut+pucker;'+#10+
+    ' float pocketShade=.17*back*adDenim*adLine(pocketMouth,.0021)+.12*front*adLine(pocket,.0019);'+#10+
+    ' adWear=faded+(.030*warp+.018*slub)*fadeFilter'+#10+
+    '   +detail*(mix(.067,.10,adDenim)*(facing+416.*joint)+46.*pucker)-pocketShade;'+#10+
     ' vec3 dx=dFdx(p.xyz),dy=dFdy(p.xyz),N=normalize(n),a=cross(dy,N),b=cross(N,dx);float det=dot(dx,a);'+#10+
-    ' if(det*det>1e-12*dot(dx,dx)*dot(dy,dy)){vec3 grad=(a*dFdx(h)+b*dFdy(h))/det;grad*=min(1.0,.45/max(length(grad),1e-8));n=normalize(N-grad);}'+#10+
+    ' if(det*det>1e-12*dot(dx,dx)*dot(dy,dy)){vec3 grad=(a*dFdx(h)+b*dFdy(h))/det;grad*=min(detail,.52/max(length(grad),1e-8));n=normalize(N-grad);}'+#10+
     '}'+#10+
     'void PLUG_main_texture_apply(inout vec4 c,const vec3 n){'+#10+
-    ' c.rgb*=1.0+adWear+.09*adSeam;'+#10+
-    ' c.rgb=mix(c.rgb,mix(c.rgb*.83,c.rgb*.65+vec3(.19,.125,.056),adDenim),adStitch*.72);'+#10+
+    ' c.rgb*=1.0+adWear-.31*adSeam;'+#10+
+    ' c.rgb=mix(c.rgb,mix(c.rgb*.77,c.rgb*.67+vec3(.31,.18,.082),adDenim),adStitch*.90);'+#10+
     '}';
 
 procedure ApplyAvatarDenim(Shape:TShapeNode;Rig:TTripoRig;Doc:TGlbDoc;Deform,Denim:Boolean);

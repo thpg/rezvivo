@@ -340,11 +340,11 @@ begin
     ' float armSide=1-2*side,p=fract(phase+side*.5),angleP=2*PI*p;'#10 +
     ' float la=length(bindPos(elbow)-bindPos(shoulder)),lb=length(bindPos(hand)-bindPos(elbow));'#10 +
     ' float reachBias=clamp(((la+lb)/max(.1,scale)-.586)*28.,-1.,1.);'#10 +
-    ' float carry=19.2+armSide*.92+1.85*reachBias+amount*(1.15*pace-(4.4+3.45*pace)*cos(angleP-.24)+(1.45+1.6*pace)*cos(2*angleP-.32));'#10 +
-    ' float swing=blend(chestLean-5.8-.71*reachBias+amount*(1.23-cos(angleP-.02-.14*cos(angleP))*blend(5,13,pace)*(1.-.054*reachBias)),-cos(angleP)*blend(25,39,runPace)*amount,run);'#10 +
+    ' float carry=19.2+armSide*.92+1.85*reachBias+amount*(2.6+1.25*pace-(4.9+3.6*pace)*cos(angleP-.54)+(1.17+1.3*pace)*cos(2*angleP-.82));'#10 +
+    ' float swing=blend(chestLean-5.8-.71*reachBias+amount*(-.37-cos(angleP-.14-.10*cos(angleP))*blend(6.6,14.4,pace)*(1.-.054*reachBias)),-cos(angleP)*blend(25,39,runPace)*amount,run);'#10 +
     ' float flex=blend(carry,blend(78,88,runPace)+blend(9,15,runPace)*sin(angleP-.2),run);'#10 +
     ' float outward=.148+amount*(.022*sin(angleP-.67)+.01*cos(2*angleP-.5));'#10 +
-    ' protraction[side]=(1.-run)*1.25-blend(3.,blend(6,10,runPace),run)*amount*cos(2*PI*p-.12);float elevation=blend(-4.4+1.9*amount,.6,run)+amount*blend(.6,1.7,run)*sin(2*PI*p-.3);'#10 +
+    ' protraction[side]=(1.-run)*1.25-blend(3.45,blend(6,10,runPace),run)*amount*cos(2*PI*p-.12*run);float elevation=blend(-4.4+1.9*amount,.6,run)+amount*blend(.97,1.7,run)*sin(2*PI*p-.3);'#10 +
     ' int clavicle=armId(side,0);if(validJoint(clavicle)){vec4 cq=qmul(qaxis(up,radians(-armSide*protraction[side])),qaxis(fwd' +
     ',radians(armSide*elevation)));setWorld(clavicle,qmul(chestQ,qmul(cq,matrixq(bindWorld(clavicle)))),false);}'#10 +
     ' vec3 af=qrot(chestQ,fwd),al=qrot(chestQ,lat),au=qrot(chestQ,up);'#10 +
@@ -372,12 +372,12 @@ begin
     ' if(validJoint(index)&&validJoint(little)&&validJoint(middle)){'#10 +
     '  vec3 palm=norm3(cross(bindPos(index)-bindPos(little),bindPos(middle)-bindPos(hand)));palm*=armSide;'#10 +
     '  palm=qrot(qmul(hq,qconj(matrixq(bindWorld(hand)))),palm);palm=norm3(palm-axis*dot(palm,axis));'#10 +
-    '  vec3 want=al*armSide+af*((1.-run)*(.37+amount*.155*cos(angleP-.94)));want=norm3(want-axis*dot(want,axis));float angle=a' +
+    '  vec3 want=al*armSide+af*((1.-run)*(.37+amount*.201*cos(angleP-.98)));want=norm3(want-axis*dot(want,axis));float angle=a' +
     'tan(dot(axis,cross(palm,want)),dot(palm,want));hq=qmul(qaxis(axis,angle),hq);'#10 +
     ' }'#10 +
     ' if(run<1.){'#10 +
-    '  hq=qmul(qaxis(lat,radians((1.-run)*(12.+amount*(5.2*sin(angleP-.39)-1.9)))),hq);'#10 +
-    '  hq=qmul(qaxis(fwd,radians(armSide*(1.-run)*(2.6+amount*1.35*sin(angleP-.65)))),hq);'#10 +
+    '  hq=qmul(qaxis(lat,radians((1.-run)*(12.+amount*(6.7*sin(angleP-.58)-2.65)))),hq);'#10 +
+    '  hq=qmul(qaxis(fwd,radians(armSide*(1.-run)*(2.6+amount*1.68*sin(angleP-.77)))),hq);'#10 +
     ' }'#10 +
     ' setWorld(hand,hq,false);forearmTwist(elbow,hand,armId(side,7),armId(side,8));'#10 +
     '}'#10 +
@@ -415,16 +415,16 @@ begin
     ' }'#10 +
     ' float cycle=2*PI*phase;vec3 pelvis=pelvisAngles(cycle);pelvisYaw=pelvis.x;'#10 +
     ' float lag=radians(blend(blend(110.,206.,pace),blend(65.,165.,max(pace,run)),run));'#10 +
-    ' shoulderYaw=-blend(blend(2.2,5.,pace),blend(4.5,8,runPace),run)*amount*cos(cycle-lag);'#10 +
+    ' shoulderYaw=-blend(blend(2.4,5.65,pace),blend(4.5,8,runPace),run)*amount*cos(cycle-lag);'#10 +
     ' float roll=pelvis.y,chestRoll=-roll*blend(.73,.45,run);'#10 +
-    ' float chestLean=(1.-amount)*(1.-run)*7.4+amount*blend(9.+pace*3.6,blend(3.5,7,runPace),run)+amount*blend(.91,.7,run)*sin(2*cycle-.4);'#10 +
+    ' float chestLean=(1.-amount)*(1.-run)*7.4+amount*blend(11.15+pace*4.25,blend(3.5,7,runPace),run)+amount*blend(1.16,.7,run)*sin(2*cycle-.4);'#10 +
     ' orientBody(0,pelvisYaw,roll,pelvis.z);'#10 +
     ' orientBody(1,blend(pelvisYaw,shoulderYaw,.35),roll*.35,chestLean*.45);'#10 +
     ' orientBody(2,blend(pelvisYaw,shoulderYaw,.72),chestRoll*.5,chestLean*.78);'#10 +
     ' orientBody(3,shoulderYaw,chestRoll,chestLean);'#10 +
     ' chestQ=bodyRotation(shoulderYaw,chestRoll,chestLean);'#10 +
     ' orientBody(4,shoulderYaw*.28,chestRoll*.25,chestLean*blend(.58,.35,run));'#10 +
-    ' orientBody(5,shoulderYaw*.08,chestRoll*.05,amount*.6);'#10 +
+    ' orientBody(5,shoulderYaw*.08,chestRoll*(.05+.12*(1.-run)),amount*(.6+(1.-run)*(1.21+.73*sin(2*cycle-1.11)+.16*sin(cycle+.73))));'#10 +
     ' for(int i=0;i<2;i++){'#10 +
     '  constrainSwing(i);vec3 target=feet[i].ankle-offset,pole=fwd+lat*((1-2*i)*.025);twoBone(leg(i,0),leg(i,1),leg(i,2),target,pole);setWorld(leg(i,2),footOrient[i]' +
     ',false);'#10 +

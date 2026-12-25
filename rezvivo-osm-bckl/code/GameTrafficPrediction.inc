@@ -177,12 +177,15 @@ begin
 end;
 
 procedure TLaneManager.UpdateForecastLimits;
-var I,J,Last:Integer;T,Alignment,PreviewLimit:Single;D,Correction:TVector3;
+const PreviewDeceleration=2.0; ReactionTime=1.5;
+var I,J,Last:Integer;T,Alignment,PreviewLimit,FreeDistance,SafeClosing:Single;D,Correction:TVector3;
 begin
   if not FForecastLimitsDirty then Exit;
   FForecastLimitsDirty:=False;
   Last:=Min(FCount,Length(FForecast))-1;
-  for I:=0 to Last do if FForecast[I].Valid then FForecast[I].SpeedLimit:=MaxSpeed;
+  for I:=0 to Last do if FForecast[I].Valid then begin
+    FForecast[I].SpeedLimit:=MaxSpeed;FForecast[I].LimitPeer:=-1;
+  end;
   { Gentle advance braking when the future occupied envelopes meet. The
     normal following/junction solver still owns the final stopping distance. }
   for I:=0 to Last do if FForecast[I].Valid and(FForecast[I].Speed>0.5)then
@@ -201,18 +204,33 @@ begin
       { Apply advance braking as a bounded acceleration over elapsed preview
         time, not an instantaneous percentage loss at every replan. Close
         physical gaps still have the ordinary stopping-distance limit. }
-      PreviewLimit:=Max(0,FForecast[I].Speed-Min(2.0,FForecast[I].Speed/(T+1.5))*FPreviewStep);
+      PreviewLimit:=Max(0,FForecast[I].Speed-Min(PreviewDeceleration,
+        FForecast[I].Speed/(T+ReactionTime))*FPreviewStep);
+      { The preview also tests future acceleration. Two slow participants
+        can keep predicting the same distant conflict and brake each other
+        to walking pace. Reserve reaction time and braking distance at the
+        actual closing speed. Keep the long preview for choosing a line. }
+      if ((FRiders[I].Kind=tpkRider) or (FRiders[J].Kind=tpkRider)) and
+         (Abs(Alignment)>=0.65) then begin
+        FreeDistance:=Max(0.0,Hypot(Correction.X,Correction.Z)-
+          Hypot(FRiders[I].HalfLength,FRiders[I].HalfWidth)-
+          Hypot(FRiders[J].HalfLength,FRiders[J].HalfWidth)-0.2);
+        SafeClosing:=Sqrt(Sqr(PreviewDeceleration*ReactionTime)+
+          2*PreviewDeceleration*FreeDistance)-PreviewDeceleration*ReactionTime;
+        PreviewLimit:=Max(PreviewLimit,SafeClosing+Min(0.0,FForecast[J].Speed*Alignment));
+      end;
       { Forecasting acceleration toward the road speed must not repeatedly
         brake a convoy below its leader's speed. Matching the leader already
         prevents that future catch; the ordinary gap solver still brakes
         harder whenever the actual following distance requires it. }
       if Alignment>0.5 then PreviewLimit:=Max(PreviewLimit,FForecast[J].Speed*Alignment);
+      if PreviewLimit<FForecast[I].SpeedLimit then FForecast[I].LimitPeer:=J;
       FForecast[I].SpeedLimit:=Min(FForecast[I].SpeedLimit,PreviewLimit);
     end;
 end;
 
 function TLaneManager.ForecastConflict(A,B:Integer;ShiftA:Single;ShiftB:Single):Single;
-var K:Integer;P0,P1,Q0,Q1,D0,D1,DA,DB,CA,CB:TVector3;
+var K:Integer;P0,P1,Q0,Q1,D0,D1,DA,DB,EndA,EndB,CA,CB:TVector3;
     EnterAt,LeaveAt,T0,T1,Reach,TransitionA,TransitionB:Single;
   function Transition(I:Integer;Shift:Single):Single;
   begin
@@ -251,20 +269,78 @@ var K:Integer;P0,P1,Q0,Q1,D0,D1,DA,DB,CA,CB:TVector3;
   end;
   function AxisClear(const Axis:TVector3):Boolean;
   var X,V,R,Lo,Hi,Swap,C,S:Single;
-    function Extent(I,Sample:Integer):Single;
+    function Extent(I:Integer;const Heading:TVector3):Single;
     begin
-      C:=Abs(TVector3.DotProduct(Axis,FForecast[I].Directions[Sample]));
-      S:=Abs(Axis.X*FForecast[I].Directions[Sample].Z-Axis.Z*FForecast[I].Directions[Sample].X);
+      C:=Abs(TVector3.DotProduct(Axis,Heading));
+      S:=Abs(Axis.X*Heading.Z-Axis.Z*Heading.X);
       Result:=FRiders[I].HalfLength*C+FRiders[I].HalfWidth*S;
     end;
   begin
-    R:=Max(Extent(A,K),Extent(A,K+1))+Max(Extent(B,K),Extent(B,K+1))+0.12;
+    R:=Max(Extent(A,DA),Extent(A,EndA))+Max(Extent(B,DB),Extent(B,EndB))+0.12;
     X:=TVector3.DotProduct(D0,Axis);V:=TVector3.DotProduct(D1-D0,Axis);
     if Abs(V)<0.000001 then Exit(Abs(X)<R);
     Lo:=(-R-X)/V;Hi:=(R-X)/V;
     if Lo>Hi then begin Swap:=Lo;Lo:=Hi;Hi:=Swap end;
     EnterAt:=Max(EnterAt,Lo);LeaveAt:=Min(LeaveAt,Hi);
     Result:=EnterAt<=LeaveAt;
+  end;
+  function Hit:Boolean;
+  begin
+    EnterAt:=0;LeaveAt:=1;
+    Result:=AxisClear(DA) and AxisClear(Vector3(-DA.Z,0,DA.X)) and
+      AxisClear(DB) and AxisClear(Vector3(-DB.Z,0,DB.X));
+  end;
+  { A half-second box enclosing both headings can touch the next lane
+    even though the vehicles turn past each other. Only refine a possible
+    hit, on guided turns. Sweep shorter intervals continuously along the
+    two published paths, keeping the lane shifts at both endpoints. }
+  function ConfirmTurn:Boolean;
+  const Steps=6;
+  type TArc=record
+    S,Travel:Single;
+    Correction0,Correction1,StartDir,EndDir:TVector3;
+  end;
+  var ArcA,ArcB:TArc;I:Integer;U,Coarse:Single;P,Q:TVector3;
+    function Prepare(H:Integer;const Start,Finish:TVector3;out Arc:TArc):Boolean;
+    var Pos,D:TVector3;
+    begin
+      Result:=False;
+      if FRiders[H].FreeMotion or FRiders[H].ManualSteering or
+         not FRiders[H].Intent.Ready or FRiders[H].Intent.BackOut then Exit;
+      Arc.S:=FForecast[H].Distances[K];
+      Arc.Travel:=FForecast[H].Distances[K+1]-Arc.S;
+      Arc.StartDir:=FForecast[H].Directions[K];Arc.EndDir:=FForecast[H].Directions[K+1];
+      if (TVector3.DotProduct(Arc.StartDir,Arc.EndDir)<0) or
+         not TrafficIntentAt(FRiders[H].Intent,Arc.S,Pos,D) then Exit;
+      Arc.Correction0:=Start-Pos;
+      if not TrafficIntentAt(FRiders[H].Intent,Arc.S+Arc.Travel,Pos,D) then Exit;
+      Arc.Correction1:=Finish-Pos;
+      Result:=True;
+    end;
+    function Sample(H:Integer;const Arc:TArc;out Pos,Heading:TVector3):Boolean;
+    begin
+      Result:=TrafficIntentAt(FRiders[H].Intent,Arc.S+Arc.Travel*U,Pos,Heading);
+      if not Result then Exit;
+      Pos:=Pos+Arc.Correction0*(1-U)+Arc.Correction1*U;
+      Heading:=(Arc.StartDir*(1-U)+Arc.EndDir*U).Normalize;
+    end;
+  begin
+    Result:=True;
+    if not (((FRiders[A].Kind=tpkRider) and (FRiders[B].Kind=tpkVehicle)) or
+            ((FRiders[B].Kind=tpkRider) and (FRiders[A].Kind=tpkVehicle))) or
+       ((TVector3.DotProduct(DA,EndA)>0.995) and (TVector3.DotProduct(DB,EndB)>0.995)) then Exit;
+    if not Prepare(A,P0,P1,ArcA) or not Prepare(B,Q0,Q1,ArcB) then Exit;
+    Coarse:=EnterAt;
+    for I:=1 to Steps do begin
+      U:=I/Steps;
+      if not Sample(A,ArcA,P,EndA) or not Sample(B,ArcB,Q,EndB) then begin
+        EnterAt:=Coarse;Exit;
+      end;
+      D1:=Q-P;D1.Y:=0;
+      if Hit then begin EnterAt:=(I-1+EnterAt)/Steps;Exit end;
+      D0:=D1;DA:=EndA;DB:=EndB;
+    end;
+    Result:=False;
   end;
 begin
   Result:=-1;
@@ -289,9 +365,8 @@ begin
       ((Q0.Y-P0.Y)*(Q1.Y-P1.Y)>0)then Continue;
     D0:=Q0-P0;D1:=Q1-P1;D0.Y:=0;D1.Y:=0;
     DA:=FForecast[A].Directions[K];DB:=FForecast[B].Directions[K];
-    EnterAt:=0;LeaveAt:=1;
-    if not AxisClear(DA)or not AxisClear(Vector3(-DA.Z,0,DA.X))or
-      not AxisClear(DB)or not AxisClear(Vector3(-DB.Z,0,DB.X))then Continue;
+    EndA:=FForecast[A].Directions[K+1];EndB:=FForecast[B].Directions[K+1];
+    if not Hit or not ConfirmTurn then Continue;
     T0:=K*0.5;T1:=EnsureRange(EnterAt,0,1)*0.5;
     Exit(T0+T1);
   end;
@@ -390,9 +465,8 @@ begin
     D:=FRiders[A].WorldPosition-FRiders[B].WorldPosition;
     if HeightSeparated(A,B,-D.Y)or
       (D.LengthSqr>Sqr(3+FRiders[A].HalfLength+FRiders[B].HalfLength+2))then Continue;
-    { Use the same footprint as actual movement. A bicycle's box corners
-      may overlap a neighbour while both swept ellipses are still clear. }
-    if FRiders[A].ExternalLine or FRiders[B].ExternalLine then
+    { Use the same footprint as actual movement and turning. }
+    if UseBoxContact(A,B) then
       Limit:=TrafficBoxSweepLimit(D.X,D.Z,Move.X,Move.Z,
         FRiders[A].CollisionDir.X,FRiders[A].CollisionDir.Z,
         FRiders[B].CollisionDir.X,FRiders[B].CollisionDir.Z,3,
@@ -439,7 +513,7 @@ var A,B,J:Integer;D,QueueAxis:TVector3;Clearance,Direct,Reverse,Stalled:Double;
       FRiders[A].HalfLength,FRiders[A].HalfWidth,FRiders[B].HalfLength,FRiders[B].HalfWidth);
     BodiesClear:=Clearance>=0;
     SafelySeparated:=Clearance>0.4;
-    if not FRiders[A].ExternalLine and not FRiders[B].ExternalLine then begin
+    if not UseBoxContact(A,B) then begin
       TrafficPairClearance(D.X,D.Z,
         ArcTan2(FRiders[A].CollisionDir.Z,FRiders[A].CollisionDir.X),
         ArcTan2(FRiders[B].CollisionDir.Z,FRiders[B].CollisionDir.X),Direct,Reverse,

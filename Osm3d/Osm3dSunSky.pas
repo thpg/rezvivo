@@ -47,8 +47,11 @@ begin
     ' rz_sky_ray=position_eye_to_world_space(vec4(vertex_eye.xyz,0.0)).xyz;}';
   P:=TEffectPartNode.Create;P.ShaderType:=stFragment;
   BindDaylight(Self);
+  BindAnimeMaterial(Self,'rz_painted_sky');
   P.Contents:=SUN_DISC_GLSL+SKY_AIR_GLSL+
 'uniform vec3 rz_sky_sun;'+#10+
+'uniform float rz_painted_sky;'+#10+
+'uniform bool castle_ScreenEmission;'+#10+
 'uniform float rz_sky_visible;'+#10+
 'uniform vec4 rz_daylight;'+#10+
 'varying vec3 rz_sky_ray;'+#10+
@@ -117,6 +120,17 @@ begin
 '    float disc=rzSunDisc(r,L)*visible;'+#10+
 '    color.rgb+=vec3(.15,.125,.095)*pow(sunDot,145.)*visible*(.40+.60*warm)*smoothstep(0.,.065,h);'+#10+
 '    color.rgb=mix(color.rgb,tint,clamp(disc+pow(sunDot,1750.)*.29*visible*smoothstep(0.,.025,h),0.,1.));'+#10+
+    '    // Reserve the uncovered sky for GameAnime. Only the original sky'+#10+
+    '    // tint and celestial lights go into the premultiplied foreground.'+#10+
+    '    // CGE blends translucent shapes over this with ordinary source-over.'+#10+
+    '    if(rz_painted_sky>.5 && castle_ScreenEmission){'+#10+
+    '        vec4 base=vec4(color.rgb,1.);'+#10+
+    '        float halo=smoothstep(.9976,.99995,sunDot)*(1.-night)*.95;'+#10+
+    '        float stars=smoothstep(.34,.84,max(base.r,base.b))*night;'+#10+
+    '        float core=smoothstep(.94,.998,dot(base.rgb,vec3(.2126,.7152,.0722)));'+#10+
+    '        color=mix(base*(.024+.095*night),vec4(mix(vec3(1.,.945,.825),base.rgb,.35),1.),halo);'+#10+
+    '        color=mix(color,base,clamp(stars+core*.52,0.,1.));'+#10+
+    '    }'+#10+
 '}';
   SetParts([V,P]);ShareEffectProgram(Self);Effects.Add(Self);
 end;

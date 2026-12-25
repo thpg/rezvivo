@@ -41,7 +41,12 @@ type
     var
       FShapes: array of TShape;
       FLast: TRiderBodyParameters;
-      FApplied, FShinFit, FStandingNeck: Boolean;
+      FEyeCenter:TTripoVec3;
+      FFaceScale,FLipCenterY,FLipCenterZ:Single;
+      FHasLips:Boolean;
+      FLipVertex:Integer;
+      FLipBind:TTripoVec3;
+      FApplied, FShinFit, FStandingNeck, FFittedNeckline: Boolean;
       FRevision: Cardinal;
       FBodyVertexCount: Integer;
       FTargetCount:Integer;
@@ -54,6 +59,7 @@ type
       FHasSeatPoint:Boolean;
       FSeatPoint,FSeatFitted:TVector3;
       FSeatDelta:array[0..RiderBodyTargetCount-1] of TVector3;
+    procedure BindFace(Rig:TTripoRig);
   public
     procedure CaptureFit(var State:TRiderMorphFitState);
     procedure RestoreFit(const State:TRiderMorphFitState);
@@ -69,6 +75,7 @@ type
       const TemplatePositions:TRiderMorphVectors=nil;const TemplateMap:TRiderMorphVectors=nil;
       TopKind:Integer=0;TopScale:Single=1;Panel:TClothingPanel=cpDefault);
     procedure Measure(Rig:TTripoRig; out Height,Inseam:Single);
+    function FittedLipShift(Rig:TTripoRig;out Shift:TTripoVec3):Boolean;
     function SeatedSupport(out Point:TVector3):Boolean;
     property Revision: Cardinal read FRevision;
   end;
@@ -148,10 +155,36 @@ begin
   inherited;
 end;
 
+procedure TRiderBodyMorph.BindFace(Rig:TTripoRig);
+var LE,RE,UpperLip,LowerLip:Integer; L,R,Mouth:TTripoVec3;
+begin
+  { Capture landmarks with the authored vertex positions. ApplyLimbLengths
+    later moves BindWorld to fit each actor, even on a shared evaluator.
+    Mixing that fitted skeleton with the original vertices can move a jaw
+    correction all the way up to the next actor's temples. }
+  FFaceScale:=0; FHasLips:=False;
+  LE:=Rig.JointIndexByName('Face_EyeL');
+  RE:=Rig.JointIndexByName('Face_EyeR');
+  if (LE<0) or (RE<0) then Exit;
+  L:=Rig.JointBindPos(LE); R:=Rig.JointBindPos(RE);
+  FEyeCenter:=V3Scale(V3Add(L,R),0.5);
+  FFaceScale:=V3Len(V3Sub(L,R))/0.060;
+  if FFaceScale<=1e-5 then Exit;
+  UpperLip:=Rig.JointIndexByName('Face_LipUpper');
+  LowerLip:=Rig.JointIndexByName('Face_LipLower');
+  if (UpperLip<0) or (LowerLip<0) then Exit;
+  Mouth:=V3Scale(V3Add(Rig.JointBindPos(UpperLip),Rig.JointBindPos(LowerLip)),0.5);
+  FLipCenterY:=(Mouth.Y-FEyeCenter.Y)/FFaceScale;
+  FLipCenterZ:=(Mouth.Z-FEyeCenter.Z)/FFaceScale;
+  FHasLips:=True;
+end;
+
 function TRiderBodyMorph.Load(const Path: string; Skin: TSkinNode;
   Rig: TTripoRig): Boolean;
 var Source: TCharacterMorphDefinition;
   I, J, V, Count: Integer; Shape: TShapeNode; P: ^TShape;
+  Lip:TVector3;
+  D,Nearest:Single;
 begin
   Result := False;
   if (Skin=nil) or (Rig=nil) then Exit;
@@ -159,7 +192,13 @@ begin
   FResourceKey := CharacterResourceStamp(Path);
   if Source.VertexCount>Rig.VertexCount then
     raise EReadError.Create('Invalid rider body shape header');
+  BindFace(Rig);
+  FLipVertex:=-1;
+  Lip:=Vector3(FEyeCenter.X,FEyeCenter.Y+FLipCenterY*FFaceScale,
+    FEyeCenter.Z+FLipCenterZ*FFaceScale);
+  Nearest:=Sqr(0.006*FFaceScale);
   FShinFit:=Source.ShinFit;
+  FFittedNeckline:=Source.FittedNeckline;
   FBodyVertexCount := Source.VertexCount; FTargetCount := Source.TargetCount;
   FInseamVertex := Source.InseamVertex; FHasInseamPoint := Source.HasInseamPoint;
   FInseamPoint := Source.InseamPoint; FInseamFitted := FInseamPoint;
@@ -194,6 +233,17 @@ begin
       P^.Normals[V] := P^.Normal.FdVector.Items[V];
     end;
     P^.DeltaP := Source.Shapes[I].DeltaP; P^.DeltaN := Source.Shapes[I].DeltaN;
+    { Bind a central seam point once, on the authored head. Its fitted
+      rest position already includes the independent face, fullness and
+      composition fields. The two lip bones do not carry these offsets. }
+    if FHasLips and P^.FaceRegion and (Pos('head',LowerCase(Source.Shapes[I].Name))>0) then
+      for V:=0 to Count-1 do begin
+        D:=(P^.Position[V]-Lip).LengthSqr;
+        if D>=Nearest then Continue;
+        Nearest:=D;
+        FLipVertex:=P^.First+V;
+        FLipBind:=V3(P^.Position[V].X,P^.Position[V].Y,P^.Position[V].Z);
+      end;
   end;
   Result := True;
 end;
@@ -468,6 +518,66 @@ begin
   Pos.Z:=Pos.Z+Band*Side*Rear;
 end;
 
+{ Profile fit only. The jersey follows the slope from the neck to the
+  sleeve, then spans the blades. The existing clavicle weights and pose
+  correctives carry this surface when either hand moves. }
+procedure FitScapulae(var P,N:TVector3;InvWidth,Amount,CrownDrop:Single);
+var
+  X,Side,U,V,W,Q,G,Offset,DX,DY,T,Rear,ScaleZ:Single;
+
+  { Smooth falloff along the rim, with a shorter rise towards the collar. }
+  procedure Support(CX,CY,RX,Below,Above,Slope,Height:Single);inline;
+  var A,B,R,F,H:Single;
+  begin
+    if P.Y<CY then R:=Below else R:=Above;
+    A:=(X-CX-Slope*(P.Y-CY))/RX;
+    B:=(P.Y-CY)/R;
+    F:=1-A*A-B*B;
+    if F<=0 then Exit;
+    H:=-6*Height*F*F;
+    Offset:=Offset+Height*F*F*F;
+    DX:=DX+H*A/RX;
+    DY:=DY+H*(B/R-Slope*A/RX);
+  end;
+begin
+  if (P.Y<=1.139) or (P.Y>=1.545) or (P.Z>=0.021) then Exit;
+  Side:=InvWidth;
+  if P.X<0 then Side:=-Side;
+  X:=P.X*Side;
+  if X>=0.300 then Exit;
+
+  { Round the shoulder crown without lifting the neckline. Transform
+    the normal by the inverse transpose of the Y displacement. }
+  U:=(X-0.154)/0.146;
+  V:=(P.Y-1.411)/0.134;
+  W:=(P.Z+0.088)/0.109;
+  Q:=1-U*U-V*V-W*W;
+  if Q>0 then begin
+    G:=6*CrownDrop*Q*Q;
+    N.X:=(1+G*V/0.134)*N.X-G*U*Side/0.146*N.Y;
+    N.Z:=(1+G*V/0.134)*N.Z-G*W/0.109*N.Y;
+    P.Y:=P.Y-CrownDrop*Q*Q*Q;
+  end;
+
+  if (P.Y>=1.396) or (P.Z>=-0.045) or (X>=0.231) then Exit;
+  Offset:=0; DX:=0; DY:=0;
+  { In template metres, negative Z points out of the back. The lower
+    ribs tuck under the blade and the centre follows the spine. }
+  Support(0.089,1.339,0.072,0.124,0.055,0.25,-0.0098);
+  Support(0.071,1.239,0.054,0.100,0.100,0,0.0044);
+  Support(0,1.340,0.070,0.056,0.056,0,0.0019);
+  { Ease the junction of the rear panel and the sleeve as the rider
+    looks over a shoulder. The entire seam uses the same displacement. }
+  Support(0.173,1.334,0.057,0.036,0.041,0.07,0.0042);
+  { Fade at the rib cage and keep the tangent continuous across panels. }
+  T:=Max(0.0,(P.Z+0.117)/0.072);
+  Rear:=Amount*(1-T*T*(3-2*T));
+  ScaleZ:=1-Offset*Amount*6*T*(1-T)/0.072;
+  N.X:=ScaleZ*N.X-DX*Side*Rear*N.Z;
+  N.Y:=ScaleZ*N.Y-DY*Rear*N.Z;
+  P.Z:=P.Z+Offset*Rear;
+end;
+
 { The fitted skeleton places the neck behind the upper thorax. In the
   overlapping head shell that translation rises from zero to 14 mm
   over only four rings. Ease the back of the neck into the trapezius
@@ -555,10 +665,10 @@ var P:TRiderBodyParameters; C:TRiderBodyCoefficients;
   Started:QWord;
   Active:array[0..RiderBodyTargetCount-1]of Integer;
   ActiveCount,TargetIndex,I,V,K,R:Integer; Position,Normal,Axis,Rest,Fitted:TVector3; S:^TShape;
-  SmoothNormals,FittedPoints:TVectors;Cosine,FaceScale:Single;
+  SmoothNormals,FittedPoints:TVectors;Cosine:Single;
   Torso:TTorsoFit;
-  LE,RE,UpperLip,LowerLip:Integer;Eye,Mouth:TTripoVec3;Identity:Boolean;
-  LipCenterY,LipCenterZ,LipScale:Single;
+  InvShoulderWidth,ScapulaAmount,CrownDrop:Single;
+  LipScale:Single; Identity:Boolean;
   { Warp the facial features in bind space. The rest-space Jacobian
     also transforms the normal, retaining the scan's pores and lip edges. }
   procedure FitFace(const Bind:TVector3;var Pos,N:TVector3);
@@ -567,7 +677,9 @@ var P:TRiderBodyParameters; C:TRiderBodyCoefficients;
     Side:Integer;
     ColumnX,ColumnY,ColumnZ:TVector3;
   begin
-    X:=(Bind.X-Eye.X)/FaceScale;Y:=(Bind.Y-Eye.Y)/FaceScale;Z:=(Bind.Z-Eye.Z)/FaceScale;
+    X:=(Bind.X-FEyeCenter.X)/FFaceScale;
+    Y:=(Bind.Y-FEyeCenter.Y)/FFaceScale;
+    Z:=(Bind.Z-FEyeCenter.Z)/FFaceScale;
     if (Y< -0.133) or (Y>0.032) or (Z< -0.12) then Exit;
     Cheek:=0.105*P.CheekBreadth*Exp(-Sqr((Y+0.030)/0.022)-Sqr((Z+0.012)/0.056));
     Jaw:=0.135*P.JawBreadth*Exp(-Sqr((Y+0.076)/0.021)-Sqr((Z+0.017)/0.064));
@@ -577,7 +689,7 @@ var P:TRiderBodyParameters; C:TRiderBodyCoefficients;
     WZ:=-2*X*(Cheek*(Z+0.012)/Sqr(0.056)+Jaw*(Z+0.017)/Sqr(0.064));
     ZX:=-2*Nose*X/Sqr(0.014);ZY:=-2*Nose*(Y+0.021)/Sqr(0.016);
     ZZ:=1-2*Nose*(Z-0.030)/Sqr(0.026);
-    LipY:=Y-LipCenterY;LipZ:=Z-LipCenterZ;
+    LipY:=Y-FLipCenterY;LipZ:=Z-FLipCenterZ;
     Lip:=LipScale*Exp(-Sqr(X/0.024)-Sqr(LipY/0.0075)-Sqr(LipZ/0.014));
     ColumnX:=Vector3(WX,0,ZX-2*Lip*X/Sqr(0.024));
     ColumnY:=Vector3(WY,1,ZY-2*Lip*LipY/Sqr(0.0075));
@@ -596,30 +708,22 @@ var P:TRiderBodyParameters; C:TRiderBodyCoefficients;
     end;
     N:=TVector3.CrossProduct(ColumnY,ColumnZ)*N.X+TVector3.CrossProduct(ColumnZ,ColumnX)*N.Y
       +TVector3.CrossProduct(ColumnX,ColumnY)*N.Z;
-    Pos:=Pos+Vector3(X*Width+DeltaX,DeltaY,Nose+Lip)*FaceScale;
+    Pos:=Pos+Vector3(X*Width+DeltaX,DeltaY,Nose+Lip)*FFaceScale;
   end;
 begin
   Result:=False; P:=NormalizeRiderBody(Value);
   if FApplied and SameRiderBody(P,FLast) then Exit;
   Started:=GetTickCount64;
   RiderBodyCoefficients(P,C);
-  LipScale:=0;LipCenterY:=0;LipCenterZ:=0;
-  Identity:=Abs(P.CheekBreadth)+Abs(P.JawBreadth)+Abs(P.NoseProjection)
-    +Abs(P.LipFullness)+Abs(P.EyeTilt)>0.0001;
-  if Identity then begin
-    LE:=Rig.JointIndexByName('Face_EyeL');RE:=Rig.JointIndexByName('Face_EyeR');Identity:=(LE>=0) and (RE>=0);
-    if Identity then begin
-      Eye:=V3Scale(V3Add(Rig.JointBindPos(LE),Rig.JointBindPos(RE)),0.5);
-      FaceScale:=V3Len(V3Sub(Rig.JointBindPos(LE),Rig.JointBindPos(RE)))/0.060;
-      Identity:=FaceScale>1e-5;
-      UpperLip:=Rig.JointIndexByName('Face_LipUpper');LowerLip:=Rig.JointIndexByName('Face_LipLower');
-      if Identity and (UpperLip>=0) and (LowerLip>=0) then begin
-        Mouth:=V3Scale(V3Add(Rig.JointBindPos(UpperLip),Rig.JointBindPos(LowerLip)),0.5);
-        LipCenterY:=(Mouth.Y-Eye.Y)/FaceScale;LipCenterZ:=(Mouth.Z-Eye.Z)/FaceScale;
-        LipScale:=0.0022*P.LipFullness;
-      end;
-    end;
-  end;
+  { Scale the span with the fitted body. At the ends of the width
+    control the clavicles already pull strongly on the sleeve seam. }
+  InvShoulderWidth:=1/(1+0.78*P.ShoulderWidth);
+  ScapulaAmount:=1-0.4*Max(0.0,C[1]);
+  CrownDrop:=0.0087*(1-0.84*Sqr(P.ShoulderWidth/0.14));
+  Identity:=(FFaceScale>1e-5) and
+    (Abs(P.CheekBreadth)+Abs(P.JawBreadth)+Abs(P.NoseProjection)
+      +Abs(P.LipFullness)+Abs(P.EyeTilt)>0.0001);
+  if FHasLips then LipScale:=0.0022*P.LipFullness else LipScale:=0;
   ActiveCount:=0;
   for K:=0 to FTargetCount-1 do if C[K]<>0 then begin
     Active[ActiveCount]:=K;Inc(ActiveCount);
@@ -647,9 +751,15 @@ begin
       end;
       if S^.FaceRegion then begin
         if Identity then FitFace(S^.Position[V],Position,Normal);
-        FitNape(Position,Normal,FStandingNeck);
+        { The cycling shell and the jersey now share their cervical field.
+          A second translation of the head opens the back of the collar.
+          Standing wardrobes and older meshes still use their original fit. }
+        if FStandingNeck or not FFittedNeckline then
+          FitNape(Position,Normal,FStandingNeck);
       end;
       FitUpperBack(Position,Normal);
+      if not FStandingNeck then
+        FitScapulae(Position,Normal,InvShoulderWidth,ScapulaAmount,CrownDrop);
       { A shirt's support planes are calculated in the original fitting
         frame. Its final contour is shaped after FitCharacterTop below. }
       if S^.Panel in [cpShorts,cpUpperSkin] then
@@ -677,6 +787,8 @@ begin
         Position:=FittedPoints[V];
         if FStandingNeck and (S^.TopKind in [1,2]) then
           FitClothingPanel(cpFrontBinding,S^.TopScale,S^.Position[V],Position);
+        if FStandingNeck then
+          FitStandingNeckband(S^.TopKind,S^.TopScale,S^.Position[V],Position);
         Normal:=S^.Normal.FdVector.Items[V];
         FitTorso(Torso,Position,Normal);
         S^.Coord.FdPoint.Items[V]:=Position;
@@ -724,6 +836,12 @@ begin
   end;
   Inc(MeshFitCount);Inc(MeshFitApplyMs,GetTickCount64-Started);
   FLast:=P; FApplied:=True; Inc(FRevision); Result:=True;
+end;
+
+function TRiderBodyMorph.FittedLipShift(Rig:TTripoRig;out Shift:TTripoVec3):Boolean;
+begin
+  Result:=(FLipVertex>=0) and (Rig<>nil) and (FLipVertex<Length(Rig.Positions));
+  if Result then Shift:=V3Sub(Rig.Positions[FLipVertex],FLipBind);
 end;
 
 function TRiderBodyMorph.SeatedSupport(out Point:TVector3):Boolean;

@@ -114,7 +114,7 @@
 '    return mix(sky,hillsides,mask*smoothstep(-.216,-.025,h));' + #10 +
 '}' + #10 +
 '' + #10 +
-'vec3 cloudSky(vec3 ray, vec3 base, float facing, float aa) {' + #10 +
+'vec3 cloudSky(vec3 ray, float facing, float aa) {' + #10 +
 '    float night=anime_day.y, evening=anime_day.x;' + #10 +
 '    float h=max(0.,ray.y);' + #10 +
 '    float glow=sq(sq(sat(facing)));' + #10 +
@@ -171,13 +171,7 @@
 '        sky=mix(sky,mix(paint,low,.17),bank*(.68-.54*night));' + #10 +
 '        sky=mix(sky,paint,fill*smoothstep(.004,.069,h)*(.984-.48*night));' + #10 +
 '    }' + #10 +
-'    // Keep the real disc, stars and moon.' + #10 +
-'    float disc=smoothstep(.9976,.99995,facing);' + #10 +
-'    float stars=smoothstep(.34,.84,max(base.r,base.b))*night;' + #10 +
-'    float core=smoothstep(.94,.998,lum(base));' + #10 +
-'    sky=mix(sky,base,.024+.095*night);' + #10 +
-'    sky=mix(sky,mix(cream,base,.35),disc*(1.-night)*.95);' + #10 +
-'    return mix(sky,base,sat(stars+core*.52));' + #10 +
+'    return sky;' + #10 +
 '}' + #10 +
 '' + #10 +
 '// Five light planes with rounded transitions. Quantise value, never the RGB' + #10 +
@@ -305,7 +299,10 @@
 '    float facing=dot(ray,sun);' + #10 +
 '    float aa=1./max(128.,float(screen_height));' + #10 +
 '    if (sky) {' + #10 +
-'        gl_FragColor=vec4(islandHorizon(ray,cloudSky(ray,raw.rgb,facing,aa),facing,aa),1.);' + #10 +
+    '        // Clear depth may still contain glass, water or other translucent' + #10 +
+    '        // foreground. Place the painted background behind that coverage.' + #10 +
+    '        vec3 behind=islandHorizon(ray,cloudSky(ray,facing,aa),facing,aa);' + #10 +
+    '        gl_FragColor=vec4(raw.rgb+(1.-raw.a)*behind,1.);' + #10 +
 '        return;' + #10 +
 '    }' + #10 +
 '    float code=floor(raw.a*255.+.5);' + #10 +

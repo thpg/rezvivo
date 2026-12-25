@@ -82,6 +82,14 @@
 '        paint=mix(paint,contrast,scarf);' + #10 +
 '        paint=mix(paint,raCream,rafEdge(y-1.40+.23*x,.005,aa)*(1.-side));' + #10 +
 '    }' + #10 +
+'    // Tension lines arc from each side seam towards the elastic hem.' + #10 +
+'    // Fade before the fold spacing drops below the pixel footprint.' + #10 +
+'    float gather=(1.-side)*front*(1.-smoothstep(.0018,.012,aa));' + #10 +
+'    float arc=above-.044-.20*x+.009*sin(18.*p.x);' + #10 +
+'    float weight=(1.-smoothstep(.073,.135,x))*smoothstep(.028,.061,above);' + #10 +
+'    float tuck=(rafEdge(arc,.005,aa)+.66*rafEdge(arc-.031,.003,aa))*weight;' + #10 +
+'    float peak=rafEdge(arc+.011,.006,aa)*weight;' + #10 +
+'    paint*=1.+gather*(.14*peak-.29*tuck);' + #10 +
 '    return paint;' + #10 +
 '}' + #10 +
 'vec3 rafLower(vec3 p,vec3 hue,vec3 ink,float aa){' + #10 +
@@ -92,18 +100,25 @@
 '    float front=smoothstep(.0,.06,p.z);' + #10 +
 '    if(raGarment>6.5 && raGarment<7.5){' + #10 +
 '        float angle=atan(p.x*.78,p.z+.022);' + #10 +
-'        float section=angle*3.18310;' + #10 +
+'        // Uneven return folds around the pleats. Their spread increases' + #10 +
+'        // towards the hem. All garment bands follow the same fold.' + #10 +
+'        float section=angle*3.18310+.076*sin(angle*5.+.36);' + #10 +
+'        float corner=fract(section);' + #10 +
+'        float kick=1.-smoothstep(.062,.240,hem);' + #10 +
+'        hem+=kick*(.009*abs(corner-.5)+.0035*sin(7.*angle));' + #10 +
 '        float sectors=abs(fract(section+.5)-.5);' + #10 +
 '        float folds=1.-smoothstep(.004,.030,aa);' + #10 +
-'        float shade=smoothstep(.18,.31,sectors);' + #10 +
+'        float shade=smoothstep(.14,.28,sectors)*(.68+.32*kick);' + #10 +
+'        float edgeInk=rafEdge(sectors-.451,.033,aa*13.);' + #10 +
 '        float rim=rafEdge(sectors-.339,.058,aa*16.);' + #10 +
 '        float weave=rafEdge(hem-.068,.0025,aa);' + #10 +
 '        paint=mix(ink,hue,.21);' + #10 +
-'        paint*=1.+(.16-.43*shade)*folds;' + #10 +
+'        paint*=1.+(.23-.55*shade)*folds;' + #10 +
 '        paint=mix(paint,hue,.29*folds*rim+.25*weave);' + #10 +
 '        paint=mix(paint,raCream,rafEdge(hem-.031,.009,aa));' + #10 +
 '        paint=mix(paint,hue,rafEdge(hem-.051,.004,aa));' + #10 +
 '        paint=mix(paint,ink,rafFill(hem-.014,aa));' + #10 +
+'        paint*=1.-folds*(.24*shade+.31*edgeInk);' + #10 +
 '    }else{' + #10 +
 '        float seam=x-.178-.023*(y-.88);' + #10 +
 '        paint=mix(paint,hue,rafFill(-seam,aa));' + #10 +

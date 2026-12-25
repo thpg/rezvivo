@@ -31,7 +31,7 @@ begin
   except Result.Free;raise end;
 end;
 function CreateRiderConstructionTexture:TImageTextureNode;
-begin Result:=CreateDataTexture(Atlas,RiderConstructionPng,'construction-v2',True)end;
+begin Result:=CreateDataTexture(Atlas,RiderConstructionPng,'construction-v3',True)end;
 function CreateRiderMasterLimbTexture:TImageTextureNode;
 begin Result:=CreateDataTexture(LimbAtlas,RiderLimbMasterPng,'limb-master-v1',False)end;
 finalization

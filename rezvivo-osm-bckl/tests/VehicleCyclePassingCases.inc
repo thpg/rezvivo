@@ -181,6 +181,19 @@ begin
       Path[1].Junction:=0;Path[1].Position.Y:=8;Path[2].Position.Y:=-42;
       Rider(28,1.2,0,5,D);Check(not Decide,'blind crest did not close the opposing lane');
       Driver(False,3.2);Rider(28,0.3,0,5,D);Check(not Decide,'borrowed past a one-way carriageway');
+      { A cyclist waiting to turn can be abreast of the car on a wider
+        road. Being 1.27 m further along the road does not make a rider
+        5 m to the left the car's leader. Check the right side as well. }
+      Driver(True,14.5);
+      M.SetRiderPose(A,P,Tangent,14.5,0,0);
+      M.SetRiderPose(B,P+D*1.27-R*5.28,D,14.5,0,0);
+      Check(not Decide and (Pass.SpeedLimit>13),
+        'waiting cyclist in a separate left lane blocked the granted vehicle');
+      M.SetRiderPose(B,P+D*1.27+R*2.85,D,14.5,0,0);
+      Check(not Decide and (Pass.SpeedLimit>13),
+        'waiting cyclist in a separate right lane blocked the granted vehicle');
+      M.SetRiderPose(B,P+D*1.27+R*0.25,D,14.5,0,0);Decide;
+      Check(Pass.SpeedLimit<0.1,'stopped cyclist on the car line was ignored');
       Driver(True,12);Rider(28,4.7,0,5,D);
       Check(Decide and not Pass.Borrowing,'wide same-direction lane should suffice');
       Driver(True,6.4);Rider(28,1.2,0,5,D);M.SetFreeMotion(B,True);
@@ -206,4 +219,3 @@ begin
   RidePastCase(30,False,False);RidePastCase(144,True,True);
   RidePastCase(60,True,False,False,True);RidePastCase(60,False,True,True);RidePastCase(60,False,True,False,False,540);
 end;
-

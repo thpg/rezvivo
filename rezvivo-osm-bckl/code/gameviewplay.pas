@@ -1,4 +1,4 @@
-unit GameViewPlay;
+﻿unit GameViewPlay;
 
 { The view owns the ride and schedules its visual update. GameRideRenderer
   prepares the passes consumed by the child viewport on the GL thread. }
@@ -2685,7 +2685,7 @@ begin
     { Support must also be up to date when a bot enters the camera view. }
     if (Abs(Sit.SpeedKmh) < 1.2) or BotBike.BuildRiderPose('').Grounded then
     begin
-      PM.Update(SecondsPassed, Sit);
+      PM.Update(SecondsPassed, Sit,Ag.Path);
       Continue;
     end;
 
@@ -2703,7 +2703,7 @@ begin
       DSq := DX * DX + DZ * DZ;
       Near := DSq <= PoseMaxDistSq;
     end;
-    if FLocalBots.SocialContactParticipant(I)then begin PM.Update(SecondsPassed,Sit);Continue end;
+    if FLocalBots.SocialContactParticipant(I)then begin PM.Update(SecondsPassed,Sit,Ag.Path);Continue end;
     if not Near then Continue;
 
     { Visible ≈ in front of camera and inside a wide view cone. }
@@ -2717,7 +2717,7 @@ begin
       InView := (Ahead / Dist) >= PoseMinCos;
     if not InView then Continue;
 
-    PM.Update(SecondsPassed, Sit);
+    PM.Update(SecondsPassed, Sit,Ag.Path);
   end;
 end;
 
@@ -4679,6 +4679,7 @@ begin
     LayoutSimPlayer(Math.Max(1.0,Math.Min(600.0,LayoutWidth-24)));
   if (FSimPanel<>nil) and FSimPanel.Exists then
     SceneHeight:=SceneHeight-FSimPanel.Height-12;
+  if FTouchControls<>nil then FTouchControls.SetBottomInset(LayoutHeight-SceneHeight);
   if FAdminLayoutValid and (FAdminLayoutShown = ShowPanels) and
      (FAdminSceneHeight=SceneHeight)and(FAdminHudBottom=HudBottom)and
      (FAdminLayoutHeight = LayoutHeight) and(FAdminLayoutWidth=LayoutWidth)and
@@ -5747,7 +5748,7 @@ begin
   { While the driver links local programs, advance one normal actor
     preparation step using the already initialized world and lights.
     Sealing still waits for the local rider and every other actor. }
-  if LocalRiderResourcesReady or FPrograms.CanPrepareOtherActors then begin
+  if FPrograms.CanPrepareOtherActors(Length(FLocalRiders)) then begin
     if LocalBotsParticipate and(FLocalBots<>nil)and not FLocalBots.Ready then begin
       PreparationStarted:=Timer;
       FLocalBots.PrepareNext;
@@ -6058,6 +6059,10 @@ begin
       end;
       if FAmbientPeople<>nil then FAmbientPeople.UpdatePhysics(PhysDt);
       if FVehicleTraffic<>nil then FVehicleTraffic.UpdatePhysics(PhysDt);
+      if HasActiveState and (FTravelMode=travelBicycle) and (FLaneManager<>nil) and
+         (FActiveAvatarAgent.State.CurrentSpeed<=1.2) and (FActiveAvatarAgent.Physics<>nil) then
+        FLaneManager.LogRideBrake(FActiveAvatarAgent.State,FActiveAvatarAgent.Path.SteeringSpeedLimit,
+          FActiveAvatarAgent.Physics.GroundWaitSeconds);
     end;
   except
     on E: Exception do

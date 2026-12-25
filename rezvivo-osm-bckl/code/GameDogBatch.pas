@@ -26,11 +26,20 @@ type
     Items: array[0..DogCapacity-1] of TDogView;
   end;
 
+  { A given breed and detail can have different meshes in different
+    catalogues. Both the worker and the scene must refresh their arrays
+    when a replacement catalogue is supplied. The reference is non-owning. }
+  TDogTopology = record
+    Catalogue: TDogCatalogue;
+    Layout: Cardinal;
+    Vertices, Indices: Integer;
+  end;
+
   { No scene access during Build. The queue retains the last complete
     draw list until the next complete one can be published. }
   TDogGeometry = class
   private
-    FKey: Cardinal;
+    FKey: TDogTopology;
     FCount: Integer;
     FPositions, FNormals: array of TVector3;
     FPalette: array of TDogBasis;
@@ -60,7 +69,7 @@ type
     FCoord: TCoordinateNode;
     FNormal: TNormalNode;
     FTextureCoord: TTextureCoordinateNode;
-    FKey: Cardinal;
+    FKey: TDogTopology;
   public
     constructor Create(AOwner: TComponent); override;
     procedure Publish(Frame: TDogGeometry);
@@ -75,13 +84,34 @@ const
   CoatMaterial =
     'vec3 direction_eye_to_world_space(vec3 d);'#10+
     'uniform vec4 rz_daylight;'#10+
-    'vec3 coatDiffuse=vec3(0.0);'#10+
+    { Match the four 1024 px panels from tools/canine/coat_atlas.py.
+      Only the near eye and nose swatches need a wet reflection.
+      The moving lids use their own matte strip. }
+    '#ifndef GL_ES'#10+
+    'varying vec4 castle_TexCoord0;'#10+
+    '#endif'#10+
+    'vec3 coatDiffuse=vec3(0.0),coatWet=vec3(0.0);'#10+
+    'void PLUG_fragment_eye_space(const vec4 p,inout vec3 n){'#10+
+    ' float weight=1.-smoothstep(4.,25.,dot(p.xyz,p.xyz));'#10+
+    ' if(weight<=0.)return;'#10+
+    ' vec2 tc=fract(castle_TexCoord0.st*vec2(2.,-2.))*1024.;'#10+
+    ' if(tc.y<928.)return;'#10+
+    ' bool eye=tc.x<96.;'#10+
+    ' if(!eye && (tc.x<192. || tc.x>288.))return;'#10+
+    ' vec3 r=reflect(normalize(p.xyz),normalize(n));'#10+
+    ' float sky=smoothstep(.04,.77,direction_eye_to_world_space(r).y);'#10+
+    ' float shine=max(dot(r,vec3(-.292,.447,.845)),0.);'#10+
+    ' float mask=eye?1.-smoothstep(.23,.44,length((tc-vec2(48.,976.))*vec2(.017,.024))):1.;'#10+
+    { Keep the coloured iris visible below the catchlight in open shade. }
+    ' vec3 reflection=eye?vec3(.014,.019,.027)*sky*sky+vec3(.74)*pow(shine,108.)'#10+
+    '                    :vec3(.021,.025,.033)*sky+vec3(.044)*pow(shine,11.);'#10+
+    ' coatWet=reflection*mask*weight*(1.-.84*rz_daylight.y);}'#10+
     'void PLUG_main_texture_apply(inout vec4 c,const vec3 n){'#10+
     ' vec3 axis=direction_eye_to_world_space(n);'#10+
     ' float top=clamp(.5+.5*axis.y,0.,1.);'#10+
     ' vec3 sky=mix(vec3(.067,.056,.046),vec3(.255,.292,.353),top);'#10+
     ' coatDiffuse=c.rgb*sky*mix(vec3(1.),vec3(.15,.22,.38),rz_daylight.y);}'#10+
-    'void PLUG_material_occlusion(inout vec4 color){color.rgb+=coatDiffuse;}'#10+ActorSurfaceFS;
+    'void PLUG_material_occlusion(inout vec4 color){color.rgb+=coatDiffuse+coatWet;}'#10+ActorSurfaceFS;
   LeadSides = 5;
   HandleSteps = 24;
   StrapSegments: array[TDogDetail] of Integer = (LeadSteps,9,5);
@@ -174,8 +204,7 @@ var
   I, K: Integer;
   R,Q: ^TDogBasis;
   V: ^TDogVertex;
-  P, N, A, B: TVector3;
-  W: Single;
+  X, Y, Z, NX, NY, NZ, W: Single;
 begin
   if Topology then
   begin
@@ -207,37 +236,44 @@ begin
       R^.Offset.Z:=R^.Offset.Z+Q^.Offset.Z*W;
     end;
   end;
+  { Skin directly into the output buffers. Add the world origin last
+    so the local transform retains its precision on long routes. }
   for I:=0 to High(Mesh.Vertices) do
   begin
     V:=@Mesh.Vertices[I];
-    A:=V^.Position;
-    B:=V^.Normal;
     R:=@FPalette[V^.Blend];
-    P.X:=R^.X.X*A.X+R^.Y.X*A.Y+R^.Z.X*A.Z+R^.Offset.X;
-    P.Y:=R^.X.Y*A.X+R^.Y.Y*A.Y+R^.Z.Y*A.Z+R^.Offset.Y;
-    P.Z:=R^.X.Z*A.X+R^.Y.Z*A.Y+R^.Z.Z*A.Z+R^.Offset.Z;
-    N.X:=R^.X.X*B.X+R^.Y.X*B.Y+R^.Z.X*B.Z;
-    N.Y:=R^.X.Y*B.X+R^.Y.Y*B.Y+R^.Z.Y*B.Z;
-    N.Z:=R^.X.Z*B.X+R^.Y.Z*B.Y+R^.Z.Z*B.Z;
+    X:=V^.Position.X; Y:=V^.Position.Y; Z:=V^.Position.Z;
+    FPositions[Vertex+I].X:=R^.X.X*X+R^.Y.X*Y+R^.Z.X*Z+R^.Offset.X+Origin.X;
+    FPositions[Vertex+I].Y:=R^.X.Y*X+R^.Y.Y*Y+R^.Z.Y*Z+R^.Offset.Y+Origin.Y;
+    FPositions[Vertex+I].Z:=R^.X.Z*X+R^.Y.Z*Y+R^.Z.Z*Z+R^.Offset.Z+Origin.Z;
+    X:=V^.Normal.X; Y:=V^.Normal.Y; Z:=V^.Normal.Z;
+    NX:=R^.X.X*X+R^.Y.X*Y+R^.Z.X*Z;
+    NY:=R^.X.Y*X+R^.Y.Y*Y+R^.Z.Y*Z;
+    NZ:=R^.X.Z*X+R^.Y.Z*Y+R^.Z.Z*Z;
     if Mesh.Palette[V^.Blend].Weight[0]<255 then
     begin
-      W:=N.X*N.X+N.Y*N.Y+N.Z*N.Z;
+      W:=NX*NX+NY*NY+NZ*NZ;
       if W>1.0e-12 then begin
         W:=1/Sqrt(W);
-        N.X:=N.X*W; N.Y:=N.Y*W; N.Z:=N.Z*W;
+        NX:=NX*W; NY:=NY*W; NZ:=NZ*W;
       end;
     end;
-    FPositions[Vertex+I].X:=P.X+Origin.X;
-    FPositions[Vertex+I].Y:=P.Y+Origin.Y;
-    FPositions[Vertex+I].Z:=P.Z+Origin.Z;
-    FNormals[Vertex+I]:=N;
+    FNormals[Vertex+I].X:=NX;
+    FNormals[Vertex+I].Y:=NY;
+    FNormals[Vertex+I].Z:=NZ;
   end;
+end;
+
+function SameTopology(const A, B: TDogTopology): Boolean; inline;
+begin
+  Result:=(A.Layout=B.Layout) and (A.Catalogue=B.Catalogue) and
+    (A.Vertices=B.Vertices) and (A.Indices=B.Indices);
 end;
 
 procedure TDogGeometry.Build(Catalogue: TDogCatalogue; const Views: TDogViews);
 var
   V, N, I, J: Integer;
-  Key: Cardinal;
+  Key: TDogTopology;
   Changed: Boolean;
   M: ^TDogModel;
   Mesh: ^TDogMesh;
@@ -245,16 +281,19 @@ var
   Fit: TLeadFit;
 begin
   Assert((Views.Count>=0) and (Views.Count<=DogCapacity));
-  Key:=1;
+  Key.Catalogue:=Catalogue;
+  Key.Layout:=1;
   V:=0; N:=0;
   for I:=0 to Views.Count-1 do with Views.Items[I] do
   begin
-    Key:=Key*32+Ord(Breed)*8+Ord(Detail)*2+Ord(OnLead);
+    Key.Layout:=Key.Layout*32+Ord(Breed)*8+Ord(Detail)*2+Ord(OnLead);
     Mesh:=@Catalogue.Models[Breed].Mesh[Detail];
     Inc(V,Length(Mesh^.Vertices)+Ord(OnLead)*LeadVertices(Detail));
     Inc(N,Length(Mesh^.Indices)+Ord(OnLead)*LeadIndices(Detail));
   end;
-  Changed:=Key<>FKey;
+  Key.Vertices:=V;
+  Key.Indices:=N;
+  Changed:=not SameTopology(Key,FKey);
   if Changed then
   begin
     SetLength(FPositions,V);
@@ -389,7 +428,7 @@ begin
   System.Move(Frame.FNormals[0],FNormal.FdVector.Items.L^,Length(Frame.FNormals)*SizeOf(TVector3));
   FCoord.FdPoint.Changed;
   FNormal.FdVector.Changed;
-  if FKey<>Frame.FKey then
+  if not SameTopology(FKey,Frame.FKey) then
   begin
     FTextureCoord.SetPoint(Frame.FUV);
     FMesh.SetIndex(Frame.FIndices);
@@ -422,7 +461,7 @@ begin
     Start:=Finish;
   end;
   FMesh.SetIndex(Indices);
-  FKey:=0;
+  FKey:=Default(TDogTopology);
   Result:=Used div 3;
 end;
 

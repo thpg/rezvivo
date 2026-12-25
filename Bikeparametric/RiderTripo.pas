@@ -37,7 +37,7 @@ unit RiderTripo;
 
 interface
 
-uses RiderFrameWorkers, RiderPosePreparation, CharacterRender, CharacterModelLibrary, AvatarGait, RiderDynamics, RiderShaderSharing, RiderScreenLighting, RiderLod, RiderBodyParameters, RiderBodyMorph, RiderCorrectiveData, RiderHandGrip, RiderClothShader, RiderFabricShader, RiderSkinShader, RiderFace, RiderHair, RiderHairPhysics, RiderOcclusion, RiderHeadAppearance, RiderHelmetFit,
+uses RiderFrameWorkers, RiderPosePreparation, CharacterRender, CharacterModelLibrary, AvatarGait, RiderDynamics, RiderShaderSharing, RiderScreenLighting, RiderLod, RiderBodyParameters, RiderBodyMorph, RiderCorrectiveData, RiderHandGrip, RiderClothShader, RiderFabricShader, RiderSkinShader, RiderFace, RiderHair, RiderHairPhysics, RiderOcclusion, RiderHeadAppearance, RiderHelmetFit, RiderAnimeWardrobe,
   Classes, SysUtils, Types, Math, fpjson, jsonparser,
   CastleUtils, CastleVectors, CastleQuaternions, CastleScene, CastleTransform, X3DNodes,
   X3DFields, CastleBoxes, CastleImages, CastleRenderOptions, TripoRig,
@@ -64,8 +64,9 @@ type
     AnkleFlex: Single;
     ArmPronationR, ArmPronationL: Single; { positive = pronation for either hand }
     HandFrameR, HandFrameL: TRiderGripFrame; { transient contact orientation }
+    BottleGrip: Single; { 0..1 blend to a right-hand cylinder grasp }
     HandRelax: array[0..1] of Single; { transient partial finger release }
-    ElbowDown:array[0..1]of Single; { 0..1 blend to downward pole for free gestures }
+    ElbowDown:array[0..1]of Single; { 0..1 release to downward pole, 1..2 forward knee clearance }
     ShoulderRoundDeg: Single;
     ScapulaProtraction, ScapulaElevation: TShoulderAngles; { transient motion }
     HandLevel: Single;                   { wrist leveling 0..1: 1 = align with the grip direction, within 25 degrees }
@@ -356,6 +357,7 @@ type
     FSpineManual: Boolean;                 { use FSpineAngles instead of auto lean }
     FSpineAngles: array[0..4] of Single;   { per-joint manual spine pitch (deg) }
     FSpineJoints: array[0..RiderSpineChainCount-1] of Integer; { resolved once per model }
+    FUpperLipJoint, FLowerLipJoint: Integer;
     FKneeFlare: Single;                    { knees out(+)/in(-), lateral }
     FElbowFlare: Single;                   { elbows out(+)/in(-), lateral }
     FFootPitchR: Single;                   { right foot roll, radians (set by bike) }
@@ -411,6 +413,7 @@ type
     FStandingHipFromSeat: TVector3;
     FHandForward, FHandPalm: array[0..1] of TTripoVec3;
     FFrameGrip: array[0..1] of TRiderGripFrame;
+    FFrameBottleGrip: Single;
     FFrameHandRelax: array[0..1] of Single;
     FFrameElbowDown:array[0..1]of Single;
     { ── blended GPU skinning of the marker so the debug point sticks to the
@@ -462,6 +465,7 @@ type
     FOcclusionJointQuery: TRiderJointQuery;
     FClothingSkinQuery:TRiderSkinQuery;
     FSurfaceSkin: TRiderSkin;
+    FLeftCalf,FRightCalf:Integer;
     FFace:TRiderFace;
     FLod:TRiderLod;
     FAppearancePhase,FAppearanceEffort,FAppearanceBreathLoad:Single;
@@ -507,6 +511,7 @@ type
     FOrigShinLen: Single;                          { |Calf→Foot| at bind, metres }
     FNativeRestH: Single;                          { bind-pose standing height, metres }
     { ── cloth dye: цвета одежды как свойства райдера ── }
+    FPrepareLiveClothDye: Boolean;
     FDyeMode: TClothDyeMode;                     { нет / шейдер / текстура }
     FDyeColor: array[TClothSlot] of TVector3;    { целевой цвет слота }
     FDyeActive: array[TClothSlot] of Boolean;    { слот включён }
@@ -548,6 +553,7 @@ type
     procedure ClearShaderDyeFields;
     procedure ApplyMaterialClothDye;
     procedure RefreshAppearanceColors;
+    procedure RefreshScalpTone;
     function ShaderClothDyeColor(Slot: TClothSlot): TVector3;
     procedure RemoveShaderClothDye;
     procedure PushShaderClothDye(Slot: TClothSlot);
@@ -584,6 +590,7 @@ type
     function HelmetSubtreeHasBodyMesh(Node: TX3DNode): Boolean;
     function HelmetNameExcluded(const AName: string): Boolean;
     procedure CacheHelmetMaterials;        { collect the helmet subtree's materials once }
+    procedure SyncKneeFlexion;
     procedure ApplyHelmetFollow;           { per-frame: place the helmet on the posed head }
     function  HelmetBindTAdj: TVector3;    { authored helmet Translation; height is on the Head joint }
     function  HelmetBindWithPitch: TQuaternion; { authored bind rotation · pitch X }
@@ -632,8 +639,10 @@ type
     { Call before a mounted rider graph is detached/destroyed by its host. }
     procedure ReleaseSurfaceOverride;
     procedure RestoreReplay(const Saved: TRiderPoseReplay);
+    procedure SetSolvedKneeFlexion(const LeftCos,RightCos:Single);
     procedure UpdateAppearance(const Dt, Speed: Single;const Effort:Single=0.7;const PedalPhase:Single=0;
-      const BreathPhase:Double=0;const BreathLoad:Single=0;const OnFoot:Boolean=False);
+      const BreathPhase:Double=0;const BreathLoad:Single=0;const OnFoot:Boolean=False;
+      const Drink:Single=0;const Glance:Single=0);
     procedure SetFaceTime(const Value:Double);
     procedure HairDebugJson(Result: TJSONObject);
     procedure SetPortrait(const IrisLinear:TVector3;const Brow,AnimeLook:TVector4);
@@ -861,6 +870,7 @@ type
     property ClothColor[Slot: TClothSlot]: TVector3 read GetDyeColor write SetDyeColor;
     function DisplayClothColor(Slot:TClothSlot):TVector3;
     property ClothColorActive[Slot: TClothSlot]: Boolean read GetDyeActive;
+    property PrepareLiveClothDye: Boolean read FPrepareLiveClothDye write FPrepareLiveClothDye;
     property ClothDyeMode: TClothDyeMode read FDyeMode write SetDyeMode;
     { Extra helmet nod about local X (degrees). Positive = visor down / forward. }
     property HelmetPitchXDeg: Single read FHelmetPitchXDeg write SetHelmetPitchXDeg;
@@ -942,7 +952,9 @@ type
       (default 1). Duration <= 0 snaps instantly. The very first call always snaps.
       AdvancePose is ticked each frame by the bike; CurrentPose feeds the bike the
       live offset/stance/ankle values it needs for placement and pedals. }
-    procedure AdaptPoseReach(var P: TRiderPose; const GripR, GripL: TVector3);
+    function MouthAtPose(const P: TRiderPose): TVector3;
+    procedure AdaptPoseReach(var P: TRiderPose; const GripR, GripL: TVector3;
+      RightFollowsHead: Boolean = False);
     procedure ApplyFramePose(const P: TRiderPose);
     { Distribute forward lean over the pelvis and spine on the live pose.
       Returns the pitch around the saddle contact. }
@@ -1176,9 +1188,22 @@ begin end;
 procedure TRiderAppearanceAddon.HeadwearColorChanged(const Color:TVector3;Enabled:Boolean);
 begin end;
 
+{ The scalp shares the portrait colour in linear light. Update on palette
+  changes only, without drawing a second scalp or reading back textures. }
+procedure TCharacterInstance.RefreshScalpTone;
+begin
+  if FHair=nil then Exit;
+  if FDyeActive[csSkin] and (FDyeMode<>cdmNone) then
+    FHair.SetScalpTone(ShaderClothDyeColor(csSkin))
+  else if (FSurfaceSkin<>nil) and FSurfaceSkin.AnatomicalPortrait then
+    FHair.SetScalpTone(RiderSkinReference)
+  else FHair.SetScalpTone(ClothDyeNativeColor(csSkin));
+end;
+
 procedure TCharacterInstance.RefreshAppearanceColors;
 var Slot:TClothSlot;
 begin
+  RefreshScalpTone;
   if FAppearanceAddon=nil then Exit;
   for Slot:=Low(TClothSlot)to High(TClothSlot)do
     FAppearanceAddon.ClothColorChanged(Slot,FDyeColor[Slot],
@@ -1388,6 +1413,7 @@ begin
     Result.ScapulaProtraction[i] := L(A.ScapulaProtraction[i], B.ScapulaProtraction[i]);
     Result.ScapulaElevation[i] := L(A.ScapulaElevation[i], B.ScapulaElevation[i]);
   end;
+  Result.BottleGrip:=L(A.BottleGrip,B.BottleGrip);
   Result.HandLevel := L(A.HandLevel, B.HandLevel);
   Result.HandFrameR:=BlendGripFrame(A.HandFrameR,B.HandFrameR,T);
   Result.HandFrameL:=BlendGripFrame(A.HandFrameL,B.HandFrameL,T);
@@ -1606,9 +1632,15 @@ begin
     QuatFromAxisAngle(ForwardAxis.X, ForwardAxis.Y, ForwardAxis.Z, DegToRad(-Sign * Elevation)));
 end;
 
+procedure TCharacterInstance.SetSolvedKneeFlexion(const LeftCos,RightCos:Single);
+begin
+  if FSurfaceSkin<>nil then FSurfaceSkin.SetKneeFlexion(LeftCos,RightCos);
+end;
+
 procedure TCharacterInstance.UpdateAppearance(const Dt, Speed, Effort, PedalPhase: Single;
-  const BreathPhase:Double;const BreathLoad:Single;const OnFoot:Boolean);
-var FaceDetail,FaceStrain: Single;FaceTime:Double;TorsoA,TorsoB:TVector3;
+  const BreathPhase:Double;const BreathLoad:Single;const OnFoot:Boolean;
+  const Drink,Glance:Single);
+var FaceDetail,FaceStrain,FaceSmile,FaceJaw,FaceBlink,RelaxLips: Single;FaceTime:Double;TorsoA,TorsoB:TVector3;
   Query:TRiderJointQuery;
   Stamp:TCharacterCpuStamp;
 begin
@@ -1668,14 +1700,24 @@ begin
   if FFabric<>nil then FFabric.Update(BreathPhase,BreathLoad,Dt);
   EndCharacterCpu(ccAppearanceFabric,Stamp);
   BeginCharacterCpu(Stamp);
-  FaceDetail:=1;FaceStrain:=RiderFaceStrain(Effort);
+  FaceBlink:=-1;RelaxLips:=0;
+  FaceDetail:=1;FaceSmile:=0;FaceJaw:=0;FaceStrain:=RiderFaceStrain(Effort);
   FaceTime:=0;if FSurfaceSkin<>nil then FaceTime:=FSurfaceSkin.Time+EnsureRange(Dt,0.0,0.25);
   if FFace<>nil then begin
-    FFace.Update(Dt,Effort,BreathPhase,BreathLoad,FaceTime,OnFoot);
+    FFace.Update(Dt,Effort,BreathPhase,BreathLoad,FaceTime,OnFoot,Drink,Glance);
     if FCorrectives<>nil then FCorrectives.SetFaceControls(FFace.Controls,FFace.EyeControls.X);
-    if FFace.Valid then begin FaceDetail:=FFace.Visibility;FaceStrain:=FFace.Controls.Z end;
+    if FFace.Valid then begin
+      FaceDetail:=FFace.Visibility;
+      FaceStrain:=FFace.Controls.Z;
+      FaceSmile:=FFace.Controls.Y;
+      FaceJaw:=FFace.Controls.X;
+      if FFace.GeometricEyes then begin
+        FaceBlink:=FFace.EyeControls.X;
+        RelaxLips:=FFace.RelaxLips;
+      end;
+    end;
   end;
-  if FSurfaceSkin<>nil then FSurfaceSkin.Update(Dt,FaceStrain,BreathPhase,BreathLoad,FaceDetail,Effort);
+  if FSurfaceSkin<>nil then FSurfaceSkin.Update(Dt,FaceStrain,BreathPhase,BreathLoad,FaceDetail,Effort,FaceSmile,FaceJaw,FaceBlink,RelaxLips);
   EndCharacterCpu(ccAppearanceFace,Stamp);
   BeginCharacterCpu(Stamp);
   if (FHeadAppearance<>nil)and(FFace<>nil)then FHeadAppearance.UpdateFace(FFace);
@@ -5697,6 +5739,7 @@ end;
 procedure TCharacterInstance.SetDyeColor(Slot: TClothSlot; const V: TVector3);
 begin
   FDyeColor[Slot] := V;
+  if Slot=csSkin then RefreshScalpTone;
   if FAppearanceAddon<>nil then
     FAppearanceAddon.ClothColorChanged(Slot,V,FDyeActive[Slot]and(FDyeMode<>cdmNone));
   if FDyeActive[Slot] and FDyeInLoad then BakeClothDye;
@@ -5714,6 +5757,7 @@ begin
   if (Slot=csHair) and (FHeadAppearance<>nil) then FHeadAppearance.SetHairColor(C);
   FDyeColor[Slot] := C;
   FDyeActive[Slot] := True;
+  if Slot=csSkin then RefreshScalpTone;
   if FAppearanceAddon<>nil then
     FAppearanceAddon.ClothColorChanged(Slot,C,FDyeMode<>cdmNone);
   { Live-запечка запрещена (глушит рендер живой GL-сцены) — только при
@@ -5738,6 +5782,7 @@ begin
   if (Slot=csHair) and (FHair<>nil) then FHair.Color:=Vector3(0.26,0.17,0.105);
   if (Slot=csHair) and (FHeadAppearance<>nil) then FHeadAppearance.SetHairColor(Vector3(0.26,0.17,0.105));
   FDyeActive[Slot] := False;
+  if Slot=csSkin then RefreshScalpTone;
   if FAppearanceAddon<>nil then
     FAppearanceAddon.ClothColorChanged(Slot,FDyeColor[Slot],False);
   if FDyeInLoad then
@@ -5752,6 +5797,7 @@ begin
   if (Slot=csHair) and (FHeadAppearance<>nil) then FHeadAppearance.SetHairColor(C);
   FDyeColor[Slot] := C;
   FDyeActive[Slot] := True;   { запечётся при следующей загрузке }
+  if Slot=csSkin then RefreshScalpTone;
 end;
 
 procedure TCharacterInstance.StageClearClothColor(Slot: TClothSlot);
@@ -5759,6 +5805,7 @@ begin
   if (Slot=csHair) and (FHair<>nil) then FHair.Color:=Vector3(0.26,0.17,0.105);
   if (Slot=csHair) and (FHeadAppearance<>nil) then FHeadAppearance.SetHairColor(Vector3(0.26,0.17,0.105));
   FDyeActive[Slot] := False;
+  if Slot=csSkin then RefreshScalpTone;
 end;
 
 procedure TCharacterInstance.SetDyeMode(const V: TClothDyeMode);
@@ -6079,7 +6126,7 @@ var
           case Key of
             { RiderSkinSurface first normalizes the face scan to the same
               linear reference as the adjoining bare neck. }
-            4: Reference:=Vector3(0.56,0.355,0.255);
+            4: Reference:=RiderSkinReference;
             5,6: Reference:=TPhysicalMaterialNode(AApp.Material).BaseColor;
             else Reference:=DyeKeyOf(ASlot);
           end;
@@ -7298,12 +7345,18 @@ begin
   { Face details must precede tinting, so closed eyelids receive the same skin
     colour as the surrounding face. }
   FFace:=TRiderFace.Create(FScene,FRig,FAuthorHeight,FJointNode);
+  FLeftCalf:=FRig.JointIndexByName('L_Calf');
+  FRightCalf:=FRig.JointIndexByName('R_Calf');
   FSurfaceSkin:=TRiderSkin.Create(RiderContentRoot,FAuthorHeight,
     StringReplace(FHairMaskPath,'-scalp.png','-face.json',[rfIgnoreCase]),FFace.Valid,FFace.GeometricEyes,True);
+  if FHeadAppearance<>nil then begin
+    FHeadAppearance.BindFacialHair(@FSurfaceSkin.SetFacialHair);
+    FHeadAppearance.BindPortrait(FRig,@FSurfaceSkin.PortraitAttachment);
+  end;
   if FDyeMode = cdmShader then
   begin
     TD1 := GetTickCount64;
-    RefreshShaderClothDye;
+    RefreshShaderClothDye(FPrepareLiveClothDye);
     StartupLog(Format('[dye] RefreshShaderClothDye (load) %d ms', [GetTickCount64 - TD1]));
   end;
   FFabric:=TRiderFabric.Create(RiderContentRoot,FAuthorHeight);
@@ -7638,6 +7691,7 @@ begin
   FHair.BindScene(FScene);
   FHair.Style:=FHairStyle;
   if FDyeActive[csHair] then FHair.Color:=FDyeColor[csHair];
+  RefreshScalpTone;
   Parts:=StringReplace(FHairMaskPath,'-scalp.png','-head-parts.glb',[]);
   FHeadAppearance:=TRiderHeadAppearance.Create(FScene.RootNode,Parts,Head,Scale);
   FHeadAppearance.FitToRig(FRig);
@@ -7650,6 +7704,7 @@ procedure TCharacterInstance.SetPortrait(const IrisLinear:TVector3;const Brow,An
 begin
   if FSurfaceSkin<>nil then FSurfaceSkin.SetPortrait(IrisLinear,Brow,AnimeLook);
   if FHair<>nil then FHair.SetAnimeLook(AnimeLook);
+  if FHeadAppearance<>nil then FHeadAppearance.SetAnimeLook(AnimeLook);
 end;
 
 procedure TCharacterInstance.UpdateHairCover;
@@ -7908,6 +7963,7 @@ begin
       Anchor.FdChildren.Clear;
       Anchor.AddChildren(ExternalRoot);
       FHelmetFit:=TRiderHelmetFit.Bind(ExternalRoot);
+      if FHelmetFit<>nil then BindAnimeHelmet(ExternalRoot);
     end;
   finally
     FScene.EndChangesSchedule;
@@ -8023,6 +8079,13 @@ end;
 procedure TCharacterInstance.BindGaitRest(Joints:TPreparedGaitJoints);
 begin Joints.SetRest(FRestRot) end;
 
+procedure TCharacterInstance.SyncKneeFlexion;
+begin
+  { The hinge turns about local X. The rig already has both cosines. }
+  if (FSurfaceSkin<>nil) and (FLeftCalf>=0) and (FRightCalf>=0) then
+    FSurfaceSkin.SetKneeFlexion(FRig.Delta[FLeftCalf][10],FRig.Delta[FRightCalf][10]);
+end;
+
 procedure TCharacterInstance.SyncProceduralPose(ShoulderRight:Single;ShoulderLeft:Single;Prepared:TPreparedGaitJoints);
 var J:Integer;Q:TTripoVec4;Angles:TSingleList;
 begin
@@ -8051,12 +8114,14 @@ begin
   { Native skinning and pose correctives must consume the same gait frame.
     Otherwise a knee retains the last cycling bend while its bones straighten. }
   if FCorrectives<>nil then FCorrectives.UpdateCpuPose(Angles);
+  SyncKneeFlexion;
   ApplyHelmetFollow;
 end;
 
 procedure TCharacterInstance.ResetPose;
 var I: Integer;
 begin
+  SetSolvedKneeFlexion(1,1);
   FTorsoLeanDeg:=0;
   for I:=0 to 4 do FSpineAngles[I]:=0;
   if (FHair<>nil) and (FHelmetHeadJ>=0) then
@@ -8255,12 +8320,14 @@ var
       DAMPED + GUARDED: the blended marker does NOT track the wrist 1:1 where the surface
       is weighted to OTHER bones (the left palm rides a forearm-twist bone), so a raw
       "aim -= residual" step diverges there and throws the hand off the bar. So we take a
-      damped step and KEEP it only if it reduced the residual; otherwise we revert to the
-      previous (rigid, already-on-target) placement and stop. Stable limbs (feet, clean
-      hand) still converge onto the rendered surface; unstable ones fall back to rigid. }
+      damped step and keep it only if it reduces the residual. On rejection
+      restore the last accepted placement and stop. }
     procedure PinBlendedContact(const OrientQ: TTripoVec4);
     const cDamp = 0.6;
     var p2: Integer; q2: TTripoVec4; a2, s2, prevLen, curLen: Single; prevAim, shVec: TTripoVec3; shLen: Single;
+      CanRestoreArm: Boolean;
+      SavedUpper, SavedMiddle, SavedEnd: TTripoMat4;
+      SavedBend: TTripoVec3;
 
       procedure SolveAndRestore;   { aim end joint at ankleAim, then restore OrientQ }
       begin
@@ -8277,12 +8344,39 @@ var
           FRig.ApplyWorldPitchByIndex(ei, q2.X, q2.Y, q2.Z, a2);
       end;
 
+      procedure RestoreAccepted;
+      begin
+        ankleAim := prevAim;
+        if not CanRestoreArm then
+        begin
+          SolveAndRestore;
+          Exit;
+        end;
+        { A failed trial also changed the elbow pole. Re-solving prevAim
+          can pick a different bend, and after the last grip iteration
+          that aim may still be a proposal. Restore the accepted pose. }
+        FRig.Delta[ui] := SavedUpper;
+        FRig.Delta[mi] := SavedMiddle;
+        FRig.Delta[ei] := SavedEnd;
+        FRig.BendCache[mi] := SavedBend;
+        FRig.ComputePoseFrom(ui);
+      end;
+
     begin
       if not PosedContactRig(LimbIdx, mkB) then Exit;
       prevLen := V3Len(V3Sub(mkB, bikePt));
+      if prevLen < 1e-5 then Exit;
+      CanRestoreArm := armSt and (mi >= 0) and (mi < Length(FRig.BendCache)) and
+        FRig.JointDescendsFrom(mi, ui) and FRig.JointDescendsFrom(ei, mi);
       for p2 := 0 to 3 do
       begin
-        if prevLen < 1e-5 then Break;
+        if CanRestoreArm then
+        begin
+          SavedUpper := FRig.Delta[ui];
+          SavedMiddle := FRig.Delta[mi];
+          SavedEnd := FRig.Delta[ei];
+          SavedBend := FRig.BendCache[mi];
+        end;
         resid   := V3Sub(mkB, bikePt);
         prevAim := ankleAim;
         ankleAim := V3Sub(ankleAim, V3Scale(resid, cDamp));   { damped step }
@@ -8294,14 +8388,18 @@ var
             ankleAim := V3Add(FRig.JointWorldPos(ui), V3Scale(shVec, (reachLen * 0.999) / shLen));
         end;
         SolveAndRestore;
-        if not PosedContactRig(LimbIdx, mkB) then begin ankleAim := prevAim; SolveAndRestore; Break; end;
-        curLen := V3Len(V3Sub(mkB, bikePt));
-        if curLen >= prevLen - 1e-7 then                       { no improvement: revert + stop }
+        if not PosedContactRig(LimbIdx, mkB) then
         begin
-          ankleAim := prevAim;
-          SolveAndRestore;
+          RestoreAccepted;
           Break;
         end;
+        curLen := V3Len(V3Sub(mkB, bikePt));
+        if curLen >= prevLen - 1e-7 then
+        begin
+          RestoreAccepted;
+          Break;
+        end;
+        if curLen < 1e-5 then Break;
         prevLen := curLen;
       end;
     end;
@@ -8405,7 +8503,7 @@ var
       poseQ:=QuatMul(FRig.JointWorldRot(mi),QuatMul(
         QuatConj(Mat4ToQuat(FRig.BindWorld[mi])),Mat4ToQuat(FRig.BindWorld[ei])));
       footQ:=RiderGripPoseOrientation(poseQ,GripTarget,dirP,FHandForward[cs],
-        GripFrame.Weight,RollDeg,FHandLevel,cs);
+        GripFrame.Weight,RollDeg,FHandLevel,cs,RiderWristLimit(FFrameElbowDown[cs]));
       NewAim:=V3Sub(bikePt,QuatRotateV3(footQ,dLoc));
       if V3Len(V3Sub(NewAim,RequestedAim))<1e-5 then Break;
       if pass=0 then ankleAim:=NewAim
@@ -8463,7 +8561,7 @@ begin
   if FRig.JointIndexByName('L_IndexMetacarpal') >= 0 then
   begin
     FRig.ApplyHandGrip(Ord(FPose.HandPosR > 0)*(1-FFrameHandRelax[0]),
-      Ord(FPose.HandPosL > 0)*(1-FFrameHandRelax[1]), FFrameGrip[0].Hood,FFrameGrip[1].Hood);
+      Ord(FPose.HandPosL > 0)*(1-FFrameHandRelax[1]), FFrameGrip[0].Hood,FFrameGrip[1].Hood,FFrameBottleGrip);
     for i := 0 to FRig.JointCount - 1 do PushDelta(FRig.JointName[i]);
   end;
 
@@ -8483,6 +8581,7 @@ begin
   PushDelta('R_ForearmTwist01'); PushDelta('R_ForearmTwist02');
   PushDelta('L_ForearmTwist01'); PushDelta('L_ForearmTwist02');
   if FCorrectives <> nil then FCorrectives.UpdateCpuPose;
+  SyncKneeFlexion;
 
   { carry the optional rigid Helmet node with the posed head — it is not
     skinned, so without this it would hang in bind pose while the head moves }
@@ -8644,6 +8743,8 @@ begin
   FillChar(FLimbValid,SizeOf(FLimbValid),0);
   for I:=0 to RiderSpineChainCount-1 do
     FSpineJoints[I]:=FRig.JointIndexByName(RiderSpineChainNames[I]);
+  FUpperLipJoint:=FRig.JointIndexByName('Face_LipUpper');
+  FLowerLipJoint:=FRig.JointIndexByName('Face_LipLower');
   Lat := BindLateral;
   { Mixamo T/A-pose: arms along ±X so |L-R|.X > |L-R|.Z.
     Armature-baked +90° Y: that axis lands on ±Z → already bike-aligned. }
@@ -8746,7 +8847,51 @@ begin
   Result := Vector3(v.X, v.Y, v.Z);
 end;
 
-procedure TCharacterInstance.AdaptPoseReach(var P: TRiderPose; const GripR, GripL: TVector3);
+function TCharacterInstance.MouthAtPose(const P: TRiderPose): TVector3;
+var
+  Offset: TVector3;
+  I,A,B: Integer;
+  V,Pivot,Shift: TTripoVec3;
+  Q: TTripoVec4;
+begin
+  { Evaluate just the valve contact through the current seven-link spine.
+    The hand IK needs this point before skinning, including on a replay seek.
+    Reading the last rendered head matrix would lag by a frame. }
+  Result:=TVector3.Zero;
+  if FRig=nil then Exit;
+  A:=FUpperLipJoint;
+  B:=FLowerLipJoint;
+  if (A>=0) and (B>=0) then
+    V:=V3Scale(V3Add(FRig.JointBindPos(A),FRig.JointBindPos(B)),0.5)
+  else begin
+    A:=FSpineJoints[6];
+    if A<0 then A:=FSpineJoints[4];
+    if A<0 then Exit;
+    V:=V3Add(FRig.JointBindPos(A),V3(0,-0.004,0.124));
+  end;
+  { Follow the fitted lip seam, then seat the flexible valve just inside
+    the parted lips. Head shape can move that seam by a centimetre. }
+  if (FBodyMorph<>nil) and FBodyMorph.FittedLipShift(FRig,Shift) then begin
+    V:=V3Add(V,Shift);
+    V.Y:=V.Y-0.0028;
+    V.Z:=V.Z-0.0016;
+  end else V.Y:=V.Y-0.013;
+  if FSurfaceSkin<>nil then begin
+    Offset:=FSurfaceSkin.MouthBindOffset;
+    V:=V3Add(V,V3(Offset.X,Offset.Y,Offset.Z));
+  end;
+  for I:=RiderSpineChainCount-1 downto 0 do begin
+    if FSpineJoints[I]<0 then Continue;
+    Pivot:=FRig.JointBindPos(FSpineJoints[I]);
+    Q:=RiderSpineChainDelta(FLeanAxis,P.SpineAngles,P.SpineYaw,
+      P.SpineRoll,FSpineJoints,I,HasParametricBody);
+    V:=V3Add(Pivot,QuatRotateV3(Q,V3Sub(V,Pivot)));
+  end;
+  Result:=Scene.Transform.MultPoint(Vector3(V.X,V.Y,V.Z));
+end;
+
+procedure TCharacterInstance.AdaptPoseReach(var P: TRiderPose; const GripR, GripL: TVector3;
+  RightFollowsHead: Boolean);
 const
   ARM: array[0..1,0..2] of string = (('R_Upperarm','R_Forearm','R_Hand'),
                                     ('L_Upperarm','L_Forearm','L_Hand'));
@@ -8788,7 +8933,8 @@ begin
     end;
   Axis := V3(FLeanAxis.X, FLeanAxis.Y, FLeanAxis.Z);
   Extra := 0;
-  for Side := 0 to 1 do
+  { A hand following the face cannot constrain the hip hinge. }
+  for Side := Ord(RightFollowsHead) to 1 do
   begin
     { Reach depends on the current endpoint, including a hand in flight.
       Switching a destination to "free" must not instantly remove a hip
@@ -8920,6 +9066,7 @@ begin
   FScapulaElevation := P.ScapulaElevation;
   FHandLevel        := P.HandLevel;
   FFrameGrip[0] := P.HandFrameR; FFrameGrip[1] := P.HandFrameL;
+  FFrameBottleGrip:=P.BottleGrip;
   for i:=0 to 1 do FFrameHandRelax[i]:=EnsureRange(P.HandRelax[i],0.0,1.0);
   for i:=0 to 1 do FFrameElbowDown[i]:=P.ElbowDown[i];
   { OffsetX/Y/Z and AnkleFlex are consumed by the bike via CurrentPose. StanceHalf is a

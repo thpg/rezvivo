@@ -3528,8 +3528,7 @@ begin
     FSTxt := StringReplace(FSTxt, '@TREE_UNPACK@', TREE_UNPACK_R4x2, [rfReplaceAll]);
   { The ground effect owns the wind implementation and its uniforms. }
   FSTxt := StringReplace(FSTxt, '@WIND_FUNCS@',
-    'uniform vec2 uWindDir;' + #10 + 'uniform float uWindTime;' + #10 +
-    'float windBend(vec2 xz);', [rfReplaceAll]);
+    WIND_FRAME_UNIFORMS_GLSL + 'float windBend(vec2 xz);', [rfReplaceAll]);
   EffFrag := MakeEffectPart(stFragment, '', FSTxt);
   Result.SetParts([EffVert, EffFrag]);
   AttachShadowMaskUniforms(Result, MaskImg, MaskImgTree, OriginV, SizeV, ALogRes,

@@ -100,7 +100,7 @@ type
     FEffect:TEffectNode;
     FStyle:TRiderHairStyle;
     FColor:TVector3;
-    FColorField:TSFVec3f;
+    FColorField,FScalpToneField:TSFVec3f;
     FAnimeLookField:TSFVec4f;
     FPointsField:TMFVec3f;
     FPoints:TVector3List;
@@ -149,6 +149,7 @@ type
     destructor Destroy; override;
     procedure Follow(const Matrix:TMatrix4);
     procedure SetAnimeLook(const Value:TVector4);
+    procedure SetScalpTone(const LinearRGB:TVector3);
     procedure InstallScalp(Root:TX3DNode;const MaskPath:String);
     procedure BindScene(Scene:TCastleScene);
     procedure BeginUpdate(Scene:TCastleScene;Dt,Speed:Single;ParentWorld:PMatrix4=nil);
@@ -223,6 +224,8 @@ begin
   FEffect.AddCustomField(FAnimeLookField);
   FColorField:=TSFVec3f.Create(FEffect,True,'rhColor',Vector3(0.055,0.024,0.011));
   FEffect.AddCustomField(FColorField);
+  FScalpToneField:=TSFVec3f.Create(FEffect,True,'rhScalpTone',Vector3(0.58,0.24,0.15));
+  FEffect.AddCustomField(FScalpToneField);
   FHelmetField:=TSFFloat.Create(FEffect,True,'rhHelmet',Ord(Helmet));
   FEffect.AddCustomField(FHelmetField);
   FCoveredField:=TSFFloat.Create(FEffect,True,'rhClothHat',0);FEffect.AddCustomField(FCoveredField);
@@ -528,6 +531,10 @@ end;
 procedure TRiderHair.SetAnimeLook(const Value:TVector4);
 begin
   FAnimeLookField.Send(Value);
+end;
+procedure TRiderHair.SetScalpTone(const LinearRGB:TVector3);
+begin
+  FScalpToneField.Send(LinearRGB);
 end;
 procedure TRiderHair.SetColor(const Value:TVector3);
 var Linear:TVector3;I:Integer;C:Single;

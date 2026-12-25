@@ -416,7 +416,8 @@ begin
   else if(Page='training')or(Page='events')or(Page='schedule')then ActiveTab:=Ord(mcWorkouts)
   else if Page='history'then ActiveTab:=Ord(mcHistory);
   FShell.Arrange(L,W,H,ActiveTab,SessionRider,Session,Drawer,Session and not RideUnderneath);
-  FCanvas.Exists:=not Drawer and not((Page='routes')and(FGlobe<>nil));
+  { The route map lives inside FRouteArea. Keep the menu canvas behind the toolbar and status line. }
+  FCanvas.Exists:=not Drawer;
   FPageScroll.Exists:=not Drawer;
   FLastLayoutW:=W;FLastLayoutH:=H;
   if Drawer then Exit;

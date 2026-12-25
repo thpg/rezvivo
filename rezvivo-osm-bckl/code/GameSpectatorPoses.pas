@@ -156,7 +156,7 @@ begin
 end;
 
 function PrepareExpression(const Cue:TCharacterCheer):TPedestrianExpression;
-var Strength,Call,Soft:Single;
+var Strength,Call,Soft,Accent,Response,Cheek,Time:Single;
 begin
   with Cue do begin
     Strength:=EnsureRange(Max(Max(Dance*0.70,Max(Clap*0.84,Wave)),Max(Lean,Conversation*0.64)),0,1);
@@ -170,7 +170,18 @@ begin
     { A small, slowly varying smile while at ease. Keep it independent
       of the gait phase and let conversation or cheering take over. }
     Soft:=Rest*(1-Strength)*Sqr(0.5+0.5*Sin(Phase*0.78+1.6*Side));
-    Result.Smile:=Strength*(0.49+0.13*Sin(Phase*0.87+Side))+Clap*0.15+Dance*0.22+0.21*Soft;
+    { A cheering gesture is much longer than a spoken syllable. Stagger
+      the peaks relative to hand contact. The cheeks rise before the call
+      and remain lifted while the jaw returns to its resting position. }
+    Time:=Phase;
+    if ActionLength>0 then Time:=ActionTime;
+    Accent:=Phase*0.49+1.23*Side+1.19*Vigor+Stagger*4.1;
+    Response:=0.5+0.5*Sin(3.21*Time+Accent);
+    Cheek:=0.5+0.5*Sin(3.21*Time+Accent+0.41);
+    Result.Smile:=Strength*(0.29+0.21*Cheek+0.11*Sin(Phase*0.87+Side))+
+      Clap*(0.11+0.18*Cheek)+Dance*0.19+0.21*Soft;
+    Result.Smile:=Result.Smile+0.34*Max(0.0,SmileHold-Max(Clap,Max(Wave,Dance)))*
+      (1-Conversation)*(1-CheckWrist);
     Result.Convergence:=0;
     Result.Yaw:=EyeYaw*(1-CheckWrist)*(1-Conversation);
     if Conversation>0 then
@@ -185,7 +196,13 @@ begin
       Result.Pitch:=Result.Pitch+0.16*Rest*(1-Wave)*(1-Conversation)*(1-Dance);
     end;
     if WaitingPose=wpLookout then Call:=Call*0.58;
-    Result.Jaw:=0.113*Strength*(1-Conversation+Conversation*Speaker)+0.69*Call;
+    { Open the jaw as a smile grows into an audible cheer. A listener
+      keeps a closed mouth, and short calls retain their own rhythm. }
+    Response:=Sqr(Response)*(0.69+0.31*EnsureRange(Vigor,0.0,1.0));
+    Call:=EnsureRange(Call,0.0,1.0);
+    Result.Jaw:=0.023*Strength*(1-Conversation+Conversation*Speaker)+0.71*Call+
+      (1-Conversation)*Sqr(Strength)*(0.22+0.47*Clap+0.21*Dance)*Response*(1-Call);
+    Result.Smile:=EnsureRange(Result.Smile+0.15*Call*(1-Conversation),0,1);
     Result.Strain:=0.10*Call+0.14*Rest*Ord(WaitingPose=wpLookout)*(1-ShadeFade);
     Result.Enabled:=Strength+Abs(Result.Yaw)+Abs(Result.Pitch)+Result.Strain+Result.Smile>0.001;
   end;

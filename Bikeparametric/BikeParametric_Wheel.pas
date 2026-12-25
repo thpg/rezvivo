@@ -57,7 +57,7 @@ const
 
 implementation
 
-uses BikeParametric_Frame, BikeParametric_Fork, BikeMeshDetail, BikeSurfaceMaterial, BikeFamilies;
+uses BikeParametric_Frame, BikeParametric_Fork, BikeMeshDetail, BikeSurfaceMaterial, BikeFamilies, BikeSeatStay;
 
 { Geometry notes:
     WheelRadius = outer radius of the tire (axle to ground contact), in mm.
@@ -140,7 +140,7 @@ end;
 function TWheelComponent.RimBrakeLayout(Skel:TBikeSkeleton;Front:Boolean;
   out G:TRimBrakeLayout):Boolean;
 var Frame:TFrameComponent;M,PadRadius,RimH,Lo,Hi,T,Dist,SurfaceOffset,
-  TangentOffset,RadialDistance,Side:Single;
+  TangentOffset,RadialDistance,Side,StayRadius:Single;
   I,J:Integer;Prefix,Suffix:string;Drop,Top,Up,P,Average:TVector3;
 begin
   G:=Default(TRimBrakeLayout);Result:=RimBrakes;
@@ -172,8 +172,10 @@ begin
         Top:=Skel['seat_stay_jct'+Suffix];P:=Top-Drop;
         T:=EnsureRange((PadRadius-0.037)/Max(0.001,
           Sqrt(Sqr(P.X)+Sqr(P.Y))),0.05,0.96);
-        G.Boss[I]:=Drop+P*T;
-        if Frame<>nil then SurfaceOffset:=Frame.SeatstayDia*M*0.5+0.007;
+        StayRadius:=7*M;
+        if Frame<>nil then StayRadius:=Frame.SeatstayDia*M*0.5;
+        G.Boss[I]:=SeatStayPoint(SeatStayPath(Drop,Top,WheelRadius*M,TireWidth*M,StayRadius,M),T);
+        SurfaceOffset:=StayRadius+7*M;
       end;
     end;
     G.Mount:=(G.Boss[0]+G.Boss[1])*0.5;

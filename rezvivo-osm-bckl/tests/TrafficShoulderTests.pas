@@ -49,6 +49,11 @@ begin M:=TLaneManager.Create;A:=TPhysicalAgent.Create(nil);B:=TObject.Create;Sur
 
   for I:=1 to 40 do UpdateRiderTraffic(M,0.1);
   Check(Abs(M.GetSmoothOffset(H,2))>1,'external meter offset remapped to virtual road slot');
+  M.UnregisterRider(C);
+  UpdateRiderTraffic(M,1/60);
+  Check(not A.State.TrafficSteeringActive,'departed obstacle kept the old speed cap until the end of the detour');
+  Check((Abs(A.State.LaneOffset)<0.02) and (A.State.TrafficSpeedLimit>10),
+    'return to free lane retained a phantom steering target or brake');
  end else Check(not R[H].BypassActive,'unsafe or manual/free shoulder selected');
  if not Free then Check(Surface.GroundCalls>0,'candidate terrain was not checked');
  Before:=Surface.GroundCalls;for I:=1 to 10 do UpdateRiderTraffic(M,0.001);
@@ -56,6 +61,171 @@ begin M:=TLaneManager.Create;A:=TPhysicalAgent.Create(nil);B:=TObject.Create;Sur
  Writeln('PASS shoulder mode=',Mode,' free=',Free,' groundcalls=',Surface.GroundCalls,' bodyqueries=',Surface.WallCalls);
  finally M.Free;A.Free;B.Free;Surface.Free end;
 end;
+procedure PlaceRoadsideAgent(M:TLaneManager;S:TSurface;Agent:TPhysicalAgent;
+Offset,Station,Speed:Single;Walking:Boolean);
+const W=7.5;
+var Pos:TPathPosition;Control:TPowerController;Handle:Integer;
+begin
+  Agent.Path.LoadFromMemory([Vector3(0,0,-200),Vector3(0,0,500),Vector3(0,0,1000)],[W,W,W]);
+  Agent.Path.CarrotWobbleEnabled:=False;Agent.Actor.Transform:=TCastleTransform.Create(nil);
+  Agent.State.Walking:=Walking;Agent.State.WheelContactAtOrigin:=Walking;
+  Agent.State.GroundQuery:=@S.Ground;Agent.State.TraversableGroundQuery:=@S.Ground;
+  Agent.State.PositionConstraint:=@S.Wall;Agent.State.PhysicsLOD:=plFull;
+  Agent.RecreatePhysics(pmKinematicCurrent);Agent.InitializeAtStart;
+  Pos.Segment:=0;Pos.T:=(200+Station)/700;Agent.TeleportToPath(Pos);
+  Agent.State.WorldPosition:=Vector3(-Offset,0,Station);
+  Agent.State.PrevWorldPosition:=Agent.State.WorldPosition;
+  Agent.State.AutoMove:=not Walking;Agent.State.LaneOffset:=Offset;
+  Agent.Actor.Transform.Translation:=Agent.State.WorldPosition;
+  Agent.Physics.UpdateVisualGroundPlacement(0);
+  Handle:=RegisterTrafficAgent(M,Agent);
+  if Walking then M.SetPedestrianLine(Handle,Offset)
+  else begin
+    Control:=TPowerController.Create;Control.SetDesiredPower(200);
+    Control.SetAutoMove(True);Agent.SetController(Control);
+    Agent.State.CurrentSpeed:=Speed;Agent.State.AppliedPowerWatts:=200;
+    M.SetCompanyLine(Handle,True,Offset);
+  end;
+end;
+
+{ A companion on the left and a stationary person near the right curb.
+  An unnecessary shoulder escape or a short steering target here used to
+  stop the bicycle, even with no predicted contact on the selected line. }
+procedure RoadsidePair(Fps:Integer;Side,Gap,Speed:Single);
+const W=7.5;
+var M:TLaneManager;A,B,Ped:TPhysicalAgent;S:TSurface;I,H:Integer;Dt:Single;
+  DX,DZ,Direct,Reverse:Double;
+begin
+  RandSeed:=1729;M:=TLaneManager.Create;S:=TSurface.Create;Dt:=1/Fps;
+  A:=TPhysicalAgent.Create(nil);B:=TPhysicalAgent.Create(nil);Ped:=TPhysicalAgent.Create(nil);
+  try
+    M.SetRoad(W,1000);PlaceRoadsideAgent(M,S,A,Side,0,Speed,False);S.Half:=A.State.CollisionHalfSize;
+    PlaceRoadsideAgent(M,S,Ped,3.3,Gap,0,True);
+    PlaceRoadsideAgent(M,S,B,Side-1.6,0.3,Speed,False);H:=M.FindRider(A);
+    for I:=1 to 7*Fps do begin
+      UpdateRiderTraffic(M,Dt);
+      Check(not A.State.TrafficSteeringActive,'clear road sent the rider onto the verge or into opposing traffic');
+      A.UpdateOffline(Dt,Min(Dt,1/60),4);B.UpdateOffline(Dt,Min(Dt,1/60),4);
+      Check(A.State.CurrentSpeed>Speed*0.8,'passing a roadside pedestrian abruptly stopped a powered rider');
+      Check((A.State.WorldPosition.X<0) and (A.State.WorldPosition.X> -3.30),'left the directed lane');
+      DX:=A.State.WorldPosition.X-B.State.WorldPosition.X;DZ:=A.State.WorldPosition.Z-B.State.WorldPosition.Z;
+      TrafficPairClearance(DX,DZ,A.State.CurrentYawRad,B.State.CurrentYawRad,Direct,Reverse);
+      Check(Min(Direct,Reverse)>=-0.0001,'overlapped the companion');
+      if A.State.CumulativeDistance>Gap+6 then Break;
+    end;
+    Check(A.State.CumulativeDistance>Gap+6,'did not pass the spectator');
+    Check(not M.IsRecovering(H),'clear pass required jam recovery');
+    Writeln('PASS roadside pair fps=',Fps,' initial speed=',Speed:0:2);
+  finally
+    A.Actor.Transform.Free;B.Actor.Transform.Free;Ped.Actor.Transform.Free;
+    M.Free;A.Free;B.Free;Ped.Free;S.Free;
+  end;
+end;
+
+{ A retry after a real stop must not turn a queue behind the user
+  into the obstacle ahead. Measured positions in the local road frame. }
+procedure RearQueueOnClimb;
+var M:TLaneManager;Tags:array[0..2] of TObject;H:array[0..2] of Integer;
+    I:Integer;RightOnly:Boolean;Horizon:Single;R:TLaneReplayState;
+begin
+  M:=TLaneManager.Create;M.SetRoad(8,1000);
+  for I:=0 to High(Tags) do begin Tags[I]:=TObject.Create;H[I]:=M.RegisterRider(Tags[I]) end;
+  try
+    M.SetParticipantShape(H[1],tpkPedestrian,0.35,0.30,1.8);
+    M.SetRiderPose(H[0],Vector3(0,0,3.01),Vector3(1,0,0),7.5,3.01,0);
+    M.SetRiderPose(H[1],Vector3(2.49,0.20,3.39),Vector3(-1,0,0),7.5,-3.39,0);
+    M.SetRiderPose(H[2],Vector3(-2.50,-0.20,2.94),Vector3(1,0,0),7.5,2.94,0);
+    Check(M.BypassProbe(H[0],1,Horizon,RightOnly,True),'lost obstacle ahead');
+    R:=M.CaptureReplay;
+    Check((R[H[0]].BypassBlocker=H[1]) and RightOnly,'planned to overtake a rider behind us');
+    M.UnregisterRider(H[1]);
+    Check(not M.BypassProbe(H[0],1,Horizon,RightOnly,True),'a stopped follower blocked a free road');
+    Check(M.TrafficLimit(H[0])>90,'rear queue kept braking on a free road');
+  finally
+    M.Free;for I:=0 to High(Tags) do Tags[I].Free;
+  end;
+end;
+
+{ A rider starting beside the curb must let the bicycle already
+  overtaking on the left pass, then move off without a fixed pause. }
+procedure WaitingRider(Fps:Integer;Gap:Single);
+var M:TLaneManager;A,B,Ped:TPhysicalAgent;S:TSurface;
+    I,H:Integer;Dt,MinSpeed,MinGap,Deflect,ReleaseDelay:Single;D:TVector3;
+    Direct,Reverse:Double;
+begin
+  RandSeed:=1729;M:=TLaneManager.Create;S:=TSurface.Create;Dt:=1/Fps;
+  A:=TPhysicalAgent.Create(nil);B:=TPhysicalAgent.Create(nil);Ped:=TPhysicalAgent.Create(nil);
+  try
+    M.SetRoad(8,1000);PlaceRoadsideAgent(M,S,A,1.38,-Gap,2.43,False);S.Half:=A.State.CollisionHalfSize;
+    PlaceRoadsideAgent(M,S,Ped,3.39,2.50,0,True);
+    PlaceRoadsideAgent(M,S,B,2.91,0,0,False);
+    H:=M.FindRider(A);B.State.ObstacleWaitSeconds:=0.6;
+    M.SetCompanyLine(H,True,1.69);
+    MinSpeed:=100;MinGap:=100;Deflect:=0;ReleaseDelay:=0;
+    for I:=1 to 9*Fps do begin
+      UpdateRiderTraffic(M,Dt);
+      A.UpdateOffline(Dt,Min(Dt,1/60),4);B.UpdateOffline(Dt,Min(Dt,1/60),4);
+      D:=A.State.WorldPosition-B.State.WorldPosition;
+      TrafficPairClearance(D.X,D.Z,A.State.CurrentYawRad,B.State.CurrentYawRad,Direct,Reverse);
+      MinGap:=Min(MinGap,Min(Direct,Reverse));
+      MinSpeed:=Min(MinSpeed,A.State.CurrentSpeed);
+      if A.State.WorldPosition.Z<B.State.WorldPosition.Z+2 then Deflect:=Max(Deflect,2.91+B.State.WorldPosition.X);
+      if (D.Z>2.5) and (B.State.CurrentSpeed<0.15) then ReleaseDelay:=ReleaseDelay+Dt;
+      if B.State.WorldPosition.Z>10 then Break;
+    end;
+    Check((MinSpeed>2.4) and (MinGap>0.1) and (Deflect<0.15),
+      'a stopped bicycle steered into an overtaking rider');
+    Check((B.State.WorldPosition.Z>=10) and (ReleaseDelay<1.3) and (M.RecoveryCount=0),
+      'waited too long after the overtaking rider cleared the lane');
+    Writeln('PASS leaving stop ',Fps,' delay=',ReleaseDelay:0:2,' gap=',Gap:0:2,' min=',MinSpeed:0:2,' clear=',MinGap:0:4,' deflect=',Deflect:0:2,' elapsed=',I*Dt:0:2,
+        ' dist=',B.State.WorldPosition.Z:0:2,' recovery=',M.RecoveryCount);
+  finally
+    A.Actor.Transform.Free;B.Actor.Transform.Free;Ped.Actor.Transform.Free;
+    M.Free;A.Free;B.Free;Ped.Free;S.Free;
+  end;
+end;
+
+{ A slow rider caught between two passing bicycles and three spectators
+  at the right edge. The former escape pointed across both lanes. }
+procedure CrowdBypass(Fps:Integer);
+var M:TLaneManager;A,B,C:TPhysicalAgent;Ped:array[0..2] of TPhysicalAgent;S:TSurface;
+    I,H,J:Integer;Dt,MinSide,MaxSide,Wait:Single;D:TVector3;
+begin
+  RandSeed:=1729;M:=TLaneManager.Create;S:=TSurface.Create;Dt:=1/Fps;
+  A:=TPhysicalAgent.Create(nil);B:=TPhysicalAgent.Create(nil);C:=TPhysicalAgent.Create(nil);
+  for J:=0 to 2 do Ped[J]:=TPhysicalAgent.Create(nil);
+  try
+    M.SetRoad(8,1000);PlaceRoadsideAgent(M,S,A,3.13,0,0,False);S.Half:=A.State.CollisionHalfSize;
+    for J:=0 to 2 do PlaceRoadsideAgent(M,S,Ped[J],3.39,2.50+J*2.50,0,True);
+    PlaceRoadsideAgent(M,S,B,1.86,3.91,2.56,False);
+    PlaceRoadsideAgent(M,S,C,0.42,4.93,3.54,False);
+    H:=M.FindRider(A);A.State.ObstacleWaitSeconds:=0.6;
+    MinSide:=100;MaxSide:=-100;Wait:=0;
+    for I:=1 to 15*Fps do begin
+      UpdateRiderTraffic(M,Dt);
+      A.UpdateOffline(Dt,Min(Dt,1/60),4);B.UpdateOffline(Dt,Min(Dt,1/60),4);C.UpdateOffline(Dt,Min(Dt,1/60),4);
+      MinSide:=Min(MinSide,-A.State.WorldPosition.X);MaxSide:=Max(MaxSide,-A.State.WorldPosition.X);
+      if A.State.CurrentSpeed<0.1 then Wait:=Wait+Dt;
+      for J:=0 to 2 do begin
+        D:=A.State.WorldPosition-Ped[J].State.WorldPosition;
+        Check(TrafficBoxClearance(D.X,D.Z,A.State.CurrentYawRad,Pi/2,1.1,0.45,0.35,0.30)>=-0.0002,
+          'cut through the waiting group');
+      end;
+      if A.State.WorldPosition.Z>18 then Break;
+    end;
+    Check((MinSide>=0.45) and (MaxSide<=3.35),'left the directed lane to bypass curbside spectators');
+    Check((Wait<1.5) and (A.State.WorldPosition.Z>=18) and (I*Dt<9),
+      'waited on the old detour after the adjacent riders pulled ahead');
+    Check((M.RecoveryCount=0) and not A.State.TrafficSteeringActive,'short escape never released steering');
+    Writeln('PASS crowd ',Fps,' min=',MinSide:0:2,' max=',MaxSide:0:2,' elapsed=',I*Dt:0:2,' wait=',Wait:0:2,
+        ' dist=',A.State.WorldPosition.Z:0:2,' recovery=',M.RecoveryCount);
+  finally
+    A.Actor.Transform.Free;B.Actor.Transform.Free;C.Actor.Transform.Free;
+    for J:=0 to 2 do begin Ped[J].Actor.Transform.Free;Ped[J].Free end;
+    M.Free;A.Free;B.Free;C.Free;S.Free;
+  end;
+end;
+
 procedure PhysicsPass(Distance:Single;RoadWidth:Single=2;Mode:Integer=0;Motor:Boolean=False;LongBus:Boolean=False);
 const DT=1/60;
 var M:TLaneManager;A:TPhysicalAgent;B:TObject;Surface:TSurface;H,C,I:Integer;Controller:TPowerController;
@@ -342,6 +512,11 @@ begin
 end;
 begin try
  ParkedOutsideBend;
+ RearQueueOnClimb;
+ WaitingRider(30,1.03);WaitingRider(60,1.03);WaitingRider(144,1.03);WaitingRider(60,2.50);
+ CrowdBypass(30);CrowdBypass(60);CrowdBypass(144);
+ RoadsidePair(30,2.4,8.5,2.2);RoadsidePair(60,2.4,8.5,2.2);
+ RoadsidePair(144,2.2,7.8,4.7);
  if ParamStr(1)='pinch' then begin
    DynamicQueueEdge;
    PinchedByTraffic(60,True,True);PinchedByTraffic(30,False,True);

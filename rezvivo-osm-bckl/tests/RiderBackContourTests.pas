@@ -23,6 +23,48 @@ begin
   Check(Result>0,'Missing back section');
 end;
 
+procedure CheckShoulderSeam(Rig:TTripoRig);
+{ The upper edge of the stock road jersey is a thin strip shared by the
+  chest and sleeve. A sharp turn here used to paint a flat wedge on the
+  deltoid even when the silhouette and the UV seam were intact. }
+const
+  ChestA=5412; ChestB=5413; SleeveA=5837; SleeveB=5838;
+var Gap,Cosine:Single;
+begin
+  Check(Rig.VertexCount>SleeveB,'Missing jersey seam');
+  Gap:=V3Len(V3Sub(Rig.Positions[ChestA],Rig.Positions[ChestB]));
+  Cosine:=V3Dot(Rig.Normals[ChestA],Rig.Normals[ChestB]);
+  WriteLn('jersey edge mm=',Gap*1000:0:3,' turn deg=',
+    RadToDeg(ArcCos(EnsureRange(Cosine,-1.0,1.0))):0:2);
+  Check((Gap>0.00005) and (Gap<0.003),'Jersey bevel width');
+  Check(Cosine>0.965,'Jersey bevel normal discontinuity');
+  Check((V3Dot(Rig.Normals[ChestA],Rig.Normals[SleeveA])>0.999) and
+        (V3Dot(Rig.Normals[ChestB],Rig.Normals[SleeveB])>0.999),
+        'Normal split at sewn sleeve seam');
+end;
+
+procedure CheckScapulae(Rig:TTripoRig);
+{ Landmarks on the stock jersey, in template metres. Measure each crown
+  and average the two blade-to-spine offsets because the triangulation
+  places the left and right samples at slightly different distances. }
+const
+  InnerNeg=4475; OuterNeg=4564; InnerPos=4470; OuterPos=4726;
+  SpineNeg=4444; BladeNeg=4721; SpinePos=4443; BladePos=4532;
+var DropNeg,DropPos,DepthNeg,DepthPos:Single;
+begin
+  Check(Rig.VertexCount>OuterPos,'Missing upper jersey landmarks');
+  DropNeg:=Rig.Positions[InnerNeg].Y-Rig.Positions[OuterNeg].Y;
+  DropPos:=Rig.Positions[InnerPos].Y-Rig.Positions[OuterPos].Y;
+  DepthNeg:=Rig.Positions[SpineNeg].Z-Rig.Positions[BladeNeg].Z;
+  DepthPos:=Rig.Positions[SpinePos].Z-Rig.Positions[BladePos].Z;
+  WriteLn('crown drop (mm) ',DropNeg*1000:0:2,' ',DropPos*1000:0:2,
+    ' blade relief (mm) ',DepthNeg*1000:0:2,' ',DepthPos*1000:0:2);
+  Check((Min(DropNeg,DropPos)>0.005) and (Max(DropNeg,DropPos)<0.016) and
+    (Abs(DropNeg-DropPos)<0.002),'Flat or uneven shoulder line');
+  Check((Min(DepthNeg,DepthPos)>0) and (Max(DepthNeg,DepthPos)<0.020) and
+    ((DepthNeg+DepthPos)*0.5>0.004),'Scapulae missing or too prominent');
+end;
+
 function CheckProfile(Rider: TTripoRiderScene; Sex: Single): Single;
 var Waist, Blades, Upper, L, R, Neck: Single; Rig: TTripoRig;
   function JointDepth(const Name: string): Single;
@@ -35,6 +77,8 @@ var Waist, Blades, Upper, L, R, Neck: Single; Rig: TTripoRig;
 begin
   Rider.ApplyBodyParameters(DefaultRiderBody(Sex));
   Rig:=Rider.Rig;
+  CheckShoulderSeam(Rig);
+  CheckScapulae(Rig);
   { Bind-space metres on the shared template, before height scaling.
     Include the printed layer in the silhouette and allow normal changes
     of section depth between body shapes. }

@@ -24,12 +24,16 @@ type
     FCharacterShaderCatalog:TCharacterShaderCatalog;
     FSteppingCatalog:TCharacterShaderCatalog;
     FReady,FWorldPrepared,FSharedPrepared:Boolean;
+    {$ifdef ANDROID}
+    FMobileCatalogReady:Boolean;
+    {$endif}
     FEpoch:QWord;
     FPreparationMs:array[TRidePreparationStage] of Double;
     procedure ResetLocal;
     procedure PrepareWorld(const Scene:TRideSceneSources;Atlas:TRiderShadowAtlas);
     procedure PrepareLocal(const Scene:TRideSceneSources;Agent:TPhysicalAgent;
       const Locals:array of TLocalRiderRuntime);
+    function PrepareCatalog(const Scene:TRideSceneSources;const CacheRoot:string):Boolean;
     function PrepareActors(const Scene:TRideSceneSources;WithBots:Boolean):Boolean;
   public
     procedure Start;
@@ -45,7 +49,7 @@ type
     procedure InvalidateLocal(const Reason:string);
     procedure RecordTime(Stage:TRidePreparationStage;const Started:TTimerResult);
     function LocalReady(Count:Integer):Boolean;
-    function CanPrepareOtherActors:Boolean;
+    function CanPrepareOtherActors(LocalCount:Integer):Boolean;
     procedure Step(const Scene:TRideSceneSources;Agent:TPhysicalAgent;
       const Locals:array of TLocalRiderRuntime; Atlas:TRiderShadowAtlas;
       const CacheRoot:string;WithBots:Boolean;CanPrepare:TCanPrepareRide);
@@ -56,7 +60,7 @@ type
 
 implementation
 
-uses SysUtils, Math, CastleInternalRenderer, CastleShaderPreparation, CastleGLUtils, CastleRenderPrimitives,
+uses {$ifdef ANDROID}CharacterActors,{$endif} SysUtils, Math, CastleInternalRenderer, CastleShaderPreparation, CastleGLUtils, CastleRenderPrimitives,
   CharacterModelLibrary, GameVectorMap, Osm3dStudioSettings, FreezeDiagLog, DebugLog;
 
 procedure TRidePreparation.Start;
@@ -101,6 +105,12 @@ end;
 procedure TRidePreparation.DetachLocal;
 begin
   FreeAndNil(FLocalResourceWarmup);
+  {$ifdef ANDROID}
+  { The ride has detached all actors. A retained definition owns the rig,
+    fitted meshes and GL buffers, even after the last actor disappears. }
+  PreparedCharacterDefinitions.Clear;
+  ClearCharacterModelLibrary;
+  {$endif}
 end;
 
 procedure TRidePreparation.WorldReleased;
@@ -112,6 +122,7 @@ procedure TRidePreparation.ContextClosed;
 begin
   { Catalogs and warmup own their GL context callbacks. }
   FWorldPrepared:=False;
+  {$ifdef ANDROID}FMobileCatalogReady:=False;{$endif}
   FReady:=False;
   FSharedPrepared:=False;
   FLocalWarmIndex:=0;
@@ -136,6 +147,7 @@ end;
 procedure TRidePreparation.Invalidate(const Reason:string);
 begin
   BeginShaderPreparation(Reason);
+  {$ifdef ANDROID}FMobileCatalogReady:=False;{$endif}
   FReady:=False;
   FWorldPrepared:=False;
   FSharedPrepared:=False;
@@ -165,11 +177,13 @@ begin
   FPreparationMs[Stage]:=FPreparationMs[Stage]+TimerSeconds(Timer,Started)*1000;
 end;
 
-function TRidePreparation.CanPrepareOtherActors:Boolean;
+function TRidePreparation.CanPrepareOtherActors(LocalCount:Integer):Boolean;
 begin
   { Only during initial character preparation. The viewport and shadow
     inputs must already be set up. A nested GL traversal is never allowed. }
-  Result:=FWorldPrepared and (FLocalResourceWarmup<>nil) and FLocalResourceWarmup.DriverBusy;
+  Result:=LocalReady(LocalCount) or
+    (FWorldPrepared and (FLocalResourceWarmup<>nil) and FLocalResourceWarmup.DriverBusy);
+  {$ifdef ANDROID}Result:=Result and FMobileCatalogReady;{$endif}
 end;
 
 function TRidePreparation.LocalReady(Count:Integer):Boolean;
@@ -259,6 +273,17 @@ begin
   end;
 end;
 
+function TRidePreparation.PrepareCatalog(const Scene:TRideSceneSources;const CacheRoot:string):Boolean;
+var Started:TTimerResult;
+begin
+  Started:=Timer;
+  try
+    if FShaderCatalog=nil then
+      FShaderCatalog:=TWorldShaderCatalog.Create(IncludeTrailingPathDelimiter(CacheRoot)+'atlas');
+    Result:=FShaderCatalog.Step(Scene.View);
+  finally RecordTime(rpWorldCatalog,Started) end;
+end;
+
 procedure TRidePreparation.Step(const Scene:TRideSceneSources;Agent:TPhysicalAgent;
   const Locals:array of TLocalRiderRuntime; Atlas:TRiderShadowAtlas;
   const CacheRoot:string;WithBots:Boolean;CanPrepare:TCanPrepareRide);
@@ -277,11 +302,20 @@ begin
     RecordTime(rpWorldPrograms,Started);
   end;
   if not LocalReady(Length(Locals)) then Exit;
+  {$ifdef ANDROID}
+  { The hidden world samples and the fitted crowd are the two large loads.
+    Finish the samples first. Programs stay in the context library while
+    the temporary atlases, their meshes and their textures can be dropped. }
+  if not FMobileCatalogReady then begin
+    if not PrepareCatalog(Scene,CacheRoot) or not CanPrepare() then Exit;
+    FreeAndNil(FShaderCatalog);
+    FMobileCatalogReady:=True;
+    Exit;
+  end;
+  {$endif}
   if not PrepareActors(Scene,WithBots) then Exit;
-  Started:=Timer;
-  if FShaderCatalog=nil then
-    FShaderCatalog:=TWorldShaderCatalog.Create(IncludeTrailingPathDelimiter(CacheRoot)+'atlas');
-  if FShaderCatalog.Step(Scene.View) and CanPrepare() then begin
+  {$ifndef ANDROID}if not PrepareCatalog(Scene,CacheRoot) then Exit;{$endif}
+  if CanPrepare() then begin
     {$if defined(MSWINDOWS) and not defined(OpenGLES)}
     if (RendererCache<>nil) and not RendererCache.FinishWarmupLinks then Exit;
     {$endif}
@@ -292,7 +326,6 @@ begin
     FReady:=True;
     Logger.Info('[Shaders] Scene library ready; runtime compilation disabled');
   end;
-  RecordTime(rpWorldCatalog,Started);
 end;
 
 function TRidePreparation.Diagnostics:TJSONObject;

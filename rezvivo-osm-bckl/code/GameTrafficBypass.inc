@@ -6,6 +6,7 @@ begin
       FRiders[AHandle].BypassSmoothOffset:=FRiders[AHandle].ActualOffset;
     FRiders[AHandle].BypassOffset:=Offset;FRiders[AHandle].BypassReturning:=False;
   end else if FRiders[AHandle].BypassActive then FRiders[AHandle].BypassReturning:=True;
+  if FRiders[AHandle].BypassActive<>Enabled then FForecastNext:=0;
   FRiders[AHandle].BypassActive:=Enabled;
   if not Enabled then FRiders[AHandle].BypassPath.Count:=0;
 end;
@@ -62,24 +63,21 @@ begin
   Result:=True;
 end;
 
-{ A parked car on the continuation of the current tangent can be well
-  outside the actual bend. Confirm clearance on the published path before
-  discarding a tangent hit. Unknown/short paths and imminent contacts keep
-  the normal brake and obstacle logic. Translation and yaw sweeps still
-  validate every physical step. }
-function TLaneManager.ParkedClearOfIntent(A,B:Integer):Boolean;
+{ The tangent may cross the other body even when the real path does not.
+  Check every forward leg up to and past that body, including both ends
+  of turns. Unknown or truncated plans retain the normal stopping distance. }
+function TLaneManager.IntentClearsBody(A,B:Integer):Boolean;
 const Margin=0.16;
-var I:Integer; Start,Segment,Delta,Front,CarDir:TVector3;
+var I:Integer; Start,Segment,Delta,Front,BodyDir:TVector3;
     Travel,Reach,Radius,Extent,Side:Single;
     Path:^TTrafficIntent;
 begin
   Result:=False;
-  if (FRiders[B].Kind<>tpkParkedVehicle) or (FRiders[A].Kind<>tpkRider) or
-     FRiders[A].ManualSteering or (ContactTimeLeft(A,B)>=0) then Exit;
+  if FRiders[A].ManualSteering or FRiders[A].FreeMotion then Exit;
   Path:=@FRiders[A].Intent;
   if not Path^.Ready or Path^.BackOut or (Path^.Count<2) or
      (Path^.Points[0].Distance>0) then Exit;
-  Start:=FRiders[A].WorldPosition;CarDir:=FRiders[B].CollisionDir;
+  Start:=FRiders[A].WorldPosition;BodyDir:=FRiders[B].CollisionDir;
   Delta:=Start-FRiders[B].WorldPosition;
   Radius:=Hypot(FRiders[A].HalfWidth,FRiders[A].HalfLength)+
           Hypot(FRiders[B].HalfWidth,FRiders[B].HalfLength)+2*Margin;
@@ -87,7 +85,7 @@ begin
   if Path^.Points[Path^.Count-1].Distance<Reach then Exit;
   Front:=FRiders[A].CollisionDir;
   if TrafficBoxClearance(Delta.X,Delta.Z,ArcTan2(Front.Z,Front.X),
-    ArcTan2(CarDir.Z,CarDir.X),FRiders[A].HalfLength,FRiders[A].HalfWidth,
+    ArcTan2(BodyDir.Z,BodyDir.X),FRiders[A].HalfLength,FRiders[A].HalfWidth,
     FRiders[B].HalfLength,FRiders[B].HalfWidth)<Margin then Exit;
   for I:=1 to Path^.Count-1 do
   begin
@@ -101,21 +99,92 @@ begin
         movement sweep alone permits escape from an existing overlap. }
       Side:=Abs(Front.X*Delta.Z-Front.Z*Delta.X);
       Extent:=FRiders[A].HalfWidth+Margin+
-              FRiders[B].HalfLength*Abs(Front.X*CarDir.Z-Front.Z*CarDir.X)+
-              FRiders[B].HalfWidth*Abs(TVector3.DotProduct(Front,CarDir));
+              FRiders[B].HalfLength*Abs(Front.X*BodyDir.Z-Front.Z*BodyDir.X)+
+              FRiders[B].HalfWidth*Abs(TVector3.DotProduct(Front,BodyDir));
       if Side<=Extent then
       begin
         if TrafficBoxClearance(Delta.X,Delta.Z,ArcTan2(Front.Z,Front.X),
-          ArcTan2(CarDir.Z,CarDir.X),FRiders[A].HalfLength,FRiders[A].HalfWidth,
+          ArcTan2(BodyDir.Z,BodyDir.X),FRiders[A].HalfLength,FRiders[A].HalfWidth,
           FRiders[B].HalfLength,FRiders[B].HalfWidth)<Margin then Exit;
         if TrafficBoxSweepLimit(Delta.X,Delta.Z,Segment.X,Segment.Z,Front.X,Front.Z,
-          CarDir.X,CarDir.Z,Travel,FRiders[A].HalfLength+Margin,FRiders[A].HalfWidth+Margin,
+          BodyDir.X,BodyDir.Z,Travel,FRiders[A].HalfLength+Margin,FRiders[A].HalfWidth+Margin,
           FRiders[B].HalfLength,FRiders[B].HalfWidth)<1 then Exit
       end
     end;
     if Path^.Points[I].Distance>=Reach then Exit(True);
     Start:=Path^.Points[I].Position;Delta:=Start-FRiders[B].WorldPosition
   end
+end;
+
+function TLaneManager.TangentClearOnPath(A,B:Integer):Boolean;
+begin
+  Result:=False;
+  if (FRiders[A].Kind=tpkRider) and ((FRiders[B].Kind=tpkParkedVehicle) or
+     ((FRiders[B].Kind=tpkPedestrian) and (FRiders[B].Speed<0.1) and
+      not FRiders[B].Intent.Ready)) then
+    Exit((ContactTimeLeft(A,B)<0) and IntentClearsBody(A,B));
+  if not (((FRiders[A].Kind=tpkRider) and (FRiders[B].Kind=tpkVehicle)) or
+          ((FRiders[B].Kind=tpkRider) and (FRiders[A].Kind=tpkVehicle))) then Exit;
+  { A moving pair needs all three checks. Both plans must clear the
+    other's current footprint even if it stops, and the shared timed
+    preview must clear the moving bodies, including lane changes. }
+  if (Max(A,B)>=Length(FForecast)) or not FForecast[A].Valid or not FForecast[B].Valid or
+     (Abs(FForecast[A].ReservedOffset-FRiders[A].Intent.PlannedOffset)>0.02) or
+     (Abs(FForecast[B].ReservedOffset-FRiders[B].Intent.PlannedOffset)>0.02) or
+     (ContactTimeLeft(A,B)>=0) then Exit;
+  Result:=IntentClearsBody(A,B) and IntentClearsBody(B,A);
+end;
+
+function TLaneManager.OnRoadBypass(AHandle:Integer):Boolean;
+var J:Integer;
+begin
+  Result:=False;
+  if (AHandle<0) or (AHandle>=FCount) or (FRiders[AHandle].RoadWidth<4.5) then Exit;
+  J:=FRiders[AHandle].BypassBlocker;
+  Result:=(J>=0) and (J<FCount) and FRiders[J].Active and
+    (FRiders[J].Kind=tpkPedestrian);
+end;
+
+{ A rider starting from a stop needs room to turn. A checked escape
+  cannot claim a gap occupied by an overtaking bicycle a moment later.
+  Keep the line through a close pass, using the peer's route at our
+  station. Re-evaluate each tick, with no delay once the gap opens. }
+function TLaneManager.PassBesideStop(A:Integer):Boolean;
+var B:Integer;D,Right,P,Dir:TVector3;Gap,Across,Side,Travel:Single;
+    Obstacle:Boolean;
+begin
+  Result:=False;
+  if (FRiders[A].Kind<>tpkRider) or (FRiders[A].Speed>0.15) or
+     (FRiders[A].RoadWidth<4.5) or not FRiders[A].PoseValid then Exit;
+  Right:=Vector3(-FRiders[A].ForwardDir.Z,0,FRiders[A].ForwardDir.X);
+  Obstacle:=False;
+  for B:=0 to FCount-1 do begin
+    if (B=A) or not FRiders[B].Active or not FRiders[B].PoseValid or
+       (FRiders[B].Kind<>tpkPedestrian) or (FRiders[B].Speed>=0.5) or RecoveryPair(A,B) then Continue;
+    D:=FRiders[B].WorldPosition-FRiders[A].WorldPosition;
+    if (D.LengthSqr>16) or HeightSeparated(A,B,D.Y) then Continue;
+    Gap:=TVector3.DotProduct(D,FRiders[A].ForwardDir);
+    if (Gap>0) and (Gap<PairLongClearance(A,B)+0.3) and
+       (Abs(TVector3.DotProduct(D,Right))<PairSideClearance(A,B)) and
+       not TangentClearOnPath(A,B) then begin Obstacle:=True;Break end;
+  end;
+  if not Obstacle then Exit;
+  for B:=0 to FCount-1 do begin
+    if (B=A) or not FRiders[B].Active or not FRiders[B].PoseValid or
+       not (FRiders[B].Kind in [tpkRider,tpkVehicle]) or (FRiders[B].Speed<0.5) or
+       RecoveryPair(A,B) then Continue;
+    D:=FRiders[B].WorldPosition-FRiders[A].WorldPosition;
+    if HeightSeparated(A,B,D.Y) or
+       (TVector3.DotProduct(FRiders[A].ForwardDir,FRiders[B].ForwardDir)<0.6) then Continue;
+    Gap:=TVector3.DotProduct(D,FRiders[A].ForwardDir);
+    if (Gap>PairLongClearance(A,B)) or (-Gap>FRiders[B].Speed*1.5) then Continue;
+    Travel:=Max(0.0,-Gap);
+    if (Travel>0) and TrafficIntentAt(FRiders[B].Intent,Travel,P,Dir) then
+      D:=P-FRiders[A].WorldPosition;
+    Across:=TVector3.DotProduct(D,Right);Side:=PairSideClearance(A,B);
+    if (Abs(Across)>=Side-0.1) and (Abs(Across)<Side+1.6) and
+       (Across*FRiders[A].ActualOffset<0) then Exit(True);
+  end;
 end;
 
 function TLaneManager.WideBypassAllowed(AHandle:Integer):Boolean;
@@ -131,15 +200,56 @@ begin
     (FRiders[J].Kind=tpkParkedVehicle);
 end;
 
+{ A checked detour is needed only until normal steering is safe again.
+  Keep a committed escape off the road, in reverse or between queued bodies.
+  On the road, a departed blocker must not hold the rider at walking speed
+  for the remaining length of the old polyline. }
+function TLaneManager.CanResumeRiderLane(A:Integer):Boolean;
+var B:Integer;D,Right:TVector3;Gap,Across,Target,Side,Space:Single;
+begin
+  Result:=False;
+  B:=FRiders[A].BypassBlocker;
+  if (B<0) or (B>=FCount) or (B=A) or FRiders[A].BypassPath.BackOut or
+     (FRiders[A].Kind<>tpkRider) or FRiders[A].FreeMotion or
+     (Abs(FRiders[A].ActualOffset)+FRiders[A].HalfWidth+0.12>FRiders[A].RoadWidth*0.5) or
+     (TVector3.DotProduct(FRiders[A].CollisionDir,FRiders[A].ForwardDir)<0.92) then Exit;
+  Target:=OffsetForWidth(FRiders[A].Lane,FRiders[A].RoadWidth);
+  Space:=Max(8.0,FRiders[A].Speed*2+3);
+  if FRiders[B].Active and FRiders[B].PoseValid then begin
+    D:=FRiders[B].WorldPosition-FRiders[A].WorldPosition;
+    Gap:=TVector3.DotProduct(D,FRiders[A].ForwardDir);
+    if not HeightSeparated(A,B,D.Y) and (Gap>=-PairLongClearance(A,B)) and
+       not ((Gap>Space) and (FRiders[B].Speed*TVector3.DotProduct(
+         FRiders[B].CollisionDir,FRiders[A].ForwardDir)>FRiders[A].Speed)) then begin
+      if FRiders[B].Kind=tpkParkedVehicle then Exit;
+      Right:=Vector3(-FRiders[A].ForwardDir.Z,0,FRiders[A].ForwardDir.X);
+      Across:=TVector3.DotProduct(D,Right);
+      Side:=PairSideClearance(A,B)+0.15;
+      if (Abs(Across)<Side) or ((Across+FRiders[A].ActualOffset-Target)*Sign(Across)<Side) then Exit;
+    end;
+  end;
+  Result:=LaneClear(A,FRiders[A].Lane,Space);
+end;
+
 function TLaneManager.BypassProbe(AHandle:Integer;Dt:Single;out Horizon:Single;
   out KeepRight:Boolean;Replan:Boolean):Boolean;
-var J,L,Blocker:Integer;D,Right:TVector3;Gap,Across,Best,LongGap,Alignment,HalfRoad:Single;
+var J,L,Blocker:Integer;D,Right:TVector3;Gap,Across,Best,Alignment,HalfRoad:Single;
   HaveLane:Boolean;
 begin
   Result:=False;KeepRight:=False;Horizon:=0;if(AHandle<0)or(AHandle>=FCount)then Exit;
   if not FRiders[AHandle].PoseValid or FRiders[AHandle].ExternalLine or
     FRiders[AHandle].Pedestrian or FRiders[AHandle].ManualSteering or
     (FRiders[AHandle].RoadWidth<=0)then begin SetBypassOffset(AHandle,False,0);Exit end;
+  if FRiders[AHandle].PassBeside then begin FRiders[AHandle].BypassQueryIn:=0;Exit end;
+  if FRiders[AHandle].BypassActive and CanResumeRiderLane(AHandle) then begin
+    SetBypassOffset(AHandle,False,0);
+    { Start ordinary smoothing at the actual contact line, not at a target
+      on the far side of the road that the bike never reached. }
+    FRiders[AHandle].BypassReturning:=False;
+    FRiders[AHandle].SmoothLane:=LaneForOffset(FRiders[AHandle].ActualOffset,FRiders[AHandle].RoadWidth);
+    FRiders[AHandle].BypassBlocker:=-1;
+    Exit;
+  end;
   FRiders[AHandle].BypassQueryIn:=FRiders[AHandle].BypassQueryIn-Max(0,Dt);
   if FRiders[AHandle].BypassQueryIn>0 then Exit;
   FRiders[AHandle].BypassQueryIn:=0.5;
@@ -153,13 +263,23 @@ begin
     D:=FRiders[J].WorldPosition-FRiders[AHandle].WorldPosition;
     if HeightSeparated(AHandle,J,D.Y)then Continue;
     Gap:=TVector3.DotProduct(D,FRiders[AHandle].ForwardDir);
-    Across:=Abs(TVector3.DotProduct(D,Right));LongGap:=PairLongClearance(AHandle,J);
-    if(Gap< -LongGap-3)or(Gap>Best)then Continue;
+    Across:=Abs(TVector3.DotProduct(D,Right));
+    { A stopped follower behind us is not the reason we cannot move
+      forward. During a retry the smallest signed gap used to pick that
+      follower instead of the real obstacle. A physical side contact
+      can still be found by StoppedBlocker below. }
+    if (Gap<0) or (Gap>Best) then Continue;
     if(Across>PairSideClearance(AHandle,J)+0.3)and
       not(FRiders[AHandle].BypassActive and(J=FRiders[AHandle].BypassBlocker))then Continue;
+    if TangentClearOnPath(AHandle,J) then Continue;
     if not Replan then
     begin
-      if (Gap< -LongGap) or ParkedClearOfIntent(AHandle,J) then Continue;
+      { A roadside spectator or a cyclist momentarily braking on a climb
+        is not a parked vehicle. On a two-way road let the ordinary lane
+        planner handle them first. An actual standstill can still replan. }
+      if ((FRiders[J].Kind=tpkPedestrian) or
+          ((FRiders[J].Kind=tpkRider) and FRiders[J].Intent.Ready)) and
+         ((FRiders[AHandle].RoadWidth>=4.5) or (Across>=PairSideClearance(AHandle,J))) then Continue;
       { A stopped cross-traffic participant with an announced exit may
         start again immediately. Leave priority to the intersection
         solver. A persistent physical obstruction can still replan. }
@@ -169,8 +289,6 @@ begin
     end;
     Blocker:=J;Best:=Gap;
   end;
-  { Keep an in-progress checked return path even when its original blocker
-    has departed. Completion or explicit invalidation releases it. }
   { At a junction the actual bicycle can be facing across its lane. Use
     its physical swept footprint for a stalled replan as well. }
   if (Blocker<0) and Replan then begin
@@ -194,6 +312,9 @@ begin
     When filtering past a queue, retain the directed side of the road.
     Narrow paths and transverse blockages keep both escape directions. }
   HalfRoad:=FRiders[AHandle].RoadWidth*0.5;
+  { A group at the curb is not a road closure. Do not cross into an
+    unreserved opposing lane to escape a short wait beside another bike. }
+  if OnRoadBypass(AHandle) then KeepRight:=True;
   if HalfRoad>=2.25 then
     for J:=0 to FCount-1 do begin
       if (J=AHandle) or not FRiders[J].Active or not FRiders[J].PoseValid or

@@ -103,6 +103,11 @@ type
 const
   FRAME_TUBE_COUNT = 11;
 
+{ Surface of the down tube under a mounting boss, measured from the axis. }
+function BottleDownTubeDepth(Frame: TFrameComponent; Mountain: Boolean;
+  MM,AtFraction: Single): Single;
+
+
 { Live frame geometry — call every frame when params may change }
 function  IsFrameAnimReady: Boolean;
 procedure ResetFrameAnimCache;
@@ -116,7 +121,7 @@ procedure FrameAnimateFrame(AFrame: TFrameComponent; MM: Single;
 implementation
 
 uses CastleUtils, BikeParametric_Wheel, BikeParametric_Fork, BikeLog, BikeFamilies,
-  BikeSurfaceMaterial, BikeFramePaint;
+  BikeSurfaceMaterial, BikeFramePaint, BikeSeatStay;
 
 { ═══════════════════════════════════════════════════════════════════
   Tube index constants
@@ -250,6 +255,36 @@ begin
   FAeroTubeRatio          := 1;
 end;
 
+procedure MountainDownProfile(T: Single; var Side,Depth,Bend: Single);
+var Shape: Single;
+begin
+  Shape:=Sin(Pi*T);
+  Side:=Side*(1.12+0.20*Shape);
+  Depth:=Depth*(1.44+0.18*Shape);
+  Bend:=0.003*Shape;
+end;
+
+function BottleDownTubeDepth(Frame: TFrameComponent; Mountain: Boolean;
+  MM,AtFraction: Single): Single;
+const Sections=4; { five rings on the hydroformed down tube }
+var Radius,Ratio,T: Single;
+    K: Integer;
+  function AtRing(I: Integer): Single;
+  var R,Side,Bend: Single;
+  begin
+    Side:=Radius; R:=Radius;
+    MountainDownProfile(I/Sections,Side,R,Bend);
+    Result:=R*Ratio-Bend;
+  end;
+begin
+  Radius:=Frame.DownTubeDia*0.5*MM;
+  Ratio:=EnsureRange(Frame.AeroTubeRatio,1,2.5);
+  if not Mountain then Exit(Radius*Ratio);
+  T:=EnsureRange(AtFraction,0,1)*Sections;
+  K:=Min(Trunc(T),Sections-1);
+  Result:=(1-(T-K))*AtRing(K)+(T-K)*AtRing(K+1);
+end;
+
 class function TFrameComponent.ComponentName: string; begin Result := 'Frame'; end;
 
 procedure TFrameComponent.ApplyPreset(const APreset: string);
@@ -311,7 +346,9 @@ type
 procedure ComputeFrameGeom(AFrame: TFrameComponent; M, AWheelRadius,
   AForkAxleToCrown, AForkRake: Single; out G: TFrameGeom);
 var
-  SSJctLen, SinHA, BB_Y, FL, FR,BridgeT: Single;
+  SSJctLen, SinHA, BB_Y, FL, FR, BridgeT, HalfSeat, HalfStay, TireHalf: Single;
+  Path: TSeatStayPath;
+  Bridge: TVector3;
   Wheel:TWheelComponent;
 begin
   { ── Validate & copy params ── }
@@ -368,23 +405,28 @@ begin
     SSJctLen := G.SeatStayJctHeight * M
   else
     SSJctLen := G.STLen * G.TopTubeSeatRatio - 50 * M;
-  if SSJctLen < 50 * M then SSJctLen := 50 * M;
-  G.SSJctX := G.BBX - Cos(G.SA) * SSJctLen;
-  G.SSJctY := G.BBY + Sin(G.SA) * SSJctLen;
-  G.SSJctZ := G.BBHalfZ * 0.7;
-  G.SSBridgeX := G.SSJctX + Cos(G.SA) * 0.015;
-  G.SSBridgeY := G.SSJctY - Sin(G.SA) * 0.015;
-  G.SSBridgeZ := G.SSJctZ;
+  { Sink both end rings into the actual seat tube, including its
+    six-sided distant representation. The bottom bracket width is unrelated. }
+  HalfSeat:=AFrame.SeatTubeDia*M*0.5;
+  if AFrame.SeatTubeDia<5 then HalfSeat:=DEF_SEAT_TUBE_DIA*M*0.5;
+  HalfStay:=AFrame.SeatstayDia*M*0.5;
+  if AFrame.SeatstayDia<5 then HalfStay:=DEF_SEATSTAY_DIA*M*0.5;
+  SSJctLen:=EnsureRange(SSJctLen,50*M,Max(50*M,G.STLen-HalfStay-2*M));
+  G.SSJctX:=G.BBX-Cos(G.SA)*SSJctLen;
+  G.SSJctY:=G.BBY+Sin(G.SA)*SSJctLen;
+  G.SSJctZ:=Max(0.0,Min(0.46*HalfSeat,0.82*HalfSeat-0.8*HalfStay));
   Wheel:=TWheelComponent(AFrame.FindComponent(TWheelComponent));
-  if (Wheel<>nil)and Wheel.RimBrakes and not Wheel.VBrakes then begin
-    { A rim-caliper bridge spans the actual stays just beyond the tyre,
-      rather than floating at the seat tube junction. }
-    BridgeT:=EnsureRange((AWheelRadius*M+0.035)/Max(0.01,
-      Sqrt(Sqr(G.SSJctX-G.RearAxleX)+Sqr(G.SSJctY-G.AxleY))),0.1,0.96);
-    G.SSBridgeX:=G.RearAxleX+(G.SSJctX-G.RearAxleX)*BridgeT;
-    G.SSBridgeY:=G.AxleY+(G.SSJctY-G.AxleY)*BridgeT;
-    G.SSBridgeZ:=G.RearHalfZ+(G.SSJctZ-G.RearHalfZ)*BridgeT;
-  end;
+  TireHalf:=DEF_TIRE_WIDTH*M;
+  if (Wheel<>nil) and (Wheel.TireWidth>=5) then TireHalf:=Wheel.TireWidth*M;
+  Path:=SeatStayPath(Vector3(G.RearAxleX,G.AxleY,G.RearHalfZ),
+    Vector3(G.SSJctX,G.SSJctY,G.SSJctZ),AWheelRadius*M,TireHalf,HalfStay,M);
+  { Only a caliper needs a bridge. The ends land on the two curves,
+    above the tyre, well below the seat-tube joint. }
+  BridgeT:=Min((AWheelRadius+35)*M/Path.Run,0.5*(1+Path.ClearAt));
+  Bridge:=SeatStayPoint(Path,BridgeT);
+  G.SSBridgeX:=Bridge.X;
+  G.SSBridgeY:=Bridge.Y;
+  G.SSBridgeZ:=Bridge.Z;
   G.ChainstayPivotY := G.BBY;
   if AFrame.RearTravel > 0 then begin
     G.SSJctX := G.BBX - 0.115;
@@ -594,7 +636,10 @@ var
   Dir, Perp1, Perp2, Up, Pos: TVector3;
   Wh: TWheelComponent; LocalWR: Single;
   Fk: TForkComponent; LocalFAC, LocalFR: Single;
-  Mountain: Boolean;
+  Mountain, IsStay, NeedsBridge: Boolean;
+  Stay: TSeatStayPath;
+  TireHalf, EndRadius, PrevT, NextT: Single;
+  Center, StayUp: TVector3;
   A,B,C,D,Axis:TVector3;SignSide:Single;
 
   procedure UV(Along,Around:Single);
@@ -620,6 +665,9 @@ begin
 
   { ── Compute initial tube geometry ── }
   ComputeFrameTubes(Self, M, Ctx.CenterX, LocalWR, LocalFAC, LocalFR, Tubes);
+  TireHalf:=DEF_TIRE_WIDTH*M;
+  if (Wh<>nil) and (Wh.TireWidth>=5) then TireHalf:=Wh.TireWidth*M;
+  NeedsBridge:=(Wh<>nil) and Wh.RimBrakes and not Wh.VBrakes and (RearTravel<=0);
 
   { ── Determine slices from LOD ── }
   case Ctx.DetailLevel of
@@ -636,6 +684,8 @@ begin
   IFS.Solid:=False;IFS.CreaseAngle:=1.5;
 
   for TubeI := 0 to FRAME_TUBE_COUNT - 1 do begin
+    if (TubeI=FT_SS_BRIDGE) and not NeedsBridge then Continue;
+    IsStay:=TubeI in [FT_SEATSTAY_L,FT_SEATSTAY_R];
     VBase := Coord.FdPoint.Count;
     Dir := Tubes[TubeI].E - Tubes[TubeI].S;
     TubeLen := Dir.Length;
@@ -652,18 +702,23 @@ begin
 
     { Hydroformed MTB tubes keep the fit anchors, with a wider down tube,
       a flatter top tube and a tapered head tube. Other bicycles retain
-      their circular sections and original two-ring topology. }
+      their circular sections, except for the shaped seat stays. }
     RingCount:=2;
     if Mountain and (TubeI in [FT_DOWN_TUBE,FT_TOP_TUBE]) then RingCount:=5;
+    if IsStay then begin
+      Stay:=SeatStayPath(Tubes[TubeI].S,Tubes[TubeI].E,LocalWR*M,TireHalf,Tubes[TubeI].R,M);
+      StayUp:=Vector3(-Stay.Delta.Y,Stay.Delta.X,0).Normalize;
+      RingCount:=4+2*EnsureRange(Ctx.DetailLevel,0,3);
+      if Stay.Bow=0 then RingCount:=4;
+      EndRadius:=Tubes[TubeI].R;
+      if RearTravel<=0 then EndRadius:=Min(0.80*EndRadius,0.45*Tubes[FT_SEAT_TUBE].R);
+    end;
     for RingI:=0 to RingCount-1 do begin
-      T:=RingI/(RingCount-1);
+      if IsStay then T:=SeatStayStation(Stay,RingI,RingCount-1)
+      else T:=RingI/(RingCount-1);
       RadiusSide:=Tubes[TubeI].R;RadiusDepth:=RadiusSide;Bend:=0;
       if Mountain then case TubeI of
-        FT_DOWN_TUBE: begin
-          RadiusSide:=RadiusSide*(1.12+0.20*Sin(Pi*T));
-          RadiusDepth:=RadiusDepth*(1.44+0.18*Sin(Pi*T));
-          Bend:=0.003*Sin(Pi*T);
-        end;
+        FT_DOWN_TUBE: MountainDownProfile(T,RadiusSide,RadiusDepth,Bend);
         FT_TOP_TUBE: begin
           RadiusSide:=RadiusSide*(1.10+0.10*T);
           RadiusDepth:=RadiusDepth*(0.88+0.12*T);
@@ -675,9 +730,20 @@ begin
       end;
       if (AeroTubeRatio>1)and(TubeI in [FT_DOWN_TUBE,FT_SEAT_TUBE,FT_TOP_TUBE])then
         RadiusDepth:=RadiusDepth*EnsureRange(AeroTubeRatio,1,2.5);
+      if IsStay then begin
+        Center:=SeatStayPoint(Stay,T);
+        Dir:=SeatStayTangent(Stay,T);
+        Perp1:=TVector3.CrossProduct(Dir,StayUp).Normalize;
+        Perp2:=-StayUp;
+        { A small oval taper enters the tube with the cap below its surface. }
+        if RearTravel<=0 then begin
+          RadiusSide:=RadiusSide+(EndRadius-RadiusSide)*Sqr(T);
+          RadiusDepth:=RadiusDepth+(EndRadius-RadiusDepth)*Sqr(Sqr(T));
+        end;
+      end else Center:=Tubes[TubeI].S+(Tubes[TubeI].E-Tubes[TubeI].S)*T;
       for J:=0 to Slices-1 do begin
         Theta:=2*Pi*J/Slices;CT:=Cos(Theta);ST:=Sin(Theta);
-        Pos:=Tubes[TubeI].S+(Tubes[TubeI].E-Tubes[TubeI].S)*T+
+        Pos:=Center+
           Perp1*(CT*RadiusSide)+Perp2*(ST*RadiusDepth+Bend);
         Coord.FdPoint.Items.Add(Pos);
       end;
@@ -690,7 +756,14 @@ begin
     Coord.FdPoint.Items.Add(Tubes[TubeI].E);
 
     { Body quads }
-    for RingI:=0 to RingCount-2 do
+    for RingI:=0 to RingCount-2 do begin
+      if IsStay then begin
+        PrevT:=SeatStayStation(Stay,RingI,RingCount-1);
+        NextT:=SeatStayStation(Stay,RingI+1,RingCount-1);
+      end else begin
+        PrevT:=RingI/(RingCount-1);
+        NextT:=(RingI+1)/(RingCount-1);
+      end;
     for J := 0 to Slices - 1 do begin
       RingBase:=VBase+RingI*Slices;
       NJ := (J + 1) mod Slices;
@@ -701,11 +774,12 @@ begin
       IFS.FdCoordIndex.Items.Add(-1);
       { Separate UV indices close the cylindrical seam at 0/1 without
         duplicating geometry or interpolating across another atlas row. }
-      UV(RingI/(RingCount-1),J/Slices);
-      UV(RingI/(RingCount-1),(J+1)/Slices);
-      UV((RingI+1)/(RingCount-1),(J+1)/Slices);
-      UV((RingI+1)/(RingCount-1),J/Slices);
+      UV(PrevT,J/Slices);
+      UV(PrevT,(J+1)/Slices);
+      UV(NextT,(J+1)/Slices);
+      UV(NextT,J/Slices);
       IFS.FdTexCoordIndex.Items.Add(-1);
+    end;
     end;
     { Bottom cap }
     for J := Slices - 1 downto 0 do begin

@@ -47,6 +47,7 @@ def mobile_patches():
     patches.append(ROOT.parent/'Osm3d/cge-screen-emission-coverage.patch')
     patches.append(ROOT.parent/'Osm3d/cge-rider-mesh-preparation.patch')
     patches.append(ROOT.parent/'Osm3d/cge-prepared-camera-depth.patch')
+    patches.append(ROOT.parent/'Osm3d/cge-android-draw-cache.patch')
     return patches
 
 

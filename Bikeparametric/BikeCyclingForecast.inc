@@ -60,7 +60,7 @@ begin
           qEnat := QuatMul(qM, QuatMul(QuatConj(MR), ER));
           FoAxis := V3Norm(V3Sub(Aim, pM));
           qE:=RiderGripPoseOrientation(qEnat,Input.Grip,FoAxis,HandForward,GripWeight,
-            Pron,Input.Level,Side);
+            Pron,Input.Level,Side,Input.WristLimit);
           HandPos := V3Add(pM, V3Scale(MDir, L2));
           NewAim := V3Sub(Tgt, QuatRotateV3(qE, CT));
           if V3Len(V3Sub(NewAim, RequestedAim)) < 1e-5 then Break;

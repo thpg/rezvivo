@@ -19,6 +19,23 @@ from RideRecoveryFocusMcpTest import NativeUI, wait_for
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def mask_shader(source, *, bibs=False, gate=False):
+    """Keep the original fragment hook. CGE draws failed programs in magenta."""
+    hook = "void PLUG_fragment_end(inout vec4 c){"
+    if source.count(hook) != 1:
+        raise ValueError("Expected the actor screen material fragment hook")
+    # Apply the diagnostic inside the existing hook. The gate uses magenta
+    # to measure the green component added by the transparent overlay.
+    color = "vec4(1,0,1,1)" if gate else "vec4(0,1,1,1)"
+    when = "if(rfRegion>1.5 && rfRegion<2.5)" if bibs else ""
+    return source.replace(hook, hook + "\n  " + when + "c=" + color + ";\n", 1)
+
+
+def mask_pixels(image):
+    # A fallback shader must leave this mask empty and fail the area check.
+    return (image[:, :, 0] < 5) & (image[:, :, 1] > 245) & (image[:, :, 2] > 245)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--output', type=Path, required=True)
@@ -67,6 +84,8 @@ def main():
                 anchor=anchor.tolist(), facing=facing.tolist())
 
         def capture(label):
+            # Reloading a diagnostic shader can reopen the prewarmed library.
+            wait(app, 'perf.state', lambda r: r.get('active') and r.get('prep_done'))
             pose(); time.sleep(.35); pose(); time.sleep(.15)
             path = out/(label+'.png')
             app.call('app.screenshot', path=str(path), inline=False)
@@ -90,9 +109,9 @@ def main():
         app.call('perf.set', shadows=False)
         masks = {}
         for effect in ['RiderSkinSurface', 'RiderProceduralFabric']:
-            install(effect, sources[effect]+'\nvoid PLUG_fragment_end(inout vec4 c){c=vec4(1,0,1,1);}\n', 'mask')
+            install(effect, mask_shader(sources[effect]), 'mask')
             image=capture('mask-'+effect)
-            mask=(image[:,:,0]>245)&(image[:,:,1]<5)&(image[:,:,2]>245)
+            mask=mask_pixels(image)
             mask=np.asarray(Image.fromarray(mask.astype('uint8')*255).filter(ImageFilter.MinFilter(7)))>0
             assert 1500<mask.sum()<image.shape[0]*image.shape[1]*.3, (effect,int(mask.sum()))
             masks[effect]=mask
@@ -105,9 +124,9 @@ def main():
             fabric=sources['RiderProceduralFabric']; sky=sources['RiderSkyIrradiance']
             hook='/* PLUG: rider_environment_surface (diff,spec,diffuseColor,N,V,irradiance) */'
             assert hook in sky
-            install('RiderProceduralFabric',fabric+'\nvoid PLUG_fragment_end(inout vec4 c){if(rfRegion>1.5 && rfRegion<2.5)c=vec4(1,0,1,1);}\n','bibs-mask')
+            install('RiderProceduralFabric',mask_shader(fabric,bibs=True),'bibs-mask')
             image=capture('bibs-mask')
-            bibs=(image[:,:,0]>245)&(image[:,:,1]<5)&(image[:,:,2]>245)
+            bibs=mask_pixels(image)
             bibs=np.asarray(Image.fromarray(bibs.astype('uint8')*255).filter(ImageFilter.MinFilter(7)))>0
             assert bibs.sum()>1000, int(bibs.sum())
             install('RiderProceduralFabric',fabric,'bibs-restored')
@@ -215,12 +234,25 @@ def main():
             controls=wait_for(ui.controls,lambda cs:any(c['caption']=='Screen lighting gate' for c in cs))
             card=next(c for c in controls if c['caption']=='Screen lighting gate' and c['name'].startswith('WorkoutDetails'))
             ui.click(card['name']); ui.click('StartDetailedWorkout')
+            # Starting the workout can reload the scene and prewarm shaders.
+            # The 24 s countdown starts only once the workout clock advances.
+            wait_for(lambda: app.call('workout.inspect'),
+                     lambda r: r.get('name') == 'Screen lighting gate' and r.get('elapsed', 0) > 0,
+                     120, 'workout clock started')
+            # A shader reload temporarily holds simulation, clearing the gate
+            # fade-in. Install the diagnostic before the gate is activated so
+            # the fade runs on the workout clock, including on slow drivers.
+            for effect in masks:
+                install(effect,mask_shader(sources[effect],gate=True),'gate-mask')
+            wait(app, 'perf.state', lambda r: r.get('active') and r.get('prep_done'))
             state=wait_for(lambda:app.call('workout.inspect'),
                 lambda r:r['gates']['upcoming']['visible'] and
                     r['gates']['upcoming']['opacity']>.95 and
                     .2<r['gates']['upcoming']['remaining']<.7,
                 30,'nearby gate')
             app.call('sim.pause')
+            state=app.call('workout.inspect')
+            print("paused", state["gates"]["upcoming"], flush=True)
             # Keep the rider at its real route position. Moving its transform
             # also relocates the predictive gate on the next update.
             camera=app.call('camera.sample')
@@ -231,17 +263,21 @@ def main():
             pos=gate_pos+forward*1.5+np.array([0,1.5,0])
             target=anchor+np.array([0,1.1,0])
             app.call('camera.set_view',**dict(zip(['x','y','z','dx','dy','dz'],[*pos,*(target-pos)])))
-            for effect in masks:
-                install(effect,sources[effect]+'\nvoid PLUG_fragment_end(inout vec4 c){c=vec4(1,0,1,1);}\n','gate-mask')
             for physical in [False,True]:
                 app.call('perf.set',rtx_rider_lighting=physical)
                 image=capture('gate-physical'+str(int(physical)))
+                current=app.call('workout.inspect')['gates']['upcoming']
+                print("capture", physical, current, flush=True)
+                assert current['rendered'] and current['opacity']>.95, current
                 # A green/yellow translucent film must tint magenta skin and
                 # cloth. If it is drawn before the late opaque rider pass,
                 # those pixels incorrectly remain pure magenta (green=0).
-                tinted=(image[:,:,0]>190)&(image[:,:,2]>190)&(image[:,:,1]>2)&(image[:,:,1]<60)
-                count=int(tinted.sum())
-                rows.append(dict(test='transparent-gate',physical=physical,tinted_pixels=count,gate=gate));save()
+                # Discard antialiased edge pixels mixed with the background.
+                magenta=(image[:,:,0]>190)&(image[:,:,2]>190)&(image[:,:,1]<60)
+                inside=np.asarray(Image.fromarray(magenta.astype('uint8')*255).filter(ImageFilter.MinFilter(5)))>0
+                count=int((inside & (image[:,:,1]>2)).sum())
+                rows.append(dict(test='transparent-gate',physical=physical,
+                    tinted_pixels=count,interior_pixels=int(inside.sum()),gate=current));save()
                 assert count>1000,(physical,count)
             for effect in masks: install(effect,sources[effect],'gate-restored')
             app.call('perf.set',rtx_rider_lighting=True)

@@ -172,8 +172,10 @@ begin FGarmentSupport.Free;FInfo.Free;FLengths.Free;FDynamicValues.Free;FPrepare
 
 procedure TRiderBodyDeformation.FitJersey;
 {$I RiderJerseyCentres.inc}
+{$I RiderJerseyNormals.inc}
 const FirstPanel=6;
 var Panel,I,J,V,K:Integer; Signature:Cardinal; Words:PCardinal;
+  N:TVector3; Normals:TNormalNode; Mesh:TAbstractComposedGeometryNode;
 begin
   { The two sleeves and the chest share UV seam vertices. Only apply the
     correction as a group when all three original bindings match. }
@@ -188,6 +190,8 @@ begin
     for J:=0 to JerseyVertexCount[Panel]*4-1 do
       Signature:=Cardinal(QWord(Signature xor Words[J])*16777619);
     if Signature<>JerseyCentreSignature[Panel] then Exit;
+    if not (FShapes[I].Geometry.FdNormal.Value is TNormalNode) or
+       (TNormalNode(FShapes[I].Geometry.FdNormal.Value).FdVector.Count<>JerseyVertexCount[Panel]) then Exit;
   end;
   { SetBodyParameters and RefreshBind below will publish the corrected
     centres and their normal gradients in the usual attributes. }
@@ -199,6 +203,22 @@ begin
     J:=Panel+FirstPanel;
     for K:=0 to 2 do
       FShapes[J].Centre[V].Data[K]:=FShapes[J].Centre[V].Data[K]+JerseyLever[I,K+1]*0.0001;
+  end;
+  { A narrow bevel can span several fabric panels. Use the same fitted
+    bind normal on both sides of each UV split before the morph system
+    stores its rest copy and before deriving the surface gradients. }
+  Panel:=0;
+  for I:=0 to High(JerseySmoothNormal) do begin
+    V:=JerseySmoothNormal[I,0];
+    while (Panel<High(JerseyVertexStart)) and (V>=JerseyVertexStart[Panel+1]) do Inc(Panel);
+    Mesh:=FShapes[FirstPanel+Panel].Geometry;
+    Normals:=TNormalNode(Mesh.FdNormal.Value);
+    for K:=0 to 2 do N.Data[K]:=JerseySmoothNormal[I,K+1]/30000;
+    N:=N.Normalize;
+    FRig.Normals[V]:=V3(N.X,N.Y,N.Z);
+    Dec(V,JerseyVertexStart[Panel]);
+    Normals.FdVector.Items[V]:=N;
+    if Mesh.InternalOriginalNormals<>nil then Mesh.InternalOriginalNormals[V]:=N;
   end;
 end;
 

@@ -1862,6 +1862,9 @@ begin
     if FResultBike <> nil then
     begin
       FResultBike.GpuAnim := False;
+      { A new profile has no dyes. Bind the preview uniforms while the
+        rider graph is still separate so the first palette click works. }
+      FResultBike.PrepareLiveClothDye := True;
       FResultBike.ClothDyePresetMode := cdmShader;
       for S := Low(TClothSlot) to High(TClothSlot) do
         if FDyeOn[S] then

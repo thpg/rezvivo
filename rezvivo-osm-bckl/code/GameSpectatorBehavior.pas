@@ -25,7 +25,7 @@ TStanceTurn=record
     Foot:array[0..1] of Single;
     StepFrom,StepTo,Center:TVector2;
     Anchor:array[0..1] of TVector2;
-    Gaze,GazeRate,PointRate,Progress,StartYaw,EndYaw:Single;
+    Gaze,GazeRate,EyeOffset,PointRate,Progress,StartYaw,EndYaw:Single;
     { A persistent direction can warrant a new stance. Changes in gaze
       during the swing never move the landing spot. }
     Intent,Goal,Duration,Delay,Twist,LiftScale,TwistRate:Single;
@@ -240,17 +240,34 @@ begin
 end;
 
 procedure LookToward(var Turn:TStanceTurn;Target,Dt:Single);
-var Gap,Rate:Single;
+const Peak=2.74;Gain=10.6;Acceleration=15.8;
+var Gap,Rate,Prev,Delta,H:Single;
 begin
-  { The eyes acquire the target before the neck. Brake the head on
-    approach, with bounded acceleration if a different rider wins. }
-  Gap:=AngleDelta(Target,Turn.Gaze);
-  Rate:=EnsureRange(Gap*10.6,-3.15,3.15);
-  Turn.GazeRate:=Turn.GazeRate+EnsureRange(Rate-Turn.GazeRate,-21*Dt,21*Dt);
-  Rate:=Turn.GazeRate*Dt;
-  if (Gap*Rate>=0) and (Abs(Rate)>=Abs(Gap)) then begin
-    Turn.Gaze:=Turn.Gaze+Gap;Turn.GazeRate:=0;
-  end else Turn.Gaze:=Turn.Gaze+Rate;
+  { A passing group can replace a receding target with one approaching
+    from the other side. Slow down before crossing the new bearing and
+    retain momentum if it is already coming back. Never snap to it. }
+  while Dt>0 do begin
+    H:=Min(Dt,0.034);
+    Gap:=AngleDelta(Target,Turn.Gaze);
+    Rate:=Gap*Gain;
+    Rate:=Rate/Sqrt(1+Sqr(Rate/Peak));
+    Prev:=Turn.GazeRate;
+    Delta:=EnsureRange(Rate-Prev,-Acceleration*H,Acceleration*H);
+    Turn.GazeRate:=Prev+Delta;
+    Turn.Gaze:=Turn.Gaze+(Prev+0.5*Delta)*H;
+    Dt:=Dt-H;
+  end;
+end;
+
+function AcquireEyes(var Turn:TStanceTurn;Target,Look,Dt:Single):Single;inline;
+var Want,Delta:Single;
+begin
+  { Fast eye movement leads the neck, even when the passing cyclist
+    changes. Limit a full left-to-right transfer to several samples. }
+  Want:=EnsureRange(AngleDelta(Target,Turn.Gaze)+0.15*Look,-0.30,0.30);
+  Delta:=(Want-Turn.EyeOffset)*Min(1.0,33.0*Dt);
+  Turn.EyeOffset:=Turn.EyeOffset+EnsureRange(Delta,-6.2*Dt,6.2*Dt);
+  Result:=Turn.EyeOffset;
 end;
 
 procedure PlanStance(var Turn:TStanceTurn;Seed:Cardinal;
@@ -449,7 +466,7 @@ begin
     SettleStance(Turn,Cue,Dt,False,True,Last);
     Center:=Center*Weight;
     Cue.LookYaw:=Weight*EnsureRange(AngleDelta(Gaze,BodyYaw),-1.27,1.27);
-    Cue.EyeYaw:=Weight*EnsureRange(AngleDelta(TargetYaw,Gaze)+0.15*Cue.LookYaw,-0.30,0.30);
+    Cue.EyeYaw:=Weight*AcquireEyes(Turn,TargetYaw,Cue.LookYaw,Dt);
     Cue.StepWeight:=Cue.StepWeight*Weight;
     for I:=0 to 1 do begin
       Cue.StepX[I]:=Cue.StepX[I]*Weight;Cue.StepZ[I]:=Cue.StepZ[I]*Weight;
@@ -474,7 +491,7 @@ begin
       Foot[0]:=BodyYaw;Foot[1]:=BodyYaw;Gaze:=BodyYaw;
       Anchor[0]:=Center;Anchor[1]:=Center;ReleaseTime:=0;
       Swing:=-1;Initialized:=True;
-      Intent:=0;GazeRate:=0;Twist:=0;TwistRate:=0;Delay:=0;Adjusting:=False;Closing:=False;Pivot:=False;
+      Intent:=0;GazeRate:=0;EyeOffset:=0;Twist:=0;TwistRate:=0;Delay:=0;Adjusting:=False;Closing:=False;Pivot:=False;
       HeelYaw[0]:=0;HeelYaw[1]:=0;Balance:=0;BalanceRate:=0;RearSide:=0;
     end;
     Attention:=1;
@@ -521,7 +538,7 @@ begin
       State.Gesture.RiderYaw:=EnsureRange(State.Gesture.RiderYaw+PointRate*Dt,-1.2,1.2);
     end else PointRate:=0;
     State.Gesture.LookYaw:=EnsureRange(AngleDelta(Gaze,BodyYaw),-1.27,1.27);
-    State.Gesture.EyeYaw:=EnsureRange(AngleDelta(Desired,Gaze)+0.15*State.Gesture.LookYaw,-0.30,0.30);
+    State.Gesture.EyeYaw:=AcquireEyes(State.Turn,Desired,State.Gesture.LookYaw,Dt);
   end;
 end;
 
@@ -1047,6 +1064,10 @@ begin
     end else if(State.Elapsed>=State.Duration)and((RiderDistance>30)or Waiting)then Change(saIdle,0);
   end;
   if Old.Tempo>0 then SettleHands(State,Old.Rest,Dt);
+  { Use the replay clock, independent of how many worker jobs are
+    visible. The lip corners settle after the hands have come down. }
+  State.Gesture.SmileHold:=Max(Max(State.Gesture.Clap,State.Gesture.Wave),
+    Max(State.Gesture.Dance,Old.SmileHold-Dt*(0.62+0.045*(Seed mod 5))));
 end;
 function SpectatorActionName(Action:TSpectatorAction):string;
 begin

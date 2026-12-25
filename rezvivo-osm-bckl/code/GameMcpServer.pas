@@ -57,7 +57,7 @@ uses Osm3dTripGarden, Osm3dSignalPriority, Osm3dAccessoryAtlas, GameAmbientPeopl
   McpRegistry, McpStdio, McpLocalPipe, McpPhotoTools, McpPhotoViewTools, Osm3dStreamingLauncher, CastleViewport,
   AppSettings, GameDeviceService, GameDeviceTypes, GameDeviceSensor, TrainerData,
   GameSimCameraTrack, GameMotionTrace, GameCinematicCamera, Osm3dRoadPuddles,Osm3dCameraPrefetch,
-  BikeParametric, RiderShaderSharing, RiderScreenLighting, RiderPoseCatalog, RiderAttention, RiderLod, RiderDynamics, RiderGroundTurn, RiderDrift, GameBikeAvatar, GamePath, GamePhysicsCommon, GamePhysicsBase, Osm3dRiderShadow, Osm3dRenderInstanced, Osm3dStudioSettings,
+  BikeParametric, RiderDrinking, RiderShaderSharing, RiderScreenLighting, RiderPoseCatalog, RiderAttention, RiderLod, RiderDynamics, RiderGroundTurn, RiderDrift, GameBikeAvatar, GamePath, GamePhysicsCommon, GamePhysicsBase, Osm3dRiderShadow, Osm3dRenderInstanced, Osm3dStudioSettings,
   Osm3dProceduralVegetation, Osm3dWorldVisibility, TreeSeason, TreeRenderer, TreeGPUData, GrassRenderer,
   GameViewMenu, GameViewPlay,GameViewTrainingOnly,
   GameViewFreeRide,
@@ -1273,6 +1273,8 @@ begin
     if AParams.Find('lod')<>nil then RiderLodOverride:=EnsureRange(AParams.Get('lod',-1),-1,2);
     Anim := ViewPlay.Bike.AnimDebugJson;
   if ViewPlay.RiderPoseManager<>nil then begin
+    if AParams.Get('drink',False) then
+      Anim.Add('drink_started',ViewPlay.RiderPoseManager.TriggerSpecial('drink'));
     if AParams.Get('look_back',False)then
       ViewPlay.RiderPoseManager.TriggerSpecial('look_back');
     Anim.Add('pose',ViewPlay.RiderPoseManager.CurrentPoseName);
@@ -1385,6 +1387,11 @@ begin
   end;
   State.Attention.Pitch:=EnsureRange(AParams.Get('look_pitch',Double(State.Attention.Pitch)),-12.0,14.0);
   State.Attention.Roll:=EnsureRange(AParams.Get('look_roll',Double(State.Attention.Roll)),-8.0,8.0);
+  if Deterministic or (AParams.Find('drink_sec')<>nil) then begin
+    State.Drink:=Default(TDrinkState);
+    if Bike.BottleFixture.Valid then
+      State.Drink.Elapsed:=EnsureRange(AParams.Get('drink_sec',0.0),0.0,Double(DrinkDuration));
+  end;
   if AParams.Find('regrip_side')<>nil then begin
     State.Attention.HandRelease[0]:=0;State.Attention.HandRelease[1]:=0;
     State.Attention.HandSlide[0]:=0;State.Attention.HandSlide[1]:=0;
@@ -3328,11 +3335,11 @@ begin
     'Crank/wheel animation diagnostics of the avatar bike: every ' +
     'CrankTimer/WheelTimer instance (per LOD), Enabled/Active/' +
     'CycleInterval/ElapsedTimeInCycle, scene playback state.',
-    '{"type":"object","properties":{"look_back":{"type":"boolean"},"lod":{"type":"integer","minimum":-1,"maximum":2}}}',
+    '{"type":"object","properties":{"drink":{"type":"boolean"},"look_back":{"type":"boolean"},"lod":{"type":"integer","minimum":-1,"maximum":2}}}',
     @CmdBikeAnimDebug);
   RegisterMcpCommand('bike.motion_sample',
     'Sample the live rider at exact crank, breath and effort values. Requires a paused FIT simulation; preserves GPU animation. deterministic resets transient dynamics, wheel phase and face inputs for cross-process shader comparisons.',
-    '{"type":"object","properties":{"bot_index":{"type":"integer","minimum":-1},"pose_index":{"type":"integer"},"look_yaw":{"type":"number","minimum":-100,"maximum":100},"look_pitch":{"type":"number"},"look_roll":{"type":"number"},"regrip_side":{"type":"integer","minimum":0,"maximum":1},"regrip":{"type":"number","minimum":0,"maximum":1},"body_dynamics":{"type":"boolean"},"lateral_accel":{"type":"number"},"phase":{"type":"number"},"wheel_phase":{"type":"number"},"breath":{"type":"number"},"breath_load":{"type":"number"},"effort":{"type":"number"},"cadence":{"type":"number"},"time":{"type":"number"},"deterministic":{"type":"boolean"},"speed":{"type":"number"},"face_time":{"type":"number"},"face_visibility":{"type":"number"},"manual_face":{"type":"boolean"},"jaw":{"type":"number"},"smile":{"type":"number"},"strain":{"type":"number"},"anchor":{"type":"array","items":{"type":"number"}},"facing":{"type":"array","items":{"type":"number"}}}}',
+    '{"type":"object","properties":{"drink_sec":{"type":"number","minimum":0,"maximum":6.96},"bot_index":{"type":"integer","minimum":-1},"pose_index":{"type":"integer"},"look_yaw":{"type":"number","minimum":-100,"maximum":100},"look_pitch":{"type":"number"},"look_roll":{"type":"number"},"regrip_side":{"type":"integer","minimum":0,"maximum":1},"regrip":{"type":"number","minimum":0,"maximum":1},"body_dynamics":{"type":"boolean"},"lateral_accel":{"type":"number"},"phase":{"type":"number"},"wheel_phase":{"type":"number"},"breath":{"type":"number"},"breath_load":{"type":"number"},"effort":{"type":"number"},"cadence":{"type":"number"},"time":{"type":"number"},"deterministic":{"type":"boolean"},"speed":{"type":"number"},"face_time":{"type":"number"},"face_visibility":{"type":"number"},"manual_face":{"type":"boolean"},"jaw":{"type":"number"},"smile":{"type":"number"},"strain":{"type":"number"},"anchor":{"type":"array","items":{"type":"number"}},"facing":{"type":"array","items":{"type":"number"}}}}',
     @CmdBikeMotionSample);
   RegisterMcpCommand('bike.set_gpu_anim',
     'Switch avatar bike/rider animation between the GPU path (true) and ' +

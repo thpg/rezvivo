@@ -486,6 +486,7 @@ type
     FootOffset,FootSmoothOffset:Single; { metres, including a validated shoulder }
     BypassActive,BypassReturning:Boolean;
     BypassOffset,BypassSmoothOffset,BypassQueryIn:Single;
+    PassBeside:Boolean;
     BypassBlocker:Integer;
     BypassPath:TTrafficIntent;
     BypassProgress:Single;
@@ -507,6 +508,8 @@ type
     Distances:array[0..20]of Single;
     ContactTimes: array of Single; { times from this snapshot to contacts with lower handles }
     LaneTestCount:Integer;
+    LimitPeer,FollowingPeer,TouchPeer:Integer; { diagnostic snapshot only }
+    TouchUntil:Double;
     LaneTargets:array[0..23]of Single;
     LaneClear:array[0..23]of Boolean;
   end;
@@ -529,6 +532,7 @@ type
     FCrossingStack:array of Integer;
     FTrafficRoads:TTravelRoads;
     FJamNextProbe,FJamSince,FJamNextLog:Double;
+    FNextBrakeLog:Double;
     FForecast:array of TTrafficForecast;
     FPassBikes:array of TCyclePassBike; { reused by the 4 Hz motor planner }
     FForecastNext,FForecastTime,FRecoveryNext:Double;
@@ -542,13 +546,18 @@ type
     function ForecastConflict(A,B:Integer;ShiftA:Single;ShiftB:Single=0):Single;
     function ContactTimeLeft(A,B:Integer):Single;
     function ForecastLaneClear(A:Integer;Offset:Single):Boolean;
-    function ParkedClearOfIntent(A,B:Integer):Boolean;
+    function UseBoxContact(A,B:Integer):Boolean;inline;
+    function IntentClearsBody(A,B:Integer):Boolean;
+    function TangentClearOnPath(A,B:Integer):Boolean;
+    function PassBesideStop(A:Integer):Boolean;
+    function CanResumeRiderLane(A:Integer):Boolean;
     function RecoveryPair(A,B:Integer):Boolean;
     procedure ClearRecovery(A:Integer);
     procedure ResolveStoppedTraffic;
     function StoppedBlocker(A:Integer):Integer;
     function RecoveryQueueAllowed(A:Integer):Boolean;
     procedure PlanCrossings;
+    function JunctionHold(AHandle:Integer;out Blocker:Integer):Single;
     procedure LogStoppedTraffic;
     procedure ArbitrateCrossings;
     procedure CaptureCrossingApproach(A:Integer);
@@ -605,6 +614,7 @@ type
     procedure ResolveCrossings;
     function BypassProbe(AHandle:Integer;Dt:Single;out Horizon:Single;
       out KeepRight:Boolean;Replan:Boolean=False):Boolean;
+    function OnRoadBypass(AHandle:Integer):Boolean;
     function WideBypassAllowed(AHandle:Integer):Boolean;
     procedure SetBypassOffset(AHandle:Integer;Enabled:Boolean;Offset:Single);
     procedure SetBypassTrajectory(AHandle:Integer;const Path:TTrafficIntent;Offset:Single);
@@ -632,6 +642,7 @@ type
     function ConstrainMotorMotion(Tag:Pointer;const Position,PreviousDir,Movement:TVector3;
       RearArm:Single;out Direction:TVector3):TVector3;
     function TrafficLimit(AHandle: TLaneRiderHandle;AllowMotorCrawl:Boolean=False): Single;
+    procedure LogRideBrake(State:TPhysicsState;SteeringLimit,GroundWait:Single);
     function TrafficLookAhead(AHandle:TLaneRiderHandle):Single;
     procedure UnregisterRider(AHandle: TLaneRiderHandle);
     procedure ReplaceRiderTag(OldTag,NewTag:Pointer);

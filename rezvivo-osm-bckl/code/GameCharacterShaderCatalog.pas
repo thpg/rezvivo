@@ -1,5 +1,6 @@
 unit GameCharacterShaderCatalog;
 {$mode objfpc}{$H+}
+{$if defined(MSWINDOWS) or defined(ANDROID)}{$define HAS_WARMUP_RECEIPTS}{$endif}
 
 interface
 
@@ -63,7 +64,7 @@ uses {$ifdef MSWINDOWS}Windows, {$endif}SysUtils, Math, CastleShaderPreparation,
   GameRiderWardrobe, GameWardrobePrebake, BikeFamilies, RiderBodyParameters, RiderHair,
   RiderHeadAppearance, CharacterGpuProgramPreparation, CastleInternalResourceWarmup,
   CastleInternalRenderer, CastleComputeProgramCache, CastleGLVersion, GameGraphicsOptions,
-  CharacterResourceIdentity, GameRouteLibraryData, MD5, fgl;
+  CharacterResourceIdentity, GameRouteLibraryData, {$ifdef ANDROID}GameBuildInfo, CastleGLES, {$endif}MD5, fgl;
 
 constructor TCharacterShaderCatalog.Create(const CacheRoot:string);
 var I:Integer;
@@ -74,7 +75,7 @@ begin
   SetLength(FCounts,FCount);SetLength(FRequired,FCount);SetLength(FOrder,FCount);
   for I:=0 to FCount-1 do FRequired[I]:=NewResourceWarmupKeys;
   FObserved:=NewResourceWarmupKeys;FResident:=NewResourceWarmupKeys;FLocalObservation:=NewResourceWarmupKeys;
-  {$ifdef MSWINDOWS}
+  {$ifdef HAS_WARMUP_RECEIPTS}
   FDirectory:=SysUtils.GetEnvironmentVariable('REZVIVO_TEST_CATALOG_CACHE_DIR');
   if (FDirectory='') and (CacheRoot<>'') then FDirectory:=IncludeTrailingPathDelimiter(CacheRoot)+'character-warmup';
   {$endif}
@@ -171,7 +172,14 @@ var Entries:TStringList;Option:TGraphicsOption;Dir:string;
 begin
   Entries:=NewResourceWarmupKeys;
   try
+    {$ifdef ANDROID}
+    { The launcher path does not identify a particular native library.
+      A new native build must learn its draw layouts again. }
+    Entries.Add('mobile-draw-v1|'+ClientVersion+'|'+IntToStr(ClientBuild)+'|'+
+      {$I %DATE%}+'|'+{$I %TIME%});
+    {$else}
     Entries.Add('draw-catalogue-v2|'+CharacterResourceStamp(ParamStr(0)));
+    {$endif}
     Entries.Add(GLVersion.Vendor+'|'+GLVersion.Renderer+'|'+GLVersion.VersionString);
     Entries.Add('shadows='+IntToStr(Ord(ShadowMode)));
     for Option:=Low(TGraphicsOption)to High(TGraphicsOption)do
@@ -228,6 +236,9 @@ end;
 procedure TCharacterShaderCatalog.LoadReceipts;
 var I:Integer;O:TJSONObject;Info:TSearchRec;Key,Name,Payload:string;
 begin
+  {$ifdef ANDROID}
+  if not GLVersion.AtLeast(3,1) or not Assigned(glGetTexLevelParameteriv) then Exit;
+  {$endif}
   if (FDirectory='') or (FCalibration='') or
      (SysUtils.GetEnvironmentVariable('REZVIVO_CATALOG_REFERENCE')='1') then Exit;
   for I:=0 to FCount-1 do begin
@@ -254,10 +265,10 @@ end;
 procedure TCharacterShaderCatalog.RefreshResident;
 begin
   FResident.Clear;
-  {$ifdef MSWINDOWS}
+  {$ifdef HAS_WARMUP_RECEIPTS}
   if RendererCache<>nil then RendererCache.CollectResidentWarmupKeys(FResident);
-  CollectReadyComputeKeys(FResident);
   {$endif}
+  {$ifdef MSWINDOWS}CollectReadyComputeKeys(FResident);{$endif}
 end;
 
 procedure TCharacterShaderCatalog.PrepareOrder;
@@ -341,6 +352,11 @@ end;
 
 procedure TCharacterShaderCatalog.BeginLocalObservation;
 begin
+  {$ifdef ANDROID}
+  { Discard the previous context before observing the live rider. Doing
+    this later in Step would also erase the new context's calibration. }
+  if FRestart and not FStepping then Invalidate;
+  {$endif}
   ResetLocalObservation;
   if FIndex=0 then Prefetch(0);
 end;
@@ -354,13 +370,13 @@ function TCharacterShaderCatalog.WarmLocal(Warmup:TRiderShaderWarmup;Viewport:TC
   Actor:TCastleTransform;Bike:TBikeInstance):Boolean;
 var Previous:TStrings;
 begin
-  {$ifdef MSWINDOWS}
+  {$ifdef HAS_WARMUP_RECEIPTS}
   Previous:=ResourceWarmupCapture;
   if FDirectory<>'' then ResourceWarmupCapture:=FLocalObservation;
   try
   {$endif}
     Result:=Warmup.Step(Viewport,Actor,Bike.Group,Bike.RiderScene);
-  {$ifdef MSWINDOWS}
+  {$ifdef HAS_WARMUP_RECEIPTS}
   finally ResourceWarmupCapture:=Previous end;
   if Result and (FDirectory<>'') then SetCalibration(FLocalObservation);
   {$endif}
@@ -370,6 +386,10 @@ procedure TCharacterShaderCatalog.CompleteReceipt(Index:Integer);
 var Key,Payload,FileName,Temp:string;O:TJSONObject;
 begin
   if (FDirectory='')or(FObserved.Count=0)then Exit;
+  {$ifdef ANDROID}
+  if (FObserved.IndexOf('!')>=0) or not GLVersion.AtLeast(3,1) or
+     not Assigned(glGetTexLevelParameteriv) then Exit;
+  {$endif}
   FCounts[Index].Add('draw_variants',FObserved.Count);
   {$ifdef MSWINDOWS}CollectReadyComputeKeys(FObserved);{$endif}
   if (Index=0)and(FCalibration='')then SetCalibration(FObserved);
@@ -386,6 +406,11 @@ begin
         MoveFileExW(PWideChar(UTF8Decode(Temp)),PWideChar(UTF8Decode(FileName)),MOVEFILE_REPLACE_EXISTING);
       finally SysUtils.DeleteFile(Temp);SysUtils.DeleteFile(Temp+'.tmp')end;
     except on E:Exception do ;end;
+    {$endif}
+    {$ifdef ANDROID}
+    { WriteAccountJSON atomically replaces the old receipt. An unwritable
+      cache simply means the next launch must do the full warmup again. }
+    try WriteAccountJSON(FileName,O) except on E:Exception do ;end;
     {$endif}
   finally O.Free end;
 end;
@@ -507,7 +532,7 @@ begin
   end;
   T:=GetTickCount64;
   try
-  {$ifdef MSWINDOWS}if FDirectory<>'' then ResourceWarmupCapture:=FObserved;{$endif}
+  {$ifdef HAS_WARMUP_RECEIPTS}if FDirectory<>'' then ResourceWarmupCapture:=FObserved;{$endif}
   B:=FBike;
   B.ShadowMode:=ShadowMode;
   if not FCapsulePrepared and (Family=0) then
@@ -544,7 +569,7 @@ begin
     ReleasePrototype;
   end;
   Result:=FIndex>=FCount;
-  finally {$ifdef MSWINDOWS}ResourceWarmupCapture:=nil;{$endif}Inc(FWarmMs,GetTickCount64-T)end;
+  finally {$ifdef HAS_WARMUP_RECEIPTS}ResourceWarmupCapture:=nil;{$endif}Inc(FWarmMs,GetTickCount64-T)end;
 end;
 
 end.

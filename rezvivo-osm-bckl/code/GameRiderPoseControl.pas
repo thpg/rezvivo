@@ -22,7 +22,7 @@ unit GameRiderPoseControl;
 interface
 
 uses
-  Classes, SysUtils, RiderTripo, BikeParametric, RiderAttention, CastleVectors;
+  Classes, SysUtils, RiderTripo, BikeParametric, RiderAttention, CastleVectors, GamePath;
 
 type
   { Live inputs, sampled once per frame by the caller. }
@@ -36,7 +36,7 @@ type
     LookTargetValid: Boolean;
     LookYaw, LookPitch: Single;
     PartnerLookSerial:Cardinal;
-    CompanySupport:Boolean;
+    CompanySupport, WaitingForObstacle:Boolean;
   end;
 
   TPoseManagerReplay = record
@@ -46,6 +46,7 @@ type
     SpecialActive: Boolean;
     SpecialTimer: Single;
     WaitingTimer: Single;
+    DrinkTimer: Single;
     BehaviourSeed: Cardinal;
     Attention: TRiderAttentionState;
     AttackActive: Boolean;
@@ -69,6 +70,7 @@ type
     FSpecialActive: Boolean;
     FSpecialTimer:  Single;  { remaining special hold; <= 0 while active = until ClearSpecial }
     FWaitingTimer: Single;
+    FDrinkTimer: Single;
     FBehaviourSeed: Cardinal;
     FAttention: TRiderAttentionState;
     FAttackActive: Boolean;
@@ -95,9 +97,10 @@ type
     procedure OverlayKneeAnkle(KneeFlare, AnkleFlex: Single);
 
     { Call every frame with the freshly sampled situation. }
-    procedure Update(Dt: Single; const S: TRiderSituation);
+    procedure Update(Dt: Single; const S: TRiderSituation; Route: TGamePath=nil);
 
-    { Play a Special (event) pose by name, e.g. 'Вода'. HoldSec > 0 auto-returns to
+    { 'drink' / 'Вода' plays a complete reach independently of HoldSec.
+      For static special poses, HoldSec > 0 auto-returns to
       auto selection after the hold; HoldSec <= 0 holds until ClearSpecial. }
     function TriggerSpecial(const AName: string; HoldSec: Single = 0): Boolean;
     procedure ClearSpecial;
@@ -126,10 +129,11 @@ procedure SetRiderLookTarget(var S: TRiderSituation;
 implementation
 
 uses
-  Math, RiderPoseCatalog;
+  Math, RiderPoseCatalog, RiderDrinking;
 
 procedure ApplyObstacleWaiting(var S:TRiderSituation;Waiting:Boolean);
 begin
+  S.WaitingForObstacle:=Waiting;
   if Waiting then begin S.CadenceRpm:=0;S.PowerW:=0;S.CompanySupport:=False end;
 end;
 
@@ -180,6 +184,7 @@ begin
   Result.SpecialActive:=FSpecialActive;
   Result.SpecialTimer:=FSpecialTimer;
   Result.WaitingTimer:=FWaitingTimer;Result.BehaviourSeed:=FBehaviourSeed;
+  Result.DrinkTimer:=FDrinkTimer;
   Result.Attention:=FAttention;
   Result.AttackActive:=FAttackActive;
   Result.HighPowerTimer:=FHighPowerTimer;Result.AttackReleaseTimer:=FAttackReleaseTimer;
@@ -193,6 +198,7 @@ begin
   FSpecialActive:=Saved.SpecialActive;
   FSpecialTimer:=Saved.SpecialTimer;
   FWaitingTimer:=Saved.WaitingTimer;FBehaviourSeed:=Saved.BehaviourSeed;
+  FDrinkTimer:=Saved.DrinkTimer;
   FAttention:=Saved.Attention;
   FAttackActive:=Saved.AttackActive;
   FHighPowerTimer:=Saved.HighPowerTimer;FAttackReleaseTimer:=Saved.AttackReleaseTimer;
@@ -203,8 +209,14 @@ constructor TRiderPoseManager.Create(ABike: TBikeInstance; Seed: Cardinal);
 begin
   inherited Create;
   FBehaviourSeed:=Seed;
+  { Stagger the group without consuming the pose / attention random stream. }
+  FDrinkTimer:=62+((QWord(Seed xor (Seed shr 16))*2654435761) and $ffff)*0.00090;
   ResetRiderAttention(FAttention,Seed xor $61c88647);
   FBike := ABike;
+  { A crossing can borrow a bot's bike. A manager with no explicit
+    seed must leave that rider's expression pattern intact. }
+  if (Seed<>0) and Assigned(FBike) and FBike.HasTripoRider and
+     Assigned(FBike.TripoRider.Face) then FBike.TripoRider.Face.CyclingSeed:=Seed;
   FPoses := TRiderPoseList.Create;
   LoadBuiltinRiderPoses(FPoses);
   FFallbackFtp    := 200;
@@ -350,14 +362,56 @@ begin
   if FPoses[Idx].Grounded then FWaitingTimer:=9+NextRandom*11;
 end;
 
-procedure TRiderPoseManager.Update(Dt: Single; const S: TRiderSituation);
+{ Sample one-second chords only when a rider is about to reach down. The
+  change in horizontal velocity estimates lateral load in m/s². Using
+  chords instead of the heading at a single GPS knot filters short wiggles.
+  The private cursor cannot move the physics or replay cursor. }
+function SteadyRoadAhead(Route: TGamePath; SpeedMps: Single): Boolean;
 var
+  Cursor: TPathPosition;
+  Prev, P, Direction, Velocity, Last: TVector3;
+  I: Integer;
+begin
+  if (Route=nil) or (Route.PointCount<2) then Exit(True);
+  Cursor:=Route.ClampPathPosition(Route.Position);
+  Prev:=Route.RoadCenterAt(Cursor);
+  Last:=Route.FollowDirectionXZ(Cursor)*SpeedMps;
+  for I:=1 to Ceil(DrinkDuration)+1 do begin
+    Route.AdvanceFollow(Cursor,SpeedMps);
+    P:=Route.RoadCenterAt(Cursor);
+    Direction:=P-Prev;
+    Direction.Y:=0;
+    { Skip a turnaround or discontinuity, even when both branches are straight. }
+    if (Direction.LengthSqr<Sqr(0.82*SpeedMps)) or
+       (Direction.LengthSqr>Sqr(1.15*SpeedMps)) then Exit(False);
+    Velocity:=Direction.Normalize*SpeedMps;
+    if (Velocity-Last).LengthSqr>Sqr(1.28) then Exit(False);
+    Last:=Velocity;
+    Prev:=P;
+  end;
+  Result:=True;
+end;
+
+procedure TRiderPoseManager.Update(Dt: Single; const S: TRiderSituation; Route: TGamePath);
+var
+  BeforeSip: Boolean;
   curOk, sharpTurn, Grounded, WantsStop, WantsStart, WasAttacking: Boolean;
   pick: Integer;
   Look:TRiderAttentionInput;
   AttackIndex,I:Integer;Intensity:Single;
 begin
   if not Assigned(FBike) then Exit;
+  if FBike.Drink.Elapsed>0 then begin
+    if Dt>0 then begin
+      BeforeSip:=FBike.Drink.Elapsed<2.75;
+      FBike.AdvanceDrink(Dt,(Abs(S.SpeedKmh)<6) or (Abs(S.LateralAccel)>1.65) or
+        (IntensityOf(S)>1.55) or S.CompanySupport or S.WaitingForObstacle);
+      { A failed pickup is not a drink. Try again after the manoeuvre. }
+      if BeforeSip and FBike.Drink.Returning then FDrinkTimer:=16;
+    end;
+  end
+  else if (S.SpeedKmh>6) and (FDrinkTimer>0) then
+    FDrinkTimer:=Max(0.0,FDrinkTimer-Max(0.0,Dt));
   if FBike.GroundTurn.Active then begin
     { Ground turning owns the complete support pose, including both hands.
       Do not trigger an idle look-back or a racing pose during the lift. }
@@ -481,6 +535,18 @@ begin
     Exit;
   end;
 
+  if FBike.Drink.Elapsed>0 then Exit;
+  { Use a straight, steady seated interval. Defer the event through
+    turns and attacks, including rides with no cadence channel. }
+  if (Dt>0) and (FDrinkTimer<=0) and (FDwellTimer>=2.0) and (S.SpeedKmh>=12) and
+     (S.SpeedKmh<=46) and (Intensity<=1.17) and (Abs(S.GradePct)<6) and
+     (Abs(S.LateralAccel)<0.70) and not FAttention.Active and
+     not S.WaitingForObstacle and FBike.BottleFixture.Valid then begin
+    if not SteadyRoadAhead(Route,S.SpeedKmh/3.6) then FDrinkTimer:=1.0
+    else if TriggerSpecial('drink') then Exit
+    else FDrinkTimer:=1.0;
+  end;
+
   { hold the current pose at least MinDwellSec — kills flicker at window/turn edges }
   if FDwellTimer < FMinDwellSec then Exit;
 
@@ -506,6 +572,12 @@ var
   i: Integer;
 begin
   Result := False;
+  if SameText(AName,'drink') or SameText(AName,BuiltinRiderPose(7).Name) then begin
+    Result:=Assigned(FBike) and not FSpecialActive and FBike.BeginDrink;
+    if Result then FDrinkTimer:=190+(FBehaviourSeed and $ffff)*0.00168;
+    Exit;
+  end;
+  if Assigned(FBike) and (FBike.Drink.Elapsed>0) then Exit;
   if SameText(AName,'look_back')or SameText(AName,'Look back')then begin
     FAttention.ForceLook:=True;Exit(True);
   end;

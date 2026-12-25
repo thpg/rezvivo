@@ -35,6 +35,7 @@ function TransformGripFrame(const F: TRiderGripFrame; const M: TMatrix4): TRider
 function RiderHoodTurn(const Frame:TRiderGripFrame;Side:Integer):Single;
 function RiderElbowPole(const Frame:TRiderGripFrame;Side:Integer;
   Flare:Single;const Back,Axis:TTripoVec3):Single;
+function RiderWristLimit(ElbowGuide: Single): Single; inline;
 function RiderFreeElbowHint(const BarHint,RightAxis:TTripoVec3;Side:Integer;DownBlend:Single):TTripoVec3;
 procedure RiderHandAxes(Rig: TTripoRig; Side: Integer; out Forward, Palm: TTripoVec3);
 function RiderGripOrientation(const Natural: TTripoVec4; const Forearm,
@@ -47,6 +48,13 @@ function RiderGripPoseOrientation(const Natural,Target:TTripoVec4;
 procedure AppendRiderGripGlsl(S: TStrings);
 
 implementation
+const
+  { The lateral component is shared with the steering reference so the
+    neutral grip does not prescribe an elbow correction. }
+  HoodForwardSlope = -0.448;
+  HoodForwardSide = 0.157;
+  HoodLateralUnit = HoodForwardSide /
+    Sqrt(1 + Sqr(HoodForwardSlope) + Sqr(HoodForwardSide));
 
 function RiderGripFrame(Grip, Side: Integer): TRiderGripFrame;
 var Sign: Single;
@@ -58,8 +66,8 @@ begin
   Result.Hood := Ord(Grip=1);
   case Grip of
     1: begin
-      Result.Forward:=Vector3(1,-0.076,-Sign*0.017);
-      Result.Palm:=Vector3(0,-0.55,-Sign);
+      Result.Forward:=Vector3(1,HoodForwardSlope,Sign*HoodForwardSide);
+      Result.Palm:=Vector3(0,-0.278,-Sign);
     end;
     2: Result.Palm := Vector3(0, -0.85, -Sign * 0.55); { shoulder of the bar }
     3, 4: begin { hooks, below the brake lever }
@@ -108,7 +116,7 @@ var Z,T:Single;
 begin
   Result:=0;
   if (Frame.Hood<=0) or (Frame.Weight<=0) then Exit;
-  Z:=Frame.Forward.Z*(1-2*Side)+0.017;
+  Z:=Frame.Forward.Z*(1-2*Side)-HoodLateralUnit;
   if Abs(Z)<=0.12 then Exit;
   T:=(Abs(Z)-0.12)/0.505;
   T:=Min(1,T);
@@ -131,10 +139,20 @@ begin
   Result:=Result-(1-2*Side)*Turn*(Back.Z*Axis.X-Back.X*Axis.Z);
 end;
 
+function RiderWristLimit(ElbowGuide: Single): Single;
+begin
+  { Only the unloaded hand on a bottle can deviate further. Keep the
+    narrower bar limit for every support grip, including transfers. }
+  Result:=25+26*EnsureRange((ElbowGuide-1)*5.0,0.0,1.0);
+end;
+
 function RiderFreeElbowHint(const BarHint,RightAxis:TTripoVec3;Side:Integer;DownBlend:Single):TTripoVec3;
-var FreeHint:TTripoVec3;
+var FreeHint,Forward:TTripoVec3;Around:Single;
 begin
   if DownBlend<=0 then Exit(BarHint);
+  { 0..1 leaves the bars, 1..2 swings the pole forward around a knee.
+    Keep the outward component through the swing to avoid a pole flip. }
+  Around:=EnsureRange(DownBlend-1.0,0.0,1.0);
   DownBlend:=EnsureRange(DownBlend*3,0.0,1.0);
   DownBlend:=DownBlend*DownBlend*(3-2*DownBlend);
   { A bar grip bends backwards. At the waist that pole can become parallel
@@ -145,6 +163,11 @@ begin
   { RightAxis comes from the shoulder bind positions. A legacy flare-axis
     convention may point the other way after importing/yawing a rig. }
   FreeHint:=V3Add(V3(0,-1,0),V3Scale(RightAxis,(1-2*Side)*0.35));
+  if Around>0 then begin
+    Forward:=V3Cross(V3(0,1,0),RightAxis);
+    FreeHint:=V3Add(V3Scale(FreeHint,1-Around),
+      V3Scale(V3Add(Forward,V3Scale(RightAxis,(1-2*Side)*1.80)),Around));
+  end;
   Result:=V3Add(V3Scale(BarHint,1-DownBlend),V3Scale(FreeHint,DownBlend));
 end;
 
@@ -219,11 +242,11 @@ begin
   { Contact orientation is a pair of cheap CPU quaternions, independent of IK.
     The wrist limit and all limb solving stay in the vertex shader. Avoid
     reconstructing the same grip frame in every IK iteration and influence. }
-  S.Add('vec4 gskGripOrientation(vec4 natural, vec4 target, vec3 f, vec3 localF, float weight, float pron, float side, float level) {');
+  S.Add('vec4 gskGripOrientation(vec4 natural, vec4 target, vec3 f, vec3 localF, float weight, float pron, float side, float level, float guide) {');
   S.Add('  vec3 d=gskQRot(target,localF); float a=acos(clamp(dot(d,f),-1.0,1.0)); vec3 axis=cross(d,f);');
   S.Add('  vec3 fallback=cross(d,mix(vec3(0,1,0),vec3(1,0,0),step(0.9,abs(d.y))));');
   S.Add('  axis=normalize(mix(axis,fallback,step(dot(axis,axis),1e-10)));');
-  S.Add('  a-=min(a*clamp(level,0.0,1.0),0.436332313); vec4 q=qmul(gskQAA(axis,a),target);');
+  S.Add('  a-=min(a*clamp(level,0.0,1.0),radians(25.+26.*clamp((guide-1.)*5.,0.,1.))); vec4 q=qmul(gskQAA(axis,a),target);');
   S.Add('  q*=mix(1.0,-1.0,step(dot(natural,q),-1e-8)); q=normalize(mix(natural,q,clamp(weight,0.0,1.0)));');
   S.Add('  return qmul(gskQAA(f,radians(clamp(pron,-80.0,80.0))*side),q);');
   S.Add('}');

@@ -108,6 +108,9 @@ procedure Profiles;
 var I,J:Integer;P,Q:TAmbientProfile;K:TAmbientKind;Seen:array[0..31]of Boolean;
 begin
   Check(AmbientCatalogCount=32,'stable 32-person catalog');
+  Check((AmbientProfile(1).Beard=rbStubble) and
+    (AmbientProfile(2).Beard=rbFull) and (AmbientProfile(2).Mustache=rmClassic) and
+    (AmbientProfile(14).Beard=rbShort),'catalog lost distinct facial hair');
   Check(AmbientModelCount=8,'eight independent balanced roaming slots required');
   for I:=0 to AmbientCatalogCount-1 do begin
     P:=AmbientProfile(I);Check((P.CatalogIndex=I)and(Length(P.Name)>4),'stable identity');
@@ -118,7 +121,7 @@ begin
     end;
     Check(P.Headwear<>rhwHelmet,'no cycling helmet');
     Check(P.Outfit[4]<>'beanie','cold weather outfit in the warm pool');
-    if P.Body.Sex>=0.5 then Check(P.Beard=rbNone,'female facial hair');
+    if P.Body.Sex>=0.5 then Check((P.Beard=rbNone)and(P.Mustache=rmNone),'female facial hair');
     Check((P.Outfit[0]<>'')and(P.Outfit[1]<>'')and
       ((P.Outfit[3]='sneakers')or(P.Outfit[3]='loafers')),'casual/sports outfit');
     if P.Kind=akWalker then Check((P.Speed>=1)and(P.Speed<2),'walk speed')
@@ -139,6 +142,48 @@ begin
   Check(AmbientCanAppear(110,110,True),'distant visible entrance');
   Check(AmbientCanAppear(80,80,False),'off-camera entrance');
   Writeln('PASS catalog, clothes, speed ranges, encounter timing and visibility');
+end;
+
+procedure CheckSharedFits;
+var Seed:Cardinal;Winter:Boolean;I,J:Integer;P,F,Q:TAmbientProfile;
+    Clothes:TStringList;Key:string;Seen:array[0..AmbientCatalogCount-1] of Boolean;
+begin
+  Clothes:=TStringList.Create;
+  try
+    Clothes.Sorted:=True;
+    Clothes.Duplicates:=dupIgnore;
+    for Seed:=0 to 63 do for Winter:=False to True do begin
+      Clothes.Clear;
+      FillChar(Seen,SizeOf(Seen),0);
+      for I:=0 to AmbientModelCount-1 do begin
+        P:=AmbientPoolProfile(I,Seed,Winter,True);
+        Q:=AmbientPoolProfile(I,Seed,Winter,False);
+        Check((P.CatalogIndex=Q.CatalogIndex) and SameRiderBody(P.Body,Q.Body) and
+          (P.Kind=Q.Kind) and (P.Winter=Winter),'mobile walker lost its shape or role');
+        Check(not Seen[P.CatalogIndex],'mobile walker repeated');
+        Seen[P.CatalogIndex]:=True;
+        Key:='';
+        for J:=0 to High(P.Outfit)do Key:=Key+'/'+P.Outfit[J];
+        Clothes.Add(Key);
+        if Winter then Check((P.Outfit[0]='sweatshirt') or (P.Outfit[2]='jacket'),'mobile winter outfit');
+      end;
+      Check((Clothes.Count>0) and (Clothes.Count<=3-Ord(Winter)),'mobile outfit budget');
+      for I:=0 to 23 do begin
+        P:=AmbientPoolProfile(I mod AmbientModelCount,Seed,Winter,True);
+        F:=SpectatorProfileFor(P,Seed,I,True);
+        Q:=SpectatorProfileFor(P,Seed,I,False);
+        Check(SameRiderBody(P.Body,F.Body) and (P.Kind=F.Kind) and
+          (F.Winter=Winter),'mobile spectator has no prepared fit');
+        Check(not Seen[F.CatalogIndex],'mobile spectator repeated');
+        Seen[F.CatalogIndex]:=True;
+        Check((F.CatalogIndex=Q.CatalogIndex) and (F.Hair=Q.Hair) and
+          CompareMem(@F.Colors,@Q.Colors,SizeOf(F.Colors)),'mobile spectator lost its colours or hair');
+        for J:=0 to High(P.Outfit)do
+          Check(P.Outfit[J]=F.Outfit[J],'mobile spectator switched its clothing mesh');
+      end;
+    end;
+  finally Clothes.Free end;
+  Writeln('PASS mobile shared fits, both seasons, 64 seeds and 32 identities');
 end;
 
 procedure BalancedVisualPool;
@@ -195,7 +240,9 @@ begin
         CompareMem(@F.Body,@Q.Body,SizeOf(F.Body))and
         CompareMem(@F.Colors,@Q.Colors,SizeOf(F.Colors)),'spectator visual identity deterministic');
       if F.Body.Sex>=0.5 then Inc(FanWomen);
-      if F.Body.Sex>=0.5 then Check(F.Beard=rbNone,'female spectator facial hair');
+      if F.Body.Sex>=0.5 then Check((F.Beard=rbNone)and(F.Mustache=rmNone),'female spectator facial hair');
+      Check((F.Beard=AmbientProfile(F.CatalogIndex).Beard)and
+        (F.Mustache=AmbientProfile(F.CatalogIndex).Mustache),'spectator changed facial hair');
     end;
     Check(FanWomen=12,'24 spectator selections contain exactly twelve women');
   end;
@@ -404,4 +451,4 @@ begin
     Writeln('PASS planted walker keeps pose on a sloping verge between worker results');
   finally A.Free;Ground.Free;Owner.Free end;
 end;
-begin PedestrianRotation;Sidewalk;FaceParameters;ShoulderParameters;ShoulderCatalog;Profiles;BalancedVisualPool;Roads;Motion;IndependentSlots;Writeln('AMBIENT_PEOPLE_OK checks=',Checks) end.
+begin PedestrianRotation;Sidewalk;FaceParameters;ShoulderParameters;ShoulderCatalog;Profiles;CheckSharedFits;BalancedVisualPool;Roads;Motion;IndependentSlots;Writeln('AMBIENT_PEOPLE_OK checks=',Checks) end.
