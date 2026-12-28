@@ -4,7 +4,7 @@ program RoadEdgeRealismTests;
   as a real ride. No external map, display or GL context required. }
 uses {$ifdef UNIX}cthreads,{$endif} SysUtils,Math,CastleVectors,X3DNodes,Osm3dGeomMesh,Osm3dTileX3D,
   Osm3dGroundComposite,Osm3dRoadSurfaceBinding,Osm3dRoadCurbs,Osm3dRoadSurface,
-  Osm3dGeomPlates,Osm3dPlateAtlas,Osm3dGpuGround,Osm3dVehicleData,
+  Osm3dGroundSurfaceQuery,Osm3dGeomPlates,Osm3dPlateAtlas,Osm3dGpuGround,Osm3dVehicleData,
   Osm3dRenderGrass,Osm3dRoadsideFixtures,Osm3dManholeRender,Osm3dManholeData;
 
 var Checks:Integer;
@@ -386,6 +386,67 @@ begin
     end;
 end;
 
+procedure CheckDirtJunctionBorders;
+var Mesh:TGroundCompositeMesh;Model:TTileModel;Way:TTileRoadSeg;
+    D:TPreparedRoadSurface;I,Mode,Mat:Integer;
+  procedure Point(X,Z:Single;Surface:Integer);
+  var V:TMeshVertex;
+  begin
+    V:=Default(TMeshVertex);V.Position:=Vector3(X,0,Z);
+    if (Surface=GROUND_MAT_GRASS) and (Mode=3) then V.Position.Y:=-4;
+    V.Normal:=Vector3(0,1,0);V.OsmId:=Surface;
+    V.UV:=Vector2(ROAD_JUNCTION_UV_SHIFT+0.5-Z*0.1,X*0.1);
+    Mesh.AppendVertex(V,Surface);
+  end;
+  function Gap(A,B:Integer):Single;
+  var Ch:Integer;
+    function Distance(Index:Integer):Single;
+    var WordValue:Integer;
+    begin
+      WordValue:=Max(0,Round(D.Style[Index*4+(Ch and 1)]));
+      if Ch>=2 then WordValue:=WordValue shr 9;
+      Result:=(511-(WordValue and 511))/32;
+    end;
+  begin
+    Result:=16;
+    for Ch:=0 to 3 do
+      Result:=Min(Result,0.5*(Distance(A)+Distance(B)));
+  end;
+begin
+  { Same UVs throughout. The only difference between test cases is the
+    actual contact with land. A diagonal has two copies with separate UVs. }
+  for Mat in [GROUND_MAT_ROAD_FOOTWAY,GROUND_MAT_ROAD_DIRT] do
+    for Mode:=0 to 4 do begin
+      Mesh:=TGroundCompositeMesh.Create;Model:=TTileModel.Create;D:=nil;
+      try
+        Way:=Default(TTileRoadSeg);Way.Width:=3;Way.X1:=4;Way.Z0:=-1;Way.Z1:=-1;
+        Way.WayId:=Mat;Way.Surface.Asphalt:=ROAD_SURFACE_DIRT;
+        Way.IsBridge:=Mode=4;
+        Way.Surface.UVScale:=10;Way.Surface.UVMax:=1;Model.AddRoadSeg(Way);
+        Point(0,0,Mat);Point(4,0,Mat);Point(4,-3,Mat);Mesh.AppendTriangle(0,1,2);
+        Point(0,0,Mat);Point(4,-3,Mat);Point(0,-3,Mat);Mesh.AppendTriangle(3,4,5);
+        Point(0,0,GROUND_MAT_GRASS);Point(4,0,GROUND_MAT_GRASS);
+        Point(4,-3,GROUND_MAT_GRASS);Point(0,-3,GROUND_MAT_GRASS);
+        Point(2,1,GROUND_MAT_GRASS);Point(5,-1,GROUND_MAT_GRASS);
+        Point(2,-4,GROUND_MAT_GRASS);Point(-1,-1,GROUND_MAT_GRASS);
+        if Mode<>0 then begin Mesh.AppendTriangle(7,6,10);Mesh.AppendTriangle(9,8,12) end;
+        if Mode=2 then begin Mesh.AppendTriangle(8,7,11);Mesh.AppendTriangle(6,9,13) end;
+        Mesh.TrimArrays;
+        D:=PrepareRoadSurface(Mesh,Model,TVector3.Zero,TVector3.Zero,1);
+        Check(D<>nil,'missing junction data');
+        for I:=0 to 5 do begin
+          Check((Round(D.Style[I*4+2]) and ROAD_STYLE_JUNCTION)<>0,'junction flag lost');
+          Check(Round(D.Coord[I*4+3])>0,'junction page lost');
+        end;
+        Check((Gap(0,1)<0.001)=(Mode in [1,2]),'wrong top dirt bank');
+        Check((Gap(4,5)<0.001)=(Mode in [1,2]),'wrong bottom dirt bank');
+        Check((Gap(1,2)<0.001)=(Mode=2),'dirt crossed the right approach');
+        Check((Gap(5,3)<0.001)=(Mode=2),'dirt crossed the left approach');
+        Check((Gap(0,2)>0.7) and (Gap(3,4)>0.7),'dirt crossed internal junction diagonal');
+      finally D.Free;Model.Free;Mesh.Free end;
+    end;
+end;
+
 procedure CheckPaverCorners;
 var M:TGroundCompositeMesh;Model:TTileModel;Way:TTileRoadSeg;
     D:TPreparedRoadSurface;Mat:Integer;
@@ -485,6 +546,20 @@ begin
       Check((D<>nil) and (D.Style[2]>=ROAD_STYLE_UNPAVED),'unpaved footway material');
       Check((Length(D.GrassEdges)=3) and (D.GrassEdges[1]=4),'footway must share only CA');
       Check(Length(D.Verges)=0,'a path must not paint an asphalt shoulder');
+      { A road reaches the first corner. Only this end of the trail now
+        inherits the worn bank, with the original surface flags intact. }
+      FreeAndNil(D);
+      Way.WayId:=GROUND_MAT_ROAD_DIRT;Way.Surface.Asphalt:=ROAD_SURFACE_DIRT;
+      Model.AddRoadSeg(Way);
+      Point(0,0,GROUND_MAT_ROAD_DIRT);Point(-3,0,GROUND_MAT_ROAD_DIRT);
+      Point(-2,-3,GROUND_MAT_ROAD_DIRT);M.AppendTriangle(9,10,11);
+      M.TrimArrays;
+      D:=PrepareRoadSurface(M,Model,TVector3.Zero,TVector3.Zero,1);
+      Check((D<>nil) and (Length(D.Verges)>0),'missing road next to path');
+      Check((Round(D.Style[2])=Round(D.Style[6])) and (Frac(D.Style[6])=0),
+        'approach changed footway style or reached distant turf');
+      Check(Abs(4-16*Frac(D.Style[2])-D.Style[3*4])<0.001,
+        'path did not inherit the grass side of a road verge');
     finally D.Free;Model.Free;M.Free end;
   end;
 end;
@@ -809,18 +884,69 @@ begin
   finally Mesh.Free;Model.Free end;
 end;
 
+procedure RiverApproachSigns;
+var C:TGroundCompositeMesh;Q:TGroundSurfaceQuery;M:TMesh;V:TMeshVertex;
+    A:TPlateGlyphAtlas;S:TRiverSignArray;Anchors:TPlateTileAnchorArray;
+    N,AC,Test,Want:Integer;P:TVector3;
+  procedure Rect(X0,X1,Z0,Z1,Y:Single;Mat:Integer);
+  var I,Base:Integer;
+  begin
+    Base:=C.VertexCount;
+    for I:=0 to 3 do begin
+      V.Position:=Vector3(X0+(X1-X0)*(I mod 2),Y,Z0+(Z1-Z0)*(I div 2));
+      C.AppendVertex(V,Mat)
+    end;
+    C.AppendTriangle(Base,Base+2,Base+1);C.AppendTriangle(Base+1,Base+2,Base+3)
+  end;
+begin
+  V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);
+  A:=TPlateGlyphAtlas.Create;
+  try
+    for Test:=0 to 5 do begin
+      C:=TGroundCompositeMesh.Create;M:=TMesh.Create('river');Q:=nil;
+      try
+        C.ReserveForSlice(20,10);
+        Rect(-20,1,-4,4,10,GROUND_MAT_ROAD_MAJOR);
+        case Test of
+          0: Rect(-20,1,4,13,10.22,GROUND_MAT_GRASS);
+          1: Rect(-20,1,4,13,10,GROUND_MAT_WATER);
+          2: Rect(-20,1,4,13,3,GROUND_MAT_PAVEMENT);
+          3: Rect(-20,1,4,13,10,GROUND_MAT_ROAD_SECOND);
+          4: begin
+            Rect(-4,1,4,13,10,GROUND_MAT_ROAD_RAILWAY);
+            Rect(-20,-4,4,13,10.22,GROUND_MAT_PAVEMENT)
+          end;
+          5: Rect(-20,1,-13,-4,10.22,GROUND_MAT_GRASS)
+        end;
+        C.TrimArrays;Q:=TGroundSurfaceQuery.Create(C);
+        SetLength(S,1);S[0].Name:='Some creek';S[0].Prio:=8;S[0].Adx:=1;
+        S[0].Ay:=10;S[0].WayId:=609;S[0].Num:=-1;S[0].LeftHand:=Test=5;
+        N:=0;AC:=0;TPlateBuilder.AppendRiverSigns(M,S,A,Anchors,AC,N,nil,Q);
+        Want:=Ord(Test in [0,4,5]);
+        Check((N=Want) and (AC=Want),'unexpected river sign on fixture '+IntToStr(Test));
+        if Want>0 then begin
+          P:=M.VertexAt[M.VertexCount-4].Position;
+          Check((Abs(P.Y-10.20)<0.005) and (Abs(P.Z)>4.4),'base not on graded shoulder');
+          Check((P.Z<0)=(Test=5),'river sign on wrong side');
+          if Test=4 then Check(P.X< -4,'support on tram line')
+        end
+      finally Q.Free;C.Free;M.Free end
+    end
+  finally A.Free end
+end;
+
 procedure RoadsideSigns;
 var Model:TTileModel;Seg:TTileRoadSeg;C:TGroundCompositeMesh;V:TMeshVertex;
   Ground:TGpuGroundTile;Geo:TIndexedFaceSetNode;Atlas:TPlateGlyphAtlas;
   Signs:TRiverSignArray;Anchors:TPlateTileAnchorArray;Mesh:TMesh;
-  I,N,Made,AC,Changed,Base,Panel:Integer;P,Q:TVector3;
+  I,N,Made,AC,Changed,Base,Panel:Integer;P,Q:TVector3;Node:Int64;
 begin
   Model:=TTileModel.Create;C:=TGroundCompositeMesh.Create;
   Ground:=TGpuGroundTile.Create;Geo:=nil;Atlas:=TPlateGlyphAtlas.Create;
   try
     Seg:=Default(TTileRoadSeg);Seg.Width:=14.5;Seg.X1:=25;Seg.WayId:=42;
     Seg.Traffic.Flags:=TRAFFIC_KNOWN or TRAFFIC_MOTOR or TRAFFIC_FORWARD or TRAFFIC_SIGNAL_A;
-    Model.AddRoadSeg(Seg);
+    Seg.Traffic.NodeA:=235;Seg.Traffic.NodeB:=234;Model.AddRoadSeg(Seg);
     C.ReserveForSlice(4,2);
     V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);
     for I:=0 to 3 do begin
@@ -861,6 +987,14 @@ begin
           -P.Z-Q.Z)<0.005,'post not centered');
       finally Mesh.Free end;
     end;
+    Seg.Traffic.NodeA:=235;Seg.Traffic.NodeB:=236;
+    Seg.X0:=0;Seg.X1:=0;Seg.Z1:=23;Seg.Width:=11;
+    Model.AddRoadSeg(Seg);
+    Seg.Z1:=-23;Seg.Traffic.NodeB:=237;Model.AddRoadSeg(Seg);
+    Seg.Z1:=0;Seg.X1:=-25;Seg.Width:=14.5;Seg.Traffic.NodeB:=238;Model.AddRoadSeg(Seg);
+    P:=SignalPoleBase(Model,Ground,TVector3.Zero,1,nil,False,@Node);
+    Check((Abs(P.Z)>7.49) and (Abs(P.X)>5.74),'signal still inside transverse carriageway');
+    Check((Node=235) and (Abs(P.Y-0.348)<0.01),'signal detached from controller or ground');
     Signs[0].Name:='Voskresensky Canal'; Signs[0].Num:=-1;
     Mesh:=TMesh.Create('water');
     try
@@ -999,7 +1133,7 @@ begin
   CheckLandingStrips(False,False);CheckLandingStrips(True,False);
   CheckLandingStrips(False,True);CheckLandingStrips(True,True);
   CheckMaterialJoin;
-  CheckPathAtRoadEnd;CheckUrbanContinuity;GrassAtCovers;CheckDroppedSlope;CheckTrailPatch;CheckPaverCorners;CheckEarthenFootway;CheckTrailFork;CheckShoreJunction;CheckObliqueGrass;CheckClippedGrass;
-  Railing;Covers;RoadsideSigns;UnderBridge;
+  CheckPathAtRoadEnd;CheckUrbanContinuity;GrassAtCovers;CheckDroppedSlope;CheckTrailPatch;CheckDirtJunctionBorders;CheckPaverCorners;CheckEarthenFootway;CheckTrailFork;CheckShoreJunction;CheckObliqueGrass;CheckClippedGrass;
+  Railing;Covers;RoadsideSigns;RiverApproachSigns;UnderBridge;
   WriteLn('PASS RoadEdgeRealismTests checks=',Checks);
 end.

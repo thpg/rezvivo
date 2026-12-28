@@ -393,6 +393,51 @@ var
     Require(MaxWrist<0.090,'hand snap on gait entry');
   end;
 
+  procedure QuietStance(Variant:Integer);
+  const Duration=16*60;
+  var
+    N,I:Integer;
+    Pose:TCharacterCheer;
+    D,Lo,Hi,PlantDrift,Fastest,MaxDelta,Prior,Speed,Delta,ArmMin,ArmMax:Single;
+    Anchors:array[0..1] of TTripoVec3;
+    ArmTravel:TTripoVec3;
+  begin
+    Trial:=stay;Seed:=Variant;
+    Lo:=10;Hi:=-10;PlantDrift:=0;Fastest:=0;MaxDelta:=0;Delta:=0;Prior:=0;
+    ArmMin:=10;ArmMax:=-10;
+    for N:=0 to Duration do begin
+      Tick:=N;
+      PoseAvatarGait(Rig,0.27,0,False,Frame,0,0);
+      Pose:=WaitingGesture(Seed,N*Dt);
+      Pose.LookYaw:=0.68*Sin(N*Dt*0.84);
+      Pose.GroundX:=0.036;Pose.GroundZ:=-0.057;
+      PoseCharacterCheer(Rig,Frame,Pose);
+      for I:=0 to 1 do begin
+        if N=0 then Anchors[I]:=Frame.Feet[I].Ankle;
+        PlantDrift:=Max(PlantDrift,V3Len(V3Sub(Anchors[I],Frame.Feet[I].Ankle)));
+      end;
+      D:=V3Dot(Frame.Offset,Frame.Lateral)/Frame.Scale;
+      Lo:=Min(Lo,D);Hi:=Max(Hi,D);
+      ArmTravel:=V3Sub(Joint('L_Hand'),Joint('L_Upperarm'));
+      Speed:=V3Dot(Frame.Forward,ArmTravel)/Frame.Scale;
+      ArmMin:=Min(ArmMin,Speed);ArmMax:=Max(ArmMax,Speed);
+      if N>0 then begin
+        Fastest:=Max(Fastest,Abs(D-Prior)/Dt);
+        if N>1 then MaxDelta:=Max(MaxDelta,Abs((D-Prior)-Delta)/(Dt*Dt));
+        Delta:=D-Prior
+      end;
+      Prior:=D;
+    end;
+    Require(PlantDrift<0.0007,'resting feet drift on slope');
+    Require((Lo< -0.02) and (Hi>0.02) and (Hi-Lo>0.071) and
+      (Hi-Lo<0.14),'standing load does not shift between supports');
+    Require((Fastest<0.17) and (MaxDelta<0.52),'abrupt transfer');
+    Require((ArmMax-ArmMin>0.07) and (ArmMax-ArmMin<0.18),'idle arm travel');
+    Writeln(ExtractFileName(Model),' quiet seed=',Seed,' travel_mm=',(Hi-Lo)*1000:0:1,
+      ' drift_mm=',PlantDrift*1000:0:3,' speed=',Fastest:0:3,
+      ' accel=',MaxDelta:0:3,' hand_mm=',(ArmMax-ArmMin)*1000:0:1);
+  end;
+
   procedure CheckLooseArms(WearSkirt:Boolean);
   const
     Duration=300;
@@ -567,6 +612,7 @@ begin
     Require(MaxSoleError<0.002,'lost heel and toe contact');
     Require(MaxPalmDrift<0.005,'lost hand support');
     Require((MinKneeClearance>=0.085) and (MinKneeClearance<1),'forearm intersects knee');
+    for Mirror:=0 to 5 do QuietStance(3+Mirror*8);
     CheckLooseArms(False);CheckLooseArms(True);CheckGestureBraking;
     CheckKneeArc(0.43,0.020);CheckKneeArc(1.40,0.030);CheckKneeArc(3.55,0.045);
   finally Rig.Free end;

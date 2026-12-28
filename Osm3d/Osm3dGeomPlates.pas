@@ -21,7 +21,7 @@ unit Osm3dGeomPlates;
 
 interface
 
-uses CastleEffectSharing, Osm3dStaticGeometry,
+uses CastleEffectSharing, Osm3dStaticGeometry, Osm3dGroundSurfaceQuery,
   Classes,
   SysUtils,
   Math,
@@ -159,10 +159,11 @@ type
     VertStart, VertEnd: Integer;
     TriStart,  TriEnd:  Integer;
     { Generation-only anchor. The tile stores just the finished mesh. }
-    IsStop:Boolean;
+    IsStop,StopPost:Boolean;
     StopY,StopYaw:Single;
   end;
   TPlateTileAnchorArray = array of TPlateTileAnchor;
+  PPlateArea = ^TLatLonBox;
 
   { River-sign input: river name + both bridge ends (world XZ + deck Y) and the road direction
     INTO the bridge at each end (to face the panel toward the driver). Filled from TBridgeSpec. }
@@ -176,6 +177,7 @@ type
     Adx, Adz:   Single;   { направление внутрь моста на конце A (норм.) }
     Bx, By, Bz: Single;   { конец B (Center[High]) }
     Bdx, Bdz:   Single;
+    LeftHand: Boolean;
   end;
   TRiverSignArray = array of TRiverSign;
 
@@ -189,14 +191,15 @@ type
       Projection: TLocalProjection; Atlas: TPlateGlyphAtlas;
       out Anchors: TPlateTileAnchorArray;
       Terrain: TTerrainSampler = nil; Log: TLogProc = nil;
-      ARoadIdx: TOsmRoadIndex = nil): TMesh;
+      ARoadIdx: TOsmRoadIndex = nil; Area:PPlateArea=nil): TMesh;
 
     { Append river signs to an ALREADY-built plate mesh + its anchors: one panel at each bridge
       end, facing the driver. Anchors/AnchorCount/Made are those BuildAll returned (the array
       grows; trim to AnchorCount on return). Atlas = font metrics only. }
     class procedure AppendRiverSigns(Mesh: TMesh; const Signs: TRiverSignArray;
       Atlas: TPlateGlyphAtlas; var Anchors: TPlateTileAnchorArray;
-      var AnchorCount, Made: Integer; Log: TLogProc = nil); static;
+      var AnchorCount, Made: Integer; Log: TLogProc = nil;
+      Surface:TGroundSurfaceQuery = nil); static;
   end;
 
 { Build one shape (one draw call) from a plate mesh, sampling the glyph atlas. Needs Atlas.Url
@@ -357,7 +360,7 @@ begin
   Anchors[AnchorCount].VertEnd   := VEnd;
   Anchors[AnchorCount].TriStart  := TStart;
   Anchors[AnchorCount].TriEnd    := TEnd;
-  Anchors[AnchorCount].IsStop:=False;
+  Anchors[AnchorCount].IsStop:=False;Anchors[AnchorCount].StopPost:=False;
   Inc(AnchorCount);
 end;
 
@@ -1797,6 +1800,22 @@ begin
   SetLength(Result, Cnt);   { обрезаем до фактического числа }
 end;
 
+function SignMetrics(Atlas:TPlateGlyphAtlas;const Text:string;PanelSentU:Single;
+  out Scale,TextW:Single):Boolean;
+begin
+  if PanelSentU=PLATE_SENT_BLUE then Scale:=WATER_SIGN_EM / Atlas.FontSizePx
+  else Scale := PLACE_SIGN_EM / Atlas.FontSizePx;
+  { Limit the complete panel, including both margins, without truncating
+    the name or changing the road clearance or the post centre. }
+  TextW := Atlas.TextWidth(Text) * Scale;
+  if TextW <= 0 then Exit(False);
+  if (PanelSentU=PLATE_SENT_BLUE) and (TextW>WATER_SIGN_WIDTH_M-2*PLATE_PAD_X) then begin
+    Scale:=Scale*((WATER_SIGN_WIDTH_M-2*PLATE_PAD_X)/TextW);
+    TextW:=WATER_SIGN_WIDTH_M-2*PLATE_PAD_X;
+  end;
+  Result:=True
+end;
+
 { Shared body of a sign-on-a-post: text panel + backplate + post, facing the driver (normal = -D),
   offset right of the axis. place/river differ only by params: VBias (text style), PanelSentU
   (panel/post colour), ExitStripe (red exit diagonal). SignX/SignZ = panel-centre world XZ. }
@@ -1815,16 +1834,7 @@ begin
   { лицом к водителю: N3 = -D; текст слева-направо для него: rightDir = cross(D,Up) }
   RX := -D.Z; RZ := D.X;
   N3 := Vector3(-D.X, 0, -D.Z);
-  if PanelSentU=PLATE_SENT_BLUE then Scale:=WATER_SIGN_EM / Atlas.FontSizePx
-  else Scale := PLACE_SIGN_EM / Atlas.FontSizePx;
-  { Limit the complete panel, including both margins, without truncating
-    the name or changing the road clearance or the post centre. }
-  TextW := Atlas.TextWidth(Text) * Scale;
-  if TextW <= 0 then Exit;
-  if (PanelSentU=PLATE_SENT_BLUE) and (TextW>WATER_SIGN_WIDTH_M-2*PLATE_PAD_X) then begin
-    Scale:=Scale*((WATER_SIGN_WIDTH_M-2*PLATE_PAD_X)/TextW);
-    TextW:=WATER_SIGN_WIDTH_M-2*PLATE_PAD_X;
-  end;
+  if not SignMetrics(Atlas,Text,PanelSentU,Scale,TextW) then Exit;
   { Панель целиком вправо от дороги: ближний (дорожный) край панели на SIDE от
     оси, поэтому центр сдвинут на полширины панели (TextW/2 + поле). }
   HalfW := TextW * 0.5 + PLATE_PAD_X;
@@ -1968,7 +1978,7 @@ end;
 class procedure TPlateBuilder.AppendRiverSigns(Mesh: TMesh;
   const Signs: TRiverSignArray; Atlas: TPlateGlyphAtlas;
   var Anchors: TPlateTileAnchorArray; var AnchorCount, Made: Integer;
-  Log: TLogProc);
+  Log: TLogProc; Surface:TGroundSurfaceQuery);
 var
   i, nC, made0: Integer;
   Txt: string;
@@ -1978,11 +1988,69 @@ var
   eTxt: array of string;
   keep: TBoolArray;
 
-  { Добавить конец-кандидат (вырожденное направление пропускаем сразу). }
-  procedure AddEnd(const Cross, D: TVector3; GY, Prio: Single; WayId: Int64; const ATxt: string);
-  var cap: Integer;
+  { Place signs against the actual, graded surface BEFORE deduplication.
+    A bridge in a stack can end high above a lower road or the water.
+    If there is no dry support, another valid approach can take its place. }
+  function FindBank(const Cross,D:TVector3;GY,Width:Single;const ATxt:string;
+    LeftHand:Boolean;out Site:TVector3;out BaseY:Single):Boolean;
+  const Back:array[0..6] of Single=(0.7,1.8,3.2,5,7.5,10,14);
+  var Right,P,Axis:TVector3;S,T,K,Steps:Integer;Hit:TSurfaceHit;
+      HalfBoard,Side,Near,Pad,Scale,TW,Y,Ref:Single;Clear:Boolean;
+    function Support(Offset:Single;out Height:Single):Boolean;
+    var Pos:TVector3;
+    begin
+      Pos:=Axis+Right*(Side*Offset);
+      if not Surface.Sample(Pos.X,Pos.Z,Hit,False,Ref) then Exit(False);
+      Height:=Hit.Position.Y;
+      Result:=(Abs(Height-Ref)<1.15) and
+        not (Hit.MaterialId in [GROUND_MAT_WATER,GROUND_MAT_PITCH_GENERIC..GROUND_MAT_HELIPAD,
+          GROUND_MAT_ROAD_SAND..GROUND_MAT_ROAD_DIRT])
+    end;
   begin
-    if D.X*D.X + D.Z*D.Z < 1e-12 then Exit;   { нет направления — не ставим }
+    Result:=False;
+    if not SignMetrics(Atlas,ATxt,PLATE_SENT_BLUE,Scale,TW) then Exit;
+    Right:=Vector3(-D.Z,0,D.X);Side:=1;
+    if LeftHand then Side:=-1;
+    HalfBoard:=TW*0.5+PLATE_PAD_X;
+    Near:=Max(PLACE_SIGN_SIDE_M,Width*0.5+0.35);
+    Steps:=Max(2,Ceil(2*HalfBoard/0.4));
+    for S:=0 to High(Back) do begin
+      Axis:=Cross-D*Back[S];
+      if not Surface.Sample(Axis.X,Axis.Z,Hit,False,GY) or
+        not (Hit.MaterialId in [GROUND_MAT_ROAD_MAJOR..GROUND_MAT_ROAD_SERVICE]) or
+        (Abs(Hit.Position.Y-GY)>0.42+Back[S]*0.095) then Continue;
+      Ref:=Hit.Position.Y;
+      for T:=0 to 10 do begin
+        Pad:=Near+T*0.45;
+        if not Support(Pad+HalfBoard,BaseY) then Continue;
+        { A narrow hole, steep embankment or road below an overhang
+          cannot carry the post. Test the board's entire projection too. }
+        if not Support(Pad+HalfBoard-0.16,Y) or (Abs(Y-BaseY)>0.10)
+          or not Support(Pad+HalfBoard+0.16,Y) or (Abs(Y-BaseY)>0.10) then Continue;
+        Clear:=True;
+        for K:=0 to Steps do begin
+          P:=Axis+Right*(Side*(Pad+2*HalfBoard*K/Steps));
+          if not Surface.Sample(P.X,P.Z,Hit,False,Ref) or
+             (Hit.MaterialId in [GROUND_MAT_ROAD_SAND..GROUND_MAT_ROAD_SERVICE,
+              GROUND_MAT_ROAD_RAILWAY,GROUND_MAT_ROAD_CYCLEWAY,GROUND_MAT_ROAD_DIRT])
+          then begin Clear:=False;Break end
+        end;
+        if not Clear then Continue;
+        Site:=Axis+Right*(Side*(Pad+HalfBoard)-PLACE_SIGN_SIDE_M-HalfBoard);
+        BaseY-=0.02;
+        Exit(True)
+      end
+    end
+  end;
+
+  procedure AddEnd(const Cross, D: TVector3; GY, Prio: Single; WayId: Int64; const ATxt: string);
+  var cap: Integer;Site:TVector3;
+  begin
+    if D.X*D.X + D.Z*D.Z < 1e-12 then Exit;
+    if Surface<>nil then begin
+      if not FindBank(Cross,D,GY,Prio,ATxt,Signs[i].LeftHand,Site,GY) then Exit
+    end else
+      Site:=Cross+Vector3(-D.Z,0,D.X)*Single(Max(0.0,Prio*0.5+0.25-PLACE_SIGN_SIDE_M));
     if nC >= Length(keys) then
     begin
       if Length(keys) = 0 then cap := 64 else cap := Length(keys) * 2;
@@ -1990,10 +2058,7 @@ var
       SetLength(eGY, cap); SetLength(eTxt, cap);
     end;
     keys[nC].X := Cross.X; keys[nC].Z := Cross.Z; keys[nC].Prio := Prio; keys[nC].Grp := WayId;
-    { AppendOneSign adds PLACE_SIGN_SIDE_M plus the panel radius. Keep
-      the inner panel edge outside wide lanes without changing town signs. }
-    eCross[nC] := Cross + Vector3(-D.Z, 0, D.X) *
-      Single(Max(0.0, Prio*0.5+0.25-PLACE_SIGN_SIDE_M));
+    eCross[nC] := Site;
     eD[nC] := D; eGY[nC] := GY; eTxt[nC] := ATxt;
     Inc(nC);
   end;
@@ -2334,7 +2399,7 @@ end;
   so the sign shares the shelter's facing). Reuses the POI panel style. Returns
   1 if a plate was emitted, else 0. }
 function AppendStopNamePlate(Mesh: TMesh; Atlas: TPlateGlyphAtlas;
-  const Name: string; const PlacedPos: TVector3; Yaw: Single; OsmId: Int64;
+  const Name: string; const PlacedPos: TVector3; Yaw: Single; OsmId: Int64; Post:Boolean;
   var Anchors: TPlateTileAnchorArray; var AnchorCount, Made: Integer): Integer;
 var
   EDx, EDz, Cx, Cz, PRx, PRz, Scale, LineW, BaselineY: Single;
@@ -2359,18 +2424,20 @@ begin
     background padding. Only the glyph centre moves, not the tile anchor. }
   LineW:=Atlas.TextWidth(Name);
   if LineW<=0 then Exit;
-  Scale:=Min(0.208/Atlas.FontSizePx,2.88/LineW);
+  if Post then Scale:=Min(0.144/Atlas.FontSizePx,1.05/LineW)
+  else Scale:=Min(0.208/Atlas.FontSizePx,2.88/LineW);
   LineW:=LineW*Scale;
 
   { centre the text on the stop; PR is the right edge (U=0 origin). }
   PRx := Cx + EDx * (LineW * 0.5);
   PRz := Cz + EDz * (LineW * 0.5);
-  PRx:=PRx+N3.X*0.705;
-  PRz:=PRz+N3.Z*0.705;
-
-  { fixed grey background + white text (dedicated slot, no per-id hashing). }
-  SentU := PLATE_SENT_GRAY;
-  VBias := PLATE_STYLE_STOP * PLATE_STYLE_VSTEP;
+  if Post then begin
+    PRx:=PRx+N3.X*0.017;PRz:=PRz+N3.Z*0.017;
+    SentU:=PLATE_SENT_BLUE;VBias:=0;
+  end else begin
+    PRx:=PRx+N3.X*0.705;PRz:=PRz+N3.Z*0.705;
+    SentU:=PLATE_SENT_GRAY;VBias:=PLATE_STYLE_STOP*PLATE_STYLE_VSTEP;
+  end;
 
   B.HasAny := False;
   Mesh.CurrentOsmId := OsmId;
@@ -2385,6 +2452,7 @@ begin
   AppendPlateAnchor(Anchors, AnchorCount, Cx, Cz,
     VStart, Mesh.VertexCount, TStart, Mesh.TriangleCount);
   Anchors[AnchorCount-1].IsStop:=True;
+  Anchors[AnchorCount-1].StopPost:=Post;
   Anchors[AnchorCount-1].StopY:=PlacedPos.Y;
   Anchors[AnchorCount-1].StopYaw:=Yaw;
   Inc(Made);
@@ -2395,7 +2463,7 @@ class function TPlateBuilder.BuildAll(Dataset: TOSMDataset; HM: THeightmap;
   Projection: TLocalProjection; Atlas: TPlateGlyphAtlas;
   out Anchors: TPlateTileAnchorArray;
   Terrain: TTerrainSampler; Log: TLogProc;
-  ARoadIdx: TOsmRoadIndex): TMesh;
+  ARoadIdx: TOsmRoadIndex; Area:PPlateArea): TMesh;
 const
   LOG_CAP = 200;            { предел построчных «нет номера дома» (анти-флуд) }
 var
@@ -2423,6 +2491,7 @@ var
   StopNm:   string;
   StopP:    TVector3;
   StopYaw:  Single;
+  StopKind: TPOIKindExt;
   StopPlates: Integer;
   Fronts:TBuildingObstacleIndex;
   OwnIdx: Boolean;                 { индекс построен здесь (хост без общего) }
@@ -2442,6 +2511,28 @@ var
       Result := F6(Nd.Position.Lat) + ',' + F6(Nd.Position.Lon);
   end;
 
+  { Overpass returns complete source cells, including neighbouring
+    districts. Spend limited glyph geometry only on the current block
+    and its halo. Keep the whole dataset for street and POI lookup. }
+  function InArea(const P:TLatLon):Boolean;
+  begin
+    Result:=(Area=nil) or ((P.Lat>=Area^.MinLat) and (P.Lat<=Area^.MaxLat) and
+      (P.Lon>=Area^.MinLon) and (P.Lon<=Area^.MaxLon))
+  end;
+  function TouchesArea(W:TOSMWay):Boolean;
+  var I:Integer;N:TOSMNode;Box:TLatLonBox;
+  begin
+    if Area=nil then Exit(True);
+    Box:=TLatLonBox.Empty;
+    for I:=0 to High(W.NodeRefs) do begin
+      N:=Dataset.FindNode(W.NodeRefs[I]);if N=nil then Continue;
+      if InArea(N.Position) then Exit(True);
+      Box:=Box.Include(N.Position)
+    end;
+    Result:=not Box.IsEmpty and (Box.MaxLat>=Area^.MinLat) and (Box.MinLat<=Area^.MaxLat) and
+      (Box.MaxLon>=Area^.MinLon) and (Box.MinLon<=Area^.MaxLon)
+  end;
+
   function HasAddrHint(const T: TOSMTags): Boolean;  { есть хоть какой-то addr:* }
   begin
     Result := (Trim(T.Get('addr:street'))   <> '')
@@ -2451,6 +2542,8 @@ var
   end;
 
 begin
+  if (Area<>nil) and (Area^.IsEmpty or (Area^.MinLat=Area^.MaxLat) or
+     (Area^.MinLon=Area^.MaxLon)) then Area:=nil;
   Anchors := nil;
   Mesh := TMesh.Create('plates');
   Result := Mesh;
@@ -2473,6 +2566,47 @@ begin
   Fronts:=TBuildingObstacleIndex.Create;
   try
     IndexStreetFronts(Fronts,Dataset,Projection);
+    { Each marked stop has a physical signboard. Populate it before
+      variable-length shop and house lists consume the block budget. }
+    { Bus stop / platform name plates — one per named stop node, placed and
+      turned to match the model via the SAME ComputeStopPlacement, so plate and
+      shelter share position + facing. }
+    for StopNode in Dataset.Nodes.Values do
+    begin
+      if Made >= PLATE_MAX then Break;
+      { безтеговые вершины геометрии — подавляющее большинство узлов }
+      if (StopNode.Tags.Count=0) or not InArea(StopNode.Position) then Continue;
+      StopKind:=TPOIBuilderExt.ClassifyNode(StopNode.Tags);
+      if not (StopKind in [pkxBusStop,pkxStopPost]) then Continue;
+      if ARoadIdx = nil then
+      begin
+        { хост без общего индекса (GeomBuilder строит и передаёт) —
+          строим свой один раз }
+        ARoadIdx := TOsmRoadIndex.Build(Dataset, Projection);
+        OwnIdx := True;
+      end;
+      { De-dup: skip the stop_position "point on road" name plate when a nearby
+        platform/bus_stop POI covers this stop (same rule as the model builder).
+        Индексная версия: O(окрестности) вместо O(датасета) на остановку. }
+      if TPOIBuilderExt.IsRedundantStopPositionNode(ARoadIdx, Dataset, Projection,
+           StopNode) then Continue;
+      StopNm := Trim(StopNode.Tags.Get('name'));
+      if StopNm = '' then Continue;
+      if Dataset.LatticeReady then
+      begin
+        { int-first: решётка узла как стартовая точка размещения }
+        StopP.X := StopNode.LatticeX * (1.0 / 64.0);
+        StopP.Y := 0;
+        StopP.Z := StopNode.LatticeZ * (1.0 / 64.0);
+      end
+      else
+        StopP := Projection.Project(StopNode.Position, 0);
+      StopP := TPOIBuilderExt.ComputeStopPlacement(ARoadIdx, StopP, StopYaw);
+      StopP.Y := SampleTerrainYGeo(Terrain, HM, Projection.Unproject(StopP.X, StopP.Z));
+      Inc(StopPlates, AppendStopNamePlate(Mesh, Atlas, StopNm, StopP, StopYaw,
+        StopNode.Id, StopKind=pkxStopPost, Anchors, AnchorCount, Made));
+    end;
+
     for Way in Dataset.Ways.Values do
     begin
       DbgWay := HasLog and (PlateDebugWayId <> 0) and (Way.Id = PlateDebugWayId);
@@ -2494,7 +2628,7 @@ begin
       if (FenceNm <> '') and (not Way.Tags.HasKey('building')) then
       begin
         FenceParams := TFenceBuilder.ParseFenceParams(Way.Tags, Way.Id, FenceOk);
-        if FenceOk then
+        if FenceOk and TouchesArea(Way) then
         begin
           Inc(FencePlates, AppendFenceNamePlate(Mesh, Way, Dataset, HM,
             Projection, Terrain, Atlas, FenceParams, FenceNm,
@@ -2514,6 +2648,7 @@ begin
         if DbgWay then Log(Format('plate[%d] skipped: no building tag', [Way.Id]));
         Continue;
       end;
+      if not TouchesArea(Way) then Continue;
       Inc(ScanBld);
 
       { POI-таблички (name из узлов внутри контура) — для ЛЮБОГО здания,
@@ -2600,44 +2735,6 @@ begin
                        Anchors, AnchorCount, Made, Log)
     else if HasLog then
       Log('plates: no closed-way place areas in dataset — no entry signs');
-
-    { Bus stop / platform name plates — one per named stop node, placed and
-      turned to match the model via the SAME ComputeStopPlacement, so plate and
-      shelter share position + facing. }
-    for StopNode in Dataset.Nodes.Values do
-    begin
-      if Made >= PLATE_MAX then Break;
-      { безтеговые вершины геометрии — подавляющее большинство узлов }
-      if StopNode.Tags.Count = 0 then Continue;
-      if TPOIBuilderExt.ClassifyNode(StopNode.Tags) <> pkxBusStop then Continue;
-      if ARoadIdx = nil then
-      begin
-        { хост без общего индекса (GeomBuilder строит и передаёт) —
-          строим свой один раз }
-        ARoadIdx := TOsmRoadIndex.Build(Dataset, Projection);
-        OwnIdx := True;
-      end;
-      { De-dup: skip the stop_position "point on road" name plate when a nearby
-        platform/bus_stop POI covers this stop (same rule as the model builder).
-        Индексная версия: O(окрестности) вместо O(датасета) на остановку. }
-      if TPOIBuilderExt.IsRedundantStopPositionNode(ARoadIdx, Dataset, Projection,
-           StopNode) then Continue;
-      StopNm := Trim(StopNode.Tags.Get('name'));
-      if StopNm = '' then Continue;
-      if Dataset.LatticeReady then
-      begin
-        { int-first: решётка узла как стартовая точка размещения }
-        StopP.X := StopNode.LatticeX * (1.0 / 64.0);
-        StopP.Y := 0;
-        StopP.Z := StopNode.LatticeZ * (1.0 / 64.0);
-      end
-      else
-        StopP := Projection.Project(StopNode.Position, 0);
-      StopP := TPOIBuilderExt.ComputeStopPlacement(ARoadIdx, StopP, StopYaw);
-      StopP.Y := SampleTerrainYGeo(Terrain, HM, Projection.Unproject(StopP.X, StopP.Z));
-      Inc(StopPlates, AppendStopNamePlate(Mesh, Atlas, StopNm, StopP, StopYaw,
-        StopNode.Id, Anchors, AnchorCount, Made));
-    end;
 
     SetLength(Anchors, AnchorCount);
 

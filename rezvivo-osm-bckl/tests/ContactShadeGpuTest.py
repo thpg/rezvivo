@@ -97,6 +97,56 @@ def check(ctx, mobile, h):
     return shade
 
 
+def paw_test(ctx):
+    """A paw may overlap its own soft body shadow on the same support."""
+    f = Path(__file__).resolve().parents[1] / "code/GameLocalLightShadows.glsl.inc"
+    source = f.read_text(encoding="utf-8-sig").split("int fx_bike_base", 1)[0]
+    lines = re.findall(r"^'((?:[^']|'')*)' *\+", source, re.M)
+    code = "\n".join(line.replace("''", "'") for line in lines)
+    program = ctx.program(
+        vertex_shader="#version 330\n" + VERT,
+        fragment_shader="#version 330\n#define FX_CONTACT_LIMIT 3\n#define FX_SHADOW_ROWS 8\n" + code + """
+out float shade;
+void main(){
+    vec2 d=(gl_FragCoord.xy-vec2(64.5))*0.002;
+    shade=fx_ground_contact(vec3(d.x,0.,d.y),vec3(0.,1.,0.));
+}
+""")
+    target = ctx.simple_framebuffer((129, 129), components=1, dtype="f4")
+    vao = ctx.vertex_array(program, [])
+    try:
+        target.use()
+        program["fx_contact_span"] = (0, 3)
+        rows = np.zeros((8, 4), dtype="f4")
+        rows[0], rows[1] = -1, 1
+        rows[2], rows[3] = [0, 0, 0, .35], [0, 0, 1, -.16]
+        rows[4], rows[5] = [0, 0, 0, .068], [0, 0, 1, 0]
+        rows[6] = rows[4]
+        rows[7] = rows[5]
+
+        def run(pressure):
+            rows[5, 3] = pressure
+            program["fx_shadow_pose"].write(rows.tobytes())
+            vao.render(gl.TRIANGLES, vertices=3)
+            return np.frombuffer(target.read(components=1, dtype="f4"), dtype="f4").reshape(129, 129)
+
+        up, middle, down = map(run, [0, .5, 1])
+        assert np.isfinite(down).all() and 0 <= down.min() < down.max() < .55
+        assert np.allclose(middle, (up + down) / 2)
+        assert .15 < up[64, 64] < .17
+        assert down[64, 76] - up[64, 76] > .13  # visible just outside a 24 mm paw
+        assert down[64, 85] - up[64, 85] > .045
+        # The exponential core still has a sub-quantisation tail at 80 mm.
+        assert np.max(np.abs(down[64, 104:] - up[64, 104:])) < 1 / 4096
+        assert down[85, 64] > down[64, 85]
+        rows[7, 3] = 1
+        assert np.allclose(down, run(1))  # overlapping feet only once
+        print("PASS paw contacts, swing, torso and overlap")
+    finally:
+        for obj in (target, vao, program):
+            obj.release()
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--validator", type=Path)
@@ -107,6 +157,7 @@ if __name__ == "__main__":
             f.write_text("#version 300 es\nprecision highp float;precision highp int;\n" + FRAG, encoding="utf-8")
             subprocess.run([str(opt.validator), "-S", "frag", str(f)], check=True)
     with gl.create_standalone_context(require=330) as ctx:
+        paw_test(ctx)
         for mobile in (False, True):
             print("4 taps" if mobile else "8 taps",
                   [round(check(ctx, mobile, h), 4) for h in (540, 720, 1066, 1440, 2160)])

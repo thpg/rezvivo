@@ -1383,7 +1383,9 @@ begin
         TPOIBuilderExt.AppendInstance(Lamps,Templates[Kind],Position,Poi.Rotation,TPOIBuilderExt.LampScale(Kind,Poi.Height));
         TPOIBuilderExt.AppendInstance(LampLenses,Lenses[Kind],Position,Poi.Rotation,TPOIBuilderExt.LampScale(Kind,Poi.Height));
       end else begin
-        TPOIBuilderExt.AppendInstance(Plain,Templates[Kind],Position,Poi.Rotation);
+        if Kind=pkxStopPost then
+          TPOIBuilderExt.AppendInstance(Lamps,Templates[Kind],Position,Poi.Rotation)
+        else TPOIBuilderExt.AppendInstance(Plain,Templates[Kind],Position,Poi.Rotation);
         if Kind=pkxBusStop then begin
           if Poi.Height=0 then TPOIBuilderExt.AppendInstance(Plain,StopPlinth,Position,Poi.Rotation);
           TPOIBuilderExt.AppendInstance(Lamps,StopMetal,Position,Poi.Rotation);
@@ -5487,6 +5489,7 @@ end;
 procedure AppendPaletteBuilding(Builder:TGroundCompositeBuilder;const Rec:TTileMeshRec;
   const Delta:TVector3;AKx:Double;RoofPhaseX,RoofPhaseZ:Single);
 var Plain:TMesh;V:TMeshVertexArray;I,Pal:Integer;Roof:Boolean;
+    Local:TVector2;Mats:TMaterialIdArray;J:Integer;
 begin
   Plain:=ShiftedMeshCopy(Rec.Mesh,Delta,AKx);
   try
@@ -5496,10 +5499,18 @@ begin
       { A bounded geographic phase preserves the mip and normal precision. }
       V:=Rec.Mesh.Vertices;
       for I:=0 to High(V) do
-        Plain.SetVertexUV(I,MakeUV(V[I].Position.X*AKx/4.0+RoofPhaseX,
-                                   V[I].Position.Z/4.0+RoofPhaseZ));
+        if BitumenDeckUV(V[I].UV,Local) then begin
+          if Length(Mats)=0 then begin
+            SetLength(Mats,Length(V));
+            for J:=0 to High(Mats) do Mats[J]:=MaterialIdForBuilding(Pal,True)
+          end;
+          Mats[I]:=MaterialIdForBuilding(0,True);
+          Plain.SetVertexUV(I,Local)
+        end else
+          Plain.SetVertexUV(I,MakeUV(V[I].Position.X*AKx/4.0+RoofPhaseX,
+                                     V[I].Position.Z/4.0+RoofPhaseZ));
     end else Pal:=Ord(Rec.Material)-Ord(smkBuildingWall0);
-    Builder.Append(Plain,MaterialIdForBuilding(Pal,Roof));
+    Builder.Append(Plain,MaterialIdForBuilding(Pal,Roof),[],Mats);
   finally Plain.Free end;
 end;
 

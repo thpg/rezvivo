@@ -4,7 +4,7 @@ unit GameViewHistory;
 {$mode objfpc}{$H+}{$codepage UTF8}
 interface
 uses Classes,SysUtils,fpjson,CastleUIControls,CastleControls,GameMenuTile,
-  GameMenuTheme,GameMenuKit,GameMenuRoutes;
+  GameMenuTheme,GameMenuKit,GameMenuRoutes,GameRideSeries;
 type
   THistoryPage=class(TMenuEmbeddedPage)
   private
@@ -30,6 +30,15 @@ type
     FSync:String;
     FRoute:TMenuRoute;
     FOutline:TRouteDrawing;
+    FChartReader:TRideChartReader;
+    FChart:TRideChartWindow;
+    FChartPath:string;
+    FDisplayed:TRideMetrics;
+    FChartY:Single;
+    FJumpToCharts:Boolean;
+    procedure SelectChart(const Path:string);
+    procedure ClickCharts(Sender:TObject);
+
     function SyncCaption:String;
     procedure ReadOutline(O:TJSONObject);
     procedure ClickMore(Sender:TObject);
@@ -57,7 +66,26 @@ implementation
 uses Math,StrUtils,CastleVectors,CastleColors,CastleWindow,CastleURIUtils,
   CastleApplicationProperties,CastleMessages,UiTranslations,GameMenuSheets,
   GameViewTrainingOnly,GameRiderPalette,GameViewMenu,GameUserData,GameRideHistory,
-  WorkoutFile,GameSensorLog,FitFile,RideUploadQueue,VeloSiteAPI;
+  WorkoutFile,GameSensorLog,FitFile,RideUploadQueue,VeloSiteAPI,GameRideChartPanel;
+
+procedure THistoryPage.SelectChart(const Path:string);
+begin
+  if FChartPath=Path then Exit;
+  if FChartReader<>nil then begin
+    FChartReader.Abandon;
+    FChartReader:=nil;
+  end;
+  FreeAndNil(FChart);
+  FChartPath:=Path;
+  FJumpToCharts:=False;
+  if Path<>'' then FChartReader:=TRideChartReader.Create(Path);
+end;
+
+procedure THistoryPage.ClickCharts(Sender:TObject);
+begin
+  if CheckOwner then FJumpToCharts:=True;
+end;
+
 
 procedure THistoryPage.SetProfileIndex(Value:Integer);
 begin
@@ -79,9 +107,20 @@ begin
   if not Result then begin FreeAndNil(FDetails);PageShown end;
 end;
 procedure THistoryPage.Update(const SecondsPassed:Single;var HandleInput:Boolean);
-var Sig:String;I:Integer;
+var Sig:String;I:Integer;Series:TActivitySeries;
 begin
   inherited;
+  if (FChartReader<>nil) and FChartReader.Finished then begin
+    Series:=FChartReader.Take;
+    FreeAndNil(FChartReader);
+    if Series<>nil then FChart:=TRideChartWindow.Create(Series);
+    Build;
+  end;
+  if (FChart<>nil) and (FChart.Active<>FDisplayed) then Build;
+  if FJumpToCharts and (FChartReader=nil) then begin
+    FJumpToCharts:=False;
+    if FChart<>nil then FScroll.Scroll:=Max(0,FChartY-8);
+  end;
   if (FRoute<>nil)and(FDetails<>nil)and FRoute.Poll then Build;
   FHistoryPoll:=FHistoryPoll+SecondsPassed;
   if FHistoryPoll<0.5 then Exit;FHistoryPoll:=0;
@@ -103,7 +142,7 @@ begin
   FContent:=TCastleUserInterface.Create(Self);FContent.Anchor(vpTop);FScroll.ScrollArea.InsertFront(FContent);
 end;
 destructor THistoryPage.Destroy;
-begin FRoute.Free;FItems.Free;FDetails.Free;inherited;end;
+begin SelectChart('');FRoute.Free;FItems.Free;FDetails.Free;inherited;end;
 procedure THistoryPage.PageShown;
 var I:Integer;
 begin
@@ -122,6 +161,7 @@ begin
 end;
 procedure THistoryPage.ShowResult;
 begin
+  SelectChart('');
   FScroll.Scroll:=0;FOwnerKey:=RiderDataDir(FProfileIndex);FreeAndNil(FDetails);FShowingResult:=True;
   if(RideHistoryForRider(FProfileIndex).DisplayResult<>nil)and
     (RideHistoryForRider(FProfileIndex).DisplayResult.Get('account','')=FOwnerKey)and
@@ -194,9 +234,10 @@ procedure THistoryPage.Build;
 var
   W,H,X,Y,MaxW,Pad,ContentWidth,TX,TY,CW,HeadingWidth,RowY,MarginX:Single;
   I,J,Columns,VisibleCount,Row,Cell:Integer;
-  Caption,Detail,Title,Journal,Note,Tip,NameText:String;
+  Caption,Detail,Title,Journal,Tip,NameText:String;
   A:TMenuAction;O:TJSONObject;B:TMenuButton;L:TMenuLabel;
   Body,Report,Head:TMenuPanel;
+  Charts:TRideChartPanel;
   Selector:TMenuFlow;
   Graphic:TMenuGlyph;
   Data:array[0..5]of record Title,Value:String end;
@@ -291,6 +332,11 @@ begin
       Problem:=O.Get('save_error','')<>'';
       CanResume:=not NoData and RideHistoryForRider(FProfileIndex).CanResume(O);
       Journal:=O.Get('journal','');HasPower:=O.Get('has_power',False);
+      if not NoData and (Journal<>'') and
+         SameFileName(ExtractFileDir(ExpandFileName(Journal)),ExcludeTrailingPathDelimiter(ExpandFileName(RiderSessionDir(FProfileIndex)))) and
+         (FileExists(Journal) or FileExists(ChangeFileExt(Journal,'.fit'))) then
+        SelectChart(Journal)
+      else SelectChart('');
       ReadOutline(O);
       ShowMap:=not NoData and not Timer and (FRoute<>nil)and
         (Length(FRoute.Data.Track)>1)and(W>=496);
@@ -387,13 +433,27 @@ begin
             Action('RepeatActivity',Caption,@ClickRepeat,mbPrimary)
           else Action('RepeatActivity',Caption,@ClickRepeat);
         end;
+        if (FChart<>nil) or (FChartReader<>nil) then Action('ShowCharts','Ride charts',@ClickCharts);
         if(Journal<>'')and(FileExists(Journal)or FileExists(ChangeFileExt(Journal,'.fit')))then
           Action('ExportActivityFit','Export FIT',@ClickExportFit);
         Action('ExportActivity','Export JSON',@ClickExport);
         if FShowingResult then Action('ResultStart','Back to start',@ClickStart);
       end;
       Y:=Y+62;
+      FChartY:=Y;
+      if FChart<>nil then begin
+        FDisplayed:=FChart.Active;
+        Charts:=TRideChartPanel.Create(Body);
+        Body.InsertFront(Charts);
+        Charts.Setup(FChart,FScroll,W);
+        Place(Charts,0,Y,W,Charts.Height);
+        Y:=Y+Charts.Height+10;
+      end else if FChartReader<>nil then
+        Banner(UiText('Loading…'),False)
+      else if FChartPath<>'' then
+        Banner(UiText('No recorded samples'),False);
     end else begin
+      SelectChart('');
       FreeAndNil(FRoute);
       if(FItems=nil)or(FItems.Count=0)then begin
         Head:=NewPanel(Body,17);

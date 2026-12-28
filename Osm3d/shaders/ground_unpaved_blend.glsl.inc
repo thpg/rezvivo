@@ -166,7 +166,7 @@
 '    float visible=1.-smoothstep(.039,.25,pixel);' + #10 +
 '    return vec3(1.)-visible*(occlusion*vec3(.317,.248,.18)+ice*vec3(.219,.193,.165));' + #10 +
 '}' + #10 +
-'vec3 gcPavedSurface(vec3 color,vec2 world,vec2 paving,float pixel,vec3 contact,float scale){' + #10 +
+'vec3 gcPavedSurface(vec3 color,vec2 world,vec2 paving,float pixel,vec3 contact,float scale,bool setts){' + #10 +
 '    float washed=gcVergeNoise(world,1.,5783u);' + #10 +
 '    float dirt=gcVergeNoise(world,4.,1077u);' + #10 +
 '    float cover=1.-smoothstep(.10,.39,pixel);' + #10 +
@@ -208,6 +208,8 @@
 '        p.x+=.50*mod(floor(p.y),2.);' + #10 +
 '        // Keep the 4096 m wrap of the ground, including the smaller blocks.' + #10 +
 '        vec3 piece=rp_stoneKey(ivec2(mod(floor(p),vec2(5120.,8192.)*scale)),0x92efe1u);' + #10 +
+'        // Worn granite varies from stone to stone. Keep the colour' + #10 +
+'        // change inside the same pixel filter as the joint and bevel.' + #10 +
 '        vec2 d=(fract(p)-.5)*vec2(.80,.50);' + #10 +
 '        vec2 q=vec2(.40,.25)-abs(d);' + #10 +
 '        float side=min(q.x,q.y);' + #10 +
@@ -222,6 +224,10 @@
 '        float dark=edge*min(1.,depth*1.6/w)*(.39+.22*washed);' + #10 +
 '        dark+=.073*contactEdge*min(1.,.026/w);' + #10 +
 '        vec3 shade=vec3((piece.x-.5)*.032)+vec3(.009,.002,-.009)*(piece.z-.5);' + #10 +
+'        if(setts){' + #10 +
+'            shade+=vec3(.059,.055,.052)*(piece.x-.5)+vec3(.043,.021,.005)*(piece.z-.5);' + #10 +
+'            dark+=.18*edge*min(1.,2.*depth/w);' + #10 +
+'        }' + #10 +
 '        float slant=.076*facing*(bevel-edge)*min(1.,.008/w);' + #10 +
 '        float visible=1.-smoothstep(.053,.19,w);' + #10 +
 '        surface=mix(surface,(surface+shade)*(1.-dark+slant),visible);' + #10 +
@@ -249,13 +255,19 @@
 '    return mix(vec3(.259,.249,.23),surface,cover);' + #10 +
 '}' + #10 +
 'vec3 gcPavedArea(vec3 color,vec2 world,vec2 paving,float pixel,vec3 contact){' + #10 +
-'    return gcPavedSurface(color,world,paving,pixel,contact,1.);' + #10 +
+'    return gcPavedSurface(color,world,paving,pixel,contact,1.,false);' + #10 +
 '}' + #10 +
 '// Staggered 200 x 125 mm blocks in a single frame across bends and forks.' + #10 +
 'vec3 gcPathPavers(vec2 world,float pixel,float edge){' + #10 +
 '    // Reduce before applying the 5 courses per metre to retain millimetres.' + #10 +
 '    world-=4096.*floor(world*(1./4096.)+.5);' + #10 +
-'    return gcPavedSurface(vec3(.5),world,world*4.,pixel,vec3(100.,edge,1.),4.);' + #10 +
+'    return gcPavedSurface(vec3(.5),world,world*4.,pixel,vec3(100.,edge,1.),4.,false);' + #10 +
+'}' + #10 +
+'vec3 gcRoadSetts(vec2 world,vec2 axis,float pixel){' + #10 +
+'    world-=4096.*floor(world*(1./4096.)+.5);' + #10 +
+'    vec2 grid=vec2(dot(world,vec2(axis.y,-axis.x)),dot(world,axis));' + #10 +
+'    vec3 blocks=gcPavedSurface(vec3(.47,.48,.5),world,grid*4.,pixel,vec3(100.),4.,true);' + #10 +
+'    return blocks*vec3(.95,.97,1.);' + #10 +
 '}' + #10 +
 '// Along a walking path, collect silt in the seam between the thin border' + #10 +
 '// and the concrete. Coordinates stay in the same 4096 m cell as loose leaves.' + #10 +
@@ -276,12 +288,19 @@
 '    dust=mix(dust,.59*gc_SRGBtoLINEAR(sand),.69);' + #10 +
 '    return mix(color,dust,cover*density);' + #10 +
 '}' + #10 +
-'void gcRoadVerge(vec2 world,vec2 dx,vec2 dy,float edge,float pixel,bool gravel,' + #10 +
+'// Looking along an edge, a pixel can cover a metre of road and still' + #10 +
+'// resolve a 5 cm strip across it. Keep the low frequencies while the' + #10 +
+'// transverse footprint resolves the shoulder. Fade debris isotropically.' + #10 +
+'float gcBankCoverage(float px,float across) {' + #10 +
+'    return max(1.-smoothstep(.12,.38,px),' + #10 +
+'        (1.-smoothstep(.064,.42,across))*(1.-smoothstep(1.45,4.0,px)));' + #10 +
+'}' + #10 +
+'void gcRoadVerge(vec2 world,vec2 dx,vec2 dy,float edge,float pixel,float coverage,bool gravel,' + #10 +
 '                 bool loose,bool unpaved,vec2 bed,vec3 sun,inout float blend,inout vec3 color,inout float rough) {' + #10 +
-'    if(edge>.82 || pixel>.38)return;' + #10 +
-'    float nearFade=1.-smoothstep(.12,.38,pixel);' + #10 +
-'    float drift=smoothstep(.18,.82,gcVergeNoise(world,.25,923u)+.12*gcRoadDownhill.x);' + #10 +
-'    float tongue=gcVergeNoise(world,2.,73u);' + #10 +
+'    if(edge>.82 || coverage<=.001)return;' + #10 +
+'    float drift=mix(gcVergeNoise(world,.25,923u),.5,smoothstep(.48,2.4,pixel));' + #10 +
+'    drift=smoothstep(.18,.82,drift+.12*gcRoadDownhill.x);' + #10 +
+'    float tongue=pixel<.43 ? mix(gcVergeNoise(world,2.,73u),.5,smoothstep(.084,.43,pixel)) : .5;' + #10 +
 '    float silt=smoothstep(.26,.78,.55*drift+.45*tongue);' + #10 +
 '    float reach=(.095+.52*drift)*(.55+.72*tongue);' + #10 +
 '    if(!loose)reach=.055+.185*drift;' + #10 +
@@ -295,7 +314,7 @@
 '    }' + #10 +
 '    float deposit=1.-smoothstep(.0,reach+.08,edge);' + #10 +
 '    float apron=gravel ? 1.-smoothstep(.52,.82,edge) : deposit;' + #10 +
-'    float exposure=nearFade*apron;' + #10 +
+'    float exposure=coverage*apron;' + #10 +
 '    if(exposure<.001)return;' + #10 +
 '    vec3 grains=gcRoadSediment(world,dx,dy,pixel,silt);' + #10 +
 '    float damp=(.24+.66*drift+.08*gcRoadDownhill.y)*smoothstep(.15,.81,tongue+.38*(grit-.5));' + #10 +
@@ -346,10 +365,14 @@
 '    }' + #10 +
 '    return max(vec3(.045),base+clamp(delta,vec3(-.14),vec3(.17))*visibility);' + #10 +
 '}' + #10 +
-'// Let low grass and moss enter the compacted edge in irregular clumps.' + #10 +
-'// The irregular reach lives strictly inside the existing terrain join.' + #10 +
-'float gcTrailMargin(vec2 world,float edge,float pixel,bool footpath){' + #10 +
-'    if(edge>.29 || (!footpath && pixel>=.14))return 0.;' + #10 +
+'// On roads the signed profile continues across the mesh boundary.' + #10 +
+'// Footpaths can meet the same worn ground where they join a road.' + #10 +
+'float gcTrailMargin(vec2 world,float edge,float pixel,float across,bool footpath,float fieldDistance){' + #10 +
+'    if(!footpath)return gcVergeGrowthSigned(mod(world,256.),-max(edge,0.),pixel,across);' + #10 +
+'    if(edge>.29)return 0.;' + #10 +
+'    float outer=fieldDistance<1.18' + #10 +
+'        ? gcVergeGrowthSigned(mod(world,256.),max(0.,fieldDistance),pixel,across) : 1.;' + #10 +
+'    if(outer<=0.)return 0.;' + #10 +
 '    float clump=gcVergeNoise(world,4.,0x71a1u);' + #10 +
 '    float micro=gcVergeNoise(world,32.,0x71a2u);' + #10 +
 '    micro=mix(micro,.5,smoothstep(.004,.035,pixel));' + #10 +
@@ -358,11 +381,7 @@
 '    float growth=smoothstep(.23,.82,.39*stem+.61*clump+.54*(micro-.5));' + #10 +
 '    float fringe=1.-smoothstep(.004,spread,max(0.,edge));' + #10 +
 '    float tuft=(.22+.70*growth)*fringe*(1.-smoothstep(.023,.14,pixel));' + #10 +
-'    // A dirt footpath ends directly in turf. Run out the loose' + #10 +
-'    // bed inside the path, retaining the exact turf sample at the' + #10 +
-'    // common edge. Wider gravel roads have a real outer shoulder.' + #10 +
-'    if(footpath)tuft=mix(1.,tuft,smoothstep(.002,.021+.47*spread,edge));' + #10 +
-'    return tuft;' + #10 +
+'    return outer*mix(1.,tuft,smoothstep(.002,.021+.47*spread,edge));' + #10 +
 '}' + #10 +
 'void gcLandTap(int mat,vec2 uv,vec2 dx,vec2 dy,float weight,bool grass,' + #10 +
 '    inout vec3 albedo,inout vec3 normal,inout vec4 mask) {' + #10 +

@@ -3,7 +3,7 @@ program DogRouteTests;
 {$mode objfpc}{$H+}
 
 uses SysUtils, Math, CastleVectors, Osm3dTileX3D, Osm3dVergeObjects,
-  Osm3dGeomPOI, GameDogRoute, GameDogBehavior;
+  Osm3dGeomPOI, Osm3dGeomMesh, Osm3dSceneMaterials, GameDogRoute, GameDogBehavior;
 
 var Checks: Integer; MinGap,MaxStep: Single;
 
@@ -11,6 +11,38 @@ procedure Check(OK: Boolean; const Msg: String);
 begin
   Inc(Checks);
   if not OK then raise Exception.Create(Msg);
+end;
+
+procedure CheckFence;
+var M:TTileModel;Panel:TMesh;Index:TVergeObjectIndex;R:TDogVicinity;
+    K:Integer;Gap,X:Single;
+  procedure Wall(X0,X1:Single);
+  var V:Integer;
+  begin
+    V:=Panel.AddVertex(Vector3(X0,0,0));
+    Panel.AddVertex(Vector3(X1,0.2,0));
+    Panel.AddVertex(Vector3(X1,1.4,0));
+    Panel.AddVertex(Vector3(X0,1.2,0));
+    Panel.AddQuad(V,V+1,V+2,V+3);
+  end;
+begin
+  M:=TTileModel.Create;
+  try
+    Panel:=TMesh.Create('gate');
+    Wall(-9,-1);Wall(1,9);
+    M.AddMesh('gate',smkFence5,Panel);
+    Index:=BuildVergeObjects(M,35,26,0.75,4);
+  finally M.Free end;
+  Check(Length(Index.Discs)=40,'upright quad indexed more or less than once');
+  R:=Default(TDogVicinity);R.Objects:=Index.Discs;
+  for K:=-60 to 60 do begin
+    X:=35+K*0.1;
+    if Abs(K)>8 then
+      Check(not DogRouteClear(R,Vector3(X,4,25),Vector3(X,4,27),Gap),'gap inside fence panel');
+  end;
+  Check(DogRouteClear(R,Vector3(35,4,25),Vector3(35,4,27),Gap),'open gate filled');
+  Check(DogRouteClear(R,Vector3(33,0,25),Vector3(33,0,27),Gap),'other height blocked');
+  Writeln('PASS sloped fence, tile transform, open gate and different levels');
 end;
 
 procedure CheckIndex;
@@ -121,6 +153,7 @@ var Side,I: Integer;
 begin
   MinGap:=100;
   CheckIndex;
+  CheckFence;
   CheckCorridor;
   for Side:=-1 to 1 do if Side<>0 then for I:=0 to 29 do begin
     CheckRun(3.2+I*0.83,0.48,-0.36,Side);

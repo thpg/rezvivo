@@ -56,6 +56,7 @@ type
 
   { ReferenceY is the current contact level; overlapping floors must not
     select an overhead deck or terrain above a tunnel. }
+  TEntryGroundQuery = function(const Position,Direction:TVector3;out AY:Single):Boolean of object;
   TGroundQueryFunc = function(WorldX, WorldZ, ReferenceY: Single;
     out AY: Single): Boolean of object;
 
@@ -292,6 +293,7 @@ type
       Когда назначен, FindGroundHeightAt берёт высоту из него вместо
       raycast-а. nil = обычный raycast по сцене. }
     GroundQuery: TGroundQueryFunc;
+    EntryGroundQuery:TEntryGroundQuery; { reset only, never on a wheel step }
     WheelSurface: TWheelSurface; { optional resident strips, no borrowed tile data }
     TraversableGroundQuery:TGroundQueryFunc; { resident dry ground, not water/unknown }
 
@@ -420,6 +422,8 @@ type
     PlannedOffset:Single;
     RouteKey:QWord; { same directed, guided bicycle route }
     RouteStation:Single;
+    TurnDistance:Single; { metres along the announced line to the next sharp bend }
+    TurnSide:Integer; { signed cross product of the route tangents, 0: none }
     SignedLegStation:Single; { +out, -back, 0 unless confirmed mirrored route }
     ApproachDirection:TVector3; { fixed incoming road, zero: derive from path }
     Priority:Integer; { -1 yield/stop, 0 equal roads, +1 signed main road }
@@ -447,8 +451,9 @@ type
     HalfLength,HalfWidth,Height:Single;
     Intent:TTrafficIntent;
     TrafficProgress:Double;
-    CrossingTicket,CrossingProgress:Double;
+    CrossingTicket,CrossingProgress,KeepLineUntil:Double;
     CrossingEntry,CrossingExit:Single;
+    YieldEntry:Single; { remaining distance to a held bicycle stop line }
     CrossingSeen,CrossingReady,CrossingOccupied:Boolean;
     CrossingExitBlocker:Integer;
     CrossingBlockedAt:Single;
@@ -489,7 +494,7 @@ type
     PassBeside:Boolean;
     BypassBlocker:Integer;
     BypassPath:TTrafficIntent;
-    BypassProgress:Single;
+    BypassProgress,GiveRoomUntil:Single;
     FreeMotion:Boolean; { observed user motion, not a lane-controlled trajectory }
     StallAnchor:TVector3;
     StallSince:Double;
@@ -508,6 +513,14 @@ type
     Distances:array[0..20]of Single;
     ContactTimes: array of Single; { times from this snapshot to contacts with lower handles }
     LaneTestCount:Integer;
+    TurnDistance:Single; { metres to a common turning manoeuvre, negative after apex }
+    WalkingPeer:Integer;
+    WalkingLimit:Single;
+    TurnSide:Integer;
+    Abreast:Integer;
+    ApproachVisit:Integer; { scratch label while resolving yielding chains }
+    TurnLeader:Integer; { a bicycle ahead on the same directed approach }
+    OpposingFlow:Boolean; { another approach feeds our oncoming lane }
     LimitPeer,FollowingPeer,TouchPeer:Integer; { diagnostic snapshot only }
     TouchUntil:Double;
     LaneTargets:array[0..23]of Single;
@@ -540,9 +553,16 @@ type
     FForecastLimitsDirty:Boolean;
     FRecoveryCount:Integer;
     procedure UpdateForecast;
+    procedure PlanRiderApproaches;
+    function RiderTurnGap(A,B:Integer):Single;
+    function FollowsIntoTurn(A,B:Integer):Boolean;inline;
+    function FacingRiders(A,B:Integer):Boolean;
     procedure ReserveRiderLine(A:Integer);
+    function KeepingLeadLine(A,B:Integer;Offset:Single):Boolean;
     function PassingRiderLines(A,B:Integer;Target:Single;out Separated:Boolean):Boolean;
     procedure UpdateForecastLimits;
+    function ForecastSweep(A,B:Integer;const D0,D1,DA,DB,EndA,EndB:TVector3;
+      out EnterAt:Single):Boolean;
     function ForecastConflict(A,B:Integer;ShiftA:Single;ShiftB:Single=0):Single;
     function ContactTimeLeft(A,B:Integer):Single;
     function ForecastLaneClear(A:Integer;Offset:Single):Boolean;
@@ -550,6 +570,7 @@ type
     function IntentClearsBody(A,B:Integer):Boolean;
     function TangentClearOnPath(A,B:Integer):Boolean;
     function PassBesideStop(A:Integer):Boolean;
+    function GivingRoomTo(A,B:Integer):Boolean;
     function CanResumeRiderLane(A:Integer):Boolean;
     function RecoveryPair(A,B:Integer):Boolean;
     procedure ClearRecovery(A:Integer);
@@ -611,13 +632,17 @@ type
     procedure SetTrafficIntent(AHandle:Integer;const Intent:TTrafficIntent);
     procedure SetTrafficRoads(const Roads:TTravelRoads);
     function PlannedOffset(AHandle:Integer):Single;
+    function RiderLineChanged(AHandle:Integer):Boolean;
     procedure ResolveCrossings;
     function BypassProbe(AHandle:Integer;Dt:Single;out Horizon:Single;
       out KeepRight:Boolean;Replan:Boolean=False):Boolean;
     function OnRoadBypass(AHandle:Integer):Boolean;
     function WideBypassAllowed(AHandle:Integer):Boolean;
     procedure SetBypassOffset(AHandle:Integer;Enabled:Boolean;Offset:Single);
-    procedure SetBypassTrajectory(AHandle:Integer;const Path:TTrafficIntent;Offset:Single);
+    function BypassEntryClear(A:Integer;const Path:TTrafficIntent):Boolean;
+    function RiderNeedingRoom(A:Integer;Dt:Single):Integer;
+    procedure SetBypassTrajectory(AHandle:Integer;const Path:TTrafficIntent;Offset:Single;
+      GiveRoomTo:Integer=-1);
     function BypassTrajectory(AHandle:Integer;out Intent:TTrafficIntent;out Target:TVector3):Boolean;
     function MotorOffset(AHandle:Integer;Minimum,Maximum,Current:Single):Single;
     function MotorOffsetOnPath(AHandle:Integer;Minimum,Maximum,Current:Single;
@@ -656,6 +681,7 @@ type
       both participants in phase and makes offline video independent of FPS. }
     function RecoveryModelVisible(AHandle:Integer):Boolean;
     procedure SetCompanyLine(AHandle:TLaneRiderHandle;Enabled:Boolean;Offset:Single);
+    function MotorNearPedestrian(const Edge,Dir:TVector3;Speed:Single):Boolean;
     procedure SetPedestrianLine(AHandle:TLaneRiderHandle;Offset:Single);
     function GetLane(AHandle: TLaneRiderHandle): Integer;
     function GetLaneOffset(ALane: Integer): Single;
@@ -681,6 +707,8 @@ const
   DefaultMass = 85.0;          { rider 75 + bike 10 kg }
   DefaultPower = 200.0;
   MaxSpeed = 100.0;
+  RiderBypassSpeed = 2.5;
+  RiderBackingSpeed = 0.7;
   MaxPropulsionForce = 1600.0;
   DefaultDragCoefficient = 0.88;  { Cd for road cyclist on hoods }
   DefaultFrontalArea = 0.40;      { m², road cyclist on hoods }
@@ -1008,6 +1036,7 @@ begin
   CameraUpSaved := Vector3(0, 1, 0);
 
   GroundQuery := nil;
+  EntryGroundQuery:=nil;
   SlopeQuery := nil;
   CollisionHalfWidth:=0.36;
   CollisionBodyHeight:=1.78;

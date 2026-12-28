@@ -1,4 +1,4 @@
-unit Osm3dGeomVegetation;
+﻿unit Osm3dGeomVegetation;
 
 { overflow/range-проверки выключены намеренно: хеши/упаковка битов рассчитывают на заворот }
 {$Q-}{$R-}
@@ -93,6 +93,8 @@ type
     SeedAsTexId:  Single;     { 20..23 instanceSeed == TextureId as float }
     { CPU-only metadata; the legacy VBO still packs the first 24 bytes. }
     Procedural: TProceduralTreeTag;
+    { Only the baker uses this key. It is absent from both tile and GPU records. }
+    MappedTreeKey: Cardinal;
   end;
   PTreeInstance = ^TTreeInstance;
 
@@ -270,7 +272,7 @@ function ForestToTileTrees(
 implementation
 
 uses Generics.Collections, Osm3dProceduralTreeData, Osm3dVegetationLayout,
-  Osm3dResidentialPlanting;
+  Osm3dResidentialPlanting, Osm3dPlacementMask;
 
 { Lookup tables (exact port from streets-gl utils.ts) }
 
@@ -458,6 +460,7 @@ begin
     Rng := MakeRngForPoint(Points[I]);
 
     Inst.Procedural := Default(TProceduralTreeTag);
+    Inst.MappedTreeKey := 0;
     Inst.Rotation := Rng.Generate * 2 * PI;
 
     { TextureId randomly chosen from the species list (stored as Single). }
@@ -505,6 +508,7 @@ begin
 
     { streets-gl createShrub: height = 0.9 + random*0.25 → 0.9..1.15 m. }
     Inst.Procedural := Default(TProceduralTreeTag);
+    Inst.MappedTreeKey := 0;
     Height := 0.9 + Rng.Generate * 0.25;
 
     Inst.Rotation := Rng.Generate * 2 * PI;
@@ -576,6 +580,7 @@ begin
   Result.Rotation    := Rng.Generate * 2 * PI;
   Result.SeedAsTexId := Single(TexId);
   Result.Procedural := Default(TProceduralTreeTag);
+  Result.MappedTreeKey := 0;
 end;
 
 procedure GetTreeInstanceBufferRaw(const Trees: TTreeInstanceArray;
@@ -1414,46 +1419,43 @@ end;
 
 { TreesOut — ёмкость (Length = capacity), TreesCount — число инстансов на
   входе и на выходе; финальный SetLength делает вызывающий. }
-procedure AppendSingleTreeNodes(Dataset: TOSMDataset;
-  HeightCtx: THeightSamplerCtx;
-  var TreesOut: TTreeInstanceArray; var TreesCount: Integer);
-var
-  Node:     TOSMNode;
-  TerrainH: Double;
-  Pos:      TVector3;
-  Inst:     TTreeInstance;
-  Added:    Integer;
-  OldLen:   Integer;
+procedure AppendMappedPlants(Dataset:TOSMDataset;const Options:TForestBuildOptions;
+  HeightCtx:THeightSamplerCtx;var Trees,Shrubs:TTreeInstanceArray;
+  var TreeCount,ShrubCount:Integer);
+var Node:TOSMNode;TerrainH,H:Double;Pos:TVector3;One:TTreeInstanceArray;Small:Boolean;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(465);{$ENDIF}
-  if Dataset = nil then Exit;
-  Added := 0;
-  OldLen := TreesCount;
-
-  for Node in Dataset.Nodes.Values do
-  begin
-    if Node = nil then Continue;
-    if not Node.Tags.HasKeyValue('natural', 'tree') and
-       not Node.Tags.HasKeyValue('natural', 'shrub') then Continue;
-
-    TerrainH := HeightCtx.HeightAtGeo(Node.Position);
-    if IsNan(TerrainH) or IsInfinite(TerrainH) then TerrainH := 0;
-
-    Pos := NodePlanePos(Dataset, Node, HeightCtx.Projection,
-                        TerrainH + HeightCtx.Lift);   { int-first }
-    Inst := MakeSingleTreeInstance(Node.Id, Pos, Node.Tags);
-    Inst.Procedural := ClassifyTreeTag(TreeTagJSON(Node.Tags), Node.Position, False);
-
-    if OldLen + Added >= Length(TreesOut) then
-    begin
-      if Length(TreesOut) = 0 then SetLength(TreesOut, 256)
-      else SetLength(TreesOut, Length(TreesOut) * 2);
+  if (Dataset=nil) or (Options.SkipTrees and Options.SkipShrubs) then Exit;
+  SetLength(One,1);
+  for Node in Dataset.Nodes.Values do begin
+    if Node=nil then Continue;
+    Small:=Node.Tags.HasKeyValue('natural','shrub');
+    if Small then begin
+      if Options.SkipShrubs then Continue
+    end else if Options.SkipTrees or not Node.Tags.HasKeyValue('natural','tree') then Continue;
+    TerrainH:=HeightCtx.HeightAtGeo(Node.Position);
+    if IsNan(TerrainH) or IsInfinite(TerrainH) then TerrainH:=0;
+    Pos:=NodePlanePos(Dataset,Node,HeightCtx.Projection,TerrainH+HeightCtx.Lift);
+    One[0]:=MakeSingleTreeInstance(Node.Id,Pos,Node.Tags);
+    H:=0;
+    if Small then begin
+      { An isolated shrub has the same root mask, scale and LOD class as
+        its polygon counterpart. Never infer its height from trunk DBH. }
+      H:=ParseOSMMeters(Node.Tags.Get('height'));
+      if H<=0 then H:=ParseOSMMeters(Node.Tags.Get('est_height'));
+      if (H<=0) or IsNan(H) or IsInfinite(H) then
+        H:=0.9+0.25*One[0].Rotation/(2*Pi);
+      H:=EnsureRange(H,0.2,8.0);
+      One[0].Scale:=H;
+      One[0].SeedAsTexId:=0;
     end;
-    TreesOut[OldLen + Added] := Inst;
-    Inc(Added);
+    One[0].Procedural:=ClassifyTreeTag(TreeTagJSON(Node.Tags),Node.Position,Small,False,TerrainH,H);
+    if Small then AppendInstances(Shrubs,ShrubCount,One)
+    else begin
+      One[0].MappedTreeKey:=PlacementKey(Node.Id);
+      AppendInstances(Trees,TreeCount,One);
+    end;
   end;
-
-  TreesCount := OldLen + Added;
 end;
 
 procedure AppendResidentialPlants(Dataset:TOSMDataset; const Options:TForestBuildOptions;
@@ -1671,8 +1673,8 @@ begin
         RoadMask, TaggedPlants, LocalPhotoMasks, Result.Trees, Result.Shrubs, TreesCount, ShrubsCount);
     end;
 
-    if not EffectiveOptions.SkipTrees then
-      AppendSingleTreeNodes(Dataset, HeightCtx, Result.Trees, TreesCount);
+    AppendMappedPlants(Dataset,EffectiveOptions,HeightCtx,
+      Result.Trees,Result.Shrubs,TreesCount,ShrubsCount);
     AppendResidentialPlants(Dataset,EffectiveOptions,HeightCtx,RoadMask,
       Result.Trees,Result.Shrubs,TreesCount,ShrubsCount);
 

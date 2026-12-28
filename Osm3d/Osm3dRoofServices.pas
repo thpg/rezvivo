@@ -48,25 +48,6 @@ begin
   Result:=(Key shr 8)*(1.0/16777216.0);
 end;
 
-function ClearOfRing(const P:TVector3; Radius2:Double;
-  const Ring:array of TVector3; RequiredInside:Boolean):Boolean;
-var I,J:Integer; DX,DZ,X,Z,F:Double; Inside:Boolean;
-begin
-  Result:=False;
-  if Length(Ring)<3 then Exit;
-  Inside:=False;
-  J:=High(Ring);
-  for I:=0 to High(Ring) do begin
-    DX:=Ring[I].X-Ring[J].X; DZ:=Ring[I].Z-Ring[J].Z;
-    X:=P.X-Ring[J].X; Z:=P.Z-Ring[J].Z;
-    if ((Ring[J].Z>P.Z)<>(Ring[I].Z>P.Z)) and (X<DX*Z/DZ) then Inside:=not Inside;
-    F:=EnsureRange((X*DX+Z*DZ)/Max(1.e-12,Sqr(DX)+Sqr(DZ)),0.0,1.0);
-    if Sqr(X-DX*F)+Sqr(Z-DZ*F)<Radius2 then Exit;
-    J:=I;
-  end;
-  Result:=Inside=RequiredInside;
-end;
-
 procedure EmitVent(Mesh:TMesh; const C,U,V:TVector3; HalfW,HalfD,H:Single;
   Color:Cardinal; out Caster:TArchCaster);
 var P:array[0..3] of TVector3; Up:TVector3; Neck,Top:TVector3;

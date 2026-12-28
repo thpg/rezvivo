@@ -233,7 +233,135 @@ const
     '? ????????? ???????? ???? ?????????? ??????? ???????????? ??? `O3DRoad` ?'#10 +
     '`widths="start end"`; ??????? ???? ??-???????? ????????????. ??????? ???????'#10 +
     '`O3RS` ?????? 3 ?????? ?? ?? ??? `f32` ????? ????? ????? (37 ???? ?? ???????).'#10 +
-    '?????? 1 ? 2 ???????? ??-???????? ??????????????.'#10;
+    '?????? 1 ? 2 ???????? ??-???????? ??????????????.'#10 +
+    ''#10 +
+    ''#10 +
+    '## Motor traffic and parked vehicles (optional, binary v1)'#10 +
+    ''#10 +
+    '`TRAF`: uint32 count, then count packed 40-byte records (`<qqIiHH3f`).'#10 +
+    'The count/order exactly matches `ROAD`: OSM node A/B int64, flags uint32,'#10 +
+    'layer int32, forward/backward lanes uint16, speed limit m/s and absolute Y0/Y1 float32.'#10 +
+    'Flags: known=1, motor=2, forward=4, backward=8, left-hand=16, signal A/B=32/64,'#10 +
+    'stop A/B=128/256, bridge=512, tunnel=1024, roundabout=2048, valid heights=4096,'#10 +
+    'no bus=8192, no heavy goods=16384, give way at A=32768, give way at B=65536,'#10 +
+    'priority=131072, traffic rules valid=262144. Bits 19 and above are reserved.'#10 +
+    'Zero/missing metadata never authorizes motor traffic.'#10 +
+    'Layer is ordering, never an invented elevation. Conditional unresolved access is excluded.'#10 +
+    ''#10 +
+    '`CARS`: uint32 count, then count 48-byte records (`<6f4Iq`): local X, absolute Y,'#10 +
+    'local Z, yaw/pitch/roll radians, model/color/seed/flags uint32, source OSM id int64'#10 +
+    '(negative for relation). Front +Z, ground contact Y=0. Flags: roadside=1.'#10 +
+    'Stable IDs 0-9: compact, coupe, hatchback, minivan, offroad, pickup, sedan, sport, SUV, wagon.'#10 +
+    'IDs 10-19: citybus, postvan, taxi, garbage truck, towtruck, road service truck, school bus,'#10 +
+    'ambulance, fire truck, police sedan. Authored paints/decals are retained; color is reserved'#10 +
+    'for a tintable catalogue. Unknown future IDs must not authorize new traffic classes.'#10 +
+    ''#10 +
+    'X3D stores `O3DVehicle` (model/color/seed/flags/source, six floats in v) and'#10 +
+    '`O3DTraffic` (index/a/b/flags/layer/forward/backward, speed/Y0/Y1 in v).'#10 +
+    'Traffic records follow all ROAD geometry records. Existing tiles and photo/mesh layers'#10 +
+    'remain readable without these optional layers; adding traffic must not regenerate photo edits.'#10 +
+    ''#10 +
+    ''#10 +
+    '### Vehicle catalogue and runtime integration'#10 +
+    ''#10 +
+    'Vehicle resources are in `resources/vehicles/passenger_pack` and'#10 +
+    '`resources/vehicles/civil_service_pack`; the game copies the same trees into'#10 +
+    '`data/Osm3d/resources/vehicles`. Each GLB is one vehicle, in metres, with its'#10 +
+    'wheels on Y=0 and its front towards +Z. Preserve the `ATTRIBUTION.txt` and'#10 +
+    '`extraction-manifest.json` files with both packs. Source: Comrade1280,'#10 +
+    'Sketchfab Generic Passenger Car Pack and Generic Civil Service Vehicles Pack,'#10 +
+    'CC BY 4.0. Paint and service decals are part of the authored materials.'#10 +
+    ''#10 +
+    'Parking generation uses explicit OSM surface parking polygons, individual'#10 +
+    'parking spaces and tagged parallel roadside parking. It checks full footprints,'#10 +
+    'polygon holes, building obstacles, water, slope and spacing. Placement is seeded'#10 +
+    'by OSM IDs and position, independent of tile clipping. Each tile owns cars by'#10 +
+    'centre position. Underground/multistorey parking and unresolved conditional'#10 +
+    'access are excluded. Special vehicles can be placed explicitly by model ID;'#10 +
+    'random parked vehicles are passenger cars/taxis.'#10 +
+    ''#10 +
+    'Legacy photo-refined tiles can be enriched from the existing HTTP OSM cache.'#10 +
+    'This only adds road traffic metadata and placements in memory; it does not'#10 +
+    'rebuild or overwrite meshes, facade knowledge, buildings or vegetation, and'#10 +
+    'never downloads OSM solely for enrichment. Traffic heights are read from the'#10 +
+    'finished ground surface. After FIT terrain correction, placement/contact heights'#10 +
+    'are refreshed. A bridge/tunnel without a reliable deck height is excluded from'#10 +
+    'motor movement rather than projected onto the ground below it.'#10 +
+    ''#10 +
+    'Native ambient movement uses the existing shared lane/contact manager. Directed'#10 +
+    'road connectivity comes from OSM node IDs, access, one-way flags, speed and lane'#10 +
+    'counts. Cars obey the available carriageway width, use curved junction paths,'#10 +
+    'yield through shared junction reservations and interact with cyclists, walkers'#10 +
+    'and parked cars by physical footprints. Current scope is ambient traffic, not'#10 +
+    'complete traffic-law simulation: OSM turn-restriction relations and scheduled'#10 +
+    'bus routes are not implemented. The current traffic-light model has one shared'#10 +
+    'visual phase, which the movement controller follows.'#10 +
+    ''#10 +
+    'The moving pool holds at most 24 vehicles around all local avatars (20 with'#10 +
+    'one avatar). This is local ambient traffic, with no background simulation of'#10 +
+    'cars elsewhere on the map. New cars are selected 90-750 m away, normally outside'#10 +
+    'the actual camera frustum including a full-vehicle margin. A visible entry is'#10 +
+    'allowed only beyond 450 m when the whole projected vehicle OBB occupies at most'#10 +
+    '5 physical pixels in BOTH dimensions. This is necessary for an oncoming stream'#10 +
+    'on a long straight visible to the horizon; camera yaw alone must not empty it.'#10 +
+    'The projection includes the effective field of view and render rectangle.'#10 +
+    'Successful entries are spaced by at least 0.55 s; failed searches retry after 0.2 s.'#10 +
+    ''#10 +
+    'Retire a car beyond 420 m only when unseen AND moving away from every nearby'#10 +
+    'focus, or retire any car beyond 800 m from its NEAREST local avatar. Approaching'#10 +
+    'cars retain enough lifetime to reach the riders from the distant entry shell.'#10 +
+    'Removing a car unregisters its physical contact, drops its path and releases its'#10 +
+    'reusable render slot. A second avatar protects traffic in its own neighbourhood.'#10 +
+    'Spawning favours the least-populated avatar neighbourhood, paths passing near'#10 +
+    'that avatar, and the less-populated direction on the nearby road. Sample along'#10 +
+    'long segments, not just at their midpoint; keep a smaller allowance for crossing'#10 +
+    'streets. The focus includes actual rider travel heading. Near a junction, select'#10 +
+    'the road using distance AND heading so a perpendicular centreline directly under'#10 +
+    'a rider does not replace their own carriageway. This must not depend on camera'#10 +
+    'orientation. Legacy/test callers without direction hints retain nearest-road'#10 +
+    'selection. Road queries cover 900 m; off-screen global journeys are not retained.'#10 +
+    ''#10 +
+    'OSM projection has East = -X and North = +Z. The shared geometric right vector'#10 +
+    'is therefore (-forward.Z, 0, forward.X), not its opposite. Motor lane centres,'#10 +
+    'path offset planning, movement, and roadside parking all use this same frame;'#10 +
+    'left-hand driving mirrors the lane selection. Verify direction using projected'#10 +
+    'latitude/longitude, not a fixture that repeats the implementation''s sign.'#10 +
+    ''#10 +
+    'A curved junction carries its turning-speed limit only on the curve segments.'#10 +
+    'Its final point restores the NEXT road''s speed limit, otherwise segment sampling'#10 +
+    'limits the whole following straight to turn speed. Use curvature radius derived'#10 +
+    'from the tangent trim distance and the turn angle, rather than treating the trim'#10 +
+    'distance as radius at every angle. A stopped car must retain its body heading:'#10 +
+    'zero translation cannot rotate the full body towards the following path tangent.'#10 +
+    ''#10 +
+    'Road paths continue before their artificial planning endpoint and discard the'#10 +
+    'consumed prefix. Lateral manoeuvres are planned in the road tangent frame,'#10 +
+    'while actual body rotation and movement remain subject to swept contacts.'#10 +
+    'Do not replace the tangent with the transient steering yaw: that reverses an'#10 +
+    'in-progress bypass and can wedge a bus or truck beside a parked car.'#10 +
+    ''#10 +
+    'The catalogue is prepared once, scene-local templates share geometry across'#10 +
+    'placements, and spawning adds transforms rather than reading a GLB. This is'#10 +
+    'scene-graph sharing, not a claim of one GPU draw call for all vehicles. Dream'#10 +
+    'Worlds without motor roads do not initialize this pool. Static cars follow the'#10 +
+    'POI rendering switch. FIT seeks discard transient motor traffic and repopulate'#10 +
+    'it near the restored rider; vehicle state is not part of the FIT replay.'#10 +
+    ''#10 +
+    'Web prepared-tile export includes CARS/O3DVehicle placements, their GLBs, external'#10 +
+    'textures and attribution. Native moving traffic is not yet part of that separate'#10 +
+    'web renderer. Wheels currently retain the authored static geometry; wheel spin'#10 +
+    'and suspension animation are not implemented.'#10 +
+    ''#10 +
+    ''#10 +
+    'Runtime texture preparation is reproducible with'#10 +
+    '`python cache-tools/prepare_vehicle_assets.py --source ORIGINAL_PACKS --output NEW_PACKS`'#10 +
+    '(Pillow and numpy). Color/emissive maps are capped at 1024 px and normal/data'#10 +
+    'maps at 512 px. Color filtering uses linear light and premultiplied alpha;'#10 +
+    'resized tangent normals are renormalized. The script verifies identical GLB'#10 +
+    'binary geometry and preserves material semantics, updates content hashes and'#10 +
+    'retains source manifests and attribution. It refuses to overwrite its source'#10 +
+    'or a nonempty output folder. The full original packs should be retained outside'#10 +
+    'the distributed runtime assets.'#10;
   TileCachePythonTool: AnsiString =
     '#!/usr/bin/env python3'#10 +
     '"""Inspect REZVIVO O3DTBIN1 tiles. Python 3.9+, standard library only.'#10 +
@@ -265,6 +393,9 @@ const
     'BUILDING = struct.Struct(''<ffII'')'#10 +
     'MODEL = struct.Struct(''<I10f'')'#10 +
     'MANHOLE = struct.Struct(''<7fi'')'#10 +
+    'TRAFFIC = struct.Struct(''<qqIiHH3f'')'#10 +
+    'TRAFFIC_ALL_FLAGS = (1 << 19) - 1  # Osm3dVehicleData.pas, including give-way and priority'#10 +
+    'VEHICLE = struct.Struct(''<6f4Iq'')'#10 +
     'TREE_FIELDS = (''x y z scale rotation seed flags type_plus_one lat_e7 lon_e7'').split()'#10 +
     'ROAD_FIELDS = (''p0 p1 width way_id flags forward_lanes backward_lanes uv_min '''#10 +
     '               ''uv_max uv_scale marked surface condition both_ways custom edge '''#10 +
@@ -433,6 +564,22 @@ const
     '        require(all((a == 0 and b == 0) or (.5 <= a <= 60 and .5 <= b <= 60)'#10 +
     '                    for a, b in widths), ''invalid road endpoint widths'')'#10 +
     '        result = dict(fields=[''width_start_m'', ''width_end_m''], records=widths)'#10 +
+    '    elif kind == ''TRAF'':'#10 +
+    '        records = p.records(TRAFFIC, p.u32())'#10 +
+    '        finite_records(records)'#10 +
+    '        require(all(r[2] <= TRAFFIC_ALL_FLAGS and abs(r[3]) <= 100 and r[4] <= 8 and r[5] <= 8'#10 +
+    '                    and 0 <= r[6] <= 100 for r in records), ''invalid traffic attributes'')'#10 +
+    '        result = dict(fields=[''node_a'', ''node_b'', ''flags'', ''layer'', ''forward_lanes'','#10 +
+    '                              ''backward_lanes'', ''speed_mps'', ''y0'', ''y1''], records=records)'#10 +
+    '    elif kind == ''CARS'':'#10 +
+    '        count = p.u32()'#10 +
+    '        require(count <= 100000, ''vehicle count'')'#10 +
+    '        records = p.records(VEHICLE, count)'#10 +
+    '        finite_records(records)'#10 +
+    '        require(all(r[6] <= 65535 and r[7] <= 65535 and r[9] <= 65535 for r in records),'#10 +
+    '                ''invalid vehicle attributes'')'#10 +
+    '        result = dict(fields=[''x'', ''y'', ''z'', ''yaw'', ''pitch'', ''roll'', ''model'','#10 +
+    '                              ''color'', ''seed'', ''flags'', ''source_id''], records=records)'#10 +
     '    elif kind == ''BULD'':'#10 +
     '        n, np = p.values(''2I'')'#10 +
     '        records = p.records(BUILDING, n)'#10 +
@@ -509,7 +656,7 @@ const
     '        item = sub.add_parser(name)'#10 +
     '        item.add_argument(''tile'', type=Path)'#10 +
     '        if name == ''dump'':'#10 +
-    '            item.add_argument(''--layer'', choices=sorted(REQUIRED | {''MESH'', ''FACA'', ''BCOL'', ''RWID''}))'#10 +
+    '            item.add_argument(''--layer'', choices=sorted(REQUIRED | {''MESH'', ''FACA'', ''BCOL'', ''RWID'', ''TRAF'', ''CARS''}))'#10 +
     '            item.add_argument(''--index'', type=int, help=''directory index of one chunk'')'#10 +
     '            item.add_argument(''--limit'', type=int, default=20, help=''items per array; 0 means all'')'#10 +
     '        if name == ''extract'':'#10 +
@@ -531,6 +678,7 @@ const
     '        args.output.write_bytes(tile.raw(tile.entries[args.index]))'#10 +
     '        return'#10 +
     '    output = []'#10 +
+    '    road_count = traffic_count = None'#10 +
     '    for entry in tile.entries:'#10 +
     '        if args.command == ''dump'':'#10 +
     '            if args.layer and entry[''kind''] != args.layer:'#10 +
@@ -539,6 +687,8 @@ const
     '                continue'#10 +
     '            require(args.limit >= 0, ''limit must be nonnegative'')'#10 +
     '        decoded = decode(entry[''kind''], tile.raw(entry))'#10 +
+    '        if entry[''kind''] == ''ROAD'': road_count = len(decoded[''records''])'#10 +
+    '        if entry[''kind''] == ''TRAF'': traffic_count = len(decoded[''records''])'#10 +
     '        if args.command == ''dump'':'#10 +
     '            output.append(dict(entry=entry, data=limited(decoded, args.limit)))'#10 +
     '        elif args.command == ''info'':'#10 +
@@ -552,6 +702,7 @@ const
     '                summary[''count''] = len(decoded.get(''records'', []))'#10 +
     '            output.append(summary)'#10 +
     '    if args.command == ''verify'':'#10 +
+    '        require(traffic_count is None or traffic_count == road_count, ''TRAF count differs from ROAD'')'#10 +
     '        print(f''OK: {args.tile}, {len(tile.entries)} chunks, all CRC32/payloads checked'')'#10 +
     '    else:'#10 +
     '        print(json.dumps(output, ensure_ascii=False, indent=2, allow_nan=False))'#10 +

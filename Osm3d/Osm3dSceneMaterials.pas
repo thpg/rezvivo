@@ -112,7 +112,21 @@ type
       LogProc: TLogProc = nil): TPixelTextureNode;
   end;
 
+{ Building atlas indices, shared by the composite and the ray collector.
+  Resolve just the base colour without building four texture paths per triangle. }
+function BuildingBaseColor(MatId:Integer):TVector3;inline;
+
 implementation
+
+function BuildingBaseColor(MatId:Integer):TVector3;
+begin
+  case MatId of
+    0..5: Result:=BUILDING_WALL_BASE[MatId];
+    6..11: Result:=BUILDING_ROOF_BASE[MatId-6];
+    12..15: Result:=BUILDING_WALL_BASE[MatId-6];
+    else Result:=BUILDING_WALL_BASE[0];
+  end
+end;
 
 class function TSceneMaterials.Get(Kind: TSceneMaterialKind): TSceneMaterial;
 begin

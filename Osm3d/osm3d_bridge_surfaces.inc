@@ -96,9 +96,17 @@ const Cell=24;
 type
   TStrip=record Count:Integer; Id:array of Integer; MinX,MaxX:Single end;
   TProtectedWays=specialize TDictionary<Int64,Byte>;
+  TCurbEnd=record
+    Edge,Tile,Owner:Int64;
+    Top,Base,Tip,Inside:TVector3;
+  end;
 var
   Decks:array of TDeckPatch; Rows:array of TStrip;
-  Keep:array of Boolean;Protected:TProtectedWays;
+  Keep:array of Boolean;Protected,RoadEdges:TProtectedWays;
+  Before:array[0..2] of TVector3;
+  CurbEnd:array[0..2] of Boolean;
+  Lips:array of TCurbEnd;
+  LipCount:Integer;
   Current,Next,Tmp:TBankPieces;
   I,J,K,T,R,R0,R1,ID,RowBase,H,N,NNext,ND:Integer;
   X0,X1,Y0,Y1,Z0,Z1,LowY,HighY:Single;
@@ -108,26 +116,74 @@ var
   { Interpolation in the old bank triangle is correct for UVs, but not
     for height at a joint. The freshly cut vertex must land on the deck
     end even if neither original vertex touched the end section. }
-  procedure PinEnd(var P:TVector3);
-  var S,E,A,B:Integer;DX,DZ,L,X,Z,Y:Double;Walking:Boolean;
+  function PinEnd(var P:TVector3):Boolean;
+  var S,E,A:Integer;W,X,Z,Y:Double;Mid,D:TXZ;Walking:Boolean;
   begin
+    Result:=False;
     if M<GROUND_MAT_ROAD_SAND then Exit;
     for S:=0 to High(Specs) do with Specs[S] do begin
       if Length(Center)<2 then Continue;
       Walking:=Mat in [GROUND_MAT_ROAD_FOOTWAY,GROUND_MAT_ROAD_CYCLEWAY];
       if Walking and (M<GROUND_MAT_ROAD_FOOTWAY) then Continue;
       for E:=0 to 1 do begin
-        if E=0 then begin A:=0;B:=1 end else begin A:=High(Center);B:=A-1 end;
+        A:=E*High(Center);
         Y:=CenterY[A];
         if Abs(P.Y-Y)>1.25 then Continue;
-        X:=P.X-Center[A].X;Z:=P.Z-Center[A].Z;
-        if (Abs(X)>Width) or (Abs(Z)>Width) then Continue;
-        DX:=Center[A].X-Center[B].X;DZ:=Center[A].Z-Center[B].Z;
-        L:=Hypot(DX,DZ);if L<1e-6 then Continue;
-        if (Abs(X*DX+Z*DZ)>0.003*L) or (Abs(X*DZ-Z*DX)>(Width*0.5+0.002)*L) then Continue;
+        if (Abs(P.X-Center[A].X)>Width+4) or (Abs(P.Z-Center[A].Z)>Width+4) then Continue;
+        if not BridgeEndFrame(Specs[S],A,Mid,D,W) then Continue;
+        X:=P.X-Mid.X;Z:=P.Z-Mid.Z;
+        if (Abs(X*D.X+Z*D.Z)>0.003) or (Abs(X*D.Z-Z*D.X)>W*0.5+0.002) then Continue;
+        Result:=Walking and (CurbSign<>0) and (Length(CurbEdge)=Length(Center)) and
+          (Y>P.Y+0.002) and (Sqr(P.X-CurbEdge[A].X)+Sqr(P.Z-CurbEdge[A].Z)<Sqr(0.06));
         P.Y:=Y;Exit
       end
     end
+  end;
+  { The clipped walk can be pinned a curb height above a shared
+    approach edge. Complete just the exposed taper. Use the original
+    pool pair, since the two surfaces need not be cut at the same
+    station. A nearby lane below a bridge never shares this edge. }
+  function EdgeKey(A,B:Integer):Int64;inline;
+  var U,V:Integer;
+  begin
+    U:=C.Verts[A].PoolIdx;V:=C.Verts[B].PoolIdx;
+    Result:=(Int64(Min(U,V)) shl 32) or Cardinal(Max(U,V))
+  end;
+  procedure CollectLip(Raised,EndAt:Integer);
+  var F,U,V:Integer;A,B,P,Q:TVector3;L:Double;
+  begin
+    P:=Before[Raised];Q:=Before[EndAt];
+    if (Abs(Current[J][EndAt].Position.Y-Q.Y)>0.002) or
+       (Sqr(P.X-Q.X)+Sqr(P.Z-Q.Z)<Sqr(0.01)) then Exit;
+    for F:=0 to 2 do begin
+      U:=C.Indices[3*T+F];V:=C.Indices[3*T+(F+1) mod 3];
+      A:=C.PositionOf(U);B:=C.PositionOf(V);
+      L:=Hypot(B.X-A.X,B.Z-A.Z);
+      if (L<0.01) or (Abs(DeckCross(A,B,P))>0.0006*L) or
+         (Abs(DeckCross(A,B,Q))>0.0006*L) then Continue;
+      if Length(Lips)<=LipCount then SetLength(Lips,Max(8,LipCount*2));
+      with Lips[LipCount] do begin
+        Edge:=EdgeKey(U,V);Tile:=Key;Owner:=Way;
+        Top:=Current[J][Raised].Position;Base:=P;
+        Tip:=Current[J][EndAt].Position;Inside:=Current[J][3-Raised-EndAt].Position
+      end;
+      Inc(LipCount);Exit
+    end
+  end;
+  procedure EmitLip(const Lip:TCurbEnd);
+  var A,B,D:Integer;V:TMeshVertex;Nrm:TVector3;Reverse:Boolean;
+  begin
+    if not RoadEdges.ContainsKey(Lip.Edge) then Exit;
+    Nrm:=TVector3.CrossProduct(Lip.Base-Lip.Top,Lip.Tip-Lip.Top);
+    if Nrm.Length<0.00001 then Exit;
+    Reverse:=TVector3.DotProduct(Nrm,Lip.Inside-Lip.Top)>0;
+    if Reverse then Nrm:=-Nrm;
+    V.Normal:=Nrm.Normalize;V.OsmId:=Lip.Owner;
+    V.Position:=Lip.Top;V.UV:=MakeUV(0,V.Position.Y);A:=C.AppendVertex(V,GROUND_MAT_PAVEMENT);
+    V.Position:=Lip.Base;V.UV:=MakeUV(0,V.Position.Y);B:=C.AppendVertex(V,GROUND_MAT_PAVEMENT);
+    V.Position:=Lip.Tip;V.UV:=MakeUV((Lip.Tip-Lip.Base).Length,V.Position.Y);
+    D:=C.AppendVertex(V,GROUND_MAT_PAVEMENT);
+    if Reverse then C.AppendTriangle(A,D,B,Lip.Tile) else C.AppendTriangle(A,B,D,Lip.Tile)
   end;
   function Row(Z:Single):Integer;inline;
   begin Result:=Floor(Z/Cell)-RowBase end;
@@ -183,8 +239,9 @@ begin
       if Count=Length(Id) then SetLength(Id,Max(8,Count*2));
       Id[Count]:=I;Inc(Count)
     end;
-  Protected:=TProtectedWays.Create;
+  Protected:=TProtectedWays.Create;RoadEdges:=nil;LipCount:=0;
   try
+    RoadEdges:=TProtectedWays.Create;
     for I:=0 to High(Segs) do if (Segs[I].WayId<>0) and
       ((Segs[I].Traffic.Layer<0) or ((Segs[I].Traffic.Flags and TRAFFIC_TUNNEL)<>0)) then
        Protected.AddOrSetValue(Segs[I].WayId,1);
@@ -193,6 +250,11 @@ begin
     for T:=0 to FirstDeck-1 do begin
       H:=C.Indices[T*3];M:=C.MatIdOf(H);
       if (M=GROUND_MAT_WATER) or (M=GROUND_MAT_ROAD_RAILWAY) then Continue;
+      { A quay face has zero area in plan. Clipping it as a horizontal
+        bank and dropping collapsed triangles removes its entire wall. }
+      if (M=GROUND_MAT_PAVEMENT) and (Abs(C.NormalOf(H).Y)<0.001) and
+         (Abs(DeckCross(C.PositionOf(H),C.PositionOf(C.Indices[T*3+1]),
+          C.PositionOf(C.Indices[T*3+2])))<1e-7) then Continue;
       V:=C.PositionOf(H);X0:=V.X;X1:=X0;Z0:=V.Z;Z1:=Z0;Y0:=V.Y;Y1:=Y0;
       for J:=1 to 2 do begin
         V:=C.PositionOf(C.Indices[T*3+J]);
@@ -214,18 +276,29 @@ begin
         end;
         if N=0 then Break
       end;
+      if (N>0) and (M in [GROUND_MAT_ROAD_MAJOR..GROUND_MAT_ROAD_SERVICE]) then
+        for K:=0 to 2 do
+          RoadEdges.AddOrSetValue(EdgeKey(C.Indices[3*T+K],C.Indices[3*T+(K+1) mod 3]),1);
       if not Changed then Continue;
       Keep[T]:=False;AnyChanged:=True;Key:=C.TriTileKeyOf(T);
       for J:=0 to N-1 do begin
         for K:=0 to 2 do begin
-          PinEnd(Current[J][K].Position);
+          Before[K]:=Current[J][K].Position;
+          CurbEnd[K]:=PinEnd(Current[J][K].Position);
           Ind[K]:=C.AppendVertex(Current[J][K],M)
         end;
         { Welding within a millimetre can collapse a thin clipping remnant. }
         if Abs(DeckCross(C.PositionOf(Ind[0]),C.PositionOf(Ind[1]),C.PositionOf(Ind[2])))>1e-7 then
-          C.AppendTriangle(Ind[0],Ind[1],Ind[2],Key)
+        begin
+          C.AppendTriangle(Ind[0],Ind[1],Ind[2],Key);
+          for K:=0 to 2 do if CurbEnd[K] then begin
+            CollectLip(K,(K+1) mod 3);
+            CollectLip(K,(K+2) mod 3)
+          end
+        end
       end
     end;
+    for I:=0 to LipCount-1 do EmitLip(Lips[I]);
     if AnyChanged then C.KeepTriangles(Keep)
-  finally Protected.Free end
+  finally RoadEdges.Free;Protected.Free end
 end;

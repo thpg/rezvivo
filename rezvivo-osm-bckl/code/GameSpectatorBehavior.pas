@@ -545,12 +545,14 @@ end;
 function SpectatorCorridorClear(const A,B:TVector3;Query:TSpectatorSurfaceQuery):Boolean;
 var I,Steps:Integer;LengthXZ,T,Y:Single;P:TVector3;Available:Boolean;
 begin
+  { The gait advances by a full corridor step. Near a hairpin that much
+    travel on the centreline can collapse to almost nothing on the verge. }
+  LengthXZ:=Hypot(B.X-A.X,B.Z-A.Z);
+  if (LengthXZ<0.5*SpectatorCorridorStep) or (LengthXZ>2*SpectatorCorridorStep) then Exit(False);
   Result:=True;
   if not Assigned(Query) then Exit;
   { Corner cutting between the 4 m path samples can cross a branch even
     with safe endpoints. Test once before allowing motion in either direction. }
-  LengthXZ:=Hypot(B.X-A.X,B.Z-A.Z);
-  if LengthXZ>2*SpectatorCorridorStep then Exit(False);
   Steps:=Max(1,Ceil(LengthXZ/0.60));
   for I:=1 to Steps do begin
     T:=I/Steps;P:=A+(B-A)*T;

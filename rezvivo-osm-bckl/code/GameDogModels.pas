@@ -40,6 +40,8 @@ type
   TDogModel = record
     Breed: TDogBreed;
     Withers,EyeRadius: Single;
+    { Support radii measured from the detailed mesh, shared by all LODs. }
+    PadRadius: array[0..3] of Single;
     Rest: array[0..DogBoneCount-1] of TVector3;
     Ring, TagPivot: TVector3;
     RingBind, TagBind: TDogInfluence;
@@ -146,7 +148,8 @@ var
   Magic: array[0..7] of AnsiChar;
   B: TDogBreed;
   L: TDogDetail;
-  I, Joint, Count, IndexCount, Opaque, Unique, Capacity: Integer;
+  I, Joint, Count, IndexCount, Opaque, Unique, Capacity, Pad: Integer;
+  Center, Offset: TVector3;
   Slots: TSlots;
   Data: array of TStoredVertex;
   P: ^TStoredVertex;
@@ -165,6 +168,7 @@ begin
   with Models[B] do
   begin
     Breed:=B;
+    FillChar(PadRadius,SizeOf(PadRadius),0);
     Source.ReadBuffer(Withers,SizeOf(Withers));
     Source.ReadBuffer(EyeRadius,SizeOf(EyeRadius));
     Require((EyeRadius>0.005) and (EyeRadius<0.03));
@@ -212,6 +216,18 @@ begin
         V^.Blend:=Intern(Slots,Mesh[L],Unique,P^.Influence);
         if L=ddNear then begin
           Joint:=P^.Influence.Bone[0];
+          { The soles are below the wrist. The ground pass stretches the
+            radial term by 3.6 in squared distance. Fit its transverse
+            and fore-aft support to the measured pad, with a soft margin
+            outside the visible fur. No per-frame vertex scan. }
+          if (Joint>=DogFirstLeg) and ((Joint-DogFirstLeg) mod DogLegBones=3)
+            and (V^.Position.Y<=Withers*0.066) then begin
+            Pad:=(Joint-DogFirstLeg) div DogLegBones;
+            Center:=(Rest[Joint]+Rest[Joint+1])*0.5;
+            Offset:=V^.Position-Center;
+            PadRadius[Pad]:=Max(PadRadius[Pad],
+              Max(Abs(Offset.X)*2.92,Abs(Offset.Z)*1.62))
+          end;
           case Joint of
             3: Joint:=0;
             5,6: Dec(Joint,4);
@@ -220,7 +236,11 @@ begin
           if (Crown[Joint]<0) or (V^.Position.Y>Vertices[Crown[Joint]].Position.Y) then Crown[Joint]:=I;
         end;
       end;
-      if L=ddNear then for I:=Low(Crown) to High(Crown) do Require(Crown[I]>=0);
+      if L=ddNear then begin
+        for I:=Low(Crown) to High(Crown) do Require(Crown[I]>=0);
+        for I:=Low(PadRadius) to High(PadRadius) do
+          PadRadius[I]:=EnsureRange(PadRadius[I],Withers*0.135,Withers*0.265)
+      end;
       SetLength(Palette,Unique);
       BodyIndices:=Opaque;
       SetLength(Indices,IndexCount);

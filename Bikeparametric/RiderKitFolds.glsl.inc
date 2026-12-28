@@ -10,7 +10,6 @@
     '  float x=abs(p.x),side=p.x<0.?-1.:1.;' + #10 +
     '  float footprint=max(length(dFdx(p)),length(dFdy(p)));' + #10 +
     '  float close=1.-smoothstep(.006,.021,footprint);' + #10 +
-    '  float fine=1.-smoothstep(.0012,.0052,footprint);' + #10 +
     '  float relief=0.,shadow=0.;' + #10 +
     '  if(rfRegion<.5){' + #10 +
     '    // Compression under the arm and at the side of the chest.' + #10 +
@@ -103,12 +102,7 @@
     '    compressed+=.00091*folds*close;' + #10 +
     '    shadow=.095*folds;' + #10 +
     '  }' + #10 +
-    '  // The fabric grain remains in panel coordinates. Grouped courses' + #10 +
-    '  // fade into the weave before they can crawl across the screen.' + #10 +
-    '  vec2 cord=rfUV/vec2(.00247,.00214);' + #10 +
-    '  float row=rfFold(6.283185*(cord.y-.085*cord.x));' + #10 +
-    '  float yarn=rfFold(6.283185*(cord.x+.19*cord.y));' + #10 +
-    '  float weave=.67*yarn+.54*row+.62*row*yarn;' + #10 +
-    '  height+=close*relief+.000093*fine*weave;' + #10 +
-    '  rfTailor+=close*clamp(shadow-.227*abs(shadow),-.75,.32)+.196*fine*weave;' + #10 +
+    '  // Only seams and tension folds here. Grain is sampled once per material.' + #10 +
+    '  height+=close*relief;' + #10 +
+    '  rfTailor+=close*clamp(shadow-.227*abs(shadow),-.75,.32);' + #10 +
     '}'

@@ -187,7 +187,11 @@ begin
     M:=@Dogs.Models[Breed];
     Air:=0; Stance:=0;
     for I:=0 to 3 do begin
-      P:=M^.Rest[DogFirstLeg+I*DogLegBones+3];
+      J:=DogFirstLeg+I*DogLegBones+3;
+      P:=M^.Rest[J];
+      Check((M^.PadRadius[I]>0.14*M^.Withers) and (M^.PadRadius[I]<0.256*M^.Withers),
+        'missing or excessive footprint');
+      Check(M^.PadRadius[I]>1.82*Abs(M^.Rest[J+1].Z-P.Z),'toe contact too short');
       Motion.Ground[I]:=Motion.Pitch*P.Z+Motion.Bank*P.X;
     end;
     for K:=0 to 95 do begin
@@ -234,6 +238,10 @@ begin
           'ground contact on wrong plane');
         if Pose.Stance[I] then begin
           Check(Radius>0.039,'no contact during stance');
+          Check(Abs(Radius-M^.PadRadius[I])<0.00001,'pad size changes between steps');
+          Check((Abs(Direction.Length-1)<0.0001) and
+            ((Direction-Pose.Bones[DogFirstLeg+DogLegBones*I+3].Z).Length<0.0001),
+            'contact axis differs from planted pose');
           Inc(Stance);
         end;
         if Radius=0 then begin

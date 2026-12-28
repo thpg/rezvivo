@@ -9,6 +9,7 @@ layout(set=0,binding=0) uniform accelerationStructureEXT world;
 layout(set=0,binding=2) uniform sampler2DArray silhouettes;
 struct Card { vec4 origin;vec4 u;vec4 v;vec4 spare; };
 layout(std430,set=0,binding=3) readonly buffer Cards { Card cards[]; };
+#include "fence_mask.glsl"
 layout(std430,set=0,binding=4) readonly buffer Camera {
     mat4 invProjection;mat4 invView;vec4 sun;vec4 horizon;vec4 zenith;vec4 depthRange;
     uint worldMask[];
@@ -33,6 +34,20 @@ float bldHash(vec2 p)
     return fract((h.x + h.y) * h.z);
 }
 
+// RGB is the display tint. W is the separately filtered power.
+vec4 officeLight(vec2 id,float lamps){
+    float occupancy=bldHash(id+vec2(8.43,2.77));
+    float on=smoothstep(.98-.30*lamps,1.03-.30*lamps,occupancy);
+    vec3 lamp=mix(vec3(.925,.93,.896),vec3(.975,.87,.705),bldHash(id+4.7));
+    return vec4(lamp,on*lamps);
+}
+vec4 homeLight(vec2 id,float lamps){
+    float occupant=bldHash(id+vec2(8.31,2.77));
+    float on=smoothstep(.93-.56*lamps,.98-.56*lamps,occupant);
+    vec3 lamp=mix(vec3(1.,.59,.24),vec3(1.,.88,.64),bldHash(id+4.7));
+    return vec4(lamp,on*lamps);
+}
+
 vec3 reflectedRooms(SurfaceUV u,vec2 uv,int matId,float lamps,float rayLength){
     float flags=u.uv1.w;
     if(flags<0. || (flags>=65536. && flags<131072.) || uv.y<=0. ||
@@ -49,15 +64,20 @@ vec3 reflectedRooms(SurfaceUV u,vec2 uv,int matId,float lamps,float rayLength){
     float spacing=5.+mod(floor(houseSeed/4.),4.);
     float centre=entrance ? doorBay : 2.+mod(floor(houseSeed/11.),3.);
     float slot=mod(floor(baseUV.x)-centre,spacing);
-    bool autoFacade=facade && !authored && matId!=1;
+    bool office=facade && !authored && vBldSeed.x>=2097152.;
+    bool autoFacade=facade && !authored && (office || matId!=1);
     bool balconyExit=false;
     if (vBldSeed.w>.5 && baseUV.y>=1. && baseUV.y<24.)
         balconyExit=mod(floor(vBldSeed.w*exp2(1.-floor(baseUV.y))),2.)>.5;
-    bool stair=autoFacade && vBldSeed.z>=8.4 && slot<.5;
+    bool stair=autoFacade && !office && vBldSeed.z>=8.4 && slot<.5;
     bool upperBay=baseUV.y>=1.;
-    bool glazed=autoFacade && vBldSeed.z>=14. && upperBay &&
+    bool glazed=autoFacade && !office && vBldSeed.z>=14. && upperBay &&
         (slot==2. || (vBldSeed.z>=21. && spacing>=7. && slot==3.));
-    if(balconyExit) { paneLo=vec2(.246,.066);paneHi=vec2(.754,.798); }
+    bool lobby=office && entrance && !upperBay && floor(baseUV.x)==doorBay;
+    if(lobby) { paneLo=vec2(.197,.12);paneHi=vec2(.803,.810); }
+    else if(office && !upperBay) { paneLo=vec2(.112,.113);paneHi=vec2(.888,.835); }
+    else if(office) { paneLo=vec2(.137,.212);paneHi=vec2(.863,.822); }
+    else if(balconyExit) { paneLo=vec2(.246,.066);paneHi=vec2(.754,.798); }
     else if(glazed) { paneLo=vec2(.124,.205);paneHi=vec2(.876,.830); }
     else if(stair && upperBay) { paneLo=vec2(.238,.151);paneHi=vec2(.762,.843); }
     // Approximate the angular footprint in bay units. Integrate the pane
@@ -69,15 +89,17 @@ vec3 reflectedRooms(SurfaceUV u,vec2 uv,int matId,float lamps,float rayLength){
     if(pane<=0.)return vec3(0.);
     float face=mod(flags,65536.);
     vec2 faceSeed=vec2(mod(face,251.),floor(face/251.));
-    if(stair && upperBay) {
-        float hall=.56+.25*bldHash(faceSeed+vec2(floor(baseUV.x),.4));
-        return vec3(.82,.786,.65)*pane*hall*lamps;
+    if(lobby)return vec3(.46,.456,.397)*vec3(.46,.456,.397)*lamps*pane;
+    if(office) {
+        vec2 circuit=vec2(floor(floor(baseUV.x)/3.),floor(baseUV.y))+faceSeed;
+        vec4 lamp=officeLight(circuit,lamps);
+        return lamp.rgb*lamp.rgb*pane*lamp.w*.76;
     }
     vec2 id=floor(baseUV)+faceSeed;
-    float occupant=bldHash(id+vec2(8.31,2.77));
-    float on=smoothstep(.93-0.56*lamps,.98-0.56*lamps,occupant);
-    vec3 lamp=mix(vec3(1.,.59,.24),vec3(1.,.88,.64),bldHash(id+4.7));
-    return lamp*pane*on*lamps*(glazed?.79:1.);
+    vec4 lamp=homeLight(id,lamps);
+    // The facade lamp colours are display values. Convert the light
+    // before applying linear coverage, never square the pane visibility.
+    return lamp.rgb*lamp.rgb*pane*lamp.w*(glazed?.79:1.);
 }
 void main() {
     ivec2 p=ivec2(gl_GlobalInvocationID.xy),size=imageSize(reflectionImage);
@@ -113,7 +135,11 @@ void main() {
             }
             uint t=rayQueryGetIntersectionPrimitiveIndexEXT(q,false);Card c=cards[t/2u];
             vec2 b=rayQueryGetIntersectionBarycentricsEXT(q,false);
-            vec2 st=(t&1u)==0u?vec2(b.x+b.y,b.y):vec2(b.x,b.x+b.y);
+            vec2 st=cardST(t,b);
+            if(c.spare.z<0.) {
+                if(fenceHit(c,st,layers))rayQueryConfirmIntersectionEXT(q);
+                continue;
+            }
             if(textureLod(silhouettes,vec3(st,c.origin.w),0.).r>.35)rayQueryConfirmIntersectionEXT(q);
         }
     }
@@ -148,12 +174,23 @@ void main() {
                 emitted=reflectedRooms(u,uv,int(mat),lamps,rayQueryGetIntersectionTEXT(q,true));
         }
     }
-    else {normal=-ray;albedo=vec3(.16,.24,.085);}
+    else {
+        Card c=cards[t/2u];
+        if(c.spare.z< -1.5) {
+            normal=normalize(vec3(-ray.x,.53,-ray.z));
+            albedo=mix(vec3(.066,.123,.039),vec3(.11,.18,.043),c.spare.w);
+        } else if(c.spare.z<0.) {
+            normal=normalize(cross(c.u.xyz,c.v.xyz));
+            albedo=vec3(.11,.12,.14);
+        } else {normal=-ray;albedo=vec3(.16,.24,.085);}
+    }
     if(dot(normal,ray)>0.)normal=-normal;
     float lambert=max(dot(normal,sun.xyz),0.);
     vec3 ambient=mix(vec3(.23,.22,.19),vec3(.48,.53,.60),normal.y*.5+.5);
     vec3 color=albedo*(ambient+vec3(1,.97,.92)*lambert*1.9*(1.-lamps));
-    color+=emitted*vec3(3.35,1.44,.63);
+    // reflectedRooms already carries the room / stair lamp colour.
+    // Use scalar exposure. A second warm tint turns neutral halls orange.
+    color+=emitted*1.96;
     float distance=rayQueryGetIntersectionTEXT(q,true);
     color=mix(color,horizon.rgb,clamp(distance/1200.,0.,.35));
     imageStore(reflectionImage,p,vec4(clamp(color,vec3(0),vec3(3)),1));

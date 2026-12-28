@@ -22,7 +22,16 @@ and ride records.
 [Report an issue on the website](https://rezvivo.com/feedback) or
 [GitHub Issues](https://github.com/thpg/rezvivo/issues) · [License](LICENSE)
 
-## What's new in 0.8.2-alpha.1
+## What's new in 0.8.3-beta.1
+
+Open **History**, choose a ride and select **Ride charts**. Drag across a climb or an interval to zoom in. Move the cursor to compare power, heart rate, cadence and speed at the same instant. If you recorded a second power meter, you can see both readings and the difference between them. Charts are also available on your [ride page](https://rezvivo.com/me/rides).
+
+- **Workouts.** Descents no longer override the trainer’s power target. A sensor dropout during a workout won’t switch you to keyboard power.
+- **Riding in a group.** Riders anticipate crossing paths earlier, giving each other room before they reach a junction.
+- **Roads.** The map generator handles roundabouts, traffic islands and railway crossings more accurately. Dirt roads blend into the verge, including at forks and in patchy snow.
+- **Along the route.** Spectators turn and move more naturally. Nearby dogs stop at fences and give each other space.
+
+### Highlights from 0.8.2
 
 - Cars and cyclists now check for collisions along the curve of each lane. Riders can resume sooner when the way clears, and pedestrians with dogs make room earlier.
 - On a steady stretch, riders can take a drink. Watch the right hand reach down, bring the bottle to the lips and return it to the cage. The pedals pause on both reaches while the wheels keep rolling. Trainer readings and recorded power stay unchanged.
@@ -48,11 +57,11 @@ and ride records.
 
 <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.8.0-alpha.1/start.png"><img src="docs/screenshots/0.8.0-alpha.1/start-preview.webp" alt="New start menu and ride setup" width="900"></a>
 
-[More screenshots](#screenshots) · [Watch the rides](#videos) · [Release notes](https://github.com/thpg/rezvivo/releases/tag/v0.8.2-alpha.1)
+[More screenshots](#screenshots) · [Watch the rides](#videos) · [Release notes](https://github.com/thpg/rezvivo/releases/tag/v0.8.3-beta.1)
 
 ## Features
 
-Train on a smart trainer or explore the world in 3D. This guide covers the current project, including map-making tools. REZVIVO is in alpha; platform-specific and experimental features are identified below.
+Train on a smart trainer or explore the world in 3D. This guide covers the current project, including map-making tools. REZVIVO is in beta. Platform-specific and experimental features are identified below.
 
 Read the guide below or [browse all features on the website](https://rezvivo.com/#features).
 
@@ -108,7 +117,7 @@ Read the guide below or [browse all features on the website](https://rezvivo.com
 9. **Interval workouts.** Choose original built-in workouts or start intervals during an
     ordinary ride. The workout panel shows the profile, target, remaining time and progress.
     Pause, resume, skip an interval, restart or adjust the reference power by ±5 W while
-    training.
+    training. Keyboard power is disabled while a workout is active.
 
 10. **Automatic workout cues.** Start and resume by pedalling. Workouts pause after 5 seconds
     without pedalling, or 15 seconds in recovery and free-ride sections. Coloured gates appear
@@ -130,7 +139,8 @@ Read the guide below or [browse all features on the website](https://rezvivo.com
 14. **Metrics and ride recording.** Track power, heart rate, cadence, speed, gradient, time,
     distance, elevation gain, work and TSS. Configure FTP and training zones. Keep ride history
     and FIT recordings, with saved state for recovery after interruptions. Manual controls and
-    simulation are kept separate from real training measurements.
+    simulation are kept separate from real training measurements. Open **Ride charts** in a
+    saved activity to inspect an interval and compare both power meters when available.
 
 </details>
 
@@ -253,7 +263,7 @@ Read the guide below or [browse all features on the website](https://rezvivo.com
 
 </details>
 
-Built with Free Pascal and Castle Game Engine, REZVIVO is in **alpha**.
+Built with Free Pascal and Castle Game Engine, REZVIVO is in **beta**.
 Development is on **PC (Windows x86-64)**, and an **Android build has been
 successfully tested**. The other CGE platforms listed above remain theoretical
 porting targets for REZVIVO and still need adaptation and validation. Graphics
@@ -266,8 +276,8 @@ portrait and landscape layouts and is still being refined across devices.
 
 REZVIVO combines indoor cycling workouts with free exploration of OpenStreetMap
 in 3D. It may suit you if you want to choose a starting point, follow a route or
-explore on foot, by bike or in free flight. It is an **open-source alpha**;
-graphics, device compatibility and features are still being refined.
+explore on foot, by bike or in free flight. It is an **open-source beta**.
+Graphics, device compatibility and features are still being refined.
 
 These apps share parts of the indoor cycling space, with different approaches:
 

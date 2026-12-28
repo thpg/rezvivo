@@ -101,9 +101,72 @@ def check(ctx, hooks):
     print(f"PASS {width * height} skin lighting samples", ctx.info["GL_RENDERER"])
 
 
+def check_tissue_shadows(ctx, path):
+    """Compile both real hooks in the same order used by a rider material."""
+    skin = path.read_text(encoding="utf-8-sig")
+    start = skin.index("'void PLUG_material_occlusion(", skin.index("'void PLUG_rider_environment_surface(", skin.index("rsTissueSpan")))
+    hooks = skin[start:skin.index("'void PLUG_physical_light_contribution(", start)]
+    hooks = "\n".join(re.findall(r"'([^']*)'\s*\+\s*#10", hooks))
+    source = path.with_name("RiderScreenLighting.pas").read_text(encoding="utf-8-sig")
+    code = source.split("const RIDER_SCREEN_SUN_GLSL =", 1)[1].split("implementation", 1)[0]
+    code = "\n".join(re.findall(r"^\s*'([^']*)'#10", code, re.M))
+    code = code.replace("/* PLUG: rider_shadow_diffusion (span) */", "PLUG_rider_shadow_diffusion(span);")
+    frag = GLOBALS + "float rsTissueSpan;\n" + hooks + "\n" + code + """
+void main(){
+    int zone=int(gl_FragCoord.y);
+    rsTissueSpan=zone==0?.24:(zone==1?1.2:4.);
+    rsEye=zone==3?1.:0.;
+    rsThermal=zone==4?1.:0.;
+    rsSkinMark=zone==5?-2.4:(zone==6?.68:0.);
+    vec4 bounce=vec4(1.);
+    PLUG_material_occlusion(bounce);
+    result=vec4(bounce.rgb,riderSunVisibility(.25));
+}
+"""
+    width, height = 41, 7
+    program = ctx.program(vertex_shader=VERTEX, fragment_shader=frag)
+    vao = ctx.vertex_array(program, [])
+    target = ctx.simple_framebuffer((width, height), components=4, dtype="f4")
+    tex = ctx.texture((width, height), 1, dtype="f4")
+    split = width // 2
+    try:
+        # Keep the direction identical within rows for centred sampling.
+        boundary = np.broadcast_to(np.arange(width) >= split, (height, width))
+        tex.write(np.ascontiguousarray(boundary, dtype="f4").tobytes())
+        tex.filter = gl.NEAREST, gl.NEAREST
+        tex.repeat_x = tex.repeat_y = False
+        tex.use(0)
+        program["riderScreenShadow"] = 0
+        program["riderScreenView"] = (0, 0, width, height)
+        target.use()
+
+        def run(strength):
+            program["riderScreenStrength"] = strength
+            vao.render(gl.TRIANGLES, vertices=3)
+            return np.frombuffer(target.read(components=4, dtype="f4"), dtype="f4").reshape(height, width, 4)
+
+        assert np.allclose(run(0)[:, :, 3], .77)
+        result = run(1)
+        assert np.isfinite(result).all() and result.min() >= 0 and result.max() <= 1
+        vis = result[:, :, 3]
+        assert np.allclose(vis.sum(axis=1), split)
+        assert (np.diff(vis) <= 1e-6).all()
+        assert np.allclose(vis[[0, 3, 4, 5]], (~boundary)[[0, 3, 4, 5]])
+        assert np.allclose(vis[:, :split - 2], 1) and np.allclose(vis[:, split + 2:], 0)
+        assert 0 < vis[1, split] < vis[2, split] < .5
+        assert np.allclose(result[:6, :, :3], 1)
+        rgb = result[-1, 0, :3]
+        assert .44 < rgb[2] < rgb[1] < rgb[0] < .66
+        print("PASS projected skin shadows, crease and non-skin controls", rgb)
+    finally:
+        for obj in (tex, target, vao, program):
+            obj.release()
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Enable assertions for this test")
     path = Path(__file__).resolve().parents[2] / "Bikeparametric/RiderSkinShader.pas"
     with gl.create_standalone_context(require=330) as context:
         check(context, material_hooks(path))
+        check_tissue_shadows(context, path)

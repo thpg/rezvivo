@@ -4,12 +4,50 @@ uses SysUtils, Math, CastleVectors, Osm3dGeoMath, Osm3dGeoTileGrid,
   Osm3dHeightmap, Osm3dOsmData, Osm3dWaterLevel, Osm3dGeomTerrain,
   Osm3dGeomSurface, Osm3dGeomBridges, Osm3dGeomMesh, Osm3dFitHeightLayer,
   Osm3dChunk, Osm3dGeomBuilder, Osm3dStudioSettings, Osm3dSceneAssembler,
-  Osm3dGeomVegetation, Osm3dGroundComposite, Osm3dGeomFences;
+  Osm3dGeomVegetation, Osm3dGroundComposite, Osm3dGeomFences, Osm3dQuayEdges;
 
 procedure Check(Ok:Boolean;const Msg:string);
 begin if not Ok then raise Exception.Create(Msg) end;
 procedure Near(A,B:Double;const Msg:string);
 begin Check(Abs(A-B)<0.03,Format('%s: %.4f expected %.4f',[Msg,A,B])) end;
+
+procedure RiverDeck(const Kind:string;Custom:Boolean);
+var Grid:TGeoTileGrid;HM:THeightmap;DS:TOSMDataset;Proj:TLocalProjection;
+    Id:TGeoTileId;Box:TLatLonBox;Way:TOSMWay;L:TWaterLevelField;I,J:Integer;
+    H,Last:Single;
+  procedure AddNode(N:Int64;X,Z:Single);
+  begin DS.AddNode(TOSMNode.Create(N,Proj.Unproject(X,Z))) end;
+begin
+  Grid:=TGeoTileGrid.Create(15,256,55.75);Id:=Grid.TileAt(TLatLon.Make(55.75,37.6));
+  Box:=Grid.TileBox(Id);Proj:=TLocalProjection.Create(Box.Center);
+  HM:=THeightmap.Create(256,256,Box);DS:=TOSMDataset.Create;L:=nil;
+  try
+    for J:=0 to 255 do for I:=0 to 255 do HM[I,J]:=20;
+    AddNode(1,-27,0);AddNode(2,27,0);AddNode(3,0,-180);AddNode(4,0,180);
+    AddNode(5,35,-180);AddNode(6,35,180);
+    Way:=TOSMWay.Create(10);Way.NodeRefs:=[1,2];Way.Tags.Add('highway','secondary');
+    Way.Tags.Add('bridge','yes');
+    if Custom then Way.Tags.Add('rezvivo:bridge_details','{}');
+    DS.AddWay(Way);
+    Way:=TOSMWay.Create(11);Way.NodeRefs:=[3,4];Way.Tags.Add('waterway',Kind);
+    Way.Tags.Add('width','16');DS.AddWay(Way);
+    Way:=TOSMWay.Create(12);Way.NodeRefs:=[5,6];Way.Tags.Add('waterway','canal');
+    Way.Tags.Add('width','6');DS.AddWay(Way);
+    Way:=TOSMWay.Create(13);Way.Tags.Add('man_made','bridge');Way.Tags.Add('surface','paved');DS.AddWay(Way);
+    Check(TLanduseBuilder.ClassifyTags(Way.Tags)=lkNone,'structure outline paved over channel');
+    L:=TWaterLevelField.Create(HM,DS,Proj,15,nil,True);
+    H:=L.Apply(0,0,20);
+    if Custom or (Kind='stream') then Near(H,20,'unaltered stream or custom bridge')
+    else Near(H,17.6,'river center clearance');
+    Near(L.Apply(35,0,20),20,'unconnected canal lowered');
+    Last:=H;
+    for I:=1 to 155 do begin
+      H:=L.Apply(0,I,20);
+      Check((H>=Last-0.01) and (H<Last+0.07),'river profile discontinuity');Last:=H
+    end;
+    Near(H,20,'river recovery')
+  finally L.Free;DS.Free;HM.Free;Proj.Free;Grid.Free end
+end;
 
 procedure TestCrossing(const WaterKind,RoadTag,WaterTag:string;NodeFord,Protect:Boolean);
 var Grid:TGeoTileGrid;HM:THeightmap;DS:TOSMDataset;Proj:TLocalProjection;
@@ -85,6 +123,49 @@ begin
   finally WaterMesh.Free;Terrain.Free;Sampler.Free;Fit.Free;Levels.Free;DS.Free;HM.Free;Proj.Free;Grid.Free end;
 end;
 
+procedure TestQuay(Levels:TWaterLevelField;RiseB:Single;Reverse,Paved:Boolean);
+var C:TGroundCompositeMesh;A,B,W0,W1,E,L,R,T,Added,I:Integer;
+    Mat:TGroundMaterialId;VA,VB,VC,Normal:TVector3;
+  function At(X,Y,Z:Single;M:TGroundMaterialId):Integer;
+  begin
+    Result:=C.AddCompVert(C.Pool.Add(Vector3(X,Y,Z),Vector3(0,1,0)),
+      Vector2(X/10,Z/10),Int64(981),M)
+  end;
+begin
+  C:=TGroundCompositeMesh.Create;
+  try
+    if Paved then Mat:=GROUND_MAT_ROAD_FOOTWAY else Mat:=GROUND_MAT_GRASS;
+    A:=At(-3,24,30,Mat);B:=At(3,20+RiseB,30,Mat);
+    E:=At(0,24,33,Mat);
+    C.AppendTriangle(B,A,E,17);
+    W0:=At(-3,24,30,GROUND_MAT_WATER);W1:=At(3,20+RiseB,30,GROUND_MAT_WATER);
+    L:=At(-3,20,19,GROUND_MAT_WATER);R:=At(3,20,19,GROUND_MAT_WATER);
+    if Reverse then C.AppendTriangle(W1,W0,L,29) else C.AppendTriangle(W0,W1,L,29);
+    C.AppendTriangle(L,W1,R,29);
+    Added:=BuildQuayEdges(C,Levels);
+    Near(C.PositionOf(A).Y,24,'original dry lip');
+    Near(C.PositionOf(B).Y,20+RiseB,'dry lip at opposite end');
+    if not Paved then begin
+      Check(Added=0,'natural bank has no retaining wall');
+      Near(C.PositionOf(W0).Y,24,'natural bank preserved');Exit
+    end;
+    Near(C.PositionOf(W0).Y,20,'water below the quay');
+    Near(C.PositionOf(W1).Y,20,'level water for the whole width');
+    Check(Added=1+Ord(RiseB>0),'wall along shared boundary only');
+    Check(C.OsmIdOf(W0)=981,'water source survives a hard normal split');
+    for T:=3 to C.TriangleCount-1 do begin
+      Check(C.TriTileKeyOf(T)=29,'retaining face follows the water tile');
+      I:=C.Indices[3*T];VA:=C.PositionOf(I);VB:=C.PositionOf(C.Indices[3*T+1]);
+      VC:=C.PositionOf(C.Indices[3*T+2]);Normal:=C.NormalOf(I);
+      Near(C.UVOf(I).Y*10,VA.Y-20,'wet line uses water datum');
+      Near(C.UVOf(C.Indices[3*T+1]).Y*10,VB.Y-20,'wet line is continuous');
+      Check((Normal.Z< -0.999) and ((VB.X-VA.X)*(VC.Y-VA.Y)-(VB.Y-VA.Y)*(VC.X-VA.X)<0),
+        'both winding and hard normals point to the water')
+    end;
+    Check(BuildQuayEdges(C,Levels)=0,'no duplicate quay geometry')
+  finally C.Free end
+end;
+
 procedure TestLake;
 var Grid:TGeoTileGrid;Id:TGeoTileId;Box:TLatLonBox;HM:THeightmap;
   DS:TOSMDataset;Proj:TLocalProjection;Way:TOSMWay;Levels:TWaterLevelField;
@@ -125,7 +206,11 @@ begin
     Way:=TOSMWay.Create(11);Way.NodeRefs:=[3,4,5,6,3];Way.Tags.Add('natural','water');Way.Tags.Add('water','lake');DS.AddWay(Way);
     Levels:=TWaterLevelField.Create(HM,DS,Proj,15);
     Near(Levels.Apply(0,0,100),20,'lake keeps its level');
-    Writeln('PASS lake level preserved');
+    TestQuay(Levels,4,False,True);
+    TestQuay(Levels,2,True,True);
+    TestQuay(Levels,0,False,True);
+    TestQuay(Levels,4,True,False);
+    Writeln('PASS lake level and shared quay edges');
     DS.AddNode(TOSMNode.Create(7,Proj.Unproject(0,0)));
     DS.AddNode(TOSMNode.Create(8,Proj.Unproject(0,0)));
     Sampler:=TTerrainSampler.Create(HM,Proj,2,15,1,nil,nil,Levels);
@@ -138,6 +223,28 @@ begin
       CheckWall('wall','',-24,30,24,30,2.0);
     finally Sampler.Free end;
     Writeln('PASS bank parapet, orientation, measured and inland wall heights');
+    FreeAndNil(Levels);
+    DS.FindNode(7).Position:=Proj.Unproject(-12,30);
+    DS.FindNode(8).Position:=Proj.Unproject(12,30);
+    DS.AddNode(TOSMNode.Create(9,Proj.Unproject(0,30.18)));
+    DS.AddNode(TOSMNode.Create(10,Proj.Unproject(0,-30)));
+    DS.FindWay(11).NodeRefs:=[3,10,4,5,8,9,7,6,3];
+    Way:=TOSMWay.Create(12);Way.NodeRefs:=[7,6];Way.Tags.Add('barrier','retaining_wall');DS.AddWay(Way);
+    Way:=TOSMWay.Create(13);Way.NodeRefs:=[8,5];Way.Tags.Add('man_made','quay');DS.AddWay(Way);
+    Levels:=TWaterLevelField.Create(HM,DS,Proj,15);
+    Near(Levels.Apply(-18,30.06,23),23,'dry behind retaining wall');
+    Near(Levels.Apply(18,30.06,23),23,'reversed quay');
+    Near(Levels.Apply(-18,29,23),20,'wet side of wall');
+    Near(Levels.Apply(-18,30.06,18),20,'low bank does not pull water below its level');
+    Near(Levels.Apply(0,30.22,23),20,'unbridged gap left open');
+    FreeAndNil(Levels);
+    Way:=TOSMWay.Create(14);Way.NodeRefs:=[9,10];Way.Tags.Add('bridge','yes');
+    Way.Tags.Add('highway','secondary');DS.AddWay(Way);
+    Levels:=TWaterLevelField.Create(HM,DS,Proj,15);
+    Near(Levels.Apply(0,30.22,23),23,'gap under a road deck follows water edge');
+    Near(Levels.Apply(0,29,23),20,'wet side still flat under deck');
+    Near(Levels.Apply(0,-30.05,23),20,'opposite natural shore unchanged');
+    Writeln('PASS retained bank at interrupted walls and open shores');
   finally Levels.Free;DS.Free;HM.Free;Proj.Free;Grid.Free end;
 end;
 
@@ -202,6 +309,7 @@ begin
 end;
 
 begin
+  RiverDeck('river',False);RiverDeck('canal',False);RiverDeck('stream',False);RiverDeck('river',True);
   TestCrossing('stream','','',False,True);
   TestCrossing('ditch','','',False,True);
   TestCrossing('drain','','no',False,True);

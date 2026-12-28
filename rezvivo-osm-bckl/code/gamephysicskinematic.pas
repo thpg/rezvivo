@@ -336,9 +336,9 @@ begin
   if FState.TrafficSteeringActive then begin
     if Backing then begin
       if FState.AppliedPowerWatts<=0 then FState.CurrentSpeed:=0;
-      FState.CurrentSpeed:=Min(FState.CurrentSpeed,Min(0.7,
+      FState.CurrentSpeed:=Min(FState.CurrentSpeed,Min(RiderBackingSpeed,
         Max(0,TVector3.DotProduct(FState.WorldPosition-FState.TrafficSteeringTarget,FState.ForwardDir))/FixedDelta));
-    end else FState.CurrentSpeed:=Min(FState.CurrentSpeed,2.5);
+    end else FState.CurrentSpeed:=Min(FState.CurrentSpeed,RiderBypassSpeed);
     { Near a stopped nose, turn the actual collision-tested body first.
       Forward creep during that turn would hit it before reaching the path. }
     if TVector3.DotProduct(FState.ForwardDir,MoveDir)<0.98 then begin

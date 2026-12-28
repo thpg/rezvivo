@@ -44,6 +44,25 @@ const
     '    float detail=texture2D(dream_rock,vec2(p.x*.62+p.z*.48,p.y*.73)).r;'+#10+
     '    return vec3(layer*(.92+.40*crack+.82*(detail-.28)));'+#10+
     '#else'+#10+
+    '    // Rounded rocks have a coarser fracture and weathered face than'+#10+
+    '    // cut masonry. Tilt a seam in world space so it wraps the shoulders.'+#10+
+    '    if(dream_beds<-.5){'+#10+
+    '        vec3 fine=uv*4.44+vec3(.217,.641,.731);'+#10+
+    '        float grit=dot(w,vec3(texture2D(dream_rock,fine.zy).g,'+#10+
+    '                              texture2D(dream_rock,fine.xz).g,'+#10+
+    '                              texture2D(dream_rock,fine.xy).g))-.295;'+#10+
+    '        float strata=dot(p,vec3(.46,2.38,-.76))+crack*.27+grit*.74;'+#10+
+    '        float a=dreamLayer(strata),b=dreamLayer(strata*5.21);'+#10+
+    '        float px=max(fwidth(strata),.0001);'+#10+
+    '        float lens=(1.-smoothstep(.028,.057+px,abs(fract(strata)-.5)))*'+#10+
+    '                   (1.-smoothstep(.074,.36,px))*smoothstep(.37,.84,a);'+#10+
+    '        float coat=smoothstep(.22,.91,n.y+.49*crack+grit*1.63+.32*b);'+#10+
+    '        float lichen=coat*smoothstep(.033,.134,grit+crack*.11+.08*(a-.5));'+#10+
+    '        vec3 earth=mix(vec3(.701,.738,.826),vec3(1.05,1.,.905),a);'+#10+
+    '        earth*=1.+.139*(b-.5)*(1.-smoothstep(.063,.25,px));'+#10+
+    '        earth=mix(earth,vec3(1.063,1.15,.793),.76*lichen);'+#10+
+    '        return (earth+vec3(.26,.256,.237)*lens)*clamp(.97+crack+.93*grit,.42,1.47);'+#10+
+    '    }'+#10+
     '    if(dream_beds<.5) return vec3(.90+crack*.70);'+#10+
     '    vec2 q=mat2(.81,-.59,.59,.81)*p.xz;'+#10+
     '    float drift=texture2D(dream_rock,q*.006+vec2(.27,.12)).g-.295;'+#10+

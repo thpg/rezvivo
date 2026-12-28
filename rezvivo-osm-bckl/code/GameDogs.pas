@@ -37,12 +37,14 @@ type
     FCamera: TVector3;
     FView: TRiderVisibilityContext;
     FQuery: TVergeQuery;
-    FSurveyArea: TDogVicinity;
+    FSurveyArea,FLooseArea: TDogVicinity;
     FWalkArea: array[0..LeadCount-1] of TDogVicinity;
     FModels: TDogCatalogue;
     FRender: TDogFramePipeline;
     FLod: array[0..LeadCount] of TDogDetail;
     function FootQuery(const Dog: TDogState): TSpectatorSurfaceQuery;
+    function ContactsFor(const Dog: TDogState; var Area: TDogVicinity;
+      var Contacts: TDogContacts): PDogContacts;
     function FindOwner(Owner: Integer): Integer;
     function Surface(const XZ: TVector3; Reference: Single; out P: TVector3): Boolean;
     function FreeRoad(const Roads: TTravelRoads; var Search: TDogSearch): Boolean;
@@ -58,6 +60,7 @@ type
     procedure Invalidate;
     procedure RemoveOwner(Index: Integer);
     procedure TryCompanion(Owner,Serial: Integer; A: TPhysicalAgent; Footway: Boolean);
+    function OwnerWaiting(Index: Integer): Boolean;
     function OnLead(Index: Integer): Boolean; inline;
     procedure UpdateCompanion(Index: Integer; A: TPhysicalAgent; Footway: Boolean; Dt: Single);
     procedure UpdateLoose(Avatar: TPhysicalAgent; const Riders: TSpectatorPassers;
@@ -103,6 +106,7 @@ procedure TStreetDogs.Reset;
 var I: Integer;
 begin
   Invalidate;
+  FLooseArea:=Default(TDogVicinity);
   FSurveyArea:=Default(TDogVicinity);
   for I:=0 to High(FWalkArea) do FWalkArea[I]:=Default(TDogVicinity);
   FState:=Default(TDogReplay);
@@ -126,6 +130,41 @@ end;
 function TStreetDogs.OnLead(Index: Integer): Boolean;
 begin
   Result:=FindOwner(Index)>=0;
+end;
+
+function TStreetDogs.OwnerWaiting(Index: Integer): Boolean;
+var I: Integer;
+begin
+  I:=FindOwner(Index);
+  Result:=(I>=0) and FState.Leads[I].Blocked;
+end;
+
+function TStreetDogs.ContactsFor(const Dog: TDogState; var Area: TDogVicinity;
+  var Contacts: TDogContacts): PDogContacts;
+var I: Integer;
+  procedure Add(const Other: TDogState);
+  begin
+    if (Other.Action=daAbsent) or (Other.Owner=Dog.Owner) or
+       ((Other.Position-Dog.Position).LengthSqr>Sqr(3.0)) then Exit;
+    with Contacts.Others[Contacts.Count] do begin
+      DogBody(FModels.Models[Other.Breed],Other.Position,Other.Forward,Body);
+      OnLead:=Other.Owner>=0;
+      if OnLead then Handler:=Other.Guide.Origin;
+    end;
+    Inc(Contacts.Count);
+  end;
+begin
+  Result:=nil;
+  if not FViewEnabled or
+     ((Dog.Position-FCamera).LengthSqr>Sqr(DogContactRange+4*Ord(Dog.Blocked))) then Exit;
+  { A companion shares the handler's local obstacle list. Only a nearby
+    runner needs a separate query. No per-frame tile or mesh traversal. }
+  if Dog.Owner<0 then RefreshVicinity(Area,FQuery,Dog.Position);
+  Contacts.Nearby:=@Area;
+  Contacts.Count:=0;
+  for I:=0 to High(FState.Leads) do Add(FState.Leads[I]);
+  Add(FState.Loose);
+  if (Contacts.Count>0) or (Length(Area.Objects)>0) then Result:=@Contacts;
 end;
 
 procedure TStreetDogs.RemoveOwner(Index: Integer);
@@ -182,6 +221,7 @@ end;
 
 procedure TStreetDogs.TryCompanion(Owner,Serial: Integer; A: TPhysicalAgent; Footway: Boolean);
 var I: Integer; B: TDogBreed; F,P: TVector3; Dog: TDogState; Width,Gap: Single;
+    Contacts: TDogContacts;
 begin
   Inc(FState.Walkers);
   if (DogRoll(FSeed,Serial,1) mod 100<69) or OnLead(Owner) then Exit;
@@ -193,6 +233,9 @@ begin
     RefreshVicinity(FWalkArea[I],FQuery,A.State.WorldPosition);
     Width:=HandlerClearance(FWalkArea[I],A.State.WorldPosition,F,DogRight(F),WalkingWidth(A,Footway));
     StartCompanion(Dog,Serial,Owner,B,A.State.WorldPosition,F,Width);
+    if not DogRouteClear(FWalkArea[I],A.State.WorldPosition,Dog.Position,Gap) then Exit;
+    if (ContactsFor(Dog,FWalkArea[I],Contacts)<>nil) and
+       not DogStepClear(Contacts,FModels.Models[B],Dog.Position,F,Dog.Position,F) then Exit;
     if not DogRouteClear(FWalkArea[I],Dog.Position-F*0.36,Dog.Position+F*0.48,Gap) then Exit;
     if not Surface(Dog.Position,A.State.WorldPosition.Y,P) or
       Obstructed(A,A.State.WorldPosition,P) then Exit;
@@ -215,6 +258,7 @@ end;
 
 procedure TStreetDogs.UpdateCompanion(Index: Integer; A: TPhysicalAgent; Footway: Boolean; Dt: Single);
 var I: Integer; F,P,Q,Test,V: TVector3; Width,Y,GroundGrade,T,Span: Single;
+    Contacts: TDogContacts;
 begin
   I:=FindOwner(Index);
   if (I<0) or (Dt<=0) then Exit;
@@ -266,7 +310,8 @@ begin
     Y:=Position.Y+(Y-Position.Y)*T;
   end;
   WalkCompanion(FState.Leads[I],FModels.Models[FState.Leads[I].Breed],
-    P,F,Abs(A.State.CurrentSpeed),Width,Y,GroundGrade,Dt,FootQuery(FState.Leads[I]));
+    P,F,Abs(A.State.CurrentSpeed),Width,Y,GroundGrade,Dt,FootQuery(FState.Leads[I]),
+    ContactsFor(FState.Leads[I],FWalkArea[I],Contacts));
 end;
 
 function TStreetDogs.FreeRoad(const Roads: TTravelRoads; var Search: TDogSearch): Boolean;
@@ -409,8 +454,10 @@ end;
 procedure TStreetDogs.UpdateLoose(Avatar: TPhysicalAgent; const Riders: TSpectatorPassers;
   Query: TDogRoadQuery; const Camera: TVector3; Dt: Single);
 var N,I: Integer; P: TVector3; Probe: TSpectatorSurfaceQuery;
+    Contacts: TDogContacts;
 begin
   if (Avatar=nil) or (Dt<=0) then Exit;
+  FCamera:=Camera;
   Dt:=Min(Dt,0.50);
   { A dismount removes this target from the passers. Finish any
     pursuit already in view, including the return along the verge. }
@@ -429,7 +476,8 @@ begin
   Probe:=FootQuery(FState.Loose);
   N:=Max(1,Ceil(Dt*40));
   for I:=1 to N do
-    StepLooseDog(FState.Loose,FModels.Models[FState.Loose.Breed],FState.Trail,Riders,Dt/N,Probe);
+    StepLooseDog(FState.Loose,FModels.Models[FState.Loose.Breed],FState.Trail,Riders,Dt/N,Probe,
+      ContactsFor(FState.Loose,FLooseArea,Contacts));
 end;
 
 procedure TStreetDogs.Offer(const Dog: TDogState; Slot: Integer; const Context: TRiderVisibilityContext;
@@ -453,7 +501,7 @@ begin
   V^.Breed:=Dog.Breed;
   V^.Motion:=Dog.Motion;
   if Dist<12+2*Ord(FLod[Slot]=ddNear) then V^.Detail:=ddNear
-  else if Dist<36+4*Ord(FLod[Slot]=ddMedium) then V^.Detail:=ddMedium
+  else if Dist<DogContactRange+4*Ord(FLod[Slot]=ddMedium) then V^.Detail:=ddMedium
   else V^.Detail:=ddFar;
   FLod[Slot]:=V^.Detail;
 end;
@@ -537,7 +585,7 @@ var Rows: TJSONArray; V: TDogViews; I: Integer;
       'serial',Dog.Serial,'owner',Dog.Owner,'target',UIntToStr(Dog.Target),'speed',Dog.Motion.Speed,
       'phase',Dog.Motion.Phase,'clock',Dog.Motion.Clock,'look',Dog.Motion.Look,'sniff',Dog.Motion.Sniff,
       'station',Dog.Station,'side',Dog.Side,'x',Dog.Position.X,'y',Dog.Position.Y,'z',Dog.Position.Z,
-      'dx',Dog.Forward.X,'dz',Dog.Forward.Z]);
+      'dx',Dog.Forward.X,'dz',Dog.Forward.Z,'blocked',Dog.Blocked]);
     Rows.Add(O);
     for J:=0 to V.Count-1 do
       if (V.Items[J].Serial=Dog.Serial) and (V.Items[J].OnLead=(Dog.Owner>=0)) then begin

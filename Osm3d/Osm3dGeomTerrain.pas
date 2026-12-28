@@ -194,6 +194,9 @@ type
     { Y at (Lat,Lon) with triangle-barycentric interpolation. P outside
       Box → clamped to the nearest node. }
     function SampleAt(const P: TLatLon): Single;
+    { Same triangular terrain and FIT correction, prior to shoreline
+      blending. Use only on the dry side of a mapped bank crossing. }
+    function SampleOnLand(const P:TLatLon):Single;
 
     { СЫРОЙ DEM в точке (без FIT-коррекции), билинейно по узловой решётке —
       для строителя мостов (пролёт над естественным рельефом, не над насыпью).
@@ -1233,7 +1236,7 @@ begin
   Result := True;
 end;
 
-function TTerrainSampler.SampleAt(const P: TLatLon): Single;
+function TTerrainSampler.SampleOnLand(const P: TLatLon): Single;
 var
   CellFX, CellFZ: Double;
   CellX, CellZ: Integer;
@@ -1281,6 +1284,12 @@ begin
     Result := (1 - FZ) * H_NW + (FZ - FX) * H_SW + FX * H_SE
   else
     Result := (1 - FX) * H_NW + (FX - FZ) * H_NE + FZ * H_SE;
+end;
+
+function TTerrainSampler.SampleAt(const P:TLatLon):Single;
+begin
+  if Length(FHeights)=0 then Exit(0);
+  Result:=SampleOnLand(P);
   { Evaluate after interpolation: even a pond smaller than a DEM cell
     gets one exact level; interpolating corrected nodes would tilt it. }
   if FWaterLevels <> nil then Result := FWaterLevels.ApplyGeo(P, Result);

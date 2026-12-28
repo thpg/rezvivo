@@ -9,7 +9,7 @@ interface
 uses Math, SysUtils, Generics.Collections, Osm3dOsmData, Osm3dGeoMath;
 
 type
-  TPlacementPurpose = (ppGarden, ppLighting);
+  TPlacementPurpose = (ppGarden, ppLighting, ppUnderstory);
   TPlacementMask = class
   private type
     TSite = record
@@ -36,7 +36,7 @@ type
     function HasPriority(I:Integer): Boolean;
     procedure MaskSegment(AX,AZ,BX,BZ,LargeDistance,SmallDistance:Double;Home:Boolean);
     procedure MaskPolygon(const MP:TPolygonMultipolygon; Kind:TArea);
-    class function AreaKind(Tags:TOSMTags): TArea; static;
+    class function AreaKind(Tags:TOSMTags;Purpose:TPlacementPurpose): TArea;static;
   protected
     function IsInferred(I:Integer):Boolean;inline;
     class function HomeBuilding(Tags:TOSMTags):Boolean;static;
@@ -125,7 +125,7 @@ begin
     Site.Seed:=Seed;
     Site.Small:=Small;
     Next:=FirstInCell(U,V);
-    Allowed:=FPurpose=ppLighting;
+    Allowed:=FPurpose<>ppGarden;
     Blocked:=False;
   end;
   FCells.AddOrSetValue(CellKey(U,V),FCount);
@@ -182,7 +182,7 @@ begin
 end;
 
 
-class function TPlacementMask.AreaKind(Tags:TOSMTags):TArea;
+class function TPlacementMask.AreaKind(Tags:TOSMTags;Purpose:TPlacementPurpose):TArea;
 var Landuse,Surface,Building:string;
 begin
   if (Tags.HasKey('building') and not Tags.HasKeyValue('building','no')) or
@@ -198,10 +198,9 @@ begin
        ((Building='yes')and(Tags.Get('addr:housenumber')<>'')) then Exit(arHome);
     Exit(arBuilding);
   end;
-  { Positive evidence is required. A residential polygon never overrides
-    a more specific use such as a school, parking lot or allotment. }
-  if Tags.HasKey('amenity') or Tags.HasKey('leisure') or Tags.HasKey('sport') or
-     Tags.HasKey('natural') or Tags.HasKey('waterway') or Tags.HasKey('water') or
+  { A residential polygon never overrides a more specific use. }
+  if Tags.HasKey('amenity') or Tags.HasKey('sport') or
+     Tags.HasKey('waterway') or Tags.HasKey('water') or
      Tags.HasKey('aeroway') or Tags.HasKey('railway') or Tags.HasKey('area:highway') or
      Tags.HasKey('parking') or Tags.HasKey('power') or Tags.HasKey('man_made') or
      Tags.HasKey('construction') or Tags.HasKey('indoor') or Tags.HasKey('playground') or
@@ -211,6 +210,19 @@ begin
   if (Surface<>'') and (Surface<>'grass') and (Surface<>'earth') and (Surface<>'ground') then
     Exit(arSolid);
   Landuse:=Tags.GetLower('landuse');
+  if Purpose=ppUnderstory then begin
+    { Only a cluster on verified turf or a forest edge can start a proposal.
+      Protect fields with a dedicated use, including enclosed roundabouts. }
+    if Tags.HasKey('highway') or
+       (Tags.HasKey('leisure') and not (Tags.HasKeyValue('leisure','park') or
+          Tags.HasKeyValue('leisure','nature_reserve'))) or
+       (Tags.HasKey('natural') and not (Tags.HasKeyValue('natural','wood') or
+          Tags.HasKeyValue('natural','grassland'))) or
+       ((Landuse<>'') and (Landuse<>'forest') and (Landuse<>'meadow') and (Landuse<>'grass'))
+      then Exit(arSolid);
+    Exit(arIgnore)
+  end;
+  if Tags.HasKey('natural') or Tags.HasKey('leisure') then Exit(arSolid);
   if (Landuse='residential') or (Landuse='grass') or (Landuse='village_green') then
     Exit(arGarden);
   if (Landuse<>'') or Tags.HasKey('highway') then Exit(arSolid);
@@ -279,12 +291,12 @@ end;
 procedure TPlacementMask.MaskMap(Dataset:TOSMDataset; Projection:TLocalProjection);
 var Way:TOSMWay; Rel:TOSMRelation; Node,A,B:TOSMNode; Kind:TArea;
     MP:TPolygonMultipolygon; Parts:TMultipolygonArray; U,V:TVector3;
-    K:Integer; RT,RS,Width:Double;
+    K:Integer; RT,RS,Width,Clearance:Double;
 begin
   if (FCount=0) or (Dataset=nil) or (Projection=nil) then Exit;
   for Rel in Dataset.Relations.Values do begin
     if (Rel=nil) or not Rel.Tags.HasKeyValue('type','multipolygon') then Continue;
-    Kind:=AreaKind(Rel.Tags);
+    Kind:=AreaKind(Rel.Tags,FPurpose);
     if Kind=arIgnore then Continue;
     Parts:=BuildMultipolygonsFromRelation(Rel,Dataset,Projection);
     for K:=0 to High(Parts) do MaskPolygon(Parts[K],Kind);
@@ -292,7 +304,7 @@ begin
   for Way in Dataset.Ways.Values do begin
     if (Way=nil) or (Way.Tags.Count=0) then Continue;
     if Way.IsClosed then begin
-      Kind:=AreaKind(Way.Tags);
+      Kind:=AreaKind(Way.Tags,FPurpose);
       if Kind<>arIgnore then begin
         MP:=BuildMultipolygonFromWay(Way,Dataset,Projection);
         MaskPolygon(MP,Kind);
@@ -300,21 +312,26 @@ begin
     end;
     { Road widths, including shoulders and tapers, arrive separately from
       the road generator. Also protect paths omitted by its classification. }
-    Width:=0;
+    Width:=0; Clearance:=0.62;
     if Way.Tags.HasKey('railway') or Way.Tags.HasKey('waterway') or
        Way.Tags.HasKey('power') then begin RT:=6.0; RS:=4.0 end
     else if Way.Tags.HasKey('barrier') or Way.Tags.HasKeyValue('natural','tree_row') then
       begin RT:=2.8; RS:=1.5 end
     else if Way.Tags.HasKey('highway') then begin
       RT:=3.4; RS:=2.4;
-      if FPurpose=ppLighting then Width:=Max(1.0,TRoadBuilder.ClassWidth(Way.Tags));
+      if FPurpose in [ppLighting,ppUnderstory] then Width:=Max(1.0,TRoadBuilder.ClassWidth(Way.Tags));
+      if FPurpose=ppUnderstory then begin
+        Clearance:=2.8;
+        if Way.Tags.HasKey('junction') or (Pos('_link',Way.Tags.Get('highway'))>0)
+          or Way.Tags.HasKey('bridge') or Way.Tags.HasKey('tunnel') then Clearance:=8.0;
+      end;
     end
     else Continue;
     for K:=1 to High(Way.NodeRefs) do begin
       A:=Dataset.FindNode(Way.NodeRefs[K-1]); B:=Dataset.FindNode(Way.NodeRefs[K]);
       if (A=nil) or (B=nil) then Continue;
       if Width>0 then begin
-        RT:=0.5*Max(WayNodeWidth(Way,K-1,Width),WayNodeWidth(Way,K,Width))+0.62;
+        RT:=0.5*Max(WayNodeWidth(Way,K-1,Width),WayNodeWidth(Way,K,Width))+Clearance;
         RS:=RT;
       end;
       U:=NodePlanePos(Dataset,A,Projection); V:=NodePlanePos(Dataset,B,Projection);
@@ -363,7 +380,8 @@ begin
         { The largest radius fits inside one cell. }
         if FPurpose=ppLighting then begin
           if P.Small and Q.Small then R:=13.0 else R:=21.0;
-        end else if P.Small<>Q.Small then R:=3.2
+        end else if FPurpose=ppUnderstory then R:=1.04
+        else if P.Small<>Q.Small then R:=3.2
         else if P.Small then R:=1.65 else R:=7.2;
         if Sqr(P.X-Q.X)+Sqr(P.Z-Q.Z)<Sqr(R) then begin
           { Mapped gardens have priority over inferred roadside plants. }
@@ -381,7 +399,7 @@ begin
 end;
 
 class function TPlacementMask.HomeBuilding(Tags:TOSMTags):Boolean;
-begin Result:=AreaKind(Tags)=arHome end;
+begin Result:=AreaKind(Tags,ppGarden)=arHome end;
 
 procedure TPlacementMask.ConfirmNeighbourhood(I:Integer);
 begin

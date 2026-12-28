@@ -6,7 +6,8 @@ uses Classes, SysUtils, Math, CastleVectors, Osm3dGeoMath, Osm3dGeomUtils,
   Osm3dHeightmap, Osm3dGeomTerrain, Osm3dTileX3D, Osm3dTileBinary,
   Osm3dGroundComposite, Osm3dRenderGrass, Osm3dGroundSurfaceQuery,
   Osm3dGeoTileGrid, Osm3dOsmData, Osm3dChunk, Osm3dStudioSettings,
-  Osm3dSceneAssembler, Osm3dGeomVegetation;
+  Osm3dSceneAssembler, Osm3dGeomVegetation, Osm3dVehicleData,
+  Osm3dOsmIndex, Osm3dBuildingPassages, Osm3dArchitectureVoids;
 var Checks:Integer;
 procedure Check(B:Boolean;const S:string);
 begin Inc(Checks);if not B then raise Exception.Create(S) end;
@@ -170,12 +171,44 @@ begin
     finally Sampler.Free end;
   finally HM.Free;Proj.Free end;
 end;
-procedure TestContinuousTerrain;
+procedure TestThroughWindows;
+var P:TArchitecturePassages;M:TMesh;I:Integer;A,B,C,Normal:TVector3;
+    V,U,W:TMeshVertex;Covered,Above,Side:Boolean;
+begin
+  M:=TMesh.Create('wall');
+  try
+    A:=Vector3(-15,0,0);B:=Vector3(15,0,0);Normal:=Vector3(0,0,1);
+    SetLength(P,1);
+    P[0].SourceWay:=101;P[0].Through:=True;
+    P[0].A:=Vector3(0,0,0);P[0].B:=Vector3(0,0,-12);
+    P[0].Width:=4;P[0].Height:=3.6;
+    Check(not EmitThroughWall(P,M,A+Normal,B+Normal,Normal,Normal,18,10,6,0),
+      'parallel wall outside opening untouched');
+    Check(EmitThroughWall(P,M,A,B,Normal,Normal,18,10,6,0),'wall matched to passage');
+    Covered:=False;Above:=False;Side:=False;
+    for I:=0 to M.TriangleCount-1 do begin
+      V:=M.VertexAt[M.IndexAt[3*I]];
+      U:=M.VertexAt[M.IndexAt[3*I+1]];
+      W:=M.VertexAt[M.IndexAt[3*I+2]];
+      C:=(V.Position+U.Position+W.Position)*(1/3);
+      if Abs(C.X)>3 then begin
+        Check(Max(V.UV.Y,Max(U.UV.Y,W.UV.Y))>0,'complete neighbouring bays kept');Side:=True
+      end else if C.Y<6 then begin
+        Check((V.UV.Y=0) and (U.UV.Y=0) and (W.UV.Y=0),'no partial window at jamb');
+        Covered:=True
+      end else begin
+        Check(Min(V.UV.Y,Min(U.UV.Y,W.UV.Y))>=2,'upper floor alignment');Above:=True
+      end
+    end;
+    Check(Covered and Side and Above,'head and flanking bays retained')
+  finally M.Free end
+end;
+procedure TestContinuousTerrain(ThroughDrive:Boolean=False);
 var Grid:TGeoTileGrid;Id:TGeoTileId;Box:TLatLonBox;HM:THeightmap;
   DS:TOSMDataset;Proj:TLocalProjection;Chunk:TOsm3dChunkData;
   Builder:TGeometryBuilder;Settings:TStudioSettings;Scene:TSceneInput;
   Trees:TForestBuildResult;Query:TGroundSurfaceQuery;Hit:TSurfaceHit;
-  X,Z,I:Integer;
+  X,Z,I,K:Integer;
   procedure House(N:Integer;Left,Right:Single);
   var Way:TOSMWay;
   begin
@@ -185,6 +218,42 @@ var Grid:TGeoTileGrid;Id:TGeoTileId;Box:TLatLonBox;HM:THeightmap;
     DS.AddNode(TOSMNode.Create(N+3,Proj.Unproject(Left,30)));
     Way:=TOSMWay.Create(100+N);Way.NodeRefs:=[N,N+1,N+2,N+3,N];
     Way.Tags.Add('building','apartments');DS.AddWay(Way);
+  end;
+  procedure Drive;
+  var W,Building:TOSMWay;RoadIndex:TOsmRoadIndex;Ring:array[0..3]of TVector3;
+      J:Integer;
+    function AddRoad(Id,A,B:Int64):TOSMWay;
+    begin
+      Result:=TOSMWay.Create(Id);Result.NodeRefs:=[A,B];
+      Result.Tags.Add('highway','service');DS.AddWay(Result)
+    end;
+  begin
+    House(1,-22,-8);House(5,8,22);
+    DS.AddNode(TOSMNode.Create(10,Proj.Unproject(-45,0)));
+    DS.AddNode(TOSMNode.Create(11,Proj.Unproject(-22,0)));
+    DS.AddNode(TOSMNode.Create(12,Proj.Unproject(-8,0)));
+    DS.AddNode(TOSMNode.Create(13,Proj.Unproject(5,0)));
+    Building:=DS.FindWay(101);
+    Building.NodeRefs:=[1,2,12,3,4,11,1];
+    Building.Tags.Add('building:levels','5');
+    AddRoad(200,10,11);
+    W:=AddRoad(201,11,12);W.Tags.Add('tunnel','yes');W.Tags.Add('layer','-1');
+    AddRoad(202,12,13);
+    for J:=0 to 3 do Ring[J]:=NodePlanePos(DS,DS.FindNode(J+1),Proj);
+    RoadIndex:=TOsmRoadIndex.Build(DS,Proj);
+    try
+      Check(Length(MappedBuildingPassages(Building,RoadIndex,DS,Proj,Ring,nil))=1,
+        'two wall nodes and surface service roads at both ends');
+      Building.NodeRefs:=[1,2,3,4,11,1];
+      Check(Length(MappedBuildingPassages(Building,RoadIndex,DS,Proj,Ring,nil))=0,
+        'one touching wall alone cannot create a through-drive');
+      Building.NodeRefs:=[1,2,12,3,4,11,1];
+      W.Tags.Add('location','underground');
+      Check(Length(MappedBuildingPassages(Building,RoadIndex,DS,Proj,Ring,nil))=0,
+        'explicit underground road takes priority');
+      W.Tags.Clear;
+      W.Tags.Add('highway','service');W.Tags.Add('tunnel','yes');W.Tags.Add('layer','-1')
+    finally RoadIndex.Free end
   end;
 begin
   Grid:=TGeoTileGrid.Create(15,256,55.75);Id:=Grid.TileAt(TLatLon.Make(55.75,37.6));Box:=Grid.TileBox(Id);
@@ -197,7 +266,8 @@ begin
     for Z:=0 to 255 do for X:=0 to 255 do HM[X,Z]:=20;
     { Slits narrower than a terrain cell can leave all four corners
       inside a pair of houses while the area between them is visible. }
-    House(1,-60,2.1);House(5,2.6,60);
+    if ThroughDrive then Drive
+    else begin House(1,-60,2.1);House(5,2.6,60) end;
     Settings:=TStudioSettings.Defaults;
     Settings.HeightmapZoom:=15;Settings.TerrainGridStepMeters:=2;Settings.TerrainSubdiv:=1;
     Settings.GenerateBuildings:=True;Settings.GenerateTrees:=False;Settings.GenerateFences:=False;
@@ -209,6 +279,28 @@ begin
     Check(Length(Scene.BuildingShadowCasters)>=2,'both houses present');
     Check(Scene.GroundComposite<>nil,'continuous composite present');
     Query:=TGroundSurfaceQuery.Create(Scene.GroundComposite);
+    if ThroughDrive then begin
+      K:=0;
+      for I:=0 to High(Scene.BuildingShadowCasters) do
+        if Length(Scene.BuildingShadowCasters[I].PassageWays)>0 then begin
+          Check(Length(Scene.BuildingShadowCasters[I].GroundOpenings)=1,'driveway through both walls');
+          Inc(K)
+        end;
+      Check(K=1,'only one facade opened');
+      K:=0;
+      for I:=0 to High(Scene.RoadSegments) do with Scene.RoadSegments[I] do if WayId=201 then begin
+        Check(not IsBridge and (Traffic.Layer=0) and ((Traffic.Flags and TRAFFIC_TUNNEL)=0),
+          'through-drive belongs to the surface road network');
+        Check(((Traffic.Flags and TRAFFIC_HEIGHT_VALID)<>0) and
+          (Abs(Traffic.Y0-20)<0.02) and (Abs(Traffic.Y1-20)<0.02),'at-grade traffic profile');
+        Inc(K)
+      end;
+      Check(K>0,'through-drive retained in traffic graph');
+      for X:=-40 to 4 do
+        Check(Query.Sample(X,0,Hit) and (Abs(Hit.Position.Y-20)<0.02) and
+          (Hit.MaterialId in [12,24..27]),'connected paving through building, no approach trench');
+      Exit
+    end;
     for Z:=-25 to 25 do begin
       Check(Query.Sample(2.35,Z+0.13,Hit),'visible ground in slit between houses');
       Check(Abs(Hit.Position.Y-20)<0.02,'ground in slit matches surrounding terrain');
@@ -313,6 +405,6 @@ begin
   finally for I:=0 to High(Meshes) do Meshes[I].Mesh.Free;HM.Free;Proj.Free end;
 end;
 begin
-  try TestCuts;TestIntegration;TestCacheRoundtrip;TestObstacleCoverage;TestContinuousTerrain;TestPassagePaving;Writeln('{"status":"PASS","checks":',Checks,'}')
+  try TestCuts;TestIntegration;TestCacheRoundtrip;TestObstacleCoverage;TestThroughWindows;TestContinuousTerrain;TestContinuousTerrain(True);TestPassagePaving;Writeln('{"status":"PASS","checks":',Checks,'}')
   except on E:Exception do begin Writeln(E.ClassName,': ',E.Message);Halt(1) end end;
 end.

@@ -128,7 +128,7 @@ type
       HM: THeightmap; Projection: TLocalProjection;
       const P: TFenceParams; Sampler: TTerrainSampler;
       Target: TMesh; GateTarget: TMesh; Corridor: TRouteCorridor;
-      out GatesAdded: Integer): Integer; static;
+      out GatesAdded: Integer;Roads:TOsmRoadIndex=nil): Integer; static;
 
     { Build every barrier way in the dataset. One mesh per material;
       минимум один TileAnchor на way с геометрией (два — когда створки
@@ -157,6 +157,8 @@ type
   end;
 
 implementation
+
+uses Osm3dPedestrianLevels;
 
 class function TFenceBuilder.IsTunnelHeadwall(Way:TOSMWay;Dataset:TOSMDataset;
   Roads:TOsmRoadIndex):Boolean;
@@ -215,6 +217,7 @@ begin
 
   if Tags = nil then Exit;
   Barrier := Tags.GetLower('barrier');
+  if (Barrier<>'') and (IndoorWalkLevel(Tags)<>wlOutdoor) then Exit;
 
   { amenity=prison → the compound perimeter is ALWAYS a tall concrete wall,
     even with no barrier tag at all, and it overrides any barrier tag that is
@@ -339,7 +342,8 @@ end;
 class function TFenceBuilder.AppendWayFence(Way: TOSMWay;
   Dataset: TOSMDataset; HM: THeightmap; Projection: TLocalProjection;
   const P: TFenceParams; Sampler: TTerrainSampler; Target: TMesh;
-  GateTarget: TMesh; Corridor: TRouteCorridor; out GatesAdded: Integer): Integer;
+  GateTarget: TMesh; Corridor: TRouteCorridor; out GatesAdded: Integer;
+  Roads:TOsmRoadIndex): Integer;
 var
   PtsX, PtsZ: array of Single;
   IsGate:     array of Boolean;
@@ -416,7 +420,7 @@ var
     проёмов вывод бит-в-бит совпадает со старой лентой, а с проёмами
     текстура продолжается сквозь них без сдвига рисунка. Corridor (route-only):
     звено, чья середина вне полосы, пропускается — поэлементный фильтр. }
-  procedure EmitRun(A2, B2: Single);
+  procedure EmitPiece(A2, B2: Single);
   var
     K2, Steps2: Integer;
     TT0, TT1, X0, Z0, X1, Z1: Single;
@@ -455,6 +459,24 @@ var
       IdxV01 := Target.AddVertex(Vector3(X0, TopY0,  Z0), N, MakeUV(U0, 1.0));
       Target.AddQuad(IdxV00, IdxV10, IdxV11, IdxV01);
     end;
+  end;
+
+  { A long retaining wall can turn across a portal without sharing a
+    single node with the road. Cut only the opening, preserving the
+    two wings, gate openings and UV phase along the original way. }
+  procedure EmitRun(A2,B2:Single);
+  var StartM,L,H:Single;
+  begin
+    if (Roads=nil) or (P.Material<>Ord(fmStone)) or (P.MinHeight>0) or
+       (Way.Tags.GetLower('barrier')<>'retaining_wall') then begin
+      EmitPiece(A2,B2);Exit
+    end;
+    StartM:=A2-D0;
+    while Roads.PortalGap(Ax,Az,Dx/SegLen,Dz/SegLen,StartM,B2-D0,L,H) do begin
+      EmitPiece(D0+StartM,D0+L);
+      StartM:=H
+    end;
+    EmitPiece(D0+StartM,B2)
   end;
 
   { Одна створка: вертикальный квад от петли (HX,HZ) длиной LLen вдоль
@@ -742,7 +764,7 @@ begin
     Params := ParseFenceParams(Way.Tags, Way.Id, Ok);
     if not Ok then Continue;
     if Length(Way.NodeRefs) < 2 then Continue;
-    if IsTunnelHeadwall(Way,Dataset,Roads) then Continue;
+    if (Length(Way.NodeRefs)=2) and IsTunnelHeadwall(Way,Dataset,Roads) then Continue;
     Inc(WaysSeen);
 
     Mat := Params.Material;
@@ -760,7 +782,7 @@ begin
 
     AddedTris := AppendWayFence(Way, Dataset, HM, Projection,
                                 Params, Sampler, FenceMesh, GateMesh,
-                                Corridor, GatesAdded);
+                                Corridor, GatesAdded, Roads);
     if (AddedTris <= 0) and (GateMesh.TriangleCount = PreTriG) then Continue;
     Inc(WaysBuilt);
     Inc(GatesTotal, GatesAdded);

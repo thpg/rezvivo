@@ -66,8 +66,8 @@ type
     function TakeVisual:TDreamWorldVisual;
   end;
 implementation
-uses GameDreamCameraScene,Osm3dSceneLighting,Osm3dFixedLights,SceneDaylight,CastleEffectSharing,CastleApplicationProperties,SysUtils,Math,Generics.Collections,CastleVectors,CastleRenderOptions,CastleURIUtils,CastleImages,X3DLoad,X3DFields,CastleInternalRenderer,
-  Osm3dTileX3D,Osm3dSceneAssembler,Osm3dRiderShadow,Osm3dGeomMesh,
+uses GameCoastalRoad,GameTimberDeck,GameDreamCameraScene,Osm3dSceneLighting,Osm3dFixedLights,SceneDaylight,CastleEffectSharing,CastleApplicationProperties,SysUtils,Math,Generics.Collections,CastleVectors,CastleRenderOptions,CastleURIUtils,CastleImages,X3DLoad,X3DFields,CastleInternalRenderer,
+  Osm3dTileX3D,Osm3dSceneAssembler,Osm3dRiderShadow,Osm3dRtxFoliage,Osm3dGeomMesh,
   Osm3dGroundComposite,Osm3dRoadSurfaceBinding,Osm3dGeomVegetation,Osm3dStudioSettings,Osm3dImageCodecLock,GameCoastalSky,
   Osm3dBuildingComposite,Osm3dFenceComposite,Osm3dWorldVisibility;
 
@@ -132,6 +132,7 @@ begin
 end;
 
 {$I GameDreamStone.glsl.inc}
+{$I GameDreamTimber.glsl.inc}
 const DREAM_COAST_FS:AnsiString={$I GameDreamCoast.glsl.inc};
 
 function CoastFinish(const Name:string):Integer;
@@ -173,9 +174,16 @@ begin
       Panel:=TEffectPartNode.Create;Panel.ShaderType:=stVertex;
       Panel.Contents:=DREAM_STONE_VS;
       Functions:='#define DREAM_PANEL'+#10;
-    end else Shadow.AddCustomField(TSFFloat.Create(Shadow,True,'dream_beds',Ord(Finish=dsStrata)));
+    end else Shadow.AddCustomField(TSFFloat.Create(Shadow,True,'dream_beds',
+      Ord(Finish=dsStrata)-Ord(Pos('cape_rock',SurfaceName)>0)));
     Functions:=Functions+DREAM_STONE_FS;
     ApplyStone:=' color.rgb*=dreamStone(gc_riderPosition,dream_normal);'+#10;
+  end;
+  if (Finish=dsPlain) and (Pos('pier_deck_',SurfaceName)=1) then begin
+    Panel:=TEffectPartNode.Create;Panel.ShaderType:=stVertex;
+    Panel.Contents:=DREAM_TIMBER_VS;
+    Functions:=DREAM_TIMBER_FS;
+    ApplyStone:=' timberFinish(color.rgb);'+#10;
   end;
   CoastFunctions:='';CanopyNormal:='';
   { The two faces of a needle cluster share a single volume normal.
@@ -189,13 +197,17 @@ begin
     ApplyStone:=ApplyStone+' capeFinish(color.rgb,gc_riderPosition,dream_normal);'+#10;
   end;
   P:=TEffectPartNode.Create;P.ShaderType:=stFragment;
-  P.Contents:=RIDER_SHADOW_GLSL+#10+Functions+
+  { Compare atlas depth at each sample on the projected receiving plane.
+    When direct light fades the sky component must stay visible. }
+  P.Contents:='#define GC_SURFACE_RECEIVER'+#10+
+    'vec3 dream_normal;'+#10+'#define GC_RECEIVER_NORMAL dream_normal'+#10+
+    RIDER_SHADOW_GLSL+#10+Functions+
     'vec4 position_eye_to_world_space(vec4 p);'+#10+
     'vec3 direction_eye_to_world_space(vec3 d);'+#10+
     'uniform vec3 dream_base; uniform float dream_metal, dream_rough;'+#10+
     '#ifndef RZ_SURFACE_UNIFORM'+#10+'#define RZ_SURFACE_UNIFORM'+#10+'uniform vec4 rz_surface;'+#10+'#endif'+#10+
     'uniform float dream_receives_snow; float dream_snow=0.;'+#10+
-    'vec3 dream_normal, dream_view, dream_albedo;'+#10+CoastFunctions+
+    'vec3 dream_view, dream_albedo;'+#10+CoastFunctions+
     'void PLUG_main_texture_apply(inout vec4 color,const vec3 normal) {'+#10+ApplyStone+
     ' if(rz_surface.w>0. && dream_receives_snow>.5){'+#10+
     '   dream_snow=rz_surface.w*smoothstep(.31,.80,normalize(direction_eye_to_world_space(normal)).y);'+#10+
@@ -310,6 +322,7 @@ begin
   if App.ShadowCaster and (Mat.Transparency < 0.5) then
     MarkWorldShadowCaster(TShapeNode(Node));
   SurfaceName:=LowerCase(App.X3DName+Mat.X3DName);
+  if App.ShadowCaster and (Mat.Transparency<0.5) then TagSpray(TShapeNode(Node),SurfaceName);
   if (Pos('cape_pine_',SurfaceName)>0) or (Pos('cape_thicket',SurfaceName)>0) then
     MarkWorldFoliage(TShapeNode(Node),False)
   else if Pos('cape_wildflowers',SurfaceName)>0 then
@@ -364,7 +377,7 @@ end;
 procedure TDreamWorldVisual.Build(World:TDreamWorld;Cancel:TThread);
 var Root,CasterRoot:TX3DRootNode;Group,CastGroup:TTransformNode;Shape:TShapeNode;App:TAppearanceNode;
   Mat:TPhysicalMaterialNode;R:TTileMeshRec;M:TDreamMaterial;I,J,K:Integer;
-  E:TEffectNode;P:TEffectPartNode;A:TFloatVertexAttributeNode;Values:array of Single;
+  E:TEffectNode;P:TEffectPartNode;A:TFloatVertexAttributeNode;Values:TTimberCoordinates;
   Builder,CastBuilder,BuildingBuilder,FenceBuilder:TGroundCompositeBuilder;Grass:TMesh;
   SampleComposite:TGroundCompositeMesh;
   GrassMats:array of Integer;Tr:TTileTreeRec;
@@ -375,6 +388,22 @@ var Root,CasterRoot:TX3DRootNode;Group,CastGroup:TTransformNode;Shape:TShapeNode
   ModelGroups:specialize TDictionary<string,TTransformNode>;ModelGroup:TTransformNode;
   Instance:TTileModelInstance;Placement:TTransformNode;FileName:string;
   Tick:QWord;ProceduralTrees:TTileTreeRecArray;
+  OceanHeight:Single;HasOcean:Boolean;
+  GroundFragment:AnsiString;
+  function SeaLevel(out Level:Single):Boolean;
+  var Tile,Surface:Integer;Part:TTileMeshRec;
+  begin
+    Level:=0;
+    for Tile:=0 to High(World.Tiles) do
+      for Surface:=0 to World.Tiles[Tile].Model.MeshCount-1 do begin
+        if not World.Tiles[Tile].SurfaceMaterials[Surface].Water then Continue;
+        Part:=World.Tiles[Tile].Model.Meshes[Surface];
+        if (Part.Name<>'ocean') or (Part.Mesh.VertexCount=0) then Continue;
+        Level:=Part.Mesh.VertexAt[0].Position.Y+World.Tiles[Tile].Offset.Y;
+        Exit(True);
+      end;
+    Result:=False;
+  end;
   function BuildingMesh(const Name:string):Boolean;
   begin
     { The baked worlds name architecture separately from roads, cliffs and
@@ -418,12 +447,28 @@ var Root,CasterRoot:TX3DRootNode;Group,CastGroup:TTransformNode;Shape:TShapeNode
       Prepared:TPreparedRoadSurface;Source:TPreparedGrassSource;Dist:TVergeDistances;
       SubMesh:TTileMeshRec;Desc:TDreamMaterial;L,Kind,Start:Integer;
       CompositeIndices,MeshIndices:TMeshIndexArray;
+      Bands:TBeachDistances;Seams:Integer;VS,FS:AnsiString;
+      DistanceAttribute:TFloatVertexAttributeNode;
   begin
     Comp:=B.Finalize;
     try
       if Comp.TriangleCount=0 then Exit;
+      VS:=GROUND_COMPOSITE_VS;FS:=GroundFragment;Seams:=0;
+      if World.Coastal and HasOcean then Seams:=BeachDistances(Comp,Bands);
+      if Seams>0 then begin
+        VS:='#define GC_BEACH_ROAD'+#10+'attribute float beachDist; varying float vBeachDist;'+#10+VS;
+        FS:='#define GC_BEACH_ROAD'+#10+'varying float vBeachDist;'+#10+FS;
+        Mark('beach_road_'+IntToStr(I)+'_'+IntToStr(Ord(Casts))+'_ms');
+        FTimings.Add('beach_joins_'+IntToStr(I)+'_'+IntToStr(Ord(Casts)),Seams);
+      end;
       S:=TGroundCompositeShape.CreateShapeTiled(Comp,World.GroundAtlas,World.Sun,
-        nil,nil,nil,nil,nil,GROUND_COMPOSITE_VS,GROUND_COMPOSITE_FS,True,True);
+        nil,nil,nil,nil,nil,VS,FS,True,True);
+      if Seams>0 then begin
+        DistanceAttribute:=TFloatVertexAttributeNode.Create;
+        DistanceAttribute.NameField:='beachDist';DistanceAttribute.NumComponents:=1;
+        DistanceAttribute.SetValue(Bands);
+        TIndexedFaceSetNode(S.Geometry).FdAttrib.Add(DistanceAttribute)
+      end;
       MatchVergeTextureScales(Comp,TAppearanceNode(S.Appearance).FdEffects[0],World.Tiles[I].Offset);
       Parent.AddChildren(S);
       if Casts then S.X3DName:='DreamGroundCaster' else S.X3DName:='DreamGround';
@@ -466,6 +511,7 @@ var Root,CasterRoot:TX3DRootNode;Group,CastGroup:TTransformNode;Shape:TShapeNode
       Effect:=TEffectNode.Create;Effect.Language:=slGLSL;
       Part:=TEffectPartNode.Create;Part.ShaderType:=stVertex;Part.Contents:='// Dream ground local origin';Effect.SetParts([Part]);
       Effect.AddCustomField(TSFVec3f.Create(Effect,True,'gc_ground_origin',World.Tiles[I].Offset));
+      if HasOcean then Effect.AddCustomField(TSFFloat.Create(Effect,True,'gc_tide',OceanHeight));
       ShareEffectProgram(Effect);
       TAppearanceNode(S.Appearance).FdEffects.Add(Effect);
     finally Comp.Free;end;
@@ -483,6 +529,10 @@ begin
     Mark('vegetation_setup_ms');
     TDreamCameraScene(FScene).BuildCameraSurface(World,Cancel);
     Mark('camera_surface_ms');
+    HasOcean:=SeaLevel(OceanHeight);
+    GroundFragment:=GROUND_COMPOSITE_FS;
+    if HasOcean then GroundFragment:='#define GC_COASTAL_SAND'+#10+
+      'uniform float gc_tide;'+#10+GroundFragment;
     for I:=0 to High(World.Tiles)do begin
       CheckCancelled;
       Group:=TTransformNode.Create;Group.Translation:=World.Tiles[I].Offset;Root.AddChildren(Group);
@@ -557,7 +607,12 @@ begin
             E.AddCustomField(TSFVec3f.Create(E,True,'gc_SunDirToward',World.Sun));
             BindSolarDirection(E,TSFVec3f(E.Field('gc_SunDirToward')));ShareEffectProgram(E);App.FdEffects.Add(E);
           end else begin
-            if M.Stone=dsParapet then begin
+            if (M.Stone=dsPlain) and (Pos('pier_deck_',LowerCase(R.Name))=1) then begin
+              BuildTimberCoordinates(R.Mesh,Values);
+              A:=TFloatVertexAttributeNode.Create;A.NameField:='dreamPlank';
+              A.NumComponents:=4;A.SetValue(Values);
+              TIndexedFaceSetNode(Shape.Geometry).FdAttrib.Add(A);
+            end else if M.Stone=dsParapet then begin
               SetLength(Values,R.Mesh.VertexCount*2);
               for K:=0 to R.Mesh.VertexCount-1 do begin
                 Values[K*2]:=R.Mesh.VertexAt[K].UV.X;

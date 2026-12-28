@@ -374,6 +374,94 @@ begin
   end;
 end;
 
+procedure ContactChecks(C:TDogCatalogue;Breed:TDogBreed);
+const Dt=1/60;
+var Contacts:TDogContacts;Region:TDogVicinity;I:Integer;Other:TDogBreed;
+    P,Q,F,Hold:TVector3;Dog:TDogState;Trail:TDogTrail;Riders:TSpectatorPassers;
+    Station,Before:Single;
+  function Clear(const A,B:TVector3):Boolean;
+  begin
+    Result:=DogStepClear(Contacts,C.Models[Breed],A,F,B,F);
+  end;
+begin
+  F:=Vector3(0,0,1);P:=Vector3(0,0,0);
+  Contacts:=Default(TDogContacts);Region:=Default(TDogVicinity);
+  Contacts.Nearby:=@Region;
+  SetLength(Region.Objects,1);
+  Region.Objects[0]:=Vector4(0,0,1.8,0.12);
+  Check(not Clear(P,F*3.6),'long step crossed fence');
+  Check(Clear(F*3.6,F*3.7),'obstacle behind');
+  Check(not Clear(F*1.6,F*0.1),'a retreat cannot go through a fence with the nose');
+  Check(Clear(F*1.1,F*0.1),'retreat from contact');
+  Region.Objects[0].Y:=3;
+  Check(Clear(P,F*3.6),'a fence on a bridge stopped a dog below');
+  Region.Objects:=nil;
+  Contacts.Count:=1;
+  for Other:=Low(Other) to High(Other) do begin
+    DogBody(C.Models[Other],F*2,-F,Contacts.Others[0].Body);
+    Check(not Clear(P,F*4),'head-on step passed dog');
+    Check(Clear(P+Vector3(0.82,0,0),F*4+Vector3(0.82,0,0)),'open path beside dog');
+    DogBody(C.Models[Other],F*2,Vector3(1,0,0),Contacts.Others[0].Body);
+    Check(not Clear(P,F*4),'crossing step passed dog');
+    Check(not Clear(F*2,F*2),'overlapping companion spawn');
+    DogBody(C.Models[Other],Vector3(0,3,2),-F,Contacts.Others[0].Body);
+    Check(Clear(P,F*4),'dogs on separate grades must not collide');
+  end;
+
+  DogBody(C.Models[dbLabrador],Vector3(0.6,0,2),F,Contacts.Others[0].Body);
+  Check(Clear(P,F*4),'clear lane beside unaccompanied dog');
+  Contacts.Others[0].OnLead:=True;
+  Contacts.Others[0].Handler:=Vector3(-0.6,0,2);
+  Check(not Clear(P,F*4),'runner crossed the lead');
+  Contacts.Others[0].OnLead:=False;
+  Contacts.Count:=0;
+  SetLength(Region.Objects,19);
+  for I:=0 to High(Region.Objects) do Region.Objects[I]:=Vector4((I-9)*0.25,0,3.8,0.14);
+  StartCompanion(Dog,1,7,Breed,P,F,0.85);
+  for I:=1 to 360 do begin
+    P:=P+F*(Dt*1.2);
+    WalkCompanion(Dog,C.Models[Breed],P,F,1.2,0.85,0,0,Dt,nil,@Contacts);
+    if Dog.Blocked then Break;
+  end;
+  Check(Dog.Blocked and (Dog.Position.Z+C.Models[Breed].Nose.Z<3.8),'handler dog crossed fence');
+  Hold:=Dog.Position;
+  for I:=1 to 120 do begin
+    WalkCompanion(Dog,C.Models[Breed],P,F,0,0.85,0,0,Dt,nil,@Contacts);
+    Check(Dog.Blocked and (Dog.Speed=0) and (Dog.Motion.Speed=0) and
+      ((Dog.Position-Hold).LengthSqr=0),'handler dog shuffled through fence while stopped');
+  end;
+  Region.Objects:=nil;
+  WalkCompanion(Dog,C.Models[Breed],P,F,0,0.85,0,0,Dt,nil,@Contacts);
+  Check(not Dog.Blocked,'owner must be released when fence clears');
+  for I:=1 to 80 do begin
+    P:=P+F*(Dt*1.2);
+    WalkCompanion(Dog,C.Models[Breed],P,F,1.2,0.85,0,0,Dt,nil,@Contacts);
+  end;
+  Check(Dog.Position.Z>Hold.Z+0.9,'companion did not resume');
+  Trail:=Default(TDogTrail);Trail.Side:=1;
+  for I:=0 to TrailSamples-1 do Check(AddDogStation(Trail,F*(I*StationStep)),'straight trail');
+  StartLooseDog(Dog,2,Breed,Trail,8);
+  Dog.Action:=daRunning;Dog.Target:=1;Dog.Forward:=F;
+  SetLength(Riders,1);
+  Riders[0].Id:=1;Riders[0].Speed:=8;Riders[0].Forward:=F;
+  Riders[0].Position:=Vector3(3,0,10);
+  Contacts.Count:=1;
+  DogBody(C.Models[dbShepherd],F*4,-F,Contacts.Others[0].Body);
+  repeat
+    Before:=Dog.Station;
+    StepLooseDog(Dog,C.Models[Breed],Trail,Riders,Dt,nil,@Contacts);
+  until Dog.Blocked or (Dog.Station>=4) or (Dog.Elapsed>3) or (Dog.Action<>daRunning);
+  Check(Dog.Blocked and (Dog.Station=Before) and (Dog.Speed=0),'runner stepped through a waiting dog');
+  Station:=Dog.Station;Q:=Dog.Position;
+  for I:=1 to 45 do begin
+    StepLooseDog(Dog,C.Models[Breed],Trail,Riders,Dt,nil,@Contacts);
+    Check(Dog.Blocked and (Dog.Station=Station) and (Dog.Motion.Speed=0) and
+      ((Dog.Position-Q).LengthSqr=0),'runner wobbled at contact');
+  end;
+  for I:=1 to 30 do StepLooseDog(Dog,C.Models[Breed],Trail,Riders,Dt);
+  Check(not Dog.Blocked and (Dog.Station>Station+0.3),'runner remained stopped without contacts');
+end;
+
 var C: TDogCatalogue; Source: TStream; Path: String;
     D: TDogBreed; I,K,Side: Integer; Dt: Single;
 begin
@@ -383,6 +471,8 @@ begin
   Source:=TFileStream.Create(Path,fmOpenRead or fmShareDenyWrite);
   try C:=TDogCatalogue.Create(Source) finally Source.Free end;
   try
+    for D:=Low(D) to High(D) do ContactChecks(C,D);
+    Writeln('PASS swept contacts, 16 breed pairs, waiting, resuming and stationary paws');
     CheckNoPursuit(C);
     CheckGroupAndLoss(C);
     for D:=Low(D) to High(D) do begin

@@ -4,7 +4,11 @@ unit GameDogRoute;
 
 interface
 
-uses CastleVectors, Osm3dVergeObjects;
+uses CastleVectors, Osm3dVergeObjects, GameDogModels;
+
+const
+  DogContactRange = 36.0;
+  DogLeadSlots = 2;
 
 type
   { Local copies only. Never keep a pointer into a streamed tile. }
@@ -14,6 +18,27 @@ type
     Objects: TVergeDiscs;
   end;
 
+  { Short-lived local input for one simulated step. A waiting dog is
+    still solid. At most two companions and one runner can be present. }
+  TDogBody = record
+    Center: array[0..3] of TVector3;
+    Radius: Single;
+  end;
+  TDogNeighbour = record
+    Body: TDogBody;
+    OnLead: Boolean;
+    Handler: TVector3;
+  end;
+  TDogContacts = record
+    Nearby: ^TDogVicinity;
+    Count: Integer;
+    Others: array[0..DogLeadSlots-1] of TDogNeighbour;
+  end;
+  PDogContacts = ^TDogContacts;
+
+procedure DogBody(const Model: TDogModel; const P,F: TVector3; out Body: TDogBody);
+function DogStepClear(const Contacts: TDogContacts; const Model: TDogModel;
+  const P,F,Q,G: TVector3): Boolean;
 procedure RefreshVicinity(var Region: TDogVicinity; Query: TVergeQuery;
   const Point: TVector3);
 function DogRunIn(Distance: Single): Single;
@@ -39,6 +64,73 @@ begin
   Region.Objects:=Query(Point,15.0);
   Region.At:=Point;
   Region.Valid:=True;
+end;
+
+procedure DogBody(const Model: TDogModel; const P,F: TVector3; out Body: TDogBody);
+var I: Integer; Rear,Front: Single;
+begin
+  { From the haunches to the muzzle, excluding the moving tail and ears.
+    The extra clearance covers the waist between neighbouring circles. }
+  Body.Radius:=0.115+Model.Withers*0.135;
+  Rear:=Model.Rest[0].Z;
+  Front:=Model.Nose.Z+0.07-Body.Radius;
+  for I:=0 to High(Body.Center) do
+    Body.Center[I]:=P+F*(Rear+(Front-Rear)*(I/High(Body.Center)));
+end;
+
+function DogStepClear(const Contacts: TDogContacts; const Model: TDogModel;
+  const P,F,Q,G: TVector3): Boolean;
+var
+  Start,Finish: TDogBody;
+  I,J: Integer;
+  O: TVector4;
+  Lead: TVector3;
+  ReachX,ReachZ: Single;
+  function Hit(X,Y,Z,Radius: Single): Boolean;
+  var K: Integer; A,D: TVector3; DX,DZ,T,LenSq,Along,R2: Single;
+  begin
+    Result:=False;
+    if (Abs(X-P.X)>ReachX+Radius) or (Abs(Z-P.Z)>ReachZ+Radius) then Exit;
+    R2:=Sqr(Start.Radius+Radius);
+    for K:=0 to High(Start.Center) do begin
+      A:=Start.Center[K];
+      D:=Finish.Center[K]-A;
+      DX:=X-A.X;DZ:=Z-A.Z;
+      Along:=DX*D.X+DZ*D.Z;
+      LenSq:=Sqr(D.X)+Sqr(D.Z);
+      { A camera cut or a newly loaded tile can reveal an existing overlap.
+        Permit a retreat, never a step further into the obstacle. }
+      if (Along<=0) and (LenSq>0) then Continue;
+      if LenSq>0 then T:=EnsureRange(Along/LenSq,0,1) else T:=0;
+      if Abs(Y-A.Y-D.Y*T)>1.05 then Continue;
+      if Sqr(DX-D.X*T)+Sqr(DZ-D.Z*T)<R2 then Exit(True);
+    end;
+  end;
+begin
+  Result:=True;
+  if (Contacts.Count=0) and ((Contacts.Nearby=nil) or
+    (Length(Contacts.Nearby^.Objects)=0)) then Exit;
+  DogBody(Model,P,F,Start);
+  DogBody(Model,Q,G,Finish);
+  ReachX:=Abs(Q.X-P.X)+0.8;
+  ReachZ:=Abs(Q.Z-P.Z)+0.8;
+  if Contacts.Nearby<>nil then
+    for I:=0 to High(Contacts.Nearby^.Objects) do begin
+      O:=Contacts.Nearby^.Objects[I];
+      if Hit(O.X,O.Y,O.Z,O.W) then Exit(False);
+    end;
+  for I:=0 to Contacts.Count-1 do with Contacts.Others[I] do begin
+    for J:=0 to High(Body.Center) do
+      if Hit(Body.Center[J].X,Body.Center[J].Y,Body.Center[J].Z,Body.Radius) then Exit(False);
+    if not OnLead then Continue;
+    { A dog running between a walker and their companion would cut the
+      leash. Two intermediate samples cover its maximum 1.29 m span. }
+    if Hit(Handler.X,Handler.Y,Handler.Z,0.24) then Exit(False);
+    for J:=1 to 2 do begin
+      Lead:=Handler+(Body.Center[1]-Handler)*(J/3);
+      if Hit(Lead.X,Lead.Y,Lead.Z,0.10) then Exit(False);
+    end;
+  end;
 end;
 
 function DogRunIn(Distance: Single): Single;

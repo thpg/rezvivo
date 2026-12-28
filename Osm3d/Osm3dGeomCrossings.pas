@@ -15,6 +15,11 @@ type
     PhotoLocated:Boolean;
   end;
 
+  TWalkBankEnd = record
+    Mid, Outward:TVector3;
+    HalfWidth:Single;
+  end;
+
   { Plan once from the same through-streets and crossing nodes. The
     terrain pass needs the approaches before carving and the signs and
     painted bars need the actual deck heights after carving. }
@@ -23,12 +28,15 @@ type
     RoadGrid: TCrossingGrid;
     Candidates: array of TCrossingSite;
     PhotoSigns: array of TOSMNode;
+    BankEnds:array of TWalkBankEnd;
   public
     constructor Create(Data:TOSMDataset; Proj:TLocalProjection;
       const Roads:TRoadCenterlineSegArray);
     destructor Destroy; override;
     function BuildLandings(var Rings:TLatRingBag):TMesh;
+    procedure AddBankEnd(const P,Direction:TVector3;HalfWidth:Single);
     procedure GradeLandings(Ground:TGroundCompositeMesh);
+    function IntersectsPaint(const A,B:TVector3; Margin:Single):Boolean;
   end;
 
 { Builds one atlas batch. Physical bump surfaces join the existing ground
@@ -55,8 +63,9 @@ begin
 end;
 function Cross2(const A,B:TVector3):Single;
 begin Result:=A.X*B.Z-A.Z*B.X end;
+const CROSSING_SURFACES:TGroundMaterialSet=[12,13,14,16,17,18,19,24,25,26,27,28,29];
 function RoadSurface(const H:TSurfaceHit):Boolean;
-begin Result:=(H.MaterialId in [12,13,14,16,17,18,19,24,25,26,27,28,29]) and
+begin Result:=(H.MaterialId in CROSSING_SURFACES) and
   (H.Owner<>ROAD_CURB_OWNER) and (H.Normal.Y>0.8) end;
 
 constructor TCrossingPlan.Create(Data:TOSMDataset; Proj:TLocalProjection;
@@ -170,6 +179,32 @@ begin
   finally PlacedGrid.Free end;
 end;
 
+function TCrossingPlan.IntersectsPaint(const A,B:TVector3; Margin:Single):Boolean;
+var I:Integer;P,Q,Side:TVector3;X,Y,U,V,Skew,Half,Slack:Single;
+  function Overlap(FromS,ToS,Mid,Radius:Single):Boolean;inline;
+  begin
+    Result:=(Min(FromS,ToS)<=Mid+Radius) and (Max(FromS,ToS)>=Mid-Radius);
+  end;
+begin
+  Result:=False;
+  for I:=0 to High(Candidates) do with Candidates[I] do begin
+    P:=A-Center;Q:=B-Center;
+    if not Overlap(P.X,Q.X,0,Width*2+8) or not Overlap(P.Z,Q.Z,0,Width*2+8) then Continue;
+    Side:=Vector3(Along.Z,0,-Along.X);
+    X:=TVector3.DotProduct(P,Side);
+    Y:=TVector3.DotProduct(Q,Side);
+    if not Overlap(X,Y,0,Width*0.5+Margin) then Continue;
+    Skew:=TVector3.DotProduct(Across,Along);
+    U:=TVector3.DotProduct(P,Along)-X*Skew;
+    V:=TVector3.DotProduct(Q,Along)-Y*Skew;
+    Half:=Depth*0.5;
+    Slack:=Margin*Across.Length;
+    if Overlap(U,V,0,Half+Slack) then Exit(True);
+    if not PhotoLocated and (Overlap(U,V,-Half-3,0.58+Slack) or
+        Overlap(U,V,Half+3,0.58+Slack)) then Exit(True);
+  end;
+end;
+
 destructor TCrossingPlan.Destroy;
 begin
   RoadGrid.Free;
@@ -220,6 +255,13 @@ begin
   end;
 end;
 
+procedure TCrossingPlan.AddBankEnd(const P,Direction:TVector3;HalfWidth:Single);
+var N:Integer;
+begin
+  N:=Length(BankEnds);SetLength(BankEnds,N+1);
+  BankEnds[N].Mid:=P;BankEnds[N].Outward:=Direction;BankEnds[N].HalfWidth:=HalfWidth
+end;
+
 { Fit a single approach to a welded street edge and the pedestrian
   surface behind it. Points in between may have inherited the full
   sidewalk rise from an oblique path, producing a step inside the ramp.
@@ -231,26 +273,52 @@ type
   TApproach=record
     Origin,Across,Along:TVector3;
     MinU,MaxU,Y0,Y1,Grade,Rise,Weight:Single;
+    Supported:Boolean;
+    BankRun,Skew,DeckY:Single;
   end;
   TNode=record
     Pool,Side:Integer;
     U,D:Single;
+    Walk:Boolean;
   end;
 var
   SideGrid:TCrossingGrid;
   A:array of TApproach;
   Points:array of TNode;
-  Fixed:array of Boolean;
+  Fixed:array of Byte; { 1 street edge, 2 water or rail, 3 shared footway already graded }
   I,J,K,L,N,F,S,Idx,Best:Integer;
   Bucket:Int64;
   Items:TCrossingIndices;
   P,R,Normal:TVector3;
   UV:TVector2;
-  Delta,Err,MinErr,D,U,Target:Single;
+  Delta,Err,MinErr,D,U,Target,Radius,Run,WeightU,Height,Slope,SideSlope:Single;
+  HasBank,Walk:Boolean;
+  { On a short river bank, fitting a crossing ramp in isolation leaves
+    the footway to drop the remaining distance in its last few centimetres.
+    Find a facing, laterally aligned sidewalk end in the same approach.
+    Run(U) is the distance from the road edge to the actual deck plane. }
+  procedure MatchBank(var Side:TApproach);
+  var B:Integer;Cosine,Distance,Shift:Single;V:TVector3;
+  begin
+    for B:=0 to High(BankEnds) do with BankEnds[B] do begin
+      V:=Side.Origin-Mid;
+      if (Abs(V.X)>14) or (Abs(V.Z)>14) then Continue;
+      Cosine:=-TVector3.DotProduct(Outward,Side.Across);
+      if Cosine<0.86 then Continue;
+      Distance:=TVector3.DotProduct(V,Outward)/Cosine;
+      Shift:=Abs(V.X*Outward.Z-V.Z*Outward.X);
+      if (Distance<2.2) or (Distance>10) or (Shift>HalfWidth+0.8) or
+         ((Side.BankRun>0) and (Side.BankRun<=Distance)) then Continue;
+      Side.BankRun:=Distance;
+      Side.Skew:=TVector3.DotProduct(Outward,Side.Along)/Cosine;
+      Side.DeckY:=Mid.Y;HasBank:=True
+    end
+  end;
 begin
   if (Length(Candidates)=0) or (Ground=nil) then Exit;
   SideGrid:=TCrossingGrid.Create([doOwnsValues]);
   try
+    HasBank:=False;
     SetLength(A,Length(Candidates)*2);
     for I:=0 to High(A) do begin
       S:=(I mod 2)*2-1;
@@ -261,8 +329,11 @@ begin
       end;
       A[I].MinU:=10; A[I].MaxU:=-10;
       P:=A[I].Origin;
-      for K:=Floor((P.X-2.6)/BinSize) to Floor((P.X+2.6)/BinSize) do
-        for L:=Floor((P.Z-2.6)/BinSize) to Floor((P.Z+2.6)/BinSize) do begin
+      MatchBank(A[I]);
+      Radius:=2.6;
+      if A[I].BankRun>0 then Radius:=A[I].BankRun+4;
+      for K:=Floor((P.X-Radius)/BinSize) to Floor((P.X+Radius)/BinSize) do
+        for L:=Floor((P.Z-Radius)/BinSize) to Floor((P.Z+Radius)/BinSize) do begin
           Bucket:=Key(K,L);
           if not SideGrid.TryGetValue(Bucket,Items) then begin
             Items:=TCrossingIndices.Create;SideGrid.Add(Bucket,Items);
@@ -276,32 +347,40 @@ begin
     for I:=0 to Ground.VertexCount-1 do begin
       F:=Ground.Verts[I].PoolIdx;
       if Ground.MatIdOf(I) in [GROUND_MAT_ROAD_MAJOR..GROUND_MAT_ROAD_SERVICE] then begin
-        Fixed[F]:=True;
+        Fixed[F]:=1;
         Continue;
       end;
-      if (Ground.MatIdOf(I)<>GROUND_MAT_PAVEMENT) or
-        (Ground.OsmIdOf(I)<>ROAD_LANDING_OWNER) then Continue;
+      if (Fixed[F]=0) and (Ground.MatIdOf(I) in [GROUND_MAT_WATER,GROUND_MAT_ROAD_RAILWAY]) then
+        Fixed[F]:=2;
+      Walk:=HasBank and (Ground.MatIdOf(I) in [GROUND_MAT_ROAD_FOOTWAY,GROUND_MAT_ROAD_CYCLEWAY]);
+      if not Walk and ((Ground.MatIdOf(I)<>GROUND_MAT_PAVEMENT) or
+        (Ground.OsmIdOf(I)<>ROAD_LANDING_OWNER)) then Continue;
       P:=Ground.PositionOf(I);
       if not SideGrid.TryGetValue(Key(Floor(P.X/BinSize),Floor(P.Z/BinSize)),Items) then Continue;
-      UV:=Ground.UVOf(I)*10;
-      Best:=-1; MinErr:=0.01;
+      Best:=-1;
+      if Walk then MinErr:=1e6
+      else begin UV:=Ground.UVOf(I)*10;MinErr:=0.01 end;
       for J in Items do begin
+        if Walk and (A[J].BankRun=0) then Continue;
         R:=P-A[J].Origin;
         U:=TVector3.DotProduct(R,A[J].Along);
         D:=TVector3.DotProduct(R,A[J].Across);
-        Err:=Sqr(U-UV.X)+Sqr(D-UV.Y);
+        if Walk then begin
+          if (Abs(U)>4) or (D<0) or (D>A[J].BankRun+U*A[J].Skew) then Continue;
+          Err:=Sqr(U)+Sqr(D)
+        end else Err:=Sqr(U-UV.X)+Sqr(D-UV.Y);
         if Err<MinErr then begin MinErr:=Err; Best:=J end;
       end;
       if Best<0 then Continue;
       if Length(Points)=N then SetLength(Points,Max(64,N*2));
-      Points[N].Pool:=F; Points[N].Side:=Best;
+      Points[N].Pool:=F; Points[N].Side:=Best;Points[N].Walk:=Walk;
       R:=P-A[Best].Origin;
       Points[N].U:=TVector3.DotProduct(R,A[Best].Along);
       Points[N].D:=TVector3.DotProduct(R,A[Best].Across);
       Inc(N);
     end;
     for I:=0 to N-1 do with Points[I] do begin
-      if not Fixed[Pool] or (Abs(D)>0.21) then Continue;
+      if Walk or (Fixed[Pool]<>1) or (Abs(D)>0.21) then Continue;
       P:=Ground.Pool.PositionOf(Pool);
       with A[Side] do begin
         if U<MinU then begin MinU:=U;Y0:=P.Y end;
@@ -309,9 +388,15 @@ begin
       end;
     end;
     for I:=0 to High(A) do with A[I] do
-      if MaxU-MinU>1 then Grade:=(Y1-Y0)/(MaxU-MinU);
+      if MaxU-MinU>=0.40 then begin
+        { A perpendicular sidewalk can leave only the two narrow
+          shoulders of the landing in the carve. Use the actual
+          supported strip and limit extrapolation past either end. }
+        Grade:=(Y1-Y0)/(MaxU-MinU);
+        Supported:=Abs(Grade)<=0.22
+      end;
     for I:=0 to N-1 do with Points[I] do begin
-      if (D<1.38) or Fixed[Pool] then Continue;
+      if Walk or (D<1.38) or (Fixed[Pool]<>0) then Continue;
       P:=Ground.Pool.PositionOf(Pool);
       with A[Side] do begin
         Delta:=P.Y-(Y0+Grade*(U-MinU));
@@ -319,24 +404,146 @@ begin
         Rise+=Delta*D; Weight+=D*D;
       end;
     end;
-    for I:=0 to High(A) do with A[I] do if Weight>0 then
-      Rise:=EnsureRange(Rise/Weight,-0.14,0.14);
+    for I:=0 to High(A) do with A[I] do
+      if Weight>0 then Rise:=EnsureRange(Rise/Weight,-0.14,0.14)
+      else if Supported then begin
+        { A river or cutting can be several metres below the roadway.
+          A welded street edge remains a reliable datum even if *none*
+          of the terrain samples represent the back of the ramp. }
+        Rise:=0.10/1.65
+      end;
     for I:=0 to N-1 do begin
       Idx:=Points[I].Pool;
       D:=Points[I].D;
-      if Fixed[Idx] or (D<0.03) then Continue;
+      if (Fixed[Idx]<>0) or (D<0.0) then Continue;
       with A[Points[I].Side] do begin
-        if Weight=0 then Continue;
+        if (Weight=0) and not Supported then Continue;
+        if (MaxU-MinU<1.8) and
+           ((Points[I].U<MinU-0.60) or (Points[I].U>MaxU+0.60)) then Continue;
         P:=Ground.Pool.PositionOf(Idx);
-        Target:=Y0+Grade*(Points[I].U-MinU)+Rise*D;
-        if Abs(P.Y-Target)>0.18 then Continue;
+        U:=Points[I].U;
+        Height:=Y0+Grade*(U-MinU);
+        Run:=BankRun+U*Skew;
+        Slope:=Rise;SideSlope:=Grade;WeightU:=1;
+        if Supported and (BankRun>0) and (Run>1.8) and (D<=Run) and
+           (Abs(DeckY-Height)<0.18*Run) and (Abs(P.Y-DeckY)<1.5) then begin
+          Slope:=(DeckY-Height)/Run;
+          SideSlope:=Grade-D*(Grade+Slope*Skew)/Run;
+          Target:=Height+Slope*D;
+          if Points[I].Walk then begin
+            WeightU:=EnsureRange((4-Abs(U))/2,0.0,1.0);
+            Target:=P.Y+(Target-P.Y)*WeightU;
+            Fixed[Idx]:=3
+          end
+        end else begin
+          if Points[I].Walk then Continue;
+          Target:=Height+Rise*D;
+          if not Supported and ((D<0.03) or (Abs(P.Y-Target)>0.18)) then Continue
+        end;
         P.Y:=Target;
-        Normal:=(Vector3(0,1,0)-Along*Grade-Across*Rise).Normalize;
+        Normal:=(Vector3(0,1,0)-Along*SideSlope-Across*Slope).Normalize;
+        if Points[I].Walk and (WeightU<1) then
+          Normal:=(Ground.Pool.NormalOf(Idx)*(1-WeightU)+Normal*WeightU).Normalize;
         Ground.Pool.SetPosition(Idx,P);
         Ground.Pool.SetNormal(Idx,Normal);
       end;
     end;
   finally SideGrid.Free end;
+end;
+
+{ Paint in road coordinates. U is across traffic, V along traffic
+  measured from the mapped (possibly skew) footpath. The height is a
+  linear attribute of each finished ground triangle, including inside
+  the paint. Sampling just four corners would bridge a camber break. }
+type TPaintPolygon=array[0..7] of TVector3;
+function TrimPaint(const Src:TPaintPolygon; Count,Axis:Integer;
+  Edge,Sign:Single; out Dest:TPaintPolygon):Integer;
+var I:Integer;A,B,V:TVector3;DA,DB:Single;
+begin
+  Result:=0;
+  if Count<3 then Exit;
+  A:=Src[Count-1]; DA:=(A.Data[Axis]-Edge)*Sign;
+  for I:=0 to Count-1 do begin
+    B:=Src[I]; DB:=(B.Data[Axis]-Edge)*Sign;
+    if ((DA<0) and (DB>0)) or ((DA>0) and (DB<0)) then begin
+      V:=A+(B-A)*(DA/(DA-DB));V.Data[Axis]:=Edge;
+      Dest[Result]:=V;Inc(Result)
+    end;
+    if DB>=0 then begin Dest[Result]:=B;Inc(Result) end;
+    A:=B;DA:=DB
+  end
+end;
+
+procedure PaintCrossing(Mesh:TMesh;Ground:TGroundCompositeMesh;
+  Query:TGroundSurfaceQuery;const C:TCrossingSite;var Faces:TGroundTriangleList);
+const Lift=0.0025;
+var StripeCount,Count,Face,T,I,J,First,Last,ClipCount,N,Base:Integer;
+    HalfWidth,HalfDepth,DX,DZ,Skew,UMin,UMax,LowU,StartU:Single;
+    Right,Normal,V,Mid:TVector3;Hit:TSurfaceHit;
+    Src,Temp,LongPoly,Bar:TPaintPolygon;
+    function Position(const P:TVector3):TVector3;inline;
+    begin
+      Result:=C.Center+C.Across*P.X+C.Along*P.Z;
+      Result.Y:=P.Y
+    end;
+begin
+  StripeCount:=Max(1,Floor(C.Width-0.4));
+  HalfWidth:=StripeCount*0.5-0.25;
+  StartU:=-HalfWidth;HalfDepth:=C.Depth*0.5;
+  Right:=Vector3(C.Along.Z,0,-C.Along.X);
+  Skew:=TVector3.DotProduct(C.Along,C.Across);
+  DX:=Abs(C.Across.X)*HalfWidth+Abs(C.Along.X)*HalfDepth;
+  DZ:=Abs(C.Across.Z)*HalfWidth+Abs(C.Along.Z)*HalfDepth;
+  Count:=Query.CollectTriangles(C.Center.X-DX,C.Center.Z-DZ,C.Center.X+DX,
+    C.Center.Z+DZ,CROSSING_SURFACES,Faces);
+  for Face:=0 to Count-1 do begin
+    T:=Faces[Face]*3;
+    if Ground.OsmIdOf(Ground.Indices[T])=ROAD_CURB_OWNER then Continue;
+    for I:=0 to 2 do begin
+      V:=Ground.PositionOf(Ground.Indices[T+I]);
+      Src[I].Y:=V.Y;
+      V:=V-C.Center;
+      Src[I].X:=TVector3.DotProduct(V,Right);
+      Src[I].Z:=TVector3.DotProduct(V,C.Along)-Src[I].X*Skew
+    end;
+    N:=TrimPaint(Src,3,2,-HalfDepth,1,Temp);
+    ClipCount:=TrimPaint(Temp,N,2,HalfDepth,-1,LongPoly);
+    if ClipCount<3 then Continue;
+    UMin:=LongPoly[0].X;UMax:=UMin;
+    for I:=1 to ClipCount-1 do begin
+      UMin:=Min(UMin,LongPoly[I].X);UMax:=Max(UMax,LongPoly[I].X)
+    end;
+    First:=Max(0,Ceil(UMin-StartU-0.5));
+    Last:=Min(StripeCount-1,Floor(UMax-StartU));
+    if First>Last then Continue;
+    V:=Ground.PositionOf(Ground.Indices[T]);
+    Normal:=TVector3.CrossProduct(Ground.PositionOf(Ground.Indices[T+1])-V,
+      Ground.PositionOf(Ground.Indices[T+2])-V).Normalize;
+    if Normal.Y<0 then Normal:=-Normal;
+    if Normal.Y<=0.8 then Continue;
+    for J:=First to Last do begin
+      LowU:=StartU+J;
+      N:=TrimPaint(LongPoly,ClipCount,0,LowU,1,Temp);
+      N:=TrimPaint(Temp,N,0,LowU+0.5,-1,Bar);
+      if N<3 then Continue;
+      Mid:=Bar[0];
+      for I:=1 to N-1 do Mid:=Mid+Bar[I];
+      Mid:=Position(Mid*(1.0/N));
+      { At stacked roads, paint only the exposed surface on this level.
+        Rails, curbs and holes remain unpainted. }
+      if (Abs(Mid.Y-C.Center.Y)>=2.5) or not Query.Sample(Mid.X,Mid.Z,Hit)
+         or not RoadSurface(Hit) or (Abs(Hit.Position.Y-Mid.Y)>0.0015) then Continue;
+      Base:=Mesh.VertexCount;
+      for I:=0 to N-1 do begin
+        V:=Position(Bar[I]);V.Y:=V.Y+Lift;
+        Mesh.AddVertex(V,Normal,StreetPanelUV(SIGN_WHITE,J,
+          2*(Bar[I].X-LowU),0.5+Bar[I].Z/C.Depth))
+      end;
+      for I:=1 to N-2 do
+        if Abs(Cross2(Bar[I]-Bar[0],Bar[I+1]-Bar[0]))>1e-7 then
+          Mesh.AddTriangle(Base,Base+I,Base+I+1)
+    end
+  end
 end;
 
 function BuildCrossings(Data:TOSMDataset; Proj:TLocalProjection;
@@ -346,8 +553,8 @@ var
   RoadGrid: TCrossingGrid;
   Owned: TCrossingPlan;
   C: TCrossingSite;
-  I,J,K: Integer;
-  Span,Lo,Hi: Single;
+  I: Integer;
+  Faces:TGroundTriangleList;
   Hit: TSurfaceHit;
   P: TVector3;
   HasBumpBefore,HasBumpAfter: Boolean;
@@ -361,11 +568,7 @@ var
     Base:=Result.VertexCount;
     for J:=0 to 3 do
       if Rows>0 then begin
-        { Continuous local coordinates across the subdivided deck. }
-        if Cell=SIGN_WHITE then
-          Result.AddVertex(V[J],N,StreetPanelUV(Cell,Panel,VS[J],(Row+US[J])/Rows))
-        else
-          Result.AddVertex(V[J],N,StreetPanelUV(Cell,Panel,US[J],(Row+VS[J])/Rows));
+        Result.AddVertex(V[J],N,StreetPanelUV(Cell,Panel,US[J],(Row+VS[J])/Rows));
       end else if SwapUV then Result.AddVertex(V[J],N,RoadFurnitureUV(Cell,VS[J],US[J]))
       else Result.AddVertex(V[J],N,RoadFurnitureUV(Cell,US[J],VS[J]));
     Result.AddQuad(Base,Base+1,Base+2,Base+3);
@@ -374,27 +577,6 @@ var
   begin
     Result:=Query.Sample(Pos.X,Pos.Z,H) and RoadSurface(H) and
       (Abs(H.Position.Y-C.Center.Y)<2.5);
-  end;
-  procedure PaintStrip(B0,B1:Single;Panel:Integer);
-  var V:TQuad;H:TSurfaceHit;J,Row,Rows:Integer;A0,A1:Single;
-  const ASide:array[0..3]of Integer=(0,0,1,1);
-        BSide:array[0..3]of Integer=(0,1,1,0);
-  begin
-    { Subdivision follows the finished road camber/grade. No full rectangle
-      floats across a pavement edge or a change of terrain slope. }
-    Rows:=Ceil(C.Depth/0.5);
-    for Row:=0 to Rows-1 do begin
-      A0:=-C.Depth*0.5+C.Depth*Row/Rows;A1:=-C.Depth*0.5+C.Depth*(Row+1)/Rows;
-      for J:=0 to 3 do begin
-        V[J]:=C.Center+C.Along*(A0+(A1-A0)*ASide[J])+C.Across*(B0+(B1-B0)*BSide[J]);
-        if not OnRoad(V[J],H) then Break;
-        V[J]:=H.Position;V[J].Y:=V[J].Y+0.0025;
-      end;
-      if J=3 then begin
-        if not OnRoad(V[3],H) then Continue;
-        AddQuad(V,SIGN_WHITE,True,False,Row,Rows,Panel);
-      end;
-    end;
   end;
   function TryBump(Offset:Single):Boolean;
   const ROWS=8;HEIGHT_M=0.075;
@@ -593,11 +775,7 @@ begin
       if not Query.Sample(C.Center.X,C.Center.Z,Hit) or not RoadSurface(Hit) then Continue;
       C.Center:=Hit.Position;
       Result.CurrentOsmId:=C.SourceId;
-      Span:=C.Width-0.4;K:=Max(1,Floor(Span));
-      for J:=0 to K-1 do begin
-        Lo:=(J-K*0.5)*1.0+0.25;Hi:=Lo+0.5;
-        PaintStrip(Lo,Hi,J);
-      end;
+      PaintCrossing(Result,Ground,Query,C,Faces);
       HasBumpBefore:=False;HasBumpAfter:=False;
       if not C.PhotoLocated then begin
         HasBumpBefore:=Bump(-C.Depth*0.5-3);HasBumpAfter:=Bump(C.Depth*0.5+3);

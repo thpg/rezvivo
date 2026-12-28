@@ -18,7 +18,6 @@ type
   { Labels structure to avoid passing many individual references }
   THudLabels = record
     LabelRiderName: TCastleLabel;
-    LabelPowerComparison: TCastleLabel;
     LabelSpeed: TCastleLabel;
     LabelPower: TCastleLabel;
     LabelWork: TCastleLabel;
@@ -130,16 +129,9 @@ begin
 end;
 
 procedure TBLEHudUpdater.UpdateRiderLabels;
-var Comparison:String;
 begin
   if FLabels.LabelRiderName<>nil then
     FLabels.LabelRiderName.Caption:=LocalRider(FProfileIndex).DisplayName;
-  if FLabels.LabelPowerComparison<>nil then begin
-    Comparison:='';
-    if RiderDevices<>nil then Comparison:=RiderDevices.ComparisonPowerText;
-    FLabels.LabelPowerComparison.Caption:=Comparison;
-    FLabels.LabelPowerComparison.Exists:=Comparison<>'';
-  end;
 end;
 
 function TBLEHudUpdater.PowerZone(Watts,Ftp:Single):Integer;

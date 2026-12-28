@@ -430,7 +430,7 @@ var
       Roads.Footway.Free;Roads.Cycleway.Free;Roads.Railway.Free;
       Roads.DirtPath.Free;Roads.SandPath.Free;
       for K:=Low(TRoadKind) to High(TRoadKind) do begin
-        Roads.UVMesh[K].Free;Roads.JunctionUV[K].Free;
+        Roads.UVMesh[K].Free;Roads.JunctionUV[K].Free;Roads.ThroughUV[K].Free;
       end;
     end;
     Land:=TLanduseBuilder.BuildAll(DS,nil,Proj,Scales,nil,nil,True,True);

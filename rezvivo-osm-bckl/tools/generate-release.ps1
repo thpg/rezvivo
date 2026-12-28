@@ -9,6 +9,8 @@ $androidRelease = Get-Content -LiteralPath (Join-Path $projectRoot 'release-andr
 $version = [string]$release.version
 $build = [int]$release.build
 $fileVersion = [string]$release.file_version
+$channel = [string]$release.channel
+if ($channel -cnotmatch '^[a-z0-9-]+$') { throw 'Invalid release channel.' }
 if ($build -le 0 -or $version -cnotmatch '^[0-9a-z.-]+$') { throw 'Invalid release version or build.' }
 if ([int]$androidRelease.build -le 0 -or [string]$androidRelease.version -cnotmatch '^[0-9a-z.-]+$') { throw 'Invalid Android release version or build.' }
 if ($fileVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') { throw 'File version must contain four integers.' }
@@ -72,7 +74,7 @@ BEGIN
   BLOCK "040904b0"
   BEGIN
    VALUE "CompanyName", "REZVIVO\0"
-   VALUE "FileDescription", "REZVIVO cycling simulator (alpha)\0"
+   VALUE "FileDescription", "REZVIVO cycling simulator ($channel)\0"
    VALUE "FileVersion", "$fileVersion\0"
    VALUE "ProductVersion", "$version\0"
    VALUE "InternalName", "REZVIVO\0"

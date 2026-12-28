@@ -16,6 +16,7 @@ type
 function CanonicalBridgeDetails(Value:TJSONData):string;
 function ReadBridgeDetails(const Text:string):TBridgeDetails;
 procedure ValidateBridgeDetailsSource(Source:TJSONObject);
+procedure EmitBridgeMember(M:TMesh;const A,B:TVector3;W,D:Single);
 procedure EmitBridgeDetails(const D:TBridgeDetails;const Center:TXZArray;
   const Heights:array of Single; Width:Single;Mesh:TMesh);
 implementation
@@ -82,7 +83,7 @@ end;
 
 { Closed, flat-shaded rectangular members. One shared baked mesh; no scene
   nodes, per-frame work, textures or new draw calls per cable/hanger. }
-procedure Member(M:TMesh;const A,B:TVector3;W,D:Single);
+procedure EmitBridgeMember(M:TMesh;const A,B:TVector3;W,D:Single);
 var U,V,N:TVector3;P:array[0..7]of TVector3;I,K,Q:Integer;
 const Faces:array[0..5,0..3]of Integer=((0,1,5,4),(1,2,6,5),(2,3,7,6),(3,0,4,7),(3,2,1,0),(4,5,6,7));
 begin
@@ -133,20 +134,20 @@ begin
     Offset:=S*(Width*0.5+D.SideOffset);Span:=Min(D.MainSpan,Total*0.85);A:=(Total-Span)*0.5;B:=A+Span;
     for I:=0 to 1 do begin
       AtM:=A;if I=1 then AtM:=B;
-      Member(Mesh,At(AtM,Offset,-0.45),At(AtM,Offset,D.TowerHeight+0.7),1.05,1.55);
-      Member(Mesh,At(AtM,Offset,-0.5),At(AtM,Offset,1),1.50,2.05);
+      EmitBridgeMember(Mesh,At(AtM,Offset,-0.45),At(AtM,Offset,D.TowerHeight+0.7),1.05,1.55);
+      EmitBridgeMember(Mesh,At(AtM,Offset,-0.5),At(AtM,Offset,1),1.50,2.05);
     end;
     { Fixed metre spacing preserves the silhouette without excessive facets. }
     N:=Max(3,Ceil(Total/3.5));
     for I:=0 to N-1 do begin
       Run:=Total*I/N;AtM:=Total*(I+1)/N;
-      P:=At(Run,Offset,CableHeight(Run));Q:=At(AtM,Offset,CableHeight(AtM));Member(Mesh,P,Q,0.32,0.42);
+      P:=At(Run,Offset,CableHeight(Run));Q:=At(AtM,Offset,CableHeight(AtM));EmitBridgeMember(Mesh,P,Q,0.32,0.42);
     end;
     N:=Max(2,Round(Span/5.25));
     for I:=1 to N-1 do begin
-      AtM:=A+Span*I/N;Member(Mesh,At(AtM,Offset,-0.1),At(AtM,Offset,CableHeight(AtM)),0.09,0.11);
+      AtM:=A+Span*I/N;EmitBridgeMember(Mesh,At(AtM,Offset,-0.1),At(AtM,Offset,CableHeight(AtM)),0.09,0.11);
     end;
-    Member(Mesh,At(A,Offset,-0.4),At(B,Offset,-0.4),0.50,0.80);
+    EmitBridgeMember(Mesh,At(A,Offset,-0.4),At(B,Offset,-0.4),0.50,0.80);
   end;
 end;
 end.

@@ -58,11 +58,11 @@ type
     FStretchValues:TVector4List;
     FStretchFields:array of TMFVec4f;
     FPrintShape:array[0..1] of TShapeNode; { borrowed during construction only }
-    FPrinted:Boolean;
+    FPrinted,FJerseyFront:Boolean;
     procedure UploadGarment(PreviousBlend:Single;Reset:Boolean);
     procedure PublishGarment(Force:Boolean=False);
     procedure AddGarmentFields(Eff:TEffectNode;Enabled:Boolean);
-    procedure FindPrint(Node:TX3DNode);
+    procedure FindKitLayers(Node:TX3DNode);
     function BindPrints(Eff:TEffectNode):String;
     procedure Visit(Node:TX3DNode);
     procedure RefreshRespiratoryShape(Node:TX3DNode);
@@ -283,6 +283,36 @@ const
     '  if(rfProfile.w<2.5) return wave.x*0.85+wave.y*0.15;' + #10 +
     '  return (wave.x+wave.y+wave.x*wave.y)*0.33;' + #10 +
     '}' + #10 +
+    'float rfFastener(vec3 p){' + #10 +
+    '  return smoothstep(.003,.018,p.z)*smoothstep(.995,1.005,p.y)*(1.-smoothstep(1.465,1.483,p.y));' + #10 +
+    '}' + #10 +
+    'vec2 rfKnit(vec3 p,vec2 chart,bool sleeve){' + #10 +
+    '  // Match the metric of the construction atlas. Both yarn frequencies' + #10 +
+    '  // have integer turns around the seam at the back of a panel.' + #10 +
+    '  float arc=sleeve?.280:.900;' + #10 +
+    '  float count=2.*max(1.,floor(.5+.5*arc/rfProfile.x));' + #10 +
+    '  float along=(sleeve?.30:.48)/rfProfile.x;' + #10 +
+    '  vec2 q=vec2(count*(chart.x-.5),along*chart.y);' + #10 +
+    '  vec2 drift=sin(vec2(dot(p,vec3(165.,-78.,89.)),dot(p,vec3(-92.,116.,-157.))));' + #10 +
+    '  q+=.29*drift;' + #10 +
+    '  vec4 thread=vec4(q,q*vec2(.5,.38)+drift.yx*.37);' + #10 +
+    '  vec4 dx=dFdx(thread),dy=dFdy(thread);' + #10 +
+    '  vec2 turns=vec2(count,.5*count);' + #10 +
+    '  dx.xz-=turns*floor(dx.xz/turns+.5);' + #10 +
+    '  dy.xz-=turns*floor(dy.xz/turns+.5);' + #10 +
+    '  // Stop before two samples per cycle. Compute the height slope' + #10 +
+    '  // analytically, without differentiating a triangle-dependent filter.' + #10 +
+    '  vec4 f2=dx*dx+dy*dy;' + #10 +
+    '  vec4 weight=exp2(-14.*f2)*clamp(vec4(6.)-28.*f2,0.,1.);' + #10 +
+    '  vec4 phase=6.2831853*thread;' + #10 +
+    '  float warp=rfProfile.w>1.5?.87:(rfProfile.w>.5?.54:.69);' + #10 +
+    '  weight*=vec4(warp,1.-warp,.60,.40);' + #10 +
+    '  vec4 dye=weight*sin(phase);' + #10 +
+    '  rfDetail=dye.x+dye.y;' + #10 +
+    '  rfMeso=dye.z+dye.w;' + #10 +
+    '  vec4 g=weight*cos(phase)*vec4(.76,.76,.31,.31);' + #10 +
+    '  return (6.2831853*rfProfile.y)*vec2(dot(g,dx),dot(g,dy));' + #10 +
+    '}' + #10 +
     {$I RiderKitFolds.glsl.inc} + #10 +
     'void PLUG_fragment_eye_space(const vec4 v, inout vec3 n) {' + #10 +
     '  if(rz_complexity<0.5)return;' + #10 +
@@ -302,8 +332,14 @@ const
     '    compression=smoothstep(0.025,0.22,1.0-stretch);' + #10 +
     '  }' + #10 +
     '  }' + #10 +
-    '  rfDetail=rfWeave(rfUV);' + #10 +
-    '  float h=rfDetail*rfProfile.y;' + #10 +
+    '  vec2 knitSlope=vec2(0.);' + #10 +
+    '  float h=0.;' + #10 +
+    '  if(rfRegion>=1.5){' + #10 +
+    '    rfDetail=rfWeave(rfUV);' + #10 +
+    '    vec2 yarn=rfUV/(rfProfile.x*3.7);' + #10 +
+    '    rfMeso=0.6*rfFold(6.2831853*yarn.x)+0.4*rfFold(6.2831853*yarn.y+0.7);' + #10 +
+    '    h=rfProfile.y*(rfDetail+0.65*rfMeso);' + #10 +
+    '  }' + #10 +
     '  vec3 p=rfPosition;float fold=0.0,compressedFold=0.0,rfGarmentGain=1.0;float ax=abs(p.x);' + #10 +
     '  if(rfRegion<2.5){' + #10 +
     '    vec2 chart=rfPanel(p);float offset=0.0,rows=512.0;' + #10 +
@@ -313,19 +349,21 @@ const
     '      vec3 up=normalize(vec3(0,1,0)-axis*axis.y);' + #10 +
     '      chart=vec2(0.5+atan(dot(a,cross(axis,up)),dot(a,up))/6.2831853,dot(a,axis)/0.30);offset=512.0;rows=256.0;' + #10 +
     '    }else if(rfRegion>1.5){chart.y=(p.y-0.65)/0.39;offset=768.0;rows=256.0;}' + #10 +
+    '    if(rfRegion<1.5) knitSlope=rfKnit(p,chart,offset>.5);' + #10 +
     '    vec2 cuv=vec2(chart.x,(offset+0.5+clamp(chart.y,0.0,1.0)*(rows-1.0))/1024.0);' + #10 +
     '    vec4 construction=texture2D(rfConstruction,cuv);' + #10 +
     '    h+=dot(construction.rg,vec2(256.0,1.0))*(0.008/257.0)-0.002;' + #10 +
     '    rfSeam=construction.b;rfPanelTone=construction.a-0.5;' + #10 +
     '  }' + #10 +
-    // The next visible scale belongs to yarn bundles in the panel UVs.
-    // A body-space product of sine waves painted centimetre-wide cloudy
-    // patches onto the bibs, unrelated to the fabric construction.
-    '  vec2 yarn=rfUV/(rfProfile.x*3.7);' + #10 +
-    '  rfMeso=0.6*rfFold(6.2831853*yarn.x)+0.4*rfFold(6.2831853*yarn.y+0.7);' + #10 +
     '  if(rfRegion<0.5){' + #10 +
     // Geometry already carries the broad band. This is the residual fine
     // field in the SAME periodic material coordinates and strain state.
+    '    // The construction chart already has a centre seam. Add just the' + #10 +
+    '    // raised narrow chain and its puller, in the same rest coordinates.' + #10 +
+    '    float zip=rfFastener(p);' + #10 +
+    '    float chain=rfRidge(p.x,.0018);' + #10 +
+    '    float pull=rfRidge(p.x,.0038)*rfRidge(p.y-1.446,.009);' + #10 +
+    '    h+=zip*(.00068*chain+.00122*pull);' + #10 +
     '    vec2 atlasUV=rfFoldUV(p);' + #10 +
     '    vec4 layouts=texture2D(rfFoldAtlas,vec2(atlasUV.x,clamp(atlasUV.y,0.0,1.0)));' + #10 +
     '    fold=mix(layouts.y,layouts.w,rfGarment.x);' + #10 +
@@ -459,7 +497,6 @@ const
     '  }' + #10 +
     '  if(rfAnime<.5 && rfRegion<2.5)' + #10 +
     '    rfKitRelief(p,compression,h,compressedFold);' + #10 +
-    '  h+=rfProfile.y*0.65*rfMeso;' + #10 +
     '  vec3 dpdx=dFdx(v.xyz), dpdy=dFdy(v.xyz), N=normalize(n);' + #10 +
     // The yarn direction follows the deformed UV surface, including cached
     // GPU poses. No new tangent buffer or bone transform is required.
@@ -471,7 +508,7 @@ const
     // Strain is constant on each deformed triangle. Differentiating that
     // discontinuous amplitude creates false creases on the mesh diagonals.
     // Differentiate the smooth cloth relief, then apply the local strain.
-    '  vec2 dh=vec2(dFdx(h),dFdy(h))+rfGarmentGain*vec2(dFdx(fold),dFdy(fold))+compression*vec2(dFdx(compressedFold),dFdy(compressedFold));' + #10 +
+    '  vec2 dh=knitSlope+vec2(dFdx(h),dFdy(h))+rfGarmentGain*vec2(dFdx(fold),dFdy(fold))+compression*vec2(dFdx(compressedFold),dFdy(compressedFold));' + #10 +
     '  vec3 grad=r1*dh.x+r2*dh.y;' + #10 +
     '  if(det*det>1e-12*dot(dpdx,dpdx)*dot(dpdy,dpdy)) {' + #10 +
     '    grad/=det; grad*=inversesqrt(1.+dot(grad,grad)/.2025);' + #10 +
@@ -514,18 +551,24 @@ const
     '    c.rgb*=.99+.125*satin;' + #10 +
     '  }' + #10 +
     '  c.rgb*=1.0+0.042*rfDetail+0.019*rfMeso+0.033*rfBibsPattern+0.188*rfSeam-0.38*rfPanelTone+rfTailor;' + #10 +
-    { A filtered continuation on the jersey keeps the tape legible between
-      individual hardware fragments. The back and collar have no stripe. }
+    { Keep the closure in the deformed cloth, including on the collar.
+      Pixel coverage replaces individual teeth before they become subpixel. }
     '  if(rfRegion<.5){' + #10 +
-    '    float px=clamp(fwidth(rfPosition.x),.00008,.05);' + #10 +
-    '    if(rfPosition.z>.014 && abs(rfPosition.x)<.009+px){' + #10 +
-    '      float x=abs(rfPosition.x),y=rfPosition.y;' + #10 +
-    '      float front=smoothstep(.935,.968,y)*(1.-smoothstep(1.394,1.416,y));' + #10 +
+    '    vec2 pixel=clamp(fwidth(rfPosition.xy),vec2(.00008),vec2(.05));' + #10 +
+    '    float px=pixel.x;' + #10 +
+    '    float x=abs(rfPosition.x),y=rfPosition.y;' + #10 +
+    '    float closure=rfFastener(rfPosition);' + #10 +
+    '    if(closure>0. && x<.009+px){' + #10 +
     '      float tape=clamp(.5+(.0046-x)/px,0.,1.)*min(1.,.0092/px);' + #10 +
-    '      float tooth=clamp(.5+(.00133-x)/px,0.,1.)*min(1.,.00266/px);' + #10 +
+    '      float tooth=clamp(.5+(.00141-x)/px,0.,1.)*min(1.,.00282/px);' + #10 +
     '      float thread=(1.-smoothstep(.00024,.00058+px,abs(x-.0033)))*min(1.,.0009/px);' + #10 +
-    '      c.rgb*=1.+front*(.21*thread-.208*tape);' + #10 +
-    '      c.rgb=mix(c.rgb,vec3(.077,.086,.093),.65*tooth*front);' + #10 +
+    '      float stepPx=pixel.y/.0027;' + #10 +
+    '      float links=cos(2327.1057*y)*exp2(-14.*stepPx*stepPx)*clamp(5.-10.*stepPx,0.,1.);' + #10 +
+    '      float tab=(1.-smoothstep(.0022,.0030+px,x))*(1.-smoothstep(.006,.009+pixel.y,abs(y-1.446)));' + #10 +
+    '      tab*=min(1.,.0055/px)*min(1.,.015/pixel.y);' + #10 +
+    '      c.rgb*=1.+closure*(.21*thread-.208*tape);' + #10 +
+    '      c.rgb=mix(c.rgb,vec3(.047,.054,.064)*(1.+.38*links),.74*tooth*closure);' + #10 +
+    '      c.rgb=mix(c.rgb,vec3(.087,.102,.114),.83*tab*closure);' + #10 +
     '    }' + #10 +
     '  }' + #10 +
     // Ink the raglan seam and gather the fabric over the clavicle. The
@@ -625,18 +668,39 @@ const
     '  diff*=1.0-0.04*strength;spec=spec*(1.0-strength)+fibre*(0.45*strength*D*visibility);' + #10 +
     '  spec*=smoothstep(0.0,0.16,nv);' + #10 +
     '}';
-procedure TRiderFabric.FindPrint(Node:TX3DNode);
-var Sh:TShapeNode;Mat:TPhysicalMaterialNode;Name:string;Slot:Integer;
+procedure TRiderFabric.FindKitLayers(Node:TX3DNode);
+var Sh:TShapeNode;Mat:TPhysicalMaterialNode;Name:string;Slot,I:Integer;
+  Geo:TAbstractComposedGeometryNode;C:TCoordinateNode;V:TVector3;
+  Left,Right:Boolean;
 begin
   Sh:=TShapeNode(Node);
   if RiderShapePermanentlyHidden(Sh) then Exit;
   if not Sh.Visible or (Sh.Appearance=nil) or
      not (Sh.Appearance.Material is TPhysicalMaterialNode) then Exit;
+  { Some kit meshes are deformation donors or the narrow bands at the
+    bottom of the bibs. Look for an actual upper front panel on both sides
+    of the centre line before replacing any separate closure parts. }
+  Mat:=TPhysicalMaterialNode(Sh.Appearance.Material);
+  if not FJerseyFront and (Sh.Geometry is TAbstractComposedGeometryNode) then begin
+    Name:=LowerCase(Sh.Appearance.X3DName+' '+Mat.X3DName);
+    Geo:=TAbstractComposedGeometryNode(Sh.Geometry);
+    if ((Pos('part_jersey -',Name)>0) or (Pos('part_jersey_',Name)>0)) and
+       (Geo.Coord is TCoordinateNode) then begin
+      C:=TCoordinateNode(Geo.Coord);
+      Left:=False;Right:=False;
+      for I:=0 to C.FdPoint.Count-1 do begin
+        V:=C.FdPoint.Items[I]*FScale;
+        if (V.Y<1.10) or (V.Y>1.43) or (V.Z<0.03) then Continue;
+        Left:=Left or (V.X< -0.003);
+        Right:=Right or (V.X>0.003);
+        if Left and Right then begin FJerseyFront:=True;Break end;
+      end;
+    end;
+  end;
   Name:=LowerCase(Sh.X3DName);
   if Pos('kitlogochest_primitive',Name)=1 then Slot:=0
   else if Pos('kitlogoback_primitive',Name)=1 then Slot:=1
   else Exit;
-  Mat:=TPhysicalMaterialNode(Sh.Appearance.Material);
   if not (Mat.BaseTexture is TAbstractTexture2DNode) then Exit;
   FPrintShape[Slot]:=Sh;
 end;
@@ -730,6 +794,25 @@ var Sh:TShapeNode; App:TAppearanceNode; Mat:TPhysicalMaterialNode;
   Profile:TVector4; P,Q:TVector3; Nm:String; I:Integer;
   UVNode:TX3DNode;UV:TTextureCoordinateNode;D:TVector2;
   UVScale,Region:Single;Morph:TFloatVertexAttributeNode;Breath:TSFFloat;
+  function CentreClosure:Boolean;
+  var K:Integer;Lo,Hi:Single;V:TVector3;
+  begin
+    Result:=False;
+    if not FJerseyFront or ((Pos('part_jerseybinding',Nm)=0) and
+        (Pos('zipper hardware',Nm)=0)) then Exit;
+    { Shoes can share the imported hardware material. Only replace a long,
+      narrow strip on the centre front, never a separate tab or shoe. }
+    Geo:=TAbstractComposedGeometryNode(Sh.Geometry);
+    if not (Geo.Coord is TCoordinateNode) then Exit;
+    Coord:=TCoordinateNode(Geo.Coord);
+    Lo:=2;Hi:=0;
+    for K:=0 to Coord.FdPoint.Count-1 do begin
+      V:=Coord.FdPoint.Items[K]*FScale;
+      if (Abs(V.X)>0.014) or (V.Z<0.0) or (V.Y<0.9) then Exit;
+      Lo:=Min(Lo,V.Y);Hi:=Max(Hi,V.Y);
+    end;
+    Result:=(Hi-Lo>0.24) and (Lo<1.2) and (Hi>1.34);
+  end;
   procedure AddRestCoordinates(const FitGlove:Boolean=False);
   var K:Integer;
   begin
@@ -764,6 +847,10 @@ begin
     FinishRiderShoe(App);
     Exit;
   end;
+  { A separately skinned tape interpolates across different torso triangles
+    and lifts away when the rider tucks. The carrier provides both the
+    stitched track and coated teeth at every LOD, like the kit prints. }
+  if CentreClosure then begin Sh.Visible:=False;Exit end;
   { Trim and zipper teeth must follow the same respiratory field as the fabric.
     Their material can also be used on shoes, which receive zero deltas. }
   if(Pos('kitlogo',LowerCase(Sh.X3DName))=1)or
@@ -942,7 +1029,7 @@ begin
   FGarmentTexture.FdTextureProperties.Value:=Props;
   FGarmentTexture.RepeatS:=True;FGarmentTexture.RepeatT:=False;
   if Root=nil then begin UploadGarment(1,True);Exit end;
-  Root.EnumerateNodes(TShapeNode,@FindPrint,False);
+  Root.EnumerateNodes(TShapeNode,@FindKitLayers,False);
   Root.EnumerateNodes(TShapeNode,@Visit,False);
   { A wardrobe can contain only donor shapes plus separate cloth meshes.
     Keep the recipe in the pose, but don't bake or bind unused kit maps. }

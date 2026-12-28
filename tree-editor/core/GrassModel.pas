@@ -93,38 +93,48 @@ begin
     '#define GC_VERGE_DISTANCE 1' + #10 +
     '// A worn verge forms bays and tufts at three scales. The offset is world' + #10 +
     '// anchored, identical under live blades, distant cards and bare ground.' + #10 +
-    'float gcVergeGrowth(vec2 p,float d){' + #10 +
+    '// Positive distances point into the field. The dirt side continues' + #10 +
+    '// the same profile through zero, down to the smallest possible inset.' + #10 +
+    'float gcVergeGrowthSigned(vec2 p,float d,float pixel,float across){' + #10 +
     '    if(d>=1.18)return 1.;' + #10 +
-    '    if(d<-.002)return 0.;' + #10 +
-    '    float bank=gcGrassNoise(p*.5,127u);' + #10 +
-    '    float clump=gcGrassNoise(p*2.,511u);' + #10 +
-    '    float loose=gcGrassNoise(p*8.,2047u);' + #10 +
+    '    if(d<=-.21-.38*across)return 0.;' + #10 +
+    '    float bank=pixel<1.68 ? mix(gcGrassNoise(p*.5,127u),.5,smoothstep(.28,1.68,pixel)) : .5;' + #10 +
+    '    float clump=pixel<.44 ? mix(gcGrassNoise(p*2.,511u),.5,smoothstep(.095,.44,pixel)) : .5;' + #10 +
+    '    float loose=pixel<.105 ? mix(gcGrassNoise(p*8.,2047u),.5,smoothstep(.016,.105,pixel)) : .5;' + #10 +
     '    float inset=.055+.44*bank*bank+.29*(clump-.38)+.17*(loose-.5);' + #10 +
-    '    return smoothstep(inset-.06,inset+.19+.24*bank,d);' + #10 +
+    '    return smoothstep(inset-.06-.38*across,inset+.19+.24*bank+.38*across,d);' + #10 +
+    '}' + #10 +
+    'float gcVergeGrowthFiltered(vec2 p,float d,float pixel,float across){' + #10 +
+    '    // On the grass mesh negative distance denotes a raised kerb.' + #10 +
+    '    if(d<-.002)return 0.;' + #10 +
+    '    return gcVergeGrowthSigned(p,d,pixel,across);' + #10 +
+    '}' + #10 +
+    'float gcVergeGrowth(vec2 p,float d){' + #10 +
+    '    return gcVergeGrowthFiltered(p,d,0.,0.);' + #10 +
     '}' + #10 +
     'vec3 gcGrassSurface(vec2 p,float footprint){'+#10+
     ' float fine=1.0-smoothstep(0.10,0.4,footprint);'+#10+
     ' float coarse=1.0-smoothstep(1.0,4.0,footprint);'+#10+
-    { Preserve the same 256 m origin wrap as the terrain and the blades.
-      A rotated clump field bends the large wet/dry pattern, so fields do
-      not resolve into a grid of blurred green squares at riding distance.
-      Three noise samples nearby, only one beyond the clump LOD. }
-    ' float grain=0.,clumps=0.;'+#10+
+    { Warp the broad moisture pattern in two directions. All windings
+    close exactly at the 256 m world phase. Preserve a metre-scale
+    layer between individual blades and the distant colour field. }
+    ' float grain=0.,clumps=0.,tufts=0.;'+#10+
     ' if(coarse>0.)clumps=(gcGrassNoise(vec2(p.x-p.y,p.y+p.x)*.25,63u)-.5)*coarse;'+#10+
-    ' vec2 soil=p*.0625+vec2(.34,-.28)*clumps;'+#10+
-    ' float moisture=gcGrassNoise(soil,15u);'+#10+
+    ' vec2 soil=vec2(2.*p.x+p.y,2.*p.y-p.x)*.03125+vec2(.50,-.32)*clumps;'+#10+
+    ' float moisture=gcGrassNoise(soil,7u);'+#10+
+    ' if(footprint<1.38){'+#10+
+    '   vec2 stalks=vec2(p.x-p.y*.5,p.y+p.x*.5)+vec2(1.29,-1.7)*clumps+moisture;'+#10+
+    '   tufts=(gcGrassNoise(stalks,127u)-.5)*(1.-smoothstep(.20,1.38,footprint));'+#10+
+    ' }'+#10+
     ' if(fine>0.){'+#10+
-    '   // Do not align the fine tint with the four-metre grass carpet. The'+#10+
-    '   // clumps bend the lattice without another texture or noise lookup.'+#10+
-    '   // Each integer column preserves the 256 m origin wrap on both axes.'+#10+
     '   vec2 patchUV=vec2(3.*p.x-2.*p.y,2.*p.x+4.*p.y);'+#10+
     '   patchUV+=vec2(2.4,-1.7)*clumps+vec2(1.7,2.4)*moisture;'+#10+
     '   grain=(gcGrassNoise(patchUV,255u)-.5)*fine;'+#10+
     ' }'+#10+
-    ' float humid=smoothstep(.18,.83,moisture+.53*clumps+.13*grain);'+#10+
-    ' vec3 tint=mix(vec3(1.32,1.088,.866),vec3(.925,.984,1.047),humid);'+#10+
-    ' float depth=1.+.217*grain+.31*clumps+.127*(moisture-.5);'+#10+
-    ' return tint*depth*vec3(.98,.943,1.045); }'+#10+
+    ' float humid=smoothstep(.15,.83,moisture+.43*clumps+.35*tufts+.13*grain);'+#10+
+    ' vec3 tint=mix(vec3(1.276,1.069,.89),vec3(.934,.992,1.035),humid);'+#10+
+    ' float depth=1.+.236*grain+.244*clumps+.246*tufts+.12*(moisture-.5);'+#10+
+    ' return tint*depth*vec3(.99,.95,1.05); }'+#10+
     'float gcSlopeRockMask(vec2 p,float normalUp){'+#10+
     ' float up=clamp(abs(normalUp),0.0,1.0);'+#10+
     ' if(up>=0.88)return 0.0; if(up<=0.44)return 1.0;'+#10+

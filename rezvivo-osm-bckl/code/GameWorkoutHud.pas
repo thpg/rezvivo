@@ -466,6 +466,12 @@ begin
     Exit;
   end;
   if (RiderDevices=nil)or not RiderDevices.HasControlDevice then Exit;
+  { A short telemetry gap pauses the clock. Do not send a neutral grade
+    or a new load to the trainer while its previous ERG target is valid. }
+  if WorldReady and Player.SignalLost and FHadControl and (FLastTarget>0) and
+    (Pointer(RiderDevices.ControlDevice)=FLastDevice) and
+    not RiderDevices.IsSimulationActive and Assigned(RiderDevices.Power) and
+    RiderDevices.Power.HasData and Player.CanHoldErgOnSignalLoss(RiderDevices.Power.DataAgeSec) then Exit;
   Target:=0;
   if WorldReady and(Player.State=wsRunning)and(S<>nil)and(S.Kind<>wskFreeRide)then
     Target:=EnsureRange(Round(Player.TargetWatts),0,2000);

@@ -1,7 +1,7 @@
 unit Osm3dRoadFurniture;
 {$mode objfpc}{$H+}
 interface
-uses CastleVectors, X3DNodes;
+uses CastleVectors, X3DNodes, Osm3dGeomMesh;
 const
   ROAD_FURNITURE_SHAPE='RoadFurniture';
   SIGN_CROSSING_RIGHT=0; SIGN_CROSSING_LEFT=1;
@@ -12,8 +12,46 @@ function StreetPanelUV(Cell,Panel:Integer; X,Y:Single):TVector2;
 function NetUV(U,V:Single):TVector2;
 function RoadFurnitureOpaque(U:Single):Boolean;inline;
 procedure ApplyRoadFurnitureMaterial(Shape:TShapeNode);
+procedure FurnitureTube(M:TMesh;const A,B:TVector3;R:Single;Sides:Integer;
+  Caps:Boolean=False;Cell:Integer=SIGN_METAL);
 implementation
 uses CastleRenderOptions, CastleEffectSharing, Osm3dRiderShadow;
+procedure FurnitureTube(M:TMesh;const A,B:TVector3;R:Single;Sides:Integer;Caps:Boolean;Cell:Integer);
+var F,U,V,N:TVector3;AxisAngle:Double;I,J,K,S:Integer;UV:TVector2;
+begin
+  if (Sides<3) or ((B-A).Length<0.0001) then Exit;
+  F:=(B-A).Normalize;
+  if Abs(F.Y)<0.9 then U:=TVector3.CrossProduct(F,Vector3(0,1,0)).Normalize
+  else U:=TVector3.CrossProduct(F,Vector3(1,0,0)).Normalize;
+  V:=TVector3.CrossProduct(F,U);
+  K:=M.VertexCount;
+  UV:=RoadFurnitureUV(Cell,0.5,0.5);
+  for I:=0 to Sides-1 do begin
+    AxisAngle:=I*(2*Pi/Sides);
+    N:=U*Cos(AxisAngle)+V*Sin(AxisAngle);
+    M.AddVertex(A+N*R,N,UV);
+    M.AddVertex(B+N*R,N,UV);
+  end;
+  for I:=0 to Sides-1 do begin
+    J:=K+((I+1) mod Sides)*2;
+    S:=K+I*2;
+    M.AddQuad(S,J,J+1,S+1);
+  end;
+  if not Caps then Exit;
+  { Duplicate the rim so that the painted end of the tube has a flat normal. }
+  S:=M.VertexCount;
+  for I:=0 to Sides-1 do begin
+    M.AddVertex(M.VertexAt[K+I*2].Position,-F,UV);
+    M.AddVertex(M.VertexAt[K+I*2+1].Position,F,UV);
+  end;
+  for I:=1 to Sides-2 do begin
+    J:=S+I*2;
+    M.AddTriangle(S,J+2,J);
+    M.AddTriangle(S+1,J+1,J+3);
+  end;
+end;
+
+
 function RoadFurnitureUV(Cell:Integer; U,V:Single):TVector2;
 begin
   Result:=Vector2(((Cell mod 4)*256+4+U*248)/1024,

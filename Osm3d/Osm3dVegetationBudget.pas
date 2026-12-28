@@ -19,12 +19,26 @@ var VegetationFrameTarget: Single = -1;
 procedure SetVegetationFrameLimit(Limit: Single; VSync: Boolean);
 function TreeReturnBudget(Limit, Allocated: Int64; Blocked: Boolean): Int64;
 function TreeCacheBudget(Used, Free, Total: Int64): Int64;
+{ The same complementary fade covers both leaves and winter twigs. A
+  low bush reaches the atlas earlier than a mature tree. Scale the model
+  range, keeping the full lead (in metres) for moving cameras. }
+function BranchRangeScale(Shrub:Boolean;Height:Single):Single;
+function BranchPreload(Scale,DetailDistance,Preload:Single):Single;
 { The renderer's 0.35..0.95 range is one complementary atlas/branch fade.
   Keep the distance curve linear here: the fragment shader applies smoothstep. }
 function TreeDistanceQuality(Distance, FadeStart, FadeEnd: Single): Single;
 function AdvanceTreeQuality(Current, Target, Seconds, FadeSeconds: Single; Distance: Single = 1E6): Single;
 implementation
 uses Math, Osm3dVegetationQuality;
+function BranchRangeScale(Shrub:Boolean;Height:Single):Single;
+begin
+  if not Shrub then Exit(1);
+  Result:=EnsureRange(0.224+0.12*Height,0.30,1.0)
+end;
+function BranchPreload(Scale,DetailDistance,Preload:Single):Single;
+begin
+  Result:=Preload-DetailDistance*(1-Scale)
+end;
 function TreeDistanceQuality(Distance, FadeStart, FadeEnd: Single): Single;
 begin
   if Distance>=FadeEnd then Exit(0);

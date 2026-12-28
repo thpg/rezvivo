@@ -13,7 +13,7 @@
   Поддерживается:
     • стандартный заголовок 12 или 14 байт с проверкой ненулевого CRC заголовка;
     • little-endian и big-endian (поле architecture в definition);
-    • developer-fields (только пропускаются по размеру);
+    • developer-fields (для истории доступны определения и данные);
     • CRC файла и полнота всех объявленных записей;
     • compressed-timestamp data records (бит 7 заголовка записи установлен).
 
@@ -85,6 +85,8 @@ type
     GlobalMsgNum: Word;
     Fields:       TFitFieldDefArray;
     DataSize:     Integer;  { сумма размеров обычных полей }
+    DevHeader:    Integer;  { first developer descriptor in the file buffer }
+    DevCount:     Byte;
     DevSize:      Integer;  { сумма размеров developer-полей }
   end;
 
@@ -110,6 +112,20 @@ type
     Called during parsing; discard its output if LoadFromFile fails. }
   TFitSensorRecordEvent = procedure(const ARecord: TSensorSessionRecord) of object;
 
+  { The history reader uses the same validated message stream as the route
+    and sensor readers. Keep FIT missing values distinct from real zeros. }
+  TFitActivityRecord = record
+    Altitude,Speed:LongWord;
+    Power:Word;
+    Grade:SmallInt;
+    Cadence,HeartRate:Byte;
+    Temperature:ShortInt;
+    Distance:Single;
+  end;
+  PFitActivityRecord=^TFitActivityRecord;
+  TFitActivityVisitor=procedure(const Def:TFitMessageDef; DataStart:Integer;
+    Timestamp:LongWord; Values:PFitActivityRecord) of object;
+
   TFitFile = class(TRouteWorkoutFile)
   protected   { protected, а не private: TGpxFile (GpxFile.pas) заполняет
                 те же сырые точки и зовёт общий ConvertGpsToRoutePoints }
@@ -123,6 +139,7 @@ type
     FHasLastTimestamp: Boolean;
     FParseFailed: Boolean;
     FOnSensorRecord: TFitSensorRecordEvent;
+    FActivityVisitor: TFitActivityVisitor;
 
     { Координаты первой валидной GPS-точки трека. Используются для
       обратной конвертации локальных X/Z (метры) в WGS-84 lat/lng,
@@ -246,6 +263,8 @@ type
     FTotalDistance: Double;       { metres, normalized to this activity }
     FMaxSpeedMs:    Single;       { м/с, для session }
     FElapsedSec, FTimerSec, FWorkJ: Double;
+    FRecordExtras: set of 0..15;
+    FHasCalories:Boolean;
     FLapCount: Word;
     FErrorText: String;
 
@@ -262,7 +281,7 @@ type
     procedure WriteFileIdData;
 
     procedure WriteRecordDefinition(LocalType:Byte);
-    procedure WriteRecordData(const ARec: TSensorSessionRecord; DistanceM: Double);
+    procedure WriteRecordData(const ARec: TSensorSessionRecord; DistanceM,Elapsed: Double);
     procedure WriteDeveloperMetadata(HasSecondaryPower:Boolean);
     procedure WriteEventDefinition;
     procedure WriteEventData(const ARec: TSensorSessionRecord;
@@ -398,6 +417,7 @@ begin
     SetLength(FLocalDefs[I].Fields, 0);
     FLocalDefs[I].DataSize := 0;
     FLocalDefs[I].DevSize := 0;
+    FLocalDefs[I].DevCount := 0;
   end;
   SetLength(FRawPoints, 0);
   FRawCount := 0;
@@ -530,11 +550,14 @@ begin
   FLocalDefs[LocalType].DataSize := Offset;
 
   DevSize := 0;
+  FLocalDefs[LocalType].DevCount := 0;
   if HasDev then
   begin
     if not HasBytes(1) then begin FPos := FEndPos; Exit; end;
     NumDevFields := FBuf[FPos]; Inc(FPos);
     if not HasBytes(Integer(NumDevFields) * 3) then begin FPos := FEndPos; Exit; end;
+    FLocalDefs[LocalType].DevHeader := FPos;
+    FLocalDefs[LocalType].DevCount := NumDevFields;
     for I := 0 to Integer(NumDevFields) - 1 do
     begin
       { dev field header: field_num (1), size (1), dev_data_index (1) }
@@ -597,7 +620,9 @@ begin
         FHasLastTimestamp := True;
       end;
     end;
-  case Def.GlobalMsgNum of
+  if Assigned(FActivityVisitor) and (Def.GlobalMsgNum<>MSG_RECORD) then
+    FActivityVisitor(Def,DataStart,TimestampVal,nil)
+  else case Def.GlobalMsgNum of
     MSG_RECORD:       HandleRecordMsg(Def, DataStart, TimestampVal);
     MSG_WORKOUT_STEP: HandleWorkoutStepMsg(Def, DataStart);
     { MSG_WORKOUT и прочие — игнорируем содержимое, просто продвигаемся }
@@ -626,6 +651,7 @@ var
   HasEnhAlt: Boolean;
   GradeRaw: SmallInt;
   SensorRecord: TSensorSessionRecord;
+  Activity:TFitActivityRecord;
 begin
   LatSemi := 0;
   LonSemi := 0;
@@ -641,6 +667,10 @@ begin
   TempRaw := 127;
   HasEnhAlt := False;
   GradeRaw := 0;
+  if Assigned(FActivityVisitor) then begin
+    GradeRaw:=$7FFF;
+    DistanceM:=-1;
+  end;
 
   for I := 0 to High(Def.Fields) do
   begin
@@ -723,6 +753,18 @@ begin
     end;
   end;
 
+  if Assigned(FActivityVisitor) then begin
+    Activity.Altitude:=AltRaw;
+    Activity.Speed:=SpeedRaw;
+    Activity.Power:=PowerRaw;
+    Activity.Grade:=GradeRaw;
+    Activity.Cadence:=CadenceRaw;
+    Activity.HeartRate:=HrRaw;
+    Activity.Temperature:=TempRaw;
+    Activity.Distance:=DistanceM;
+    FActivityVisitor(Def,DataStart,TimestampVal,@Activity);
+    Exit;
+  end;
   if HasLat and HasLon then
     AddRawPoint(LatSemi, LonSemi, AltRaw, DistanceM, TimestampVal,
       SpeedRaw, PowerRaw, CadenceRaw, HrRaw, TempRaw, HasEnhAlt);
@@ -1226,7 +1268,14 @@ const
   LMT_EVENT = 4;
   LMT_DEVELOPER = 5;
   LMT_RECORD_SECONDARY = 6;
+  DEV_ELAPSED = 1;
   DEV_SECONDARY_POWER = 3;
+  DEV_AVG_POWER = 4;
+  DEV_AVG_CADENCE = 5;
+  DEV_RESISTANCE = 6;
+  DEV_DEVICE_TIME = 7;
+  DEV_MOVING = 8;
+  DEV_WORK = 9;
 
   { Заголовки записей: data = local_type только; definition = $40 | local_type. }
   HDR_DEF = $40;
@@ -1246,6 +1295,18 @@ const
   FT_UINT16 = $84;
   FT_UINT32 = $86;
   FT_SINT16 = $83;
+
+  { Preserve developer identifiers 0..3. Additional fields are selected
+    once per journal. The data rows remain one per UTC second for upload. }
+  DevNames: array[0..DEV_WORK] of String =
+    ('target_power','journal_elapsed_ms','interval_index','secondary_power',
+     'avg_power','avg_cadence','resistance_level','trainer_elapsed_s','is_moving','work_j');
+  DevUnits: array[0..DEV_WORK] of String =
+    ('W','ms','','watts','W','rpm','','s','','J');
+  DevType: array[0..DEV_WORK] of Byte =
+    (FT_UINT16,FT_UINT32,FT_UINT16,FT_UINT16,FT_UINT16,FT_UINT8,
+     FT_SINT16,FT_UINT32,FT_UINT8,FT_UINT32);
+  DevSize: array[0..DEV_WORK] of Byte = (2,4,2,2,2,1,2,4,1,4);
 
   { 16-бит CRC табличка от FIT SDK. }
   FIT_CRC_TABLE: array[0..15] of Word = (
@@ -1415,9 +1476,6 @@ procedure TFitFileWriter.WriteDeveloperMetadata(HasSecondaryPower:Boolean);
 const
   AppId: array[0..15] of Byte = ($9D,$6E,$A2,$91,$27,$32,$4C,$0D,
     $A3,$C6,$84,$52,$45,$5A,$56,$49);
-  Names: array[0..DEV_SECONDARY_POWER] of String =
-    ('target_power', 'journal_elapsed_ms', 'interval_index', 'secondary_power');
-  Units: array[0..DEV_SECONDARY_POWER] of String = ('W', 'ms', '', 'watts');
 var I: Integer;
 begin
   { A stable application id and typed fields let independent FIT tools read
@@ -1432,18 +1490,24 @@ begin
   WriteByte(0); WriteLongWordLE(1);
 
   WriteByte(HDR_DEF or LMT_DEVELOPER); WriteByte(0); WriteByte(0);
-  WriteWordLE(206); WriteByte(5); { field_description }
+  WriteWordLE(206); WriteByte(5+Ord(DEV_RESISTANCE in FRecordExtras)); { field_description }
   WriteByte(0); WriteByte(1); WriteByte(FT_UINT8);
   WriteByte(1); WriteByte(1); WriteByte(FT_UINT8);
   WriteByte(2); WriteByte(1); WriteByte(FT_UINT8);
   WriteByte(3); WriteByte(24); WriteByte(FT_STRING);
   WriteByte(8); WriteByte(8); WriteByte(FT_STRING);
-  for I := 0 to High(Names) do
+  if DEV_RESISTANCE in FRecordExtras then begin
+    WriteByte(6); WriteByte(1); WriteByte(FT_UINT8); { scale }
+  end;
+  for I := 0 to High(DevNames) do
   begin
     if (I=DEV_SECONDARY_POWER) and not HasSecondaryPower then Continue;
+    if (I>DEV_SECONDARY_POWER) and not (I in FRecordExtras) then Continue;
     WriteByte(LMT_DEVELOPER); WriteByte(0); WriteByte(I);
-    if I = 1 then WriteByte(FT_UINT32) else WriteByte(FT_UINT16);
-    WriteString(Names[I], 24); WriteString(Units[I], 8);
+    WriteByte(DevType[I]);
+    WriteString(DevNames[I], 24); WriteString(DevUnits[I], 8);
+    if DEV_RESISTANCE in FRecordExtras then
+      if I=DEV_RESISTANCE then WriteByte(10) else WriteByte(1);
   end;
 end;
 
@@ -1487,15 +1551,16 @@ end;
     grade      (9,   sint16, 2)  — % × 100
     heart_rate (3,   uint8,  1)
     cadence    (4,   uint8,  1)
-  Всего 16 байт + 1 байт header = 17 байт на запись. }
+    calories   (33,  uint16, 2) и дополнительные показания при наличии. }
 
 procedure TFitFileWriter.WriteRecordDefinition(LocalType:Byte);
+var I,N:Integer;
 begin
   WriteByte(HDR_DEF or $20 or LocalType);
   WriteByte(0);
   WriteByte(0);
   WriteWordLE(GMSG_RECORD);
-  WriteByte(7);                    { 7 fields }
+  WriteByte(7+Ord(FHasCalories));
   WriteByte(253); WriteByte(4); WriteByte(FT_UINT32); { timestamp }
   WriteByte(5);   WriteByte(4); WriteByte(FT_UINT32); { distance }
   WriteByte(6);   WriteByte(2); WriteByte(FT_UINT16); { speed }
@@ -1503,14 +1568,20 @@ begin
   WriteByte(9);   WriteByte(2); WriteByte(FT_SINT16); { grade }
   WriteByte(3);   WriteByte(1); WriteByte(FT_UINT8);  { heart_rate }
   WriteByte(4);   WriteByte(1); WriteByte(FT_UINT8);  { cadence }
-  WriteByte(1+Ord(LocalType=LMT_RECORD_SECONDARY));
-  WriteByte(0); WriteByte(2); WriteByte(0); { target_power, uint16, developer 0 }
-  if LocalType=LMT_RECORD_SECONDARY then begin
-    WriteByte(DEV_SECONDARY_POWER); WriteByte(2); WriteByte(0);
+  if FHasCalories then begin
+    WriteByte(33); WriteByte(2); WriteByte(FT_UINT16);
   end;
+  N:=1+Ord(LocalType=LMT_RECORD_SECONDARY);
+  for I in FRecordExtras do Inc(N);
+  WriteByte(N);
+  for I:=0 to DEV_WORK do
+    if (I=0) or ((I=DEV_SECONDARY_POWER) and (LocalType=LMT_RECORD_SECONDARY))
+      or (I in FRecordExtras) then begin
+      WriteByte(I); WriteByte(DevSize[I]); WriteByte(0);
+    end;
 end;
 
-procedure TFitFileWriter.WriteRecordData(const ARec: TSensorSessionRecord; DistanceM: Double);
+procedure TFitFileWriter.WriteRecordData(const ARec: TSensorSessionRecord; DistanceM,Elapsed: Double);
 var
   SpeedMs: Single;
   SpeedRaw: LongWord;
@@ -1542,9 +1613,25 @@ begin
   else
     WriteByte(Byte(ARec.Cadence));
 
-  if ARec.HasSessionState then WriteWordLE(ARec.TargetWatts)
-  else WriteWordLE($FFFF);
-  if ARec.HasSecondaryPower then WriteWordLE(ARec.SecondaryPower);
+  with ARec.Extras do begin
+    if FHasCalories then
+      if Present then WriteWordLE(Calories) else WriteWordLE($FFFF);
+    if ARec.HasSessionState then WriteWordLE(ARec.TargetWatts)
+    else WriteWordLE($FFFF);
+    if DEV_ELAPSED in FRecordExtras then WriteLongWordLE(Round(Elapsed*1000));
+    if ARec.HasSecondaryPower then WriteWordLE(ARec.SecondaryPower);
+    if DEV_AVG_POWER in FRecordExtras then
+      if Present then WriteWordLE(AvgPower) else WriteWordLE($FFFF);
+    if DEV_AVG_CADENCE in FRecordExtras then
+      if Present then WriteByte(AvgCadence) else WriteByte($FF);
+    if DEV_RESISTANCE in FRecordExtras then
+      if Present then WriteSmallIntLE(Resistance10) else WriteSmallIntLE($7FFF);
+    if DEV_DEVICE_TIME in FRecordExtras then
+      if Present then WriteLongWordLE(DeviceSeconds) else WriteLongWordLE($FFFFFFFF);
+    if DEV_MOVING in FRecordExtras then
+      if Present then WriteByte(Moving) else WriteByte($FF);
+    if DEV_WORK in FRecordExtras then WriteLongWordLE(Round(Min($FFFFFFFE,FWorkJ)));
+  end;
   Inc(FRecordCount);
 end;
 
@@ -1717,6 +1804,7 @@ begin
     FBuf.Clear;
     FRecordCount := 0;
     HasSecondaryPower := False;
+    FHasCalories:=False;FRecordExtras:=[];
     FTotalDistance := 0;
     FMaxSpeedMs := 0;
     FTimerSec := 0;
@@ -1729,6 +1817,16 @@ begin
     begin
       Cur := ARecords[I];
       if Cur.HasSecondaryPower then HasSecondaryPower:=True;
+      if Cur.Extras.Present then with Cur.Extras do begin
+        Include(FRecordExtras,DEV_ELAPSED);
+        if (Cur.Power>0) and (Cur.Power<$FFFF) then Include(FRecordExtras,DEV_WORK);
+        if (AvgPower>0) and (AvgPower<$FFFF) then Include(FRecordExtras,DEV_AVG_POWER);
+        if (AvgCadence>0) and (AvgCadence<$FF) then Include(FRecordExtras,DEV_AVG_CADENCE);
+        if (Resistance10<>0) and (Resistance10<>$7FFF) then Include(FRecordExtras,DEV_RESISTANCE);
+        if (DeviceSeconds>0) and (DeviceSeconds<$FFFFFFFF) then Include(FRecordExtras,DEV_DEVICE_TIME);
+        if Moving=1 then Include(FRecordExtras,DEV_MOVING);
+        if (Calories>0) and (Calories<$FFFF) then FHasCalories:=True;
+      end;
       if IsNan(Cur.ElapsedSec) or IsInfinite(Cur.ElapsedSec) or
         IsNan(Cur.SpeedKmh) or IsInfinite(Cur.SpeedKmh) or
         IsNan(Cur.SlopePct) or IsInfinite(Cur.SlopePct) or
@@ -1801,7 +1899,7 @@ begin
         for J := I to GroupEnd do
           if IsActive(ARecords[J]) or ((J > 0) and IsActive(ARecords[J-1])) then RecordAt := J;
       end;
-      if (I = RecordAt) and not IsActive(Cur) then WriteRecordData(Cur, FTotalDistance);
+      if (I = RecordAt) and not IsActive(Cur) then WriteRecordData(Cur, FTotalDistance,ClockNow);
       if not HaveTimerState or (IsActive(Cur) <> TimerRunning) then
       begin
         TimerRunning := IsActive(Cur);
@@ -1816,7 +1914,7 @@ begin
       { Keep every event, including several events in the same second. Only
         telemetry is thinned, to one active record per UTC second for the
         server's (ride_id, t_ms) key. Never emit records while paused. }
-      if (I = RecordAt) and IsActive(Cur) then WriteRecordData(Cur, FTotalDistance);
+      if (I = RecordAt) and IsActive(Cur) then WriteRecordData(Cur, FTotalDistance,ClockNow);
       Prev := Cur;
     end;
     if FRecordCount = 0 then raise Exception.Create('No active sensor records to export');

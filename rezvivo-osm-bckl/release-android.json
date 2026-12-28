@@ -1,7 +1,7 @@
 {
-  "version": "0.8.2-alpha.1",
-  "build": 36,
+  "version": "0.8.3-beta.1",
+  "build": 37,
   "platform": "android",
-  "channel": "alpha",
-  "notes": "Riders reach for a water bottle, coast while their hand is low and return it to the frame. This update also refines bike frames, rider posture, faces, clothing, dogs and translucent details in Anime mode. Android remains experimental."
+  "channel": "beta",
+  "notes": "Explore interactive ride charts, including readings from a second power meter. Riders anticipate crossings earlier, workout resistance stays on target on descents, and roads blend into their surroundings. This update also improves roundabouts, bridges and trackside spectators. Android remains experimental."
 }

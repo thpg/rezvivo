@@ -1,4 +1,4 @@
-unit Osm3dWaterLevel;
+﻿unit Osm3dWaterLevel;
 {$mode objfpc}{$H+}
 
 { Build-time surface shared by terrain, overlays and final road leveling.
@@ -11,6 +11,10 @@ type
   TWaterLevelInts = array of Integer;
   TWaterLevelGrid = array of TWaterLevelInts;
   TWaterLevelEdge = record A,B: TScatterPoint; end;
+  TQuayEdge = record
+    A,B:TScatterPoint;
+    NX,NZ,Len,Y0,Y1:Single;
+  end;
   TWaterLevelRoad = record
     A,B: TScatterPoint;
     HalfWidth,HalfWidth0,HalfWidth1,Len: Single;
@@ -19,6 +23,7 @@ type
   TWaterLevelAxis = record
     A,B: TScatterPoint;
     HA,HB,HalfWidth: Single;
+    MainChannel: Boolean;
   end;
   TWaterAxisNode = record
     MinX,MinZ,MaxX,MaxZ: Double;
@@ -42,7 +47,8 @@ type
     FAxes: array of TWaterLevelAxis;
     FFeatureCount, FAxisCount: Integer;
     FGrid: TWaterLevelGrid;
-    FRoadGrid: TWaterLevelGrid;
+    FRoadGrid,FQuayGrid: TWaterLevelGrid;
+    FQuays: array of TQuayEdge;
     FRoads: array of TWaterLevelRoad;
     FMinX,FMinZ,FMaxX,FMaxZ,FCell: Double;
     FCols,FRows,FLakes,FRivers,FSkipped: Integer;
@@ -60,16 +66,19 @@ type
     procedure FallbackAxes(var F: TWaterLevelFeature);
     procedure AddArea(const MP, SampleMP: TPolygonMultipolygon;
       SampleProjection: TLocalProjection; Tags: TOSMTags);
-    procedure AddAxis(const A,B: TScatterPoint; Width: Single; MinorWater: Boolean);
+    procedure AddAxis(const A,B: TScatterPoint; Width: Single; MinorWater,MainChannel: Boolean);
     function AppendAxis(const Axis:TWaterLevelAxis):Integer;
     procedure AppendFeature(const Feature:TWaterLevelFeature);
     procedure BuildGrid;
+    procedure FitRiverCrossings(Dataset:TOSMDataset);
     procedure BuildRoadProtection(Dataset: TOSMDataset);
+    procedure IndexQuays(Dataset:TOSMDataset);
   public
     constructor Create(HM: THeightmap; Dataset: TOSMDataset;
       Projection: TLocalProjection; HeightmapZoom: Integer;
       Fetcher: TTerrariumFetcher = nil; ProtectRoads: Boolean = True);
     function RoadProtectionAt(X,Z: Double): Single;
+    function QuayAt(X,Z:Double;out Top,Strength:Single):Boolean;
     function TargetAt(X,Z: Double; out Height,Weight: Single): Boolean;
     function Apply(X,Z: Double; NaturalHeight: Single): Single;
     function ApplyGeo(const P: TLatLon; NaturalHeight: Single): Single;
@@ -78,7 +87,7 @@ type
   end;
 
 implementation
-uses CastleVectors, Osm3dGeomUtils, Osm3dGeomSurface, Osm3dGeomRoads;
+uses CastleVectors, Osm3dGeomUtils, Osm3dGeomSurface, Osm3dGeomRoads, Osm3dBridgeDetails;
 const
   BANK_BLEND = WATER_BANK_BLEND_M;
   SHORE_PIN = 0.08; { carve snaps to 1/64 m, cache to millimetres }
@@ -203,7 +212,7 @@ begin
   FFeatures[FFeatureCount]:=Feature;Inc(FFeatureCount);
 end;
 
-procedure TWaterLevelField.AddAxis(const A,B:TScatterPoint;Width:Single;MinorWater:Boolean);
+procedure TWaterLevelField.AddAxis(const A,B:TScatterPoint;Width:Single;MinorWater,MainChannel:Boolean);
 var Axis:TWaterLevelAxis;F:TWaterLevelFeature;N:Integer;
 begin
   if Hypot(B.X-A.X,B.Z-A.Z)<0.001 then Exit;
@@ -212,7 +221,7 @@ begin
      (Max(A.Z,B.Z)+Width*1.5+BANK_BLEND<FMinZ) or
      (Min(A.Z,B.Z)-Width*1.5-BANK_BLEND>FMaxZ) then Exit;
   if not SampleLocal(A.X,A.Z,Axis.HA) or not SampleLocal(B.X,B.Z,Axis.HB) then Exit;
-  Axis.A:=A;Axis.B:=B;Axis.HalfWidth:=Width*0.5;
+  Axis.A:=A;Axis.B:=B;Axis.HalfWidth:=Width*0.5; Axis.MainChannel:=MainChannel;
   N:=AppendAxis(Axis);
   F:=Default(TWaterLevelFeature);F.LinearAxis:=N;F.River:=True;
   F.MinorWater:=MinorWater;
@@ -355,7 +364,7 @@ begin
       end;
       if Best>=0 then begin
         Axis.A:=Prev[Best].A;Axis.B:=Sec.A;Axis.HA:=Prev[Best].H;Axis.HB:=Sec.H;
-        Axis.HalfWidth:=0;
+        Axis.HalfWidth:=0;Axis.MainChannel:=False;
         K:=AppendAxis(Axis);Push(F.Axes,AxisCount,K);
       end;
       K:=Length(Curr);SetLength(Curr,K+1);Curr[K]:=Sec;
@@ -463,6 +472,92 @@ begin
   AppendFeature(F);
 end;
 
+{ Low-resolution elevation grids often sample a bridge or the roofs along
+  a narrow channel instead of the water. Use both shore elevations to set
+  an upper bound on the river at a mapped road crossing. Propagate it only
+  along connected river segments, with a bounded footprint inside the tile
+  halo. Lakes, streams, unrelated branches and already low water are left
+  alone. All work is done once on the shared axes, before terrain sampling. }
+procedure TWaterLevelField.FitRiverCrossings(Dataset:TOSMDataset);
+const Reach=140.0; Core=24.0;
+type TCap=record A,B:Single;Seen,Tested:Integer end;
+var W:TOSMWay;N0,N1:TOSMNode;P,Q:TVector3;
+    DX,DZ,Len,AX,AZ,BX,BZ,Det,T,U,CX,CZ,Level:Double;
+    A,B:Single;I,J,X0,X1,Z0,Z1,X,Z,Visit,TestId,Count:Integer;
+    Limits:array of TCap;Queue:TWaterLevelInts;
+  function CellX(V:Double):Integer;inline;
+  begin Result:=EnsureRange(Floor((V-FMinX)/FCell),0,FCols-1) end;
+  function CellZ(V:Double):Integer;inline;
+  begin Result:=EnsureRange(Floor((V-FMinZ)/FCell),0,FRows-1) end;
+  procedure Enqueue(K:Integer);
+  begin
+    if (K<0) or not FAxes[K].MainChannel or (Limits[K].Seen=Visit) then Exit;
+    Limits[K].Seen:=Visit;Queue[Count]:=K;Inc(Count)
+  end;
+  procedure Bound(const V:TScatterPoint;Original:Single;var H:Single);
+  var D,F:Double;K,Index:Integer;
+  begin
+    D:=Hypot(V.X-CX,V.Z-CZ);
+    if D>=Reach then Exit;
+    F:=EnsureRange((D-Core)/(Reach-Core),0.0,1.0);F:=1-F*F*(3-2*F);
+    H:=Min(H,Original+F*EnsureRange(Level-Original,-4.5,0.0));
+    for K in FGrid[CellZ(V.Z)*FCols+CellX(V.X)] do begin
+      Index:=FFeatures[K].LinearAxis;
+      if (Index<0) or (Limits[Index].Seen=Visit) then Continue;
+      with FAxes[Index] do
+        if (Sqr(V.X-A.X)+Sqr(V.Z-A.Z)<0.0001) or
+           (Sqr(V.X-B.X)+Sqr(V.Z-B.Z)<0.0001) then Enqueue(Index)
+    end
+  end;
+  procedure Cross(K:Integer);
+  var L,S:Integer;
+  begin
+    if (K<0) or not FAxes[K].MainChannel or (Limits[K].Tested=TestId) then Exit;
+    Limits[K].Tested:=TestId;
+    AX:=FAxes[K].A.X-P.X;AZ:=FAxes[K].A.Z-P.Z;
+    BX:=FAxes[K].B.X-FAxes[K].A.X;BZ:=FAxes[K].B.Z-FAxes[K].A.Z;
+    Det:=DX*BZ-DZ*BX;
+    if Abs(Det)<=0.38*Len*Hypot(BX,BZ) then Exit;
+    T:=(AX*BZ-AZ*BX)/Det;U:=(AX*DZ-AZ*DX)/Det;
+    if (T<0.12) or (T>0.88) or (U<0) or (U>1) then Exit;
+    if (Abs(FAxes[K].HB-FAxes[K].HA)>0.08*Hypot(BX,BZ)) or
+       (FAxes[K].HA+(FAxes[K].HB-FAxes[K].HA)*U<=Level) then Exit;
+    CX:=P.X+DX*T;CZ:=P.Z+DZ*T;
+    Inc(Visit);Count:=0;L:=0;Enqueue(K);
+    while L<Count do begin
+      S:=Queue[L];Inc(L);
+      Bound(FAxes[S].A,FAxes[S].HA,Limits[S].A);
+      Bound(FAxes[S].B,FAxes[S].HB,Limits[S].B)
+    end
+  end;
+begin
+  if (Length(FGrid)=0) or (FAxisCount=0) then Exit;
+  SetLength(Limits,FAxisCount);SetLength(Queue,FAxisCount);Visit:=0;TestId:=0;
+  for I:=0 to FAxisCount-1 do begin
+    Limits[I].A:=FAxes[I].HA;Limits[I].B:=FAxes[I].HB
+  end;
+  for W in Dataset.Ways.Values do begin
+    if (Length(W.NodeRefs)<2) or not OsmWayIsBridge(W.Tags) or
+       (W.Tags.Get(BRIDGE_DETAILS_TAG)<>'') or
+       not (TRoadBuilder.ClassifyHighway(W.Tags) in [rkMajor,rkSecondary,rkMinor,rkService]) then Continue;
+    N0:=Dataset.FindNode(W.NodeRefs[0]);N1:=Dataset.FindNode(W.NodeRefs[High(W.NodeRefs)]);
+    if (N0=nil) or (N1=nil) then Continue;
+    P:=FProjection.Project(N0.Position);Q:=FProjection.Project(N1.Position);
+    DX:=Q.X-P.X;DZ:=Q.Z-P.Z;Len:=Hypot(DX,DZ);
+    if (Len<16) or (Len>110) or not SampleLocal(P.X,P.Z,A) or not SampleLocal(Q.X,Q.Z,B)
+       or (Abs(A-B)>Len*0.075) then Continue;
+    Inc(TestId);
+    Level:=Min(A,B)-Min(2.4,Len*0.062);
+    X0:=CellX(Min(P.X,Q.X));X1:=CellX(Max(P.X,Q.X));
+    Z0:=CellZ(Min(P.Z,Q.Z));Z1:=CellZ(Max(P.Z,Q.Z));
+    for Z:=Z0 to Z1 do for X:=X0 to X1 do
+      for J in FGrid[Z*FCols+X] do Cross(FFeatures[J].LinearAxis)
+  end;
+  for I:=0 to FAxisCount-1 do begin
+    FAxes[I].HA:=Limits[I].A;FAxes[I].HB:=Limits[I].B
+  end
+end;
+
 procedure TWaterLevelField.BuildRoadProtection(Dataset: TOSMDataset);
 var Way:TOSMWay;A,B:TOSMNode;Params:TRoadParams;P:TVector3;
     Road:TWaterLevelRoad;I,N,X,Z,X0,X1,Z0,Z1:Integer;R:Double;Counts:TWaterLevelInts;
@@ -539,6 +634,161 @@ begin
   end;
 end;
 
+procedure TWaterLevelField.IndexQuays(Dataset:TOSMDataset);
+const Inset=7.5;
+var Way:TOSMWay;A,B:TOSMNode;P,Q:TVector3;
+    I,J,N,Mapped,TipCount:Integer;
+    Tips:array of TScatterPoint;
+    Counts:TWaterLevelInts;
+
+  procedure AddSpan(AX,AZ,BX,BZ:Double);
+  var J,Steps,X,Z,X0,X1,Z0,Z1:Integer;
+      DX,DZ,Run,MidX,MidZ,Width:Double;
+      H,W,R,L:Single;E:TQuayEdge;
+  begin
+    DX:=BX-AX;DZ:=BZ-AZ;
+    Run:=Hypot(DX,DZ);
+    if (Run<0.25) or (Sqr(Run)>ROAD_RUNAWAY_SEG_M2) then Exit;
+    Steps:=Max(1,Ceil(Run/16));DX:=DX/Steps;DZ:=DZ/Steps;Run:=Run/Steps;
+    for J:=0 to Steps-1 do begin
+      E.A.X:=AX+DX*J;E.A.Z:=AZ+DZ*J;
+      E.B.X:=E.A.X+DX;E.B.Z:=E.A.Z+DZ;
+      MidX:=E.A.X+DX*0.5;MidZ:=E.A.Z+DZ*0.5;
+      { A transverse retaining wall or an inland wall is not a quay.
+        Determine the dry side from the water field, regardless of the
+        direction of the OSM way. }
+      if not TargetAt(MidX,MidZ,H,W) or (W<0.96) then Continue;
+      E.NX:=DZ/Run;E.NZ:=-DX/Run;E.Len:=Run;
+      if not TargetAt(MidX+4*E.NX,MidZ+4*E.NZ,H,L) then L:=0;
+      if not TargetAt(MidX-4*E.NX,MidZ-4*E.NZ,H,R) then R:=0;
+      if (Min(L,R)>0.92) or (Max(L,R)<0.995) then Continue;
+      if L>R then begin E.NX:=-E.NX;E.NZ:=-E.NZ end;
+      if not SampleLocal(E.A.X+Inset*E.NX,E.A.Z+Inset*E.NZ,E.Y0) or
+         not SampleLocal(E.B.X+Inset*E.NX,E.B.Z+Inset*E.NZ,E.Y1) then Continue;
+      Width:=BANK_BLEND+2;
+      X0:=Max(0,Floor((Min(E.A.X,E.B.X)-Width-FMinX)/FCell));
+      X1:=Min(FCols-1,Floor((Max(E.A.X,E.B.X)+Width-FMinX)/FCell));
+      Z0:=Max(0,Floor((Min(E.A.Z,E.B.Z)-Width-FMinZ)/FCell));
+      Z1:=Min(FRows-1,Floor((Max(E.A.Z,E.B.Z)+Width-FMinZ)/FCell));
+      if (X0>X1) or (Z0>Z1) then Continue;
+      if N=0 then begin SetLength(FQuayGrid,Length(FGrid));SetLength(Counts,Length(FGrid)) end;
+      if N=Length(FQuays) then SetLength(FQuays,N*2+32);
+      FQuays[N]:=E;
+      for Z:=Z0 to Z1 do for X:=X0 to X1 do
+        Push(FQuayGrid[Z*FCols+X],Counts[Z*FCols+X],N);
+      Inc(N)
+    end
+  end;
+
+  function OnWall(X,Z:Double):Boolean;
+  var CX,CZ,Cell,K,W:Integer;T:Double;
+  begin
+    Result:=False;
+    CX:=Floor((X-FMinX)/FCell);CZ:=Floor((Z-FMinZ)/FCell);
+    if (CX<0) or (CZ<0) or (CX>=FCols) or (CZ>=FRows) then Exit;
+    Cell:=CZ*FCols+CX;
+    for K:=0 to Counts[Cell]-1 do begin
+      W:=FQuayGrid[Cell][K];
+      if (W<Mapped) and (DistanceToSegment(X,Z,FQuays[W].A,FQuays[W].B,T)<0.28) then Exit(True)
+    end
+  end;
+
+  { A retaining wall often stops at one handrail and starts again at
+    the other. Continue along the mapped water boundary only where a
+    road bridge crosses a short, straight gap between two such walls. }
+  procedure BridgeGaps(const R:TPolygonRing);
+  var Start,Stop,Prev,Current,K,L,First:Integer;
+      Len,T:Double;Found:Boolean;
+  begin
+    if Length(R)<3 then Exit;
+    First:=0;
+    while (First<Length(R)) and not OnWall(R[First].X,R[First].Z) do Inc(First);
+    if First>=Length(R) then Exit;
+    Start:=First;Len:=0;
+    for Stop:=First+1 to First+Length(R) do begin
+      K:=(Stop-1) mod Length(R);L:=Stop mod Length(R);
+      Len+=Hypot(R[K].X-R[L].X,R[K].Z-R[L].Z);
+      if not OnWall(R[L].X,R[L].Z) then Continue;
+      K:=Start mod Length(R);
+      if (Len>=3) and (Len<68) and
+         (Hypot(R[K].X-R[L].X,R[K].Z-R[L].Z)>0.88*Len) and
+         not OnWall((R[K].X+R[L].X)*0.5,(R[K].Z+R[L].Z)*0.5) then begin
+        Found:=False;
+        for Prev:=0 to TipCount-1 do
+          if DistanceToSegment(Tips[Prev].X,Tips[Prev].Z,R[K],R[L],T)<3 then begin
+            Found:=True;Break
+          end;
+        if Found then for Current:=Start+1 to Stop do begin
+          K:=(Current-1) mod Length(R);L:=Current mod Length(R);
+          AddSpan(R[K].X,R[K].Z,R[L].X,R[L].Z)
+        end
+      end;
+      Start:=Stop;Len:=0
+    end
+  end;
+begin
+  if Length(FGrid)=0 then Exit;
+  N:=0;
+  for Way in Dataset.Ways.Values do begin
+    if (Way.Tags.GetLower('barrier')<>'retaining_wall') and
+       (Way.Tags.GetLower('man_made')<>'quay') then Continue;
+    if OsmWayIsBridge(Way.Tags) or OsmWayIsTunnel(Way.Tags) then Continue;
+    for I:=1 to High(Way.NodeRefs) do begin
+      A:=Dataset.FindNode(Way.NodeRefs[I-1]);B:=Dataset.FindNode(Way.NodeRefs[I]);
+      if (A=nil) or (B=nil) then Continue;
+      P:=NodePlanePos(Dataset,A,FProjection);Q:=NodePlanePos(Dataset,B,FProjection);
+      AddSpan(P.X,P.Z,Q.X,Q.Z)
+    end
+  end;
+  if N=0 then Exit;
+  Mapped:=N;TipCount:=0;
+  for Way in Dataset.Ways.Values do begin
+    if (Length(Way.NodeRefs)<2) or not OsmWayIsBridge(Way.Tags) or
+       (Way.Tags.Get(BRIDGE_DETAILS_TAG)<>'') or not (TRoadBuilder.ClassifyHighway(
+       Way.Tags) in [rkMajor,rkSecondary,rkMinor,rkService]) then Continue;
+    for I:=0 to 1 do begin
+      A:=Dataset.FindNode(Way.NodeRefs[I*High(Way.NodeRefs)]);
+      if A=nil then Continue;
+      P:=NodePlanePos(Dataset,A,FProjection);
+      if TipCount=Length(Tips) then SetLength(Tips,2*TipCount+16);
+      Tips[TipCount].X:=P.X;Tips[TipCount].Z:=P.Z;Inc(TipCount)
+    end
+  end;
+  if TipCount>0 then
+    for I:=0 to High(FFeatures) do with FFeatures[I] do begin
+      BridgeGaps(Poly.Outer);
+      for J:=0 to High(Poly.Inners) do BridgeGaps(Poly.Inners[J])
+    end;
+  SetLength(FQuays,N);
+  for I:=0 to High(FQuayGrid) do SetLength(FQuayGrid[I],Counts[I])
+end;
+
+function TWaterLevelField.QuayAt(X,Z:Double;out Top,Strength:Single):Boolean;
+var CX,CZ,K:Integer;E:^TQuayEdge;Dry,Along,Excess,D,Best,F:Double;
+begin
+  Result:=False;Top:=0;Strength:=0;
+  if Length(FQuayGrid)=0 then Exit;
+  CX:=Floor((X-FMinX)/FCell);CZ:=Floor((Z-FMinZ)/FCell);
+  if (CX<0) or (CZ<0) or (CX>=FCols) or (CZ>=FRows) then Exit;
+  Best:=1e10;
+  for K:=0 to High(FQuayGrid[CZ*FCols+CX]) do begin
+    E:=@FQuays[FQuayGrid[CZ*FCols+CX][K]];
+    Dry:=(X-E^.A.X)*E^.NX+(Z-E^.A.Z)*E^.NZ;
+    if (Dry< -0.22) or (Dry>BANK_BLEND+1) then Continue;
+    Along:=((X-E^.A.X)*(E^.B.X-E^.A.X)+(Z-E^.A.Z)*(E^.B.Z-E^.A.Z))/E^.Len;
+    Excess:=Max(0.0,Max(-Along,Along-E^.Len));
+    if Excess>=9 then Continue;
+    D:=Sqr(Dry)+Sqr(Excess);
+    if D>=Best then Continue;
+    Best:=D;Result:=True;
+    Top:=E^.Y0+(E^.Y1-E^.Y0)*EnsureRange(Along/E^.Len,0.0,1.0);
+    F:=EnsureRange((Excess-2)/7,0.0,1.0);
+    Strength:=1-F*F*(3-2*F);
+    F:=EnsureRange((Dry-BANK_BLEND+1)*0.5,0.0,1.0);
+    Strength:=Strength*(1-F*F*(3-2*F))
+  end
+end;
+
 procedure TWaterLevelField.BuildGrid;
 var I,X,Z,X0,X1,Z0,Z1:Integer;Counts:TWaterLevelInts;
 begin
@@ -601,7 +851,8 @@ begin
         T0:=J/N;T1:=(J+1)/N;
         U.X:=A.X+(B.X-A.X)*T0;U.Z:=A.Z+(B.Z-A.Z)*T0;
         V.X:=A.X+(B.X-A.X)*T1;V.Z:=A.Z+(B.Z-A.Z)*T1;
-        AddAxis(U,V,TWaterBuilder.ClassifyWidth(W.Tags),TWaterBuilder.MinorWaterway(W.Tags));
+        AddAxis(U,V,TWaterBuilder.ClassifyWidth(W.Tags),TWaterBuilder.MinorWaterway(W.Tags),
+          (Waterway='river') or (Waterway='canal'));
       end;
     end;
   end;
@@ -636,7 +887,9 @@ begin
   finally Used.Free;end;
   SetLength(FFeatures,FFeatureCount);SetLength(FAxes,FAxisCount);
   BuildGrid;
+  FitRiverCrossings(Dataset);
   if ProtectRoads then BuildRoadProtection(Dataset);
+  IndexQuays(Dataset);
   { Runtime membership uses indexed edges, not another copy of the rings. }
   for I:=0 to High(FFeatures) do begin
     FFeatures[I].Poly.Outer:=nil;FFeatures[I].Poly.Inners:=nil;
@@ -692,8 +945,19 @@ begin
 end;
 
 function TWaterLevelField.Apply(X,Z:Double;NaturalHeight:Single):Single;
-var H,W:Single;
-begin Result:=NaturalHeight;if TargetAt(X,Z,H,W) then Result:=NaturalHeight+(H-NaturalHeight)*W;end;
+var H,W,Top,Strength,Land:Single;
+begin
+  Result:=NaturalHeight;
+  if not TargetAt(X,Z,H,W) then Exit;
+  Result+= (H-NaturalHeight)*W;
+  if QuayAt(X,Z,Top,Strength) then begin
+    { Keep the dry walk above water on the land side of a retaining
+      wall. Quay faces and wet vertices use TargetAt independently. }
+    Land:=Max(H,Max(NaturalHeight,Min(Top,NaturalHeight+3.0)));
+    Result+=Strength*W*(Land-H)
+  end
+end;
+
 function TWaterLevelField.ApplyGeo(const P:TLatLon;NaturalHeight:Single):Single;
 var V:TVector3;
 begin

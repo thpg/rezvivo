@@ -49,6 +49,8 @@ type
     procedure ChangeReferenceWatts(Delta:Double);
     procedure AddStateObserver(const Callback:TNotifyEvent);
     procedure RemoveStateObserver(const Callback:TNotifyEvent);
+    function AllowsKeyboardPower:Boolean;
+    function CanHoldErgOnSignalLoss(PowerAgeSec:Double):Boolean;
     function NeedsTrainerControl:Boolean;
     function TextMessage:String;
     function SaveState:TJSONObject;
@@ -396,6 +398,21 @@ begin
   if(Stage<>nil)and((Stage.Kind=wskFreeRide)or
     (GetStagePower*VisualPowerScale<WorkoutZone1Upper))then Result:=15
   else Result:=5;
+end;
+
+function TWorkoutPlayer.AllowsKeyboardPower:Boolean;
+begin
+  { Timed workouts also own the input source, even without an ERG target. }
+  Result:=FState in [wsIdle,wsFinished];
+end;
+
+function TWorkoutPlayer.CanHoldErgOnSignalLoss(PowerAgeSec:Double):Boolean;
+const MaxErgSampleAge=5.0;
+begin
+  { Power stops counting after 3 s. Leave the last ERG command alone for
+    up to 2 s more while waiting for the next measurement. }
+  Result:=(FState=wsReady) and FSignalLost and (TargetWatts>0) and
+    (PowerAgeSec>=0) and (PowerAgeSec<MaxErgSampleAge);
 end;
 
 function TWorkoutPlayer.NeedsTrainerControl:Boolean;

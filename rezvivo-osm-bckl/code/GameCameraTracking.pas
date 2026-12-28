@@ -13,8 +13,16 @@ type
 procedure UpdateCameraTracking(var State:TCameraTrackingState;
   const Position,Direction:TVector3;Speed,Dt:Single);
 function CameraTrackingDirection(const State:TCameraTrackingState):TVector3;
+function ChaseLooksDown(Distance,Side:Single):Boolean;inline;
 implementation
 uses Math;
+
+{ Zero requests a plan view, also for an offset diagnostic shot. For a
+  nonzero distance a close side view has a perfectly good viewing ray. }
+function ChaseLooksDown(Distance,Side:Single):Boolean;inline;
+begin
+  Result:=(Distance=0) or (Sqr(Distance)+Sqr(Side)<Sqr(0.15));
+end;
 function AngleDelta(A:Single):Single;
 begin
   while A>Pi do A:=A-2*Pi;

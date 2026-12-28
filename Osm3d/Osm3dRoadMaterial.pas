@@ -159,6 +159,7 @@ begin
     '  return vec4(a,b,left,right);' + #10 +
     '}' + #10 +
     'void rp_sample(vec4 coord, vec4 style, vec2 dx, vec2 dy, vec3 viewTS,' + #10 +
+    '               float seam,vec2 worldP,vec2 worldDx,vec2 worldDy,' + #10 +
     '               out vec4 color, out vec4 normalData) {' + #10 +
     '  vec2 p=coord.xy;' + #10 +
     '  if (coord.w < -1.5) { rp_curb(p,max(abs(dx),abs(dy))*0.5,color,normalData); return; }' + #10 +
@@ -217,7 +218,7 @@ begin
     '  }' + #10 +
     '  if(rz_complexity<0.5)normalData.xy=vec2(0.5);' + #10 +
     '  if(unpaved<0.5) {' + #10 +
-    '    if(mod(style.z,256.)<128.)raAsphalt(detailP,dx,dy,style.w,max(footprint.x,footprint.y),color);' + #10 +
+    '    if(mod(style.z,256.)<128.)raJoin(detailP,dx,dy,style.w,max(footprint.x,footprint.y),seam,worldP,worldDx,worldDy,color,normalData);' + #10 +
     '    rp_finish(p,width,style,footprint,rp_laneLayout(coord,style),color,normalData);' + #10 +
     '  }' + #10 +
     '  else {' + #10 +

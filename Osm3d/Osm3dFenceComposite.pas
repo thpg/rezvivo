@@ -23,7 +23,7 @@ uses Osm3dStaticGeometry,
   Osm3dCompositeAtlas,    { TCompositeAtlasBase / TAtlasLayout — общая база атласов }
   Osm3dGroundComposite,   { TGroundCompositeMesh / Builder reuse }
   Osm3dFixedLights,
-  Osm3dBuildingTextures   { BUILDING_TEX_ROOT — fence PNGs live beside surfaces/ }
+  Osm3dFencePatterns
   {$IFDEF IAM_LIVE}, Osm3dIamLive{$ENDIF}
 ;
 
@@ -31,15 +31,13 @@ const
   { Fence material ids = Ord(TFenceMaterial) in Osm3dGeomFences, so builder and atlas
     agree without a translation table. }
   FENCE_MAT_WOOD      = 0;
-  FENCE_MAT_CHAINLINK = 1;
-  FENCE_MAT_METAL     = 2;
+  FENCE_MAT_CHAINLINK = FirstOpenFence;
+  FENCE_MAT_METAL     = LastOpenFence;
   FENCE_MAT_CONCRETE  = 3;
   FENCE_MAT_HEDGE     = 4;
   FENCE_MAT_STONE     = 5;
-  FENCE_MAT_COUNT     = 6;
-
-  { Fence textures live under textures/surfaces/ (wood_fence_*.png, ...). }
-  FENCE_TEX_DIR = BUILDING_TEX_ROOT + 'surfaces/';
+  FENCE_MAT_COUNT     = FencePatternCount;
+  FENCE_TEX_DIR = Osm3dFencePatterns.FENCE_TEX_DIR;
 
 type
   { Built at runtime (not a const table) to keep paths and per-material constants together. }
@@ -104,10 +102,14 @@ const
     '#endif' + #10 +
     { TUnlitMaterial makes CGE skip texcoord/normal upload, so UV and normal ride
       dedicated TFloatVertexAttributeNode streams. }
+    '#ifndef GL_ES' + #10 +
+    'uniform mat4 castle_ProjectionMatrix;' + #10 +
+    '#endif' + #10 +
     'attribute vec2  fncUV;' + #10 +
     'attribute vec3  fncNormal;' + #10 +
     '' + #10 +
     'varying float vFncMatId;' + #10 +
+    'varying float vFncOrtho;' + #10 +
     'varying vec2  vFncUV;' + #10 +
     'varying vec3  vFncNormalOS;' + #10 +
     '' + #10 +
@@ -116,6 +118,7 @@ const
     '  const in vec3 normal_object)' + #10 +
     '{' + #10 +
     '    vFncMatId    = materialId;' + #10 +
+    '    vFncOrtho    = castle_ProjectionMatrix[3].w;' + #10 +
     '    vFncNormalOS = fncNormal;' + #10 +
     '    vFncUV       = fncUV;' + #10 +
     '}' + #10;
@@ -129,6 +132,7 @@ const
     '#define FNC_EXPOSURE 2.0' + #10 +
     '' + #10 +
     'varying float vFncMatId;' + #10 +
+    'varying float vFncOrtho;' + #10 +
     'varying vec2  vFncUV;' + #10 +
     'varying vec3  vFncNormalOS;' + #10 +
     '' + #10 +
@@ -222,7 +226,15 @@ const
     '    vec3 N = normalize(vFncNormalOS);' + #10 +
     GLSL_COTANGENT_FRAME +
     { Derivatives of the normal frame need both sides of each perforation. }
-    '    if (diffSample.a < u_fnc_alpha_cutoff) discard;' + #10 +
+    { Orthographic light maps write binary depth. Read the actual holes,
+      not an alpha smeared over several posts by a distant cascade's mip. }
+    '    float coverage = diffSample.a;' + #10 +
+    '    float cutoff = u_fnc_alpha_cutoff;' + #10 +
+    '    if (vFncOrtho > 0.5 && cutoff < 0.1) {' + #10 +
+    '        coverage = textureGrad(u_fnc_atlas, atlasUV, vec2(0.), vec2(0.)).a;' + #10 +
+    '        cutoff = 0.50;' + #10 +
+    '    }' + #10 +
+    '    if (coverage < cutoff) discard;' + #10 +
     '' + #10 +
     '    /* View vector — true per-fragment world view direction. */' + #10 +
     '    vec3 V = normalize(gFncToCamera);' + #10 +
@@ -284,15 +296,6 @@ const
   { Per-material roughness baked into maskless cells (the FS reads mask.r). }
   FENCE_ROUGHNESS: array[0..FENCE_MAT_COUNT - 1] of Single =
     (0.80, 0.50, 0.40, 0.90, 0.95, 0.85);
-
-  { Base file name (without _diffuse/_normal/_mask.png) per material. }
-  FENCE_TEX_BASE: array[0..FENCE_MAT_COUNT - 1] of string = (
-    'wood_fence',
-    'chainlink_fence',
-    'metal_fence',
-    'concrete_fence',
-    'hedge',
-    'stone_wall');
 
 function FenceMaterialDesc(MatId: Integer): TFenceMaterialDesc;
 var
@@ -550,6 +553,8 @@ begin
   Result := TShapeNode.Create;
   Result.Geometry   := Geo;
   Result.Appearance := App;
+  if Openwork then Result.X3DName:=OpenFenceShape
+  else Result.X3DName:=SolidFenceShape;
   RegisterBeamWalls(Result,SolidFenceWalls(Composite));
   CompactTileGeometry(Result);
 

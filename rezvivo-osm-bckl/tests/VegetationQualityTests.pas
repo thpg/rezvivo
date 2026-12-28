@@ -14,6 +14,11 @@ var Level,I:Integer;P:TVegetationDetail;Load:TTreeLoadControl;
     Q,PreviousCoverage,NextCoverage,Distance,Gentle,Fast:Single;
     Budget:Int64;Option:TGraphicsOption;
 begin
+  Check(BranchRangeScale(False,0.42)=1,'sapling keeps tree quality');
+  Check(BranchRangeScale(True,1.4)>BranchRangeScale(True,0.55),'higher shrub visible longer');
+  Check(BranchRangeScale(True,10)=1,'large shrub range');
+  Check(Abs(BranchPreload(0.35,120,165)-87)<0.001,'full 45 metre moving lead');
+  Check(BranchPreload(1,120,165)=165,'tree cache unchanged');
   for Option:=Low(TGraphicsOption) to High(TGraphicsOption) do begin
     Check(ValidGraphicsValue(Option,GraphicsDefaults[Option]),'invalid default option');
     for I:=0 to GraphicsChoiceCount(Option)-1 do

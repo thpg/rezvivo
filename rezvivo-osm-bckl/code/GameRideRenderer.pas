@@ -203,7 +203,7 @@ begin
     Exit;
   end;
   if Atlas=nil then Atlas:=TRiderShadowAtlas.Create;
-  Atlas.BeginFrame(Plan,(SunShadowWeight<=0) and not Scene.PreparingPrograms);
+  Atlas.BeginFrame(Plan,(SunShadowWeight<=0) and not Scene.PreparingPrograms,Scene.PreparingPrograms);
   if not Atlas.ReuseReflectionScene then begin
     if (Scene.Dream=nil) and not Scene.View.ImpostorCache and
        (Plan.Mode in [shCachedTrees,shRayAtlas,shRayScreen]) then Tiles:=MountedTiles(Scene.Map);

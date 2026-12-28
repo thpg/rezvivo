@@ -3,7 +3,8 @@ program BuildingFacadeTests;
 uses {$ifdef UNIX}cthreads,{$endif} SysUtils, Math, CastleVectors, X3DNodes, Osm3dGeomMesh,
   Osm3dGroundComposite, Osm3dBuildingFacade, Osm3dBuildingComposite,
   Osm3dTileBinary, Osm3dTileX3D, Osm3dSceneMaterials, Osm3dGpuGround,
-  Osm3dRoadCurbs, Osm3dServiceWall, Osm3dArchitecture, Osm3dFacadeLayout;
+  Osm3dRoadCurbs, Osm3dServiceWall, Osm3dArchitecture, Osm3dFacadeLayout,
+  Osm3dBuildingFrontages, Osm3dGeomBuildings, Osm3dOsmData;
 var Checks: Integer = 0;
 
 procedure Check(Condition: Boolean; const MessageText: string);
@@ -903,9 +904,243 @@ begin
   finally for J:=0 to 1 do begin D[J].Free;M[J].Free end end;
 end;
 
+procedure TestUtilityAccess;
+{ Two possible faces in reverse submission orders. A narrow alley
+  is not an approach even if a path passes beyond the next shed. }
+var M,G:TGroundCompositeMesh;D:TBuildingFacadeData;Ground:TGpuGroundTile;
+    Geo:TIndexedFaceSetNode;Variant,I,J,K:Integer;V:TMeshVertex;Block:Boolean;
+  procedure Plane(A,B:Single;Surface:Integer);
+  var N,F:Integer;
+  begin
+    F:=G.VertexCount;
+    for N:=0 to 3 do begin
+      V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);
+      V.Position:=Vector3(-10+22*(N and 1),0,A+(B-A)*(N shr 1));
+      G.AppendVertex(V,Surface)
+    end;
+    G.AppendTriangle(F,F+2,F+1);G.AppendTriangle(F+1,F+2,F+3)
+  end;
+begin
+  for Variant:=0 to 3 do begin
+    Block:=Variant>=2;
+    M:=TGroundCompositeMesh.Create('utility-access',1);
+    G:=TGroundCompositeMesh.Create('yard',1);
+    Ground:=TGpuGroundTile.Create;D:=nil;Geo:=nil;
+    try
+      Plane(-10,3.8,GROUND_MAT_GRAVEL);Plane(3.8,7.0,GROUND_MAT_ROAD_FOOTWAY);
+      Geo:=BuildCompositeIFS(G,'gcUV','gcNormal',True,False);
+      Ground.Add(Geo,G.TriangleCount);
+      for K:=0 to 1 do begin
+        J:=K xor (Variant and 1);
+        Wall(M,34125,Vector3(J*4,0.01,-J*3),Vector3(1-2*J,0,0),4,2.7,0);
+        for I:=K*4 to K*4+3 do begin
+          M.Verts[I].UV.X:=M.Verts[I].UV.X*4;
+          M.Verts[I].UV.Y:=-ServiceCode(SERVICE_HOUSE,4)
+        end
+      end;
+      if Block then begin
+        Wall(M,34126,Vector3(4,0,1.12),Vector3(-1,0,0),4,2.7,0);
+        Wall(M,34126,Vector3(0,0,3.32),Vector3(1,0,0),4,2.7,0);
+      end;
+      D:=TBuildingFacadeData.Create(M,True,Ground);
+      for I:=0 to 7 do
+        Check(((Round(D.Info[I*4+3]) and SERVICE_DOOR)<>0)=
+          ((M.NormalOf(I).Z<0)=Block),'door should face nearest unblocked footway')
+    finally D.Free;Ground.Free;Geo.Free;G.Free;M.Free end
+  end
+end;
+
+procedure TestUtilityMaterials;
+var W:TOSMWay;P:TRoofParams;Faces:TRoofGeometry;Wall:TWallParams;
+    I,Sides,Rows:Integer;UV:TVector2;E:TMeshVertex;M:TMesh;
+    Builder:TGroundCompositeBuilder;ResultMesh:TGroundCompositeMesh;
+    Mats:TMaterialIdArray;
+begin
+  W:=TOSMWay.Create(100);
+  M:=TMesh.Create('utility');
+  Builder:=TGroundCompositeBuilder.Create('test mixed roofs',0.999);
+  ResultMesh:=nil;
+  try
+    W.Tags.Add('roof:material','tar_paper');
+    P:=MakeRoofParams(13,0,W.Tags);
+    SetLength(P.Footprint,5);
+    P.Footprint[0]:=Vector3(10,13,10);P.Footprint[1]:=Vector3(20,13,10.03);
+    P.Footprint[2]:=Vector3(30,13,10);P.Footprint[3]:=Vector3(30,13,0);
+    P.Footprint[4]:=Vector3(10,13,0);
+    FillOMBBInRoofParams(P,P.Footprint);
+    Faces:=TRoofBuilder.BuildFlat(P);
+    Check(Faces.Valid and (Faces.VertexCount>=6),'utility roof geometry');
+    for I:=0 to Faces.VertexCount-1 do begin
+      Check(BitumenDeckUV(Faces.Vertices[I].UV,UV),'tagged roofing felt');
+      Check((Abs(UV.X)<3) and (Abs(UV.Y)<3),'bounded local roof coordinates')
+    end;
+    P.Tags:=nil;
+    Faces:=TRoofBuilder.BuildFlat(P);
+    Check(not BitumenDeckUV(Faces.Vertices[0].UV,UV),'untagged roof reclassified');
+    Check(not BitumenDeckUV(Vector2(6400,-8191),UV),'shifted legacy coordinates');
+    Wall:=Default(TWallParams);Wall.BaseY:=0;Wall.EaveY:=13;
+    Wall.Footprint:=P.Footprint;Wall.Service:=SERVICE_SIDING;
+    Wall.NoWindows:=True;Wall.Levels:=4;Wall.LevelHeightM:=3;
+    Wall.TargetWindowWM:=3;Wall.FoundationBottomY:=-0.2;
+    TWallsBuilder.BuildWalls(Wall,M);
+    Sides:=0;
+    for I:=0 to M.VertexCount-1 do begin
+      E:=M.VertexAt[I];
+      if ServiceBand(E.UV.Y) then begin
+        Check((-Round(E.UV.Y) and 15)=SERVICE_SIDING,'service coating lost');
+        Inc(Sides)
+      end
+    end;
+    Check(Sides=20,'cladding omitted at almost straight survey point');
+    ApplyRoofGeometryToMesh(Faces,M,False);
+    SetLength(Mats,M.VertexCount);
+    Rows:=M.VertexCount-Faces.VertexCount;
+    for I:=0 to High(Mats) do
+      if I<Rows then Mats[I]:=3 else Mats[I]:=6;
+    Builder.Append(M,3,[],Mats);ResultMesh:=Builder.Finalize;
+    Sides:=0;Rows:=0;
+    for I:=0 to ResultMesh.VertexCount-1 do begin
+      case ResultMesh.MatIdOf(I) of
+        3:Inc(Sides);
+        6:Inc(Rows);
+        else Check(False,'bad material assignment')
+      end
+    end;
+    Check((Rows>=4) and (Sides>=16),'roof merged into wall palette')
+  finally ResultMesh.Free;Builder.Free;M.Free;W.Free end
+end;
+
+procedure TestFrontageRules;
+var W:TOSMWay;Line,Doors:TFrontageSites;Half:TEntryWidths;
+begin
+  W:=TOSMWay.Create(51);
+  try
+    W.Tags.Add('building','service');W.Tags.Add('building:material','vinyl');
+    Check(ServiceKind(W.Tags)=SERVICE_SIDING,'cladding from explicit vinyl tag');
+    Check((ServiceCode(ServiceKind(W.Tags),12.5) and 15)=8,'cladding band');
+    Check(ServiceSpan(ServiceCode(SERVICE_SIDING or SERVICE_DOOR,12.5))=12.5,'cladding span');
+    Check(ServiceCode(SERVICE_NONE,10)=0,'unassigned service style');
+    Check(ServiceCode(SERVICE_DOOR,10)=0,'orphaned service door');
+    W.Tags.Add('building:part','yes');
+    Check(ServiceKind(W.Tags)=SERVICE_NONE,'service part must keep its own shell')
+  finally W.Free end;
+  W:=TOSMWay.Create(52);
+  try
+    W.Tags.Add('building','office'); W.Tags.Add('entrance','main');
+    Check(StreetEntry(W.Tags) and OfficeFront(W.Tags),'main commercial door');
+    W.Tags.Add('level','1');
+    Check(not StreetEntry(W.Tags),'upper floor door');
+  finally W.Free end;
+  W:=TOSMWay.Create(53);
+  try
+    W.Tags.Add('building','apartments'); W.Tags.Add('entrance','yes');
+    W.Tags.Add('access','no');
+    Check(not StreetEntry(W.Tags) and not OfficeFront(W.Tags),'closed residential door')
+  finally W.Free end;
+  SetLength(Line,5);SetLength(Doors,2);
+  Line[0]:=Vector3(0,0,0);Line[1]:=Vector3(5,0,0);Line[2]:=Vector3(8,0,0);
+  Line[3]:=Vector3(13,0,0);Line[4]:=Vector3(8,0,-12);
+  Doors[0]:=Line[0];Doors[1]:=Vector3(0,0,10);
+  Check(Length(PlanEntryBays(Line,Doors))=0,'no spanning corners or unattached nodes');
+  Doors[0]:=Line[1];Doors[1]:=Line[2];Half:=PlanEntryBays(Line,Doors);
+  Check((Length(Half)=5) and (Abs(Half[1]+Half[2]-3)<0.001),'two close openings fit in edge');
+  Line[2].X:=7;Doors[1]:=Line[2];Half:=PlanEntryBays(Line,Doors);
+  Check((Length(Half)=0) or ((Half[1]=0) and (Half[2]=0)),'overlapping entries');
+end;
+
+procedure TestMappedDoor(Style,Surface:Integer;Reverse,Interleave:Boolean);
+var
+  P:TWallParams;WallMesh:TMesh;V:TMeshVertex;I,J,K,N,Count,EntryFrames,StepVertices,Rail1,Rail2:Integer;
+  M,G:TGroundCompositeMesh;Ground:TGpuGroundTile;Geo:TIndexedFaceSetNode;
+  D:TBuildingFacadeData;Frame:TBuildingFacadeFrame;Lo,Hi,L0,H0:TVector2;
+  Center:TVector3;IsOffice,Safe:Boolean;Q:array[0..6] of TVector3;
+begin
+  IsOffice:=Style<>0;Safe:=Surface=GROUND_MAT_PAVEMENT;
+  P:=Default(TWallParams);P.Frontage:=Style;
+  P.Levels:=6;P.BaseY:=0.62;P.EaveY:=24.62;P.LevelHeightM:=4;
+  P.TargetWindowWM:=3;P.FoundationBottomY:=-0.08;
+  Q[0]:=Vector3(0,0,0);Q[1]:=Vector3(5,0,0.023);
+  Q[2]:=Vector3(12,0,0);Q[3]:=Vector3(17,0,0);Q[4]:=Vector3(24,0,0);
+  Q[5]:=Vector3(24,0,-12);Q[6]:=Vector3(0,0,-12);
+  SetLength(P.Footprint,7);
+  for I:=0 to 6 do begin
+    if Reverse then J:=6-I else J:=I;
+    P.Footprint[I]:=Q[J]
+  end;
+  SetLength(P.Entries,2);P.Entries[0]:=Q[1];P.Entries[1]:=Q[3];
+  WallMesh:=TMesh.Create;M:=TGroundCompositeMesh.Create('offices',0.999);
+  G:=TGroundCompositeMesh.Create('approach',1);Ground:=TGpuGroundTile.Create;
+  D:=nil;Geo:=nil;
+  try
+    TWallsBuilder.BuildWalls(P,WallMesh);
+    Count:=0;
+    for I:=0 to WallMesh.VertexCount-1 do begin
+      V:=WallMesh.VertexAt[I];V.OsmId:=400001;
+      if (FrontageCode(V.UV.X) and FRONT_ENTRY)<>0 then Inc(Count);
+      M.AppendVertex(V,0);
+    end;
+    Check(Count=16,'two mapped doors retain the survey node in each half');
+    N:=WallMesh.TriangleCount;
+    for I:=0 to N-1 do begin
+      if Interleave then K:=(I mod 2)*(N div 2)+(I div 2) else K:=I;
+      K:=3*K;
+      M.AppendTriangle(WallMesh.Indices[K],WallMesh.Indices[K+1],WallMesh.Indices[K+2])
+    end;
+    M.TrimArrays;
+    for I:=0 to 3 do begin
+      V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);
+      V.Position:=Vector3(-10+50*(I and 1),0,-20+40*(I shr 1));
+      G.AppendVertex(V,Surface)
+    end;
+    G.AppendTriangle(0,2,1);G.AppendTriangle(1,2,3);
+    Geo:=BuildCompositeIFS(G,'gcUV','gcNormal',True,False);Ground.Add(Geo,G.TriangleCount);
+    D:=TBuildingFacadeData.Create(M,True,Ground);
+    Count:=0;EntryFrames:=0;
+    for Frame in D.Frames do begin
+      if Frame.Entrance then Inc(Count);
+      if (Frame.Frontage and FRONT_ENTRY)=0 then Continue;
+      Inc(EntryFrames);
+      Check(Frame.Rectangular and (Frame.Office=IsOffice),'shared entrance panel');
+      Check(Frame.Entrance=Safe,'no front stairs above a carriageway or water');
+      Center:=Frame.Origin+Frame.U*0.5;
+      Check((Min(Abs(Center.X-5),Abs(Center.X-17))<0.003) and
+        (Abs(Center.Z)<0.025),'preserve mapped entrance');
+      if Safe then begin
+        Check(Frame.DoorBounds(Lo,Hi),'door bounds');
+        Check(Abs(Lo.X+Hi.X-Frame.U.Length)<0.001,'opening centred on mapped node');
+        Check(((Hi.X-Lo.X)>2)=IsOffice,'double door width');
+        Frame.PaneBounds(0,1,L0,H0);
+        Check(((H0.X-L0.X)>0.70)=IsOffice,'office size on upper floor')
+      end
+    end;
+    Check((EntryFrames=2) and (Count=2*Ord(Safe)),'extra or missing doors');
+    StepVertices:=0;Rail1:=0;Rail2:=0;
+    for I:=0 to High(D.DetailVertices) do with D.DetailVertices[I] do begin
+      if Abs(Roughness-BUILDING_DETAIL_STEP)<0.001 then Inc(StepVertices);
+      if (Abs(Roughness-0.44)<0.001) and (Abs(Position.Z)>0.7) and (Position.Y<1.6) then begin
+        if Abs(Position.X-5)<1.5 then Inc(Rail1);
+        if Abs(Position.X-17)<1.5 then Inc(Rail2)
+      end
+    end;
+    if Safe then Check((Rail1>0) and (Rail2>0),'rails at both independent flights');
+    Check((StepVertices>0)=Safe,'permanent stairs only on safe ground');
+    for I:=0 to M.VertexCount-1 do begin
+      Check(Abs(M.UVOf(I).X)<24,'packed wall hint leaked to texture');
+      if Safe and IsOffice and (M.UVOf(I).Y>0.2) then
+        Check((Trunc(D.Info[I*4+2]) and BUILDING_USE_BIT)<>0,'office bit lost')
+    end;
+    Check((Length(D.DetailIndices) div 4)<=BUILDING_DETAIL_MAX_TRIANGLES,'entry detail cap');
+  finally D.Free;Ground.Free;Geo.Free;G.Free;M.Free;WallMesh.Free end
+end;
+
 var Arg:Integer;
 begin
   try
+    TestUtilityAccess;TestUtilityMaterials;TestFrontageRules;
+    TestMappedDoor(FRONT_OFFICE,GROUND_MAT_PAVEMENT,False,True);
+    TestMappedDoor(0,GROUND_MAT_PAVEMENT,True,False);
+    TestMappedDoor(FRONT_OFFICE,GROUND_MAT_WATER,False,False);
+    TestMappedDoor(0,GROUND_MAT_ROAD_MAJOR,False,True);
     TestStableBuildings; TestDoorOpening; TestDrainage; TestExclusions; TestBudget; TestSpatialGroups;
     TestGarageGrade; TestServiceFront; TestApproach; TestEntrancesOnGround; TestDenseEntrances; TestMeasuredBalcony; TestCrossingCurbs; TestNarrowTerrainCurbs;TestAuthoredWeatherCoordinates;TestAuthoredPlinth;TestAuthoredWindowPanes;
     for Arg:=1 to ParamCount do TestExistingCache(ParamStr(Arg));

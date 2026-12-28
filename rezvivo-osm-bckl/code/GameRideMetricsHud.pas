@@ -19,6 +19,10 @@ type
     property NominalSize: Single read FNominalSize write FNominalSize;
   end;
 
+  TRideMeterRow = record
+    Meter, Reading, Delta: TRideHudValue;
+  end;
+
   TRideHudMetric = record
     Root: TCastleUserInterface;
     Icon: TCastleImageControl;
@@ -42,6 +46,8 @@ type
     FProfileIndex,FGridIndex,FGridCount:Integer;
     FGridBottom:Single;
     FComparisonRows:Integer;
+    FMeterRows:array of TRideMeterRow;
+    FMeterRefresh:QWord;
     FRiderNumber:TCastleLabel;
     FRegularFont, FBoldFont: TCastleFont;
     FMetrics: array[0..2] of TRideHudMetric;
@@ -63,6 +69,7 @@ type
     procedure ShiftGear(Sender:TObject);
     procedure SetProfileIndex(Value:Integer);
     function RiderDevices:TGameDeviceService;
+    procedure RefreshMeters;
     function ComparisonRows:Integer;
   public
     constructor Create(AOwner: TComponent); override;
@@ -218,7 +225,7 @@ var Ch: Integer; Characters: UnicodeString;
 begin
   Result:=TCastleFont.Create(Owner);
   if Bold then Result.OptimalSize:=56 else Result.OptimalSize:=20;
-  Characters:='−—';
+  Characters:='−—Вт';
   if not Bold then
   begin
     for Ch:=$A0 to $17F do Characters:=Characters+WideChar(Ch);
@@ -339,9 +346,6 @@ begin
   FLabels.LabelRiderName.CustomFont:=FRegularFont;FLabels.LabelRiderName.Alignment:=hpLeft;
   FLabels.LabelRiderName.Exists:=False;
   FRiderNumber:=NewLabel('LocalRiderNumber','',False);FRiderNumber.Exists:=False;
-  FLabels.LabelPowerComparison:=NewLabel('LabelPowerComparison','',False);
-  FLabels.LabelPowerComparison.CustomFont:=FRegularFont;FLabels.LabelPowerComparison.Alignment:=hpLeft;
-  FLabels.LabelPowerComparison.Caption:='';FLabels.LabelPowerComparison.Exists:=False;
   FLabels.LabelPower:=FMetrics[0].Value; FLabels.WheelPower:=FMetrics[0].Wheel;
   FLabels.LabelHeart:=FMetrics[1].Value; FLabels.WheelHeart:=FMetrics[1].Wheel;
   FLabels.LabelCadence:=FMetrics[2].Value; FLabels.WheelCadence:=FMetrics[2].Wheel;
@@ -426,6 +430,27 @@ begin
   end else Result:=RiderDevices.ComparisonPowerLineCount;
 end;
 
+procedure TRideMetricsHud.RefreshMeters;
+var D:TGameDeviceService;I,Count:Integer;
+    Meter,Reading,Delta,WattUnit:String;
+begin
+  if Length(FMeterRows)=0 then Exit;
+  D:=RiderDevices;Count:=0;
+  if D<>nil then Count:=D.ComparisonPowerLineCount;
+  WattUnit:=UiText('W');
+  for I:=0 to High(FMeterRows) do begin
+    FMeterRows[I].Meter.Exists:=I<Count;
+    FMeterRows[I].Reading.Exists:=I<Count;
+    FMeterRows[I].Delta.Exists:=I<Count;
+    if I>=Count then Continue;
+    D.ComparisonPowerRow(I,WattUnit,Meter,Reading,Delta);
+    FMeterRows[I].Meter.Caption:=Meter;
+    FMeterRows[I].Reading.Caption:=Reading;
+    FMeterRows[I].Delta.Caption:=Delta;
+  end;
+  FMeterRefresh:=GetTickCount64+100;
+end;
+
 procedure TRideMetricsHud.Update(const SecondsPassed:Single;var HandleInput:Boolean);
 begin
   inherited;
@@ -433,12 +458,21 @@ begin
   if (ComparisonRows<>FComparisonRows)or((Parent<>nil) and ((Abs(Parent.EffectiveWidth-FParentWidth)>0.1) or
     (Abs(Parent.EffectiveHeight-FParentHeight)>0.1) or
     (Abs(UIScale-FParentScale)>0.001))) then Resize;
+  if (FComparisonRows>0) and (GetTickCount64>=FMeterRefresh) then RefreshMeters;
 end;
 
 procedure TRideMetricsHud.Resize;
 var Available, AvailableHeight, S, NumberWidth, UnitWidth, RowX: Single;
   Usable,GridLeft,GridWidth,GridTop,GridGap,GridHeader,TileWidth,TileHeight,FooterHeight,BaseHeight:Single;
   I,Columns,Rows: Integer; L:TRideHudLayout;
+  MeterStep,Y:Single;
+  procedure SizeMeters;
+  begin
+    if FDenseLayout then MeterStep:=32
+    else if FCompactLayout then MeterStep:=34 else MeterStep:=46;
+    FooterHeight:=0;
+    if FComparisonRows>0 then FooterHeight:=4+MeterStep*FComparisonRows;
+  end;
   procedure Place(const C: TCastleUserInterface; const X, Y, W, H: Single);
   begin
     C.Width:=W*S; C.Height:=H*S; C.Anchor(hpLeft,X*S);
@@ -459,8 +493,9 @@ begin
     if Parent<>nil then begin Available:=Parent.EffectiveWidth;AvailableHeight:=Parent.EffectiveHeight end;
     FParentWidth:=Available;FParentHeight:=AvailableHeight;FParentScale:=UIScale;
     GridHeader:=0;FDenseLayout:=False;FComparisonRows:=ComparisonRows;
-    FooterHeight:=0;if FComparisonRows>0 then FooterHeight:=8+FComparisonRows*17;
-    L:=RideHudLayout(Available,AvailableHeight);FCompactLayout:=L.CompactMetrics;
+    L:=RideHudLayout(Available,AvailableHeight);
+    FCompactLayout:=L.CompactMetrics or (FGridCount>1);
+    SizeMeters;
     if FGridCount>1 then begin
       GridGap:=8;GridLeft:=L.Margin;GridTop:=L.MetricsTop;
       if Available>=640 then GridLeft:=L.ButtonWidth+3*L.Margin;
@@ -477,7 +512,7 @@ begin
         glyph to fit half a small screen. Reflow the essential live values
         into short cards, retaining the three wheels and gear controls. }
       if S<0.72 then begin
-        FDenseLayout:=True;
+        FDenseLayout:=True;SizeMeters;
         Columns:=Min(FGridCount,Min(3,Max(1,Floor((Usable+GridGap)/(164+GridGap)))));
         Rows:=(FGridCount+Columns-1)div Columns;
         TileWidth:=Min(230,(Usable-(Columns-1)*GridGap)/Columns);
@@ -503,17 +538,45 @@ begin
     Width:=L.MetricsWidth; Height:=L.MetricsHeight;
     Anchor(hpLeft,L.MetricsLeft);Anchor(vpTop,-L.MetricsTop);
     FLabels.LabelRiderName.Exists:=FGridCount>1;FRiderNumber.Exists:=FGridCount>1;
-    FLabels.LabelPowerComparison.Exists:=FLabels.LabelPowerComparison.Caption<>'';
     if FGridCount>1 then begin
       Text(FRiderNumber,8,-28,26,24,14);
       Text(FLabels.LabelRiderName,34,-28,318,24,14);
-      Text(FLabels.LabelPowerComparison,8,158,344,FooterHeight,11);
-    end else begin
-      if FCompactLayout then BaseHeight:=156 else BaseHeight:=HudHeight;
-      Place(FLabels.LabelPowerComparison,8,BaseHeight+3,
-        Width/S-16,FooterHeight);
-      FLabels.LabelPowerComparison.FontSize:=12*S;
     end;
+    { Keep a meter's digits at a fixed size even with a long device name
+      or a three-digit percentage. Reuse the same cells in training view. }
+    if FDenseLayout then BaseHeight:=74
+    else if FCompactLayout then BaseHeight:=156 else BaseHeight:=HudHeight;
+    for I:=0 to FComparisonRows-1 do begin
+      if I>=Length(FMeterRows) then begin
+        SetLength(FMeterRows,I+1);
+        FMeterRows[I].Meter:=NewValue('PowerMeterName'+IntToStr(I));
+        FMeterRows[I].Meter.CustomFont:=FRegularFont;
+        FMeterRows[I].Reading:=NewValue('LabelPowerComparison'+IntToStr(I));
+        FMeterRows[I].Reading.Alignment:=hpMiddle;
+        FMeterRows[I].Delta:=NewValue('PowerMeterDelta'+IntToStr(I));
+        FMeterRows[I].Delta.Alignment:=hpLeft;
+      end;
+      Y:=BaseHeight+I*MeterStep;
+      with FMeterRows[I] do begin
+        if FDenseLayout then begin
+          Meter.Alignment:=hpLeft;
+          Text(Reading,4,Y,68,32,17);
+          Text(Meter,77,Y+1,98,15,11);
+          Text(Delta,77,Y+15,98,16,11);
+        end else if FCompactLayout then begin
+          Meter.Alignment:=hpRight;
+          Text(Meter,6,Y,116,34,13);
+          Text(Reading,126,Y,91,34,24);
+          Text(Delta,224,Y,130,34,14);
+        end else begin
+          Meter.Alignment:=hpRight;
+          Text(Meter,12,Y,165,46,18);
+          Text(Reading,185,Y,150,46,36);
+          Text(Delta,352,Y,632,46,22);
+        end;
+      end;
+    end;
+    RefreshMeters;
     FSpeedTitle.Exists:=not FCompactLayout;FWorkTitle.Exists:=not FCompactLayout;
     FGradeTitle.Exists:=not FCompactLayout;
     FWorkIcon.Exists:=not FDenseLayout;FLabels.LabelWork.Exists:=not FDenseLayout;
@@ -536,7 +599,6 @@ begin
         Text(FMetrics[I].Units,28,25,28,14,10);
         Place(FMetrics[I].Wheel,4,41,52,10);FMetrics[I].Wheel.FontSize:=10*S;
       end;
-      Text(FLabels.LabelPowerComparison,5,76,170,FooterHeight,11);
       Place(FBrakeEnergy,57,2,2.5,32);
       Exit;
     end;
@@ -609,7 +671,6 @@ const HeaderDividers: array[0..4] of Single = (188,322,504,599,752);
 begin
   inherited;
   FLabels.LabelRiderName.Exists:=FGridCount>1;FRiderNumber.Exists:=FGridCount>1;
-  FLabels.LabelPowerComparison.Exists:=FLabels.LabelPowerComparison.Caption<>'';
   FGearUp.Enabled:=(RiderDevices<>nil)and not RiderDevices.TrainerErgActive and
     (RiderDevices.GearingBackend in[gbNative,gbFTMSPower]);
   FGearDown.Enabled:=FGearUp.Enabled;
@@ -624,6 +685,12 @@ begin
   R:=RenderRect; S:=FLayoutScale*UIScale; LineWidth:=Max(1,S);
   DrawMenuPanel(R,12*S,Edge);
   DrawMenuPanel(R.Grow(-LineWidth),Max(0,12*S-LineWidth),Surface);
+  if FComparisonRows>0 then begin
+    if FDenseLayout then DrawRectangle(FloatRectangle(R.Left+6*S,R.Top-96*S,R.Width-12*S,LineWidth),Edge)
+    else if FCompactLayout then
+      DrawRectangle(FloatRectangle(R.Left+8*S,R.Top-(156+Ord(FGridCount>1)*32)*S,R.Width-16*S,LineWidth),Edge)
+    else DrawRectangle(FloatRectangle(R.Left+12*S,R.Top-HudHeight*S,R.Width-24*S,LineWidth),Edge);
+  end;
   if FDenseLayout then begin
     DrawRectangle(FloatRectangle(R.Left+1,R.Top-44*S,R.Width-2,LineWidth),Edge);
     for I:=1 to 2 do

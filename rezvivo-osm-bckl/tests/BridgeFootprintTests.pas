@@ -2,7 +2,7 @@ program BridgeFootprintTests;
 {$mode objfpc}{$H+}{$codepage UTF8}
 uses SysUtils, Math, CastleVectors, Osm3dGeoMath, Osm3dGeomMesh,
   Osm3dGeomRoads, Osm3dGeomFences, Osm3dGeomBridges, Osm3dBridgeDetails,
-  Osm3dGroundComposite, Osm3dVehicleData;
+  Osm3dGroundComposite, Osm3dVehicleData,Osm3dBridgeTramways,Osm3dOsmData;
 var Checks:Integer;
 
 procedure Check(OK:Boolean;const Msg:string);
@@ -80,6 +80,85 @@ begin
       Check(Abs(Area[I]-N)<0.001,'coverage of surface '+IntToStr(I))
     end
   finally C.Free end
+end;
+
+procedure BankDeck;
+var ForwardDeck,ReturnDeck,Skip:TBridgeSpec;I,N:Integer; C:TGroundCompositeMesh;
+    Under:TMesh;
+begin
+  ForwardDeck:=Span(11,GROUND_MAT_ROAD_MAJOR,8,0,10);
+  ForwardDeck.BankSpan:=True;ForwardDeck.CenterY[1]:=10.4;
+  ReturnDeck:=Span(12,GROUND_MAT_ROAD_MAJOR,8,8,10,True);
+  ReturnDeck.BankSpan:=True;ReturnDeck.CenterY[0]:=10.4;
+  Skip:=ForwardDeck;Skip.ExplicitDetails:=True;
+  TBridgeBuilder.ShapeBankDeck(Skip);
+  Check(Length(Skip.Center)=2,'explicit span changed');
+  Skip.ExplicitDetails:=False;Skip.WeldJoints:=True;
+  TBridgeBuilder.ShapeBankDeck(Skip);
+  Check(Length(Skip.Center)=2,'measured span changed');
+  TBridgeBuilder.ShapeBankDeck(ForwardDeck);TBridgeBuilder.ShapeBankDeck(ReturnDeck);
+  N:=High(ForwardDeck.Center);
+  Check((N>=6) and (N=High(ReturnDeck.Center)) and not Odd(N),'missing central station');
+  Check(Abs(ForwardDeck.CenterY[N div 2]-10.36)<0.001,'crown');
+  for I:=0 to N do begin
+    Check(Abs(ForwardDeck.CenterY[I]-ReturnDeck.CenterY[N-I])<0.0001,'unequal opposing grades');
+    if I>0 then Check(ForwardDeck.AccumLen[I]-ForwardDeck.AccumLen[I-1]<4.01,'deck step')
+  end;
+  C:=TGroundCompositeMesh.Create;Under:=nil;
+  try
+    TBridgeBuilder.EmitDeck(ForwardDeck,C);
+    Under:=TBridgeBuilder.BuildUnderside(C,[11],Vector3(0,0,0));
+    Check((Under<>nil) and (Under.TriangleCount=8*N),'slab sides and two-sided underside');
+    for I:=0 to 2 do Check(Under.IndexAt[I]=Under.IndexAt[3+(3-I) mod 3],
+      'backface of slab visible in the shadow pass');
+    Check(Abs(Under.VertexAt[0].Position.Y-(10-BRIDGE_SLAB_M))<0.001,'slab depth');
+    Check((C.TriangleCount=2*N) and (C.PositionOf(C.Indices[0]).Y=10),'wheel surface changed')
+  finally Under.Free;C.Free end
+end;
+
+procedure MappedRails;
+var S:TBridgeSpecArray;Pass,I,K,Base:Integer;F:TFenceMeshes;C:TGroundCompositeMesh;
+    M:TMesh;X,X1:Single;
+  procedure Put(P,H:Single);
+  begin
+    M.AddVertex(Vector3(P,H,-5.7),Vector3(0,0,1),Vector2(P,H))
+  end;
+begin
+  SetLength(S,2);
+  for Pass:=0 to 4 do begin
+    S[0]:=Span(10,GROUND_MAT_ROAD_MAJOR,8,0,10);
+    S[0].BankSpan:=True;
+    S[1]:=Span(11,GROUND_MAT_ROAD_FOOTWAY,2.4,-4,10.38,Pass=1);
+    TBridgeBuilder.ShapeBankDeck(S[0]);TBridgeBuilder.JoinWalkways(S);
+    F:=Default(TFenceMeshes);C:=TGroundCompositeMesh.Create;
+    M:=TMesh.Create;F.Fences[Ord(fmMetal)]:=M;
+    try
+      SetLength(F.TileAnchors,1+Ord(Pass=4));
+      for K:=0 to High(F.TileAnchors) do begin
+        F.TileAnchors[K].Material:=Ord(fmMetal);F.TileAnchors[K].VertStart:=M.VertexCount;
+        for I:=0 to 3 do begin
+          X:=I*5;X1:=X+5;
+          if Pass=2 then begin X:=20-X;X1:=20-X1 end;
+          if (Pass=3) and (I=2) then X+=1;
+          Base:=M.VertexCount;Put(X,2);Put(X1,2);Put(X1,3.2);Put(X,3.2);
+          M.AddQuad(Base,Base+1,Base+2,Base+3)
+        end;
+        F.TileAnchors[K].VertEnd:=M.VertexCount
+      end;
+      TBridgeBuilder.Emit(S,C,F,True,nil);
+      if Pass<3 then begin
+        Check(Abs(M.VertexAt[0].Position.Y-10.14)<0.001,'rail base on walk');
+        Check(Abs(M.VertexAt[5].Position.Y-10.30)<0.001,'rail at crown');
+        Check(Abs(M.VertexAt[6].Position.Y-11.50)<0.001,'preserve mapped height');
+        Check(Length(F.TileAnchors)=2,'duplicate outer parapet');
+        Check(Length(S[1].Center)=Length(S[0].Center),'input stations mutated')
+      end else Check((M.VertexAt[0].Position.Y=2) and
+        (Length(F.TileAnchors)=3+Ord(Pass=4)),'ambiguous or gapped fence taken')
+    finally
+      for I:=0 to High(F.Fences) do F.Fences[I].Free;
+      C.Free
+    end
+  end
 end;
 
 procedure Walkways;
@@ -336,6 +415,117 @@ begin
   end
 end;
 
+procedure TramLanding;
+const Gauge=1.52;
+var S:TBridgeSpecArray;R:TMesh;I:Integer;Half,Z,Along:Single;Aligned:Boolean;
+  procedure Row(X,Z0,T:Single);
+  begin
+    R.AddVertex(Vector3(X,12,Z0-Half),Vector3(0,1,0),Vector2(0,T));
+    R.AddVertex(Vector3(X,12,Z0+Half),Vector3(0,1,0),Vector2(1,T))
+  end;
+begin
+  SetLength(S,1);
+  for I:=0 to 6 do begin
+    S[0]:=Span(70,GROUND_MAT_ROAD_SECOND,7,0,12);
+    with S[0] do begin
+      SharedLanding:=I<>1;
+      SetLength(Tracks,1);Tracks[0].Gauge:=Gauge;
+      Tracks[0].Nodes[0].X:=0.35;Tracks[0].Nodes[0].Z:=0.06;
+      Tracks[0].Nodes[1].X:=20
+    end;
+    Half:=0.5*(Gauge+RAIL_HEAD_M)/RAIL_U_PITCH;
+    if I=2 then Half+=0.12;
+    Z:=0.06;if I=3 then Z+=0.11;
+    Along:=-5;
+    if I=4 then Along:=5;
+    if I=5 then Along:=0.10;
+    R:=TMesh.Create('rail');
+    try
+      Row(0.35,Z,0);Row(Along,Z,5);
+      R.AddQuad(0,1,3,2);
+      if I=6 then begin Row(-3,Z,3);R.AddQuad(0,1,5,4) end;
+      Aligned:=AlignTramEnds(S,R);
+      Check(Aligned=(I=0),'align only a unique outward track of matching gauge');
+      if Aligned then begin
+        Check(Abs(R.VertexAt[0].Position.X-1/64)<0.0001,'tram landing reaches bank contour');
+        Check(Abs(R.VertexAt[1].Position.Z-Half)<0.0001,'track centred on joint');
+        Check(Abs(R.VertexAt[0].Position.Z+Half)<0.0001,'rail pitch preserved')
+      end else Check(Abs(R.VertexAt[0].Position.X-0.35)<0.0001,'unrelated rail unmoved');
+      Check(Abs(R.VertexAt[3].Position.X-Along)<0.0001,'rest of track unchanged')
+    finally R.Free end
+  end
+end;
+
+procedure TramMedian;
+var S:TBridgeSpecArray;D:TOSMDataset;W:TOSMWay;I,J,Pass:Integer;
+    Deck:TGroundCompositeMesh;F:TFenceMeshes;V:TVector3;Found:Boolean;
+begin
+  D:=TOSMDataset.Create;
+  try
+    W:=TOSMWay.Create(100);W.Tags.Add('man_made','bridge');W.Tags.Add('layer','1');
+    SetLength(W.NodeRefs,9);
+    for I:=0 to 7 do W.NodeRefs[I]:=21+I;
+    W.NodeRefs[8]:=21;D.AddWay(W);
+    for Pass:=0 to 10 do begin
+      SetLength(S,4);
+      S[0]:=Span(70,GROUND_MAT_ROAD_SECOND,3.8,4.8,12,True);
+      S[1]:=Span(71,GROUND_MAT_ROAD_RAILWAY,3.4,1.8,12,True);
+      S[2]:=Span(72,GROUND_MAT_ROAD_RAILWAY,3.4,-1.7,12);
+      S[3]:=Span(73,GROUND_MAT_ROAD_SECOND,3.8,-4.8,12);
+      S[1].TramGauge:=1.52;S[2].TramGauge:=1.52;
+      S[2].Center[1].Z:=-2.2;
+      for I:=0 to 3 do with S[I] do begin
+        Layer:=1;BankSpan:=True;BridgeName:='Bridge';
+        RiverName:='Channel';EndNodes[0]:=21+I;EndNodes[1]:=28-I;
+        if TramGauge=0 then SplitBridgeName:='Road'
+      end;
+      case Pass of
+        1:S[1].EndNodes[0]:=300;
+        2:S[2].Layer:=2;
+        3:S[2].CenterY[1]:=14;
+        4:S[1].TramGauge:=0;
+        5:S[0].ExplicitDetails:=True;
+        6:S[2].Center[1].Z:=-0.5;
+        7:S[1].WeldJoints:=True;
+        8:S[0].BankSpan:=False;
+        9:S[1].Center[0].Z:=2.8;
+        10:begin S[0].WayId:=77;S[3].WayId:=61 end
+      end;
+      IdentifyTramDecks(S,D);
+      TBridgeBuilder.EmbedTramTracks(S);
+      TBridgeBuilder.PairCarriageways(S);
+      if Pass in [1..9] then begin
+        Check((Length(S)=4) and not S[0].CommonDeck,'do not span an unproven tram median '+IntToStr(Pass));Continue
+      end;
+      Check(Length(S)=2,'one deck per direction');
+      for I:=0 to 1 do with S[I] do begin
+        Check(CommonDeck and (Length(Tracks)=1),'one track per carriageway');
+        Check(Tracks[0].WayId=71+I,'track on correct side of median');
+        Check(Abs(Width-6.7)<0.001,'unchanged outer edge');
+        Check(Abs(Median[0].Z)<0.001,'shared median on road axis');
+        Check(Abs(Center[0].Z-(1-2*I)*3.35)<0.001,'fitted deck centre');
+        TBridgeBuilder.ShapeBankDeck(S[I])
+      end;
+      Deck:=TGroundCompositeMesh.Create;F:=Default(TFenceMeshes);
+      try
+        TBridgeBuilder.Emit(S,Deck,F,True,nil);
+        for I:=0 to 1 do begin
+          Found:=False;
+          for J:=0 to Deck.VertexCount-1 do begin
+            if Deck.OsmIdOf(J)<>72 then Continue;
+            V:=Deck.PositionOf(J);
+            if (Abs(V.X-20*I)<0.01) and (Abs(Abs(V.Z+1.7+0.5*I)-0.7925)<0.087) then Found:=True
+          end;
+          Check(Found,'rail follows lateral drift at both banks')
+        end
+      finally
+        for I:=0 to High(F.Fences) do F.Fences[I].Free;
+        Deck.Free
+      end
+    end
+  finally D.Free end
+end;
+
 procedure Verge;
 var I:Integer;
 begin
@@ -349,6 +539,6 @@ begin
 end;
 
 begin
-  Verge;Bank;Walkways;SeparateRoads;ShortBend;Trams;TwinDecks;FlaredApproach;SkewBank;StreamBanks;
+  Verge;Bank;BankDeck;MappedRails;Walkways;SeparateRoads;ShortBend;Trams;TramMedian;TramLanding;TwinDecks;FlaredApproach;SkewBank;StreamBanks;
   Writeln('PASS BridgeFootprintTests checks=',Checks)
 end.

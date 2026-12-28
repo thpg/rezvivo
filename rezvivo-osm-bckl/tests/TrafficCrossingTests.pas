@@ -1,9 +1,11 @@
 program TrafficCrossingTests;
 {$mode objfpc}{$H+}
 uses SysUtils,Math,CastleVectors,GamePhysicsCommon,GameTrafficCollision;
-type TActor=record Tag:TObject;H:Integer;P,D:TVector3;V,Goal,HalfL,HalfW,Height,Travel,Along:Single;Kind:TTrafficParticipantKind;RoadHalf:Single;RoadShift:TVector3;NotReady,SignalControlled:Boolean;end;
+type TActor=record Tag:TObject;H:Integer;P,D:TVector3;V,Goal,HalfL,HalfW,Height,Travel,Along:Single;Kind:TTrafficParticipantKind;RoadHalf:Single;RoadShift:TVector3;NotReady,SignalControlled:Boolean;
+  Priority:Integer;
+ end;
  TFixture=class
- M:TLaneManager;A:array of TActor;Steps:Integer;Curve:Boolean;
+ M:TLaneManager;A:array of TActor;Steps,LimitedSteps:Integer;Curve,PublishSpeed:Boolean;
  constructor Create;destructor Destroy;override;
  procedure Add(const P,D:TVector3;K:TTrafficParticipantKind;L,W,H,Speed:Single);
  procedure Tick(Dt:Single);
@@ -39,6 +41,8 @@ begin
   M.SetRiderPose(A[I].H,A[I].P,A[I].D,20,0,A[I].V);
   Intent:=Default(TTrafficIntent);
   if A[I].Kind<>tpkParkedVehicle then begin Intent.Ready:=(A[I].Goal>0)and not A[I].NotReady;Intent.SignalControlled:=A[I].SignalControlled;Intent.Count:=41;
+   Intent.Priority:=A[I].Priority;
+   if PublishSpeed then Intent.DesiredSpeed:=A[I].Goal;
    for J:=0 to 40 do begin Intent.Points[J].Distance:=-20+J*2;if Curve then begin CurvePoint(A[I].Along+Intent.Points[J].Distance,Point,Dir);Intent.Points[J].Position:=Point end
     else Intent.Points[J].Position:=A[I].P+A[I].D*Intent.Points[J].Distance end;
   end;
@@ -54,7 +58,10 @@ begin
    A[I].D:=M.ConstrainHeading(A[I].Tag,A[I].P,A[I].D,Dir,True)end;
   Allowed:=M.ConstrainMovement(A[I].Tag,A[I].P,Move,True);
   A[I].P:=A[I].P+Allowed;A[I].Travel:=A[I].Travel+Allowed.Length;A[I].Along:=A[I].Along+Allowed.Length;
-  if Allowed.Length+0.0001<Move.Length then A[I].V:=Allowed.Length/Dt;
+  if Allowed.Length+0.0001<Move.Length then begin
+    Inc(LimitedSteps);
+    A[I].V:=Allowed.Length/Dt;
+  end;
   M.SetRiderPose(A[I].H,A[I].P,A[I].D,20,0,A[I].V);
  end;
  Safe;Inc(Steps);
@@ -417,6 +424,116 @@ begin
   Writeln('PASS body clearance on joining turns in either registration order')
 end;
 
+{ Eight stopped cars at the end of a queue behind a blocked turn.
+  Only longitudinal distances are taken from the traffic snapshot.
+  The crossing streams are synthetic. Test both a typical approach and
+  the logged case where the front car is past the planning margin but
+  still outside the conflicting lane. }
+procedure QueueRelease(Full:Boolean);
+type TStream=(EmptyRoad,Walkers,TwoCars,WalkersTwoCars,WalkersFourCars,MainRoad);
+const
+  Positions:array[0..7] of Single=(9.067,13.867,18.667,23.827,29.187,34.757,39.777,44.787);
+  Rates:array[0..5] of Integer=(10,20,30,60,120,144);
+var
+  Stream:TStream;
+  Wide,Reversed:Boolean;
+  RateIndex,N:Integer;
+
+  procedure Run(FPS:Integer);
+  var
+    F:TFixture;
+    Cars:array[0..7] of Integer;
+    J,K,Frame:Integer;
+    FirstMove,Time:Single;
+    Done:Boolean;
+    Replay:TLaneReplayState;
+
+    procedure Cross(X,Z,V:Single;Walking:Boolean);
+    var H:Integer;P,D:TVector3;
+    begin
+      H:=Length(F.A);
+      P:=Vector3(X,0,Z);
+      D:=Vector3(0,0,Sign(V));
+      if Walking then F.Add(P,D,tpkPedestrian,0.31,0.32,1.79,Abs(V))
+      else F.Add(P,D,tpkVehicle,2.14,0.875,1.58,Abs(V));
+      F.A[H].Priority:=Ord(Stream=MainRoad);
+      F.A[H].RoadHalf:=3.25;
+      { 9.067 - 2.14 (front) - 0.65 (margin) - 7.427 = -1.15 m. }
+      if Wide then F.A[H].RoadHalf:=7.427;
+      F.A[H].RoadShift:=Vector3(-X,0,0);
+    end;
+
+    procedure OtherTraffic;
+    begin
+      if Stream in [Walkers,WalkersTwoCars,WalkersFourCars,MainRoad] then begin
+        Cross(-3.85,-1.7,-1.1,True);
+        Cross(-4.82,-2.8,-0.9,True);
+      end;
+      if Stream>=TwoCars then begin
+        Cross(1.625,11.7,-3.9,False);
+        Cross(-1.625,-49.2,5.7,False);
+      end;
+      if Stream>=WalkersFourCars then begin
+        Cross(-1.625,-17.5,4.2,False);
+        Cross(1.625,39.4,-5.7,False);
+      end;
+      if Stream=MainRoad then begin
+        Cross(-1.625,-68,6.1,False);
+        Cross(1.625,57,-5.1,False);
+        Cross(-3.85,13,-1.3,True);
+      end;
+    end;
+
+  begin
+    F:=TFixture.Create;
+    try
+      F.PublishSpeed:=True;
+      FirstMove:=-1;
+      if Reversed then OtherTraffic;
+      for J:=0 to High(Cars) do begin
+        if Reversed then K:=High(Cars)-J else K:=J;
+        Cars[K]:=Length(F.A);
+        F.Add(Vector3(Positions[K],0,-1.62),Vector3(-1,0,0),tpkVehicle,2.14,0.875,1.58,0);
+        F.A[Cars[K]].Goal:=8.33;
+        F.A[Cars[K]].RoadHalf:=3.25;
+        F.A[Cars[K]].RoadShift:=Vector3(0,0,1.62);
+      end;
+      if not Reversed then OtherTraffic;
+      F.Safe;
+      for Frame:=1 to FPS*26 do begin
+        F.Tick(1/FPS);
+        if (Frame=1) and Wide and (Stream<>EmptyRoad) then begin
+          Replay:=F.M.CaptureReplay;
+          Check(Abs(Replay[Cars[0]].CrossingEntry+1.15)<0.02,'queue fixture lost the signed entry');
+        end;
+        Time:=Frame/FPS;
+        if (FirstMove<0) and (F.A[Cars[0]].Travel>=0.25) then FirstMove:=Time;
+        Done:=True;
+        for K:=0 to High(Cars) do if F.A[Cars[K]].P.X>=-7 then Done:=False;
+        if Done then Break;
+      end;
+      Check(Done,'queue still blocked after cross traffic cleared');
+      Check((FirstMove>=0) and (FirstMove<16),'late release of leading car');
+      if Stream=EmptyRoad then Check(FirstMove<1,'stalled on clear approach');
+      if Stream=Walkers then Check(FirstMove<4,'stalled after pedestrians cleared');
+      Check(F.LimitedSteps=0,'physical contact in queue');
+      Check(F.M.RecoveryCount=0,'unexpected queue recovery');
+      Inc(N);
+    finally
+      F.Free;
+    end;
+  end;
+
+begin
+  N:=0;
+  for Stream:=Low(TStream) to High(TStream) do
+    for RateIndex:=Low(Rates) to High(Rates) do
+      if Full or ((Rates[RateIndex]=30) and (Stream in [EmptyRoad,Walkers,MainRoad])) then
+        for Wide:=False to True do
+          for Reversed:=False to True do Run(Rates[RateIndex]);
+  WriteLn('PASS eight-car queue release scenarios=',N);
+end;
+
 procedure Cost;
 var F:TFixture;I,J:Integer;T:QWord;WithIntents,WithoutIntents:Double;Empty:TTrafficIntent;
 begin F:=TFixture.Create;try
@@ -447,6 +564,7 @@ begin
  if (ParamStr(1)='')or(ParamStr(1)='sharedbend')then SharedBend;
  if (ParamStr(1)='')or(ParamStr(1)='rules')then begin JoiningTurn;PriorityRules;ManeuverRules;ExactTailRelease end;
  if (ParamStr(1)='')or(ParamStr(1)='occupied')then begin OccupiedReadyLoss(False);OccupiedReadyLoss(True)end;
+ if (ParamStr(1)='')or(ParamStr(1)='queue')then QueueRelease(ParamStr(1)='queue');
  if (ParamStr(1)='')or(ParamStr(1)='cost')then Cost;
  Writeln('PASS TrafficCrossingTests checks=',Checks);
  except on E:Exception do begin Writeln('FAIL ',E.Message);Halt(1)end end;

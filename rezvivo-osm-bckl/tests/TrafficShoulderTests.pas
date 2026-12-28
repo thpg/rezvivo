@@ -62,8 +62,7 @@ begin M:=TLaneManager.Create;A:=TPhysicalAgent.Create(nil);B:=TObject.Create;Sur
  finally M.Free;A.Free;B.Free;Surface.Free end;
 end;
 procedure PlaceRoadsideAgent(M:TLaneManager;S:TSurface;Agent:TPhysicalAgent;
-Offset,Station,Speed:Single;Walking:Boolean);
-const W=7.5;
+Offset,Station,Speed:Single;Walking:Boolean;W:Single=7.5);
 var Pos:TPathPosition;Control:TPowerController;Handle:Integer;
 begin
   Agent.Path.LoadFromMemory([Vector3(0,0,-200),Vector3(0,0,500),Vector3(0,0,1000)],[W,W,W]);
@@ -148,6 +147,46 @@ end;
 
 { A rider starting beside the curb must let the bicycle already
   overtaking on the left pass, then move off without a fixed pause. }
+{ Four-metre exit with a stationary pedestrian and a faster companion.
+  Keep both bodies and the full pedestrian footprint in the test. }
+procedure NarrowPair(Fps:Integer;Gap,Side,Companion,CompanionSpeed:Single);
+const W=4.0;Speed=7.64;
+var M:TLaneManager;A,B,Ped:TPhysicalAgent;S:TSurface;I,H,detour:Integer;Dt,MinSpeed,MinSpace:Single;
+  DX,DZ,Direct,Reverse,Space:Double;
+begin
+  RandSeed:=1729;M:=TLaneManager.Create;S:=TSurface.Create;Dt:=1/Fps;
+  A:=TPhysicalAgent.Create(nil);B:=TPhysicalAgent.Create(nil);Ped:=TPhysicalAgent.Create(nil);
+  try
+    M.SetRoad(W,1000);PlaceRoadsideAgent(M,S,A,1.59,0,Speed,False,W);S.Half:=A.State.CollisionHalfSize;
+    PlaceRoadsideAgent(M,S,Ped,Side,Gap,0,True,W);
+    PlaceRoadsideAgent(M,S,B,Companion,-2.8,CompanionSpeed,False,W);H:=M.FindRider(A);
+    MinSpeed:=Speed;MinSpace:=20;detour:=0;
+    for I:=1 to 7*Fps do begin
+      UpdateRiderTraffic(M,Dt);
+      if A.State.TrafficSteeringActive then Inc(detour);
+      A.UpdateOffline(Dt,Min(Dt,1/60),4);B.UpdateOffline(Dt,Min(Dt,1/60),4);
+      MinSpeed:=Min(MinSpeed,A.State.CurrentSpeed);
+      DX:=A.State.WorldPosition.X-B.State.WorldPosition.X;DZ:=A.State.WorldPosition.Z-B.State.WorldPosition.Z;
+      TrafficPairClearance(DX,DZ,A.State.CurrentYawRad,B.State.CurrentYawRad,Direct,Reverse);
+      Check(Min(Direct,Reverse)>=-0.0001,'overlapped the companion');
+      Space:=TrafficBoxClearance(A.State.WorldPosition.X-Ped.State.WorldPosition.X,
+        A.State.WorldPosition.Z-Ped.State.WorldPosition.Z,
+        ArcTan2(A.State.ForwardDir.Z,A.State.ForwardDir.X),Pi*0.5,
+        S.Half.Z,S.Half.X,0.35,0.30);
+      MinSpace:=Min(MinSpace,Space);
+      if A.State.CumulativeDistance>Gap+6 then Break;
+    end;
+    Writeln('narrow fps=',Fps,' gap=',Gap:0:1,' right=',Side:0:2,' peer=',Companion:0:1,' v=',CompanionSpeed:0:1,' detour=',detour,' min speed=',MinSpeed:0:2,' d=',A.State.CumulativeDistance:0:1,' pass=',MinSpace:0:2);
+    Check(detour=0,'a person on a narrow slip road triggered the stopped-bike pivot');
+    Check(MinSpeed>1,'moving pair stopped instead of steering past a spectator');
+    Check(MinSpace>=-0.001,'bicycle intersected a pedestrian on a ramp');
+    Check(A.State.CumulativeDistance>Gap+6,'rider did not clear the pedestrian');
+    Check(not M.IsRecovering(H),'clear pass required jam recovery');
+  finally
+    A.Actor.Transform.Free;B.Actor.Transform.Free;Ped.Actor.Transform.Free;
+    M.Free;A.Free;B.Free;Ped.Free;S.Free;
+  end;
+end;
 procedure WaitingRider(Fps:Integer;Gap:Single);
 var M:TLaneManager;A,B,Ped:TPhysicalAgent;S:TSurface;
     I,H:Integer;Dt,MinSpeed,MinGap,Deflect,ReleaseDelay:Single;D:TVector3;
@@ -513,6 +552,11 @@ end;
 begin try
  ParkedOutsideBend;
  RearQueueOnClimb;
+ NarrowPair(30,16.2,2.39,-0.6,9.0);
+ NarrowPair(60,16.2,1.89,-0.6,9.5);
+ NarrowPair(144,16.2,1.64,-0.6,9.0);
+ NarrowPair(30,8.2,1.64,0.3,9.0);
+ NarrowPair(60,12.2,1.64,-1.05,9.5);
  WaitingRider(30,1.03);WaitingRider(60,1.03);WaitingRider(144,1.03);WaitingRider(60,2.50);
  CrowdBypass(30);CrowdBypass(60);CrowdBypass(144);
  RoadsidePair(30,2.4,8.5,2.2);RoadsidePair(60,2.4,8.5,2.2);

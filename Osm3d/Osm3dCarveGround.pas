@@ -54,6 +54,7 @@ type
     { Path UV source for this strip and any junction fans covering it. }
     RibbonMesh:TMesh;
     Junction:Boolean;
+    WalkLandingFirst:Integer;
     Panels: array of TPlanarPanel;
     Mesh:   TMesh;              { источник границ и bary-UV }
     MatId:  Integer;
@@ -81,7 +82,7 @@ type
 
 { Извлечь граничные кольца меша слоя в L.Rings (квантованные, деген-рёбра и
   нулевые кольца выброшены). Возвращает число колец. }
-function CaptureMeshBoundaryInt(var L: TIntCaptureLayer): Integer;
+function CaptureMeshBoundaryInt(var L: TIntCaptureLayer;SeparateRoads:Boolean=False): Integer;
 
 { ───── кольца от ИСТОЧНИКА (int-first вход, минуя треугольный суп) ─────
   Полигоны OSM подаются в карв напрямую: локальные XZ -> решётка, с
@@ -154,17 +155,18 @@ type
 
 { ─────────────── захват граничных колец ─────────────── }
 
-function CaptureMeshBoundaryInt(var L: TIntCaptureLayer): Integer;
+function CaptureMeshBoundaryInt(var L: TIntCaptureLayer;SeparateRoads:Boolean): Integer;
 type
-  TDirEdge = record A, B: TLatticePoint; end;
+  TDirEdge = record A, B: Integer; end;
 var
   V:  TMeshVertexArray;
   Ix: TMeshIndexArray;
   TriN, I, K, N, EN, M, RN, PN, start, cur: Integer;
   QP: array of TLatticePoint;          { квантованные вершины меша }
   E:  array of TDirEdge;
+  VertexId,FirstAt,NextAt:array of Integer;
   Dict: TLatticeVertexDict;            { уникальные точки -> id }
-  AId, BId: Integer;
+  AId, BId, V0, V1, V2, Swap: Integer;
   PairCnt: array of Integer;           { счёт направленного ребра AId->BId }
   PairKey: array of Int64;
   OutFrom: array of Integer;           { голова списка исходящих для точки }
@@ -212,8 +214,26 @@ begin
   SetLength(QP, N);
   Dict := TLatticeVertexDict.Create;
   try
-    for I := 0 to N - 1 do
-      QP[I] := LatPoint(V[I].Position.X, V[I].Position.Z);
+    { Use one representative vertex per lattice point. Two adjacent road
+      ribbons can touch at the abutment, then overlap as they turn. Splicing
+      their boundaries at the shared point turns the overlap into a hole
+      when the cell cutter closes both arcs as one ring. Match coincident
+      vertices within each source road and let the cutter union the rings. }
+    SetLength(VertexId,N);SetLength(FirstAt,N);
+    if SeparateRoads then SetLength(NextAt,N);
+    for I:=0 to N-1 do begin
+      QP[I]:=LatPoint(V[I].Position.X,V[I].Position.Z);
+      K:=Dict.IndexOf(QP[I]);
+      cur:=FirstAt[K]-1;
+      if SeparateRoads then
+        while (cur>=0) and (V[cur].OsmId<>V[I].OsmId) do cur:=NextAt[cur];
+      if cur<0 then begin
+        if SeparateRoads then NextAt[I]:=FirstAt[K]-1;
+        FirstAt[K]:=I+1;cur:=I
+      end;
+      VertexId[I]:=cur
+    end;
+    FirstAt:=nil;NextAt:=nil;
 
     { счёт направленных рёбер по id-парам: ребро с парой-антиподом —
       внутреннее; остаток — граница (кратность учитывается) }
@@ -221,10 +241,23 @@ begin
     SetLength(PairKey, 0); SetLength(PairCnt, 0);
     M := 0;
     for I := 0 to TriN - 1 do
+    begin
+      V0:=VertexId[Ix[I*3]];
+      V1:=VertexId[Ix[I*3+1]];
+      V2:=VertexId[Ix[I*3+2]];
+      { A deck cut can rebuild an entire road layer from render meshes.
+        Their draw winding need not match the additive CCW outlines of
+        landings. Orient the projected faces before cancelling internal
+        edges. Reversing whole rings would also fill real holes. }
+      if SeparateRoads then begin
+        a2:=LatCross(QP[V0],QP[V1],QP[V2]);
+        if a2=0 then Continue;
+        if a2<0 then begin Swap:=V1;V1:=V2;V2:=Swap end
+      end;
       for K := 0 to 2 do
       begin
-        AId := Dict.IndexOf(QP[Ix[I*3 + K]]);
-        BId := Dict.IndexOf(QP[Ix[I*3 + ((K+1) mod 3)]]);
+        AId:=V0;BId:=V1;
+        V0:=V1;V1:=V2;V2:=AId;
         if AId = BId then Continue;                  { деген после кванта }
         cur := HSlot(PackAB(AId, BId));
         if HVal[cur] < 0 then
@@ -242,6 +275,7 @@ begin
         end;
         Inc(PairCnt[HVal[cur]]);
       end;
+    end;
 
     { граничные направленные рёбра: cnt(A->B) - cnt(B->A) > 0, столько раз }
     EN := 0;
@@ -256,8 +290,8 @@ begin
       while K > 0 do
       begin
         if EN >= Length(E) then SetLength(E, EN * 2 + 64);
-        E[EN].A := Dict.PointOf(AId);
-        E[EN].B := Dict.PointOf(BId);
+        E[EN].A := AId;
+        E[EN].B := BId;
         Inc(EN);
         Dec(K);
       end;
@@ -265,12 +299,12 @@ begin
     if EN = 0 then Exit;
 
     { списки исходящих по точке-источнику }
-    SetLength(OutFrom, Dict.Count);
-    for I := 0 to Dict.Count - 1 do OutFrom[I] := -1;
+    SetLength(OutFrom, N);
+    for I := 0 to N - 1 do OutFrom[I] := -1;
     SetLength(NextE, EN);
     for I := 0 to EN - 1 do
     begin
-      Dict.TryIndexOf(E[I].A, AId);
+      AId:=E[I].A;
       NextE[I] := OutFrom[AId];
       OutFrom[AId] := I;
     end;
@@ -287,9 +321,9 @@ begin
       repeat
         Taken[cur] := True;
         if PN >= Length(Ring) then SetLength(Ring, PN * 2 + 16);
-        Ring[PN] := E[cur].A;
+        Ring[PN] := QP[E[cur].A];
         Inc(PN);
-        Dict.TryIndexOf(E[cur].B, BId);
+        BId:=E[cur].B;
         { следующий untaken исходящий из B }
         I := OutFrom[BId];
         cur := -1;
@@ -298,7 +332,7 @@ begin
           if not Taken[I] then begin cur := I; Break; end;
           I := NextE[I];
         end;
-      until (cur < 0) or LatSame(E[cur].A, Ring[0]);
+      until (cur < 0) or (E[cur].A=E[start].A);
       { схлоп последовательных дублей }
       K := 0;
       for I := 0 to PN - 1 do
@@ -393,7 +427,7 @@ end;
 procedure LayerFromBag(out L: TIntCaptureLayer; const Bag: TLatRingBag;
   AMatId, AZIndex: Integer; AUVMode: TIntUVMode; AInvUV: Single);
 begin
-  L.Mesh := nil;L.RibbonMesh:=nil;L.Junction:=False;
+  L.Mesh := nil;L.RibbonMesh:=nil;L.Junction:=False;L.WalkLandingFirst:=0;
   L.MatId := AMatId;
   L.ZIndex := AZIndex;
   L.UVMode := AUVMode;
@@ -776,7 +810,7 @@ end;
 
 function LookupBaryUV(const B: TBaryIndex; WX, WZ: Single;
   out U, Vv: Single; out AWay: Int64; AWayFilter: Int64;
-  NearStation: PSingle = nil): Boolean;
+  NearStation: PSingle = nil; WalkLandingFirst:Integer=0): Boolean;
 const
   CELL = 4.0;
   EPS  = 1e-3;
@@ -837,6 +871,12 @@ begin
             E:=B.EntryNext[E];Continue;
           end;
           depth := Min(bu, Min(bv, bw));
+          { The bridge landing is a single paving surface, even where a
+            junction fan runs underneath. Its outline participates in the
+            carve. Inside, give it precedence over the fan. Do not rank
+            off-surface fallbacks or alter UV interpolation at vertices. }
+          if (WalkLandingFirst>0) and (T>=WalkLandingFirst-1) and (depth>=-EPS) then
+            depth+=1.0;
           { владелец = МАКСИМАЛЬНАЯ барицентрическая глубина среди всех
             кандидатов (не первый содержащий): на развязках из многих лент
             одного материала первый-попавшийся давал лоскутную смену
@@ -1436,7 +1476,7 @@ var
         зависимости от порядка эмита. }
       triWay := MemoOwnerOf(lay, cx, cz);
       if triWay = 0 then
-        LookupBaryUV(B.Bary[lay], cx, cz, lu, lv, triWay, 0);
+        LookupBaryUV(B.Bary[lay], cx, cz, lu, lv, triWay, 0,nil,B.Layers[lay].WalkLandingFirst);
     end;
     EM.CurrentOsmId := triWay; { preserve the chosen road owner in cached geometry }
     for q := 0 to 2 do

@@ -169,6 +169,7 @@ type
     function WheelSurface:TWheelSurface;
     function WheelSurfaceEpoch:QWord;
     function CollectWheelSurface(var Patch:TWheelPatch):Boolean;
+    function EntryGroundAt(const Position,Direction:TVector3;out AY:Single):Boolean;
     function GroundNearYAtCpu(WorldX,WorldZ,ReferenceY:Single;out AY:Single):Boolean;
     function TraversableGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;out AY:Single):Boolean;
     function GroundNearYCorrAt(WorldX,WorldZ,ReferenceY:Single; out AY:Single):Boolean;
@@ -235,7 +236,7 @@ implementation
 
 uses
   Math, CastleLog, DebugLog, GameFitLoadReference,
-  Osm3dStreamingMap, Osm3dRouteBuildings, Osm3dFitHeightLayer;
+  Osm3dStreamingMap, Osm3dTravelRoads, Osm3dRouteBuildings, Osm3dFitHeightLayer;
 
 procedure TGameOsmStreaming.SetLocalRiderPositions(const Positions:array of TVector3);
 var I:Integer;
@@ -532,7 +533,7 @@ end;
 
 function TGameOsmStreaming.RouteStartGroundY(out AY: Single): Boolean;
 var
-  P: TVector3;
+  P,D: TVector3;
   I, ProbeN: Integer;
 begin
   AY := 0.0;
@@ -546,6 +547,12 @@ begin
   if SnapReady then
   begin
     P:=FSession.GeoToLocal(FSession.Map.RideRoute[0]);
+    for I:=1 to Min(High(FSession.Map.RideRoute),32) do begin
+      D:=FSession.GeoToLocal(FSession.Map.RideRoute[I])-P;
+      if Sqr(D.X)+Sqr(D.Z)<4 then Continue;
+      if EntryGroundAt(P,D,AY) then Exit(True);
+      Break
+    end;
     Exit(GroundYAt(P.X,P.Z,AY));
   end;
   ProbeN := Length(FRoute);
@@ -618,6 +625,18 @@ function TGameOsmStreaming.CollectWheelSurface(var Patch:TWheelPatch):Boolean;
 begin
   Result:=FActive and(FSession<>nil)and(FSession.Map<>nil)
     and FSession.Map.CollectWheelSurface(Patch);
+end;
+
+function TGameOsmStreaming.EntryGroundAt(const Position,Direction:TVector3;
+  out AY:Single):Boolean;
+var Roads:TTravelRoads;Reference:Single;
+begin
+  Result:=False;AY:=0;
+  if not FActive or (FSession=nil) or (FSession.Map=nil) or
+     (GetCurrentThreadID<>MainThreadID) then Exit;
+  Roads:=FSession.Map.NearbyTravelRoads(Position,18);
+  if not RoadLevelAlong(Roads,Position,Direction,Reference) then Exit;
+  Result:=GroundNearYAtCpu(Position.X,Position.Z,Reference,AY) and (Abs(AY-Reference)<2.5)
 end;
 
 function TGameOsmStreaming.GroundNearYAtCpu(WorldX,WorldZ,ReferenceY:Single;

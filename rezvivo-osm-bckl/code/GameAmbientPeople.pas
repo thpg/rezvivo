@@ -13,13 +13,16 @@ type
     Count:Integer;
     Points:array[0..AmbientRoutePoints-1]of TVector3;
     Widths:array[0..AmbientRoutePoints-1]of Single;
-    Length:Single;
+    Length,WalkEnd:Single;
     Footway:Boolean;
   end;
   TAmbientYield=record
     Hold,ProbeDelay,ProbeAge,ProbeWidth:Single;
     ProbeCenter,ProbeForward,SafeCenter,SafeForward:TVector3;
     Pending,Safe:Boolean;
+    Anchor:TVector3;
+    AnchorDistance,AnchorStation:Single;
+    Finished:Boolean;
   end;
   TAmbientSlotReplay=record
     Active:Boolean;
@@ -156,11 +159,74 @@ function BuildAmbientFootway(const Roads:TTravelRoads;const Origin,Forward:TVect
   Surface:TGroundQueryFunc;out Route:TAmbientRoute;out StartAt:Single):Boolean;
 function BuildAmbientRoadRoute(const Roads:TTravelRoads;const Rider:TVector3;
   Reverse:Boolean;out Route:TAmbientRoute):Boolean;
+function PedestrianRouteEnd(const Route:TAmbientRoute;StartAt:Single):Single;
 implementation
 uses Osm3dVehicleData, Osm3dSceneLighting, CharacterGpuProgramPreparation, CharacterResourceIdentity, BikeGpuSkin, Math, CastleTimeUtils, CastleURIUtils, jsonparser, RiderBodyParameters,
   RiderGarmentState, RiderHeadAppearance, GameAgentControllers, GameRiderTraffic,
   GameBikeAvatar, GameRiderWardrobe, GamePedestrianTraffic, AppSettings, DebugLog,
   CastleApplicationProperties;
+
+{ The verge of the incoming road can still be in the return lane. Look
+  back from the cusp for somewhere to stand, once at spawn, not per tick. }
+function WalkEndBeforeTurn(const Route:TAmbientRoute;Corner:Integer;Along:Single):Single;
+var S:Integer;Back,L,Edge:Single;V,Shoulder:TVector3;
+  function OnReturnLane(const P:TVector3):Boolean;
+  var J:Integer;D,W:TVector3;T,R:Single;
+  begin
+    for J:=Corner to Route.Count-2 do begin
+      D:=Route.Points[J+1]-Route.Points[J];
+      W:=P-Route.Points[J];
+      T:=EnsureRange((W.X*D.X+W.Z*D.Z)/Max(0.0001,Sqr(D.X)+Sqr(D.Z)),0,1);
+      R:=0.5*Max(Route.Widths[J],Route.Widths[J+1])+0.75;
+      if (Abs(W.Y-D.Y*T)<1.8) and (Sqr(W.X-D.X*T)+Sqr(W.Z-D.Z*T)<Sqr(R)) then Exit(True);
+    end;
+    Result:=False;
+  end;
+begin
+  S:=Corner;
+  Back:=PedestrianStopBeforeEnd;
+  while (S>0) and (Back<=Along) do begin
+    V:=Route.Points[S]-Route.Points[S-1];
+    L:=V.Length;
+    if (L<0.01) or (Back>L) then begin
+      Along:=Along-L;Back:=Back-L;Dec(S);Continue;
+    end;
+    Edge:=PedestrianEdge(Route.Widths[S])+PedestrianShoulderExtra;
+    Shoulder:=Route.Points[S]-V*(Back/L)+Vector3(-V.Z,0,V.X)*(Edge/Max(0.01,Hypot(V.X,V.Z)));
+    if not OnReturnLane(Shoulder) then Exit(Along-Back+PedestrianStopBeforeEnd);
+    Back:=Back+1;
+  end;
+  Result:=0;
+end;
+
+function PedestrianRouteEnd(const Route:TAmbientRoute;StartAt:Single):Single;
+var I:Integer;Incoming,Outgoing:TVector3;
+    Along,L1,L2,Dot,Cross,Cut,LastCut,Offset:Single;
+begin
+  Result:=Route.Length;
+  if Route.Footway then Exit; { An actual sidewalk already follows its own centreline. }
+  Along:=0;LastCut:=0;
+  for I:=1 to Route.Count-2 do begin
+    Incoming:=Route.Points[I]-Route.Points[I-1];
+    Along:=Along+Incoming.Length;
+    if Along<=StartAt then Continue;
+    Outgoing:=Route.Points[I+1]-Route.Points[I];
+    Incoming.Y:=0;Outgoing.Y:=0;L1:=Incoming.Length;L2:=Outgoing.Length;
+    if (L1<0.01) or (L2<0.01) then begin LastCut:=0;Continue end;
+    Incoming:=Incoming/L1;Outgoing:=Outgoing/L2;
+    Dot:=TVector3.DotProduct(Incoming,Outgoing);
+    Cross:=Incoming.X*Outgoing.Z-Incoming.Z*Outgoing.X;
+    { On a right turn each end of the inner parallel consumes offset*tan(angle/2)
+      of a straight segment. A folded line sends the walker back to the last
+      target. Use the normal walk-to-verge stop before that corner instead. }
+    Offset:=PedestrianEdge(Route.Widths[I]);
+    Cut:=Offset*Max(0,Cross)/Max(0.001,1+Dot);
+    if (Dot< -0.97) or ((Cut>0) and
+       ((Dot< -0.5) or (Cut+LastCut>=L1) or (Cut>=L2))) then
+      Exit(WalkEndBeforeTurn(Route,I,Along));
+    LastCut:=Cut;
+  end;
+end;
 
 function BuildAmbientRoadRoute(const Roads:TTravelRoads;const Rider:TVector3;
   Reverse:Boolean;out Route:TAmbientRoute):Boolean;
@@ -660,6 +726,19 @@ begin
     if not FFootwaySurface(P.X,P.Z,Ground,WalkGround) then Exit;
     Ground:=WalkGround;
     P.Y:=Ground;
+    R.WalkEnd:=R.Length;
+  end else begin
+    R.WalkEnd:=PedestrianRouteEnd(R,StartAt);
+    { If the requested spawn itself is in the pinch, leave enough room
+      to approach on foot. Recheck ground and visibility at the new start. }
+    if R.WalkEnd<StartAt+PedestrianStopBeforeEnd+8 then begin
+      StartAt:=R.WalkEnd-PedestrianStopBeforeEnd-8;
+      if StartAt<5 then Exit;
+      Pos.Segment:=0;Pos.T:=0;A.Path.AdvanceFollow(Pos,StartAt);
+      P:=A.Path.RoadCenterAt(Pos);
+      if not FAvatar.State.GroundQuery(P.X,P.Z,FAvatar.State.WorldPosition.Y,Ground) then Exit;
+      P.Y:=Ground;
+    end;
   end;
   Dist:=(P-FAvatar.State.WorldPosition).Length;
   CameraRelation(P,CameraDist,InCamera);
@@ -673,6 +752,10 @@ begin
   FBehavior[Index].Clock:=FSerial*0.71;FBehavior[Index].Gesture:=WaitingGesture(FSeed+Cardinal(FSerial),FBehavior[Index].Clock);
   FWatchYaw[Index]:=0;
   Attach(Index);
+  FYields[Index]:=Default(TAmbientYield);
+  FYields[Index].Anchor:=A.State.WorldPosition;
+  FYields[Index].AnchorDistance:=StartAt;
+  FYields[Index].AnchorStation:=StartAt;
   { Reserve the pedestrian line before evaluating the ground beside
     the owner. Prior to placement this is still the road centre. }
   if (FDogs<>nil) and (FLooks[Index].Profile.Kind=akWalker) then begin
@@ -737,7 +820,7 @@ begin
     A:=FAgents[I];Dist:=(A.State.WorldPosition-FAvatar.State.WorldPosition).Length;
     CameraRelation(A.State.WorldPosition,CameraDist,InCamera);
     if(Dist>320)or((Dist>180)and(CameraDist>100)and not InCamera)or
-      ((A.State.CumulativeDistance>FRoutes[I].Length-PedestrianStopBeforeEnd-1)and not InCamera and(CameraDist>50))then Hide(I)
+      (FYields[I].Finished and not InCamera and(CameraDist>50))then Hide(I)
     else PlanTraffic(I,Dt);
   end;
   if(FClock<FNextAt)or(FClock<FRetryAt)then Exit;
@@ -752,7 +835,7 @@ end;
 procedure TAmbientPeople.PlanTraffic(Index:Integer;Dt:Single);
 var A,Peer:TPhysicalAgent;I,H:Integer;Center,Dir,Right,Edge:TVector3;
     Width,Offset,Distance,DesiredYaw,WatchSpeed,Forecast:Single;Risk,ProbeReady,Safe,Watching,OnShoulder:Boolean;
-    Seed:Cardinal;ToRider:TVector3;
+    Seed:Cardinal;ToRider:TVector3;Station,Remaining:Single;RouteKey:QWord;
   procedure CheckPeer(Peer:TPhysicalAgent);
   begin
     if(Peer=nil)or(Peer=A)or Peer.State.Walking then Exit;
@@ -764,6 +847,8 @@ begin
   Right:=Vector3(-Dir.Z,0,Dir.X);Width:=A.Path.RoadWidthAt(A.Path.Position);
   Center:=A.Path.RoadCenterAt(A.Path.Position);Center.Y:=A.State.LastGroundY;
   Offset:=PedestrianEdge(Width);Edge:=Center+Right*Offset;Risk:=False;
+  if (FLanes<>nil) and not FRoutes[Index].Footway then
+    Risk:=FLanes.MotorNearPedestrian(Edge,Dir,A.State.CurrentSpeed);
   CheckPeer(FAvatar);
   if FLanes<>nil then for I:=0 to FLanes.RiderCount-1 do begin
     Peer:=TPhysicalAgent(FLanes.RiderTag(I));if Peer=FAvatar then Continue;
@@ -778,10 +863,22 @@ begin
   end;
   Distance:=ToRider.Length;
   Watching:=not PersonIsWalking(FBehavior[Index].Action);
+  Station:=A.Path.TrafficStation(A.Path.Position,RouteKey);
+  Remaining:=FRoutes[Index].WalkEnd-Station;
+  with FYields[Index] do begin
+    if Remaining<=PedestrianStopBeforeEnd then Finished:=True;
+    { Distance travelled can grow while circling an unreachable target. Check
+      actual progress after walking, so waits and cheering never trip the guard. }
+    if A.State.CumulativeDistance-AnchorDistance>=2.4 then begin
+      if (Station-AnchorStation<0.8) and
+         ((A.State.WorldPosition-Anchor).LengthSqr<Sqr(1.0)) then Finished:=True;
+      Anchor:=A.State.WorldPosition;
+      AnchorDistance:=A.State.CumulativeDistance;AnchorStation:=Station;
+    end;
+  end;
   FYields[Index].Hold:=Max(0,FYields[Index].Hold-Dt);
   if Risk or Watching or WantsRoadsideStop(FBehavior[Index],Seed,Distance,WatchSpeed) or
-     PedestrianApproachingEnd(FRoutes[Index].Length-A.State.CumulativeDistance,
-       FLooks[Index].Profile.Speed) then
+     FYields[Index].Finished or PedestrianApproachingEnd(Remaining,FLooks[Index].Profile.Speed) then
     FYields[Index].Hold:=1.8;
   FYields[Index].ProbeDelay:=Max(0,FYields[Index].ProbeDelay-Dt);
   if FYields[Index].Safe and(((Center-FYields[Index].SafeCenter).LengthSqr>9)or
@@ -847,7 +944,8 @@ begin
   if Dt<=0 then Exit;
   for I:=0 to AmbientModelCount-1 do if FAgents[I].Spawned then begin
     A:=FAgents[I];Target:=FLooks[I].Profile.Speed*(1+0.035*Sin(FClock*0.15+I*2));
-    if A.State.CumulativeDistance>FRoutes[I].Length-PedestrianStopBeforeEnd then Target:=0;
+    if (FDogs<>nil) and FDogs.OwnerWaiting(I) then Target:=0;
+    if FYields[I].Finished then Target:=0;
     if FAvatar.State.FreeTravel and((FAvatar.State.WorldPosition-A.State.WorldPosition).Length<2)then Target:=0;
     if not PersonIsWalking(FBehavior[I].Action) then Target:=0;
     A.State.TravelTargetSpeed:=Target;
@@ -1171,6 +1269,7 @@ begin
     if (FLooks[I].Animation<>nil) and FAgents[I].Spawned and (FBehavior[I].Gesture.WaitingPose=wpFlag) then FLooks[I].Animation.DescribeFlag(O);
     O.Add('serial',FSerials[I]);O.Add('yielding',FYields[I].Hold>0);
     O.Add('shoulder_safe',FYields[I].Safe);O.Add('shoulder_pending',FYields[I].Pending);
+    O.Add('walk_finished',FYields[I].Finished);
     O.Add('using_footway',FRoutes[I].Footway);
     O.Add('lane_offset',FAgents[I].State.LaneOffset);
     O.Add('road_width',FAgents[I].Path.RoadWidthAt(FAgents[I].Path.Position));

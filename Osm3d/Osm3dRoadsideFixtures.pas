@@ -214,7 +214,11 @@ end;
 function SignalPoleBase(Model:TTileModel;Ground:TGpuGroundTile;
   const P:TVector3;EastScale:Single;Lanes:IRoadsideLanes;Lamp:Boolean;
   SignalNode:PInt64):TVector3;
-const Setback:array[0..4] of Single=(0,1.6,-1.6,3.5,-3.5);
+{ Axis signals at a junction must clear BOTH carriageways. Preserve
+  their logical OSM node for the controller. Search outward from it
+  along the widest arm, then across to the nearest supported corner. }
+const Setback:array[0..14] of Single=(0,1.6,-1.6,3.5,-3.5,4.6,-4.6,6,-6,
+        7.5,-7.5,9.5,-9.5,12,-12);
 var I,J,K,Side:Integer;S:TTileRoadSeg;Width,DX,DZ,L,X,Z,Y,Offset:Single;
   OnPath,Fallback:Boolean;Along,SideDist,AnchorX,AnchorZ:Single;
 begin
@@ -257,12 +261,17 @@ begin
   end;
   if Width<=0 then Exit;
   Fallback:=False;
-  for J:=0 to High(Setback) do for K:=0 to 2 do for Side:=0 to 1 do begin
-    Offset:=(Width*0.5+0.65+K*0.85)*(1-2*Side);
-    X:=AnchorX+DX*Setback[J]-DZ*Offset;Z:=AnchorZ+DZ*Setback[J]+DX*Offset;
-    if not FixtureSupport(Lanes,Ground,X,Z,P.Y,EastScale,Y,OnPath) then Continue;
-    if not OnPath then Exit(Vector3(X,Y-0.012,Z));
-    if not Fallback then begin Result:=Vector3(X,Y-0.012,Z);Fallback:=True end;
+  for J:=0 to High(Setback) do begin
+    if Lamp and (J>4) then Break;
+    for K:=0 to 2 do for Side:=0 to 1 do begin
+      Offset:=(Width*0.5+0.65+K*0.85)*(1-2*Side);
+      X:=AnchorX+DX*Setback[J]-DZ*Offset;Z:=AnchorZ+DZ*Setback[J]+DX*Offset;
+      if not FixtureSupport(Lanes,Ground,X,Z,P.Y,EastScale,Y,OnPath) then Continue;
+      if not OnPath then Exit(Vector3(X,Y-0.012,Z));
+      if not Fallback then begin Result:=Vector3(X,Y-0.012,Z);Fallback:=True end;
+    end;
+    { Prefer a nearby footway to a remote verge beyond the intersection. }
+    if Fallback and (J>=8) then Exit
   end;
 end;
 

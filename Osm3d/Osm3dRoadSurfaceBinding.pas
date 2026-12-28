@@ -1,4 +1,4 @@
-unit Osm3dRoadSurfaceBinding;
+﻿unit Osm3dRoadSurfaceBinding;
 
 {$mode objfpc}{$H+}{$Q-}{$R-}
 
@@ -33,7 +33,7 @@ procedure AttachRoadSurface(Geo: TIndexedFaceSetNode;
 implementation
 
 uses SysUtils, Math, Generics.Collections, Osm3dRoadSurface,
-  Osm3dGeomRoads, Osm3dRoadCurbs, Osm3dGeomMesh, Osm3dParkingPaint;
+  Osm3dGeomRoads, Osm3dRoadCurbs, Osm3dGeomMesh, Osm3dParkingPaint, Osm3dVehicleData;
 
 type
   TWayInfo = record
@@ -44,7 +44,7 @@ type
     MatId: Integer;
     FirstSegment:Integer;
     FirstJoin:Integer; { 1-based head of the unpaved connections on this way }
-    Bridge:Boolean;
+    Bridge,Roundabout:Boolean;
   end;
 
 // Old carve caches kept metric UVs but lost the road ID. Recover one owner
@@ -301,13 +301,14 @@ var
   { Index+1 of the first road on this welded vertex, -1 for a contact
     with land, -2 for a boundary internal to a paved crossing. }
   RoadAt:array of Integer;
+  PavedApron:array of Boolean;
   PoolIndex,DirtCount,JoinCount:Integer;
   LandingFaces:TLandingFaces;
   LandingCount:Integer;
   Dirt:array of record Index:Integer;Bank,Patch:Boolean end;
   Joins:array of record Next,Here,Across:Integer;Paired:Boolean end;
   LandSamples:TLandSamples;
-  HasRibbonBorders,HasArea,HasGravel,HasPaved,HasPavers,HasDirtCuts:Boolean;
+  HasRibbonBorders,HasArea,HasGravel,HasPaved,HasPavers,HasDirtCuts,HasDirtPatch:Boolean;
   Unpaved:Integer;
   Ways: specialize TDictionary<Int64,TWayInfo>;
   RequestsByKey: specialize TDictionary<QWord,Integer>;
@@ -316,7 +317,7 @@ var
   NextSegment:array of Integer;
   W: TWayInfo; Seg: TTileRoadSeg;
   I,K,M,RI,Block,N,F,B,Tri,E,V0,V1,Profile,AreaRow,V2: Integer;
-  Id: Int64; Key:QWord;
+  Id,ProfileId: Int64; Key:QWord;
   UV:TVector2; P:TVector3;
   Junction:Boolean;
   T,S,Span,MinS,MaxS,S0,S1,DS,Lo,Hi:Single;
@@ -532,6 +533,7 @@ begin
         end;
         W:=Default(TWayInfo);
         W.Width:=Seg.Width;
+        W.Roundabout:=(Seg.Traffic.Flags and TRAFFIC_ROUNDABOUT)<>0;
         W.MinUV:=1e20; W.MaxUV:=-1e20;
         W.Surface:=Seg.Surface;W.FirstSegment:=I;W.Bridge:=Seg.IsBridge;NextSegment[I]:=-1;
         if (Seg.Surface.WidthStart>0) and (Seg.Surface.Layout.Count>0) then begin
@@ -541,6 +543,7 @@ begin
         Ways.Add(Seg.WayId,W);
       end;
     SetLength(RoadAt,Composite.Pool.Count);
+    SetLength(PavedApron,Composite.Pool.Count);
     for I:=0 to Composite.VertexCount-1 do
     begin
       M:=Composite.MatIdOf(I);
@@ -562,7 +565,13 @@ begin
       end;
       UV:=Composite.UVOf(I);
       Junction:=UV.X<ROAD_JUNCTION_UV_SHIFT*0.5;
-      if Junction then UV.X-=ROAD_JUNCTION_UV_SHIFT;
+      if Junction then begin
+        UV.X-=ROAD_JUNCTION_UV_SHIFT;
+        { A junction polygon is cut across the underlying tessellation.
+          All triangles touching it, including small slivers whose end
+          vertices almost coincide, must agree on the material frame. }
+        if (M>=24) and (M<=27) then PavedApron[PoolIndex]:=True
+      end;
       W.MinUV:=Min(W.MinUV,UV.X); W.MaxUV:=Max(W.MaxUV,UV.X);
       W.MatId:=M;
       Ways.AddOrSetValue(Id,W);
@@ -610,7 +619,7 @@ begin
       { Timber and block paving have independent projections. They do
         not need an asphalt page or an inferred concrete curb. }
       if ((W.MatId=GROUND_MAT_ROAD_FOOTWAY) and (W.Surface.Asphalt=ROAD_SURFACE_WOOD)) or
-         ((W.MatId in [GROUND_MAT_ROAD_FOOTWAY,GROUND_MAT_ROAD_CYCLEWAY]) and
+         ((W.MatId in [GROUND_MAT_ROAD_MAJOR..GROUND_MAT_ROAD_CYCLEWAY]) and
           (W.Surface.Asphalt=ROAD_SURFACE_PAVERS)) then begin
         Ways[Id]:=W;Continue;
       end;
@@ -639,15 +648,20 @@ begin
       if Unpaved>0 then begin N:=0;W.Surface.Marked:=0 end;
       if (Unpaved>0) or (W.Surface.Asphalt in [ROAD_SURFACE_UNKNOWN,ROAD_SURFACE_ASPHALT]) then
         HasRibbonBorders:=True;
+      { A lane gain splits a roundabout into OSM ways. Use one asphalt
+        seed for the entire station chart. Its origin varies per ring.
+        Keep the real owner for traffic, land edges and water. }
+      ProfileId:=Id;
+      if W.Roundabout then ProfileId:=-1;
       if W.Surface.Asphalt<>ROAD_SURFACE_OTHER then
-        W.Handle:=RoadMaterialRegister(Id,W.Width,N,W.Surface.Layout,W.Seed,
+        W.Handle:=RoadMaterialRegister(ProfileId,W.Width,N,W.Surface.Layout,W.Seed,
           W.Surface.Condition,W.Surface.Asphalt=ROAD_SURFACE_CONCRETE,Unpaved);
       Ways[Id]:=W;
     end;
 
     SetLength(Coord,Composite.VertexCount*4);
     SetLength(Style,Composite.VertexCount*4);
-    DirtCount:=0;JoinCount:=0;HasDirtCuts:=False;
+    DirtCount:=0;JoinCount:=0;HasDirtCuts:=False;HasDirtPatch:=False;
     if HasRibbonBorders then LandSamples:=EdgeLandSamples(Composite,Owners,GeometryOffset);
     for I:=0 to Composite.VertexCount-1 do
     begin
@@ -698,6 +712,25 @@ begin
       UV:=Composite.UVOf(I);
       Junction:=UV.X<ROAD_JUNCTION_UV_SHIFT*0.5;
       if Junction then UV.X-=ROAD_JUNCTION_UV_SHIFT;
+      if (M in [GROUND_MAT_ROAD_MAJOR..GROUND_MAT_ROAD_SERVICE]) and
+         (W.Surface.Asphalt=ROAD_SURFACE_PAVERS) then begin
+        { Keep the world frame through ground intersections. On a bridge
+          use one heading for the span, including the opposite carriageway.
+          Integer multiples of 1/64 retain the 4096 m wrap of the shader. }
+        Coord[I*4+1]:=1;
+        if W.Bridge and (Model<>nil) and (W.FirstSegment>=0) then begin
+          Seg:=Model.RoadSegs[W.FirstSegment];
+          DX:=(Seg.X1-Seg.X0)*EastScale;DZ:=Seg.Z1-Seg.Z0;
+          Along:=Hypot(DX,DZ);
+          if Along>0.01 then begin
+            DX:=Round(DX*64/Along)/64;DZ:=Round(DZ*64/Along)/64;
+            if (DZ<0) or ((DZ=0) and (DX<0)) then begin DX:=-DX;DZ:=-DZ end;
+            Coord[I*4]:=DX;Coord[I*4+1]:=DZ
+          end
+        end;
+        Style[I*4+2]:=ROAD_STYLE_SETTS;
+        Continue
+      end;
       if (M in [GROUND_MAT_ROAD_FOOTWAY,GROUND_MAT_ROAD_CYCLEWAY]) and
          (W.Surface.Asphalt=ROAD_SURFACE_PAVERS) then begin
         { A UV rim would draw a dirty arc straight across a fork.
@@ -738,8 +771,12 @@ begin
       { Profile ids are rounded on CPU and GPU. A fractional quarter
         interpolates the blend to an adjacent ribbon without a new stream. }
       PoolIndex:=Composite.Verts[I].PoolIdx;
-      if (RoadAt[PoolIndex]=-2) and (W.Handle>0) and
-        ((PoolIndex>=Length(Composite.CurbFoot)) or not Composite.CurbFoot[PoolIndex]) then
+      if (W.Handle>0) and
+        (((RoadAt[PoolIndex]=-2) and
+          ((PoolIndex>=Length(Composite.CurbFoot)) or not Composite.CurbFoot[PoolIndex])) or
+         ((M>=24) and (M<=27) and PavedApron[PoolIndex] and
+          (RoadUnpavedKind(W.Surface.Asphalt)=0) and
+          (W.Surface.Asphalt<>ROAD_SURFACE_CONCRETE))) then
         Coord[I*4+3]+=0.25;
       Style[I*4]:=W.Surface.ForwardLanes;
       Style[I*4+1]:=W.Surface.BackwardLanes;
@@ -761,11 +798,18 @@ begin
           else if IsLooseLand(RI) then Style[I*4+K]+=(RI+1)/64;
         end;
       if Unpaved>0 then begin
-        { On unpaved surfaces X/Y are the adjacent land materials, not lanes. }
-        Style[I*4]:=LandAt(LandSamples,Id,0,UV.Y);
-        Style[I*4+1]:=LandAt(LandSamples,Id,1,UV.Y);
+        { A junction has a texture frame but no ribbon margins. Keep its
+          banks empty until we find real land edges in PrepareAreaBorders. }
         Style[I*4+2]:=16*W.Surface.Condition+ROAD_STYLE_UNPAVED*Unpaved;
-        if Junction then Style[I*4+2]+=ROAD_STYLE_JUNCTION;
+        if Junction then begin
+          Style[I*4+2]+=ROAD_STYLE_JUNCTION;
+          Style[I*4]:=0;Style[I*4+1]:=0;
+          if W.Bridge then Style[I*4]:=-1 { exclude bridge decks }
+          else HasDirtPatch:=True;
+        end else begin
+          Style[I*4]:=LandAt(LandSamples,Id,0,UV.Y);
+          Style[I*4+1]:=LandAt(LandSamples,Id,1,UV.Y);
+        end;
         if not W.Bridge then begin
           if DirtCount=Length(Dirt) then SetLength(Dirt,Max(128,DirtCount*2));
           Dirt[DirtCount].Index:=I;
@@ -809,6 +853,7 @@ begin
       allocating a registration key and taking the global road lock per
       triangle. Only positive handles are cached for this preparation. }
     FillChar(AreaRows,SizeOf(AreaRows),0);
+    if HasDirtPatch then PrepareAreaBorders(Composite,ROAD_STYLE_JUNCTION,Style,Coord);
     if HasArea then PrepareAreaBorders(Composite,GROUND_MAT_ASPHALT,Style,Coord);
     if HasGravel then PrepareAreaBorders(Composite,GROUND_MAT_GRAVEL,Style,Coord);
     if HasPaved then PrepareAreaBorders(Composite,GROUND_MAT_PAVEMENT,Style,Coord);

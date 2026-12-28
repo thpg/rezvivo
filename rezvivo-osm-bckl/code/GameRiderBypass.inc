@@ -4,7 +4,7 @@ procedure PlanRiderShoulder(Manager:TLaneManager;Handle:Integer;A:TPhysicalAgent
 const Extra:array[0..5]of Single=(0.8,1.6,3,5,9,15);
 var Horizon,Offset,HalfRoad,Target,Entry,ReturnAt,Finish,T,Y,SideY,ReferenceY,Step:Single;
   Center,Dir,Right,Previous,P,Edge,Requested,Allowed,Move,StartCenter,Correction,HalfSize:TVector3;
-  Cursor:TPathPosition;K,Side,Variant:Integer;Found,KeepRight,AllowWide,OnRoad:Boolean;Plan:TTrafficIntent;
+  Cursor:TPathPosition;K,Side,Variant,GiveRoomTo:Integer;Found,KeepRight,AllowWide,OnRoad:Boolean;Plan:TTrafficIntent;
   function CheckSegment(const Destination:TVector3;FromContact:Boolean=False):Boolean;
   var N,J,Fore,Across:Integer;Start,Sample,SideDir:TVector3;Distance:Single;
   begin
@@ -55,17 +55,53 @@ var Horizon,Offset,HalfRoad,Target,Entry,ReturnAt,Finish,T,Y,SideY,ReferenceY,St
     Plan.Points[N].RoadHalfWidth:=Max(0,A.Path.RoadWidthAt(Cursor)*0.5);
     Inc(Plan.Count);Result:=True;
   end;
+  procedure BeginPlan;
+  begin
+    Plan:=Default(TTrafficIntent);Plan.Count:=1;Plan.Ready:=True;
+    Previous:=A.State.WorldPosition;ReferenceY:=Previous.Y;
+    Plan.Points[0].Position:=Previous;Plan.Points[0].RoadCenter:=StartCenter;
+    Plan.Points[0].RoadCenter.Y:=Previous.Y;Plan.Points[0].RoadHalfWidth:=HalfRoad;
+  end;
+  { Close to a right turn the shoulder offset can jump across
+    the inside of the corner. Try the ordinary exit lane first,
+    checking the entire segment against ground, walls and traffic. }
+  function TryCornerExit:Boolean;
+  var ExitDir,Vertex,D:TVector3;Remaining,Width,Distance,Side,Along:Single;
+  begin
+    Result:=False;
+    if (A.State.ObstacleWaitSeconds<0.45) or (A.State.CurrentSpeed>0.15) or
+       (Cursor.Segment>=A.Path.PointCount-2) or (HalfRoad<2.25) then Exit;
+    Remaining:=A.Path.FollowTangent(Cursor).Length*(1-Cursor.T);
+    if Remaining>HalfRoad+HalfSize.X then Exit;
+    Inc(Cursor.Segment);Cursor.T:=0;
+    ExitDir:=A.Path.FollowDirectionXZ(Cursor);
+    if (Dir.X*ExitDir.Z-Dir.Z*ExitDir.X<0.6) or
+       (TVector3.DotProduct(Dir,ExitDir)< -0.5) then Exit;
+    Width:=A.Path.TrafficWidthAt(Cursor);
+    Distance:=Min(6.0,A.Path.FollowTangent(Cursor).Length-0.1);
+    if (Width<4.5) or (Distance<3) then Exit;
+    Vertex:=A.Path.RoadCenterAt(Cursor);
+    D:=A.State.WorldPosition-Vertex;
+    Along:=TVector3.DotProduct(D,ExitDir);
+    Side:=ExitDir.X*D.Z-ExitDir.Z*D.X;
+    if (Side<HalfSize.X) or (Side>Width*0.5+HalfSize.X) or (Along>=Distance-1) then Exit;
+    BeginPlan;
+    if not AddPoint(Remaining+Distance,Width*0.25) then Exit;
+    if not Manager.BypassEntryClear(Handle,Plan) then Exit;
+    Manager.SetBypassTrajectory(Handle,Plan,Width*0.25);
+    Result:=True;
+  end;
   function TryBackOut:Boolean;
   const Retreat:array[0..2] of Single=(0.8,1.3,1.9);
   var I:Integer;Origin,Forward,RoadDir,Pivot,ExitPoint,ExitDir:TVector3;
   begin
     Result:=False;
     if (A.State.ObstacleWaitSeconds<0.45) or (A.State.CurrentSpeed>0.14) or
-       (A.State.AppliedPowerWatts<=0) or (A.State.TrafficSpeedLimit<0.3) or
+       (A.State.AppliedPowerWatts<=0) or ((GiveRoomTo<0) and (A.State.TrafficSpeedLimit<0.3)) or
        not Assigned(A.State.TrafficMoveConstraint) or not Assigned(A.State.TrafficHeadingConstraint) then Exit;
     Origin:=A.State.WorldPosition;Forward:=A.State.ForwardDir;
     Allowed:=A.State.TrafficMoveConstraint(A.State.TrafficTag,Origin,Forward*0.4,False);
-    if Allowed.Length>0.12 then Exit;
+    if (GiveRoomTo<0) and (Allowed.Length>0.12) then Exit;
     RoadDir:=A.Path.FollowDirectionXZ(A.Path.Position);
     ExitPoint:=StartCenter+RoadDir*4;ExitPoint.Y:=Origin.Y;
     for I:=0 to High(Retreat) do begin
@@ -73,8 +109,17 @@ var Horizon,Offset,HalfRoad,Target,Entry,ReturnAt,Finish,T,Y,SideY,ReferenceY,St
       Plan.Points[0].Position:=Origin;Plan.Points[0].RoadCenter:=StartCenter;
       Plan.Points[0].RoadHalfWidth:=HalfRoad;
       Previous:=Origin;ReferenceY:=Origin.Y;
+      if (GiveRoomTo>=0) and (Retreat[I]<1.0) then Continue;
       if not CheckSegment(Origin-Forward*Retreat[I],True) then Continue;
-      Pivot:=Previous;ExitDir:=ExitPoint-Pivot;ExitDir.Y:=0;
+      Pivot:=Previous;
+      if GiveRoomTo>=0 then begin
+        Plan.Count:=2;Plan.Points[1]:=Plan.Points[0];Plan.Points[1].Position:=Pivot;
+        Plan.Points[1].Distance:=(Pivot-Origin).Length;
+        if not Manager.BypassEntryClear(Handle,Plan) then Continue;
+        Manager.SetBypassTrajectory(Handle,Plan,Offset,GiveRoomTo);
+        Exit(True);
+      end;
+      ExitDir:=ExitPoint-Pivot;ExitDir.Y:=0;
       if ExitDir.LengthSqr<0.01 then Continue;
       ExitDir:=ExitDir.Normalize;
       Allowed:=A.State.TrafficHeadingConstraint(A.State.TrafficTag,Pivot,Forward,ExitDir,False);
@@ -85,6 +130,7 @@ var Horizon,Offset,HalfRoad,Target,Entry,ReturnAt,Finish,T,Y,SideY,ReferenceY,St
       Plan.Count:=3;Plan.Points[2]:=Plan.Points[0];Plan.Points[2].Position:=Previous;
       Plan.Points[2].RoadCenter:=ExitPoint;
       Plan.Points[2].Distance:=Plan.Points[1].Distance+(Previous-Pivot).Length;
+      if not Manager.BypassEntryClear(Handle,Plan) then Continue;
       Manager.SetBypassTrajectory(Handle,Plan,0);
       Exit(True);
     end;
@@ -92,10 +138,7 @@ var Horizon,Offset,HalfRoad,Target,Entry,ReturnAt,Finish,T,Y,SideY,ReferenceY,St
   function ClearPath(Candidate,EntryLength:Single):Boolean;
   var N,J:Integer;Rejoin:Single;
   begin
-    Result:=False;Previous:=A.State.WorldPosition;ReferenceY:=Previous.Y;
-    Plan:=Default(TTrafficIntent);Plan.Count:=1;Plan.Ready:=True;
-    Plan.Points[0].Position:=Previous;Plan.Points[0].RoadCenter:=StartCenter;
-    Plan.Points[0].RoadCenter.Y:=Previous.Y;Plan.Points[0].RoadHalfWidth:=HalfRoad;
+    Result:=False;BeginPlan;
     ReturnAt:=Max(EntryLength+2,Horizon-9);
     Finish:=ReturnAt+Max(6,Abs(Candidate)*2);
     { An on-road move ends on an ordinary lane with the front wheel
@@ -125,13 +168,17 @@ begin
   { A pending retry must not erase the currently checked steering corridor.
     Otherwise every frame between the half-second probes falls back to the
     obstructed centreline and re-blocks the whole crossing. }
-  if not Manager.BypassProbe(Handle,Dt,Horizon,KeepRight,A.State.ObstacleWaitSeconds>=0.45)then Exit;
+  GiveRoomTo:=-1;
+  if A.State.ObstacleWaitSeconds>=0.45 then GiveRoomTo:=Manager.RiderNeedingRoom(Handle,Dt);
+  if (GiveRoomTo<0) and not Manager.BypassProbe(Handle,Dt,Horizon,KeepRight,A.State.ObstacleWaitSeconds>=0.45)then Exit;
   if not Assigned(A.State.TraversableGroundQuery)or not Assigned(A.State.PositionConstraint)then Exit;
   HalfSize:=A.State.CollisionHalfSize;
   Cursor:=A.Path.Position;StartCenter:=A.Path.RoadCenterAt(Cursor);Dir:=A.Path.FollowDirectionXZ(Cursor);
   Right:=Vector3(-Dir.Z,0,Dir.X);Offset:=TVector3.DotProduct(A.State.WorldPosition-StartCenter,Right);
   Correction:=A.State.WorldPosition-StartCenter-Right*Offset;Correction.Y:=0;
   HalfRoad:=A.Path.RoadWidthAt(Cursor)*0.5;
+  if GiveRoomTo>=0 then begin TryBackOut;Exit end;
+  if TryCornerExit then Exit;
   Found:=False;Target:=0;
   OnRoad:=Manager.OnRoadBypass(Handle);
   AllowWide:=not KeepRight and Manager.WideBypassAllowed(Handle);
@@ -162,7 +209,9 @@ begin
           Entry:=Min(Max(6,Abs(Target-Offset)*5),Horizon-9);
         end;
         if Variant=1 then Entry:=1.0 else if Variant=2 then Entry:=0.2;
-        if ClearPath(Target,Entry)then begin Found:=True;Break end;
+        if ClearPath(Target,Entry) and Manager.BypassEntryClear(Handle,Plan) then begin
+          Found:=True;Break
+        end;
       end;
       if Found then Break;
     end;

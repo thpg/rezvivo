@@ -608,11 +608,14 @@ begin
   P:=Center+Vector3(-F.Z,0,F.X)*(S.Saved.Side*(Width*0.5+SpectatorShoulderOffset(FSites[S.Saved.Site],S.Saved.Member)));
   if not FAvatar.State.GroundQuery(P.X,P.Z,Center.Y,Y)then Exit;
   P.Y:=Y;Q:=P;
-  if(Abs(P.Y-Center.Y)>0.55)or(Abs(P.Y-S.Saved.Corridor[K-1].Y)>1.3)or
+  Along:=P-S.Saved.Corridor[K-1];Along.Y:=0;
+  if (TVector3.DotProduct(Along,F)<=0) or
+    ((K>1) and (TVector3.DotProduct(Along,S.Saved.Corridor[K-1]-S.Saved.Corridor[K-2])<=0)) or
+    (Abs(P.Y-Center.Y)>0.55)or(Abs(P.Y-S.Saved.Corridor[K-1].Y)>1.3)or
     FAvatar.State.ConstrainBodyMove(S.Saved.Corridor[K-1],Q)or
     not SpectatorCorridorClear(S.Saved.Corridor[K-1],P,FVergeSurface)then begin S.Saved.GroundStage:=-1;Exit end;
-  Along:=P-S.Saved.Corridor[K-1];Along.Y:=0;D:=Along.LengthSqr;
-  if D>0.001 then for J:=0 to High(FSlots) do begin
+  D:=Along.LengthSqr;
+  for J:=0 to High(FSlots) do begin
     if (J=Index) or not FSlots[J].Saved.Active or (FSlots[J].Saved.Site<>S.Saved.Site) or
       (FSlots[J].Saved.Side<>S.Saved.Side) then Continue;
     Other:=FSlots[J].Saved.Home-S.Saved.Corridor[K-1];

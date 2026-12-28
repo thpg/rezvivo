@@ -350,12 +350,18 @@ begin
 end;
 
 procedure TPhysicalAgent.TeleportToPath(const Pos: TPathPosition);
+var GroundY:Single;
 begin
   MotionTrace.Event(Self, meTeleport);
   FPath.Position := FPath.ClampPathPosition(Pos);
   FState.WorldPosition := FPath.RoadCenterAt(FPath.Position);
-  FState.PrevWorldPosition := FState.WorldPosition;
   FState.ForwardDir := FPath.FollowDirectionXZ(FPath.Position);
+  if Assigned(FState.EntryGroundQuery) and
+    FState.EntryGroundQuery(FState.WorldPosition,FState.ForwardDir,GroundY) then begin
+    FState.LastGroundY:=GroundY;
+    FState.WorldPosition.Y:=GroundY
+  end;
+  FState.PrevWorldPosition := FState.WorldPosition;
   FState.CurrentYawRad := ArcTan2(FState.ForwardDir.Z, FState.ForwardDir.X);
   FPath.SmoothedRouteDir := FState.ForwardDir;
   FState.MovementVelocity := Vector3(0, 0, 0);

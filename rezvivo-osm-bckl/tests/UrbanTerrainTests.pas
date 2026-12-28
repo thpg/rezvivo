@@ -111,6 +111,50 @@ begin
   finally Neighbour.Free;Full.Free;D.Free end;
 end;
 
+{ Large, contiguous blocks can give a less noisy return than the houses
+  around them. Confidence based on roughness alone leaves the middle
+  of such a block several floors above the pavement. Also sample the same
+  grid on a real slope, with sparse housing and at a tile boundary. }
+procedure DenseRoofs;
+var
+  City,Village:TOSMDataset;
+  Full,Neighbour,Sparse,Slope:THeightmap;
+  X,Y:Integer;
+  function Elevation(U,V:Integer; Urban:Boolean):Single;
+  begin
+    Result:=12.0+0.12*U;
+    if Urban and (U>=56) and (U<=94) and (V>=25) and (V<=71) then
+      Result:=Result+18+1.15*(2*((U div 4+V div 5) mod 2)-1)
+  end;
+  function Render(D:TOSMDataset; X0:Integer; Urban:Boolean):THeightmap;
+  var U,V:Integer;
+  begin
+    Result:=THeightmap.Create(320,288,TLatLonBox.Make(-96*Deg,X0*Deg,192*Deg,(X0+320)*Deg));
+    for V:=0 to 287 do for U:=0 to 319 do
+      Result[U,V]:=Elevation(U+X0,V-96,Urban);
+    ConditionUrbanHeights(Result,D,111320,96);
+  end;
+begin
+  City:=Data(4);Village:=Data(30);
+  Full:=nil;Neighbour:=nil;Sparse:=nil;Slope:=nil;
+  try
+    Full:=Render(City,-96,True);
+    Neighbour:=Render(City,-48,True);
+    Slope:=Render(City,-96,False);
+    Sparse:=Render(Village,-96,True);
+    for X:=58 to 90 do for Y:=34 to 62 do begin
+      Check(Abs(Full[96+X,96+Y]-Neighbour[48+X,96+Y])<0.0001,'roof seam');
+      Check(Slope[96+X,96+Y]=Elevation(X,Y,False),'unbroken suburban slope');
+      Check(Sparse[96+X,96+Y]=Elevation(X,Y,True),'sparse plateau');
+      Check(Abs(Full[96+X,96+Y]-Elevation(X,Y,False))<3.6,'raised centre of dense quarter');
+      if X>58 then Check(Abs(Full[96+X,96+Y]-Full[95+X,96+Y])<0.65,'false curb inside block')
+    end
+  finally
+    Full.Free;Neighbour.Free;Sparse.Free;Slope.Free;
+    City.Free;Village.Free
+  end
+end;
+
 procedure Test;
 var A, B: THeightmap;
     City, Village: TOSMDataset;
@@ -152,6 +196,6 @@ begin
 end;
 
 begin
-  Test;RelationRoof;WholeBlocks;
+  Test;RelationRoof;WholeBlocks;DenseRoofs;
   WriteLn('PASS urban DEM, ramp, isolated buildings, steep hillside, overlap')
 end.

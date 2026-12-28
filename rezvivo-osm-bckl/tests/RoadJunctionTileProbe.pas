@@ -63,7 +63,7 @@ begin
     finally
       Roads.Major.Free;Roads.Secondary.Free;Roads.Minor.Free;Roads.Service.Free;
       Roads.Footway.Free;Roads.Cycleway.Free;Roads.Railway.Free;Roads.DirtPath.Free;Roads.SandPath.Free;
-      for K:=Low(TRoadKind) to High(TRoadKind) do begin Roads.UVMesh[K].Free;Roads.JunctionUV[K].Free end;
+      for K:=Low(TRoadKind) to High(TRoadKind) do begin Roads.UVMesh[K].Free;Roads.JunctionUV[K].Free;Roads.ThroughUV[K].Free end;
     end;
   finally Output.Free;Root.Free;DS.Free;P.Free;Generator.Free;Http.Free;Cache.Free;Model.Free end;
 end.

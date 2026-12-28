@@ -5,6 +5,7 @@ type
   TCheerMotion=record
     Arc,Wrist,Lift,Reach,Beat,Counter,ClapContact,ClapSpread,ClapHeight,
     Breath,Shift,Nod,Energy,Accent:Single;
+    Support,Follow:Single;
   end;
 
 function CheerEase(T:Single):Single;inline;
@@ -13,6 +14,7 @@ begin T:=EnsureRange(T,0,1);Result:=T*T*(3-2*T)end;
 function CheerMotion(const Cue:TCharacterCheer):TCheerMotion;
 const Strikes:array[0..8]of Single=(0.16,0.53,0.93,1.63,1.96,2.34,3.04,3.41,3.77);
 var T,Tempo,P,ArmPhase,HandPhase,Strength,Hold,Track,Contact,Finish,First,Second:Single;
+  Roll,Bias:Single;
   I:Integer;
   function Strike(AtTime:Single):Single;inline;
   var Age:Single;
@@ -28,6 +30,13 @@ begin
   Result.Energy:=Cue.Vigor;if Result.Energy<=0 then Result.Energy:=1;
   Result.Breath:=Sin(P*1.63+0.18*Sin(P*0.7));
   Result.Shift:=0.66*Sin(P*0.92+0.37*Sin(P*0.48))+0.34*Sin(P*0.39+1.3);
+  { Standing involves a transfer between two sustained loads. Use the
+    person's continuous clock so off-screen poses, replay and worker jobs
+    agree. The preferred side alters the relative length of the holds. }
+  Roll:=P*0.633+1.94*Cue.SupportSide+0.38*Sin(P*0.307+0.61*Cue.Side);
+  Bias:=0.185*Cue.SupportSide+0.079*Sin(P*0.272);
+  Result.Support:=2*CheerEase(0.5+0.99*(Sin(Roll)+Bias))-1;
+  Result.Follow:=2*CheerEase(0.5+0.99*(Sin(Roll-0.155)+Bias))-1;
   Result.Nod:=0;
   if Cue.Conversation>0 then begin
     T:=Frac(P*0.24);

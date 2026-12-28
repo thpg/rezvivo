@@ -129,7 +129,7 @@ type TArmGesture=(agRest,agWave,agTalk,agDance,agCounter,agClap);
 var F,L,Chest,ContactF,ContactL,ContactCenter:TTripoVec3;W,Lean,Rest,Sway,Chat,Dance,Beat,Attention,Shade,FrontClearance:Single;
   LowRest,Seat,Brace,Settle,Push,Rock,WristCheck,Speaking,Pointing,WatchRoad,HeadPitch,ToPeer,TalkHand:Single;
   Motion:TCheerMotion;
-  Stance:Single;
+  Stance,Quiet,Load,RestX,ShoulderTurn:Single;
   FootJoint:array[0..1] of Integer;
   SoleRotation:array[0..1] of TTripoVec4;
   ChestF,ChestL:TTripoVec3;WaistAllowance:Single;
@@ -236,11 +236,13 @@ var F,L,Chest,ContactF,ContactL,ContactCenter:TTripoVec3;W,Lean,Rest,Sway,Chat,D
         slowly and the wrist hangs below it. Use the existing idle clock
         so pausing or sampling a pose never needs a previous frame. }
       Pressure:=Sign*(0.63*Cheer.SupportSide+0.37*Motion.Shift);
+      Pressure:=Pressure+(Sign*Motion.Support-Pressure)*Quiet;
       Drift:=Sin(1.37*Cheer.Phase+Sign*1.17+0.58*Motion.Shift);
       ReachBias:=LooseArmProportion(LA,LB,Frame.Scale);
       Follow:=Sin(1.37*Cheer.Phase+Sign*1.17-0.54+0.35*Motion.Shift);
       UpperPitch:=DegToRad(-6.7-0.71*ReachBias+1.2*Pressure+1.8*Drift+0.65*Motion.Breath);
       ForePitch:=DegToRad(14.2+1.14*ReachBias+4.8*Pressure+3.5*Follow
+        +Sign*Quiet*(2.5*Motion.Follow+3.1*(Motion.Follow-Motion.Support))
         -1.2*Motion.Breath+Sign*Cheer.Side*1.1);
       Spread:=0.133+0.036*Pressure+0.018*Drift;
       FreeElbow:=V3Add(S,V3Add(V3Scale(ChestL,Sign*LA*Spread),
@@ -255,7 +257,7 @@ var F,L,Chest,ContactF,ContactL,ContactCenter:TTripoVec3;W,Lean,Rest,Sway,Chat,D
         Margin:=Max(0.027,R.ThighSide+0.060-R.ClothingRadiusX)/Max(0.5,Frame.Scale);
       FitLooseArm(R,S,L,F,Sign,Frame.Scale,LA,LB,0,
         Margin+0.010*Min(1.0,Abs(Cheer.LookYaw)),FreeElbow,FreeHand);
-      Roll:=0.37+0.098*Drift-0.061*Pressure;
+      Roll:=0.37+0.098*Drift-0.061*Pressure+0.058*Sign*Motion.Follow*Quiet;
       Pitch:=ForePitch-DegToRad(11+2.1*Drift+1.2*Motion.Shift+1.8*Pressure);
       RestF:=V3Add(V3(0,-1,0),V3Scale(ChestF,Sin(Pitch)));
       RestF:=V3Add(RestF,V3Scale(L,Sign*0.118));
@@ -812,8 +814,12 @@ var F,L,Chest,ContactF,ContactL,ContactCenter:TTripoVec3;W,Lean,Rest,Sway,Chat,D
     { Transfer body weight over the planted feet, rather than sliding both
       ankles with a waving torso. IK retains their original ground anchors. }
     Weight:=Abs(Cheer.StepWeight);
-    Frame.Offset:=V3Add(Frame.Offset,V3Scale(L,((Sway*0.034+Cheer.SupportSide*Rest*0.032)*
-      (1-Sqr(Weight))+Cheer.StepWeight*(0.069+0.25*Cheer.StanceWidth))*Stance*Frame.Scale*(1-Cheer.Jump)));
+    Frame.Offset:=V3Add(Frame.Offset,V3Scale(L,(RestX*(1-Sqr(Weight))+
+      Cheer.StepWeight*(0.069+0.25*Cheer.StanceWidth))*Stance*Frame.Scale*(1-Cheer.Jump)));
+    if Quiet>0 then begin
+      Frame.Offset:=V3Add(Frame.Offset,V3Scale(F,Load*Cheer.Stagger*0.29*Frame.Scale));
+      Frame.Offset.Y:=Frame.Offset.Y-0.0058*(1-Sqr(Motion.Support))*Quiet*Frame.Scale
+    end;
     if Weight>0 then begin
       Frame.Offset:=V3Add(Frame.Offset,V3Scale(F,Cheer.StepWeight*Cheer.Stagger*0.58*Stance*Frame.Scale));
       Frame.Offset.Y:=Frame.Offset.Y-Weight*0.004*Stance*Frame.Scale;
@@ -1054,6 +1060,16 @@ begin
   Motion.Nod:=Motion.Nod*(1-Chat)+Cheer.Nod*Chat;
   if Cheer.WaitingPose in [wpHip,wpFold] then Sway:=0.62*Sway+0.38*Rest*Cheer.Side;
   Sway:=Sway*(1-0.86*LowRest);
+  { A turn, a step, a seated pose and a jump already have their own
+    support trajectories. Avoid adding the standing transfer twice. }
+  Quiet:=Stance*Rest*(1-Brace)*(1-Max(Max(Clap,W),Dance))*(1-Lean)*
+    (1-Sqr(Cheer.StepWeight))*(1-Cheer.Jump)*(1-0.65*WristCheck);
+  if Cheer.WaitingPose in [wpHip,wpFold,wpPhone] then Quiet:=Quiet*0.63;
+  Load:=Quiet*Motion.Support;
+  RestX:=Sway*0.034+Cheer.SupportSide*Rest*0.032;
+  RestX:=RestX+Quiet*((0.038+0.219*Cheer.StanceWidth)*Motion.Support+
+    0.006*Motion.Shift+0.009*Cheer.SupportSide-RestX);
+  ShoulderTurn:=Quiet*(Look*0.075+2.7*Motion.Follow);
   if LowRest>0 then begin
     { Hinge from the hips first. The chin counter-rotates to keep sight of
       the riders during the weight transfer and in the low stance. }
@@ -1065,11 +1081,11 @@ begin
     Bend('NeckTwist01',-23*LowRest+12*Seat-6*Settle-8*Rock);
     Bend('Head',-12*LowRest+6*Seat);
   end;
-  Turn('Pelvis',F,Stance*((-Sway*2.2-Cheer.SupportSide*Rest*2.3)*(1-Abs(Cheer.StepWeight))
+  Turn('Pelvis',F,Stance*(((-Sway*2.2-Cheer.SupportSide*Rest*2.3)*(1-Quiet)-3.9*Load)*(1-Abs(Cheer.StepWeight))
     -Cheer.StepWeight*2.6)-Dance*Beat*4);
   Turn('Spine01',V3(0,1,0),Look*0.13);
-  Turn('Spine02',V3(0,1,0),Look*0.20);
-  Turn('NeckTwist01',V3(0,1,0),Look*0.44);
+  Turn('Spine02',V3(0,1,0),Look*0.20+ShoulderTurn);
+  Turn('NeckTwist01',V3(0,1,0),Look*0.44-ShoulderTurn);
   Turn('Head',V3(0,1,0),Look*0.23);
   Bend('Spine02',Clap*(2.5+1.4*Contact)+W*(1.7+1.65*Motion.Accent)
     +Rest*(0.67*Motion.Breath+2.7*WristCheck));
@@ -1080,7 +1096,8 @@ begin
     Turn('Spine02',V3(0,1,0),Dance*Motion.Counter*8.6);
     Turn('Spine01',F,Dance*Beat*2.4);
   end;
-  Turn('Spine01',F,Sway*1.7+Cheer.Side*W*(1.2+1.4*Motion.Reach));
+  Turn('Spine01',F,Sway*(1.7-Quiet)+Quiet*Motion.Follow*3.1+
+    Cheer.Side*W*(1.2+1.4*Motion.Reach));
   Turn('Spine01',V3(0,1,0),Cheer.ConversationSide*Chat*12);
   Turn('Spine02',V3(0,1,0),Cheer.Side*W*3.5+Cheer.ConversationSide*Chat*15);
   Turn('NeckTwist01',V3(0,1,0),Cheer.ConversationSide*Chat*16);

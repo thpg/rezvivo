@@ -231,3 +231,131 @@ Condition: 0 не задано, 1 новое … 5 разрушенное. UVSca
 `widths="start end"`; ??????? ???? ??-???????? ????????????. ??????? ???????
 `O3RS` ?????? 3 ?????? ?? ?? ??? `f32` ????? ????? ????? (37 ???? ?? ???????).
 ?????? 1 ? 2 ???????? ??-???????? ??????????????.
+
+
+## Motor traffic and parked vehicles (optional, binary v1)
+
+`TRAF`: uint32 count, then count packed 40-byte records (`<qqIiHH3f`).
+The count/order exactly matches `ROAD`: OSM node A/B int64, flags uint32,
+layer int32, forward/backward lanes uint16, speed limit m/s and absolute Y0/Y1 float32.
+Flags: known=1, motor=2, forward=4, backward=8, left-hand=16, signal A/B=32/64,
+stop A/B=128/256, bridge=512, tunnel=1024, roundabout=2048, valid heights=4096,
+no bus=8192, no heavy goods=16384, give way at A=32768, give way at B=65536,
+priority=131072, traffic rules valid=262144. Bits 19 and above are reserved.
+Zero/missing metadata never authorizes motor traffic.
+Layer is ordering, never an invented elevation. Conditional unresolved access is excluded.
+
+`CARS`: uint32 count, then count 48-byte records (`<6f4Iq`): local X, absolute Y,
+local Z, yaw/pitch/roll radians, model/color/seed/flags uint32, source OSM id int64
+(negative for relation). Front +Z, ground contact Y=0. Flags: roadside=1.
+Stable IDs 0-9: compact, coupe, hatchback, minivan, offroad, pickup, sedan, sport, SUV, wagon.
+IDs 10-19: citybus, postvan, taxi, garbage truck, towtruck, road service truck, school bus,
+ambulance, fire truck, police sedan. Authored paints/decals are retained; color is reserved
+for a tintable catalogue. Unknown future IDs must not authorize new traffic classes.
+
+X3D stores `O3DVehicle` (model/color/seed/flags/source, six floats in v) and
+`O3DTraffic` (index/a/b/flags/layer/forward/backward, speed/Y0/Y1 in v).
+Traffic records follow all ROAD geometry records. Existing tiles and photo/mesh layers
+remain readable without these optional layers; adding traffic must not regenerate photo edits.
+
+
+### Vehicle catalogue and runtime integration
+
+Vehicle resources are in `resources/vehicles/passenger_pack` and
+`resources/vehicles/civil_service_pack`; the game copies the same trees into
+`data/Osm3d/resources/vehicles`. Each GLB is one vehicle, in metres, with its
+wheels on Y=0 and its front towards +Z. Preserve the `ATTRIBUTION.txt` and
+`extraction-manifest.json` files with both packs. Source: Comrade1280,
+Sketchfab Generic Passenger Car Pack and Generic Civil Service Vehicles Pack,
+CC BY 4.0. Paint and service decals are part of the authored materials.
+
+Parking generation uses explicit OSM surface parking polygons, individual
+parking spaces and tagged parallel roadside parking. It checks full footprints,
+polygon holes, building obstacles, water, slope and spacing. Placement is seeded
+by OSM IDs and position, independent of tile clipping. Each tile owns cars by
+centre position. Underground/multistorey parking and unresolved conditional
+access are excluded. Special vehicles can be placed explicitly by model ID;
+random parked vehicles are passenger cars/taxis.
+
+Legacy photo-refined tiles can be enriched from the existing HTTP OSM cache.
+This only adds road traffic metadata and placements in memory; it does not
+rebuild or overwrite meshes, facade knowledge, buildings or vegetation, and
+never downloads OSM solely for enrichment. Traffic heights are read from the
+finished ground surface. After FIT terrain correction, placement/contact heights
+are refreshed. A bridge/tunnel without a reliable deck height is excluded from
+motor movement rather than projected onto the ground below it.
+
+Native ambient movement uses the existing shared lane/contact manager. Directed
+road connectivity comes from OSM node IDs, access, one-way flags, speed and lane
+counts. Cars obey the available carriageway width, use curved junction paths,
+yield through shared junction reservations and interact with cyclists, walkers
+and parked cars by physical footprints. Current scope is ambient traffic, not
+complete traffic-law simulation: OSM turn-restriction relations and scheduled
+bus routes are not implemented. The current traffic-light model has one shared
+visual phase, which the movement controller follows.
+
+The moving pool holds at most 24 vehicles around all local avatars (20 with
+one avatar). This is local ambient traffic, with no background simulation of
+cars elsewhere on the map. New cars are selected 90-750 m away, normally outside
+the actual camera frustum including a full-vehicle margin. A visible entry is
+allowed only beyond 450 m when the whole projected vehicle OBB occupies at most
+5 physical pixels in BOTH dimensions. This is necessary for an oncoming stream
+on a long straight visible to the horizon; camera yaw alone must not empty it.
+The projection includes the effective field of view and render rectangle.
+Successful entries are spaced by at least 0.55 s; failed searches retry after 0.2 s.
+
+Retire a car beyond 420 m only when unseen AND moving away from every nearby
+focus, or retire any car beyond 800 m from its NEAREST local avatar. Approaching
+cars retain enough lifetime to reach the riders from the distant entry shell.
+Removing a car unregisters its physical contact, drops its path and releases its
+reusable render slot. A second avatar protects traffic in its own neighbourhood.
+Spawning favours the least-populated avatar neighbourhood, paths passing near
+that avatar, and the less-populated direction on the nearby road. Sample along
+long segments, not just at their midpoint; keep a smaller allowance for crossing
+streets. The focus includes actual rider travel heading. Near a junction, select
+the road using distance AND heading so a perpendicular centreline directly under
+a rider does not replace their own carriageway. This must not depend on camera
+orientation. Legacy/test callers without direction hints retain nearest-road
+selection. Road queries cover 900 m; off-screen global journeys are not retained.
+
+OSM projection has East = -X and North = +Z. The shared geometric right vector
+is therefore (-forward.Z, 0, forward.X), not its opposite. Motor lane centres,
+path offset planning, movement, and roadside parking all use this same frame;
+left-hand driving mirrors the lane selection. Verify direction using projected
+latitude/longitude, not a fixture that repeats the implementation's sign.
+
+A curved junction carries its turning-speed limit only on the curve segments.
+Its final point restores the NEXT road's speed limit, otherwise segment sampling
+limits the whole following straight to turn speed. Use curvature radius derived
+from the tangent trim distance and the turn angle, rather than treating the trim
+distance as radius at every angle. A stopped car must retain its body heading:
+zero translation cannot rotate the full body towards the following path tangent.
+
+Road paths continue before their artificial planning endpoint and discard the
+consumed prefix. Lateral manoeuvres are planned in the road tangent frame,
+while actual body rotation and movement remain subject to swept contacts.
+Do not replace the tangent with the transient steering yaw: that reverses an
+in-progress bypass and can wedge a bus or truck beside a parked car.
+
+The catalogue is prepared once, scene-local templates share geometry across
+placements, and spawning adds transforms rather than reading a GLB. This is
+scene-graph sharing, not a claim of one GPU draw call for all vehicles. Dream
+Worlds without motor roads do not initialize this pool. Static cars follow the
+POI rendering switch. FIT seeks discard transient motor traffic and repopulate
+it near the restored rider; vehicle state is not part of the FIT replay.
+
+Web prepared-tile export includes CARS/O3DVehicle placements, their GLBs, external
+textures and attribution. Native moving traffic is not yet part of that separate
+web renderer. Wheels currently retain the authored static geometry; wheel spin
+and suspension animation are not implemented.
+
+
+Runtime texture preparation is reproducible with
+`python cache-tools/prepare_vehicle_assets.py --source ORIGINAL_PACKS --output NEW_PACKS`
+(Pillow and numpy). Color/emissive maps are capped at 1024 px and normal/data
+maps at 512 px. Color filtering uses linear light and premultiplied alpha;
+resized tangent normals are renormalized. The script verifies identical GLB
+binary geometry and preserves material semantics, updates content hashes and
+retains source manifests and attribution. It refuses to overwrite its source
+or a nonempty output folder. The full original packs should be retained outside
+the distributed runtime assets.

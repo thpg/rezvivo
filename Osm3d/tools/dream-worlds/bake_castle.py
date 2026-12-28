@@ -670,7 +670,9 @@ class GroundSampler:
                     for z in range(math.floor(min(p[2] for p in tri)/8),math.floor(max(p[2] for p in tri)/8)+1):
                         self.bins.setdefault((x,z),[]).append(tri)
 
-    def __call__(self,x,z):
+    def __call__(self,x,z,*,highest=False):
+        if highest and self.texture:raise ValueError("Height query needs geometry")
+        best=None
         for a,b,c in self.bins.get((math.floor(x/8),math.floor(z/8)),[]):
             d=(b[2]-c[2])*(a[0]-c[0])+(c[0]-b[0])*(a[2]-c[2])
             if abs(d)<1e-10:continue
@@ -678,7 +680,10 @@ class GroundSampler:
             v=((c[2]-a[2])*(x-c[0])+(a[0]-c[0])*(z-c[2]))/d
             if u>=-1e-7 and v>=-1e-7 and u+v<=1+1e-7:
                 if self.texture:return tuple(u*a[1][k]+v*b[1][k]+(1-u-v)*c[1][k] for k in range(2))
-                return u*a[1]+v*b[1]+(1-u-v)*c[1]
+                y=u*a[1]+v*b[1]+(1-u-v)*c[1]
+                if not highest:return y
+                if best is None or y>best:best=y
+        if best is not None:return best
         raise ValueError(f'Point outside island: {x:.3f}, {z:.3f}')
 
 

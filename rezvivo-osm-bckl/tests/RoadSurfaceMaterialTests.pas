@@ -19,6 +19,9 @@ begin
     Tags.Add('highway','unclassified'); Tags.Add('surface',Surface);
     Check(TRoadBuilder.ParseRoadParams(Tags).Material=Material,
       'OSM surface: '+Surface);
+    if Material=pmCobblestone then
+      Check(TRoadBuilder.ParseRoadParams(Tags).SurfaceKind=ROAD_SURFACE_PAVERS,
+        'explicit motor paving: '+Surface);
   finally Tags.Free end;
 end;
 
@@ -43,6 +46,11 @@ begin
   try
     Seg:=Default(TTileRoadSeg);
     Seg.WayId:=990147197; Seg.Z1:=12; Seg.Width:=6;
+    if Surface=ROAD_SURFACE_PAVERS then begin
+      Seg.IsBridge:=True;
+      Seg.X1:=9;
+      if Junction then begin Seg.X1:=-9;Seg.Z1:=-12 end
+    end;
     Seg.Surface.UVScale:=UVScale; Seg.Surface.UVMax:=1;
     Seg.Surface.Asphalt:=Surface; Seg.Surface.Condition:=3;
     Seg.Surface.ForwardLanes:=1; Seg.Surface.BackwardLanes:=1;
@@ -66,6 +74,13 @@ begin
     begin
       Check((Coord.FdValue.Items[I*4+2]>0)=Procedural,Name+': procedural surface');
       Bits:=Round(Style.FdValue.Items[I*4+2]);
+      if Surface=ROAD_SURFACE_PAVERS then begin
+        Check(Bits=ROAD_STYLE_SETTS,Name+': setts use a distinct stone pattern');
+        Check((Coord.FdValue.Items[I*4]=38/64) and (Coord.FdValue.Items[I*4+1]=51/64),
+          Name+': courses agree in opposite directions');
+        Check(Coord.FdValue.Items[I*4+3]=0,Name+': no asphalt requests');
+        Continue
+      end;
       Check(((Bits and ROAD_STYLE_CONCRETE)<>0)=Concrete,Name+': concrete material');
       if Procedural then
       begin
@@ -952,6 +967,10 @@ begin
   CheckTag('concrete:lanes',pmConcrete);
   CheckTag('asphalt',pmAsphalt);
   CheckTag('paving_stones',pmCobblestone);
+  CheckTag('cobblestone',pmCobblestone);
+  CheckTag('sett',pmCobblestone);
+  CheckCachedSurface('sett bridge',ROAD_SURFACE_PAVERS,6,GROUND_MAT_ROAD_SECOND,False,False);
+  CheckCachedSurface('opposite span',ROAD_SURFACE_PAVERS,6,GROUND_MAT_ROAD_SECOND,False,False,False,True);
   CheckCachedSurface('Ahun legacy concrete',ROAD_SURFACE_OTHER,12,GROUND_MAT_ROAD_MINOR,True,True);
   CheckCachedSurface('new concrete',ROAD_SURFACE_CONCRETE,12,GROUND_MAT_ROAD_MINOR,True,True);
   CheckCachedSurface('asphalt',ROAD_SURFACE_ASPHALT,12,GROUND_MAT_ROAD_MINOR,True,False);

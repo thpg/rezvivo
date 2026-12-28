@@ -380,7 +380,6 @@ begin
       Metrics.Labels.LabelSpeed.Caption:=FormatFloat('0.0',Speed*3.6);
       Metrics.Labels.LabelWork.Caption:=FormatFloat('0.0',DailyTrainingForRider(Index).WorkJoules/1000);
       Metrics.Labels.LabelWorkTSS.Caption:=FormatFloat('0.0',DailyTrainingForRider(Index).TSS);
-      if Devices<>nil then Metrics.Labels.LabelPowerComparison.Caption:=Devices.ComparisonPowerText;
     end;
     if RideHistoryForRider(Index).CheckpointDue then begin
       Snapshot:=TJSONObject.Create(['distance',Distance]);

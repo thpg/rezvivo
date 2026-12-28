@@ -1,4 +1,4 @@
-unit Osm3dRouteSnapper;
+﻿unit Osm3dRouteSnapper;
 
 { overflow/range-проверки выключены намеренно: хеши/упаковка битов рассчитывают на заворот }
 {$Q-}{$R-}
@@ -232,6 +232,9 @@ type
       under the same XZ span, prefer this way so attraction points stay on
       the deck instead of the road below. }
     IsBridge:   Boolean;
+    { Only populated for known motor roads. A one-lane approach can be
+      narrower than a footpath. Coincident decks need distinct node IDs. }
+    MotorA,MotorB: Int64;
     BBoxMinX:   Single;
     BBoxMaxX:   Single;
     BBoxMinZ:   Single;
@@ -328,6 +331,8 @@ type
   end;
 
 implementation
+
+uses Osm3dRoadTraffic,Osm3dVehicleData;
 
 type
   { Compact spatial-hash grid built once per call.
@@ -537,6 +542,7 @@ type
     FootX, FootZ: Single;   { closest point on segment to the route point }
     AngleDeg:     Single;   { undirected angle to route tangent, 0..90 }
     WayId:        Int64;
+    Motor:        Boolean;
     IsBridge:     Boolean;  { BRIDGE_SNAP: deck/tunnel vs ground road }
     Width:        Single;   { EXIT_PRIORITY: roadway vs footway ranking }
   end;
@@ -550,14 +556,15 @@ type
     Perp:     Single;
     Signed:   Single;
     AngleDeg: Single;
+    Motor:    Boolean;
     Width:    Single;   { EXIT_PRIORITY: prefer wide roadway in follow vote }
   end;
   TPtFollowCandArray = array of TPtFollowCand;
 
-{ True = vehicle roadway (secondary+ / multi-lane), not sidewalk/footway. }
+{ Legacy segments may carry width only. }
 function CandIsRoadway(const C: TCandidate): Boolean; inline;
 begin
-  Result := C.Width > SNAP_WIDE_THRESHOLD_M;
+  Result := C.Motor or (C.Width > SNAP_WIDE_THRESHOLD_M);
 end;
 
 { BRIDGE_SNAP + EXIT_PRIORITY: True if A is a better match than B.
@@ -662,6 +669,7 @@ var
   Cap, Cnt: Integer;
   I:        Integer;
   NA, NB:   TOSMNode;
+  Motor:    Boolean;
   PA, PB:   TVector3;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(733);{$ENDIF}
@@ -682,6 +690,8 @@ begin
     if Params.Kind = rkNone then Continue;
     if Params.Kind = rkRailway then Continue;
     if Params.Width < 0.5 then Continue;     { junk way }
+    Motor:=(ParseRoadTraffic(Way.Tags,Params.LanesForward,
+      Params.LanesBackward).Flags and TRAFFIC_MOTOR)<>0;
 
     for I := 0 to High(Way.NodeRefs) - 1 do
     begin
@@ -700,6 +710,7 @@ begin
                WayNodeWidth(Way,I,Params.Width),WayNodeWidth(Way,I+1,Params.Width)) then
         Continue;
 
+      if Motor then begin S.MotorA:=NA.Id; S.MotorB:=NB.Id end;
       if Cnt >= Cap then
       begin
         Cap := Cap * 2;
@@ -844,7 +855,7 @@ var
       V^.SumS := V^.SumS + Delta * Double(C^.Signed);
       V^.Sum2 := V^.Sum2 + Delta * Sqr(Double(C^.Signed));
       V^.SumH := V^.SumH + Delta * Double(C^.AngleDeg);
-      if C^.Width > SNAP_WIDE_THRESHOLD_M then Inc(V^.WideCount, Delta);
+      if C^.Motor or (C^.Width > SNAP_WIDE_THRESHOLD_M) then Inc(V^.WideCount, Delta);
       if C^.Perp <= SNAP_SEARCH_RADIUS_M then
       begin
         Inc(V^.CovN, Delta);
@@ -908,6 +919,13 @@ var
     Centers[Idx] := Projection.Unproject(C.FootX, C.FootZ);
     ChosenWay[Idx] := C.WayId;
     ChosenSeg[Idx] := C.SegIdx;
+  end;
+
+  function MotorJoin(const A,B:TSnapSegment):Boolean; inline;
+  begin
+    Result:=(A.MotorA<>0) and (B.MotorA<>0) and
+      ((A.MotorA=B.MotorA) or (A.MotorA=B.MotorB) or
+       (A.MotorB=B.MotorA) or ((A.MotorB<>0) and (A.MotorB=B.MotorB)));
   end;
 
   function SegmentsMeet(const A, B: TSnapSegment): Boolean;
@@ -1021,9 +1039,15 @@ var
     end;
   begin
     Result:=False;
-    if Near.IsBridge or Other.IsBridge or (Near.WayId=Other.WayId) or
-       (Near.PerpDist>0.60) or (Near.AngleDeg>18) or (Near.Width<3.0) then Exit;
-    if Other.WayId=PrevWayId then begin
+    if (Near.WayId=Other.WayId) or (Near.PerpDist>0.60) or
+       (Near.AngleDeg>18) or (Near.Width<3.0) then Exit;
+    if Near.IsBridge or Other.IsBridge then begin
+      { An exact recorded transition between connected motor ways also
+        works at a bridge entrance or an interior merge. Still require the
+        adjacent fix below. Never switch decks by proximity alone. }
+      if (Other.PerpDist<Near.PerpDist+0.45) or
+         not MotorJoin(Segs[Near.SegIdx],Segs[Other.SegIdx]) then Exit
+    end else if Other.WayId=PrevWayId then begin
       { Change fragments of the same alignment only beyond the old end.
         A crossing road or a nearby disconnected endpoint is not a join. }
       if (Abs(Other.Width-Near.Width)>0.30) or (Other.PerpDist<Near.PerpDist+0.45) then Exit;
@@ -1048,6 +1072,10 @@ var
       before the broad roadway-over-footpath preference, not just in hold. }
     if ConnectedRawExit(I,A,B) then Exit(True);
     if ConnectedRawExit(I,B,A) then Exit(False);
+    if (A.IsBridge<>B.IsBridge) and A.Motor and B.Motor then begin
+      if RecordedLine(I,A,B) then Exit(True);
+      if RecordedLine(I,B,A) then Exit(False);
+    end;
     Result:=CandBetterThan(A,B);
   end;
 
@@ -1145,6 +1173,7 @@ var
       C.FootZ      := LCz;
       C.AngleDeg   := 0;
       C.WayId      := AWay;
+      C.Motor      := LS^.MotorA<>0;
       C.IsBridge   := LS^.IsBridge;   { BRIDGE_SNAP }
       C.Width      := LS^.Width;      { EXIT_PRIORITY }
       Result       := True;
@@ -1202,6 +1231,7 @@ var
       Cand.FootZ      := LCz;
       Cand.AngleDeg   := 0;
       Cand.WayId      := LS^.WayId;
+      Cand.Motor      := LS^.MotorA<>0;
       Cand.IsBridge   := LS^.IsBridge;
       Cand.Width      := LS^.Width;
       if (not HasAny) or CandBetterThan(Cand, C) then
@@ -1381,6 +1411,22 @@ var
       QX,QZ,DX0,DZ0,Dist,RTx,RTz:Single;
     Inner,Duplicate,Have:Boolean; Pick:TCandidate;
 
+    function RecordedArm(Pt:Integer):Boolean;
+    var T,Src:Integer;
+    begin
+      Result:=False;
+      Src:=ChosenSeg[Pt];
+      if (Src<0) or (Segs[Src].MotorA=0) or (ChosenWay[Pt]=W) then Exit;
+      { A ramp may join in the middle of a continuous OSM way. Once the
+        measured track is following that ramp, do not extend the main
+        deck through it to a different portal. }
+      if ((Pt=0) or (Original[Pt-1]<>ChosenWay[Pt])) and
+         ((Pt=N-1) or (Original[Pt+1]<>ChosenWay[Pt])) then Exit;
+      if (Projection.Project(Centers[Pt])-RouteLocal[Pt]).Length>0.75 then Exit;
+      for T in Own do
+        if MotorJoin(Segs[Src],Segs[T]) then Exit(True);
+    end;
+
     function CandidateAt(Pt:Integer;out C:TCandidate):Boolean;
     var V,R,M:Integer; S0:^TSnapSegment; NearPortal:Boolean;
     begin
@@ -1482,6 +1528,7 @@ var
             while (Idx>=0) and (Idx<N) and
               (Abs(CumLen[Idx]-CumLen[StopAt])<=150) do
             begin
+              if RecordedArm(Idx) then Break;
               Have:=CandidateAt(Idx,Pick);
               if not Have then Break;
               PlaceSnap(Idx,Pick);
@@ -1609,6 +1656,7 @@ begin
             PtCands[FI][K].Perp     := FD;
             PtCands[FI][K].Signed   := FSigned;
             PtCands[FI][K].AngleDeg := FAng;
+            PtCands[FI][K].Motor    := S^.MotorA<>0;
             PtCands[FI][K].Width    := S^.Width;   { EXIT_PRIORITY }
           end;
           Break;
@@ -1622,6 +1670,7 @@ begin
           Perp     := FD;
           Signed   := FSigned;
           AngleDeg := FAng;
+          Motor    := S^.MotorA<>0;
           Width    := S^.Width;   { EXIT_PRIORITY }
         end;
       end;
@@ -1758,6 +1807,7 @@ begin
       Cand.FootX    := Cx;
       Cand.FootZ    := Cz;
       Cand.WayId    := S^.WayId;
+      Cand.Motor    := S^.MotorA<>0;
       Cand.IsBridge := S^.IsBridge;   { BRIDGE_SNAP }
       Cand.Width    := S^.Width;      { EXIT_PRIORITY / ROAD_OVER_PATH }
 

@@ -9,6 +9,42 @@ var Checks:Integer;
 procedure Check(Value:Boolean;const Msg:string);
 begin Inc(Checks);if not Value then raise Exception.Create(Msg) end;
 
+procedure FoldedVerge;
+var R:TAmbientRoute;I:Integer;Stop:Single;
+  procedure Load(const Points:array of TVector3);
+  var J:Integer;
+  begin
+    R:=Default(TAmbientRoute);
+    R.Count:=Length(Points);
+    for J:=0 to R.Count-1 do begin
+      R.Widths[J]:=5.5;
+      R.Points[J]:=Points[J];
+      if J>0 then R.Length:=R.Length+(Points[J]-Points[J-1]).Length;
+    end;
+  end;
+begin
+  { A narrow hairpin, with a second lane occupying the apparent verge
+    for over ten metres on the approach. Mirror it to walk on the outside. }
+  Load([Vector3(-30,0,0),Vector3(-15,0,0),Vector3(-5,0,0),Vector3(0,0,0),
+    Vector3(-4,0,2),Vector3(-15,0,5),Vector3(-30,0,9)]);
+  Stop:=PedestrianRouteEnd(R,5)-8;
+  Check((Stop>3) and (Stop<=8),'walker must stop clear of the return lane');
+  R.Footway:=True;
+  Check(PedestrianRouteEnd(R,5)=R.Length,'independent sidewalk uses its own path');
+  R.Footway:=False;
+  Check(PedestrianRouteEnd(R,31)=R.Length,'ignore bends behind the spawn');
+  for I:=0 to R.Count-1 do R.Points[I].Z:=-R.Points[I].Z;
+  Check(PedestrianRouteEnd(R,5)=R.Length,'no fold along the outside');
+  Load([Vector3(-22,0,0),Vector3(-5,0,0),Vector3(0,0,0),
+    Vector3(3.2,0,3.8),Vector3(3.2,0,9),Vector3(-12,0,18)]);
+  Check(PedestrianRouteEnd(R,6)=R.Length,'regular turns keep the whole walk');
+  Load([Vector3(-20,0,0),Vector3(0,0,0),Vector3(2,0,2),Vector3(2,0,16)]);
+  Check(PedestrianRouteEnd(R,5)=R.Length,'short usable straight');
+  R.Widths[1]:=9;R.Widths[2]:=9;
+  Check(PedestrianRouteEnd(R,5)<R.Length,'two corner offsets consume the same straight');
+  Writeln('PASS folded inner verge, return lane, outer edge and ordinary bends');
+end;
+
 procedure FaceParameters;
 var Neutral,Custom,Loaded:TRiderBodyParameters;Doc:TJSONObject;
 begin
@@ -451,4 +487,4 @@ begin
     Writeln('PASS planted walker keeps pose on a sloping verge between worker results');
   finally A.Free;Ground.Free;Owner.Free end;
 end;
-begin PedestrianRotation;Sidewalk;FaceParameters;ShoulderParameters;ShoulderCatalog;Profiles;CheckSharedFits;BalancedVisualPool;Roads;Motion;IndependentSlots;Writeln('AMBIENT_PEOPLE_OK checks=',Checks) end.
+begin FoldedVerge;PedestrianRotation;Sidewalk;FaceParameters;ShoulderParameters;ShoulderCatalog;Profiles;CheckSharedFits;BalancedVisualPool;Roads;Motion;IndependentSlots;Writeln('AMBIENT_PEOPLE_OK checks=',Checks) end.

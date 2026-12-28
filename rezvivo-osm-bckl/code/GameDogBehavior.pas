@@ -4,10 +4,10 @@ unit GameDogBehavior;
 
 interface
 
-uses CastleVectors, GameSpectatorBehavior, GameDogModels, GameDogMotion, GameDogLead, GameDogFooting;
+uses CastleVectors, GameSpectatorBehavior, GameDogModels, GameDogMotion, GameDogLead, GameDogFooting, GameDogRoute;
 
 const
-  LeadCount = 2;
+  LeadCount = DogLeadSlots;
   DogMarkLimit = 24;
   TrailSamples = 57;
   StationStep = 1.20;
@@ -22,6 +22,8 @@ type
     Action: TDogAction;
     Breed: TDogBreed;
     Serial, Owner: Integer;
+    ContactPoint,ContactHeading: TVector3;
+    Blocked: Boolean;
     Target: QWord;
     Position, Forward, SamplePoint, LastStepCenter, LastStepHeading: TVector3;
     Motion: TDogMotion;
@@ -52,14 +54,14 @@ procedure StartCompanion(out Dog: TDogState; Serial, Owner: Integer;
   Breed: TDogBreed; const P,Forward: TVector3; WidthLimit: Single);
 procedure WalkCompanion(var Dog: TDogState; const Model: TDogModel;
   const P,Forward: TVector3; Speed,WidthLimit,GroundY,Grade,Dt: Single;
-  Surface: TSpectatorSurfaceQuery = nil);
+  Surface: TSpectatorSurfaceQuery = nil; Contacts: PDogContacts = nil);
 function AddDogStation(var Trail: TDogTrail; const P: TVector3): Boolean;
 function TrailPoint(const Trail: TDogTrail; At: Single): TVector3;
 procedure StartLooseDog(out Dog: TDogState; Serial: Integer; Breed: TDogBreed;
   const Trail: TDogTrail; Duration: Single);
 procedure StepLooseDog(var Dog: TDogState; const Model: TDogModel;
   const Trail: TDogTrail; const Riders: TSpectatorPassers; Dt: Single;
-  Surface: TSpectatorSurfaceQuery = nil);
+  Surface: TSpectatorSurfaceQuery = nil; Contacts: PDogContacts = nil);
 procedure GroundDog(var Dog: TDogState; const Model: TDogModel;
   Y,Pitch,Bank: Single);
 
@@ -263,13 +265,43 @@ begin
   Velocity:=Velocity-(Normal*0.91+Dog.Forward*0.13)*Dog.LeadPull;
 end;
 
+{ Resolve the proposed pose before lead, foot locks, gait and tracks see it.
+  The head, breathing and pursuit clock keep running while the feet rest. }
+function ContactStop(var Dog: TDogState; const Model: TDogModel;
+  Contacts: PDogContacts; const Start,Heading,Proposed: TVector3): Boolean;
+begin
+  Result:=False;
+  if Contacts<>nil then begin
+    { Recheck the rejected sweep before accelerating from rest. Otherwise
+      the much shorter first step clears and produces repeated little lunges.
+      A runner is free to abandon the chase, turn, and go home. }
+    if Dog.Blocked and (Dog.Action in [daWalking,daRunning,daReturning]) then
+      Result:=not DogStepClear(Contacts^,Model,Start,Heading,Dog.ContactPoint,Dog.ContactHeading);
+    if not Result and not DogStepClear(Contacts^,Model,Start,Heading,Proposed,Dog.Forward) then begin
+      Result:=True;
+      Dog.ContactPoint:=Proposed;
+      Dog.ContactHeading:=Dog.Forward;
+    end;
+  end;
+  Dog.Blocked:=Result;
+  if Result then begin
+    Dog.Forward:=Heading;
+    Dog.Speed:=0;
+    Dog.SideSpeed:=0;
+    Dog.Motion.Speed:=0;
+    Dog.Motion.TurnRate:=0;
+  end;
+end;
+
 procedure WalkCompanion(var Dog: TDogState; const Model: TDogModel;
   const P,Forward: TVector3; Speed,WidthLimit,GroundY,Grade,Dt: Single;
-  Surface: TSpectatorSurfaceQuery);
-var F,R,Gap,V,Old,SideGoal: TVector3;
+  Surface: TSpectatorSurfaceQuery; Contacts: PDogContacts);
+var F,R,Gap,V,Old,SideGoal,Start,Heading: TVector3;
     A,T,Side,Ahead,L,Desired,Drift,Sniff,Look,Steps,ToOwner,Glance,Pitch,Tension: Single;
 begin
   if (Dt<=0) or (Dog.Action<>daWalking) then Exit;
+  Start:=Dog.Position;
+  Heading:=Dog.Forward;
   F:=DogHeading(Forward);
   R:=DogRight(F);
   T:=Dog.Motion.Clock;
@@ -327,6 +359,11 @@ begin
   { Hard length bound after an actor is moved by recovery or sharp steering. }
   Gap:=Dog.Position-P; Gap.Y:=0;
   if Gap.LengthSqr>Sqr(1.29) then Dog.Position:=P+Gap.Normalize*1.29;
+  if ContactStop(Dog,Model,Contacts,Start,Heading,Dog.Position) then begin
+    Dog.Position:=Start;
+    Old:=Start;
+    Gap:=Start-P;Gap.Y:=0;
+  end;
   TrackLead(Dog.Guide,P,F,Dog.Position);
   Steps:=Sqrt(Dot(Dog.Position-Old,Dog.Position-Old))/Max(0.001,Dt);
   Sniff:=Ramp((0.84-Sin(T*1.23))*0.84)*Ramp((1.05-Dog.Speed)/0.88);
@@ -508,13 +545,13 @@ end;
 
 procedure StepLooseDog(var Dog: TDogState; const Model: TDogModel;
   const Trail: TDogTrail; const Riders: TSpectatorPassers; Dt: Single;
-  Surface: TSpectatorSurfaceQuery);
+  Surface: TSpectatorSurfaceQuery; Contacts: PDogContacts);
 const MaxPace: array[TDogBreed] of Single = (10.4,9.3,10.8,5.6);
 var
   Target: Integer;
   Ahead,Limit,Gap,Wish,Look,Nod,Sniff,Alert,T,LengthLeft,L,Stride,Pitch,
-  A,Travel,ReturnDir,CrossGrade: Single;
-  V,Line,Tangent,Goal,Pt,Next,Prev: TVector3;
+  A,Travel,ReturnDir,CrossGrade,Station,Escape: Single;
+  V,Line,Tangent,Goal,Pt,Next,Prev,Heading: TVector3;
 begin
   if (Dt<=0) or (Trail.Count<3) or (Dog.Action in [daAbsent,daWalking]) then Exit;
   Dog.Elapsed:=Dog.Elapsed+Dt;
@@ -615,6 +652,9 @@ begin
     if Dog.Action=daReturning then ReturnDir:=-1;
     Goal:=Tangent*ReturnDir;
   end;
+  Heading:=Dog.Forward;
+  Station:=Dog.Station;
+  Escape:=Dog.Escape;
   ClearPassingRiders(Dog,Tangent,Riders,Dt);
   if Dog.Action in [daRunning,daSlowing,daReturning] then
     Goal:=DogHeading(Goal*Max(2.4,Dog.Speed)+DogRight(Tangent)*(Dog.Side*Dog.SideSpeed));
@@ -628,20 +668,27 @@ begin
   Tangent:=TrailDirection(Trail,Dog.Station);
   Pt:=Pt+DogRight(Tangent)*(Dog.Escape*Dog.Side);
   Pt.Y:=Pt.Y+Dog.Escape*CrossGrade;
-  Prev:=TrailPoint(Trail,Dog.Station-0.52);
-  Next:=TrailPoint(Trail,Dog.Station+0.52);
-  L:=Max(0.1,Sqrt(Dot(Next-Prev,Next-Prev)));
-  Pitch:=(Next.Y-Prev.Y)/L;
+  if ContactStop(Dog,Model,Contacts,Dog.Position,Heading,Pt) then begin
+    Dog.Station:=Station;
+    Dog.Escape:=Escape;
+    Pt:=Dog.Position;
+  end;
   Stride:=Min(MaxPace[Dog.Breed]+0.3,Sqrt(Dot(Pt-Dog.Position,Pt-Dog.Position))/Max(Dt,0.001));
   { Let the paws take short steps on a turn in place. }
   Travel:=Stride;
   Stride:=Max(Stride,Abs(Dog.Motion.TurnRate)*Model.Withers*0.43);
   Dog.Motion.PivotFraction:=1-Travel/Max(0.001,Stride);
-  Dog.Position:=Pt;
-  { Both grades were measured at survey time. Rotate the tangent plane
-    under the paws during the turn back towards the starting point. }
-  V:=Tangent*Pitch+DogRight(Tangent)*(CrossGrade*Dog.Side);
-  GroundDog(Dog,Model,Pt.Y,Dot(Dog.Forward,V),-Dot(DogRight(Dog.Forward),V));
+  if not Dog.Blocked then begin
+    Dog.Position:=Pt;
+    Prev:=TrailPoint(Trail,Dog.Station-0.52);
+    Next:=TrailPoint(Trail,Dog.Station+0.52);
+    L:=Max(0.1,Sqrt(Dot(Next-Prev,Next-Prev)));
+    Pitch:=(Next.Y-Prev.Y)/L;
+    { Both grades were measured at survey time. Rotate the tangent plane
+      under the paws during the turn back towards the starting point. }
+    V:=Tangent*Pitch+DogRight(Tangent)*(CrossGrade*Dog.Side);
+    GroundDog(Dog,Model,Pt.Y,Dot(Dog.Forward,V),-Dot(DogRight(Dog.Forward),V));
+  end;
   Animate(Dog,Model,Stride,Look,Nod,Sniff,Alert,Dt,Surface);
 end;
 

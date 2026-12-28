@@ -25,8 +25,10 @@ begin
   SetLength(Result,Model.TreeCount);
   for I:=0 to Model.TreeCount-1 do begin
     T:=Model.Trees[I];
-    if T.IsShrub then R:=EnsureRange(0.7+T.Scale*0.39,0.85,1.65)
-    else R:=EnsureRange(1.55+T.Scale*0.14,1.9,4.2);
+    { This is wear at the foot of the plant, not the crown shadow. A
+      metre-wide trunk should not clear an eight-metre disk of grass. }
+    if T.IsShrub then R:=EnsureRange(0.55+T.Scale*0.29,0.72,1.36)
+    else R:=EnsureRange(1.05+T.Scale*0.085,1.35,3.05);
     Result[I]:=Vector4(CenterX+T.X*ScaleX,T.Y,CenterZ+T.Z,R);
   end;
 end;

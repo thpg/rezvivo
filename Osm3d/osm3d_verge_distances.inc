@@ -176,6 +176,17 @@ begin
       { z is unused for these land materials. Keep x in metres, shared
         with live grass, without adding a mesh attribute or tile payload. }
       Style[I*4+2]:=CurbInfluence[Comp.Verts[I].PoolIdx]*(1/255);
-    end else Result[I]:=FarLand;
+    end else begin
+      Result[I]:=FarLand;
+      { A trail normally meets intact grass. Where it opens onto a road
+        the shared vertex is already on worn soil. Copy the very same
+        distance to the trail, using a quarter of the rounded style word.
+        No extra varying or change to the trail edge / blade masks. }
+      if HasTrail and (Comp.MatIdOf(I)=GROUND_MAT_ROAD_FOOTWAY) and
+         (Style[I*4+2]>=ROAD_STYLE_UNPAVED) then begin
+        D:=Dist[Comp.Verts[I].PoolIdx];
+        if D<4 then Style[I*4+2]+=(4-Max(0.0,D))/16;
+      end;
+    end;
   MergeBankRoots;
 end;

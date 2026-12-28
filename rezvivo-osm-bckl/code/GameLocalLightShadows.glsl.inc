@@ -8,7 +8,7 @@
 '    int base=int(fx_contact_span.x);' + #10 +
 '    if(any(lessThan(eye,fx_shadow_pose[base].xyz)) ||' + #10 +
 '       any(greaterThan(eye,fx_shadow_pose[base+1].xyz)))return 0.;' + #10 +
-'    float shade=0.;' + #10 +
+'    float shade=0.,bodyShade=0.;' + #10 +
 '    for(int i=0;i<FX_CONTACT_LIMIT;i++){' + #10 +
 '        if(float(i)>=fx_contact_span.y)break;' + #10 +
 '        vec4 c=fx_shadow_pose[base+2+2*i];' + #10 +
@@ -26,7 +26,7 @@
 '            float dy=abs(h-along*dot(axis.xyz,up));' + #10 +
 '            float plane=1.-smoothstep(.031,.102,dy);' + #10 +
 '            float r=(radial*2.15+along*along)/r2;' + #10 +
-'            shade=max(shade,-axis.w*plane*exp2(-1.83*r));' + #10 +
+'            bodyShade=max(bodyShade,-axis.w*plane*exp2(-1.83*r));' + #10 +
 '            continue;' + #10 +
 '        }' + #10 +
 '        float stretch=step(.5,dot(axis.xyz,axis.xyz));' + #10 +
@@ -35,7 +35,9 @@
 '        float soft=.12*(1.-smoothstep(.04,3.95,r));' + #10 +
 '        shade=max(shade,axis.w*atGround*(core+soft));' + #10 +
 '    }' + #10 +
-'    return shade;' + #10 +
+'    // The soft occlusion beneath a torso should not erase a weaker' + #10 +
+'    // contact at the toes. Overlapping feet still count only once.' + #10 +
+'    return shade+bodyShade*(1.-shade);' + #10 +
 '}' + #10 +
 '' + #10 +
 '// This is also the offset of the next data block at i == fx_shadow.z.' + #10 +

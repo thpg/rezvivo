@@ -33,12 +33,15 @@ in vec3 vShadowRelative;
 vec3 gcForestBed(vec3 turf,vec2 p,float shelter,float fall,float footprint,float d){
   if(shelter<.01 && fall<.01)return turf;
   float small=1.-smoothstep(.012,.058,footprint);
-  float pile=gcGrassNoise(vec2(p.x+p.y,p.y-p.x),255u);
-  float grain=small>0.?gcGrassNoise(p*8.,2047u)-.5:0.;
-  float wear=smoothstep(.29,.98,shelter+.36*(pile-.5)+.22*grain);
+  // Filter scattered leaves separately from the irregular root bed.
+  // The interpolation must reach the same mean as the samples it replaces.
+  float pile=footprint<1. ? mix(gcGrassNoise(vec2(p.x+p.y,p.y-p.x),255u),.5,
+    smoothstep(.16,1.,footprint)) : .5;
+  float grain=small>0.?(gcGrassNoise(p*8.,2047u)-.5)*small:0.;
+  float wear=smoothstep(.36,1.,shelter+.62*(pile-.5)+.25*grain);
   float coverage=clamp(.057+.17*wear+fall*(.11+.63*shelter),0.,1.);
   vec3 soil=vec3(.31,.237,.147)*(.77+.3*pile+.26*grain);
-  vec3 bed=mix(turf,soil,.81*wear);
+  vec3 bed=mix(turf,soil,.75*wear);
   vec3 mean=mix(vec3(.397,.293,.156),vec3(.71,.436,.132),fall);
   bed=mix(bed,mean,coverage*(.13+.14*pile));
   float detail=small*(1.-smoothstep(14.,42.,d));

@@ -2,46 +2,57 @@ program StairGeometryTests;
 {$mode objfpc}{$H+}
 uses SysUtils,Math,CastleVectors,fpjson,jsonparser,Osm3dGeoMath,Osm3dOsmData,
   Osm3dHeightmap,Osm3dGeomTerrain,Osm3dGeomSteps,Osm3dGroundComposite,Osm3dGeomMesh,
-  Osm3dEnvironmentLayout,Osm3dKnowledgeProperties,Osm3dGeomRoads,Osm3dRoadSurface;
+  Osm3dEnvironmentLayout,Osm3dKnowledgeProperties,Osm3dGeomRoads,Osm3dRoadSurface,Osm3dWalkFittings;
 var D:TOSMDataset;W:TOSMWay;P:TLocalProjection;H:THeightmap;S:TTerrainSampler;
   C,Copied:TGroundCompositeMesh;I,J,Run,Tops,Risers:Integer;A,B,V,N:TVector3;
   Q:TJSONData;T:string;MV:TMeshVertex;UA,UB,UC:TVector2;
 procedure Check(B:Boolean;const Text:string);
 begin if not B then raise Exception.Create(Text) end;
-procedure CheckLevelledBase;
+procedure CheckLevelledBase(Automatic,Descending:Boolean);
 var R:TStairRibbons;G:TGroundCompositeMesh;F,J,K:Integer;
-  Blocks:array[0..3] of Integer;A,B,C:TVector3;H:Single;
+  Plan:TWalkFittings;
+  Blocks:array[0..31] of Integer;A,B,C:TVector3;H,Slope:Single;Expected:Integer;
   function Corner(X,Z,U:Single):Integer;
   var V:TMeshVertex;
   begin
     V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);V.OsmId:=W.Id;
-    V.Position:=Vector3(X,116+(Z-2)*0.05,Z);V.UV:=Vector2(U,(Z-2)/10);
+    V.Position:=Vector3(X,116+(Z-2)*Slope,Z);V.UV:=Vector2(U,(Z-2)/10);
     Result:=G.AppendVertex(V,GROUND_MAT_ROAD_FOOTWAY);
   end;
 begin
   { The road is levelled well above the input heightmap. Four steps
     must use the final ramp, including a cut in the middle of a face. }
+  Plan:=Default(TWalkFittings);
   R:=nil;SetLength(R,1);R[0].Way:=W;SetLength(R[0].Edges,2);
   for K:=0 to 1 do with R[0].Edges[K] do begin
     Left.X:=-6.5;Right.X:=-5;Left.Z:=2+K*16;Right.Z:=Left.Z;AccumLen:=K*16;
   end;
+  if Automatic then begin
+    W.Tags.Add('step_count','0');Slope:=0.32;Expected:=32;
+    if Descending then Slope:=-Slope
+  end else begin Slope:=0.05;Expected:=4 end;
   G:=TGroundCompositeMesh.Create('ramp');
   try
     Blocks[0]:=Corner(-6.5,2,0);Blocks[1]:=Corner(-6.5,18,0);
     Blocks[2]:=Corner(-5,18,1);Blocks[3]:=Corner(-5,2,1);
     G.AppendTriangle(Blocks[0],Blocks[1],Blocks[2]);G.AppendTriangle(Blocks[0],Blocks[2],Blocks[3]);
-    Check(AppendStairWays(D,P,S,G,R)=1,'missing levelled stairway');
+    Check(AppendStairWays(D,P,S,G,R,@Plan)=1,'missing levelled stairway');
+    Check(Plan.Count>4,'missing outside stair rails');
+    for I:=0 to Plan.Count-1 do with Plan.Items[I] do begin
+      Check((A.Y>98) and (B.Y>98) and (A.Y<140) and (B.Y<140),'rail left the profile');
+      if Radius>0 then Check((A-B).Length<3,'handrail includes unused guide storage')
+    end;
     FillChar(Blocks,SizeOf(Blocks),0);
     for F:=2 to G.TriangleCount-1 do begin
       J:=F*3;
       A:=G.PositionOf(G.Indices[J]);B:=G.PositionOf(G.Indices[J+1]);C:=G.PositionOf(G.Indices[J+2]);
       if TVector3.CrossProduct(B-A,C-A).Y<0.0001 then Continue;
-      K:=Floor(((A.Z+B.Z+C.Z)/3-2)/4);
-      Check(InRange(K,0,3),'outside the flight');Inc(Blocks[K]);
-      H:=116+0.2*(K+1);
+      K:=Floor(((A.Z+B.Z+C.Z)/3-2)*Expected/16);
+      Check(InRange(K,0,Expected-1),'outside the flight');Inc(Blocks[K]);
+      H:=116+Slope*16/Expected*(K+Ord(not Descending));
       Check(InRange(A.Y-H,0.006,0.012),'tread floats above or intersects the levelled ramp');
     end;
-    for K:=0 to 3 do Check(Blocks[K]=2,'a tread was dropped during draping');
+    for K:=0 to Expected-1 do Check(Blocks[K]=2,'a tread was dropped during draping');
   finally G.Free end;
 end;
 begin
@@ -51,7 +62,7 @@ begin
   for I:=0 to 7 do for J:=0 to 7 do H[I,J]:=100+J;
   D.AddNode(TOSMNode.Create(1,TLatLon.Make(59.75002,60.1801)));
   D.AddNode(TOSMNode.Create(2,TLatLon.Make(59.75018,60.1801)));
-  W:=TOSMWay.Create(1);W.NodeRefs:=[1,2];W.Tags.Add('highway','steps');W.Tags.Add('step_count','24');W.Tags.Add('width','4');D.AddWay(W);
+  W:=TOSMWay.Create(1);W.NodeRefs:=[1,2];W.Tags.Add('highway','steps');W.Tags.Add('handrail','yes');W.Tags.Add('step_count','24');W.Tags.Add('width','4');D.AddWay(W);
   S:=TTerrainSampler.Create(H,P,1,13);
   try
    for Run:=0 to 1 do begin
@@ -113,7 +124,9 @@ begin
      Check(Risers=8,'extra riser at an intermediate bend');
     finally C.Free end;
    end;
-   CheckLevelledBase;
+   CheckLevelledBase(False,False);
+   CheckLevelledBase(True,False);
+   CheckLevelledBase(True,True);
    W.Tags.Add('surface','wood');
    Check(TRoadBuilder.ParseRoadParams(W.Tags).SurfaceKind=ROAD_SURFACE_WOOD,'wooden steps lost OSM surface');
    Check(RoadUnpavedKind(ROAD_SURFACE_WOOD)=0,'timber treated as a dirt verge');

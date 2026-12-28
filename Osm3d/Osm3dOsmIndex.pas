@@ -52,6 +52,10 @@ type
   TOsmRoadIndex = class
   private
     type
+      TPortal = record
+        X,Z,UX,UZ,Half:Single;
+        Node:Int64
+      end;
       TAdjMap  = specialize TDictionary<Int64, TRoadAdjArray>;
       TKindMap = specialize TDictionary<Int64, Integer>;
     const
@@ -68,6 +72,7 @@ type
     FCellSegs:  array of Integer;
     FPoiX, FPoiZ: array of Single;
     FPoiN: Integer;
+    FPortals:array of TPortal;
   public
     constructor Build(ADataset: TOSMDataset; AProjection: TLocalProjection);
     destructor Destroy; override;
@@ -87,6 +92,9 @@ type
     { Есть ли POI-остановка (platform/bus_stop) в радиусе ARadius. }
     { Project the entire proposed car footprint against mapped corridors.
       Explicit roadside bays may overlap their motor lane, never a path. }
+    { First part of a transverse retaining wall inside a motor tunnel
+      opening, expressed in metres along the wall. }
+    function PortalGap(X,Z,UX,UZ,StartM,EndM:Single;out A,B:Single):Boolean;
     function BlocksParking(X,Z,FX,FZ,HalfLen,HalfWidth:Single; CheckMotor:Boolean):Boolean;
     function HasPoiStopWithin(APx, APz, ARadius: Single): Boolean;
 
@@ -129,10 +137,43 @@ var
   AdjCnt: TKindMap;   { фактические степени узлов (Length в FAdj — ёмкость) }
   CntPair: specialize TPair<Int64, Integer>;
   P:    TVector3;
-  PrevOK, HaveBox, Vehic: Boolean;
+  PrevOK, HaveBox, Vehic, Bore: Boolean;
+  PortalCount: Integer;
   Ax, Az, Bx, Bz, Margin: Single;
   MinX, MinZ, MaxX, MaxZ: Single;
   CX0, CX1, CZ0, CZ1, CX, CZ, CI: Integer;
+
+  procedure AddPortal(X,Z,DX,DZ:Single;Id:Int64);
+  var Run:Single;
+  begin
+    Run:=Hypot(DX,DZ);if Run<0.01 then Exit;
+    if PortalCount=Length(FPortals) then SetLength(FPortals,PortalCount*2+8);
+    with FPortals[PortalCount] do begin
+      UX:=DX/Run;UZ:=DZ/Run;Half:=RP.Width*0.5+0.28;Node:=Id
+    end;
+    FPortals[PortalCount].X:=X;FPortals[PortalCount].Z:=Z;
+    Inc(PortalCount)
+  end;
+
+  procedure KeepOuterPortals;
+  var N,J,Other,Used:Integer;A:TRoadAdjArray;W:TOSMWay;
+  begin
+    Used:=0;
+    for N:=0 to PortalCount-1 do begin
+      Other:=0;
+      if FAdj.TryGetValue(FPortals[N].Node,A) then
+        for J:=0 to High(A) do begin
+          W:=A[J].Way;
+          if ((A[J].Pos=0) or (A[J].Pos=High(W.NodeRefs))) and
+             OsmWayIsTunnel(W.Tags) and (W.Tags.GetLower('tunnel')<>'building_passage') and
+             (TRoadBuilder.ParseRoadParams(W.Tags).Kind in [rkMajor,rkSecondary,rkMinor,rkService]) then
+            Inc(Other)
+        end;
+      if Other>1 then Continue;
+      FPortals[Used]:=FPortals[N];Inc(Used)
+    end;
+    SetLength(FPortals,Used)
+  end;
 
   procedure CellRangeOf(const S: TIdxSeg; out AX0, AZ0, AX1, AZ1: Integer);
   var
@@ -174,7 +215,7 @@ begin
   AdjCnt := TKindMap.Create;
   try
   { один проход по ways: классификация + adjacency + сегменты проезжих }
-  SegCap := 0;
+  SegCap := 0;PortalCount:=0;
   HaveBox := False;
   MinX := 0; MinZ := 0; MaxX := 0; MaxZ := 0;
   for Way in ADataset.Ways.Values do
@@ -213,6 +254,8 @@ begin
       FMaxParkingMargin := Max(FMaxParkingMargin,Margin)
     end;
     if (not Vehic) and (Margin=0) then Continue;
+    Bore:=Vehic and (RP.Kind in [rkMajor,rkSecondary,rkMinor,rkService]) and
+      OsmWayIsTunnel(Way.Tags) and (Way.Tags.GetLower('tunnel')<>'building_passage');
     PrevOK := False;
     Ax := 0; Az := 0;
     for I := 0 to High(Way.NodeRefs) do
@@ -223,6 +266,10 @@ begin
       Bx := P.X; Bz := P.Z;
       if PrevOK then
       begin
+        if Bore then begin
+          if I=1 then AddPortal(Ax,Az,Bx-Ax,Bz-Az,Way.NodeRefs[0]);
+          if I=High(Way.NodeRefs) then AddPortal(Bx,Bz,Ax-Bx,Az-Bz,Way.NodeRefs[I])
+        end;
         if FSegN >= SegCap then
         begin
           if SegCap = 0 then SegCap := 4096 else SegCap := SegCap * 2;
@@ -254,6 +301,7 @@ begin
     SetLength(Lst, CntPair.Value);
     FAdj[CntPair.Key] := Lst;
   end;
+  KeepOuterPortals;
   finally
     AdjCnt.Free;
   end;
@@ -319,6 +367,26 @@ begin
     Inc(K);
   end;
   FPoiN := K;
+end;
+
+function TOsmRoadIndex.PortalGap(X,Z,UX,UZ,StartM,EndM:Single;out A,B:Single):Boolean;
+var I:Integer;DX,DZ,Across,Centre,Along,Extent,L,H:Single;
+begin
+  Result:=False;A:=EndM;B:=EndM;
+  for I:=0 to High(FPortals) do begin
+    DX:=FPortals[I].X-X;DZ:=FPortals[I].Z-Z;
+    Along:=DX*UX+DZ*UZ;
+    if (Along<StartM-FPortals[I].Half-3) or (Along>EndM+FPortals[I].Half+3) then Continue;
+    Across:=UX*FPortals[I].UZ-UZ*FPortals[I].UX;
+    if Abs(Across)<0.80 then Continue;  { keep longitudinal wings }
+    Centre:=(DX*FPortals[I].UZ-DZ*FPortals[I].UX)/Across;
+    if Abs((Centre*UX-DX)*FPortals[I].UX+(Centre*UZ-DZ)*FPortals[I].UZ)>2.5 then Continue;
+    Extent:=FPortals[I].Half/Abs(Across);
+    L:=Max(StartM,Centre-Extent);H:=Min(EndM,Centre+Extent);
+    if (H-L<0.001) or (L>A) then Continue;
+    if Result and (L=A) then B:=Max(B,H) else begin A:=L;B:=H end;
+    Result:=True
+  end
 end;
 
 destructor TOsmRoadIndex.Destroy;

@@ -657,6 +657,7 @@ type
       AppendVertex pools (pos,normal) then appends a composite vertex.
       Sequence: ReserveForSlice -> AppendVertex/AppendTriangle -> TrimArrays. }
     procedure ReserveForSlice(AVertCount, ATriCount: Integer);
+    procedure ReserveDetail(ExtraVertices,ExtraTris,ExtraPool:Integer);
     function  AddCompVert(APoolIdx: Integer; const AUV: TVector2;
                 AOsmId: Int64; AMatId: TGroundMaterialId): Integer;
     function  AppendVertex(const V: TMeshVertex;
@@ -735,6 +736,9 @@ type
       (len must equal Source.TriangleCount, else treated as untagged). }
     procedure Append(Source: TMesh; MaterialId: TGroundMaterialId;
                      const ASrcTriKeys: array of Int64); overload;
+    { Per-vertex overrides resolve mixed-material source batches before weld. }
+    procedure Append(Source:TMesh; MaterialId:TGroundMaterialId;
+                     const ASrcTriKeys:array of Int64;const Overrides:TMaterialIdArray); overload;
 
     { Strip-filtered append for the parallel weld: welds only the triangles
       whose centroid Z falls in [zLo, zHi), lazily welding just the vertices
@@ -1024,6 +1028,9 @@ begin
     '{' + #10 +
     '    vRoadCoord = roadCoord; vRoadStyle = roadStyle;' + #10 +
     '    // Keep side distances separate across triangles with different bank ids.' + #10 +
+    '#ifdef GC_BEACH_ROAD' + #10 +
+    '    vBeachDist=beachDist;' + #10 +
+    '#endif' + #10 +
     '    vDirtReach=vec4(0.);' + #10 +
     '    // The width channel of a clipped crossing landing holds whole-tile' + #10 +
     '    // trims, a shift in 15 cm steps and an optional single paving row.' + #10 +
@@ -1039,10 +1046,19 @@ begin
     '        vRoadCoord.zw=vec2(16.,-1.);' + #10 +
     '    }' + #10 +
     '    if(roadStyle.z>=1024. && roadCoord.z>0.){' + #10 +
-    '        vRoadStyle.xy=floor(roadStyle.xy+.5);' + #10 +
-    '        vec2 reach=(roadStyle.xy-vRoadStyle.xy)*64.;' + #10 +
-    '        float inset=reach.x<-.5 ? max(0.,roadCoord.z*.5-abs(roadCoord.y)) : 0.;' + #10 +
-    '        vDirtReach=vec4(max(reach,vec2(0)),roadCoord.w-floor(roadCoord.w+.5),inset);' + #10 +
+    '        if(mod(floor(roadStyle.z/512.),2.)>.5){' + #10 +
+    '            // Decode PackedBanks before rasterization. A missing bank' + #10 +
+    '            // stays almost 16 metres away, even when both words are zero.' + #10 +
+    '            vec2 words=max(roadStyle.xy,vec2(0.));' + #10 +
+    '            vRoadStyle.xy=floor(words/262144.);' + #10 +
+    '            vec2 pair=mod(words,262144.);' + #10 +
+    '            vDirtReach=(vec4(511.)-vec4(mod(pair,512.),floor(pair/512.)))/32.;' + #10 +
+    '        }else{' + #10 +
+    '            vRoadStyle.xy=floor(roadStyle.xy+.5);' + #10 +
+    '            vec2 reach=(roadStyle.xy-vRoadStyle.xy)*64.;' + #10 +
+    '            float inset=reach.x<-.5 ? max(0.,roadCoord.z*.5-abs(roadCoord.y)) : 0.;' + #10 +
+    '            vDirtReach=vec4(max(reach,vec2(0)),roadCoord.w-floor(roadCoord.w+.5),inset);' + #10 +
+    '        }' + #10 +
     '    }' + #10 +
     '    // On asphalt, a roadside code is categorical. Keep the two coverages' + #10 +
     '    // separate. Interpolating code 30 (kerb) towards zero (no soil)' + #10 +
@@ -1219,19 +1235,26 @@ begin
     '/* The same canopy display color for flat ground and rock transitions.' + #10 +
     '   Albedo already includes atlas variation, tint and the road halo.' + #10 +
     '   Footprint is supplied from unconditional derivatives in the caller. */' + #10 +
-    'vec3 gcGrassDisplayColor(vec3 albedoLin,vec2 localXZ,float footprint) {' + #10 +
+    'vec3 gcGrassDisplayColor(vec3 albedoLin,vec2 localXZ,float footprint,float bare) {' + #10 +
     '    vec3 lit=albedoLin*(vec3(0.55,0.64,0.50)' + #10 +
     '        +vec3(1.0,0.96,0.9)*(2.55*0.68))*0.55;' + #10 +
     '    vec2 phase=mod(mod(gc_ground_origin.xz,256.0)+gc_ground_origin_low.xz,256.0);' + #10 +
     '    vec3 displayColor=gc_LINEARtoSRGB(lit/(lit+vec3(1.0)));' + #10 +
+    '    // The dry canopy colour follows the turf. Exposed mineral soil' + #10 +
+    '    // retains the same value variation but little of the straw tint.' + #10 +
+    '    vec3 turf=vec3(1.);' + #10 +
+    '    if(rz_scene.w<1.){' + #10 +
+    '        turf=gcGrassSurface(localXZ+phase,footprint);' + #10 +
+    '        turf=mix(turf,vec3(dot(turf,vec3(.24,.63,.13))),.82*bare);' + #10 +
+    '    }' + #10 +
     '    if(rz_scene.w>0.){' + #10 +
     '        // Summer moisture patches colour the blades and soil, never the snow on top.' + #10 +
     '        float grain=1.;' + #10 +
     '        if(footprint<.45)grain+=.035*(gcGrassNoise((localXZ+phase)*4.,1023u)-.5)*(1.-smoothstep(.10,.45,footprint));' + #10 +
     '        if(rz_scene.w>=1.)return displayColor*grain;' + #10 +
-    '        return displayColor*mix(gcGrassSurface(localXZ+phase,footprint),vec3(grain),rz_scene.w);' + #10 +
+    '        return displayColor*mix(turf,vec3(grain),rz_scene.w);' + #10 +
     '    }' + #10 +
-    '    return displayColor*gcGrassSurface(localXZ+phase,footprint);' + #10 +
+    '    return displayColor*turf;' + #10 +
     '}' + #10 +
     '' + #10 +
     '/* streets-gl/shading.frag:99 — Fresnel-Schlick. */' + #10 +
@@ -1328,6 +1351,7 @@ begin
     '}' + #10 +
     '' + #10 +
     {$I shaders/ground_unpaved_blend.glsl.inc} +
+    {$I shaders/ground_rail_quay.glsl.inc} +
     {$I shaders/ground_wood.glsl.inc} +
     {$I shaders/ground_water_bank.glsl.inc} +
     {$I shaders/ground_paw_marks.glsl.inc} +
@@ -1607,8 +1631,9 @@ begin
     '    // Footway U spans its width; use the existing metric tangent before normalization.' + #10 +
     '    vec3 sidewalkCurb=vec3(0.0,0.0,1.0), sidewalkConcrete=vec3(0.0);' + #10 +
     '    // The fractional part below half a profile id marks a shared surface.' + #10 +
-    '    float roadJoin=roadBits>=1024. ? smoothstep(.006,.21,abs(vDirtReach.z))' + #10 +
-    '                                       : smoothstep(.009,.17,vRoadCoord.w-floor(vRoadCoord.w+.5));' + #10 +
+    '    bool junction=roadBits>=1024. && mod(floor(roadBits/512.),2.)>.5;' + #10 +
+    '    float roadJoin=junction ? 1. : (roadBits>=1024. ? smoothstep(.006,.21,abs(vDirtReach.z))' + #10 +
+    '        : smoothstep(.009,.17,vRoadCoord.w-floor(vRoadCoord.w+.5)));' + #10 +
     '    float walkEdge=100.;' + #10 +
     { Negative U marks the shared junction footprint (ROAD_JUNCTION_UV_SHIFT).
       It has no ribbon edge: the implicit sidewalk curb must not fill it. }
@@ -1686,14 +1711,19 @@ begin
     '    vec2 roadDx=dFdx(vRoadCoord.xy), roadDy=dFdy(vRoadCoord.xy);' + #10 +
     '    vec4 roadColor=vec4(0.0), roadNormal=vec4(0.5,0.5,1.0,0.0);' + #10 +
     '    vec4 diffSample;' + #10 +
+    '    bool roadSetts=matId>=24 && matId<=27 && roadBits==-3.;' + #10 +
     '    bool pathPavers=(matId==28 || matId==29) && roadBits==-2.;' + #10 +
-    '    if(pathPavers){' + #10 +
+    '    if(roadSetts){' + #10 +
+    '      diffSample=vec4(gcRoadSetts(rockPosition.xz,vRoadCoord.xy,max(length(rndLocalDx),length(rndLocalDy))),1.);' + #10 +
+    '    }else if(pathPavers){' + #10 +
     '      float lip=min(min(vRoadStyle.x,vRoadStyle.y),min(vRoadCoord.x,vRoadCoord.y));' + #10 +
     '      diffSample=vec4(gcPathPavers(rockPosition.xz,max(length(rndLocalDx),length(rndLocalDy)),lip),1.);' + #10 +
     '    }else if (proceduralRoad) {' + #10 +
     '      vec3 roadView=normalize(gLodToCamera);' + #10 +
     '      vec3 roadViewTS=vec3(dot(roadView,Tgeo),dot(roadView,Bgeo),dot(roadView,Ngeo));' + #10 +
-    '      rp_sample(vRoadCoord,vRoadStyle,roadDx,roadDy,roadViewTS,roadColor,roadNormal);' + #10 +
+    '      float seam=(matId>=24 && matId<=27 && vRoadCoord.w>=0.) ? roadJoin : 0.;' + #10 +
+    '      rp_sample(vRoadCoord,vRoadStyle,roadDx,roadDy,roadViewTS,' + #10 +
+    '                seam,rockPosition.xz,rndLocalDx,rndLocalDy,roadColor,roadNormal);' + #10 +
     '      // Area parking uses the bank interpolator only on plain asphalt.' + #10 +
     '      // Reject a boundary triangle mixing two unrelated coordinate frames.' + #10 +
     '      if(matId==13 && vDirtReach.z>.9999){' + #10 +
@@ -1764,7 +1794,7 @@ begin
     '       (0.5,0.5,1) unpacks to (0,0,0); useNormalMap branch uses' + #10 +
     '       vGroundNormalOS instead. */' + #10 +
     '    vec3 nrmSample = vec3(0.5, 0.5, 1.0);' + #10 +
-    '    if (useNormalMap && !flatGrass && !pathPavers) {' + #10 +
+    '    if (useNormalMap && !flatGrass && !pathPavers && !roadSetts) {' + #10 +
     '        if (proceduralRoad) {' + #10 +
     '          vec2 n=roadNormal.xy*2.0-1.0;' + #10 +
     '          nrmSample=vec3(roadNormal.xy,sqrt(max(0.0,1.0-dot(n,n)))*0.5+0.5);' + #10 +
@@ -1784,8 +1814,14 @@ begin
     '      vec3 curbNormal=normalize(vec3(slope,0.0,1.0))*0.5+0.5;' + #10 +
     '      nrmSample=mix(nrmSample,curbNormal,sidewalkCurb.x);' + #10 +
     '    }' + #10 +
+    '    float railTop=0.;' + #10 +
+    '    if(matId==30)railTop=gcTrackBed(vGroundUV,duv1,duv2,rockPosition.xz,rockFootprint,diffSample.rgb,nrmSample);' + #10 +
     '    vec3 pavingContact=vec3(100.,100.,-1.);' + #10 +
-    '    if(matId==12 && !proceduralRoad){' + #10 +
+    '    bool retaining=matId==12 && abs(Ngeo.y)<.055 && !proceduralRoad;' + #10 +
+    '    if(retaining){' + #10 +
+    '        float horizontal=abs(Ngeo.x)>abs(Ngeo.z) ? rockPosition.z : rockPosition.x;' + #10 +
+    '        diffSample.rgb=gcQuayStone(diffSample.rgb,vec2(horizontal,vGroundUV.y*10.),rockFootprint,nrmSample);' + #10 +
+    '    }else if(matId==12 && !proceduralRoad){' + #10 +
     '        pavingContact=gcPavingContact(vRoadCoord.xy,vRoadStyle);' + #10 +
     '        diffSample.rgb=gcPavedArea(diffSample.rgb,rockPosition.xz,vGroundUV*10.,max(length(rndLocalDx),length(rndLocalDy)),pavingContact);' + #10 +
     '        if(vRoadCoord.w<-.125){'+ #10 +
@@ -1847,10 +1883,10 @@ begin
     '    bool unpaved=proceduralRoad && roadBits>=1024.;' + #10 +
     '    if(unpaved){' + #10 +
     '      vec2 phase=mod(mod(gc_ground_origin.xz,256.)+gc_ground_origin_low.xz,256.);' + #10 +
-    '      if(mod(floor(roadBits/512.),2.)<.5)' + #10 +
-    '        vergeEdge=max(vRoadCoord.z*.5-abs(vRoadCoord.y)-vDirtReach.w,min(vDirtReach.x,vDirtReach.y));' + #10 +
-    '      landBlend=1.-rp_unpavedCoverage(vRoadCoord,roadBits,vergeEdge,vGroundLocalPos.xz+phase,vergePixel);' + #10 +
-    '      land=int(clamp(floor((vRoadCoord.y<0. ? vRoadStyle.x : vRoadStyle.y)+.5),0.,22.));' + #10 +
+    '      vergeEdge=rp_unpavedEdge(vRoadCoord,vDirtReach,junction);' + #10 +
+    '      landBlend=1.-rp_unpavedCoverage(vRoadCoord,vergeEdge,vGroundLocalPos.xz+phase,vergePixel);' + #10 +
+    '      bool first=junction ? min(vDirtReach.x,vDirtReach.z)<min(vDirtReach.y,vDirtReach.w) : vRoadCoord.y<0.;' + #10 +
+    '      land=int(clamp(floor((first ? vRoadStyle.x : vRoadStyle.y)+.5),0.,22.));' + #10 +
     '    }else if(proceduralRoad || matId==11){' + #10 +
     '      if(matId==13 || matId==11){' + #10 +
     '        vec2 ids=floor((vRoadStyle.zw-floor(vRoadStyle.zw+.5))*64.+.5)-1.;' + #10 +
@@ -1896,31 +1932,50 @@ begin
     '    }' + #10 +
     '    // One sediment / scatter evaluation per fragment, including the land' + #10 +
     '    // side of the boundary. Do not run the atlas for an opaque snow cover.' + #10 +
-    '    float wear=0.;' + #10 +
-    '    if(flatGrass && vRoadStyle.y>.5 && vRoadStyle.x<1.18 && vergePixel<.38 && rz_scene.w<1.){' + #10 +
-    '        float growth=gcVergeGrowth(mod(rockPosition.xz,256.),vRoadStyle.x);' + #10 +
-    '        wear=(1.-growth)*(1.-smoothstep(.12,.38,vergePixel));' + #10 +
-    '    }' + #10 +
+    '    // Take derivatives for all lanes in the quad before any edge branch.' + #10 +
+    '    // The grass carries distance to the road. On the paving, use distance' + #10 +
+    '    // to the chosen side, including tapers and joins of different widths.' + #10 +
+    '    float grassAcross=length(vec2(dFdx(vRoadStyle.x),dFdy(vRoadStyle.x)));' + #10 +
+    '    float roadEdge=unpaved ? vergeEdge : vRoadCoord.z*.5-abs(vRoadCoord.y);' + #10 +
+    '    float roadAcross=length(vec2(dFdx(roadEdge),dFdy(roadEdge)));' + #10 +
     '    bool grassBank=land==0 || land==1 || land==2 || land==8 || land==9;' + #10 +
     '    bool dirtBank=unpaved && grassBank;' + #10 +
+    '    bool grassLip=!unpaved && grassBank;' + #10 +
+    '    float shoulder=1.-smoothstep(.12,.38,vergePixel);' + #10 +
+    '    float wear=0.,landBare=0.;' + #10 +
+    '    if(flatGrass && vRoadStyle.y>.5 && vRoadStyle.x<1.18 && rz_scene.w<1.){' + #10 +
+    '        shoulder=gcBankCoverage(vergePixel,grassAcross);' + #10 +
+    '        if(shoulder>.001){' + #10 +
+    '            vec2 patchP=mod(rockPosition.xz,256.);' + #10 +
+    '            float growth=gcVergeGrowthFiltered(patchP,vRoadStyle.x,vergePixel,grassAcross);' + #10 +
+    '            wear=1.-growth;' + #10 +
+    '        }' + #10 +
+    '    }else if(dirtBank && landBlend>0. && (rz_scene.w<1. || landBlend<1.)){' + #10 +
+    '        // Keep a resolved shoulder at grazing angles on both meshes.' + #10 +
+    '        float fieldDistance=matId==28 ? 4.-16.*(vRoadStyle.z-roadBits) : 0.;' + #10 +
+    '        if(fieldDistance<1.18)shoulder=gcBankCoverage(vergePixel,roadAcross);' + #10 +
+    '        if(shoulder>.001)' + #10 +
+    '            landBare=shoulder*(1.-gcTrailMargin(rockPosition.xz,vergeEdge,vergePixel,roadAcross,matId==28,fieldDistance));' + #10 +
+    '    }else if(grassLip && matId>=24 && matId<=29 && vergeEdge<.82 && rz_scene.w<1.)' + #10 +
+    '        shoulder=gcBankCoverage(vergePixel,roadAcross);' + #10 +
     '    bool worn=wear>.001;' + #10 +
-    '    // The mask (including clipped joins) decides where soil is needed.' + #10 +
-    '    // The signed-distance guard belongs only to conventional shoulders.' + #10 +
-    '    bool showBed=dirtBank && landBlend>0. && vergePixel<.38;' + #10 +
-    '    if(worn || showBed || (!dirtBank && !sealed && vergeEdge<.82 && vergeEdge>-.025 && vergePixel<.38)){' + #10 +
+    '    // The dirt mask includes clipped joins. Only conventional shoulders' + #10 +
+    '    // require the signed-distance guard.' + #10 +
+    '    if(worn || landBare>0. || (!dirtBank && !sealed && vergeEdge<.82 && vergeEdge>-.025 && shoulder>.001)){' + #10 +
     '        vec3 earth=albedoLin;' + #10 +
     '        float blend=landBlend,rough=roadColor.a;' + #10 +
     '        gcRoadEye=normalize(gLodToCamera);' + #10 +
-    '        // Crossfall feeds the lower edge. Flat gutters hold more water.' + #10 +
+    '        // Only hard gutters have a road tangent on both sides.' + #10 +
+    '        // Never rotate the sediment pattern at a road / turf boundary.' + #10 +
+    '        bool soil=worn || dirtBank;' + #10 +
     '        float slope=dot(Ngeo.xz,Ngeo.xz);' + #10 +
-    '        float side=dot(Ngeo.xz,normalize(Tgeo.xz+vec2(1e-8)))*sign(vRoadCoord.y);' + #10 +
+    '        float side=soil ? 0. : dot(Ngeo.xz,normalize(Tgeo.xz+vec2(1e-8)))*sign(vRoadCoord.y);' + #10 +
     '        gcRoadDownhill=vec2(clamp(side*16.,-1.,1.),1.-smoothstep(.0001,.004,slope));' + #10 +
     '        // At a grass/dirt boundary the road already has a coverage mask.' + #10 +
     '        // Sample the continuous exposed bed there, including its litter,' + #10 +
     '        // and use the mask just once, after both materials are lit.' + #10 +
-    '        bool soil=worn || dirtBank;' + #10 +
     '        gcRoadVerge(rockPosition.xz,rndLocalDx,rndLocalDy,soil ? 0. : max(0.,vergeEdge),vergePixel,' + #10 +
-    '                    soil || matId==11,worn || land>=0,unpaved,' + #10 +
+    '                    dirtBank ? 1. : shoulder,soil || matId==11,worn || land>=0,unpaved,' + #10 +
     '                    worn ? vRoadStyle.xz : vec2(dirtBank ? 0. : 100.,0.),' + #10 +
     '                    gc_SunDirToward,blend,earth,rough);' + #10 +
     '        if(worn)albedoLin=mix(albedoLin,earth,wear);' + #10 +
@@ -1933,20 +1988,17 @@ begin
     '    }' + #10 +
     '    // On paved roads the transition now extends OUT into the actual soil.' + #10 +
     '    // A separate band of opaque green on the gravel would duplicate it.' + #10 +
-    '    bool grassLip=!unpaved && grassBank;' + #10 +
     '    if(grassLip)landBlend=0.;' + #10 +
     '    if(landBlend>0.){' + #10 +
     '        landGrass=grassBank;' + #10 +
     '        // The grass terrain starts with exposed soil. Carry the very same' + #10 +
     '        // sediment through the irregular dirt shoulder, then fade to the' + #10 +
     '        // distant land texture at the same footprint as the outer wear.' + #10 +
-    '        float bare=showBed ? 1.-smoothstep(.12,.38,vergePixel) : 0.;' + #10 +
-    '        if(showBed)bare*=1.-gcTrailMargin(rockPosition.xz,vergeEdge,vergePixel,matId==28);' + #10 +
-    '        if(bare<1.){' + #10 +
+    '        if(landBare<1.){' + #10 +
     '            vec3 surface;' + #10 +
     '            gcRoadLand(land,vGroundLocalPos.xz,rndLocalDx,rndLocalDy,surface,landNormal,landMask);' + #10 +
     '            if(land==12)surface=gcPavedArea(surface,rockPosition.xz,rockPosition.xz,vergePixel,vec3(100.,100.,-1.));' + #10 +
-    '            landAlbedo=mix(gc_SRGBtoLINEAR(surface),landAlbedo,bare);' + #10 +
+    '            landAlbedo=mix(gc_SRGBtoLINEAR(surface),landAlbedo,landBare);' + #10 +
     '        }' + #10 +
     '        landAlbedo=mix(landAlbedo,gc_SRGBtoLINEAR(u_ground_fallback_rgb[land]),clamp(u_ground_tint_amount,0.,1.));' + #10 +
     '        if(land!=20 && land!=19 && (land<15 || land>18)){' + #10 +
@@ -2006,12 +2058,30 @@ begin
     '    // Terrain grass uses the canopy display transform, gravel uses scene' + #10 +
     '    // lighting. Cross-fade both lighting responses over the same sediment.' + #10 +
     '    // Sharing albedo alone leaves a conspicuous straight exposure seam.' + #10 +
-    '    if(grassLip && vergeEdge<.37 && vergePixel<.38){' + #10 +
-    '        float fingers=gcVergeNoise(rockPosition.xz,4.,737u);' + #10 +
+    '    if(grassLip && vergeEdge<.37 && shoulder>.001){' + #10 +
+    '        float fingers=vergePixel<.2 ? mix(gcVergeNoise(rockPosition.xz,4.,737u),.5,' + #10 +
+    '            smoothstep(.053,.20,vergePixel)) : .5;' + #10 +
     '        float reach=.115+.25*fingers;' + #10 +
-    '        gc_road_land_display.a=(1.-smoothstep(.014,reach,vergeEdge))*(1.-smoothstep(.12,.38,vergePixel));' + #10 +
+    '        gc_road_land_display.a=(1.-smoothstep(.014,reach,vergeEdge))*shoulder;' + #10 +
     '        landAlbedo=albedoLin*vec3(1.86,1.8,1.71);' + #10 +
+    '        landBare=1.;' + #10 +
     '    }' + #10 +
+    '#ifdef GC_BEACH_ROAD' + #10 +
+    '    // A coastal sand track has no snow-plough windrow. Its pair of' + #10 +
+    '    // compacted strips continues just onto the connected pavement.' + #10 +
+    '    bool beachTrack=matId>=23 && matId<=27 && (matId==23 || vBeachDist<5.4);' + #10 +
+    '    float beachFall=0.,beachCrust=0.,beachTread=0.,beachSide=0.,beachSnow=0.;' + #10 +
+    '    if(beachTrack){' + #10 +
+    '        beachFall=gcVergeNoise(rockPosition.xz,.5,1889u)-.5;' + #10 +
+    '        beachCrust=gcVergeNoise(rockPosition.xz,2.,1831u)-.5;' + #10 +
+    '        beachSide=abs(vGroundUV.x-.5)*2.;' + #10 +
+    '        float line=beachSide-.46+.057*beachFall+.027*beachCrust;' + #10 +
+    '        beachTread=(1.-smoothstep(.043,.13+.24*vergePixel,abs(line)))*' + #10 +
+    '                    (1.-smoothstep(.17,.57,vergePixel));' + #10 +
+    '        beachSnow=matId==23 ? 1.-smoothstep(gc_tide+3.4,gc_tide+7.,vGroundObjPos.y)*smoothstep(.05,1.9,vBeachDist)' + #10 +
+    '            : 1.-smoothstep(.05,3.8,vBeachDist);' + #10 +
+    '    }' + #10 +
+    '#endif' + #10 +
     '    float snow=0.;' + #10 +
     '    vec3 snowAlbedo=vec3(0.);' + #10 +
     '    if(rz_scene.w>0.){' + #10 +
@@ -2023,7 +2093,7 @@ begin
     '        vec3 roll=snowGroundRolling(snowPoint,field,grassFootprint);' + #10 +
     '        float accumulation=clamp(.5+.43*field.x+.14*roll.z,0.,1.);' + #10 +
     '        snowAlbedo=mix(vec3(.588,.718,.858),vec3(.99,1.,1.02),accumulation);' + #10 +
-    '        snow=rz_scene.w*smoothstep(.23,.77,Ngeo.y);' + #10 +
+    '        snow=rz_scene.w*smoothstep(.23,.77,Ngeo.y)*(1.-.84*railTop);' + #10 +
     '        vec2 bankSlope=vec2(0.);' + #10 +
     '        bool curbFace=vRoadCoord.w < -1.5;' + #10 +
     '        bool landing=matId==12 && vRoadCoord.w<-.125;'+ #10 +
@@ -2041,7 +2111,12 @@ begin
     '        float across=length(dEdge);' + #10 +
     '        float cover=.018;' + #10 +
     '        float rubble=0.;' + #10 +
-    '        if(abs(edge)<1.50 && (cleared || besideRoad)){' + #10 +
+    '#ifdef GC_BEACH_ROAD' + #10 +
+    '        float ploughed=1.-beachSnow;' + #10 +
+    '#else' + #10 +
+    '        const float ploughed=1.;' + #10 +
+    '#endif' + #10 +
+    '        if(abs(edge)<1.50 && (cleared || besideRoad) && ploughed>.001){' + #10 +
     '            float det=rndLocalDx.x*rndLocalDy.y-rndLocalDx.y*rndLocalDy.x;' + #10 +
     '            vec2 unitEdge=dEdge.x*rndLocalDy-dEdge.y*rndLocalDx;' + #10 +
     '            unitEdge=vec2(unitEdge.y,-unitEdge.x)*sign(det);' + #10 +
@@ -2064,12 +2139,12 @@ begin
     '            // Its clipped strips do not carry a crossfall direction.' + #10 +
     '            float rimSlope=unpaved ? 0. : valid*smoothstep(.022,.105,abs(edge));' + #10 +
     '            bankSlope=.77*bank.z*rimSlope*unitEdge+fringe*debris.xy*1.52;' + #10 +
-    '            float soiled=bank.w*clamp(1.-1.14*rubble,.0,2.38);' + #10 +
+    '            float soiled=bank.w*clamp(1.-1.14*rubble,.0,2.38)*ploughed;' + #10 +
     '            snowAlbedo*=vec3(1.)-soiled*vec3(.87,.98,1.16);' + #10 +
-    '            snowAlbedo*=1.+clamp(.155*rubble,-.33,.16);' + #10 +
+    '            snowAlbedo*=1.+ploughed*clamp(.155*rubble,-.33,.16);' + #10 +
     '            if(cleared){' + #10 +
-    '                float rim=1.-roadJoin;' + #10 +
-    '                float wet=(1.-bank.x)*bank.y*rz_scene.w*rim;' + #10 +
+    '                float rim=unpaved ? 1. : 1.-roadJoin;' + #10 +
+    '                float wet=(1.-bank.x)*bank.y*rz_scene.w*rim*ploughed;' + #10 +
     '                bankSlope*=rim;' + #10 +
     '                albedoLin*=1.-.57*wet;' + #10 +
     '                roadColor.a=mix(roadColor.a,.36,wet);' + #10 +
@@ -2085,6 +2160,15 @@ begin
     '                albedoLin*=mix(vec3(1.),vec3(.72,.76,.81),.41*rz_scene.w+.59*damp);' + #10 +
     '                roadColor.a=mix(roadColor.a,min(roadColor.a,.57),.48*damp);' + #10 +
     '            }' + #10 +
+    '#ifdef GC_BEACH_ROAD' + #10 +
+    '            if(beachSnow>0.){' + #10 +
+    '                float shoulderDrift=smoothstep(.55,.95,beachSide+.19*beachFall+.11*beachCrust);' + #10 +
+    '                float churn=clamp(.65+.13*drift+.19*beachFall+.16*beachCrust-.46*beachTread,.14,.95);' + #10 +
+    '                cover=mix(cover,mix(churn,1.,shoulderDrift),beachSnow);' + #10 +
+    '                snowAlbedo*=1.-beachSnow*(1.-shoulderDrift)*(.078+.17*beachTread);' + #10 +
+    '                bankSlope*=1.-beachSnow;' + #10 +
+    '            }' + #10 +
+    '#endif' + #10 +
     '            snow*=max(landBlend,cover);' + #10 +
     '            gp_mask*=1.-snow;' + #10 +
     '        }' + #10 +
@@ -2111,21 +2195,26 @@ begin
     '        // A gravel shoulder can be an independent land polygon (no road' + #10 +
     '        // coordinates). Include every snow-covered PBR base except ice.' + #10 +
     '        if(!gc_grass_display_active && snow>0. && matId!=20){' + #10 +
-    '            float bare=gc_road_land_display.a*(1.-snow);' + #10 +
-    '            float opacity=bare+snow;' + #10 +
-    '            vec3 coat=gcGrassDisplayColor(snowAlbedo,vGroundLocalPos.xz,grassFootprint);' + #10 +
-    '            vec3 soil=vec3(0.);' + #10 +
-    '            if(bare>.001)soil=gcGrassDisplayColor(landAlbedo,vGroundLocalPos.xz,grassFootprint);' + #10 +
-    '            gc_road_land_display=vec4((coat*snow+soil*bare)/max(.0001,opacity),opacity);' + #10 +
+    '            // Mix snow with soil in linear light just as on the field.' + #10 +
+    '            // Only snow over the uncovered road needs a separate layer.' + #10 +
+    '            float bank=gc_road_land_display.a;' + #10 +
+    '            float opacity=bank+(1.-bank)*snow;' + #10 +
+    '            vec3 coverRGB=vec3(0.);' + #10 +
+    '            if(bank<1. || snow>=1.)coverRGB=gcGrassDisplayColor(snowAlbedo,vGroundLocalPos.xz,grassFootprint,0.);' + #10 +
+    '            if(bank>0. && snow<1.){' + #10 +
+    '                vec3 soil=gcGrassDisplayColor(mix(landAlbedo,snowAlbedo,snow),vGroundLocalPos.xz,grassFootprint,landBare);' + #10 +
+    '                coverRGB=mix(coverRGB,soil,bank/max(.0001,opacity));' + #10 +
+    '            }' + #10 +
+    '            gc_road_land_display=vec4(coverRGB,opacity);' + #10 +
     '        }else' + #10 +
     '#endif' + #10 +
     '        {' + #10 +
     '            albedoLin=mix(albedoLin,snowAlbedo,snow);' + #10 +
     '            if(gc_road_land_display.a>0.)gc_road_land_display.rgb=gcGrassDisplayColor(' + #10 +
-    '                mix(landAlbedo,snowAlbedo,rz_scene.w),vGroundLocalPos.xz,grassFootprint);' + #10 +
+    '                mix(landAlbedo,snowAlbedo,rz_scene.w),vGroundLocalPos.xz,grassFootprint,landBare);' + #10 +
     '        }' + #10 +
     '    }' + #10 +
-    '    if(gc_road_land_display.a>0. && rz_scene.w==0.)gc_road_land_display.rgb=gcGrassDisplayColor(landAlbedo,vGroundLocalPos.xz,grassFootprint);' + #10 +
+    '    if(gc_road_land_display.a>0. && rz_scene.w==0.)gc_road_land_display.rgb=gcGrassDisplayColor(landAlbedo,vGroundLocalPos.xz,grassFootprint,landBare);' + #10 +
     '#ifdef GC_GRASS_NATIVE_LIGHTING' + #10 +
     '    // Native lighting applies the surface response in its shadowed sun pass.' + #10 +
     '    if(snow>.04)gc_road_land_display.a=0.;' + #10 +
@@ -2134,7 +2223,7 @@ begin
     '#ifdef GC_GRASS_NATIVE_LIGHTING' + #10 +
     '        if(snow>.04){fragment_color=vec4(albedoLin,1.);return;}' + #10 +
     '#endif' + #10 +
-    '        fragment_color=vec4(gcGrassDisplayColor(albedoLin,vGroundLocalPos.xz,grassFootprint),1.0);' + #10 +
+    '        fragment_color=vec4(gcGrassDisplayColor(albedoLin,vGroundLocalPos.xz,grassFootprint,wear*shoulder),1.0);' + #10 +
     '        gc_grass_display=fragment_color.rgb;' + #10 +
     '        // Shadow collection and display-space output still use the usual hooks.' + #10 +
     '        return;' + #10 +
@@ -2182,7 +2271,7 @@ begin
     '       constant Roughness baked into the cell, so this is uniform-free.' + #10 +
     '       u_ground_roughness[] is left attached but no longer read here. */' + #10 +
     '    vec4 maskSample;' + #10 +
-    '    if (pathPavers) maskSample=vec4(.88,0.,1.,1.);' + #10 +
+    '    if (pathPavers || roadSetts) maskSample=vec4(.88,0.,1.,1.);' + #10 +
     '    else if (proceduralRoad) maskSample=vec4(roadColor.a,0.0,roadNormal.z,1.0);' + #10 +
     '    else {maskSample=vec4(0);if(GC_SKIP_ZERO==0 || rndW.x>0.0)maskSample=textureGrad(u_ground_mask_atlas,atlasUV,gradX,gradY);}' + #10 +
     '    if (rndOn > 0.5) {' + #10 +
@@ -2192,6 +2281,8 @@ begin
     '        if(GC_SKIP_ZERO==0 || rndW.w>0.0)maskSample += textureGrad(u_ground_mask_atlas, rndAUV3, rndGX3, rndGY3) * rndW.w;' + #10 +
     '    }' + #10 +
     '    maskSample=mix(maskSample,vec4(u_ground_roughness[matId],u_ground_metallic[matId],1.0,1.0),atlasFar);' + #10 +
+    '    if(matId==30)maskSample.r=mix(.89,.38,railTop);' + #10 +
+    '    if(retaining)maskSample.r=.86;' + #10 +
     '    maskSample.r=mix(maskSample.r,0.9,sidewalkCurb.x);' + #10 +
     '    maskSample.b=mix(maskSample.b,sidewalkCurb.z,sidewalkCurb.x);' + #10 +
     '    vec3 grassAlbedoLin=albedoLin;' + #10 +
@@ -2210,7 +2301,18 @@ begin
     '        worldN=normalize(mix(worldN,rockNormal,blendRock));' + #10 +
     '        maskSample=mix(maskSample,vec4(rockSurface.x,0.0,rockSurface.y,1.0),blendRock);' + #10 +
     '    }' + #10 +
+    {$I shaders/ground_coastal_sand.glsl.inc}
     '    float perceptualRoughness = mix(clamp(maskSample.r, 0.04, 1.0),.94,snow);' + #10 +
+    '    // Stones smaller than a pixel are a rough layer, not isolated' + #10 +
+    '    // polished facets. Use the same footprint on both sides of a verge.' + #10 +
+    '    float gravel=(1.-snow)*(1.-rockWeight)*' + #10 +
+    '        mix(matId==11 ? 1. : 0.,land==11 ? 1. : 0.,landBlend);' + #10 +
+    '    if(gravel>.001){' + #10 +
+    '      float unresolved=smoothstep(.014,.092,vergePixel);' + #10 +
+    '      worldN=normalize(mix(worldN,Ngeo,gravel*(.14+.66*unresolved)));' + #10 +
+    '      perceptualRoughness=mix(perceptualRoughness,' + #10 +
+    '          max(perceptualRoughness,.82+.12*unresolved),gravel);' + #10 +
+    '    }' + #10 +
     '    // The daylight post pass knows the actual lamp visibility. Convey only' + #10 +
     '    // the worn asphalt response through the existing opaque screen channel.' + #10 +
     '    // The painterly pass also needs a pavement ID at noon. Skip the' + #10 +
@@ -2232,7 +2334,7 @@ begin
     '    /* Ambient occlusion baked into mask.b (1.0 = none, so legacy mats are' + #10 +
     '       unaffected — their cells carry B=255). */' + #10 +
     '    float ao                  = maskSample.b;' + #10 +
-    '    float metallic            = clamp(u_ground_metallic [matId], 0.0,  1.0);' + #10 +
+    '    float metallic = matId==30 ? .63*railTop*(1.-snow) : clamp(u_ground_metallic [matId],0.,1.);' + #10 +
     '    float reflectanceF0       = 0.04;  /* dielectric default */' + #10 +
     '    vec3  F0           = mix(vec3(reflectanceF0), albedoLin, metallic);' + #10 +
     '    vec3  diffuseColor = albedoLin * (vec3(1.0) - F0) * (1.0 - metallic);' + #10 +
@@ -2256,13 +2358,27 @@ begin
     '#endif' + #10 +
     '' + #10 +
     '    vec3 directLight = vec3(0.0);' + #10 +
-    '    if (NdotL > 0.0 || NdotV > 0.0) {' + #10 +
+    '    if (NdotL > 0.0 || NdotV > 0.0 || gravel>.001) {' + #10 +
     '        vec3  F   = specularReflection(F0, F90, VdotH);' + #10 +
-    '        float Vis = visibilityOcclusion(alphaRough, NdotL, NdotV);' + #10 +
-    '        float D   = microfacetDistribution(alphaRough, NdotH);' + #10 +
-    '        vec3  diffuseContrib = (vec3(1.0) - F) * diffuseColor / PI;' + #10 +
-    '        vec3  specContrib    = F * Vis * D * u_ground_spec_boost;' + #10 +
-    '        directLight = NdotL * (diffuseContrib + specContrib)' + #10 +
+    '        float lightCos=NdotL,eyeCos=NdotV,halfCos=NdotH;' + #10 +
+    '        float visibility=1.;' + #10 +
+    '        if(gravel>.001){' + #10 +
+    '          // A pixel looking across a bed of stones integrates the' + #10 +
+    '          // reflection of multiple facets. Preserve resolved diffuse relief.' + #10 +
+    '          float nl=dot(Ngeo,L),nv=dot(Ngeo,V);' + #10 +
+    '          float horizon=max(0.,min(nl,nv));' + #10 +
+    '          float average=gravel*max(1.-smoothstep(.0,.4,horizon),' + #10 +
+    '                                    smoothstep(.015,.085,vergePixel));' + #10 +
+    '          lightCos=max(0.,mix(dot(worldN,L),nl,average));' + #10 +
+    '          eyeCos=max(0.,mix(dot(worldN,V),nv,average));' + #10 +
+    '          halfCos=mix(NdotH,max(0.,dot(Ngeo,H)),average);' + #10 +
+    '          visibility=mix(1.,horizon/(horizon+.19),gravel);' + #10 +
+    '        }' + #10 +
+    '        float Vis = visibilityOcclusion(alphaRough, lightCos, eyeCos);' + #10 +
+    '        float D   = microfacetDistribution(alphaRough, halfCos);' + #10 +
+    '        vec3 diffuseContrib = (vec3(1.)-F)*diffuseColor/PI;' + #10 +
+    '        vec3 specContrib = F*Vis*D*u_ground_spec_boost;' + #10 +
+    '        directLight = (NdotL*diffuseContrib+lightCos*visibility*specContrib)' + #10 +
     '                    * SUN_COLOR * SUN_INTENSITY;' + #10 +
     '    }' + #10 +
     '' + #10 +
@@ -2298,7 +2414,7 @@ begin
     '        && snow<=.04' + #10 +
     '#endif' + #10 +
     '    ) {' + #10 +
-    '        vec3 grassRGB=gcGrassDisplayColor(grassAlbedoLin,vGroundLocalPos.xz,grassFootprint);' + #10 +
+    '        vec3 grassRGB=gcGrassDisplayColor(grassAlbedoLin,vGroundLocalPos.xz,grassFootprint,0.);' + #10 +
     '        fragment_color.rgb=mix(grassRGB,fragment_color.rgb,rockWeight);' + #10 +
     '    }' + #10 +
     '    if (isGrassBase || matId==10) gc_grass_display=fragment_color.rgb;' + #10 +
@@ -3322,6 +3438,22 @@ function TGroundCompositeMesh.MatIdOf(I: Integer): TGroundMaterialId;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1510);{$ENDIF}
   Result := FMaterialIds[I];
+end;
+
+{ Small, known additions to a finalized carve must not trigger the usual
+  exponential growth of three potentially very large arrays. }
+procedure TGroundCompositeMesh.ReserveDetail(ExtraVertices,ExtraTris,ExtraPool:Integer);
+var N:Integer;
+begin
+  N:=FVertCount+ExtraVertices;
+  if N>Length(FVerts) then begin
+    SetLength(FVerts,N+2048);SetLength(FMaterialIds,N+2048)
+  end;
+  N:=TriangleCount+ExtraTris;
+  if 3*N>Length(FIndices) then SetLength(FIndices,3*(N+1024));
+  if N>Length(FTriTileKeys) then SetLength(FTriTileKeys,N+1024);
+  N:=FPool.FCount+ExtraPool;
+  if N>Length(FPool.FEntries) then SetLength(FPool.FEntries,N+1024)
 end;
 
 procedure TGroundCompositeMesh.ReserveForSlice(AVertCount, ATriCount: Integer);
@@ -4424,8 +4556,15 @@ end;
 
 procedure TGroundCompositeBuilder.Append(Source: TMesh;
   MaterialId: TGroundMaterialId; const ASrcTriKeys: array of Int64);
+begin
+  Append(Source,MaterialId,ASrcTriKeys,nil)
+end;
+
+procedure TGroundCompositeBuilder.Append(Source:TMesh; MaterialId:TGroundMaterialId;
+  const ASrcTriKeys:array of Int64;const Overrides:TMaterialIdArray);
 var
   Remap: array of Integer;
+  Mat:TGroundMaterialId;
   SrcV:  TMeshVertexArray;
   SrcI:  TMeshIndexArray;
   I, SV, ST: Integer;
@@ -4456,9 +4595,14 @@ begin
     old per-mesh TMesh.Deduplicate weld and adds cross-material position
     sharing in one pass. }
   SetLength(Remap, SV);
-  for I := 0 to SV - 1 do
+  if (Length(Overrides)>0) and (Length(Overrides)<>SV) then
+    raise EArgumentException.Create('Material count differs from vertex count');
+  Mat:=MaterialId;
+  for I := 0 to SV - 1 do begin
+    if Length(Overrides)>0 then Mat:=Overrides[I];
     Remap[I] := VertDedup(FComposite.FPool.Add(SrcV[I].Position, SrcV[I].Normal),
-                          SrcV[I].UV, SrcV[I].OsmId, MaterialId);
+                          SrcV[I].UV, SrcV[I].OsmId, Mat)
+  end;
 
   HasKeys := Length(ASrcTriKeys) = ST;
   for I := 0 to ST - 1 do

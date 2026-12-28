@@ -28,6 +28,9 @@ ROAD = struct.Struct('<IIfqIii3fiiiiifII')
 BUILDING = struct.Struct('<ffII')
 MODEL = struct.Struct('<I10f')
 MANHOLE = struct.Struct('<7fi')
+TRAFFIC = struct.Struct('<qqIiHH3f')
+TRAFFIC_ALL_FLAGS = (1 << 19) - 1  # Osm3dVehicleData.pas, including give-way and priority
+VEHICLE = struct.Struct('<6f4Iq')
 TREE_FIELDS = ('x y z scale rotation seed flags type_plus_one lat_e7 lon_e7').split()
 ROAD_FIELDS = ('p0 p1 width way_id flags forward_lanes backward_lanes uv_min '
                'uv_max uv_scale marked surface condition both_ways custom edge '
@@ -196,6 +199,22 @@ def decode(kind, data):
         require(all((a == 0 and b == 0) or (.5 <= a <= 60 and .5 <= b <= 60)
                     for a, b in widths), 'invalid road endpoint widths')
         result = dict(fields=['width_start_m', 'width_end_m'], records=widths)
+    elif kind == 'TRAF':
+        records = p.records(TRAFFIC, p.u32())
+        finite_records(records)
+        require(all(r[2] <= TRAFFIC_ALL_FLAGS and abs(r[3]) <= 100 and r[4] <= 8 and r[5] <= 8
+                    and 0 <= r[6] <= 100 for r in records), 'invalid traffic attributes')
+        result = dict(fields=['node_a', 'node_b', 'flags', 'layer', 'forward_lanes',
+                              'backward_lanes', 'speed_mps', 'y0', 'y1'], records=records)
+    elif kind == 'CARS':
+        count = p.u32()
+        require(count <= 100000, 'vehicle count')
+        records = p.records(VEHICLE, count)
+        finite_records(records)
+        require(all(r[6] <= 65535 and r[7] <= 65535 and r[9] <= 65535 for r in records),
+                'invalid vehicle attributes')
+        result = dict(fields=['x', 'y', 'z', 'yaw', 'pitch', 'roll', 'model',
+                              'color', 'seed', 'flags', 'source_id'], records=records)
     elif kind == 'BULD':
         n, np = p.values('2I')
         records = p.records(BUILDING, n)
@@ -272,7 +291,7 @@ def main():
         item = sub.add_parser(name)
         item.add_argument('tile', type=Path)
         if name == 'dump':
-            item.add_argument('--layer', choices=sorted(REQUIRED | {'MESH', 'FACA', 'BCOL', 'RWID'}))
+            item.add_argument('--layer', choices=sorted(REQUIRED | {'MESH', 'FACA', 'BCOL', 'RWID', 'TRAF', 'CARS'}))
             item.add_argument('--index', type=int, help='directory index of one chunk')
             item.add_argument('--limit', type=int, default=20, help='items per array; 0 means all')
         if name == 'extract':
@@ -294,6 +313,7 @@ def main():
         args.output.write_bytes(tile.raw(tile.entries[args.index]))
         return
     output = []
+    road_count = traffic_count = None
     for entry in tile.entries:
         if args.command == 'dump':
             if args.layer and entry['kind'] != args.layer:
@@ -302,6 +322,8 @@ def main():
                 continue
             require(args.limit >= 0, 'limit must be nonnegative')
         decoded = decode(entry['kind'], tile.raw(entry))
+        if entry['kind'] == 'ROAD': road_count = len(decoded['records'])
+        if entry['kind'] == 'TRAF': traffic_count = len(decoded['records'])
         if args.command == 'dump':
             output.append(dict(entry=entry, data=limited(decoded, args.limit)))
         elif args.command == 'info':
@@ -315,6 +337,7 @@ def main():
                 summary['count'] = len(decoded.get('records', []))
             output.append(summary)
     if args.command == 'verify':
+        require(traffic_count is None or traffic_count == road_count, 'TRAF count differs from ROAD')
         print(f'OK: {args.tile}, {len(tile.entries)} chunks, all CRC32/payloads checked')
     else:
         print(json.dumps(output, ensure_ascii=False, indent=2, allow_nan=False))

@@ -10,6 +10,7 @@ layout(set=0,binding=0) uniform accelerationStructureEXT world;
 layout(set=0,binding=2) uniform sampler2DArray silhouettes;
 struct Card { vec4 origin;vec4 u;vec4 v;vec4 spare; };
 layout(std430,set=0,binding=3) readonly buffer Cards { Card cards[]; };
+#include "fence_mask.glsl"
 layout(set=0,binding=1,rg16f) uniform writeonly image2D shadowSamples;
 layout(std430,set=0,binding=8) readonly buffer PosedVertices { uvec4 posed[]; };
 layout(std430,set=0,binding=11) readonly buffer PosedIndices { uint indices[]; };
@@ -109,8 +110,8 @@ layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Surfac
 bool worldAccepts(uvec4 scene,uint instance,uint primitive) {
     return instance<scene.z && layerAccepts(scene.w,primitive,SurfaceTable(scene.xy).refs[instance].range.w);
 }
-bool wallReceiver(vec3 pos,float tolerance,out vec3 normal,out bool empty) {
-    empty=false;
+bool wallReceiver(vec3 pos,float tolerance,out vec3 normal,out bool empty,out bool prop) {
+    empty=false;prop=false;
     if(staticScene.length()==0)return false;
     uvec4 scene=staticScene[0];
     if(scene.z==0u || all(equal(scene.xy,uvec2(0))))return false;
@@ -137,8 +138,12 @@ bool wallReceiver(vec3 pos,float tolerance,out vec3 normal,out bool empty) {
     if(primitive>=ref.range.y || (ref.range.z&0x80000000u)!=0u ||
        all(equal(ref.surface,uvec2(0))))return false;
     vec4 wall=Surfaces(ref.surface).values[primitive+ref.range.x].normal;
-    // Atlas wall ids are stored plus one. Skip terrain, props and roofs.
-    if(wall.w<1. || (wall.w>6. && wall.w<13.) || abs(wall.y)>.15)return false;
+    // A solid prop has no atlas id. It still provides an exact plane for
+    // the visible point. At a tangent a few mm of normal offset can move
+    // the ray's first hit tens of cm along that very same slanted face.
+    // Use the source normal instead of a distance cut-off for such faces.
+    prop=wall.w==0. && abs(wall.y)<.58 && dot(wall.xyz,wall.xyz)>.90;
+    if(!prop && (wall.w<1. || (wall.w>6. && wall.w<13.) || abs(wall.y)>.15))return false;
     normal=dot(wall.xyz,dir)<0. ? wall.xyz : -wall.xyz;
     return true;
 }
@@ -162,9 +167,13 @@ float shadowRay(vec3 pos,vec3 direction,vec3 receiver,vec3 normal,float cardTole
             }
             uint t=rayQueryGetIntersectionPrimitiveIndexEXT(q,false);
             Card c=cards[t/2u];
-            if(cardTolerance>0. && receiverIsTreeCard(c,receiver,normal,cardTolerance))continue;
             vec2 b=rayQueryGetIntersectionBarycentricsEXT(q,false);
-            vec2 st=(t&1u)==0u?vec2(b.x+b.y,b.y):vec2(b.x,b.x+b.y);
+            vec2 st=cardST(t,b);
+            if(c.spare.z<0.) {
+                if(fenceHit(c,st,layers))rayQueryConfirmIntersectionEXT(q);
+                continue;
+            }
+            if(cardTolerance>0. && receiverIsTreeCard(c,receiver,normal,cardTolerance))continue;
             float a=textureLod(silhouettes,vec3(st,c.origin.w),0.).r;
             float distanceToCard=rayQueryGetIntersectionTEXT(q,false);
             // A crown occupies a volume. Two neighbouring proxy planes can
@@ -224,10 +233,12 @@ void main() {
     // Identify the receiving wall before applying any shadow-ray bias.
     bool wallResolved=false;
     float wallLight=1.,cardMix=1.;
-    if(!smoothSurface && abs(n.y)<.23) {
+    bool steep=abs(n.y)<.23;
+    bool grazingSlope=abs(n.y)<.54 && abs(dot(n,light))<.142;
+    if(!smoothSurface && (steep || grazingSlope)) {
         vec3 wall;
-        bool empty;
-        if(wallReceiver(pos,max(.005,length(eyeError)),wall,empty)){
+        bool empty,prop;
+        if(wallReceiver(pos,max(.005,length(eyeError)),wall,empty,prop)){
             wallResolved=true;
             float cosine=dot(wall,light);
             if(cosine<=0.) {
@@ -238,8 +249,8 @@ void main() {
             }
             n=wall;
             eyeNormal=transpose(mat3(invView))*n;
-            wallLight=smoothstep(0.,.065,cosine);
-        } else if(empty) {
+            wallLight=smoothstep(0.,prop?.142:.065,cosine);
+        } else if(empty && steep) {
             // An unmodelled camera-facing vertical plane represents a
             // volume of leaves. It already has its own canopy lighting.
             vec3 right=normalize(vec3(invView[0].x,0,invView[0].z));
@@ -315,7 +326,14 @@ void main() {
             grazing=mix(grazing,1.-smoothstep(-.03,.54,.5*(a+b)),bend);
         }
         float ownWall=vertical*nearSelf*closeHit*grazing;
-        direct-=.84*ownWall;
+        // A sloped face can also meet its own ray. At that hit, projection
+        // back onto the face normal cancels the origin offset. Use this
+        // residual, rather than fading distant occluders at grazing angles.
+        float planeError=abs(nearest*(-ndl)-bias-.002*ndl);
+        float tolerance=max(.00065,min(.008,.22*bias+.009*nearest));
+        float ownSlope=(1.-smoothstep(tolerance,2.1*tolerance,planeError))*
+            (1.-smoothstep(-.018,.006,ndl))*closeHit;
+        direct-=.84*max(ownWall,ownSlope);
     }
     storeShadow(p,vec4(coverage/float(count)*direct*wallLight,penumbra,0,0));
 }

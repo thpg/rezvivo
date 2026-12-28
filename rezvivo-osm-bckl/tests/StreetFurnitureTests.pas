@@ -2,18 +2,18 @@ program StreetFurnitureTests;
 {$mode objfpc}{$H+}
 uses SysUtils, Math, CastleVectors, Osm3dGeomMesh, Osm3dGeomPlates,
   Osm3dGeomPOI, Osm3dGroundComposite, Osm3dGroundSurfaceQuery, Osm3dStreetFurniture,
-  Osm3dGeomRoads, Osm3dVehicleData, Osm3dCarveGround, Osm3dCarveLattice;
+  Osm3dGeomRoads, Osm3dVehicleData, Osm3dOsmData, Osm3dGeoMath, Osm3dCarveGround, Osm3dCarveLattice;
 var C:TGroundCompositeMesh;Ground:TGroundSurfaceQuery;Items:TPOIInstanceArray;
     Names:TPlateTileAnchorArray;Signs,Metal,Glass,Base:TMesh;I:Integer;
     Roads:TRoadCenterlineSegArray;Paving:TLatRingBag;
     V:TMeshVertex;P:TVector3;Lo,Hi:Single;
 procedure Check(B:Boolean;const S:string);
 begin if not B then raise Exception.Create(S) end;
-procedure Strip(StartZ,EndZ:Single;Mat:Integer);
+procedure Strip(StartZ,EndZ:Single;Mat:Integer;BaseY:Single=9);
 var N:Integer;
   procedure Point(X,Z:Single);
   begin
-    V.Position:=Vector3(X,9+X*0.06+Z*0.09,Z);C.AppendVertex(V,Mat);
+    V.Position:=Vector3(X,BaseY+X*0.06+Z*0.09,Z);C.AppendVertex(V,Mat);
   end;
 begin
   N:=C.VertexCount;Point(-15,StartZ);Point(15,StartZ);Point(-15,EndZ);Point(15,EndZ);
@@ -79,6 +79,52 @@ begin
     GroundStreetFurniture(Ground,Items,nil,Names);
     Check(Abs(Items[0].Height-2.5)<0.001,'redundant slab on solid pavement');
     Check(Abs(Items[0].Position.Y+0.09-9)<0.001,'seat not aligned with grade');
-    WriteLn('PASS final surface, level plinth, sign alignment, lane separation, batched panels');
+    Ground.Free;Ground:=nil;C.Free;C:=TGroundCompositeMesh.Create;
+    C.ReserveForSlice(16,8);
+    Strip(-10,0,GROUND_MAT_WATER,3);Strip(0,10,GROUND_MAT_GRASS,3);
+    Strip(-10,10,GROUND_MAT_ROAD_FOOTWAY,9);C.TrimArrays;
+    Ground:=TGroundSurfaceQuery.Create(C);
+    SetLength(Items,2);Items[0].Kind:=pkxMonument;Items[1].Kind:=pkxBench;
+    Items[0].Position:=Vector3(0,3,-2);Items[1].Position:=Vector3(0,3,2);
+    GroundStreetFurniture(Ground,Items,nil,Names);
+    Check(Abs(Items[0].Position.Y-8.82)<0.002,'monument in river below footway');
+    Check(Abs(Items[1].Position.Y-3.18)<0.002,'bench on land lifted to deck');
+    with TOSMNode.Create(234,Default(TLatLon)) do
+    try
+      Tags.Add('historic','memorial');Tags.Add('memorial','plaque');
+      Check(TPOIBuilderExt.ClassifyNode(Tags)=pkxNone,'generated tower for mounted plaque');
+    finally Free end;
+    with TOSMNode.Create(236,Default(TLatLon)) do
+    try
+      Tags.Add('highway','bus_stop');
+      Check(TPOIBuilderExt.ClassifyNode(Tags)=pkxBusStop,'shelter not defined');
+      Tags.Add('shelter','no');
+      Check(TPOIBuilderExt.ClassifyNode(Tags)=pkxStopPost,'shelter explicitly absent')
+    finally Free end;
+    { Same plan coordinates. A pole on a surface road stays below the
+      bridge. One serving an elevated route stands on that deck. }
+    SetLength(Items,1);SetLength(Names,1);
+    Items[0].Kind:=pkxStopPost;Items[0].Position:=Vector3(0,3,1);Items[0].Rotation:=0;
+    Roads[0].Traffic.Flags:=TRAFFIC_KNOWN or TRAFFIC_MOTOR or TRAFFIC_FORWARD or TRAFFIC_HEIGHT_VALID;
+    Roads[0].Z0:=6;Roads[0].Z1:=6;Roads[0].Width:=6;
+    Roads[0].Traffic.Y0:=9;Roads[0].Traffic.Y1:=9;
+    Roads[0].IsBridge:=False;
+    GroundStreetFurniture(Ground,Items,nil,Names,Roads);
+    Check(Abs(Items[0].Position.Y-3.09)<0.002,'surface stop incorrectly promoted');
+    Roads[0].IsBridge:=True;
+    Items[0].Position:=Vector3(0,3,1);
+    Names[0].IsStop:=True;Names[0].StopPost:=True;Names[0].VertEnd:=1;
+    Names[0].AnchorX:=0;Names[0].AnchorZ:=1;Names[0].StopY:=3;Names[0].StopYaw:=0;
+    Signs.SetVertexPosition(0,Vector3(0,5.29,1.017));
+    GroundStreetFurniture(Ground,Items,Signs,Names,Roads);
+    Check(Abs(Items[0].Position.Z-2.41)<0.002,'curb offset on deck');
+    Check(Abs(Items[0].Position.Y-9.2169)<0.002,'stop stranded under deck');
+    Check((Signs.VertexAt[0].Position-Items[0].Position-Vector3(0,2.29,0.017)).Length<0.002,
+      'pole and name board separated');
+    Roads[0].Traffic.Flags:=Roads[0].Traffic.Flags or TRAFFIC_TUNNEL;
+    Items[0].Position:=Vector3(0,3,1);
+    GroundStreetFurniture(Ground,Items,nil,Names,Roads);
+    Check(Abs(Items[0].Position.Y-3.09)<0.002,'stop moved onto underground road');
+    WriteLn('PASS final surface, elevated stop, level plinth, sign alignment, lane separation, batched panels');
   finally Ground.Free;Signs.Free;Metal.Free;Base.Free;Glass.Free;C.Free end;
 end.

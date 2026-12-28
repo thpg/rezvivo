@@ -10,6 +10,7 @@ type
   { XYZ are world coordinates at the foot of the object. W is the
     horizontal radius at paw and shoulder height. }
   TVergeDiscs = array of TVector4;
+  TVergeBarrierTest = function(const MeshName:string):Boolean of object;
   TVergeQuery = function(const Center: TVector3; Radius: Single): TVergeDiscs of object;
 
   { Immutable numeric data, built with the surface samples and released
@@ -22,23 +23,24 @@ type
   end;
 
 function BuildVergeObjects(Model: TTileModel; CenterX,CenterZ: Single;
-  ScaleX: Double): TVergeObjectIndex;
+  ScaleX: Double; OffsetY:Single=0; IsBarrier:TVergeBarrierTest=nil): TVergeObjectIndex;
 procedure CollectVergeObjects(const Source: TVergeObjectIndex; const Center: TVector3;
   Radius: Single; var Output: TVergeDiscs; var Count: Integer);
 
 implementation
 
 uses Math, Osm3dGeoMath, Osm3dVehicleData, Osm3dGeomPOI,
-  Osm3dProceduralTreeData, TreeModel;
+  Osm3dProceduralTreeData, TreeModel, Osm3dGeomMesh, Osm3dSceneMaterials;
 
 function BuildVergeObjects(Model: TTileModel; CenterX,CenterZ: Single;
-  ScaleX: Double): TVergeObjectIndex;
+  ScaleX: Double; OffsetY:Single; IsBarrier:TVergeBarrierTest): TVergeObjectIndex;
 var
   Projection: TLocalProjection;
   Profiles: array[TTreeSpecies] of TTreeParams;
   Species: TTreeSpecies;
   Instance: TreeModel.TTreeInstance;
   Params: TTreeParams;
+  Rec: TTileMeshRec;
   Tree: TTileTreeRec;
   Item: TTilePOIRec;
   Vehicle: TTileVehicle;
@@ -49,7 +51,7 @@ var
   I,K,N: Integer;
   function ToWorld(const P: TVector3): TVector3; inline;
   begin
-    Result:=Vector3(CenterX+P.X*ScaleX,P.Y,CenterZ+P.Z);
+    Result:=Vector3(CenterX+P.X*ScaleX,OffsetY+P.Y,CenterZ+P.Z);
   end;
   procedure Add(const P: TVector3; R: Single);
   begin
@@ -67,6 +69,38 @@ var
     Steps:=Max(1,Ceil(Span/Max(0.15,HalfWidth*0.57)));
     R:=Sqrt(Sqr(HalfWidth)+Sqr(Span/Steps));
     for I:=0 to Steps do Add(P+Axis*((I*(2.0/Steps)-1)*Span),R);
+  end;
+  procedure AddBarrier(Mesh:TMesh);
+  var J:Integer; A,B,C:TVector3;
+    procedure Bottom(const Foot,Top,Other:TVector3);
+    var H,Steps:Integer; L,Span:Single; V,Base:TVector3;
+    begin
+      { Each upright panel is two triangles. Only the triangle with the
+        lower edge has a vertical pair and a third vertex at the base.
+        This also keeps angled gate leaves separate and the opening free. }
+      if Abs(Foot.Y-Other.Y)>=Abs(Top.Y-Other.Y) then Exit;
+      Base:=ToWorld(Foot);V:=ToWorld(Other)-Base;
+      L:=Hypot(V.X,V.Z);
+      if (L<0.015) or (L>512) then Exit;
+      Steps:=Max(1,Ceil(L/0.30));
+      Span:=Sqrt(Sqr(0.055)+Sqr(L/(2*Steps)));
+      for H:=0 to Steps-1 do Add(Base+V*((H+0.5)/Steps),Span);
+    end;
+    function Upright(const U,V,W:TVector3):Boolean; inline;
+    begin
+      Result:=(Abs(U.Y-V.Y)>0.14) and (Sqr(U.X-V.X)+Sqr(U.Z-V.Z)<0.0001);
+      if not Result then Exit;
+      if U.Y<V.Y then Bottom(U,V,W) else Bottom(V,U,W);
+    end;
+  begin
+    if Mesh=nil then Exit;
+    for J:=0 to Mesh.TriangleCount-1 do begin
+      A:=Mesh.VertexAt[Mesh.IndexAt[J*3]].Position;
+      B:=Mesh.VertexAt[Mesh.IndexAt[J*3+1]].Position;
+      C:=Mesh.VertexAt[Mesh.IndexAt[J*3+2]].Position;
+      if Upright(A,B,C) or Upright(B,C,A) then Continue;
+      Upright(C,A,B);
+    end;
   end;
   function Bin(const P: TVector4): Integer; inline;
   begin
@@ -99,7 +133,7 @@ begin
   for I:=0 to Model.POICount-1 do begin
     Item:=Model.POIs[I];
     case Item.Kind of
-      pkxTrafficSignal,pkxPole,pkxLampRoad..pkxLampBollard: Radius:=0.18;
+      pkxTrafficSignal,pkxPole,pkxStopPost,pkxLampRoad..pkxLampBollard: Radius:=0.18;
       pkxBin,pkxHydrant,pkxInfoBoard: Radius:=0.38;
       pkxMonument,pkxTower,pkxFountain: Radius:=1.12;
       pkxBench,pkxBusStop:
@@ -118,6 +152,12 @@ begin
     D:=VehicleDimensions(Vehicle.ModelId);
     SinCos(Vehicle.Yaw,S,C);
     Row(ToWorld(Vehicle.Position),Vector3(S,0,C),0.50*D.Z,0.50*D.X);
+  end;
+  { Extract once during tile preparation. No mesh walks on a dog step. }
+  for I:=0 to Model.MeshCount-1 do begin
+    Rec:=Model.Meshes[I];
+    if (Rec.Material in [smkFence0..smkFence5]) or
+       (Assigned(IsBarrier) and IsBarrier(Rec.Name)) then AddBarrier(Rec.Mesh);
   end;
   if N=0 then Exit;
   Index.Cell:=Max(14.0,Max(MaxX-Index.X,MaxZ-Index.Z)/96);

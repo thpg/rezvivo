@@ -14,20 +14,61 @@ type
   { Small, immutable road layer retained when the render source model is freed.
     Spatial bins are built once per tile; steering never reads files or OSM. }
   TTravelRoadIndex=class
+  private type
+    TIsland=record
+      MinX,MaxX,MinZ,MaxZ,MinY,MaxY:Single;
+      Edges:array of Integer
+    end;
   private
+    FIslands:array of TIsland;
     FRoads:TTravelRoads;
     FBins:array of array of Integer;
     FSeen:array of Cardinal;
     FStamp:Cardinal;
     FX,FZ,FCell:Single;
     FNX,FNZ:Integer;
+    procedure IndexIslands;
   public
     constructor Create(Model:TTileModel;CenterX,CenterZ,ScaleX:Single);
     procedure Nearby(X,Z,Radius:Single;var Roads:TTravelRoads;var Count:Integer);
+    function OnTrafficIsland(X,Y,Z:Single):Boolean;
   end;
 function RoadProjection(const P:TVector3;const R:TTravelRoad;out T:Single):TVector3;
 function RoadDistanceSq(const A,B:TVector3):Single;
+function RoadLevelAlong(const Roads:TTravelRoads;const Position,Direction:TVector3;
+  out Height:Single):Boolean;
 implementation
+uses Generics.Collections;
+
+{ A discontinuous move has no contact height to continue from. At a
+  crossing choose the road running in the direction of the route, even
+  when travelling in reverse. Preserve the normal mesh fallback for
+  missing heights, perpendicular roads and ambiguous stacked lanes. }
+function RoadLevelAlong(const Roads:TTravelRoads;const Position,Direction:TVector3;
+  out Height:Single):Boolean;
+var I:Integer;P,D:TVector3;T,L,Len,Dot,Offset,Score,Best,Other:Single;
+begin
+  Height:=0;Result:=False;
+  Len:=Hypot(Direction.X,Direction.Z);
+  if Len<0.001 then Exit;
+  Best:=1e10;Other:=1e10;
+  for I:=0 to High(Roads) do with Roads[I] do begin
+    if (Traffic.Flags and TRAFFIC_HEIGHT_VALID)=0 then Continue;
+    D:=B-A;L:=Hypot(D.X,D.Z);if L<0.05 then Continue;
+    Dot:=Abs(Direction.X*D.X+Direction.Z*D.Z)/(Len*L);
+    if Dot<0.76 then Continue;
+    P:=RoadProjection(Position,Roads[I],T);
+    Offset:=Sqrt(RoadDistanceSq(P,Position));
+    if (Offset>Width*0.5+0.40) or IsNan(P.Y) or IsInfinite(P.Y) then Continue;
+    Score:=Offset+12*(1-Min(1.0,Dot));
+    if Score<Best then begin
+      if Abs(P.Y-Height)>2 then Other:=Best;
+      Height:=P.Y;Best:=Score
+    end else if Abs(P.Y-Height)>2 then Other:=Min(Other,Score)
+  end;
+  Result:=(Best<1e9) and (Other-Best>0.20)
+end;
+
 function RoadDistanceSq(const A,B:TVector3):Single;
 begin Result:=Sqr(A.X-B.X)+Sqr(A.Z-B.Z) end;
 function RoadProjection(const P:TVector3;const R:TTravelRoad;out T:Single):TVector3;
@@ -37,6 +78,95 @@ begin
   if L<1e-8 then T:=0 else T:=EnsureRange(((P.X-R.A.X)*D.X+(P.Z-R.A.Z)*D.Z)/L,0,1);
   Result:=R.A+D*T;
 end;
+{ Only complete mapped rings form an island. Connect by OSM nodes,
+  irrespective of way direction. Do not invent a closing edge for a
+  half-loaded ring, a pair of cloverleaf ramps or two separate storeys. }
+procedure TTravelRoadIndex.IndexIslands;
+type
+  TConnection=record First,Second:Integer end;
+var
+  Ends:specialize TDictionary<Int64,TConnection>;
+  Marked,Path:array of Integer;
+  Seen:array of Boolean;
+  I,J,K,Start,N,P,Count:Integer;
+  Valid:Boolean;
+  Island:TIsland;
+  function Node(Endpoint:Integer):Int64;inline;
+  begin
+    with FRoads[Marked[Endpoint div 2]].Traffic do
+      if Odd(Endpoint) then Result:=NodeB else Result:=NodeA
+  end;
+  procedure Join(Endpoint:Integer);
+  var Pair:TConnection;Id:Int64;
+  begin
+    Id:=Node(Endpoint);if Id=0 then Exit;
+    if not Ends.TryGetValue(Id,Pair) then begin
+      Pair.First:=Endpoint;Pair.Second:=-1
+    end else if Pair.Second=-1 then Pair.Second:=Endpoint
+    else Pair.Second:=-2;
+    Ends.AddOrSetValue(Id,Pair)
+  end;
+  function Next(Endpoint:Integer):Integer;
+  var Pair:TConnection;
+  begin
+    if not Ends.TryGetValue(Node(Endpoint),Pair) or (Pair.Second<0) then Exit(-1);
+    if Pair.First=Endpoint then Result:=Pair.Second else Result:=Pair.First
+  end;
+begin
+  N:=0;
+  for I:=0 to High(FRoads) do with FRoads[I] do
+    if (Traffic.Flags and TRAFFIC_ROUNDABOUT)<>0 then begin
+      if N=Length(Marked) then SetLength(Marked,2*N+32);
+      Marked[N]:=I;Inc(N)
+    end;
+  if N<3 then Exit;
+  Ends:=specialize TDictionary<Int64,TConnection>.Create;
+  try
+    for I:=0 to 2*N-1 do Join(I);
+    SetLength(Seen,N);SetLength(Path,N);Count:=0;
+    for I:=0 to N-1 do begin
+      if Seen[I] then Continue;
+      P:=0;Start:=I*2;K:=Start;
+      repeat
+        J:=K div 2;
+        if Seen[J] then Break;
+        Seen[J]:=True;Path[P]:=Marked[J];Inc(P);
+        K:=Next(K xor 1)
+      until (K<0) or (K=Start);
+      if (K<>Start) or (P<3) then Continue;
+      Island:=Default(TIsland);Valid:=True;
+      Island.MinX:=1e30;Island.MinZ:=1e30;Island.MinY:=1e30;
+      Island.MaxX:=-1e30;Island.MaxZ:=-1e30;Island.MaxY:=-1e30;
+      for J:=0 to P-1 do with FRoads[Path[J]] do begin
+        Island.MinX:=Min(Island.MinX,Min(A.X,B.X));Island.MaxX:=Max(Island.MaxX,Max(A.X,B.X));
+        Island.MinZ:=Min(Island.MinZ,Min(A.Z,B.Z));Island.MaxZ:=Max(Island.MaxZ,Max(A.Z,B.Z));
+        Island.MinY:=Min(Island.MinY,Min(A.Y,B.Y));Island.MaxY:=Max(Island.MaxY,Max(A.Y,B.Y));
+        if (Traffic.Flags and TRAFFIC_HEIGHT_VALID)=0 then Valid:=False
+      end;
+      if not Valid then begin Island.MinY:=-1e30;Island.MaxY:=1e30 end;
+      Island.Edges:=Copy(Path,0,P);
+      if Count=Length(FIslands) then SetLength(FIslands,2*Count+4);
+      FIslands[Count]:=Island;Inc(Count)
+    end;
+    SetLength(FIslands,Count)
+  finally Ends.Free end
+end;
+
+function TTravelRoadIndex.OnTrafficIsland(X,Y,Z:Single):Boolean;
+var I,J:Integer;Inside:Boolean;
+begin
+  for I:=0 to High(FIslands) do with FIslands[I] do begin
+    if (X<MinX) or (X>MaxX) or (Z<MinZ) or (Z>MaxZ) or
+       (Y<MinY-1.0) or (Y>MaxY+1.0) then Continue;
+    Inside:=False;
+    for J:=0 to High(Edges) do with FRoads[Edges[J]] do
+      if ((Z>A.Z)<>(Z>B.Z)) and (X<A.X+(B.X-A.X)*(Z-A.Z)/(B.Z-A.Z)) then
+        Inside:=not Inside;
+    if Inside then Exit(True)
+  end;
+  Result:=False
+end;
+
 constructor TTravelRoadIndex.Create(Model:TTileModel;CenterX,CenterZ,ScaleX:Single);
 var I,J,X,Z,X0,X1,Z0,Z1,N,Pass:Integer;R:TTileRoadSeg;MaxX,MaxZ:Single;
   Counts:array of Integer;
@@ -54,6 +184,7 @@ begin
     MaxX:=Max(MaxX,Max(FRoads[N].A.X,FRoads[N].B.X));MaxZ:=Max(MaxZ,Max(FRoads[N].A.Z,FRoads[N].B.Z));Inc(N);
   end;
   SetLength(FRoads,N);SetLength(FSeen,N);if N=0 then Exit;
+  IndexIslands;
   FCell:=Max(32,Max(MaxX-FX,MaxZ-FZ)/96);
   FNX:=Floor((MaxX-FX)/FCell)+1;FNZ:=Floor((MaxZ-FZ)/FCell)+1;
   SetLength(FBins,FNX*FNZ);SetLength(Counts,Length(FBins));

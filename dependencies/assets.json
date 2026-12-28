@@ -5122,8 +5122,8 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/shaders/grass.frag",
-    "bytes": 24311,
-    "sha256": "9b05a90895d2b516456b5dde55a1582843be1a21c5520ab467c18b94b1c1d3b3",
+    "bytes": 24528,
+    "sha256": "609664b38c088d2666969a36a3e9c683e74ff3494b1c8c79da5eec409625ba5c",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -5138,8 +5138,8 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/shaders/tree.frag",
-    "bytes": 50273,
-    "sha256": "a068f0c466c8bfe28f01ff5c2c4ee2541575894b094f20900b9244c97396c7cb",
+    "bytes": 50911,
+    "sha256": "25d08541143dd44cafadc56cdea3a8a1d4678765022a87d42a0ea41f641ac6f1",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -5250,8 +5250,8 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/shaders/rtx/reflection.spv",
-    "bytes": 30716,
-    "sha256": "f36475f64446b089fc53ae9a9f514c463d33f127655ab7e9bcce16503a903dbe",
+    "bytes": 37620,
+    "sha256": "0c3565c7b2b5d205e111929c0bbeb290133ea5c8d5fad8837ac2e86d8f186eae",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Compiled from Osm3d/rtx/*.comp with Osm3d/rtx/build.ps1"
@@ -5261,8 +5261,8 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 54704,
-    "sha256": "7470d22b5386c5a38145a781c12bcaf7f0fa6067f15e8ba586032e031cf10181"
+    "bytes": 59184,
+    "sha256": "57a1384f3db8a1abc2cbc4a242e0830adb424fb9eec5cf8f7d37f7b9b65a7802"
   },
   {
     "path": "rezvivo-osm-bckl/data/shaders/rtx/screen_shadow_filter.spv",
@@ -5274,8 +5274,8 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/shaders/rtx/shadow.spv",
-    "bytes": 4268,
-    "sha256": "e261ded82de2aac81b5d08b1513e8e665b0cca157aad332e0ffb0760c7f8e02b",
+    "bytes": 7864,
+    "sha256": "b5b89c4ab27620d8d8159714c8b89073dbf31dfa410ea5300587786d95aba223",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Compiled from Osm3d/rtx/*.comp with Osm3d/rtx/build.ps1"
@@ -5548,96 +5548,96 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/ar.json",
-    "bytes": 31704,
-    "sha256": "d86a2b4c42a4f1ed1ce222cd0ab4fee094c5b765d663e4d16e0aeedb4b6300a1",
+    "bytes": 33292,
+    "sha256": "d8f95f480d3d6aa6d3d775e8f93a388179e928118da2b9bec61645371f5b8081",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/de.json",
-    "bytes": 26356,
-    "sha256": "cd526fce41d8454c5b1bbef04284b2c76c4ff822934a090f1115e143efb641d2",
+    "bytes": 27635,
+    "sha256": "9f38f007d2723d65676a6600a51e16ce5f41282fc9fa0531cef046ebb2740131",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/en.json",
-    "bytes": 112878,
-    "sha256": "610f93a01a4a8fe9e46b8c62ee88b01f6daba95faccdc7ef79522dd5320f0f30",
+    "bytes": 113885,
+    "sha256": "d337d9e1e7dfc670a48d73f7f4e12ca5e02a2b9a2607365f3bc1a99e8316486f",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/es.json",
-    "bytes": 26433,
-    "sha256": "de61a724c69bfb41e89e0a615f00a5a5eff3455700c08aecd1c019b692e71eb6",
+    "bytes": 27754,
+    "sha256": "577fb40dafd3112fe24d0c5efe07356bc62f5321ddcd4e5b1ac622aa30124d1d",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/fr.json",
-    "bytes": 27209,
-    "sha256": "d9e966eb42f0af20810cec58fbca4f64639cfc111f6d75572f211fb4b2b618b3",
+    "bytes": 28549,
+    "sha256": "9d3edb9f342010e219e4427f6aced433b7bd0249ca23366c18c30f1a90c8f935",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/it.json",
-    "bytes": 26157,
-    "sha256": "2d261a8e79797a8077f33f75370765e84ec49a2809b7f3fa8818877744f640aa",
+    "bytes": 27480,
+    "sha256": "d8634342d4fae6bbcde12db7bb9a6b429740f792b399920a131d6114ebb7380c",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/ja.json",
-    "bytes": 29835,
-    "sha256": "1df63a5f9a5e7a9aabded7fd914ca7d7f293d6c0c6959d83c5df423ca38220d5",
+    "bytes": 31069,
+    "sha256": "0349fe030fa3b1bcab712c946810d9679f26e6a2b3a10911f556392e1eead837",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/ko.json",
-    "bytes": 27508,
-    "sha256": "787497fb72173ab4334a6b6adc5847bd6d0f001177870c33f9f9a820e2c97647",
+    "bytes": 28809,
+    "sha256": "155dc8470223130224f1b9b28b7b1474d87107271a42c0cf21cebc9f847f2c54",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/pt.json",
-    "bytes": 26011,
-    "sha256": "e7f78b17cd421399d079535b0bd3bc2050c62fe8be7762a8f8068354bcf3c9a4",
+    "bytes": 27337,
+    "sha256": "d9346bfd2fa56aa688f6e683ce5eab3dc530d00ee72285dcd7c078ab71c2d1a0",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/ru.json",
-    "bytes": 175118,
-    "sha256": "814bfb2dfa858d60e976378fc35483ada2f356ebd01d58189ec0c32748a2934b",
+    "bytes": 176490,
+    "sha256": "30d4e72797e8e492121385cc43407f5ffd10c666bb9a74d8eeae59fa5ca899e1",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/zh-Hans.json",
-    "bytes": 24330,
-    "sha256": "f0c9c858c1188fbc9eded7b0ca11c0361a64cb0b49aeadedb424b4afb864c830",
+    "bytes": 25503,
+    "sha256": "e2bafeecab801af564578893de0c8506dddee1f5703403995077ddb8872aaeb4",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
   },
   {
     "path": "rezvivo-osm-bckl/data/translations/zh-Hant.json",
-    "bytes": 24153,
-    "sha256": "8daa5ffcad5653f6749e85629a603856df39b5e69cb7cab26d5bb391346905a4",
+    "bytes": 25393,
+    "sha256": "7400fec76bfc77bad10a1ffb561e6a5da6975b686ff2ae7b8e5e3e5562e01d1e",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"

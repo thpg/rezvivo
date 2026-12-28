@@ -125,7 +125,7 @@ var Edges:TEdges; Key:QWord; Edge:TEdge; Curb:TCurbEdge; Pair:specialize TPair<Q
     N:=0;
     for S:=0 to Comp.TriangleCount-1 do begin
       K:=Comp.Indices[S*3];Mat:=Comp.MatIdOf(K);
-      if not ((Mat=GROUND_MAT_ASPHALT) or (Mat in [24..27,GROUND_MAT_ROAD_FOOTWAY]) or
+      if not ((Mat=GROUND_MAT_ASPHALT) or (Mat in [24..27,GROUND_MAT_ROAD_FOOTWAY,GROUND_MAT_ROAD_RAILWAY]) or
         ((Mat=GROUND_MAT_PAVEMENT) and (Comp.OsmIdOf(K)=ROAD_LANDING_OWNER))) then Continue;
       A:=Comp.PositionOf(K);B:=Comp.PositionOf(Comp.Indices[S*3+1]);C:=Comp.PositionOf(Comp.Indices[S*3+2]);
       if N=Length(Blockers) then SetLength(Blockers,Max(4096,2*N));

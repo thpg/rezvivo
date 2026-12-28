@@ -88,6 +88,62 @@
   { Utility structures have no floor grid. Use the complete bottom edge
     of a vertical quad, never a clipped fragment or a foundation skirt.
     A garage may have a shallow apron but cannot be reached by stairs. }
+  { Prefer a door opening towards an actual footway. A path behind
+    the next small structure is irrelevant to access. Index compact
+    neighbours only, once per prepared block. Large concave buildings
+    often wrap the whole courtyard in their bounding box. }
+  function ServiceApproach(const Face:TBuildingFacadeFrame;
+    const Center:TVector3;const Plan:TEntryPlan):Single;
+  const Cell=16.0;
+  var I,X,Z,CX,CZ,Slot,Other,Mat:Integer;
+      EndY,D,Clear,Along,Across,Radius:Single;Half,Delta,Side:TVector3;
+    function Bin(A,B:Integer):Integer;inline;
+    begin
+      Result:=((A*3163) xor (B*7919)) and High(AccessHead)
+    end;
+  begin
+    if Length(AccessHead)=0 then begin
+      I:=64;while I<HouseCount do I:=I*2;
+      SetLength(AccessHead,I);
+      SetLength(AccessNext,HouseCount);
+      for I:=0 to HouseCount-1 do with Houses[I] do begin
+        if (Seed=0) or (MaxP.X-MinP.X>12) or (MaxP.Z-MinP.Z>12) then Continue;
+        Slot:=Bin(Floor((MaxP.X+MinP.X)/(Cell*2)),Floor((MaxP.Z+MinP.Z)/(Cell*2)));
+        AccessNext[I]:=AccessHead[Slot];AccessHead[Slot]:=I+1
+      end
+    end;
+    Side:=Face.U.Normalize;Clear:=5.4;
+    CX:=Floor(Center.X/Cell);CZ:=Floor(Center.Z/Cell);
+    for X:=CX-1 to CX+1 do for Z:=CZ-1 to CZ+1 do begin
+      Other:=AccessHead[Bin(X,Z)]-1;
+      while Other>=0 do begin
+        I:=Other;Other:=AccessNext[I]-1;
+        if I=Face.House then Continue;
+        with Houses[I] do begin
+          if (MinP.Y>Center.Y+1.85) or (MaxP.Y<Center.Y+0.3) then Continue;
+          Half:=(MaxP-MinP)*0.5;
+          Delta:=MinP+Half-Center;
+          Along:=TVector3.DotProduct(Delta,Face.Normal);
+          if Along<=0 then Continue;
+          Radius:=Half.X*Abs(Side.X)+Half.Z*Abs(Side.Z);
+          Across:=Abs(TVector3.DotProduct(Delta,Side));
+          if Across>Radius+0.53 then Continue;
+          Clear:=Min(Clear,Along-Half.X*Abs(Face.Normal.X)-Half.Z*Abs(Face.Normal.Z))
+        end
+      end
+    end;
+    { A rotated corner can be clear of the actual steps. Penalize a
+      narrow gap rather than deleting the only possible door. }
+    Result:=-Max(0.0,2.4-Clear)*1.5;
+    D:=0.55;
+    while D<Clear do begin
+      if not EntryGround(Face,Face.U.Length*0.5,D,EndY,Mat) or
+        (Abs(EndY-Plan.EdgeY)>0.21+0.12*D) then Break;
+      if Mat=GROUND_MAT_ROAD_FOOTWAY then Exit(Result+1.75-D*0.20);
+      D+=0.68
+    end
+  end;
+
   procedure NoteServiceWall(House:Integer);
   var LowY,HighY,Span,Half,EndY,Score,Clearance,Pitch,Run,Actual:Single;
       K,Style,Slot,Doors,Mat:Integer;
@@ -111,6 +167,7 @@
     if (Abs(P0.Y-LowY)+Abs(P0.Y+E1.Y-LowY)+Abs(P0.Y+E2.Y-LowY))>
        (HighY-LowY)*1.1 then Exit;
     K:=-Round(UV0.Y);Span:=ServiceSpan(K);Style:=K and 3;
+    if (K and 11)=SERVICE_SIDING then Style:=SERVICE_HOUSE;
     if (Style=0) or (Span<2.05) or ((Style in [SERVICE_GARAGE,SERVICE_ROW])
        and ((Span<2.88) or (HighY-LowY<2.33))) then Exit;
     if (Min(UV0.X,Min(UV1.X,UV2.X))>0.001) or
@@ -154,6 +211,8 @@
     if EntryGround(Face,Actual*0.5,Max(1.65,Plan.Run),EndY,Mat)
        and HardApproach(Mat) then Score:=Score+2;
     if Style=SERVICE_ROW then Score:=Score+0.20*Min(6,Doors);
+    if (Style=SERVICE_HOUSE) and (Actual<=6.5) then
+      Score:=Max(0.04,Score+ServiceApproach(Face,T,Plan));
     if not Plan.CutsGrass then Score:=Score+0.48;
     if Services[Slot].Score>=Score then Exit;
     Services[Slot].Score:=Score; Services[Slot].Front:=Face;

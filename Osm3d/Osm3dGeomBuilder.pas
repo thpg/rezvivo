@@ -26,9 +26,9 @@ uses
   Osm3dGeomSurface,
   Osm3dGeomVegetation,
   Osm3dGeomBuildings, Osm3dGroundOpenings,
-  Osm3dGeomFences,
+  Osm3dGeomFences, Osm3dBarrierFootings,
   Osm3dCarveGround,
-  Osm3dGeomRoads, Osm3dRoadSurface, Osm3dTrafficHeights, Osm3dParking, Osm3dYardPaving, Osm3dBuildingObstacleIndex,
+  Osm3dGeomRoads, Osm3dVehicleData, Osm3dJunctionGrades, Osm3dRoadFacets, Osm3dSplitterIslands, Osm3dRailGrades, Osm3dRoadSurface, Osm3dTrafficHeights, Osm3dParking, Osm3dYardPaving, Osm3dBuildingObstacleIndex,
   Osm3dGroundComposite,
   Osm3dGeomBridges, Osm3dGeomSteps,
   Osm3dGeomTunnels,
@@ -54,7 +54,8 @@ type
     DirX, DirZ: Single;   { единичное направление наружу (от моста вдоль дороги) }
     HalfW:      Single;   { полуширина полотна настила }
     Approach:   Int64;
-    Walking, LimitGrade, DryBanks: Boolean;
+    Walking, LimitGrade, DryBanks, BankPlane, Overpass, SharedLanding: Boolean;
+    BankGrade: Single;
     H:          Single;   { высота кромки настила (без лифта) = Spec.CenterY[торец] }
   end;
   TDeckJointArray = array of TDeckJoint;
@@ -76,6 +77,7 @@ type
       после TBridgeBuilder.Collect, читаются в BuildGroundComposite при
       выравнивании дорог (LevelRoadsInComposite → LeveledHeightAt). }
     FDeckJoints: TDeckJointArray;
+    FJunctionGrades:TJunctionGrades;
 
     procedure LogStep(const What: string; Mesh: TMesh);
 
@@ -148,21 +150,22 @@ function LevelRoadsInComposite(Composite: TGroundCompositeMesh;
   const ARamps: TTunnelApproachSegArray; const AFences: TFenceMeshes;
   Sampler: TTerrainSampler; Projection: TLocalProjection;
   AFitLayer: TFitHeightLayer; const AJoints: TDeckJointArray;
-  LogProc: TLogProc): Boolean;
+  LogProc: TLogProc;const AGrades:TJunctionGrades=nil;const ATracks:TRailRibbons=nil): Boolean;
 
 implementation
 
 uses
   Math,                 { ArcCos — остаточный «запас коридора» узла (fit-fade) }
   Generics.Collections, { TDictionary — узловой граф дорожной сети (fit-fade) }
+  Osm3dBankMesh, Osm3dRoadCurbs, Osm3dPedestrianSubways, Osm3dWalkFittings,
   Osm3dGeomUtils,   { TPolygonTriangulator.TriangulateXZ, TIndexArray }
   Osm3dCarveLattice, Osm3dCarveCell,
   Osm3dIntGeo,      { TLatticeProjection, DegToE7 — int-first ядро }
   Osm3dOsmIndex,    { TOsmRoadIndex — единый пер-блочный индекс дорог }
   Osm3dUrbanTerrain,
   Osm3dRoadProfile, { продольное сглаживание профиля дорог на HM }
-  Osm3dWaterLevel, Osm3dMeasuredRoadHeight, Osm3dGenerationProgress, Osm3dGroundSurfaceQuery,
-  Osm3dRoadsideLighting, Osm3dPitchEquipment, Osm3dStreetFurniture;
+  Osm3dRoadTraffic, Osm3dWaterLevel, Osm3dMeasuredRoadHeight, Osm3dGenerationProgress, Osm3dGroundSurfaceQuery,
+  Osm3dRoadsideLighting, Osm3dPitchEquipment, Osm3dStreetFurniture, Osm3dBridgeSupports, Osm3dBridgeWalkways, Osm3dRailCrossings, Osm3dQuayEdges, Osm3dRailPower, Osm3dUnderstory, Osm3dRoundaboutEntries;
 
 var
   { Diagnostic: total carve/capture pool threads live across ALL concurrent block
@@ -334,10 +337,17 @@ type
     FitLayer:     TFitHeightLayer;            { ref — read-only; nil/inactive → чистая сетка }
     Segs:         TRoadCenterlineSegArray;   { ref — read-only in workers }
     WayBefore,WayAfter:TLvlSglArr;
+    Grades:TJunctionGrades;
+    RailGrades:TRailGradeField;
+    EarthRadius:TLvlSglArr;
+    SteepCell:array of Boolean;
+    FixedBank:array of Boolean;
     Bends:array of array[0..1] of Single;
     JoinedEnds:   TLvlIntArr;                { bit 0: A shared; bit 1: B shared by ground segments }
     Junctions: TJunctionBlends;
     JunctionGrid: TLvlGrid;
+    JointGrid: TLvlGrid;
+    JointWays: array of array of Int64;
     LinkGrades: TLinkGrades;
     LinkGrid: TLvlGrid;
     RoadOwner:    array of Int64;            { per welded vertex; same owner for geometry and normals }
@@ -395,6 +405,11 @@ const
     Limit the approach to the deck ramp grade, fading out at the far end. }
   ROAD_JOINT_GRADE_M = 30.0;
   ROAD_JOINT_FADE_M = 45.0;
+  { A centre sample just one bank radius inland may still be on a
+    water-biased crossing. Let all approach lanes clear the wet profile
+    before blending into the dry road. }
+  BANK_ROAD_CORE_M = WATER_BANK_BLEND_M+ROAD_JOINT_BLEND_M;
+  BANK_ROAD_SAMPLE_M = (BANK_ROAD_CORE_M+ROAD_JOINT_GRADE_M)*0.5;
 
 { Есть ли НАД точкой (APX,APZ) мостовой настил — т.е. точка в плане попадает в
   полосу какого-либо IsBridge-сегмента. Только тогда «FIT сильно выше рельефа»
@@ -473,7 +488,7 @@ end;
   НОРМАЛЕЙ градиентом этой же функции (гладкая земля без фасеток); False —
   билинейные, бит-в-бит прежнее выравнивание геометрии. }
 function RoadLeveledHeightAt(c: PLevelCtx; PX, PZ: Single;
-  ACubic: Boolean; out AApplied: Boolean; AOwner: Int64): Single;
+  ACubic: Boolean; out AApplied: Boolean; AOwner: Int64; FixedBank:Boolean=False): Single;
 var
   cx, cz, cidx, k, S, bestSeg: Integer;
   dx, dz, len2, t, tR, fx, fz, d, half, edgeY, natY, f: Single;
@@ -485,10 +500,90 @@ var
   fitY: Double;
   authoredY, authoredWeight: Single;
   anchorSeg, pass, masterSeg: Integer;
-  QX, QZ, anchorD, anchorHalf, score, bestScore: Single;
+  QX, QZ, anchorD, anchorHalf, score, bestScore, otherGap: Single;
   AX, AZ, masterX, masterZ, masterHalf, masterD, dot: Single;
   masterBlend, endDistance, overlapBlend, angleBlend:Single;
-  junctionWeight,junctionD,junctionF:Single; j:Integer;
+  junctionWeight,junctionD,junctionF,gradeBlend,gradeFade:Single; j:Integer;
+  Graded:Boolean;
+  motorCore,anchorT,anchorY,profileWeight,separation:Single;
+
+  { Extend cuts and fills by the height of the earthwork. Use the
+    strongest bank on each side of the original terrain and taper to the
+    ordinary blend at its toe. Sections which meet at a node contribute
+    once, regardless of how densely the way was sampled. }
+  function BankAt(Base:Single):Single;
+  var K0,S0,J0:Integer;X,Z,H,DX0,DZ0,D0,T0,L2,W0,Reach,Fill,Cut,Y0:Single;
+      P0,P1:TGradeSample;Station:Single;
+  begin
+    Result:=Base;
+    if FixedBank or (Length(c^.Grades)=0) then Exit;
+    Fill:=0;Cut:=0;
+    for K0:=0 to c^.GridN[cidx]-1 do begin
+      S0:=c^.Grid[cidx][K0];
+      if (S0>=Length(c^.EarthRadius)) or (c^.EarthRadius[S0]<=c^.BLEND+0.2) then Continue;
+      X:=PX-c^.Segs[S0].X0;Z:=PZ-c^.Segs[S0].Z0;
+      DX0:=c^.Segs[S0].X1-c^.Segs[S0].X0;DZ0:=c^.Segs[S0].Z1-c^.Segs[S0].Z0;
+      L2:=Sqr(DX0)+Sqr(DZ0);if L2<0.0001 then Continue;
+      Station:=(X*DX0+Z*DZ0)/L2;
+      T0:=EnsureRange(Station,0.0,1.0);
+      W0:=0.5*RoadWidthAt(c^.Segs[S0].Surface,c^.Segs[S0].Width,T0);
+      { In front of a bridge abutment the bank ends sooner than it
+        does sideways. A round cap with the full road width would plug
+        the opening and force a railway into a narrow trench. }
+      if ((Station<0) and c^.Grades[S0][0].Abutment) or
+         ((Station>1) and c^.Grades[S0][High(c^.Grades[S0])].Abutment) then begin
+        H:=Sqrt(L2);
+        D0:=Hypot(Max(0.0,Abs(X*DZ0-Z*DX0)/H-W0),2.1*(Station-T0)*H)
+      end else D0:=Max(0.0,Hypot(X-T0*DX0,Z-T0*DZ0)-W0);
+      if D0>=c^.EarthRadius[S0] then Continue;
+      T0*=High(c^.Grades[S0]);
+      J0:=Min(Trunc(T0),High(c^.Grades[S0])-1);T0-=J0;
+      P0:=c^.Grades[S0][J0];P1:=c^.Grades[S0][J0+1];
+      Reach:=P0.EarthReach+T0*(P1.EarthReach-P0.EarthReach);
+      if D0>=Reach then Continue;
+      H:=EnsureRange((Reach-c^.BLEND-0.2)*0.4,0.0,1.0);
+      D0:=D0/Reach;
+      Y0:=((P0.Y-Base)*P0.Weight*(1-T0)+(P1.Y-Base)*P1.Weight*T0)*
+        H*H*(3-2*H)*(1-D0*D0*(3-2*D0));
+      Fill:=Max(Fill,Y0);Cut:=Min(Cut,Y0)
+    end;
+    if (Fill>0) or (Cut<0) then begin
+      Result:=Base+Fill+Cut;AApplied:=True
+    end
+  end;
+
+  { A road terminates at the abutment plane, not in a round cap
+    spreading a full half-width into the street underneath. }
+  function BeyondAbutment(Index:Integer;Station,L2:Single):Boolean;inline;
+  begin
+    Result:=False;
+    if ((Station>=0) and (Station<=1)) or (Index>=Length(c^.Grades)) or
+       (Length(c^.Grades[Index])<2) then Exit;
+    if Station<0 then Result:=c^.Grades[Index][0].Abutment and
+      (Sqr(Station)*L2>Sqr(ROAD_JOINT_PIN_M))
+    else Result:=c^.Grades[Index][High(c^.Grades[Index])].Abutment and
+      (Sqr(Station-1)*L2>Sqr(ROAD_JOINT_PIN_M))
+  end;
+
+  { The last approach cross section is the mouth of a tunnel, even on a
+    private driveway. Do not mix in the adjacent arterial's elevation at
+    that section. Fade back into the junction within the first segment. }
+  procedure AttachPortal;
+  var EndIndex:Integer;Along,Influence,Station:Single;
+  begin
+    if not Graded or (anchorD>anchorHalf+0.07) or
+       ((AOwner<>0) and (AOwner<>c^.Segs[anchorSeg].WayId) and
+        (AOwner<>c^.Segs[anchorSeg].RibbonId)) then Exit;
+    Station:=EnsureRange(anchorT,0.0,1.0);EndIndex:=0;
+    if Station>0.5 then EndIndex:=High(c^.Grades[anchorSeg]);
+    with c^.Grades[anchorSeg][EndIndex] do begin
+      if not Abutment or (PortalMix<=0) then Exit;
+      Along:=Min(Station,1-Station)*segL;
+      Influence:=EnsureRange(1.0-Along/Max(0.1,Min(3.0,segL*0.5)),0.0,1.0);
+      if Influence>0 then Result+=Influence*(JunctionHeight(
+        c^.Grades,anchorSeg,Station,Result)-Result)
+    end
+  end;
 
   procedure ProjectBend;
   var Along,Shift,T:Single;Endpoint:Integer;
@@ -509,12 +604,21 @@ var
     QX:=QX+AX*Shift;QZ:=QZ+AZ*Shift;
   end;
 
+  { Tunnel portals join a different road. A path excavated under a bridge
+    instead names its own ribbon and must not excavate a crossing street. }
+  function AllowsRamp(Index:Integer):Boolean;inline;
+  begin
+    Result:=(c^.Segs[Index].RibbonId=0) or (anchorSeg<0) or
+      (anchorD>anchorHalf+0.05) or
+      (c^.Segs[anchorSeg].WayId=c^.Segs[Index].RibbonId);
+  end;
+
   function OnRamp(X,Z:Single):Boolean;
   var K0,S0:Integer;DX0,DZ0,L0,T0,H0:Single;
   begin
     Result:=False;
     for K0:=0 to c^.GridN[cidx]-1 do begin
-      S0:=c^.Grid[cidx][K0];if S0<c^.RampStart then Continue;
+      S0:=c^.Grid[cidx][K0];if (S0<c^.RampStart) or not AllowsRamp(S0) then Continue;
       DX0:=c^.Segs[S0].X1-c^.Segs[S0].X0;DZ0:=c^.Segs[S0].Z1-c^.Segs[S0].Z0;
       L0:=Sqr(DX0)+Sqr(DZ0);if L0<1e-9 then Continue;
       T0:=((X-c^.Segs[S0].X0)*DX0+(Z-c^.Segs[S0].Z0)*DZ0)/L0;
@@ -549,36 +653,60 @@ var
     выреза под настилом это даёт «плоские» нормали — она скрыта настилом. }
   procedure ApplyJoints;
   var
-    j: Integer;
+    j,entry,last,branch: Integer;
     jdx, jdz, ja, jlat, jf, jw, lateral, cap, delta: Single;
-    ramp, dryApproach: Boolean;
+    ramp, dryApproach, bank,connected: Boolean;
   begin
-    for j := 0 to High(c^.Joints) do
+    if Length(c^.Joints)=0 then Exit;
+    if cidx<0 then last:=High(c^.Joints) else last:=High(c^.JointGrid[cidx]);
+    for entry:=0 to last do
     begin
+      if cidx<0 then j:=entry else j:=c^.JointGrid[cidx][entry];
       jdx := PX - c^.Joints[j].JX;
       jdz := PZ - c^.Joints[j].JZ;
       ja  := jdx * c^.Joints[j].DirX + jdz * c^.Joints[j].DirZ;
       if (ja > ROAD_JOINT_FADE_M) or (ja < -ROAD_JOINT_BLEND_M) or
         ((not ACubic) and (ja < -ROAD_JOINT_PIN_M)) then Continue;
-      ramp:=c^.Joints[j].LimitGrade and
-        ((AOwner=0) or (AOwner=c^.Joints[j].Approach));
+      jlat := Abs(jdx * c^.Joints[j].DirZ - jdz * c^.Joints[j].DirX);
+      if jlat > c^.Joints[j].HalfW + c^.BLEND then Continue;
+      { Two parallel bridge ends may differ in height. Preserve only
+        the own pavement, including the integer carve tolerance. The
+        adjacent bank cannot overwrite an already fitted outside lane. }
+      if c^.Joints[j].Overpass and ((Abs(ja)>ROAD_JOINT_PIN_M) or
+        (jlat>c^.Joints[j].HalfW+0.035)) then Continue;
+      connected:=(AOwner=0) or (AOwner=c^.Joints[j].Approach);
+      if not connected and (ja>=-ROAD_JOINT_PIN_M) and
+         (ja<ROAD_JOINT_GRADE_M) then
+        for branch:=0 to High(c^.JointWays[j]) do
+          if AOwner=c^.JointWays[j][branch] then begin connected:=True;Break end;
+      ramp:=c^.Joints[j].LimitGrade and connected;
       { The deck may meet a merged ribbon or an intersection owned by
         another way. Apply its dry surface within the same level band. }
       dryApproach:=c^.Joints[j].DryBanks and (ja>=0) and
         (ja<=WATER_BANK_BLEND_M+ROAD_JOINT_BLEND_M) and
-        ((AOwner=0) or (AOwner=c^.Joints[j].Approach) or
+        (connected or
          (not c^.Joints[j].Walking and (Abs(c^.Joints[j].H-Result)<=1.4)));
-      if (ja>ROAD_JOINT_BLEND_M) and not (ramp or dryApproach) then Continue;
-      jlat := Abs(jdx * c^.Joints[j].DirZ - jdz * c^.Joints[j].DirX);
-      if jlat > c^.Joints[j].HalfW + c^.BLEND then Continue;
+      bank:=c^.Joints[j].BankPlane and (ja>=-ROAD_JOINT_PIN_M) and
+        (ja<ROAD_JOINT_GRADE_M) and (ramp or
+        (not c^.Joints[j].Walking and (Abs(c^.Joints[j].H-Result)<=1.4)));
+      if (ja>ROAD_JOINT_BLEND_M) and not (ramp or dryApproach or bank) then Continue;
       { The footway and motor deck can share a curb. Never pull the street
         up to the height of a nearby sidewalk, or lift a lower crossing. }
-      if (AOwner<>0) and (AOwner<>c^.Joints[j].Approach) and
+      if not connected and
          (c^.Joints[j].Walking or (Abs(c^.Joints[j].H-Result)>1.4)) then Continue;
       lateral:=1;
       if jlat>c^.Joints[j].HalfW then begin
         jf:=(jlat-c^.Joints[j].HalfW)/c^.BLEND;
         lateral:=1-jf*jf*(3-2*jf)
+      end;
+      if bank then begin
+        { Keep the full pavement on one plane up to the dry bank. Restore
+          the ordinary road profile gradually beyond the water blend. }
+        jf:=EnsureRange((ja-BANK_ROAD_CORE_M)/(ROAD_JOINT_GRADE_M-BANK_ROAD_CORE_M),0.0,1.0);
+        cap:=c^.Joints[j].H+Max(0.0,ja)*c^.Joints[j].BankGrade;
+        Result+=lateral*(cap-Result)*(1-jf*jf*(3-2*jf));
+        AApplied:=True;
+        Continue
       end;
       jf:=EnsureRange((ja-ROAD_JOINT_PIN_M)/(ROAD_JOINT_BLEND_M-ROAD_JOINT_PIN_M),0.0,1.0);
       jw:=1-jf*jf*(3-2*jf);
@@ -593,8 +721,11 @@ var
         end;
       end;
       if ramp and (ja>ROAD_JOINT_PIN_M) then begin
-        cap:=c^.Joints[j].H+(ja-ROAD_JOINT_PIN_M)*Tan(BRIDGE_RAMP_SLOPE_DEG*Pi/180);
-        if Result+delta>cap then begin
+        cap:=(ja-ROAD_JOINT_PIN_M)*Tan(BRIDGE_RAMP_SLOPE_DEG*Pi/180);
+        if c^.Joints[j].BankPlane then
+          cap:=EnsureRange(Result+delta,c^.Joints[j].H-cap,c^.Joints[j].H+cap)
+        else cap:=Min(Result+delta,c^.Joints[j].H+cap);
+        if Result+delta<>cap then begin
           jf:=EnsureRange((ja-ROAD_JOINT_GRADE_M)/(ROAD_JOINT_FADE_M-ROAD_JOINT_GRADE_M),0.0,1.0);
           delta+=(cap-Result-delta)*(1-jf*jf*(3-2*jf))
         end else if delta=0 then Continue;
@@ -608,6 +739,7 @@ begin
   AApplied := False;
   Result := TerrAt(PX, PZ);   { вне охвата дорог — рельеф как есть }
 
+  cidx:=-1;
   cx := Trunc((PX - c^.GMinX) / c^.CELL);
   cz := Trunc((PZ - c^.GMinZ) / c^.CELL);
   if (cx < 0) or (cx >= c^.GW) or (cz < 0) or (cz >= c^.GH) then
@@ -627,9 +759,10 @@ begin
     the network profile THERE, then extend it across the entire pavement.
     Ownership comes from the carved composite; a narrow neighbouring way
     must not take over the outside lanes of a wide road. Unowned ground
-    uses distance relative to width, followed by the existing bank blend. }
-  anchorSeg := -1; bestScore := 1e30;
-  QX := PX; QZ := PZ; anchorD := 0; anchorHalf := 0;
+    uses distance from the edge once outside both pavements. A wide road
+    several metres away must not cut off the bank of a narrow path. }
+  anchorSeg := -1; bestScore := 1e30;otherGap:=c^.BLEND;
+  QX := PX; QZ := PZ; anchorD := 0; anchorHalf := 0;anchorT:=0;
   for pass := 0 to 1 do
   begin
     for k := 0 to c^.GridN[cidx] - 1 do
@@ -641,18 +774,28 @@ begin
       dz := c^.Segs[S].Z1 - c^.Segs[S].Z0;
       len2 := dx*dx + dz*dz;
       if len2 < 1e-9 then Continue;
-      t := EnsureRange(((PX-c^.Segs[S].X0)*dx + (PZ-c^.Segs[S].Z0)*dz)/len2,0.0,1.0);
+      t:=((PX-c^.Segs[S].X0)*dx+(PZ-c^.Segs[S].Z0)*dz)/len2;
+      if BeyondAbutment(S,t,len2) then Continue;
+      t:=EnsureRange(t,0.0,1.0);
       fx := c^.Segs[S].X0 + t*dx; fz := c^.Segs[S].Z0 + t*dz;
       d := Sqrt(Sqr(PX-fx)+Sqr(PZ-fz));
       half := RoadWidthAt(c^.Segs[S].Surface,c^.Segs[S].Width,t)*0.5;
       if (half <= 0) or (d > half+c^.BLEND) then Continue;
-      score := d / half;
+      { A merge fan is stamped with the widest ribbon id even where
+        the pavement already follows a separate ramp. Only a road CORE
+        can claim priority, never the outer embankment of that ribbon. }
+      if (pass=0) and (d>half+0.07) then Continue;
+      if d<=half then score:=d/half
+      else score:=1+(d-half)/c^.BLEND;
       if (score < bestScore) or ((score = bestScore) and
          ((anchorSeg < 0) or (c^.Segs[S].WayId < c^.Segs[anchorSeg].WayId))) then
       begin
+        if (d>half) and (anchorSeg>=0) and (c^.Segs[anchorSeg].WayId<>c^.Segs[S].WayId) then
+          otherGap:=Min(otherGap,anchorD-anchorHalf);
         anchorSeg := S; bestScore := score; anchorD := d; anchorHalf := half;
-        QX := fx; QZ := fz;
-      end;
+        QX := fx; QZ := fz;anchorT:=t;
+      end else if (anchorD>anchorHalf) and (c^.Segs[anchorSeg].WayId<>c^.Segs[S].WayId) then
+        otherGap:=Min(otherGap,d-half);
     end;
     if anchorSeg >= 0 then Break;
   end;
@@ -662,6 +805,22 @@ begin
     Use the wider carriageway as the common profile (stable way-id tie).
     Separate roads, including tunnel-side service roads, do not overlap
     their paved cores and retain independent levels. }
+  Graded:=(anchorSeg>=0) and (anchorSeg<Length(c^.Grades)) and
+    (Length(c^.Grades[anchorSeg])>0);
+  gradeBlend:=0;motorCore:=0;profileWeight:=0;anchorY:=0;
+  if Graded and ((c^.Segs[anchorSeg].Traffic.Flags and TRAFFIC_MOTOR)<>0) then begin
+    motorCore:=EnsureRange((anchorHalf+2.25-anchorD)*0.5,0.0,1.0);
+    { A surface road beside a portal or abutment can be several metres
+      higher. Use the actual graph profile to identify its level, before
+      widening the sample window for a junction. Never use raw hillside
+      height to decide which road is on top. }
+    f:=EnsureRange(anchorT,0.0,1.0)*High(c^.Grades[anchorSeg]);
+    k:=Min(Trunc(f),High(c^.Grades[anchorSeg])-1);f-=k;
+    profileWeight:=(c^.Grades[anchorSeg][k].PortalMix*(1-f)+
+      c^.Grades[anchorSeg][k+1].PortalMix*f)*
+      EnsureRange((anchorHalf+0.9-anchorD)/0.9,0.0,1.0);
+    if profileWeight>0 then anchorY:=JunctionHeight(c^.Grades,anchorSeg,anchorT,Result)
+  end;
   if (anchorSeg >= 0) and not OnRamp(QX,QZ) then
   begin
     AX := c^.Segs[anchorSeg].X1-c^.Segs[anchorSeg].X0;
@@ -676,6 +835,21 @@ begin
       if (S>=c^.RampStart) or (c^.Segs[S].WayId=c^.Segs[anchorSeg].WayId) then Continue;
       dx := c^.Segs[S].X1-c^.Segs[S].X0;dz := c^.Segs[S].Z1-c^.Segs[S].Z0;
       len2 := dx*dx+dz*dz;if len2<1e-9 then Continue;
+      { A shallow-angle taper can run several road widths beyond the
+        junction node. Use one continuous field across its entire footprint.
+        Both possible anchor choices must give exactly the same projection. }
+      if Graded and ((gradeBlend<1) or (motorCore<1)) and
+         ((c^.Segs[S].Traffic.Flags and TRAFFIC_MOTOR)<>0) and
+         (Length(c^.Grades[S])>0) then begin
+        t:=((PX-c^.Segs[S].X0)*dx+(PZ-c^.Segs[S].Z0)*dz)/len2;
+        if BeyondAbutment(S,t,len2) then Continue;
+        t:=EnsureRange(t,0.0,1.0);
+        d:=Hypot(PX-c^.Segs[S].X0-t*dx,PZ-c^.Segs[S].Z0-t*dz);
+        half:=RoadWidthAt(c^.Segs[S].Surface,c^.Segs[S].Width,t)*0.5;
+        motorCore:=Max(motorCore,EnsureRange((half+2.25-d)*0.5,0.0,1.0));
+        f:=EnsureRange((half+4.5-d)*0.25,0.0,1.0);
+        gradeBlend:=Max(gradeBlend,f*f*(3-2*f))
+      end;
       dot := Abs(AX*dx+AZ*dz)/Sqrt(len2);if dot<0.985 then Continue;
       t := ((QX-c^.Segs[S].X0)*dx+(QZ-c^.Segs[S].Z0)*dz)/len2;
       if (t<0) or (t>1) then Continue;
@@ -715,12 +889,19 @@ begin
     A trench keeps its explicit longitudinal profile. }
   if (anchorSeg>=0) and not OnRamp(QX,QZ) then
   begin
-    junctionWeight:=1;
+    junctionWeight:=1-gradeBlend;
     for k:=0 to High(c^.JunctionGrid[cidx]) do begin
       j:=c^.JunctionGrid[cidx][k];
       junctionD:=Sqrt(Sqr(PX-c^.Junctions[j].X)+Sqr(PZ-c^.Junctions[j].Z));
       junctionF:=EnsureRange(junctionD/c^.Junctions[j].Radius-1.0,0.0,1.0);
       junctionWeight:=Min(junctionWeight,junctionF*junctionF*(3-2*junctionF));
+    end;
+    { On a verge between two alignments the projection switches sides
+      at equal edge distances. Ease it back to the same field on that
+      line. Leave the cross section on either pavement exactly flat. }
+    if anchorD>anchorHalf then begin
+      f:=Min(1.0,(anchorD-anchorHalf)/Max(0.001,otherGap));
+      junctionWeight*=1-f*f*(3-2*f)
     end;
     QX:=PX+(QX-PX)*junctionWeight;QZ:=PZ+(QZ-PZ)*junctionWeight;
   end;
@@ -752,7 +933,7 @@ begin
         портала/у съезда без «чаши» в соседнем грунте). Учитывается
         отдельно от дорожных сегментов (см. выбор результата ниже). }
       if (tR < -1e-4) or (tR > 1.0 + 1e-4) then Continue;
-      if d > half + c^.BLEND then Continue;
+      if (d>half+c^.BLEND) or not AllowsRamp(S) then Continue;
       { A ramp excavates the road leading into its portal. Its bank must
         never lower a separate surface road beside that trench. Test the
         owner axis, not the road edge which may lie inside the bank band. }
@@ -772,6 +953,7 @@ begin
     end;
     if d <= half + c^.BLEND then
     begin
+      if BeyondAbutment(S,tR,len2) then Continue;
       { The outside wedge of a bend projects past BOTH joined segments.
         It still belongs to the road, not a terminal cap to drop onto DEM.
         Bridges are excluded from JoinedEnds: the ground at a deck approach
@@ -782,8 +964,19 @@ begin
         anyInterior := True;
       { distance-weighted (1/d^2) height at this seg's nearest point: nearest seg dominates,
         neighbours blend at junctions so edgeY stays continuous across the Voronoi seam. }
-      wseg  := 1.0 / (d*d + 0.25);
-      eyW   := eyW + wseg;
+      wseg:=1.0/(d*d+0.25+gradeBlend*8.75);
+      { A raised footpath ending at the main road, or running beside
+        it, must not push up part of a lane. The walk joins the actual
+        graded carriageway, then recovers its own profile outside it. }
+      if (motorCore>0) and ((c^.Segs[S].Traffic.Flags and TRAFFIC_MOTOR)=0) then begin
+        if motorCore>=1 then Continue;
+        wseg:=wseg*(1-motorCore*motorCore*(3-2*motorCore))
+      end;
+      if gradeBlend>0 then begin
+        gradeFade:=EnsureRange((half+c^.BLEND-d)*0.2,0.0,1.0);
+        wseg:=wseg*(1-gradeBlend+gradeBlend*gradeFade*gradeFade*(3-2*gradeFade));
+        if wseg<1e-8 then Continue
+      end;
       { Высота осевой точки:
         • полотно с FIT (в коридоре, не под настилом) — ТОЧНЫЙ гладкий FIT
           (в т.ч. переезд через воду без моста — никаких исключений);
@@ -793,6 +986,25 @@ begin
           концов сегмента — плавный съезд вместо «стены». Под настилом моста
           узлы не прикалываются (v25) → поперечная уходит ПОД мост. }
       gridE := TerrAt(fx, fz);
+      if S<Length(c^.Grades) then begin
+        { Continue a local tangent across a shared vertex while blending
+          neighbouring segments. A constant cap on every OSM sample
+          flattens the nodes and steepens the road in between. }
+        if ((tR<0) and ((c^.JoinedEnds[S] and 1)<>0)) or
+           ((tR>1) and ((c^.JoinedEnds[S] and 2)<>0)) then
+          gridE:=JunctionHeight(c^.Grades,S,tR,gridE)
+        else gridE:=JunctionHeight(c^.Grades,S,t,gridE)
+      end;
+      if (profileWeight>0) and (S<>anchorSeg) and
+         (c^.Segs[S].WayId<>c^.Segs[anchorSeg].WayId) then begin
+        { Intersecting streets on the same level still share their normal
+          blend. Suppress contributions from a separate height band only.
+          Leave the blend continuous at both limits and outside the lane. }
+        separation:=EnsureRange((Abs(gridE-anchorY)-1.0-0.11*d)*0.65,0.0,1.0);
+        wseg*=1-profileWeight*separation*separation*(3-2*separation);
+        if wseg<1e-8 then Continue
+      end;
+      eyW+=wseg;
       if (c^.Sampler.RoadHeights<>nil) and
          c^.Sampler.RoadHeights.TargetGeo(c^.Projection.Unproject(fx,fz),authoredY,authoredWeight) and
          (authoredWeight>=0.9999) then
@@ -897,6 +1109,7 @@ begin
 
   if bestSeg < 0 then
   begin
+    Result:=BankAt(Result);
     ApplyJoints;
     Exit;
   end;
@@ -910,7 +1123,7 @@ begin
     Result := edgeY                              { on the road: flat cross section }
   else
   begin
-    natY := TerrAt(PX, PZ);
+    natY := BankAt(Result);
     f := (bestD - bestHalf) / c^.BLEND;          { 0 at edge .. 1 at band outer }
     f := f * f * (3.0 - 2.0 * f);                { smoothstep }
     Result := edgeY + f * (natY - edgeY);        { embankment }
@@ -927,11 +1140,12 @@ begin
   if not anyInterior then
   begin
     if bestD <= bestHalf then
-      natY := TerrAt(PX, PZ);    { в on-road ветке ещё не сэмплирован }
+      natY := BankAt(TerrAt(PX, PZ));    { в on-road ветке ещё не сэмплирован }
     if Result > natY then
       Result := natY;
   end;
   if Length(c^.LinkGrades)>0 then ApplyLinkGrade(c,cidx,PX,PZ,AOwner,Result);
+  AttachPortal;
   { Якорь стыка настила — последним, поверх кап-гейта: у торца моста полотно
     обязано выйти ровно на кромку настила, даже если шапка сегмента подхода
     попала под гейт «не строить выше». }
@@ -1050,10 +1264,14 @@ begin
 end;
 
 function LeveledHeightAt(c: PLevelCtx; PX, PZ: Single;
-  ACubic: Boolean; out AApplied: Boolean; AOwner: Int64 = 0): Single;
-var WaterH, Weight, Base: Single;
+  ACubic: Boolean; out AApplied: Boolean; AOwner: Int64 = 0; FixedBank:Boolean=False): Single;
+var WaterH, Weight, Base, QuayTop, Retained: Single;
 begin
-  Result := RoadLeveledHeightAt(c, PX, PZ, ACubic, AApplied, AOwner);
+  Result := RoadLeveledHeightAt(c, PX, PZ, ACubic, AApplied, AOwner,FixedBank);
+  { A parallel path on the bank must not tilt the ties under a bridge.
+    The rail window is already faded out at all motor crossings. }
+  if (Length(c^.RailGrades.First)>0) and AdjustTrackHeight(c^.RailGrades,PX,PZ,Result) then
+    AApplied:=True;
   { The road core was already sampled against the water-aware terrain.
     Blending its outer lanes back toward a river bank undoes the flat
     pavement and creates lateral metre-high humps on embankment roads. }
@@ -1066,9 +1284,52 @@ begin
       tilt a lake or its welded shoreline. Bridge decks are built later. }
     if ACubic then Base := c^.Sampler.SampleAtXZCubic(c^.Projection, PX, PZ)
     else Base := c^.Sampler.SampleAtXZ(c^.Projection, PX, PZ);
+    if c^.Sampler.WaterLevels.QuayAt(PX,PZ,QuayTop,Retained) then Weight*=1-Retained;
     Result := Base + (Result - Base) * (1 - Weight);
     AApplied := True;
   end;
+end;
+
+{ A motor surface or an approach to a tunnel controls an at-grade
+  crossing. An elevated road is deliberately absent from the ground grid. }
+function TrackIsClear(Context:Pointer; X,Z:Single):Boolean;
+var C:PLevelCtx;IX,IZ,G,I,J:Integer;DX,DZ,U,V,T:Single;
+begin
+  Result:=True;C:=PLevelCtx(Context);
+  IX:=Floor((X-C^.GMinX)/C^.CELL);IZ:=Floor((Z-C^.GMinZ)/C^.CELL);
+  if (IX<0) or (IZ<0) or (IX>=C^.GW) or (IZ>=C^.GH) then Exit;
+  G:=IZ*C^.GW+IX;
+  for I:=0 to C^.GridN[G]-1 do begin
+    J:=C^.Grid[G][I];
+    with C^.Segs[J] do begin
+      if ((Traffic.Flags and TRAFFIC_MOTOR)=0) and (J<C^.RampStart) then Continue;
+      DX:=X1-X0;DZ:=Z1-Z0;U:=X-X0;V:=Z-Z0;
+      T:=EnsureRange((U*DX+V*DZ)/Max(0.0001,DX*DX+DZ*DZ),0,1);
+      if Sqr(U-DX*T)+Sqr(V-DZ*T)<Sqr(Width*0.5+5.0) then Exit(False)
+    end
+  end
+end;
+
+function RoadGradeFixed(Data:Pointer;PoolIndex:Integer):Boolean;
+var C:PLevelCtx;P:TVector3;X,Z,I,N:Integer;J:TDeckJoint;DX,DZ:Single;
+begin
+  C:=PLevelCtx(Data);
+  Result:=True;
+  if C^.FixedBank[PoolIndex] or (C^.RoadOwner[PoolIndex]=0) then Exit;
+  if Length(C^.JointGrid)>0 then begin
+    P:=C^.Comp.Pool.PositionOf(PoolIndex);
+    X:=Trunc((P.X-C^.GMinX)/C^.CELL);
+    Z:=Trunc((P.Z-C^.GMinZ)/C^.CELL);
+    if (X<0) or (X>=C^.GW) or (Z<0) or (Z>=C^.GH) then Exit;
+    N:=Z*C^.GW+X;
+    for I:=0 to High(C^.JointGrid[N]) do begin
+      J:=C^.Joints[C^.JointGrid[N][I]];
+      DX:=P.X-J.JX;DZ:=P.Z-J.JZ;
+      if (Abs(DX*J.DirX+DZ*J.DirZ)<=ROAD_JOINT_PIN_M+0.12) and
+         (Abs(DX*J.DirZ-DZ*J.DirX)<=J.HalfW+0.15) then Exit;
+    end;
+  end;
+  Result:=False;
 end;
 
 procedure LevelRange(Ctx: Pointer; AStartIdx, AEndExcl: Integer);
@@ -1085,7 +1346,7 @@ begin
   for p := AStartIdx to AEndExcl - 1 do
   begin
     Pos := c^.Comp.Pool.PositionOf(p);
-    newY := LeveledHeightAt(c, Pos.X, Pos.Z, False, applied, c^.RoadOwner[p]);
+    newY := LeveledHeightAt(c, Pos.X, Pos.Z, False, applied, c^.RoadOwner[p],c^.FixedBank[p]);
     if not applied then Continue;
     c^.Comp.Pool.SetPosition(p, Vector3(Pos.X, newY, Pos.Z));
     Inc(localMoved);
@@ -1116,10 +1377,10 @@ begin
   for p := AStartIdx to AEndExcl - 1 do
   begin
     Pos := c^.Comp.Pool.PositionOf(p);
-    hL := LeveledHeightAt(c, Pos.X - EPS, Pos.Z, True, dummy, c^.RoadOwner[p]);
-    hR := LeveledHeightAt(c, Pos.X + EPS, Pos.Z, True, dummy, c^.RoadOwner[p]);
-    hD := LeveledHeightAt(c, Pos.X, Pos.Z - EPS, True, dummy, c^.RoadOwner[p]);
-    hU := LeveledHeightAt(c, Pos.X, Pos.Z + EPS, True, dummy, c^.RoadOwner[p]);
+    hL := LeveledHeightAt(c, Pos.X - EPS, Pos.Z, True, dummy, c^.RoadOwner[p],c^.FixedBank[p]);
+    hR := LeveledHeightAt(c, Pos.X + EPS, Pos.Z, True, dummy, c^.RoadOwner[p],c^.FixedBank[p]);
+    hD := LeveledHeightAt(c, Pos.X, Pos.Z - EPS, True, dummy, c^.RoadOwner[p],c^.FixedBank[p]);
+    hU := LeveledHeightAt(c, Pos.X, Pos.Z + EPS, True, dummy, c^.RoadOwner[p],c^.FixedBank[p]);
     dHdx := (hR - hL) * (1.0 / (2.0 * EPS));
     dHdz := (hU - hD) * (1.0 / (2.0 * EPS));
     nx := -dHdx;
@@ -1127,6 +1388,41 @@ begin
     inv := 1.0 / Sqrt(nx*nx + 1.0 + nz*nz);
     c^.Comp.Pool.SetNormal(p, Vector3(nx * inv, inv, nz * inv));
   end;
+end;
+
+{ One cell lookup skips flat country. On a slope, retain the original
+  longitudinal sampling inside the carriageways. Outside them use shorter
+  sides where the terrace changes into a steep cutting or embankment. }
+function SteepBank(Context:Pointer;X,Z,L2:Single;var Elevation:Single):Boolean;
+var C:PLevelCtx; I,K,Id,CX,CZ:Integer;U,V,D,T,H,DX,DZ,Reach,Tolerance,Sample:Single;Applied:Boolean;
+begin
+  C:=PLevelCtx(Context);Result:=False;
+  CX:=Trunc((X-C^.GMinX)/C^.CELL);CZ:=Trunc((Z-C^.GMinZ)/C^.CELL);
+  if (CX<0) or (CZ<0) or (CX>=C^.GW) or (CZ>=C^.GH) then Exit;
+  Id:=CZ*C^.GW+CX;if not C^.SteepCell[Id] then Exit;
+  Tolerance:=0.18;
+  for I:=0 to C^.GridN[Id]-1 do begin
+    K:=C^.Grid[Id][I];
+    with C^.Segs[K] do begin
+      U:=X1-X0;V:=Z1-Z0;DX:=X-X0;DZ:=Z-Z0;
+      D:=Sqr(U)+Sqr(V);if D<0.0001 then Continue;
+      T:=EnsureRange((U*DX+V*DZ)/D,0.0,1.0);
+      H:=RoadWidthAt(Surface,Width,T)*0.5;
+      D:=Sqr(DX-U*T)+Sqr(DZ-V*T);
+      if D<Sqr(H+0.12) then Exit(False);
+      if K>=Length(C^.EarthRadius) then Continue;
+      Reach:=C^.EarthRadius[K];
+      if (Reach<12.5) or (D>Sqr(H+Reach)) then Continue;
+      if D<Sqr(H+5) then Tolerance:=0.075;
+      if (D<Sqr(H+8)) or (L2>Sqr(3.2)) then Result:=True
+    end
+  end;
+  if not Result then Exit;
+  { Do not subdivide a steep but planar face. The same function as in
+    LevelRange gives the height at the proposed intermediate vertex. }
+  Sample:=LeveledHeightAt(C,X,Z,False,Applied);
+  Result:=Applied and (Abs(Sample-Elevation)>Tolerance);
+  if Result then Elevation:=Sample
 end;
 
 { Возвращает True, если выравнивание отработало И нормали пула пересчитаны по
@@ -1139,7 +1435,7 @@ function LevelRoadsInComposite(Composite: TGroundCompositeMesh;
   Sampler: TTerrainSampler;
   Projection: TLocalProjection; AFitLayer: TFitHeightLayer;
   const AJoints: TDeckJointArray;
-  LogProc: TLogProc): Boolean;
+  LogProc: TLogProc;const AGrades:TJunctionGrades;const ATracks:TRailRibbons): Boolean;
 const
   CELL  = 32.0;     { seg grid cell, metres }
   MAX_GRID_CELLS = 262144; { bound the dense index even for unusually large surfaces }
@@ -1179,6 +1475,29 @@ var
   NodeWay:array of Int64;NodeMultiple:array of Boolean;
   NodeRoadDegree:TLvlIntArr;NodeMinWidth,NodeMaxWidth:TLvlSglArr;
   JIndex,JCount,Endpoint,NodeIdx:Integer;
+  SharedLandings:Boolean;
+  { Small disconnected islands of rail head and tactile paving inside a
+    common bridge landing have no traffic segment of their own. Retain
+    the grade of the connected strip, including after the shoreline blend.
+    A real road sharing this pool entry always takes precedence. }
+  procedure ShareLanding(PoolId:Integer;Walk:Boolean);
+  var P:TVector3;X,Z,CId,J:Integer;DX,DZ,Ax,Lat:Single;
+  begin
+    if (Length(ctx.JointGrid)=0) or (ctx.RoadOwner[PoolId]<>0) then Exit;
+    P:=Composite.Pool.PositionOf(PoolId);
+    X:=Floor((P.X-GMinX)/CellSize);Z:=Floor((P.Z-GMinZ)/CellSize);
+    if (X<0) or (Z<0) or (X>=GW) or (Z>=GH) then Exit;
+    CId:=Z*GW+X;
+    for J in ctx.JointGrid[CId] do with AJoints[J] do begin
+      if not SharedLanding or (Walk<>Walking) then Continue;
+      DX:=P.X-JX;DZ:=P.Z-JZ;
+      Ax:=DX*DirX+DZ*DirZ;Lat:=Abs(DX*DirZ-DZ*DirX);
+      if (Ax< -ROAD_JOINT_PIN_M) or (Ax>Max(6.0,2*HalfW)) or
+         (Lat>HalfW+0.12) then Continue;
+      ctx.RoadOwner[PoolId]:=Approach;
+      Exit
+    end
+  end;
 
   { Узел по концу сегмента: слить совпадающие концы (квант 0.125 м — смежные
     OSM-way делят узел, координаты совпадают до эпсилона). }
@@ -1214,6 +1533,77 @@ var
     Inc(EN);
   end;
 
+  { A road can change owner several times within a single intersection.
+    Collect same-level motor ribbons through shared graph nodes, not by
+    their height in a DEM contaminated by the river. Isolated lower roads,
+    paths, bridge centerlines and synthetic ramps are not graph links.
+    Index the joint footprint once for both position and normal queries. }
+  procedure IndexDeckJoints(const First,Next:TLvlIntArr);
+  var Seen,Pending:TLvlIntArr; J,X,Z,X0,X1,Z0,Z1,CellId,K,S,Node,Head,Tail,E:Integer;
+      D,Radius,DX,DZ,Ax,Lat,Near,Best:Single; Joint:TDeckJoint;
+    procedure Enqueue(A:Integer);
+    begin
+      if (A<0) or (Seen[A]=J+1) then Exit;
+      DX:=NodeX[A]-Joint.JX;DZ:=NodeZ[A]-Joint.JZ;
+      Ax:=DX*Joint.DirX+DZ*Joint.DirZ;Lat:=DX*Joint.DirZ-DZ*Joint.DirX;
+      if (Ax< -1.0) or (Ax>ROAD_JOINT_GRADE_M+4) or
+         (Abs(Lat)>Joint.HalfW+12) then Exit;
+      Seen[A]:=J+1;Pending[Tail]:=A;Inc(Tail)
+    end;
+    procedure AddWay(Id:Int64);
+    var M:Integer;
+    begin
+      if (Id=0) or (Id=Joint.Approach) then Exit;
+      for M:=0 to High(ctx.JointWays[J]) do if ctx.JointWays[J][M]=Id then Exit;
+      M:=Length(ctx.JointWays[J]);SetLength(ctx.JointWays[J],M+1);
+      ctx.JointWays[J][M]:=Id
+    end;
+  begin
+    if Length(AJoints)=0 then Exit;
+    SetLength(ctx.JointGrid,NC);SetLength(ctx.JointWays,Length(AJoints));
+    SetLength(Seen,NN);SetLength(Pending,NN);
+    for J:=0 to High(AJoints) do begin
+      Joint:=AJoints[J];
+      Radius:=Joint.HalfW+BLEND+ROAD_JOINT_BLEND_M+0.01;
+      D:=ROAD_JOINT_BLEND_M;
+      if Joint.LimitGrade or Joint.DryBanks then D:=ROAD_JOINT_FADE_M;
+      DX:=Joint.DirX*D;DZ:=Joint.DirZ*D;
+      X0:=Max(0,Floor((Joint.JX+Min(0.0,DX)-Radius-GMinX)/CellSize));
+      X1:=Min(GW-1,Floor((Joint.JX+Max(0.0,DX)+Radius-GMinX)/CellSize));
+      Z0:=Max(0,Floor((Joint.JZ+Min(0.0,DZ)-Radius-GMinZ)/CellSize));
+      Z1:=Min(GH-1,Floor((Joint.JZ+Max(0.0,DZ)+Radius-GMinZ)/CellSize));
+      for Z:=Z0 to Z1 do for X:=X0 to X1 do begin
+        CellId:=Z*GW+X;K:=Length(ctx.JointGrid[CellId]);
+        SetLength(ctx.JointGrid[CellId],K+1);ctx.JointGrid[CellId][K]:=J
+      end;
+      if Joint.Walking or (Joint.Approach=0) or
+        not (Joint.DryBanks or Joint.BankPlane) then Continue;
+      X:=EnsureRange(Floor((Joint.JX-GMinX)/CellSize),0,GW-1);
+      Z:=EnsureRange(Floor((Joint.JZ-GMinZ)/CellSize),0,GH-1);
+      CellId:=Z*GW+X;Best:=Sqr(Joint.HalfW+3);Node:=-1;
+      for K:=0 to GridN[CellId]-1 do begin
+        S:=Grid[CellId][K];
+        if (S>=Length(ARoadSegs)) or (Segs[S].WayId<>Joint.Approach) or (SegNA[S]<0) then Continue;
+        Near:=Sqr(Segs[S].X0-Joint.JX)+Sqr(Segs[S].Z0-Joint.JZ);
+        if Near<Best then begin Best:=Near;Node:=SegNA[S] end;
+        Near:=Sqr(Segs[S].X1-Joint.JX)+Sqr(Segs[S].Z1-Joint.JZ);
+        if Near<Best then begin Best:=Near;Node:=SegNB[S] end
+      end;
+      Head:=0;Tail:=0;Enqueue(Node);
+      while Head<Tail do begin
+        E:=First[Pending[Head]]-1;Inc(Head);
+        while E>=0 do begin
+          S:=E div 2;
+          if Segs[S].Width>=3.0 then begin
+            AddWay(Segs[S].WayId);
+            if Odd(E) then Enqueue(SegNA[S]) else Enqueue(SegNB[S])
+          end;
+          E:=Next[E]-1
+        end
+      end
+    end
+  end;
+
   procedure IndexBends;
   var First,Next:TLvlIntArr;
       I,EndNo,Node,E,Other,Match:Integer;
@@ -1241,6 +1631,7 @@ var
       if (SegNA[I]>=0) and (SegNA[I]<>SegNB[I]) and (Segs[I].WayId<>0) then begin
         Link(SegNA[I],2*I);Link(SegNB[I],2*I+1);
       end;
+    IndexDeckJoints(First,Next);
     for Node:=0 to NN-1 do begin
       E:=First[Node]-1;
       while E>=0 do begin
@@ -1300,7 +1691,8 @@ begin
   end;
 
   if (Composite = nil) or (Composite.VertexCount = 0)
-     or (Length(Segs) = 0) or (Sampler = nil) or (Projection = nil) then Exit;
+     or ((Length(Segs)=0) and (Length(ATracks)=0))
+     or (Sampler = nil) or (Projection = nil) then Exit;
 
   { Мостовые сегменты (настилы) — отдельным компактным списком: по нему воркер
     решает, есть ли настил НАД точкой (поперечная под мостом → на рельеф). }
@@ -1349,12 +1741,18 @@ begin
   SetLength(GridN, NC);
   for I := 0 to NC - 1 do GridN[I] := 0;
 
+  SetLength(ctx.EarthRadius,Length(AGrades));
   LiveSegs := 0;
   for S := 0 to High(Segs) do
   begin
     if Segs[S].IsBridge then Continue;   { в сетку выравнивания не попадают }
     half  := Segs[S].Width * 0.5;
     reach := half + BLEND;
+    if S<Length(AGrades) then begin
+      for I:=0 to High(AGrades[S]) do
+        ctx.EarthRadius[S]:=Max(ctx.EarthRadius[S],AGrades[S][I].EarthReach);
+      reach:=Max(reach,half+ctx.EarthRadius[S])
+    end;
     if Segs[S].X0 < Segs[S].X1 then begin bminx := Segs[S].X0; bmaxx := Segs[S].X1; end
     else begin bminx := Segs[S].X1; bmaxx := Segs[S].X0; end;
     if Segs[S].Z0 < Segs[S].Z1 then begin bminz := Segs[S].Z0; bmaxz := Segs[S].Z1; end
@@ -1606,11 +2004,14 @@ begin
        (Sqr(Segs[I].X1-Segs[I+1].X0)+Sqr(Segs[I].Z1-Segs[I+1].Z0)<0.01) then
       ctx.WayAfter[I]:=ctx.WayAfter[I+1]+
         Sqrt(Sqr(Segs[I+1].X1-Segs[I+1].X0)+Sqr(Segs[I+1].Z1-Segs[I+1].Z0));
-  PoolN := Composite.Pool.Count;
   ctx.Comp := Composite; ctx.Sampler := Sampler; ctx.Projection := Projection;
   ctx.FitLayer := AFitLayer;
   ctx.Segs := Segs;
+  ctx.Grades:=AGrades;
   ctx.BridgeSegs := BridgeSegs;
+  SharedLandings:=False;
+  for I:=0 to High(AJoints) do
+    if AJoints[I].SharedLanding then begin SharedLandings:=True;Break end;
   ctx.Joints := AJoints;   { якоря стыков настилов («одна геометрия») }
   ctx.SegOffA := SegOffA;
   ctx.SegOffB := SegOffB;
@@ -1624,7 +2025,9 @@ begin
   ctx.GMinX := GMinX; ctx.GMinZ := GMinZ;
   ctx.CELL := CellSize; ctx.BLEND := BLEND;
   ctx.Moved := 0;
+  PoolN:=Composite.Pool.Count;
   SetLength(ctx.RoadOwner,PoolN);
+  SetLength(ctx.FixedBank,PoolN);
   RoadIds := specialize TDictionary<Int64,Single>.Create;
   try
     for I := 0 to High(ARoadSegs) do
@@ -1632,6 +2035,8 @@ begin
         RoadIds.AddOrSetValue(Segs[I].WayId,Segs[I].Width);
     for I := 0 to Composite.VertexCount-1 do
     begin
+      if Composite.MatIdOf(I) in [GROUND_MAT_ROAD_RAILWAY,GROUND_MAT_WATER] then
+        ctx.FixedBank[Composite.Verts[I].PoolIdx]:=True;
       Owner := Composite.OsmIdOf(I);
       if not RoadIds.TryGetValue(Owner,OwnerWidth) then Continue;
       PoolIndex := Composite.Verts[I].PoolIdx;
@@ -1643,9 +2048,52 @@ begin
          ((OwnerWidth=PreviousWidth) and (Owner<ctx.RoadOwner[PoolIndex])) then
         ctx.RoadOwner[PoolIndex] := Owner;
     end;
+    if SharedLandings then
+      for I:=0 to Composite.VertexCount-1 do
+        if Composite.MatIdOf(I)=GROUND_MAT_ROAD_RAILWAY then
+          ShareLanding(Composite.Verts[I].PoolIdx,False)
+        else if Composite.OsmIdOf(I)=ROAD_LANDING_OWNER then
+          ShareLanding(Composite.Verts[I].PoolIdx,True);
   finally RoadIds.Free end;
+  ctx.RailGrades:=BuildRailGrades(ATracks,Sampler,Projection,GMinX,GMinZ,CellSize,
+    GW,GH,@TrackIsClear,@ctx);
   IndexLinkGrades(ctx);
   GenerationParallelFor('Road leveling', PoolN, @LevelRange, @ctx);
+  { Interpolate the tangent cuts in the graded road surface. Running
+    them through the nearest-lane sampler separately creates steps at
+    the boundary of the adjoining roads. }
+  N:=Composite.VertexCount;
+  I:=BuildSplitterIslands(Composite,ARoadSegs);
+  if I>0 then begin
+    if Assigned(LogProc) then LogProc(Format('  splitter islands: %d',[I]));
+    PoolN:=Composite.Pool.Count;
+    SetLength(ctx.RoadOwner,PoolN);
+    SetLength(ctx.FixedBank,PoolN);
+    for I:=N to Composite.VertexCount-1 do
+      if Composite.MatIdOf(I) in [GROUND_MAT_ROAD_MAJOR..GROUND_MAT_ROAD_SERVICE] then begin
+        PoolIndex:=Composite.Verts[I].PoolIdx;
+        if ctx.RoadOwner[PoolIndex]=0 then ctx.RoadOwner[PoolIndex]:=Composite.OsmIdOf(I)
+      end
+  end;
+  I:=TriangulateRoadGrades(Composite,N,@RoadGradeFixed,@ctx);
+  if ((I>0) or (N>0)) and Assigned(LogProc) then
+    LogProc(Format('  road grades: %d fitted diagonals, %d shared heights',[I,N]));
+  SetLength(ctx.SteepCell,NC);N:=0;
+  for I:=0 to NC-1 do for S:=0 to GridN[I]-1 do begin
+    JIndex:=Grid[I][S];
+    if (JIndex<Length(ctx.EarthRadius)) and (ctx.EarthRadius[JIndex]>=12.5) then begin
+      ctx.SteepCell[I]:=True;Inc(N);Break
+    end
+  end;
+  if N>0 then begin
+    I:=RefineBankMesh(Composite,@SteepBank,@ctx);
+    if (I>0) and Assigned(LogProc) then
+      LogProc(Format('  road banks: %d additional triangles in %d steep cells',[I,N]))
+  end;
+  ctx.SteepCell:=nil;
+  PoolN:=Composite.Pool.Count;
+  SetLength(ctx.RoadOwner,PoolN);
+  SetLength(ctx.FixedBank,PoolN);
 
   { OSM barriers were extruded against the sampler before road leveling and
     tunnel approach excavation. Move each vertical edge by the same terrain
@@ -2346,6 +2794,17 @@ begin
       BUILDING_BASE_EXPAND_M, InvUV, Result, ABag,Casters[I].GroundOpenings);
 end;
 
+{ One list for road and tunnel generation. Do not remove the subsurface
+  road unless its corresponding building actually has the opening. }
+function BuildingThroughDrives(const Buildings:TBuildingShadowCasters):TSurfacePassages;
+var I,K:Integer;Id:Int64;
+begin
+  Result:=nil;
+  for I:=0 to High(Buildings) do for Id in Buildings[I].PassageWays do begin
+    K:=Length(Result);SetLength(Result,K+1);Result[K]:=Id
+  end
+end;
+
 procedure BuildBuildingPassagePaving(const Casters:TBuildingShadowCasters;
   out Bag:TLatRingBag);
 var I,J,K,Start,At:Integer;One:TLatRingBag;
@@ -2585,7 +3044,7 @@ var
   SrcTris:   Integer;
   qi:        Integer;
   BasesMesh: TMesh;      { отмостки домов — захватываются как pavement }
-  BasesBag,PassageBag,ApronBag,DriveBag,LandingBag: TLatRingBag;
+  BasesBag,PassageBag,ApronBag,DriveBag,LandingBag,RailBag: TLatRingBag;
   LandingMesh: TMesh;
   tStep:     QWord;      { per-step wall-clock (ms) for the composite log line }
   msWeld, msFinalize, msDrape, msLevel,
@@ -2805,10 +3264,28 @@ begin
             GROUND_MAT_FOR_ROAD[RKf],JunctionZ,iumBary,0);
           IntLayers[IntLayerN].Mesh:=Roads.JunctionUV[RKf];
           IntLayers[IntLayerN].Junction:=True;
+          IntLayers[IntLayerN].WalkLandingFirst:=Roads.WalkLandingFirst[RKf];
           if RKf in [rkCycleway,rkFootway] then
             KeepPathSections(IntLayers[IntLayerN],Roads.UVMesh[RKf]);
           Inc(IntLayerN);
         end;
+      for RKf:=Low(TRoadKind) to High(TRoadKind) do
+        if Roads.ThroughRings[RKf].N>0 then begin
+          if IntLayerN>=Length(IntLayers) then SetLength(IntLayers,IntLayerN*2+8);
+          LayerFromBag(IntLayers[IntLayerN],Roads.ThroughRings[RKf],
+            GROUND_MAT_FOR_ROAD[RKf],GROUND_MATERIALS[GROUND_MAT_ROAD_MAJOR].ZIndex+2,iumBary,0);
+          IntLayers[IntLayerN].Mesh:=Roads.ThroughUV[RKf];
+          KeepPathSections(IntLayers[IntLayerN],Roads.ThroughUV[RKf]);
+          Inc(IntLayerN)
+        end;
+      CaptureRailHeads(Roads.UVMesh[rkRailway],AInput.RoadSegments,RailBag);
+      if RailBag.N>0 then begin
+        if IntLayerN>=Length(IntLayers) then SetLength(IntLayers,IntLayerN*2+8);
+        LayerFromBag(IntLayers[IntLayerN],RailBag,GROUND_MAT_ROAD_RAILWAY,
+          GROUND_MATERIALS[GROUND_MAT_ROAD_MAJOR].ZIndex+3,iumBary,0);
+        IntLayers[IntLayerN].Mesh:=Roads.UVMesh[rkRailway];
+        Inc(IntLayerN)
+      end;
       { River strips also always carved. In shader mode WaterRivers stays
         available (the assembler gates the separate animated shape on
         WaterShaders), so the carved basin gets the shader water on top. }
@@ -3175,7 +3652,7 @@ begin
     if LEVEL_ROADS_ENABLED then
       LeveledNorm := LevelRoadsInComposite(Composite, AInput.RoadSegments,
                             ATunnelRamps, AFences, Sampler, Projection, Self.FitLayer,
-                            Self.FDeckJoints, Lg)
+                            Self.FDeckJoints, Lg,Self.FJunctionGrades,Roads.RailRibbons)
     else
     begin
       LeveledNorm := False;   { → SmoothCompositeNormals пересчитает нормали рельефа }
@@ -3195,7 +3672,13 @@ begin
     tStep := GetTickCount64;
     if not LeveledNorm then
       SmoothCompositeNormals(Composite, Sampler, Projection);
-    if Crossings<>nil then Crossings.GradeLandings(Composite);
+    if Crossings<>nil then begin
+      for qi:=0 to High(FDeckJoints) do with FDeckJoints[qi] do
+        if SharedLanding and Walking and BankPlane and not Overpass then
+          Crossings.AddBankEnd(Vector3(JX,H,JZ),Vector3(DirX,0,DirZ),HalfW);
+      Crossings.GradeLandings(Composite)
+    end;
+    if Sampler<>nil then BuildQuayEdges(Composite,Sampler.WaterLevels);
     msSmooth := Int64(GetTickCount64 - tStep);
 
     if AUDIT_GROUND_COMPOSITE then
@@ -3288,6 +3771,7 @@ type
     PFences: ^TFenceMeshes;
     PPlates: ^TMesh;
     PPlateAnchors: ^TPlateTileAnchorArray;
+    PlateArea:TLatLonBox;
   end;
   PBuildersCtx = ^TBuildersCtx;
 
@@ -3353,7 +3837,7 @@ begin
           C^.PBuildings^ := TBuildingBuilderExt.BuildAllParallel(
             C^.Dataset, C^.HM, C^.Proj,
             C^.PCasters^,
-            C^.Sampler, C^.Log);
+            C^.Sampler, C^.Log,4,C^.RoadIdx);
         except
           on E: Exception do
             C^.Log(Format('Buildings build FAILED: %s: %s',
@@ -3381,7 +3865,7 @@ begin
             C^.PPlates^ := TPlateBuilder.BuildAll(
               C^.Dataset, C^.HM, C^.Proj,
               PltAtlas, C^.PPlateAnchors^, C^.Sampler, C^.Log,
-              C^.RoadIdx);
+              C^.RoadIdx,@C^.PlateArea);
           finally
             PltAtlas.Free;
           end;
@@ -3511,22 +3995,22 @@ var
   RoadSegs:      TRoadCenterlineSegArray;
   CrossingStats: TCrossingStats;
   CrossingPlan: TCrossingPlan;
+  WalkFittings:TWalkFittings;
   SurfaceQuery: TGroundSurfaceQuery;
   BridgeSpecs:   TBridgeSpecArray;
+  Passages:      TSurfacePassages;
   TunnelSpecs:   TBridgeSpecArray;   { общая с мостами запись (Osm3dGeomTunnels) }
   TunnelRamps:   TTunnelApproachSegArray;   { подходные траншеи туннелей → выравнивание }
   TunnelPortalTerr: TSingleArray;    { рельеф у торцов туннелей → оголовки/козырьки }
   Buildings:     TBuildingMeshes;
   Fences:        TFenceMeshes;
   FencePaletteI: Integer;
+  AddedShrubs: Integer;
   RemTrees, RemShrubs: Integer;   { route-only: сколько инстансов вне коридора отсечено }
   Plates:        TMesh;
   PlateAnchors:  TPlateTileAnchorArray;
   BCtx:          TBuildersCtx;
-  RiverSigns:    TRiverSignArray;
-  RsAtlas:       TPlateGlyphAtlas;
-  rsCount, rsMade, bi, cN: Integer;
-  rdx, rdz, rdl: Single;
+  bi, cN:       Integer;
   jointN:        Integer;            { заполнено якорей стыков FIT-мостов }
   PaletteI:      Integer;
   TotalWalls, TotalRoofs: Integer;
@@ -3534,14 +4018,19 @@ var
   T0:            TDateTime;
 
   procedure BuildVehicleLayer;
-  var Obstacles:TBuildingObstacleIndex;
+  var Obstacles:TBuildingObstacleIndex;EntryCount:Integer;
   begin
     if not FSettings.GenerateRoads or(FChunk.Dataset=nil)or(AInput.GroundComposite=nil)then Exit;
     if SurfaceQuery=nil then SurfaceQuery:=TGroundSurfaceQuery.Create(AInput.GroundComposite);
-    ResolveTrafficHeights(AInput.RoadSegments,BridgeSpecs,TunnelSpecs,TerrainSampler,Proj,SurfaceQuery);
+    ResolveTrafficHeights(AInput.RoadSegments,BridgeSpecs,TunnelSpecs,TerrainSampler,Proj,SurfaceQuery,FJunctionGrades);
+    EntryCount:=AppendRoundaboutEntries(AInput.RoadSegments,FChunk.Dataset,
+      SurfaceQuery,CrossingPlan,AInput.RoadFurniture);
+    if EntryCount>0 then LogInfo(Format('Roundabout entries: %d',[EntryCount]));
     Obstacles:=TBuildingObstacleIndex.Create;
     try
       Obstacles.AddFromCasters(AInput.BuildingShadowCasters,0);
+      if FSettings.GeneratePOI and (Length(Roads.RailRibbons)>0) then
+        AppendRailPower(Roads.RailRibbons,SurfaceQuery,Obstacles,AInput.RoadFurniture);
       AInput.Vehicles:=BuildParkedVehicles(FChunk.Dataset,Proj,TerrainSampler,SurfaceQuery,RoadIdx,Obstacles,AInput.GroundComposite);
       LogInfo(Format('Traffic: %d roads, %d parked vehicles',[Length(AInput.RoadSegments),Length(AInput.Vehicles)]));
     finally Obstacles.Free end;
@@ -3569,6 +4058,58 @@ var
 
   { Always publish partial results as well: the caller owns and frees
     TSceneInput when cancellation or another exception stops this build. }
+  procedure BuildRiverSigns;
+  var Signs:TRiverSignArray;Atlas:TPlateGlyphAtlas;I,N,AC,Made:Integer;
+      W:TOSMWay;Traffic:TTrafficRoadInfo;DefaultLeft:Boolean;
+    function AddEnd(const S:TBridgeSpec;Side:Integer;out X,Y,Z,DX,DZ:Single):Boolean;
+    var Row:Integer;Mid,Dir:TXZ;Width:Double;
+    begin
+      Result:=False;DX:=0;DZ:=0;
+      if (Side=0) and ((Traffic.Flags and TRAFFIC_FORWARD)=0) then Exit;
+      if (Side=1) and ((Traffic.Flags and TRAFFIC_BACKWARD)=0) then Exit;
+      { Interior seams of consecutive elevated sections are not entrances. }
+      if S.Overpass and (((Side=0) and (S.ApprStartWayId=0)) or
+        ((Side=1) and (S.ApprEndWayId=0))) then Exit;
+      Row:=Side*High(S.Center);
+      if not BridgeEndFrame(S,Row,Mid,Dir,Width) then Exit;
+      if S.CommonDeck then Mid:=S.Median[Side];
+      X:=Mid.X;Z:=Mid.Z;Y:=S.CenterY[Row];DX:=-Dir.X;DZ:=-Dir.Z;
+      Result:=True
+    end;
+  begin
+    if (Plates=nil) or not FSettings.GeneratePlates or (Length(BridgeSpecs)=0)
+      or (AInput.GroundComposite=nil) or (FChunk.Dataset=nil) then Exit;
+    N:=0;DefaultLeft:=DatasetLeftHandTraffic(FChunk.Dataset);
+    SetLength(Signs,Length(BridgeSpecs));
+    for I:=0 to High(BridgeSpecs) do with BridgeSpecs[I] do begin
+      if (Trim(RiverName)='') or (Length(Center)<2) or (Length(CenterY)<Length(Center))
+        or not (Mat in [GROUND_MAT_ROAD_MAJOR..GROUND_MAT_ROAD_SERVICE]) then Continue;
+      W:=FChunk.Dataset.FindWay(WayId);if W=nil then Continue;
+      Traffic:=ParseRoadTraffic(W.Tags,1,1,DefaultLeft);
+      if not MotorRoad(Traffic) then Continue;
+      Signs[N].WayId:=WayId;Signs[N].Num:=-1;
+      Signs[N].Name:=RiverName;Signs[N].IsRiver:=IsRiver;
+      Signs[N].LeftHand:=(Traffic.Flags and TRAFFIC_LEFT_HAND)<>0;
+      Signs[N].Prio:=Width;
+      if CommonDeck then Signs[N].Prio:=2*Width;
+      with Signs[N] do begin
+        AddEnd(BridgeSpecs[I],0,Ax,Ay,Az,Adx,Adz);
+        AddEnd(BridgeSpecs[I],1,Bx,By,Bz,Bdx,Bdz);
+        if Adx*Adx+Adz*Adz+Bdx*Bdx+Bdz*Bdz<1e-10 then Continue
+      end;
+      Inc(N)
+    end;
+    if N=0 then Exit;
+    SetLength(Signs,N);
+    if SurfaceQuery=nil then SurfaceQuery:=TGroundSurfaceQuery.Create(AInput.GroundComposite);
+    Atlas:=TPlateGlyphAtlas.Create;
+    try
+      AC:=Length(PlateAnchors);Made:=0;
+      TPlateBuilder.AppendRiverSigns(Plates,Signs,Atlas,PlateAnchors,AC,Made,@Self.LogInfo,SurfaceQuery);
+      SetLength(PlateAnchors,AC)
+    finally Atlas.Free end
+  end;
+
   procedure PublishOwnedMeshes;
   var
     RKf: TRoadKind;
@@ -3591,7 +4132,7 @@ var
     for RKf := Low(TRoadKind) to High(TRoadKind) do
     begin
       FreeAndNil(Roads.UVMesh[RKf]);
-      FreeAndNil(Roads.JunctionUV[RKf]);
+      FreeAndNil(Roads.JunctionUV[RKf]);FreeAndNil(Roads.ThroughUV[RKf]);
     end;
     for PaletteI := 0 to BUILDING_PALETTE_SIZE - 1 do
     begin
@@ -3616,24 +4157,21 @@ var
     MeshesPublished := True;
   end;
 
-  { Один якорь стыка настила с дорогой: торец AEndIdx (внутренний сосед
-    AInnerIdx задаёт направление наружу), высота — кромка настила там же.
+  { Якорь стыка задаётся поперечным сечением готового настила на AEndIdx.
     Пишет в FDeckJoints[AN], двигает AN. Вырожденное направление — пропуск. }
-  procedure PushDeckJoint(const ASpec: TBridgeSpec;
-    AEndIdx, AInnerIdx: Integer; var AN: Integer);
-  var
-    ddx, ddz, dl: Double;
+  procedure PushDeckJoint(const ASpec:TBridgeSpec; AEndIdx:Integer;var AN:Integer);
+  var Mid,Outward:TXZ;W:Double;
   begin
-    ddx := ASpec.Center[AEndIdx].X - ASpec.Center[AInnerIdx].X;
-    ddz := ASpec.Center[AEndIdx].Z - ASpec.Center[AInnerIdx].Z;
-    dl := Sqrt(ddx*ddx + ddz*ddz);
-    if dl < 1e-9 then Exit;
-    FDeckJoints[AN].JX    := Single(ASpec.Center[AEndIdx].X);
-    FDeckJoints[AN].JZ    := Single(ASpec.Center[AEndIdx].Z);
-    FDeckJoints[AN].DirX  := Single(ddx / dl);
-    FDeckJoints[AN].DirZ  := Single(ddz / dl);
-    FDeckJoints[AN].HalfW := ASpec.Width * 0.5;
+    if not BridgeEndFrame(ASpec,AEndIdx,Mid,Outward,W) then Exit;
+    FDeckJoints[AN].JX:=Mid.X;
+    FDeckJoints[AN].JZ:=Mid.Z;
+    FDeckJoints[AN].DirX:=Outward.X;
+    FDeckJoints[AN].DirZ:=Outward.Z;
+    FDeckJoints[AN].HalfW:=W*0.5;
     FDeckJoints[AN].DryBanks:=ASpec.DryBanks;
+    FDeckJoints[AN].Overpass:=ASpec.Overpass;
+    FDeckJoints[AN].SharedLanding:=ASpec.SharedLanding and
+      (Length(ASpec.GroundApproach[Ord(AEndIdx<>0)])>=2);
     FDeckJoints[AN].Walking := ASpec.Mat in [GROUND_MAT_ROAD_FOOTWAY,GROUND_MAT_ROAD_CYCLEWAY];
     if AEndIdx=0 then FDeckJoints[AN].Approach:=ASpec.ApprStartWayId
     else FDeckJoints[AN].Approach:=ASpec.ApprEndWayId;
@@ -3641,6 +4179,18 @@ var
       (FDeckJoints[AN].Approach<>0) and
       ((ASpec.CurbSign<>0) or (ASpec.Mat in [GROUND_MAT_ROAD_MAJOR..GROUND_MAT_ROAD_SERVICE]));
     FDeckJoints[AN].H     := ASpec.CenterY[AEndIdx];
+    { A mapped low river span ends inside the shoreline transition.
+      Use a dry longitudinal station on the approach, including a
+      descending one. Compute it once for all position/normal queries. }
+    with FDeckJoints[AN] do begin
+      BankPlane:=ASpec.BankSpan and not DryBanks and LimitGrade and
+        (TerrainSampler<>nil) and (TerrainSampler.WaterLevels<>nil);
+      if BankPlane then begin
+        BankGrade:=(TerrainSampler.SampleRawAtXZ(Proj,JX+DirX*BANK_ROAD_SAMPLE_M,
+          JZ+DirZ*BANK_ROAD_SAMPLE_M)-H)/BANK_ROAD_SAMPLE_M;
+        BankGrade:=EnsureRange(BankGrade,-0.075,0.075)
+      end
+    end;
     Inc(AN);
   end;
 
@@ -3882,6 +4432,7 @@ begin
     BCtx.PFences := @Fences;
     BCtx.PPlates := @Plates;
     BCtx.PPlateAnchors := @PlateAnchors;
+    BCtx.PlateArea := FChunk.Box;
     Plates := nil;
     PlateAnchors := nil;
     GenerationParallelFor('Scene layers', 6, @RunBuildersRange, @BCtx, 1);
@@ -3935,9 +4486,10 @@ begin
       TPhase := GetTickCount64;
       try
         GenerationProgress('Roads', 0, 0);
+        Passages:=BuildingThroughDrives(AInput.BuildingShadowCasters);
         Roads := TRoadBuilder.BuildAll(
           FChunk.Dataset, FChunk.Heightmap, Proj, RoadSegs, TerrainSampler,
-          FLogProc, True, True);
+          FLogProc, True, True,Passages);
         AInput.RoadSegments := RoadSegs;
         LogInfo(Format('  [gen-phase] roads: %d ms', [GetTickCount64 - TPhase]));
         LogStep('roads major',     Roads.Major);
@@ -4006,6 +4558,7 @@ begin
           BridgeSpecs := TBridgeBuilder.Collect(
             FChunk.Dataset, Proj, TerrainSampler, @Self.LogInfo,
             RoadIdx, FitLayer,AInput.RoadSegments);
+          ConnectWalkEntrances(BridgeSpecs,AInput.RoadSegments);
           TBridgeBuilder.ClipRoadsUnderDecks(BridgeSpecs, Roads, @Self.LogInfo);
         except
           on E: Exception do
@@ -4032,9 +4585,9 @@ begin
           { тупик (примыкающей дороги нет) — прижимать нечего, якорь только
             поднял бы землю пьедесталом под свисающим торцом }
           if BridgeSpecs[bi].ApprStartWayId <> 0 then
-            PushDeckJoint(BridgeSpecs[bi], 0,      1,      jointN);
+            PushDeckJoint(BridgeSpecs[bi],0,jointN);
           if BridgeSpecs[bi].ApprEndWayId <> 0 then
-            PushDeckJoint(BridgeSpecs[bi], cN - 1, cN - 2, jointN);
+            PushDeckJoint(BridgeSpecs[bi],cN-1,jointN);
         end;
         SetLength(FDeckJoints, jointN);
         if jointN > 0 then
@@ -4049,81 +4602,6 @@ begin
         end;
       end;
 
-      { Речные таблички «р. …»: из BridgeSpecs.RiverName + концов настила собираем
-        массив TRiverSign и доклеиваем панели в уже собранный plate-меш (он ещё
-        мутабелен — присваивается AInput.Plates ниже) и его якоря. Извлечение тут,
-        в билдере, держит Plates и Bridges развязанными (тип TRiverSign — в Plates,
-        TBridgeSpec — в Bridges, общий шов — только здесь). }
-      if (Plates <> nil) and FSettings.GeneratePlates and (Length(BridgeSpecs) > 0) then
-      begin
-        try
-          RiverSigns := nil; rsCount := 0;
-          for bi := 0 to High(BridgeSpecs) do
-          begin
-            if Trim(BridgeSpecs[bi].RiverName) = '' then Continue;
-            cN := Length(BridgeSpecs[bi].Center);
-            if (cN < 2) or (Length(BridgeSpecs[bi].CenterY) < cN) then Continue;
-            if rsCount >= Length(RiverSigns) then
-              SetLength(RiverSigns, (rsCount + 1) * 2);
-            RiverSigns[rsCount].WayId := BridgeSpecs[bi].WayId;
-            RiverSigns[rsCount].Name  := BridgeSpecs[bi].RiverName;
-            RiverSigns[rsCount].IsRiver := BridgeSpecs[bi].IsRiver;
-            { приоритет дедупа речных табличек — ширина моста (шире = крупнее дорога):
-              из двух параллельных мостов над рекой табличку оставит более широкий. }
-            RiverSigns[rsCount].Prio  := BridgeSpecs[bi].Width;
-            { The diagnostic bridge index belongs in the log only. }
-            RiverSigns[rsCount].Num := -1;
-            { конец A = Center[0], направление внутрь = Center[1]-Center[0] }
-            RiverSigns[rsCount].Ax := BridgeSpecs[bi].Center[0].X;
-            RiverSigns[rsCount].Az := BridgeSpecs[bi].Center[0].Z;
-            RiverSigns[rsCount].Ay := BridgeSpecs[bi].CenterY[0];
-            rdx := BridgeSpecs[bi].Center[1].X - BridgeSpecs[bi].Center[0].X;
-            rdz := BridgeSpecs[bi].Center[1].Z - BridgeSpecs[bi].Center[0].Z;
-            rdl := Sqrt(rdx*rdx + rdz*rdz);
-            if rdl > 1e-9 then begin rdx := rdx/rdl; rdz := rdz/rdl; end;
-            RiverSigns[rsCount].Adx := rdx; RiverSigns[rsCount].Adz := rdz;
-            { конец B = Center[High], направление внутрь = Center[High-1]-Center[High] }
-            cN := High(BridgeSpecs[bi].Center);
-            RiverSigns[rsCount].Bx := BridgeSpecs[bi].Center[cN].X;
-            RiverSigns[rsCount].Bz := BridgeSpecs[bi].Center[cN].Z;
-            RiverSigns[rsCount].By := BridgeSpecs[bi].CenterY[cN];
-            rdx := BridgeSpecs[bi].Center[cN-1].X - BridgeSpecs[bi].Center[cN].X;
-            rdz := BridgeSpecs[bi].Center[cN-1].Z - BridgeSpecs[bi].Center[cN].Z;
-            rdl := Sqrt(rdx*rdx + rdz*rdz);
-            if rdl > 1e-9 then begin rdx := rdx/rdl; rdz := rdz/rdl; end;
-            RiverSigns[rsCount].Bdx := rdx; RiverSigns[rsCount].Bdz := rdz;
-            { A shared bridge has only two outside edges. Center the sign
-              candidates on its median before picking the wider approach. }
-            if BridgeSpecs[bi].CommonDeck then with RiverSigns[rsCount] do
-            begin
-              Ax:=BridgeSpecs[bi].Median[0].X; Az:=BridgeSpecs[bi].Median[0].Z;
-              Bx:=BridgeSpecs[bi].Median[1].X; Bz:=BridgeSpecs[bi].Median[1].Z;
-              Prio:=2*BridgeSpecs[bi].Width
-            end;
-            Inc(rsCount);
-          end;
-          SetLength(RiverSigns, rsCount);
-
-          if rsCount > 0 then
-          begin
-            RsAtlas := TPlateGlyphAtlas.Create;
-            try
-              rsCount := Length(PlateAnchors);   { текущее число якорей }
-              rsMade  := 0;
-              TPlateBuilder.AppendRiverSigns(Plates, RiverSigns, RsAtlas,
-                PlateAnchors, rsCount, rsMade, @Self.LogInfo);
-              SetLength(PlateAnchors, rsCount);  { обрезать дорощенный массив }
-            finally
-              RsAtlas.Free;
-            end;
-          end;
-        except
-          on E: Exception do
-            LogError(Format('River signs FAILED: %s: %s',
-              [E.ClassName, E.Message]));
-        end;
-      end;
-
       { Туннели — сбор ДО карва: те же specs позже (пост-карв слот ниже)
         дадут полотно+обделку, а подходные съезды (TunnelRamps) уходят в
         выравнивание композита — полотно ныряет под землю ДО портала. }
@@ -4133,7 +4611,8 @@ begin
         try
           TunnelSpecs := TTunnelBuilder.Collect(FChunk.Dataset, Proj,
             TerrainSampler, @Self.LogInfo, FitLayer, TunnelRamps,
-            TunnelPortalTerr);
+            TunnelPortalTerr,AInput.RoadSegments,Passages);
+
         except
           on E: Exception do
             LogError(Format('Tunnels collect FAILED: %s: %s',
@@ -4141,6 +4620,11 @@ begin
         end;
       end;
 
+      FJunctionGrades:=BuildJunctionGrades(AInput.RoadSegments,BridgeSpecs,
+        FChunk.Dataset,TerrainSampler,Proj,TunnelRamps);
+      if FSettings.GenerateRoads and (FChunk.Dataset<>nil) then
+        TBridgeBuilder.AppendPathPassages(BridgeSpecs,AInput.RoadSegments,
+          FChunk.Dataset,TerrainSampler,Proj,TunnelRamps);
       CheckGenerationCancelled;
       LogInfo('Building ground composite (terrain + landuse + roads)...');
       try
@@ -4154,9 +4638,13 @@ begin
             [E.ClassName, E.Message]));
       end;
       CheckGenerationCancelled;
+      WalkFittings:=Default(TWalkFittings);
       if FSettings.GenerateRoads and (AInput.GroundComposite<>nil) then
         LogInfo(Format('Baked stair ways: %d', [AppendStairWays(
-          FChunk.Dataset,Proj,TerrainSampler,AInput.GroundComposite,Roads.StairRibbons)]));
+          FChunk.Dataset,Proj,TerrainSampler,AInput.GroundComposite,Roads.StairRibbons,@WalkFittings)]));
+      if FSettings.GenerateRoads and (AInput.GroundComposite<>nil) then
+        LogInfo(Format('Pedestrian underpass entries: %d',[AppendPedestrianSubways(
+          FChunk.Dataset,Proj,AInput.GroundComposite,@WalkFittings)]));
       { Route-only: земляной композит (карвом = сплошная земля на весь тайл)
         пересобираем, оставляя только треугольники, у которых ХОТЯ БЫ одна
         вершина в коридоре маршрута — иначе тайл в отдельном кэше был бы
@@ -4203,7 +4691,7 @@ begin
         LogInfo('Building tunnel decks + concrete tubes...');
         try
           TTunnelBuilder.Emit(TunnelSpecs, AInput.GroundComposite, Buildings,
-            TunnelPortalTerr, @Self.LogInfo);
+            TunnelPortalTerr, @Self.LogInfo,Fences);
         except
           on E: Exception do
             LogError(Format('Tunnels build FAILED: %s: %s',
@@ -4248,15 +4736,27 @@ begin
     if (WaterRivers <> nil) and (WaterRiverRings.N > 0) then
       WaterRivers.Clear;
 
-    PublishOwnedMeshes;
     CheckGenerationCancelled;
 
     SurfaceQuery:=nil;
     try
+      if AInput.GroundComposite<>nil then
+        for bi:=0 to High(BridgeSpecs) do if BridgeSpecs[bi].Overpass then begin
+          SurfaceQuery:=TGroundSurfaceQuery.Create(AInput.GroundComposite);
+          AppendBridgeSupports(BridgeSpecs,SurfaceQuery,Fences);
+          Break
+        end;
+      try
+        BuildRiverSigns
+      except
+        on E:Exception do LogError(Format('River signs FAILED: %s: %s',[E.ClassName,E.Message]))
+      end;
+      PublishOwnedMeshes;
       if FSettings.GenerateRoads then begin
         TPhase := GetTickCount64;
         AInput.RoadFurniture:=BuildCrossings(FChunk.Dataset,Proj,AInput.RoadSegments,
           AInput.GroundComposite,CrossingStats,SurfaceQuery,CrossingPlan);
+        EmitWalkFittings(WalkFittings,AInput.RoadFurniture);
         if CrossingStats.Crossings>0 then
           LogInfo(Format('Crossings: %d, signs: %d, speed bumps: %d (%d ms)',
             [CrossingStats.Crossings,CrossingStats.Signs,CrossingStats.Bumps,
@@ -4272,10 +4772,20 @@ begin
       BuildVehicleLayer;
       if (Length(AInput.POIInstances)>0) and (AInput.GroundComposite<>nil) then begin
         if SurfaceQuery=nil then SurfaceQuery:=TGroundSurfaceQuery.Create(AInput.GroundComposite);
-        GroundStreetFurniture(SurfaceQuery,AInput.POIInstances,AInput.Plates,AInput.PlateTileAnchors);
+        GroundStreetFurniture(SurfaceQuery,AInput.POIInstances,AInput.Plates,AInput.PlateTileAnchors,AInput.RoadSegments);
+      end;
+      if (AInput.GroundComposite<>nil) and (Fences.Fences[Ord(fmStone)]<>nil) and
+        (Fences.Fences[Ord(fmStone)].VertexCount>0) then begin
+        if SurfaceQuery=nil then SurfaceQuery:=TGroundSurfaceQuery.Create(AInput.GroundComposite);
+        GroundRetainingWalls(Fences,FChunk.Dataset,SurfaceQuery)
       end;
       AnchorVegetation(ATrees.Trees);
       AnchorVegetation(ATrees.Shrubs);
+      if FSettings.GenerateTrees and (SurfaceQuery<>nil) then begin
+        TPhase:=GetTickCount64;
+        AddedShrubs:=AppendUnderstory(FChunk.Dataset,Proj,SurfaceQuery,ATrees);
+        LogInfo(Format('Grove and wood edges: %d shrubs (%d ms)',[AddedShrubs,GetTickCount64-TPhase]));
+      end;
       if FSettings.GeneratePOI and FSettings.GenerateRoads and (FChunk.Heightmap<>nil)
          and (SurfaceQuery<>nil) then begin
         TPhase:=GetTickCount64;

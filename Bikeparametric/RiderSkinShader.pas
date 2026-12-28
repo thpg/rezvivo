@@ -267,7 +267,8 @@ const
     '#endif'+#10+
     'uniform float rsWinterKit;float rsThermal=0.0;'+#10+
     'varying vec3 rsPosition;varying float rsSkinMark;uniform float rsPortrait,rsFaceValid,rsGeometricEyes,rsCleanPortrait;uniform vec4 rsFace,rsBrow;'+#10+
-    'uniform sampler2D rsDiffusion;vec3 rsSmoothNormal=vec3(0.0,1.0,0.0);float rsCurvature=0.0;'+#10+
+    'uniform sampler2D rsDiffusion;vec3 rsSmoothNormal=vec3(0.0,1.0,0.0);float rsCurvature=0.0;'
+    +#10+'float rsTissueSpan=0.;'+#10+
     'uniform vec3 rsEyeL,rsEyeR,rsSkinL,rsSkinR,rsIrisL,rsIrisR,rsMouth;uniform float riderSurfaceAmount,rsHeadSurfaceOffset;'+#10+
     'vec3 rsAlbedo=vec3(0.4);float rsPores=0.0,rsOrbit=0.0,rsFilm=0.0,rsThin=0.0,rsEye=0.0,rsCrease=0.0,rsLip=0.0,rsBodyTone=0.0,rsJointTone=0.0,rsInnerTone=0.0;'+#10+
     // Face files label eyes in the model's anatomical frame. Older rigs
@@ -404,6 +405,9 @@ const
     // Estimate curvature before pore/facial detail so micro normals cannot
     // make the skin glow. Clamp the small, noisy end of the pixel footprint.
     ' float dP=max(dot(dFdx(v.xyz),dFdx(v.xyz))+dot(dFdy(v.xyz),dFdy(v.xyz)),1e-10);'+#10+
+    // Project the tissue radius using the same eye-space footprint as
+    // curvature. Grazing angles and distant surfaces naturally need less.
+    ' rsTissueSpan=(.00235+.00042*rsPortrait)*inversesqrt(.5*dP);'+#10+
     ' float dN=dot(dFdx(rsSmoothNormal),dFdx(rsSmoothNormal))+dot(dFdy(rsSmoothNormal),dFdy(rsSmoothNormal));'+#10+
     ' rsCurvature=clamp(sqrt(dN/dP),0.0,200.0);'+#10+
     ' vec3 p=rsPosition;vec3 w=abs(cross(dFdx(p),dFdy(p)));w/=max(w.x+w.y+w.z,1e-12);'+#10+
@@ -727,7 +731,7 @@ const
     '#if defined(RIDER_PORTRAIT_SHAPE) || defined(RIDER_ANIME_BODY)'+#10+
     ' raSky=clamp((sky.g-.5225)/.3375,-1.,1.);'+#10+
     '#endif'+#10+
-    ' float skin=(1.-rsThermal)*step(-1.5,rsSkinMark)*(1.-max(rsEye,max(0.,rsSkinMark)));'+#10+
+    ' float skin=(1.-rsThermal)*step(-1.5,rsSkinMark)*(1.-rsEye);'+#10+
     ' vec3 bounce=vec3(.100,.076,.057)+max(vec3(.56,.51,.45)-sky,vec3(0.))*(.29+.65*rsOrbit);'+#10+
     // Diffuse tissue scatter also raises the shadow floor on deep
     // pigmentation without returning a grey dielectric reflection.
@@ -739,18 +743,23 @@ const
     '#endif'+#10+
     ' bounce+=head*vec3(.110,.090,.061);d+=base*bounce*(skin/3.14159265);'+#10+
     ' s=s*rsEye+min(s*(.46+.33*rsMoist),vec3(.006+.006*rsMoist))*(skin*(1.-.61*rsOrbit));}'+#10+
-    'void PLUG_material_occlusion(inout vec4 light){light.rgb*=mix(1.0,0.10,max(0.,rsSkinMark));}'+#10+
+    // CGE calls material_occlusion after all luminous contributions.
+    // Apply posterior compression once. A second directed-light loss
+    // on the same vertices made the contact read as a black slit.
+    'void PLUG_material_occlusion(inout vec4 light){'+#10+
+    ' light.rgb*=1.-vec3(.62,.705,.75)*max(0.,rsSkinMark);'+#10+
+    '}'+#10+
+    'void PLUG_rider_shadow_diffusion(inout float pixels){'+#10+
+    ' pixels=rsTissueSpan*(1.-rsThermal)*(1.-rsEye)*step(-.01,rsSkinMark);'+#10+
+    '}'+#10+
     'void PLUG_physical_light_contribution(inout vec3 light,const vec3 L,const vec3 N,const vec3 V){'+#10+
     ' float nl=dot(rsSmoothNormal,L);vec2 uv=vec2(nl*0.5+0.5,rsCurvature/200.0);'+#10+
     ' uv=uv*vec2(127.0/128.0,31.0/32.0)+vec2(0.5/128.0,0.5/32.0);'+#10+
     ' vec3 integrated=texture2D(rsDiffusion,uv).rgb;'+#10+
     // Replace part of the Lambert lobe; do not add an unrelated red glow.
     // Shadow attenuation is still applied by the enclosing light code.
-    ' light+=rsAlbedo*(1.-rsThermal)*(1.0-rsEye)*(1.0-max(0.,rsSkinMark))*0.80*(integrated-vec3(max(nl,0.0)))/3.14159265;'+#10+
+    ' light+=rsAlbedo*(1.-rsThermal)*(1.0-rsEye)*0.80*(integrated-vec3(max(nl,0.0)))/3.14159265;'+#10+
     ' light+=rsAlbedo*(1.-rsThermal)*vec3(1.0,0.38,0.21)*(rsThin*0.12*pow(max(-nl,0.0),2.0))/3.14159265;'+#10+
-    '#ifdef RIDER_KNEE_FOLD'+#10+
-    ' light *= 1.0-0.85*max(rsSkinMark,0.0);'+#10+
-    '#endif'+#10+
     '}';
 { Cornea and oral cavity follow the same deformation as the head.
   Set it up once, before the mesh enters the pose cache. }

@@ -10,6 +10,8 @@ type
   TTrainingFocusPanel = class(TCastleRectangleControl)
   private
     FPower, FCadence, FHeart, FWork, FHint, FTime: TCastleLabel;
+    FComparisonName, FComparisonPower, FComparisonDelta: TCastleLabel;
+    FHasComparison: Boolean;
     FMetricTitles: array[0..2] of TCastleLabel;
     FCard, FIndicator: TMenuPanel;
     FLine: TCastleRectangleControl;
@@ -66,6 +68,11 @@ begin
   FPower.Color := MenuAccent;
   FHeart := Metric('FocusHeart');
   FCadence := Metric('FocusCadence');
+  FComparisonName := Metric('FocusPowerMeterName', False);
+  FComparisonName.Color := MenuMuted;
+  FComparisonPower := Metric('FocusPowerMeterReading');
+  FComparisonPower.Color := MenuAccent;
+  FComparisonDelta := Metric('FocusPowerMeterDelta', False);
   FIndicator := NewPanel(FCard, 6);
   FIndicator.Stroke := Vector4(0, 0, 0, 0);
   FHint := Metric('FocusHint', False);
@@ -102,7 +109,7 @@ var L: TFocusLayout; S, ColumnWidth: Single; I: Integer;
   procedure Column(LabelControl: TCastleLabel; Index: Integer);
   begin
     LabelControl.FontSize := IfThen(L.W < 366, 15, 18) / S;
-    AtTop(LabelControl, (14 + Index * ColumnWidth) / S, 60 / S);
+    AtTop(LabelControl, (14 + Index * ColumnWidth) / S, IfThen(FHasComparison, 47, 60) / S);
   end;
 begin
   inherited;
@@ -120,27 +127,47 @@ begin
   FWork.FontSize := 12 / S;
   FWork.Anchor(hpRight, -14 / S);
   FWork.Anchor(vpTop, -10 / S);
-  Place(FLine, 14 / S, 33 / S, (L.W - 28) / S, 1 / S);
+  FComparisonName.Exists := FHasComparison;
+  FComparisonPower.Exists := FHasComparison;
+  FComparisonDelta.Exists := FHasComparison;
+  if FHasComparison then begin
+    { The compact floating panel has room for the second meter between
+      the primary values and the status. Keep all workout controls fixed. }
+    FComparisonPower.FontSize := IfThen(L.W < 366, 15, 18) / S;
+    FComparisonName.FontSize := 12 / S;
+    FComparisonDelta.FontSize := 12 / S;
+    AtTop(FComparisonPower, 14 / S, 70 / S);
+    AtTop(FComparisonName, 104 / S, 72 / S);
+    FComparisonDelta.Anchor(hpRight, -14 / S);
+    FComparisonDelta.Anchor(vpTop, -72 / S);
+  end;
+  Place(FLine, 14 / S, IfThen(FHasComparison, 28, 33) / S, (L.W - 28) / S, 1 / S);
   ColumnWidth := (L.W - 22) / 3;
   for I := 0 to 2 do begin
     FMetricTitles[I].FontSize := 12 / S;
-    AtTop(FMetricTitles[I], (14 + I * ColumnWidth) / S, 40 / S);
+    AtTop(FMetricTitles[I], (14 + I * ColumnWidth) / S, IfThen(FHasComparison, 31, 40) / S);
   end;
   Column(FPower, 0);
   Column(FHeart, 1);
   Column(FCadence, 2);
-  Place(FIndicator, 14 / S, 96 / S, 9 / S, 9 / S);
+  Place(FIndicator, 14 / S, IfThen(FHasComparison, 100, 96) / S, 9 / S, 9 / S);
   FHint.FontSize := 12 / S;
-  AtTop(FHint, 30 / S, 92 / S);
+  AtTop(FHint, 30 / S, IfThen(FHasComparison, 96, 92) / S);
   FRefresh := 0;
 end;
 
 procedure TTrainingFocusPanel.Update(const SecondsPassed: Single; var HandleInput: Boolean);
-var P, C, H, Status: String; Power: TRideMenuStatus; S: Single;
+var P, C, H, Status, Meter, Reading, Delta: String; Power: TRideMenuStatus; S: Single;
+    Compare: Boolean;
 begin
   inherited;
   FRefresh := FRefresh - SecondsPassed;
   if FRefresh > 0 then Exit;
+  Compare := (DeviceService <> nil) and (DeviceService.ComparisonPowerLineCount > 0);
+  if Compare <> FHasComparison then begin
+    FHasComparison := Compare;
+    Resize;
+  end;
   FRefresh := 0.1;
   S := FocusLayout(EffectiveWidth, EffectiveHeight, UIScale).Scale;
   RefreshRideTimeLabel(FTime, 0, FShownSecond);
@@ -152,6 +179,13 @@ begin
       (DeviceService.Cadence.DataAgeSec < 3) then C := IntToStr(Round(DeviceService.Cadence.Instant));
     if (DeviceService.HR <> nil) and DeviceService.HR.HasData and
       (DeviceService.HR.DataAgeSec < 3) then H := IntToStr(Round(DeviceService.HR.Instant));
+  end;
+  if FHasComparison then begin
+    DeviceService.ComparisonPowerRow(0, UiText('W'), Meter, Reading, Delta);
+    FComparisonPower.Caption := Reading;
+    FComparisonDelta.Caption := Delta;
+    FitText(FComparisonName, Meter, FCard.Width - 126 / S - FComparisonDelta.EffectiveWidth);
+    FComparisonName.Tooltip := Meter;
   end;
   FPower.Caption := P + UiText(' W');
   FCadence.Caption := C + ' ' + UiText('rpm');

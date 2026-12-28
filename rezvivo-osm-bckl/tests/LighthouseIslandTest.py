@@ -36,7 +36,44 @@ def check_spray(png, cutoff):
         a = a.reshape(h, 2, w, 2).mean(axis=(1, 3))
 
 
-def model(file):
+def check_blossoms(pos, indices):
+    """The stems must meet every corolla after glTF float quantization."""
+    faces = indices.reshape(-1, 3)
+    tips, roots, k = [], [], 0
+    while k < len(faces):
+        # Two strips and individual leaves precede a cyclic fan.
+        first = k+6
+        centre = faces[first, 0]
+        tip = pos[centre]
+        k = first
+        while k < len(faces) and faces[k, 0] == centre:
+            k += 1
+        rim = faces[first:k]
+        assert 10 <= len(rim) <= 16 and (rim[:, 2] == np.roll(rim[:, 1], -1)).all()
+        reach = np.linalg.norm(pos[rim[:, 1]]-tip, axis=1)
+        assert reach.min() >= .005 and reach.max() - reach.min() > .005
+        for start in [first-6, first-3]:
+            a, b, d = pos[faces[start]]
+            c = pos[faces[start+1, 2]]
+            foot = (a+b)*.5
+            assert np.linalg.norm((c+d)*.5-tip) < .00013
+            assert tip[1]-foot[1] > .16 and .003 < np.linalg.norm(c-d) < .008
+            collar = pos[faces[start+2, 0]]
+            axis = tip-foot
+            t = np.dot(collar-foot, axis)/np.dot(axis, axis)
+            assert .17 < t < .76 and np.linalg.norm(collar-foot-axis*t) < .00013
+        tips.append(tip)
+        # Recover ground contact. Each stem starts 11 mm under its root.
+        roots.append(foot+axis*(.011/np.linalg.norm(axis)))
+    assert len(roots) > 900
+    for points, gap, dims in ((roots, .0738, [0, 2]), (tips, .089, [0, 1, 2])):
+        coords = np.array(points)[:, dims]
+        for i in range(1, len(coords)):
+            assert np.min(np.linalg.norm(coords[:i]-coords[i], axis=1)) >= gap
+    return len(roots)
+
+
+def model(file, details=None):
     """Read the embedded, non-interleaved accessors emitted by cape_mesh."""
     data = file.read_bytes()
     magic, version, length, size, kind = struct.unpack_from('<4sIII4s', data)
@@ -93,6 +130,8 @@ def model(file):
         index = read(primitive['indices'])
         assert primitive['mode'] == 4 and len(index) % 3 == 0 and index.max() < len(pos)
         assert material not in parts and material == mesh['name']
+        if details is not None and material == 'cape_wildflowers':
+            details['flowers'] = check_blossoms(pos, index)
         parts[material] = pos
         faces += len(index)//3
     return parts, faces
@@ -129,18 +168,114 @@ def terrain(scene, world):
     return height
 
 
+def surf_line(scene, world):
+    """Intersect the actual sand triangles with the ocean, including the abutment."""
+    if world["revision"] < 3:
+        return None
+    def shape(name):
+        return next(x for x in scene.iter("Shape") if x.get("o3dName") == name).find("IndexedFaceSet")
+
+    def coords(mesh):
+        return np.fromstring(mesh.find("Coordinate").get("point"), sep=" ").reshape((-1, 3))
+
+    assert "pier_course" not in world["meshes"]
+    level = coords(shape("ocean"))[0, 1]
+    sand = shape("beach_sand")
+    ids = np.fromstring(sand.get("coordIndex"), dtype=int, sep=" ").reshape((-1, 4))
+    a = coords(sand)[ids[:, :3]]
+    b = np.roll(a, 1, axis=1)
+    rows, edges = np.nonzero((a[:, :, 1] < level) != (b[:, :, 1] < level))
+    start = a[rows, edges]
+    delta = b[rows, edges] - start
+    points = start + delta * ((level - start[:, 1])/delta[:, 1])[:, None]
+    segments = points[:, [0, 2]].reshape((-1, 2, 2))
+    line = shapely.line_merge(shapely.multilinestrings(np.round(segments, 5)))
+    assert line.geom_type == "LineString" and line.is_ring, "beach interrupted or self-intersecting"
+    assert 3000 < line.length < 3400
+    count = int(round(2*line.length))
+    samples = shapely.line_interpolate_point(line, np.arange(count)*line.length/count)
+    xy = shapely.get_coordinates(samples)
+    headings = np.roll(xy, -2, axis=0) - xy
+    lengths = np.linalg.norm(headings, axis=1)
+    assert lengths.min() > .96
+    headings /= lengths[:, None]
+    cosine = np.sum(headings*np.roll(headings, 2, axis=0), axis=1)
+    angle = np.degrees(np.arccos(np.clip(cosine, -1, 1)))
+    assert angle.max() < 18 and np.percentile(angle, 99) < 9, (angle.max(), xy[angle.argmax()])
+    return dict(length_m=round(line.length, 2), samples=count, max_turn_deg=round(angle.max(), 2),
+                p99_turn_deg=round(np.percentile(angle, 99), 2))
+
+
+def deck_geometry(scene, world):
+    """Check all boards in the output, including areas outside the GPX course."""
+    if world["revision"] < 3:
+        return None  # The legacy design used individual boxes and a contact slab.
+    assert not world["meshes"]["pier_underdeck"]["walkable"]
+    spans = {}
+    count = 0
+    for shape in scene.iter("Shape"):
+        name = shape.get("o3dName")
+        if not name.startswith("pier_deck_"):
+            continue
+        assert world["meshes"][name]["walkable"]
+        mesh = shape.find("IndexedFaceSet")
+        xyz = np.fromstring(mesh.find("Coordinate").get("point"), sep=" ").reshape((-1, 3))
+        idx = np.fromstring(mesh.get("coordIndex"), dtype=int, sep=" ").reshape((-1, 4))
+        assert np.allclose(xyz[:, 1], 2.65)
+        # One pair of upward-facing triangles, with independent vertices
+        # along every UV cut. This also protects the runtime seam filter.
+        assert len(idx) % 2 == 0
+        assert len(np.unique(idx[:, :3])) == len(idx)*2
+        tri = xyz[idx[:, :3]]
+        up = np.cross(tri[:, 1]-tri[:, 0], tri[:, 2]-tri[:, 0])[:, 1]
+        assert (up > 0).all()
+        lo, hi = tri.min(axis=1), tri.max(axis=1)
+        assert np.all(lo[::2] == lo[1::2]) and np.all(hi[::2] == hi[1::2])
+        assert np.allclose(up, (hi[:, 0]-lo[:, 0])*(hi[:, 2]-lo[:, 2]))
+        for (x0, _, z0), (x1, _, z1) in zip(lo[::2], hi[::2]):
+            spans.setdefault((x0, x1), []).append((z0, z1, name))
+            count += 1
+    assert 500 < len(spans) < 900 and 2700 < count < 5200
+    # Cover the full T-shaped pier exactly once. The joints must be above a
+    # joist, with two to five spans per board and staggered cuts in the next row.
+    prev_x = -676
+    prev_joints, overlap, joints = set(), 0, 0
+    for (x0, x1), pieces in sorted(spans.items()):
+        assert x0 == prev_x and .129 < x1-x0 < .261
+        half = 17 if x0 < -634 else 9
+        pitch = 2*half/np.ceil(2*half/1.1)
+        z = -99-half
+        cuts = set()
+        for start, end, _ in sorted(pieces):
+            assert start == z, ('open or overlapping deck', x0, z, start)
+            interval = (end-start)/pitch
+            assert round(interval) in (2, 3, 4, 5) and abs(interval-round(interval)) < 2e-6
+            z = end
+            if end != -99+half:
+                cuts.add(end)
+        assert z == -99+half
+        overlap += len(cuts & prev_joints)
+        joints += len(cuts)
+        prev_x, prev_joints = x1, cuts
+    assert prev_x == -522 and overlap < .04*joints, (overlap, joints)
+    return dict(rows=len(spans), boards=count, internal_joints=joints, adjacent_joints=overlap)
+
+
 def check(path):
     world = json.loads((path/'world.json').read_text('utf-8-sig'))
     tile, = world['tiles']
     data = (path/tile['file']).read_bytes()
     assert tile['sha256'] == hashlib.sha256(data).hexdigest()
     scene = ET.fromstring(data)
+    pier = deck_geometry(scene, world)
+    coast_line = surf_line(scene, world)
     placements = {node.get('file'): node.get('v') for node in scene.iter('O3DModel')}
     assert placements['models/lighthouse.glb'].startswith('509 77 35 ')
     assert placements['models/cape.glb'] == '0 0 0 0 1 0 0 1 1 1'
     assert 'models/fishing-boat.glb' in placements
     station, tower_faces = model(path/'models/lighthouse.glb')
-    coast, coast_faces = model(path/'models/cape.glb')
+    details = {}
+    coast, coast_faces = model(path/'models/cape.glb', details if world['revision'] >= 3 else None)
     assert set(station) == set('lighthouse_'+k for k in ('enamel', 'window', 'iron', 'lamp'))
     assert set(coast) == set('cape_'+k for k in ('rock', 'wall', 'pine_bark', 'pine_needles',
                                                 'pine_spray', 'thicket', 'thicket_spray', 'wildflowers'))
@@ -194,7 +329,7 @@ def check(path):
         edge = float(np.min(np.linalg.norm(near[:, [0, 2]], axis=1), initial=half+.32)-half)
         clear[key] = round(edge, 4)
         assert edge >= -.02, (key, edge)
-    return dict(id=world['id'], revision=world['revision'], route_m=route['length_m'],
+    return dict(headland=details, deck=pier, coast=coast_line, id=world['id'], revision=world['revision'], route_m=route['length_m'],
                 route_points=len(p)+1, height_samples=sum(map(len, gaps)), max_error_m=peak,
                 tower_triangles=tower_faces, coastal_triangles=coast_faces, material_batches=len(coast)+len(station),
                 min_clearance_up_to_32cm=clear, tile_sha256=tile['sha256'])

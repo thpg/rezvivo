@@ -46,6 +46,7 @@ uses
   Osm3dGeomRoads,         { TRoadBuilder, TRoadParams, OsmWayIsTunnel }
   Osm3dGroundComposite,   { TGroundCompositeMesh, GROUND_MAT_FOR_ROAD, TGroundMaterialId }
   Osm3dGeomBridges,       { TBridgeSpec / TBridgeSpecArray / TBridgeBuilder.EmitDeck }
+  Osm3dGeomFences,
   Osm3dGeomBuildings      { TBuildingMeshes, TBuildingTileAnchor }
   ;
 
@@ -66,11 +67,10 @@ const
   TUNNEL_PORTAL_WING_M    = 7.0;
   { Возвышение оголовка/козырька над рельефом у портала, м. }
   TUNNEL_PORTAL_CAP_H_M   = 0.30;
-  { Хирургия проёма: полоса вырезания крутых треугольников композита
-    СНАРУЖИ от портала (по траншее), м. }
-  TUNNEL_SURG_OUT_M       = 4.0;
-  { ... и ВНУТРЬ бура (под козырёк), м. }
-  TUNNEL_SURG_IN_M        = 7.0;
+  { The concrete headwall is at the front of the cap. There is no
+    rectangular cut beyond the face that would need a long canopy. }
+  PORTAL_COPING_M         = 0.18;
+  PORTAL_SLAB_M           = 10.5;
   { Полотно заходит на дорогу за торцами — закрывает поперечный шов. }
   TUNNEL_DECK_OVERLAP_M   = 2.5;
   { Микролифт пятки-перекрытия над дорогой — против z-fight на шве. }
@@ -108,7 +108,9 @@ type
       Sampler: TTerrainSampler; LogProc: TLogProc;
       AFitLayer: TFitHeightLayer;
       out AApproachSegs: TTunnelApproachSegArray;
-      out APortalTerr: TSingleArray): TBridgeSpecArray; static;
+      out APortalTerr: TSingleArray;
+      const SurfaceRoads:TRoadCenterlineSegArray=nil;
+      const Passages:TSurfacePassages=nil): TBridgeSpecArray; static;
 
     { Записать нижние полотна в композит (TBridgeBuilder.EmitDeck) и бетонные
       трубы (стены/торцы/потолок) в Buildings.Walls[TUNNEL_WALL_PALETTE]
@@ -121,10 +123,17 @@ type
     class procedure Emit(const Specs: TBridgeSpecArray;
       Composite: TGroundCompositeMesh; var Buildings: TBuildingMeshes;
       const APortalTerr: TSingleArray;
-      LogProc: TLogProc); static;
+      LogProc: TLogProc;const Fences:TFenceMeshes); static;
   end;
 
 implementation
+
+uses Osm3dBridgeForks,Osm3dTunnelClearance,Osm3dDrivewayTunnels,Osm3dGaragePortals;
+
+function Clearance(const S:TBridgeSpec):Single;inline;
+begin
+  if S.TunnelHeadroom>0 then Result:=S.TunnelHeadroom else Result:=TUNNEL_CLEAR_HEIGHT_M
+end;
 
 { ----------------------------------------------------------------- helpers }
 
@@ -163,6 +172,12 @@ begin
     v1 := Target.AddVertex(P1, N, MakeUV(U1, 0.0));
     Target.AddQuad(v0, v3, v2, v1);
   end;
+end;
+
+function PortalTop(CeilingY,TerrainY:Single;HasTerrain,Driveway:Boolean):Single;inline;
+begin
+  if Driveway then Result:=CeilingY+0.32 else Result:=CeilingY+TUNNEL_PORTAL_TOP_M;
+  if HasTerrain then Result:=Max(Result,TerrainY+TUNNEL_PORTAL_CAP_H_M)
 end;
 
 { ------------------------------------------------------ бетонная обделка }
@@ -213,11 +228,8 @@ var
     pLO := Vector3(Single(Lx - px * wing), 0.0, Single(Lz - pz * wing));
     pRO := Vector3(Single(Rx + px * wing), 0.0, Single(Rz + pz * wing));
     yBv := Spec.CenterY[idx] - TUNNEL_WALL_BELOW_M;
-    yTv := Spec.CenterY[idx] + TUNNEL_CLEAR_HEIGHT_M;
-    if hasTerr then
-      yTop := terrP + TUNNEL_PORTAL_CAP_H_M
-    else
-      yTop := yTv + TUNNEL_PORTAL_TOP_M;
+    yTv := Spec.CenterY[idx] + Clearance(Spec);
+    yTop:=PortalTop(yTv,terrP,hasTerr,Spec.TunnelHeadroom>0);
     { левое крыло: от внешней грани до стены трубы, ВСЯ высота }
     AddQuadN(WallMesh,
       Vector3(pLO.X, yBv, pLO.Z), Vector3(Single(Lx), yBv, Single(Lz)),
@@ -230,16 +242,13 @@ var
       NOut, 0.0, 1.0);
     { перемычка над проездом — во всю ширину сечения }
     AddQuadN(WallMesh,
-      Vector3(pLO.X, yTv, pLO.Z), Vector3(pRO.X, yTv, pRO.Z),
-      Vector3(pRO.X, yTop, pRO.Z), Vector3(pLO.X, yTop, pLO.Z),
+      Vector3(Single(Lx), yTv, Single(Lz)), Vector3(Single(Rx), yTv, Single(Rz)),
+      Vector3(Single(Rx), yTop, Single(Rz)), Vector3(Single(Lx), yTop, Single(Lz)),
       NOut, 0.0, 1.0);
-    { козырёк над вырезом композита: горизонтальная плита от подхода
-      (SURG_OUT за портал) до глубины бура (SURG_IN внутрь), во всю ширину
-      крыльев; нормаль вверх. Края плиты — бортики вниз (прячут кромку). }
-    cfx := Spec.Center[idx].X + ox * (TUNNEL_SURG_OUT_M + 2.0);
-    cfz := Spec.Center[idx].Z + oz * (TUNNEL_SURG_OUT_M + 2.0);
-    cbx := Spec.Center[idx].X - ox * (TUNNEL_SURG_IN_M + 2.0);
-    cbz := Spec.Center[idx].Z - oz * (TUNNEL_SURG_IN_M + 2.0);
+    cfx := Spec.Center[idx].X + ox * PORTAL_COPING_M;
+    cfz := Spec.Center[idx].Z + oz * PORTAL_COPING_M;
+    cbx := Spec.Center[idx].X - ox * PORTAL_SLAB_M;
+    cbz := Spec.Center[idx].Z - oz * PORTAL_SLAB_M;
     { The apron must cover the opening as well as its lateral wings. Previously
       a narrow cap (wing only) left sky gaps along both sides of the portal. }
     wing := halfW + wingP;
@@ -250,27 +259,34 @@ var
       Vector3(Single(cbx + px * wing), yTop, Single(cbz + pz * wing)),
       Vector3(Single(cbx - px * wing), yTop, Single(cbz - pz * wing)),
       NUp, 0.0, 1.0);
+    { Front edge of the projecting coping. Keep it proud of the wall,
+      so it never produces coincident triangles on the two wings. }
+    AddQuadN(WallMesh,
+      Vector3(Single(cfx-px*wing),yTop-0.26,Single(cfz-pz*wing)),
+      Vector3(Single(cfx+px*wing),yTop-0.26,Single(cfz+pz*wing)),
+      Vector3(Single(cfx+px*wing),yTop,Single(cfz+pz*wing)),
+      Vector3(Single(cfx-px*wing),yTop,Single(cfz-pz*wing)),NOut,0,1);
     { бортик левый }
     NSide := Vector3(Single(-px), 0.0, Single(-pz));
     AddQuadN(WallMesh,
-      Vector3(Single(cbx - px * wing), yTop - 1.0, Single(cbz - pz * wing)),
-      Vector3(Single(cfx - px * wing), yTop - 1.0, Single(cfz - pz * wing)),
+      Vector3(Single(cbx - px * wing), yBv, Single(cbz - pz * wing)),
+      Vector3(Single(cfx - px * wing), yBv, Single(cfz - pz * wing)),
       Vector3(Single(cfx - px * wing), yTop, Single(cfz - pz * wing)),
       Vector3(Single(cbx - px * wing), yTop, Single(cbz - pz * wing)),
       NSide, 0.0, 1.0);
     { бортик правый }
     NSide := Vector3(Single(px), 0.0, Single(pz));
     AddQuadN(WallMesh,
-      Vector3(Single(cfx + px * wing), yTop - 1.0, Single(cfz + pz * wing)),
-      Vector3(Single(cbx + px * wing), yTop - 1.0, Single(cbz + pz * wing)),
+      Vector3(Single(cfx + px * wing), yBv, Single(cfz + pz * wing)),
+      Vector3(Single(cbx + px * wing), yBv, Single(cbz + pz * wing)),
       Vector3(Single(cbx + px * wing), yTop, Single(cbz + pz * wing)),
       Vector3(Single(cfx + px * wing), yTop, Single(cfz + pz * wing)),
       NSide, 0.0, 1.0);
     { бортик задний (внутрь бура) }
     NSide := Vector3(Single(-ox), 0.0, Single(-oz));
     AddQuadN(WallMesh,
-      Vector3(Single(cbx - px * wing), yTop - 1.0, Single(cbz - pz * wing)),
-      Vector3(Single(cbx + px * wing), yTop - 1.0, Single(cbz + pz * wing)),
+      Vector3(Single(cbx - px * wing), Max(yTv+0.15,yTop-0.8), Single(cbz - pz * wing)),
+      Vector3(Single(cbx + px * wing), Max(yTv+0.15,yTop-0.8), Single(cbz + pz * wing)),
       Vector3(Single(cbx + px * wing), yTop, Single(cbz + pz * wing)),
       Vector3(Single(cbx - px * wing), yTop, Single(cbz - pz * wing)),
       NSide, 0.0, 1.0);
@@ -289,8 +305,7 @@ begin
     Buildings.Walls[TUNNEL_WALL_PALETTE] := WallMesh;
   end;
 
-  OffsetPolyline(Spec.Center, -halfW, L);   { левый край }
-  OffsetPolyline(Spec.Center,  halfW, R);   { правый край }
+  TunnelEdges(Spec,L,R);
 
   preVert := WallMesh.VertexCount;
   preTri  := WallMesh.TriangleCount;
@@ -302,8 +317,8 @@ begin
     begin
       yB0 := Spec.CenterY[i]   - TUNNEL_WALL_BELOW_M;
       yB1 := Spec.CenterY[i+1] - TUNNEL_WALL_BELOW_M;
-      yT0 := Spec.CenterY[i]   + TUNNEL_CLEAR_HEIGHT_M;
-      yT1 := Spec.CenterY[i+1] + TUNNEL_CLEAR_HEIGHT_M;
+      yT0 := Spec.CenterY[i]   + Clearance(Spec);
+      yT1 := Spec.CenterY[i+1] + Clearance(Spec);
       u0 := Spec.AccumLen[i]   / 4.0;
       u1 := Spec.AccumLen[i+1] / 4.0;
       { нормали стен — горизонтально внутрь трубы }
@@ -335,10 +350,14 @@ begin
 
     { оголовки обоих порталов (перпендикуляр торца — из PerpAt; рельеф
       торца — из Collect, фолбэк — над потолком) }
-    PerpAt(Spec.Center, 0,  px, pz);
-    EmitPortal(0, 1, terrS, wingS);
-    PerpAt(Spec.Center, hi, px, pz);
-    EmitPortal(hi, hi - 1, terrE, wingE);
+    if not Spec.TunnelJoint[0] then begin
+      PerpAt(Spec.Center, 0,  px, pz);
+      EmitPortal(0, 1, terrS, wingS)
+    end;
+    if not Spec.TunnelJoint[1] then begin
+      PerpAt(Spec.Center, hi, px, pz);
+      EmitPortal(hi, hi - 1, terrE, wingE)
+    end;
   finally
     WallMesh.CurrentOsmId := prevOsm;
   end;
@@ -371,124 +390,87 @@ begin
   Buildings.TileAnchors[an].NoShadowCast   := True;
 end;
 
-{ Хирургия проёмов порталов. Композит — однозначная поверхность: между
-  траншеей подхода (полотно на глубине забоя) и нетронутым холмом над
-  буром он неизбежно поднимается КРУТЫМ валом прямо через устье трубы —
-  закрывает въезд. Убрать вал изменением высот нельзя (поверхность обязана
-  подняться), поэтому крутые треугольники в полосе УСТЬЯ вырезаются из
-  композита (KeepTriangles), а края выреза закрывает бетон оголовка и
-  козырька (EmitPortal). Критерий выреза: центроид треугольника в полосе
-  (SURG_OUT снаружи .. SURG_IN внутри бура, |поперёк| <= halfW +
-  min(wing,2.5) + 0.5 — ТОЛЬКО устье, откосы траншеи не задеваем: их
-  треугольники козырёк не накрывает, были бы голубые дыры) И выше полотна
-  на 1.2+ м — полотно и дно траншеи (≈уровень полотна) остаются. }
-procedure CarvePortalOpenings(const Specs: TBridgeSpecArray;
-  Composite: TGroundCompositeMesh; const AWingLim: TSingleArray;
-  LogProc: TLogProc);
-var
-  Keep: array of Boolean;
-  CenX, CenY, CenZ: TSingleArray;
-  T, s, nt, idx, inner, e, removed: Integer;
-  i0, i1, i2: Integer;
-  P0, P1, P2: TVector3;
-  cx, cy, cz, along, lat, halfW, bandW, deckY: Single;
-  dx, dz, px, pz, dl: Single;
-begin
-  if Composite = nil then Exit;
-  nt := Composite.TriangleCount;
-  if nt = 0 then Exit;
-  SetLength(Keep, nt);
-  for T := 0 to nt - 1 do Keep[T] := True;
-  removed := 0;
-  { центроиды треугольников — один раз (раньше PositionOf пересчитывался
-    для каждого из 2×Specs порталов) }
-  SetLength(CenX, nt); SetLength(CenY, nt); SetLength(CenZ, nt);
-  for T := 0 to nt - 1 do
-  begin
-    i0 := Composite.Indices[T*3];
-    i1 := Composite.Indices[T*3+1];
-    i2 := Composite.Indices[T*3+2];
-    P0 := Composite.PositionOf(i0);
-    P1 := Composite.PositionOf(i1);
-    P2 := Composite.PositionOf(i2);
-    CenX[T] := (P0.X + P1.X + P2.X) / 3.0;
-    CenY[T] := (P0.Y + P1.Y + P2.Y) / 3.0;
-    CenZ[T] := (P0.Z + P1.Z + P2.Z) / 3.0;
-  end;
-  for s := 0 to High(Specs) do
-  begin
-    if Length(Specs[s].Center) < 2 then Continue;
-    halfW := Specs[s].Width * 0.5;
-    if halfW < 0.8 then halfW := 0.8;
-    for idx := 0 to High(Specs[s].Center) do
-      if (idx = 0) or (idx = High(Specs[s].Center)) then
-      begin
-        if idx = 0 then begin inner := 1; e := 0; end
-        else begin inner := idx - 1; e := 1; end;
-        bandW := halfW + 2.5;
-        if (AWingLim <> nil) and (s * 2 + e < Length(AWingLim))
-           and (AWingLim[s*2+e] + 0.5 < bandW - halfW) then
-          bandW := halfW + AWingLim[s*2+e] + 0.5;
-        { направление ВНУТРЬ бура от торца }
-        dx := Specs[s].Center[inner].X - Specs[s].Center[idx].X;
-        dz := Specs[s].Center[inner].Z - Specs[s].Center[idx].Z;
-        dl := Sqrt(dx*dx + dz*dz);
-        if dl < 1e-9 then Continue;
-        dx := dx/dl; dz := dz/dl;
-        px := dz; pz := -dx;
-        deckY := Specs[s].CenterY[idx];
-        for T := 0 to nt - 1 do
-          if Keep[T] then
-          begin
-            cx := CenX[T];
-            cy := CenY[T];
-            cz := CenZ[T];
-            if cy <= deckY + 1.2 then Continue;   { полотно/дно — не трогаем }
-            along := (cx - Single(Specs[s].Center[idx].X)) * dx
-                   + (cz - Single(Specs[s].Center[idx].Z)) * dz;
-            if (along < -TUNNEL_SURG_OUT_M) or (along > TUNNEL_SURG_IN_M) then Continue;
-            lat := (cx - Single(Specs[s].Center[idx].X)) * px
-                 + (cz - Single(Specs[s].Center[idx].Z)) * pz;
-            if (lat > bandW) or (lat < -bandW) then Continue;
-            Keep[T] := False;
-            Inc(removed);
-          end;
-      end;
-  end;
-  if removed > 0 then
-    Composite.KeepTriangles(Keep);
-  if Assigned(LogProc) then
-    LogProc(Format('Osm3dGeomTunnels: portal openings: %d composite tris carved',
-      [removed]));
-end;
-
 { ------------------------------------------------------------- TTunnelBuilder }
 
 class function TTunnelBuilder.Collect(Dataset: TOSMDataset;
   Projection: TLocalProjection; Sampler: TTerrainSampler; LogProc: TLogProc;
   AFitLayer: TFitHeightLayer;
   out AApproachSegs: TTunnelApproachSegArray;
-  out APortalTerr: TSingleArray): TBridgeSpecArray;
+  out APortalTerr: TSingleArray;
+  const SurfaceRoads:TRoadCenterlineSegArray;
+  const Passages:TSurfacePassages): TBridgeSpecArray;
 var
   Way: TOSMWay;
   Params: TRoadParams;
   Mat: TGroundMaterialId;
   Node: TOSMNode;
   Pr: TVector3;
-  C, CDeck: TXZArray;
-  CDeckY, Acc, FitY, DFromS: TSingleArray;
-  FitOk: array of Boolean;
-  i, k, kd, count, f0, l0: Integer;
+  C: TXZArray;
+  CDeckY, FitY: TSingleArray;
+  FitOk, Measured: array of Boolean;
+  i, k, count, f0, l0: Integer;
   nApp: Integer;
   lastX, lastZ: Single;
-  ddx, ddz, ddy, total: Single;
-  sOdx, sOdz, eOdx, eOdz, ol2: Double;
+  ddx, ddz, total: Single;
   haveLast, anyFit: Boolean;
-  Ybore, teS, teE, rampTan, hh, yR, dep, terr: Single;
+  Ybore, teS, teE, rampTan, yR, terr: Single;
   LL: TLatLon;
   dy: Double;
   Spec: TBridgeSpec;
   nFit: Integer;
+
+  { The terrain cut, road overlap, tunnel lining and visible headwall
+    must use the same portal set. Build these only after matching ways.
+    Preserve the original way id on every deck for the traffic graph. }
+  procedure AddPortals(var S:TBridgeSpec;HasFit:Boolean);
+  var E,J,P,Step,First,N,CountOut:Integer;
+      X,Z,D,DX,DZ,H,Run,Lip:Double;
+      Pos:TXZArray;Y:TSingleArray;Rows:TBridgeDeckSections;
+  begin
+    N:=Length(S.Center);First:=Ord(not S.TunnelJoint[0]);
+    CountOut:=N+First+Ord(not S.TunnelJoint[1]);
+    SetLength(Pos,CountOut);SetLength(Y,CountOut);
+    Rows:=nil;
+    if Length(S.Sections)=N then SetLength(Rows,CountOut);
+    for J:=0 to N-1 do begin
+      Pos[First+J]:=S.Center[J];Y[First+J]:=S.CenterY[J];
+      if Length(Rows)>0 then Rows[First+J]:=S.Sections[J]
+    end;
+    for E:=0 to 1 do if not S.TunnelJoint[E] then begin
+      J:=E*(CountOut-1);Step:=1-2*E;P:=J+Step;
+      X:=Pos[P].X;Z:=Pos[P].Z;H:=Y[P];
+      DX:=X-Pos[P+Step].X;DZ:=Z-Pos[P+Step].Z;
+      D:=Max(1e-9,Hypot(DX,DZ));DX/=D;DZ/=D;
+      if S.TunnelHeadroom>0 then Lip:=0.22 else Lip:=TUNNEL_DECK_OVERLAP_M;
+      Run:=Max(0.5,APortalTerr[2*S.Num+E]-H)/rampTan+Lip;
+      if nApp>=Length(AApproachSegs) then SetLength(AApproachSegs,nApp+16);
+      with AApproachSegs[nApp] do begin
+        Seg.WayId:=S.WayId;Seg.Width:=S.Width;
+        if E=0 then begin
+          Seg.X0:=X+DX*Run;Seg.Z0:=Z+DZ*Run;Seg.X1:=X;Seg.Z1:=Z;
+          H0:=SampleTerrainYXZ(Sampler,Projection,Seg.X0,Seg.Z0);H1:=H;
+          if not HasFit then Seg.Traffic.NodeB:=S.EndNodes[E]
+        end else begin
+          Seg.X0:=X;Seg.Z0:=Z;Seg.X1:=X+DX*Run;Seg.Z1:=Z+DZ*Run;
+          H0:=H;H1:=SampleTerrainYXZ(Sampler,Projection,Seg.X1,Seg.Z1);
+          if not HasFit then Seg.Traffic.NodeA:=S.EndNodes[E]
+        end
+      end;
+      Inc(nApp);
+      DX*=Lip;DZ*=Lip;
+      Pos[J].X:=X+DX;Pos[J].Z:=Z+DZ;Y[J]:=H+TUNNEL_DECK_LIFT_M;
+      if Length(Rows)>0 then begin
+        Rows[J]:=Rows[P];
+        Rows[J].Positive.X+=DX;Rows[J].Positive.Z+=DZ;
+        Rows[J].Negative.X+=DX;Rows[J].Negative.Z+=DZ
+      end
+    end;
+    S.Center:=Pos;S.CenterY:=Y;S.Sections:=Rows;
+    SetLength(S.AccumLen,CountOut);S.AccumLen[0]:=0;
+    for J:=1 to CountOut-1 do
+      S.AccumLen[J]:=S.AccumLen[J-1]+Sqrt(Sqr(Pos[J].X-Pos[J-1].X)+
+        Sqr(Pos[J].Z-Pos[J-1].Z)+Sqr(Y[J]-Y[J-1]))
+  end;
 
   { Рельеф под полотном в (cx,cz) с поперечником (dirx,dirz): максимум по оси
     и обоим краям — зеркало HMaxAcross мостов: забой и габарит торцов меряем
@@ -529,14 +511,15 @@ begin
   count := 0;
   nFit := 0;
   nApp := 0;  AApproachSegs := nil;  APortalTerr := nil;
-  C := nil; CDeck := nil; CDeckY := nil; Acc := nil; FitY := nil;
-  DFromS := nil; FitOk := nil;
+  C := nil; CDeckY := nil; FitY := nil;
+  FitOk := nil; Measured := nil;
+  rampTan:=Max(1e-4,Tan(TUNNEL_RAMP_SLOPE_DEG*Pi/180.0));
   if (Dataset = nil) or (Projection = nil) or (Dataset.Ways = nil) then Exit;
 
   for Way in Dataset.Ways.Values do
   begin
     if Way = nil then Continue;
-    if not OsmWayIsTunnel(Way.Tags) then Continue;
+    if not OsmWayIsTunnel(Way.Tags) or IsSurfacePassage(Way.Id,Passages) then Continue;
     Params := TRoadBuilder.ParseRoadParams(Way.Tags);
     { Только автомобильные дороги: метро/жд (rkRailway: subway/tram/rail/...),
       пешеходные подземные переходы (rkFootway), вело- (rkCycleway) и
@@ -549,6 +532,7 @@ begin
     if Length(Way.NodeRefs) < 2 then Continue;
 
     { проекция узлов + отбрасывание подряд идущих дубликатов }
+    Spec:=Default(TBridgeSpec);
     SetLength(C, Length(Way.NodeRefs));
     k := 0;
     haveLast := False;
@@ -560,6 +544,8 @@ begin
       Pr := NodePlanePos(Dataset, Node, Projection);   { int-first }
       if haveLast and (Abs(Pr.X - lastX) < 1e-4) and (Abs(Pr.Z - lastZ) < 1e-4) then
         Continue;
+      if k=0 then Spec.EndNodes[0]:=Way.NodeRefs[i];
+      Spec.EndNodes[1]:=Way.NodeRefs[i];
       C[k].X := Pr.X; C[k].Z := Pr.Z;
       lastX := Pr.X; lastZ := Pr.Z; haveLast := True;
       Inc(k);
@@ -568,25 +554,14 @@ begin
     if k < 2 then Continue;
 
     { длина пути + пробег от начала (для съездов и V-развёртки) }
-    SetLength(DFromS, k);
-    DFromS[0] := 0.0;
     total := 0.0;
     for i := 1 to k - 1 do
     begin
       ddx := Single(C[i].X - C[i-1].X);
       ddz := Single(C[i].Z - C[i-1].Z);
       total := total + Sqrt(ddx*ddx + ddz*ddz);
-      DFromS[i] := total;
     end;
     if total < TUNNEL_MIN_LEN_M then Continue;
-
-    { направления наружу на концах (для пяток-перекрытий) }
-    sOdx := C[0].X - C[1].X; sOdz := C[0].Z - C[1].Z;
-    ol2 := Sqrt(sOdx*sOdx + sOdz*sOdz);
-    if ol2 > 1e-9 then begin sOdx := sOdx/ol2; sOdz := sOdz/ol2; end else begin sOdx := 0.0; sOdz := 0.0; end;
-    eOdx := C[k-1].X - C[k-2].X; eOdz := C[k-1].Z - C[k-2].Z;
-    ol2 := Sqrt(eOdx*eOdx + eOdz*eOdz);
-    if ol2 > 1e-9 then begin eOdx := eOdx/ol2; eOdz := eOdz/ol2; end else begin eOdx := 0.0; eOdz := 0.0; end;
 
     { FIT-профиль полотна (уровень, где реально ехали): нижний уровень слоя —
       дорога в трубе, пока рельеф сверху остаётся сырым холмом. }
@@ -610,8 +585,6 @@ begin
       Params.Width * 0.5);
     teE := HMaxAcross(C[k-1].X, C[k-1].Z, C[k-1].X - C[k-2].X, C[k-1].Z - C[k-2].Z,
       Params.Width * 0.5);
-    rampTan := Tan(TUNNEL_RAMP_SLOPE_DEG * Pi / 180.0);
-    if rampTan < 1e-4 then rampTan := 1e-4;
 
     SetLength(CDeckY, k);
     if anyFit then
@@ -657,94 +630,10 @@ begin
       if CDeckY[i] > yR then CDeckY[i] := yR;
     end;
 
-    { Подходные съезды: траншея от рельефа до глубины забоя ДО портала
-      (пандус TUNNEL_RAMP_SLOPE_DEG снаружи). LevelRoadsInComposite тянет
-      по ним выемку в композите — полотно ныряет под землю до трубы.
-      Высота у портала = фактическая высота полотна (после cap-прохода),
-      у внешнего конца — рельеф: стык с обеих сторон непрерывен. }
-    if (sOdx <> 0.0) or (sOdz <> 0.0) then
-    begin
-      dep := teS - CDeckY[0];
-      if dep < 0.5 then dep := 0.5;
-      hh := dep / rampTan + TUNNEL_DECK_OVERLAP_M;
-      if nApp >= Length(AApproachSegs) then
-        SetLength(AApproachSegs, nApp + 16);
-      AApproachSegs[nApp].Seg.X0 := C[0].X + sOdx * hh;
-      AApproachSegs[nApp].Seg.Z0 := C[0].Z + sOdz * hh;
-      AApproachSegs[nApp].Seg.X1 := C[0].X;
-      AApproachSegs[nApp].Seg.Z1 := C[0].Z;
-      AApproachSegs[nApp].Seg.Width    := Params.Width;
-      AApproachSegs[nApp].Seg.WayId    := Way.Id;
-      AApproachSegs[nApp].Seg.IsBridge := False;
-      { Join the leveled road axis. Raw DEM edge maxima measure portal
-        clearance, not the pavement, and made a bump at the ramp end. }
-      AApproachSegs[nApp].H0 := SampleTerrainYXZ(Sampler, Projection,
-        AApproachSegs[nApp].Seg.X0, AApproachSegs[nApp].Seg.Z0);
-      AApproachSegs[nApp].H1 := CDeckY[0];
-      Inc(nApp);
-    end;
-    if (eOdx <> 0.0) or (eOdz <> 0.0) then
-    begin
-      dep := teE - CDeckY[k-1];
-      if dep < 0.5 then dep := 0.5;
-      hh := dep / rampTan + TUNNEL_DECK_OVERLAP_M;
-      if nApp >= Length(AApproachSegs) then
-        SetLength(AApproachSegs, nApp + 16);
-      AApproachSegs[nApp].Seg.X0 := C[k-1].X;
-      AApproachSegs[nApp].Seg.Z0 := C[k-1].Z;
-      AApproachSegs[nApp].Seg.X1 := C[k-1].X + eOdx * hh;
-      AApproachSegs[nApp].Seg.Z1 := C[k-1].Z + eOdz * hh;
-      AApproachSegs[nApp].Seg.Width    := Params.Width;
-      AApproachSegs[nApp].Seg.WayId    := Way.Id;
-      AApproachSegs[nApp].Seg.IsBridge := False;
-      AApproachSegs[nApp].H0 := CDeckY[k-1];
-      AApproachSegs[nApp].H1 := SampleTerrainYXZ(Sampler, Projection,
-        AApproachSegs[nApp].Seg.X1, AApproachSegs[nApp].Seg.Z1);
-      Inc(nApp);
-    end;
-
-    { Сборка осевой полотна: пятка-перекрытие на подход (на уровне кромки
-      полотна у торца + микролифт против z-fight), сам путь, вторая пятка. }
-    SetLength(CDeck, k + 2);
-    SetLength(Acc, k + 2);
-    kd := 0;
-    CDeck[kd].X := C[0].X + sOdx * TUNNEL_DECK_OVERLAP_M;
-    CDeck[kd].Z := C[0].Z + sOdz * TUNNEL_DECK_OVERLAP_M;
-    Inc(kd);
-    for i := 0 to k - 1 do
-    begin
-      CDeck[kd] := C[i];
-      Inc(kd);
-    end;
-    CDeck[kd].X := C[k-1].X + eOdx * TUNNEL_DECK_OVERLAP_M;
-    CDeck[kd].Z := C[k-1].Z + eOdz * TUNNEL_DECK_OVERLAP_M;
-    Inc(kd);
-    { высоты сдвигаем на одну позицию (пятка в голове), пятки — на уровне
-      кромки торца + лифт }
-    SetLength(CDeckY, kd);
-    for i := k - 1 downto 0 do CDeckY[i + 1] := CDeckY[i];
-    CDeckY[0]      := CDeckY[1]      + TUNNEL_DECK_LIFT_M;
-    CDeckY[kd - 1] := CDeckY[kd - 2] + TUNNEL_DECK_LIFT_M;
-
-    { накопленная длина вдоль 3D-осевой — для V-развёртки полотна }
-    Acc[0] := 0.0;
-    total := 0.0;
-    for i := 1 to kd - 1 do
-    begin
-      ddx := Single(CDeck[i].X - CDeck[i-1].X);
-      ddz := Single(CDeck[i].Z - CDeck[i-1].Z);
-      ddy := CDeckY[i] - CDeckY[i-1];
-      total := total + Sqrt(ddx*ddx + ddz*ddz + ddy*ddy);
-      Acc[i] := total;
-    end;
-
-    Spec.WayId    := Way.Id;
-    Spec.Num      := count;
-    Spec.Center   := Copy(CDeck, 0, kd);
-    SetLength(Spec.CenterY, kd);
-    for i := 0 to kd - 1 do Spec.CenterY[i] := CDeckY[i];
-    SetLength(Spec.AccumLen, kd);
-    for i := 0 to kd - 1 do Spec.AccumLen[i] := Acc[i];
+    Spec.WayId := Way.Id;
+    Spec.Num := count;
+    Spec.Center := Copy(C,0,k);
+    Spec.CenterY := Copy(CDeckY,0,k);
     Spec.Width    := Params.Width;
     Spec.Mat      := Mat;
     Spec.UVScaleY := TRoadBuilder.ClassUVScaleY(Params);
@@ -755,8 +644,11 @@ begin
     Spec.RiverName      := '';
     Spec.WeldJoints     := False;
 
-    if count >= Length(Result) then
-      SetLength(Result, (count + 1) * 2);
+    if count >= Length(Result) then begin
+      SetLength(Result,(count+1)*2);
+      SetLength(Measured,Length(Result))
+    end;
+    Measured[count]:=anyFit;
     Result[count] := Spec;
     if Length(APortalTerr) < (count + 1) * 2 then
       SetLength(APortalTerr, (count + 1) * 2 * 2);
@@ -766,6 +658,12 @@ begin
   end;
 
   SetLength(Result, count);
+  JoinTunnelRoads(Result);
+  for i:=0 to count-1 do begin
+    if not Measured[i] then FitDrivewayTunnel(Result[i],Dataset.FindWay(Result[i].WayId),Dataset,
+      SurfaceRoads,Sampler,Projection);
+    AddPortals(Result[i],Measured[i])
+  end;
   SetLength(AApproachSegs, nApp);
   SetLength(APortalTerr, count * 2);
   if Assigned(LogProc) then
@@ -773,10 +671,73 @@ begin
       [count, nFit, nApp]));
 end;
 
+{ The fence builder drapes its vertical pairs against the ground. Above
+  a portal the slab, not the excavated approach, supports a surface rail.
+  The stone and concrete retaining walls stay down in the cutting. }
+procedure SupportSurfaceRails(const Specs:TBridgeSpecArray;
+  const Terrain,Wings:TSingleArray;const Fences:TFenceMeshes);
+type
+  TCap=record X,Z,UX,UZ,HalfWidth,Y,MinX,MinZ,MaxX,MaxZ:Single end;
+var Caps:array of TCap; N,S,E,I,J,T,F,K:Integer;M:TMesh;
+    D,MidX,MidZ,HX,HZ,TY:Single;HasTerrain:Boolean;
+  procedure Seat(A,B:Integer);
+  var P,Q:TVector3;R,DX,DZ,U:Single;C:Integer;
+  begin
+    P:=M.Vertices[A].Position;R:=P.Y;
+    for C:=0 to N-1 do with Caps[C] do begin
+      if (P.X<MinX) or (P.X>MaxX) or (P.Z<MinZ) or (P.Z>MaxZ) or (R>=Y) then Continue;
+      DX:=P.X-X;DZ:=P.Z-Z;U:=DX*UX+DZ*UZ;
+      if (U>=-PORTAL_COPING_M) and (U<=PORTAL_SLAB_M) and
+         (Abs(DX*UZ-DZ*UX)<=HalfWidth) then R:=Y
+    end;
+    if R<=P.Y then Exit;
+    Q:=M.Vertices[B].Position;
+    if (Q.X<>P.X) or (Q.Z<>P.Z) or (Q.Y<P.Y) then Exit;
+    Q.Y+=R-P.Y;P.Y:=R;
+    M.SetVertexPosition(A,P);M.SetVertexPosition(B,Q)
+  end;
+begin
+  N:=0;SetLength(Caps,2*Length(Specs));
+  for S:=0 to High(Specs) do for E:=0 to 1 do begin
+    if Specs[S].TunnelJoint[E] or (Length(Specs[S].Center)<2) then Continue;
+    I:=E*High(Specs[S].Center);J:=I+1-2*E;
+    if I>High(Specs[S].CenterY) then Continue;
+    T:=Specs[S].Num*2+E;HasTerrain:=(T>=0) and (T<Length(Terrain));
+    if HasTerrain then TY:=Terrain[T] else TY:=0;
+    with Caps[N] do begin
+      X:=Specs[S].Center[I].X;Z:=Specs[S].Center[I].Z;
+      UX:=Specs[S].Center[J].X-X;UZ:=Specs[S].Center[J].Z-Z;
+      D:=Hypot(UX,UZ);if D<0.001 then Continue;
+      UX/=D;UZ/=D;HalfWidth:=0.5*Specs[S].Width+Wings[S*2+E];
+      Y:=PortalTop(Specs[S].CenterY[I]+Clearance(Specs[S]),TY,HasTerrain,Specs[S].TunnelHeadroom>0);
+      D:=(PORTAL_SLAB_M-PORTAL_COPING_M)*0.5;
+      MidX:=X+UX*D;MidZ:=Z+UZ*D;
+      HX:=Abs(UX)*(D+PORTAL_COPING_M)+Abs(UZ)*HalfWidth;
+      HZ:=Abs(UZ)*(D+PORTAL_COPING_M)+Abs(UX)*HalfWidth;
+      MinX:=MidX-HX;MinZ:=MidZ-HZ;MaxX:=MidX+HX;MaxZ:=MidZ+HZ
+    end;
+    Inc(N)
+  end;
+  if N=0 then Exit;
+  for F:=0 to High(Fences.Fences) do begin
+    if F in [Ord(fmConcrete),Ord(fmStone)] then Continue;
+    M:=Fences.Fences[F];if M=nil then Continue;
+    { Only the original fence ribbons and gates use this packing.
+      Bridge supports, parapets and street furniture have other layouts. }
+    for K:=0 to High(Fences.TileAnchors) do with Fences.TileAnchors[K] do begin
+      if (Material<>F) or (VertStart<0) or (VertEnd>M.VertexCount) then Continue;
+      I:=VertStart;
+      while I+3<VertEnd do begin
+        Seat(I,I+3);Seat(I+1,I+2);Inc(I,4)
+      end
+    end
+  end
+end;
+
 class procedure TTunnelBuilder.Emit(const Specs: TBridgeSpecArray;
   Composite: TGroundCompositeMesh; var Buildings: TBuildingMeshes;
   const APortalTerr: TSingleArray;
-  LogProc: TLogProc);
+  LogProc: TLogProc;const Fences:TFenceMeshes);
 var
   s, decks, tubes, preWallVerts, preWallTris: Integer;
   preComposVerts, preComposTris: Integer;
@@ -789,6 +750,8 @@ begin
   if (Composite = nil) or (Length(Specs) = 0) then Exit;
   decks := 0;
   tubes := 0;
+  i2:=OpenGaragePortals(Specs,Buildings,Fences);
+  if Assigned(LogProc) and (i2>0) then LogProc(Format('  garage entrances in walls: %d',[i2]));
   preComposVerts := Composite.VertexCount;
   preComposTris  := Composite.TriangleCount;
   if Buildings.Walls[TUNNEL_WALL_PALETTE] <> nil then
@@ -812,7 +775,8 @@ begin
       if e = 0 then idx := 0 else idx := High(Specs[s].Center);
       Px := Single(Specs[s].Center[idx].X);
       Pz := Single(Specs[s].Center[idx].Z);
-      best := TUNNEL_PORTAL_WING_M;
+      if Specs[s].TunnelHeadroom>0 then best:=TUNNEL_PORTAL_FLANGE_M
+      else best := TUNNEL_PORTAL_WING_M;
       for s2 := 0 to High(Specs) do
         if s2 <> s then
           for i2 := 0 to High(Specs[s2].Center) - 1 do
@@ -834,10 +798,12 @@ begin
       WingLim[s*2+e] := best;
     end;
 
-  { хирургия проёмов — ДО полотен и труб: вырезанные треугольники — старый
-    композит (подъём у портала); полотна допишутся ниже и под нож не
-    попадают (дно траншеи ≈уровень полотна — ниже порога 1.2 м) }
-  CarvePortalOpenings(Specs, Composite, WingLim, LogProc);
+  SupportSurfaceRails(Specs,APortalTerr,WingLim,Fences);
+  { Preserve roads on top. Cut the exact inner volume BEFORE emitting
+    the road slabs, headwalls and lining for the tunnel itself. }
+  i2:=ClearTunnelRoads(Specs,Composite,TUNNEL_CLEAR_HEIGHT_M);
+  if Assigned(LogProc) then
+    LogProc(Format('Osm3dGeomTunnels: %d intersecting ground triangles trimmed',[i2]));
 
   for s := 0 to High(Specs) do
   begin

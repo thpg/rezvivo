@@ -266,11 +266,22 @@
   '    float f=mix(mix(.073,.122,coating),1.,grazing*grazing*grazing*grazing*grazing);' + #10 +
   '    return env*(u_bld_reflect_strength*f)+interior*(1.-f);' + #10 +
   '}' + #10 +
-  'vec3 roomLight(vec2 id,vec3 interior,float pane){' + #10 +
+  '// RGB is the display tint. W is the separately filtered power.' + #10 +
+  'vec4 officeLight(vec2 id,float lamps){' + #10 +
+  '    float occupancy=bldHash(id+vec2(8.43,2.77));' + #10 +
+  '    float on=smoothstep(.98-.30*lamps,1.03-.30*lamps,occupancy);' + #10 +
+  '    vec3 lamp=mix(vec3(.925,.93,.896),vec3(.975,.87,.705),bldHash(id+4.7));' + #10 +
+  '    return vec4(lamp,on*lamps);' + #10 +
+  '}' + #10 +
+  'vec4 homeLight(vec2 id,float lamps){' + #10 +
   '    float occupant=bldHash(id+vec2(8.31,2.77));' + #10 +
-  '    float on=smoothstep(.93-0.56*rz_daylight.z,.98-0.56*rz_daylight.z,occupant);' + #10 +
+  '    float on=smoothstep(.93-.56*lamps,.98-.56*lamps,occupant);' + #10 +
   '    vec3 lamp=mix(vec3(1.,.59,.24),vec3(1.,.88,.64),bldHash(id+4.7));' + #10 +
-  '    return lamp*pane*on*rz_daylight.z*(.64+.32*clamp(dot(interior,vec3(.6,1.4,.4)),0.,1.));' + #10 +
+  '    return vec4(lamp,on*lamps);' + #10 +
+  '}' + #10 +
+  'vec3 roomLight(vec2 id,vec3 interior,float pane){' + #10 +
+  '    vec4 lamp=homeLight(id,rz_daylight.z);' + #10 +
+  '    return lamp.rgb*lamp.w*pane*(.64+.32*clamp(dot(interior,vec3(.6,1.4,.4)),0.,1.));' + #10 +
   '}' + #10 +
   '// Only upward-facing opaque surfaces retain snow. Facades and glass keep their finish.' + #10 +
   'float bldSnowPixel=0.0,bldSpark=0.0;' + #10 +
@@ -387,11 +398,34 @@
   '    vec3 graphite=mix(vec3(.21,.24,.25),coat*.62,.38);' + #10 +
   '    float roll=1.-smoothstep(.05,.24,cap);' + #10 +
   '    float ox=bldNoise(vec2(p.x*2.,p.y*.24)+seed);' + #10 +
-  '    coat*=bldRenderCoat(p,seed,px,age);' + #10 +
-  '    coat*=(1.-.13*roll-(.5-ox)*(.04+.13*age)*closeUp);' + #10 +
+  '    bool siding=style<.5 && metal;' + #10 +
+  '    float runoff=siding ? .19+.68*(1.-smoothstep(.2,2.4,cap)) : 1.;' + #10 +
+  '    coat*=mix(1.,bldRenderCoat(p,seed,px,age),siding ? .49 : 1.);' + #10 +
+  '    coat*=(1.-.13*roll-(.5-ox)*(.04+.13*age)*closeUp*runoff);' + #10 +
   '    float wet=1.-smoothstep(-.05,.69,p.y+.21*(ox-.5));' + #10 +
   '    coat*=1.-wet*(.074+.15*age);' + #10 +
-  '    if(metal) {' + #10 +
+  '    if(siding) {' + #10 +
+  '        // Lap siding on a service wall. Courses run continuously from' + #10 +
+  '        // the eave and meet at upright strips. Fade the narrow laps' + #10 +
+  '        // before the pixel footprint covers several rows.' + #10 +
+  '        float width=span/max(1.,floor(span/3.77+.5));' + #10 +
+  '        float dx=(fract(p.x/width+.5)-.5)*width;' + #10 +
+  '        float strip=bldJoint(dx,.043,px.x);' + #10 +
+  '        float ridge=bldJoint(dx+.036,.013,px.x);' + #10 +
+  '        float groove=bldJoint(dx-.053,.014,px.x);' + #10 +
+  '        float bay=bldHash(seed+floor(p.x/width))-.5;' + #10 +
+  '        float base=1.-smoothstep(.41-px.y,.46+px.y,p.y);' + #10 +
+  '        float reveal=bldJoint(p.y-.468,.032,px.y);' + #10 +
+  '        float y=(fract((cap-.17)/.228+.5)-.5)*.228;' + #10 +
+  '        float band=1.-smoothstep(.051,.158,px.y);' + #10 +
+  '        float shade=bldJoint(y-.012,.012,px.y);' + #10 +
+  '        float edge=bldJoint(y+.009,.008,px.y);' + #10 +
+  '        float lap=(.105*edge-.235*shade+.044*y/.228)*band;' + #10 +
+  '        coat*=.912+(.056*bay-.17*strip+.105*ridge-.245*groove)*' + #10 +
+  '            (1.-smoothstep(.31,1.42,px.x))+lap*(1.-strip);' + #10 +
+  '        coat=mix(coat,graphite*(1.+.11*ox),base*.74);' + #10 +
+  '        coat*=1.-.24*reveal;' + #10 +
+  '    } else if(metal) {' + #10 +
   '        float rib=abs(fract(p.x/.171)-.5)*.171;' + #10 +
   '        float crease=bldJoint(rib,.023,px.x);' + #10 +
   '        float glint=bldJoint(rib-.024,.008,px.x);' + #10 +
@@ -459,8 +493,9 @@
   '    // A louvred extractor above a door or high on a blank side.' + #10 +
   '    if(span>2.5 && (!access || height>gateHeight+.89)) {' + #10 +
   '        float vents=max(1.,floor(span/(access ? 7.3 : 5.3)+.45));' + #10 +
-  '        vec2 pos=vec2((fract(p.x/span*vents)-.5)*span/vents,cap-.65);' + #10 +
-  '        vec2 support=vec2(.49,.246)-abs(pos);' + #10 +
+  '        float offset=access ? 0. : (.5-material)*min(.86,.24*span/vents);' + #10 +
+  '        vec2 pos=vec2((fract(p.x/span*vents)-.5)*span/vents-offset,cap-.59);' + #10 +
+  '        vec2 support=vec2(.34+.22*material,.168+.093*material)-abs(pos);' + #10 +
   '        vec2 rim=smoothstep(-h,h,support);' + #10 +
   '        vec2 pane=smoothstep(vec2(.05)-h,vec2(.05)+h,support);' + #10 +
   '        float grille=abs(fract((pos.y+.193)/.064)-.5)*.064;' + #10 +
@@ -691,7 +726,7 @@
   '    bool wall = matId < 6 || matId >= 12;' + #10 +
   '    if (capture && !wall) { bldNormal=normalize(vBldNormalOS); return; }' + #10 +
   '    float houseSeed = mod(vBldSeed.x,65536.0);' + #10 +
-  '    int photoTint = int(clamp(floor(vBldSeed.x/65536.0),0.0,31.0));' + #10 +
+  '    int photoTint = int(mod(floor(vBldSeed.x/65536.0),32.0));' + #10 +
   '    bool house = houseSeed > 0.5;' + #10 +
   '    bool facade = wall && vBldSeed.y >= 131072.0;' + #10 +
   '    bool entrance = facade && mod(floor(vBldSeed.y/65536.0),2.0)>0.5;' + #10 +
@@ -706,17 +741,22 @@
   '    float spacing=5.+mod(floor(houseSeed/4.),4.);' + #10 +
   '    float centre=entrance ? doorBay : 2.+mod(floor(houseSeed/11.),3.);' + #10 +
   '    float slot=mod(floor(baseUV.x)-centre,spacing);' + #10 +
-  '    bool autoFacade=facade && !authored && matId!=1;' + #10 +
+  '    bool office=facade && !authored && vBldSeed.x>=2097152.;' + #10 +
+  '    bool autoFacade=facade && !authored && (office || matId!=1);' + #10 +
   '    // The mask belongs to the emitted slabs. An omitted or cropped balcony' + #10 +
   '    // must keep its regular window, including on an otherwise identical bay.' + #10 +
   '    bool balconyExit=false;' + #10 +
   '    if (vBldSeed.w>.5 && baseUV.y>=1. && baseUV.y<24.)' + #10 +
   '        balconyExit=mod(floor(vBldSeed.w*exp2(1.-floor(baseUV.y))),2.)>.5;' + #10 +
-  '    bool stair=autoFacade && vBldSeed.z>=8.4 && slot<.5;' + #10 +
+  '    bool stair=autoFacade && !office && vBldSeed.z>=8.4 && slot<.5;' + #10 +
   '    bool upperBay=baseUV.y>=1.;' + #10 +
-  '    bool glazed=autoFacade && vBldSeed.z>=14. && upperBay &&' + #10 +
+  '    bool glazed=autoFacade && !office && vBldSeed.z>=14. && upperBay &&' + #10 +
   '        (slot==2. || (vBldSeed.z>=21. && spacing>=7. && slot==3.));' + #10 +
-  '    if(balconyExit) { paneLo=vec2(.246,.066);paneHi=vec2(.754,.798); }' + #10 +
+  '    bool lobby=office && entrance && !upperBay && floor(baseUV.x)==doorBay;' + #10 +
+  '    if(lobby) { paneLo=vec2(.197,.12);paneHi=vec2(.803,.810); }' + #10 +
+  '    else if(office && !upperBay) { paneLo=vec2(.112,.113);paneHi=vec2(.888,.835); }' + #10 +
+  '    else if(office) { paneLo=vec2(.137,.212);paneHi=vec2(.863,.822); }' + #10 +
+  '    else if(balconyExit) { paneLo=vec2(.246,.066);paneHi=vec2(.754,.798); }' + #10 +
   '    else if(glazed) { paneLo=vec2(.124,.205);paneHi=vec2(.876,.830); }' + #10 +
   '    else if(stair && upperBay) { paneLo=vec2(.238,.151);paneHi=vec2(.762,.843); }' + #10 +
   '    vec2 du1 = dFdx(baseUV), du2 = dFdy(baseUV);' + #10 +
@@ -790,7 +830,8 @@
   '    vec3 T = normalize(dot(projectedT,projectedT)>1e-12 ? projectedT : fallbackT);' + #10 +
   '    vec3 B = normalize(cross(N,T));' + #10 +
   '    if (dot(B,rawB)<0.0) B=-B;' + #10 +
-  '    float moduleWidth=abs(determinant)<1e-12 ? 3.2 : clamp(length(rawT),.8,8.);' + #10 +
+  '    float moduleWidth=service ? 1. :' + #10 +
+  '        (abs(determinant)<1e-12 ? 3.2 : clamp(length(rawT),.8,8.));' + #10 +
   '    vec2 moduleSize=vec2(moduleWidth,clamp(length(rawB),.8,8.));' + #10 +
   '    vec3 V=normalize(toCamera);' + #10 +
   '    vec2 panePoint=(uv-paneLo)/(paneHi-paneLo);' + #10 +
@@ -805,7 +846,8 @@
   '        float patternId=mod(floor(houseSeed+0.5),8.0);' + #10 +
   '        if (matId==1) patternId=3.0+mod(floor(houseSeed+0.5),4.0);' + #10 +
   '        vec4 pattern=u_bld_window_patterns[int(patternId)];' + #10 +
-  '        if(balconyExit)pattern=vec4(1.,0.,.76,0.);' + #10 +
+  '        if(office)pattern=vec4(upperBay ? 1. : 2.,0.,upperBay ? .72 : .75,0.);' + #10 +
+  '        else if(balconyExit)pattern=vec4(1.,0.,.76,0.);' + #10 +
   '        else if(glazed)pattern=vec4(3.,0.,.77,0.);' + #10 +
   '        else if(stair && upperBay)pattern=vec4(1.,1.,0.,0.);' + #10 +
   '        vec2 paneSize=paneHi-paneLo;' + #10 +
@@ -848,7 +890,7 @@
   '            // widths in the last few mip levels. Soften their contrast before' + #10 +
   '            // the building resolves to a few pixels per storey.' + #10 +
   '            float distant=1.-smoothstep(4.,17.,windowPixels);' + #10 +
-  '            vec3 trim=mix(bldFrameColor(houseSeed),vec3(.562,.566,.552),distant*.48);' + #10 +
+  '            vec3 trim=mix(office ? vec3(.245,.276,.285) : bldFrameColor(houseSeed),vec3(.562,.566,.552),distant*.48);' + #10 +
   '            color=mix(color,trim,surround);' + #10 +
   '            ns=mix(ns,vec3(0,0,1),surround);' + #10 +
   '            bldRoughness=mix(bldRoughness,.64,surround);' + #10 +
@@ -906,7 +948,9 @@
   '    // Give each bay the same continuous weather field. Reconstructing its' + #10 +
   '    // horizontal coordinate from a screen-space width made wear patterns' + #10 +
   '    // drift at oblique angles. Convert just the slope back to metres below.' + #10 +
-  '    const float bayScale=4.;' + #10 +
+  '    // Service wall U is already a distance in metres. Treating every' + #10 +
+  '    // metre as an entire window bay stretched the dirt into stripes.' + #10 +
+  '    float bayScale=service ? 1. : 4.;' + #10 +
   '    vec2 weather=wall ? vec2(baseUV.x*bayScale,vBldMetric.x) : metric;' + #10 +
   '    vec2 weatherUV = weather*0.21 + seed + faceSeed*0.11;' + #10 +
   '    vec3 wash=bldNoiseSlope(weatherUV);' + #10 +
@@ -1021,7 +1065,7 @@
   '            if (entrance && runoffCell.x==doorBay && runoffCell.y==0.0) streak=0.0;' + #10 +
   '            // Per-pane frame paint. Derivative smoothing avoids thin-line shimmer.' + #10 +
   '            float frame = bldRectangle(uv,paneLo-vec2(0.035,0.025),paneHi+vec2(0.035,0.025),aa)*nonGlass;' + #10 +
-  '            vec3 sash=bldFrameColor(houseSeed)*frameTone;' + #10 +
+  '            vec3 sash=(office ? vec3(.245,.276,.285) : bldFrameColor(houseSeed))*frameTone;' + #10 +
   '            float trimWeight=mix(.42,1.,smoothstep(4.,18.,windowPixels));' + #10 +
   '            color=mix(color,sash,frame*trimWeight);' + #10 +
   '            float edge = min(min(uv.x-paneLo.x,paneHi.x-uv.x),' + #10 +
@@ -1037,6 +1081,15 @@
   '            float top=1.-smoothstep(2.40,3.10,eave);' + #10 +
   '            color*=1.-paint*(.10*cap+.11*base+.049*top);' + #10 +
   '            float strip=abs(uv.x-.5);' + #10 +
+  '            if(office) {' + #10 +
+  '                // Darker, continuous stone facing below the first spandrel.' + #10 +
+  '                float course=1.-smoothstep(.88-aa.y,.93+aa.y,baseUV.y);' + #10 +
+  '                vec3 tile=mix(vec3(.39,.415,.43),vec3(.59,.57,.53),fine);' + #10 +
+  '                color=mix(color,tile*(.82+.24*macro),.64*course*paint);' + #10 +
+  '                float band=bldJoint(uv.y-.938,.024,aa.y);' + #10 +
+  '                float joint=bldJoint(min(uv.x,1.-uv.x),.006,aa.x);' + #10 +
+  '                color*=1.-(.18*band+.12*joint)*paint;' + #10 +
+  '            }' + #10 +
   '            if(stair){' + #10 +
   '                float band=1.-smoothstep(.374-aa.x,.374+aa.x,strip);' + #10 +
   '                float join=bldJoint(abs(strip-.391),.012,aa.x);' + #10 +
@@ -1095,7 +1148,7 @@
   '        if (entrance) {' + #10 +
   '            // Replace a complete ground-floor window, from footing to its lintel.' + #10 +
   '            // These physical bounds also drive DoorBounds and the near geometry.' + #10 +
-  '            float doorCenter = (doorBay+(paneLo.x+paneHi.x)*0.5)*moduleWidth;' + #10 +
+  '            float doorCenter = (doorBay+0.5)*moduleWidth;' + #10 +
   '            float halfWidth = max(1.10,(paneHi.x-paneLo.x+0.07)*moduleWidth)*0.5;' + #10 +
   '            float doorHeight = min(vBldSeed.z-0.30,' + #10 +
   '                                   max(2.30,(paneHi.y+0.025)*length(rawB)));' + #10 +
@@ -1114,7 +1167,8 @@
   '            vec2 panelUV=leaf/vec2(leafWidth,doorHeight);' + #10 +
   '            vec2 panelAA=doorAA/vec2(leafWidth,doorHeight);' + #10 +
   '            float panel=bldRectangle(panelUV,vec2(.141,.092),vec2(.859,.419),panelAA);' + #10 +
-  '            float glassDoor=bldRectangle(panelUV,vec2(.155,.536),vec2(.845,.914),panelAA);' + #10 +
+  '            float glassDoor=office ? bldRectangle(leaf,vec2(.124,.204),vec2(leafWidth-.089,doorHeight-.132),doorAA)' + #10 +
+  '                : bldRectangle(panelUV,vec2(.155,.536),vec2(.845,.914),panelAA);' + #10 +
   '            vec3 paint=mix(vec3(.29,.32,.315),bldFrameColor(houseSeed),.52);' + #10 +
   '            vec3 casing=paint*.59;' + #10 +
   '            vec3 doorTint=mix(vec3(.16,.211,.228),vec3(.385,.452,.48),' + #10 +
@@ -1139,7 +1193,22 @@
   '                paint=mix(paint,vec3(.405,.41,.42)*(.98+.23*quiet),plate);' + #10 +
   '                paint*=1.-.56*shadow-.72*pin;' + #10 +
   '                paint=mix(paint,vec3(.71,.727,.73)*(.91+.31*smoothstep(-.009,.013,pull.y)),bar*detail);' + #10 +
-  '                float transom=doorHeight*.791;' + #10 +
+  '                if(office) {' + #10 +
+  '                    // Metal stiles and pulls measured from the threshold,' + #10 +
+  '                    // with a fixed transom instead of an oversized leaf.' + #10 +
+  '                    paint=vec3(.245,.276,.285)*(.88+.15*quiet+.13*rain);' + #10 +
+  '                    vec2 offset=leaf-vec2(leafWidth-.173,1.08);' + #10 +
+  '                    float handle=bldRectangle(offset,vec2(-.021,-.326),vec2(.021,.326),aa);' + #10 +
+  '                    float rail=bldRectangle(leaf,vec2(.068,.92),vec2(leafWidth-.057,1.015),doorAA);' + #10 +
+  '                    doorTint=mix(vec3(.114,.162,.178),vec3(.37,.45,.48),' + #10 +
+  '                        smoothstep(.33,1.06,panelUV.y+.11*dot(V,T)));' + #10 +
+  '                    doorTint=mix(doorTint,vec3(.29,.326,.334),rail);' + #10 +
+  '                    doorTint=mix(doorTint,vec3(.66,.68,.685)*' + #10 +
+  '                        (.86+.27*smoothstep(-.012,.013,offset.x)),handle);' + #10 +
+  '                    glassDoor*=1.-max(rail,handle);' + #10 +
+  '                    paint=mix(paint,doorTint,max(rail,handle));' + #10 +
+  '                }' + #10 +
+  '                float transom=office ? 2.21 : doorHeight*.791;' + #10 +
   '                float mullion=bldRectangle(leaf,vec2(.08,transom),vec2(leafWidth-.08,transom+.043),doorAA);' + #10 +
   '                doorTint=mix(doorTint,paint*.58,mullion);' + #10 +
   '                glassDoor*=1.-mullion;' + #10 +
@@ -1160,7 +1229,7 @@
   '            color=mix(color,vec3(.258,.268,.266),canopy);' + #10 +
   '            color*=1.-.33*shade*smoothstep(doorHeight-.52,doorHeight+.04,footing);' + #10 +
   '            bldEntryLight=(vec3(1.,.85,.56)*diffuser+' + #10 +
-  '                vec3(.45,.365,.238)*glassDoor*innerDoor)*rz_daylight.z;' + #10 +
+  '                (office ? vec3(.46,.456,.397) : vec3(.45,.365,.238))*glassDoor*innerDoor)*rz_daylight.z;' + #10 +
   '            // Remove the old pane''s reflection and mullion normals as well as' + #10 +
   '            // its color; otherwise the window remains visible through the door.' + #10 +
   '            ns = mix(ns,vec3(0,0,1),door);' + #10 +
@@ -1174,7 +1243,19 @@
   '        // Keep authored coloured/white roofs; neutral roofs get realistic' + #10 +
   '        // mineral/metal reflectance with one stable finish per building.' + #10 +
   '        float finish=bldHash(seed+vec2(17.1,8.3));' + #10 +
-  '        if (plainDeck) {' + #10 +
+  '        if (plainDeck && vBldSeed.x>=2097152.) {' + #10 +
+  '            // Narrow folded sheets on low service buildings. Metric roof' + #10 +
+  '            // coordinates keep seams continuous across the triangle diagonal.' + #10 +
+  '            vec2 p=baseUV*4.;' + #10 +
+  '            vec2 px=(abs(du1)+abs(du2))*4.;' + #10 +
+  '            float across=abs(fract(p.x/.554+.5)-.5)*.554;' + #10 +
+  '            float seam=bldJoint(across,.017,px.x);' + #10 +
+  '            float lit=bldJoint(across-.017,.009,px.x);' + #10 +
+  '            float sharp=1.-smoothstep(.055,.38,px.x);' + #10 +
+  '            color=mix(vec3(.269,.296,.32),vec3(.54,.56,.565),finish);' + #10 +
+  '            color*=.93+macro*.08+fine*.057+(.178*lit-.39*seam)*sharp;' + #10 +
+  '            ns=vec3(0.,0.,1.);bldRoughness=.69;bldMetallic=.29;' + #10 +
+  '        } else if (plainDeck) {' + #10 +
   '            color=bldDeck(baseUV*4.,(abs(du1)+abs(du2))*4.,seed,finish,macro,fine,matId,ns);' + #10 +
   '            bldMetallic=0.;' + #10 +
   '        }' + #10 +
@@ -1207,7 +1288,24 @@
   '        // Correct the ray for the non-square window (metres, not square UVs).' + #10 +
   '        ray.xy /= max(vec2(moduleWidth,length(rawB))*(paneHi-paneLo),vec2(0.1));' + #10 +
   '        float transmission;' + #10 +
-  '        vec3 room = bldRoom(pane,ray,roomSeed,detail,aa/(paneHi-paneLo),transmission);' + #10 +
+  '        vec3 room;' + #10 +
+  '        if(office) {' + #10 +
+  '            // Roller shades and a ceiling grid visible through the glazing.' + #10 +
+  '            // One electrical circuit often supplies several neighbouring bays.' + #10 +
+  '            vec2 circuit=vec2(floor(floor(baseUV.x)/3.),floor(baseUV.y))+faceSeed;' + #10 +
+  '            float shade=bldHash(cellId+31.);' + #10 +
+  '            vec2 pa=aa/(paneHi-paneLo);' + #10 +
+  '            vec2 back=pane+ray.xy*(.27/max(.24,-ray.z));' + #10 +
+  '            float blind=smoothstep(.22+.89*shade-pa.y,.22+.89*shade+pa.y,pane.y);' + #10 +
+  '            float stripe=bldJoint(abs(fract(pane.y*26.+.5)-.5)/26.,.005,pa.y);' + #10 +
+  '            float panel=bldRectangle(fract(back*vec2(1.47,1.)),' + #10 +
+  '                vec2(.11,.724),vec2(.82,.803),pa*1.7);' + #10 +
+  '            room=mix(vec3(.065,.098,.116),vec3(.169,.192,.204),smoothstep(.56,.85,back.y));' + #10 +
+  '            room=mix(room,vec3(.31,.34,.337)*(.88+.11*shade-.11*stripe*detail),blind);' + #10 +
+  '            vec4 source=officeLight(circuit,rz_daylight.z);' + #10 +
+  '            bldWindowLight=source.rgb*source.w*glass*(.76-.26*blind+.23*panel*(1.-blind)*detail);' + #10 +
+  '        } else {' + #10 +
+  '        room=bldRoom(pane,ray,roomSeed,detail,aa/(paneHi-paneLo),transmission);' + #10 +
   '        if(stair && upperBay) {' + #10 +
   '            // Shared stairwells have diffuse glazing and one light circuit.' + #10 +
   '            float hall=.56+.25*bldHash(faceSeed+vec2(floor(baseUV.x),.4));' + #10 +
@@ -1216,6 +1314,7 @@
   '        } else {' + #10 +
   '            bldWindowLight=roomLight(cellId,room,glass*transmission);' + #10 +
   '            if(glazed)bldWindowLight*=.79;' + #10 +
+  '        }' + #10 +
   '        }' + #10 +
   '        float glazeShade=1.;' + #10 +
   '        if(autoFacade) {' + #10 +

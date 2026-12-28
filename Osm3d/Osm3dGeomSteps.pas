@@ -6,12 +6,13 @@ unit Osm3dGeomSteps;
   Geometry, shadows and GPU contact queries use the same triangles. }
 interface
 uses Osm3dOsmData, Osm3dGeoMath, Osm3dGeomTerrain, Osm3dGroundComposite,
-  Osm3dGeomRoads;
+  Osm3dGeomRoads,Osm3dWalkFittings;
 function IsStairWay(W:TOSMWay):Boolean;
 function AppendStairWays(D:TOSMDataset; P:TLocalProjection;
   S:TTerrainSampler; C:TGroundCompositeMesh):Integer; overload;
 function AppendStairWays(D:TOSMDataset; P:TLocalProjection;
-  S:TTerrainSampler; C:TGroundCompositeMesh; const Ribbons:TStairRibbons):Integer; overload;
+  S:TTerrainSampler; C:TGroundCompositeMesh; const Ribbons:TStairRibbons;
+  Details:PWalkFittings=nil):Integer; overload;
 
 implementation
 uses SysUtils,Math,Generics.Collections,CastleVectors,Osm3dGeomRoadJoints,Osm3dGeomMesh;
@@ -63,7 +64,7 @@ type
 
 function BuildFlight(W:TOSMWay;const Edges:TRibbonEdgePointArray;
   P:TLocalProjection;S:TTerrainSampler;Ground,Tmp:TGroundCompositeMesh;
-  Faces:TFaceList):Boolean;
+  Faces:TFaceList;Details:PWalkFittings):Boolean;
 const
   TreadSkin=0.009; { separation from the filled ramp in metres }
   EndOverlap=0.004;
@@ -136,7 +137,43 @@ var
       Guide[Valid].Station:=Total;Guide[Valid].Floor:=Mid.Y;
       Prev:=Mid;Inc(Valid);
     end;
-    Result:=(Valid>=2) and (Total>=0.25) and (Rise>=0.04);
+    Result:=(Valid>=2) and (Total>=0.25);
+  end;
+  { A hillside sample can be almost flat under a stair joining two
+    decks. Count the risers from the finished ramp, the same surface
+    which supports the treads. Use both sides of each section; a crossfall
+    is not extra longitudinal rise. A clipped flight may not own its ends. }
+  procedure ReadDrapedProfile;
+  var Heights:array of TRampBand;
+      F,J,L,R,M,Idx,Previous:Integer;
+      X,Y,Low,HighY,Delta:Double;
+  begin
+    if Faces.Count=0 then Exit;
+    Heights:=nil;SetLength(Heights,Valid);
+    for F in Faces do for J:=0 to 2 do begin
+      Idx:=Ground.Indices[F+J];X:=Ground.UVOf(Idx).Y*UVScale;
+      Y:=Ground.PositionOf(Idx).Y;
+      L:=0;R:=Valid-1;
+      while L<R do begin
+        M:=(L+R) div 2;
+        if Guide[M].Station<X-0.025 then L:=M+1 else R:=M
+      end;
+      if Abs(X-Guide[L].Station)>0.025 then Continue;
+      with Heights[L] do if not Found then begin
+        Found:=True;Bottom:=Y;Top:=Y
+      end else begin
+        Bottom:=Min(Bottom,Y);Top:=Max(Top,Y)
+      end
+    end;
+    Previous:=-1;Delta:=0;Low:=MaxDouble;HighY:=-MaxDouble;
+    for J:=0 to Valid-1 do if Heights[J].Found then begin
+      Y:=0.5*(Heights[J].Bottom+Heights[J].Top);
+      Low:=Min(Low,Y);HighY:=Max(HighY,Y);
+      if Previous>=0 then Delta+=Abs(Y-Guide[Previous].Floor);
+      Guide[J].Floor:=Y;Previous:=J
+    end;
+    if Heights[0].Found and Heights[Valid-1].Found then Rise:=Delta
+    else if Previous>=0 then Rise:=Max(Rise,HighY-Low);
   end;
   procedure DivideGuide;
   var I,G:Integer;T,At:Double;A,B:TSection;
@@ -225,17 +262,50 @@ var
       Quad(sfRiser,AtHeight(Edge.Left,LowH),AtHeight(Edge.Right,LowH),
         AtHeight(Edge.Right,H),AtHeight(Edge.Left,H));
   end;
-var Level:Double;A,B:TSection;
+  procedure FitOneRail(RightSide:Boolean);
+  var I,J,N:Integer;Base,Hand,Prev,L,R:TVector3;Station,T:Double;
+  begin
+    { Railing supports are spaced in metres. Four long low treads can
+      have many more posts than steps, even with just two OSM nodes. }
+    Prev:=Vector3(0,0,0);I:=1;
+    N:=Max(1,Ceil(Total/1.36));
+    for J:=0 to N do begin
+      Station:=Total*J/N;
+      while (I<Used-1) and (Cuts[I].Station<Station) do Inc(I);
+      T:=EnsureRange((Station-Cuts[I-1].Station)/
+        Max(0.00001,Cuts[I].Station-Cuts[I-1].Station),0,1);
+      L:=Cuts[I-1].Left+(Cuts[I].Left-Cuts[I-1].Left)*T;
+      R:=Cuts[I-1].Right+(Cuts[I].Right-Cuts[I-1].Right)*T;
+      if RightSide then Base:=R*0.945+L*0.055
+      else Base:=L*0.945+R*0.055;
+      Base.Y:=Cuts[I-1].Floor+(Cuts[I].Floor-Cuts[I-1].Floor)*T-0.085;
+      Hand:=Base;Hand.Y+=1.02;
+      WalkBar(Details^,W.Id,Base,Hand,0.023);
+      if J>0 then WalkBar(Details^,W.Id,Prev,Hand,0.026,(J=1) or (J=N));
+      Prev:=Hand
+    end
+  end;
+var Level:Double;A,B:TSection;Fit:Boolean;Rail:string;
 begin
   Result:=False;
   if not ReadGuide then Exit;
   Params:=TRoadBuilder.ParseRoadParams(W.Tags);
   Width:=EnsureRange(Params.Width,0.5,15)*0.5;
   UVScale:=TRoadBuilder.ClassUVScaleY(Params);
+  ReadDrapedProfile;
+  if Rise<0.04 then Exit;
   Count:=StrToIntDef(W.Tags.GetLower('step_count'),0);
   if Count<=0 then Count:=Round(Rise/0.16);
   Count:=EnsureRange(Count,1,Min(2048,Max(1,Trunc(Total/0.12))));
   DivideGuide;FitDrapedBase;
+  Rail:=W.Tags.GetLower('handrail');
+  Fit:=(Details<>nil) and (Count>=4) and (Width>=0.58) and
+    (Rail<>'no') and ((Rail='yes') or (Rail='both') or (Rail='left') or
+                     (Rail='right') or (W.Tags.GetLower('indoor')='yes'));
+  if Fit then begin
+    if Rail<>'right' then FitOneRail(False);
+    if Rail<>'left' then FitOneRail(True)
+  end;
   Previous:=Entry;
   for I:=0 to Count-1 do begin
     K:=Starts[I];
@@ -248,6 +318,14 @@ begin
     Previous:=Level;H:=Level;
     for J:=K to Starts[I+1]-1 do begin
       A:=Cuts[J];B:=Cuts[J+1];
+      if Fit and (J=K) then begin
+        if Finish>Entry then StairEdge(Details^,W.Id,
+          AtHeight(A.Left,H),AtHeight(A.Right,H),AtHeight(B.Left,H),AtHeight(B.Right,H),
+          (I=0) or (I=Count-1))
+        else StairEdge(Details^,W.Id,
+          AtHeight(B.Left,H),AtHeight(B.Right,H),AtHeight(A.Left,H),AtHeight(A.Right,H),
+          (I=0) or (I=Count-1))
+      end;
       AlongA:=A.Station;AlongB:=B.Station;
       LowH:=Min(A.Left.Y,B.Left.Y);
       Quad(sfTread,AtHeight(A.Left,H),AtHeight(B.Left,H),AtHeight(B.Right,H),AtHeight(A.Right,H));
@@ -260,7 +338,8 @@ begin
 end;
 
 function AppendStairWays(D:TOSMDataset; P:TLocalProjection;
-  S:TTerrainSampler; C:TGroundCompositeMesh; const Ribbons:TStairRibbons):Integer;
+  S:TTerrainSampler; C:TGroundCompositeMesh; const Ribbons:TStairRibbons;
+  Details:PWalkFittings):Integer;
 var
   Tmp:TGroundCompositeMesh;
   Base:array of TFaceList;
@@ -285,7 +364,7 @@ begin
     end;
     for I:=0 to High(Ribbons) do
       if (Base[I]<>nil) and BuildFlight(Ribbons[I].Way,Ribbons[I].Edges,
-        P,S,C,Tmp,Base[I]) then Inc(Result);
+        P,S,C,Tmp,Base[I],Details) then Inc(Result);
     C.AppendRawComposite(Tmp);
   finally
     for I:=0 to High(Base) do Base[I].Free;

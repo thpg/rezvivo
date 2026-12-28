@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
 layout(local_size_x=8, local_size_y=8) in;
 layout(set=0,binding=0) uniform accelerationStructureEXT world;
 layout(set=0,binding=1,r32f) uniform writeonly image2D depthAtlas;
@@ -7,6 +8,7 @@ layout(set=0,binding=2) uniform sampler2DArray silhouettes;
 // One card = origin/layer, horizontal edge, vertical edge, reserved.
 struct Card { vec4 origin; vec4 u; vec4 v; vec4 spare; };
 layout(std430,set=0,binding=3) readonly buffer Cards { Card cards[]; };
+#include "fence_mask.glsl"
 // Four orthographic light views, in coordinates relative to the BVH origin.
 struct Zone { vec4 origin; vec4 du; vec4 dv; vec4 ray; };
 layout(std430,set=0,binding=4) readonly buffer Views { Zone zones[4]; };
@@ -19,11 +21,17 @@ void main() {
     vec3 origin=z.origin.xyz+uv.x*z.du.xyz+uv.y*z.dv.xyz;
     rayQueryEXT q;
     // Nearest ACCEPTED hit is required for an atlas depth, not the first hit.
-    rayQueryInitializeEXT(q,world,gl_RayFlagsCullNoOpaqueEXT,9,origin,0.0,z.ray.xyz,z.ray.w);
-    // Opaque building triangles commit automatically. Non-opaque foliage
-    // cards belong to reflections only: their shadows are rasterized live in
-    // near cascades and copied from the shared distant forest depth cache.
-    while(rayQueryProceedEXT(q)) { }
+    rayQueryInitializeEXT(q,world,gl_RayFlagsNoneEXT,9,origin,0.0,z.ray.xyz,z.ray.w);
+    // Opaque triangles commit automatically. Forest cards have a
+    // separate depth pass here. Only the metal parts of railings cast.
+    while(rayQueryProceedEXT(q)) {
+        if(rayQueryGetIntersectionTypeEXT(q,false)!=gl_RayQueryCandidateIntersectionTriangleEXT ||
+           rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q,false)!=2u) continue;
+        uint t=rayQueryGetIntersectionPrimitiveIndexEXT(q,false);
+        Card c=cards[t/2u];
+        if(c.spare.z<0. && fenceHit(c,cardST(t,rayQueryGetIntersectionBarycentricsEXT(q,false)),0u))
+            rayQueryConfirmIntersectionEXT(q);
+    }
     float d=1.0;
     if(rayQueryGetIntersectionTypeEXT(q,true)!=gl_RayQueryCommittedIntersectionNoneEXT)
         d=clamp(rayQueryGetIntersectionTEXT(q,true)/z.ray.w,0.0,1.0);

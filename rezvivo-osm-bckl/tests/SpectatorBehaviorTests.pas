@@ -686,6 +686,8 @@ var P:TCrossingProbe;
 begin
   P:=TCrossingProbe.Create;
   try
+    Check(not SpectatorCorridorClear(Vector3(0,0,-1),Vector3(0.7,0,-1),@P.Probe),'collapsed inner verge allowed');
+    Check(not SpectatorCorridorClear(Vector3(0,0,0),Vector3(0,0,0),nil),'zero-length run without a surface probe');
     Check(not SpectatorCorridorClear(Vector3(0,0,1),Vector3(4,0,1),@P.Probe),'run across a side road between safe endpoints');
     Check(SpectatorCorridorClear(Vector3(0,0,-1),Vector3(4,0,-1),@P.Probe),'clear footway blocked');
     Check(SpectatorCorridorClear(Vector3(0,6,1),Vector3(4,6,1),@P.Probe),'road below bridge blocked its sidewalk');

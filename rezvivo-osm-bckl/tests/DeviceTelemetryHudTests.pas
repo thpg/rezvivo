@@ -53,6 +53,7 @@ var BleHR, AntHR, BleTrainer, AntTrainer: TDeviceInfo;
   AntEntry: TGameDeviceEntry;
   Hud: TBLEHudUpdater;
   Agent: TPhysicalAgent;
+  Meter,Reading,Delta: String;
   Labels: THudLabels;
 
   procedure ExpectHR(Value: Integer; const Context: String);
@@ -123,6 +124,26 @@ begin
     DeviceService.Manager.OnDeviceConnectionChanged(AntTrainer, csConnected, '');
     Check(DeviceService.HasControlDevice, 'Selected ANT+ control reconnects');
     Check(DeviceService.Power.DeviceAddress = BleTrainer.Address, 'Independent BLE power stays selected');
+
+    DeviceService.TogglePowerMeter(Entry(AntTrainer.Address));
+    Check(DeviceService.ComparisonPowerLineCount=1,'second power meter missing');
+    Feed(BleTrainer,0,230,86);
+    Feed(AntTrainer,0,241,86);
+    DeviceService.ComparisonPowerRow(0,'W',Meter,Reading,Delta);
+    Check((Meter<>'') and (Reading='241 W') and (Pos('+11 W',Delta)=1) and
+      (Pos('%',Delta)>0),'second reading and positive delta');
+    Check(DeviceService.ComparisonPowerText=Meter+': '+Reading+' ('+Delta+')',
+      'device page and HUD disagree');
+    Check(DeviceService.Power.Instant=230,'extra reading replaced primary power');
+    Feed(AntTrainer,0,189,86);
+    DeviceService.ComparisonPowerRow(0,'W',Meter,Reading,Delta);
+    Check((Reading='189 W') and (Pos('-41 W',Delta)=1),'negative comparison delta');
+    DeviceService.Manager.OnDeviceConnectionChanged(AntTrainer,csDisconnected,'');
+    DeviceService.ComparisonPowerRow(0,'W',Meter,Reading,Delta);
+    Check((Reading='--') and (Delta=''),'stale comparison after disconnect');
+    DeviceService.Manager.OnDeviceConnectionChanged(AntTrainer,csConnected,'');
+    DeviceService.TogglePowerMeter(Entry(AntTrainer.Address));
+    Check(DeviceService.ComparisonPowerLineCount=0,'deselected meter still on HUD');
 
     Settings.SetSimulationEnabled(True);
     Feed(AntHR, 170, 0, 0);

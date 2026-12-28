@@ -169,6 +169,7 @@ type
     procedure ClearSteeringControllers;
     function IsPowerMeterSelected(Entry:TGameDeviceEntry):Boolean;
     function ComparisonPowerSensor(Index:Integer):TDeviceSensor;
+    procedure ComparisonPowerRow(Index:Integer;const WattUnit:String;out Meter,Reading,Delta:String);
     function ComparisonPowerText:String;
     function ComparisonPowerLineCount:Integer;
     property RiderIndex:Integer read FRiderIndex;
@@ -558,8 +559,9 @@ begin
   end;
 end;
 
-function TGameDeviceService.ComparisonPowerText:String;
-var I:Integer;Sel:TDeviceSelection;S,P:TDeviceSensor;D:Single;
+procedure TGameDeviceService.ComparisonPowerRow(Index:Integer;const WattUnit:String;
+  out Meter,Reading,Delta:String);
+var S,P:TDeviceSensor;D:Single;
   function CompactName(const Name:String):String;
   var K,Glyphs:Integer;
   begin
@@ -571,21 +573,29 @@ var I:Integer;Sel:TDeviceSelection;S,P:TDeviceSensor;D:Single;
     Result:=Copy(Name,1,K-1);
   end;
 begin
-  Result:='';P:=Sensor(skPower);
+  Meter:='';Reading:='--';Delta:='';
+  if (Index<0) or (Index>=FAssignments.PowerMeterCount) then Exit;
+  Meter:=CompactName(FAssignments.PowerMeter(Index).Name);
+  S:=ComparisonPowerSensor(Index);
+  if (S=nil) or not S.HasData or (S.DataAgeSec>=3) then Exit;
+  Reading:=IntToStr(Round(S.Instant))+' '+WattUnit;
+  P:=Sensor(skPower);
+  if (P=nil) or not P.HasData or (P.DataAgeSec>=3) then Exit;
+  D:=S.Instant-P.Instant;
+  if D>=0 then Delta:='+';
+  Delta:=Delta+IntToStr(Round(D))+' '+WattUnit;
+  if Abs(P.Instant)>=1 then Delta:=Delta+', '+FormatFloat('0.0',100*D/P.Instant)+'%';
+end;
+
+function TGameDeviceService.ComparisonPowerText:String;
+var I:Integer;Meter,Reading,Delta:String;
+begin
+  Result:='';
   for I:=0 to FAssignments.PowerMeterCount-1 do begin
-    Sel:=FAssignments.PowerMeter(I);
-    S:=ComparisonPowerSensor(I);
+    ComparisonPowerRow(I,'W',Meter,Reading,Delta);
     if Result<>'' then Result:=Result+LineEnding;
-    Result:=Result+CompactName(Sel.Name)+': ';
-    if(S=nil)or not S.HasData or(S.DataAgeSec>=3)then begin Result:=Result+'--';Continue end;
-    Result:=Result+IntToStr(Round(S.Instant))+' W';
-    if(P<>nil)and P.HasData and(P.DataAgeSec<3)then begin
-      D:=S.Instant-P.Instant;
-      if D>=0 then Result:=Result+' (+' else Result:=Result+' (';
-      Result:=Result+IntToStr(Round(D))+' W';
-      if Abs(P.Instant)>=1 then Result:=Result+', '+FormatFloat('0.0',100*D/P.Instant)+'%';
-      Result:=Result+')';
-    end;
+    Result:=Result+Meter+': '+Reading;
+    if Delta<>'' then Result:=Result+' ('+Delta+')';
   end;
 end;
 

@@ -118,6 +118,7 @@
   begin
     Plan:=Default(TEntryPlan);
     Face:=Frames[Index];House:=Face.House;
+    if Houses[House].HasMappedEntry or ((Face.Frontage and FRONT_ENTRY)<>0) then Exit;
     Width:=Face.U.Length;
     if (Face.Authored>=0) or not Face.Rectangular or (Face.MinUV.Y>0.02) or
        (Abs(Face.MinUV.X)>0.02) or (Face.MaxUV.X<1.0) or (Width<1.35) or
@@ -229,7 +230,8 @@
     Front:=Plan.Run-0.14;
     Spans:=Max(1,Ceil((Front-Bend)/1.45));
     Required:=2*(Spans+6);
-    if Boxes<Required then Exit;
+    if (Boxes<Required) or
+      (Houses[House].DetailTriangles+Required*12>BUILDING_DETAIL_PER_HOUSE) then Exit;
     { Keep a pair atomic. Treads and the doorway take priority on dense
       tiles. Thin bars share the existing distance fade of facade trim. }
     Dec(Boxes,Required);

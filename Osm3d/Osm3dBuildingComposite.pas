@@ -160,6 +160,7 @@ var
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1347);{$ENDIF}
   if (MatId < 0) or (MatId >= BUILDING_MAT_COUNT) then MatId := 0;
+  Result.FallbackColor:=BuildingBaseColor(MatId);
   if MatId >= BUILDING_MAT_WALL_TINT0 then
   begin
     Pal := 6 + (MatId - BUILDING_MAT_WALL_TINT0);
@@ -170,7 +171,6 @@ begin
     Result.NormalPath    := FACADE_TEX_DIR + Base + '_normal.png';
     Result.MaskPath      := FACADE_TEX_DIR + Base + '_mask.png';
     Result.GlowPath      := FACADE_TEX_DIR + WallGlowFile(Pal);
-    Result.FallbackColor := BUILDING_WALL_BASE[Pal];
     Result.Roughness     := 0.70;
     Result.Metallic      := 0.0;
     Result.IsWall        := True;
@@ -184,7 +184,6 @@ begin
     Result.NormalPath    := FACADE_TEX_DIR + Base + '_normal.png';
     Result.MaskPath      := FACADE_TEX_DIR + Base + '_mask.png';
     Result.GlowPath      := FACADE_TEX_DIR + WallGlowFile(Pal);
-    Result.FallbackColor := BUILDING_WALL_BASE[Pal];   { единый источник палитр }
     Result.Roughness     := 0.70;
     Result.Metallic      := 0.0;
     Result.IsWall        := True;
@@ -199,7 +198,6 @@ begin
     Result.NormalPath    := ROOF_TEX_DIR + Base + '_normal.png';
     Result.MaskPath      := ROOF_TEX_DIR + Base + '_mask.png';
     Result.GlowPath      := '';
-    Result.FallbackColor := BUILDING_ROOF_BASE[Pal];   { единый источник палитр }
     Result.Roughness     := 0.80;
     Result.Metallic      := ROOF_METALLIC[Pal];
     Result.IsWall        := False;

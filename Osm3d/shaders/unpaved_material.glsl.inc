@@ -54,8 +54,13 @@
 '}' + #10 +
 '// Continuous coverage, opaque ground: no alpha test, extra pass or screen blur.' + #10 +
 '// Noise changes the INSIDE of the shoulder; coverage is exactly zero at its edge.' + #10 +
-'float rp_unpavedCoverage(vec4 coord,float roadBits,float edge,vec2 world,float pixel) {' + #10 +
-'    if(mod(floor(roadBits/512.),2.)>.5)return 1.;' + #10 +
+'// On a junction only the actual land contacts can expose shoulders.' + #10 +
+'float rp_unpavedEdge(vec4 coord,vec4 reach,bool junction) {' + #10 +
+'    float bank=min(reach.x,reach.y);' + #10 +
+'    if(junction)return min(bank,min(reach.z,reach.w));' + #10 +
+'    return max(coord.z*.5-abs(coord.y)-reach.w,bank);' + #10 +
+'}' + #10 +
+'float rp_unpavedCoverage(vec4 coord,float edge,vec2 world,float pixel) {' + #10 +
 '    float band=min(coord.z*.27,.70);' + #10 +
 '    if(edge>band*1.1)return 1.;' + #10 +
 '    float broad=rp_gritGradient(world*1.9,19u).x;' + #10 +

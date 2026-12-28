@@ -4,11 +4,11 @@ unit Osm3dRtxShadow;
 interface
 uses CastleShaderPreparation, Classes, SysUtils, Dynlibs, Generics.Collections, CastleVectors, CastleBoxes,
   CastleTriangles, CastleShapes, CastleTransform, TreeRenderer, TreeModel, Osm3dTreeShadows,
-  fpjson, X3DNodes{$ifndef OpenGLES}, CastleTimeUtils, Osm3dRtxDynamic, Osm3dGpuTimer, Osm3dRtxParked{$endif};
+  fpjson, X3DNodes, Osm3dRtxFence, Osm3dRtxFoliage, Osm3dRtxGroundBatch{$ifndef OpenGLES}, CastleTimeUtils, Osm3dRtxDynamic, Osm3dGpuTimer, Osm3dRtxParked{$endif};
 const
   RTX_SCREEN_MAX_RAY_DISTANCE = 1000000;
 type
-  TRtxCard = packed record Origin,U,V,Spare:TVector4; end;
+  TRtxCard = TRtxMaskPlane;
   TRtxSolarTree = record
     Center:TVector3;
     Width,Height,Phase:Single;
@@ -17,7 +17,7 @@ type
   end;
   TRtxZone = packed record Origin,DU,DV,Ray:TVector4; end;
   TRtxZones = array[0..3] of TRtxZone;
-  TRtxSurface=packed record Normal,Color,UV0,UV1,UV2:TVector4;end;
+  TRtxSurface=TRtxMeshSurface;
   TRtxReflectionCamera=packed record
     InverseProjection,InverseView:TMatrix4;
     Sun,Horizon,Zenith,DepthRange:TVector4;
@@ -147,7 +147,7 @@ type
     FBuildReflections:Boolean;
     FReflectionExpansions:QWord;
     FReflectionPreflight:TRtxReflectionPreflight;
-    FScreenShadows,FSolarCards:Boolean;
+    FScreenShadows,FSolarCards,FPrewarming:Boolean;
     FReflectionOnly,FReflectionSubmitted,FReflectionDeclined:Boolean;
     FReflectionIdleUpdates:QWord;
     {$ifndef OpenGLES}
@@ -163,7 +163,15 @@ type
     FDebugReflections:Boolean;
     FDebugReceivers,FDebugHits,FDebugHorizontalReceivers,FDebugHorizontalHits:Integer;
     FDebugTracedReflections,FDebugCachedReflections:Integer;
-    FCards:array of TRtxCard;
+    FCards,FFenceCards:TRtxMaskPlanes;
+    FFenceCount,FFenceSource,FFenceSkipped:Integer;
+    FSprayCount,FSpraySkipped,FActiveSprays,FActiveSpraySkipped:Integer;
+    FSprayMasks:TSprayMasks;
+    FSprayDirty:Boolean;
+    FActiveFences,FActiveSkipped:Integer;
+    FFenceRevision:QWord;
+    FFenceOrigin:TVector3;
+    FFenceValid,FFenceMasksReady:Boolean;
     FSolarTrees:array of TRtxSolarTree;
     FSolarCount,FSolarCursor:Integer;
     FCachedTreeKey,FBuildTreeKey:QWord;
@@ -212,6 +220,7 @@ type
       const TexCoord:TTriangle4;const Face:TFaceIndex);
     procedure AddFurnitureTriangle(Shape:TObject;const Triangle,Normal:TTriangle3;
       const TexCoord:TTriangle4;const Face:TFaceIndex);
+    procedure RequireChunk;
     procedure FlushChunk;
     function PrepareParkedModels:Boolean;
     procedure PlaceParkedModels(const SceneMatrix:TMatrix4);
@@ -225,6 +234,7 @@ type
       Seasonal,Fruit:Boolean;Leaf,FruitAmount:Single);
     procedure AppendCard(const P:TRtxProjection;const Position:TVector3;Phase:Single);
     procedure UploadCards;
+    procedure UploadFenceMasks;
     function AllocateLayer:Integer;
     function AlphaTexture:Cardinal;
     procedure SetCpuPoseConsumer(Needed:Boolean);
@@ -280,6 +290,7 @@ type
     property Reflections:Boolean read FReflections write SetReflections;
     property ReflectionsReady:Boolean read GetReflectionsReady;
     property ReflectionPreflight:TRtxReflectionPreflight read FReflectionPreflight write FReflectionPreflight;
+    property Prewarming:Boolean read FPrewarming write FPrewarming;
     property ScreenShadows:Boolean read FScreenShadows write SetScreenShadows;
     property ScreenReady:Boolean read GetScreenReady;
     property ScreenReuseActive:Boolean read FScreenReuseActive write FScreenReuseActive;
@@ -295,15 +306,16 @@ implementation
 {$ifdef OpenGLES}
 {$I Osm3dRtxUnavailable.inc}
 {$else}
-uses Math, SceneDaylight, Osm3dSceneLighting, Osm3dWorldVisibility, {$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif}, CastleLog, CastleScene, CastleSceneCore,
+uses Math, Osm3dFencePatterns, SceneDaylight, Osm3dSceneLighting, Osm3dWorldVisibility, {$ifdef OpenGLES}CastleGLES{$else}CastleGL{$endif}, CastleLog, CastleScene, CastleSceneCore,
   CastleUriUtils, TreeMath, TreeLOD, TreeSeason,
   Osm3dRoadFurniture, Osm3dManholeData, Osm3dStudioSettings, Osm3dRenderInstanced, Osm3dRtxMaterials, Osm3dVehicleMaterial,
   CastleRenderContext, CastleRectangles, CastleRenderOptions, X3DFields,
-  CastleInternalRenderer, CastleRendererInternalShader, Osm3dBuildingComposite, Osm3dGroundComposite, Osm3dRtxScreenState,
+  CastleInternalRenderer, CastleRendererInternalShader, Osm3dSceneMaterials, Osm3dGroundComposite, Osm3dRtxScreenState,
   Osm3dRawGLScope, Osm3dArchitecture;
 const
   ALPHA_SIZE=256;
   ALPHA_LAYERS=1024;
+  FIRST_SPRAY_LAYER=ALPHA_LAYERS-RtxFenceLayers-RtxSprayLayers;
   GL_FRAMEBUFFER_SRGB_RTX=$8DB9;
   CARD_COVERAGE_GLSL = 'float threshold(vec2 uv,float phase){vec2 p=floor(uv*256.)+phase*vec2(971.,613.);return max(.003,fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453));}';
 type
@@ -565,6 +577,9 @@ begin
   if FReflectionFBO<>0 then glDeleteFramebuffers(1,@FReflectionFBO);FReflectionFBO:=0;
   FReflectionWidth:=0;FReflectionHeight:=0;
   FReflectionError:='';FSurfaces:=nil;
+  FActiveFences:=0;FActiveSkipped:=0;
+  FActiveSprays:=0;FActiveSpraySkipped:=0;FSprayMasks:=Default(TSprayMasks);FSprayDirty:=False;
+  FFenceCards:=nil;FFenceCount:=0;FFenceValid:=False;FFenceMasksReady:=False;
   FSolarTrees:=nil;FSolarCount:=0;FHaveSolarTrees:=False;FRelight:=False;
   if FBuildingAtlas<>nil then FBuildingAtlas.KeepExistingEnd;FBuildingAtlas:=nil;FUploadedAtlas:=0;
   if FBuildBuildingAtlas<>nil then FBuildBuildingAtlas.KeepExistingEnd;FBuildBuildingAtlas:=nil;
@@ -630,12 +645,21 @@ begin
     AddTriangle(Shape,Triangle,Normal,TexCoord,Face);
 end;
 
-procedure TRtxShadow.AddTriangle(Shape:TObject;const Triangle,Normal:TTriangle3;const TexCoord:TTriangle4;const Face:TFaceIndex);
+procedure TRtxShadow.RequireChunk;
 { The native bridge hashes and packs one chunk synchronously. A full 64K
   chunk can exceed the snapshot's entire CPU budget before TimeAvailable
   gets control again. Keep the native mesh and its geometry continuous. }
 const ChunkTriangles=8192;
-var I,J,Index,Coord,MatID,Matched:Integer;InfoY:Single;N,C:TVector3;S:TRtxSurface;Desc:TBuildingMaterialDesc;UV:array[0..2]of TVector4;
+begin
+  if FVertexCount=ChunkTriangles*3 then FlushChunk;
+  if Length(FVertices)=0 then begin
+    SetLength(FVertices,ChunkTriangles*3);SetLength(FSurfaces,ChunkTriangles);
+    FPeakCollectionBytes:=QWord(ChunkTriangles)*(3*SizeOf(TVector3)+SizeOf(TRtxSurface));
+  end;
+end;
+
+procedure TRtxShadow.AddTriangle(Shape:TObject;const Triangle,Normal:TTriangle3;const TexCoord:TTriangle4;const Face:TFaceIndex);
+var I,J,Index,Coord,MatID,Matched:Integer;InfoY:Single;N,C:TVector3;S:TRtxSurface;UV:array[0..2]of TVector4;
   P:array[0..2]of TVector3;
 begin
   if not Triangle.IsValid then Exit;
@@ -654,11 +678,7 @@ begin
        (Min(P[0].Z,Min(P[1].Z,P[2].Z))>C.Z+620) or
        (Max(P[0].Z,Max(P[1].Z,P[2].Z))<C.Z-620) then Exit;
   end;
-  if FVertexCount=ChunkTriangles*3 then FlushChunk;
-  if Length(FVertices)=0 then begin
-    SetLength(FVertices,ChunkTriangles*3);SetLength(FSurfaces,ChunkTriangles);
-    FPeakCollectionBytes:=QWord(ChunkTriangles)*(3*SizeOf(TVector3)+SizeOf(TRtxSurface));
-  end;
+  RequireChunk;
   Index:=FVertexCount div 3;
   for I:=0 to 2 do begin FVertices[FVertexCount]:=P[I];Inc(FVertexCount);end;
   N:=TVector3.CrossProduct(FVertices[FVertexCount-2]-FVertices[FVertexCount-3],FVertices[FVertexCount-1]-FVertices[FVertexCount-3]).Normalize;
@@ -700,8 +720,8 @@ begin
     end;
     if Matched=7 then begin
     Coord:=FShapeIFS.FdCoordIndex.Items[Face.IndexBegin];MatID:=Round(FBldMat.FdValue.Items[Coord]);
-    Desc:=BuildingMaterialDesc(MatID);S.Normal.W:=MatID+1;
-    S.Color:=Vector4(Desc.FallbackColor.X,Desc.FallbackColor.Y,Desc.FallbackColor.Z,Ord(MatID>=12));
+    C:=BuildingBaseColor(MatID);S.Normal.W:=MatID+1;
+    S.Color:=Vector4(C.X,C.Y,C.Z,Ord(MatID>=12));
     S.UV0:=UV[0];S.UV1:=UV[1];S.UV2:=UV[2];
     { Keep the existing SurfaceUV ABI. The native bridge owns UV1.Z
       (photo tint). Pack the flat seeds used by building_material.vs into
@@ -724,11 +744,31 @@ begin
 end;
 function TRtxShadow.CollectComposite:Boolean;
 var Start,I,Coord,UntilDeadlineCheck:Integer;T,N:TTriangle3;UV:TTriangle4;Face:TFaceIndex;
+    Src:TRtxGroundSource;Points:TCoordinateNode;
 begin
   { BuildCompositeIFS writes one triangle per face for both terrain and
     atlas buildings. Walk its original coordIndex in order so AddTriangle
     can address the same UV, window and material attributes after a yield.
     LocalTriangulate would build arrays for the whole tile in one call. }
+  if FGroundShape and FScreenShadows then begin
+    Points:=TCoordinateNode(FShapeIFS.Coord);
+    Src:=Default(TRtxGroundSource);
+    Src.Positions:=TGroundPositions(Points.FdPoint.Items.L);
+    Src.PointCount:=Points.FdPoint.Count;
+    Src.Indices:=PInteger(FShapeIFS.FdCoordIndex.Items.L);
+    Src.IndexCount:=FShapeIFS.FdCoordIndex.Count;
+    if FBldMat<>nil then begin
+      Src.Materials:=PSingle(FBldMat.FdValue.Items.L);
+      Src.MaterialCount:=FBldMat.FdValue.Count
+    end;
+    while FCompositeIndex<Src.IndexCount do begin
+      if not TimeAvailable then begin Inc(FGroundYields);Exit(False) end;
+      RequireChunk;
+      AppendRtxGround(Src,FTransform,FGroundColors,FCompositeIndex,FVertexCount,
+        FVertices,FSurfaces,512)
+    end;
+    FCompositeIndex:=0;Exit(True)
+  end;
   Result:=False;N:=Default(TTriangle3);UV:=Default(TTriangle4);
   UntilDeadlineCheck:=0;
   while FCompositeIndex<FShapeIFS.FdCoordIndex.Count do begin
@@ -805,6 +845,7 @@ begin
   if WorldLayerVisible(wrlGround) then Result:=Result or 2;
   if WorldLayerVisible(wrlBuildings) then Result:=Result or 16;
   if WorldLayerVisible(wrlOther) then Result:=Result or 32;
+  if WorldLayerVisible(wrlTrees) then Result:=Result or 128;
 end;
 
 function TRtxShadow.ParkedVisibilityDistance:Single;
@@ -858,7 +899,7 @@ end;
 procedure TRtxShadow.Prepare(const Casters:TCastleTransformList;Revision:QWord;
   const Focus,Sun:TVector3;Size:Integer;HalfExtent:Single;Accept:TRtxShapeFilter);
 var Scene:TCastleScene;Shapes:TShapeList;Shape:TShape;Box:TBox3D;I,K:Integer;
-    M,Local:TMatrix4;V:Double;UpHint:TVector3;NativeReady:Boolean;
+    M:TMatrix4;UpHint:TVector3;NativeReady:Boolean;
     TreeRevision,TreeKey,RasterKey,GeometryKey:QWord;RefreshTrees,Rebase,SunChanged,ExpandForReflections,RestartPaused:Boolean;SnapshotFocus,Lead:TVector3;
     MeshIdentity:TRtxMeshIdentity;ReuseResult:LongInt;TransformWord:Cardinal;InputRevision:QWord;ContextAtlasSize:Integer;
     Attr:TFloatVertexAttributeNode;E:TEffectNode;App:TAppearanceNode;Field:TX3DField;TexNode:TX3DNode;
@@ -881,6 +922,44 @@ var Scene:TCastleScene;Shapes:TShapeList;Shape:TShape;Box:TBox3D;I,K:Integer;
     Result:=(S.Node=nil) or S.Node.Visible or
       (FilterWorldLayers and HiddenByWorldLayer(S.Node));
   end;
+  function RebasedTransform(const World,Local:TMatrix4):TMatrix4;
+  var Row,Col:Integer;V:Double;
+  begin
+    Result:=World*Local;
+    { Rebase before converting the large translation to Single. }
+    for Row:=0 to 2 do begin
+      V:=Double(World.Data[3,Row])-FBuildOrigin.Data[Row];
+      for Col:=0 to 2 do V:=V+Double(World.Data[Col,Row])*Local.Data[3,Col];
+      Result.Data[3,Row]:=V;
+    end;
+  end;
+  function FixedMask(const S:TShape):Boolean;inline;
+  begin
+    Result:=(S.Node<>nil) and ((S.Node.X3DName=OpenFenceShape) or (SprayLayer(S.Node)>=0))
+  end;
+  procedure CollectFencePanels;
+  var N,Start:Integer;S:TShape;World:TMatrix4;
+  begin
+    { Collect separately from the opaque cache. Even on a mesh identity
+      hit we still need the panel UVs for the alpha-tested instances. }
+    World:=Scene.WorldTransform;
+    for N:=0 to Shapes.Count-1 do begin
+      S:=Shapes[N];
+      if not FixedMask(S) or not IncludeInTile(S) or
+         not Intersects(S.BoundingBox.Transform(World)) then Continue;
+      if (S.Node.X3DName=OpenFenceShape) and (S.Geometry is TIndexedFaceSetNode) then
+        AppendFencePanels(TIndexedFaceSetNode(S.Geometry),RebasedTransform(World,S.State.Transform),
+          ALPHA_LAYERS-RtxFenceLayers,FFenceCards,FFenceCount,FFenceSkipped)
+      else if S.Node is TShapeNode then begin
+        Start:=FFenceCount;
+        AppendSprays(TShapeNode(S.Node),RebasedTransform(World,S.State.Transform),
+          FIRST_SPRAY_LAYER,ALPHA_SIZE,FSprayMasks,FFenceCards,FFenceCount,FSpraySkipped);
+        Inc(FSprayCount,FFenceCount-Start);
+        if FFenceCount>Start then FSprayDirty:=True
+      end;
+    end;
+    FFenceSource:=FSource
+  end;
   function InCurrentPart(const S:TShape):Boolean;
   begin
     Result:=IncludeInTile(S);
@@ -893,7 +972,7 @@ var Scene:TCastleScene;Shapes:TShapeList;Shape:TShape;Box:TBox3D;I,K:Integer;
     Count:=0;UVCount:=0;GroundCount:=0;
     for N:=0 to Shapes.Count-1 do begin
       S:=Shapes[N];
-      if not IncludeInTile(S) then Continue;
+      if not IncludeInTile(S) or FixedMask(S) then Continue;
       if (FParkedTile<>nil) and FParkedTile.Contains(S) then Continue;
       if not FScreenShadows and not Accept(S) and not (FBuildReflections and IsRtxGround(S)) then Continue;
       if not Intersects(S.BoundingBox.Transform(Scene.WorldTransform)) then Continue;
@@ -1044,6 +1123,8 @@ begin
       FActiveTrees:=FBuildTrees;
       FActiveDeferredTrees:=FDeferredTrees;
       FActiveLayers:=FBuildLayers;
+      FActiveFences:=FFenceCount-FSprayCount;FActiveSkipped:=FFenceSkipped;
+      FActiveSprays:=FSprayCount;FActiveSpraySkipped:=FSpraySkipped;
       FVertices:=nil;FCards:=nil;FSurfaces:=nil;
       { Retire one submission. Let the next opaque pass decide if another
         snapshot is needed instead of chaining builds behind the camera. }
@@ -1082,7 +1163,14 @@ begin
       if LogChanges or FTraceCollections then TraceCollectionReasons;
       { The immutable active snapshot stays usable while collecting its
         replacement. Changing a tile must not switch every material to sky. }
-      FReuseStatic:=FScreenShadows and FActive and (Revision=FActiveRevision) and not Rebase and not FRasterComparison;
+      FReuseStatic:=FScreenShadows and FActive and (Revision=FActiveRevision) and not Rebase and
+        not FRasterComparison and FFenceValid and (FFenceRevision=Revision) and
+        CompareMem(@FFenceOrigin,@FActiveOrigin,SizeOf(TVector3));
+      FFenceSource:=-1;
+      if not FReuseStatic then begin
+        FFenceValid:=False;FFenceCount:=0;FFenceSkipped:=0;
+        FSprayCount:=0;FSpraySkipped:=0;FSprayMasks:=Default(TSprayMasks);FSprayDirty:=False
+      end;
       { Tree instances depend on their own sources, atlases and the snapshot
         origin. Live changes to an unrelated scene may still require normal
         mesh lookups while all tree positions and masks remain reusable. }
@@ -1133,7 +1221,11 @@ begin
     { Use the high-resolution clock for sub-frame work. GetTickCount64
       can advance by several frame budgets in a single tick on Windows. }
     FSliceStart:=Timer;FBakesThisStep:=0;
-    if FActive then FSliceSeconds:=0.003 else FSliceSeconds:=0.005;
+    { The loading view has far fewer update calls per second than play.
+      Use the prewarm interval to fill the first scene without waiting for
+      a worker or consuming an interactive frame's time budget. }
+    if FPrewarming and FScreenShadows and not FActive then FSliceSeconds:=0.022
+    else if FActive then FSliceSeconds:=0.003 else FSliceSeconds:=0.005;
     if FRelight then begin
       while FSolarCursor<FSolarCount do begin
         OrientSolarTree(FSolarCursor);Inc(FSolarCursor);
@@ -1151,6 +1243,10 @@ begin
         if not Scene.ExistsInRoot or
           (not FFixedLodSnapshots and
            not Intersects(Scene.WorldBoundingBox)) then begin Inc(FSource);FShape:=0;FBuildingPart:=False;Continue;end;
+        if FFixedLodSnapshots then
+          Shapes:=Scene.Shapes.TraverseFixedLodList(True,False)
+        else Shapes:=Scene.Shapes.TraverseList(True,True,False);
+        if FFenceSource<>FSource then CollectFencePanels;
         if not FMeshOpen and (FParkedTile=nil) then begin
           FCurrentMeshIdentity:=0;
           if FScreenShadows and FEarlyMeshReuse then begin
@@ -1169,9 +1265,6 @@ begin
             if ReuseResult>0 then begin Inc(FSource);FShape:=0;Continue;end;
           end;
         end;
-        if FFixedLodSnapshots then
-          Shapes:=Scene.Shapes.TraverseFixedLodList(True,False)
-        else Shapes:=Scene.Shapes.TraverseList(True,True,False);
         if not FMeshOpen then begin
           { A fixed screen snapshot includes every loaded caster. Other
             passes have per-part acceptance/clipping and keep that exact path. }
@@ -1186,6 +1279,7 @@ begin
           { CGE's shape-tree visibility accounts for invisible parents;
             Shape.visible itself is checked separately by its renderer. }
           if not InCurrentPart(Shape) then Continue;
+          if FixedMask(Shape) then Continue;
           if (FParkedTile<>nil) and FParkedTile.Contains(Shape) then Continue;
           { The screen pass also collects non-casters (terrain for contacts).
             Do not turn standalone ocean surfaces into opaque ray blockers:
@@ -1199,7 +1293,7 @@ begin
           FGroundShape:=IsRtxGround(Shape);
           if not FScreenShadows and not Accept(Shape) and not (FBuildReflections and FGroundShape) then Continue;
           Box:=Shape.BoundingBox.Transform(Scene.WorldTransform);if not Intersects(Box) then Continue;
-          M:=Scene.WorldTransform;Local:=Shape.State.Transform;FTransform:=M*Local;
+          FTransform:=RebasedTransform(Scene.WorldTransform,Shape.State.Transform);
           FSurfaceColor:=Vector3(0.48,0.46,0.43);
           if Shape.State.MaterialInfo<>nil then FSurfaceColor:=Shape.State.MaterialInfo.MainColor;
           FBldUV:=nil;FBldMat:=nil;FBldInfo:=nil;FShapeIFS:=nil;
@@ -1227,12 +1321,6 @@ begin
                 Field:=E.Field('u_bld_grid_rows');if Field is TSFInt32 then FBuildingGrid.Y:=TSFInt32(Field).Value;
               end;
             end;
-          end;
-          { Rebase before converting the large translation to Single. }
-          for I:=0 to 2 do begin
-            V:=Double(M.Data[3,I])-FBuildOrigin.Data[I];
-            for K:=0 to 2 do V:=V+Double(M.Data[K,I])*Local.Data[3,K];
-            FTransform.Data[3,I]:=V;
           end;
           if (FShapeIFS<>nil) and (FShapeIFS.Coord is TCoordinateNode) and
              (FGroundShape or ((FBldUV<>nil) and (FBldMat<>nil) and
@@ -1275,12 +1363,21 @@ begin
       FActiveTrees:=FBuildTrees;
       FActiveDeferredTrees:=FDeferredTrees;
       FActiveLayers:=FBuildLayers;
+      FActiveFences:=FFenceCount-FSprayCount;FActiveSkipped:=FFenceSkipped;
+      FActiveSprays:=FSprayCount;FActiveSpraySkipped:=FSpraySkipped;
       FStats.SceneID:=FBuildID;FStats.Triangles:=FVertexCount div 3;FStats.Cards:=FCardCount;
       FStats.Bytes:=Int64(ALPHA_SIZE)*ALPHA_SIZE*ALPHA_LAYERS+Int64(FVertexCount)*SizeOf(TVector3)+Int64(FCardCount)*SizeOf(TRtxCard);
       Inc(FStats.Builds);FVertices:=nil;FCards:=nil;Exit;
     end;
     FlushChunk;
-    if FSceneCommit(FContext,Pointer(FCards),FCardCount,FSubmittedID)=0 then
+    { Keep the stationary tail out of the tree relighting cursor. }
+    if FFenceCount>0 then begin
+      UploadFenceMasks;
+      if Length(FCards)<FCardCount+FFenceCount then SetLength(FCards,FCardCount+FFenceCount);
+      Move(FFenceCards[0],FCards[FCardCount],FFenceCount*SizeOf(TRtxCard));
+    end;
+    FFenceValid:=not FRasterComparison;FFenceRevision:=FRevision;FFenceOrigin:=FBuildOrigin;
+    if FSceneCommit(FContext,Pointer(FCards),FCardCount+FFenceCount,FSubmittedID)=0 then
       raise Exception.Create(string(FErrorText()));
     FCachedTreeKey:=FBuildTreeKey;
     FHaveSolarTrees:=FSolarCards and FScreenShadows and not FRasterComparison;
@@ -1290,10 +1387,47 @@ begin
     on E:Exception do Fail(E.Message);
   end;
 end;
+procedure TRtxShadow.UploadFenceMasks;
+var S:TGLState;I:Integer;Alpha:array of Byte;OldBuffer,RowLength,SkipPixels,SkipRows:GLint;
+begin
+  if (FFenceMasksReady and not FSprayDirty) or FStandaloneRaster then Exit;
+  if FImageWrite(FContext,0)=0 then raise Exception.Create(string(FErrorText()));
+  SaveGL(S);
+  glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING,@OldBuffer);
+  glGetIntegerv(GL_UNPACK_ROW_LENGTH,@RowLength);
+  glGetIntegerv(GL_UNPACK_SKIP_PIXELS,@SkipPixels);
+  glGetIntegerv(GL_UNPACK_SKIP_ROWS,@SkipRows);
+  try
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH,0);glPixelStorei(GL_UNPACK_SKIP_PIXELS,0);glPixelStorei(GL_UNPACK_SKIP_ROWS,0);
+    glBindTexture(GL_TEXTURE_2D_ARRAY,AlphaTexture);
+    if FSprayDirty then begin
+      for I:=0 to RtxSprayLayers-1 do if Length(FSprayMasks[I])=ALPHA_SIZE*ALPHA_SIZE then
+        glTexSubImage3D(GL_TEXTURE_2D_ARRAY,0,0,0,FIRST_SPRAY_LAYER+I,
+          ALPHA_SIZE,ALPHA_SIZE,1,GL_RED,GL_UNSIGNED_BYTE,@FSprayMasks[I][0]);
+      FSprayDirty:=False
+    end;
+    if FFenceMasksReady then Exit;
+    SetLength(Alpha,ALPHA_SIZE*ALPHA_SIZE);
+    for I:=0 to RtxFenceLayers-1 do begin
+      if not ReadFenceMask(I,ALPHA_SIZE,Alpha) then begin
+        FillChar(Alpha[0],Length(Alpha),0);
+        WriteLnLog('RTX','Missing fence mask '+IntToStr(I));
+      end;
+      glTexSubImage3D(GL_TEXTURE_2D_ARRAY,0,0,0,ALPHA_LAYERS-RtxFenceLayers+I,
+        ALPHA_SIZE,ALPHA_SIZE,1,GL_RED,GL_UNSIGNED_BYTE,@Alpha[0]);
+    end;
+    FFenceMasksReady:=True
+  finally
+    glPixelStorei(GL_UNPACK_ROW_LENGTH,RowLength);glPixelStorei(GL_UNPACK_SKIP_PIXELS,SkipPixels);glPixelStorei(GL_UNPACK_SKIP_ROWS,SkipRows);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER,OldBuffer);
+    RestoreGL(S)
+  end
+end;
 function TRtxShadow.AllocateLayer:Integer;
 var Pair:specialize TPair<string,TRtxProjection>;Key:string;Oldest:QWord;
 begin
-  if FSlots.Count<ALPHA_LAYERS then Exit(FSlots.Count);
+  if FSlots.Count<FIRST_SPRAY_LAYER then Exit(FSlots.Count);
   Key:='';Oldest:=High(QWord);Result:=-1;
   for Pair in FSlots do
     if not FActiveLayers[Pair.Value.Layer] and not FBuildLayers[Pair.Value.Layer] and (Pair.Value.Used<Oldest) then begin
@@ -1507,7 +1641,7 @@ begin
   J.Add('active_scene',Int64(FActiveSceneID));J.Add('submitted_scene',Int64(FSubmittedID));
   J.Add('active_trees',Int64(FActiveTrees));J.Add('observed_trees',Int64(FObservedTrees));
   J.Add('pending_trees',FActiveDeferredTrees);J.Add('collecting_pending_trees',FDeferredTrees);
-  J.Add('triangles',FStats.Triangles);J.Add('tree_cards',FStats.Cards);J.Add('gpu_bytes',FStats.Bytes);
+  J.Add('triangles',FStats.Triangles);J.Add('tree_cards',Int64(FStats.Cards)-FActiveFences-FActiveSprays);J.Add('gpu_bytes',FStats.Bytes);
   J.Add('collection_triangles',Int64(FCollectedTriangles+FVertexCount div 3));
   J.Add('collection_peak_bytes',Int64(FPeakCollectionBytes));J.Add('reusing_static',FReuseStatic);
   J.Add('fixed_lod_snapshot',FFixedLodSnapshots);
@@ -1533,6 +1667,8 @@ begin
   J.Add('reflection_traced_pixels',FDebugTracedReflections);J.Add('reflection_cached_pixels',FDebugCachedReflections);
   J.Add('reflection_drops',FReflectionDrops);
   J.Add('tree_relights',FRelightCount);
+  J.Add('foliage_panels',FActiveSprays);J.Add('foliage_skipped',FActiveSpraySkipped);
+  J.Add('fence_panels',FActiveFences);J.Add('fence_skipped',FActiveSkipped);
   J.Add('cached_tree_count',FSolarCount);
   J.Add('active_origin',TJSONArray.Create([FActiveOrigin.X,FActiveOrigin.Y,FActiveOrigin.Z]));
   J.Add('screen_space',FScreenShadows);J.Add('screen_ready',ScreenReady);

@@ -8,6 +8,7 @@ interface
 uses SysUtils,Math,fpjson,CastleVectors,Osm3dGeoMath,Osm3dGeomMesh;
 type
   TArchitecturePassage=record
+    SourceWay:Int64; { optional mapped through-drive, generation only }
     Start,Finish:TLatLon;
     A,B:TVector3;
     Width,Height,Bottom,Rise,Roughness:Single;
@@ -17,6 +18,7 @@ type
   TArchitecturePassages=array of TArchitecturePassage;
   TArchitectureVoidRing=array of TVector3;
   TArchitectureVoidRings=array of TArchitectureVoidRing;
+function PassageOverlap(const A,B:TArchitecturePassage):Boolean;
 function ParseArchitecturePassages(J:TJSONData):TArchitecturePassages;
 function CanonicalArchitecturePassages(J:TJSONData):TJSONArray;
 procedure ProjectArchitecturePassages(var Passages:TArchitecturePassages;
@@ -25,7 +27,30 @@ procedure ProjectArchitecturePassages(var Passages:TArchitecturePassages;
 function CarveArchitecturePassages(const Passages:TArchitecturePassages;
   Base,Top,FoundationBottom:Single;Mesh:TMesh;FirstVertex,FirstTriangle:Integer):Boolean;
 function PassageGroundCorner(const P:TArchitecturePassage;Index:Integer):TVector3;
+function ClearOfRing(const P:TVector3; Radius2:Double;
+  const Ring:array of TVector3; RequiredInside:Boolean):Boolean;
+
 implementation
+
+function ClearOfRing(const P:TVector3; Radius2:Double;
+  const Ring:array of TVector3; RequiredInside:Boolean):Boolean;
+var I,J:Integer; DX,DZ,X,Z,F:Double; Inside:Boolean;
+begin
+  Result:=False;
+  if Length(Ring)<3 then Exit;
+  Inside:=False;
+  J:=High(Ring);
+  for I:=0 to High(Ring) do begin
+    DX:=Ring[I].X-Ring[J].X; DZ:=Ring[I].Z-Ring[J].Z;
+    X:=P.X-Ring[J].X; Z:=P.Z-Ring[J].Z;
+    if ((Ring[J].Z>P.Z)<>(Ring[I].Z>P.Z)) and (X<DX*Z/DZ) then Inside:=not Inside;
+    F:=EnsureRange((X*DX+Z*DZ)/Max(1.e-12,Sqr(DX)+Sqr(DZ)),0.0,1.0);
+    if Sqr(X-DX*F)+Sqr(Z-DZ*F)<Radius2 then Exit;
+    J:=I;
+  end;
+  Result:=Inside=RequiredInside;
+end;
+
 type
   TVertexPolygon=array of TMeshVertex;
   TSection=array of TVector2;

@@ -21,7 +21,27 @@ const RIDER_SCREEN_SUN_GLSL =
   'float riderSunVisibility(float groundShade){'#10+
   ' if(riderScreenStrength>0.0){'#10+
   '  vec2 uv=(gl_FragCoord.xy-riderScreenView.xy)/riderScreenView.zw;'#10+
-  '  return 1.0-clamp(texture2D(riderScreenShadow,uv).r*riderScreenStrength,0.0,1.0);'#10+
+  '  float shade=texture2D(riderScreenShadow,uv).r;'#10+
+  '  float span=0.;'#10+
+  '  /* PLUG: rider_shadow_diffusion (span) */'#10+
+  // The R8 visibility image is nearest-filtered. Keep sample centres
+  // on a fixed lattice and smoothly change the contribution of the
+  // two rings. This filters sunlight only, not the skin or albedo.
+  '  if(span>.48){'#10+
+  '    vec2 h=1./riderScreenView.zw;'#10+
+  '    float first=texture2D(riderScreenShadow,uv+h.x*vec2(1.,0.)).r'#10+
+  '               +texture2D(riderScreenShadow,uv-h.x*vec2(1.,0.)).r'#10+
+  '               +texture2D(riderScreenShadow,uv+h.y*vec2(0.,1.)).r'#10+
+  '               +texture2D(riderScreenShadow,uv-h.y*vec2(0.,1.)).r;'#10+
+  '    shade=mix(shade,.25*first,.61*smoothstep(.48,1.64,span));'#10+
+  '    if(span>1.3){'#10+
+  '      vec2 d=h*vec2(2.,2.),e=h*vec2(2.,-2.);'#10+
+  '      float second=texture2D(riderScreenShadow,uv+d).r+texture2D(riderScreenShadow,uv-d).r'#10+
+  '                  +texture2D(riderScreenShadow,uv+e).r+texture2D(riderScreenShadow,uv-e).r;'#10+
+  '      shade=mix(shade,.25*second,.44*smoothstep(1.3,3.8,span));'#10+
+  '    }'#10+
+  '  }'#10+
+  '  return 1.0-clamp(shade*riderScreenStrength,0.0,1.0);'#10+
   ' }'#10+
   ' return 1.0-0.92*clamp(groundShade,0.0,1.0);'#10+
   '}'#10;

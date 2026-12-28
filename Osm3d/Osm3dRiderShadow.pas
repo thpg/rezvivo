@@ -66,12 +66,13 @@ type
     FMotion:TMotionPrefetch;
     FForwardExtension:Single;
     FRtx:TRtxShadow;
-    FFrameRendered,FReflectionOnly,FReuseReflectionScene:Boolean;
+    FFrameRendered,FReflectionOnly,FReuseReflectionScene,FPrewarming:Boolean;
     FRasterPasses:Integer;
     FScreenFramesAtStart:QWord;
     FForest:TForestShadowCache;
     FTemporal:TTemporalWorldShadow;
     FPartitionCasters:TCastleTransformList;
+    FBlendedCasters:array of TCastleRenderOptions;
     FMembershipRevision:QWord;
     FShadowTimer:TAsyncGpuTimer;
     FShadowGpuMS,FShadowGpuSumMS:Double;
@@ -84,6 +85,7 @@ type
     function FrameMode:TShadowMode;
     function GetFrameBackend:TRtxShadow;
     procedure RenderSelected(const Camera: TRenderingCamera);
+    procedure RenderWorldDepth(const Camera:TRenderingCamera;Casters:TCastleTransformList);
     procedure RenderPartition(const Camera: TRenderingCamera);
     procedure RenderStatic(const Camera: TRenderingCamera);
     procedure ContextClose(Sender: TObject);
@@ -98,7 +100,7 @@ type
     procedure Configure(const ASize, AFilter, ADistance: Integer);
     procedure PreparePrograms;
     { Borrowed caster lists are valid for one frame, even across suspend/resume. }
-    procedure BeginFrame(const Plan:TShadowPlan; SunDown:Boolean=False);
+    procedure BeginFrame(const Plan:TShadowPlan; SunDown:Boolean=False; Prewarming:Boolean=False);
     property ReflectionOnly:Boolean read FReflectionOnly;
     property ReuseReflectionScene:Boolean read FReuseReflectionScene;
     function PreparationStatus:TShadowStatus;
@@ -329,6 +331,16 @@ const
     'float gc_shadowCoverage() {' + #10 +
     '  if (gc_screen_active >= 1.0) return 0.0;' + #10 +
     '  float dynamicShadow = gc_sampleRiderShadow();' + #10 +
+    '#if defined(GC_RECEIVER_NORMAL) && defined(GC_RIDER_SHADOW) && defined(GC_RIDER_ATLAS)' + #10 +
+    '  if (gc_rider_atlas>0.5 && gc_rider_world_shadows>0.5) {' + #10 +
+    '    vec3 towardLight = -vec3(gc_rider_zone0[0].z,gc_rider_zone0[1].z,gc_rider_zone0[2].z);' + #10 +
+    '    float cosine = dot(GC_RECEIVER_NORMAL,towardLight)/max(1e-8,length(towardLight));' + #10 +
+    '    vec3 surface = cross(gc_shadowDx,gc_shadowDy);' + #10 +
+    '    float facing = dot(surface,towardLight)/max(1e-20,length(surface)*length(towardLight));' + #10 +
+    '    float diffuse = .16+.84*smoothstep(-.06,.28,cosine);' + #10 +
+    '    dynamicShadow *= min(diffuse,.045+.955*smoothstep(.008,.142,facing));' + #10 +
+    '  }' + #10 +
+    '#endif' + #10 +
     '  float s = max(gc_staticCoverage, dynamicShadow);' + #10 +
     '#ifdef GC_RIDER_SHADOW' + #10 +
     '  if (gc_rider_world_shadows > 0.5 && gc_rider_atlas > 0.5)' + #10 +
@@ -348,7 +360,7 @@ const
 implementation
 
 uses Classes, CastleLog, CastleEffectSharing, Osm3dWind, SysUtils, Math, CastleBoxes, CastleRectangles, CastleTimeUtils, CastleApplicationProperties,
-  CastleSceneCore, CastleInternalRenderer, {$ifdef OpenGLES}CastleGLES, RenderGLES{$else}CastleGL{$endif}, Osm3dRenderInstanced, Osm3dStudioSettings,
+  CastleScene, CastleSceneCore, CastleInternalRenderer, {$ifdef OpenGLES}CastleGLES, RenderGLES{$else}CastleGL{$endif}, Osm3dRenderInstanced, Osm3dStudioSettings,
   CastleRendererInternalShader, CastleRendererInternalTextureEnv, Osm3dTreeShadows, Osm3dRtxScreenState,
   Osm3dRtxMaterials, SceneDaylight;
 
@@ -798,8 +810,9 @@ begin
      (Pos('WorldCaster_', Shape.X3DName) = 1));
 end;
 
-procedure TRiderShadowAtlas.BeginFrame(const Plan:TShadowPlan; SunDown:Boolean);
+procedure TRiderShadowAtlas.BeginFrame(const Plan:TShadowPlan; SunDown,Prewarming:Boolean);
 begin
+  FPrewarming:=Prewarming;
   FReflectionOnly:=SunDown and Plan.Reflections;
   if Plan.Mode=shOff then begin
     Suspend;
@@ -1000,6 +1013,33 @@ begin
   Result := not FFrameScreen and FProbeEnabled and FWorldShadows and FProbe.TryCoverage(Point, Value);
 end;
 
+{ CGE omits its transparent pass while writing an atlas. Include
+  the masked fences in the single depth pass. Keep the colour pass
+  blended, so distant subpixel wires still have fractional coverage.
+  AcceptShadowShape continues to exclude glass, water and billboards. }
+procedure TRiderShadowAtlas.RenderWorldDepth(const Camera:TRenderingCamera;
+  Casters:TCastleTransformList);
+var I,N:Integer;Options:TCastleRenderOptions;
+begin
+  N:=0;
+  if Length(FBlendedCasters)<Casters.Count then SetLength(FBlendedCasters,Casters.Count);
+  try
+    for I:=0 to Casters.Count-1 do if Casters[I] is TCastleScene then begin
+      Options:=TCastleScene(Casters[I]).RenderOptions;
+      if Options.Blending then begin
+        FBlendedCasters[N]:=Options;Inc(N);
+        Options.Blending:=False
+      end
+    end;
+    FViewport.InternalRenderShadowCasters(Camera,Casters,@AcceptShadowShape)
+  finally
+    for I:=0 to N-1 do begin
+      FBlendedCasters[I].Blending:=True;
+      FBlendedCasters[I]:=nil
+    end
+  end
+end;
+
 procedure TRiderShadowAtlas.RenderPartition(const Camera:TRenderingCamera);
 var I:Integer;
 begin
@@ -1011,7 +1051,7 @@ begin
       FPartitionCasters.Add(FWorldCasters[I]);
   { This capture contains the entire guarded footprint. Do not reuse the
     live cascade's inner-hole culling: the camera may move before reuse. }
-  FViewport.InternalRenderShadowCasters(Camera,FPartitionCasters,@AcceptShadowShape);
+  RenderWorldDepth(Camera,FPartitionCasters);
 end;
 
 procedure TRiderShadowAtlas.RenderStatic(const Camera:TRenderingCamera);
@@ -1020,7 +1060,7 @@ begin
   FPartitionCasters.Clear;
   for I:=0 to FWorldCasters.Count-1 do
     if not (FWorldCasters[I] is TTreeShadowSource) then FPartitionCasters.Add(FWorldCasters[I]);
-  FViewport.InternalRenderShadowCasters(Camera,FPartitionCasters,@AcceptShadowShape);
+  RenderWorldDepth(Camera,FPartitionCasters);
 end;
 
 procedure TRiderShadowAtlas.RenderSelected(const Camera: TRenderingCamera);
@@ -1046,7 +1086,7 @@ begin
       FLayout.Zones[FRenderingZone].Y,FZoneHalfExtent[FRenderingZone],
       FShadowMinDepth,FShadowMaxDepth);
   end else if FFrameRtx then FRtx.CopyDepth
-  else FViewport.InternalRenderShadowCasters(Camera,FWorldSelected,@AcceptShadowShape);
+  else RenderWorldDepth(Camera,FWorldSelected);
   if FMeasureStages then begin
     FStageCpuMS[5]:=FStageCpuMS[5]+TimerSeconds(Timer,Started)*1000;Started:=Timer;
   end;
@@ -1135,6 +1175,7 @@ begin
       Exit;
     end;
     if FRtx=nil then FRtx:=TRtxShadow.Create;
+    FRtx.Prewarming:=FPrewarming;
     FRtx.ReflectionOnly:=FReflectionOnly;
     FRtx.ScreenShadows:=FRtxScreenShadows;FRtx.Reflections:=FRtxReflections;
     FRtx.ScreenStrength:=SunShadowWeight;
@@ -1264,6 +1305,7 @@ begin
     { The static world uses the cache/BVH. Probe it before appending dynamic
       riders to the same depth map, exactly like the ordinary raster path. }
     if FRtx=nil then FRtx:=TRtxShadow.Create;
+    FRtx.Prewarming:=FPrewarming;
     FRtx.ReflectionOnly:=False;
     FRtx.RasterComparison:=FRtxRasterComparison;
     FRtx.Reflections:=FRtxReflections;

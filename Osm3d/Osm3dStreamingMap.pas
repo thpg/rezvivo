@@ -722,7 +722,8 @@ type
       skipped (their Y is not ground). Feeds GroundYAt. }
     procedure BuildGroundField(ACT: TCacheTile; AModel: TTileModel;
       const Curbs: TCurbMesh);
-    function ContactMaterialAt(WorldX,WorldZ,ReferenceY:Single;out AY:Single;out Material:Integer):Boolean;
+    function ContactMaterialAt(WorldX,WorldZ,ReferenceY:Single;out AY:Single;out Material:Integer;
+      Island:PBoolean=nil):Boolean;
     function ResolveGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;
       out AY:Single;const AllowGpuPatch:Boolean):Boolean;
 
@@ -3955,23 +3956,26 @@ end;
 
 function TOsm3dStreamingMap.NaturalGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;
   out AY:Single):Boolean;
-var Available:Boolean;
+var M:Integer;
 begin
-  Result:=VergeGroundNearYAt(WorldX,WorldZ,ReferenceY,False,AY,Available);
+  Result:=ContactMaterialAt(WorldX,WorldZ,ReferenceY,AY,M) and IsVergeGround(M,False)
 end;
 
 function TOsm3dStreamingMap.VergeGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;
   AllowFootway:Boolean;out AY:Single;out Available:Boolean):Boolean;
-var M:Integer;
+var M:Integer;Island:Boolean;
 begin
   { A narrow access road or a path can be level with the verge. Use the
     top contact on this storey, including at a seam or under a bridge. }
-  Available:=ContactMaterialAt(WorldX,WorldZ,ReferenceY,AY,M);
-  Result:=Available and IsVergeGround(M,AllowFootway);
+  { Avoid spawning a waiting crowd or a dog on an inaccessible traffic
+    island. A mapped pedestrian path or paved square remains usable. }
+  Island:=False;
+  Available:=ContactMaterialAt(WorldX,WorldZ,ReferenceY,AY,M,@Island);
+  Result:=Available and IsVergeGround(M,AllowFootway) and not Island;
 end;
 
-function TOsm3dStreamingMap.ContactMaterialAt(WorldX,WorldZ,ReferenceY:Single;
-  out AY:Single;out Material:Integer):Boolean;
+function TOsm3dStreamingMap.ContactMaterialAt(WorldX,WorldZ,ReferenceY:Single;out AY:Single;out Material:Integer;
+      Island:PBoolean=nil):Boolean;
 var Id,OtherId:TGeoTileId;CT,Other:TCacheTile;DX,DZ,I,J,M,LowM,HighM:Integer;
   TX,TY:Int64;H,Low,HighY:Single;Hit:Boolean;
 begin
@@ -4000,6 +4004,9 @@ begin
   end;
   if Low>1e19 then Exit;
   if HighY> -1e19 then begin AY:=HighY;M:=HighM end else begin AY:=Low;M:=LowM end;
+  if Island<>nil then
+    Island^:=(CT.TravelRoads<>nil) and IsVergeGround(M,False) and
+      CT.TravelRoads.OnTrafficIsland(WorldX,AY,WorldZ);
   Material:=M;Result:=True;
 end;
 
@@ -8994,6 +9001,9 @@ var
          WorldSeg.Width, WorldSeg.WayId, HSeg, WorldSeg.IsBridge,
          WorldSeg.Surface.WidthStart,WorldSeg.Surface.WidthEnd) then
     begin
+      if (WorldSeg.Traffic.Flags and TRAFFIC_MOTOR)<>0 then begin
+        HSeg.MotorA:=WorldSeg.Traffic.NodeA; HSeg.MotorB:=WorldSeg.Traffic.NodeB
+      end;
       PushSeg(HSeg);
       if FRecoverDeparture then
       begin

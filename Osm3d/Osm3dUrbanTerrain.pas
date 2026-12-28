@@ -86,12 +86,14 @@ var
   Way: TOSMWay;
   Rel: TOSMRelation;
   Member: TOSMRelationMember;
-  Step, PointsPerHa, Dx, Dy, Blend, Ground: Double;
+  Step, PointsPerHa, Dx, Dy, Blend, Ground, Confidence: Double;
   Mask, Z, Temp, Work, Scratch: TGrid;
   Wide: Boolean;
   function Radius(M: Double): Integer; inline;
   begin
-    Result := Trunc(M / Step)
+    { Rounded bounds of neighbouring copies of the same source grid can
+      put the radius just to either side of an integer sample count. }
+    Result := Trunc((M / Step) * 1.0000001)
   end;
   procedure MarkOutline(A: TOSMWay);
   var
@@ -171,9 +173,6 @@ begin
   for I := 0 to N-1 do Temp[I] := Abs(Z[I] - Temp[I]);
   Filter(Temp, Scratch, W,H,Radius(90));
   Filter(Temp, Scratch, W,H,Radius(60));
-  for I := 0 to N-1 do
-    Mask[I] := Weight(Mask[I] / (5.5 - 3.0 * Weight((Temp[I] - 1.7) / 1.5))) *
-               Weight((Temp[I] - 0.75) / 0.95);
 
   { Measure grade on the lower envelope. A single high roof covering
     most of a city block must not classify itself as a hillside. }
@@ -188,20 +187,31 @@ begin
   Filter(Work, Scratch, W,H,R0,fmMin);
   if Wide then Filter(Work, Scratch, W,H,R0,fmMax);
   Filter(Work, Scratch, W,H,R1);
-  for Y := 0 to H-1 do
-    for X := 0 to W-1 do
-    begin
-      I := Y * W + X;
-      Dx := Work[Y*W + Min(W-1,X+1)] - Work[Y*W + Max(0,X-1)];
-      Dy := Work[Min(H-1,Y+1)*W + X] - Work[Max(0,Y-1)*W + X];
-      Temp[I] := Sqrt(Dx*Dx + Dy*Dy) / (2.0 * Step)
-    end;
-  Filter(Temp, Scratch, W,H,R2);
   { A cut through a continuous row of tall roofs can also leave a false
     step at the edge of the minimum window. A genuine steep slope must be
     present in both the low envelope and the wider topography. }
   Filter(Z, Scratch, W,H,Radius(124));
   Filter(Z, Scratch, W,H,Radius(68));
+  for Y := 0 to H-1 do
+    for X := 0 to W-1 do
+    begin
+      I := Y * W + X;
+      Confidence := Weight(Mask[I] / (5.5 - 3.0 * Weight((Temp[I] - 1.7) / 1.5))) *
+                    Weight((Temp[I] - 0.75) / 0.95);
+      { A wide block of similar roofs is quieter in the middle than on
+        the perimeter. Use the broad mean's excess over the opened DEM
+        as a second signal only in dense, noisy districts. The cropped
+        fallback has erosion only and cannot distinguish a long climb.
+        Keep both the hillside veto below and the original OSM halo. }
+      if Wide and (Mask[I] > 9) and (Z[I] - Work[I] > 4) then
+        Confidence := Max(Confidence, Weight((Mask[I]-9) / 10) *
+          Weight((Temp[I]-0.30) / 0.56) * Weight((Z[I]-Work[I]-4) / 4));
+      Mask[I] := Confidence;
+      Dx := Work[Y*W + Min(W-1,X+1)] - Work[Y*W + Max(0,X-1)];
+      Dy := Work[Min(H-1,Y+1)*W + X] - Work[Max(0,Y-1)*W + X];
+      Temp[I] := Sqrt(Dx*Dx + Dy*Dy) / (2.0 * Step)
+    end;
+  Filter(Temp, Scratch, W,H,R2);
   Occupied := 0;
   for Y := 0 to H-1 do
   for X := 0 to W-1 do

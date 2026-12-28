@@ -24,40 +24,6 @@ type
   TGoalPair=array[0..1] of TGoal;
   TPositions=array of TVector3;
 
-procedure Bar(M:TMesh;const A,B:TVector3;R:Single;Sides:Integer;Caps:Boolean=False);
-var F,U,V,N:TVector3;AxisAngle:Double;I,J,K,S:Integer;UV:TVector2;
-begin
-  F:=(B-A).Normalize;
-  if Abs(F.Y)<0.9 then U:=VecCross(F,Vector3(0,1,0)).Normalize
-  else U:=VecCross(F,Vector3(1,0,0)).Normalize;
-  V:=VecCross(F,U);
-  K:=M.VertexCount;
-  UV:=RoadFurnitureUV(SIGN_WHITE,0.5,0.5);
-  for I:=0 to Sides-1 do begin
-    AxisAngle:=I*(2*Pi/Sides);
-    N:=U*Cos(AxisAngle)+V*Sin(AxisAngle);
-    M.AddVertex(A+N*R,N,UV);
-    M.AddVertex(B+N*R,N,UV);
-  end;
-  for I:=0 to Sides-1 do begin
-    J:=K+((I+1) mod Sides)*2;
-    S:=K+I*2;
-    M.AddQuad(S,J,J+1,S+1);
-  end;
-  if not Caps then Exit;
-  { Duplicate the rim so that the painted end of the tube has a flat normal. }
-  S:=M.VertexCount;
-  for I:=0 to Sides-1 do begin
-    M.AddVertex(M.VertexAt[K+I*2].Position,-F,UV);
-    M.AddVertex(M.VertexAt[K+I*2+1].Position,F,UV);
-  end;
-  for I:=1 to Sides-2 do begin
-    J:=S+I*2;
-    M.AddTriangle(S,J+2,J);
-    M.AddTriangle(S+1,J+1,J+3);
-  end;
-end;
-
 { A gently bowed net, parameterized in mesh cells for filtering.
   Two windings because the shared batch is solid. }
 procedure Panel(M:TMesh;const A,B,C,D:TVector3;U0,V0,U1,V1:Single);
@@ -90,14 +56,14 @@ begin
   for I:=0 to 1 do begin
     Top[I]:=G.Feet[I]+Up*G.Height;
     Knee[I]:=Top[I]+Outward*(0.6*G.Depth)-Up*0.17;
-    Bar(M,G.Feet[I]-Up*0.045,Top[I],0.056,8);
-    Bar(M,G.Feet[I]+Up*0.026,G.Back[I]+Up*0.026,0.027,6);
-    Bar(M,G.Back[I],Knee[I],0.024,6);
-    Bar(M,Knee[I],Top[I],0.024,6);
+    FurnitureTube(M,G.Feet[I]-Up*0.045,Top[I],0.056,8,False,SIGN_WHITE);
+    FurnitureTube(M,G.Feet[I]+Up*0.026,G.Back[I]+Up*0.026,0.027,6,False,SIGN_WHITE);
+    FurnitureTube(M,G.Back[I],Knee[I],0.024,6,False,SIGN_WHITE);
+    FurnitureTube(M,Knee[I],Top[I],0.024,6,False,SIGN_WHITE);
     Panel(M,G.Feet[I],G.Back[I],Knee[I],Top[I],0,0,Round(G.Depth/0.145),Steps);
   end;
-  Bar(M,Top[0]-Across*0.035,Top[1]+Across*0.035,0.056,8,True);
-  Bar(M,G.Back[0]+Up*0.026,G.Back[1]+Up*0.026,0.027,6);
+  FurnitureTube(M,Top[0]-Across*0.035,Top[1]+Across*0.035,0.056,8,True,SIGN_WHITE);
+  FurnitureTube(M,G.Back[0]+Up*0.026,G.Back[1]+Up*0.026,0.027,6,False,SIGN_WHITE);
   PrevA:=G.Back[0]; PrevB:=Knee[0]; PrevC:=Top[0];
   for I:=1 to Segments do begin
     T:=I/Segments;

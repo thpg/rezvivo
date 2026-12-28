@@ -357,6 +357,41 @@ const
     'uniform float fog_near;' + LineEnding +
     'uniform float fog_far;' + LineEnding +
     'float fx_lum(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }' + LineEnding +
+'// The material tag is discrete. A resolved 235/255 water sample and'+#10+
+'// foreground coverage may otherwise look like a different material.'+#10+
+'// Accumulate the water contribution during the existing colour resolve.'+#10+
+'vec4 fx_surface(ivec2 p,out vec4 sea){'+#10+
+'    sea=vec4(0.);'+#10+
+'#ifdef MULTI_SAMPLING'+#10+
+'    if(fx_cape_ocean>.5){'+#10+
+'#if defined(MULTI_SAMPLING_16)'+#10+
+'        const int n=16;'+#10+
+'#elif defined(MULTI_SAMPLING_8)'+#10+
+'        const int n=8;'+#10+
+'#elif defined(MULTI_SAMPLING_4)'+#10+
+'        const int n=4;'+#10+
+'#else'+#10+
+'        const int n=2;'+#10+
+'#endif'+#10+
+'        vec4 total=vec4(0.);'+#10+
+'        for(int i=0;i<n;i++){'+#10+
+'            vec4 tap=texelFetch(screen,p,i);'+#10+
+'            total+=tap;'+#10+
+'            if(abs(tap.a-235./255.)<.44/255.)sea+=vec4(tap.rgb,1.);'+#10+
+'        }'+#10+
+'        sea/=float(n);'+#10+
+'        return total/float(n);'+#10+
+'    }'+#10+
+'#endif'+#10+
+'    vec4 tap=screen_get_color(p);'+#10+
+'    if(fx_cape_ocean>.5 && abs(tap.a-235./255.)<.44/255.)sea=vec4(tap.rgb,1.);'+#10+
+'    return tap;'+#10+
+'}'+#10+
+'vec3 fx_shelf(vec3 color,float mild){'+#10+
+'    float shelf=smoothstep(.22,.735,dot(color,vec3(.27,.64,.09)));'+#10+
+'    return mix(color,color*vec3(.263,.66,.774)+vec3(.012,.103,.109),'+#10+
+'            mild*shelf*(1.-smoothstep(.88,1.08,color.r)));'+#10+
+'}'+#10+
 '#ifndef MULTI_SAMPLING'+#10+
 '// Resolve high-frequency detail in the existing lighting pass. Use the'+#10+
 '// gradient of a small neighbourhood to keep silhouettes and smooth ramps.'+#10+
@@ -397,7 +432,7 @@ const
     'void main (void)' + LineEnding +
     '{' + LineEnding +
     '  ivec2 p = screen_position();' + LineEnding +
-    '  vec4 surface = screen_get_color(p);' + LineEnding +
+    '  vec4 sea;vec4 surface=fx_surface(p,sea);' + LineEnding +
     '  vec3 col = surface.rgb;' + LineEnding +
 '#ifndef MULTI_SAMPLING'+#10+
 '    if(fx_view_sun.w>.5)col=fx_resolve(p,surface);'+#10+
@@ -447,13 +482,12 @@ const
 '          float y=dot(col,vec3(.2126,.7152,.0722));'+#10+
 '          vec3 moonlit=mix(vec3(y),col,.65)*vec3(.185,.222,.318);'+#10+
 '          col=mix(col,moonlit,fx_daylight.y);'+#10+
-'          // The night transform is for diffuse surfaces. Preserve the warm'+#10+
-'          // part of bright reflected windows only on visible open water.'+#10+
-'          // Wait until after sunset so the orange sky stays on its own curve.'+#10+
+'          // Preserve the actual reflected light through the night transform.'+#10+
+'          // It already includes the lamp hue, Fresnel and ripple filtering.'+#10+
 '          if(fx_daylight.y>.70 && abs(surface.a-235./255.)<.44/255.){'+#10+
-'            float light=smoothstep(.058,.395,original.r-original.b);'+#10+
-'            light*=smoothstep(.70,1.,fx_daylight.y)*smoothstep(.21,.56,original.r);'+#10+
-'            col+=vec3(.535,.304,.113)*light;'+#10+
+'            float light=smoothstep(.70,1.,fx_daylight.y)*smoothstep(.15,.55,original.r);'+#10+
+'            light*=smoothstep(-.032,.094,original.r-original.b);'+#10+
+'            col=mix(col,original,.82*light);'+#10+
 '          }'+#10+
 '          // Opaque materials supply emission coverage before the fog and daylight pass.'+#10+
 '          if(!softSurface && pavement<0. && !rzReceiverTag(surface.a))col=mix(original,col,rzReadShade(surface.a));'+#10+
@@ -506,13 +540,11 @@ const
 '        vec3 scatter=horizon*mix(vec3(.83,.90,.99),vec3(1.),air);'+#10+
 '        // Open water reflects the coast beneath the horizon. Keep its'+#10+
 '        // blue shelf distinct from sky haze even under a grazing view.'+#10+
-'        if(fx_cape_ocean>.5 && abs(surface.a-235./255.)<.44/255.){'+#10+
+'        if(sea.a>0.){'+#10+
 '          float mild=(1.-fx_daylight.y)*(1.-.85*fx_daylight.x);'+#10+
-'          vec3 coast=vec3(.183,.494,.622);'+#10+
-'          float shelf=smoothstep(.22,.735,dot(col,vec3(.27,.64,.09)));'+#10+
-'          col=mix(col,col*vec3(.263,.66,.774)+vec3(.012,.103,.109),'+#10+
-'                  mild*shelf*(1.-smoothstep(.88,1.08,col.r)));'+#10+
-'          scatter=mix(scatter,coast,.93*mild);'+#10+
+'          if(sea.a==1.)col=fx_shelf(col,mild);'+#10+
+'          else col+=fx_shelf(sea.rgb/sea.a,mild)*sea.a-sea.rgb;'+#10+
+'          scatter=mix(scatter,vec3(.183,.494,.622),.93*mild*sea.a);'+#10+
 '        }'+#10+
 '        col=mix(col,scatter,air);'+#10+
 '      }'+#10+

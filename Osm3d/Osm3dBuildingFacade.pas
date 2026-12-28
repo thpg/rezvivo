@@ -10,6 +10,10 @@ uses SysUtils, Math, FGL, CastleVectors, X3DNodes,
   Osm3dGeomMesh, Osm3dArchitectureAtlas, Osm3dServiceWall;
 
 const
+  { bldInfo.z has the 16-bit house identity, 5-bit tint slot and
+    1 additional bit. On regular walls it selects office glazing.
+    On an untextured service roof it selects a sheet-metal cover. }
+  BUILDING_USE_BIT = 2097152;
   BUILDING_DETAIL_MAX_TRIANGLES = 65536;
   BUILDING_DETAIL_PER_HOUSE = 960;
   { Distance fading remains per component at 45..70 m. Coarser static buckets
@@ -49,10 +53,13 @@ type
     Authored:Integer; { layout index, -1 = automatic }
     Seed: Single;
     Entrance, RaisedLens: Boolean;
+    Frontage:Byte;
     EntranceBay:Integer;
     CanopyDepth,CanopyRise:Single; { metres from wall and above the lamp }
     BalconyFloors:LongWord; { only the slabs actually emitted for this bay }
     function Rectangular: Boolean;
+    function Office: Boolean; inline;
+    procedure PaneBounds(Bay,Storey:Integer;out Lo, Hi:TVector2);
     function DoorBounds(out Lo, Hi: TVector2): Boolean;
   end;
   TBuildingFacadeFrames = array of TBuildingFacadeFrame;
@@ -96,6 +103,8 @@ function BuildingFrameColor(Seed: Single): TVector3;
 
 implementation
 
+uses Osm3dBuildingFrontages;
+
 type
   TIdMap = specialize TFPGMap<Int64, Integer>;
   TFaceMap = specialize TFPGMap<string, Integer>;
@@ -103,6 +112,10 @@ type
     Left,Right,GroundY,EdgeY,Top,Lift,Run,Bottom,StepH:Single;
     Treads:Integer;
     CutsGrass:Boolean;
+  end;
+  TMappedEntry = record
+    Face:Integer;
+    Approach:TEntryPlan
   end;
   TGarageGate = record
     Center,Bottom,Head,HalfWidth:Single;
@@ -129,7 +142,7 @@ type
     EntranceFace: Integer;
     EntranceScore: Single;
     Approach:TEntryPlan;
-    RetryEntrance:Boolean;
+    RetryEntrance,HasMappedEntry:Boolean;
     FacadeCount: Integer;
     BaseY, EaveY, RoofBaseY, PlinthTop: Single;
     Authored:Boolean;
@@ -173,17 +186,36 @@ begin
   begin Lo:=Vector2(0.30859375,0.224609375); Hi:=Vector2(0.693359375,0.77734375) end;
 end;
 
+function TBuildingFacadeFrame.Office:Boolean;
+begin
+  Result:=((Frontage and FRONT_OFFICE)<>0) and (Authored<0)
+end;
+
+{ Match opening extents in building_material.glsl and reflection.comp.
+  A lobby uses a pair of glazed leaves with a transom under the lintel. }
+procedure TBuildingFacadeFrame.PaneBounds(Bay,Storey:Integer;out Lo,Hi:TVector2);
+begin
+  if not Office then WindowPaneBounds(Material,Lo,Hi)
+  else if (Storey=0) and Entrance and (Bay=EntranceBay) then begin
+    Lo:=Vector2(0.197,0.12);Hi:=Vector2(0.803,0.810)
+  end else if Storey=0 then begin
+    Lo:=Vector2(0.112,0.113);Hi:=Vector2(0.888,0.835)
+  end else begin
+    Lo:=Vector2(0.137,0.212);Hi:=Vector2(0.863,0.822)
+  end
+end;
+
 function TBuildingFacadeFrame.DoorBounds(out Lo, Hi: TVector2): Boolean;
 var PaneLo, PaneHi: TVector2; W, Center, HalfWidth: Single;
 begin
   Result:=Entrance;
   Lo:=TVector2.Zero; Hi:=TVector2.Zero;
   if not Result then Exit;
-  WindowPaneBounds(Material,PaneLo,PaneHi);
+  PaneBounds(EntranceBay,0,PaneLo,PaneHi);
   W:=U.Length;
   { Replace a whole ground-floor window, including its painted frame.
     Keep these dimensions identical to the material's doorway mask. }
-  Center:=(EntranceBay+(PaneLo.X+PaneHi.X)*0.5)*W;
+  Center:=(EntranceBay+0.5)*W;
   HalfWidth:=Max(1.10,(PaneHi.X-PaneLo.X+0.07)*W)*0.5;
   Lo:=Vector2(Center-HalfWidth,0);
   Hi:=Vector2(Center+HalfWidth,
@@ -221,8 +253,13 @@ constructor TBuildingFacadeData.Create(Mesh: TGroundCompositeMesh; BuildDetails:
   const Panels:TFacadePanels);
 var
   Houses: THouses;
+  Mapped:array of TMappedEntry;
+  MappedCount:Integer;
+  Flags:Byte;
+  OriginU:Single;
   Services:array of TServiceFront;
   ServiceCount:Integer;
+  AccessHead,AccessNext:array of Integer;
   FacadeScale: array of Single;
   Drained:array of Boolean;
   WallNext:array of Integer;
@@ -610,7 +647,7 @@ var
   var Code,Spacing,Centre,Slot:Integer;WallHeight:Single;
   begin
     Result:=0;
-    if (Face.Material=1) or (Face.Authored>=0) then Exit;
+    if Face.Office or (Face.Material=1) or (Face.Authored>=0) then Exit;
     WallHeight:=Round((Face.MaxUV.Y-Face.MinUV.Y)*Face.V.Y*100)*0.01;
     if WallHeight<8.4 then Exit;
     Code:=Trunc(Houses[Face.House].Seed);
@@ -627,7 +664,7 @@ var
       W,FH,StartX,EndX,Top,Bottom,Y:Single;Trim:TVector3;
   begin
     HIndex:=Face.House;
-    if (Height<13.99) or (Face.Material=1) then Exit;
+    if Face.Office or (Height<13.99) or (Face.Material=1) then Exit;
     FH:=Face.V.Y;W:=Face.U.Length;Floors:=Floor(Face.MaxUV.Y+0.001);
     if (Floors<3) or (W<1.6) or (FH<2.1) then Exit;
     Trim:=Vector3(0.56,0.555,0.524);
@@ -657,10 +694,11 @@ var
       Col: TVector3;
   begin
     W := Facade.U.Length; FH := Facade.V.Y;
-    WindowPaneBounds(Facade.Material,PaneLo,PaneHi);
+    Facade.PaneBounds(UIndex,VIndex,PaneLo,PaneHi);
     L := (UIndex+PaneLo.X)*W; R := (UIndex+PaneHi.X)*W;
     Bottom := (VIndex+PaneLo.Y)*FH; Top := (VIndex+PaneHi.Y)*FH;
-    Col := BuildingFrameColor(Houses[Facade.House].Seed);
+    if Facade.Office then Col:=Vector3(0.245,0.276,0.285)
+    else Col:=BuildingFrameColor(Houses[Facade.House].Seed);
     { The window atlas stays in the wall plane; 6 cm projecting jambs give
       the opening a real reveal without a second coplanar pane. }
     Box(Facade,L-0.07,Bottom-0.06,L,Top+0.06,0.006,0.065,Col,0.58);
@@ -758,6 +796,9 @@ begin
         VertexFace[A]:=-2; VertexFace[B]:=-2; VertexFace[C]:=-2;
         Continue;
       end;
+      Flags:=FrontageCode(UV0.X);
+      OriginU:=-FRONT_U_STRIDE*Flags;
+      UV0.X-=OriginU;UV1.X-=OriginU;UV2.X-=OriginU;
       D1:=UV1-UV0; D2:=UV2-UV0; Det:=D1.X*D2.Y-D2.X*D1.Y;
       if Abs(Det)<0.00001 then Continue;
       TU:=(E1*D2.Y-E2*D1.Y)/Det; TV:=(E2*D1.X-E1*D2.X)/Det;
@@ -766,6 +807,12 @@ begin
       { Frame axes must be right handed, otherwise details would face indoors. }
       if TVector3.DotProduct(TVector3.CrossProduct(TU,TV),NN)<=0 then Continue;
       O:=P0-TU*UV0.X-TV*UV0.Y; Rel:=O-Houses[H].MinP;
+      if (Flags and FRONT_ENTRY)<>0 then begin
+        { Both halves share the actual entrance node at u=.5. The
+          quantized tangents of the surveyed wall can differ slightly. }
+        Rel:=O+TU*0.5-Houses[H].MinP;
+        Key:=Format('entry/%d/%d/%d/%d/%d',[H,M,Round(Rel.X*16),Round(Rel.Y*16),Round(Rel.Z*16)])
+      end else
       Key:=Format('%d/%d/%d/%d/%d/%d/%d/%d', [H,M,Round(Rel.X*8),
         Round(Rel.Y*8),Round(Rel.Z*8),Round(TU.X*32),Round(TU.Z*32),Round(TV.Y*32)]);
       J:=Faces.IndexOf(Key);
@@ -780,6 +827,7 @@ begin
         Frames[F].Origin:=O; Frames[F].U:=TU; Frames[F].V:=TV; Frames[F].Normal:=NN;
         Frames[F].MinUV:=UV0; Frames[F].MaxUV:=UV0;
         Frames[F].House:=H; Frames[F].Material:=M;
+        Frames[F].Frontage:=Flags;
         Frames[F].Authored:=-1;
         for J:=0 to High(Layouts) do
           if (Layouts[J].OsmId=Mesh.OsmIdOf(A)) and
@@ -791,11 +839,23 @@ begin
         Frames[F].Seed:=BuildingStableSeed(Trunc(Houses[H].Seed)*Int64(104729)+
           Round(Rel.X*4)*Int64(8191)+Round(Rel.Z*4)*Int64(131)+
           Round(NN.X*64)*Int64(17)+Round(NN.Z*64));
-      end else F:=Faces.Data[J];
+      end else begin
+        F:=Faces.Data[J];
+        { Average the two different tangents once, also when the
+          triangles are re-ordered by the mesh builder. }
+        if ((Flags and FRONT_ENTRY)<>0) and
+          (((Frames[F].MaxUV.X<=0.5001) and (Max(UV0.X,Max(UV1.X,UV2.X))>0.5001)) or
+           ((Frames[F].MinUV.X>=0.4999) and (Min(UV0.X,Min(UV1.X,UV2.X))<0.4999))) then begin
+          Frames[F].U:=(Frames[F].U+TU)*0.5;
+          Frames[F].Origin:=O+TU*0.5-Frames[F].U*0.5;
+          Frames[F].Normal:=(Frames[F].Normal+NN).Normalize
+        end
+      end;
       Frames[F].Area:=Frames[F].Area+Abs(Det)*0.5;
       for K:=0 to 2 do
       begin
         N:=Mesh.Indices[I*3+K]; VertexFace[N]:=F; UV0:=Mesh.UVOf(N);
+        UV0.X-=OriginU;
         Frames[F].MinUV.X:=Min(Frames[F].MinUV.X,UV0.X);
         Frames[F].MinUV.Y:=Min(Frames[F].MinUV.Y,UV0.Y);
         Frames[F].MaxUV.X:=Max(Frames[F].MaxUV.X,UV0.X);
@@ -809,12 +869,13 @@ begin
     SetLength(FacadeScale,Length(Frames));
     for F:=0 to High(Frames) do begin
       FacadeScale[F]:=1; Frame:=Frames[F]; H:=Frame.House;
-      if Frame.Authored>=0 then Continue;
+      if (Frame.Authored>=0) or ((Frame.Frontage and FRONT_ENTRY)<>0) then Continue;
       if not Frame.Rectangular or (Abs(Frame.MinUV.X)>0.001) or
         (Abs(Frame.MaxUV.X-Round(Frame.MaxUV.X))>0.001) or (Frame.MaxUV.X<1) then Continue;
       Height:=Houses[H].MaxP.Y-Houses[H].MinP.Y;
       Width:=3.10+0.35*(Trunc(Houses[H].Seed) mod 4);
-      if Height>25 then Width:=Width-0.35;
+      if Frame.Office then Width:=2.68+0.16*(Trunc(Houses[H].Seed) mod 4)
+      else if Height>25 then Width:=Width-0.35;
       N:=Max(1,Round(Frame.MaxUV.X*Frame.U.Length/Width));
       FacadeScale[F]:=N/Frame.MaxUV.X;
       Frames[F].U:=Frame.U/FacadeScale[F];
@@ -822,7 +883,26 @@ begin
     end;
     for I:=0 to Mesh.VertexCount-1 do begin
       F:=VertexFace[I];
-      if F>=0 then Mesh.Verts[I].UV.X:=Mesh.Verts[I].UV.X*FacadeScale[F];
+      if F>=0 then Mesh.Verts[I].UV.X:=(Mesh.Verts[I].UV.X+
+        FRONT_U_STRIDE*Frames[F].Frontage)*FacadeScale[F];
+    end;
+    { Resolve each mapped entrance against the actual surface before
+      falling back to one automatically selected doorway. Nearby doors
+      on different facades of the same building are independent. }
+    MappedCount:=0;Mapped:=nil;
+    for F:=0 to High(Frames) do if (Frames[F].Frontage and FRONT_ENTRY)<>0 then begin
+      if not Frames[F].Rectangular or (Frames[F].Authored>=0) or
+        (Frames[F].U.Length<2.35) or (Frames[F].MaxUV.Y*Frames[F].V.Y<2.55) then Continue;
+      H:=Frames[F].House;
+      Frames[F].Entrance:=True;Frames[F].EntranceBay:=0;
+      if (Ground<>nil) and (Ground.Parts.Count>0) then begin
+        if MappedCount=Length(Mapped) then SetLength(Mapped,MappedCount*2+16);
+        if not PlanEntrance(Frames[F],Mapped[MappedCount].Approach) then begin
+          Frames[F].Entrance:=False;Continue
+        end;
+        Mapped[MappedCount].Face:=F;Inc(MappedCount)
+      end;
+      Houses[H].HasMappedEntry:=True
     end;
     { Select one entrance per house independently of the near-detail budget.
       Bit 16 of the facade attribute also tells the material where its door is. }
@@ -864,6 +944,8 @@ begin
         if Houses[Frames[F].House].RetryEntrance then ConsiderEntrance(F);
       { Resolve access before sending the final door location to the shader.
         Elevated thresholds take priority over flat porch slabs. }
+      for J:=0 to MappedCount-1 do
+        EntranceSteps(Frames[Mapped[J].Face],Mapped[J].Approach);
       for Pass:=0 to 1 do
         for H:=0 to High(Houses) do if Houses[H].Entrance then begin
           F:=Houses[H].EntranceFace;
@@ -895,7 +977,9 @@ begin
         SetInfo(I,Rel.X*NN.Z-Rel.Z*NN.X,Rel.Y,Houses[H].Seed,
           Max(0.0,Houses[H].EaveY-Houses[H].MinP.Y));
       end else if not IsWall(Mesh.MatIdOf(I)) then
-        SetInfo(I,P.X-Houses[H].MinP.X,P.Z-Houses[H].MinP.Z,Houses[H].Seed,0)
+        SetInfo(I,P.X-Houses[H].MinP.X,P.Z-Houses[H].MinP.Z,
+          Houses[H].Seed+Ord((Houses[H].ServiceSlot>0) and
+           (Services[Houses[H].ServiceSlot].HighY-Services[Houses[H].ServiceSlot].LowY<=3.35))*BUILDING_USE_BIT,0)
       else if ServiceBand(UV0.Y) and (Houses[H].ServiceSlot>0) then
         SetServiceInfo(I,Houses[H].ServiceSlot)
       else if F=-2 then
@@ -909,7 +993,8 @@ begin
         if Frames[F].Rectangular then
           SetInfo(I,P.Y-(Frames[F].Origin.Y+Frames[F].MinUV.Y*Frames[F].V.Y),
             Frames[F].Origin.Y+Frames[F].MaxUV.Y*Frames[F].V.Y-P.Y,
-            Houses[H].Seed,Frames[F].Seed+Ord(Frames[F].Entrance)*65536+131072+
+            Houses[H].Seed+Ord(Frames[F].Office)*BUILDING_USE_BIT,
+            Frames[F].Seed+Ord(Frames[F].Entrance)*65536+131072+
               Ord(Frames[F].Authored>=0)*FACADE_AUTHORED_BIT+Frames[F].EntranceBay*524288)
         else
           SetInfo(I,P.Y-Houses[H].BaseY,Houses[H].EaveY-P.Y,Houses[H].Seed,Frames[F].Seed);
@@ -927,8 +1012,12 @@ begin
       Small tiles keep full trim; dense ones retain a few larger silhouette cues. }
     RemainingBoxes:=(BUILDING_DETAIL_MAX_TRIANGLES-DI div 4) div 12;
     RailBoxes:=Min(RemainingBoxes div 6,Max(0,RemainingBoxes-Eligible));
-    if RailBoxes>0 then for F:=0 to High(Frames) do if Frames[F].Entrance then
-      StairRails(Frames[F],Houses[Frames[F].House].Approach,RailBoxes);
+    for J:=0 to MappedCount-1 do begin
+      F:=Mapped[J].Face;
+      if Frames[F].Entrance then StairRails(Frames[F],Mapped[J].Approach,RailBoxes)
+    end;
+    if RailBoxes>0 then for H:=0 to High(Houses) do if Houses[H].Entrance then
+      StairRails(Frames[Houses[H].EntranceFace],Houses[H].Approach,RailBoxes);
     RemainingBoxes:=(BUILDING_DETAIL_MAX_TRIANGLES-DI div 4) div 12;
     RemainingHouses:=Eligible;
     AuthoredHouses:=0;
@@ -949,7 +1038,7 @@ begin
     for H:=0 to High(Houses) do
       if (Houses[H].PrimaryFace>=0) and not Houses[H].Authored then
       begin
-        N:=(BUILDING_DETAIL_PER_HOUSE-Houses[H].DetailTriangles) div 12;
+        N:=Max(0,(BUILDING_DETAIL_PER_HOUSE-Houses[H].DetailTriangles) div 12);
         N:=Min(N,RemainingBoxes div Max(1,RemainingHouses));
         Houses[H].DetailBudget:=Houses[H].DetailTriangles+N*12;
         Dec(RemainingBoxes,N); Dec(RemainingHouses);
@@ -979,7 +1068,8 @@ begin
         (DI div 4+12>BUILDING_DETAIL_MAX_TRIANGLES) then Continue;
       if (Houses[H].DetailTriangles+120<=Houses[H].DetailBudget) and
         (DI div 4+120<=BUILDING_DETAIL_MAX_TRIANGLES) then begin
-        P:=BuildingFrameColor(Houses[H].Seed);
+        if Frame.Office then P:=Vector3(0.245,0.276,0.285)
+        else P:=BuildingFrameColor(Houses[H].Seed);
         Box(Frame,DoorLo.X-0.07,0,DoorLo.X,DoorHi.Y+0.07,0.006,0.09,P,0.58);
         Box(Frame,DoorHi.X,0,DoorHi.X+0.07,DoorHi.Y+0.07,0.006,0.09,P,0.58);
         Box(Frame,DoorLo.X,DoorHi.Y,DoorHi.X,DoorHi.Y+0.07,0.006,0.09,P,0.58);
@@ -1048,7 +1138,7 @@ begin
         end;
       { Occasional small first-floor balconies, restricted to masonry houses.
         Reserve all 5 boxes together: a budget limit cannot leave half a railing. }
-      if (Frame.Material<>1) and (Height>7) and (Height<22) and (MaxX-MinX>7) and
+      if not Frame.Office and (Frame.Material<>1) and (Height>7) and (Height<22) and (MaxX-MinX>7) and
         ((Trunc(Frame.Seed) mod 9)=0) and (SectionAt(Frame,Ceil(Frame.MinUV.X)+1)=0) and
         (Houses[Frame.House].DetailTriangles+60<=Houses[Frame.House].DetailBudget) and
         (DI div 4+60<=BUILDING_DETAIL_MAX_TRIANGLES) then

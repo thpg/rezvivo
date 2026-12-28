@@ -1339,18 +1339,22 @@ end;
 procedure TViewPlay.UpdateTravelInput(Dt:Single;AllowInput:Boolean);
 var PowerAxis,Steer,WalkAxis,WalkStart,SteeringAxisValue:Single;KeyState:TKeysPressed;
   SteeringTurn,ManualTurn:Integer;
-  Sensor,Simulated,Fast,SimPaused:Boolean;SimCurrent,SimTotal:Integer;
+  Sensor,Simulated,AllowManualPower,Fast,SimPaused:Boolean;SimCurrent,SimTotal:Integer;
   LoadStage,LoadError:string;
   Touch,Look:TVector2;CanInput,TouchSteering:Boolean;
 begin
   if not HasActiveState then begin FWalkHold:=Default(THeldMovement);Exit end;
   Sensor:=(FBLEHud<>nil)and FBLEHud.ReadSensorPower.Valid and(FTravelMode=travelBicycle);
   Simulated:=Assigned(DeviceService)and DeviceService.IsSimulationActive;
+  { A missing sample during a workout must not select keyboard power,
+    brake the rider or suspend the live recording clock. }
+  AllowManualPower:=(FTravelMode=travelBicycle) and WorkoutPlayer.AllowsKeyboardPower and
+    (Simulated or not Sensor);
   CanInput:=AllowInput and (Container<>nil) and (Container.FrontView=Self) and
     Container.Focused and (Container.ForceCaptureInput=nil) and not RidePreparationHeld and not FFocusMode;
   if FTouchControls<>nil then begin
     FTouchControls.Configure(FTravelMode,CanInput,
-      (FCameraMode=pcmFree) or not (Sensor and not Simulated),FCameraMode=pcmFree);
+      (FCameraMode=pcmFree) or (FTravelMode<>travelBicycle) or AllowManualPower,FCameraMode=pcmFree);
     Look:=FTouchControls.TakeLook;
     if CanInput and FSimCameraReplaying and
       (((FCameraMode=pcmFree)and(FTouchControls.Movement.LengthSqr>0)) or
@@ -1429,19 +1433,17 @@ begin
     DeviceService.SimPlayerInfo(SimPaused,SimCurrent,SimTotal);
     if not SimPaused then FKeyboardPowerSelected:=False; { explicit FIT resume }
   end;
-  { A real power meter owns cycling. Explicit keyboard input can take over
-    FIT playback, including a paused FIT; it must use the real-time clock. }
-  if Sensor and not Simulated then begin
+  { In a free ride explicit keyboard input can take over FIT playback. }
+  if not AllowManualPower then begin
     FKeyboardPowerSelected:=False;FKeyboardPower:=0;
   end
-  else if (FTravelMode=travelBicycle)and(PowerAxis<>0)and not RidePreparationHeld then begin
+  else if (PowerAxis<>0)and not RidePreparationHeld then begin
     if Simulated and not FKeyboardPowerSelected then begin
       DeviceService.SimSetPaused(True);ClearSimReplay;
     end;
     FKeyboardPowerSelected:=True;
   end;
-  FKeyboardPowerActive:=(FTravelMode=travelBicycle)and
-    ((not Sensor and not Simulated) or (Simulated and FKeyboardPowerSelected));
+  FKeyboardPowerActive:=AllowManualPower and (not Simulated or FKeyboardPowerSelected);
   if FKeyboardPowerActive then begin
     FKeyboardPower:=KeyboardPower(FKeyboardPower,PowerAxis,Dt);
     FActivePlayerController.SetDesiredPower(FKeyboardPower);
@@ -1729,6 +1731,7 @@ begin
   if not Assigned(AAgent) then Exit;
   if not Assigned(AAgent.State) then Exit;
   AAgent.State.GroundQuery := nil;
+  AAgent.State.EntryGroundQuery:=nil;
   AAgent.State.WheelSurface:=Default(TWheelSurface);
   AAgent.State.TraversableGroundQuery := nil;
   AAgent.State.PositionConstraint := nil;
@@ -1741,6 +1744,7 @@ begin
   if not FOsmStreaming.Active then Exit;
 
   AAgent.State.PositionConstraint := {$ifdef FPC}@{$endif} FOsmStreaming.BuildingBodyMove;
+  AAgent.State.EntryGroundQuery:=@FOsmStreaming.EntryGroundAt;
   AAgent.State.TraversableGroundQuery:=@FOsmStreaming.TraversableGroundNearYAt;
   AAgent.State.WheelSurface:=FOsmStreaming.WheelSurface;
   AAgent.State.GroundQuery :=
@@ -4689,9 +4693,11 @@ begin
   FAdminLayoutHeight := LayoutHeight;FAdminSceneHeight:=SceneHeight;FAdminHudBottom:=HudBottom;
   FAdminLayoutWidth:=LayoutWidth;FAdminLayoutScale:=UIScale;
   L:=RideHudLayout(LayoutWidth,LayoutHeight);
-  if(Length(FLocalRiders)>1)and(FRideMetricsHud<>nil)then begin
-    L.RidersTop:=Math.Max(L.RidersTop,FRideMetricsHud.GridBottom*UIScale+12);
-    L.RidersMaxHeight:=Math.Max(0.0,LayoutHeight-L.RidersTop-12);
+  if HudBottom>0 then begin
+    if LayoutWidth<640 then L.ButtonsTop:=Math.Max(L.ButtonsTop,HudBottom*UIScale+L.Margin);
+    L.RidersTop:=Math.Max(L.RidersTop,HudBottom*UIScale+L.Margin);
+    if Length(FLocalRiders)>1 then L.RidersMaxHeight:=Math.Max(0.0,LayoutHeight-L.RidersTop-12)
+    else L.RidersMaxHeight:=Math.Min(L.RidersMaxHeight,Math.Max(0.0,LayoutHeight-L.RidersTop-12));
   end;
   if ShowPanels then begin
     L.RidersTop:=Math.Max(L.RidersTop,250);
@@ -5205,6 +5211,7 @@ var
   begin
     if (Agent = nil) or (Agent.State = nil) then Exit;
     Agent.State.GroundQuery := nil;
+    Agent.State.EntryGroundQuery:=nil;
     Agent.State.TraversableGroundQuery:=nil;
     Agent.State.WheelSurface:=Default(TWheelSurface);
     Agent.State.PositionConstraint := nil;
@@ -6780,7 +6787,7 @@ begin
     have their own camera controls. Recorded views already include the lift. }
   if not FPerfRiders or not HasActiveState or (AvatarTransform=nil) or
      (MainViewport=nil) or (MainViewport.Camera=nil) or
-     (FChaseCamActive and ((Abs(FChaseDist)<0.15) or (FChaseHeight<0))) or
+     (FChaseCamActive and (ChaseLooksDown(FChaseDist,FChaseSide) or (FChaseHeight<0))) or
      (not FChaseCamActive and ((FCinematicCam=nil) or not FCinematicCam.Enabled)) then begin
     FPeopleLens.Ready:=False;
     Exit;
@@ -6839,7 +6846,7 @@ begin
   if Side.Length > 0.001 then Side := Side.Normalize
   else Side := Vector3(1, 0, 0);
 
-  if Abs(FChaseDist) < 0.15 then
+  if ChaseLooksDown(FChaseDist,FChaseSide) then
   begin
     { Top-down over avatar centre: bars yaw is obvious in plan view.
       Camera Up = rider forward so the bike always points "up" on screen. }

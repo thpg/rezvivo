@@ -228,9 +228,78 @@ end;
 
 {$I GameRiderBypass.inc}
 
+{ At an inside corner the two offset straight lines meet BEFORE the
+  centreline vertex. Joining samples on opposite sides of the vertex
+  directly can send the forecast backwards, then across the other lane.
+  Join the two tangents at their offset intersection with a quadratic arc.
+  Only the announced path changes; exact road centres, walls and the
+  continuous physical sweep are still authoritative. }
+function RoundRiderIntent(Path:TGamePath;const Pos:TPathPosition;
+  const Dir:TVector3;Offset:Single;var P:TVector3;Shift:PSingle=nil):Boolean;
+const Reach=5.0;
+var Along,Span,Dot,Join,Half,T:Single;I:Integer;
+    Next:TPathPosition;Incoming,Outgoing,Base,Q,Tangent:TVector3;
+begin
+  Result:=False;
+  if Path.PointCount<3 then Exit;
+  Span:=Path.FollowTangent(Pos).Length;
+  Along:=Pos.T*Span;
+  if Min(Along,Span-Along)>Reach then Exit;
+  Next:=Pos;
+  if Along<Span-Along then begin
+    if Pos.Segment<=0 then Exit;
+    Next.Segment:=Pos.Segment-1;Next.T:=1;
+    Incoming:=Path.FollowDirectionXZ(Next);Outgoing:=Dir;
+  end else begin
+    if Pos.Segment>=Path.PointCount-2 then Exit;
+    Next.Segment:=Pos.Segment+1;Next.T:=0;Along:=Along-Span;
+    Incoming:=Dir;Outgoing:=Path.FollowDirectionXZ(Next);
+  end;
+  Dot:=TVector3.DotProduct(Incoming,Outgoing);
+  if (Dot>0.95) or (Dot< -0.5) or (Path.TrafficWidthAt(Next)<3.5) then Exit;
+  Half:=Min(Reach,Min(Span,Path.FollowTangent(Next).Length)*0.5);
+  if (Half<1) or (Abs(Along)>=Half) then Exit;
+  Join:=Offset*(Incoming.X*Outgoing.Z-Incoming.Z*Outgoing.X)/(1+Dot);
+  if Join>=Half then Exit;
+  T:=(Along+Half)/(2*Half);
+  Base:=Path.RoadCenterAt(Next)-Incoming*Half+Vector3(-Incoming.Z,0,Incoming.X)*Offset;
+  if Shift<>nil then begin
+    { At the apex, station on the incoming or outgoing straight jumps.
+      Project the current pose onto this same arc, once per intent. }
+    for I:=1 to 3 do begin
+      Q:=Base+(Incoming*(2*T)+(Outgoing-Incoming)*(T*T))*(Half-Join);
+      Tangent:=(Incoming+(Outgoing-Incoming)*T)*(2*(Half-Join));
+      T:=EnsureRange(T+TVector3.DotProduct(P-Q,Tangent)/Max(0.01,Tangent.LengthSqr),0,1);
+    end;
+    Shift^:=(2*T-1)*Half-Along;
+  end;
+  Q:=Base+(Incoming*(2*T)+(Outgoing-Incoming)*(T*T))*(Half-Join);
+  P.X:=Q.X;P.Z:=Q.Z;Result:=True;
+end;
+
 procedure PublishRiderIntent(Manager:TLaneManager;Handle:Integer;A:TPhysicalAgent);
-var Intent:TTrafficIntent;I:Integer;S,Offset,BaseY,Target,Blend,Transition,FutureOffset,Span,PreviousS,Width:Single;
+var Intent:TTrafficIntent;I:Integer;S,Offset,BaseY,Target,Blend,Transition,FutureOffset,Span,PreviousS,Width,StartWidth:Single;
   Cursor:TPathPosition;P,Dir,Center,Correction,Prev:TVector3;
+  Rounded,OnArc:Boolean;Meters,ArcShift:Single;
+  PreviousDir:TVector3;
+  procedure RecordTurn;
+  var Dot,After,AtM:Single;
+  begin
+    { Use the headings of the actual road legs. A single corner can
+      straddle a sample. Measuring turns between the sampled chords
+      then gives two smaller angles and loses the intersection. }
+    if (Intent.Count=0) or (Intent.TurnSide<>0) or A.State.Walking or
+       (Meters< -6) then Exit;
+    Dot:=TVector3.DotProduct(PreviousDir,Dir);
+    if Dot>=0.8 then Exit;
+    After:=Cursor.T*A.Path.FollowTangent(Cursor).Length;
+    AtM:=Meters-(Meters-Intent.Points[Intent.Count-1].Distance)*
+      EnsureRange(After/Max(0.01,S-PreviousS),0,1);
+    { Ignore a reversal behind the start of the outbound leg. }
+    if (AtM< -6) or ((AtM<=0.01) and (Dot< -0.94)) then Exit;
+    Intent.TurnSide:=Sign(PreviousDir.X*Dir.Z-PreviousDir.Z*Dir.X);
+    Intent.TurnDistance:=AtM;
+  end;
 begin
   Intent:=Default(TTrafficIntent);
   Intent.Ready:=A.State.AutoMove and((A.State.CurrentSpeed>0.15)or
@@ -248,6 +317,15 @@ begin
     Cursor:=A.Path.Position;Center:=A.Path.RoadCenterAt(Cursor);Dir:=A.Path.FollowDirectionXZ(Cursor);
     Offset:=TVector3.DotProduct(A.State.WorldPosition-Center,Vector3(-Dir.Z,0,Dir.X));
     Target:=Manager.PlannedOffset(Handle);
+    StartWidth:=A.Path.TrafficWidthAt(Cursor);
+    { During the turn, projecting onto the incoming straight measures
+      the bend itself as a lane change. Use the steering lane on the
+      arc and anchor it at the real pose below. }
+    P:=A.State.WorldPosition;ArcShift:=0;
+    if not A.State.Walking and (StartWidth>=3.5) and
+       RoundRiderIntent(A.Path,Cursor,Dir,A.State.LaneOffset,P,@ArcShift) then
+      Offset:=A.State.LaneOffset
+    else P:=Center+Vector3(-Dir.Z,0,Dir.X)*Offset;
     Intent.PlannedOffset:=Target;
     if not A.State.Walking then begin
       Intent.RouteStation:=A.Path.TrafficStation(Cursor,Intent.RouteKey);
@@ -256,11 +334,11 @@ begin
     if A.State.Walking then Transition:=Max(3.0,Abs(Target-Offset)*2.5+A.State.CurrentSpeed*0.35)
     else Transition:=RiderLaneChangeDistance(Target-Offset,A.State.CurrentSpeed);
     BaseY:=A.State.WorldPosition.Y-Center.Y;
-    Correction:=A.State.WorldPosition-Center-Vector3(-Dir.Z,0,Dir.X)*Offset;Correction.Y:=0;
-    PreviousS:=-15;
+    Correction:=A.State.WorldPosition-P;Correction.Y:=0;
+    PreviousS:=-15;OnArc:=False;Meters:=0;Prev:=A.State.WorldPosition;PreviousDir:=Dir;
     for I:=0 to 40 do begin
       if I<=5 then S:=-15+I*3 else S:=(I-5)*Span/35;
-      Cursor:=A.Path.Position;A.Path.AdvanceFollow(Cursor,S);
+      Cursor:=A.Path.Position;A.Path.AdvanceFollow(Cursor,S+ArcShift);
       Center:=A.Path.RoadCenterAt(Cursor);Dir:=A.Path.FollowDirectionXZ(Cursor);
       Blend:=EnsureRange(S/Transition,0,1);Blend:=Blend*Blend*(3-2*Blend);
       Width:=A.Path.TrafficWidthAt(Cursor);
@@ -268,16 +346,32 @@ begin
         Keep the true current position and the same lane change distance. }
       if A.Path.PreparedBuildingRoute and (Width<=0) then
         FutureOffset:=Offset*(1-Blend)
-      else FutureOffset:=Offset+(Target-Offset)*Blend;
-      P:=Center+Vector3(-Dir.Z,0,Dir.X)*FutureOffset+Vector3(0,BaseY,0)+Correction*Exp(-Abs(S)/8);
+      else begin
+        FutureOffset:=Offset+(Target-Offset)*Blend;
+        if (S>0) and not A.State.Walking then
+          FutureOffset:=TaperedLaneOffset(FutureOffset,StartWidth,Width)
+      end;
+      P:=Center+Vector3(-Dir.Z,0,Dir.X)*FutureOffset+Vector3(0,BaseY,0);
+      Rounded:=not A.State.Walking and (Width>=3.5) and
+        RoundRiderIntent(A.Path,Cursor,Dir,FutureOffset,P);
+      if S=0 then Correction:=A.State.WorldPosition-P;
+      P:=P+Correction*Exp(-Abs(S)/8);
       { Do not predict a teleport over an open route's terminal seam. }
       if(Intent.Count>0)and((P-Prev).Length>Max(8,(S-PreviousS)*1.75+2))then begin
         if S<=0 then Intent.Count:=0 else Break;
       end;
-      Intent.Points[Intent.Count].Position:=P;Intent.Points[Intent.Count].Distance:=S;
+      { Arrival time and stop distances use the actual lane arc. Keep
+        RouteStation on the centreline for ordering bikes on the same road. }
+      if S<=0 then Meters:=S
+      else if OnArc or Rounded then Meters:=Meters+Max(0.01,(P-Prev).Length)
+      else Meters:=Meters+(S-PreviousS);
+      OnArc:=Rounded;
+      RecordTurn;
+      PreviousDir:=Dir;
+      Intent.Points[Intent.Count].Position:=P;Intent.Points[Intent.Count].Distance:=Meters;
       Intent.Points[Intent.Count].RoadCenter:=Center+Vector3(0,BaseY,0);
       if not A.State.Walking then
-        Intent.Points[Intent.Count].BendSpeedSquared:=Min(Sqr(MaxSpeed),A.Path.BendSpeedSquaredAt(Cursor));
+        Intent.Points[Intent.Count].BendSpeedSquared:=Min(Sqr(MaxSpeed),A.Path.BendSpeedSquaredAt(Cursor,FutureOffset));
       Intent.Points[Intent.Count].RoadHalfWidth:=Max(0,Width*0.5);
       Inc(Intent.Count);Prev:=P;PreviousS:=S;
     end;
@@ -298,7 +392,8 @@ begin
     if A.State.FreeTravel then begin
       BindTrafficConstraints(Manager,A);A.State.LaneOffsetExternal:=False;
       Manager.SetRiderPose(I,A.State.WorldPosition,A.State.ForwardDir,0,0,A.State.CurrentSpeed);
-      Manager.SetNarrowPassage(I,0,False,False,0);Continue;
+      Manager.SetNarrowPassage(I,0,False,False,0);
+      PublishRiderIntent(Manager,I,A);Continue;
     end;
     Center:=A.Path.RoadCenterAt(A.Path.Position); Dir:=A.Path.FollowDirectionXZ(A.Path.Position);
     Right:=Vector3(-Dir.Z,0,Dir.X); Width:=A.Path.TrafficWidthAt(A.Path.Position);
@@ -308,9 +403,12 @@ begin
     if A.Path.NarrowPassageAt(A.Path.Position,Max(60,Sqr(A.State.CurrentSpeed)/4+12),Passage)then
       Manager.SetNarrowPassage(I,Passage.Key,Passage.Forward,Passage.Inside,Passage.EntryDistance,Passage.Exclusive)
     else Manager.SetNarrowPassage(I,0,False,False,0);
+    { Every participant, including a new or teleported one, publishes
+      before the forecast and lane selection. Rebuild only changed lines
+      after that decision. The checked bypass keeps its own polyline. }
+    if not A.State.TrafficSteeringActive then PublishRiderIntent(Manager,I,A);
   end;
-  { Coherent pose snapshot -> choose reachable lanes -> publish the chosen
-    trajectories -> resolve one shared admission -> integrate all bodies. }
+  { Current poses and intentions -> compatible lanes -> reservations -> motion. }
   Manager.Update(Dt,True);
   for I:=0 to Manager.RiderCount-1 do begin
     A:=TPhysicalAgent(Manager.RiderTag(I));if A=nil then Continue;
@@ -328,7 +426,8 @@ begin
       if A.State.TrafficSteeringActive then begin
         LocalIntent.Ready:=A.State.AutoMove and((A.State.CurrentSpeed>0.15)or(A.State.AppliedPowerWatts>0));
         Manager.SetTrafficIntent(I,LocalIntent);
-      end else PublishRiderIntent(Manager,I,A);
+      end else if not A.State.FreeTravel and (WasSteering or Manager.RiderLineChanged(I)) then
+        PublishRiderIntent(Manager,I,A);
     end;
   end;
   Manager.ResolveCrossings;

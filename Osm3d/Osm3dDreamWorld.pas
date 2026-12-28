@@ -2,7 +2,7 @@ unit Osm3dDreamWorld;
 {$mode objfpc}{$H+}{$codepage UTF8}
 interface
 uses Classes,SysUtils,SyncObjs,fpjson,CastleVectors,Osm3dTileX3D,Osm3dGroundComposite,
-  Osm3dBuildingComposite,Osm3dFenceComposite,Osm3dSoundscape;
+  Osm3dBuildingComposite,Osm3dFenceComposite,Osm3dSoundscape,Osm3dVergeObjects;
 type
   TDreamPoints = array of TVector3;
   TDreamStone = (dsPlain, dsStrata, dsDressed, dsParapet);
@@ -20,6 +20,7 @@ type
     { Resolved at load time. Material() keeps the original manifest values
       for contact, validation and sound. }
     SurfaceMaterials:array of TDreamMaterial;
+    VergeObjects:TVergeObjectIndex;
     Soundscape:TSoundscapeField;
     Offset:TVector3;
     Directory:string;
@@ -35,6 +36,7 @@ type
     FSurfCoast:TDreamPoints;
     FSurfNear,FSurfFar,FSurfHeightFade:Single;
     procedure PrepareStone(Cancel:TThread);
+    function IsVergeBarrier(const MeshName:string):Boolean;
     procedure BuildGround(Cancel:TThread);
     function CutCrossingTerrain(const InvalidPoint:TVector3;Cancel:TThread):Boolean;
   public
@@ -52,6 +54,7 @@ type
     constructor Create(const FileName:string;Cancel:TThread=nil);
     destructor Destroy;override;
     function Material(const MeshName:string):TDreamMaterial;
+    function NearbyVergeObjects(const Center:TVector3;Radius:Single):TVergeDiscs;
     function GroundNearYAt(X,Z,ReferenceY:Single;out Y:Single):Boolean;
     function Diagnostics:TJSONObject;
     function EnvironmentSoundsAt(const P:TVector3):TEnvironmentMix;
@@ -219,6 +222,8 @@ begin
   PrepareStone(Cancel);
   for I:=0 to High(Tiles)do begin
     CheckCancel(Cancel);
+    with Tiles[I] do
+      VergeObjects:=BuildVergeObjects(Model,Offset.X,Offset.Z,1,Offset.Y,@IsVergeBarrier);
     Tiles[I].Soundscape:=TSoundscapeField.Create(Tiles[I].Model,1,
       FManifest.Get('urban_sounds',False),Coastal);
     if Coastal then for K:=0 to Tiles[I].Model.MeshCount-1 do begin
@@ -385,6 +390,24 @@ begin
   end;
   for B:=0 to High(FBins)do SetLength(FBins[B],Counts[B]);
 end;
+function TDreamWorld.IsVergeBarrier(const MeshName:string):Boolean;
+var M:TDreamMaterial;
+begin
+  M:=Material(MeshName);
+  { Non-walkable scenery includes roof tiles, masonry and supports below
+    the road. Only the fence panels and road rails obstruct the verge. }
+  Result:=(M.FenceMaterial>=0) or (not M.Walkable and (Copy(MeshName,Length(MeshName)-5,6)='_rails'));
+end;
+
+function TDreamWorld.NearbyVergeObjects(const Center:TVector3;Radius:Single):TVergeDiscs;
+var I,N:Integer;
+begin
+  Result:=nil;N:=0;
+  for I:=0 to High(Tiles) do
+    CollectVergeObjects(Tiles[I].VergeObjects,Center,Radius,Result,N);
+  SetLength(Result,N);
+end;
+
 function TDreamWorld.GroundNearYAt(X,Z,ReferenceY:Single;out Y:Single):Boolean;
 var BX,BZ,I,T:Integer;A,B,C:TVector3;U,V,H,Distance,Best:Double;
 begin

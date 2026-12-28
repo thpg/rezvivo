@@ -76,11 +76,13 @@ begin
     if Motion.Pads.Valid then Surface:=Motion.Pads.Level[I]
     else Surface:=Motion.Ground[I]+Motion.Pitch*Delta.Z+Motion.Bank*Delta.X;
     Lift:=Delta.Y-Surface;
-    Shadow.Pad[I].Direction:=(Toe-Ankle).Normalize;
+    { The ankle-to-toe segment descends even in the rest pose. The
+      planted pad's basis, also used to stamp snow, lies along the tread. }
+    Shadow.Pad[I].Direction:=Pose.Bones[K+3].Z;
     Shadow.Pad[I].Center:=(Ankle+Toe)*0.5;
     Shadow.Pad[I].Center.Y:=GroundY+Surface;
     Shadow.Pad[I].Pressure:=EnsureRange(1.0-Lift/(0.076*Model.Withers),0.0,1.0);
-    if Shadow.Pad[I].Pressure>0 then Shadow.Pad[I].Radius:=W*0.132
+    if Shadow.Pad[I].Pressure>0 then Shadow.Pad[I].Radius:=Model.PadRadius[I]
     else Shadow.Pad[I].Radius:=0;
   end;
   FinishBodyShadow(Shadow.Body,(Hip+Chest)*0.5,GroundY+Motion.Pads.Base+0.020);

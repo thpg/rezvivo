@@ -70,7 +70,8 @@ type
     pkxPlaceOfWorship,
     pkxInfoBoard,
     pkxBin,
-    pkxLampRoad, pkxLampCurved, pkxLampDouble, pkxLampPark, pkxLampBollard
+    pkxLampRoad, pkxLampCurved, pkxLampDouble, pkxLampPark, pkxLampBollard,
+    pkxStopPost
   );
 
   { Compact POI placement for the tiled cache. The assembler bakes templates
@@ -422,11 +423,21 @@ end;
 
 class function TPOIBuilderExt.ClassifyNode(const Tags: TOSMTags): TPOIKindExt;
 var V: string;
+  function StopKind:TPOIKindExt;
+  begin
+    case Tags.GetLower('shelter') of
+      'no','false','0':Result:=pkxStopPost;
+    else Result:=pkxBusStop end
+  end;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1096);{$ENDIF}
   Result := pkxNone;
 
   V := Tags.GetLower('historic');
+  { Wall plaques and flat inscriptions do not stand on their own plinth. }
+  if (V='memorial') and (Tags.HasKeyValue('memorial','plaque') or
+    Tags.HasKeyValue('memorial','blue_plaque') or Tags.HasKeyValue('memorial','stolperstein') or
+    Tags.HasKeyValue('memorial:type','plaque')) then Exit;
   if (V = 'monument') or (V = 'memorial') or (V = 'statue') or
      (V = 'tomb') or (V = 'wayside_cross') or (V = 'wayside_shrine') or
      (V = 'archaeological_site') then Exit(pkxMonument);
@@ -437,8 +448,8 @@ begin
   if (V = 'viewpoint') or (V = 'attraction') then Exit(pkxInfoBoard);
 
   V := Tags.GetLower('highway');
-  if V = 'bus_stop' then Exit(pkxBusStop);
-  if V = 'platform' then Exit(pkxBusStop);
+  if V = 'bus_stop' then Exit(StopKind);
+  if V = 'platform' then Exit(StopKind);
   if V = 'traffic_signals' then Exit(pkxTrafficSignal);
   if V = 'street_lamp' then
   begin
@@ -452,7 +463,7 @@ begin
 
   V := Tags.GetLower('public_transport');
   if (V = 'platform') or (V = 'stop_position') or (V = 'station') then
-    Exit(pkxBusStop);
+    Exit(StopKind);
 
   V := Tags.GetLower('amenity');
   if V = 'bench' then Exit(pkxBench);
@@ -814,7 +825,7 @@ begin
       POI already covers this stop (POI is more precise; avoids doubled shelters).
       Индекс строится лениво один раз — старый путь обходил весь датасет
       на КАЖДУЮ остановку. }
-    if (Kind = pkxBusStop) or IsLamp(Kind) then
+    if (Kind in [pkxBusStop,pkxStopPost]) or IsLamp(Kind) then
     begin
       if ARoadIdx = nil then
       begin
@@ -823,7 +834,7 @@ begin
         ARoadIdx := TOsmRoadIndex.Build(Dataset, Projection);
         OwnIdx := True;
       end;
-      if (Kind=pkxBusStop) and IsRedundantStopPositionNode(ARoadIdx, Dataset, Projection, Node) then
+      if (Kind in [pkxBusStop,pkxStopPost]) and IsRedundantStopPositionNode(ARoadIdx, Dataset, Projection, Node) then
         Continue;
     end;
 
@@ -838,7 +849,7 @@ begin
 
     { Bus stops / platforms: move to the roadside and turn to face the road,
       then re-sample the ground at the moved position. }
-    if Kind = pkxBusStop then
+    if Kind in [pkxBusStop,pkxStopPost] then
     begin
       Pos := ComputeStopPlacement(ARoadIdx, Pos, Yaw);
       Y := SampleTerrainYGeo(Terrain, HM, Projection.Unproject(Pos.X, Pos.Z));
@@ -929,6 +940,14 @@ begin
       pkxPole:           TPOIBuilder.AppendPole(Result, ZERO, 6.0);
       pkxMonument:       AppendMonument(Result, ZERO);
       pkxBusStop:        AppendBusStop(Result, ZERO);
+      pkxStopPost:
+        begin
+          { Printed stop names are fitted to the narrow board in GeomPlates. }
+          AppendCylinder(Result,Vector3(0,-0.085,0),0.041,2.52,10);
+          AppendCylinder(Result,Vector3(0,0,0),0.080,0.13,10);
+          AppendBox(Result,Vector3(0,2.345,0.035),1.28,0.365,0.056);
+          AppendBox(Result,Vector3(0,1.52,0.055),0.244,0.355,0.037)
+        end;
       pkxBench:          AppendBench(Result, ZERO);
       pkxPlaceOfWorship: AppendPlaceOfWorship(Result, ZERO);
       pkxInfoBoard:      AppendInfoBoard(Result, ZERO);

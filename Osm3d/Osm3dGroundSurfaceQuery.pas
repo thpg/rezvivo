@@ -3,6 +3,8 @@ unit Osm3dGroundSurfaceQuery;
 interface
 uses CastleVectors, Osm3dGroundComposite, Generics.Collections;
 type
+  TGroundMaterialSet = set of 0..GROUND_MAT_COUNT-1;
+  TGroundTriangleList = array of Integer;
   TSurfaceHit = record
     Position, Normal, TangentU: TVector3;
     UV: TVector2;
@@ -39,6 +41,12 @@ type
       Tangent:Boolean=False; ReferenceY:Single=1e30):Boolean;
     { XZ disk against the actual, possibly clipped, triangles on one level. }
     function NearMaterial(const Point:TVector3; Radius:Single; MaterialId:Integer):Boolean;
+    function NearMaterials(const Point:TVector3; Radius:Single; Materials:TGroundMaterialSet):Boolean;
+    { One entry per indexed face whose XZ bounds overlap the rectangle.
+      The caller can reuse the storage between queries. Only the first
+      Result entries are valid. }
+    function CollectTriangles(XMin,ZMin,XMax,ZMax:Single;
+      Materials:TGroundMaterialSet;var FaceIds:TGroundTriangleList):Integer;
     function IndexBytes:Int64;
   end;
 implementation
@@ -191,8 +199,48 @@ begin
   end;
   BestTriangle:=T;
 end;
+function TGroundSurfaceQuery.CollectTriangles(XMin,ZMin,XMax,ZMax:Single;
+  Materials:TGroundMaterialSet;var FaceIds:TGroundTriangleList):Integer;
+var Batch,Level,C,I,T,X,Z,X0,Z0,X1,Z1:Integer;
+    A,B,D:TVector3;LX,LZ:Single;
+begin
+  Result:=0;
+  if (XMin>XMax) or (ZMin>ZMax) or (Materials=[]) then Exit;
+  for Batch:=0 to High(FBatches) do for Level:=0 to High(FBatches[Batch]) do
+    with FBatches[Batch][Level] do begin
+      if Length(Triangles)=0 then Continue;
+      X0:=Floor(XMin/Cell); Z0:=Floor(ZMin/Cell);
+      X1:=Floor(XMax/Cell); Z1:=Floor(ZMax/Cell);
+      for Z:=Z0 to Z1 do for X:=X0 to X1 do begin
+        if not Cells.TryGetValue(CellKey(X,Z),C) then Continue;
+        for I:=Offsets[C] to Offsets[C+1]-1 do begin
+          T:=Triangles[I];
+          if not (FGround.MatIdOf(FGround.Indices[3*T]) in Materials) then Continue;
+          A:=FGround.PositionOf(FGround.Indices[3*T]);
+          B:=FGround.PositionOf(FGround.Indices[3*T+1]);
+          D:=FGround.PositionOf(FGround.Indices[3*T+2]);
+          LX:=Min(A.X,Min(B.X,D.X)); LZ:=Min(A.Z,Min(B.Z,D.Z));
+          if (LX>XMax) or (LZ>ZMax) or (Max(A.X,Max(B.X,D.X))<XMin)
+            or (Max(A.Z,Max(B.Z,D.Z))<ZMin) then Continue;
+          { Use the first cell shared by the two rectangles. No visited
+            map per query and no mutation of the shared spatial index. }
+          if (X>X0) and (LX<X*Cell) or (Z>Z0) and (LZ<Z*Cell) then Continue;
+          if Result=Length(FaceIds) then SetLength(FaceIds,Max(16,Result*2));
+          FaceIds[Result]:=T;
+          Inc(Result)
+        end
+      end
+    end
+end;
 function TGroundSurfaceQuery.NearMaterial(const Point:TVector3; Radius:Single;
   MaterialId:Integer):Boolean;
+begin
+  if (MaterialId<0) or (MaterialId>=GROUND_MAT_COUNT) then Exit(False);
+  Result:=NearMaterials(Point,Radius,[MaterialId])
+end;
+
+function TGroundSurfaceQuery.NearMaterials(const Point:TVector3; Radius:Single;
+  Materials:TGroundMaterialSet):Boolean;
 var X,Z,X0,X1,Z0,Z1,CellIndex,B,L,I:Integer; R2:Double;
 
   function Edge(const A,B:TVector3):Boolean;inline;
@@ -210,7 +258,7 @@ var X,Z,X0,X1,Z0,Z1,CellIndex,B,L,I:Integer; R2:Double;
   begin
     Result:=False;
     K:=FGround.Indices[T*3];
-    if FGround.MatIdOf(K)<>MaterialId then Exit;
+    if not (FGround.MatIdOf(K) in Materials) then Exit;
     A:=FGround.PositionOf(K);
     B:=FGround.PositionOf(FGround.Indices[T*3+1]);
     C:=FGround.PositionOf(FGround.Indices[T*3+2]);

@@ -14,6 +14,16 @@ uses
   Classes, TrainerData, GameJournalWriter, GameActivitySource;
 
 type
+  { Compact storage for trainer counters in a decoded CSV. FIT sentinels
+    keep absent measurements separate from a real reading of zero. }
+  TJournalExtras = packed record
+    DeviceSeconds:Cardinal;
+    AvgPower,Calories:Word;
+    Resistance10:SmallInt;
+    AvgCadence,Moving:Byte;
+    Present:Boolean;
+  end;
+
   { Запись сессии прочитанная из CSV — используется FIT-writer'ом и
     очередью загрузки заездов. Совпадает с колонками CSV-журнала
     плюс абсолютный TimestampUtcUnix, восстановленный из имени файла +
@@ -37,9 +47,12 @@ type
     TimerActive:      Boolean;
     Lap:             Integer;
     TargetWatts:      Word;
+    Extras:           TJournalExtras;
     SourceFlags:      Byte; { cumulative provenance, survives crash/resume }
   end;
   TSensorSessionRecordArray = array of TSensorSessionRecord;
+
+  TJournalVisitor = procedure(const Sample:TSensorSessionRecord) of object;
 
   TSensorLog = class
   private
@@ -85,7 +98,8 @@ type
     procedure OpenFile;
     procedure WriteData(const Data:TTrainerDataRecord;ASlope:Single;Force:Boolean;SecondaryPower:Word);
     procedure FlushFrame;
-    class function ReadSession(const AFileName:string;TailOnly,StrictRead:Boolean):TSensorSessionRecordArray;
+    class function ReadSession(const AFileName:string;TailOnly,StrictRead:Boolean;
+      Visit:TJournalVisitor=nil):TSensorSessionRecordArray;
   public
     constructor Create(const ASessionDir: string = 'sessions'; ARiderIndex:Integer=0);
     destructor Destroy; override;
@@ -126,6 +140,7 @@ type
       session_YYYY-MM-DD_HH-MM-SS.csv (только так извлекается
       абсолютная отметка времени старта). }
     class function LoadSession(const AFileName: string;StrictRead:Boolean=False): TSensorSessionRecordArray;
+    class procedure VisitSession(const Path:string;Visit:TJournalVisitor);
     class function CanUploadIntervals(const Rows:TSensorSessionRecordArray):Boolean;
 
     { Извлечь абсолютное время старта из имени файла session_*.csv.
@@ -627,13 +642,21 @@ class function TSensorLog.LoadSession(
   const AFileName: string;StrictRead:Boolean): TSensorSessionRecordArray;
 begin Result:=ReadSession(AFileName,False,StrictRead);end;
 
-class function TSensorLog.ReadSession(const AFileName:string;TailOnly,StrictRead:Boolean):TSensorSessionRecordArray;
+class procedure TSensorLog.VisitSession(const Path:string;Visit:TJournalVisitor);
+begin
+  if Assigned(Visit) then ReadSession(Path,False,True,Visit);
+end;
+
+class function TSensorLog.ReadSession(const AFileName:string;TailOnly,StrictRead:Boolean;
+  Visit:TJournalVisitor):TSensorSessionRecordArray;
 var
   StartUnix: Int64;
   Lines: TStringList;
   I, FieldCount, Capacity, OutCount: Integer;
   Line: string;
   Parts: array of string;
+  PreviousTime:Double;
+  R:Double;
   Rec: TSensorSessionRecord;
   Elapsed:Double;
   Speed, Slope: Single;
@@ -688,6 +711,12 @@ var
     end;
     if not TryStrToInt(Trim(Parts[AIdx]), Result) then
       Result := ADefault;
+  end;
+
+  function Counter(AIdx,Invalid:Integer):Integer;
+  begin
+    Result:=PartInt(AIdx,-1);
+    if (Result<0) or (Result>=Invalid) then Result:=Invalid;
   end;
 
 begin
@@ -757,8 +786,9 @@ begin
     FieldCount := 14;
 
     Capacity := Lines.Count - 1;
-    SetLength(Result, Capacity);
+    if not Assigned(Visit) then SetLength(Result, Capacity);
     OutCount := 0;
+    PreviousTime := -1;
 
     for I := 1 to Lines.Count - 1 do
     begin
@@ -779,7 +809,8 @@ begin
       Distance := PartInt(8, 0);
       Slope    := PartFloat(9, 0);
       if IsNan(Elapsed)or IsInfinite(Elapsed)or(Elapsed<0)then Continue;
-      if(OutCount>0)and(Elapsed<Result[OutCount-1].ElapsedSec)then Continue;
+      if Elapsed<PreviousTime then Continue;
+      PreviousTime:=Elapsed;
 
       Rec.TimestampUtcUnix := StartUnix + Round(Elapsed);
       { Legacy hh:mm:ss rows remain readable, but have no unambiguous date
@@ -809,8 +840,24 @@ begin
       Rec.TimerActive:=not Rec.HasSessionState or(PartInt(14,0)<>0);
       Rec.Lap:=PartInt(15,0);Rec.TargetWatts:=EnsureRange(PartInt(16,0),0,65535);
 
-      Result[OutCount] := Rec;
-      Inc(OutCount);
+      with Rec.Extras do begin
+        Present:=True;
+        AvgPower:=Counter(3,$FFFF);
+        AvgCadence:=Counter(5,$FF);
+        Calories:=Counter(10,$FFFF);
+        Resistance10:=$7FFF;
+        R:=PartFloat(11,NaN);
+        if not IsNan(R) and (R>=-3276.8) and (R<=3276.6) then Resistance10:=Round(R*10);
+        DeviceSeconds:=$FFFFFFFF;
+        if Length(Parts)>12 then DeviceSeconds:=StrToDWordDef(Trim(Parts[12]),$FFFFFFFF);
+        Moving:=Counter(13,$FF);
+        if Moving>1 then Moving:=$FF;
+      end;
+      if Assigned(Visit) then Visit(Rec)
+      else begin
+        Result[OutCount] := Rec;
+        Inc(OutCount);
+      end;
     end;
 
     SetLength(Result, OutCount);

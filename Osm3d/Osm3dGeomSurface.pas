@@ -364,7 +364,10 @@ begin
   if Tags.HasKey('man_made') then
   begin
     V := Tags.GetLower('man_made');
-    if V = 'bridge' then Exit(AreaSurface(lkPavementArea));
+    { A bridge outline describes a structure ABOVE the ground. Its deck
+      is emitted from bridge ways. Paving the polygon here replaces the
+      river or road under it and leaves a concrete rectangle in the water. }
+    if V = 'bridge' then Exit(lkNone);
     if V = 'pier' then Exit(AreaSurface(lkPavementArea));
   end;
   if Tags.HasKey('area:highway') then

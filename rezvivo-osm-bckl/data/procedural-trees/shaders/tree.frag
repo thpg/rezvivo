@@ -449,6 +449,16 @@ void main() {
                     leafRGB=relightLOD(leafRGB,vLODLayer+12.,true);
                 if(fruitCoverage>0.)fruitRGB=relightLOD(fruitRGB,vLODLayer+24.,false); }
             leafRGB*=canopyLight();
+            if(vSpecies==6) {
+                // In a low thicket the bottom shoots shade one another.
+                // A filtered card loses that contrast when the individual
+                // sprays are averaged. Keep the exposed tips and the same
+                // coverage mask as the shadow, including bare winter wood.
+                float outer=smoothstep(.22,.96,vCrownLight.x+.09*vCrownLight.y);
+                vec3 cavity=mix(vec3(.35,.47,.62),vec3(1.,1.02,.97),outer);
+                float closePack=smoothstep(.18,.84,foliage.a);
+                leafRGB*=mix(vec3(1.),cavity,.52+.48*closePack);
+            }
         if(vShoot.x>0.){
             float height=clamp(vCrownLight.x,0.,1.);
             float cap=height*(1.-height)*4.;

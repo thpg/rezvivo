@@ -212,6 +212,46 @@ begin
   Writeln('PASS through chain avoids parallel roads/sidewalks and preserves actual branch');
 end;
 
+procedure CheckDeckMerge(Reverse:Boolean);
+var I,J:Integer; P:TVector3;
+
+  procedure Road(X0,Z0,X1,Z1:Single; Id,A,B:Int64; Width:Single; Deck:Boolean);
+  begin
+    Segment(X0,Z0,X1,Z1,Id,Deck,Width);
+    Segs[High(Segs)].MotorA:=A;Segs[High(Segs)].MotorB:=B;
+  end;
+
+begin
+  Segs:=nil;
+  Road(0,-90,0,0,701,1,2,18,False);
+  Road(0,0,0,40,702,2,3,18,True);
+  Road(0,40,0,160,702,3,4,18,True);
+  Road(-10,-52,-10,0,703,5,6,4,False);
+  Road(-10,0,0,40,704,6,3,4,True);
+  SetLength(Raw,49);
+  for I:=0 to High(Raw) do begin
+    J:=I;if Reverse then J:=High(Raw)-I;
+    Raw[J]:=Projection.Unproject(EnsureRange((I-22)*1.0,-10.0,0.0)+0.08*(I mod 3-1),4*(I-12));
+  end;
+  Snap;
+  for I:=0 to High(Raw) do begin
+    J:=I;if Reverse then J:=High(Raw)-I;
+    P:=Projection.Project(Centers[J]);
+    Check((Projection.Project(Raw[J])-P).Length<0.25,
+      Format('bridge merge moved fix %d to %d (reverse %s)',[I,Ways[J],BoolToStr(Reverse,True)]));
+    if I<12 then Check(Ways[J]=703,'lost single lane approach');
+    if (I>12) and (I<22) then Check(Ways[J]=704,'lost elevated slip lane');
+    if I>22 then Check(Ways[J]=702,'missed main deck');
+  end;
+  { An isolated GPS error above a parallel motor road under the deck
+    must not turn a through ride into a slip-road exit. }
+  Road(2,0,2,160,705,7,8,4,False);
+  for I:=0 to High(Raw) do Raw[I]:=Projection.Unproject(2*Ord(I=25),3*I);
+  Snap;
+  for I:=0 to High(Raw) do Check(Ways[I]=702,'disconnected lower road stole deck');
+  Writeln('PASS single-lane interior deck merge and disconnected underpass, reverse=',Reverse);
+end;
+
 procedure CheckShallowFork;
 var I: Integer; P:TVector3;
 begin
@@ -247,5 +287,6 @@ begin
     CheckCarriagewayChain;
     CheckShallowFork;
     CheckSplitWays;
+    CheckDeckMerge(False);CheckDeckMerge(True);
   finally Projection.Free end;
 end.

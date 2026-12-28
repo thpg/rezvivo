@@ -64,6 +64,9 @@ type
     FSteeringCorners: array of Boolean;
     FCornerDistance: array of Single;
     FBendSpeedSquared: array of Single;
+    FLaneCorners: array of record
+      JoinFactor, EntrySpeedSquared: Single;
+    end;
     FPreparedBuildingRoute: Boolean;
     FOutAndBack: Boolean;
     FTurnaroundIndex: Integer;
@@ -79,6 +82,7 @@ type
     FWobblePhase: Single;     { seconds into periodic test sine }
     function GetFollowPointWorld(Index: Integer): TVector3;
     procedure BuildNarrowPassages;
+    function LaneCorner(const Pos:TPathPosition;Offset:Single;out Join,Lead,Entry:Single):Boolean;inline;
     procedure BakeSteeringProfile;
     function GetPointCount: Integer;
   public
@@ -194,7 +198,7 @@ type
     { Only a fully mapped segment of a prepared path permits lateral
       steering. Placement and collision forecasts must use the same width. }
     function TrafficWidthAt(const Pos:TPathPosition):Single;
-    function BendSpeedSquaredAt(const Pos:TPathPosition):Single;
+    function BendSpeedSquaredAt(const Pos:TPathPosition;LaneOffset:Single=0):Single;
     procedure LimitCornerExitSpeed(const RiderPos,Heading:TVector3);
     function TrafficStation(const Pos:TPathPosition;out RouteKey:QWord):Single;
     function SignedLegStation(const Pos:TPathPosition):Single;
@@ -244,6 +248,7 @@ const
   RouteAverageSamples = 16;
   RouteDirectionSmoothness = 5.0;
 
+function TaperedLaneOffset(Offset,HereWidth,AheadWidth:Single):Single;inline;
 function RiderLaneChangeSeconds(ShiftM: Single): Single;
 function RiderLaneChangeDistance(ShiftM,Speed:Single):Single;
 
@@ -274,6 +279,7 @@ uses
 const
   BendSampleDistance = 6.0; { metres on either side of a route vertex }
   BendPlanLateralAccel = 0.8 * RouteComfortLateralAccel; { leave steering authority for tracking the lane }
+  TurnLeadIn = 3.5; { distance to the tangent intersection at steering onset }
   BendBrakingAccel = 3.0; { m/s² }
 
 var
@@ -285,6 +291,22 @@ var
     FindPath fullscan still default ON (helps re-ride teleport; not the yaw root). }
   GPathRoadPriorityPull: Boolean = False;
   GPathFindFullRescan: Boolean = True;
+
+{ The location selected by the direction follower is several metres
+  ahead. A turn from a trunk road to a narrow exit can halve the
+  available space in that distance. Keep the same fraction of the
+  usable half-width. A missing width or a checked verge path is not a
+  lane taper. Both motion and the traffic preview use this function. }
+function TaperedLaneOffset(Offset,HereWidth,AheadWidth:Single):Single;
+const EdgeMargin=0.4;
+var Edge:Single;
+begin
+  Result:=Offset;
+  if (AheadWidth<=0) or (AheadWidth>=HereWidth) or (Offset=0) then Exit;
+  Edge:=HereWidth*0.5-EdgeMargin;
+  if (Edge<=0) or (Abs(Offset)>Edge+0.001) then Exit;
+  Result:=Offset*(Max(0,AheadWidth*0.5-EdgeMargin)/Edge)
+end;
 
 function RiderLaneChangeSeconds(ShiftM: Single): Single;
 begin
@@ -401,7 +423,7 @@ begin
   SetLength(FPointCenters, 0);
   SetLength(FWorldPoints, 0);
   FFitLoad:=Default(TFitLoadProfile);FFitLoadStations:=nil;FFitLoadReversed:=False;
-  FSteeringCorners:=nil; FCornerDistance:=nil; FBendSpeedSquared:=nil;
+  FSteeringCorners:=nil; FCornerDistance:=nil; FBendSpeedSquared:=nil; FLaneCorners:=nil;
   FPassages:=nil; FPassageDistances:=nil; FMirroredRoute:=False;
   FPreparedBuildingRoute:=False;
   FOutAndBack:=False;
@@ -774,6 +796,27 @@ var
   RouteLength,SampleDistance,CornerDist,InM,OutM,Turn,LengthM: Single;
   Center,Incoming,Outgoing: TVector3;
 
+  { Store the signed tangent offset per metre of lane displacement.
+    The half-angle determines both the lane intersection and the
+    radius of a turn started TurnLeadIn metres before it. This geometry
+    is shared by the speed planner, steering and all forecast samples. }
+  procedure BakeLaneCorner;
+  var D:Single;Next:TPathPosition;InDir,OutDir:TVector3;
+  begin
+    FLaneCorners[I].JoinFactor:=0;
+    FLaneCorners[I].EntrySpeedSquared:=0;
+    if (I=0) or (I>=C-1) or (InM<=0.001) or (OutM<=0.001) then Exit;
+    Next.Segment:=I;Next.T:=0;
+    if (TrafficWidthAt(Next)<3.5) or (FollowTangent(Next).Length<MinLookAhead) then Exit;
+    InDir:=NormalizeXZ(Incoming);OutDir:=NormalizeXZ(Outgoing);
+    D:=TVector3.DotProduct(InDir,OutDir);
+    if (D>0.8) or (D< -0.5) then Exit;
+    FLaneCorners[I].JoinFactor:=(InDir.X*OutDir.Z-InDir.Z*OutDir.X)/(1+D);
+    if D<0.5 then
+      FLaneCorners[I].EntrySpeedSquared:=Max(4.0,
+        BendPlanLateralAccel*TurnLeadIn*Sqrt((1+D)/(1-D)));
+  end;
+
   { Each sampling cursor moves forward once around the route, including runs
     of repeated points. All geometry work happens in the bake. }
   function SampleAt(Station: Single; var Segment: Integer): TVector3;
@@ -797,6 +840,7 @@ begin
   AheadSegment:=0;
   SetLength(FSteeringCorners,C);
   SetLength(FBendSpeedSquared,C);
+  SetLength(FLaneCorners,C);
   for I:=0 to C-1 do
   begin
     Center:=GetFollowPointWorld(I);
@@ -804,6 +848,7 @@ begin
     Outgoing:=GetFollowPointWorld((I+1) mod C)-Center;
     Incoming.Y:=0; Outgoing.Y:=0;
     InM:=Incoming.Length; OutM:=Outgoing.Length;
+    BakeLaneCorner;
     FSteeringCorners[I]:=FPreparedBuildingRoute and (InM>0.01) and (OutM>0.01) and
       (((PointWidth(I)=0) and
         (TVector3.DotProduct(Incoming,Outgoing)<0.8660254*InM*OutM)) or
@@ -915,8 +960,37 @@ begin
   end;
 end;
 
-function TGamePath.BendSpeedSquaredAt(const Pos:TPathPosition):Single;
-var I,J:Integer; SegmentLength,Along:Single;
+{ A sharp inside lane can run close to the curb while other riders
+  occupy the rest of the road. Use the same tangent join, lead-in
+  and arc speed for trajectory prediction and the bicycle itself. }
+function TGamePath.LaneCorner(const Pos:TPathPosition;Offset:Single;
+  out Join,Lead,Entry:Single):Boolean;
+var J:Integer;Width:Single;
+begin
+  Result:=False;
+  J:=Pos.Segment+1;
+  if (J>=PointCount-1) or (FLaneCorners[J].JoinFactor=0) then Exit;
+  Width:=TrafficWidthAt(Pos);
+  if Width<3.5 then Exit;
+  Join:=Offset*FLaneCorners[J].JoinFactor;
+  Entry:=FLaneCorners[J].EntrySpeedSquared;
+  Lead:=TurnLeadIn;
+  if Join<0 then begin
+    { On the outside the same arc extends by the lane offset. }
+    if Entry>0 then Entry:=Entry+Abs(Offset)*BendPlanLateralAccel;
+    Join:=0;
+  end else if Entry>0 then begin
+    { For a circular turn through 60..120 degrees the apex cuts
+      inside the offset tangents by at most one third of the
+      lead-in. Leave a small margin for wheel tracking. }
+    Lead:=EnsureRange(3*(0.5*Width-Abs(Offset)-0.12),1.3,TurnLeadIn);
+    Entry:=Max(2.25,Entry*(Lead/TurnLeadIn));
+  end;
+  Result:=True;
+end;
+
+function TGamePath.BendSpeedSquaredAt(const Pos:TPathPosition;LaneOffset:Single):Single;
+var I,J:Integer; SegmentLength,Along,Join,Lead,Entry:Single;
 begin
   if PointCount<2 then Exit(1e30);
   if not FWorldPointsBaked then BakeWorldPoints;
@@ -928,6 +1002,9 @@ begin
   else begin
     { A long straight between two slow corners can be ridden at full power. }
     Result:=FBendSpeedSquared[J]+2*BendBrakingAccel*(SegmentLength-Along);
+    if (FLaneCorners[J].EntrySpeedSquared>0) and (FBendSpeedSquared[J]<Sqr(4.0)) and
+       LaneCorner(Pos,LaneOffset,Join,Lead,Entry) then
+      Result:=Min(Result,Entry+2*BendBrakingAccel*Max(0,SegmentLength-Along-(Join+Lead)));
     if (Along<BendSampleDistance) and (FBendSpeedSquared[I]<Result) then
       Result:=FBendSpeedSquared[I]+(Result-FBendSpeedSquared[I])*(Along/BendSampleDistance);
   end;
@@ -938,9 +1015,28 @@ end;
   still points across it. Reserve the curvature needed to reach the
   steering target (chord = 2 R sin(angle)) until the heading catches up. }
 procedure TGamePath.LimitCornerExitSpeed(const RiderPos,Heading:TVector3);
-var D:TVector3;ChordSq,Across,Along,LimitSq:Single;
+var D:TVector3;ChordSq,Across,Along,LimitSq,Alignment:Single;
+  I:Integer;
 begin
-  if not FPreparedBuildingRoute or (FTurnaroundIndex>=0) then Exit;
+  if FTurnaroundIndex>=0 then Exit;
+  { Raw long arms have no intermediate samples for the steering exit.
+    On a densely sampled track the bend profile already follows the
+    changing tangents and an ordinary lane change must remain possible. }
+  if not FPreparedBuildingRoute and ((PointCount<3) or
+     (TrafficWidthAt(FPosition)<3.5) or
+     (FollowTangent(FPosition).Length<=2*BendSampleDistance)) then Exit;
+  { Inside wheels project onto the departure leg before the heading
+    has turned. Keep the apex speed while still crossing the new lane,
+    then release continuously as the bicycle aligns with the road. }
+  I:=FPosition.Segment;
+  if (I>0) and (I<PointCount-1) and (FBendSpeedSquared[I]<Sqr(5.0)) and
+     (FPosition.T*(FPassageDistances[I+1]-FPassageDistances[I])<10) and
+     (TrafficWidthAt(FPosition)>=3.5) then begin
+    Alignment:=TVector3.DotProduct(Heading,FollowDirectionXZ(FPosition));
+    if Alignment<0.92 then
+      SteeringSpeedLimit:=Min(SteeringSpeedLimit,Sqrt(FBendSpeedSquared[I])+
+        4*Max(0,Alignment-0.45));
+  end;
   { Restrict the extra cap to the slow bend profile. A routine lane
     change on a straight should not be treated as an apex. }
   if SteeringSpeedLimit>=8.0 then Exit;
@@ -1473,6 +1569,16 @@ var
       (TVector3.DotProduct(FollowDirectionXZ(OnLeg),FollowDirectionXZ(Next))< -0.82)
   end;
 
+  procedure AnticipateInsideCorner;
+  var Join,Lead,Entry,Leg:Single;
+  begin
+    Leg:=FollowTangent(FPosition).Length;
+    if ((1-FPosition.T)*Leg>10) or
+       not LaneCorner(FPosition,ALaneOffset,Join,Lead,Entry) then Exit;
+    if (Entry>0) and (Leg>2*BendSampleDistance) then
+      LookAhead:=EnsureRange(Join+Lead,MinLookAhead+Lead-TurnLeadIn,9.0)
+    else if Join>0 then LookAhead:=Max(LookAhead,Min(9.0,Join+TurnLeadIn));
+  end;
   procedure FollowInsideCorner;
   var
     ExitPos, Closest: TPathPosition;
@@ -1483,8 +1589,12 @@ var
     { The inside lane reaches the outgoing street before the centreline does.
       A target just past the vertex on the centreline can be behind the bike
       on its own lane and command a full turn around the target. }
-    if (not FPreparedBuildingRoute) or KeepCorner or
-       (CarrotPos.Segment=FPosition.Segment) then Exit;
+    if KeepCorner or (CarrotPos.Segment=FPosition.Segment) then Exit;
+    if not FPreparedBuildingRoute and
+       ((PointCount<3) or (CarrotPos.Segment<>FPosition.Segment+1) or
+        (CarrotPos.Segment>=PointCount-1) or
+        (TrafficWidthAt(FPosition)<3.5) or (TrafficWidthAt(CarrotPos)<3.5) or
+        (TVector3.DotProduct(FollowDirectionXZ(FPosition),PathDir)< -0.5)) then Exit;
     if TVector3.DotProduct(FollowDirectionXZ(FPosition),PathDir)>0.5 then Exit;
     Along:=TVector3.DotProduct(CarrotWorld-WorldPosition,PathDir);
     Extra:=Min(3.0,LookAhead*0.5)-Along;
@@ -1534,7 +1644,7 @@ begin
   if not FWorldPointsBaked then BakeWorldPoints;
 
   FPosition:=ClampPathPosition(FPosition);
-  SteeringSpeedLimit:=Sqrt(BendSpeedSquaredAt(FPosition));
+  SteeringSpeedLimit:=Sqrt(BendSpeedSquaredAt(FPosition,ALaneOffset));
   LookAhead := MinLookAhead + CurrentSpeed * LookAheadPerSpeed;
   if TrafficLookAhead>0 then LookAhead:=Min(LookAhead,TrafficLookAhead)
   else begin
@@ -1544,6 +1654,7 @@ begin
     EdgeRoom:=RoadWidthAt(FPosition)*0.5-Abs(ALaneOffset);
     if EdgeRoom>0 then LookAhead:=Min(LookAhead,
       Max(2.5,SteeringSpeedLimit*Sqrt(2.0*EdgeRoom/BendPlanLateralAccel)));
+    AnticipateInsideCorner;
   end;
   CarrotPos := FPosition;
   { Prepared detours contain mandatory bends. Do not aim through the next
@@ -1586,7 +1697,9 @@ begin
   AllowLateral:=(not FPreparedBuildingRoute) or
     ((TrafficWidthAt(FPosition)>0) and (TrafficWidthAt(CarrotPos)>0));
   LaneShift:=ALaneOffset;
-  if not AllowLateral then LaneShift:=0;
+  if not AllowLateral then LaneShift:=0
+  else if (LaneShift<>0) and (Length(FPointWidths)>1) then
+    LaneShift:=TaperedLaneOffset(LaneShift,TrafficWidthAt(FPosition),TrafficWidthAt(CarrotPos));
   LastLaneOffsetM:=LaneShift;
   if Abs(LaneShift)>0.001 then CarrotWorld:=CarrotWorld+RightVec*LaneShift;
   if AllowLateral then FollowInsideCorner;

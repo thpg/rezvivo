@@ -14,7 +14,7 @@ type
   TProceduralEntry = record
     Instance: TreeModel.TTreeInstance;
     Position: TTreeWorldPosition;
-    Radius, Height: Single;
+    Radius, Height, BranchScale: Single;
     Bounds: TBox3D;
     Detail: TProceduralDetail;
     ShadowBucket: Cardinal;
@@ -475,6 +475,7 @@ begin
       A:=ResolveTreeParams(C.Entries[J].Instance,FProfiles[C.Entries[J].Instance.Species]);
       C.Entries[J].ShadowBucket:=TreeModel.Hash32(A.Seed) and 3;
       C.Entries[J].Height:=A.Height;
+      C.Entries[J].BranchScale:=BranchRangeScale(C.Shrub,A.Height);
       C.Entries[J].Radius:=Max(A.Height,A.Height*A.CrownSpread)*1.5;
       P:=WorldPos(C.Entries[J].Position);
       B.Data[0]:=P-Vector3(C.Entries[J].Radius,2,C.Entries[J].Radius);
@@ -531,7 +532,7 @@ procedure TOsmProceduralVegetation.Plan(const Camera: TVector3;const Frustum:TFr
 type TCandidate=record Cell:TProceduralCell;Entry:Integer;Distance,Priority,PrepareDistance:Single;FutureOnly:Boolean;end;
 var Candidates:array of TCandidate;
     N,I,K,ActiveCount,CurrentCount:Integer;C:TProceduralCell;D:TProceduralDetail;
-    Dist,CacheDistance,Preload,TotalWeight,FutureWeight,Weight,FutureDistance,FollowDistance:Single;
+    Dist,CacheDistance,Preload,EntryPreload,TotalWeight,FutureWeight,Weight,FutureDistance,FollowDistance:Single;
     IsCurrent,IsFuture:Boolean;
     Predicted,TreePosition:TVector3;Started:TTimerResult;
     FuturePath,FollowPath:TCameraPrefetchPath;
@@ -570,11 +571,12 @@ begin
       D:=C.Entries[I].Detail;
       { Build before an atlas enters the visible transition. A small exit
         margin reuses completed buffers when the camera turns or oscillates. }
-      IsCurrent:=(CacheDistance<=Preload)or((D<>nil)and(D.Renderer<>nil)and(CacheDistance<=Preload*1.12));
+      EntryPreload:=BranchPreload(C.Entries[I].BranchScale,ProceduralTreeDistance,Preload);
+      IsCurrent:=(CacheDistance<=EntryPreload)or((D<>nil)and(D.Renderer<>nil)and(CacheDistance<=EntryPreload*1.12));
       FutureDistance:=MaxSingle;
-      if FHaveFuture and CameraPrefetchPathNear(FuturePath,TreePosition,Preload)then
+      if FHaveFuture and CameraPrefetchPathNear(FuturePath,TreePosition,EntryPreload)then
         FutureDistance:=CameraPrefetchPathDistance(FuturePath,TreePosition);
-      IsFuture:=FHaveFuture and(FutureDistance<=Preload);
+      IsFuture:=FHaveFuture and(FutureDistance<=EntryPreload);
       if not IsCurrent and not IsFuture then Continue;
       if N=Length(Candidates) then SetLength(Candidates,Max(128,N*2));
       Candidates[N].Cell:=C;Candidates[N].Entry:=I;Candidates[N].Distance:=Dist;
@@ -588,9 +590,9 @@ begin
         Candidates[N].Priority:=25+(Candidates[N].Priority-25)*3;
       if not IsCurrent then begin
         Candidates[N].Priority:=100000+FutureDistance;
-        if FFuture.HasFollow and CameraPrefetchPathNear(FollowPath,TreePosition,Preload)then begin
+        if FFuture.HasFollow and CameraPrefetchPathNear(FollowPath,TreePosition,EntryPreload)then begin
           FollowDistance:=CameraPrefetchPathDistance(FollowPath,TreePosition);
-          if FollowDistance<=Preload then Candidates[N].Priority:=50000+FollowDistance;
+          if FollowDistance<=EntryPreload then Candidates[N].Priority:=50000+FollowDistance;
         end;
         Candidates[N].PrepareDistance:=FutureDistance;
         FutureWeight:=FutureWeight+CacheWeight(FutureDistance);
@@ -620,7 +622,7 @@ begin
       Trunc(Min(FCacheBudget div 2,Int64(64)*1024*1024)*Weight/Max(1,FutureWeight))));
     D.TargetBytes:=(D.TargetBytes div 64)*64;
     D.Enabled:=not D.FutureOnly and((K<ActiveCount) or (Dist<=25));
-    if D.Enabled then D.Wanted:=ProceduralTreeQuality(Dist);
+    if D.Enabled then D.Wanted:=ProceduralTreeQuality(Dist/C.Entries[I].BranchScale);
     if D.Returning and (D.Wanted>0.35) and (D.Quality=0) then FReturnPending:=True;
   end;
   FPlanTime:=FSeconds+FLoad.PlanInterval;
@@ -927,7 +929,7 @@ function TOsmProceduralVegetation.PrepareFutureView(const Request:TCameraPrefetc
 var I,J,Budget,N,PriorityPass,CellIndex,CellCount:Integer;PrimaryVisible,FollowVisible,NearPrimary,NearFollow:Boolean;Vw:TCameraPrefetchView;OnlyPrimary,OnlyFollow:TCameraPrefetchRequest;C:TProceduralCell;D:TProceduralDetail;S:TTreeSpecies;
     Frusta:array[0..CameraPrefetchMaxViews-1]of TFrustum;
     P,V,U,TreePosition:TVector3;FutureVisible,Ready,NeedPacked:Boolean;Tick:QWord;Origin:TTreeWorldPosition;
-    PrimaryPath,FollowPath:TCameraPrefetchPath;PrimaryDistance,FollowDistance:Single;
+    PrimaryPath,FollowPath:TCameraPrefetchPath;PrimaryDistance,FollowDistance,EntryRange:Single;
     UploadStarted:TTimerResult;UploadMS,UploadBudgetMS:Double;
 begin
   Result:=True;FollowReady:=Request.HasFollow;
@@ -1014,15 +1016,16 @@ begin
     if ProceduralVegetationActive and(NearPrimary or NearFollow)then
     for I:=0 to C.Count-1 do begin
       TreePosition:=WorldPos(C.Entries[I].Position);PrimaryDistance:=MaxSingle;FollowDistance:=MaxSingle;
-      if NearPrimary and CameraPrefetchPathNear(PrimaryPath,TreePosition,ProceduralTreeDistance+8)then
+      EntryRange:=ProceduralTreeDistance*C.Entries[I].BranchScale+8;
+      if NearPrimary and CameraPrefetchPathNear(PrimaryPath,TreePosition,EntryRange)then
         PrimaryDistance:=CameraPrefetchPathDistance(PrimaryPath,TreePosition);
-      if NearFollow and CameraPrefetchPathNear(FollowPath,TreePosition,ProceduralTreeDistance+8)then
+      if NearFollow and CameraPrefetchPathNear(FollowPath,TreePosition,EntryRange)then
         FollowDistance:=CameraPrefetchPathDistance(FollowPath,TreePosition);
-      if Min(PrimaryDistance,FollowDistance)<=ProceduralTreeDistance+8 then begin
+      if Min(PrimaryDistance,FollowDistance)<=EntryRange then begin
         Inc(FFutureWanted);D:=C.Entries[I].Detail;
         if(D<>nil)and(D.Renderer<>nil)then Inc(FFutureReady)else begin
-          if PrimaryDistance<=ProceduralTreeDistance+8 then Result:=False;
-          if FollowDistance<=ProceduralTreeDistance+8 then FollowReady:=False;
+          if PrimaryDistance<=EntryRange then Result:=False;
+          if FollowDistance<=EntryRange then FollowReady:=False;
         end;
       end;
     end;
@@ -1442,7 +1445,7 @@ begin
         else if D.LeafFraction<Target then D.LeafFraction:=Min(Target,D.LeafFraction+FDelta*0.6)
         else D.LeafFraction:=Max(Target,D.LeafFraction-FDelta*0.6);
         D.NeedleDetail:=NearNeedleDetail(LeafDistance);
-        if D.InRange and D.Enabled then D.Wanted:=ProceduralTreeQuality(D.Distance)
+        if D.InRange and D.Enabled then D.Wanted:=ProceduralTreeQuality(D.Distance/D.Cell.Entries[D.Entry].BranchScale)
         else D.Wanted:=0;
         Target:=Min(D.Wanted,D.BuiltQuality);
         if D.Renderer=nil then Target:=0;
