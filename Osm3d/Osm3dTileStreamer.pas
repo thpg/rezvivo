@@ -276,6 +276,8 @@ type
       батчи не должны немедленно попадать обратно в скан-окно.
       0 = неактивен. Плавно отпускается в Pump, когда давление ушло. }
     FLoadClampM: Double;
+    FReserveUntil: QWord;
+    FReserveForNextTile: Boolean;
 
     { Камера в тайловых единицах — кэш для сортировки очереди аплоада по
       близости (ставится в Pump). }
@@ -404,6 +406,11 @@ type
     { Карта эвиктнула сцену тайла мимо штатной очереди (давление памяти):
       убрать слот, чтобы состояние стримера осталось консистентным. }
     procedure NotifySceneEvicted(const AId: TGeoTileId);
+    { Main thread. Only mounted scenes outside current/predicted demand. }
+    function ColdScene(const AId:TGeoTileId):Boolean;
+    { The map samples pressure once for the current tick. The pump and all
+      camera predictions see the same prefetch policy until the next tick. }
+    procedure ReserveForNextTile(Pressure:Boolean; NowMs:QWord);
     { Сжать радиусы загрузки (upload + префетч) до AMaxM. }
     procedure ClampLoadRadius(AMaxM: Double);
 
@@ -1393,6 +1400,29 @@ begin
   end;
 end;
 
+function TTileStreamer.ColdScene(const AId:TGeoTileId):Boolean;
+var Slot:TTileSlot; DX,DY,RangeM,BufferM:Double;
+begin
+  Result:=False;
+  if (FPrevEdgeM<1) or (FFrame<=EvictLagFrames) or
+     FPinned.ContainsKey(AId.ToKey) then Exit;
+  if FTiles.TryGetValue(AId.ToKey,Slot) and
+     ((Slot.State<>tssUploaded) or (FFrame-Slot.LastWantedFrame<=EvictLagFrames)) then Exit;
+  { Use the same slippy projection as Pump and the full, unclamped radius.
+    Allow turning back across the prefetch boundary. Protect the entire
+    camera tile and its neighbours near a border, also at low zoom. }
+  DX:=Abs(FPrevCamE-(AId.TX+0.5)*FPrevEdgeM);
+  DY:=Abs(FPrevCamN-(AId.TY+0.5)*FPrevEdgeM);
+  RangeM:=Max(NearRadius,ForwardRadius);
+  { Keep at least 160 m of travel outside the entire forward envelope,
+    in addition to the unwanted-frame delay and the 900 m edge guard.
+    A full 22 percent of the tile edge held an obsolete city block for
+    almost another minute while a fifth detailed tile was being decoded. }
+  BufferM:=EnsureRange(FPrevEdgeM*0.08,160.0,320.0);
+  Result:=(Sqr(DX)+Sqr(DY)>Sqr(RangeM+BufferM)) and
+    (Sqr(Max(0.0,DX-FPrevEdgeM*0.5))+Sqr(Max(0.0,DY-FPrevEdgeM*0.5))>Sqr(900.0));
+end;
+
 procedure TTileStreamer.NotifySceneEvicted(const AId: TGeoTileId);
 var
   Key: Int64;
@@ -1999,6 +2029,15 @@ begin
   FWakeGen.SetEvent;
 end;
 
+procedure TTileStreamer.ReserveForNextTile(Pressure:Boolean; NowMs:QWord);
+const HoldMs = 15000;
+begin
+  { Avoid repeatedly crossing the allocation threshold while unloading
+    a tile and allocating a new one at the boundary of the detail window. }
+  if Pressure then FReserveUntil := NowMs + HoldMs;
+  FReserveForNextTile := NowMs < FReserveUntil;
+end;
+
 function TTileStreamer.TCameraKeyhole.DemandDistance(TX, TY: Integer): Double;
 begin
   { A large tile can contain the camera even if its centre lies beyond
@@ -2018,6 +2057,15 @@ begin
   Result.UploadM := UploadRadius;
   Result.NearM := NearRadius;
   Result.ForwardM := ForwardRadius;
+  { The outer band is speculative. In dense scenes five tile centres can
+    enter its disc near the centre of one large tile. Under pressure shorten
+    only this lead, by at most 10 percent. A disc smaller than one grid step
+    admits at most four centres. Keep the entire near ring, the camera tile,
+    pinned requests, and the original eviction boundary. A hard clamp from
+    the existing emergency eviction policy still takes precedence below. }
+  if FReserveForNextTile then
+    Result.ForwardM := Min(Result.ForwardM,
+      Max(Result.NearM, Max(Result.EdgeM * 0.98, Result.ForwardM * 0.90)));
   if FLoadClampM > 0 then begin
     Result.UploadM := Min(Result.UploadM, FLoadClampM);
     Result.NearM := Min(Result.NearM, FLoadClampM);

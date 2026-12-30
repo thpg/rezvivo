@@ -468,6 +468,9 @@ begin
     Exit;
   end;
   if not FRiders[AHandle].BypassActive then begin
+    { Do not replace a rolling pass with a late, opposite shoulder turn.
+      A stalled retry or a slow approach may still request a checked detour. }
+    if not Replan and RollingPastStoppedCar(FRiders[AHandle],FRiders[Blocker]) then Exit;
     HaveLane:=False;
     for L:=0 to FLaneCount-1 do if LaneClear(AHandle,L,Horizon)then begin HaveLane:=True;Break end;
     { A nominally clear slot is not proof that a close bicycle can reach it

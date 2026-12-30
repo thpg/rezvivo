@@ -9,8 +9,9 @@ unit Osm3dArchitecture;
   Baked surface wire format (existing lossless float UV channel):
     U = RGB24 integer; V = -(1000000 + roughnessByte + metalByte*256 +
                              surfaceKind*65536).
-  Values are exact float32 integers. All corners of a triangle agree; the
-  building vertex shader forwards the payload with flat interpolation.
+  Grid surfaces 7 and 9..15 use PanelUV in Osm3dLandmarkMesh instead of
+  finish bytes. Values are exact float32 integers. The vertex shader
+  separates local coordinates and forwards the remaining payload flat.
   This leaves ordinary UVs and the v3 tile container unchanged. }
 interface
 uses Classes, SysUtils, Math, fpjson, CastleVectors, Osm3dGeoMath, Osm3dGeomMesh,

@@ -20,6 +20,7 @@ type
     procedure Start(var State:TPeopleLensState;const P,InitialVelocity:TVector3;
       Dt:Single;Shot:Cardinal;Chase:Boolean);
     procedure Offer(const Feet,Fwd:TVector3;Speed,Height:Single;OnFoot:Boolean);
+    procedure OfferVehicle(const Base,Fwd,Size:TVector3;Speed:Single);
     function Resolve(var State:TPeopleLensState;Dt:Single):Single;
   end;
 { Lens and near plane against a conservative moving rider envelope. This is
@@ -79,6 +80,40 @@ begin
   Weight:=Falloff(Sqrt(R2),Radius,Radius+0.42)*Falloff(TimeToPass,0.12,0.74);
   Lift:=(Top-EnsureRange(V.Y*T,-0.65,0.65))*Weight;
   if Lift>Predicted then Predicted:=Lift;
+end;
+
+{ A camera tracking in the neighbouring traffic lane can be overtaken
+  itself. Sweep its uncorrected position relative to the footprint of
+  the car. A long van must not push the lens up in the adjacent lane. }
+procedure TPeopleLensPath.OfferVehicle(const Base,Fwd,Size:TVector3;Speed:Single);
+const Horizon=0.86;
+var D,V,F,R:TVector3;
+    X,Z,VX,VZ,HX,HZ,T,Miss,Roof,Weight,Len:Single;
+  function Entry(P,Rate,Half:Single):Single;inline;
+  begin
+    if (Abs(P)<=Half) or (P*Rate>=0) or (Abs(Rate)<0.001) then Exit(0);
+    Result:=(Abs(P)-Half)/Abs(Rate)
+  end;
+begin
+  D:=Origin-Base;
+  if (D.Y< -0.3) or (D.Y>Size.Y+0.95) then Exit;
+  Len:=Sqr(Fwd.X)+Sqr(Fwd.Z);
+  if Len<0.0001 then Exit;
+  F:=Vector3(Fwd.X,0,Fwd.Z)/Sqrt(Len);
+  R:=Vector3(-F.Z,0,F.X);
+  V:=Velocity-Fwd*Speed;
+  X:=TVector3.DotProduct(D,R);Z:=TVector3.DotProduct(D,F);
+  VX:=TVector3.DotProduct(V,R);VZ:=TVector3.DotProduct(V,F);
+  HX:=0.5*Size.X+0.20;HZ:=0.5*Size.Z+0.20;
+  Roof:=Size.Y+0.39-D.Y;
+  if (Abs(X)<=HX) and (Abs(Z)<=HZ) then Required:=Max(Required,Roof);
+  { Keep the falloff continuous when an edge is missed by a few cm.
+    Use the later axis entry so both dimensions agree on the time. }
+  T:=Min(Horizon,Max(Entry(X,VX,HX),Entry(Z,VZ,HZ)));
+  Miss:=Max(Abs(X+VX*T)-HX,Abs(Z+VZ*T)-HZ);
+  if Miss>=0.42 then Exit;
+  Weight:=Falloff(Miss,0,0.42)*Falloff(T,0.12,Horizon);
+  Predicted:=Max(Predicted,(Roof-EnsureRange(V.Y*T,-0.65,0.65))*Weight)
 end;
 
 function TPeopleLensPath.Resolve(var State:TPeopleLensState;Dt:Single):Single;

@@ -19,6 +19,7 @@ type
   end;
   TTreeRenderEnvironment = record
     Enabled, DepthOnly, DirectBranches: Boolean;
+    LensFoliageRadius: Single; { zero keeps editor and atlas previews intact }
     SunDirection, BillboardRight, FogColor: TTreeVec3;
     FogDensity, OutputGamma: Single;
     LeafFraction: Single; { foliage grouping budget; physical blade size stays fixed }
@@ -62,7 +63,7 @@ type
     FResolvedProfile, FResolvedParams: TTreeParams;
     FBatchActive: Boolean;
     FUniformCache: array of record Valid:Boolean;Value:array[0..3]of Single;end;
-    UComplexity,UCoverageSamples,UPreparedFrames,UFragmentWorkReuse:GLint;
+    UComplexity,UCoverageSamples,UPreparedFrames,UFragmentWorkReuse,ULensFoliageRadius:GLint;
     UShadowPartitions,UShadowPartition:GLint;
     FEnvironment: TTreeRenderEnvironment;
     USunDirection,UBillboardRight,UFogColor,UFogDensity,UOutputGamma,UDepthOnly,UDirectBranches,ULeafSpray,ULeafBudget,ULeafSprays,UNeedleScale: GLint;
@@ -279,6 +280,7 @@ begin
       UFogDensity:=FShared.UFogDensity;
       UOutputGamma:=FShared.UOutputGamma;
       UDepthOnly:=FShared.UDepthOnly;
+      ULensFoliageRadius:=FShared.ULensFoliageRadius;
       UShadowPartitions:=FShared.UShadowPartitions;UShadowPartition:=FShared.UShadowPartition;
       UDirectBranches:=FShared.UDirectBranches;
       ULeafSpray:=FShared.ULeafSpray;
@@ -325,6 +327,7 @@ begin
     UFogDensity:=glGetUniformLocation(FProgram,'uFogDensity');
     UOutputGamma:=glGetUniformLocation(FProgram,'uOutputGamma');
     UDepthOnly:=glGetUniformLocation(FProgram,'uDepthOnly');
+    ULensFoliageRadius:=glGetUniformLocation(FProgram,'uLensFoliageRadius');
     UShadowPartitions:=glGetUniformLocation(FProgram,'uShadowPartitions');
     UShadowPartition:=glGetUniformLocation(FProgram,'uShadowPartition');
     UDirectBranches:=glGetUniformLocation(FProgram,'uDirectBranches');
@@ -1006,6 +1009,9 @@ begin
     glUseProgram(FProgram);
     glGetIntegerv(GL_VIEWPORT,@Viewport[0]);glUniform2f(UEnvelopeViewport,Viewport[2],Viewport[3]);
     Uniform1i(UFragmentWorkReuse,Ord(TreeFragmentWorkReuse));
+    if FEnvironment.Enabled and not (FEnvironment.DepthOnly or FBakeMode) then
+      Uniform1f(ULensFoliageRadius,FEnvironment.LensFoliageRadius)
+    else Uniform1f(ULensFoliageRadius,0);
     if UCoverageSamples>=0 then begin
       { Read the currently bound target once per pass: shadow/atlas FBOs may
         have no MSAA even when the main window has it. No GL state is changed. }

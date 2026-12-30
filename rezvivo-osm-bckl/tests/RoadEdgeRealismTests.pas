@@ -5,13 +5,37 @@ program RoadEdgeRealismTests;
 uses {$ifdef UNIX}cthreads,{$endif} SysUtils,Math,CastleVectors,X3DNodes,Osm3dGeomMesh,Osm3dTileX3D,
   Osm3dGroundComposite,Osm3dRoadSurfaceBinding,Osm3dRoadCurbs,Osm3dRoadSurface,
   Osm3dGroundSurfaceQuery,Osm3dGeomPlates,Osm3dPlateAtlas,Osm3dGpuGround,Osm3dVehicleData,
-  Osm3dRenderGrass,Osm3dRoadsideFixtures,Osm3dManholeRender,Osm3dManholeData;
+  Osm3dRenderGrass,Osm3dRoadsideFixtures,Osm3dSignalArm,Osm3dManholeRender,Osm3dManholeData;
 
 var Checks:Integer;
 procedure Check(OK:Boolean;const Text:string);
 begin
   Inc(Checks);
   if not OK then raise Exception.Create(Text);
+end;
+
+procedure CheckRoadStreamTransfer;
+var P:TPreparedRoadSurface;G1,G2:TIndexedFaceSetNode;C,S:Pointer;I:Integer;
+begin
+  P:=TPreparedRoadSurface.Create;G1:=TIndexedFaceSetNode.Create;G2:=TIndexedFaceSetNode.Create;
+  try
+    SetLength(P.Coord,16);SetLength(P.Style,16);
+    for I:=0 to 15 do begin P.Coord[I]:=0.25*I;P.Style[I]:=I-3.5 end;
+    C:=Pointer(P.Coord);S:=Pointer(P.Style);
+    P.Attach(G1);
+    Check((Pointer(P.Coord)=C)and(Pointer(P.Style)=S),'reusable attachment consumed its input');
+    P.Attach(G2,True);
+    Check((P.Coord=nil)and(P.Style=nil),'attached streams still owned by worker');
+    FreeAndNil(P);
+    for I:=0 to 1 do
+      with TFloatVertexAttributeNode(G2.FdAttrib[I]) do begin
+        Check(FdValue.Count=16,'attribute length');
+        Check(CompareMem(FdValue.Items.L,TFloatVertexAttributeNode(G1.FdAttrib[I]).FdValue.Items.L,
+          16*SizeOf(Single)),'attachment changed road values');
+        if I=0 then Check(Pointer(FdValue.Items.L)=C,'coord was copied')
+        else Check(Pointer(FdValue.Items.L)=S,'style was copied');
+      end;
+  finally G1.Free;G2.Free;P.Free end;
 end;
 
 procedure Street(Land:Integer;Parallel,Urban,Bridge:Boolean;Span:Single=5);
@@ -935,11 +959,59 @@ begin
   finally A.Free end
 end;
 
+procedure SignalHeads;
+var Arm:TSignalArm;Front,Metal:TMesh;I,J,T:Integer;D:TVector3;
+  Cells:TVector4;V:TMeshVertex;U0,U1,Side:Single;
+  procedure Winding(M:TMesh);
+  var K:Integer;U,W,X:TMeshVertex;L:TVector3;
+  begin
+    for K:=0 to M.TriangleCount-1 do begin
+      U:=M.VertexAt[M.IndexAt[3*K]];W:=M.VertexAt[M.IndexAt[3*K+1]];
+      X:=M.VertexAt[M.IndexAt[3*K+2]];
+      L:=VecCross(W.Position-U.Position,X.Position-U.Position);
+      Check(VecDot(L,U.Normal)>0,'inverted or collapsed mast triangle')
+    end
+  end;
+begin
+  Cells:=Vector4(0.01,0.22,0.41,0.62);
+  for I:=0 to 11 do for J:=0 to 1 do begin
+    Side:=8.4*(1-2*J);
+    D:=Vector3(Cos(I*Pi/6),0,Sin(I*Pi/6));
+    Arm:=PlanSignalArm(D.X,D.Z,Side,1,15,TRAFFIC_MOTOR);
+    Check(Abs(Arm.Reach.Length-6.6)<0.001,'span past curb');
+    Check(Abs(VecDot(D,Arm.Reach))<0.001,'mast arm does not cross the lane');
+    Check(VecDot(Vector3(-D.Z,0,D.X)*Side,Arm.Reach)<0,'mast arm faces verge');
+    Front:=TMesh.Create('heads');Metal:=TMesh.Create('support');
+    try
+      Front.CurrentOsmId:=43210987654;
+      AppendSignalArm(Metal,Front,TVector3.Zero,Arm,Cells);
+      Check((Front.VertexCount=8) and (Front.TriangleCount=4) and
+        (Metal.VertexCount>24),'approach head size');
+      if Abs(D.X)>Abs(D.Z) then begin U0:=Cells.X;U1:=Cells.Y end
+      else begin U0:=Cells.Z;U1:=Cells.W end;
+      for T:=0 to 7 do begin
+        V:=Front.VertexAt[T];
+        Check(V.OsmId=43210987654,'overhead phase has lost the controller');
+        Check(Abs(VecDot(V.Normal,D))>0.999,'signal not facing traffic');
+        Check(V.Position.Y>5.5,'head clips vehicle clearance');
+        Check((V.UV.Y=1)=(V.Position.Y<6.15),'upside down signal');
+        Check(((T mod 4 in [0,3]) and (V.UV.X=U0)) or
+          ((T mod 4 in [1,2]) and (V.UV.X=U1)),'wrong phase for approach')
+      end;
+      Winding(Front);Winding(Metal)
+    finally Metal.Free;Front.Free end
+  end;
+  Check(PlanSignalArm(1,0,4.7,1,8,0).Reach.LengthSqr=0,'narrow street');
+  Check(PlanSignalArm(1,0,8.5,1,15,TRAFFIC_TUNNEL).Reach.LengthSqr=0,'tunnel');
+  Check(PlanSignalArm(1,0,8.5,1,15,TRAFFIC_BRIDGE).Reach.LengthSqr=0,'bridge');
+  Check(PlanSignalArm(1,0,8.5,1,15,TRAFFIC_ROUNDABOUT).Reach.LengthSqr=0,'roundabout');
+end;
+
 procedure RoadsideSigns;
 var Model:TTileModel;Seg:TTileRoadSeg;C:TGroundCompositeMesh;V:TMeshVertex;
   Ground:TGpuGroundTile;Geo:TIndexedFaceSetNode;Atlas:TPlateGlyphAtlas;
   Signs:TRiverSignArray;Anchors:TPlateTileAnchorArray;Mesh:TMesh;
-  I,N,Made,AC,Changed,Base,Panel:Integer;P,Q:TVector3;Node:Int64;
+  I,N,Made,AC,Changed,Base,Panel:Integer;P,Q:TVector3;Node:Int64;Arm:TSignalArm;
 begin
   Model:=TTileModel.Create;C:=TGroundCompositeMesh.Create;
   Ground:=TGpuGroundTile.Create;Geo:=nil;Atlas:=TPlateGlyphAtlas.Create;
@@ -955,10 +1027,14 @@ begin
     end;
     C.AppendTriangle(0,2,1);C.AppendTriangle(1,2,3);C.TrimArrays;
     Geo:=BuildCompositeIFS(C,'texCoord','normal',True);Ground.Add(Geo,2);
-    P:=SignalPoleBase(Model,Ground,TVector3.Zero,1);
+    SignalHeads;
+    P:=SignalPoleBase(Model,Ground,TVector3.Zero,1,nil,False,@Node,@Arm);
+    Check((Node=235) and (Abs(P.Z+Arm.Reach.Z)<2.0) and
+      (Abs(Arm.Reach.X)<0.001),'signal not over the controlled lane');
     Check((Abs(P.Z)>7.5) and (Abs(P.Y-0.348)<0.01),'signal on road or floating');
     P:=Vector3(0,0,1);
-    Check((SignalPoleBase(Model,Ground,P,1)-P).LengthSqr<1e-8,'mapped signal unexpectedly moved');
+    Check((SignalPoleBase(Model,Ground,P,1,nil,False,@Node,@Arm)-P).LengthSqr<1e-8,'mapped signal unexpectedly moved');
+    Check(Arm.Reach.LengthSqr=0,'previous head reused on another signal');
     SetLength(Signs,1);Signs[0].WayId:=42;Signs[0].Name:='River';
     Signs[0].Adx:=1;
     Changed:=0;
@@ -1132,6 +1208,7 @@ begin
   Paving(True,False,GROUND_MAT_GRASS,0.18,1);
   CheckLandingStrips(False,False);CheckLandingStrips(True,False);
   CheckLandingStrips(False,True);CheckLandingStrips(True,True);
+  CheckRoadStreamTransfer;
   CheckMaterialJoin;
   CheckPathAtRoadEnd;CheckUrbanContinuity;GrassAtCovers;CheckDroppedSlope;CheckTrailPatch;CheckDirtJunctionBorders;CheckPaverCorners;CheckEarthenFootway;CheckTrailFork;CheckShoreJunction;CheckObliqueGrass;CheckClippedGrass;
   Railing;Covers;RoadsideSigns;RiverApproachSigns;UnderBridge;

@@ -4,22 +4,28 @@
 
 interface
 
-uses Osm3dStaticGeometry, CastleVectors, X3DNodes, Osm3dGroundComposite, Osm3dTileX3D,
+uses Osm3dStaticGeometry, Osm3dAttributeRuns, CastleVectors, X3DNodes, Osm3dGroundComposite, Osm3dTileX3D,
   Osm3dRoadMaterial, Osm3dRoadPuddles;
 
 type
-  TRoadSurfaceFloats = array of Single;
+  TRoadSurfaceFloats = TStaticFloatArray;
   { Worker-owned numeric result. Registry handles are append-only and their
     registration is locked; attaching nodes and publishing requests stay on
     the main thread. No borrowed model/composite pointer survives preparation. }
   TPreparedRoadSurface = class
+  private
+    FCoordRuns, FStyleRuns: TAttributeRuns;
   public
     Coord,Style:TRoadSurfaceFloats;
     Verges:TVergeDistances;
     GrassEdges:TGrassEdgeMasks;
     Requests:TRoadPageRequests;
     Puddles:TRoadPuddleSites;
-    procedure Attach(Geo:TIndexedFaceSetNode);
+    { Optional final step on the tile worker, after all CPU consumers. }
+    procedure CompactForUpload;
+    { Consume transfers both finished streams directly into an unmounted
+      scene. The copying default remains available to reusable sources. }
+    procedure Attach(Geo:TIndexedFaceSetNode;Consume:Boolean=False);
   end;
 
 function PrepareRoadSurface(Composite:TGroundCompositeMesh;Model:TTileModel;
@@ -33,7 +39,7 @@ procedure AttachRoadSurface(Geo: TIndexedFaceSetNode;
 implementation
 
 uses SysUtils, Math, Generics.Collections, Osm3dRoadSurface,
-  Osm3dGeomRoads, Osm3dRoadCurbs, Osm3dGeomMesh, Osm3dParkingPaint, Osm3dVehicleData;
+  Osm3dGeomRoads, Osm3dRoadCurbs, Osm3dGeomMesh, Osm3dParkingPaint, Osm3dVehicleData, Osm3dTunnelArchitecture, Osm3dRoadMedian;
 
 type
   TWayInfo = record
@@ -41,6 +47,8 @@ type
     Surface: TRoadSurfaceProfile;
     Handle: Integer;
     Seed: Single;
+    Layer: Integer;
+    CoveredPitch: Integer; { lamp spacing, units of 5 cm, 0 in the open }
     MatId: Integer;
     FirstSegment:Integer;
     FirstJoin:Integer; { 1-based head of the unpaved connections on this way }
@@ -334,6 +342,8 @@ var
   R:TRoadPageRequest;
   Puddles:TRoadPuddleCollector;
   Parking:TParkingPaint;
+  Median:TMedianRibbons;
+  ToMedian:Single;
   Paint:array of record Index:Integer;UV:TVector2 end;
   PaintCount:Integer;
   LocalOffset:TVector3;
@@ -518,6 +528,7 @@ begin
   Ways:=specialize TDictionary<Int64,TWayInfo>.Create;
   RequestsByKey:=specialize TDictionary<QWord,Integer>.Create;
   Puddles:=TRoadPuddleCollector.Create;
+  Median:=Default(TMedianRibbons);
   Parking:=nil;Paint:=nil;PaintCount:=0;LocalOffset:=GeometryOffset-TileOrigin;
   try
     if (Model<>nil) and (Length(Model.Vehicles)>0) then
@@ -527,13 +538,17 @@ begin
       for I:=0 to Model.RoadSegCount-1 do
       begin
         Seg:=Model.RoadSegs[I];
+        Median.Add(Seg);
         if Ways.TryGetValue(Seg.WayId,W) then begin
           NextSegment[I]:=W.FirstSegment;W.FirstSegment:=I;W.Bridge:=W.Bridge or Seg.IsBridge;
           Ways[Seg.WayId]:=W;Continue;
         end;
         W:=Default(TWayInfo);
-        W.Width:=Seg.Width;
+        W.Width:=Seg.Width;W.Layer:=Seg.Traffic.Layer;
         W.Roundabout:=(Seg.Traffic.Flags and TRAFFIC_ROUNDABOUT)<>0;
+        if Seg.IsBridge and (Seg.Width>=6.3) and
+           (Seg.Traffic.Flags and TRAFFIC_TUNNEL<>0) then
+          W.CoveredPitch:=EnsureRange(Round(TunnelFinish(Seg.WayId).Spacing*20),0,255);
         W.MinUV:=1e20; W.MaxUV:=-1e20;
         W.Surface:=Seg.Surface;W.FirstSegment:=I;W.Bridge:=Seg.IsBridge;NextSegment[I]:=-1;
         if (Seg.Surface.WidthStart>0) and (Seg.Surface.Layout.Count>0) then begin
@@ -797,6 +812,15 @@ begin
           if RI=LAND_RAISED_CURB then Style[I*4+K]+=30/64
           else if IsLooseLand(RI) then Style[I*4+K]+=(RI+1)/64;
         end;
+      { The baked union often reuses a short way's owner for an entire
+        boulevard. Use the actual pair of inside borders, including over a
+        side-road apron. Do not turn the other lane lines back on there.
+        Negative fraction stores [-26,26] m around a +32 bias. }
+      if Median.Active and (W.Handle>0) and (Unpaved=0) and (M in [24..27])
+         and (W.Surface.ForwardLanes>=3) and (W.Surface.BackwardLanes=0)
+         and (W.Surface.Marked=1) and (W.CoveredPitch=0) and not W.Roundabout
+         and Median.Paint(W.Layer,(P.X-TileOrigin.X)/EastScale,P.Z-TileOrigin.Z,ToMedian) then
+        Style[I*4]:=W.Surface.ForwardLanes-(32+ToMedian)/128;
       if Unpaved>0 then begin
         { A junction has a texture frame but no ribbon margins. Keep its
           banks empty until we find real land edges in PrepareAreaBorders. }
@@ -818,7 +842,14 @@ begin
           Inc(DirtCount);
         end;
       end;
-      Style[I*4+3]:=W.Seed;
+      { Negative seed marks a covered deck. 8 bits for pitch + the original
+        16 bit pavement seed are exact in a Single. No extra vertex stream.
+        Keep the axial coordinate used by both the fixtures and the paint. }
+      if (W.CoveredPitch>0) and (M in [GROUND_MAT_ROAD_MAJOR..GROUND_MAT_ROAD_SERVICE])
+         and not Junction and (Style[I*4+2]<ROAD_STYLE_UNPAVED) then
+        Style[I*4+3]:=-(W.Seed+W.CoveredPitch*65536)
+      else
+        Style[I*4+3]:=W.Seed;
     end;
     { Reuse the welded-vertex lookup. A fork cut by the generator has
       its own UV frame even when the owner is the same on both sides.
@@ -877,7 +908,8 @@ begin
         V1:=Indices[Tri*3+1];V2:=Indices[Tri*3+2];
         LimitDirtCut(V0,V1,V2);LimitDirtCut(V1,V2,V0);LimitDirtCut(V2,V0,V1);
       end;
-      if (Coord[V0*4+2]>=1) and (Style[V0*4+2]<ROAD_STYLE_UNPAVED) then begin
+      if (Coord[V0*4+2]>=1) and (Style[V0*4+2]<ROAD_STYLE_UNPAVED) and
+         (Style[V0*4+3]>-65536) then begin
         V1:=Indices[Tri*3+1];V2:=Indices[Tri*3+2];
         Puddles.Triangle(Composite.PositionOf(V0)+GeometryOffset,
           Composite.PositionOf(V1)+GeometryOffset,Composite.PositionOf(V2)+GeometryOffset,
@@ -887,7 +919,7 @@ begin
           Vector4(Coord[V2*4],Coord[V2*4+1],Coord[V2*4+2],Coord[V2*4+3]),
           Vector4(Style[V0*4],Style[V0*4+1],Style[V0*4+2],Style[V0*4+3]));
       end;
-      if (Profile=0) or (Profile < -1) then Continue;
+      if (Profile<>-1) and not RoadProfileHasPages(Profile) then Continue;
       if Profile<0 then
       begin
         V1:=Indices[Tri*3+1]; V2:=Indices[Tri*3+2];
@@ -966,14 +998,23 @@ begin
   finally Parking.Free;Puddles.Free;RequestsByKey.Free; Ways.Free end;
 end;
 
-procedure TPreparedRoadSurface.Attach(Geo:TIndexedFaceSetNode);
-var A:TRoadCoordAttribute;SA:TFloatVertexAttributeNode;
+procedure TPreparedRoadSurface.CompactForUpload;
+begin
+  if not UseAttributeRuns then Exit;
+  FCoordRuns.Pack(Coord,4);
+  FStyleRuns.Pack(Style,4);
+end;
+
+procedure TPreparedRoadSurface.Attach(Geo:TIndexedFaceSetNode;Consume:Boolean);
+var A:TRoadCoordAttribute;SA:TStaticFloatAttribute;
 begin
   if Geo=nil then Exit;
   A:=TRoadCoordAttribute.Create;
-  A.NameField:='roadCoord';A.NumComponents:=4;AssignStaticField(A.FdValue,Coord);
-  SA:=TFloatVertexAttributeNode.Create;
-  SA.NameField:='roadStyle';SA.NumComponents:=4;AssignStaticField(SA.FdValue,Style);
+  A.NameField:='roadCoord';A.NumComponents:=4;
+  A.Attach(FCoordRuns,Coord,Consume);
+  SA:=TStaticFloatAttribute.Create;
+  SA.NameField:='roadStyle';SA.NumComponents:=4;
+  SA.Attach(FStyleRuns,Style,Consume);
   Geo.FdAttrib.Add(A);Geo.FdAttrib.Add(SA);
   A.Publish(Requests);RegisterRoadPuddles(Geo,Puddles);
 end;
@@ -984,7 +1025,7 @@ var Prepared:TPreparedRoadSurface;
 begin
   if(Geo=nil)or(Composite=nil)then Exit;
   Prepared:=PrepareRoadSurface(Composite,Model,TileOrigin,TVector3.Zero,EastScale,AreaCondition);
-  try Prepared.Attach(Geo) finally Prepared.Free end;
+  try Prepared.Attach(Geo,True) finally Prepared.Free end;
 end;
 
 end.

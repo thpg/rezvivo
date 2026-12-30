@@ -131,7 +131,7 @@ type
 
 implementation
 
-uses Math, Osm3dGenerationProgress;
+uses Math, Osm3dGenerationProgress, Osm3dStreetSections;
 type
   TBlockProgressReporter = class
     Owner: TOsm3dBlockGenerator;
@@ -500,6 +500,7 @@ begin
       if (FRecipes<>nil) and
         (GenBuildings or GenRoads or GenTrees or GenLanduse or GenWaterways) then
         FRecipes.Apply(Dataset,AHaloBox);
+      ApplyStreetSections(Dataset);
       Log('OSM data ready');
 
       if Cancelled then Exit;

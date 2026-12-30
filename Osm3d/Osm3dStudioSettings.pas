@@ -902,18 +902,21 @@ begin
     remain untouched. All ride and warmup sessions use these same defaults. }
   Result.GeoTileEdgePx := 32;
   Result.GeoBlockSize := 1;
-  Result.StreamUploadM := 600;
-  Result.StreamNearM := 650;
-  Result.StreamForwardM := 900;
-  Result.StreamSceneUnloadM := 1000;
-  Result.StreamUnloadM := 1200;
+  { Keep visible ground inside the upload envelope. Local wheel probes
+    pin a 3x3 area independently. The larger logical grid still supports
+    short tiles at high latitudes, but no longer pins the entire square. }
+  Result.StreamUploadM := 455;
+  Result.StreamNearM := 495;
+  Result.StreamForwardM := 550;
+  Result.StreamSceneUnloadM := 625;
+  Result.StreamUnloadM := 725;
   Result.StreamGridRadius := 5;
-  Result.GroundVisibilityM := 600;
-  Result.GroundNearMeters := 500;
-  Result.TreesNearMeters := 300;
-  Result.TreesFarMeters := 650;
-  Result.ShrubsNearMeters := 200;
-  Result.ShrubsFarMeters := 600;
+  Result.GroundVisibilityM := 415;
+  Result.GroundNearMeters := 365;
+  Result.TreesNearMeters := 255;
+  Result.TreesFarMeters := 450;
+  Result.ShrubsNearMeters := 165;
+  Result.ShrubsFarMeters := 430;
   {$endif}
   TileOverride := GetEnvironmentVariable('REZVIVO_OSM_TILE_PX');
   BlockOverride := GetEnvironmentVariable('REZVIVO_OSM_BLOCK_SIZE');

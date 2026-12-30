@@ -31,7 +31,7 @@ uses Osm3dSceneLighting,
   Osm3dAccessoryAtlas,
   {$IFDEF TEX_SIZE_PROFILE}Osm3dTexProfile,{$ENDIF}
   Osm3dStudioSettings,
-  Generics.Collections, Osm3dStaticGeometry,
+  Generics.Collections, Osm3dStaticGeometry, Osm3dAttributeRuns,
   Osm3dGeomSurface,
   Osm3dGeomRoads, Osm3dGeomBridges,
   Osm3dGeomBuildings,
@@ -114,10 +114,11 @@ type
     is called only on the main thread to attach fields to new X3D nodes. }
   TPreparedGroundGeometry = class
   private
-    FAttachAttrs:Boolean;
+    FAttachAttrs,FNormalAlias:Boolean;
     function BuildGeometry(KeepStandardUV,Consume:Boolean;
       LogProc:TLogProc):TIndexedFaceSetNode;
   public
+  WaterScale: TPreparedWaterScale;
   Positions:    TStaticVec3Array;
   Normals:      TStaticVec3Array;
   UVs:          TStaticVec2Array;
@@ -127,7 +128,8 @@ type
   NormalValues: TStaticFloatArray;   { interleaved: x0,y0,z0, x1,y1,z1, ... }
 
     constructor Create(Composite:TGroundCompositeMesh;
-      AttachMaterialIdAttribute,KeepStandardUV:Boolean;LogProc:TLogProc=nil);
+      AttachMaterialIdAttribute,KeepStandardUV:Boolean;LogProc:TLogProc=nil;
+      AllowNormalAlias:Boolean=False);
     function CreateGeometry(KeepStandardUV:Boolean;LogProc:TLogProc=nil):TIndexedFaceSetNode;
     { The caller owns the buffers exclusively and will not reuse them. }
     function ConsumeGeometry(KeepStandardUV:Boolean;LogProc:TLogProc=nil):TIndexedFaceSetNode;
@@ -828,7 +830,7 @@ procedure WrapTileLOD(Root: TX3DRootNode; const ACenter: TVector3;
 implementation
 
 uses CastleBoxes,Osm3dFixedLights,Osm3dFurnitureFinish,SceneDaylight, CastleEffectSharing, RenderComplexity, Osm3dShadowSample, Osm3dGeoTileBlock, Osm3dRtxMaterials,
-  Osm3dGenerationProgress, Osm3dRoadsideFixtures;
+  Osm3dGenerationProgress, Osm3dRoadsideFixtures, Osm3dSignalArm;
 
 { Off by default: per-texture load tracing (see TCachedAssemblyResources.LogTex)
   is thousands of lines per session and irrelevant to geometry-build perf.
@@ -1273,6 +1275,8 @@ begin
       sit directly on top. Their footprint is inside the base itself. }
     if Kind=pkxLampCurved then
       Bases[Count-1]:=Vector4(Origin.X,Origin.Y,Origin.Z,-0.075)
+    else if Kind=pkxLampBridge then
+      Bases[Count-1]:=Vector4(Origin.X,Origin.Y,Origin.Z,0.20)
     else if Kind in [pkxLampRoad,pkxLampDouble] then
       Bases[Count-1]:=Vector4(Origin.X,Origin.Y,Origin.Z,0.095)
     else Bases[Count-1]:=TVector4.Zero;
@@ -1307,6 +1311,7 @@ var
   Lanes:IRoadsideLanes;
   SignalTemplate, SignalBatch: TMesh;
   SignalNode:Int64;
+  Arm:TSignalArm;
   Plain, Caps, Lamps, LampLenses, StopMetal, StopGlass, StopPlinth, Glass: TMesh;
   GlassGeo:TAbstractGeometryNode;
   GlassApp:TAppearanceNode;
@@ -1375,7 +1380,7 @@ begin
       SignalNode:=0;
       if (Kind=pkxTrafficSignal) or ((SignalGround<>nil) and (Kind in [pkxLampRoad,pkxLampCurved])) then begin
         if Lanes=nil then Lanes:=RoadsideLanes(Mdl);
-        Poi.Position:=SignalPoleBase(Mdl,SignalGround,Poi.Position,AKx,Lanes,Kind<>pkxTrafficSignal,@SignalNode)
+        Poi.Position:=SignalPoleBase(Mdl,SignalGround,Poi.Position,AKx,Lanes,Kind<>pkxTrafficSignal,@SignalNode,@Arm)
       end;
       Position := Vector3(Poi.Position.X * AKx, Poi.Position.Y, Poi.Position.Z);
       if TPOIBuilderExt.IsLamp(Kind) then begin
@@ -1398,6 +1403,7 @@ begin
         SignalBatch.CurrentOsmId:=SignalNode;
         TPOIBuilderExt.AppendInstance(SignalBatch, SignalTemplate,
           Position, Poi.Rotation);
+        AppendSignalArm(Lamps,SignalBatch,Position,Arm,Cells);
       end;
     end;
 
@@ -2073,7 +2079,8 @@ end;
   keeps the helper untouched. }
 
 constructor TPreparedGroundGeometry.Create(Composite:TGroundCompositeMesh;
-  AttachMaterialIdAttribute,KeepStandardUV:Boolean;LogProc:TLogProc);
+  AttachMaterialIdAttribute,KeepStandardUV:Boolean;LogProc:TLogProc;
+  AllowNormalAlias:Boolean);
 { Performance-critical: called once per tile by CreateShapeTiled (~500 tiles × ~17M-vertex city
   composite). So: cache TMesh.Vertices/.Indices and TGroundCompositeMesh.MaterialIds into locals
   ONCE (direct array indexing, no property-getter ref-count bump per read), do all per-vertex copies
@@ -2107,6 +2114,7 @@ begin
   {$IFDEF IAM_LIVE}IamLiveTrack(750);{$ENDIF}
   inherited Create;
   FAttachAttrs:=AttachMaterialIdAttribute;
+  FNormalAlias:=FAttachAttrs and AllowNormalAlias and StaticNormalAliasAvailable;
   if (Composite = nil) or (Composite.VertexCount = 0) or
      (Composite.TriangleCount = 0) then
     Exit;
@@ -2140,7 +2148,7 @@ begin
   begin
     {$IFDEF IAM_LIVE}IamLiveTrack(1628);{$ENDIF}
     SetLength(UVValues,     VC * 2);
-    SetLength(NormalValues, VC * 3);
+    if not FNormalAlias then SetLength(NormalValues, VC * 3);
   end;
 
   if DoLog then
@@ -2172,9 +2180,11 @@ begin
     begin
       UVValues[I * 2]     := UVI.X;
       UVValues[I * 2 + 1] := UVI.Y;
-      NormalValues[I * 3]     := PE^.Normal.X;
-      NormalValues[I * 3 + 1] := PE^.Normal.Y;
-      NormalValues[I * 3 + 2] := PE^.Normal.Z;
+      if not FNormalAlias then begin
+        NormalValues[I * 3]     := PE^.Normal.X;
+        NormalValues[I * 3 + 1] := PE^.Normal.Y;
+        NormalValues[I * 3 + 2] := PE^.Normal.Z;
+      end;
     end;
 
     if DoLog then
@@ -2341,23 +2351,24 @@ begin
     if Consume then ConsumeStaticField(UVAttr.FdValue, UVValues)
     else AssignStaticField(UVAttr.FdValue, UVValues);
 
-    { groundNormal — custom vec3 attribute. Same reason as groundUV: with
-      TUnlitMaterial CGE does no lighting and so never uploads the geometry
-      normal stream; the shader's per-vertex normal (vGroundNormalOS) would
-      then be constant and N·L flat, leaving slopes unshaded. The NormalNode
-      attached the standard way above is kept (used if the material is ever
-      lit) but ignored by CGE under unlit — this is the channel that works. }
-    NormalAttr := TFloatVertexAttributeNode.Create;
-    NormalAttr.NameField     := 'groundNormal';
-    NormalAttr.NumComponents := 3;
-    if Consume then ConsumeStaticField(NormalAttr.FdValue, NormalValues)
-    else AssignStaticField(NormalAttr.FdValue, NormalValues);
-
-    Result.SetAttrib([MatIdAttr, UVAttr, NormalAttr]);
+    { With an unlit material CGE normally does not bind castle_Normal.
+      Alias the actual per-vertex stream when the renderer supports it,
+      preserving the groundNormal input on both paths. }
+    if FNormalAlias then begin
+      Result.SetAttrib([MatIdAttr,UVAttr]);
+      SetStaticNormalAlias(Result,'groundNormal');
+    end else begin
+      NormalAttr:=TFloatVertexAttributeNode.Create;
+      NormalAttr.NameField:='groundNormal';
+      NormalAttr.NumComponents:=3;
+      if Consume then ConsumeStaticField(NormalAttr.FdValue,NormalValues)
+      else AssignStaticField(NormalAttr.FdValue,NormalValues);
+      Result.SetAttrib([MatIdAttr,UVAttr,NormalAttr]);
+    end;
     if DoLog then
-      LogProc(Format('    materialId + groundUV + groundNormal attribs attached ' +
-                     '(%d matId, %d UV-floats, %d normal-floats)',
-                     [MatIdAttr.FdValue.Count, UVAttr.FdValue.Count, NormalAttr.FdValue.Count]));
+      LogProc(Format('    materialId + groundUV + groundNormal attached '+
+        '(%d matId, %d UV-floats, %d normals, alias=%d)',
+        [MatIdAttr.FdValue.Count,UVAttr.FdValue.Count,NormalNode.FdVector.Count,Ord(FNormalAlias)]));
   end
   else
   begin
@@ -5655,11 +5666,15 @@ begin
           Models[T].Origin.Lat*Proj.MetersPerDegreeLat);
         { Store both UV forms; the main thread decides which fields its current
           graphics mode needs, without reading mutable render settings here. }
-        FTiles[T][M].Geometry:=TPreparedGroundGeometry.Create(FTiles[T][M].Composite,True,True);
+        FTiles[T][M].Geometry:=TPreparedGroundGeometry.Create(FTiles[T][M].Composite,True,True,nil,True);
         FTiles[T][M].ContactIndex:=TPreparedGroundIndex.Create(
           FTiles[T][M].Geometry.Positions,FTiles[T][M].Geometry.CoordIdx,FTiles[T][M].CurbStart);
         FTiles[T][M].RoadSurface:=PrepareRoadSurface(FTiles[T][M].Composite,
            Models[T],TileOrigin,TileOrigin,ScaleX[T]);
+        if FTiles[T][M].RoadSurface<>nil then
+          FTiles[T][M].RoadSurface.CompactForUpload;
+        if UseAttributeRuns then
+          PrepareWaterScale(FTiles[T][M].Geometry.WaterScale, Rec, FTiles[T][M].Composite.VertexCount);
          FTiles[T][M].BridgeUnderside:=BuildCachedBridgeUnderside(
            FTiles[T][M].Composite,Models[T],TileOrigin);
       end;
@@ -6527,11 +6542,17 @@ var
               CurbVertices.Verges[Mi].Distances:=PreparedRoad.Verges;
               CurbVertices.Verges[Mi].GrassEdges:=PreparedRoad.GrassEdges;
             end;
-            PreparedRoad.Attach(CompShape.Geometry as TIndexedFaceSetNode);
-            if WaterShadersActive then
-              AttachWaterScale(CompShape, Rec, Comp.VertexCount,
-                -Mdl.Origin.Lon*Proj.MetersPerDegreeLon,
-                Mdl.Origin.Lat*Proj.MetersPerDegreeLat, AKx);
+            PreparedRoad.Attach(CompShape.Geometry as TIndexedFaceSetNode,True);
+            if WaterShadersActive then begin
+              if (PreparedGeometry<>nil) and UseAttributeRuns then
+                AttachWaterScale(CompShape, Rec, Comp.VertexCount,
+                  -Mdl.Origin.Lon*Proj.MetersPerDegreeLon,
+                  Mdl.Origin.Lat*Proj.MetersPerDegreeLat, AKx, @PreparedGeometry.WaterScale)
+              else
+                AttachWaterScale(CompShape, Rec, Comp.VertexCount,
+                  -Mdl.Origin.Lon*Proj.MetersPerDegreeLon,
+                  Mdl.Origin.Lat*Proj.MetersPerDegreeLat, AKx);
+            end;
             if TileEff <> nil then
               (CompShape.Appearance as TAppearanceNode).FdEffects.Add(TileEff);
             { Единая генерация: вода теперь ВСЕГДА в композите. Анимированный
@@ -6597,6 +6618,13 @@ var
           end
           else
           begin
+            BShape:=ExtractArchitectureFallback(PlainCopy);
+            if BShape<>nil then begin
+              (BShape.Geometry as TIndexedFaceSetNode).Solid:=False;
+              (BShape.Appearance as TAppearanceNode).ShadowCaster:=False;
+              Result.AddChildren(BShape);
+              PushLod(LodBld,LodBldN,BShape);
+            end;
             BShape := BuildBuildingShapeCached(PlainCopy,
               smkBuildingWall2, uvWallVertical, 2, False);
             if BShape <> nil then

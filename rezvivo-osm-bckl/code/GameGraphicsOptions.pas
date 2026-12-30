@@ -54,7 +54,18 @@ const
      'Procedural vegetation, soft shadows and detailed materials.',
      'Dense vegetation, detailed materials and longer soft shadows.');
   { The world-image cache is available for process-local renderer diagnostics. }
-  GraphicsDefaults: TGraphicsValues = {$ifdef OpenGLES}(30,0,0,1,60,0,0,1,0,1,0,0,0,0,0,0,0,1,0,0,0){$else} (-1, 0, 2048, 16, 160, 1, 2, 3, 1, 1,2,1,1,0,3,3,3,0,0,0,0){$endif};
+  AndroidGraphicsDefaultsVersion = 1;
+  AndroidDefaultScale = -50;
+  GraphicsDefaults: TGraphicsValues =
+    {$if defined(ANDROID)}
+    { Half each 3D dimension on phones. CGE draws the HUD at native size.
+      Keep custom profiles, including full resolution, on subsequent loads. }
+    (30,AndroidDefaultScale,0,1,60,0,0,1,0,1,0,0,0,0,0,0,0,1,0,0,0);
+    {$elseif defined(OpenGLES)}
+    (30,0,0,1,60,0,0,1,0,1,0,0,0,0,0,0,0,1,0,0,0);
+    {$else}
+    (-1, 0, 2048, 16, 160, 1, 2, 3, 1, 1,2,1,1,0,3,3,3,0,0,0,0);
+    {$endif}
   GraphicsDisplayOrder: array[TGraphicsOption] of TGraphicsOption =
     (goRenderer,goFrameLimit,goAntialiasing,goWorldCache,goNeuralRiders,goRiderComplexity,goWorldComplexity,goVegetationComplexity,goWorldShadows,goRtxReflections,goShadowSize,goShadowFilter,
      goShadowDistance,goGrass,goTrees,goTextures,
@@ -80,9 +91,28 @@ function GraphicsOptionAvailable(Option: TGraphicsOption): Boolean;
 { Negative AA values are a resolution choice, never a multisample count. }
 function GraphicsResolutionScale(Antialiasing: Integer): Single;
 
+procedure UpgradeAndroidGraphicsDefaults(var Values: TGraphicsValues;
+  const Loaded: TGraphicsOptions; const SavedVersion: Integer);
+
 implementation
 
 uses Math;
+
+procedure UpgradeAndroidGraphicsDefaults(var Values: TGraphicsValues;
+  const Loaded: TGraphicsOptions; const SavedVersion: Integer);
+const
+  { Before 0.8.4 even untouched profiles stored every active graphics key.
+    Only upgrade an exact, complete match. A saved version protects a later
+    choice of native resolution even when all other options are unchanged. }
+  OldDefaults: TGraphicsValues = (30,0,0,1,60,0,0,1,0,1,0,0,0,0,0,0,0,1,0,0,0);
+var O: TGraphicsOption;
+begin
+  if SavedVersion <> 0 then Exit;
+  for O := Low(TGraphicsOption) to High(TGraphicsOption) do
+    if (O <> goWorldCache) and
+       ((not (O in Loaded)) or (Values[O] <> OldDefaults[O])) then Exit;
+  Values[goAntialiasing] := AndroidDefaultScale;
+end;
 
 function GraphicsOptionAvailable(Option: TGraphicsOption): Boolean;
 begin

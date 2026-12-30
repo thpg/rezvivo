@@ -11,6 +11,7 @@ type
     Position, Direction, LaneDirection: TVector3;
     Speed, DesiredSpeed, RoadWidth, Offset, Travel: Single;
     Kind: TTrafficParticipantKind;
+    RouteKey: QWord;
     WillMove, SignalControlled: Boolean;
   end;
   TGround = class
@@ -92,6 +93,11 @@ begin
     Manager.SetRiderHeading(Actors[I].Handle, Actors[I].Direction);
     Intent := Default(TTrafficIntent);
     Intent.Ready := Actors[I].WillMove;
+    Intent.RouteKey := Actors[I].RouteKey;
+    if Intent.RouteKey <> 0 then begin
+      Intent.RouteStation := 100 + Actors[I].Position.Z;
+      Intent.PlannedOffset := Actors[I].Offset;
+    end;
     Intent.DesiredSpeed := Actors[I].DesiredSpeed;
     Intent.SignalControlled := Actors[I].SignalControlled;
     Intent.Count := 2;
@@ -100,6 +106,8 @@ begin
       Intent.Points[J].Distance := S;
       Intent.Points[J].Position := Actors[I].Position + Actors[I].Direction * S;
       Intent.Points[J].RoadCenter := Intent.Points[J].Position;
+      if Intent.RouteKey <> 0 then
+        Intent.Points[J].RoadCenter.X := Intent.Points[J].Position.X + Actors[I].Offset;
       Intent.Points[J].RoadHalfWidth := Actors[I].RoadWidth * 0.5;
     end;
     Manager.SetTrafficIntent(Actors[I].Handle, Intent);
@@ -212,6 +220,45 @@ begin
       'prediction moved the free user');
     Check(F.Manager.RecoveryCount = 0, 'early lateral avoidance used jam recovery');
     Writeln('PASS early bot avoidance preserves free user, bot_offset=', BotOffset:0:3);
+  finally F.Free end;
+end;
+
+{ Two bicycles on the same road. Keep a free strip before a few cm
+  of lateral drift trigger emergency braking, including at a tunnel exit. }
+procedure AdjacentRiders(Reverse, Wall, Block, OtherRoute: Boolean; Gap: Single);
+var F: TFixture; A,B: Integer; Inner,Outer,X,Y: Single;
+  function Rider(Offset, Z, Speed: Single): Integer;
+  begin
+    Result := F.Add(Vector3(-Offset,0,Z),Vector3(0,0,1),tpkRider,Speed);
+    F.Actors[Result].RoadWidth := 8.7;
+    F.Actors[Result].RouteKey := 55;
+    F.Actors[Result].Offset := Offset;
+  end;
+begin
+  F := TFixture.Create;
+  try
+    F.Manager.SetRoad(8.7,4000);
+    if Wall then Outer:=3.54 else Outer:=3.32;
+    Inner:=Outer-Gap;
+    if Reverse then begin B:=Rider(Outer,0.55,9.92); A:=Rider(Inner,0,9.48) end
+    else begin A:=Rider(Inner,0,9.48); B:=Rider(Outer,0.55,9.92) end;
+    if Block then Rider(Inner-1.17,0.3,9.5);
+    if OtherRoute then F.Actors[B].RouteKey:=56;
+    F.Publish;
+    F.Manager.Update(1/60);
+    X:=F.Manager.PlannedOffset(F.Actors[A].Handle);
+    Y:=F.Manager.PlannedOffset(F.Actors[B].Handle);
+    WriteLn('parallel lines (reverse/wall/block/alternate) ',Reverse,' ',Wall,' ',Block,' ',OtherRoute,
+      ' shift ',X-Inner:0:3,' / ',Y-Outer:0:3);
+    if (Gap>1.5) or OtherRoute then begin
+      Check((Abs(Inner-X)<0.001) and (Abs(Outer-Y)<0.001),'abreast unrelated line changed');
+      Exit
+    end;
+    Check((Abs(Inner-X)<0.2) and (Abs(Outer-Y)<0.2),'large abreast correction');
+    if Block then Check(Abs(Inner-X)<0.001,'pushed into parallel third rider')
+    else Check(Inner-X>0.02,'no early room for inner rider');
+    if Wall then Check(Abs(Outer-Y)<0.001,'pushed to edge of tunnel')
+    else Check(Y-Outer>0.02,'no early room for outer rider');
   finally F.Free end;
 end;
 
@@ -1185,6 +1232,13 @@ begin
     ExactRecordedPair(144, False);
     MovingPairDoesNotGhost;
     TurnedPedestrian;
+    AdjacentRiders(False,False,False,False,1.14);
+    AdjacentRiders(True,False,False,False,1.14);
+    AdjacentRiders(False,True,False,False,1.14);
+    AdjacentRiders(False,False,True,False,1.14);
+    AdjacentRiders(True,False,True,False,1.14);
+    AdjacentRiders(False,False,False,False,1.6);
+    AdjacentRiders(False,False,False,True,1.14);
     ClimbForecast;
     FasterFollowerConvoy;
     TimeSeparatedCrossingArrivals;

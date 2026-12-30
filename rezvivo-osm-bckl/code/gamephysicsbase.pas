@@ -6,7 +6,7 @@ uses Classes, Math,
   CastleVectors, CastleTransform, CastleViewport, CastleScene,
   CastleThirdPersonNavigation, CastleUIControls, CastleControls,
   CastleShapes,
-  GamePhysicsCommon, Osm3dWheelProfile, GamePath, GameAgentControl, GameProfiler, GameBrakeEnergy;
+  GamePhysicsCommon, GameRoadGrade, Osm3dWheelProfile, GamePath, GameAgentControl, GameProfiler, GameBrakeEnergy;
 
 type
   TGroundTrackingReplay = record
@@ -64,12 +64,7 @@ type
     FSmoothedYawRateRad: Single;
     FYawRateValid: Boolean;
 
-    { Сглаженная добавка уклона FIT−меш, % grade (не градусы). }
-    FSlopeCorrSmooth: Single;
-    { Невыплаченные метры FIT−меш: плюс = ещё должны подъём (или
-      меньший спуск). Учитываем фактически применённую поправку после
-      сглаживания и ограничения знаком уклона меша. }
-    FElevDebtM: Single;
+    FRoadGrade: TRoadGrade;
     { Road-scale gravity is separate from the metre-long wheel contact plane.
       Missing asynchronous samples retain the last estimate for a bounded lease. }
     FRoadSlopeGrade: Single;
@@ -129,6 +124,7 @@ type
     function ConstrainRouteBodyMove(const Dt: Single; const AllowedMove: TVector3;
       var Target: TVector3): Boolean;
   public
+    property RoadGrade: TRoadGrade read FRoadGrade;
     function CaptureReplay: TGroundTrackingReplay;
     procedure RestoreReplay(const Saved: TGroundTrackingReplay);
   public
@@ -209,8 +205,8 @@ begin
   Result.PrevYawRad:=FPrevYawRad;
   Result.SmoothedYawRateRad:=FSmoothedYawRateRad;
   Result.YawRateValid:=FYawRateValid;
-  Result.SlopeCorrSmooth:=FSlopeCorrSmooth;
-  Result.ElevDebtM:=FElevDebtM;
+  Result.SlopeCorrSmooth:=FRoadGrade.CorrectionPct;
+  Result.ElevDebtM:=FRoadGrade.ElevDebtM;
   Result.RoadSlopeGrade:=FRoadSlopeGrade;
   Result.RoadSlopeValid:=FRoadSlopeValid;
   Result.RoadSlopeMissSec:=FRoadSlopeMissSec;
@@ -230,8 +226,8 @@ begin
   FPrevYawRad:=Saved.PrevYawRad;
   FSmoothedYawRateRad:=Saved.SmoothedYawRateRad;
   FYawRateValid:=Saved.YawRateValid;
-  FSlopeCorrSmooth:=Saved.SlopeCorrSmooth;
-  FElevDebtM:=Saved.ElevDebtM;
+  FRoadGrade.CorrectionPct:=Saved.SlopeCorrSmooth;
+  FRoadGrade.ElevDebtM:=Saved.ElevDebtM;
   FRoadSlopeGrade:=Saved.RoadSlopeGrade;
   FRoadSlopeValid:=Saved.RoadSlopeValid;
   FRoadSlopeMissSec:=Saved.RoadSlopeMissSec;
@@ -242,8 +238,8 @@ end;
 
 procedure TCustomActorPhysics.ResetSlopeTracking;
 begin
-  FSlopeCorrSmooth:=0;
-  FElevDebtM:=0;
+  FRoadGrade.CorrectionPct:=0;
+  FRoadGrade.ElevDebtM:=0;
   FRoadSlopeGrade:=0;
   FRoadSlopeValid:=False;
   FRoadSlopeMissSec:=0; FRoadSlopeMissM:=0;
@@ -972,41 +968,19 @@ end;
 
 procedure TCustomActorPhysics.ApplySmoothedFitSlope(const PitchDeg, DeltaTime: Single);
 const
-  RoadHalfSpanM = 6.0;
-  CorrTauSec = 2.2;
   PendingHoldSec = 1.0;
   PendingHoldM = 6.0;
-  FlatG = 1.0;
-  AmpMaxK = 2.0;
-  PayHorizonM = 50.0;
-  DebtMaxM = 8.0;
 var
   Dt, Ds, Alpha, Span, BackSpan, FrontSpan: Single;
   Ym0, Ym1, Yf0, Yf1: Single;
-  WheelG, MeshG, TargetG, DesiredG, OutG: Single;
+  WheelG, MeshG, TargetG: Single;
   Back, Ahead: TPathPosition;
   Center, P0, P1, Dir: TVector3;
   MeshHit0, MeshHit1, FitHit0, FitHit1: Boolean;
 
-  function GradeToDeg(G: Single): Single;
+  procedure Publish(const Angle: Single; const FitValid: Boolean);
   begin
-    Result := RadToDeg(ArcTan(G * 0.01));
-  end;
-
-  function SignLockedGrade(const BaseG, Desired: Single): Single;
-  var Limit, FlatAllowance: Single;
-  begin
-    Limit := BaseG * AmpMaxK;
-    FlatAllowance := Max(0.0, FlatG - Abs(Limit));
-    Result := EnsureRange(Desired, Min(0.0, Limit) - FlatAllowance,
-      Max(0.0, Limit) + FlatAllowance);
-  end;
-
-  procedure Publish(const FitValid: Boolean);
-  begin
-    OutG := SignLockedGrade(MeshG, MeshG + FSlopeCorrSmooth);
-    FState.CurrentSlopeAngle := EnsureRange(GradeToDeg(OutG), -30.0, 30.0);
-    OutG := Tan(DegToRad(FState.CurrentSlopeAngle)) * 100.0;
+    FState.CurrentSlopeAngle := Angle;
     { HUD correction is FIT versus road, not wheel jitter. }
     FState.CurrentSlopeCorrDeg := FState.CurrentSlopeAngle - GradeToDeg(MeshG);
     FState.CurrentSlopeCorrValid := FitValid;
@@ -1021,10 +995,10 @@ var
     if (FFitSlopeMissSec > PendingHoldSec) or
        (FFitSlopeMissM > PendingHoldM) then
     begin
-      FSlopeCorrSmooth := FSlopeCorrSmooth * (1.0 - Alpha);
-      FElevDebtM := FElevDebtM * (1.0 - Alpha);
+      FRoadGrade.CorrectionPct := FRoadGrade.CorrectionPct * (1.0 - Alpha);
+      FRoadGrade.ElevDebtM := FRoadGrade.ElevDebtM * (1.0 - Alpha);
     end;
-    Publish(Abs(FSlopeCorrSmooth) > 0.001);
+    Publish(FRoadGrade.Angle(MeshG), Abs(FRoadGrade.CorrectionPct) > 0.001);
   end;
 
 begin
@@ -1033,7 +1007,7 @@ begin
   Dt := EnsureRange(DeltaTime, 0.0, 0.25);
   if Dt <= 0 then Exit;
   Ds := Max(0.0, FState.CurrentSpeed) * Dt;
-  Alpha := 1.0 - Exp(-Dt / CorrTauSec);
+  Alpha := GradeAlpha(Dt);
   WheelG := Tan(DegToRad(PitchDeg)) * 100.0;
   MeshG := WheelG;
   if not Assigned(FState.GroundQuery) then
@@ -1108,15 +1082,15 @@ begin
       MeshG := FRoadSlopeGrade;
     end;
     if Assigned(FState.SlopeQuery) then PendingCorrection
-    else begin FSlopeCorrSmooth := 0; FElevDebtM := 0; Publish(False) end;
+    else begin FRoadGrade.CorrectionPct := 0; FRoadGrade.ElevDebtM := 0; Publish(FRoadGrade.Angle(MeshG), False) end;
     Exit;
   end;
 
   if not Assigned(FState.SlopeQuery) then
   begin
-    FSlopeCorrSmooth := 0; FElevDebtM := 0;
+    FRoadGrade.CorrectionPct := 0; FRoadGrade.ElevDebtM := 0;
     FFitSlopeMissSec := 0; FFitSlopeMissM := 0;
-    Publish(False);
+    Publish(FRoadGrade.Angle(MeshG), False);
     Exit;
   end;
   FitHit0 := FState.SlopeQuery(P0.X, P0.Z, Ym0, Yf0);
@@ -1128,12 +1102,7 @@ begin
   end;
   FFitSlopeMissSec := 0; FFitSlopeMissM := 0;
   TargetG := (Yf1 - Yf0) / Span * 100.0;
-  DesiredG := SignLockedGrade(MeshG, TargetG + FElevDebtM / PayHorizonM * 100.0);
-  FSlopeCorrSmooth := FSlopeCorrSmooth +
-    (DesiredG - MeshG - FSlopeCorrSmooth) * Alpha;
-  Publish(True);
-  FElevDebtM := EnsureRange(FElevDebtM + (TargetG - OutG) * 0.01 * Ds,
-    -DebtMaxM, DebtMaxM);
+  Publish(FRoadGrade.Advance(MeshG,TargetG,Alpha,Ds), True);
 end;
 
 

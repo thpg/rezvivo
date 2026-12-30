@@ -158,6 +158,32 @@ int wmain(int argc,wchar_t** argv){
      puts("PASS building masks and round trips on one acceleration structure");
     }
    }
+   // A multisample depth blit can resolve to a sample 3/8 px to either
+   // side of centre. On an oblique facade even millimetres of depth error
+   // send a grazing sun ray back into the same wall. The test camera looks
+   // along (.8,0,.6) at the right half of the z=0 wall, clear of the sill.
+   if(textured){
+    camera.p[0]=.64f;camera.p[5]=.48f;camera.p[12]=0.f;
+    camera.v[0]=.6f;camera.v[2]=-.8f;camera.v[8]=.8f;camera.v[10]=.6f;
+    camera.v[12]=-.38f;camera.v[14]=-.6f;
+    for(float sampleOffset : {-.375f,.375f,-.125f,.125f})
+     for(float softness : {0.f,.00463f}){
+      camera.z[0]=softness;
+      for(int y=0;y<height;++y)for(int x=0;x<width;++x){
+       float eyeX=(float(x)+.5f+sampleOffset-width*.5f)*.02f;
+       depth[y*width+x]=.5f*(1.f+eyeX*(.8f/.6f));
+      }
+      glBindTexture(GL_TEXTURE_2D,rzrt_screen_texture(context,0));
+      glTexSubImage2D(GL_TEXTURE_2D,0,0,0,width,height,GL_DEPTH_COMPONENT,GL_FLOAT,depth.data());
+      check(rzrt_screen_trace(context,&camera,1)>0);
+      glBindTexture(GL_TEXTURE_2D,rzrt_screen_texture(context,1));
+      glGetTexImage(GL_TEXTURE_2D,0,GL_RED,GL_UNSIGNED_BYTE,samples.data());
+      for(int y=8;y<height-8;++y)for(int x=27;x<=34;++x)
+       if(samples[y*width+x]>53)
+        throw std::runtime_error("off-centre MSAA depth shadows the receiving wall");
+     }
+    puts("PASS oblique facade with off-centre MSAA depth");
+   }
    rzrt_destroy(context);context=nullptr;
   }
   // Compare each independent switch against the complete new path.

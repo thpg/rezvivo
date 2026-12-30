@@ -37,7 +37,7 @@ unit RiderTripo;
 
 interface
 
-uses RiderFrameWorkers, RiderPosePreparation, CharacterRender, CharacterModelLibrary, AvatarGait, RiderDynamics, RiderShaderSharing, RiderScreenLighting, RiderLod, RiderBodyParameters, RiderBodyMorph, RiderCorrectiveData, RiderHandGrip, RiderClothShader, RiderFabricShader, RiderSkinShader, RiderFace, RiderHair, RiderHairPhysics, RiderOcclusion, RiderHeadAppearance, RiderHelmetFit, RiderAnimeWardrobe,
+uses RiderFrameWorkers, RiderPosePreparation, CharacterRender, CharacterModelLibrary, CharacterPortraitTexture, AvatarGait, RiderDynamics, RiderShaderSharing, RiderScreenLighting, RiderLod, RiderBodyParameters, RiderBodyMorph, RiderCorrectiveData, RiderHandGrip, RiderClothShader, RiderFabricShader, RiderSkinShader, RiderFace, RiderHair, RiderHairPhysics, RiderOcclusion, RiderHeadAppearance, RiderHelmetFit, RiderAnimeWardrobe,
   Classes, SysUtils, Types, Math, fpjson, jsonparser,
   CastleUtils, CastleVectors, CastleQuaternions, CastleScene, CastleTransform, X3DNodes,
   X3DFields, CastleBoxes, CastleImages, CastleRenderOptions, TripoRig,
@@ -3581,7 +3581,7 @@ begin
       work := FMatOrigImg[i].MakeCopy;
       if not neutral then BakePixels(work);
       if FMatTexNode[i] is TImageTextureNode then
-        TImageTextureNode(FMatTexNode[i]).LoadFromImage(work, true, '')
+        SetCharacterImage(TImageTextureNode(FMatTexNode[i]),work)
       else
       begin
         TPixelTextureNode(FMatTexNode[i]).FdImage.Value := work;  { SFImage owns it }
@@ -5713,7 +5713,7 @@ begin
       меняются только пиксели — дешёвое обновление текстуры без пересборки
       шейдера и re-setup сцены. }
     if FDyeTexNode[I] is TImageTextureNode then
-      TImageTextureNode(FDyeTexNode[I]).LoadFromImage(Work, True, '')
+      SetCharacterImage(TImageTextureNode(FDyeTexNode[I]),Work)
     else if FDyeTexNode[I] is TPixelTextureNode then
     begin
       TPixelTextureNode(FDyeTexNode[I]).FdImage.Value := Work;  { SFImage owns it }

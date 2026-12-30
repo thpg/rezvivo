@@ -1,7 +1,7 @@
 program WorkoutGateTests;
 {$mode objfpc}{$H+}
 uses SysUtils,Math,CastleVectors,WorkoutFile,GameWorkoutPlayer,GameWorkoutColors,
-  GameWorkoutGateGuide,GamePath;
+  GameWorkoutGateGuide,GameWorkoutGateMesh,GamePath;
 procedure Check(Ok:Boolean;const Message:String);
 begin if not Ok then raise Exception.Create(Message);end;
 procedure Near(A,B:Double;const Message:String);
@@ -10,6 +10,37 @@ var P:TWorkoutPlayer;Plan:TWorkoutFile;Route:TGamePath;G:TWorkoutGateGuide;
     S:TWorkoutSegment;Pose:TWorkoutGatePose;Cursor,Saved:TPathPosition;
     Position,Forward,Before,Expected:TVector3;Elapsed,Dt,Speed,Remaining:Single;
     I,Count:Integer;
+procedure CheckArch;
+var Mesh:TGateMesh;Narrow,Wide,Blue,Red:TGateVectorArray;
+    J,K,N,Moved,Still,Tinted:Integer;Shift:Single;A,B,C:TVector3;
+begin
+  Mesh.Build;Narrow:=Mesh.Points(5);Wide:=Mesh.Points(22);
+  Blue:=Mesh.Colors(Vector3(0,0,1));Red:=Mesh.Colors(Vector3(1,0,0));
+  Check((Length(Narrow)>0) and (Length(Mesh.Indices) mod 3=0),'Empty or incomplete arch');
+  Moved:=0;Still:=0;Tinted:=0;
+  for J:=0 to High(Narrow) do begin
+    Shift:=Abs(Narrow[J].X-Wide[J].X);
+    if Shift<0.0001 then Inc(Still) else begin
+      Inc(Moved);Near(Shift,8.5,'Only the connecting span should stretch');
+    end;
+    Near(Narrow[J].Y,Wide[J].Y,'No vertical stretch');
+    Near(Narrow[J].Z,Wide[J].Z,'No depth stretch');
+    if Abs(Blue[J].Z-Red[J].Z)>0.1 then Inc(Tinted);
+    for K:=0 to 2 do begin
+      Check((Blue[J][K]>=0) and (Blue[J][K]<=1.0001),'Blue out of range');
+      Check((Red[J][K]>=0) and (Red[J][K]<=1.0001),'Red out of range');
+    end;
+  end;
+  Check((Still>0) and (Moved>0) and (Tinted>0) and (Tinted<Moved),'No fixed board or missing zone artwork');
+  for J:=0 to High(Mesh.Indices) do begin
+    N:=Mesh.Indices[J];
+    Check((N>=0) and (N<Length(Narrow)),'Bad arch vertex');
+    if J mod 3<>2 then Continue;
+    A:=Narrow[Mesh.Indices[J-2]];B:=Narrow[Mesh.Indices[J-1]];C:=Narrow[N];
+    Check(TVector3.CrossProduct(B-A,C-A).LengthSqr>1e-12,'Collapsed arch face');
+  end;
+end;
+
 procedure Sample(const Seconds:Single;const X:Single);
 begin
   P.Step(Seconds,True,True,True);
@@ -17,6 +48,7 @@ begin
   G.Update(P,Route,Vector3(X,0,1.4),Vector3(1,0,0),10,Seconds,True);
 end;
 begin
+  CheckArch;
   P:=TWorkoutPlayer.Create;Plan:=TWorkoutFile.Create;Route:=TGamePath.Create;G:=TWorkoutGateGuide.Create;
   try
     S:=Plan.AddSegment(wskSteady);S.Duration:=60;S.PowerLow:=0.5;S.PowerHigh:=0.5;
@@ -24,24 +56,30 @@ begin
     S:=Plan.AddSegment(wskSteady);S.Duration:=20;S.PowerLow:=0.5;S.PowerHigh:=0.5;
     Route.LoadFromMemory([Vector3(0,0,0),Vector3(1000,0,0),Vector3(1000,0,100),Vector3(0,0,100)],[6,6,6,6]);
     P.Start(Plan,200,False,False);
-    Sample(44,440);Check(not G.Upcoming.Visible,'Hidden outside the fifteen-second window');
-    Sample(1,450);Check(G.Upcoming.Visible,'Appears at fifteen seconds');Near(G.Upcoming.Remaining,15,'Countdown');
-    Sample(0.5,455);Near(G.Upcoming.Position.X,600,'Constant-speed gate stays fixed on road');
+    Sample(39,390);Check(not G.Upcoming.Visible,'Hidden outside the twenty-second window');
+    Sample(1,400);Check(G.Upcoming.Visible,'Appears at twenty seconds');Near(G.Upcoming.Remaining,20,'Countdown');
+    Sample(0.5,405);Near(G.Upcoming.Position.X,600,'Constant-speed gate stays fixed on road');
     Check(G.Upcoming.Opacity>0.99,'Fades in');
-    P.ChangeReferenceWatts(20);Sample(0,455);
+    P.ChangeReferenceWatts(20);Sample(0,405);
     Near(G.Upcoming.Color.X,WorkoutPowerColor(1.1).X,'Same rescaled color as workout chart');
-    Sample(14,595);Near(G.Upcoming.Position.X,600,'No lag as rider approaches');
-    Sample(1,605);Check(G.Crossings=1,'Natural transition crosses once');
+    Sample(19,595);Near(G.Upcoming.Position.X,600,'No lag as rider approaches');
+    Sample(0.34,598.4);
+    Check((G.Upcoming.Opacity>0.48) and (G.Upcoming.Opacity<0.52),'Fade as camera approaches');
+    Near(G.Upcoming.Position.X,600,'Fade leaves the gate in place');
+    Sample(0.66,605);Check(G.Crossings=1,'Natural transition crosses once');
     Near(G.CrossingElapsed,60,'Crossing uses the actual interval boundary');
     Near(G.CrossingPoint.X,600,'Interpolates boundary inside a long render frame');
     Near(G.CrossingPlaneError,0,'Gate plane intersects rider at boundary');
-    Check(not G.Passed.Visible and not G.Upcoming.Visible,'Crossing retires the only gate before the camera arrives');
+    Check(not G.Passed.Visible and G.Upcoming.Visible and (G.Upcoming.NextIndex=2),'Only the next boundary is visible');
+    Near(G.InitialAhead,195,'Short interval immediately previews its own boundary');
+    Near(G.FirstError,0,'First prediction at constant speed');
+    Near(G.LastPlaneGap,0,'Last displayed plane on a long step');
     Near(G.Passed.Position.X,600,'Passed arch no longer follows rider');
     Sample(5,655);Check(G.Upcoming.Visible,'Next approach');
     Count:=G.Crossings;P.Pause;Sample(0.5,660);Check(not G.Upcoming.Visible,'No false crossing while workout paused');
     P.Resume;Sample(0.1,661);Check(G.Upcoming.Visible,'Resume recalculates from current rider');
     P.Skip;Sample(0,661);Check(G.Crossings=Count,'Skip does not replay an old crossing');
-    Check(not G.Upcoming.Visible,'Finish waits for its fifteen-second window');
+    Check(G.Upcoming.Visible and G.Upcoming.Finish,'Skip replaces old gate immediately');
     Sample(5,711);Check(G.Upcoming.Visible and G.Upcoming.Finish,'Last interval previews the finish');
     Check(G.Upcoming.NextIndex=Plan.Segments.Count,'Finish has no next workout segment');
     Sample(16,871);Check(P.State=wsFinished,'Workout completed');

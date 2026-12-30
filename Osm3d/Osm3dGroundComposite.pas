@@ -657,6 +657,8 @@ type
       AppendVertex pools (pos,normal) then appends a composite vertex.
       Sequence: ReserveForSlice -> AppendVertex/AppendTriangle -> TrimArrays. }
     procedure ReserveForSlice(AVertCount, ATriCount: Integer);
+    { After levelling, weld only vertices that also agree in normal. }
+    procedure BeginSurfaceDetails;
     procedure ReserveDetail(ExtraVertices,ExtraTris,ExtraPool:Integer);
     function  AddCompVert(APoolIdx: Integer; const AUV: TVector2;
                 AOsmId: Int64; AMatId: TGroundMaterialId): Integer;
@@ -950,7 +952,7 @@ const
   пустого композита. }
 function BuildCompositeIFS(Composite: TGroundCompositeMesh;
   const AUVAttrName, ANormalAttrName: string;
-  ASolid: Boolean; AKeepStandardUV: Boolean = True): TIndexedFaceSetNode;
+  ASolid: Boolean; AKeepStandardUV: Boolean = True; AllowNormalAlias:Boolean=False): TIndexedFaceSetNode;
 
 { Пер-вид масштабы UV ландюза из GROUND_MATERIALS через GROUND_MAT_FOR_LANDUSE —
   ЕДИНЫЙ источник истины: тот же UVScale видит терраин-карв (usmPlanar), так
@@ -969,7 +971,7 @@ function IsVergeGround(Material:Integer;AllowFootway:Boolean):Boolean;
 
 implementation
 
-uses Osm3dStudioSettings, Osm3dRtxMaterials, Osm3dRiderShadow, Osm3dRoadMaterial, Osm3dRockMaterial, Math, GrassModel;
+uses SceneDaylight, Osm3dStudioSettings, Osm3dRtxMaterials, Osm3dRiderShadow, Osm3dRoadMaterial, Osm3dRockMaterial, Math, GrassModel;
 
 function IsVergeGround(Material:Integer;AllowFootway:Boolean):Boolean;
 begin
@@ -1067,6 +1069,16 @@ begin
     '        vec2 code=floor((roadStyle.xy-floor(roadStyle.xy+.5))*64.+.5);' + #10 +
     '        vec2 raised=step(vec2(29.5),code);' + #10 +
     '        vDirtReach=vec4(raised,step(vec2(.5),code)-raised);' + #10 +
+    '        if(code.x<0. && materialId<27.5){' + #10 +
+    '            vRoadStyle.x=floor(roadStyle.x+.5);' + #10 +
+    '            vDirtReach.xz=vec2((vRoadStyle.x-roadStyle.x)*128.,-1.);' + #10 +
+    '        }' + #10 +
+    '    }' + #10 +
+    '    // No exposed bank on a tunnel deck. Reuse its spare channel for' + #10 +
+    '    // the pitch in metres, restoring the original seed before shading.' + #10 +
+    '    if(roadStyle.w< -65535.5 && materialId>=23.5 && materialId<27.5){' + #10 +
+    '        vDirtReach=vec4(-.05*floor(-roadStyle.w/65536.),0.,0.,0.);' + #10 +
+    '        vRoadStyle.w=mod(-roadStyle.w,65536.);' + #10 +
     '    }' + #10 +
     '    vGroundMaterialId = materialId;' + #10 +
     '    vGroundObjPos     = vertex_object.xyz + gc_ground_origin;' + #10 +
@@ -1091,7 +1103,10 @@ end;
 function GROUND_COMPOSITE_FS: string;
 begin
   Result :=
-    SCENE_LIGHTING_GLSL + SNOW_SURFACE_GLSL + ROAD_SCREEN_GLSL +
+    {$ifdef ANDROID}
+    '#define RZ_MOBILE_GROUND' + #10 +
+    {$endif}
+    SCREEN_EMISSION_GLSL + SCENE_LIGHTING_GLSL + SNOW_SURFACE_GLSL + ROAD_SCREEN_GLSL +
     '#ifndef RZ_DAYLIGHT_UNIFORM' + #10 +
     '#define RZ_DAYLIGHT_UNIFORM' + #10 +
     'uniform vec4 rz_daylight;' + #10 +
@@ -1357,6 +1372,9 @@ begin
     {$I shaders/ground_paw_marks.glsl.inc} +
     'uniform float gc_water_color_replaced, gp_probe;' + #10 +
     'bool gp_openWater=false;' + #10 +
+    {$ifdef ANDROID}
+    {$I shaders/ground_mobile.glsl.inc} +
+    {$else}
     'void PLUG_main_texture_apply(inout vec4 fragment_color, const in vec3 normal)' + #10 +
     '{' + #10 +
     '    // The style word is a perspective-interpolated float. Recover the' + #10 +
@@ -1364,11 +1382,13 @@ begin
     '    // with condition zero can otherwise alternate 1024 and 1023.99994.' + #10 +
     '    // Keep raw attributes for fractional verge/material data on land.' + #10 +
     '    float roadBits=floor(vRoadStyle.z+.5);' + #10 +
+    '    float tubePitch=vGroundMaterialId>23.5 && vGroundMaterialId<27.5' + #10 +
+    '        ? -vDirtReach.x : 0.;' + #10 +
     '    float gp_pixel=max(length(dFdx(vRoadCoord.xy)),length(dFdy(vRoadCoord.xy)));' + #10 +
     '    gp_pixel*=rz_ground_capture>.5 ? .5 : 1.0;' + #10 +
     '    float filmRange2=dot(gLodToCamera,gLodToCamera);' + #10 +
     '    bool testFilm=(gp_probe>.5 && castle_ScreenEmission) || gp_available>.5 || rz_ground_capture>.5;' + #10 +
-    '    if(testFilm && roadBits>=0. && roadBits<1024. && (gp_probe<.5 || filmRange2<784.)){' + #10 +
+    '    if(testFilm && tubePitch<1. && roadBits>=0. && roadBits<1024. && (gp_probe<.5 || filmRange2<784.)){' + #10 +
     '        if(rz_scene.w<1.)gp_mask=(1.-rz_scene.w)*gpPuddleMask(vRoadCoord,vRoadStyle,gp_pixel);' + #10 +
     '        if(rz_scene.w>0. && vRoadCoord.w>=0. && vGroundUV.x > -8.)' + #10 +
     '            gp_mask+=.82*rz_scene.w*snowThaw(vRoadCoord.xyz,gp_pixel);' + #10 +
@@ -1722,7 +1742,10 @@ begin
     '      vec3 roadView=normalize(gLodToCamera);' + #10 +
     '      vec3 roadViewTS=vec3(dot(roadView,Tgeo),dot(roadView,Bgeo),dot(roadView,Ngeo));' + #10 +
     '      float seam=(matId>=24 && matId<=27 && vRoadCoord.w>=0.) ? roadJoin : 0.;' + #10 +
-    '      rp_sample(vRoadCoord,vRoadStyle,roadDx,roadDy,roadViewTS,' + #10 +
+    '      vec2 median=(matId>=24 && matId<=27 && roadBits<1024. && vDirtReach.z<0.)' + #10 +
+    '          ? vec2(vDirtReach.x/max(.01,-vDirtReach.z)-32.,smoothstep(.88,.999,-vDirtReach.z))' + #10 +
+    '          : vec2(0.);' + #10 +
+    '      rp_sample(vRoadCoord,vRoadStyle,roadDx,roadDy,roadViewTS,median,' + #10 +
     '                seam,rockPosition.xz,rndLocalDx,rndLocalDy,roadColor,roadNormal);' + #10 +
     '      // Area parking uses the bank interpolator only on plain asphalt.' + #10 +
     '      // Reject a boundary triangle mixing two unrelated coordinate frames.' + #10 +
@@ -1892,9 +1915,10 @@ begin
     '        vec2 ids=floor((vRoadStyle.zw-floor(vRoadStyle.zw+.5))*64.+.5)-1.;' + #10 +
     '        vec2 d=mix(vec2(100.),vRoadStyle.xy,step(vec2(0.),ids));' + #10 +
     '        bool first=d.x<d.y;vergeEdge=min(d.x,d.y);land=int(first ? ids.x : ids.y);' + #10 +
-    '      }else if(vRoadCoord.w>.5 && vGroundUV.x > -8.){' + #10 +
+    '      }else if(tubePitch<1. && vRoadCoord.w>.5 && vGroundUV.x > -8.){' + #10 +
     '        float lanes=vRoadCoord.y<0. ? vRoadStyle.x : vRoadStyle.y;' + #10 +
     '        vec2 cover=vRoadCoord.y<0. ? vDirtReach.xz : vDirtReach.yw;' + #10 +
+    '        if(cover.y<0.)cover=vec2(0.);' + #10 +
     '        kerbCover=cover.x;' + #10 +
     '        bankCover=cover.y;' + #10 +
     '        if(bankCover>.01){' + #10 +
@@ -2084,7 +2108,7 @@ begin
     '#endif' + #10 +
     '    float snow=0.;' + #10 +
     '    vec3 snowAlbedo=vec3(0.);' + #10 +
-    '    if(rz_scene.w>0.){' + #10 +
+    '    if(tubePitch<1. && rz_scene.w>0.){' + #10 +
     '        // Use the display footprint along the boundary to keep a ploughed' + #10 +
     '        // edge crisp even when the camera looks almost parallel to the road.' + #10 +
     '        vec2 snowPoint=rockPosition.xz;' + #10 +
@@ -2404,6 +2428,24 @@ begin
     '#endif' + #10 +
     '    }' + #10 +
     '' + #10 +
+    '    if(tubePitch>1.){' + #10 +
+    '        // -2 is a covered lane. Its baked lamp wash survives night grading.' + #10 +
+    '        gc_pavement=-2.;' + #10 +
+    '        // Two ceiling rails, tied to the exact stations of EmitLining.' + #10 +
+    '        // Fade to their mean irradiance once individual pools are subpixel.' + #10 +
+    '        float ds=(fract((vRoadCoord.x-1.7)/tubePitch+.5)-.5)*tubePitch;' + #10 +
+    '        float side=.5*vRoadCoord.z-min(1.76,.21*vRoadCoord.z);' + #10 +
+    '        vec2 dt=vec2(side+vRoadCoord.y,side-vRoadCoord.y);' + #10 +
+    '        vec2 lamp=1./(1.+.117*ds*ds+.221*dt*dt);' + #10 +
+    '        vec2 mean=1./(1.+.008*tubePitch*tubePitch+.221*dt*dt);' + #10 +
+    '        float wash=dot(mix(lamp,mean,smoothstep(.12,.45,gp_pixel/tubePitch)),vec2(1.));' + #10 +
+    '        colorLin=diffuseColor*ao*(vec3(.51,.443,.354)+vec3(.85,.669,.419)*wash);' + #10 +
+    '        // A small spread of the luminaire glints on rough asphalt.' + #10 +
+    '        colorLin+=vec3(.012,.0095,.007)*(.6+wash);' + #10 +
+    '        gc_scene_valid=rz_scene.x>.5;' + #10 +
+    '        gc_scene_direct=vec3(0.);' + #10 +
+    '        gc_scene_indirect=colorLin;' + #10 +
+    '    }' + #10 +
     '    /* Reinhard tone map. */' + #10 +
     '    vec3 colorTM = colorLin / (colorLin + vec3(1.0));' + #10 +
     '' + #10 +
@@ -2420,6 +2462,7 @@ begin
     '    if (isGrassBase || matId==10) gc_grass_display=fragment_color.rgb;' + #10 +
     '    fragment_color.a   = 1.0;' + #10 +
     '}' + #10 +
+    {$endif}
     'void PLUG_fragment_modify(inout vec4 color) {' + #10 +
     '    if (!gc_grass_display_active && !gc_scene_valid) gc_grass_applyShadow(color);' + #10 +
     '}' + #10 +
@@ -2462,7 +2505,8 @@ begin
     '    }' + #10 +
     '    if(gc_pavement>=0.)color.a=rzPackRoad(gc_pavement);' + #10 +
     '    if(castle_ScreenEmission){' + #10 +
-    '        if(gp_openWater)color.a=235./255.;' + #10 +
+    '        if(gc_pavement< -1.5)color.a=rzPackLight(.91);' + #10 +
+    '        else if(gp_openWater)color.a=235./255.;' + #10 +
     '        else if(gp_probe>.5 && gp_mask>.36 && dot(gLodToCamera,gLodToCamera)<784.)' + #10 +
     '            color.a=236./255.;' + #10 +
     '    }' + #10 +
@@ -2502,20 +2546,20 @@ end;
 
 function BuildCompositeIFS(Composite: TGroundCompositeMesh;
   const AUVAttrName, ANormalAttrName: string;
-  ASolid, AKeepStandardUV: Boolean): TIndexedFaceSetNode;
+  ASolid, AKeepStandardUV, AllowNormalAlias: Boolean): TIndexedFaceSetNode;
 var
   EntRef: TPoolVertexArray;
   VtRef:  TCompositeVertexArray;
   IRef:   TMeshIndexArray;
   MRef:   TMaterialIdArray;
   VC, TriCount, I, TriIdx: Integer;
-  Positions: array of TVector3;
-  Normals:   array of TVector3;
-  UVs:       array of TVector2;
-  CoordIdx:  array of LongInt;
-  MatIdValues:  array of Single;
-  UVValues:     array of Single;
-  NormalValues: array of Single;
+  Positions: TStaticVec3Array;
+  Normals:   TStaticVec3Array;
+  UVs:       TStaticVec2Array;
+  CoordIdx:  TStaticIndexArray;
+  MatIdValues:  TStaticFloatArray;
+  UVValues:     TStaticFloatArray;
+  NormalValues: TStaticFloatArray;
   PE: ^TPoolVertex;
   UVI: TVector2;
   CoordNode: TCoordinateNode;
@@ -2541,7 +2585,8 @@ begin
   if AKeepStandardUV then SetLength(UVs, VC);
   SetLength(MatIdValues,  VC);
   SetLength(UVValues,     VC * 2);
-  SetLength(NormalValues, VC * 3);
+  AllowNormalAlias:=AllowNormalAlias and StaticNormalAliasAvailable and (ANormalAttrName<>'');
+  if not AllowNormalAlias then SetLength(NormalValues, VC * 3);
   SetLength(CoordIdx,     TriCount * 4);
 
   for I := 0 to VC - 1 do
@@ -2554,9 +2599,11 @@ begin
     MatIdValues[I] := MRef[I];
     UVValues[I * 2]     := UVI.X;
     UVValues[I * 2 + 1] := UVI.Y;
-    NormalValues[I * 3]     := PE^.Normal.X;
-    NormalValues[I * 3 + 1] := PE^.Normal.Y;
-    NormalValues[I * 3 + 2] := PE^.Normal.Z;
+    if not AllowNormalAlias then begin
+      NormalValues[I * 3]     := PE^.Normal.X;
+      NormalValues[I * 3 + 1] := PE^.Normal.Y;
+      NormalValues[I * 3 + 2] := PE^.Normal.Z;
+    end;
   end;
 
   for TriIdx := 0 to TriCount - 1 do
@@ -2568,14 +2615,14 @@ begin
   end;
 
   CoordNode := TCoordinateNode.Create;
-  AssignStaticField(CoordNode.FdPoint, Positions);
+  ConsumeStaticField(CoordNode.FdPoint, Positions);
   NormalNode := TNormalNode.Create;
-  AssignStaticField(NormalNode.FdVector, Normals);
+  ConsumeStaticField(NormalNode.FdVector, Normals);
   TexCoordNode := nil;
   if AKeepStandardUV then
   begin
     TexCoordNode := TTextureCoordinateNode.Create;
-    AssignStaticField(TexCoordNode.FdPoint, UVs);
+    ConsumeStaticField(TexCoordNode.FdPoint, UVs);
   end;
 
   Result := TIndexedFaceSetNode.Create;
@@ -2584,24 +2631,28 @@ begin
   Result.NormalPerVertex := True;
   Result.Solid           := ASolid;
   Result.TexCoord        := TexCoordNode;
-  AssignStaticField(Result.FdCoordIndex, CoordIdx);
+  ConsumeStaticField(Result.FdCoordIndex, CoordIdx);
 
   MatIdAttr := TFloatVertexAttributeNode.Create;
   MatIdAttr.NameField     := 'materialId';
   MatIdAttr.NumComponents := 1;
-  AssignStaticField(MatIdAttr.FdValue, MatIdValues);
+  ConsumeStaticField(MatIdAttr.FdValue, MatIdValues);
 
   UVAttr := TFloatVertexAttributeNode.Create;
   UVAttr.NameField     := AUVAttrName;
   UVAttr.NumComponents := 2;
-  AssignStaticField(UVAttr.FdValue, UVValues);
+  ConsumeStaticField(UVAttr.FdValue, UVValues);
 
-  NormalAttr := TFloatVertexAttributeNode.Create;
-  NormalAttr.NameField     := ANormalAttrName;
-  NormalAttr.NumComponents := 3;
-  AssignStaticField(NormalAttr.FdValue, NormalValues);
-
-  Result.SetAttrib([MatIdAttr, UVAttr, NormalAttr]);
+  if AllowNormalAlias then begin
+    Result.SetAttrib([MatIdAttr,UVAttr]);
+    SetStaticNormalAlias(Result,ANormalAttrName);
+  end else begin
+    NormalAttr := TFloatVertexAttributeNode.Create;
+    NormalAttr.NameField     := ANormalAttrName;
+    NormalAttr.NumComponents := 3;
+    ConsumeStaticField(NormalAttr.FdValue, NormalValues);
+    Result.SetAttrib([MatIdAttr, UVAttr, NormalAttr]);
+  end;
 end;
 
 constructor TGroundAtlas.Create(const ALayout: TGroundAtlasLayout);
@@ -3442,6 +3493,15 @@ end;
 
 { Small, known additions to a finalized carve must not trigger the usual
   exponential growth of three potentially very large arrays. }
+procedure TGroundCompositeMesh.BeginSurfaceDetails;
+begin
+  { The terrain and streets share control points until their final Y
+    and normals are known. From now on an abutment, curb or cutting
+    can meet a road at a sharp edge. Keep hard edges even if a later
+    clipping pass inserts the road vertex again after the wall. }
+  FPool.FNrmMinDot:=Max(FPool.FNrmMinDot,0.999);
+end;
+
 procedure TGroundCompositeMesh.ReserveDetail(ExtraVertices,ExtraTris,ExtraPool:Integer);
 var N:Integer;
 begin
@@ -3453,7 +3513,12 @@ begin
   if 3*N>Length(FIndices) then SetLength(FIndices,3*(N+1024));
   if N>Length(FTriTileKeys) then SetLength(FTriTileKeys,N+1024);
   N:=FPool.FCount+ExtraPool;
-  if N>Length(FPool.FEntries) then SetLength(FPool.FEntries,N+1024)
+  if N>Length(FPool.FEntries) then begin
+    SetLength(FPool.FEntries,N+1024);
+    { Add and AddLat use one hash link per allocated entry. A raw merge
+      rebuilds them on demand, a live pool must extend both arrays. }
+    if not FPool.FSpatialDirty then SetLength(FPool.FChainNext,N+1024);
+  end
 end;
 
 procedure TGroundCompositeMesh.ReserveForSlice(AVertCount, ATriCount: Integer);
@@ -4317,6 +4382,8 @@ begin
   SetLength(FVerts,AVertCount);SetLength(FMaterialIds,AVertCount);
   SetLength(FIndices,ATriCount*3);SetLength(FTriTileKeys,ATriCount);
   SetLength(FPool.FEntries,APoolCount);
+  { The first source can be empty, followed directly by an ordinary Add. }
+  FPool.FSpatialDirty:=True;
 end;
 
 procedure TGroundCompositeMesh.AppendRawComposite(Src: TGroundCompositeMesh);

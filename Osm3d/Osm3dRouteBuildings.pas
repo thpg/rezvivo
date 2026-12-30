@@ -21,7 +21,7 @@ procedure PrepareBuildingSafeRoute(const Centers: TRouteLatLonArray;
   Obstacles: TBuildingObstacleIndex; out Ride: TRouteLatLonArray;
   out RideWidths: TRouteWidthArray; out Detours: Integer;
   SourceIndices: PRouteSourceArray = nil; const Recorded: TRouteLatLonArray = nil;
-  const Ways: TRouteWayIdArray = nil);
+  const Ways: TRouteWayIdArray = nil; const DeckHeights: TRouteDeckHeights = nil);
 
 implementation
 
@@ -36,20 +36,26 @@ procedure PrepareBuildingSafeRoute(const Centers: TRouteLatLonArray;
   Obstacles: TBuildingObstacleIndex; out Ride: TRouteLatLonArray;
   out RideWidths: TRouteWidthArray; out Detours: Integer;
   SourceIndices: PRouteSourceArray; const Recorded: TRouteLatLonArray;
-  const Ways: TRouteWayIdArray);
+  const Ways: TRouteWayIdArray; const DeckHeights: TRouteDeckHeights);
 var
   I,J,K,N,Count,Steps,WorkCount,LastEdge,LastTarget: Integer;
   OutAndBack: Boolean;
   Work: TRouteLatLonArray; WorkWidths: TRouteWidthArray;
   C,D: TVector3;
   A,B: TVector3;
-  BaseY,MaxY,W: Single;
+  BaseY,MaxY,W,MinDeckY: Single;
   Points: TDetourPoints;
   Status: TDetourResult;
   WorkSource, RideSource: TRouteSourceArray;
   SourceA,SourceB,DetourLength,Along: Double;
   Previous: TVector3;
   Skip: array of Boolean;
+  WorkDeck: TRouteDeckHeights;
+  function LevelAt(Index: Integer): Single; inline;
+  begin
+    if Length(WorkDeck)=0 then Exit(UNKNOWN_DECK_Y);
+    Result:=WorkDeck[Index mod N]
+  end;
 
   procedure MarkJunctionDrift;
   const ClusterM = 1.75;
@@ -160,11 +166,17 @@ begin
       SetLength(Work,Max(WorkCount+Steps,Max(64,Length(Work)*2)));
       SetLength(WorkWidths,Length(Work));
       SetLength(WorkSource,Length(Work));
+      if Length(DeckHeights)=N then SetLength(WorkDeck,Length(Work));
     end;
     for J:=0 to Steps-1 do
     begin
       A:=C+(D-C)*(J/Steps); Work[WorkCount]:=Projection.Unproject(A.X,A.Z);
       WorkSource[WorkCount]:=I+(K-I)*J/Steps;
+      if Assigned(WorkDeck) then
+      begin
+        WorkDeck[WorkCount]:=DeckHeights[I];
+        if J<>0 then WorkDeck[WorkCount]:=Min(DeckHeights[I],DeckHeights[K mod N])
+      end;
       if I<Length(Widths) then WorkWidths[WorkCount]:=Widths[I] else WorkWidths[WorkCount]:=0;
       Inc(WorkCount);
     end;
@@ -174,6 +186,11 @@ begin
     SetLength(Work,WorkCount+1); SetLength(WorkWidths,WorkCount+1);
     SetLength(WorkSource,WorkCount+1);WorkSource[WorkCount]:=N-1;
     Work[WorkCount]:=Centers[N-1];
+    if Assigned(WorkDeck) then
+    begin
+      SetLength(WorkDeck,WorkCount+1);
+      WorkDeck[WorkCount]:=DeckHeights[N-1]
+    end;
     if N<=Length(Widths) then WorkWidths[WorkCount]:=Widths[N-1];
     Inc(WorkCount);
   end;
@@ -181,17 +198,18 @@ begin
   LastTarget:=N;
   if OutAndBack then Dec(LastTarget);
   A:=Projection.Project(Work[0]); W:=WidthAt(0);
-  if Obstacles.TryPushOutXZ(A.X,A.Z,BaseY,MaxY,BUILDING_ROUTE_CLEARANCE_M) then W:=0;
+  if Obstacles.TryPushOutXZ(A.X,A.Z,BaseY,MaxY,BUILDING_ROUTE_CLEARANCE_M,LevelAt(0)) then W:=0;
   Append(A,W,0); I:=1;SourceA:=0;
   while I<=LastTarget do
   begin
     J:=I;
+    MinDeckY:=LevelAt(I-1);
     repeat
       { N is visited only for a nearby closing endpoint. }
       B:=Projection.Project(Work[J mod N]);
       if J=N then B:=Projection.Project(Ride[0]);
       if OutAndBack and (J=LastTarget) then
-        if Obstacles.TryPushOutXZ(B.X,B.Z,BaseY,MaxY,BUILDING_ROUTE_CLEARANCE_M) then WorkWidths[J]:=0;
+        if Obstacles.TryPushOutXZ(B.X,B.Z,BaseY,MaxY,BUILDING_ROUTE_CLEARANCE_M,LevelAt(J)) then WorkWidths[J]:=0;
       { Skipping consecutive covered samples can itself produce a span
         too long for the local search. Retain the last confirmed blocked
         point so a long roof is handled in bounded steps. }
@@ -202,7 +220,10 @@ begin
         Status:=drTargetBlocked;
         Break;
       end;
-      Status:=Obstacles.FindDetour(A,B,Points);
+      { Both endpoints and all skipped samples must clear the roof.
+        An unknown sample, including a bridge approach, keeps XZ avoidance. }
+      MinDeckY:=Min(MinDeckY,LevelAt(J));
+      Status:=Obstacles.FindDetour(A,B,Points,MinDeckY);
       if (Status<>drTargetBlocked) or (J=LastTarget) then Break;
       Inc(J);
     until False;

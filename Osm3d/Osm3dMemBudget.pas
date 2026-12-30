@@ -14,6 +14,9 @@ function MemBudgetBytes: Int64;
 { True — пора эвиктить (RSS превысил бюджет). Опрос не чаще раза в ~2 с;
   между опросами возвращает последнее значение. }
 function MemOverBudget: Boolean;
+{ Earlier than the hard load clamp. Only trim optional scene detail. }
+function MemTrimRequested: Boolean;
+function TrimSceneCache(Rss,PrivateBytes,FreeBytes,Budget:Int64):Boolean;
 
 implementation
 
@@ -52,6 +55,8 @@ var
   GBudget:    Int64 = 0;
   GLastOver:  Boolean = False;
   GLastTick:  QWord = 0;
+  GTrimTick:  QWord = 0;
+  GLastTrim:  Boolean = False;
 
 {$IFDEF WINDOWS}
 function ProcessRSSBytes: Int64;
@@ -123,6 +128,7 @@ end;
 procedure MemBudgetInit;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1584);{$ENDIF}
+  GLastTick:=0;GTrimTick:=0;GLastTrim:=False;GLastOver:=False;
   GBudget := ProcessRSSBytes + Round(SystemFreeBytes * MEM_BUDGET_FRACTION);
   if GBudget < 512 * 1024 * 1024 then
     GBudget := 512 * 1024 * 1024;   { нижний предохранитель }
@@ -133,6 +139,38 @@ begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1585);{$ENDIF}
   if GBudget = 0 then MemBudgetInit;
   Result := GBudget;
+end;
+
+function TrimSceneCache(Rss,PrivateBytes,FreeBytes,Budget:Int64):Boolean;
+const Reserve=Int64(4096)*1024*1024;
+begin
+  { Keep a fifth of the resident budget available for decoding and staging
+    the next tile. On Windows the working set can shrink under OS pressure
+    with no reduction in committed memory. Check both, plus live headroom.
+    A failed memory query returns zero, not an instruction to evict. }
+  Result:=(Budget>0) and ((Rss>=Budget-Budget div 5) or
+    (PrivateBytes>=Budget+Budget div 4) or
+    ((FreeBytes>0) and (FreeBytes<Reserve) and (FreeBytes<Budget div 2)));
+end;
+
+function MemTrimRequested: Boolean;
+{$IFDEF WINDOWS}
+var Now:QWord; C:TProcessMemoryCounters;
+{$ENDIF}
+begin
+  {$IFDEF WINDOWS}
+  Now:=GetTickCount64;
+  if (GTrimTick=0) or (Now-GTrimTick>=500) then begin
+    C.cb:=SizeOf(C);
+    if not GetProcessMemoryInfo(GetCurrentProcess,C,SizeOf(C)) then
+      FillChar(C,SizeOf(C),0);
+    GLastTrim:=TrimSceneCache(C.WorkingSetSize,C.PagefileUsage,SystemFreeBytes,MemBudgetBytes);
+    GTrimTick:=Now;
+  end;
+  Result:=GLastTrim;
+  {$ELSE}
+  Result:=False;
+  {$ENDIF}
 end;
 
 function MemOverBudget: Boolean;

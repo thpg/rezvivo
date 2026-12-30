@@ -19,13 +19,13 @@ procedure AcquireCharacterRoot(const Path: string; out Root: TX3DRootNode);
 procedure AcquireCharacterRig(const Path: string; out Rig: TTripoRig);
 function CharacterModelStatistics: TCharacterModelStats;
 { Main-thread only. Share identical embedded textures during ride loading.
-  Every independently editable character still owns its own pixels. }
+  Nodes are private. Matching portraits detach on a pixel edit. }
 procedure BeginCharacterImageCache;
 procedure EndCharacterImageCache;
 procedure ClearCharacterModelLibrary;
 
 implementation
-uses Math, X3DLoad, CastleURIUtils, CharacterResourceIdentity, CastleImages;
+uses Math, X3DLoad, CastleURIUtils, CharacterResourceIdentity, CastleImages, CharacterPortraitTexture;
 type
   TCharacterLoadOptions = class(TCastleSceneLoadOptions)
   private
@@ -36,6 +36,7 @@ type
     end;
     var
     FTextures: array of TTexture;
+    FPortraits: TCharacterPortraitCache;
     FBytes: QWord;
     function Decode(const Stream: TMemoryStream; const MimeType: string): TCastleImage;
   public
@@ -128,6 +129,7 @@ end;
 destructor TCharacterLoadOptions.Destroy;
 var I:Integer;
 begin
+  FPortraits.Free;
   for I:=0 to High(FTextures) do FTextures[I].Image.Free;
   inherited;
 end;
@@ -139,6 +141,7 @@ begin
   {$ifdef MSWINDOWS}
   ImageCache:=TCharacterLoadOptions.Create(nil);
   ImageCache.GltfDecodeImage:=@ImageCache.Decode;
+  ImageCache.FPortraits:=TCharacterPortraitCache.Create;
   {$endif}
 end;
 
@@ -168,6 +171,7 @@ begin
         if Pos('://', Url) = 0 then Url := FilenameToURISafe(Url);
         T.Root := LoadNode(Url,ImageCache);
         if T.Root = nil then raise EReadError.Create('Empty character model: ' + Path);
+        if ImageCache<>nil then ImageCache.FPortraits.Apply(T.Root);
         T.Key := Key;
         { A conservative retention estimate, not a resident-memory metric.
           Parsed nodes/rig expand the source; bound the cache by both size

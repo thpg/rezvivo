@@ -1,4 +1,4 @@
-unit Osm3dPhotoRoadProfile;
+﻿unit Osm3dPhotoRoadProfile;
 {$mode objfpc}{$H+}
 interface
 uses Classes,SysUtils,fpjson,Generics.Collections,Osm3dOsmData,Osm3dGeoMath;
@@ -22,6 +22,8 @@ procedure ValidatePhotoRoadSource(const Text:string; Source:TJSONObject; BaseWid
   CheckGeometry:Boolean=True);
 function BuildPhotoRoadPlan(const Text:string; Way:TOSMWay; Dataset:TOSMDataset;
   BaseWidth:Double):TPhotoRoadPlan;
+function BuildLaneTaper(Way:TOSMWay;Dataset:TOSMDataset;
+  BaseWidth,RunIn,StartW,RunOut,EndW:Double):TPhotoRoadPlan;
 function PhotoRoadCapabilities:TJSONObject;
 implementation
 uses Math,MD5,Osm3dPhotoSources,Osm3dTileKnowledge;
@@ -137,9 +139,9 @@ begin
   for I:=0 to Nodes.Count-1 do Dataset.AddNode(Nodes[I]);
   Way.NodeRefs:=Refs;Way.PhotoWidths:=Widths;Way.HasPhotoProfile:=True;
 end;
-function BuildPhotoRoadPlan(const Text:string;Way:TOSMWay;Dataset:TOSMDataset;
-  BaseWidth:Double):TPhotoRoadPlan;
-var Profile:TPhotoRoadProfile;Positions:TPositions;Along,Points:TDoubles;
+function CompileRoadProfile(const Profile:TPhotoRoadProfile;Way:TOSMWay;Dataset:TOSMDataset;
+  BaseWidth:Double;MinimumInterval:Double=0.02):TPhotoRoadPlan;
+var Positions:TPositions;Along,Points:TDoubles;
   I,J,K,N,OriginalIndex:Integer;Total,D,Alpha,W,Offset,E,Nth,Len,AtM,StartM,EndM:Double;
   E1,N1,E2,N2,L1,L2:Double;
   LL:TLatLon;Node:TOSMNode;Other:TOSMWay;Locked,HasOffset:Boolean;Seed:string;Id:Int64;
@@ -151,8 +153,8 @@ var Profile:TPhotoRoadProfile;Positions:TPositions;Along,Points:TDoubles;
     while A<B do begin M:=(A+B) div 2;if Points[M]<Value then A:=M+1 else B:=M end;
     { E7 source coordinates are centimetre quantised: do not create a
       second node that collapses onto the same location after quantisation. }
-    if (A<Length(Points)) and (Abs(Points[A]-Value)<0.02) then Exit;
-    if (A>0) and (Abs(Points[A-1]-Value)<0.02) then Exit;
+    if (A<Length(Points)) and (Abs(Points[A]-Value)<MinimumInterval) then Exit;
+    if (A>0) and (Abs(Points[A-1]-Value)<MinimumInterval) then Exit;
     B:=Length(Points);SetLength(Points,B+1);
     while B>A do begin Points[B]:=Points[B-1];Dec(B) end;Points[A]:=Value;
   end;
@@ -179,7 +181,7 @@ var Profile:TPhotoRoadProfile;Positions:TPositions;Along,Points:TDoubles;
     Shift:=Profile.Stations[A].Offset+(Profile.Stations[A+1].Offset-Profile.Stations[A].Offset)*T;
   end;
 begin
-  Result:=nil;Shared:=nil;Profile:=ReadProfile(Text);N:=Length(Way.NodeRefs);
+  Result:=nil;Shared:=nil;N:=Length(Way.NodeRefs);
   Need((BaseWidth>=0.5) and (BaseWidth<=60),'base width out of range');
   Need((N>=2) and (N<=8192) and not Way.IsClosed,'unsupported source way');
   SetLength(Positions,N);SetLength(Along,N);Total:=0;
@@ -256,6 +258,66 @@ begin
   except Shared.Free;Result.Free;Result:=nil;raise end;
   Shared.Free;
 end;
+function BuildPhotoRoadPlan(const Text:string;Way:TOSMWay;Dataset:TOSMDataset;
+  BaseWidth:Double):TPhotoRoadPlan;
+begin
+  Result:=CompileRoadProfile(ReadProfile(Text),Way,Dataset,BaseWidth);
+end;
+
+{ A measured or authored lane gain changes width, never the projected
+  centreline. Use the same station insertion as a detailed survey. Keep
+  junction node IDs intact even for a way with only the two end nodes. }
+function BuildLaneTaper(Way:TOSMWay;Dataset:TOSMDataset;
+  BaseWidth,RunIn,StartW,RunOut,EndW:Double):TPhotoRoadPlan;
+var I,N:Integer;Node,Prev:TOSMNode;Len,Dist:Double;P:TPhotoRoadProfile;
+  procedure Station(S,W:Double);
+  begin
+    P.Stations[N].AtM:=S;P.Stations[N].Width:=W;Inc(N)
+  end;
+  function Valid(D,W:Double):Boolean;
+  begin
+    Result:=(D=0) or ((D>=6) and (D<=100) and (W>=2.5) and
+      (W<=60) and (Abs(BaseWidth-W)<=D*0.25))
+  end;
+begin
+  Result:=nil;
+  if (Way=nil) or (Dataset=nil) or Way.HasPhotoProfile or
+     (Length(Way.PhotoWidths)>0) or (Length(Way.NodeRefs)<2) or
+     (Length(Way.NodeRefs)>8192) or Way.IsClosed or
+     (RunIn+RunOut<=0) or not Valid(RunIn,StartW) or not Valid(RunOut,EndW) or
+     (BaseWidth<2.5) or (BaseWidth>60) then Exit;
+  Prev:=nil;Len:=0;
+  for I:=0 to High(Way.NodeRefs) do begin
+    Node:=Dataset.FindNode(Way.NodeRefs[I]);if Node=nil then Exit;
+    if Prev<>nil then begin
+      Dist:=Prev.Position.DistanceTo(Node.Position);
+      if Dist<0.05 then Exit;
+      Len+=Dist
+    end;
+    Prev:=Node
+  end;
+  if Len<RunIn+RunOut+1 then Exit;
+  P:=Default(TPhotoRoadProfile);P.Blend:=2;SetLength(P.Stations,8);N:=0;
+  if RunIn>0 then begin
+    Station(0,StartW);
+    Station(0.25*RunIn,StartW+0.15625*(BaseWidth-StartW));
+    Station(0.75*RunIn,StartW+0.84375*(BaseWidth-StartW));
+    Station(RunIn,BaseWidth);
+  end;
+  if RunOut>0 then begin
+    Station(Len-RunOut,BaseWidth);
+    Station(Len-0.75*RunOut,BaseWidth+0.15625*(EndW-BaseWidth));
+    Station(Len-0.25*RunOut,BaseWidth+0.84375*(EndW-BaseWidth));
+    Station(Len,EndW)
+  end;
+  SetLength(P.Stations,N);
+  { A synthetic station a few centimetres from a real turn can fold
+    the inside kerb back across the road. Keep the source node, where
+    CompileRoadProfile samples the design width anyway. A photo survey
+    still uses centimetre precision, including mandatory offsets. }
+  Result:=CompileRoadProfile(P,Way,Dataset,BaseWidth,1.2);
+end;
+
 function PhotoRoadCapabilities:TJSONObject;
 begin
   Result:=TJSONObject.Create(['version',1,'stations','2..64 increasing at_m along original OSM way, width_m, optional offset_m (positive right in OSM order)',

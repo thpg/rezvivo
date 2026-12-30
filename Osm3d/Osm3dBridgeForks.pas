@@ -49,7 +49,10 @@ end;
 
 function AutomaticRoadDeck(const S:TBridgeSpec):Boolean;
 begin
-  Result:=S.Overpass and not (S.ExplicitDetails or S.WeldJoints or S.BankSpan)
+  { A named deck group binds decorative members to the common road
+    profile. Isolated authored shapes and measured heights remain fixed. }
+  Result:=S.Overpass and not (S.WeldJoints or S.BankSpan)
+    and (not S.ExplicitDetails or (S.Details.DeckGroup<>''))
     and (Length(S.Center)>1) and (Length(S.CenterY)=Length(S.Center))
 end;
 
@@ -256,11 +259,24 @@ var
   procedure Stitch(const P:TProfile;const Joined:TRows;Interior:Integer;PeerSlope:Double);
   var Rows:TRows;J,K,R,Last,OutIdx,Old,FirstKept:Integer;
       TX,TZ,Len,Inside:Double;Edge,EndC:TXZ;
+    function Ahead(const Point:TXZ):Boolean;inline;
+    begin
+      Result:=(Point.X-O.X)*DX+(Point.Z-O.Z)*DZ>Split+0.001
+    end;
   begin
     with Spans[P.Arm.Span] do begin
       InitSections(Spans[P.Arm.Span]);
       FirstKept:=1;
       while (FirstKept<=P.Last) and (P.Along[FirstKept]<=Split+0.001) do Inc(FirstKept);
+    { The common split row is perpendicular to the parent. The next
+      mapped row can be oblique: even if its centre has advanced, one
+      edge may still lie behind the split plane. Retire that interior
+      row for the deck AND its rails. Keep the end connection below. }
+    while FirstKept<P.Last do begin
+      Old:=P.Arm.First+P.Arm.Step*FirstKept;
+      if Ahead(Sections[Old].Positive) and Ahead(Sections[Old].Negative) then Break;
+      Inc(FirstKept)
+    end;
       { Two adjacent abutments seldom have the same station. Avoid a
         second, sub-metre wedge which could fold over the outside edge.
         Both roads use the exact same end plane in FitBankEnds. }
@@ -386,7 +402,10 @@ begin
   N:=0;Nodes:=specialize TDictionary<Int64,Integer>.Create;
   try
     for I:=0 to High(Spans) do with Spans[I] do begin
-      if not Tunnel and (not Overpass or ExplicitDetails or WeldJoints or BankSpan) then Continue;
+      { A material/rail override on one member of a continuous road deck
+        must not turn its on-ramp into two fenced overlapping slabs. }
+      if not Tunnel and (not AutomaticRoadDeck(Spans[I]) or
+        (ExplicitDetails and (Details.Suspension or (Abs(Details.DeckOffset)>0.01)))) then Continue;
       if (Length(Center)<2) or (Length(CenterY)<>Length(Center)) then Continue;
       for E:=0 to 1 do begin
         Id:=EndNodes[E];if Id=0 then Continue;

@@ -11,7 +11,7 @@ type TRideHudLayout=record
 end;
 { All sizes are logical units after physical-DPI/accessibility scaling. }
 function RideSmallScreen(Width,Height:Single):Boolean;
-function RideHudLayout(Width,Height:Single):TRideHudLayout;
+function RideHudLayout(Width,Height:Single;GridBottom:Single=0;MultipleLocal:Boolean=False):TRideHudLayout;
 procedure RidePanelHeights(const L:TRideHudLayout;ScreenHeight,HeaderHeight:Single;
   RiderCount:Integer;out ListHeight,MapAvailable:Single);
 implementation
@@ -39,7 +39,8 @@ begin
   MapAvailable:=Max(0,Room-ListHeight);
 end;
 
-function RideHudLayout(Width,Height:Single):TRideHudLayout;
+function RideHudLayout(Width,Height:Single;GridBottom:Single;MultipleLocal:Boolean):TRideHudLayout;
+var Remaining:Single;
 begin
   Width:=Max(1,Width);Height:=Max(1,Height);
   Result.Margin:=8;Result.ButtonWidth:=120;
@@ -65,5 +66,14 @@ begin
       Height-Result.RidersTop-40));
   if Result.CompactMetrics then Result.RidersMaxHeight:=Min(Result.RidersMaxHeight,
     2*(RideRiderCardHeight+RideRiderCardGap)+4);
+  { GridBottom comes from the HUD's logical parent rect, including device
+    rows. The anchors use the same units even after a DPI or orientation change. }
+  if GridBottom>0 then begin
+    if Width<640 then Result.ButtonsTop:=Max(Result.ButtonsTop,GridBottom+Result.Margin);
+    Result.RidersTop:=Max(Result.RidersTop,GridBottom+Result.Margin);
+    Remaining:=Max(0.0,Height-Result.RidersTop-12);
+    if MultipleLocal then Result.RidersMaxHeight:=Remaining
+    else Result.RidersMaxHeight:=Min(Result.RidersMaxHeight,Remaining);
+  end;
 end;
 end.

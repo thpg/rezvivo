@@ -311,7 +311,7 @@ begin
     if MoveDir.LengthSqr>0.000001 then MoveDir:=MoveDir.Normalize else MoveDir:=FState.ForwardDir;
   end else MoveDir := FPath.GetSmartRouteDirection(
     FState.WorldPosition, FState.CurrentSpeed, FixedDelta,
-    FState.LaneOffset,False,FState.TrafficLookAhead);
+    FState.LaneOffset,False,FState.TrafficLookAhead,not FState.Walking);
   PreviousHeading:=FState.ForwardDir;
   SmoothRotateToDirection(MoveDir, FixedDelta, True);
   if Assigned(FProfiler) then FProfiler.Mark('dir');

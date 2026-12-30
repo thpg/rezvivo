@@ -110,7 +110,8 @@ layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Surfac
 bool worldAccepts(uvec4 scene,uint instance,uint primitive) {
     return instance<scene.z && layerAccepts(scene.w,primitive,SurfaceTable(scene.xy).refs[instance].range.w);
 }
-bool wallReceiver(vec3 pos,float tolerance,out vec3 normal,out bool empty,out bool prop) {
+bool wallReceiver(inout vec3 pos,float depthTolerance,float halfPixel,vec3 eyeNormal,
+                  out vec3 normal,out bool empty,out bool prop) {
     empty=false;prop=false;
     if(staticScene.length()==0)return false;
     uvec4 scene=staticScene[0];
@@ -119,6 +120,12 @@ bool wallReceiver(vec3 pos,float tolerance,out vec3 normal,out bool empty,out bo
     // Omit ground and actors. Reject tree cards by geometry index
     // and parked prototypes by the same local-space bit as reflection.comp.
     vec3 dir=normalize(pos-invView[3].xyz);
+    // A depth blit may resolve MSAA to a sample away from the pixel centre.
+    // On an oblique plane that shifts the intersection along the view ray
+    // by up to half a pixel per axis divided by its incidence cosine.
+    vec3 viewDir=transpose(mat3(invView))*dir;
+    float footprint=halfPixel*(abs(eyeNormal.x)+abs(eyeNormal.y));
+    float tolerance=depthTolerance+min(.45,footprint/max(.055,abs(dot(eyeNormal,viewDir))));
     rayQueryEXT q;
     bool selectLayer=selectWorldLayer(scene.w);
     rayQueryInitializeEXT(q,world,selectLayer?gl_RayFlagsNoOpaqueEXT:gl_RayFlagsOpaqueEXT,
@@ -145,6 +152,17 @@ bool wallReceiver(vec3 pos,float tolerance,out vec3 normal,out bool empty,out bo
     prop=wall.w==0. && abs(wall.y)<.58 && dot(wall.xyz,wall.xyz)>.90;
     if(!prop && (wall.w<1. || (wall.w>6. && wall.w<13.) || abs(wall.y)>.15))return false;
     normal=dot(wall.xyz,dir)<0. ? wall.xyz : -wall.xyz;
+    float delta=rayQueryGetIntersectionTEXT(q,true)-tolerance;
+    // Do not turn a nearby sill, perpendicular wall or railing into the
+    // receiver. Check the actual hit plane against the source pixel, then
+    // launch from the centre-ray hit instead of the off-centre depth.
+    if(abs(delta)>depthTolerance){
+        vec3 face=transpose(mat3(invView))*normal;
+        if(abs(dot(face,eyeNormal))<.75 ||
+           (abs(delta)-depthTolerance)*abs(dot(normal,dir))>
+               halfPixel*(abs(face.x)+abs(face.y)))return false;
+    }
+    pos+=dir*delta;
     return true;
 }
 
@@ -238,7 +256,8 @@ void main() {
     if(!smoothSurface && (steep || grazingSlope)) {
         vec3 wall;
         bool empty,prop;
-        if(wallReceiver(pos,max(.005,length(eyeError)),wall,empty,prop)){
+        if(wallReceiver(pos,max(.005,length(eyeError)),.5*pixelWorldSize(eye,size),
+                        eyeNormal,wall,empty,prop)){
             wallResolved=true;
             float cosine=dot(wall,light);
             if(cosine<=0.) {

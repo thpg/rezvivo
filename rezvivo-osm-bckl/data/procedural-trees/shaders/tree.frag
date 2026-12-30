@@ -14,6 +14,7 @@ uniform vec3 uBarkTint;
 uniform vec3 uSunDirection, uFogColor;
 uniform float uFogDensity, uOutputGamma;
 uniform int uDepthOnly, uDirectBranches;
+uniform float uLensFoliageRadius;
 uniform vec4 uProfile;
 uniform int uBakeMode, uUseBakedLOD;
 uniform int uLODSeasonParts;
@@ -328,6 +329,20 @@ void main() {
         transitionThreshold=surfaceThreshold(transitionPosition,transitionFootprint,vTreeCode+173u);
 
     if((uKind==1 || uKind==5 || uKind==6) && vSeasonVisible<=0.0) discard;
+    // Keep a close roadside spray from covering the whole lens for one
+    // frame. Fade only its near fragments, anchored to the plant. The
+    // trunk, the rest of the crown and shadow/depth passes stay intact.
+    if(uLensFoliageRadius>0.0 && (uKind==1 || uKind==5 || uKind==6 || uKind==7 || uKind==9)) {
+        vec3 delta=vWorld-uEye;
+        float r2=uLensFoliageRadius*uLensFoliageRadius;
+        float d2=dot(delta,delta);
+        if(d2<r2) {
+            float mask=smoothstep(.22*r2,r2,d2);
+            if(mask<=0.0)discard;
+            uint key=vTreeCode+uint(vPhase*65535.0)+947u;
+            foliageCoverage(mask*mask,coverageHash(floor(vObject*220.0),key),key,false);
+        }
+    }
     if((uKind==5 || uKind==6) && uNeedleDetail>0.0 && uNeedleDetail<1.0) {
         // Complementary masks: a pixel sees either the real needles or their
         // integrated shoot. Tree-local shadow coordinates do not crawl as the

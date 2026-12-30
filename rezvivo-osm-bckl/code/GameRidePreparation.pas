@@ -26,6 +26,7 @@ type
     FReady,FWorldPrepared,FSharedPrepared:Boolean;
     {$ifdef ANDROID}
     FMobileCatalogReady:Boolean;
+    FMenuEpoch:QWord;
     {$endif}
     FEpoch:QWord;
     FPreparationMs:array[TRidePreparationStage] of Double;
@@ -121,6 +122,7 @@ end;
 procedure TRidePreparation.ContextClosed;
 begin
   { Catalogs and warmup own their GL context callbacks. }
+  {$ifdef ANDROID}FMenuEpoch:=0;{$endif}
   FWorldPrepared:=False;
   {$ifdef ANDROID}FMobileCatalogReady:=False;{$endif}
   FReady:=False;
@@ -160,13 +162,34 @@ end;
 
 procedure TRidePreparation.Pause;
 begin
+  {$ifdef ANDROID}
+  FMenuEpoch:=0;
+  if FEpoch<>ShaderPreparationStatistics.Epoch then FReady:=False;
+  {$endif}
   BeginShaderPreparation('menu');
+  {$ifdef ANDROID}
+  if FReady then FMenuEpoch:=ShaderPreparationStatistics.Epoch;
+  {$endif}
   FReady:=False;
 end;
 
 procedure TRidePreparation.Resume;
 begin
   if ShaderPreparationStatistics.Epoch=FEpoch then Exit;
+  {$ifdef ANDROID}
+  { A menu can use its own new programs. The sealed ride remains valid
+    only if the menu was the sole transition in this same GL context.
+    Context loss or an explicit invalidation always goes through warmup. }
+  if (FMenuEpoch<>0) and (FMenuEpoch=ShaderPreparationStatistics.Epoch) and
+     FMobileCatalogReady and FWorldPrepared then begin
+    SealShaderPreparation;
+    FEpoch:=FMenuEpoch;
+    FMenuEpoch:=0;
+    FReady:=True;
+    Exit;
+  end;
+  FMenuEpoch:=0;
+  {$endif}
   FReady:=False;
   FWorldPrepared:=False;
   ResetLocal;

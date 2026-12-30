@@ -221,6 +221,10 @@ begin
     Line:=Pass.Line;Pass.SpeedLimit:=FollowCap;
     Pass.ReturnAt:=Max(Station+Cruise*0.5,Pass.ReturnAt);Exit;
   end;
+  { A follower can be offset by an earlier lane change, even before
+    a cycle pass starts. Keep the current line until the way back is
+    clear, while retaining the speed limit for the rider in front. }
+  if (Pass.Phase=cpFollowing) and not CanMerge then Line:=Current;
   if Pass.Phase=cpPassing then StartReturn;
   if(N>0)then Pass.SpeedLimit:=Min(FollowCap,FollowingCap(FPassBikes[0].Handle,FPassBikes[0].Gap));
 end;

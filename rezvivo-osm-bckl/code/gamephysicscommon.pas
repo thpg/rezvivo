@@ -433,6 +433,7 @@ type
   TTrafficCrossing=record
     Active:Boolean;
     Concurrent:Boolean; { geometrically conflicting, disjoint occupancy times }
+    ThroughBicycle:Boolean; { a neighbouring car intends to turn across the kerb lane }
     Winner:Integer; { -1: no free exit; otherwise a stable grant until rear clear }
     Center:TVector3;
     EntryA,ExitA,EntryB,ExitB:Single;

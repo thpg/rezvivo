@@ -89,6 +89,9 @@ end;
 
 function AvailableLevels(Element:TSceneElement):TSceneLevels;
 begin
+  {$ifdef ANDROID}
+  if Element=seBuildings then Exit([0,2,4]);
+  {$endif}
   if (Element=seTrees) and not ProceduralVegetationActive then Result:=[0,4]
   else Result:=Choices[Element];
 end;

@@ -151,10 +151,9 @@ begin
 end;
 
 function TSpectatorSlot.InGroup(Quality:Integer):Boolean;
-const CrowdOrder:array[0..7] of Integer=(0,2,1,3,3,0,2,1);
 begin
   Result:=(Root<>nil) and Saved.Active and Saved.GroundReady and
-    (CrowdOrder[(Saved.Member+Saved.Site) and 7]<Quality);
+    SpectatorSelected(Saved.Site,Saved.Member,Quality);
 end;
 
 function TSpectatorSlot.EyeHeight:Single;
@@ -374,7 +373,8 @@ begin
 end;
 
 procedure TSpectators.Stream;
-var I,J,K,FreeSlot:Integer;D:Single;S:TSpectatorSlot;Taken,Woman:Boolean;
+var I,J,K,FreeSlot:Integer;
+  {$ifdef ANDROID}Quality:Integer;{$endif}D:Single;S:TSpectatorSlot;Taken,Woman:Boolean;
   Candidate:TRestPosture;
   NewRest:array[0..7] of Integer;
   RestCount:Integer;
@@ -441,8 +441,14 @@ var I,J,K,FreeSlot:Integer;D:Single;S:TSpectatorSlot;Taken,Woman:Boolean;
     SetHome(Slot,BestShift,BestDepth);
   end;
 begin
+  {$ifdef ANDROID}Quality:=GetRenderComplexity(rdRider)+1;{$endif}
   for I:=0 to SpectatorCapacity-1 do begin
     S:=FSlots[I];if not S.Saved.Active then Continue;
+    {$ifdef ANDROID}
+    if not SpectatorSelected(S.Saved.Site,S.Saved.Member,Quality) then begin
+      Hide(I);Continue
+    end;
+    {$endif}
     if DistanceXZSquared(S.Saved.Home,FAvatar.State.WorldPosition)>Sqr(240)then Hide(I);
   end;
   for I:=0 to High(FSites)do begin
@@ -450,6 +456,10 @@ begin
     if D>Sqr(170)then Continue;
     RestCount:=0;
     for J:=0 to FSites[I].Count-1 do begin
+      {$ifdef ANDROID}
+      { Hidden group members must not displace a visible group ahead. }
+      if not SpectatorSelected(I,J,Quality) then Continue;
+      {$endif}
       { Alternating road sides must not segregate the two sexes. WMMW gives
         equal numbers on each shoulder as well as in the whole start group. }
       Taken:=False;FreeSlot:=-1;Woman:=((I+J)mod 4)in[0,3];
@@ -503,6 +513,7 @@ begin
   if not Assigned(FAvatar.State.GroundQuery)then Exit;
   if S.Saved.GroundStage=0 then begin
     P:=S.Saved.Home;
+    if FAvatar.Path.WalledVergeAt(S.Saved.HomePosition) then begin NextRestSite(Index);Exit end;
     Center:=FAvatar.Path.RoadCenterAt(S.Saved.HomePosition);
     { Route centres supply XZ only on streamed maps. Query both surfaces
       against the rider's real elevation, never compare terrain to centre.Y. }
@@ -596,6 +607,7 @@ begin
   end;
   K:=S.Saved.GroundStage;if(K<0)or(K>=SpectatorCorridorSteps)then Exit;
   Pos:=S.Saved.HomePosition;FAvatar.Path.AdvanceFollow(Pos,K*SpectatorCorridorStep);
+  if FAvatar.Path.WalledVergeAt(Pos) then begin S.Saved.GroundStage:=-1;Exit end;
   Center:=FAvatar.Path.RoadCenterAt(Pos);F:=FAvatar.Path.FollowDirectionXZ(Pos);
   Width:=FAvatar.Path.RoadWidthAt(Pos);if Width<1.8 then begin S.Saved.GroundStage:=-1;Exit end;
   if not S.Saved.RoadGroundReady then begin

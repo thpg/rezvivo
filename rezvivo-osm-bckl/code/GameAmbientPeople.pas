@@ -235,7 +235,8 @@ var I,J,Index,Direction,Next,ND,K:Integer;P,Q,D,V:TVector3;
 begin
   Route:=Default(TAmbientRoute);Result:=False;Index:=-1;Best:=1e30;Direction:=1;
   for I:=0 to High(Roads)do begin
-    if(Roads[I].Width<1.8)or(Roads[I].Width>10)then Continue;
+    if (Roads[I].Width<1.8) or (Roads[I].Width>10) or
+      ((Roads[I].Traffic.Flags and TRAFFIC_TUNNEL)<>0) then Continue;
     for K:=0 to 1 do begin
       if K=0 then P:=Roads[I].A else P:=Roads[I].B;
       Distance:=Sqrt(RoadDistanceSq(P,Rider));
@@ -257,7 +258,8 @@ begin
     Inc(Route.Count);Route.Length:=Route.Length+L;if Route.Length>=260 then Break;
     D:=(Q-P).Normalize;Next:=-1;Best:=-2;
     for J:=0 to High(Roads)do begin
-      if Used[J]or(Roads[J].Width<1.8)or(Roads[J].Width>10)then Continue;
+      if Used[J] or (Roads[J].Width<1.8) or (Roads[J].Width>10) or
+        ((Roads[J].Traffic.Flags and TRAFFIC_TUNNEL)<>0) then Continue;
       ND:=0;
       if RoadDistanceSq(Q,Roads[J].A)<0.25 then begin ND:=1;V:=Roads[J].B-Roads[J].A end
       else if RoadDistanceSq(Q,Roads[J].B)<0.25 then begin ND:=-1;V:=Roads[J].A-Roads[J].B end;
@@ -678,6 +680,7 @@ begin
   Dir:=1;if RunningBack then Dir:=-1;
   P:=FAvatar.Path.Position;FAvatar.Path.AdvanceFollow(P,Ahead-Dir*25);
   for I:=0 to AmbientRoutePoints-1 do begin
+    if FAvatar.Path.WalledVergeAt(P) then Break;
     Width:=FAvatar.Path.RoadWidthAt(P);
     if(Width<1.8)or(Width>10)then Break;
     Route.Points[I]:=FAvatar.Path.RoadCenterAt(P);Route.Widths[I]:=Width;

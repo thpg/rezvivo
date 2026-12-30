@@ -596,6 +596,164 @@
   '    return sheet*tone;' + #10 +
   '}' + #10 +
   '' + #10 +
+  '// Integral of a periodic interval. Thin bars converge to their area at' + #10 +
+  '// grazing angles instead of flickering on and off as the rider moves.' + #10 +
+  'float bldPanelCoverage(float pos, float halfPixel, float lo, float hi) {' + #10 +
+  '    vec2 ends = pos + vec2(halfPixel,-halfPixel);' + #10 +
+  '    vec2 area = floor(ends)*(hi-lo) + clamp(fract(ends)-lo,0.,hi-lo);' + #10 +
+  '    return clamp((area.x-area.y)*.5/halfPixel,0.,1.);' + #10 +
+  '}' + #10 +
+  '' + #10 +
+  '// Large authored elevations. One independent quad for a row of arches, a' + #10 +
+  '// full tower face, etc. Direct and reflected views use the same pane mask.' + #10 +
+  'void bldPanel(vec3 paint, float style, vec3 N, bool capture) {' + #10 +
+  '    vec2 p = vBldMetric;' + #10 +
+  '    vec2 aa = clamp(fwidth(p)*.5,vec2(.0005),vec2(4.));' + #10 +
+  '    vec2 f = fract(p);' + #10 +
+  '    vec2 dist = abs(f-.5);' + #10 +
+  '    float footprint = max(aa.x,aa.y);' + #10 +
+  '    float detail = 1.-smoothstep(.07,.38,footprint);' + #10 +
+  '    bldMetallic = 0.;' + #10 +
+  '    bldRoughness = .78;' + #10 +
+  '    if (style==21. || style==22.) {' + #10 +
+  '        if (capture) return;' + #10 +
+  '        // Narrow floodlights on the deck illuminate a span from below.' + #10 +
+  '        // On repeated panels the light is stronger near a mounting joint.' + #10 +
+  '        // Average the band when the fixture spacing becomes subpixel.' + #10 +
+  '        float endWash=mix(.38, smoothstep(.08,.50,dist.x),detail);' + #10 +
+  '        float falloff=(.62+.26*endWash)*(.88-.24*N.y);' + #10 +
+  '        vec3 gel=style==21. ? vec3(1.,.817,.547) : vec3(.816,.926,1.);' + #10 +
+  '        bldAlbedo=gc_SRGBtoLINEAR(paint);' + #10 +
+  '        bldRoughness=.63;' + #10 +
+  '        bldCavity=1.;' + #10 +
+  '        bldEntryLight=paint*gel*falloff*rz_daylight.z;' + #10 +
+  '        return;' + #10 +
+  '    }' + #10 +
+  '    if (style < 7.5 || style>=19.) {' + #10 +
+  '        if (capture) return;' + #10 +
+  '        // Lining follows the deck. Masonry courses on vertical cladding' + #10 +
+  '        // are level even where the open ramp falls away from them.' + #10 +
+  '        float tile = bldPanelCoverage(p.x,aa.x,.006,.994);' + #10 +
+  '        float course = bldPanelCoverage(p.y,aa.y,.016,.984);' + #10 +
+  '        float grout = tile*course;' + #10 +
+  '        bldCavity = .81+.19*grout;' + #10 +
+  '        paint *= .73+.27*grout;' + #10 +
+  '        if (style==19.) {' + #10 +
+  '            bldAlbedo=gc_SRGBtoLINEAR(paint);' + #10 +
+  '        } else {' + #10 +
+  '            // Light in a covered cell is mostly from the fixed luminaires.' + #10 +
+  '            // Cap the direct sun contribution even on shadowless devices.' + #10 +
+  '            float wash=mix(.50,smoothstep(.015,.94,f.y),detail);' + #10 +
+  '            float light=.49+.291*wash+.059*cos(6.2831853*f.x)*detail;' + #10 +
+  '            if (style==20.) light=.55+.095*cos(6.2831853*f.x)*detail;' + #10 +
+  '            vec3 lining=gc_SRGBtoLINEAR(paint);' + #10 +
+  '            bldEnvironment=lining*vec3(.281,.218,.153)*light;' + #10 +
+  '            bldAlbedo=lining*.012;' + #10 +
+  '            bldEntryLight=paint*vec3(.86,.80,.71)*light;' + #10 +
+  '        }' + #10 +
+  '        return;' + #10 +
+  '    }' + #10 +
+  '    bool slot = style==18.;' + #10 +
+  '    bool arcade = style==10. || slot;' + #10 +
+  '    bool shop = style==16.;' + #10 +
+  '    bool base = style==17.;' + #10 +
+  '    bool stone = style==9. || arcade || style==11. || base || shop;' + #10 +
+  '    bool tower = style==11. || style==15.;' + #10 +
+  '    bool homes = style==14.;' + #10 +
+  '    bool ribbon = style==12.;' + #10 +
+  '    bool curtain = style==13.;' + #10 +
+  '    float halfWidth = arcade ? .361 : (tower ? .268 : (stone ? .235 :' + #10 +
+  '                      (homes ? .338 : (ribbon ? .479 : .466))));' + #10 +
+  '    float lo = arcade ? .07 : (stone ? .192 : (homes ? .19 :' + #10 +
+  '               (ribbon ? .275 : .075)));' + #10 +
+  '    float hi = arcade ? .91 : (stone ? .834 : (homes ? .806 :' + #10 +
+  '               (ribbon ? .872 : .95)));' + #10 +
+  '    if (shop) { halfWidth=.408; lo=.093; hi=.765; }' + #10 +
+  '    if (base) { halfWidth=.276; lo=.158; hi=.754; }' + #10 +
+  '    if (slot) { halfWidth=.143; lo=.224; }' + #10 +
+  '    if (arcade) {' + #10 +
+  '        float arc = sqrt(max(0.,1.-pow(min(1.,dist.x/halfWidth),2.)));' + #10 +
+  '        hi = slot ? mix(.70,.606+.115*arc,detail) : mix(.858,.63+.28*arc,detail);' + #10 +
+  '    }' + #10 +
+  '    float winX = bldPanelCoverage(p.x,aa.x,.5-halfWidth,.5+halfWidth);' + #10 +
+  '    float winY = bldPanelCoverage(p.y,aa.y,lo,hi);' + #10 +
+  '    float opening = winX*winY;' + #10 +
+  '    float glass = opening;' + #10 +
+  '    if (!curtain) {' + #10 +
+  '        float mullion = bldPanelCoverage(p.x,aa.x,.488,.512);' + #10 +
+  '        float transom = bldPanelCoverage(p.y,aa.y,.649,.673);' + #10 +
+  '        if (shop) {' + #10 +
+  '            mullion=bldPanelCoverage(p.x*3.,aa.x*3.,.446,.554)*winX;' + #10 +
+  '            transom=bldPanelCoverage(p.y,aa.y,.548,.579);' + #10 +
+  '        }' + #10 +
+  '        glass *= (1.-.86*mullion)*(1.-.78*transom);' + #10 +
+  '    }' + #10 +
+  '    if (slot) glass=0.;' + #10 +
+  '    rzBldRequest = vec4(N*.5+.5,glass);' + #10 +
+  '    if (capture) return;' + #10 +
+  '    float trim = bldPanelCoverage(p.x,aa.x,max(0.,.454-halfWidth),min(1.,.546+halfWidth))*' + #10 +
+  '                 bldPanelCoverage(p.y,aa.y,max(0.,lo-.048),min(1.,hi+.046));' + #10 +
+  '    float ledge = bldPanelCoverage(p.y,aa.y,.935,.994);' + #10 +
+  '    float recess = bldPanelCoverage(p.x,aa.x,.191,.809);' + #10 +
+  '    float shade = 1.;' + #10 +
+  '    if (stone || homes) {' + #10 +
+  '        shade += .155*(trim-opening)-.128*ledge;' + #10 +
+  '        if (tower) shade -= .395*recess;' + #10 +
+  '        if (arcade || base || shop) {' + #10 +
+  '            shade -= .205*bldPanelCoverage(p.y*7.,aa.y*7.,.015,.087);' + #10 +
+  '            shade -= .128*bldPanelCoverage(p.y,aa.y,0.,.115);' + #10 +
+  '        }' + #10 +
+  '        if (shop) {' + #10 +
+  '            shade -= .32*bldPanelCoverage(p.y,aa.y,.771,.928)*winX;' + #10 +
+  '            shade += .20*bldPanelCoverage(p.y,aa.y,.907,.942);' + #10 +
+  '        }' + #10 +
+  '        if (base) shade+=.12*bldPanelCoverage(p.y,aa.y,.785,.822)*trim;' + #10 +
+  '    } else {' + #10 +
+  '        shade *= .81+.16*winX-.31*ledge;' + #10 +
+  '        if (tower) shade -= .30*recess;' + #10 +
+  '    }' + #10 +
+  '    // A projecting cornice, recessed reveals and the cast band under a' + #10 +
+  '    // sill stay at the same storey in both triangles, also in reflections.' + #10 +
+  '    float fromCap=max(0.,vBldSeed.w-p.y);' + #10 +
+  '    shade*=.78+.22*smoothstep(-aa.y,.115+aa.y,fromCap);' + #10 +
+  '    float reveal=1.;' + #10 +
+  '    if (stone || homes) {' + #10 +
+  '        float head=bldPanelCoverage(p.y,aa.y,hi-.099,hi);' + #10 +
+  '        float jamb=bldPanelCoverage(p.x,aa.x,.5-halfWidth,.5-halfWidth+.055);' + #10 +
+  '        reveal-=.31*head+.19*jamb;' + #10 +
+  '        float sill=bldPanelCoverage(p.y,aa.y,lo-.058,lo-.009);' + #10 +
+  '        float under=bldPanelCoverage(p.y,aa.y,max(.001,lo-.13),lo-.058);' + #10 +
+  '        shade+=winX*(.177*sill-.215*under);' + #10 +
+  '    }' + #10 +
+  '    float house=floor(vBldSeed.z+.5);' + #10 +
+  '    vec2 key = floor(p)+vec2(mod(house,191.),mod(floor(house/191.),173.));' + #10 +
+  '    float variation = mix(.5,bldHash(key),detail);' + #10 +
+  '    vec3 frame=stone ? vec3(.48,.45,.39) : vec3(.29,.335,.37);' + #10 +
+  '    paint=mix(paint*shade,frame*reveal,opening);' + #10 +
+  '    if (slot) {' + #10 +
+  '        // Deep blind niches are not luminous or reflective windows.' + #10 +
+  '        float bars=bldPanelCoverage(3.*p.x,3.*aa.x,.435,.565);' + #10 +
+  '        paint=mix(paint,vec3(.175,.161,.14)+.087*bars,opening);' + #10 +
+  '    }' + #10 +
+  '    bldCavity = 1.-.24*opening;' + #10 +
+  '    bldRoughness = mix(.79,.165,glass);' + #10 +
+  '    vec3 paneTint = stone || homes ? vec3(.052,.063,.078) : vec3(.061,.108,.141);' + #10 +
+  '    vec3 room=paneTint*(.12+1.23*variation);' + #10 +
+  '    float blind=smoothstep(.67,.94,variation);' + #10 +
+  '    float blindBottom=.27+.54*fract(variation*8.01);' + #10 +
+  '    float slat=smoothstep(blindBottom-aa.y,blindBottom+aa.y,f.y);' + #10 +
+  '    room+=vec3(.184,.143,.091)*blind*slat*detail;' + #10 +
+  '    if (shop) room+=vec3(.043,.029,.018)*variation;' + #10 +
+  '    float sky=stone || homes ? 1.02 : 1.45;' + #10 +
+  '    bldEnvironment=glass*reveal*sky*bldGlazing(bldView,N,room,.32+.59*variation);' + #10 +
+  '    bldAlbedo = gc_SRGBtoLINEAR(min(vec3(1.),paint))*(1.-glass*.975);' + #10 +
+  '    if (rz_daylight.z>.001) {' + #10 +
+  '        vec4 lamp = (homes || style==9.) ? homeLight(key,rz_daylight.z) : officeLight(key,rz_daylight.z);' + #10 +
+  '        vec3 lit = mix(vec3(.21,.17,.13)*rz_daylight.z,lamp.rgb*lamp.w,detail);' + #10 +
+  '        bldWindowLight = lit*glass*.82;' + #10 +
+  '    }' + #10 +
+  '}' + #10 +
+  '' + #10 +
   'void bldEvaluate(const vec3 toCamera)' + #10 +
   '{' + #10 +
   '#ifdef RZ_LEGACY_BUILDING_CAPTURE' + #10 +
@@ -624,6 +782,11 @@
   '        vec3 N=normalize(vBldNormalOS);' + #10 +
   '        if (dot(N,bldView)<0.0) N=-N;' + #10 +
   '        bldNormal=N;bldCavity=1.0;bldEnvironment=vec3(0);' + #10 +
+  '        if (surface==7. || (surface>=9. && surface<=22.)) {' + #10 +
+  '            bldPanel(paint,surface,N,capture);' + #10 +
+  '            return;' + #10 +
+  '        }' + #10 +
+  '        if (surface==8. && !capture) bldEntryLight=paint;' + #10 +
   '        if (capture) {' + #10 +
   '            if ((surface>0.5 && surface<1.5) || (surface>3.5 && surface<4.5))' + #10 +
   '                rzBldRequest=vec4(N*.5+.5,1.0);' + #10 +
@@ -634,7 +797,7 @@
   '            // This is an integer identity carried in an otherwise continuous' + #10 +
   '            // UV varying. Perspective interpolation can perturb a constant by' + #10 +
   '            // a few ulps; feeding those into the hash makes panes/walls sparkle.' + #10 +
-  '            float identity=mod(floor(vBldUV.x+0.5),65536.0);' + #10 +
+  '            float identity=mod(floor(vBldSeed.w+0.5),65536.0);' + #10 +
   '            vec2 seed=vec2(mod(identity,251.0),floor(identity/251.0));' + #10 +
   '            float weather=bldNoise(vBldMetric*.21+seed);' + #10 +
   '            float age=bldAge(seed);' + #10 +
@@ -699,7 +862,7 @@
   '            bldSnow(paint,normalize(vBldNormalOS).y);' + #10 +
   '        bldAlbedo=gc_SRGBtoLINEAR(paint);' + #10 +
   '        if ((surface>0.5 && surface<1.5) || (surface>3.5 && surface<4.5)) {' + #10 +
-  '            float paneId=floor(vBldUV.x+.5);' + #10 +
+  '            float paneId=floor(vBldSeed.w+.5);' + #10 +
   '            rzBldRequest=vec4(N*.5+.5,1.0);' + #10 +
   '            // Opaque recessed pane: no alpha sorting, no sky leaking through' + #10 +
   '            // the shell. Reflection uses the same RTX request as atlas glass.' + #10 +
@@ -713,10 +876,10 @@
   '                vec3 ray=vec3(-dot(bldView,T)/vBldUV.y,-bldView.y,-dot(bldView,N));' + #10 +
   '                float detail=1.0-smoothstep(25.0,60.0,length(toCamera));' + #10 +
   '                interior=bldRoom(clamp(vBldMetric,vec2(0),vec2(1)),ray,' + #10 +
-  '                    bldHash(vec2(floor(vBldUV.x+0.5),13.7))*233.0,detail,' + #10 +
+  '                    bldHash(vec2(paneId,13.7))*233.0,detail,' + #10 +
   '                    max(fwidth(vBldMetric),vec2(.001)),transmission);' + #10 +
   '            }' + #10 +
-  '            if(surface<1.5 && abs(N.y)<.65) bldWindowLight=roomLight(vec2(floor(vBldUV.x+.5),13.7),interior,transmission);' + #10 +
+  '            if(surface<1.5 && abs(N.y)<.65) bldWindowLight=roomLight(vec2(paneId,13.7),interior,transmission);' + #10 +
   '            bldEnvironment=bldGlazing(bldView,N,interior,bldHash(vec2(paneId,5.3)));' + #10 +
   '            bldAlbedo*=.035;bldMetallic=0.0;' + #10 +
   '        }' + #10 +

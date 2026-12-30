@@ -113,6 +113,7 @@ type
     CenterY:  TSingleArray;
     AccumLen: TSingleArray;
     Width:    Single;
+    OneWayLanes: Integer; { zero if the deck is not one-way }
     Mat:      TGroundMaterialId;
     UVScaleY: Single;
     UVMinX:   Single;
@@ -153,9 +154,13 @@ type
     { The inner edge of a sidewalk sharing a motor deck. Sign follows
       the sidewalk direction, which can be opposite to the road. }
     CurbSign: Integer;
+    MedianWith:Int64; { adjacent road that owns the same edge, zero if none }
     CurbEdge, GuardEdge: TXZArray;
     { Ground walk joining the side at a seam of a named sidewalk. }
     WalkOpening, WalkHeight:array[0..1] of Single;
+    { Only a fitted sidewalk projecting past its owner's abutment. }
+    WalkApproach:array[0..1] of Int64;
+    WalkLift:Single;
     TramGauge: Single;
     SplitBridgeName,BridgeName: string;
     CommonDeck: Boolean;
@@ -165,6 +170,9 @@ type
       median. BankNode retains the original cross-section of each road. }
     Median, BankNode: array[0..1] of TXZ;
     BankWidth: Double;
+    { A through ribbon meeting a multi-lane fork can move inward by
+      one whole lane. Its old cross-section is kept in BankNode. }
+    JoinedTaper:array[0..1] of Boolean;
     Tracks: array of TDeckTrack;
   end;
   TBridgeSpecArray = array of TBridgeSpec;
@@ -216,7 +224,8 @@ type
     class procedure Emit(const Specs: TBridgeSpecArray;
       Composite: TGroundCompositeMesh; var Fences: TFenceMeshes;
       GenerateFences: Boolean; LogProc: TLogProc;
-      const RoadSegs: TRoadCenterlineSegArray = nil); static;
+      const RoadSegs: TRoadCenterlineSegArray = nil;
+      PaintedSpans:Boolean=False); static;
 
     { Настил одного спека в композит (дорожный материал/UV/намотка дороги).
       Public для Osm3dGeomTunnels: нижнее полотно туннеля — тот же настил
@@ -251,7 +260,7 @@ function BridgeEndFrame(const S:TBridgeSpec;Row:Integer;
 implementation
 
 uses Generics.Collections, Osm3dGeomSurface, Osm3dVehicleData, Osm3dWaterLevel,
-  Osm3dBridgeLevels, Osm3dRoadSurface, Osm3dBridgeWalkways, Osm3dBridgeTramways;
+  Osm3dBridgeLevels, Osm3dJoinedDecks, Osm3dBridgeMedian, Osm3dRoadSurface, Osm3dBridgeWalkways, Osm3dBridgeTramways, Osm3dLandmarks;
 
 procedure SectionEdges(const Row:TBridgeDeckSection;OpenSide:Integer;
   out Positive,Negative:TXZ);
@@ -1410,7 +1419,7 @@ type
     OutDx, OutDz, Depth, HalfWidth: Double;
     Bank: TXZ;
     BankWidth, FitHalf, Inner: Double;
-    Overpass: Boolean;
+    Overpass,JoinedTaper,TaperFitted: Boolean;
     Next: Integer;
   end;
   TDeckClipLineArray = array of TDeckClipLine;
@@ -1488,8 +1497,8 @@ end;
   parallel street 20 metres away or the return leg of a hairpin has
   nothing to do with this end. Flared and crossing polygons are handled
   after leveling against the final deck footprint in three dimensions. }
-function ClipMeshUnderDecks(M: TMesh; const Lines: TDeckClipLineArray;
-  ByWay:TDeckLineHeads; HasBankFit:Boolean): Boolean;
+function ClipMeshUnderDecks(M: TMesh; var Lines: TDeckClipLineArray;
+  ByWay:TDeckLineHeads; HasBankFit,Paint:Boolean): Boolean;
 var
   lv: TMeshVertexArray;
   li: TMeshIndexArray;
@@ -1510,7 +1519,7 @@ var
     hairpin must never fold an approach triangle underneath itself. }
   procedure FitBankEnds;
   var
-    Owner,Matched:array of Integer;
+    Owner,Matched,EndTriangle:array of Integer;
     Candidate:array of TVector3;
     Valid:array of Boolean;
     T,J,K,A,B,C,U:Integer;
@@ -1519,8 +1528,16 @@ var
     begin
       Result:=(Y.X-X.X)*(Z.Z-X.Z)-(Y.Z-X.Z)*(Z.X-X.X)
     end;
+    procedure AllocateFit;
+    begin
+      if Length(Owner)=0 then
+      begin
+        SetLength(Owner,Length(lv));SetLength(Candidate,Length(lv));
+        SetLength(Matched,Length(Lines));SetLength(EndTriangle,Length(Lines))
+      end;
+    end;
     procedure Consider(const L:TDeckClipLine;I,J:Integer);
-    var X,Y:TVector3; DX,DZ,Across,Side:Double;
+    var X,Y:TVector3; DX,DZ,Across,Side,Limit:Double;
     begin
       if (L.BankWidth<=0) or (lv[I].OsmId<>L.WayId) or (lv[J].OsmId<>L.WayId) then Exit;
       X:=lv[I].Position;Y:=lv[J].Position;
@@ -1538,22 +1555,27 @@ var
       Side:=Sign(Across)*L.FitHalf;
       if Side*L.Inner<0 then Side+=Sign(Across)*(2/64);
       Y.X:=L.Px-L.OutDz*Side; Y.Z:=L.Pz+L.OutDx*Side;
-      if (Hypot(X.X-lv[I].Position.X,X.Z-lv[I].Position.Z)>3.4) or
-         (Hypot(Y.X-lv[J].Position.X,Y.Z-lv[J].Position.Z)>3.4) then Exit;
-      if Length(Owner)=0 then
-      begin
-        SetLength(Owner,Length(lv));SetLength(Candidate,Length(lv));
-        SetLength(Matched,Length(Lines))
-      end;
+      Limit:=3.4;
+      if L.JoinedTaper then Limit:=Min(4.0,0.4*L.BankWidth);
+      if (Hypot(X.X-lv[I].Position.X,X.Z-lv[I].Position.Z)>Limit) or
+         (Hypot(Y.X-lv[J].Position.X,Y.Z-lv[J].Position.Z)>Limit) then Exit;
+      AllocateFit;
       if (Owner[I]<>0) or (Owner[J]<>0) then Exit;
       U:=Length(Valid);SetLength(Valid,U+1);
-      Matched[K]:=U+1;Valid[U]:=True;
+      Matched[K]:=U+1;EndTriangle[K]:=T;Valid[U]:=True;
       Owner[I]:=U+1; Owner[J]:=U+1;Candidate[I]:=X;Candidate[J]:=Y
     end;
     { Open out the inner verge only on the confirmed approach.
       Merely snapping the last section leaves a triangular gap where
       two strips are narrower than the common deck. Decay the extra
       width along the bank and include it in the same fold check. }
+    function TaperLength(const L:TDeckClipLine):Double;inline;
+    begin
+      Result:=Max(9.0,9.0*Abs(L.FitHalf-0.5*L.BankWidth));
+      { Shift a complete lane over at least twelve lane widths. Both
+        wheel tracks and paint follow the road UVs of this same strip. }
+      if L.JoinedTaper then Result:=Max(Result,4.0*L.BankWidth)
+    end;
     procedure Widen(const L:TDeckClipLine;I,Match:Integer);
     var X:TVector3; DX,DZ,Along,Across,Side,Extra,T:Double;
     begin
@@ -1566,10 +1588,17 @@ var
       if Along<0.20 then Exit;
       Across:=DX*L.OutDz-DZ*L.OutDx;
       if L.Overpass then begin
-        Side:=Sign(Across);
-        T:=1.0-Along/Max(9.0,9.0*Abs(Extra));
+        T:=1.0-Along/TaperLength(L);
         if T<=0 then Exit;
-        if Abs(Abs(Across)-0.5*L.BankWidth)>Min(1.0,0.25*L.BankWidth) then Exit;
+        if L.JoinedTaper then
+          Across:=(X.X-L.Bank.X)*L.OutDz-(X.Z-L.Bank.Z)*L.OutDx;
+        if Paint and L.JoinedTaper then begin
+          if Abs(Across)>0.5*L.BankWidth+0.9 then Exit;
+          Side:=EnsureRange(2*Across/L.BankWidth,-1.0,1.0)
+        end else begin
+          Side:=Sign(Across);
+          if Abs(Abs(Across)-0.5*L.BankWidth)>Min(1.0,0.25*L.BankWidth) then Exit;
+        end;
         Side:=(Side*Extra-(L.Bank.X-L.Px)*L.OutDz+
           (L.Bank.Z-L.Pz)*L.OutDx)*T*T*(3-2*T)
       end else begin
@@ -1582,6 +1611,67 @@ var
       X.X:=X.X+L.OutDz*Side; X.Z:=X.Z-L.OutDx*Side;
       Owner[I]:=Match;Candidate[I]:=X
     end;
+    { Two converging lanes can share a narrower end of a bridge. If the
+      approach has no intermediate OSM node for 50 m, moving just its last
+      edge pulls the asphalt away from the adjacent ramp well before they
+      meet. Sample the taper on the existing ribbon, including a fixed
+      full-width section. No shape change for short, flared or skew joins. }
+    procedure SampleTaper(const L:TDeckClipLine;Match,Tri:Integer);
+    var Rows,Base,EndSide,Side,Near0,Near1,Far0,Far1,Next0,Next1,Row,J,V,F:Integer;
+        Limit,S,T,Along,Across:Double;
+        Delta:TVector3;
+        Index:array[0..3] of Integer;
+        Run:array[0..1] of Double;
+      procedure Quad(Offset,A,B,C,D:Integer);inline;
+      begin
+        li[Offset]:=A;li[Offset+1]:=B;li[Offset+2]:=C;
+        li[Offset+3]:=A;li[Offset+4]:=C;li[Offset+5]:=D
+      end;
+    begin
+      if not L.Overpass or (L.BankWidth-2*L.FitHalf<0.20) then Exit;
+      { AddQuad order A B C / A C D. A-B or C-D is the end row.
+        Leave arbitrary triangles and junction fans intact. }
+      Base:=3*Tri;
+      if (Owner[li[Base]]=Match) and (Owner[li[Base+1]]=Match) then EndSide:=0
+      else if (Owner[li[Base+1]]=Match) and (Owner[li[Base+2]]=Match) then begin
+        EndSide:=2;Dec(Base,3)
+      end else Exit;
+      if (Base<0) or (Base+5>=Length(li)) or (li[Base]<>li[Base+3]) or
+         (li[Base+2]<>li[Base+4]) then Exit;
+      Index[EndSide]:=li[Base];Index[EndSide+1]:=li[Base+1];
+      Index[2-EndSide]:=li[Base+2];Index[3-EndSide]:=li[Base+5];
+      Limit:=TaperLength(L);
+      if L.JoinedTaper then Rows:=EnsureRange(Ceil(Limit/3.5),4,20) else Rows:=4;
+      for Side:=0 to 1 do begin
+        V:=Index[Side];F:=Index[3-Side];
+        if (Owner[V]<>Match) or (Owner[F]<>0) or (lv[F].OsmId<>L.WayId) then Exit;
+        Delta:=lv[F].Position-lv[V].Position;
+        Along:=Delta.X*L.OutDx+Delta.Z*L.OutDz;
+        Across:=Delta.X*L.OutDz-Delta.Z*L.OutDx;
+        if (Along<Limit+0.5) or (Abs(Across)>0.26*Along) then Exit;
+        Run[Side]:=Along
+      end;
+      Near0:=Index[0];Near1:=Index[1];Far0:=Index[3];Far1:=Index[2];
+      J:=Length(lv);
+      SetLength(lv,J+2*Rows);SetLength(Owner,Length(lv));SetLength(Candidate,Length(lv));
+      SetLength(li,Length(li)+6*Rows);
+      for Row:=1 to Rows do begin
+        S:=Row/Rows;T:=(1-S)*(1-S)*(1+2*S);
+        Next0:=J;Next1:=J+1;
+        for Side:=0 to 1 do begin
+          V:=Index[Side];F:=Index[3-Side];
+          lv[J]:=LerpMeshVertex(lv[V],lv[F],Limit*S/Run[Side]);
+          Owner[J]:=Match;
+          Candidate[J]:=lv[J].Position+(Candidate[V]-lv[V].Position)*T;
+          Inc(J)
+        end;
+        Quad(Base,Near0,Near1,Next1,Next0);
+        Base:=3*tcount;Inc(tcount,2);
+        Near0:=Next0;Near1:=Next1
+      end;
+      Quad(Base,Near0,Near1,Far1,Far0)
+    end;
+
     function Target(I:Integer):TVector3;
     begin
       if Owner[I]=0 then Exit(lv[I].Position);
@@ -1612,7 +1702,7 @@ var
       if Owner[I]<>0 then Valid[Owner[I]-1]:=False
     end;
   begin
-    Owner:=nil;Matched:=nil;Candidate:=nil;Valid:=nil;
+    Owner:=nil;Matched:=nil;EndTriangle:=nil;Candidate:=nil;Valid:=nil;
     for T:=0 to tcount-1 do
     begin
       J:=T*3;
@@ -1624,6 +1714,17 @@ var
         K:=Lines[K].Next
       end
     end;
+    { A through-road chart at a preceding junction can end halfway
+      along the taper. It has no endpoint on the deck itself. Reuse
+      the validated main ribbon and its fold checks for those partial
+      runs, including the unmarked margins of the same approach. }
+    if Paint then for K:=0 to High(Lines) do
+      if Lines[K].TaperFitted then begin
+        AllocateFit;
+        if Matched[K]<>0 then Continue;
+        U:=Length(Valid);SetLength(Valid,U+1);Valid[U]:=True;
+        Matched[K]:=U+1;EndTriangle[K]:=-1
+      end;
     if Length(Owner)=0 then Exit;
     for J:=0 to High(lv) do
     begin
@@ -1635,6 +1736,9 @@ var
         K:=Lines[K].Next
       end
     end;
+    for K:=0 to High(Matched) do
+      if (Matched[K]<>0) and (EndTriangle[K]>=0) then
+        SampleTaper(Lines[K],Matched[K],EndTriangle[K]);
     for T:=0 to tcount-1 do
     begin
       A:=li[T*3]; B:=li[T*3+1]; C:=li[T*3+2];
@@ -1644,6 +1748,9 @@ var
         Reject(A);Reject(B);Reject(C)
       end
     end;
+    if not Paint then for K:=0 to High(Matched) do
+      if Lines[K].JoinedTaper and (Matched[K]>0) and Valid[Matched[K]-1] then
+        Lines[K].TaperFitted:=True;
     for J:=0 to High(lv) do
       if (Owner[J]<>0) and Valid[Owner[J]-1] then
     begin
@@ -2240,12 +2347,16 @@ begin
       and CrossesLowerRoad(C,StrToIntDef(Way.Tags.Get('layer'),0));
     highwayKind:=Way.Tags.GetLower('highway');
     overpass:=(Params.Kind in [rkMajor,rkSecondary,rkMinor,rkService]) and
-      (total>=8.0) and (total<=1800.0) and (Way.Tags.Get(BRIDGE_DETAILS_TAG)='') and
+      (total>=8.0) and (total<=1800.0) and
       (Length(RoadSegs)>0) and (apprStartWayId<>0) and (apprEndWayId<>0) and
       { A separated slip road can cross a culvert, a tunnel or a path
         rather than an exposed motor road. Its mapped ends are still the
         transition onto the real, often curving, approach. }
+      { Authored railings and cables are not a vertical profile. A long
+        dressed deck must end at the same mapped abutment as a plain one.
+        Otherwise the generated ramp can run over the next bridge. }
       ((minClear>0) or crossesRoad or (joinsStart and joinsEnd) or
+       ((total>110) and (Way.Tags.Get(BRIDGE_DETAILS_TAG)<>'')) or
        ((not crossesChannel or (total>110)) and (joinsStart or joinsEnd or
          ((Length(highwayKind)>5) and (Copy(highwayKind,Length(highwayKind)-4,5)='_link')))));
     PlaceBridge(C, total, Params.Width * 0.5, Sampler, Projection, ApprStart, ApprEnd,
@@ -2288,6 +2399,7 @@ begin
     SetLength(Spec.AccumLen, kd);
     for i := 0 to kd - 1 do Spec.AccumLen[i] := Acc[i];
     Spec.Width    := Params.Width;
+    if Params.LanesBackward=0 then Spec.OneWayLanes:=Params.LanesForward;
     Spec.Mat      := Mat;
     Spec.UVScaleY := TRoadBuilder.ClassUVScaleY(Params);
     Spec.UVMinX   := Params.UVMinX;
@@ -2321,6 +2433,7 @@ begin
     end;
     Spec.BankNode[0]:=C[0]; Spec.BankNode[1]:=C[k-1];
     Spec.Details := ReadBridgeDetails(Way.Tags.Get(BRIDGE_DETAILS_TAG));
+    if not Spec.ExplicitDetails then ApplyBridgeCatalogue(Way.Id,Spec.Details);
     if weldB then Inc(nWeld);
     { Имя реки под мостом — по пересечению ИСХОДНОГО пролёта C с водотоками. }
     Spec.RiverName := river;
@@ -2346,6 +2459,7 @@ begin
   PairCarriageways(Result);
   for i:=0 to High(Result) do ShapeBankDeck(Result[i]);
   AlignDetailDeckGroups(Result);
+  JoinSurveyedDecks(Result);
   JoinWalkways(Result);
   for i:=0 to High(Result) do if not Result[i].SharedLanding then begin
     Result[i].GroundApproach[0]:=nil;Result[i].GroundApproach[1]:=nil
@@ -2463,14 +2577,28 @@ class procedure TBridgeBuilder.AlignDetailDeckGroups(var Specs:TBridgeSpecArray)
 var I,J,K,M,Q:Integer;DX,DZ,L2,F,D2,BestD2,H,BestH,Edge,Blend,Run:Double;
   P:TXZ;Group:string;
   procedure Refine(var S:TBridgeSpec);
-  var A,B,N,U,V:Integer;C:TXZArray;Y:TSingleArray;L,T:Double;
+  var A,B,N,U,V:Integer;C:TXZArray;Y:TSingleArray;T:Double;
+    function StepCount(Segment:Integer):Integer;
+    var Len:Double; Other:Integer;
+    begin
+      Len:=Hypot(S.Center[Segment+1].X-S.Center[Segment].X,
+                 S.Center[Segment+1].Z-S.Center[Segment].Z);
+      { Slightly skewed two-point axes can round up to different counts.
+        Use one station count on the paired straight suspension spans. }
+      if S.Details.Suspension and (Length(S.Center)=2) then
+        for Other:=0 to High(Specs) do with Specs[Other] do
+          if Details.Suspension and (Details.DeckGroup=S.Details.DeckGroup) and
+             (Length(Center)=2) and (Layer=S.Layer) then
+            Len:=Max(Len,Hypot(Center[1].X-Center[0].X,Center[1].Z-Center[0].Z));
+      Result:=Max(1,Ceil(Len/5))
+    end;
   begin
-    if Length(S.Center)<2 then Exit;
+    if (Length(S.Center)<2) or (Length(S.Sections)>0) then Exit;
     N:=1;
-    for A:=0 to High(S.Center)-1 do Inc(N,Max(1,Ceil(Hypot(S.Center[A+1].X-S.Center[A].X,S.Center[A+1].Z-S.Center[A].Z)/5)));
+    for A:=0 to High(S.Center)-1 do Inc(N,StepCount(A));
     SetLength(C,N);SetLength(Y,N);U:=0;
     for A:=0 to High(S.Center)-1 do begin
-      L:=Hypot(S.Center[A+1].X-S.Center[A].X,S.Center[A+1].Z-S.Center[A].Z);B:=Max(1,Ceil(L/5));
+      B:=StepCount(A);
       for V:=0 to B-1 do begin
         T:=V/B;C[U].X:=S.Center[A].X+(S.Center[A+1].X-S.Center[A].X)*T;
         C[U].Z:=S.Center[A].Z+(S.Center[A+1].Z-S.Center[A].Z)*T;
@@ -2744,6 +2872,48 @@ begin
   RemoveEmbeddedTrams(Specs)
 end;
 
+{ One continuous carriageway between two chains. Keep the outside edges
+  (pylons, curbs) fixed. Both inner ribbons end at the same vertices rather
+  than overlapping at one end and filling a slit at the other. Only pair
+  coplanar simple decks in a declared group, never an interchange. }
+procedure ShareSuspensionMedian(var A,B:TBridgeSpec);
+var
+  I,J,N,D:Integer; P,Q,OuterA,OuterB:TXZArray; Mid:TXZ;
+begin
+  N:=Length(A.Center);
+  if (N<2) or (N<>Length(B.Center)) or (N<>Length(A.CenterY)) or
+     (N<>Length(B.CenterY)) or (A.WayId=0) or (B.WayId=0) or
+     (A.Layer<>B.Layer) or (A.Width<4) or (B.Width<4) or
+     (Length(A.Sections)<>0) or (Length(B.Sections)<>0) or
+     (Length(A.Tracks)<>0) or (Length(B.Tracks)<>0) or
+     (Abs(A.Details.Side)<>1) or (Abs(B.Details.Side)<>1) then Exit;
+  D:=A.Details.Side;
+  OffsetPolyline(A.Center,-D*A.Width*0.5,P);
+  OffsetPolyline(B.Center,-B.Details.Side*B.Width*0.5,Q);
+  for I:=0 to N-1 do begin
+    if D=B.Details.Side then J:=N-1-I else J:=I;
+    if (Hypot(P[I].X-Q[J].X,P[I].Z-Q[J].Z)>1.35) or
+       (Abs(A.CenterY[I]-B.CenterY[J])>0.04) then Exit;
+  end;
+  OffsetPolyline(A.Center,D*A.Width*0.5,OuterA);
+  OffsetPolyline(B.Center,B.Details.Side*B.Width*0.5,OuterB);
+  SetLength(A.Sections,N); SetLength(B.Sections,N);
+  for I:=0 to N-1 do begin
+    if D=B.Details.Side then J:=N-1-I else J:=I;
+    Mid.X:=(P[I].X+Q[J].X)*0.5;Mid.Z:=(P[I].Z+Q[J].Z)*0.5;
+    with A.Sections[I] do
+      if D<0 then begin Positive:=Mid;Negative:=OuterA[I] end
+      else begin Negative:=Mid;Positive:=OuterA[I] end;
+    with B.Sections[J] do
+      if B.Details.Side<0 then begin Positive:=Mid;Negative:=OuterB[J] end
+      else begin Negative:=Mid;Positive:=OuterB[J] end;
+    if (A.Width>B.Width) or ((A.Width=B.Width) and (A.WayId<B.WayId)) then
+      B.CenterY[J]:=A.CenterY[I]
+    else A.CenterY[I]:=B.CenterY[J];
+  end;
+  A.MedianWith:=B.WayId;B.MedianWith:=A.WayId;
+end;
+
 class procedure TBridgeBuilder.JoinWalkways(var Specs:TBridgeSpecArray);
 type
   TPair = record Road,Side,Direction:Integer; Width:Double end;
@@ -2758,7 +2928,14 @@ var
       (S.Width>0) and not S.WeldJoints and not S.ExplicitDetails and
       (S.Details.DeckGroup='') and (S.CurbSign=0);
   end;
-  function Fits(const W,R:TBridgeSpec;out Match:TPair):Boolean;
+  function SuspendedWalk(const S:TBridgeSpec):Boolean;
+  begin
+    Result:=(S.Details.DeckGroup<>'') and (S.Details.DeckOffset>0) and
+      not S.Details.Suspension and (S.Width>0) and (S.Width<=12) and
+      (S.CurbSign=0) and (Length(S.Center)>=2) and (Length(S.Sections)=0) and
+      (Length(S.Center)=Length(S.CenterY));
+  end;
+  function Fits(const W,R:TBridgeSpec;out Match:TPair;OnSpan:Boolean):Boolean;
   var L,T,D,MinD,MaxD,DX,DZ,StartT,EndT,H,Prev,EndLimit:Double;
       Q,B:Integer;Origin:TXZ;
     function Along(const X:TXZ):Double;inline;
@@ -2768,11 +2945,23 @@ var
   begin
     Result:=False;
     if (W.Layer<>R.Layer) or (R.Width<4) then Exit;
+    if OnSpan then begin
+      if (W.Details.DeckGroup<>R.Details.DeckGroup) or not R.Details.Suspension or
+         (R.Details.DeckOffset<>0) or (Abs(R.Details.Side)<>1) or
+         (Length(R.Center)<2) or (Length(R.Center)<>Length(R.CenterY)) or
+         ((Length(R.Sections)>0) and (R.MedianWith=0)) then Exit
+    end else if not Eligible(R) then Exit;
     B:=High(R.Center);Origin:=R.Center[0];
     DX:=R.Center[B].X-Origin.X; DZ:=R.Center[B].Z-Origin.Z;
     L:=Hypot(DX,DZ); if L<8 then Exit;
     DX:=DX/L; DZ:=DZ/L;
     StartT:=Along(W.Center[0]); EndT:=Along(W.Center[High(W.Center)]);
+    { The ordinary footbridge solver can extend the walking deck quite
+      far up the bank. Compare the mapped abutments before those ramps. }
+    if OnSpan then begin
+      if W.StartReach>0.001 then StartT:=Along(W.BankNode[0]);
+      if W.EndReach>0.001 then EndT:=Along(W.BankNode[1])
+    end;
     if (Abs(Min(StartT,EndT))>Min(3.0,0.18*L)) or
        (Abs(Max(StartT,EndT)-L)>Min(3.0,0.18*L)) then Exit;
     if EndT>StartT then Match.Direction:=1 else Match.Direction:=-1;
@@ -2781,11 +2970,25 @@ var
     for Q:=0 to High(W.Center) do begin
       T:=Along(W.Center[Q]); D:=Across(W.Center[Q])*Match.Side;
       if (Q>0) and ((T-Prev)*Match.Direction<=0) then Exit;
+      Prev:=T;
+      if OnSpan and ((T< -0.02) or (T>L+0.02)) then Continue;
       H:=R.CenterY[0]+EnsureRange(T/L,0.0,1.0)*(R.CenterY[B]-R.CenterY[0]);
-      if Abs(W.CenterY[Q]-H)>0.65 then Exit;
-      MinD:=Min(MinD,D); MaxD:=Max(MaxD,D); Prev:=T
+      if not OnSpan and (Abs(W.CenterY[Q]-H)>0.65) then Exit;
+      MinD:=Min(MinD,D); MaxD:=Max(MaxD,D)
     end;
     EndLimit:=1.8;
+    if OnSpan then begin
+      { An explicitly raised pavement belongs to the deck, including
+        its ends. The raster at a river bank measures terrain below it.
+        A detached or shorter footbridge must not become a sidewalk. }
+      if (MinD>MaxD) or (Match.Side<>R.Details.Side) or
+         (MinD<R.Width*0.5+0.35) or (MaxD>R.Width*0.5+W.Width+3.8) or
+         (Abs(Min(StartT,EndT))>EndLimit) or (Abs(Max(StartT,EndT)-L)>EndLimit) then Exit;
+      for Q:=1 to B-1 do if Abs(Across(R.Center[Q]))>0.45 then Exit;
+      Match.Width:=LookupSpanPavement(R.WayId);
+      if Match.Width<=0 then Match.Width:=Max(W.Width,0.5*(MinD+MaxD+W.Width-R.Width));
+      Exit(True);
+    end;
     if R.CommonDeck and (R.OutlineId>0) and (Length(R.Tracks)>0) and
       (R.BridgeName<>'') and (R.BridgeName=W.BridgeName) then EndLimit:=2.5;
     if (MaxD-MinD>0.40) and not (R.CommonDeck and (R.RiverName<>'') and
@@ -2849,15 +3052,21 @@ var
     if Side>0 then S.Details.PositiveRail:=brNone else S.Details.NegativeRail:=brNone
   end;
 begin
+  for I:=0 to High(Specs)-1 do
+    if Specs[I].Details.Suspension and (Specs[I].Details.DeckGroup<>'') then
+      for J:=I+1 to High(Specs) do
+        if Specs[J].Details.Suspension and
+           (Specs[I].Details.DeckGroup=Specs[J].Details.DeckGroup) then
+          ShareSuspensionMedian(Specs[I],Specs[J]);
   JoinNamedWalkways(Specs,WALK_CURB_M);
   SetLength(Pairs,Length(Specs));
   for I:=0 to High(Specs) do begin
     Pairs[I].Road:=-1;
     if not (Specs[I].Mat in [GROUND_MAT_ROAD_FOOTWAY,GROUND_MAT_ROAD_CYCLEWAY]) or
-       (Specs[I].Width>4) or not Eligible(Specs[I]) then Continue;
+       (not SuspendedWalk(Specs[I]) and ((Specs[I].Width>4) or not Eligible(Specs[I]))) then Continue;
     for J:=0 to High(Specs) do
       if (Specs[J].Mat in [GROUND_MAT_ROAD_MAJOR..GROUND_MAT_ROAD_SERVICE]) and
-          Eligible(Specs[J]) and Fits(Specs[I],Specs[J],P) then begin
+          Fits(Specs[I],Specs[J],P,SuspendedWalk(Specs[I])) then begin
         if Pairs[I].Road>=0 then begin Pairs[I].Road:=-1;Break end;
         P.Road:=J;Pairs[I]:=P
       end
@@ -2887,16 +3096,17 @@ begin
         wider riverside pavement. Carry the fitted width to a dry
         landing instead of dropping straight back to path width.
         No new surface is made for a separate, unpaired footbridge. }
-      SharedLanding:=Specs[J].SharedLanding or (BankSpan and (P.Width>Width+0.50)
+      SharedLanding:=Specs[J].SharedLanding or (Details.DeckOffset>0) or (BankSpan and (P.Width>Width+0.50)
         and Specs[J].BankSpan and not Overpass and not Specs[J].Overpass);
       Width:=P.Width;CurbSign:=-P.Side*P.Direction;
-      StartReach+=3;EndReach+=3;
+      if Details.DeckOffset>0 then begin StartReach:=3;EndReach:=3 end
+      else begin StartReach+=3;EndReach+=3 end;
       SetLength(Center,N);SetLength(CurbEdge,N);SetLength(CenterY,N);SetLength(AccumLen,N);
       AccumLen[0]:=0;
       for K:=0 to N-1 do begin
         if P.Direction>0 then A:=K else A:=N-1-K;
         Center[K]:=C[A];CurbEdge[K]:=Lip[A];
-        CenterY[K]:=Specs[J].CenterY[A]+WALK_CURB_M;
+        CenterY[K]:=Specs[J].CenterY[A]+IfThen(Details.DeckOffset>0,Details.DeckOffset,WALK_CURB_M);
         if K>0 then AccumLen[K]:=AccumLen[K-1]+Sqrt(Sqr(Center[K].X-Center[K-1].X)+
           Sqr(Center[K].Z-Center[K-1].Z)+Sqr(CenterY[K]-CenterY[K-1]));
       end;
@@ -3014,12 +3224,17 @@ begin
         P0:=Vector3(CurbEdge[K].X,CenterY[K],CurbEdge[K].Z);
         P1:=Vector3(CurbEdge[K+1].X,CenterY[K+1],CurbEdge[K+1].Z)
       end;
-      Q0:=P0;Q1:=P1;Q0.Y-=WALK_CURB_M;Q1.Y-=WALK_CURB_M;
+      Q0:=P0;Q1:=P1;
+      with Specs[I].Details do begin
+        Q0.Y-=IfThen(DeckOffset>0,DeckOffset,WALK_CURB_M);
+        Q1.Y-=IfThen(DeckOffset>0,DeckOffset,WALK_CURB_M)
+      end;
       DrawSeam
     end
   end;
-  for I:=0 to High(Specs)-1 do if Specs[I].Details.DeckGroup<>'' then
-    for J:=I+1 to High(Specs) do if Specs[J].Details.DeckGroup=Specs[I].Details.DeckGroup then
+  for I:=0 to High(Specs)-1 do if (Specs[I].Details.DeckGroup<>'') and (Specs[I].CurbSign=0) then
+    for J:=I+1 to High(Specs) do if (Specs[J].Details.DeckGroup=Specs[I].Details.DeckGroup) and
+      (Specs[J].CurbSign=0) and ((Specs[I].MedianWith=0) or (Specs[I].MedianWith<>Specs[J].WayId)) then
       for K:=0 to High(Specs[I].Center)-1 do begin
         if not Edges(I,J,K,P0,Q0) or not Edges(I,J,K+1,P1,Q1) then Continue;
         DrawSeam;
@@ -3169,7 +3384,7 @@ end;
 class procedure TBridgeBuilder.Emit(const Specs: TBridgeSpecArray;
   Composite: TGroundCompositeMesh; var Fences: TFenceMeshes;
   GenerateFences: Boolean; LogProc: TLogProc;
-  const RoadSegs: TRoadCenterlineSegArray);
+  const RoadSegs: TRoadCenterlineSegArray;PaintedSpans:Boolean);
 var
   s, concMat, i, an, preVert, preTri, vEnd, tEnd, vspan, decks, rails: Integer;
   preComposVerts, preComposTris: Integer;
@@ -3181,10 +3396,12 @@ var
   sumX, sumZ: Single;
   Deck:TBridgeSpec;
   GuardCount:Integer;
-  Claimed:array of Boolean;
+  Inner:TBridgeInnerSides;
+  Claimed,HasGuard:array of Boolean;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1615);{$ENDIF}
   if (Composite = nil) or (Length(Specs) = 0) then Exit;
+  Composite.BeginSurfaceDetails;
   concMat := Ord(fmConcrete);
   decks := 0;
   rails := 0;
@@ -3192,6 +3409,7 @@ begin
   preComposTris  := Composite.TriangleCount;
 
   GuardCount:=Length(Fences.TileAnchors);SetLength(Claimed,GuardCount);
+  SetLength(HasGuard,Length(Specs));
   for s := 0 to High(Specs) do
   begin
     Deck:=Specs[s];
@@ -3199,9 +3417,16 @@ begin
       AttachWalkRail(Deck,Fences,GuardCount,Claimed);
     EmitDeck(Deck, Composite);
     Inc(decks);
-    if Length(Deck.GuardEdge)>0 then Continue;
+    HasGuard[s]:=Length(Deck.GuardEdge)>0;
+  end;
 
-    if not GenerateFences then Continue;
+  { Finish the position-welded deck surfaces first. Vertical curb faces
+    must never supply an asphalt normal, even if they share its exact edge. }
+  EmitBridgeMedians(Specs,Composite,Inner);
+  if GenerateFences then for s:=0 to High(Specs) do
+  begin
+    if HasGuard[s] then Continue;
+    Deck:=Specs[s];
 
     { бетонный меш заборов уже есть, когда GenerateFences построил палитру;
       на всякий случай создаём его, если nil }
@@ -3223,20 +3448,20 @@ begin
     if RailKind=brMetal then concMat:=Ord(fmMetal) else concMat:=Ord(fmConcrete);
     if (Specs[s].Details.PositiveRail<>RailKind) and
        (Specs[s].Details.NegativeRail<>RailKind) and
-       not ((RailKind=brConcrete) and Specs[s].Details.Suspension) then Continue;
+       not ((RailKind=brConcrete) and Specs[s].Details.Suspension and not PaintedSpans) then Continue;
     if Fences.Fences[concMat]=nil then Fences.Fences[concMat]:=TMesh.Create;
     RailMesh:=Fences.Fences[concMat];
     preVert := RailMesh.VertexCount;
     preTri  := RailMesh.TriangleCount;
 
-    if Specs[s].Details.PositiveRail=RailKind then
+    if (Inner[s]<>1) and (Specs[s].Details.PositiveRail=RailKind) then
       EmitRailRun(RailL, Specs[s].CenterY, BRIDGE_RAIL_HEIGHT_M, concMat, RailMesh, Specs[s].WayId,
         Deck.Sections,1,Deck);
-    if Specs[s].Details.NegativeRail=RailKind then
+    if (Inner[s]<>-1) and (Specs[s].Details.NegativeRail=RailKind) then
       EmitRailRun(RailR, Specs[s].CenterY, BRIDGE_RAIL_HEIGHT_M, concMat, RailMesh, Specs[s].WayId,
         Deck.Sections,-1,Deck);
     RailMesh.CurrentOsmId:=Specs[s].WayId;
-    if RailKind=brConcrete then
+    if (RailKind=brConcrete) and not PaintedSpans then
       EmitBridgeDetails(Specs[s].Details,Specs[s].Center,Specs[s].CenterY,Specs[s].Width,RailMesh);
     RailMesh.CurrentOsmId:=0;
 
@@ -3400,7 +3625,9 @@ var
         validation and the transition away from the support. }
       HasBankFit:=True;
       Lines[nLines].Overpass:=True;
-      Lines[nLines].Bank:=Specs[s].Center[EndIndex*(kd-1)];
+      Lines[nLines].JoinedTaper:=Specs[s].JoinedTaper[EndIndex];
+      if Lines[nLines].JoinedTaper then Lines[nLines].Bank:=Specs[s].BankNode[EndIndex]
+      else Lines[nLines].Bank:=Specs[s].Center[EndIndex*(kd-1)];
       Lines[nLines].BankWidth:=Specs[s].ApproachWidth[EndIndex];
       Lines[nLines].FitHalf:=Width*0.5
     end;
@@ -3440,7 +3667,7 @@ var
   { Только half-plane на стыке (Сазерленд–Ходжман → новые вершины на линии).
     Elevated-corridor wipe снят: резал поперечку и «съедал» целые треугольники.
     Int-first: клип UVMesh + пересборка IntRings. }
-  function ClipKind(M: TMesh; UV: TMesh; var Bag: TLatRingBag): Integer;
+  function ClipKind(M: TMesh; UV: TMesh; var Bag: TLatRingBag; Paint:Boolean=False): Integer;
   var
     Hit: Boolean;
   begin
@@ -3448,10 +3675,10 @@ var
     Hit := False;
     if nLines <= 0 then Exit;
     if (UV <> nil) and (UV.TriangleCount > 0) then
-      if ClipMeshUnderDecks(UV, Lines, ByWay, HasBankFit) then
+      if ClipMeshUnderDecks(UV, Lines, ByWay, HasBankFit, Paint) then
         Hit := True;
     if (M <> nil) and (M.TriangleCount > 0) then
-      if ClipMeshUnderDecks(M, Lines, ByWay, HasBankFit) then
+      if ClipMeshUnderDecks(M, Lines, ByWay, HasBankFit, Paint) then
         Hit := True;
     if not Hit then Exit;
     Result := 1;
@@ -3504,8 +3731,8 @@ begin
   { Common pavement must obey the same bridge seam as its source ribbon. }
   for RoadKind:=Low(TRoadKind) to High(TRoadKind) do
   begin
-    Inc(meshes,ClipKind(nil,Roads.JunctionUV[RoadKind],Roads.JunctionRings[RoadKind]));
-    Inc(meshes,ClipKind(nil,Roads.ThroughUV[RoadKind],Roads.ThroughRings[RoadKind]))
+    Inc(meshes,ClipKind(nil,Roads.JunctionUV[RoadKind],Roads.JunctionRings[RoadKind],True));
+    Inc(meshes,ClipKind(nil,Roads.ThroughUV[RoadKind],Roads.ThroughRings[RoadKind],True))
   end;
   if AlignTramEnds(Specs,Roads.UVMesh[rkRailway]) then
     RebuildIntRings(Roads.IntRings[rkRailway],Roads.UVMesh[rkRailway]);

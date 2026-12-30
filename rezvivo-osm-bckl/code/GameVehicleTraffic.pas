@@ -3,7 +3,7 @@ unit GameVehicleTraffic;
 interface
 uses SceneDaylight,Classes,CastleVectors,CastleScene,CastleTransform,CastleViewport,X3DNodes,X3DFields,
   GamePhysicsCommon,GameMotorRoads,Osm3dTravelRoads,Osm3dVehicleData,Osm3dVehicleRender,
-  GameVehicleVisual,GameVehicleShadows,Osm3dWheelProfile,GameVehicleAudioState,GameRiderShaderWarmup,GameVehiclePlanner,fpjson;
+  GameCameraRiderClearance,GameVehicleVisual,GameVehicleShadows,Osm3dWheelProfile,GameVehicleAudioState,GameRiderShaderWarmup,GameVehiclePlanner,fpjson;
 const
   MaxTrafficVehicles=VehicleAudioInputCount;MaxParkedContacts=192;
   TrafficRetireUnseen=420;TrafficRoadRadius=900;
@@ -110,6 +110,7 @@ type
     procedure BeforePhysics(Dt:Single;const Foci:TVehicleFoci;Enabled:Boolean;
       const Directions:TVehicleFoci=nil);
     procedure UpdatePhysics(Dt:Single);
+    procedure OfferCameraVehicles(var Lens:TPeopleLensPath);
     procedure CaptureAudio(out Frame:TVehicleAudioFrame);
     procedure AppendShadowCasters(List:TCastleTransformList);
     function ReflectionRoot:TCastleTransform;
@@ -809,6 +810,21 @@ begin
     Car.Placement.Position:=P;
     FLanes.SetRiderPose(Car.Handle,P,Car.Direction,Car.Width,Car.Offset,Car.Speed);
   end;
+end;
+
+procedure TVehicleTraffic.OfferCameraVehicles(var Lens:TPeopleLensPath);
+var I:Integer;Car:TMovingVehicle;
+begin
+  if not FEnabled or not WorldLayerVisible(wrlVehicles) then Exit;
+  { Use the current physics placement, even on a camera cut. Visibility
+    from the preceding frame and a rendered wheel pose are both stale. }
+  for I:=0 to High(FCars) do begin
+    Car:=FCars[I];
+    if (Car=nil) or not Car.Active then Continue;
+    if (Car.Placement.Position-Lens.Origin).LengthSqr>Sqr(42.0) then Continue;
+    if FLanes.RecoveryModelVisible(Car.Handle) then
+      Lens.OfferVehicle(Car.Placement.Position,Car.Direction,Car.Dimensions,Car.Speed)
+  end
 end;
 
 procedure TVehicleTraffic.CaptureAudio(out Frame:TVehicleAudioFrame);

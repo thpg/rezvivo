@@ -502,6 +502,7 @@ var
   I: Integer;
   Name: string;
   GraphicsObj: TJSONData;
+  {$ifdef ANDROID}LoadedGraphics: TGraphicsOptions;{$endif}
   Option: TGraphicsOption;
   AudioOption: TAudioOption;
   V: Integer;
@@ -604,15 +605,24 @@ begin
         end;
         GraphicsObj := TJSONObject(Root).Find('graphics');
         if GraphicsObj is TJSONObject then begin
+          {$ifdef ANDROID}LoadedGraphics := [];{$endif}
           if (TJSONObject(GraphicsObj).Find('vegetation_quality')=nil) and
              (TJSONObject(GraphicsObj).Find('tree_distance')<>nil) then
             FGraphics[goTrees]:=LegacyTreeQuality(TJSONObject(GraphicsObj).Get('tree_distance',100));
           for Option := Low(TGraphicsOption) to High(TGraphicsOption) do
           begin
             if Option = goWorldCache then Continue; { Ignore the retired profile setting. }
-            V := TJSONObject(GraphicsObj).Get(GraphicsKeys[Option], FGraphics[Option]);
-            if ValidGraphicsValue(Option, V) then FGraphics[Option] := V;
+            V := TJSONObject(GraphicsObj).Get(GraphicsKeys[Option], High(Integer));
+            if ValidGraphicsValue(Option, V) then
+            begin
+              FGraphics[Option] := V;
+              {$ifdef ANDROID}Include(LoadedGraphics, Option);{$endif}
+            end;
           end;
+          {$ifdef ANDROID}
+          UpgradeAndroidGraphicsDefaults(FGraphics, LoadedGraphics,
+            TJSONObject(GraphicsObj).Get('android_defaults_version', 0));
+          {$endif}
         end;
         GraphicsObj := TJSONObject(Root).Find('audio');
         if GraphicsObj is TJSONObject then
@@ -691,6 +701,9 @@ begin
     Root.Add('ui', UiJson);
     GraphicsJson := TJSONObject.Create;
     Root.Add('graphics', GraphicsJson);
+    {$ifdef ANDROID}
+    GraphicsJson.Add('android_defaults_version', AndroidGraphicsDefaultsVersion);
+    {$endif}
     for Option := Low(TGraphicsOption) to High(TGraphicsOption) do
       if Option = goWorldCache then Continue
       else if FGraphicsPreviewActive then

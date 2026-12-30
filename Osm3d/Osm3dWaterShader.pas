@@ -8,7 +8,7 @@ unit Osm3dWaterShader;
 
 interface
 
-uses Osm3dStaticGeometry,
+uses Osm3dStaticGeometry, Osm3dAttributeRuns,
   Classes, SysUtils, Math, CastleVectors, Osm3dGeomMesh,
   CastleRenderOptions,
   X3DNodes, X3DFields,
@@ -34,7 +34,15 @@ type
   диспетчером Osm3dCompositeShader. Сохранены, потому что их зовёт
   Osm3dStreamingMap; теперь они покрывают ВСЕ «шейдеры композита», а не
   только воду (новые шейдеры тикаются автоматически). }
-procedure AttachWaterScale(Shape: TShapeNode; const Rec: TTileMeshRec; VertexCount: Integer; OriginX, OriginZ, Kx: Double);
+type
+  PPreparedWaterScale = ^TPreparedWaterScale;
+  TPreparedWaterScale = record
+    Values: TStaticFloatArray;
+    Runs: TAttributeRuns;
+  end;
+
+procedure PrepareWaterScale(out Dest: TPreparedWaterScale; const Rec: TTileMeshRec; VertexCount: Integer);
+procedure AttachWaterScale(Shape: TShapeNode; const Rec: TTileMeshRec; VertexCount: Integer; OriginX, OriginZ, Kx: Double; Prepared: PPreparedWaterScale = nil);
 procedure WaterShaderTick(SecondsElapsed: Single);
 procedure ClearWaterShaderRegistry;
 function WaterShaderFieldCount: Integer;
@@ -52,7 +60,7 @@ uses
  }
 
 { Reference: Open Sea / Realtime Ocean, supplied as a visual reference.
-  https://qdtipu6rd2myk.ok.kimi.link/.
+  https://qdtipu6rd2myk.ok.kimi.link/ (snapshot docs/water-scale-20260914).
   Reference lighting, gradient FBM, Fresnel/glitter/foam. A directional
   spectrum with two phase domains replaces the grid of wave packets.
   Water remains in the terrain composite: normals animate, mesh stays draped.
@@ -547,34 +555,41 @@ end;
 
 { ----- обёртки над общим диспетчером (см. интерфейс) ----- }
 
-procedure AttachWaterScale(Shape: TShapeNode; const Rec: TTileMeshRec; VertexCount: Integer; OriginX, OriginZ, Kx: Double);
+procedure PrepareWaterScale(out Dest: TPreparedWaterScale; const Rec: TTileMeshRec; VertexCount: Integer);
+var I: Integer;
+begin
+  Dest := Default(TPreparedWaterScale);
+  for I := 0 to Min(High(Rec.MatIds),VertexCount-1) do
+    if Rec.MatIds[I] = 20 then
+    begin
+      if Dest.Values = nil then SetLength(Dest.Values,VertexCount);
+      if (I < Length(Rec.WaterScale)) and (Rec.WaterScale[I] <> 0) then
+        Dest.Values[I] := Abs(Rec.WaterScale[I])
+      else Dest.Values[I] := 0.01;
+    end;
+  if UseAttributeRuns then Dest.Runs.Pack(Dest.Values,1);
+end;
+
+procedure AttachWaterScale(Shape: TShapeNode; const Rec: TTileMeshRec; VertexCount: Integer; OriginX, OriginZ, Kx: Double; Prepared: PPreparedWaterScale);
 var
-  Values: array of Single;
-  A: TFloatVertexAttributeNode;
-  I: Integer;
-  HasWater: Boolean;
+  Local: TPreparedWaterScale;
+  A: TStaticFloatAttribute;
   Geo: TIndexedFaceSetNode;
   E: TEffectNode;
   Part: TEffectPartNode;
   Hi, Lo: TVector2;
 begin
   if (Shape = nil) or not (Shape.Geometry is TIndexedFaceSetNode) then Exit;
+  if Prepared = nil then begin
+    PrepareWaterScale(Local, Rec, VertexCount);
+    Prepared := @Local;
+  end;
+  if (Prepared^.Values=nil) and (Prepared^.Runs.Count=0) then Exit;
   Geo := Shape.Geometry as TIndexedFaceSetNode;
-  HasWater := False;
-  for I := 0 to High(Rec.MatIds) do
-    if Rec.MatIds[I] = 20 then begin HasWater := True; Break end;
-  if not HasWater then Exit;
-  SetLength(Values,VertexCount);
-  for I := 0 to Min(High(Rec.MatIds),VertexCount-1) do
-    if Rec.MatIds[I] = 20 then
-    begin
-      if (I < Length(Rec.WaterScale)) and (Rec.WaterScale[I] <> 0) then
-        Values[I] := Abs(Rec.WaterScale[I])
-      else Values[I] := 0.01;
-    end;
-  A := TFloatVertexAttributeNode.Create;
+  A := TStaticFloatAttribute.Create;
   A.NameField := 'waterScale'; A.NumComponents := 1;
-  AssignStaticField(A.FdValue, Values); Geo.FdAttrib.Add(A);
+  A.Attach(Prepared^.Runs,Prepared^.Values,True);
+  Geo.FdAttrib.Add(A);
   Hi := Vector2(OriginX,OriginZ);
   Lo := Vector2(OriginX-Double(Hi.X),OriginZ-Double(Hi.Y));
   E := TEffectNode.Create; E.Language := slGLSL;

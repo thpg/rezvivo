@@ -8,7 +8,7 @@ uses {$IFDEF LCL}LazUTF8,{$ENDIF}SysUtils,Classes,Math,CastleVectors,
   Osm3dCache,Osm3dCacheHTTPFetcher,Osm3dGeoTileCache,Osm3dGeoTileGrid,
   Osm3dGeoTileBlock,Osm3dHeightmap,Osm3dOsmOverpass,Osm3dTileStreamer,
   Osm3dTileX3D,Osm3dTileBinary,Osm3dGroundComposite,Osm3dGeomBridges,
-  Osm3dGeomMesh,Osm3dDeckSeams;
+  Osm3dGeomMesh,Osm3dDeckSeams,Osm3dRouteCoverage,Osm3dStudioUtils,Osm3dMapUtils;
 
 procedure Check(B:Boolean;const Msg:string);
 begin
@@ -100,20 +100,58 @@ begin
   finally Proj.Free;Model.Free end
 end;
 
-procedure Generate(const CacheRoot,Dest:string;X:Integer=5465;Y:Integer=2389);
+{ Use the game grid and GPX/FIT reader for both desktop and mobile
+  exports. An owner pack serializes a one-tile block at a time. }
+procedure SetupPackGrid(const S:TStudioSettings);
+begin
+  Check(S.LOD.GeoBlockSize=1,'Set REZVIVO_OSM_BLOCK_SIZE=1 for single-tile packs');
+  GEO_TILE_EDGE_PX:=S.LOD.GeoTileEdgePx;
+  Check((GEO_TILE_EDGE_PX=32) or (GEO_TILE_EDGE_PX=64) or
+    (GEO_TILE_EDGE_PX=128) or (GEO_TILE_EDGE_PX=256),'Unsupported grid');
+end;
+
+procedure Coverage(const FileName:string;MarginM:Integer);
+var S:TStudioSettings;Grid:TGeoTileGrid;Route:TRouteLatLonArray;
+    Ids:TGeoTileIdArray;Id:TGeoTileId;
+begin
+  Check((MarginM>=0) and (MarginM<=5000),'Invalid coverage margin in metres');
+  S:=TStudioSettings.Defaults;SetupPackGrid(S);
+  Route:=TFitAdapter.LoadAsLatLonArray(FileName);
+  Check(Length(Route)>=2,'Route not loaded');
+  Grid:=TGeoTileGrid.Create(S.HeightmapZoom,GEO_TILE_EDGE_PX,Route[0].Lat);
+  try
+    Ids:=RouteCoverageTiles(Grid,Route,MarginM);
+    Writeln('Coverage PX',GEO_TILE_EDGE_PX,' z',S.HeightmapZoom,' points=',
+      Length(Route),' margin=',MarginM,' tiles=',Length(Ids));
+    for Id in Ids do Writeln('Tile ',Id.TX,' ',Id.TY)
+  finally Grid.Free end
+end;
+
+procedure Generate(const CacheRoot,Dest:string;X:Integer=5465;Y:Integer=2389;
+  Pack:Boolean=False);
 var S:TStudioSettings;H:string;Cache:TGeoTileCache;
   Http,OH,TH:THTTPFetcherWithCache;Provider:TFileSystemCache;
   Generator:TOsm3dBlockGenerator;Ter:TTerrariumFetcher;Over:TOverpassClient;
   Id:TGeoTileId; Box:TLatLonBox;B:TBlockId;Res:TBlockGenResult;
   I:Integer; M:TTileModel;Saved:Boolean;Start:QWord;
+  SizeBytes,GridWidth:Int64;OutputRoot,FilePath:string;
 begin
 
   Check(GetEnvironmentVariable('REZVIVO_OFFLINE')='1','Offline only');
   Check(not FileExists(Dest),'Output already exists');
   S:=TStudioSettings.Defaults;S.CacheRoot:=CacheRoot;
-  GEO_TILE_EDGE_PX:=256;
+  if Pack then SetupPackGrid(S) else GEO_TILE_EDGE_PX:=256;
   H:=ComputeGenHash(S,GEO_TILE_EDGE_M);
-  Cache:=TGeoTileCache.Create(CacheRoot,H,S.HeightmapZoom,GEO_TILE_EDGE_PX);
+  OutputRoot:=CacheRoot;
+  if Pack then begin
+    Check((Dest<>'') and not SameFileName(ExpandFileName(CacheRoot),ExpandFileName(Dest)),
+      'Use a separate output directory');
+    GridWidth:=(Int64(SLIPPY_TILE_PIXELS) shl S.HeightmapZoom) div GEO_TILE_EDGE_PX;
+    Check((X>=0) and (Y>=0) and (X<GridWidth) and (Y<GridWidth),
+      'Invalid tile coordinates');
+    OutputRoot:=Dest;
+  end;
+  Cache:=TGeoTileCache.Create(OutputRoot,H,S.HeightmapZoom,GEO_TILE_EDGE_PX);
   Provider:=TFileSystemCache.Create(CacheRoot);
   Http:=THTTPFetcherWithCache.Create(Provider);TH:=THTTPFetcherWithCache.Create(Provider);
   OH:=THTTPFetcherWithCache.Create(Provider);
@@ -124,6 +162,12 @@ begin
   Generator.Recipes:=Cache.Recipes;
   try
     Id:=TGeoTileId.Make(0,True,X,Y);
+    if Pack then begin
+      FilePath:=Cache.PathFor(Id);
+      Check(SameText(ExtractFileExt(FilePath),'.o3dt'),'Binary tile format required');
+      Check(not FileExists(FilePath) and not FileExists(ChangeFileExt(FilePath,'.x3d')),
+        'Output tile exists, use a fresh directory');
+    end;
     B:=BlockOf(Id,1); Box:=BlockHaloBox(B,Cache.Grid,220,1);
     Start:=GetTickCount64;Writeln('Start ',Id.ToString,' PX',GEO_TILE_EDGE_PX,' z',S.HeightmapZoom,' ',H);Flush(Output);
     Res:=Generator.GenerateBlock(B,Box,Box.Center,nil);
@@ -132,7 +176,14 @@ begin
       Saved:=False;
       for M in Res.Tiles do if M.TileId.Equals(Id) then begin
         Writeln('Tile ',M.TileId.ToString,' roads=',M.RoadSegCount,' generation ms=',GetTickCount64-Start);
-        TTileBinary.SaveFile(Dest,M);Saved:=True
+        if Pack then begin
+          { Stamp the active tile recipe before serializing. A raw export
+            has no guarantee its internal revision matches the on-disk key. }
+          Cache.Save(Id,M);
+          Check(Cache.ValidateCached(Id,SizeBytes) and (SizeBytes>0),'Output validation failed');
+          Writeln('Wrote ',FilePath,' hash=',M.GenHash)
+        end else TTileBinary.SaveFile(Dest,M);
+        Saved:=True
       end;
       if not Saved then raise Exception.Create('Missing tile');
     finally
@@ -147,10 +198,14 @@ begin
   case ParamCount of
     1:Verify(ParamStr(1));
     2:begin Generate(ParamStr(1),ParamStr(2));Verify(ParamStr(2)) end;
-    5:begin
-        Check(ParamStr(1)='--generate','Expected --generate');
-        Generate(ParamStr(2),ParamStr(5),StrToInt(ParamStr(3)),StrToInt(ParamStr(4)))
+    3:begin
+        Check(ParamStr(1)='--coverage','Expected --coverage route.gpx margin-m');
+        Coverage(ParamStr(2),StrToInt(ParamStr(3)))
       end;
-    else raise Exception.Create('Usage: GeneratedBridgeTileTests [cache-root] tile.o3dt | --generate cache-root x y new.o3dt')
+    5:begin
+        Check((ParamStr(1)='--generate') or (ParamStr(1)='--pack'),'Expected --generate or --pack');
+        Generate(ParamStr(2),ParamStr(5),StrToInt(ParamStr(3)),StrToInt(ParamStr(4)),ParamStr(1)='--pack')
+      end;
+    else raise Exception.Create('Usage: GeneratedBridgeTileTests [cache-root] tile.o3dt | --generate cache-root x y new.o3dt | --pack cache-root x y new-directory | --coverage route.gpx margin-m')
   end
 end.

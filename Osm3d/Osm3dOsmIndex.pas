@@ -87,7 +87,7 @@ type
     { Ближайший к (APx,APz) сегмент ПРОЕЗЖЕЙ дороги в радиусе AMaxSearch.
       AQx/AQz — ближайшая точка на сегменте, AEx/AEz — вектор сегмента. }
     function NearestVehicularSeg(APx, APz, AMaxSearch: Single;
-      out AQx, AQz, AEx, AEz: Single): Boolean;
+      out AQx, AQz, AEx, AEz: Single;SurfaceOnly:Boolean=False): Boolean;
 
     { Есть ли POI-остановка (platform/bus_stop) в радиусе ARadius. }
     { Project the entire proposed car footprint against mapped corridors.
@@ -104,6 +104,8 @@ type
 
 implementation
 
+uses Osm3dTransitStops;
+
 { фильтр «проезжей» дороги для остановок — 1:1 со старым строковым
   фильтром ComputeStopPlacement (автобус смотрит на проезжую часть) }
 function VehicularHighway(const AHwy: string): Boolean;
@@ -112,18 +114,6 @@ begin
     and (AHwy <> 'cycleway') and (AHwy <> 'steps') and (AHwy <> 'pedestrian')
     and (AHwy <> 'bridleway') and (AHwy <> 'corridor')
     and (AHwy <> 'platform') and (AHwy <> 'track');
-end;
-
-{ POI-остановка — точная копия BusStopIsPoiNode из Osm3dGeomPOI (та функция
-  в implementation-секции; дублируем четыре сравнения, а не тянем юнит) }
-function PoiStopNode(const ATags: TOSMTags): Boolean;
-var
-  V: string;
-begin
-  if ATags.GetLower('highway') = 'bus_stop' then Exit(True);
-  if ATags.GetLower('highway') = 'platform' then Exit(True);
-  V := ATags.GetLower('public_transport');
-  Result := (V = 'platform') or (V = 'station');
 end;
 
 constructor TOsmRoadIndex.Build(ADataset: TOSMDataset;
@@ -348,7 +338,7 @@ begin
   for Node in ADataset.Nodes.Values do
   begin
     if Node.Tags.Count = 0 then Continue;
-    if not PoiStopNode(Node.Tags) then Continue;
+    if RoadStopKind(Node.Tags)<>rskPlatform then Continue;
     if K >= Length(FPoiX) then
     begin
       if Length(FPoiX) = 0 then
@@ -409,7 +399,7 @@ begin
 end;
 
 function TOsmRoadIndex.NearestVehicularSeg(APx, APz, AMaxSearch: Single;
-  out AQx, AQz, AEx, AEz: Single): Boolean;
+  out AQx, AQz, AEx, AEz: Single;SurfaceOnly:Boolean): Boolean;
 var
   CX0, CX1, CZ0, CZ1, CX, CZ, CI, K, SI: Integer;
   Ax, Az, Bx, Bz, ex, ez, len2, t, qx, qz, dx, dz, d2, bestD2: Single;
@@ -437,6 +427,7 @@ begin
       begin
         SI := FCellSegs[K];
         if not FSegs[SI].Vehicular then Continue;
+        if SurfaceOnly and (FSegs[SI].ParkingMargin<=0) then Continue;
         Ax := FSegs[SI].Ax; Az := FSegs[SI].Az;
         Bx := FSegs[SI].Bx; Bz := FSegs[SI].Bz;
         ex := Bx - Ax; ez := Bz - Az;

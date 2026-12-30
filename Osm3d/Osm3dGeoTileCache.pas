@@ -1,4 +1,4 @@
-unit Osm3dGeoTileCache;
+﻿unit Osm3dGeoTileCache;
 
 { overflow/range-проверки выключены намеренно: хеши/упаковка битов рассчитывают на заворот }
 {$Q-}{$R-}
@@ -28,7 +28,8 @@ type
 
   TGeoTileCache = class
   private
-    FRootDir:   string;       { '<root>/o3dt/v1/<genHash>/E<edge>/' }
+    FRootDir:   string;       { '<root>/o3dt/v3/<genHash>/PX<edge>Z<zoom>/' }
+    FPackRoot, FPackDir: string;  { optional read-only binary tile library }
     FBaseDir: string;
     FGenHash:   string;
     FRecipes: TKnowledgeRecipeSnapshot;
@@ -55,10 +56,13 @@ type
     FLog:       TLogTarget;
 
     procedure InstallReadyTile(const T: TGeoTileId; Model: TTileModel; const Revision: string);
+    function TryLoadFile(const T:TGeoTileId;out Model:TTileModel;out PackFile:string):Boolean;
     function ReadyRevision(const T: TGeoTileId): string;
     function ReadyCompatible(const T: TGeoTileId; const Hash: string): Boolean;
     function ZoneDir(const T: TGeoTileId): string;
     function FormatPath(const T: TGeoTileId; TextFormat: Boolean): string;
+    function PackPath(const WritablePath:string):string; inline;
+    function ReadPath(const T:TGeoTileId;TextFormat:Boolean):string;
     function ExpectedHash(const T: TGeoTileId): string;
     procedure EnsureIndex;    { lazy one-time disk scan }
     procedure WriteRoadSidecar(const AX3dPath: string; Model: TTileModel);
@@ -72,10 +76,12 @@ type
       AGenHash      — generator / source-data version key.
       AHeightmapZoom/AEdgePx — slippy lattice; must match the grid that built
                       the tiles (= HeightmapZoom + GEO_TILE_EDGE_PX).
-      ARefLatDeg    — latitude for the nominal EdgeMeters (path tag / logs). }
+      ARefLatDeg    — latitude for the nominal EdgeMeters (path tag / logs).
+      APackRoot     — optional library with the same o3dt/v3 structure. On
+                      desktop, discover local-tiles beside the application. }
     constructor Create(const ARootDir, AGenHash: string;
                        AHeightmapZoom: Integer; AEdgePx: Integer = 0;
-                       ARefLatDeg: Double = 0.0);
+                       ARefLatDeg: Double = 0.0; const APackRoot: string = '');
     destructor Destroy; override;
 
     { Preferred output path (.o3dt by default, .x3d in text mode).
@@ -136,7 +142,7 @@ type
 
 implementation
 
-uses Math, md5, Osm3dTileBinary, Osm3dTileCacheSupport;
+uses Math, md5, Osm3dTileBinary, Osm3dTileCacheSupport, AppRuntimePaths;
 
 {$IFDEF MSWINDOWS}
 { MoveFileExW с REPLACE_EXISTING: объявляем сами (паттерн Osm3dWorkerPool),
@@ -207,9 +213,9 @@ end;
 
 constructor TGeoTileCache.Create(const ARootDir, AGenHash: string;
   AHeightmapZoom: Integer; AEdgePx: Integer = 0;
-  ARefLatDeg: Double = 0.0);
+  ARefLatDeg: Double = 0.0; const APackRoot: string = '');
 var
-  EdgeSeg: string;
+  EdgeSeg,Subdir: string;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1052);{$ENDIF}
   inherited Create;
@@ -234,11 +240,17 @@ begin
     significant quadkey digits — see ZoneDir). }
   EdgeSeg := Format('PX%dZ%d', [FGrid.EdgePx, FGrid.Zoom]);
 
-  FRootDir :=
-    IncludeTrailingPathDelimiter(ARootDir) +
-    'o3dt' + PathDelim + 'v3' + PathDelim +
-    SanitizeSegment(AGenHash) + PathDelim +
-    EdgeSeg + PathDelim;
+  Subdir:='o3dt' + PathDelim + 'v3' + PathDelim +
+    SanitizeSegment(AGenHash) + PathDelim + EdgeSeg + PathDelim;
+  FRootDir:=IncludeTrailingPathDelimiter(ARootDir)+Subdir;
+  FPackRoot:=APackRoot;
+  {$ifndef ANDROID}
+  if FPackRoot='' then FPackRoot:=AppDirectory+'local-tiles';
+  {$endif}
+  if FPackRoot<>'' then begin
+    FPackDir:=IncludeTrailingPathDelimiter(FPackRoot)+Subdir;
+    if not DirectoryExists(FPackDir) then FPackDir:='';
+  end;
 
   if not ForceDirectories(FRootDir) then
     raise EGeoTileCacheError.CreateFmt(
@@ -298,6 +310,21 @@ begin
   Result := ZoneDir(T) + TGeoTileGrid.QuadKey(T);
   H:=FRecipes.TileHash(T); if H<>'' then Result:=Result+'.k'+H;
   if TextFormat then Result := Result + '.x3d' else Result := Result + '.o3dt';
+end;
+
+function TGeoTileCache.PackPath(const WritablePath:string):string;
+begin
+  Result:=FPackDir+Copy(WritablePath,Length(FRootDir)+1,MaxInt);
+end;
+
+function TGeoTileCache.ReadPath(const T:TGeoTileId;TextFormat:Boolean):string;
+begin
+  Result:=FormatPath(T,TextFormat);
+  { Read-only means no migration, sidecar, deletion or .ready revision in
+    the pack. Preserve zone, hemisphere, full key and exact recipe suffix.
+    All readers still verify hashes and ids when opening the model. }
+  if not TextFormat and (FPackDir<>'') and not FileExists(Result) and
+     not FileExists(FormatPath(T,True)) then Result:=PackPath(Result);
 end;
 
 function TGeoTileCache.BlockTexPath(const ANWTile: TGeoTileId; BlockSize: Integer): string;
@@ -375,6 +402,7 @@ begin
   try
     if DirectoryExists(FRootDir) then
       ScanDir(IncludeTrailingPathDelimiter(FRootDir));
+    if FPackDir<>'' then ScanDir(FPackDir);
 
     FLock.Enter;
     try
@@ -392,6 +420,7 @@ begin
 end;
 
 function TGeoTileCache.Has(const T: TGeoTileId): Boolean;
+var BinaryPath:string;
 begin
   if (FUniversal<>nil) and FUniversal.Has(T) then Exit(True);
   {$IFDEF IAM_LIVE}IamLiveTrack(129);{$ENDIF}
@@ -400,8 +429,9 @@ begin
   EnsureIndex;
   FLock.Enter;
   try
-    Result := FIndex.ContainsKey(FormatPath(T, False)) or
-      FIndex.ContainsKey(FormatPath(T, True));
+    BinaryPath:=FormatPath(T,False);
+    Result:=FIndex.ContainsKey(BinaryPath) or FIndex.ContainsKey(FormatPath(T,True)) or
+      ((FPackDir<>'') and FIndex.ContainsKey(PackPath(BinaryPath)));
   finally
     FLock.Leave;
   end;
@@ -433,18 +463,32 @@ end;
 
 function TGeoTileCache.TryLoad(const T: TGeoTileId;
   out Model: TTileModel): Boolean;
+var Target:TGeoTileCache; PackFile:string;
+begin
+  Target:=Self;
+  if FUniversal<>nil then Target:=FUniversal;
+  Result:=Target.TryLoadFile(T,Model,PackFile);
+  if not Result and (Target<>Self) then begin
+    Result:=TryLoadFile(T,Model,PackFile);
+    PackFile:=''; { A route-specific file cannot prove the universal revision. }
+  end;
+  if not Result or (FReadyTiles=nil) then Exit;
+  if PackFile<>'' then
+    FReadyTiles.CheckLater(T,Target.ExpectedHash(T),'',PackFile)
+  else
+    FReadyTiles.CheckLater(T,Target.ExpectedHash(T),Target.ReadyRevision(T));
+end;
+
+function TGeoTileCache.TryLoadFile(const T:TGeoTileId;out Model:TTileModel;
+  out PackFile:string):Boolean;
 var Path: string; M: TTileModel; Attempt: Integer; TextFormat: Boolean;
   T0: QWord;
 begin
-  Result := False; Model := nil; T0 := GetTickCount64;
-  if (FUniversal<>nil) and FUniversal.TryLoad(T,Model) then begin
-    if FReadyTiles<>nil then FReadyTiles.CheckLater(T,FUniversal.ExpectedHash(T),FUniversal.ReadyRevision(T));
-    Exit(True);
-  end;
+  Result := False; Model := nil; PackFile:=''; T0 := GetTickCount64;
   for Attempt := 0 to 1 do
   begin
     TextFormat := FTextFormat xor (Attempt = 1);
-    Path := FormatPath(T, TextFormat);
+    Path := ReadPath(T, TextFormat);
     if not FileExists(Path) then Continue;
     M := nil;
     try
@@ -465,11 +509,10 @@ begin
         on E: Exception do Log('binary migration deferred: ' + E.Message);
       end;
     Model := M; Result := True;
-    if FReadyTiles<>nil then begin
-      if FUniversal<>nil then
-        FReadyTiles.CheckLater(T,FUniversal.ExpectedHash(T),FUniversal.ReadyRevision(T))
-      else FReadyTiles.CheckLater(T,ExpectedHash(T),ReadyRevision(T));
-    end;
+    { Forward only the actual, validated binary from the read-only library.
+      Do not hash it on this worker or put any receipts into the library. }
+    if not TextFormat and (FPackDir<>'') and (Path<>FormatPath(T,False)) then
+      PackFile:=Path;
     {$IFDEF TILE_MEM_PROFILE}
     ProfileTileModel(Model, 'cache', T.ToString, GetTickCount64 - T0, FLog);
     {$ENDIF}
@@ -483,7 +526,7 @@ begin
   Result:=False; SizeBytes:=0;
   if (FUniversal<>nil) and FUniversal.ValidateCached(T,SizeBytes,Cancel) then Exit(True);
   for TextFormat:=False to True do begin
-    Path:=FormatPath(T,TextFormat); if not FileExists(Path) then Continue;
+    Path:=ReadPath(T,TextFormat); if not FileExists(Path) then Continue;
     M:=nil;
     try
       try
@@ -504,7 +547,7 @@ begin
   FreeAndNil(FReadyTiles);
   FreeAndNil(FUniversal);
   if (UniversalHash<>'') and (UniversalHash<>FGenHash) then
-    FUniversal:=TGeoTileCache.Create(FBaseDir,UniversalHash,FGrid.Zoom,FGrid.EdgePx);
+    FUniversal:=TGeoTileCache.Create(FBaseDir,UniversalHash,FGrid.Zoom,FGrid.EdgePx,0,FPackRoot);
   Target:=Self; if FUniversal<>nil then Target:=FUniversal;
   FReadyTiles:=TReadyTiles.Create(Http,Target.GenHash,FGrid.Zoom,FGrid.EdgePx,
     FRootDir+'downloads',@InstallReadyTile,'',True,@ReadyCompatible);
@@ -747,7 +790,7 @@ begin
   Result := False;
   SetLength(ASegs, 0);
   AOrigin := TLatLon.Make(0, 0);
-  Path := FormatPath(T, False);
+  Path := ReadPath(T, False);
   if FileExists(Path) and
     (not FTextFormat or not FileExists(FormatPath(T, True))) then
   try
@@ -826,7 +869,7 @@ begin
   for Attempt := 0 to 1 do
   begin
     TextFormat := FTextFormat xor (Attempt = 1);
-    Path := FormatPath(T, TextFormat);
+    Path := ReadPath(T, TextFormat);
     if not FileExists(Path) then Continue;
     try
       if TextFormat then
@@ -851,7 +894,7 @@ begin
     Result:=FUniversal.RoadFingerprint(T); if Result<>'' then Exit;
   end;
   Result := '';
-  Path := FormatPath(T, False);
+  Path := ReadPath(T, False);
   if FileExists(Path) and
     (not FTextFormat or not FileExists(FormatPath(T, True))) then
     Exit(TTileBinary.RoadFingerprint(Path));

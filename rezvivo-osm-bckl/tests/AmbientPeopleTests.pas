@@ -1,7 +1,7 @@
 program AmbientPeopleTests;
 {$mode objfpc}{$H+}
-uses SysUtils, Classes, Math, fpjson, CastleVectors, CastleTransform,
-  GameAmbientPeople, GameAmbientPeopleProfile, RiderHeadAppearance,
+uses {$ifdef UNIX}cthreads,{$endif} SysUtils, Classes, Math, fpjson, CastleVectors, CastleTransform,
+  GameAmbientPeople, GameAmbientPeopleProfile, GameSpectatorBehavior, RiderHeadAppearance,
   RiderBodyParameters,
   GameLocalBots, GamePath, GamePhysicsCommon, GameAgentControllers,
   Osm3dTravelRoads, Osm3dVehicleData;
@@ -263,10 +263,16 @@ begin
       Check(not Seen[F.CatalogIndex],'spectator duplicates a nearby face or a walker');
       Seen[F.CatalogIndex]:=True;
       Check(F.Kind=P.Kind,'spectator activity changed');
+      { Shared fits retain the base model. The individually fitted version
+        must retain the authored catalog shoulders on both platforms. }
+      if ShareCrowdFits then
+        Check(CompareMem(@F.Body,@P.Body,SizeOf(P.Body)),'mobile fan did not reuse the prepared body');
       Authored:=AmbientProfile(F.CatalogIndex);
+      F:=SpectatorProfileFor(P,Seed,I,False);
       Check((Abs(F.Body.ShoulderWidth-Authored.Body.ShoulderWidth)<1e-5)and
         (Abs(F.Body.ShoulderSlope-Authored.Body.ShoulderSlope)<1e-5),
         'male and female spectators retain selected authored shoulders');
+      F:=SpectatorProfileFor(P,Seed,I);
       Check((F.Body.Sex>=0.5)=(P.Body.Sex>=0.5),'spectator retains definition sex');
       for J:=0 to High(P.Outfit)do begin
         Check(F.Outfit[J]=P.Outfit[J],'spectator clothing matches borrowed definition');
@@ -317,7 +323,9 @@ begin
     Check((R.Count>=4)and(R.Count<=AmbientRoutePoints)and(R.Length>=35),'bounded finite route');
     for I:=1 to R.Count-1 do Check(Abs((R.Points[I]-R.Points[I-1]).Length-10)<0.001,'no road gaps');
   end;
-  for I:=0 to High(A)do A[I].Width:=20;
+  for I:=0 to High(A)do A[I].Traffic.Flags:=TRAFFIC_KNOWN or TRAFFIC_MOTOR or TRAFFIC_TUNNEL;
+  Check(not BuildAmbientRoadRoute(A,TVector3.Zero,False,R),'pedestrians placed in a road tunnel');
+  for I:=0 to High(A)do begin A[I].Traffic.Flags:=0;A[I].Width:=20 end;
   Check(not BuildAmbientRoadRoute(A,TVector3.Zero,False,R),'avoid broad arterial road');
   A:=nil;Check(not BuildAmbientRoadRoute(A,TVector3.Zero,False,R),'no invented route without roads');
   Writeln('PASS local routes both directions, continuity, arterial/missing-road rejection');
@@ -361,7 +369,7 @@ begin
  try
   { Construction and numeric replay require no model load or GL context. }
   People:=TAmbientPeople.Create(Owner,nil,nil,nil,nil,73);
-  Check(AmbientPreparedCount=AmbientModelCount+24,'shared prepared roster does not include bounded spectators');
+  Check(AmbientPreparedCount=AmbientModelCount+SpectatorCapacity,'shared prepared roster does not include bounded spectators');
   Check(People.AgentAt(-1)=nil,'invalid negative slot aliases a live agent');
   Check(People.AgentAt(AmbientModelCount)=nil,'slot above capacity aliases a live agent');
   for I:=0 to AmbientModelCount-1 do

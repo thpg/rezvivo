@@ -21,18 +21,21 @@ const
   MaximumGrade = 0.045;
 
 procedure Stations(var S:TBridgeSpec);
-var C:TXZArray;Y:TSingleArray;I,J,K,N:Integer;D,T:Double;
+var C:TXZArray;Y:TSingleArray;I,J,K,N:Integer;D,T,StepM:Double;
 begin
+  { A grouped deck has to be densified before fitting the open edges
+    of a fork. Resampling just its centre after joining loses those edges. }
+  if S.Details.DeckGroup<>'' then StepM:=5 else StepM:=StationM;
   N:=1;
   for I:=1 to High(S.Center) do begin
     D:=Hypot(S.Center[I].X-S.Center[I-1].X,S.Center[I].Z-S.Center[I-1].Z);
-    Inc(N,Max(1,Ceil(D/StationM)))
+    Inc(N,Max(1,Ceil(D/StepM)))
   end;
   if (N=Length(S.Center)) or (N>8192) then Exit;
   SetLength(C,N);SetLength(Y,N);K:=0;C[0]:=S.Center[0];Y[0]:=S.CenterY[0];
   for I:=1 to High(S.Center) do begin
     D:=Hypot(S.Center[I].X-S.Center[I-1].X,S.Center[I].Z-S.Center[I-1].Z);
-    N:=Max(1,Ceil(D/StationM));
+    N:=Max(1,Ceil(D/StepM));
     for J:=1 to N do begin
       Inc(K);T:=J/N;
       C[K].X:=S.Center[I-1].X+T*(S.Center[I].X-S.Center[I-1].X);

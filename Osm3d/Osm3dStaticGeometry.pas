@@ -29,7 +29,30 @@ procedure ConsumeStaticField(Field: TMFInt32; var Values: TStaticIndexArray); ov
   Material selection must already be final: lit geometry needs CGE normals. }
 procedure CompactTileGeometry(Root: TX3DNode);
 
+{ Render-only meshes with a standard Normal node. Other engines/targets
+  continue to receive a separate FloatVertexAttribute stream. }
+function StaticNormalAliasAvailable:Boolean;inline;
+procedure SetStaticNormalAlias(Geo:TIndexedFaceSetNode;const Name:string);
+
 implementation
+
+uses CastleInternalGeometryArrays;
+
+function StaticNormalAliasAvailable:Boolean;
+begin
+  {$if defined(WINDOWS) and declared(CastleNormalAttributeKey)}
+  Result:=True;
+  {$else}
+  Result:=False;
+  {$endif}
+end;
+
+procedure SetStaticNormalAlias(Geo:TIndexedFaceSetNode;const Name:string);
+begin
+  {$if defined(WINDOWS) and declared(CastleNormalAttributeKey)}
+  Geo.MetadataString[CastleNormalAttributeKey]:=Name;
+  {$endif}
+end;
 
 procedure AssignStaticField(Field: TMFVec3f; const Values: array of TVector3);
 begin

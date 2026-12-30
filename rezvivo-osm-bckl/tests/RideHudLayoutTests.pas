@@ -1,6 +1,6 @@
 program RideHudLayoutTests;
 {$mode objfpc}{$H+}
-uses SysUtils,Math,GameRideLayout,GameMenuLayout;
+uses {$ifdef UNIX}cthreads,{$endif} SysUtils,Math,GameRideLayout,GameMenuLayout;
 procedure Check(Value:Boolean;const Msg:String);
 begin if not Value then raise Exception.Create(Msg) end;
 const Widths:array[0..7]of Integer=(320,360,411,640,800,960,1280,1920);
@@ -40,6 +40,18 @@ begin
   RidePanelHeights(L,1080/Scale,48,10,ListHeight,MapAvailable);
   Check(MapAvailable>=99.9,'landscape map too short');
   Check(ListHeight>=RideRiderCardHeight,'landscape list cannot show a rider');
+  P:=RideHudLayout(2400/Scale,1080/Scale,L.MetricsTop+L.MetricsHeight);
+  Check(Abs(P.RidersTop-L.RidersTop)<0.01,'phone applied DPI twice to the sensor strip');
+  RidePanelHeights(P,1080/Scale,48,10,ListHeight,MapAvailable);
+  Check((MapAvailable>=99.9)and(ListHeight>=RideRiderCardHeight),'phone map/roster clipped by live HUD');
+  P:=RideHudLayout(2400/Scale,1080/Scale,L.MetricsTop+L.MetricsHeight+20);
+  Check(Abs(P.RidersTop-L.RidersTop-20)<0.01,'second meter height scaled twice');
+  RidePanelHeights(P,1080/Scale,48,0,ListHeight,MapAvailable);
+  Check(MapAvailable>=99.9,'second meter hid the map');
+  P:=RideHudLayout(360,800,208);
+  Check((P.RidersTop=216)and(P.ButtonsTop=216),'portrait sensor footer misplaced');
+  P:=RideHudLayout(360,800,208,True);
+  Check(P.RidersMaxHeight=572,'multiple local panels need actual remaining height');
   Scale:=MenuInterfaceScale(1200,540,240,1,True);
   P:=RideHudLayout(1200/Scale,540/Scale);
   Check(Abs(P.MetricsWidth-L.MetricsWidth)<0.01,'layout depends on resolution, not physical size');

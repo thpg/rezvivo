@@ -494,6 +494,10 @@ begin
   Result.UVMinX        := 0.0;
   Result.UVMaxX        := 1.0;
 
+  { TLanduseBuilder fills area highways. Their boundaries have no
+    centreline for bridge ramps, railings, road cuts or routing. }
+  if Tags.HasKey('area') and (Tags.GetLower('area') = 'yes') then Exit;
+
   { Railway short-circuit — never carries highway-style lane counts. }
   RailwayTag := Tags.GetLower('railway');
   if (RailwayTag = 'rail')     or (RailwayTag = 'light_rail') or
@@ -2402,12 +2406,6 @@ begin
   begin
     if Way = nil then Continue;
     if Length(Way.NodeRefs) < 2 then Continue;   { way без геометрии: ниже NodeRefs[0]/[High] }
-    { area=yes highways are plazas/yards, not linear roads — the landuse
-      builder fills them as a surface (TLanduseBuilder.ClassifyTags). A
-      ribbon here would just trace the polygon outline (a paved ring around
-      an empty middle), so skip them and let landuse own the fill. }
-    if Way.Tags.HasKey('area') and (Way.Tags.GetLower('area') = 'yes') then
-      Continue;
     Params := ParseRoadParams(Way.Tags);
     if Params.Kind = rkNone then Continue;
     { Entry flights inside an underpass are built from the upper landing

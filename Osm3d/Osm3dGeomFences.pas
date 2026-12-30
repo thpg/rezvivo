@@ -92,6 +92,9 @@ type
       The tunnel builder already emits this headwall above the opening. }
     class function IsTunnelHeadwall(Way:TOSMWay;Dataset:TOSMDataset;
       Roads:TOsmRoadIndex):Boolean; static;
+    { An abutment is a transverse wall BELOW the carriageway. }
+    class function IsBridgeAbutment(Way:TOSMWay;Dataset:TOSMDataset;
+      Roads:TOsmRoadIndex):Boolean; static;
     { Map a way's tags to fence render parameters. Ok=False when the way is
       not an extrudable barrier (gates, bollards, kerbs, unknown values) —
       the caller skips it. }
@@ -158,10 +161,10 @@ type
 
 implementation
 
-uses Osm3dPedestrianLevels;
+uses Osm3dPedestrianLevels, Osm3dGeomRoads;
 
-class function TFenceBuilder.IsTunnelHeadwall(Way:TOSMWay;Dataset:TOSMDataset;
-  Roads:TOsmRoadIndex):Boolean;
+function TransverseRetainer(Way:TOSMWay;Dataset:TOSMDataset;
+  Roads:TOsmRoadIndex;AtBridge:Boolean):Boolean;
 var I,J,K:Integer;A:TRoadAdjArray;W:TOSMWay;N,N0,N1:TOSMNode;
   EX,NY,TX,TY,L,T,C:Double;
 begin
@@ -171,13 +174,25 @@ begin
   N0:=Dataset.FindNode(Way.NodeRefs[0]);N1:=Dataset.FindNode(Way.NodeRefs[High(Way.NodeRefs)]);
   if (N0=nil) or (N1=nil) then Exit;
   C:=Cos(N0.Position.Lat*Pi/180);EX:=(N1.Position.Lon-N0.Position.Lon)*C;NY:=N1.Position.Lat-N0.Position.Lat;
-  L:=Hypot(EX,NY);if (L<1e-8) or (L*111195.08>40) then Exit;
+  L:=Hypot(EX,NY);if L<1e-8 then Exit;
+  if AtBridge then begin
+    { Reject a wall that turns around a corner into a long wing. }
+    if (L*111195.08>90) or (L*111195.08<2) then Exit;
+    for I:=1 to High(Way.NodeRefs)-1 do begin
+      N:=Dataset.FindNode(Way.NodeRefs[I]);if N=nil then Exit;
+      TX:=(N.Position.Lon-N0.Position.Lon)*C;TY:=N.Position.Lat-N0.Position.Lat;
+      if (Abs(TX*NY-TY*EX)*111195.08>L*1.25) or
+         (TX*EX+TY*NY<0) or (TX*EX+TY*NY>Sqr(L)) then Exit
+    end
+  end else if L*111195.08>40 then Exit;
   for I:=0 to High(Way.NodeRefs) do if Roads.AdjOf(Way.NodeRefs[I],A) then
     for J:=0 to High(A) do begin
       W:=A[J].Way;K:=A[J].Pos;
       if (W=nil) or (Length(W.NodeRefs)<2) or
-        not ((K=0) or (K=High(W.NodeRefs))) or
-        (W.Tags.GetLower('tunnel')<>'yes') then Continue;
+        not ((K=0) or (K=High(W.NodeRefs))) then Continue;
+      if AtBridge then begin
+        if not OsmWayIsBridge(W.Tags) or (W.Tags.Get('highway')='') then Continue
+      end else if W.Tags.GetLower('tunnel')<>'yes' then Continue;
       if K=0 then K:=1 else Dec(K);
       N:=Dataset.FindNode(W.NodeRefs[K]);N0:=Dataset.FindNode(Way.NodeRefs[I]);
       if (N=nil) or (N0=nil) then Continue;
@@ -185,6 +200,14 @@ begin
       if (T>1e-8) and (Abs(EX*TX+NY*TY)<L*T*0.45) then Exit(True);
     end;
 end;
+
+class function TFenceBuilder.IsTunnelHeadwall(Way:TOSMWay;Dataset:TOSMDataset;
+  Roads:TOsmRoadIndex):Boolean;
+begin Result:=TransverseRetainer(Way,Dataset,Roads,False) end;
+
+class function TFenceBuilder.IsBridgeAbutment(Way:TOSMWay;Dataset:TOSMDataset;
+  Roads:TOsmRoadIndex):Boolean;
+begin Result:=TransverseRetainer(Way,Dataset,Roads,True) end;
 
 { height sampling (same fallback chain buildings/vegetation use) }
 
@@ -415,6 +438,27 @@ var
     Result:=True;
   end;
 
+  function BuriedCrossing:Boolean;
+  var I,J,N:Integer;X,Z,UX,UZ,Run,QX,QZ,EX,EZ:Single;
+  begin
+    Result:=False;
+    if (Roads=nil) or HasGates or (P.MinHeight>0) or (TotalLen>160) or
+       (StrToIntDef(Way.Tags.Get('layer'),0)>=0) or
+       (Way.Tags.GetLower('barrier')<>'wall') then Exit;
+    { layer is relative. Suppress a below-grade wall only when its
+      alignment actually crosses the centre of an open motor road. }
+    for I:=1 to High(PtsX) do begin
+      UX:=PtsX[I]-PtsX[I-1];UZ:=PtsZ[I]-PtsZ[I-1];Run:=Hypot(UX,UZ);
+      if Run<0.05 then Continue;
+      N:=Max(1,Ceil(Run));
+      for J:=0 to N do begin
+        X:=PtsX[I-1]+UX*(J/N);Z:=PtsZ[I-1]+UZ*(J/N);
+        if Roads.NearestVehicularSeg(X,Z,0.64,QX,QZ,EX,EZ,True) and
+           (Abs(EX*UZ-EZ*UX)>0.42*Run*Hypot(EX,EZ)) then Exit(True)
+      end
+    end
+  end;
+
   { Кусок ленты [A2,B2] (дистанции ВНУТРИ текущего сегмента S) — прежний
     дрейп-шаг и прежние UV: U = абсолютная дистанция * InvW, так что без
     проёмов вывод бит-в-бит совпадает со старой лентой, а с проёмами
@@ -588,6 +632,7 @@ begin
       Sqrt(Sqr(PtsX[I] - PtsX[I - 1]) + Sqr(PtsZ[I] - PtsZ[I - 1]));
   TotalLen := CumD[K - 1];
   if TotalLen < 1e-4 then Exit;
+  if BuriedCrossing then Exit;
 
   { Проёмы ворот: интервал полной ширины вокруг каждого gate-узла, кламп в
     границы way, слияние перекрывающихся (двое ворот рядом → один общий

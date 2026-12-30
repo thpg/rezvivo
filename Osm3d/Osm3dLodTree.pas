@@ -30,7 +30,7 @@ type
 
   TLodCellFactory = function(const AId: TLodCellId): TLodCell of object;
 
-  { Owns the single ring and shows every cell in it. }
+  { Owns the base ring. Optional mobile radii are in fractional tiles. }
   TLodTree = class
   private
     FRing:    TLodRing;
@@ -40,9 +40,10 @@ type
   public
     constructor Create(AFactory: TLodCellFactory; ARadius: Integer);
     destructor Destroy; override;
-    { Recenter the ring on the camera (fractional base-tile units) and show
-      every resident cell. }
-    procedure Update(ACamX, ACamY: Double);
+    { With no radii the entire ring stays visible. With radii, activate
+      before the upload range and retire beyond a separate outer band. }
+    procedure Update(ACamX, ACamY: Double; EnterTiles: Double = 0;
+      LeaveTiles: Double = 0);
   end;
 
 implementation
@@ -100,18 +101,35 @@ begin
   end;
 end;
 
-procedure TLodTree.Update(ACamX, ACamY: Double);
+procedure TLodTree.Update(ACamX, ACamY, EnterTiles, LeaveTiles: Double);
 var
   GX, GY: Integer;
-  P:      PTileSlot;
+  P: PTileSlot;
+  Cell: TLodCell;
+  DX, DY, Inner2, Outer2: Double;
 begin
   FRing.Recenter(Floor(ACamX), Floor(ACamY));
+  Inner2 := Sqr(EnterTiles);
+  Outer2 := Sqr(Max(LeaveTiles, EnterTiles));
   for GY := 0 to FRing.Size - 1 do
     for GX := 0 to FRing.Size - 1 do
     begin
       P := FRing.Slot(GX, GY);
-      if (P <> nil) and (P^.Data <> nil) then
-        TLodCell(P^.Data).SetVisible(True);
+      if (P = nil) or (P^.Data = nil) then Continue;
+      Cell := TLodCell(P^.Data);
+      if EnterTiles <= 0 then begin
+        Cell.SetVisible(True);
+        Continue;
+      end;
+      { Match the streamer's distance to the tile centre. Always cover
+        the camera tile plus its eight neighbours, even at low latitude.
+        A small margin on the square, too, prevents chatter at seams. }
+      DX := Abs(P^.TX + 0.5 - ACamX);
+      DY := Abs(P^.TY + 0.5 - ACamY);
+      if Cell.Visible then
+        Cell.SetVisible((Max(DX,DY) <= 1.65) or (Sqr(DX)+Sqr(DY) <= Outer2))
+      else
+        Cell.SetVisible((Max(DX,DY) <= 1.5) or (Sqr(DX)+Sqr(DY) <= Inner2));
     end;
 end;
 

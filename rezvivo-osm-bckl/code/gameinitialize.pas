@@ -34,7 +34,7 @@ uses AppRuntimePaths, AvatarGait, SysUtils,
   CastleTransform, CastleRenderOptions, CastleGLShaders, CastleGLVersion, CastleGLUtils,
   {$ifndef WASI}OpenSSL, OpenSSLSockets, SSLSockets,{$endif}
   DebugLog,
-  {$ifdef ANDROID}GameAndroidPlatform,{$endif}
+  {$ifdef ANDROID}GameAndroidPlatform, CastleGLImages,{$endif}
   {$ifdef MSWINDOWS}
   { DeviceService owns the ANT dispatch thread. Keep its USB backend loaded
     until this unit has stopped and destroyed that service at shutdown. }
@@ -117,7 +117,14 @@ end;
 
 procedure ApplicationInitialize;
 begin
-  {$ifdef ANDROID}InitializeAndroidPlatform;{$endif}
+  {$ifdef ANDROID}
+  { Use one lower mip for large 3D surfaces on phones. Preserve the native
+    menu/HUD and exact texels of rig data through CGE's GUITexture path.
+    Smaller images (labels, masks, markings) keep their original size. }
+  GLTextureMinSize := 512;
+  GLTextureScale := 2;
+  InitializeAndroidPlatform;
+  {$endif}
   Settings.InitializeStorage;
   {$ifdef OpenGLES}
   if (GLVersion = nil) or (GLVersion.Major < 3) then

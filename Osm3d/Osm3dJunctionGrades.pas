@@ -15,29 +15,55 @@ type
   TJunctionGrades = array of TGradeLine;
 
 function BuildJunctionGrades(const Roads:TRoadCenterlineSegArray;
-  const Bridges:TBridgeSpecArray;Dataset:TOSMDataset;
+  var Bridges:TBridgeSpecArray;Dataset:TOSMDataset;
   Terrain:TTerrainSampler;Projection:TLocalProjection):TJunctionGrades;overload;
 function BuildJunctionGrades(const Roads:TRoadCenterlineSegArray;
-  const Bridges:TBridgeSpecArray;Dataset:TOSMDataset;
+  var Bridges:TBridgeSpecArray;Dataset:TOSMDataset;
   Terrain:TTerrainSampler;Projection:TLocalProjection;
   var PortalRamps:TTunnelApproachSegArray):TJunctionGrades;overload;
 function JunctionHeight(const Grades:TJunctionGrades;Segment:Integer;
   T,NaturalY:Single):Single;inline;
 
+{ Sample both values at one station. Along the extension at a joined
+  end, continue the tangent but hold the portal influence at the end. }
+function JunctionProfile(const Grades:TJunctionGrades;Segment:Integer;
+  T,NaturalY:Single;out Portal:Single):Single;inline;
+function PortalGradeWeight(LevelGap,Distance,Core,PortalA,PortalB:Single):Single;inline;
+
 implementation
 
 uses Math, Generics.Collections, Osm3dGroundComposite, Osm3dVehicleData, Osm3dGenerationProgress,
-  Osm3dRoadSurface;
+  Osm3dRoadSurface, Osm3dBridgeWalkways;
 
 function JunctionHeight(const Grades:TJunctionGrades;Segment:Integer;
   T,NaturalY:Single):Single;
+var Portal:Single;
+begin
+  Result:=JunctionProfile(Grades,Segment,T,NaturalY,Portal)
+end;
+
+function PortalGradeWeight(LevelGap,Distance,Core,PortalA,PortalB:Single):Single;
+var Gap:Single;
+begin
+  { A cut must neither pull the upper roadway down nor let it fill the
+    ramp. The influence belongs to the pair and is applied only once.
+    Preserve the normal blend at level junctions and beyond the shoulder. }
+  Gap:=EnsureRange((Abs(LevelGap)-1.0-0.11*Distance)*0.65,0.0,1.0);
+  Result:=1-Max(PortalA,PortalB)*Core*Gap*Gap*(3-2*Gap)
+end;
+
+function JunctionProfile(const Grades:TJunctionGrades;Segment:Integer;
+  T,NaturalY:Single;out Portal:Single):Single;
 var A,B:Integer;P,Q:TGradeSample;
 begin
+  Portal:=0;
   Result:=NaturalY;
   if (Segment<0) or (Segment>High(Grades)) or (Length(Grades[Segment])<2) then Exit;
   B:=High(Grades[Segment]);T:=T*B;
   A:=EnsureRange(Trunc(T),0,B-1);T-=A;
   P:=Grades[Segment][A];Q:=Grades[Segment][A+1];
+  if T<0 then Portal:=P.PortalMix else if T>1 then Portal:=Q.PortalMix
+  else Portal:=P.PortalMix*(1-T)+Q.PortalMix*T;
   if (T<0) or (T>1) then begin
     if (P.Weight<1) or (Q.Weight<1) or (P.Abutment and (T<0)) or
        (Q.Abutment and (T>1)) then T:=EnsureRange(T,0.0,1.0)
@@ -48,7 +74,7 @@ begin
 end;
 
 function BuildJunctionGrades(const Roads:TRoadCenterlineSegArray;
-  const Bridges:TBridgeSpecArray;Dataset:TOSMDataset;
+  var Bridges:TBridgeSpecArray;Dataset:TOSMDataset;
   Terrain:TTerrainSampler;Projection:TLocalProjection):TJunctionGrades;
 var Empty:TTunnelApproachSegArray;
 begin
@@ -57,7 +83,7 @@ begin
 end;
 
 function BuildJunctionGrades(const Roads:TRoadCenterlineSegArray;
-  const Bridges:TBridgeSpecArray;Dataset:TOSMDataset;
+  var Bridges:TBridgeSpecArray;Dataset:TOSMDataset;
   Terrain:TTerrainSampler;Projection:TLocalProjection;
   var PortalRamps:TTunnelApproachSegArray):TJunctionGrades;
 const
@@ -74,7 +100,12 @@ type
     X,Z,Reach,Raw,Target,NextY,HighCone,LowCone,FloorY,CeilingY:Single;
     FloorRise,CeilingRise,LocalTop,BankRun:Single;
     Head,Curb:Integer;
+    FanStarts,FanEnds:Byte;
     Pinned,Queued,Motor,Service,FromPortal,WalkLanding:Boolean
+  end;
+  TWalkTip=record
+    Deck,EndIdx,Walk,A,B:Integer;
+    Along,Run:Single
   end;
   TCurb=record
     Walk,A,B:Integer;
@@ -82,19 +113,29 @@ type
     Owner:Int64
   end;
   TArc=record Dest,Next:Integer;Run,Rise,HardRise:Single;Side,Walking:Boolean end;
+  TApproachPoint=record Node,Layer:Integer;Half:Single end;
+  TApproachEdge=record
+    Edge,Dir:TXZ;Y:Single;Owner:Int64;
+    JoinedTaper:Boolean;
+    Points:array of TApproachPoint
+  end;
   TLine=record
     First,Steps:Integer;Radius,Grade,Allowed:Single;
-    Slip,Service,Sidewalk,ShoreCrossing:Boolean
+    ForkA,ForkB:Int64;
+    Slip,Service,Sidewalk,ShoreCrossing,WideOneWay:Boolean
   end;
 var
   Lines:array of TLine;
   Stations:array of TStation;
   Arcs:array of TArc;
   Curbs:array of TCurb;
+  Tips:array of TWalkTip;
+  Approaches:array of TApproachEdge;
   CurbCount:Integer;
   Queue,Index:array of Integer;
   Nodes:specialize TDictionary<Int64,Integer>;
   I,K,N,M,A,B,Count,ArcCount,NodeCount,QHead,QTail,Pending,Iteration:Integer;
+  WideCount:Integer;
   PreviousWay,NodeId:Int64;Way:TOSMWay;Kind,Join:string;
   Need,Link,Ring,Stairs,Changed,IsSidewalk,IsCrossing:Boolean;
   D,T,Run,Weight,Sum,Blend,Limit:Single;
@@ -145,12 +186,13 @@ var
     of metres. Match grade across their overlapping strips, including the
     longitudinal offset to the nearest sample. These links constrain the
     geometric profile only. They never enter routing or expand reach. }
-  procedure MatchPavements;
+  procedure MatchPavements(LocateMedians:Boolean);
   const Cell=24;
   type
     TMark=record Line,Node,Next:Integer;DX,DZ,Half:Single end;
   var
     Mark:array of TMark;
+    Median,Merge:Boolean;
     Cells:specialize TDictionary<Int64,Integer>;
     G,H,Point,S,J,U,V,Other,CX,CZ,X,Z,Best:Integer;
     R,Dist,Dot,Side,Along,Allow,BestD,BestRun,BestSlope:Single;
@@ -241,15 +283,17 @@ var
     end;
   begin
     CurbCount:=0;
-    SetLength(Mark,Count);H:=0;
+    if LocateMedians then SetLength(Mark,WideCount) else SetLength(Mark,Count);
+    H:=0;
     Cells:=specialize TDictionary<Int64,Integer>.Create;
     try
       for G:=0 to High(Lines) do with Roads[G] do begin
-        if (Lines[G].Steps=0) or ((Traffic.Flags and TRAFFIC_MOTOR)=0) then Continue;
+        if (Lines[G].Steps=0) or ((Traffic.Flags and TRAFFIC_MOTOR)=0) or
+           (LocateMedians and not Lines[G].WideOneWay) then Continue;
         R:=Hypot(X1-X0,Z1-Z0);
         for Point:=0 to Lines[G].Steps do begin
           S:=Index[Lines[G].First+Point];
-          if (Stations[S].Reach<=0) or Stations[S].Pinned then Continue;
+          if (not LocateMedians and (Stations[S].Reach<=0)) or Stations[S].Pinned then Continue;
           Id:=Key(Floor(Stations[S].X/Cell),Floor(Stations[S].Z/Cell));
           if not Cells.TryGetValue(Id,J) then J:=-1;
           Mark[H].Line:=G;Mark[H].Node:=S;Mark[H].Next:=J;
@@ -259,12 +303,16 @@ var
         end
       end;
       if H=0 then Exit;
-      for G:=0 to High(Lines) do if (Lines[G].Steps>0) and
+      if not LocateMedians then for G:=0 to High(Lines) do if (Lines[G].Steps>0) and
         ((Roads[G].Traffic.Flags and TRAFFIC_MOTOR)=0) and
         (Lines[G].Grade<0.2) and (Roads[G].Width<=5) then LinkWalk(G);
       for G:=0 to H-1 do begin
         J:=Mark[G].Line;
-        if not Lines[J].Slip then Continue;
+        { Wide one-way carriageways can share a carved edge. Keep these
+          transverse constraints out of routing and never join road levels. }
+        Median:=not Lines[J].Slip;
+        if Median and ((Mark[G].Half<3.6) or Lines[J].Service or
+          Stations[Mark[G].Node].FromPortal) then Continue;
         U:=Mark[G].Node;
         CX:=Floor(Stations[U].X/Cell);CZ:=Floor(Stations[U].Z/Cell);
         Best:=-1;BestD:=1e6;BestRun:=1;BestSlope:=0;
@@ -276,27 +324,119 @@ var
             if (U=V) or (Roads[J].WayId=Roads[Other].WayId) or
                (Roads[J].Traffic.Layer<>Roads[Other].Traffic.Layer) or
                (Lines[Other].Slip and (Roads[J].WayId>Roads[Other].WayId)) then Continue;
-            Dot:=Abs(Mark[G].DX*Mark[S].DX+Mark[G].DZ*Mark[S].DZ);
+            Dot:=Mark[G].DX*Mark[S].DX+Mark[G].DZ*Mark[S].DZ;
+            if LocateMedians and (Dot> -0.965) then Continue;
+          { A shallow same-direction merge can run across several OSM
+            segments. Its two profiles must meet at the beginning of the
+            shared pavement, not at the last node of the taper. Require
+            a real common fork of the two ways: parallel service lanes
+            and separated grades remain independent. }
+          Merge:=Median and (Dot>0.985) and
+            (((Lines[J].ForkA>0) and (Lines[J].ForkA=Lines[Other].ForkA)) or
+             ((Lines[J].ForkB>0) and (Lines[J].ForkB=Lines[Other].ForkB)));
+          if Median and (((Dot> -0.965) and not Merge) or Lines[Other].Slip or Lines[Other].Service or
+             (Mark[S].Half<3.6) or Stations[V].FromPortal or
+             (Roads[J].WayId>Roads[Other].WayId)) then Continue;
+          Dot:=Abs(Dot);
             if Dot<0.82 then Continue;
             R:=Stations[V].X-Stations[U].X;Dist:=Stations[V].Z-Stations[U].Z;
             Along:=Abs(R*Mark[S].DX+Dist*Mark[S].DZ);
             Side:=Abs(Dist*Mark[S].DX-R*Mark[S].DZ);
             if Along>StepM*0.53 then Continue;
-            if Side>Mark[S].Half+Mark[G].Half then begin
+            if Median then begin
+            if (Side>Mark[S].Half+Mark[G].Half+0.20) or
+               (not Merge and (Side<0.44*(Mark[S].Half+Mark[G].Half))) then Continue
+          end else if Side>Mark[S].Half+Mark[G].Half then begin
               if (Side>Mark[S].Half+Mark[G].Half+3.6) or not SharedFlare then Continue
             end;
             Dist:=Sqr(R)+Sqr(Dist);
             if Dist>=BestD then Continue;
-            Allow:=0.025*Side+0.07*Along;
+            if Median then Allow:=0.004*Side+0.07*Along
+          else Allow:=0.025*Side+0.07*Along;
             BestD:=Dist;BestRun:=Max(0.5,Sqrt(Dist));Best:=V;
             BestSlope:=Max(0.005,Allow/BestRun)
           end;
         if Best>=0 then begin
+          if LocateMedians then begin
+            { Only the touching, opposing ribbons need a common grade.
+              Seed both before propagation. Roads that merely run nearby,
+              including parallel service lanes, keep their original bed. }
+            Stations[U].Reach:=Max(Stations[U].Reach,FadeM+2*StepM);
+            Stations[Best].Reach:=Max(Stations[Best].Reach,FadeM+2*StepM);
+            Need:=True;
+            Continue;
+          end;
           Connect(U,Best,BestRun,BestSlope,BestSlope,True);
           Connect(Best,U,BestRun,BestSlope,BestSlope,True)
         end
       end
     finally Cells.Free end
+  end;
+
+  { A mapped walk can extend a few metres beyond its motor deck.
+    Get the road profile at the curb, only on the owner's continuation.
+    Ignore unrelated roads beneath or beside the bridge. }
+  function LinkWalkTip(Id,E,V:Integer;const Span:TBridgeSpec):Boolean;
+  var Tip:TWalkTip;R,C,J,K:Integer;Owner:Int64;
+      X,Z,Dx,Dz,U,W,L,Run,T,Gap,Cost,Best:Double;
+  begin
+    Result:=False;
+    Owner:=Span.WalkApproach[E];
+    if (Owner<=0) or (Length(Span.Center)<3) or
+       (Length(Span.CurbEdge)<>Length(Span.Center)) then Exit;
+    C:=E*High(Span.Center);
+    X:=Span.CurbEdge[C].X;Z:=Span.CurbEdge[C].Z;
+    Dx:=X-Span.CurbEdge[C+1-2*E].X;Dz:=Z-Span.CurbEdge[C+1-2*E].Z;
+    Run:=Hypot(Dx,Dz);
+    if Run<0.7 then Exit;
+    Best:=InfiniteH;
+    for R:=0 to High(Roads) do with Roads[R] do begin
+      if (Lines[R].Steps<1) or ((WayId<>Owner) and (RibbonId<>Owner)) or
+         ((Traffic.Flags and TRAFFIC_MOTOR)=0) then Continue;
+      U:=X1-X0;W:=Z1-Z0;L:=Hypot(U,W);
+      if (L<0.05) or (Abs(Dx*U+Dz*W)<0.80*Run*L) then Continue;
+      T:=((X-X0)*U+(Z-Z0)*W)/L;
+      { In a bend, projecting a point on the outside curb can overshoot
+        the last centreline station of a short approach. Continue its
+        grade for at most half a sample. Never jump onto the next fork. }
+      if (T< -0.5*StepM) or (T>L+0.5*StepM) then Continue;
+      Gap:=Abs((X-X0)*W-(Z-Z0)*U)/L;
+      Cost:=Abs(Gap-0.5*RoadWidthAt(Surface,Width,EnsureRange(T/L,0.0,1.0)));
+      if Cost>2.5 then Continue;
+      Cost+=Max(0.0,Max(-T,T-L));
+      if Cost>=Best then Continue;
+      Best:=Cost;T:=T/L*Lines[R].Steps;
+      J:=EnsureRange(Trunc(T),0,Lines[R].Steps-1);K:=Lines[R].First+J;
+      Tip.A:=Index[K];Tip.B:=Index[K+1];Tip.Along:=T-J
+    end;
+    if Best>=InfiniteH then Exit;
+    Tip.Deck:=Id;Tip.EndIdx:=C;Tip.Walk:=V;Tip.Run:=Run;
+    SetLength(Tips,Length(Tips)+1);Tips[High(Tips)]:=Tip;
+    Stations[V].Reach:=Max(Stations[V].Reach,ApproachM);
+    Result:=True
+  end;
+
+  { Resolve the dependency in one direction, after the motor profile is
+    final. The deck joint and the continuing walk must share one height. }
+  procedure GradeWalkTip(const Tip:TWalkTip);
+  var H,Base,Limit:Single;
+  begin
+    with Tip,Bridges[Deck] do begin
+      if EndIdx=0 then Base:=CenterY[1] else Base:=CenterY[EndIdx-1];
+      H:=CenterY[EndIdx];
+      if (Stations[A].Reach>=StepM) and (Stations[B].Reach>=StepM) then begin
+        Limit:=0.12*Run;
+        H:=EnsureRange(Stations[A].Target*(1-Along)+Stations[B].Target*Along+
+          WalkLift,Base-Limit,Base+Limit)
+      end;
+      with Stations[Walk] do begin
+        if Pinned then H:=Target;
+        Target:=H;HighCone:=H;LowCone:=H;FloorY:=H;CeilingY:=H;Pinned:=True
+      end;
+      Enqueue(Walk);
+      CenterY[EndIdx]:=H;
+      MeasureWalkway(Bridges[Deck])
+    end
   end;
 
   { Carriageway grades have now been solved. Use those heights as
@@ -306,7 +446,7 @@ var
   procedure GradeWalkMargins;
   var C,U,V,J:Integer;Lo,Hi,Y:Single;Dirty:Boolean;
   begin
-    if CurbCount=0 then Exit;
+    if (CurbCount=0) and (Length(Tips)=0) then Exit;
     for U:=0 to NodeCount-1 do with Stations[U] do begin
       HighCone:=-InfiniteH;LowCone:=InfiniteH;
     end;
@@ -318,6 +458,7 @@ var
       end;
       Enqueue(Walk)
     end;
+    for C:=0 to High(Tips) do GradeWalkTip(Tips[C]);
     while Pending>0 do begin
       U:=Take;J:=Stations[U].Head;
       while J>=0 do begin
@@ -383,7 +524,7 @@ var
   { Bind the ends of the attached walk, not every OSM split along it.
     Use the original walk node even if the offset edge has moved a metre
     or two. The approach is shared with the actual pedestrian crossing. }
-  procedure AttachSidewalk(const Span:TBridgeSpec);
+  procedure AttachSidewalk(Id:Integer;const Span:TBridgeSpec);
   var E,V:Integer;H:Single;
   begin
     if (Span.CurbSign=0) or ((Span.BankWidth<=0) and not Span.SharedLanding) or
@@ -398,6 +539,7 @@ var
           if Span.WalkOpening[E]>0 then begin
             H:=Span.WalkHeight[E];WalkLanding:=True
           end
+          else if LinkWalkTip(Id,E,V,Span) then Continue
           else H:=Span.CenterY[E*High(Span.CenterY)];
           if Span.SharedLanding then begin
             BankRun:=110;
@@ -476,12 +618,82 @@ var
     end
   end;
 
+  { Two road ribbons can reach the same open fork on a bridge through
+    different OSM nodes. Match the elevations of the overlapping approach
+    strips across the join, never joining their routing nodes. }
+  procedure LimitJoinedGrade(const A:TApproachEdge;V:Integer);
+  var Along,Delta:Single;
+  begin
+    { Match the horizontal tangent of one deck at its common landing.
+      Keep the two grade envelopes independent of the opposite direction
+      and never constrain an unmatched ramp or a different road layer. }
+    with Stations[V] do begin
+      if Pinned or FromPortal or not Motor then Exit;
+      Along:=(X-A.Edge.X)*A.Dir.X+(Z-A.Edge.Z)*A.Dir.Z;
+      Delta:=0.00028*Sqr(Along);
+      if (FloorY>A.Y+Delta) or (CeilingY<A.Y-Delta) then Exit;
+      FloorY:=Max(FloorY,A.Y-Delta);CeilingY:=Min(CeilingY,A.Y+Delta)
+    end
+  end;
+
+  procedure JoinApproach(const A:TApproachEdge);
+  var I,J,K,U,V:Integer;DX,DZ,Across,Along,Run,Slope:Single;
+  begin
+    if Length(A.Points)=0 then Exit;
+    for K:=0 to High(Approaches) do with Approaches[K] do begin
+      if (A.Owner=Owner) or (Abs(A.Y-Y)>0.05) or
+        (Sqr(A.Edge.X-Edge.X)+Sqr(A.Edge.Z-Edge.Z)>Sqr(0.08)) or
+        (A.Dir.X*Dir.X+A.Dir.Z*Dir.Z<0.98) then Continue;
+      for I:=0 to High(A.Points) do for J:=0 to High(Points) do begin
+        U:=A.Points[I].Node;V:=Points[J].Node;
+        if (U=V) or (A.Points[I].Layer<>Points[J].Layer) or
+          Stations[U].Pinned or Stations[V].Pinned then Continue;
+        DX:=Stations[U].X-Stations[V].X;DZ:=Stations[U].Z-Stations[V].Z;
+        Across:=Abs(DX*Dir.Z-DZ*Dir.X);Along:=Abs(DX*Dir.X+DZ*Dir.Z);
+        if (Along>StepM*0.55) or (Across>A.Points[I].Half+Points[J].Half+StepM*0.5) then Continue;
+        if A.JoinedTaper or JoinedTaper then begin
+          LimitJoinedGrade(A,U);LimitJoinedGrade(Approaches[K],V)
+        end;
+        Run:=Max(0.5,Hypot(DX,DZ));
+        Slope:=Max(0.002,(0.003*Across+0.02*Along)/Run);
+        Connect(U,V,Run,Slope,Slope,True);
+        Connect(V,U,Run,Slope,Slope,True)
+      end
+    end;
+    K:=Length(Approaches);SetLength(Approaches,K+1);Approaches[K]:=A
+  end;
+
+  procedure ApproachSamples(var A:TApproachEdge;Line:Integer);
+  const MergeRun=30.0;
+  var I,K,V:Integer;X,Z,Along,Side,Len:Double;
+  begin
+    if A.Owner=0 then Exit;
+    with Roads[Line] do begin
+      if (Traffic.Flags and TRAFFIC_MOTOR)=0 then Exit;
+      Len:=Hypot(X1-X0,Z1-Z0);
+      if Abs((X1-X0)*A.Dir.X+(Z1-Z0)*A.Dir.Z)<0.74*Len then Exit;
+      for I:=0 to Lines[Line].Steps do begin
+        V:=Index[Lines[Line].First+I];
+        X:=Stations[V].X-A.Edge.X;Z:=Stations[V].Z-A.Edge.Z;
+        Along:=X*A.Dir.X+Z*A.Dir.Z;Side:=Abs(X*A.Dir.Z-Z*A.Dir.X);
+        if (Along<0.15) or (Along>MergeRun) or (Side>Width+StepM) then Continue;
+        K:=Length(A.Points);
+        if (K>0) and (A.Points[K-1].Node=V) then Continue;
+        SetLength(A.Points,K+1);
+        A.Points[K].Node:=V;A.Points[K].Layer:=Traffic.Layer;
+        A.Points[K].Half:=RoadWidthAt(Surface,Width,I/Lines[Line].Steps)*0.5
+      end
+    end
+  end;
+
+
   procedure BindSpan(const Span:TBridgeSpec);
   var E,J,L,V,U,C,EndNode:Integer;Owner:Int64;X,Z,H,Best,DS:Single;
       X0,Z0,X1,Z1,DX,DZ,Len,AX,AZ,Along,Across,Radius,Ceiling:Single;
       LoX,HiX,LoZ,HiZ,RX0,RX1,RZ0,RZ1,Margin,LowAt:Single;
       Distance:array of Double;
       RoadDX,RoadDZ,RunM,SideRadius,CrossAngle,SideCoverage,Side0,Side1,LimitD:Double;
+    Approach:TApproachEdge;Mid:TXZ;DeckWidth:Double;Open:Integer;
   begin
     L:=High(Span.Center);
     if not Span.Overpass or (L<1) then Exit;
@@ -491,16 +703,31 @@ var
       C:=E*L;X:=Span.Center[C].X;Z:=Span.Center[C].Z;H:=Span.CenterY[C];
       if E=0 then Owner:=Span.ApprStartWayId else Owner:=Span.ApprEndWayId;
       if Owner=0 then Continue;
+      Approach:=Default(TApproachEdge);
+      if (Length(Span.Sections)=L+1) and (Span.ApproachWidth[E]>0) and
+         BridgeEndFrame(Span,C,Mid,Approach.Dir,DeckWidth) and
+         (DeckWidth<Span.ApproachWidth[E]-0.20) then begin
+        Open:=Span.Sections[C-E].OpenSide;
+        if Open<>0 then begin
+          Approach.Owner:=Owner;Approach.Y:=H;
+          Approach.JoinedTaper:=Span.JoinedTaper[E];
+          if Open>0 then Approach.Edge:=Span.Sections[C].Positive
+          else Approach.Edge:=Span.Sections[C].Negative
+          end
+        end;
       Best:=Sqr(1.0);EndNode:=-1;
       for J:=0 to High(Roads) do
         if (Lines[J].Steps>0) and ((Roads[J].WayId=Owner) or
-          (Roads[J].RibbonId=Owner)) then
+          (Roads[J].RibbonId=Owner)) then begin
+          ApproachSamples(Approach,J);
           for U:=0 to 1 do begin
             V:=Index[Lines[J].First+U*Lines[J].Steps];
             DS:=Sqr(X-Stations[V].X)+Sqr(Z-Stations[V].Z);
             if DS<Best then begin Best:=DS;EndNode:=V end
-          end;
+            end
+        end;
       if EndNode>=0 then with Stations[EndNode] do begin
+        JoinApproach(Approach);
         Reach:=Max(Reach,ApproachM);FloorY:=H;CeilingY:=H;Pinned:=True
       end
     end;
@@ -586,9 +813,9 @@ var
     end
   end;
 begin
-  Result:=nil;
+  Result:=nil;Tips:=nil;
   if (Dataset=nil) or (Terrain=nil) or (Projection=nil) or (Length(Roads)=0) then Exit;
-  Need:=Length(PortalRamps)>0;Count:=0;PreviousWay:=0;Link:=False;Ring:=False;Stairs:=False;
+  Need:=Length(PortalRamps)>0;Count:=0;WideCount:=0;PreviousWay:=0;Link:=False;Ring:=False;Stairs:=False;
   for I:=0 to High(Bridges) do
     if Bridges[I].Overpass or RoadBank(Bridges[I]) then begin Need:=True;Break end;
   IsSidewalk:=False;IsCrossing:=False;
@@ -622,6 +849,13 @@ begin
     end else if Link then begin
       Lines[I].Radius:=110;Lines[I].Grade:=0.064;Need:=True
     end;
+    if (Way<>nil) and (Length(Way.NodeRefs)>=2) and (Width>=7.2) and
+       ((Traffic.Flags and TRAFFIC_MOTOR)<>0) and not (Ring or Link) and
+       (Kind<>'service') and (Traffic.Layer=0) then begin
+      Lines[I].WideOneWay:=(Width>=12.5) and Way.Tags.HasKeyValue('oneway','yes');
+      Lines[I].ForkA:=Way.NodeRefs[0];
+      Lines[I].ForkB:=Way.NodeRefs[High(Way.NodeRefs)]
+    end;
     Lines[I].Service:=Kind='service';Lines[I].Sidewalk:=IsSidewalk;
     if IsCrossing and (D<45) and (InShoreline(X0,Z0) or InShoreline(X1,Z1)) then begin
       Lines[I].ShoreCrossing:=True;Need:=True
@@ -632,9 +866,10 @@ begin
       ((Traffic.Flags and TRAFFIC_ROUNDABOUT)=0) then Lines[I].Allowed:=0.081;
     Lines[I].First:=Count;Lines[I].Steps:=Max(1,Ceil(D/StepM));
     if Count>2000000-Lines[I].Steps-1 then Exit;
+    if Lines[I].WideOneWay then Inc(WideCount,Lines[I].Steps+1);
     Inc(Count,Lines[I].Steps+1)
   end;
-  if not Need or (Count=0) then Exit;
+  if (not Need and (WideCount=0)) or (Count=0) then Exit;
   SetLength(Stations,Count);SetLength(Index,Count);SetLength(Arcs,Count*2);
   NodeCount:=0;ArcCount:=0;
   Nodes:=specialize TDictionary<Int64,Integer>.Create;
@@ -646,6 +881,10 @@ begin
         if K=0 then NodeId:=Traffic.NodeA else NodeId:=Traffic.NodeB;
         B:=AddStation(X0+T*(X1-X0),Z0+T*(Z1-Z0),(K=0) or (K=N),NodeId);
         Index[Lines[I].First+K]:=B;
+      if (NodeId>0) and (K=0) and (NodeId=Lines[I].ForkA) and
+         (Stations[B].FanStarts<2) then Inc(Stations[B].FanStarts);
+      if (NodeId>0) and (K=N) and (NodeId=Lines[I].ForkB) and
+         (Stations[B].FanEnds<2) then Inc(Stations[B].FanEnds);
         if (Traffic.Flags and TRAFFIC_MOTOR)<>0 then Stations[B].Motor:=True;
         if Lines[I].Service then Stations[B].Service:=True;
         Stations[B].Reach:=Max(Stations[B].Reach,Lines[I].Radius);
@@ -656,10 +895,12 @@ begin
         A:=B
       end
     end;
+    if WideCount>0 then MatchPavements(True);
+    if not Need then Exit;
     AttachPortals;
     AttachCrossings;
     for I:=0 to High(Bridges) do begin
-      AttachSidewalk(Bridges[I]);AttachBank(Bridges[I])
+      AttachSidewalk(I,Bridges[I]);AttachBank(Bridges[I])
     end
   finally Nodes.Free end;
   { A transverse access starts on the deck itself. Keep its first
@@ -685,28 +926,40 @@ begin
   for I:=0 to NodeCount-1 do if Stations[I].Reach>0 then Enqueue(I);
   { Walk the network. A nearby unrelated road must not inherit the grade
     through spatial proximity alone. }
-  while Pending>0 do begin
-    A:=Take;K:=Stations[A].Head;
-    while K>=0 do begin
-      B:=Arcs[K].Dest;D:=Stations[A].Reach-Arcs[K].Run;
-      if D>Stations[B].Reach then begin Stations[B].Reach:=D;Enqueue(B) end;
-      { Keep the walking profile independent of the street. Never feed
-        a dry footpath over a stair or back into a lower carriageway. }
-      if (Stations[A].BankRun>0) and
-         ((not Arcs[K].Walking and Stations[A].Motor and Stations[B].Motor) or
-          (Arcs[K].Walking and not Stations[B].Motor and not Stations[A].Motor and
-           (Arcs[K].Rise<0.20*Arcs[K].Run))) then begin
-        D:=Stations[A].BankRun-Arcs[K].Run;
-        if D>Stations[B].BankRun then begin Stations[B].BankRun:=D;Enqueue(B) end
-      end;
-      K:=Arcs[K].Next
-    end
+  for Iteration:=0 to 1 do begin
+    if Iteration=1 then begin
+      { Give the other arm of a long Y junction its own run-out. Only
+        seed real wide forks reached by the original grade graph, once.
+        A chain of junctions cannot recursively enlarge the work area. }
+      for I:=0 to NodeCount-1 do with Stations[I] do
+        if ((FanStarts>1) or (FanEnds>1)) and (Reach>35) and
+           (Reach<185) and not (Pinned or FromPortal) then begin
+          Reach:=185; Enqueue(I)
+        end
+    end;
+    while Pending>0 do begin
+      A:=Take;K:=Stations[A].Head;
+      while K>=0 do begin
+        B:=Arcs[K].Dest;D:=Stations[A].Reach-Arcs[K].Run;
+        if D>Stations[B].Reach then begin Stations[B].Reach:=D;Enqueue(B) end;
+        { Keep the walking profile independent of the street. Never feed
+          a dry footpath over a stair or back into a lower carriageway. }
+        if (Stations[A].BankRun>0) and
+           ((not Arcs[K].Walking and Stations[A].Motor and Stations[B].Motor) or
+            (Arcs[K].Walking and not Stations[B].Motor and not Stations[A].Motor and
+             (Arcs[K].Rise<0.20*Arcs[K].Run))) then begin
+          D:=Stations[A].BankRun-Arcs[K].Run;
+          if D>Stations[B].BankRun then begin Stations[B].BankRun:=D;Enqueue(B) end
+        end;
+        K:=Arcs[K].Next
+      end
+    end;
   end;
   for I:=0 to NodeCount-1 do with Stations[I] do if Reach>0 then begin
     if I and 511=0 then CheckGenerationCancelled;
     Raw:=RoadBed(Stations[I]);Target:=EnsureRange(Raw,FloorY,CeilingY)
   end;
-  MatchPavements;
+  MatchPavements(False);
   { Fair short-wavelength DEM noise. Alternating buffers keep the result
     independent of OSM order and traversal direction. }
   for Iteration:=1 to 24 do begin

@@ -2,7 +2,11 @@ unit GameSpectatorBehavior;
 {$mode objfpc}{$H+}
 interface
 uses CastleVectors,GamePath,CharacterCheer;
-const SpectatorCapacity=24;SpectatorCorridorSteps=5;SpectatorCorridorStep=4.0;
+const
+  { Mobile shows at most four of eight people per large roadside group.
+    Reuse the same eight fitted pairs of summer/winter outfits across sites. }
+  SpectatorCapacity={$ifdef ANDROID}8{$else}24{$endif};
+  SpectatorCorridorSteps=5;SpectatorCorridorStep=4.0;
   MaxSpectatorPoseJobs=3;
   MaxSpectatorPoseDebt=0.60;
   SpectatorCullCenterY=1.16;SpectatorCullRadius=2.06;
@@ -68,6 +72,7 @@ procedure FacePasser(var State:TSpectatorState;Seed:Cardinal;Dt,TargetYaw,HomeYa
   Moving:Boolean;var BodyYaw:Single;Forecast:Single=0);
 function PassingYawChange(const Rider:TSpectatorPasser;const Observer:TVector3):Single;
 procedure OrientSpectatorGround(var Cue:TCharacterCheer;Travel,Yaw,GradeX,GradeZ:Single);
+function SpectatorSelected(Site,Member,Quality:Integer):Boolean;inline;
 function BuildSpectatorSites(Path:TGamePath;Seed:Cardinal):TSpectatorSites;
 function SpectatorHome(Path:TGamePath;const Site:TSpectatorSite;Member:Integer;
   out Position:TPathPosition;out Side:Single;AlongOffset:Single=0):TVector3;
@@ -96,6 +101,11 @@ uses Math;
 function Noise(Seed:Cardinal):Cardinal;
 var V:QWord;
 begin V:=QWord(Seed)*1664525+1013904223;Result:=Cardinal(V and $ffffffff)end;
+function SpectatorSelected(Site,Member,Quality:Integer):Boolean;
+const CrowdOrder:array[0..7] of Integer=(0,2,1,3,3,0,2,1);
+begin
+  Result:=CrowdOrder[(Member+Site) and 7]<Quality;
+end;
 function BuildSpectatorSites(Path:TGamePath;Seed:Cardinal):TSpectatorSites;
 var I,N,Segment,Serial:Integer;D:array of Single;Total,Next,Gap,T:Single;
   Loop:Boolean;P:TPathPosition;
@@ -104,6 +114,7 @@ var I,N,Segment,Serial:Integer;D:array of Single;Total,Next,Gap,T:Single;
   begin
     while(Segment<Path.PointCount-2)and(D[Segment+1]<At)do Inc(Segment);
     P.Segment:=Segment;P.T:=EnsureRange((At-D[Segment])/Max(0.001,D[Segment+1]-D[Segment]),0,1);
+    if Path.WalledVergeAt(P) then Exit;
     S:=Default(TSpectatorSite);S.Position:=P;S.Center:=Path.RoadCenterAt(P);
     S.Width:=Path.RoadWidthAt(P);S.Forward:=Path.FollowDirectionXZ(P);
     if(S.Width<1.8)or(S.Width>24)or(S.Forward.LengthSqr<0.5)then Exit;

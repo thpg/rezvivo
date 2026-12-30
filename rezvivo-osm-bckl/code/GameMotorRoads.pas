@@ -15,6 +15,7 @@ type
     ResumeWay,ResumeA,ResumeB:Int64;
     ResumeT:Single;
     ResumeReverse:Boolean;
+    ResumeLane:Byte;
   end;
   TMotorPath=array of TMotorPathPoint;
   TMotorCyclePassPhase=(cpFollowing,cpPassing,cpReturning);
@@ -25,7 +26,11 @@ type
   end;
   TMotorEdges=array of Integer;
   TMotorAdjacency=specialize TDictionary<Int64,TMotorEdges>;
-  TMotorTurnResult=record Len,Radius,Handle:Single;Fits:Boolean end;
+  TMotorTurnResult=record
+    Len,Radius,Handle:Single;
+    EntryLane,ExitLane:Byte;
+    Fits:Boolean;
+  end;
   TMotorTurnCache=specialize TDictionary<Int64,TMotorTurnResult>;
   TMotorRoadNetwork=class
   private
@@ -33,6 +38,8 @@ type
     FEdges:TMotorAdjacency;
     FIncoming:TMotorAdjacency;
     FTurns:TMotorTurnCache;
+    function BuildFrom(Start:Integer;Reverse:Boolean;StartT:Single;Seed,ModelId:LongWord;
+      const Guide:TMotorEdges;Lane:Integer):TMotorPath;
   public
     constructor Create(const Roads:TTravelRoads);
     destructor Destroy;override;
@@ -70,25 +77,55 @@ begin
     ((Road.Traffic.Flags and Mask)<>0)and(Road.Traffic.NodeA<>0)and(Road.Traffic.NodeB<>0)and
     (Road.Width>=3.0)and(Road.Width<=60)and(RoadDistanceSq(Road.A,Road.B)>1);
 end;
-function MotorLanePoint(const Road:TTravelRoad;Reverse:Boolean;T:Single):TVector3;
+function LanePosition(const Road:TTravelRoad;Reverse:Boolean;T:Single;Lane:Integer):TVector3;
 var D,Right:TVector3;Lanes:Integer;LaneWidth,Offset:Single;
 begin
   D:=Road.B-Road.A;D.Y:=0;if D.Length<0.001 then Exit(Road.A);D:=D.Normalize;
   Lanes:=Road.Traffic.ForwardLanes+Road.Traffic.BackwardLanes;
   LaneWidth:=Road.Width/Max(1,Lanes);
-  Offset:=Max(0,(Road.Width-LaneWidth)*0.5);
+  Offset:=Max(0,(Road.Width-LaneWidth)*0.5)-Lane*LaneWidth;
   if(Road.Traffic.Flags and TRAFFIC_LEFT_HAND)<>0 then Offset:=-Offset;
   if Reverse then Offset:=-Offset;
   Right:=TrafficRight(D);
   Result:=Road.A+(Road.B-Road.A)*EnsureRange(T,0,1)+Right*Offset;
 end;
-procedure LaneBounds(const Road:TTravelRoad;Reverse:Boolean;HalfWidth:Single;out Lo,Hi:Single);
+function MotorLanePoint(const Road:TTravelRoad;Reverse:Boolean;T:Single):TVector3;
+begin
+  Result:=LanePosition(Road,Reverse,T,0);
+end;
+
+{ Lane 0 is the outside lane in the direction of travel. When an avenue
+  widens at a merge, stay in the aligned through lane. A short height
+  sample after the node must not force a lane change or a dead end.
+  This changes the reference line only. The swept body still has to fit. }
+function ThroughLane(const Incoming,Outgoing:TTravelRoad;const B,C,ND:TVector3;
+  Dot:Single;Lane:Integer):Integer;
+const Both=TRAFFIC_FORWARD or TRAFFIC_BACKWARD;
+var Count,K:Integer;LW,Inward:Single;
+begin
+  Result:=0;
+  if (Dot<0.985) or ((Lane=0) and (Outgoing.Width<Incoming.Width+2.5)) or
+     ((Incoming.Traffic.Flags and Both)=Both) or ((Outgoing.Traffic.Flags and Both)=Both) or
+     (((Incoming.Traffic.Flags or Outgoing.Traffic.Flags) and TRAFFIC_ROUNDABOUT)<>0) or
+     (((Incoming.Traffic.Flags xor Outgoing.Traffic.Flags) and TRAFFIC_LEFT_HAND)<>0) or
+     (Incoming.Traffic.Layer<>Outgoing.Traffic.Layer) then Exit;
+  Count:=Outgoing.Traffic.ForwardLanes+Outgoing.Traffic.BackwardLanes;
+  if Count<2 then Exit;
+  LW:=Outgoing.Width/Count;
+  Inward:=TVector3.DotProduct(C-B,TrafficRight(ND));
+  if (Outgoing.Traffic.Flags and TRAFFIC_LEFT_HAND)<>0 then Inward:=-Inward;
+  K:=Round(Inward/LW);
+  if (K>0) and (K<Count) and (Abs(Inward-K*LW)<0.35*LW) then Result:=K;
+end;
+
+procedure LaneBounds(const Road:TTravelRoad;Reverse:Boolean;HalfWidth:Single;Lane:Integer;out Lo,Hi:Single);
 var LW,V:Single;Count:Integer;
 begin
   Count:=Road.Traffic.ForwardLanes;if Reverse then Count:=Road.Traffic.BackwardLanes;
   LW:=Road.Width/Max(1,Road.Traffic.ForwardLanes+Road.Traffic.BackwardLanes);
   Hi:=Max(0,LW*0.5-HalfWidth-0.12);
   Lo:=Min(0,-(Count-0.5)*LW+HalfWidth+0.12);
+  Lo:=Lo+Lane*LW;Hi:=Hi+Lane*LW;
   if(Road.Traffic.Flags and TRAFFIC_LEFT_HAND)<>0 then begin V:=Hi;Hi:=-Lo;Lo:=-V end;
 end;
 function BorrowableLane(const Road:TTravelRoad;Reverse:Boolean;HalfWidth:Single):Single;
@@ -101,6 +138,7 @@ begin
   if LW>=2*HalfWidth+0.3 then Result:=LW;
 end;
 {$I GameMotorTurns.inc}
+{$I GameMotorExits.inc}
 constructor TMotorRoadNetwork.Create(const Roads:TTravelRoads);
 var I,K:Integer;Key:Int64;Edges:TMotorEdges;
 begin
@@ -114,12 +152,18 @@ begin
     if not FIncoming.TryGetValue(Key,Edges)then Edges:=nil;
     SetLength(Edges,Length(Edges)+1);Edges[High(Edges)]:=I*2+K;FIncoming.AddOrSetValue(Key,Edges);
   end;
+  FitMotorExits(Roads,FRoads,FEdges,FIncoming);
 end;
 destructor TMotorRoadNetwork.Destroy;
 begin FTurns.Free;FEdges.Free;FIncoming.Free;inherited end;
 function TMotorRoadNetwork.Build(Start:Integer;Reverse:Boolean;StartT:Single;
   Seed:LongWord;ModelId:LongWord;const Guide:TMotorEdges):TMotorPath;
-var N,Step,I,K,Next,J,Choices,Index:Integer;Rev,NR,TryRev:Boolean;Edges:TMotorEdges;
+begin
+  Result:=BuildFrom(Start,Reverse,StartT,Seed,ModelId,Guide,0);
+end;
+function TMotorRoadNetwork.BuildFrom(Start:Integer;Reverse:Boolean;StartT:Single;
+  Seed,ModelId:LongWord;const Guide:TMotorEdges;Lane:Integer):TMotorPath;
+var N,Step,I,K,Next,J,Choices,Index,NextLane:Integer;Rev,NR,TryRev:Boolean;Edges:TMotorEdges;
   EndNode:Int64;A,B,C,D,E,F,Dir,ND,Dim,CenterShift,IncomingShift,OutgoingShift:TVector3;
   T,Len,NextLen,Radius,Handle,ChosenRadius,ChosenHandle,CurveRadius,Dot,Score,Best,Speed,Width,Lo,Hi,NLo,NHi:Single;
   LastWay:Int64;Signal,Stop,Gate:Boolean;Borrow,NextBorrow,SegmentBorrow:Single;NodeFlags:LongWord;
@@ -147,16 +191,16 @@ begin
   if(Start<0)or(Start>=Length(FRoads))or not MotorRoadUsable(FRoads[Start],Reverse)then Exit;
   if not VehicleFitsRoad(ModelId,FRoads[Start].Traffic,FRoads[Start].Width)then Exit;
   Index:=Start;Rev:=Reverse;LastWay:=0;Dim:=VehicleDimensions(ModelId);
-  A:=MotorLanePoint(FRoads[Index],Rev,StartT);
+  A:=LanePosition(FRoads[Index],Rev,StartT,Lane);
   for Step:=0 to 127 do begin
     Width:=FRoads[Index].Width;Speed:=FRoads[Index].Traffic.SpeedLimit;
-    IncomingShift:=MotorLanePoint(FRoads[Index],Rev,0)-FRoads[Index].A;CenterShift:=IncomingShift;
-    LaneBounds(FRoads[Index],Rev,Dim.X*0.5,Lo,Hi);
+    IncomingShift:=LanePosition(FRoads[Index],Rev,0,Lane)-FRoads[Index].A;CenterShift:=IncomingShift;
+    LaneBounds(FRoads[Index],Rev,Dim.X*0.5,Lane,Lo,Hi);
     Borrow:=BorrowableLane(FRoads[Index],Rev,Dim.X*0.5);SegmentBorrow:=Borrow;
-    T:=1;if Rev then T:=0;B:=MotorLanePoint(FRoads[Index],Rev,T);
+    T:=1;if Rev then T:=0;B:=LanePosition(FRoads[Index],Rev,T,Lane);
     Dir:=FRoads[Index].B-FRoads[Index].A;if Rev then Dir:=-Dir;Dir.Y:=0;Dir:=Dir.Normalize;
     EndNode:=FRoads[Index].Traffic.NodeB;if Rev then EndNode:=FRoads[Index].Traffic.NodeA;
-    Len:=Sqrt(RoadDistanceSq(A,B));Next:=-1;NR:=False;Best:=-1e30;Choices:=0;
+    Len:=Sqrt(RoadDistanceSq(A,B));Next:=-1;NR:=False;Best:=-1e30;Choices:=0;NextLane:=0;
     if FEdges.TryGetValue(EndNode,Edges)then for K:=0 to High(Edges)do begin
       I:=Edges[K]div 2;TryRev:=(Edges[K]and 1)<>0;if I=Index then Continue;
       if not VehicleFitsRoad(ModelId,FRoads[I].Traffic,FRoads[I].Width)then Continue;
@@ -172,9 +216,16 @@ begin
         request the same connection; retain its proof, including entry trim. }
       TurnKey:=Int64((QWord(Index)shl 32)or(QWord(I)shl 8)or
         QWord((ModelId mod VEHICLE_MODEL_COUNT)*4+Ord(Rev)*2+Ord(TryRev)));
-      if not FTurns.TryGetValue(TurnKey,Turn)or(Turn.Len<>Len)then begin
-        Turn:=Default(TMotorTurnResult);Turn.Len:=Len;
-        Turn.Fits:=MotorTurnFits(FRoads[Index],FRoads[I],B,C,Dir,ND,Dim,Len,NextLen,Turn.Radius,Turn.Handle);
+      if not FTurns.TryGetValue(TurnKey,Turn)or(Turn.Len<>Len)or(Turn.EntryLane<>Lane)then begin
+        Turn:=Default(TMotorTurnResult);Turn.Len:=Len;Turn.EntryLane:=Lane;
+        Turn.ExitLane:=ThroughLane(FRoads[Index],FRoads[I],B,C,ND,Dot,Lane);
+        if Turn.ExitLane<>0 then begin
+          E:=LanePosition(FRoads[I],TryRev,T,Turn.ExitLane);
+          Turn.Fits:=MotorTurnFits(FRoads[Index],FRoads[I],B,E,Dir,ND,Dim,Len,NextLen,Turn.Radius,Turn.Handle);
+          if not Turn.Fits then Turn.ExitLane:=0
+        end;
+        if Turn.ExitLane=0 then
+          Turn.Fits:=MotorTurnFits(FRoads[Index],FRoads[I],B,C,Dir,ND,Dim,Len,NextLen,Turn.Radius,Turn.Handle);
         FTurns.AddOrSetValue(TurnKey,Turn);
       end;
       if not Turn.Fits then Continue;Radius:=Turn.Radius;Handle:=Turn.Handle;
@@ -183,7 +234,7 @@ begin
       Score:=Dot*2+VehicleHash(QWord(Seed)xor QWord(FRoads[I].WayId)xor QWord(Step*29+K))/High(LongWord);
       if FRoads[I].WayId=FRoads[Index].WayId then Score:=Score+1.3;
       if FRoads[I].WayId=LastWay then Score:=Score-1.8;
-      if Score>Best then begin Best:=Score;Next:=I;NR:=TryRev;
+      if Score>Best then begin Best:=Score;Next:=I;NR:=TryRev;NextLane:=Turn.ExitLane;
         ChosenRadius:=Radius;ChosenHandle:=Handle end;
     end;
     if N=0 then Add(A,Speed,Width,Lo,Hi);
@@ -191,8 +242,8 @@ begin
       { The body, including its nose, stops before an unusable connection. }
       T:=0;if Len>0.001 then T:=Max(0,Len-Dim.Z*0.5-0.7)/Len;
       Add(A+(B-A)*T,0,Width,Lo,Hi);Break end;
-    T:=0;if NR then T:=1;C:=MotorLanePoint(FRoads[Next],NR,T);
-    OutgoingShift:=MotorLanePoint(FRoads[Next],NR,0)-FRoads[Next].A;
+    T:=0;if NR then T:=1;C:=LanePosition(FRoads[Next],NR,T,NextLane);
+    OutgoingShift:=LanePosition(FRoads[Next],NR,0,NextLane)-FRoads[Next].A;
     ND:=FRoads[Next].B-FRoads[Next].A;if NR then ND:=-ND;ND.Y:=0;ND:=ND.Normalize;
     NextLen:=Sqrt(RoadDistanceSq(FRoads[Next].A,FRoads[Next].B));
     Radius:=ChosenRadius;Handle:=ChosenHandle;
@@ -210,7 +261,7 @@ begin
     NodeFlags:=FRoads[Index].Traffic.Flags;
     Signal:=(NodeFlags and TRAFFIC_SIGNAL_B)<>0;Stop:=(NodeFlags and TRAFFIC_STOP_B)<>0;
     if Rev then begin Signal:=(NodeFlags and TRAFFIC_SIGNAL_A)<>0;Stop:=(NodeFlags and TRAFFIC_STOP_A)<>0 end;
-    LaneBounds(FRoads[Next],NR,Dim.X*0.5,NLo,NHi);
+    LaneBounds(FRoads[Next],NR,Dim.X*0.5,NextLane,NLo,NHi);
     { Do not change lanes in a turn. A gate is held until the tail clears it. }
     NextBorrow:=BorrowableLane(FRoads[Next],NR,Dim.X*0.5);
     Gate:=(Choices>1)or(Dot<0.985)or Signal or Stop or
@@ -238,11 +289,12 @@ begin
         Add(F,Speed,Min(Width,FRoads[Next].Width),Max(Lo,NLo),Min(Hi,NHi));
       end;
     end;
-    LastWay:=FRoads[Index].WayId;Index:=Next;Rev:=NR;A:=E;
+    LastWay:=FRoads[Index].WayId;Index:=Next;Rev:=NR;A:=E;Lane:=NextLane;
     Result[N-1].ResumeWay:=FRoads[Index].WayId;
     Result[N-1].ResumeA:=FRoads[Index].Traffic.NodeA;
     Result[N-1].ResumeB:=FRoads[Index].Traffic.NodeB;
     Result[N-1].ResumeReverse:=Rev;
+    Result[N-1].ResumeLane:=Lane;
     C:=FRoads[Index].B-FRoads[Index].A;C.Y:=0;
     Result[N-1].ResumeT:=EnsureRange(TVector3.DotProduct(E-FRoads[Index].A,C)/C.LengthSqr,0,1);
     if Result[N-1].Distance>900 then begin Result[N-1].Speed:=0;Break end;
@@ -297,7 +349,8 @@ begin
   for I:=0 to High(FRoads)do
     if(FRoads[I].WayId=Tail.ResumeWay)and(FRoads[I].Traffic.NodeA=Tail.ResumeA)and
       (FRoads[I].Traffic.NodeB=Tail.ResumeB)then begin
-      Result:=Build(I,Tail.ResumeReverse,Tail.ResumeT,Seed,ModelId);
+      if Tail.ResumeLane>=Max(1,FRoads[I].Traffic.ForwardLanes+FRoads[I].Traffic.BackwardLanes) then Exit;
+    Result:=BuildFrom(I,Tail.ResumeReverse,Tail.ResumeT,Seed,ModelId,nil,Tail.ResumeLane);
       if(Length(Result)<2)then Exit(nil);
       { A changed deck/road alignment must not teleport the actor. }
       if(Result[0].Position-Tail.Position).Length>0.05 then Result:=nil;

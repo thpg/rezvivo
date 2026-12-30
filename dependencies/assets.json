@@ -2277,6 +2277,14 @@
     "evidence": "project owner confirmed rider and helmet authorship on 2026-09-27"
   },
   {
+    "path": "rezvivo-osm-bckl/data/avatars/portrait-cc0.png",
+    "bytes": 4391156,
+    "sha256": "b2a6ac8cd4f9febdb447368e29c76cd68410bb66e46d9dcfa2d5f75126eea8fc",
+    "license": "CC0-1.0",
+    "source": "MakeHuman CC0 skin albedo",
+    "evidence": "Shared image for matching rider textures. See data/licenses/makehuman/NOTICE.txt."
+  },
+  {
     "path": "rezvivo-osm-bckl/data/avatars/wardrobe-lod.bin",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
@@ -5138,8 +5146,8 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/shaders/tree.frag",
-    "bytes": 50911,
-    "sha256": "25d08541143dd44cafadc56cdea3a8a1d4678765022a87d42a0ea41f641ac6f1",
+    "bytes": 51660,
+    "sha256": "02e0999fbe80238bf2ad26e5716ce74b062f9eda3edf49323a8b9e0d45833986",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -5226,11 +5234,11 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/ready-routes/catalog.json",
-    "bytes": 10117,
-    "sha256": "36ba5072623eeb3160bfe010dd8b311eb8b6332657413a0bcf4b5721ab73c278",
+    "bytes": 12941,
+    "sha256": "53959670b1c9dd24fc531709c02b56edc102e3dec9a38912608914a054040a3e",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
-    "evidence": "Bundled public Krylatskoye route seed; source attribution retained in catalog. No personal FIT recordings."
+    "evidence": "Bundled public route seeds with source attribution for each entry. No personal recordings."
   },
   {
     "path": "rezvivo-osm-bckl/data/ready-routes/krylatskoye-small-circuit.gpx",
@@ -5239,6 +5247,14 @@
     "license": "REVIEW",
     "source": "rezvivo-osm-bckl/data/ready-routes/catalog.json",
     "evidence": "Bundled public Krylatskoye route seed; source attribution retained in catalog. No personal FIT recordings."
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/ready-routes/moscow-garden-ring.gpx",
+    "bytes": 210260,
+    "sha256": "71440cc36da65f5f946ad452a2ed23d69cc232f53aa40ccdc8662e0ee38f7765",
+    "license": "ODbL-1.0",
+    "source": "REZVIVO · © OpenStreetMap contributors (ODbL) · https://www.openstreetmap.org/copyright",
+    "evidence": "Published Moscow Garden Ring course geometry only. Attribution in data/ready-routes/catalog.json."
   },
   {
     "path": "rezvivo-osm-bckl/data/rider_lighting.json",
@@ -5261,16 +5277,16 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 59184,
-    "sha256": "57a1384f3db8a1abc2cbc4a242e0830adb424fb9eec5cf8f7d37f7b9b65a7802"
+    "bytes": 61628,
+    "sha256": "7fd36f19825825df92fc34fe8ed45396ef890d58564c6c3c02c7434ac365030f"
   },
   {
     "path": "rezvivo-osm-bckl/data/shaders/rtx/screen_shadow_filter.spv",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 19904,
-    "sha256": "341e849aed8204bffcf07d31c0ac9e9fa6d5762aacd7b1319b028c1642b85dc1"
+    "bytes": 20480,
+    "sha256": "d2a62dc09b1b34f0a8224596e7498de881cfd03c4f4111a509e6c866341eadef"
   },
   {
     "path": "rezvivo-osm-bckl/data/shaders/rtx/shadow.spv",

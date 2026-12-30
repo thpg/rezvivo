@@ -12,7 +12,8 @@ libraries, datasets or assets. Existing notices inside source files remain intac
 | Streets GL textures and adapted rendering algorithms | [MIT, copyright 2020вЂ“2023 StrandedKitty](https://github.com/StrandedKitty/streets-gl/blob/dev/LICENSE) | Full notice in LICENSES/Streets-GL-MIT.txt. Exact texture matches are identified in dependencies/assets.json. |
 | Audio ambiences | CC0; original sources and authors in data/audio/credits.json | Original REZVIVO cues use the project license. |
 | Menu fonts | Their adjacent font license files | Keep those notices with redistributed fonts. |
-| MakeHuman head assets | CC0-1.0 asset data; no application code | The adapted head is part of the shared rider. Preserve data/licenses/makehuman/NOTICE.txt. |
+| Moscow Garden Ring route | [© OpenStreetMap contributors, ODbL 1.0](https://www.openstreetmap.org/copyright) | The public route catalog includes the source attribution for this course. |
+| MakeHuman head assets and shared portrait texture | CC0-1.0 asset data; no application code | The adapted head is part of the shared rider. Preserve data/licenses/makehuman/NOTICE.txt. |
 | Spectator flags and geographic lookup | National flag artwork from country-flags, UCI mark owned by the Union Cycliste Internationale, Natural Earth public-domain map data | See rezvivo-osm-bckl/data/licenses/SpectatorFlags.txt. |
 | Parked vehicle meshes (parked.lod.bin) | Comrade1280, Generic passenger car pack, CC BY 4.0 | Simplified meshes derived from the credited passenger car models. See rezvivo-osm-bckl/data/Osm3d/resources/vehicles/passenger_pack/ATTRIBUTION.txt. |
 | Original Tripo models | Project-owned output, as confirmed by the owner | REZVIVO license; Tripo is a generation service, not a runtime library. |

@@ -2,7 +2,7 @@ program BridgeFootprintTests;
 {$mode objfpc}{$H+}{$codepage UTF8}
 uses SysUtils, Math, CastleVectors, Osm3dGeoMath, Osm3dGeomMesh,
   Osm3dGeomRoads, Osm3dGeomFences, Osm3dGeomBridges, Osm3dBridgeDetails,
-  Osm3dGroundComposite, Osm3dVehicleData,Osm3dBridgeTramways,Osm3dOsmData;
+  Osm3dGroundComposite, Osm3dVehicleData,Osm3dBridgeTramways,Osm3dOsmData,Osm3dGeomSurface;
 var Checks:Integer;
 
 procedure Check(OK:Boolean;const Msg:string);
@@ -158,6 +158,29 @@ begin
       for I:=0 to High(F.Fences) do F.Fences[I].Free;
       C.Free
     end
+  end
+end;
+
+procedure PedestrianPlaza;
+var Tags:TOSMTags;
+begin
+  Tags:=TOSMTags.Create;
+  try
+    Tags.Add('highway','pedestrian');
+    Tags.Add('bridge','yes');
+    Tags.Add('layer','1');
+    Check(TRoadBuilder.ClassifyHighway(Tags)=rkFootway,'linear footbridge missing');
+    Tags.Add('area','yes');
+    Check(TRoadBuilder.ClassifyHighway(Tags)=rkNone,'plaza perimeter made into a bridge');
+    Check(TRoadBuilder.ClassWidth(Tags)=0,'plaza has linear grading width');
+    Check(TLanduseBuilder.ClassifyTags(Tags)=lkPavementArea,'missing pedestrian surface');
+    Tags.Clear;
+    Tags.Add('highway','primary');
+    Tags.Add('junction','roundabout');
+    Tags.Add('area','no');
+    Check(TRoadBuilder.ClassifyHighway(Tags)<>rkNone,'roundabout lost its centreline')
+  finally
+    Tags.Free
   end
 end;
 
@@ -349,6 +372,105 @@ begin
   finally M.Free end
 end;
 
+procedure ApproachTaper;
+  procedure Trial(Outlet,Direction,Fixed:Integer;Run:Single;Joined:Boolean=False);
+  const W=5.25;Way=151;
+  var R:TRoadMeshes;S:TBridgeSpecArray;M,Paint:TMesh;V:TMeshVertex;
+    P:TMeshVertexArray;Ind:TMeshIndexArray;X0,DX,X,Z,Slope,Last,Half,Outer,T:Single;
+    I,J,Anchors,Tips:Integer;A,B,C:TVector3;
+    procedure Corner(D,Side:Single);
+    begin
+      V.Position:=Vector3(X0+DX*D,10+0.02*D,Side*W);
+      V.UV:=Vector2((Side+1)*0.5,D/10);
+      M.AddVertex(V)
+    end;
+  begin
+    R:=Default(TRoadMeshes);
+    SetLength(S,1);S[0]:=Span(31,GROUND_MAT_ROAD_MAJOR,2*W,0,10);
+    X0:=20*Outlet;DX:=2*Outlet-1;
+    S[0].Overpass:=True;
+    if Outlet=0 then S[0].ApprStartWayId:=Way else S[0].ApprEndWayId:=Way;
+    S[0].ApproachWidth[Outlet]:=2*W;
+    Half:=2.41;Outer:=W;
+    if Joined then begin
+      Half:=1.79;Outer:=7.0;
+      S[0].JoinedTaper[Outlet]:=True;
+      S[0].BankNode[Outlet]:=S[0].Center[Outlet]
+    end;
+    SetLength(S[0].Sections,2);
+    with S[0].Sections[Outlet] do begin
+      Negative.X:=X0;Positive.X:=X0;
+      if Fixed>0 then begin Negative.Z:=Outer;Positive.Z:=-Half end
+      else begin Negative.Z:=Half;Positive.Z:=-Outer end
+    end;
+    M:=TMesh.Create('taper');R.Major:=M;
+    Paint:=nil;
+    try
+      V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);V.OsmId:=Way;
+      if Direction>0 then begin Corner(0,-DX);Corner(0,DX);Corner(Run,DX);Corner(Run,-DX) end
+      else begin Corner(Run,DX);Corner(Run,-DX);Corner(0,-DX);Corner(0,DX) end;
+      M.AddQuad(0,1,2,3);
+      if Joined then begin
+        { A junction's through paint ends 21 m before the support.
+          The overlay must follow the taper even with no shared vertex. }
+        Paint:=TMesh.Create('paint');R.ThroughUV[rkMajor]:=Paint;
+        Paint.CurrentOsmId:=Way;
+        Paint.AddVertex(Vector3(X0+DX*21,10,-DX*W));
+        Paint.AddVertex(Vector3(X0+DX*21,10, DX*W));
+        Paint.AddVertex(Vector3(X0+DX*46,10, DX*W));
+        Paint.AddVertex(Vector3(X0+DX*46,10,-DX*W));
+        Paint.AddQuad(0,1,2,3)
+      end;
+      TBridgeBuilder.ClipRoadsUnderDecks(S,R,nil);P:=M.Vertices;Ind:=M.Indices;
+      Anchors:=0;Tips:=0;if Joined then Last:=8*W else Last:=9*(W-Half)*0.5;
+      for I:=0 to High(P) do begin
+        X:=(P[I].Position.X-X0)*DX;Z:=P[I].Position.Z;
+        Check(P[I].OsmId=Way,'taper lost road owner');
+        Check(Abs(P[I].Position.Y-10-0.2*P[I].UV.Y)<0.0001,'height or texture discontinuity');
+        Check(Abs(P[I].UV.X-Ord(Z>0))<0.0001,'texture flipped');
+        if Abs(X-Last)<0.03 then begin
+          Inc(Anchors);Check(Abs(Abs(Z)-W)<0.001,'taper beyond transition')
+        end;
+        if Abs(X)<0.03 then begin
+          Inc(Tips);
+          if Z*Fixed>0 then Check(Abs(Abs(Z)-Outer)<0.001,'median tip missed')
+          else Check(Abs(Abs(Z)-Half)<0.001,'taper misses deck')
+        end;
+        if Joined then begin
+          T:=EnsureRange(X/Last,0.0,1.0);T:=(1-T)*(1-T)*(1+2*T);
+          if Z*Fixed>0 then Check(Abs(Abs(Z)-W-T*(Outer-W))<0.003,'taper median jumps')
+          else Check(Abs(Abs(Z)-W-T*(Half-W))<0.003,'taper outer lane jumps')
+        end else if Z*Fixed>0 then Check(Abs(Abs(Z)-W)<0.001,'unchanged edge wobbles')
+      end;
+      if Joined then begin
+        Check(Paint.VertexCount=4,'through marking lost');
+        for I:=0 to 3 do begin
+          Z:=Paint.VertexAt[I].Position.Z;
+          if Abs(Paint.VertexAt[I].Position.X-X0)>40 then T:=W
+          else if Z*Fixed>0 then T:=(W+Outer)/2 else T:=(W+Half)/2;
+          Check(Abs(Abs(Z)-T)<0.004,'detached marking at junction')
+        end
+      end;
+      Check(Tips=2,'missing seam endpoints');
+      if Run>Last+0.5 then Check(Anchors=2,'long strip shrank before side road arrived')
+      else Check(Length(P)=4,'short approach unnecessarily split');
+      for J:=0 to Length(Ind) div 3-1 do begin
+        A:=P[Ind[3*J]].Position;B:=P[Ind[3*J+1]].Position;C:=P[Ind[3*J+2]].Position;
+        Slope:=(B.Z-A.Z)*(C.X-A.X)-(B.X-A.X)*(C.Z-A.Z);
+        Check(Slope>0.1,'taper folded')
+      end
+    finally Paint.Free;M.Free end
+  end;
+var A,B,C:Integer;
+begin
+  for A:=0 to 1 do for B:=0 to 1 do for C:=0 to 1 do begin
+    Trial(A,2*B-1,2*C-1,53.8,True);
+    Trial(A,2*B-1,2*C-1,53.8);
+    Trial(A,2*B-1,2*C-1,8)
+  end
+end;
+
+
 procedure SkewBank;
 var S:TBridgeSpecArray;R:TRoadMeshes;M:TMesh;V:TMeshVertex;
     P:TMeshVertexArray; Ind:TMeshIndexArray;
@@ -539,6 +661,6 @@ begin
 end;
 
 begin
-  Verge;Bank;BankDeck;MappedRails;Walkways;SeparateRoads;ShortBend;Trams;TramMedian;TramLanding;TwinDecks;FlaredApproach;SkewBank;StreamBanks;
+  ApproachTaper;Verge;Bank;BankDeck;MappedRails;PedestrianPlaza;Walkways;SeparateRoads;ShortBend;Trams;TramMedian;TramLanding;TwinDecks;FlaredApproach;SkewBank;StreamBanks;
   Writeln('PASS BridgeFootprintTests checks=',Checks)
 end.

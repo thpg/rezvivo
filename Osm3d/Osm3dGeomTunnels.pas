@@ -46,7 +46,7 @@ uses
   Osm3dGeomRoads,         { TRoadBuilder, TRoadParams, OsmWayIsTunnel }
   Osm3dGroundComposite,   { TGroundCompositeMesh, GROUND_MAT_FOR_ROAD, TGroundMaterialId }
   Osm3dGeomBridges,       { TBridgeSpec / TBridgeSpecArray / TBridgeBuilder.EmitDeck }
-  Osm3dGeomFences,
+  Osm3dGeomFences, Osm3dJunctionGrades, Osm3dGroundSurfaceQuery,
   Osm3dGeomBuildings      { TBuildingMeshes, TBuildingTileAnchor }
   ;
 
@@ -123,12 +123,14 @@ type
     class procedure Emit(const Specs: TBridgeSpecArray;
       Composite: TGroundCompositeMesh; var Buildings: TBuildingMeshes;
       const APortalTerr: TSingleArray;
-      LogProc: TLogProc;const Fences:TFenceMeshes); static;
+      LogProc: TLogProc;const Fences:TFenceMeshes;var Surface:TGroundSurfaceQuery;
+      const Roads:TRoadCenterlineSegArray=nil;const Grades:TJunctionGrades=nil;
+      Sampler:TTerrainSampler=nil;Projection:TLocalProjection=nil); static;
   end;
 
 implementation
 
-uses Osm3dBridgeForks,Osm3dTunnelClearance,Osm3dDrivewayTunnels,Osm3dGaragePortals;
+uses Osm3dTunnelArchitecture,Osm3dTunnelGallery, Osm3dBridgeForks,Osm3dTunnelClearance,Osm3dDrivewayTunnels,Osm3dGaragePortals;
 
 function Clearance(const S:TBridgeSpec):Single;inline;
 begin
@@ -193,7 +195,11 @@ end;
   (от подхода до глубины бура) с бортиками. Один якорь на трубу — как у
   зданий/заборов. }
 procedure EmitTube(const Spec: TBridgeSpec; var Buildings: TBuildingMeshes;
-  terrS, terrE: Single; hasTerr: Boolean; wingS, wingE: Single);
+  terrS, terrE: Single; hasTerr: Boolean; wingS, wingE: Single;
+  const AllTubes:TBridgeSpecArray;TubeIndex:Integer;const Gallery:TGalleryLink;
+  const Roads:TRoadCenterlineSegArray;const Grades:TJunctionGrades;
+  Sampler:TTerrainSampler;Projection:TLocalProjection;var Medians:TMedianEdges;
+  Surface:TGroundSurfaceQuery);
 var
   L, R: TXZArray;
   i, hi, preVert, preTri, vEnd, tEnd, vspan, an: Integer;
@@ -206,6 +212,8 @@ var
   px, pz, ox, oz, dl: Double;
   sumX, sumZ: Single;
   pLO, pRO: TVector3;
+  Dressed:Boolean;
+  Style:TTunnelStyle;
 
   procedure EmitPortal(idx, innerIdx: Integer; terrP: Single; wingP: Single);
   var
@@ -230,6 +238,12 @@ var
     yBv := Spec.CenterY[idx] - TUNNEL_WALL_BELOW_M;
     yTv := Spec.CenterY[idx] + Clearance(Spec);
     yTop:=PortalTop(yTv,terrP,hasTerr,Spec.TunnelHeadroom>0);
+    if Dressed then begin
+      DressPortal(WallMesh,Vector3(Single(Spec.Center[idx].X),Spec.CenterY[idx],
+        Single(Spec.Center[idx].Z)),NOut,halfW,wingP,Clearance(Spec),yTop,Style);
+      RetainingWalls(WallMesh,AllTubes,TubeIndex,Ord(idx<>0),yTop,wingP,PORTAL_SLAB_M,Style,
+        Roads,Grades,Sampler,Projection,Medians,Surface);
+    end;
     { левое крыло: от внешней грани до стены трубы, ВСЯ высота }
     AddQuadN(WallMesh,
       Vector3(pLO.X, yBv, pLO.Z), Vector3(Single(Lx), yBv, Single(Lz)),
@@ -313,7 +327,12 @@ begin
   WallMesh.CurrentOsmId := Spec.WayId;
   try
     hi := High(Spec.Center);
-    for i := 0 to hi - 1 do
+    Dressed:=MotorTunnel(Spec,Style);
+    if Dressed then begin
+      EmitLining(WallMesh,Spec,L,R,Clearance(Spec),Style,Gallery.Side);
+      EmitTunnelGallery(WallMesh,Gallery,Spec,Clearance(Spec),Style.Spacing);
+    end
+    else for i := 0 to hi - 1 do
     begin
       yB0 := Spec.CenterY[i]   - TUNNEL_WALL_BELOW_M;
       yB1 := Spec.CenterY[i+1] - TUNNEL_WALL_BELOW_M;
@@ -737,9 +756,14 @@ end;
 class procedure TTunnelBuilder.Emit(const Specs: TBridgeSpecArray;
   Composite: TGroundCompositeMesh; var Buildings: TBuildingMeshes;
   const APortalTerr: TSingleArray;
-  LogProc: TLogProc;const Fences:TFenceMeshes);
+  LogProc: TLogProc;const Fences:TFenceMeshes;var Surface:TGroundSurfaceQuery;
+  const Roads:TRoadCenterlineSegArray;const Grades:TJunctionGrades;
+  Sampler:TTerrainSampler;Projection:TLocalProjection);
 var
   s, decks, tubes, preWallVerts, preWallTris: Integer;
+  Medians:TMedianEdges;
+  Galleries:TGalleryLinks;
+  Cuts:TBridgeSpecArray;
   preComposVerts, preComposTris: Integer;
   hasTerr: Boolean;
   tS, tE: Single;
@@ -769,6 +793,7 @@ begin
     бура (двухпутные туннели идут рядом). Лимит = зазор до ближайшей чужой
     осевой минус её и своя полуширина, минус 0.3 м; не уже фланца. }
   SetLength(WingLim, Length(Specs) * 2);
+  SetLength(Medians,Length(Specs)*4);
   for s := 0 to High(Specs) do
     for e := 0 to 1 do
     begin
@@ -801,7 +826,8 @@ begin
   SupportSurfaceRails(Specs,APortalTerr,WingLim,Fences);
   { Preserve roads on top. Cut the exact inner volume BEFORE emitting
     the road slabs, headwalls and lining for the tunnel itself. }
-  i2:=ClearTunnelRoads(Specs,Composite,TUNNEL_CLEAR_HEIGHT_M);
+  PlanTunnelGalleries(Specs,Galleries,Cuts);
+  i2:=ClearTunnelRoads(Cuts,Composite,TUNNEL_CLEAR_HEIGHT_M);
   if Assigned(LogProc) then
     LogProc(Format('Osm3dGeomTunnels: %d intersecting ground triangles trimmed',[i2]));
 
@@ -809,6 +835,14 @@ begin
   begin
     TBridgeBuilder.EmitDeck(Specs[s], Composite);   { нижнее полотно }
     Inc(decks);
+  end;
+  { Index the finished pavement once, after clipping all mouths and
+    writing all decks. Other generation passes reuse this same index. }
+  Composite.TrimArrays;
+  if (Surface=nil) and (Length(Roads)>0) then
+    Surface:=TGroundSurfaceQuery.Create(Composite);
+  for s:=0 to High(Specs) do
+  begin
     hasTerr := (APortalTerr <> nil)
       and (Specs[s].Num >= 0) and (Specs[s].Num * 2 + 1 < Length(APortalTerr));
     if hasTerr then
@@ -821,12 +855,9 @@ begin
       tS := 0; tE := 0;
     end;
     EmitTube(Specs[s], Buildings, tS, tE, hasTerr,
-      WingLim[s*2], WingLim[s*2+1]);   { бетонная обделка }
+      WingLim[s*2], WingLim[s*2+1],Specs,s,Galleries[s],Roads,Grades,Sampler,Projection,Medians,Surface);   { бетонная обделка }
     Inc(tubes);
   end;
-
-  { полотно дописано в композит — вернуть массивы к точной длине для тайлера }
-  Composite.TrimArrays;
 
   if Assigned(LogProc) then
   begin

@@ -3,7 +3,7 @@ program StreetFurnitureTests;
 uses SysUtils, Math, CastleVectors, Osm3dGeomMesh, Osm3dGeomPlates,
   Osm3dGeomPOI, Osm3dGroundComposite, Osm3dGroundSurfaceQuery, Osm3dStreetFurniture,
   Osm3dGeomRoads, Osm3dVehicleData, Osm3dOsmData, Osm3dGeoMath, Osm3dCarveGround, Osm3dCarveLattice;
-var C:TGroundCompositeMesh;Ground:TGroundSurfaceQuery;Items:TPOIInstanceArray;
+var C:TGroundCompositeMesh;Ground:TGroundSurfaceQuery;Items,EdgeItems:TPOIInstanceArray;
     Names:TPlateTileAnchorArray;Signs,Metal,Glass,Base:TMesh;I:Integer;
     Roads:TRoadCenterlineSegArray;Paving:TLatRingBag;
     V:TMeshVertex;P:TVector3;Lo,Hi:Single;
@@ -63,6 +63,14 @@ begin
     Check((Signs.VertexAt[1].Position-P).Length<0.001,'unrelated sign moved');
     Check(Abs(Items[1].Position.Y-9)<0.001,'bench floating');
     Check((Items[2].Position-P).Length<0.001,'lamp lost its own placement rules');
+    SetLength(EdgeItems,3);
+    EdgeItems[0].Kind:=pkxInfoBoard;EdgeItems[0].Position:=Vector3(0,9,0.8);
+    EdgeItems[1].Kind:=pkxBench;EdgeItems[1].Position:=Vector3(-2,9,0.34);
+    EdgeItems[2].Kind:=pkxTrafficSignal;EdgeItems[2].Position:=P;
+    GroundStreetFurniture(Ground,EdgeItems,nil,Names);
+    Check((EdgeItems[0].Position.Z< -0.53) and (EdgeItems[0].Position.Z> -1.02),'board in the lane');
+    Check(EdgeItems[1].Position.Z< -1.09,'bench overhangs the lane');
+    Check((EdgeItems[2].Position-P).Length<0.001,'traffic control point displaced');
     TPOIBuilderExt.AppendBusStop(Base,Vector3(0,0,0),Metal,Glass);
     Check((Metal.TriangleCount>70)and(Glass.TriangleCount=8),'stop template');
     Lo:=100;Hi:=-100;
@@ -93,6 +101,22 @@ begin
     try
       Tags.Add('historic','memorial');Tags.Add('memorial','plaque');
       Check(TPOIBuilderExt.ClassifyNode(Tags)=pkxNone,'generated tower for mounted plaque');
+    finally Free end;
+    with TOSMNode.Create(235,Default(TLatLon)) do
+    try
+      Tags.Add('public_transport','station');Tags.Add('railway','station');
+      Tags.Add('station','subway');Tags.Add('layer','-4');
+      Check(TPOIBuilderExt.ClassifyNode(Tags)=pkxNone,'metro centre became a shelter');
+      Tags.Clear;
+      Tags.Add('public_transport','stop_position');Tags.Add('subway','yes');
+      Check(TPOIBuilderExt.ClassifyNode(Tags)=pkxNone,'underground train stop');
+      Tags.Clear;
+      Tags.Add('public_transport','platform');Tags.Add('railway','platform');
+      Check(TPOIBuilderExt.ClassifyNode(Tags)=pkxNone,'train platform became road shelter');
+      Tags.Add('bus','yes');Tags.Add('layer','-1');
+      Check(TPOIBuilderExt.ClassifyNode(Tags)=pkxBusStop,'shared street-level bus platform');
+      Tags.Add('location','underground');
+      Check(TPOIBuilderExt.ClassifyNode(Tags)=pkxNone,'explicit underground platform');
     finally Free end;
     with TOSMNode.Create(236,Default(TLatLon)) do
     try

@@ -304,7 +304,7 @@ var A,B,I,J,OldStride,NewStride:Integer;C:PTrafficCrossing;
     PA,PB,DA,DB,D,PointA,PointB,Center:TVector3;
     LA,LB,Den,TA,TB,SA,SB,SinAngle,CosAngle,ExtentA,ExtentB:Single;
     EntryA,EntryB,ExitA,ExitB,Best,Score,EtaA,EtaB,BodyNearA,BodyNearB,BodyFarA,BodyFarB:Single;
-    Found,InsideA,InsideB,ReadyA,ReadyB,Expanded,Curved,FootPair:Boolean;
+    Found,InsideA,InsideB,ReadyA,ReadyB,Expanded,Curved,FootPair,ThroughBefore:Boolean;
     P0,P1,Q0,Q1,U,V:TVector3;
     TicketA,TicketB:Double;
     FromRightA,FromRightB,Opposing,LeftA,LeftB:Boolean;
@@ -519,6 +519,45 @@ var A,B,I,J,OldStride,NewStride:Integer;C:PTrafficCrossing;
     Result:=(Abs(Gap)<=Max(HalfA,HalfB)) and
       ((Delta-Axis*Gap).LengthSqr<Sqr(1.6));
   end;
+  function FollowingOnApproach(Rider,Car:Integer;BikeAt,CarAt:Single):Boolean;
+  var Axis,Motor,D,P,Q,U,V:TVector3;Gap,Width,Clearance,S:Single;
+  begin
+    { At a fork the lane of a feeder can already have its own road
+      centre. Check the actual strip travelled by the two bodies up to
+      the conflict. A trailing driver must keep following distance even
+      when the lines of the two movements briefly cross. }
+    Result:=False;
+    if (FRiders[Rider].Kind<>tpkRider) or (FRiders[Car].Kind<>tpkVehicle) or
+       (FRiders[Rider].Intent.RouteKey=0) or FRiders[Rider].FreeMotion or
+       FRiders[Rider].ManualSteering or FRiders[Rider].BypassActive or
+       FRiders[Car].Intent.BackOut or FRiders[Rider].Intent.BackOut or
+       FRiders[Rider].Intent.SignalControlled or FRiders[Car].Intent.SignalControlled or
+       (BikeAt>24) or (CarAt<=0) then Exit;
+    Axis:=FRiders[Rider].ForwardDir;Motor:=FRiders[Car].ForwardDir;
+    if TVector3.DotProduct(Axis,Motor)<0.975 then Exit;
+    D:=FRiders[Rider].WorldPosition-FRiders[Car].WorldPosition;
+    Gap:=TVector3.DotProduct(D,Axis);
+    Clearance:=PairLongClearance(Car,Rider);
+    Width:=FRiders[Rider].HalfWidth+FRiders[Car].HalfWidth;
+    if (Gap<=Clearance) or (CarAt-BikeAt<=Clearance) or
+       (Abs(CarAt-BikeAt-Gap)>Width) or
+       (Abs(D.Z*Axis.X-D.X*Axis.Z)>Width) or
+       (Abs(D.Z*Motor.X-D.X*Motor.Z)>Width) or HeightSeparated(Car,Rider,D.Y) then Exit;
+    { Compare the middle of the gap and the rider's current station.
+      If the histories are short, the paths deviate or a second crossing
+      occurs after the paths separate, retain ordinary junction admission. }
+    S:=-Gap*0.5;
+    repeat
+      if not TrafficIntentAt(FRiders[Rider].Intent,S,P,U) or
+         not TrafficIntentAt(FRiders[Car].Intent,S+Gap,Q,V) or
+         HeightSeparated(Car,Rider,P.Y-Q.Y) or
+         (Sqr(P.X-Q.X)+Sqr(P.Z-Q.Z)>Sqr(Width)) or
+         ((S<=0) and (TVector3.DotProduct(U,V)<0.95)) then Exit;
+      if S<0 then S:=0 else S:=S+3;
+    until S>Max(0,BikeAt);
+    Result:=True;
+  end;
+
   { On a common road, the cyclist ahead must be able to turn off
     before a following car drives through the same spot. ETA tickets
     would otherwise let a car still many metres behind close the gap
@@ -550,14 +589,31 @@ var A,B,I,J,OldStride,NewStride:Integer;C:PTrafficCrossing;
       (FRiders[H].Speed>1) and (Entry<Sqr(FRiders[H].Speed)*0.25+0.6);
   end;
   function CanPassStoppedCar(Rider,Car:Integer;Finish:Single):Boolean;
-  var Delta:TVector3;
+  var Delta,Axis:TVector3;Along,Across,Nose,Dot,Side:Single;
   begin
     Result:=False;
     if(FRiders[Rider].Kind<>tpkRider)or(FRiders[Car].Kind<>tpkVehicle)or
       (FRiders[Car].Speed>=0.25)or not FRiders[Rider].Intent.Ready then Exit;
-    if not FRiders[Rider].BypassActive and FRiders[Car].CrossingReady then Exit;
     Delta:=FRiders[Car].WorldPosition-FRiders[Rider].WorldPosition;
     if(Delta.LengthSqr>Sqr(25))or(Finish<=0)then Exit;
+    if not FRiders[Rider].BypassActive and FRiders[Car].CrossingReady then begin
+      { At a shallow exit, a stopped car behind a bicycle can have the
+        higher road priority but no physical way forward until the bicycle
+        clears its nose. Only release the leader if the entire car is
+        already behind it and the forward sweep below is clear. }
+      Axis:=FRiders[Rider].ForwardDir;
+      Dot:=TVector3.DotProduct(Axis,FRiders[Car].CollisionDir);
+      if (Dot<0.82) or FRiders[Car].Intent.BackOut or
+         FRiders[Rider].Intent.SignalControlled or FRiders[Car].Intent.SignalControlled then Exit;
+      Side:=Abs(TVector3.DotProduct(TrafficRight(Axis),FRiders[Car].CollisionDir));
+      Along:=-TVector3.DotProduct(Axis,Delta);
+      Across:=Abs(TVector3.DotProduct(TrafficRight(Axis),Delta));
+      Nose:=Dot*FRiders[Car].HalfLength+Side*FRiders[Car].HalfWidth;
+      if (Along<FRiders[Rider].HalfLength+Nose+0.15) or
+         (Along>FRiders[Rider].HalfLength+Nose+4.0) or
+         (Across>FRiders[Rider].HalfWidth+Side*FRiders[Car].HalfLength+
+          Dot*FRiders[Car].HalfWidth+0.35) then Exit;
+    end;
     { A stationary vehicle does not own an entire free road indefinitely.
       Admit the selected curved bypass only if the FULL physical sweep to
       the exit clears every stopped body. The car remains reserved against
@@ -593,12 +649,87 @@ var A,B,I,J,OldStride,NewStride:Integer;C:PTrafficCrossing;
     if Abs(Along-Entry)<10 then
       Entry:=Min(Entry,Along-4.5-FRiders[Car].HalfLength);
   end;
+  { A car leaving a wide avenue may cross the kerb lane *from the
+    same approach*. Its tangent extended across the entire avenue
+    puts its stop line upstream of the actual turn, even behind an
+    approaching bicycle. Use the start of the bend, bounded by the
+    first contact of the swept bodies. Never take a grant from a car
+    already in the conflict or too close to stop before the bend. }
+  function ThroughRider(Rider,Car:Integer;BikeNear,BikeFar,CarNear,CarFar:Single;
+    var CarEntry:Single):Boolean;
+  var Axis,D,P,Q,U,V:TVector3;Gap,Across,Station,Hold:Single;K:Integer;
+    function IncomingCenter(const Plan:TTrafficIntent;out CenterLine:TVector3):Boolean;
+    var I:Integer;Step:Single;
+    begin
+      Result:=False;
+      for I:=1 to Plan.Count-1 do if Plan.Points[I].Distance>=0 then begin
+        Step:=Plan.Points[I].Distance-Plan.Points[I-1].Distance;
+        if (Step<=0) or (Plan.Points[I-1].Distance>0) or
+           (Min(Plan.Points[I].RoadHalfWidth,Plan.Points[I-1].RoadHalfWidth)<=0) then Exit;
+        CenterLine:=Plan.Points[I].RoadCenter+(Plan.Points[I-1].RoadCenter-
+          Plan.Points[I].RoadCenter)*(Plan.Points[I].Distance/Step);
+        Exit(True)
+      end;
+    end;
+  begin
+    Result:=False;
+    if (FRiders[Rider].Kind<>tpkRider) or (FRiders[Car].Kind<>tpkVehicle) or
+       (FRiders[Rider].Intent.RouteKey=0) or (FRiders[Rider].Speed<0.8) or
+       FRiders[Rider].FreeMotion or FRiders[Rider].ManualSteering or
+       FRiders[Rider].BypassActive or FRiders[Car].Intent.BackOut or
+       FRiders[Rider].Intent.SignalControlled or FRiders[Car].Intent.SignalControlled or
+       ((BikeNear<=0) and not ThroughBefore) or (BikeFar<=0) or (CarNear<=0) then Exit;
+    Axis:=FRiders[Rider].ForwardDir;
+    if TVector3.DotProduct(Axis,FRiders[Car].ForwardDir)<0.97 then Exit;
+    D:=FRiders[Rider].WorldPosition-FRiders[Car].WorldPosition;
+    Gap:=TVector3.DotProduct(D,Axis);
+    Across:=D.Z*Axis.X-D.X*Axis.Z;
+    if ((Gap< -0.25) and not ThroughBefore) or (Across<PairSideClearance(Rider,Car)) or
+       (Across>FRiders[Rider].RoadWidth*0.5+0.5) then Exit;
+    if not IncomingCenter(FRiders[Rider].Intent,P) or
+       not IncomingCenter(FRiders[Car].Intent,Q) then Exit;
+    D:=P-Q;
+    if Abs(D.Z*Axis.X-D.X*Axis.Z)>1.35 then Exit;
+    Station:=(CarNear+CarFar)*0.5;
+    if not TrafficIntentAt(FRiders[Rider].Intent,(BikeNear+BikeFar)*0.5,P,U) or
+       not TrafficIntentAt(FRiders[Car].Intent,Station,Q,V) or
+       (TVector3.DotProduct(U,Axis)<0.97) or
+       (TVector3.DotProduct(V,TrafficRight(U))<0.20) then Exit;
+    if ThroughBefore then begin
+      { The polyline is sampled afresh around the moving car. Keep the
+        physical stop line and subtract measured progress. Never extend
+        it into a newly detected conflict. }
+      if Car=A then Hold:=C^.EntryA-(FRiders[Car].TrafficProgress-C^.ProgressA)
+      else Hold:=C^.EntryB-(FRiders[Car].TrafficProgress-C^.ProgressB);
+      CarEntry:=Min(CarNear-0.65,Hold);
+      Exit(True);
+    end;
+    Hold:=CarNear-0.65;
+    with FRiders[Car].Intent do
+      for K:=1 to Count-1 do begin
+        if Points[K].Distance<=0 then Continue;
+        if Points[K-1].Distance>=Hold then Break;
+        D:=Points[K].Position-Points[K-1].Position;
+        if (D.LengthSqr>0.001) and (TVector3.DotProduct(D,TrafficRight(Axis))>0.12*D.Length) then begin
+          Hold:=Min(Hold,Points[K-1].Distance-FRiders[Car].HalfLength-0.6);
+          Break;
+        end;
+      end;
+    if Hold<Sqr(FRiders[Car].Speed)*0.25+0.6 then Exit;
+    CarEntry:=Hold;
+    Result:=True;
+  end;
+
+
   procedure RegisterPair;
   begin
     HoldBeforeLeftTurn(A,B,EntryA);
     HoldBeforeLeftTurn(B,A,EntryB);
     HoldBesideTurn(A,B,EntryB);
     HoldBesideTurn(B,A,EntryA);
+    ThroughBefore:=ThroughBefore and ((C^.Center-Center).LengthSqr<64);
+    C^.ThroughBicycle:=ThroughRider(A,B,BodyNearA,BodyFarA,BodyNearB,BodyFarB,EntryB) or
+      ThroughRider(B,A,BodyNearB,BodyFarB,BodyNearA,BodyFarA,EntryA);
     C^.Active:=True;C^.Center:=Center;
     C^.EntryA:=EntryA;C^.ExitA:=ExitA;C^.EntryB:=EntryB;C^.ExitB:=ExitB;
     C^.BodyEntryA:=BodyNearA;C^.BodyExitA:=BodyFarA;
@@ -704,7 +835,10 @@ begin
   end;
   for A:=0 to FCount-1 do for B:=A+1 to FCount-1 do begin
     C:=PairCrossing(A,B);
-    C^.Active:=False;C^.Concurrent:=False;
+    ThroughBefore:=C^.Active and C^.ThroughBicycle and not C^.Concurrent and
+      ((C^.Winner=A) or (C^.Winner=B)) and (FRiders[C^.Winner].Kind=tpkRider) and
+      FRiders[C^.Winner].CrossingGranted;
+    C^.Active:=False;C^.Concurrent:=False;C^.ThroughBicycle:=False;
     if RecoveryPair(A,B)then Continue;
     if not FRiders[A].Active or not FRiders[B].Active or
       not FRiders[A].PoseValid or not FRiders[B].PoseValid or
@@ -788,7 +922,8 @@ begin
         Curved:=AtRiderTurn(A,SA) or AtRiderTurn(B,SB);
         if (Abs(AngleA)<0.15)or(Abs(AngleB)<0.15)then Continue;
         if Curved and SharedApproach then Continue;
-        { Only a common approach AND departure is ordinary following.
+        if FollowingOnApproach(A,B,SA,SB) or FollowingOnApproach(B,A,SB,SA) then Continue;
+        { For the other pairs require both a common approach AND departure.
           A side road that merges here and a vehicle that turns across a
           rider still need junction admission. Timed and contact sweeps
           remain active for lane changes on the same road. }
@@ -914,6 +1049,10 @@ begin
     else if ReadyA and ReadyB and CommittedApproach(B,C^.EntryB) and
        not CommittedApproach(A,C^.EntryA) then C^.Winner:=B
     else if ReadyA and ReadyB then begin
+      if C^.ThroughBicycle then begin
+        if FRiders[A].Kind=tpkRider then C^.Winner:=A else C^.Winner:=B;
+        Continue
+      end;
       if TurnsBeforeFollower(A,B) then begin C^.Winner:=A;Continue end;
       if TurnsBeforeFollower(B,A) then begin C^.Winner:=B;Continue end;
       TicketA:=FRiders[A].CrossingTicket;TicketB:=FRiders[B].CrossingTicket;

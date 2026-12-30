@@ -271,7 +271,7 @@ function ForestToTileTrees(
 
 implementation
 
-uses Generics.Collections, Osm3dProceduralTreeData, Osm3dVegetationLayout,
+uses Generics.Collections, Osm3dProceduralTreeData, Osm3dStreetPlanting, Osm3dVegetationLayout,
   Osm3dResidentialPlanting, Osm3dPlacementMask;
 
 { Lookup tables (exact port from streets-gl utils.ts) }
@@ -539,14 +539,13 @@ begin
   end;
 end;
 
-function MakeSingleTreeInstance(NodeId: Int64; const Pos: TVector3;
-  const Tags: TOSMTags): TTreeInstance;
+function MakePointTree(NodeId: Int64; const Pos: TVector3;
+  const Tags: TOSMTags;const TaggedH:Double): TTreeInstance;
 var
   Species:  TTreeType;
   TexIds:   TTreeTextureIdArray;
   TexId:    Integer;
   TexScale: Double;
-  TaggedH:  Double;
   Height:   Double;
   HRange:   TTreeHeightRange;
   Rng:      TSeededRandom;
@@ -564,7 +563,6 @@ begin
   TexId   := TexIds[Floor(Rng.Generate * Length(TexIds))];
   TexScale := GetTreeTextureScaling(TexId);
 
-  TaggedH := GetTreeHeight(Tags);
   if TaggedH > 0 then
     Height := TaggedH
   else
@@ -581,6 +579,12 @@ begin
   Result.SeedAsTexId := Single(TexId);
   Result.Procedural := Default(TProceduralTreeTag);
   Result.MappedTreeKey := 0;
+end;
+
+function MakeSingleTreeInstance(NodeId:Int64;const Pos:TVector3;
+  const Tags:TOSMTags):TTreeInstance;
+begin
+  Result:=MakePointTree(NodeId,Pos,Tags,GetTreeHeight(Tags));
 end;
 
 procedure GetTreeInstanceBufferRaw(const Trees: TTreeInstanceArray;
@@ -1422,7 +1426,7 @@ end;
 procedure AppendMappedPlants(Dataset:TOSMDataset;const Options:TForestBuildOptions;
   HeightCtx:THeightSamplerCtx;var Trees,Shrubs:TTreeInstanceArray;
   var TreeCount,ShrubCount:Integer);
-var Node:TOSMNode;TerrainH,H:Double;Pos:TVector3;One:TTreeInstanceArray;Small:Boolean;
+var Node:TOSMNode;TerrainH,H,Tagged:Double;Pos:TVector3;One:TTreeInstanceArray;Small:Boolean;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(465);{$ENDIF}
   if (Dataset=nil) or (Options.SkipTrees and Options.SkipShrubs) then Exit;
@@ -1436,8 +1440,21 @@ begin
     TerrainH:=HeightCtx.HeightAtGeo(Node.Position);
     if IsNan(TerrainH) or IsInfinite(TerrainH) then TerrainH:=0;
     Pos:=NodePlanePos(Dataset,Node,HeightCtx.Projection,TerrainH+HeightCtx.Lift);
-    One[0]:=MakeSingleTreeInstance(Node.Id,Pos,Node.Tags);
-    H:=0;
+    Tagged:=GetTreeHeight(Node.Tags);H:=0;
+    if not Small then begin
+      { An explicit height (including a photo observation) already governs
+        the billboard. Feed it to the procedural age fit as well. A trunk
+        or crown diameter is not a measured tree height. }
+      if (Tagged>0) and (Node.Tags.HasKey('height') or Node.Tags.HasKey('est_height')) then
+        H:=Tagged
+      else if (Tagged<=0) and Node.Tags.HasKeyValue('leaf_type','broadleaved')
+        and not Node.Tags.HasKey('denotation') and not Node.Tags.HasKey('start_date')
+        and not Node.Tags.HasKey('age') then begin
+        H:=StreetPlantingHeight(Node.Position,PlacementKey(Node.Id));
+        if H>0 then Tagged:=H;
+      end;
+    end;
+    One[0]:=MakePointTree(Node.Id,Pos,Node.Tags,Tagged);
     if Small then begin
       { An isolated shrub has the same root mask, scale and LOD class as
         its polygon counterpart. Never infer its height from trunk DBH. }

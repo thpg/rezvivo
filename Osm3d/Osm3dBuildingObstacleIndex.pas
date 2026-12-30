@@ -81,7 +81,7 @@ type
     function CellKey(CX, CZ: Integer): Int64; inline;
     procedure WorldToCell(WX, WZ: Single; out CX, CZ: Integer); inline;
     function FindObstacleAt(WX, WZ: Single; out ObsIdx: Integer;
-      Clearance: Single = 0): Boolean;
+      Clearance: Single = 0; MinDeckY: Single = UNKNOWN_DECK_Y): Boolean;
   public
     constructor Create;
     destructor Destroy; override;
@@ -109,7 +109,7 @@ type
       Clearance > 0 also moves exterior points too close to a wall.
       Returns True if a push was applied (X,Z updated). Y untouched. }
     function TryPushOutXZ(var WX, WZ: Single;
-      out ABaseY, AMaxY: Single; Clearance: Single = 0): Boolean;
+      out ABaseY, AMaxY: Single; Clearance: Single = 0; MinDeckY: Single = UNKNOWN_DECK_Y): Boolean;
     { Swept oriented body box; HalfSize=(width/2,height/2,length/2).
       From/Target are foot/tyre positions. Slides along contacted walls. }
     function ConstrainBoxMove(const From,Forward,HalfSize:TVector3;
@@ -118,7 +118,7 @@ type
     { Bounded local visibility graph for the route preparation worker.
       Never called by the riding loop. }
     function FindDetour(const Start, Target: TVector3;
-      out Points: TDetourPoints): TDetourResult;
+      out Points: TDetourPoints; MinDeckY: Single = UNKNOWN_DECK_Y): TDetourResult;
     function SnapshotNear(WX, WZ, Radius: Single): TBuildingObstacleArray;
 
     { Camera: if inside building XZ, push out; if cam Y is below MaxY+margin
@@ -366,7 +366,7 @@ begin
 end;
 
 function TBuildingObstacleIndex.FindObstacleAt(WX, WZ: Single;
-  out ObsIdx: Integer; Clearance: Single): Boolean;
+  out ObsIdx: Integer; Clearance, MinDeckY: Single): Boolean;
 var
   CX, CZ, X0, X1, Z0, Z1, I, J, Idx: Integer;
   Cell: TObstacleCell;
@@ -388,6 +388,7 @@ begin
     if (Idx < 0) or (Idx >= FCount) then Continue;
     with FObs[Idx] do
     begin
+      if MaxY+BUILDING_ROUTE_CLEARANCE_M<MinDeckY then Continue;
       if (WX < MinX-Clearance) or (WX > MaxX+Clearance) or
          (WZ < MinZ-Clearance) or (WZ > MaxZ+Clearance) then
         Continue;
@@ -502,7 +503,7 @@ begin
 end;
 
 function TBuildingObstacleIndex.TryPushOutXZ(var WX, WZ: Single;
-  out ABaseY, AMaxY: Single; Clearance: Single): Boolean;
+  out ABaseY, AMaxY: Single; Clearance, MinDeckY: Single): Boolean;
 var
   Idx: Integer;
   NX, NZ: Single;
@@ -514,7 +515,7 @@ begin
   AMaxY := 0;
   for Guard := 0 to 2 do
   begin
-    if not FindObstacleAt(WX, WZ, Idx, Clearance) then Break;
+    if not FindObstacleAt(WX, WZ, Idx, Clearance, MinDeckY) then Break;
     ABaseY := FObs[Idx].BaseY;
     AMaxY  := FObs[Idx].MaxY;
     if ClosestEdgePush(WX, WZ, FObs[Idx].Footprint,
@@ -619,7 +620,7 @@ begin
 end;
 
 function TBuildingObstacleIndex.FindDetour(const Start, Target: TVector3;
-  out Points: TDetourPoints): TDetourResult;
+  out Points: TDetourPoints; MinDeckY: Single): TDetourResult;
 const
   MaxNodes = 1024;
   MaxObstacles = 256;
@@ -678,7 +679,11 @@ begin
     if FCells.TryGetValue(CellKey(X,Z),Cell) then
       for I:=0 to Cell.Count-1 do
       begin
-        Idx:=Cell.Indices[I]; Seen:=False;
+        Idx:=Cell.Indices[I];
+        { Filter before taking up space in the bounded visibility graph.
+          A building below a flyover is still solid for the road below. }
+        if FObs[Idx].MaxY+Clearance<MinDeckY then Continue;
+        Seen:=False;
         for J:=0 to OC-1 do if Ids[J]=Idx then begin Seen:=True; Break end;
         if Seen then Continue;
         if OC=MaxObstacles then Exit;

@@ -61,7 +61,7 @@ begin
 end;
 
 procedure TLaneManager.PlanRiderApproaches;
-var A,B,Inside:Integer;Gap,Best,Side,Reach,InsideGap:Single;Delta:TVector3;
+var A,B,Inside:Integer;Gap,Best,Side,Reach,InsideGap,AbreastGap:Single;Delta:TVector3;
   { Do not wait for a predicted contact to reserve the opposing
     lane. A straight rider can start passing at the same instant a
     rider turns into it. Test their shared road over the time needed
@@ -152,7 +152,7 @@ begin
     { Slowing in a queue must not shorten the planning horizon and
       reopen overtaking as the next cyclist comes up behind. }
     Reach:=Min(38.0,Max(13.0,Max(FRiders[A].Speed,FRiders[A].Intent.DesiredSpeed)*3.5+3));
-    Inside:=-1;InsideGap:=1e30;
+    Inside:=-1;InsideGap:=1e30;AbreastGap:=1e30;
     Best:=Min(Reach,Max(10.0,FRiders[A].Speed*2+4));
     for B:=0 to FCount-1 do begin
       if (A=B) or not FForecast[B].Valid or
@@ -172,8 +172,15 @@ begin
          (TVector3.DotProduct(FRiders[A].ForwardDir,FRiders[B].ForwardDir)>0.95) and
          (TVector3.DotProduct(FRiders[A].CollisionDir,FRiders[B].CollisionDir)>0.94) and
          (Abs(TVector3.DotProduct(Delta,FRiders[A].ForwardDir))<2.8) and
-         (Abs(Delta.X*FRiders[A].ForwardDir.Z-Delta.Z*FRiders[A].ForwardDir.X)>0.85) and
-         not HeightSeparated(A,B,Delta.Y) then FForecast[A].Abreast:=B;
+         not HeightSeparated(A,B,Delta.Y) then begin
+        { Watch the nearest strip, independent of registration order.
+          LaneClear still reserves space for the entire group. }
+        Side:=Abs(Delta.X*FRiders[A].ForwardDir.Z-Delta.Z*FRiders[A].ForwardDir.X);
+        if (Side>0.85) and (Side<AbreastGap) then begin
+          FForecast[A].Abreast:=B;
+          AbreastGap:=Side;
+        end;
+      end;
       if (FForecast[A].TurnDistance>Reach) or
          (FRiders[A].Intent.RouteKey<>FRiders[B].Intent.RouteKey) then Continue;
       Gap:=RiderTurnGap(A,B);
@@ -449,13 +456,20 @@ var I,J,Last:Integer;T,Alignment,PreviewLimit,FreeDistance,SafeClosing:Single;D,
       the yielding rider. Without the grant the two preview brakes
       can slow even the winner to a crawl at a four-way crossing. }
     Result:=False;
-    if not FRiders[A].CrossingGranted or FRiders[B].CrossingGranted or
-       (FRiders[A].Kind<>tpkRider) or (FRiders[B].Kind<>tpkRider) then Exit;
+    if (FRiders[A].Kind<>tpkRider) or not FRiders[A].CrossingGranted or
+       FRiders[B].CrossingGranted or not (FRiders[B].Kind in [tpkRider,tpkVehicle]) then Exit;
     C:=PairCrossing(A,B);
     if (C=nil) or not C^.Active or C^.Concurrent or (C^.Winner<>A) then Exit;
     if A<B then StopRoom:=C^.BodyEntryB else StopRoom:=C^.BodyEntryA;
     StopRoom:=StopRoom-(FRiders[B].TrafficProgress-FRiders[B].CrossingProgress);
     Result:=StopRoom>Sqr(FRiders[B].Speed)/(2*PreviewDeceleration)+0.25;
+    { On an oblique merge the freely accelerating forecast of a car
+      waiting at its stop line can cross the admitted bicycle. Only
+      ignore that preview when the junction still holds the car and
+      the actual riding line clears its entire stationary footprint. }
+    if Result and (FRiders[B].Kind=tpkVehicle) then
+      Result:=(FRiders[B].Speed<0.25) and not FRiders[B].Intent.BackOut and
+        (JunctionLimit(B)<0.25) and IntentClearsBody(A,B);
   end;
 begin
   if not FForecastLimitsDirty then Exit;
@@ -472,7 +486,8 @@ begin
       Alignment:=TVector3.DotProduct(FRiders[I].CollisionDir,FRiders[J].CollisionDir);
       Correction:=FRiders[J].WorldPosition-FRiders[I].WorldPosition;
       if(Alignment>0.5)and(TVector3.DotProduct(Correction,FRiders[I].CollisionDir)<0)then Continue;
-      if (Alignment<0.65) and OtherWillYield(I,J) then Continue;
+      if ((Alignment<0.65) or (FRiders[J].Kind=tpkVehicle)) and
+         OtherWillYield(I,J) then Continue;
       if Abs(Alignment)<0.65 then begin
         { Motor junctions have their own persistent grant, signs and stop
           line. For cyclists alone use the same right-hand approach order. }
@@ -542,11 +557,19 @@ function TLaneManager.ForecastConflict(A,B:Integer;ShiftA:Single;ShiftB:Single):
 var K:Integer;P0,P1,Q0,Q1,D0,D1,DA,DB,EndA,EndB,CA,CB:TVector3;
     EnterAt,T0,T1,Reach,TransitionA,TransitionB:Single;
   function Transition(I:Integer;Shift:Single):Single;
+  var Move:Single;
   begin
     if Abs(Shift)<0.001 then Exit(0);
-    if FForecast[I].BaseShiftDistance>0 then
-      Result:=RiderLaneChangeDistance(FForecast[I].BaseOffset+Shift-FForecast[I].ActualOffset,
-        FForecast[I].Speed)
+    if FForecast[I].BaseShiftDistance>0 then begin
+      Move:=FForecast[I].BaseOffset+Shift-FForecast[I].ActualOffset;
+      { For a new line around a stopped car check the shortest steerable
+        change too. Rejecting every nearby line on comfort time alone
+        used to leave only a cut across the entire avenue. The current
+        trajectory, braking and per-step collision checks stay in force. }
+      if (I=A) and RollingPastStoppedCar(FRiders[I],FRiders[B]) then
+        Result:=RiderLaneChangeMinimum(Move,FForecast[I].Speed)
+      else Result:=RiderLaneChangeDistance(Move,FForecast[I].Speed)
+    end
     else begin
       Result:=Max(1.5,Abs(Shift)/0.8);
       if FRiders[I].Kind=tpkRider then Result:=Max(Result,RiderLaneChangeSeconds(Shift));

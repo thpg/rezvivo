@@ -19,8 +19,10 @@ function ParseBuildingMassing(J:TJSONData):TColonnade;
 function CanonicalBuildingMassing(J:TJSONData):string;
 function EmitColonnade(const P:TColonnade; const Ring:array of TVector3;
   Projection:TLocalProjection; GroundY,BottomY,Height:Single; Mesh:TMesh;
-  out Casters:TBuildingShadowCasters):Boolean;
+  out Casters:TBuildingShadowCasters;Ceremonial:Boolean=False):Boolean;
 implementation
+uses Osm3dGateRelief;
+
 procedure Require(B:Boolean; const S:string);
 begin if not B then raise EConvertError.Create('building.massing: '+S) end;
 function Number(O:TJSONObject; const Key:string; Lo,Hi:Double):Double;
@@ -74,7 +76,7 @@ end;
 
 function EmitColonnade(const P:TColonnade; const Ring:array of TVector3;
   Projection:TLocalProjection; GroundY,BottomY,Height:Single; Mesh:TMesh;
-  out Casters:TBuildingShadowCasters):Boolean;
+  out Casters:TBuildingShadowCasters;Ceremonial:Boolean):Boolean;
 const SIDES=16;
 var A,B,U,V,Q:TVector3; Width,Depth,X,MinX,MaxX,MinZ,MaxZ,BeamTop,Step,RowZ,Area:Single;
     I,J,K:Integer;
@@ -183,6 +185,9 @@ begin
     else RowZ:=P.Radius*1.35+J*(Depth-P.Radius*2.7);
     for I:=1 to P.Columns do Column(P.PierWidth+Step*I,RowZ);
   end;
+  if Ceremonial then
+    DressCeremonialGate(Mesh,World(Width*0.5,0,0),-V,Width,P.PierWidth,
+      P.OpeningHeight,BeamTop,Height,P.Columns);
   Result:=True;
 end;
 end.

@@ -66,7 +66,7 @@ type
     FActive:     Boolean;
     FPointStart: Boolean;
     FFitLoad: TFitLoadProfile;
-    procedure ApplyFitLoad(APath: TGamePath; Snapped: Boolean);
+    procedure ApplyPathDetails(APath: TGamePath; Snapped: Boolean);
 
     { Лог стриминга — приходит уже маршалленным в главный поток. }
     procedure HandleStreamLog(const Line: string);
@@ -792,7 +792,7 @@ begin
   APath.LoadFromMemory(LocalCenters,Widths);
   APath.UsePreparedCornerHints(
     FSession.Map.RideOutAndBack);
-  ApplyFitLoad(APath,True);
+  ApplyPathDetails(APath,True);
   Result:=Length(Centers);
   WritelnLog('Osm3d',Format('ApplySnappedWidths: prepared building-safe path, %d points',[Result]));
 end;
@@ -858,7 +858,7 @@ begin
   if ASnapped and SnapReady then
     APath.UsePreparedCornerHints(
       FSession.Map.RideOutAndBack);
-  ApplyFitLoad(APath,ASnapped and SnapReady);
+  ApplyPathDetails(APath,ASnapped and SnapReady);
   Result := APath.PointCount;
 
   WritelnLog('Osm3d', Format(
@@ -884,12 +884,14 @@ begin
      FFitLoad.DistanceRepairSpans,FFitLoad.RecoveredDistanceM]));
 end;
 
-procedure TGameOsmStreaming.ApplyFitLoad(APath:TGamePath;Snapped:Boolean);
+procedure TGameOsmStreaming.ApplyPathDetails(APath:TGamePath;Snapped:Boolean);
 var Indices:TFitLoadValues;I:Integer;
 begin
   if APath=nil then Exit;
-  if Snapped then APath.SetFitLoadProfile(FFitLoad,FSession.Map.RideRouteSource)
-  else begin
+  if Snapped then begin
+    APath.SetWalledVerge(FSession.Map.RideWalledVerge);
+    APath.SetFitLoadProfile(FFitLoad,FSession.Map.RideRouteSource)
+  end else begin
     SetLength(Indices,APath.PointCount);for I:=0 to High(Indices) do Indices[I]:=I;
     APath.SetFitLoadProfile(FFitLoad,Indices);
   end;

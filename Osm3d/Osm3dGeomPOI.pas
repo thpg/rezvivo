@@ -71,7 +71,8 @@ type
     pkxInfoBoard,
     pkxBin,
     pkxLampRoad, pkxLampCurved, pkxLampDouble, pkxLampPark, pkxLampBollard,
-    pkxStopPost
+    pkxStopPost,
+    pkxLampBridge  { appended to preserve existing POIS ordinals }
   );
 
   { Compact POI placement for the tiled cache. The assembler bakes templates
@@ -170,7 +171,7 @@ type
 
 implementation
 
-uses Osm3dOsmTagUtils;
+uses Osm3dOsmTagUtils, Osm3dTransitStops;
 
 { Ground height for POI/labels — общий SampleTerrainYGeo в Osm3dGeomTerrain
   (sampler SampleAt -> heightmap SampleBilinear -> 0). }
@@ -448,8 +449,7 @@ begin
   if (V = 'viewpoint') or (V = 'attraction') then Exit(pkxInfoBoard);
 
   V := Tags.GetLower('highway');
-  if V = 'bus_stop' then Exit(StopKind);
-  if V = 'platform' then Exit(StopKind);
+  if RoadStopKind(Tags)<>rskNone then Exit(StopKind);
   if V = 'traffic_signals' then Exit(pkxTrafficSignal);
   if V = 'street_lamp' then
   begin
@@ -460,10 +460,6 @@ begin
     if V='bollard' then Exit(pkxLampBollard);
     Exit(pkxLampRoad);
   end;
-
-  V := Tags.GetLower('public_transport');
-  if (V = 'platform') or (V = 'stop_position') or (V = 'station') then
-    Exit(StopKind);
 
   V := Tags.GetLower('amenity');
   if V = 'bench' then Exit(pkxBench);
@@ -701,23 +697,6 @@ end;
 const
   STOP_DEDUP_RADIUS_M = 50.0;   { a stop_position within this of a POI stop is its duplicate }
 
-{ POI side of a bus stop: the physical platform/shelter beside the road. }
-function BusStopIsPoiNode(const Tags: TOSMTags): Boolean;
-var V: string;
-begin
-  if Tags.GetLower('highway') = 'bus_stop' then Exit(True);
-  if Tags.GetLower('highway') = 'platform' then Exit(True);
-  V := Tags.GetLower('public_transport');
-  Result := (V = 'platform') or (V = 'station');
-end;
-
-{ The "point on the road": public_transport=stop_position that is not itself a POI. }
-function BusStopIsRoadPoint(const Tags: TOSMTags): Boolean;
-begin
-  Result := (Tags.GetLower('public_transport') = 'stop_position')
-            and not BusStopIsPoiNode(Tags);
-end;
-
 class function TPOIBuilderExt.IsRedundantStopPositionNode(Dataset: TOSMDataset;
   Projection: TLocalProjection; Node: TOSMNode): Boolean;
 var
@@ -727,12 +706,12 @@ var
 begin
   Result := False;
   if (Dataset = nil) or (Projection = nil) or (Node = nil) then Exit;
-  if not BusStopIsRoadPoint(Node.Tags) then Exit;
+  if RoadStopKind(Node.Tags)<>rskRoadPoint then Exit;
   P := NodePlanePos(Dataset, Node, Projection);   { int-first }
   for Other in Dataset.Nodes.Values do
   begin
     if (Other = nil) or (Other = Node) then Continue;
-    if not BusStopIsPoiNode(Other.Tags) then Continue;
+    if RoadStopKind(Other.Tags)<>rskPlatform then Continue;
     Q := NodePlanePos(Dataset, Other, Projection);   { int-first }
     dx := Q.X - P.X;  dz := Q.Z - P.Z;
     if dx * dx + dz * dz <= STOP_DEDUP_RADIUS_M * STOP_DEDUP_RADIUS_M then
@@ -787,7 +766,7 @@ var
 begin
   Result := False;
   if (Node = nil) or (AIdx = nil) or (AIdx.PoiStopCount = 0) then Exit;
-  if not BusStopIsRoadPoint(Node.Tags) then Exit;
+  if RoadStopKind(Node.Tags)<>rskRoadPoint then Exit;
   P := NodePlanePos(Dataset, Node, Projection);
   Result := AIdx.HasPoiStopWithin(P.X, P.Z, STOP_DEDUP_RADIUS_M);
 end;
@@ -904,19 +883,25 @@ begin
 end;
 
 class function TPOIBuilderExt.IsLamp(Kind: TPOIKindExt): Boolean;
-begin Result:=Kind in [pkxLampRoad..pkxLampBollard] end;
+begin Result:=Kind in [pkxLampRoad..pkxLampBollard,pkxLampBridge] end;
+
+function LampStyle(Kind:TPOIKindExt):TStreetLampStyle;inline;
+begin
+  if Kind=pkxLampBridge then Exit(slBridge);
+  Result:=TStreetLampStyle(Ord(Kind)-Ord(pkxLampRoad))
+end;
 
 class function TPOIBuilderExt.LampScale(Kind: TPOIKindExt; Height: Single): Single;
 begin
   Result:=1;
   if IsLamp(Kind) and (Height>0) then
-    Result:=EnsureRange(Height,0.3,20.0)/StreetLampHeight(TStreetLampStyle(Ord(Kind)-Ord(pkxLampRoad)));
+    Result:=EnsureRange(Height,0.3,20.0)/StreetLampHeight(LampStyle(Kind));
 end;
 
 class function TPOIBuilderExt.BuildLampLens(Kind: TPOIKindExt): TMesh;
 begin
   Result:=nil;
-  if IsLamp(Kind) then Result:=BuildStreetLamp(TStreetLampStyle(Ord(Kind)-Ord(pkxLampRoad)),True);
+  if IsLamp(Kind) then Result:=BuildStreetLamp(LampStyle(Kind),True);
 end;
 
 class function TPOIBuilderExt.BuildKindMesh(Kind: TPOIKindExt): TMesh;
@@ -928,7 +913,7 @@ begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1103);{$ENDIF}
   Result := nil;
   if Kind = pkxNone then Exit;
-  if IsLamp(Kind) then Exit(BuildStreetLamp(TStreetLampStyle(Ord(Kind)-Ord(pkxLampRoad))));
+  if IsLamp(Kind) then Exit(BuildStreetLamp(LampStyle(Kind)));
 
   Result := TMesh.Create('poi_template');
   try

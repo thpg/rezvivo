@@ -273,12 +273,16 @@ type
     procedure FrameShot(var P, D: TVector3);
     procedure FrameLocalGroup(var P,D:TVector3);
     procedure SetGroupRadius(Value:Single);
+    function TrackingRoad(const T,F:TVector3;out RoadSide:TVector3;out HalfWidth,Across:Single):Boolean;
+    function TrackingSide(Preferred,Reach:Single):Single;
+    procedure FitTrackingLens(const T,F:TVector3;MinSide:Single;var Lens:TVector3);
     procedure AlignCrane(const T,F:TVector3;var Lens:TVector3);
     procedure SmoothHeight(var P: TVector3);
     procedure AdjustForGroup(var P, D: TVector3);
     procedure KeepRiderInFrame(var P, D: TVector3);
     procedure ClampAboveGround(var P: TVector3; const Framing: Boolean = False);
     procedure PlaceRoadsideCamera;
+    function ShotFloor(const X,Z:Single; out FloorY:Single):Boolean;
     { flatten a unit direction so its down-pitch never exceeds asin(MaxDownSin) }
     procedure ClampDownPitch(var D: TVector3; const MaxDownSin: Single);
     { Stationary-rider scenario: pick the next shot (mostly static stand-shots,
@@ -1362,7 +1366,50 @@ begin
     + SideVec * (RoadsideDist * RoadsideSide)
     + Vector3(0, RoadsideAbove, 0);
 
-  { The candidate is not displayed until its own terrain query is ready. }
+  { Keep the point on the lane that the passer will occupy. Its Y can
+    be zero on a streamed route. Resolve its level only on a large drop
+    at the side of the road, during preparation of this fixed shot. }
+  FShot.LookGround.X:=AheadPos.X;
+  FShot.LookGround.Z:=AheadPos.Z;
+  FShot.LookGround.Valid:=False;
+end;
+
+function TCinematicCamera.ShotFloor(const X,Z:Single; out FloorY:Single):Boolean;
+const
+  MaxSideDrop=2.25; { up to 5 m laterally from the road or the rider }
+var Rider:TVector3; RoadY,Run,PredictedY:Single;
+begin
+  Result:=GroundYRemembered(X,Z,True,FShot.CameraGround,FloorY);
+  if not Result then Exit;
+  Rider:=TrackingPosition;
+  if FloorY>=Rider.Y-MaxSideDrop then Exit;
+  if FShot.Mode<>cmRoadside then
+  begin
+    { Orbit and close angles can extend over a parapet. The street
+      below the deck is not a suitable reference for the lens. }
+    FloorY:=Rider.Y;
+    Exit
+  end;
+
+  { A roadside lens is placed further ahead. Preserve real descents by
+    checking the centre at that station. The probe follows the existing
+    async shot gate and never runs once the anchor has been committed. }
+  if not GroundYRemembered(FShot.LookGround.X,FShot.LookGround.Z,True,
+      FShot.LookGround,RoadY) then
+  begin
+    if Assigned(FGroundQuery) then Exit(False);
+    RoadY:=Rider.Y { legacy map without a collider at the lane centre }
+  end;
+  Run:=Sqrt(Sqr(FShot.LookGround.X-Rider.X)+Sqr(FShot.LookGround.Z-Rider.Z));
+  { Both samples can come from the underpass at the end of a bridge.
+    A drop beyond even a steep 18% descent needs a second check against
+    the current pitch. Only use the estimate for an implausible level. }
+  if RoadY<Rider.Y-0.18*Run-0.75 then
+  begin
+    PredictedY:=Rider.Y+Run*Tan(DegToRad(EnsureRange(FTargetPitchDeg,-18.0,18.0)));
+    if RoadY<PredictedY-MaxSideDrop then RoadY:=PredictedY
+  end;
+  if FloorY<RoadY-MaxSideDrop then FloorY:=RoadY
 end;
 
 function TCinematicCamera.PickStationary: TCameraMode;
@@ -1716,6 +1763,60 @@ begin
   end;
 end;
 
+{ Use the road under the subject, not a ray against a tile's complete
+  bounds. The projected path position also belongs to this shot during
+  prefetch. A missing width or a rider off the path gives no useful edge. }
+function TCinematicCamera.TrackingRoad(const T,F:TVector3;out RoadSide:TVector3;
+  out HalfWidth,Across:Single):Boolean;
+var Axis:TVector3;
+begin
+  Result:=False;
+  if (FPath=nil) or (FPath.PointCount<2) then Exit;
+  HalfWidth:=0.5*FPath.RoadWidthAt(FPathPos);
+  if HalfWidth<1.2 then Exit;
+  Axis:=FPath.FollowDirectionXZ(FPathPos);
+  { A return leg can share its centerline with the outgoing leg. }
+  if TVector3.DotProduct(Axis,F)<0 then Axis:=-Axis;
+  if TVector3.DotProduct(Axis,F)<0.80 then Exit;
+  RoadSide:=Vector3(-Axis.Z,0,Axis.X);
+  Across:=TVector3.DotProduct(T-FPath.RoadCenterAt(FPathPos),RoadSide);
+  Result:=Abs(Across)<=HalfWidth+0.2
+end;
+
+function TCinematicCamera.TrackingSide(Preferred,Reach:Single):Single;
+var S:TVector3;HalfWidth,Across:Single;
+begin
+  Result:=Preferred;
+  { Choose once for the complete shot, including its preview and replay.
+    Never sweep through the bicycle when the rider changes lanes. }
+  if TrackingRoad(TrackingPosition,TrackingDirection,S,HalfWidth,Across) and
+     (Across*Preferred>0.30) and (HalfWidth-Across*Preferred<Reach+0.55) then
+    Result:=-Preferred
+end;
+
+procedure TCinematicCamera.FitTrackingLens(const T,F:TVector3;MinSide:Single;var Lens:TVector3);
+var S,Along:TVector3;HalfWidth,Across,Offset,Room,Excess,Back:Single;
+begin
+  if not TrackingRoad(T,F,S,HalfWidth,Across) then Exit;
+  Offset:=TVector3.DotProduct(Lens-T,S);
+  { A tracking shot may reach a narrower section or the rider can move
+    outwards. Reserve the near plane and the space occupied by a kerb,
+    railing or pole. Ease the last 40 cm, keeping the subject in frame. }
+  Room:=Max(MinSide,HalfWidth-0.55-Sign(Offset)*Across);
+  Excess:=Abs(Offset)-Room;
+  if Excess<=-0.20 then Exit;
+  if Excess<0.20 then Excess:=Sqr(Excess+0.20)/0.80;
+  { A HUD or narrow field of view can move the lens farther out while
+    fitting the rider. Spend that extra distance along the road. }
+  if FShot.Mode in [cmLowTrack,cmFrontQuarterLeft,cmFrontQuarterRight] then begin
+    Along:=Vector3(S.Z,0,-S.X);
+    if FShot.Mode=cmLowTrack then Along:=-Along;
+    Back:=Max(0.0,TVector3.DotProduct(Lens-T,Along));
+    Lens:=Lens+Along*(Sqrt(Sqr(Back)+Excess*(2*Abs(Offset)-Excess))-Back)
+  end;
+  Lens:=Lens-S*(Sign(Offset)*Excess)
+end;
+
 procedure TCinematicCamera.AlignCrane(const T,F:TVector3;var Lens:TVector3);
 var LP:TPathPosition;Center,Back,Delta,Near,Far:TVector3;
   Distance,Bend,Weight,RangeSq:Single;
@@ -1779,7 +1880,7 @@ begin
     cmPortrait:
       FramePortrait(TPos,Fwd,Side,FShot.Head,FShot.Age,FShot.CloseSide,DegToRad(FTargetPitchDeg),DetailScale,P,LookAt);
     cmWheel:
-      FrameWheel(TPos,Fwd,Side,FShot.Age,DegToRad(FTargetPitchDeg),DetailScale,P,LookAt);
+      FrameWheel(TPos,Fwd,Side*FShot.CloseSide,FShot.Age,DegToRad(FTargetPitchDeg),DetailScale,P,LookAt);
     cmSpectator,cmDog:
       FrameDetail(FShot.Detail,FShot.Age,DetailScale,P,LookAt);
     cmInteraction:
@@ -1881,8 +1982,8 @@ begin
     cmRoadside:
     begin
       { Static camera — placed once, watches riders pass }
-      if FPreparingShot and GroundYRemembered(FShot.RoadsideAnchor.X,
-        FShot.RoadsideAnchor.Z, True, FShot.CameraGround, GY) then
+      if FPreparingShot and ShotFloor(FShot.RoadsideAnchor.X,
+        FShot.RoadsideAnchor.Z, GY) then
         FShot.RoadsideAnchor.Y := GY + RoadsideAbove;
       P := FShot.RoadsideAnchor;
       LookAt := TPos + Vector3(0, 1.0, 0);
@@ -1929,8 +2030,9 @@ begin
         the GROUND under the camera's own XZ (seam-robust), not the rider's
         Y: where the road is cut into a slope the side terrain sits above the
         rider, so a rider-relative low cam ended up inside the hillside. }
-      P := TPos + Side * LowTrackSide;
-      if GroundYRemembered(P.X, P.Z, True, FShot.CameraGround, GY) then
+      P := TPos + Side * (LowTrackSide*FShot.CloseSide);
+      FitTrackingLens(TPos,Fwd,2.1,P);
+      if ShotFloor(P.X,P.Z,GY) then
         P.Y := GY + LowTrackAbove
       else
         P.Y := TPos.Y + LowTrackAbove;
@@ -1950,7 +2052,7 @@ begin
         hillside on the uphill part. }
       GY := FShot.OrbitRadius + OrbitBreathAmp * Sin(FShot.OrbitAngle * 0.5);  { GY reused as radius }
       P := TPos + Vector3(Cos(FShot.OrbitAngle) * GY, 0, Sin(FShot.OrbitAngle) * GY);
-      if GroundYRemembered(P.X, P.Z, True, FShot.CameraGround, GY) then
+      if ShotFloor(P.X,P.Z,GY) then
         P.Y := GY + OrbitHeight
       else
         P.Y := TPos.Y + OrbitHeight;
@@ -1963,8 +2065,8 @@ begin
       { STATIONARY-RIDER scenario — perfectly still camera at a random angle,
         placed once on entry (PlaceStandShot). The restful default shot the
         scenario keeps returning to between short orbit arcs. }
-      if FPreparingShot and GroundYRemembered(FShot.StandAnchor.X,
-        FShot.StandAnchor.Z, True, FShot.CameraGround, GY) then
+      if FPreparingShot and ShotFloor(FShot.StandAnchor.X,
+        FShot.StandAnchor.Z, GY) then
         FShot.StandAnchor.Y := GY + FShot.StandHeight;
       P := FShot.StandAnchor;
       LookAt := TPos + Vector3(0, 1.2, 0);   { rider's chest }
@@ -1972,6 +2074,11 @@ begin
     end;
   end;
 
+  case M of
+    cmRideBy: FitTrackingLens(TPos,Fwd,2.05,P);
+    cmWheel: FitTrackingLens(TPos,Fwd,1.24,P);
+    cmFrontQuarterLeft,cmFrontQuarterRight: FitTrackingLens(TPos,Fwd,0.70,P);
+  end;
   FShot.Aim:=LookAt;
   { Clamp the camera above ground FIRST, then aim. If we aimed before
     clamping, a clamp that lifts P (e.g. on a descent, where the ground
@@ -2217,6 +2324,10 @@ begin
         Abs(TVector3.DotProduct(Offset,Up))/TanY)-Depth);
     end;
     P:=Center-Aim*(Required+0.1);
+    case FShot.Mode of
+      cmLowTrack: FitTrackingLens(SubjectPosition,Fwd,2.1,P);
+      cmFrontQuarterLeft,cmFrontQuarterRight: FitTrackingLens(SubjectPosition,Fwd,0.70,P);
+    end;
     ClampAboveGround(P, True);
   end;
   Aim:=Center-P;
@@ -2430,6 +2541,11 @@ begin
     FShot.Mode := M;
     if M=cmFrontQuarterLeft then FShot.CloseSide:=-1 else FShot.CloseSide:=1;
     if FDetails.LeftSide and (M in [cmCrane,cmRideBy,cmPortrait]) then FShot.CloseSide:=-1;
+    case M of
+      cmLowTrack:FShot.CloseSide:=TrackingSide(1,LowTrackSide);
+      cmRideBy:FShot.CloseSide:=TrackingSide(FShot.CloseSide,3.28*DetailScale);
+      cmWheel:FShot.CloseSide:=TrackingSide(1,1.81*DetailScale);
+    end;
     if M=cmPortrait then UpdatePortrait(FShot,0);
     if M = cmRoadside then PlaceRoadsideCamera;
     if M = cmStandShot then PlaceStandShot;

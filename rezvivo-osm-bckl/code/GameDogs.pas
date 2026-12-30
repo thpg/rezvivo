@@ -77,7 +77,7 @@ type
 
 implementation
 
-uses Math, SysUtils, CastleTimeUtils, GameVideoClock, GameDogShadow, Osm3dSnowPrints, Osm3dSceneLighting;
+uses Math, SysUtils, CastleTimeUtils, GameVideoClock, GameDogShadow, Osm3dSnowPrints, Osm3dSceneLighting, Osm3dVehicleData;
 
 constructor TStreetDogs.Create(Seed: Cardinal; Batch: TDogBatch);
 begin
@@ -321,7 +321,8 @@ begin
   Best:=Sqr(0.53);
   if FState.Trail.Count=0 then Best:=36;
   for I:=0 to High(Roads) do begin
-    if Roads[I].Bridge or (Roads[I].Width<1.6) or (Roads[I].Width>11.5) then Continue;
+    if Roads[I].Bridge or ((Roads[I].Traffic.Flags and TRAFFIC_TUNNEL)<>0) or
+       (Roads[I].Width<1.6) or (Roads[I].Width>11.5) then Continue;
     F:=DogHeading(Roads[I].B-Roads[I].A);
     if TVector3.DotProduct(F,Search.Heading)<0 then F:=-F;
     if TVector3.DotProduct(F,Search.Heading)<0.88 then Continue;
@@ -349,6 +350,7 @@ begin
     if not FreeRoad(Roads,S^) then Exit;
   end else begin
     if (Avatar.Path.PointCount<3) or (S^.Station.Segment>=Avatar.Path.PointCount) then Exit;
+    if Avatar.Path.WalledVergeAt(S^.Station) then Exit;
     S^.Center:=Avatar.Path.RoadCenterAt(S^.Station);
     S^.Heading:=Avatar.Path.FollowDirectionXZ(S^.Station);
     S^.Width:=Avatar.Path.RoadWidthAt(S^.Station);

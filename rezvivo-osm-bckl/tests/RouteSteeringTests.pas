@@ -375,8 +375,73 @@ begin
   finally Path.Free end
 end;
 
+procedure ThroughLaneAtFork;
+var
+  Road,Back:TGamePath;
+  Pos,ReversePos:TPathPosition;
+  Nodes:array[0..23] of TVector3;
+  Width:array[0..23] of Single;
+  I,J:Integer;
+  Value,Previous:Single;
+
+  procedure Require(B:Boolean;const Why:string);
+  begin
+    if not B then raise Exception.Create('through lane: '+Why);
+  end;
+
+begin
+  Road:=TGamePath.Create;Back:=TGamePath.Create;
+  try
+    for I:=0 to High(Nodes) do begin
+      Nodes[I]:=Vector3(I*8,0,0);
+      if I<=12 then Width[I]:=17.1 else Width[I]:=10.5;
+    end;
+    Pos.Segment:=8;Pos.T:=0;
+    Road.LoadFromMemory(Nodes,Width);
+    Require(Road.LaneGuideWidthAt(Pos)>17,'unprepared road changed');
+    Road.UsePreparedCornerHints;
+    Value:=Road.LaneGuideWidthAt(Pos);
+    Require((Value>13) and (Value<15),'approach did not taper 32 m ahead');
+    Require((Road.TrafficWidthAt(Pos)>17) and (Road.LaneGuideWidthAt(Pos,False)>17),
+      'through lane changed the pavement or the walking line');
+    Road.CopyTo(Back,True);ReversePos:=Road.ReversedPosition(Pos);
+    Require(Back.LaneGuideWidthAt(ReversePos)>17,'reverse widening became a narrowing');
+    Previous:=17.1;
+    for I:=0 to 144 do begin
+      Pos.Segment:=I div 8;Pos.T:=(I mod 8)/8;
+      Value:=Road.LaneGuideWidthAt(Pos);
+      Require((Value<=Previous+0.001) and (Previous-Value<0.20) and
+        (Value<=Road.TrafficWidthAt(Pos)+0.001),'folded or abrupt taper');
+      if I<30 then Require(Value>17,'unrelated road lost width');
+      if I>=96 then Require(Abs(Value-10.5)<0.001,'not in lane at fork');
+      Previous:=Value;
+    end;
+    Pos.Segment:=8;Pos.T:=0;
+    Width[11]:=0;Road.SetPointWidths(Width);
+    Require(Road.LaneGuideWidthAt(Pos)>17,'looked through an off-road section');
+    Width[11]:=17.1;
+    for I:=13 to High(Nodes) do Nodes[I]:=Vector3(96,0,(I-12)*8);
+    Road.LoadFromMemory(Nodes,Width);Road.UsePreparedCornerHints;
+    Require(Road.LaneGuideWidthAt(Pos)>17,'shortcut across a right angle');
+    for I:=0 to High(Nodes) do begin
+      J:=(I+12) mod Length(Nodes);
+      Nodes[J]:=Vector3(I*8,0,0);
+      if I<=12 then Width[J]:=17.1 else Width[J]:=10.5;
+    end;
+    Road.LoadFromMemory(Nodes,Width);Road.UsePreparedCornerHints;
+    Pos.Segment:=20;Pos.T:=0;
+    Value:=Road.LaneGuideWidthAt(Pos);
+    Require((Value>13) and (Value<15),'loop seam lost approaching fork');
+    for I:=0 to High(Width) do Width[I]:=17.1;
+    Road.SetPointWidths(Width);
+    Require(Road.LaneGuideWidthAt(Pos)>17,'stale lane guide after rebake');
+    Writeln('PASS through lane profile incl. loop, reversal, corners and foot traffic');
+  finally Road.Free;Back.Free end;
+end;
+
 var Peak, Far, Close, Adjacent: Single;
 begin
+  ThroughLaneAtFork;
   BypassAtCorner;
   PoweredTurn(1,60,3.8,1.2); PoweredTurn(-1,30,1.2,1.2); PoweredTurn(1,144,6.1,1.2);
   PoweredTurn(1,60,3.8,0); PoweredTurn(1,60,3.8,2.1); PoweredTurn(1,60,3.8,-1.2);

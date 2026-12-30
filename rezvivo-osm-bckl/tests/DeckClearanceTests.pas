@@ -52,8 +52,74 @@ begin
   finally P.Free end
 end;
 
+procedure VerifyTunnel;
+const Last=250; Center=125;
+var L:TDeckSegments; Tunnel,Other:TTileRoadSeg; P:TLocalProjection; O:TLatLon;
+  Ride:TRouteLatLonArray; Sources:TRouteSourceArray;
+  Ways:TRouteWayIdArray; Widths:TRouteWidthArray;
+  Walled:TRouteWalledVerge;
+  Direction,I,N,Mode:Integer; X,Dist:Single;
+begin
+  O.Lat:=55.755; O.Lon:=37.62;
+  P:=TLocalProjection.Create(O,WorldScaleLatBand(O.Lat));
+  try
+    Tunnel:=Default(TTileRoadSeg);
+    Tunnel.IsBridge:=True; Tunnel.Width:=10.5; Tunnel.WayId:=1001;
+    Tunnel.X0:=-40; Tunnel.X1:=40;
+    Tunnel.Traffic.Flags:=TRAFFIC_KNOWN or TRAFFIC_MOTOR or TRAFFIC_FORWARD or TRAFFIC_TUNNEL;
+    L:=Default(TDeckSegments);
+    Other:=Tunnel; Other.Width:=5; CollectTunnelSegment(L,Other);
+    Other:=Tunnel; Other.Traffic.Flags:=Other.Traffic.Flags and not TRAFFIC_MOTOR;
+    CollectTunnelSegment(L,Other);
+    Other:=Tunnel; Other.Traffic.Flags:=TRAFFIC_KNOWN or TRAFFIC_MOTOR or TRAFFIC_FORWARD or TRAFFIC_BRIDGE;
+    CollectTunnelSegment(L,Other);
+    CollectDeckSegment(L,Tunnel);
+    Check(L.Count=0,'misclassified bore, footpath or bridge');
+    CollectTunnelSegment(L,Tunnel); CollectTunnelSegment(L,Tunnel);
+    Check(L.Count=2,'missing tagged tunnel');
+    SetLength(Ride,Last+1); SetLength(Sources,Last+1);
+    SetLength(Ways,Last+1); SetLength(Widths,Last+1);
+    for Mode:=0 to 4 do
+    for Direction:=-1 to 1 do if Direction<>0 then begin
+      for I:=0 to Last do begin
+        X:=Direction*(I-Center)*2.0;
+        if Mode=2 then Ride[I]:=P.Unproject(X,9)
+        else Ride[I]:=P.Unproject(X,0);
+        if Mode=3 then Widths[I]:=3.1 else Widths[I]:=Tunnel.Width;
+        Sources[I]:=I; Ways[I]:=999;
+        if (Abs(X)<=40) and (Mode<>1) then Ways[I]:=Tunnel.WayId;
+        if Mode=4 then begin
+          if X>=0 then Ride[I]:=P.Unproject(0,X);
+          if X>0 then Ways[I]:=998
+        end
+      end;
+      Sources[Center-1]:=Center-0.8;
+      N:=LimitTunnelRideWidths(L,P,Ride,Sources,Ways,Widths,Walled);
+      if Mode in [1,2] then Check(Walled=nil,'spurious retaining wall')
+      else begin
+        Check(Length(Walled)=Length(Widths),'missing verge metadata');
+        Check(Walled[Center] and not Walled[0] and not Walled[Last],'incorrect verge range');
+        if Mode<>3 then for I:=0 to Last do
+          Check(Walled[I]=(Widths[I]<10.5),'mismatched verge and clearance')
+      end;
+      if Mode in [1,2,3] then begin
+        Check(N=0,'overpass, parallel or narrow way restricted'); Continue
+      end;
+      Check(N>0,'missing tunnel envelope');
+      for I:=0 to Last do begin
+        X:=Direction*(I-Center)*2.0; Dist:=Abs(X);
+        Check((Widths[I]<=10.5) and (Widths[I]>=8.69),'stacking halo reserves');
+        if (Dist>232) or ((Mode=4) and (X>33)) then Check(Widths[I]=10.5,Format('width not restored mode=%d dir=%d x=%.1f w=%.3f',[Mode,Direction,X,Widths[I]]));
+        if (Dist<195) and ((Mode=0) or (X<=0)) then Check(Abs(Widths[I]-8.7)<0.01,'lining clearance');
+        if I>0 then Check(Abs(Widths[I]-Widths[I-1])<0.21,'sudden move on ramp')
+      end
+    end
+  finally P.Free end
+end;
+
 var Road,Walk,Other: TTileRoadSeg; Model: TTileModel; I: Integer;
 begin
+  VerifyTunnel;
   Road:=Default(TTileRoadSeg); Road.X1:=42; Road.Width:=14.5;
   Road.WayId:=11; Road.IsBridge:=True; Road.Traffic.Layer:=1;
   Road.Traffic.Flags:=TRAFFIC_KNOWN or TRAFFIC_FORWARD or TRAFFIC_BACKWARD or

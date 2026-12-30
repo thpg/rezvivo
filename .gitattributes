@@ -39,3 +39,6 @@ rezvivo-osm-bckl/tools/video/*.txt -text -whitespace
 Bikeparametric/cge-parallel-shader-warmup.patch -whitespace
 Osm3d/cge-rider-mesh-preparation.patch -whitespace
 Osm3d/cge-prepared-camera-depth.patch -whitespace
+Osm3d/cge-staged-ground-transfer.patch -whitespace
+Osm3d/cge-static-normal-alias.patch -whitespace
+Osm3d/cge-share-occlusion-result.patch -whitespace

@@ -397,8 +397,11 @@ begin
     RefreshControls;Resize;
   end;
   Done:=Player.State=wsFinished;S:=Player.Stage;
+  { Show completed seconds on the clock and whole seconds still to go.
+    On the final approach both countdowns and the arch must agree. }
   Status:=Format(UiText('%s elapsed · %s remaining'),
-    [FormatWorkoutDuration(Player.Elapsed),FormatWorkoutDuration(Max(0,Player.Plan.TotalDuration-Player.Position))]);
+    [FormatWorkoutDuration(Trunc(Player.Elapsed)),
+     FormatWorkoutDuration(Ceil(Max(0,Player.Plan.TotalDuration-Player.Position)))]);
   if FFocusMode then begin
     FitText(FTitle,UiText(Player.Plan.Name),FFocusInterior);
     FitText(FDuration,Status,FFocusInterior);

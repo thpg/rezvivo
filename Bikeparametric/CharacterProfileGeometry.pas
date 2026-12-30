@@ -39,27 +39,44 @@ function TCharacterProfileVertex.Data:TCastleRenderVertexData;
 begin Result:=Value end;
 destructor TCharacterProfileVertex.Destroy;
 begin Value.Free;inherited end;
-function SameData(A,B:TCastleRenderVertexData):Boolean;
-  function SameBytes(P,Q:Pointer;N:SizeUInt):Boolean;
-  begin Result:=(N=0)or CompareMem(P,Q,N) end;
+ { Profiles are immutable once published. A change to the fit often affects
+   only positions and normals. Share equal streams by reference, including
+   attributes that stay constant across many otherwise different fits. }
+function ShareStreams(D,Base:TCastleRenderVertexData;out OwnBytes:QWord):Boolean;
+  function Equal(A,B:Pointer;N,M:SizeInt;Stride:SizeUInt):Boolean;inline;
+  begin
+    Result:=(N=M) and ((N=0) or CompareMem(A,B,SizeUInt(N)*Stride));
+  end;
 var I:Integer;
 begin
-  Result:=False;
-  if(Length(A.Positions)<>Length(B.Positions))or(Length(A.Normals)<>Length(B.Normals))or
-    (Length(A.Tangents)<>Length(B.Tangents))or(Length(A.Attributes)<>Length(B.Attributes))then Exit;
-  if not SameBytes(Pointer(A.Positions),Pointer(B.Positions),Length(A.Positions)*SizeOf(TVector3))or
-     not SameBytes(Pointer(A.Normals),Pointer(B.Normals),Length(A.Normals)*SizeOf(TVector3))or
-     not SameBytes(Pointer(A.Tangents),Pointer(B.Tangents),Length(A.Tangents)*SizeOf(TVector4))then Exit;
-  for I:=0 to High(A.Attributes)do begin
-    if(A.Attributes[I].Name<>B.Attributes[I].Name)or(A.Attributes[I].Components<>B.Attributes[I].Components)or
-      (Length(A.Attributes[I].Values)<>Length(B.Attributes[I].Values))then Exit;
-    if not SameBytes(Pointer(A.Attributes[I].Values),Pointer(B.Attributes[I].Values),
-      Length(A.Attributes[I].Values)*SizeOf(Single))then Exit;
-  end;
-  Result:=True;
+  Result:=Base<>nil;OwnBytes:=0;
+  if (Base<>nil) and Equal(Pointer(D.Positions),Pointer(Base.Positions),
+    Length(D.Positions),Length(Base.Positions),SizeOf(TVector3)) then
+    D.Positions:=Base.Positions
+  else begin Inc(OwnBytes,QWord(Length(D.Positions))*SizeOf(TVector3));Result:=False end;
+  if (Base<>nil) and Equal(Pointer(D.Normals),Pointer(Base.Normals),
+    Length(D.Normals),Length(Base.Normals),SizeOf(TVector3)) then
+    D.Normals:=Base.Normals
+  else begin Inc(OwnBytes,QWord(Length(D.Normals))*SizeOf(TVector3));Result:=False end;
+  if (Base<>nil) and Equal(Pointer(D.Tangents),Pointer(Base.Tangents),
+    Length(D.Tangents),Length(Base.Tangents),SizeOf(TVector4)) then
+    D.Tangents:=Base.Tangents
+  else begin Inc(OwnBytes,QWord(Length(D.Tangents))*SizeOf(TVector4));Result:=False end;
+  if (Base<>nil) and (Length(D.Attributes)<>Length(Base.Attributes)) then Result:=False;
+  for I:=0 to High(D.Attributes) do
+    if (Base<>nil) and (I<Length(Base.Attributes)) and
+       (D.Attributes[I].Name=Base.Attributes[I].Name) and
+       (D.Attributes[I].Components=Base.Attributes[I].Components) and
+       Equal(Pointer(D.Attributes[I].Values),Pointer(Base.Attributes[I].Values),
+         Length(D.Attributes[I].Values),Length(Base.Attributes[I].Values),SizeOf(Single)) then
+      D.Attributes[I].Values:=Base.Attributes[I].Values
+    else begin
+      Inc(OwnBytes,QWord(Length(D.Attributes[I].Values))*SizeOf(Single));
+      Result:=False
+    end;
 end;
 procedure TCharacterProfileGeometry.Capture(Node:TX3DNode);
-var G:TAbstractComposedGeometryNode;D:TCastleRenderVertexData;
+var G:TAbstractComposedGeometryNode;D,Base:TCastleRenderVertexData;OwnBytes:QWord;
   C:TCoordinateNode;N:TNormalNode;A:TFloatVertexAttributeNode;
   I,J,K,Count,Index:Integer;Keep:ICharacterProfileVertex;Value:TCharacterProfileVertex;
 begin
@@ -99,11 +116,11 @@ begin
       SetLength(D.Attributes[J].Values,A.FdValue.Count);
       for K:=0 to A.FdValue.Count-1 do D.Attributes[J].Values[K]:=A.FdValue.Items[K];
     end;
-    D.Seal;
     Keep:=nil;if FBase<>nil then Keep:=FBase.Retain(G);
-    if(Keep<>nil)and SameData(D,Keep.Data)then FreeAndNil(D)
+    Base:=nil;if Keep<>nil then Base:=Keep.Data;
+    if ShareStreams(D,Base,OwnBytes) then FreeAndNil(D)
     else begin
-      Inc(FBytes,QWord(Count)*(2*SizeOf(TVector3)+D.AttributeStride)+QWord(Length(D.Tangents))*SizeOf(TVector4));
+      D.Seal;Inc(FBytes,OwnBytes);
       Value:=TCharacterProfileVertex.Create;Value.Value:=D;D:=nil;Keep:=Value;
     end;
     SetLength(FEntries,Length(FEntries)+1);

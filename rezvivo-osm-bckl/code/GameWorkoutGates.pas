@@ -2,16 +2,18 @@ unit GameWorkoutGates;
 {$mode objfpc}{$H+}{$codepage UTF8}
 interface
 uses Classes,SysUtils,fpjson,CastleVectors,CastleScene,CastleTransform,X3DNodes,
-  GameWorkoutGateGuide,GameWorkoutPlayer,GamePhysicalAgent,GamePhysicsCommon;
+  GameWorkoutGateGuide,GameWorkoutGateMesh,GameWorkoutPlayer,GamePhysicalAgent,GamePhysicsCommon,GameWorkoutGateRoad;
 type
   { Both the hidden shader catalogue and a live gate use the same nodes.
     Geometry belongs to the X3D root. These fields only track mutable values. }
   TWorkoutGateGeometry=class
   private
-    FFrame,FFilm,FDetail,FBanner:TUnlitMaterialNode;
+    FFrame,FDetail:TUnlitMaterialNode;
+    FMesh:TGateMesh;
+    FCoords:TCoordinateNode;
     FFrameColors:TColorNode;
-    FFrameShade:array of Single;
-    FLabel:TTextNode;
+    FTitle,FValue,FClock:TTextNode;
+    FTitleTr,FValueTr,FClockTr:TTransformNode;
     procedure AppendGeometry(Root:TX3DRootNode);
   end;
   TWorkoutGateVisual=class(TWorkoutGateGeometry)
@@ -19,16 +21,18 @@ type
     FOwner:TComponent;
     FParent:TCastleTransform;
     FScene:TCastleScene;
-    FCaption:String;
-    FGroundTime,FGroundOffset:Single;
+    FLastTitle,FLastValue,FLastClock:String;
+    FGroundTime,FGroundY,FTargetY,FWidth:Single;
+    FIndex:Integer;
+    FHaveGround:Boolean;
     FLastColor:TVector3;
-    FLastOpacity,FLastFilmOpacity:Single;
+    FLastOpacity:Single;
     procedure Build;
   public
     constructor Create(AOwner:TComponent;AParent:TCastleTransform;const AName:String);
     destructor Destroy;override;
     procedure Hide;
-    procedure Apply(const Pose:TWorkoutGatePose;const Caption:String;
+    procedure Apply(const Pose:TWorkoutGatePose;const Title,Value,Clock:String;
       GroundQuery:TGroundQueryFunc;Seconds:Single);
     property Scene:TCastleScene read FScene;
   end;
@@ -40,7 +44,8 @@ type
     constructor Create(AOwner:TComponent;AParent:TCastleTransform);reintroduce;
     destructor Destroy;override;
     procedure Reset;
-    procedure Step(Player:TWorkoutPlayer;Agent:TPhysicalAgent;Seconds:Single;WorldReady:Boolean);
+    procedure Step(Player:TWorkoutPlayer;Agent:TPhysicalAgent;Seconds:Single;WorldReady:Boolean;
+      Source:TGateRoadSource);
     function Diagnostics:TJSONObject;
   end;
 procedure AddWorkoutGateSample(Root:TX3DRootNode);
@@ -55,103 +60,54 @@ begin
   FScene.Exists:=False;FScene.Pickable:=False;FScene.Collides:=False;
   FScene.CastShadows:=False;FScene.ReceiveShadowVolumes:=False;
   FScene.ProcessEvents:=False;FParent.Add(FScene);
-  FLastOpacity:=-1;FLastFilmOpacity:=-1;
+  FLastOpacity:=-1;
 end;
 destructor TWorkoutGateVisual.Destroy;
 begin FScene.Free;inherited;end;
 procedure TWorkoutGateVisual.Hide;
-begin FScene.Exists:=False;FGroundTime:=0;FGroundOffset:=0;end;
+begin FScene.Exists:=False;FHaveGround:=False;end;
 
 procedure TWorkoutGateGeometry.AppendGeometry(Root:TX3DRootNode);
-const Sides=8;
-var Path:array[0..7]of TVector3;
-    P,C:array of TVector3;Index:array of LongInt;
-    I,J,N,A,B,K:Integer;Angle,Shade,X:Single;D,Normal:TVector3;
-    Coords:TCoordinateNode;Colors:TColorNode;Mesh:TIndexedTriangleSetNode;
-    App:TAppearanceNode;Sh:TShapeNode;Style:TFontStyleNode;Tr:TTransformNode;Brand:TTextNode;
+var Mesh:TIndexedTriangleSetNode;App:TAppearanceNode;Sh:TShapeNode;
   function Material:TUnlitMaterialNode;
-  begin Result:=TUnlitMaterialNode.Create;Result.EmissiveColor:=Vector3(1,1,1);Result.Transparency:=0.5;end;
-  procedure AddShape(Geometry:TAbstractGeometryNode;Mat:TUnlitMaterialNode);
   begin
-    App:=TAppearanceNode.Create;App.Material:=Mat;
-    Sh:=TShapeNode.Create;Sh.Geometry:=Geometry;Sh.Appearance:=App;Root.AddChildren(Sh);
+    Result:=TUnlitMaterialNode.Create;Result.EmissiveColor:=Vector3(1,1,1);
+    Result.Transparency:=0;
   end;
-  function LabelAt(const Y,Size:Single):TTextNode;
+  function LabelAt(const X,Y,Size,MaxWidth:Single;out Tr:TTransformNode):TTextNode;
+  var Style:TFontStyleNode;
   begin
     Style:=TFontStyleNode.Create;Style.Family:=ffSans;Style.Justify:=fjMiddle;Style.Size:=Size;
     Style.CustomFont:=TCastleFont(MenuFont(True));
-    Result:=TTextNode.Create;Result.FontStyle:=Style;Result.FdString.Send([' ']);
+    Result:=TTextNode.Create;Result.FontStyle:=Style;Result.MaxExtent:=MaxWidth;
     App:=TAppearanceNode.Create;App.Material:=FDetail;
     Sh:=TShapeNode.Create;Sh.Geometry:=Result;Sh.Appearance:=App;
-    Tr:=TTransformNode.Create;Tr.Translation:=Vector3(0,Y,0.205);Tr.AddChildren(Sh);Root.AddChildren(Tr);
+    Tr:=TTransformNode.Create;Tr.Translation:=Vector3(X,Y,0.382);
+    Tr.AddChildren(Sh);Root.AddChildren(Tr);
   end;
 begin
-  FFrame:=Material;FFilm:=Material;FDetail:=Material;FBanner:=Material;
-  FBanner.EmissiveColor:=Vector3(0.025,0.045,0.065);
-  Path[0]:=Vector3(-3,-0.45,0);Path[1]:=Vector3(-3,2.9,0);
-  Path[2]:=Vector3(-2.9,3.5,0);Path[3]:=Vector3(-2.55,3.85,0);
-  Path[4]:=Vector3(2.55,3.85,0);Path[5]:=Vector3(2.9,3.5,0);
-  Path[6]:=Vector3(3,2.9,0);Path[7]:=Vector3(3,-0.45,0);
-  SetLength(P,Length(Path)*Sides);SetLength(C,Length(P));
-  SetLength(FFrameShade,Length(P));
-  SetLength(Index,(Length(Path)-1)*Sides*6);K:=0;
-  for I:=0 to High(Path)do begin
-    D:=Path[Min(High(Path),I+1)]-Path[Max(0,I-1)];D:=D.Normalize;
-    Normal:=Vector3(-D.Y,D.X,0);
-    for J:=0 to Sides-1 do begin
-      N:=I*Sides+J;Angle:=J*2*Pi/Sides;
-      P[N]:=Path[I]+Normal*(0.15*Cos(Angle))+Vector3(0,0,0.15*Sin(Angle));
-      Shade:=0.72+0.28*Sin(Angle);C[N]:=Vector3(Shade,Shade,Shade);
-      FFrameShade[N]:=Shade;
-      if I<High(Path)then begin
-        A:=I*Sides+J;B:=(I+1)*Sides+J;
-        Index[K]:=A;Index[K+1]:=I*Sides+(J+1)mod Sides;Index[K+2]:=B;
-        Index[K+3]:=Index[K+1];Index[K+4]:=(I+1)*Sides+(J+1)mod Sides;Index[K+5]:=B;Inc(K,6);
-      end;
-    end;
-  end;
-  Coords:=TCoordinateNode.Create;Coords.SetPoint(P);Colors:=TColorNode.Create;Colors.SetColor(C);
-  FFrameColors:=Colors;
-  Mesh:=TIndexedTriangleSetNode.Create;Mesh.Coord:=Coords;Mesh.Color:=Colors;
-  Mesh.ColorPerVertex:=True;Mesh.Solid:=True;Mesh.SetIndex(Index);AddShape(Mesh,FFrame);
-  { One two-sided film; no texture, depth offset, collision or animated shader. }
-  Coords:=TCoordinateNode.Create;Coords.SetPoint([
-    Vector3(-2.80,0.025,0),Vector3(2.80,0.025,0),Vector3(2.80,2.95,0),
-    Vector3(2.65,3.40,0),Vector3(2.40,3.64,0),Vector3(-2.40,3.64,0),
-    Vector3(-2.65,3.40,0),Vector3(-2.80,2.95,0)]);
-  Mesh:=TIndexedTriangleSetNode.Create;Mesh.Coord:=Coords;Mesh.Solid:=False;
-  Mesh.SetIndex([0,1,2,0,2,3,0,3,4,0,4,5,0,5,6,0,6,7]);AddShape(Mesh,FFilm);
-  { A dark translucent header gives the countdown a readable home in the arch. }
-  Coords:=TCoordinateNode.Create;Coords.SetPoint([
-    Vector3(-2.53,3.08,0.16),Vector3(2.53,3.08,0.16),
-    Vector3(2.53,3.65,0.16),Vector3(-2.53,3.65,0.16)]);
-  Mesh:=TIndexedTriangleSetNode.Create;Mesh.Coord:=Coords;Mesh.Solid:=False;
-  Mesh.SetIndex([0,1,2,0,2,3]);AddShape(Mesh,FBanner);
-  { Small chequered shoulders make the marker read as a race arch. One batch. }
-  SetLength(P,16*4);SetLength(Index,16*6);
-  for I:=0 to 15 do begin
-    X:=-2.45+I*0.32;
-    J:=I*4;P[J]:=Vector3(X,3.77+(I mod 2)*0.08,0.203);
-    P[J+1]:=P[J]+Vector3(0.16,0,0);P[J+2]:=P[J]+Vector3(0.16,0.08,0);P[J+3]:=P[J]+Vector3(0,0.08,0);
-    K:=I*6;Index[K]:=J;Index[K+1]:=J+1;Index[K+2]:=J+2;
-    Index[K+3]:=J;Index[K+4]:=J+2;Index[K+5]:=J+3;
-  end;
-  Coords:=TCoordinateNode.Create;Coords.SetPoint(P);
-  Mesh:=TIndexedTriangleSetNode.Create;Mesh.Coord:=Coords;Mesh.Solid:=False;Mesh.SetIndex(Index);
-  AddShape(Mesh,FDetail);
-  Brand:=LabelAt(3.54,0.12);Brand.FdString.Send(['REZVIVO']);
-  FLabel:=LabelAt(3.23,0.23);
+  FFrame:=Material;FDetail:=Material;FMesh.Build;
+  FCoords:=TCoordinateNode.Create;FCoords.SetPoint(FMesh.Points(6));
+  FFrameColors:=TColorNode.Create;FFrameColors.SetColor(FMesh.Colors(Vector3(0.25,0.8,0.85)));
+  Mesh:=TIndexedTriangleSetNode.Create;Mesh.Coord:=FCoords;Mesh.Color:=FFrameColors;
+  Mesh.ColorPerVertex:=True;Mesh.Solid:=False;Mesh.SetIndex(FMesh.Indices);
+  App:=TAppearanceNode.Create;App.Material:=FFrame;
+  Sh:=TShapeNode.Create;Sh.Geometry:=Mesh;Sh.Appearance:=App;Root.AddChildren(Sh);
+  FTitle:=LabelAt(-0.86,4.00,0.25,1.78,FTitleTr);
+  FValue:=LabelAt(-0.90,3.37,0.51,1.79,FValueTr);
+  FClock:=LabelAt(1.09,3.63,0.64,1.47,FClockTr);
 end;
 
 procedure AddWorkoutGateSample(Root:TX3DRootNode);
 var Sample:TWorkoutGateGeometry;
 begin
-  { A workout can be selected in an already running ride. Warm the text
-    with nonempty glyphs, plus the coloured and translucent arch meshes. }
+  { The workout may begin after the shader library has been sealed. }
   Sample:=TWorkoutGateGeometry.Create;
   try
     Sample.AppendGeometry(Root);
-    Sample.FLabel.FdString.Send(['2 - 15s - 235 W']);
+    Sample.FTitle.FdString.Send(['Interval 2']);
+    Sample.FValue.FdString.Send(['235 W']);
+    Sample.FClock.FdString.Send(['20s']);
   finally Sample.Free end;
 end;
 
@@ -163,41 +119,68 @@ begin
   FScene.Load(Root,True);
 end;
 
-procedure TWorkoutGateVisual.Apply(const Pose:TWorkoutGatePose;const Caption:String;
+procedure TWorkoutGateVisual.Apply(const Pose:TWorkoutGatePose;const Title,Value,Clock:String;
   GroundQuery:TGroundQueryFunc;Seconds:Single);
-var P,C:TVector3;Y,FilmOpacity:Single;VertexColors:array of TVector3;I:Integer;
+var P,C:TVector3;Y,Blend:Single;First:Boolean;
+  procedure SetLabel(const Text:String;var Last:String;Node:TTextNode;Tr:TTransformNode);
+  var Style:TFontStyleNode;Font:TCastleFont;W,K,H:Single;
+  begin
+    if Text=Last then Exit;
+    Last:=Text;
+    { CGE ignores Text.maxExtent. Match its glyph units using this same
+      font without changing the shared UI font size. Keep each translated
+      line inside its own half, even with 3-digit intervals or 4-digit FTP. }
+    Style:=TFontStyleNode(Node.FontStyle);
+    Font:=Style.CustomFont;
+    W:=Style.Size*Font.TextWidth(Text)/Max(1,Font.Height);
+    K:=Min(1.0,Node.MaxExtent/Max(0.001,W));
+    H:=Min(1.0,1.12*K);
+    Tr.Scale:=Vector3(K,H,1);
+    Node.FdString.Send([Text])
+  end;
 begin
   if not Pose.Visible or (Pose.Opacity<0.001)then begin Hide;Exit;end;
   if FFrame=nil then Build;
-  P:=Pose.Position;FGroundTime:=FGroundTime-Max(0.0,Seconds);
-  if (Pose.DistanceAhead>6) and Assigned(GroundQuery) and (FGroundTime<=0)then begin
-    if GroundQuery(P.X,P.Z,P.Y,Y)then FGroundOffset:=Y-P.Y else FGroundOffset:=0;
-    FGroundTime:=0.2;
+  First:=not FScene.Exists or (FIndex<>Pose.NextIndex);
+  FIndex:=Pose.NextIndex;
+  P:=Pose.Position;Seconds:=Max(0.0,Seconds);
+  if First then begin
+    FGroundTime:=0;FGroundY:=P.Y;FHaveGround:=False;
   end;
-  P.Y:=P.Y+FGroundOffset*EnsureRange(Pose.DistanceAhead/6,0.0,1.0);
-  FScene.Translation:=P;FScene.Rotation:=Vector4(0,1,0,ArcTan2(-Pose.Forward.X,-Pose.Forward.Z));
-  FScene.Scale:=Vector3(Pose.Width/6,1,1);
+  FGroundTime:=FGroundTime-Seconds;
+  if Assigned(GroundQuery) and (FGroundTime<=0) and (Pose.DistanceAhead>3) then begin
+    { Cache an absolute height. A rider moving up a hill must not pull a
+      stationary arch up and down between two ground samples. }
+    if GroundQuery(P.X,P.Z,P.Y,Y) and not IsNan(Y) and not IsInfinite(Y) then begin
+      if not FHaveGround then FGroundY:=Y;
+      FTargetY:=Y;FHaveGround:=True;
+    end;
+    FGroundTime:=0.20;
+  end;
+  if FHaveGround then begin
+    FGroundY:=FGroundY+(FTargetY-FGroundY)*(1-Exp(-Seconds/0.18));
+    Blend:=EnsureRange(Pose.DistanceAhead/5,0.0,1.0);
+    P.Y:=P.Y+(FGroundY-P.Y)*Blend*Blend*(3-2*Blend);
+  end;
+  FScene.Translation:=P;
+  FScene.Rotation:=Vector4(0,1,0,ArcTan2(-Pose.Forward.X,-Pose.Forward.Z));
+  if First or (Abs(Pose.Width-FWidth)>0.025) then begin
+    FWidth:=Pose.Width;FCoords.SetPoint(FMesh.Points(FWidth));
+  end;
   C:=Vector3(Pose.Color.X,Pose.Color.Y,Pose.Color.Z);
   if not TVector3.Equals(C,FLastColor)then begin
-    { In CGE vertex colors replace an unlit material's RGB. Tint the small
-      static frame buffer only when the interval color actually changes. }
-    SetLength(VertexColors,Length(FFrameShade));
-    for I:=0 to High(VertexColors)do VertexColors[I]:=C*FFrameShade[I];
-    FFrameColors.SetColor(VertexColors);
-    FFilm.FdEmissiveColor.Send(C);FLastColor:=C;
+    FFrameColors.SetColor(FMesh.Colors(C));FLastColor:=C;
   end;
   if Pose.Opacity<>FLastOpacity then begin
-    FFrame.FdTransparency.Send(1-0.82*Pose.Opacity);
-    FBanner.FdTransparency.Send(1-0.78*Pose.Opacity);
-    FDetail.FdTransparency.Send(1-0.94*Pose.Opacity);FLastOpacity:=Pose.Opacity;
+    FFrame.FdTransparency.Send(1-Pose.Opacity);
+    FDetail.FdTransparency.Send(1-Pose.Opacity);FLastOpacity:=Pose.Opacity;
   end;
-  FilmOpacity:=Pose.Opacity*Pose.FilmOpacity;
-  if FilmOpacity<>FLastFilmOpacity then begin
-    FFilm.FdTransparency.Send(1-0.075*FilmOpacity);FLastFilmOpacity:=FilmOpacity;
-  end;
-  if FCaption<>Caption then begin FCaption:=Caption;FLabel.FdString.Send([Caption]);end;
+  SetLabel(Title,FLastTitle,FTitle,FTitleTr);
+  SetLabel(Value,FLastValue,FValue,FValueTr);
+  SetLabel(Clock,FLastClock,FClock,FClockTr);
   FScene.Exists:=True;
 end;
+
 
 constructor TWorkoutGates.Create(AOwner:TComponent;AParent:TCastleTransform);
 begin
@@ -209,26 +192,33 @@ begin FUpcoming.Free;FGuide.Free;inherited;end;
 procedure TWorkoutGates.Reset;
 begin FGuide.Reset;FUpcoming.Hide;end;
 
-procedure TWorkoutGates.Step(Player:TWorkoutPlayer;Agent:TPhysicalAgent;Seconds:Single;WorldReady:Boolean);
-var P:TVector3;Caption:String;Pose:TWorkoutGatePose;Target:Integer;Next:TWorkoutSegment;
+procedure TWorkoutGates.Step(Player:TWorkoutPlayer;Agent:TPhysicalAgent;Seconds:Single;WorldReady:Boolean;
+  Source:TGateRoadSource);
+var P:TVector3;Title,Value,Clock:String;Pose:TWorkoutGatePose;Target:Integer;Next:TWorkoutSegment;
 begin
   if (Agent=nil)or(Agent.State=nil)then begin Reset;Exit;end;
   P:=Agent.State.WorldPosition;
   if Agent.Actor.Transform<>nil then P:=Agent.Actor.Transform.Translation;
   P.Y:=Agent.State.LastGroundY;
-  FGuide.Update(Player,Agent.Path,P,Agent.State.ForwardDir,Agent.State.CurrentSpeed,Seconds,WorldReady);
-  Pose:=FGuide.Upcoming;Caption:='';
-  if Pose.Visible then begin
-    if Pose.Finish then Caption:=UiText('Finish')
-    else Caption:=Format(UiText('Interval %d'),[Pose.NextIndex+1]);
-    Caption:=Caption+' · '+Format(UiText('%ds'),[Ceil(Pose.Remaining)]);
-    Next:=nil;if not Pose.Finish then Next:=Player.Plan.Segments[Pose.NextIndex];
-    if (Next<>nil) and (Player.ReferenceWatts>0) and (Next.Kind<>wskFreeRide)then begin
+  if Agent.Physics<>nil then Source.Grade:=Agent.Physics.RoadGrade;
+  if (Agent.Path<>nil) and Agent.Path.HasFitLoadProfile then Source.LoadHeight:=nil;
+  FGuide.Update(Player,Agent.Path,P,Agent.State.ForwardDir,Agent.State.CurrentSpeed,
+    Seconds,WorldReady,Agent.State,@Source);
+  Pose:=FGuide.Upcoming;
+  if not Pose.Visible then begin FUpcoming.Hide;Exit;end;
+  Clock:=Format(UiText('%ds'),[Ceil(Pose.Remaining)]);
+  Title:='REZVIVO';
+  if Pose.Finish then Value:=UiText('Finish')
+  else begin
+    Value:=Format(UiText('Interval %d'),[Pose.NextIndex+1]);
+    Next:=Player.Plan.Segments[Pose.NextIndex];
+    if (Next<>nil) and (Next.Kind=wskFreeRide) then Title:=UiText('Free ride')
+    else if (Next<>nil) and (Player.ReferenceWatts>0) then begin
       Target:=Round(Next.PowerLow*Player.ReferenceWatts*Player.Intensity);
-      Caption:=Caption+' · '+IntToStr(Target)+UiText(' W');
+      Title:=Value;Value:=IntToStr(Target)+UiText(' W');
     end;
   end;
-  FUpcoming.Apply(Pose,Caption,Agent.State.GroundQuery,Seconds);
+  FUpcoming.Apply(Pose,Title,Value,Clock,Agent.State.GroundQuery,Seconds);
 end;
 
 function TWorkoutGates.Diagnostics:TJSONObject;
@@ -243,9 +233,15 @@ function TWorkoutGates.Diagnostics:TJSONObject;
   end;
 begin
   Result:=TJSONObject.Create(['lead_seconds',WorkoutGateLeadSeconds,'crossings',FGuide.Crossings,
-    'crossing_elapsed',FGuide.CrossingElapsed,'crossing_plane_error_m',FGuide.CrossingPlaneError]);
+    'crossing_elapsed',FGuide.CrossingElapsed,'crossing_plane_error_m',FGuide.CrossingPlaneError,
+    'last_plane_gap_m',FGuide.LastPlaneGap,'initial_prediction_error_m',FGuide.FirstError,
+    'total_correction_m',FGuide.TotalCorrections]);
   Result.Add('upcoming',PoseJson(FGuide.Upcoming));
   Result.Objects['upcoming'].Add('rendered',FUpcoming.Scene.Exists);
+  if FGuide.Upcoming.Visible then begin
+    Result.Objects['upcoming'].Add('initial_ahead_m',FGuide.InitialAhead);
+    Result.Objects['upcoming'].Add('correction_m',FGuide.Corrections);
+  end;
   if FUpcoming.Scene.Exists then
     Result.Objects['upcoming'].Add('render_y',FUpcoming.Scene.Translation.Y);
   Result.Add('passed',PoseJson(FGuide.Passed));

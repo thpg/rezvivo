@@ -474,9 +474,12 @@ const
 '        vec3 normal=cross(dFdx(eye),dFdy(eye));normal*=inversesqrt(max(dot(normal,normal),1.e-15));'+#10+
 '        if(dot(normal,-eye)<0.)normal=-normal;'+#10+
 '        if(softSurface && fx_daylight.z>.001 && -eye.z<22.)normal=fx_actor_normal(p,eye,normal);'+#10+
-'        float pavement=-1.;'+#10+
-'        if(!sky && fx_daylight.z>.001 && dot(normal,up)>.62 && dot(eye,up)<.06)'+#10+
-'          pavement=rzReadRoad(surface.a);'+#10+
+'        float pavement=-1.,roadFlux=0.;vec3 roadAdd=vec3(0.);'+#10+
+'        bool roadReceiver=false;'+#10+
+'        if(!sky && fx_daylight.z>.001 && dot(normal,up)>.62){'+#10+
+'          float tag=rzReadRoad(surface.a);roadReceiver=tag>=0.;'+#10+
+'          if(dot(eye,up)<.06)pavement=tag;'+#10+
+'        }'+#10+
 '        if(depth<1.){'+#10+
 '          col*=mix(vec3(1.),vec3(1.03,.81,.70),fx_daylight.x);'+#10+
 '          float y=dot(col,vec3(.2126,.7152,.0722));'+#10+
@@ -498,7 +501,9 @@ const
 '              if(float(i)<fx_bot_count)lighting+=fx_headlight(eye,normal,fx_bot_origins0[i],fx_bot_dirs0[i].xyz,up,.20);'+#10+
 '              if(float(i+4)<fx_bot_count)lighting+=fx_headlight(eye,normal,fx_bot_origins1[i],fx_bot_dirs1[i].xyz,up,.20);'+#10+
 '            }'+#10+
-'            col+=(softSurface?original*1.12+vec3(.045):original*.76+vec3(.23,.22,.19))*min(lighting,vec3(1.35));'+#10+
+'            lighting=min(lighting,vec3(1.35));'+#10+
+'            if(roadReceiver){roadAdd=(original*.82+vec3(.171,.164,.149))*lighting;roadFlux=lighting.r;}'+#10+
+'            else col+=(softSurface?original*1.12+vec3(.045):original*.76+vec3(.23,.22,.19))*lighting;'+#10+
 '          }'+#10+
 '        }'+#10+
 '        if((fx_fixed_count>.5 || fx_grid_view[3].w>0.) && fx_daylight.z>.001){'+#10+
@@ -513,10 +518,17 @@ const
 '          // Preserve the diffuse calibration on non-road surfaces. The asphalt'+#10+
 '          // response uses a stronger contribution from the surface colour.'+#10+
 '          vec3 bounce=softSurface?original*1.22+vec3(.050,.046,.040):original*.64+vec3(.32,.29,.25);'+#10+
-'          if(pavement>=0.)bounce=original*.83+vec3(.177,.163,.147);'+#10+
-'          col+=bounce*min(spill,vec3(1.85))*fx_daylight.z;'+#10+
+'          spill=min(spill,vec3(1.85))*fx_daylight.z;'+#10+
+'          if(roadReceiver){roadAdd+=(original*.83+vec3(.177,.163,.147))*spill;roadFlux+=spill.r;}'+#10+
+'          else col+=bounce*spill;'+#10+
 '          vec3 lamp=mix(vec3(1.,.77,.46),vec3(1.,.985,.92),smoothstep(.55,1.,glow));'+#10+
 '          col=mix(col,max(col,lamp),min(glow,1.)*fx_daylight.z);'+#10+
+'        }'+#10+
+'        // Compress incident light, not painted albedo. A white stripe and'+#10+
+'        // adjacent asphalt keep their contrast under overlapping beams.'+#10+
+'        if(roadReceiver){'+#10+
+'          float hot=max(roadFlux-.53,0.);'+#10+
+'          col+=roadAdd*(1.-hot*hot/(max(roadFlux,.01)*(.83+hot)));'+#10+
 '        }'+#10+
 '      }'+#10+
 '      if(feet && !sky && dot(eye,eye)<324.) col*=1.-fx_ground_contact(eye,up);'+#10+

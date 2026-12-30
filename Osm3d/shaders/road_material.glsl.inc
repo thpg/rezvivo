@@ -196,10 +196,14 @@
 '}' + #10 +
 '// Exact lane bounds are shared with paint, including unequal OSM lane widths.' + #10 +
 'uniform sampler2D rp_layout;' + #10 +
+'vec4 rp_layoutAt(int profile, int column) {' + #10 +
+'    ivec2 at=ivec2((profile%RP_LAYOUTS_PER_ROW)*RP_LAYOUT_COLUMNS+column,profile/RP_LAYOUTS_PER_ROW);' + #10 +
+'    return texelFetch(rp_layout,at,0);' + #10 +
+'}' + #10 +
 'vec4 rp_laneMeta(int profile, float lanes) {' + #10 +
 '    vec4 meta=vec4(max(1.0,lanes),0,0,0);' + #10 +
 '    if (profile>0) {' + #10 +
-'        vec4 data=texelFetch(rp_layout,ivec2(0,profile),0);' + #10 +
+'        vec4 data=rp_layoutAt(profile,0);' + #10 +
 '        if (data.x>0.5) meta=data;' + #10 +
 '    }' + #10 +
 '    return meta;' + #10 +
@@ -211,7 +215,7 @@
 '  int idx=int(clamp(floor((lateral-meta.y)/width),0.0,float(count-1)));' + #10 +
 '  float a=meta.y+float(idx)*width, b=a+width;' + #10 +
 '  if(meta.w>0.5 && profile>0) {' + #10 +
-'    vec4 last=texelFetch(rp_layout,ivec2(1+count/4,profile),0);' + #10 +
+'    vec4 last=rp_layoutAt(profile,1+count/4);' + #10 +
 '    float scale=max(0.01,roadWidth-2.0*meta.y)/max(0.01,last[count%4]-meta.y);' + #10 +
 '    float originalLateral=meta.y+(lateral-meta.y)/scale;' + #10 +
 '    // Upper bound on at most 32 lanes: five probes, including very wide roads.' + #10 +
@@ -219,14 +223,14 @@
 '    for(int step=0;step<5;++step) {' + #10 +
 '      if(lo>=hi) break;' + #10 +
 '      int mid=(lo+hi+1)/2;' + #10 +
-'      vec4 bounds=texelFetch(rp_layout,ivec2(1+mid/4,profile),0);' + #10 +
+'      vec4 bounds=rp_layoutAt(profile,1+mid/4);' + #10 +
 '      if(originalLateral>=bounds[mid%4]) lo=mid; else hi=mid-1;' + #10 +
 '    }' + #10 +
 '    idx=lo;' + #10 +
-'    vec4 bounds=texelFetch(rp_layout,ivec2(1+idx/4,profile),0);' + #10 +
+'    vec4 bounds=rp_layoutAt(profile,1+idx/4);' + #10 +
 '    a=bounds[idx%4];' + #10 +
 '    int next=idx+1;' + #10 +
-'    if((next%4)==0) bounds=texelFetch(rp_layout,ivec2(1+next/4,profile),0);' + #10 +
+'    if((next%4)==0) bounds=rp_layoutAt(profile,1+next/4);' + #10 +
 '    b=bounds[next%4]; a=meta.y+(a-meta.y)*scale; b=meta.y+(b-meta.y)*scale;' + #10 +
 '  }' + #10 +
 '    return vec4(a,b,float(idx),float(count));' + #10 +
@@ -603,10 +607,25 @@
 '    slope+=vec2(-.268*sign(j)*(lip-joint),roll)*fine;' + #10 +
 '    normalData=vec4(.5+.5*clamp(slope,vec2(-.79),vec2(.79)),1.-.30*weather-.37*joint-.16*pit,0.);' + #10 +
 '}' + #10 +
-'void rp_finish(vec2 p, float width, vec4 style, vec2 footprint, vec4 lane,' + #10 +
+'void rp_finish(vec2 p, float width, vec4 style, vec2 footprint, vec4 lane, vec2 median,' + #10 +
 '               inout vec4 colorRough, inout vec4 normalData) {' + #10 +
 '    float seed=style.w;' + #10 +
 '    vec2 salt=vec2(mod(seed,251.0),floor(seed/251.0));' + #10 +
+'#ifdef RZ_MOBILE_GROUND' + #10 +
+'    float marked=mod(style.z,2.);' + #10 +
+'    float lateral=p.y+width*.5;' + #10 +
+'    float px=max(footprint.x,footprint.y);' + #10 +
+'    // Filter the aggregate in road metres. The page carries the broad repairs.' + #10 +
+'    float grain=(rp_noise(p*16.+salt)-.5)*.043*(1.-smoothstep(.019,.087,px));' + #10 +
+'    if(px<.023)grain+=(rp_noise(p*54.+salt)-.5)*.091*(1.-smoothstep(.004,.023,px));' + #10 +
+'    colorRough.rgb+=grain;' + #10 +
+'    if(rp_motorLanes(style)>.5){' + #10 +
+'        float w=lane.y-lane.x;' + #10 +
+'        float d=abs(abs(lateral-(lane.x+lane.y)*.5)-min(.78,w*.22));' + #10 +
+'        float pressure=(1.-smoothstep(.04,.37,d))*(1.-smoothstep(.08,.51,px));' + #10 +
+'        colorRough.rgb*=1.-pressure*(.04+grain);' + #10 +
+'    }' + #10 +
+'#else' + #10 +
 '    // Millimeter detail is evaluated at its own metric scale and filtered out' + #10 +
 '    // smoothly once smaller than a pixel, independently of the page mip.' + #10 +
 '    // style.z: marking + 2*grain + 16*condition + 128*concrete + 256*edge-only.' + #10 +
@@ -701,14 +720,27 @@
 '    colorRough.rgb*=1.0-dirt;' + #10 +
 '    // Wheel polishing follows the existing irregular tyre accumulation.' + #10 +
 '    colorRough.a=clamp(colorRough.a-dirt*1.6,0.55,0.99);' + #10 +
-'    if (marked>0.5 && width>=3.0) {' + #10 +
+'#endif' + #10 +
+'    if ((marked>0.5 || median.y>.001) && width>=3.0) {' + #10 +
 '        if(style.z>=256.0) lane=vec4(0.12,width-0.12,2.0,2.0);' + #10 +
 '        float pattern=rp_dash(p.x+mod(seed,9.0),footprint.x);' + #10 +
 '        float left=rp_cover(lateral-lane.x,0.06,footprint.y)*(lane.z>1.5 ? 1.0 : pattern);' + #10 +
 '        float right=rp_cover(lateral-lane.y,0.06,footprint.y)*(lane.w>1.5 ? 1.0 : pattern);' + #10 +
+'        if(median.y>.001){' + #10 +
+'            // A shared divider is evaluated on both halves of the asphalt' + #10 +
+'            // union. Filter each stripe independently at a grazing angle.' + #10 +
+'            if(marked<.5){left=0.; right=0.;}' + #10 +
+'            float d=median.x;' + #10 +
+'            float pair=rp_cover(d-.15,.068,footprint.y)+rp_cover(d+.15,.068,footprint.y);' + #10 +
+'            if(lane.x<1.)left*=1.-median.y;' + #10 +
+'            left=max(left,min(1.,pair)*median.y);' + #10 +
+'        }' + #10 +
 '        float line=max(left,right);' + #10 +
 '        // Abrasion follows the binder and the paint edge. Filter chips once' + #10 +
 '        // the tyre-height camera can no longer resolve individual flakes.' + #10 +
+'#ifdef RZ_MOBILE_GROUND' + #10 +
+'        float wear=clamp(.827+1.66*grain,.62,.97);' + #10 +
+'#else' + #10 +
 '        float wear=.78+.155*rp_noise(p*vec2(1.7,4.1)+salt);' + #10 +
 '        if(line>.001 && max(footprint.x,footprint.y)<.045){' + #10 +
 '            float fine=1.-smoothstep(.004,.045,max(footprint.x,footprint.y));' + #10 +
@@ -719,6 +751,7 @@
 '            float fade=smoothstep(.16,.455,chips+.105*wear-.18*rim);' + #10 +
 '            wear*=1.-fine*(1.-fade)*.83;' + #10 +
 '        }' + #10 +
+'#endif' + #10 +
 '        line *= wear*(1.0-normalData.w);' + #10 +
 '        colorRough.rgb=mix(colorRough.rgb,vec3(0.647,0.633,0.591),line);' + #10 +
 '        colorRough.a=mix(colorRough.a,0.72,line);' + #10 +

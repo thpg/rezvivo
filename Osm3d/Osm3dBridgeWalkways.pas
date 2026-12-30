@@ -9,6 +9,8 @@ interface
 
 uses Osm3dGeomBridges,Osm3dGeomRoads;
 
+procedure MeasureWalkway(var Path:TBridgeSpec);
+
 procedure JoinNamedWalkways(var Spans:TBridgeSpecArray;CurbHeight:Single);
 
 procedure ConnectWalkEntrances(var Spans:TBridgeSpecArray;const Roads:TRoadCenterlineSegArray);
@@ -29,11 +31,23 @@ type
 function D2(const A,B:TXZ):Double;inline;
 begin Result:=Sqr(A.X-B.X)+Sqr(A.Z-B.Z) end;
 
+procedure MeasureWalkway(var Path:TBridgeSpec);
+var N,I:Integer;
+begin
+  if (Length(Path.Center)=0) or (Length(Path.Center)<>Length(Path.CenterY)) then Exit;
+  N:=High(Path.Center);SetLength(Path.AccumLen,N+1);
+  Path.AccumLen[0]:=0;
+  for I:=1 to N do
+    Path.AccumLen[I]:=Path.AccumLen[I-1]+Sqrt(D2(Path.Center[I-1],Path.Center[I])+
+      Sqr(Path.CenterY[I]-Path.CenterY[I-1]));
+end;
+
 function Walk(const S:TBridgeSpec):Boolean;
 begin
   Result:=(S.BridgeName<>'') and (S.Width>0) and (S.Width<=4) and
     (S.Mat in [GROUND_MAT_ROAD_FOOTWAY,GROUND_MAT_ROAD_CYCLEWAY]) and
-    not (S.WeldJoints or S.ExplicitDetails) and (S.Details.DeckGroup='') and
+    not S.WeldJoints and (not S.ExplicitDetails or (S.Details.WalkwayOf>0)) and
+    (S.Details.DeckGroup='') and
     (Length(S.Center)>1) and (S.CurbSign=0)
 end;
 
@@ -79,9 +93,17 @@ var
   var R:Integer;Known:Boolean;
   begin
     with Spans[S] do begin
-      if not Overpass or ExplicitDetails or WeldJoints or (Layer<>Path.Layer) or
+      if not Overpass or WeldJoints or (Layer<>Path.Layer) or
         (Length(Center)<2) or (Length(CenterY)<>Length(Center)) then Exit;
       Known:=BridgeName=Path.BridgeName;
+      { Edited decks are closed to inference. A shorter sidewalk may
+        explicitly share one outer edge, still subject to all the
+        continuity, bank, layer, width and direction checks. }
+      if Path.Details.WalkwayOf>0 then begin
+        if not Known or (WayId<>Path.Details.WalkwayOf) or (WayId=Path.WayId) or
+           Details.Suspension or (Details.DeckOffset<>0) or (Width<4) or
+           (Mat in [GROUND_MAT_ROAD_FOOTWAY,GROUND_MAT_ROAD_CYCLEWAY]) then Exit
+      end else if ExplicitDetails then Exit;
       if Known then InitSections(Spans[S])
       else if (BridgeName<>'') or (Length(Sections)<>Length(Center)) then Exit;
       for R:=0 to High(Sections)-1 do with Sections[R] do begin
@@ -111,7 +133,7 @@ var
     only the mesh-cut depth would instead remove the last metres of the
     footway (particularly on an approach which turns back on itself). }
   procedure Landing(Side:Integer;const Bank:TXZ);
-  var Row,New,L:Integer;V:TXZ;Ahead,Dist:Double;
+  var Row,New,L,Edge:Integer;V:TXZ;Ahead,Dist:Double;AtStart:Boolean;
   begin
     if ((Side=0) and (Path.ApprStartWayId=0)) or
        ((Side=1) and (Path.ApprEndWayId=0)) then Exit;
@@ -120,6 +142,20 @@ var
     Ahead:=(2*Side-1)*(V.X*DX+V.Z*DZ);
     Dist:=Hypot(V.X,V.Z);
     if (Ahead<0.7) or (Ahead<0.8*Dist) or (Dist>11) then Exit;
+    { An authored walk may span just the last part of the parent.
+      Only an actual end of the motor deck owns a ground approach.
+      The two ways can have opposite directions. }
+    if Path.Details.WalkwayOf>0 then begin
+      if Side=0 then Edge:=First else Edge:=Last;
+      AtStart:=(Side=0)=(Edges[Edge].Side=Edges[Edge].Outward);
+      with Spans[Edges[Edge].Span] do begin
+        if AtStart and (Edges[Edge].Row=0) then
+          Path.WalkApproach[Side]:=ApprStartWayId
+        else if not AtStart and (Edges[Edge].Row=High(Center)-1) then
+          Path.WalkApproach[Side]:=ApprEndWayId;
+        Path.WalkLift:=CurbHeight
+      end
+    end;
     SetLength(Path.Center,L+1);SetLength(Path.CenterY,L+1);
     SetLength(Path.CurbEdge,L+1);
     if Side=0 then begin
@@ -191,11 +227,7 @@ begin
   if PathContinues(Path.EndNodes[0]) then Path.ApprStartWayId:=0;
   if PathContinues(Path.EndNodes[1]) then Path.ApprEndWayId:=0;
   Landing(0,Start);Landing(1,Finish);
-  N:=High(Path.Center);SetLength(Path.AccumLen,N+1);
-  Path.AccumLen[0]:=0;
-  for I:=1 to N do
-    Path.AccumLen[I]:=Path.AccumLen[I-1]+Sqrt(D2(Path.Center[I-1],Path.Center[I])+
-      Sqr(Path.CenterY[I]-Path.CenterY[I-1]));
+  MeasureWalkway(Path);N:=High(Path.Center);
   Path.StartReach:=Sqrt(D2(Start,Path.Center[0]));
   Path.EndReach:=Sqrt(D2(Finish,Path.Center[N]));
   Path.BankWidth:=Path.Width

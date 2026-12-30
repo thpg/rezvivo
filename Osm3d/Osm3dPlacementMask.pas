@@ -9,7 +9,7 @@ interface
 uses Math, SysUtils, Generics.Collections, Osm3dOsmData, Osm3dGeoMath;
 
 type
-  TPlacementPurpose = (ppGarden, ppLighting, ppUnderstory);
+  TPlacementPurpose = (ppGarden, ppLighting, ppUnderstory, ppRoadsideTree, ppAvenue);
   TPlacementMask = class
   private type
     TSite = record
@@ -42,6 +42,9 @@ type
     class function HomeBuilding(Tags:TOSMTags):Boolean;static;
     procedure ConfirmNeighbourhood(I:Integer);
   public
+    { Permit a pole on a broad sidewalk only in the furniture strip.
+      Preserve its centreline, the full width of crossings and cycleways. }
+    class function AvenueClearance(Way:TOSMWay;Width:Double):Double;static;
     constructor Create(Purpose:TPlacementPurpose);
     destructor Destroy; override;
     procedure AddSite(X,Z:Double; Seed:Cardinal; Small:Boolean;
@@ -198,6 +201,14 @@ begin
        ((Building='yes')and(Tags.Get('addr:housenumber')<>'')) then Exit(arHome);
     Exit(arBuilding);
   end;
+  { These sites are mapped trees already tested on the final road mesh.
+    Keep the exclusions for buildings and obstacles. A cadastral polygon
+    around the whole block must not remove an existing street alley. }
+  if Purpose=ppRoadsideTree then begin
+    if Tags.HasKey('water') or Tags.HasKey('waterway') or Tags.HasKey('playground') or
+       Tags.HasKey('parking') or Tags.HasKey('sport') then Exit(arSolid);
+    Exit(arIgnore)
+  end;
   { A residential polygon never overrides a more specific use. }
   if Tags.HasKey('amenity') or Tags.HasKey('sport') or
      Tags.HasKey('waterway') or Tags.HasKey('water') or
@@ -206,6 +217,13 @@ begin
      Tags.HasKey('construction') or Tags.HasKey('indoor') or Tags.HasKey('playground') or
      Tags.HasKey('rezvivo:vegetation_layout') or Tags.HasKey('rezvivo:photo_replace_scatter') then
     Exit(arSolid);
+  { A land-use boundary may run along the kerb or enclose the entire
+    public pavement. Individual structures, car parks and planted beds
+    still have their own masks and the surface is checked separately. }
+  if (Purpose=ppAvenue) and not Tags.HasKey('natural') and
+     (Tags.HasKeyValue('leisure','park') or
+      (not Tags.HasKey('leisure') and (Tags.HasKeyValue('landuse','commercial') or
+       Tags.HasKeyValue('landuse','retail')))) then Exit(arIgnore);
   Surface:=Tags.GetLower('surface');
   if (Surface<>'') and (Surface<>'grass') and (Surface<>'earth') and (Surface<>'ground') then
     Exit(arSolid);
@@ -273,7 +291,7 @@ begin
   end;
   case Kind of
     arBuilding,arHome: begin
-      if FPurpose=ppLighting then begin
+      if FPurpose in [ppLighting,ppRoadsideTree,ppAvenue] then begin
         Edges(MP.Outer,2.1,1.5);
         for J:=0 to High(MP.Inners) do Edges(MP.Inners[J],2.1,1.5);
         Exit;
@@ -286,6 +304,13 @@ begin
       for J:=0 to High(MP.Inners) do Edges(MP.Inners[J],2.7,1.3);
     end;
   end;
+end;
+
+class function TPlacementMask.AvenueClearance(Way:TOSMWay;Width:Double):Double;
+begin
+  Result:=0.5*Width+0.62;
+  if (Way<>nil) and (Width>=2.0) and GroundSidewalk(Way.Tags) then
+    Result:=Max(1.20,0.5*Width-0.60)
 end;
 
 procedure TPlacementMask.MaskMap(Dataset:TOSMDataset; Projection:TLocalProjection);
@@ -312,14 +337,20 @@ begin
     end;
     { Road widths, including shoulders and tapers, arrive separately from
       the road generator. Also protect paths omitted by its classification. }
+    if FPurpose=ppRoadsideTree then begin
+      if Way.Tags.HasKey('highway') or Way.Tags.HasKeyValue('natural','tree_row') then Continue;
+    end;
     Width:=0; Clearance:=0.62;
     if Way.Tags.HasKey('railway') or Way.Tags.HasKey('waterway') or
        Way.Tags.HasKey('power') then begin RT:=6.0; RS:=4.0 end
+    { A mapped kerb is a narrow raised edge, not a retaining wall. }
+    else if (FPurpose=ppAvenue) and Way.Tags.HasKeyValue('barrier','kerb') and
+            not Way.Tags.HasKey('highway') then begin RT:=0.50; RS:=0.50 end
     else if Way.Tags.HasKey('barrier') or Way.Tags.HasKeyValue('natural','tree_row') then
       begin RT:=2.8; RS:=1.5 end
     else if Way.Tags.HasKey('highway') then begin
       RT:=3.4; RS:=2.4;
-      if FPurpose in [ppLighting,ppUnderstory] then Width:=Max(1.0,TRoadBuilder.ClassWidth(Way.Tags));
+      if FPurpose in [ppLighting,ppUnderstory,ppAvenue] then Width:=Max(1.0,TRoadBuilder.ClassWidth(Way.Tags));
       if FPurpose=ppUnderstory then begin
         Clearance:=2.8;
         if Way.Tags.HasKey('junction') or (Pos('_link',Way.Tags.Get('highway'))>0)
@@ -331,7 +362,9 @@ begin
       A:=Dataset.FindNode(Way.NodeRefs[K-1]); B:=Dataset.FindNode(Way.NodeRefs[K]);
       if (A=nil) or (B=nil) then Continue;
       if Width>0 then begin
-        RT:=0.5*Max(WayNodeWidth(Way,K-1,Width),WayNodeWidth(Way,K,Width))+Clearance;
+        RT:=Max(WayNodeWidth(Way,K-1,Width),WayNodeWidth(Way,K,Width));
+        if FPurpose=ppAvenue then RT:=AvenueClearance(Way,RT)
+        else RT:=0.5*RT+Clearance;
         RS:=RT;
       end;
       U:=NodePlanePos(Dataset,A,Projection); V:=NodePlanePos(Dataset,B,Projection);
@@ -340,6 +373,7 @@ begin
   end;
   for Node in Dataset.Nodes.Values do begin
     if (Node=nil) or (Node.Tags.Count=0) then Continue;
+    if (FPurpose=ppRoadsideTree) and Node.Tags.HasKeyValue('natural','tree') then Continue;
     if Node.Tags.HasKey('entrance') or Node.Tags.HasKey('door') or
        Node.Tags.HasKeyValue('highway','crossing') or Node.Tags.HasKey('public_transport') then
       begin RT:=7.5; RS:=5.8 end
@@ -378,7 +412,7 @@ begin
       if (I<>J) and Allowed and not Blocked then begin
         Q:=Site;
         { The largest radius fits inside one cell. }
-        if FPurpose=ppLighting then begin
+        if FPurpose in [ppLighting,ppAvenue] then begin
           if P.Small and Q.Small then R:=13.0 else R:=21.0;
         end else if FPurpose=ppUnderstory then R:=1.04
         else if P.Small<>Q.Small then R:=3.2
@@ -418,7 +452,7 @@ end;
 procedure TPlacementMask.ChooseLightSites;
 var I:Integer; Found:Boolean;
 begin
-  if FPurpose<>ppLighting then Exit;
+  if not (FPurpose in [ppLighting,ppAvenue]) then Exit;
   Found:=False;
   for I:=0 to FCount-1 do
   begin

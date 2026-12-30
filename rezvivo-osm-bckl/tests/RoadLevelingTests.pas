@@ -2,10 +2,94 @@ program RoadLevelingTests;
 {$mode objfpc}{$H+}
 uses SysUtils,Math,CastleVectors,Osm3dGeomBuilder,Osm3dGeoMath,
   Osm3dHeightmap,Osm3dGeomTerrain,Osm3dGeomRoads,Osm3dGeomFences,
-  Osm3dGroundComposite,Osm3dGeomMesh;
+  Osm3dGroundComposite,Osm3dGeomMesh,Osm3dRoadNormals,Osm3dGradeEdges;
 var Checks:Integer;
 procedure Check(B:Boolean;const S:string);
 begin Inc(Checks);if not B then raise Exception.Create(S) end;
+procedure RampLighting;
+var
+  G:TGroundCompositeMesh;
+  R:TRoadNormalFlags;
+  S:TGradeSeams;
+  K,I:Integer;
+  P:TVector3;
+  Vtx:TMeshVertex;
+  procedure Vertex(X,Y,Z:Single;Mat:TGroundMaterialId);
+  var V:TMeshVertex;
+  begin
+    V:=Default(TMeshVertex);V.Position:=Vector3(X,Y,Z);
+    V.Normal:=Vector3(1,0,0);G.AppendVertex(V,Mat)
+  end;
+begin
+  G:=TGroundCompositeMesh.Create;
+  try
+    G.ReserveForRawMerge(8,4,8);
+    { Test ordinary appends even if none of the reserved submeshes contributed. }
+    { A sloping road with two UV islands and a rock wall sharing
+      the same positions. Include a reversed triangle and a degenerate. }
+    Vertex(0,0,0,GROUND_MAT_ROAD_MAJOR);
+    Vertex(0,1,10,GROUND_MAT_ROAD_MAJOR);
+    Vertex(5,1,10,GROUND_MAT_ROAD_MAJOR);
+    G.ReserveDetail(400,200,600);
+    Vertex(0,0,0,GROUND_MAT_ROAD_MAJOR);
+    Vertex(5,1,10,GROUND_MAT_ROAD_MAJOR);
+    Vertex(5,0,0,GROUND_MAT_ROAD_MAJOR);
+    G.AppendTriangle(0,1,2);G.AppendTriangle(3,5,4);G.AppendTriangle(0,0,0);
+    Vertex(0,4,0,GROUND_MAT_TERRAIN);Vertex(0,5,10,GROUND_MAT_TERRAIN);
+    Vertex(0,0,0,GROUND_MAT_TERRAIN);
+    G.AppendTriangle(6,7,8);
+    BuildRoadNormals(G,R);
+    for I:=0 to 5 do begin
+      Check(R[G.Verts[I].PoolIdx],'asphalt has a mesh normal');
+      Check((G.NormalOf(I)-Vector3(0,1,-0.1).Normalize).Length<0.0001,'follow only the ramp slope');
+    end;
+    Check(not R[G.Verts[6].PoolIdx],'upper street uses terrain fallback');
+    Check(G.NormalOf(6).X=1,'leave untouched pools alone');
+    P:=G.NormalOf(0);
+    BuildRoadNormals(G,R);
+    Check((P-G.NormalOf(0)).Length<0.00001,'repeat is stable');
+    SetLength(S,1);S[0].A:=G.Verts[0].PoolIdx;S[0].B:=G.Verts[1].PoolIdx;
+    S[0].C:=G.Verts[6].PoolIdx;S[0].D:=G.Verts[7].PoolIdx;
+    S[0].Owner:=15;S[0].Tile:=30;
+    K:=G.VertexCount;
+    CloseGradeEdges(G,S);
+    Check(G.VertexCount=K+6,'two side triangles emitted');
+    for I:=K to G.VertexCount-1 do
+      Check(Abs(G.NormalOf(I).X)>0.999,'wall retains its own normal');
+    Check((P-G.NormalOf(0)).Length<0.00001,'wall cannot shade ramp as a vertical face');
+    { Bridge cutters reinsert vertices after walls/restitching. }
+    Vtx:=Default(TMeshVertex);Vtx.Position:=G.PositionOf(0);Vtx.Normal:=P;
+    G.BeginSurfaceDetails;
+    I:=G.AppendVertex(Vtx,GROUND_MAT_ROAD_MAJOR);
+    Check(G.Verts[I].PoolIdx=G.Verts[0].PoolIdx,'cut asphalt rejoins the ramp');
+    Vtx.Normal:=G.NormalOf(K);
+    I:=G.AppendVertex(Vtx,GROUND_MAT_ROCK);
+    Check(G.Verts[I].PoolIdx=G.Verts[K].PoolIdx,'wall still joins the vertical face');
+  finally G.Free end;
+end;
+
+procedure ProjectedRoadLight;
+var G:TGroundCompositeMesh;R:TRoadNormalFlags;V:TMeshVertex;N:TVector3;
+  procedure At(X,Y,Z:Single);
+  begin
+    V.Position:=Vector3(X,Y,Z);G.AppendVertex(V,GROUND_MAT_ROAD_MAJOR)
+  end;
+begin
+  { Equal widths in plan. A steep triangle has a larger spatial area
+    but should contribute the same weight as the level triangle. }
+  G:=TGroundCompositeMesh.Create;
+  try
+    V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);
+    At(0,0,0);At(0,0,1);At(1,0,0);At(0,-1.5,-1);
+    G.AppendTriangle(0,1,2);G.AppendTriangle(0,2,3);
+    BuildRoadNormals(G,R);
+    N:=Vector3(0,1,-1.5).Normalize;
+    Check((G.NormalOf(0)-(N+Vector3(0,1,0)).Normalize).Length<0.0001,
+      'thin steep edge weighted by its area in plan');
+    Check((G.NormalOf(3)-N).Length<0.0001,'retain the actual slope at an unshared edge')
+  finally G.Free end
+end;
+
 procedure Pavement(WithRamp:Boolean; Overlap:Boolean=False);
 var HM:THeightmap;P:TLocalProjection;Sampler:TTerrainSampler;
   M:TGroundCompositeMesh;Segs:TRoadCenterlineSegArray;Ramps:TTunnelApproachSegArray;
@@ -250,6 +334,7 @@ begin
 end;
 
 begin
+  RampLighting;ProjectedRoadLight;
   ShortLink;
   BendOnGrade;
   Pavement(False);Pavement(True);Pavement(False,True);JoinedBranch;EndingNeighbour;EndingNeighbour(True);

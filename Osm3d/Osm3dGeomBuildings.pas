@@ -25,9 +25,9 @@ uses
   CastleVectors,
   CastleImages,
   Osm3dGeoMath,
-  Osm3dGeomMesh, Osm3dFacadeLayout, Osm3dArchitecture, Osm3dCompoundRoof, Osm3dArchitectureVoids,
+  Osm3dGeomMesh, Osm3dFacadeLayout, Osm3dArchitecture, Osm3dStreetArchitecture, Osm3dClassicalFacades, Osm3dCompoundRoof, Osm3dArchitectureVoids,
   Osm3dGeomUtils, Osm3dGroundOpenings,
-  Osm3dOsmData, Osm3dOsmIndex, Osm3dBuildingParts, Osm3dServiceWall, Osm3dBuildingFrontages, Osm3dBuildingPassages,
+  Osm3dOsmData, Osm3dOsmIndex, Osm3dBuildingParts, Osm3dSharedFacades, Osm3dServiceWall, Osm3dBuildingFrontages, Osm3dBuildingPassages,
   Osm3dOsmTagUtils,
   Osm3dHeightmap,
   Osm3dGeomTerrain,
@@ -400,6 +400,7 @@ type
   TBooleanArray = array of Boolean;
 
   TWallParams = record
+    Ownership:        TWallOwnerships;      { outer edges shared by stacked parts }
     Footprint:        array of TVector3;     { CCW footprint, Y = BaseY everywhere }
     BaseY:            Single;                { wall base (top of floor) }
     EaveY:            Single;                { eave = top of walls }
@@ -437,7 +438,7 @@ type
       (Edge1 × Up) produces outward-pointing normals for that
       orientation. The caller (TBuildingBuilder) already calls
       EnsureCCWXZ before invoking BuildWalls. }
-    class procedure BuildWalls(const P: TWallParams; Target: TMesh);
+    class procedure BuildWalls(const P: TWallParams; Target: TMesh; Street:PStreetProfile=nil);
 
     { Utility: compute window count and actual window width for one
       edge. Window count = round(edgeLen / TargetWindowWM), min 1.
@@ -526,7 +527,8 @@ type
         эмитированной геометрии крыши против bbox футпринта и маркер
         !!OUTLIER, когда вершина крыши выпадает за пределы. nil — лог не
         ведётся (нулевая стоимость). }
-      ADbg: TStrings = nil;Roads:TOsmRoadIndex=nil);
+      ADbg: TStrings = nil;Roads:TOsmRoadIndex=nil;
+      Shared:TSharedFacades=nil;Planning:Boolean=False);
   end;
 
 { Человекочитаемый адрес дома из тегов: addr:housenumber + addr:street,
@@ -546,7 +548,7 @@ function RoofShapeName(Shape: TRoofShape): string;
 
 implementation
 
-uses Osm3dGenerationProgress, fpjson, jsonparser, Osm3dBuildingMassing, Osm3dRoofServices, Osm3dBuildingCanopies;
+uses Osm3dGenerationProgress, Osm3dLandmarks, Osm3dLandmarkMesh, fpjson, jsonparser, Osm3dBuildingMassing, Osm3dRoofServices, Osm3dBuildingCanopies;
 
 function SameClosedPhotoRing(const A,B:array of Int64):Boolean;
 var I,J:Integer;Found:Boolean;
@@ -2215,6 +2217,15 @@ var
     Result := (not IsNan(V.X)) and (not IsInfinite(V.X)) and
               (not IsNan(V.Z)) and (not IsInfinite(V.Z));
   end;
+  function SupportedEnd(A,B:Integer):Boolean;
+  var L2:Double;
+  begin
+    Result:=False;
+    if not FiniteV(Ring[B]) then Exit;
+    L2:=Sqr(Double(Ring[B].X)-Ring[A].X)+Sqr(Double(Ring[B].Z)-Ring[A].Z);
+    Result:=(L2>=Sqr(0.1)) and (L2<=Sqr(Thr*0.25)) and
+      (Sqr(Double(Ring[B].X)-MedX)+Sqr(Double(Ring[B].Z)-MedZ)<=Sqr(OUTLIER_CAP_M));
+  end;
 
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1443);{$ENDIF}
@@ -2274,8 +2285,16 @@ begin
   SumX := 0;  SumZ := 0;  SaneN := 0;
   for I := 0 to N - 1 do
   begin
-    BadMask[I] := (not FiniteV(Ring[I])) or
-              (Sqrt(Sqr(Ring[I].X - MedX) + Sqr(Ring[I].Z - MedZ)) > Thr);
+    BadMask[I]:=not FiniteV(Ring[I]);
+    if not BadMask[I] then begin
+      { A long wing may have many shop-front corners at one end and only
+        two at the other. The cluster median then sits at one end. Keep
+        a supported corner, but still reject an isolated spike or a point
+        beyond the absolute cap. Check only neighbours in the same ring. }
+      T:=Sqrt(Sqr(Ring[I].X-MedX)+Sqr(Ring[I].Z-MedZ));
+      BadMask[I]:=(T>OUTLIER_CAP_M) or ((T>Thr) and
+        not SupportedEnd(I,(I+N-1) mod N) and not SupportedEnd(I,(I+1) mod N));
+    end;
     if not BadMask[I] then
     begin
       SumX := SumX + Ring[I].X;
@@ -3293,7 +3312,7 @@ begin
   end;
 end;
 
-class procedure TWallsBuilder.BuildWalls(const P: TWallParams; Target: TMesh);
+class procedure TWallsBuilder.BuildWalls(const P: TWallParams; Target: TMesh; Street:PStreetProfile);
 var
   N, I, Next, V0, V1, V2, V3: Integer;
   Edge1, Edge2, FaceN, Up: TVector3;
@@ -3302,7 +3321,7 @@ var
   WindowCount: Integer;
   ActualWindowW: Single;
   TilesU, TilesV: Single;
-  FoundationTopV: Single;
+  FoundationTopV, BottomY: Single;
   Smoothness: TBooleanArray;
   PrevFaceN: TVector3;
   NormA, NormB: TVector3;
@@ -3312,6 +3331,7 @@ var
   SkirtTilesV: Single;
   ServiceV,OriginU:Single;
   Bays:TEntryWidths;
+  HallBuilt:Boolean;
   SkirtN: TVector3;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1084);{$ENDIF}
@@ -3330,6 +3350,9 @@ begin
     EavePoly[I] := P.Footprint[I];  EavePoly[I].Y := P.EaveY;
   end;
 
+  HallBuilt:=(Street<>nil) and Street^.HallWalls and (Length(P.Architecture)=0) and
+    (Length(P.FacadeLayouts)=0) and (Length(P.Driveways)=0) and
+    LunetteWalls(Floor,P.EaveY,Street^.Bay,Street^.Color,Street^.Trim,Street^.Plinth,Target);
   Smoothness := AnalyzeEdgeSmoothness(P.Footprint);
   Bays:=nil;
   if not P.NoWindows and (P.Levels>0) and (Length(P.Architecture)=0)
@@ -3342,8 +3365,9 @@ begin
   PrevFaceN := Vector3(0, 0, 0);
   if PrevFaceN.X <> 0 then ;     { suppress }
 
-  for I := 0 to N - 1 do
+  if not HallBuilt then for I := 0 to N - 1 do
   begin
+    if (I<Length(P.Ownership)) and P.Ownership[I].Covered then Continue;
     Next := (I + 1) mod N;
 
     Edge1.X := Floor[Next].X - Floor[I].X;
@@ -3412,9 +3436,19 @@ begin
 
     if (Length(P.Architecture)>0) and
       EmitArchitecturalWall(P.Architecture,Floor[I],Floor[Next],FaceN,P.EaveY,Target) then Continue;
+    if (Street<>nil) and (not P.NoWindows) and (Length(P.FacadeLayouts)>0) and
+       EmitStreetLayout(Street^,P.FacadeLayouts,Floor[I],Floor[Next],FaceN,
+         P.EaveY,TilesV,Target) then Continue;
     if not P.NoWindows and EmitFacadeWall(P.FacadeLayouts,Floor[I],Floor[Next],FaceN,
       P.EaveY,TilesV,Target) then Continue;
 
+    if (Street<>nil) and ((not P.NoWindows) or (Street^.Style=ARCH_CLADDING)) then begin
+      if EmitStreetElevation(Street^,Floor[I],Floor[Next],FaceN,P.EaveY,
+           P.Levels,Target,P.Driveways) then Continue;
+      if (Length(P.Driveways)>0) and
+         EmitThroughWall(P.Driveways,Target,Floor[I],Floor[Next],NormA,NormB,
+           P.EaveY,TilesU,TilesV,P.Frontage) then Continue;
+    end;
     if (Length(Bays)>0) and ((Bays[I]>0) or (Bays[Next]>0)) then begin
       EmitEntryEdge(Target,Floor[I],Floor[Next],FaceN,NormA,NormB,P.EaveY,
         Bays[I],Bays[Next],TilesV,P.TargetWindowWM,P.Frontage);
@@ -3463,19 +3497,21 @@ begin
     the air gap on the downhill side. Plinth bottom = V=0, top = FoundationTopV (same vertical texel
     density as the wall, capped at FOUNDATION_BRICK_V so no window panes appear); U unchanged so the
     seam matches the wall above. }
-  if P.FoundationBottomY < P.BaseY - 0.001 then
+  if (P.FoundationBottomY < P.BaseY - 0.001) or (Length(P.Ownership)>0) then
   begin
-    { Plinth V-span = plinth height at the wall's vertical density, capped
-      at the below-window brick band. Global (not per-edge). }
-    if (P.Levels > 0) and (WallH > 1e-6) then
-      FoundationTopV := (P.BaseY - P.FoundationBottomY) * P.Levels / WallH
-    else
-      FoundationTopV := (P.BaseY - P.FoundationBottomY) / 4.0;
-    if FoundationTopV > FOUNDATION_BRICK_V then FoundationTopV := FOUNDATION_BRICK_V;
-    if FoundationTopV < 0 then FoundationTopV := 0;
-
     for I := 0 to N - 1 do
     begin
+      BottomY:=P.FoundationBottomY;
+      if I<Length(P.Ownership) then begin
+        if P.Ownership[I].Covered then Continue;
+        BottomY:=P.Ownership[I].BottomY;
+      end;
+      if BottomY>=P.BaseY-0.001 then Continue;
+      if (P.Levels > 0) and (WallH > 1e-6) then
+        FoundationTopV := (P.BaseY - BottomY) * P.Levels / WallH
+      else
+        FoundationTopV := (P.BaseY - BottomY) / 4.0;
+      FoundationTopV:=EnsureRange(FoundationTopV,0,FOUNDATION_BRICK_V);
       Next := (I + 1) mod N;
       Edge1.X := Floor[Next].X - Floor[I].X;
       Edge1.Y := 0;
@@ -3504,9 +3540,9 @@ begin
         brick-band sampling. }
       { Bottom corners at V=0 (texture-bottom brick row); top corners at
         FoundationTopV so the plinth shows the below-window brick band. }
-      V0 := Target.AddVertex(Vector3(Floor[I].X,    P.FoundationBottomY, Floor[I].Z),
+      V0 := Target.AddVertex(Vector3(Floor[I].X,    BottomY, Floor[I].Z),
                              FaceN, MakeUV(0,      0));
-      V1 := Target.AddVertex(Vector3(Floor[Next].X, P.FoundationBottomY, Floor[Next].Z),
+      V1 := Target.AddVertex(Vector3(Floor[Next].X, BottomY, Floor[Next].Z),
                              FaceN, MakeUV(TilesU, 0));
       V2 := Target.AddVertex(Floor[Next], FaceN, MakeUV(TilesU, FoundationTopV));
       V3 := Target.AddVertex(Floor[I],    FaceN, MakeUV(0,      FoundationTopV));
@@ -4386,7 +4422,8 @@ class procedure TBuildingBuilderExt.Build(Way: TOSMWay; Dataset: TOSMDataset;
   out HasCaster: Boolean;
   const AInnerChains: TInt64ArrayArray;
   out ExtraCasters:TBuildingShadowCasters;
-  ADbg: TStrings = nil;Roads:TOsmRoadIndex=nil);
+  ADbg: TStrings = nil;Roads:TOsmRoadIndex=nil;
+      Shared:TSharedFacades=nil;Planning:Boolean=False);
 var
   Verts2D: array of TVector3;
   Heights: array of Single;
@@ -4405,6 +4442,10 @@ var
   RoofGeom: TRoofGeometry;
   RoofParams: TRoofParams;
   WallParams: TWallParams;
+  Profile:TStreetProfile;
+  Street:PStreetProfile;
+  CrownCenter:TVector3;
+  HasCrown:Boolean;
   Levels: Integer;
   SkirtOverhangM, SkirtDropM: Single;
   FlipWinding: Boolean;
@@ -4460,8 +4501,24 @@ var
   DbgS: string;
   { ── Стены внутреннего двора ── }
   CourtParams: TWallParams;
-  CArea: Single;
+  FlatLevels,StartLevel:Integer;
+  SupportY:Single;
   FacadeJSON:TJSONData;
+
+  { The ownership pass and emission must see the very same directed
+    edges. Courtyard walls face into the void. Keep the roof ring intact. }
+  procedure PrepareCourt(const Ring:TRoofHoleRing;var Params:TWallParams);
+  var I,J:Integer;Reverse:Boolean;
+  begin
+    Reverse:=PolygonSignedAreaXZ(Ring)<0;
+    Params.Footprint:=nil;
+    SetLength(Params.Footprint,Length(Ring));
+    for I:=0 to High(Ring) do begin
+      if Reverse then J:=High(Ring)-I else J:=I;
+      Params.Footprint[I]:=Ring[J];
+      Params.Footprint[I].Y:=BaseY
+    end
+  end;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1085);{$ENDIF}
   PaletteIdx := 0;
@@ -4756,6 +4813,36 @@ begin
   if Levels > 250 then Levels := 250;
   if MinH > TotalHeight then MinH := 0;
 
+  { Only ordinary, ground-based envelopes can cover one another. Keep
+    authored openings, elevated sections and non-prismatic structures. }
+  if Shared<>nil then begin
+    if OnlyRoof or HasCompoundRoof or (MinH>0.01) or
+       (Way.Tags.Get(ARCHITECTURE_TAG)<>'') or (Way.Tags.Get(FACADE_LAYOUT_TAG)<>'') or
+       (Way.Tags.Get(BUILDING_MASSING_TAG)<>'') or
+       IsCoolingTower(Way.Tags) or IsChimney(Way.Tags) or IsTower(Way.Tags) then Shared:=nil;
+  end;
+  if (Shared<>nil) and (Way.Tags.HasKey('building:min_level') or
+     Way.Tags.HasKey('min_level')) then begin
+    { A storey on an existing roof has no plinth. Explicit heights, open
+      courtyards, sloping supports and unverified attachments stay independent. }
+    if not Planning and not RingClamped and (Shape=rsFlat) and
+       (Length(InnerRings)=0) and not Way.Tags.HasKey('min_height') and
+       Way.Tags.HasKey('building:levels') and Way.Tags.HasKey('building:part') then begin
+      StartLevel:=StrToIntDef(Trim(Way.Tags.Get('building:min_level')),
+        StrToIntDef(Trim(Way.Tags.Get('min_level')),0));
+      if (StartLevel>0) and (StartLevel<Levels) and
+         Shared.SupportedBase(Way.Id,Verts2D,StartLevel,
+           GroundY+StartLevel*WALL_LEVEL_HEIGHT_M,SupportY) and
+         (SupportY>GroundY) and (SupportY<GroundY+TotalHeight-0.8) then begin
+        MinH:=SupportY-GroundY;
+        FoundationBottomY:=SupportY;
+        Dec(Levels,StartLevel)
+      end
+    end;
+    Shared:=nil
+  end;
+  if Planning and (Shared=nil) then Exit;
+
   { Cooling tower (man_made=tower + tower:type=cooling): emit a concrete
     cone (lower 2/3) + cylinder (upper 1/3) shell in place of the normal
     walls and roof - no windows, open top. PaletteIdx 2 is the concrete
@@ -4813,6 +4900,38 @@ begin
     Exit;
   end;
 
+  { Select the elevation before forming either the roof or the walls.
+    A stepped landmark has a low footprint caster and separate upper volumes.
+    Keep roofs, courtyards and vehicle passages on their native paths. }
+  Street:=nil;
+  Profile:=Default(TStreetProfile);
+  HasCrown:=False;
+  if (not OnlyRoof) and not HasCompoundRoof and (MinH<=0.01) and
+     LookupElevation(Way.Id,Projection.Unproject(Verts2D[0]),Profile) then begin
+    Street:=@Profile;
+    { A high rear courtyard is not the entrance to a downhill shop.
+      Use the perimeter on this side of the block, not a hollow in its
+      interior. The skirt still reaches the lowest terrain sample. }
+    if (Profile.MaxPlinth>0) and not Architecture.HasGroundAnchor then begin
+      GroundY:=Min(GroundY,CornerMinH+Profile.MaxPlinth);
+      { The street cut may be deeper than any of the original DEM
+        samples. Close exposed edges under the fully graded block. }
+      FoundationBottomY:=Min(FoundationBottomY,GroundY-3.5);
+    end;
+    HasCrown:=(Length(Architecture.Facades)=0) and
+      FitPodium(Profile,Verts2D,GroundY,CrownCenter);
+    if Profile.HallWalls and (Profile.HallEaves>0) and (Profile.HallRise>0) and
+       (Length(Architecture.Facades)=0) and (Way.Tags.Get(FACADE_LAYOUT_TAG)='') then begin
+      TotalHeight:=Profile.HallEaves+Profile.HallRise;
+      Shape:=rsHipped;RoofH:=Profile.HallRise;Levels:=2;
+    end else if HasCrown then begin
+      TotalHeight:=Profile.PodiumHeight;
+      Levels:=Max(1,Round(TotalHeight/3.94));
+      Shape:=rsFlat;
+      RoofH:=0;
+    end;
+  end;
+
   { onlyRoof: lift the body so the eave coincides with the base of the
     ridge, leaving only the roof above ground (streets-gl
     buildingMinHeight = height − roofHeight). Overrides any min_height. }
@@ -4836,6 +4955,20 @@ begin
     TotalHeight:=RidgeY-GroundY;
   end;
 
+  if Planning then begin
+    if (EaveY>BaseY) and not Profile.HallWalls and not RingClamped then begin
+      FlatLevels:=0;
+      if (Length(InnerRings)=0) and (Shape=rsFlat) and not HasCrown and
+         Way.Tags.HasKey('building:levels') then FlatLevels:=Levels;
+      Shared.RegisterWalls(Way.Id,Verts2D,FoundationBottomY,EaveY,FlatLevels);
+      for IC:=0 to High(InnerRings) do if Length(InnerRings[IC])>=3 then begin
+        PrepareCourt(InnerRings[IC],CourtParams);
+        Shared.RegisterWalls(Way.Id,CourtParams.Footprint,FoundationBottomY,EaveY)
+      end
+    end;
+    Exit;
+  end;
+
   SetLength(Footprint, N);
   for I := 0 to N - 1 do
   begin
@@ -4857,7 +4990,8 @@ begin
     MassingJSON:=GetJSON(Way.Tags.Get(BUILDING_MASSING_TAG));
     try
       if EmitColonnade(ParseBuildingMassing(MassingJSON),Verts2D,Projection,
-        GroundY,FoundationBottomY,TotalHeight,WallsTarget,ExtraCasters) then begin
+        GroundY,FoundationBottomY,TotalHeight,WallsTarget,ExtraCasters,
+        Profile.Ceremonial) then begin
         Inc(Stat.Total); Inc(Stat.PerShape[rsFlat]); Exit;
       end;
       if Assigned(LogProc) then LogProc(Format('building %d: authored massing does not fit footprint/height; using OSM envelope',[Way.Id]));
@@ -4978,6 +5112,7 @@ begin
   if SmallEnclosure then WallParams.Service:=SERVICE_HOUSE or SERVICE_METAL
   else if WallParams.NoWindows and (Way.Tags.Get(ARCHITECTURE_TAG)='') and
      (Way.Tags.Get(FACADE_LAYOUT_TAG)='') then WallParams.Service:=ServiceKind(Way.Tags);
+  if (Street<>nil) and (Street^.Style=ARCH_CLADDING) then WallParams.Service:=SERVICE_NONE;
   WallParams.Entries:=nil;WallParams.Frontage:=0;
   if not WallParams.NoWindows and (MinH<=0.01) and
     (Way.Tags.Get(ARCHITECTURE_TAG)='') and (Way.Tags.Get(FACADE_LAYOUT_TAG)='') then begin
@@ -4989,6 +5124,13 @@ begin
   if (not OnlyRoof) and (MinH<=0.01) and (EaveY-BaseY>=4.2) and
      (Way.Tags.Get(ARCHITECTURE_TAG)='') and (Way.Tags.Get(FACADE_LAYOUT_TAG)='') then begin
     Architecture.Passages:=MappedBuildingPassages(Way,Roads,Dataset,Projection,Verts2D,InnerRings);
+    { Preserve the full rectangular clearance. Only the crown is added. }
+    if (Street<>nil) and (Street^.PassageRise>0) then
+      for AK:=0 to High(Architecture.Passages) do
+        with Architecture.Passages[AK] do begin
+          Rise:=Max(0,Min(Min(Width*0.45,Street^.PassageRise),EaveY-BaseY-Height-0.5));
+          Height+=Rise
+        end;
     WallParams.Driveways:=Architecture.Passages
   end;
   if Way.Tags.Get(ARCHITECTURE_TAG)<>'' then begin
@@ -5012,6 +5154,10 @@ begin
     WallParams.Footprint[I].Y := BaseY;
   end;
   WallParams.Skirt := RoofGeom.Skirt;
+  WallParams.Ownership:=nil;
+  if (Shared<>nil) and not Profile.HallWalls and not RingClamped and
+     (Length(WallParams.Driveways)=0) then
+    WallParams.Ownership:=Shared.Resolve(Way.Id,Verts2D,FoundationBottomY);
   { Диагностика v2: диапазон эмита стен — всё, что BuildWalls добавит
     (стены + фундамент + подвесные юбочные подстенки), попадает в
     [WVertsBefore..VertexCount) и проверяется на эскейп ниже. }
@@ -5026,7 +5172,7 @@ begin
     call is what suppresses walls AND foundation together. }
   if not OnlyRoof then
   begin
-    TWallsBuilder.BuildWalls(WallParams, WallsTarget);
+    TWallsBuilder.BuildWalls(WallParams, WallsTarget,Street);
     ApplyRoofEndWalls(RoofGeom, EaveY, WallsTarget);
 
     { ── Стены внутреннего двора ────────────────────────────────────────
@@ -5043,23 +5189,13 @@ begin
       IM := Length(InnerRings[IC]);
       if IM < 3 then Continue;
       CourtParams := WallParams;
+      CourtParams.Ownership:=nil;
       CourtParams.FacadeLayouts:=nil;
       CourtParams.Architecture:=nil;
       CourtParams.Driveways:=nil;
-      SetLength(CourtParams.Footprint, IM);   { copy-on-write: своё кольцо }
-      CArea := 0;
-      for IK := 0 to IM - 1 do
-        CArea := CArea
-          + (InnerRings[IC][IK].X * InnerRings[IC][(IK + 1) mod IM].Z
-           - InnerRings[IC][(IK + 1) mod IM].X * InnerRings[IC][IK].Z);
-      if CArea < 0 then
-        for IK := 0 to IM - 1 do
-          CourtParams.Footprint[IK] := InnerRings[IC][IM - 1 - IK]
-      else
-        for IK := 0 to IM - 1 do
-          CourtParams.Footprint[IK] := InnerRings[IC][IK];
-      for IK := 0 to IM - 1 do
-        CourtParams.Footprint[IK].Y := BaseY;
+      PrepareCourt(InnerRings[IC],CourtParams);
+      if (Shared<>nil) and not Profile.HallWalls and not RingClamped then
+        CourtParams.Ownership:=Shared.Resolve(Way.Id,CourtParams.Footprint,FoundationBottomY);
       CourtParams.Skirt.HasSkirt := False;
       SetLength(CourtParams.Skirt.OuterEdge, 0);
       SetLength(CourtParams.Skirt.InnerEdge, 0);
@@ -5105,7 +5241,9 @@ begin
       RoofParams.OMBBLength,RoofParams.OMBBWidth,RoofsTarget,TrisBefore,
       WallsTarget,Roads,ArchitectureCasters,TerrainSampler,Projection);
     CasterOut.BaseY:=Max(GroundY,EaveY-CanopyDepth(Way.Tags.GetLower('amenity')='fuel'))
-  end else if (not OnlyRoof) and (Length(Architecture.Facades)>0) then
+  end else if HasCrown then
+    EmitStreetCrown(Way.Id,Profile,CrownCenter,WallsTarget,ArchitectureCasters)
+  else if (not OnlyRoof) and (Length(Architecture.Facades)>0) then
     EmitArchitecturalParts(Architecture,BaseY,EaveY,RidgeY,WallsTarget,ArchitectureCasters)
   else if (not OnlyRoof) and (not HasCompoundRoof) and (IntendedShape=rsFlat) and
       BuilderValid and not RejectedByBounds and (MinH=0) and (EaveY-BaseY>=8.5) then
@@ -5499,13 +5637,15 @@ var
   DbgLn: Integer;
   DbgSummaryN: Integer;   { сводных строк (крыш) — без строк дампа/шапки }
   Parts:TBuildingPartSelection;
+  Facades,ActiveFronts:TSharedFacades;
+  Pass:Integer;
 
   { Per-building emit: pre-resolve palette, snapshot per-palette mesh sizes,
     Build(), then shadow-caster + tile-anchor bookkeeping from the emitted
     vertex range. Own try/except so one bad building can't sink the rest.
     Shared by the plain-way loop and the multipolygon-relation loop. }
   procedure ProcessBuildingWay(AWay: TOSMWay;
-    const AInnerChains: TInt64ArrayArray);
+    const AInnerChains: TInt64ArrayArray; Shared:TSharedFacades=nil; Planning:Boolean=False);
   var
     PaletteIdx, J, K: Integer;
     Caster: TBuildingShadowCaster;
@@ -5517,9 +5657,17 @@ var
     PreRoofsTri, PreRoofsVert: array[0..BUILDING_PALETTE_SIZE - 1] of Integer;
     AnchorSumX, AnchorSumZ: Double;
     AnchorVertCount: Integer;
+    Scratch:TBuildingExtStats;
   begin
     try
       HasCaster := False;
+      if Planning then begin
+        Scratch:=Default(TBuildingExtStats);
+        TBuildingBuilderExt.Build(AWay,Dataset,HM,Projection,TerrainSampler,PaletteIdx,
+          Result,Scratch,nil,SampledCount,Caster,HasCaster,AInnerChains,ExtraCasters,
+          nil,Roads,Shared,True);
+        Exit;
+      end;
       { Snapshot every palette slot; Build() picks the index after it
         knows storeys + footprint (hash of coords). }
       for J := 0 to BUILDING_PALETTE_SIZE - 1 do
@@ -5532,7 +5680,7 @@ var
 
       TBuildingBuilderExt.Build(AWay, Dataset, HM, Projection, TerrainSampler, PaletteIdx,
             Result,
-            Stat, LogProc, SampledCount, Caster, HasCaster, AInnerChains, ExtraCasters, RoofDbg,Roads);
+            Stat, LogProc, SampledCount, Caster, HasCaster, AInnerChains, ExtraCasters, RoofDbg,Roads,Shared);
 
       if HasCaster then
       begin
@@ -5782,7 +5930,7 @@ begin
       [BuildingsInDataset, WithShapeTag]));
   end;
 
-  Parts:=nil;
+  Parts:=nil;Facades:=nil;
   try
     Parts:=TBuildingPartSelection.Create(Dataset);
     { The same guard used at recipe publication must also protect loaded
@@ -5831,12 +5979,19 @@ begin
       tag, so the way loop above never sees them. Stitch each outer ring into
       a closed synthetic way (relation id + relation tags) and build it. }
     RelMPBuilt := 0;
+    Facades:=TSharedFacades.Create(Dataset,Parts,AShard,AShardCount);
+    { Evaluate actual wall heights only for shared outer rings. The second
+      pass emits in the original shard order with stable anchor ranges. }
+    for Pass:=Ord(not Facades.Any) to 1 do
     for Rel in Dataset.Relations.Values do
     begin
       if (GenerationProgressContext.Cancel <> nil) and
          GenerationProgressContext.Cancel^ then Break;
       if Rel = nil then Continue;
-      if (AShardCount > 1) and (Rel.Id mod AShardCount <> AShard) then Continue;
+      if (Pass=1) and (AShardCount > 1) and (Rel.Id mod AShardCount <> AShard) then Continue;
+      ActiveFronts:=nil;
+      if Facades.Candidate(Rel) then ActiveFronts:=Facades
+      else if Pass=0 then Continue;
       if Rel.Tags.GetLower('type') <> 'multipolygon' then Continue;
       if Parts.Hidden('relation',Rel.Id) then Continue;
       if not Rel.Tags.HasKey('building') and not Parts.PartVisible('relation',Rel.Id) then Continue;
@@ -5937,8 +6092,8 @@ begin
                 Inc(RelAssignedCount);
               end;
             SetLength(RelAssignedInners, RelAssignedCount);
-            ProcessBuildingWay(SynthWay, RelAssignedInners);
-            Inc(RelMPBuilt);
+            ProcessBuildingWay(SynthWay,RelAssignedInners,ActiveFronts,Pass=0);
+            if Pass=1 then Inc(RelMPBuilt);
           end;
         finally
           SynthWay.Free;
@@ -5957,9 +6112,11 @@ begin
     Result.TileAnchors := nil;
     ShadowCasters := nil;
     RoofDbg.Free;   { nil-safe }
+    Facades.Free;
     Parts.Free;
     raise;
   end;
+  Facades.Free;
   Parts.Free;
 
   SetLength(ShadowCasters, CasterCount);

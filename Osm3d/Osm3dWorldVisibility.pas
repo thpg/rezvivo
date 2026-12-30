@@ -34,7 +34,10 @@ var
   OtherVisible: Boolean = True;
   GroundVisible: Boolean = True;
   VehiclesVisible: Boolean = True;
-  Quality: array[TWorldRenderLayer] of Integer = (4,4,4,4,4,4);
+  { On phones, keep the skyline and the first 30 m of facade details.
+    Motor traffic still runs outside its 100 m drawing range. }
+  Quality: array[TWorldRenderLayer] of Integer =
+    {$ifdef ANDROID}(4,4,2,4,4,1){$else}(4,4,4,4,4,4){$endif};
 
 type
   TVisibilityVisitor = class

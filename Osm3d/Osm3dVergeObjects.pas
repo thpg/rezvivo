@@ -133,7 +133,7 @@ begin
   for I:=0 to Model.POICount-1 do begin
     Item:=Model.POIs[I];
     case Item.Kind of
-      pkxTrafficSignal,pkxPole,pkxStopPost,pkxLampRoad..pkxLampBollard: Radius:=0.18;
+      pkxTrafficSignal,pkxPole,pkxStopPost,pkxLampRoad..pkxLampBollard,pkxLampBridge: Radius:=0.18;
       pkxBin,pkxHydrant,pkxInfoBoard: Radius:=0.38;
       pkxMonument,pkxTower,pkxFountain: Radius:=1.12;
       pkxBench,pkxBusStop:

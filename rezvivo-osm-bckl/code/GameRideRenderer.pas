@@ -229,7 +229,13 @@ var View:TOsmImpostorViewport; Tiles,Revision:QWord;
     Plan:TShadowPlan;
 begin
   View:=Scene.View;
-  View.ResolutionScale:=GraphicsResolutionScale(Frame.Values[goAntialiasing]);
+  {$ifdef ANDROID}
+  { Compile the upscaler before sealing the shader library even if the
+    selected ride scale is 100%. Preview size never enters the settings. }
+  if Scene.PreparingPrograms then View.ResolutionScale:=GraphicsResolutionScale(-33)
+  else
+  {$endif}
+    View.ResolutionScale:=GraphicsResolutionScale(Frame.Values[goAntialiasing]);
   View.ResolutionSmoothing:=Frame.Values[goUpscaleSmoothing]<>0;
   View.Rtx:=nil;
   { Retain compatible pose programs while temporarily hiding the pass. }

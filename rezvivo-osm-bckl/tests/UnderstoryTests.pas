@@ -100,6 +100,28 @@ begin
     Result:=F.Shrubs
   finally Q.Free;M.Free end
 end;
+procedure ExplicitHeight;
+var F:TForestBuildResult;H:Single;T:TOSMNode;I:Integer;
+begin
+  for I:=0 to 2 do begin
+    Reset;T:=Node(71,4,0);
+    T.Tags.Add('natural','tree');T.Tags.Add('leaf_type','broadleaved');
+    case I of
+      0:T.Tags.Add('height','7.5');
+      1:T.Tags.Add('est_height','7.5');
+      2:T.Tags.Add('diameter','180');
+    end;
+    F:=TForestInstanceBuilder.BuildAllDefaults(Data,HM,P);
+    Check(Length(F.Trees)=1,'mapped tree disappeared');
+    with F.Trees[0] do begin
+      H:=Scale/GetTreeTextureScaling(Round(SeedAsTexId));
+      if I<2 then begin
+        Check(Abs(H-7.5)<0.001,'billboard height ignored');
+        Check(TreeTypeAge(Procedural.TypePlusOne-1)>0,'mapped height ignored by procedural tree');
+      end else Check(TreeTypeAge(Procedural.TypePlusOne-1)=0,'trunk diameter used as height');
+    end;
+  end;
+end;
 procedure Compare;
 var A,B:TTreeInstanceArray;I,J:Integer;Found:Boolean;
 begin
@@ -118,7 +140,7 @@ begin
   HM:=THeightmap.Create(16,16,TLatLonBox.Make(55.74,37.40,55.78,37.44));
   try
     for I:=0 to 15 do for J:=0 to 15 do HM[I,J]:=17;
-    Mapped;Compare;
+    Mapped;ExplicitHeight;Compare;
     Writeln('PASS ',Checks,' ground, shrub class, stable cluster and visibility checks')
   finally HM.Free;Data.Free;P.Free end;
 end.

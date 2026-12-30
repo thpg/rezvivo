@@ -46,7 +46,8 @@ type
       из LoadFromMemory (точки приходят напрямую из FIT/снапнутого трека
       с ширинами OSM-дорог) либо из 5-го поля road-INI в LoadRoadPoints
       для нестриминговых карт. }
-    FPointWidths: array of Single;
+    FPointWidths, FLaneGuideWidths: array of Single;
+    FWalledVerge: array of Boolean;
     { Позиция ОСЕВОЙ дороги под каждой точкой (локальный фрейм, как
       FPoints). Параллелен FPoints. Заполняется снапнутыми центрами
       (SetPointCenters) — это место на осевой дороги, к которому
@@ -82,6 +83,7 @@ type
     FWobblePhase: Single;     { seconds into periodic test sine }
     function GetFollowPointWorld(Index: Integer): TVector3;
     procedure BuildNarrowPassages;
+    procedure BuildLaneGuides;
     function LaneCorner(const Pos:TPathPosition;Offset:Single;out Join,Lead,Entry:Single):Boolean;inline;
     procedure BakeSteeringProfile;
     function GetPointCount: Integer;
@@ -145,6 +147,8 @@ type
       сдвигая сами точки. AWidths короче PointCount → недостающие 0;
       длиннее — лишнее игнорируется. }
     procedure SetPointWidths(const AWidths: array of Single);
+    procedure SetWalledVerge(const Points: array of Boolean);
+    function WalledVergeAt(const Pos:TPathPosition):Boolean;
 
     { Ширина дороги под точкой I (метры; 0 = мимо дорог). Для построения
       профиля ширины (менеджер полос). Вне диапазона → 0. }
@@ -198,6 +202,7 @@ type
     { Only a fully mapped segment of a prepared path permits lateral
       steering. Placement and collision forecasts must use the same width. }
     function TrafficWidthAt(const Pos:TPathPosition):Single;
+    function LaneGuideWidthAt(const Pos:TPathPosition;const ForRider:Boolean=True):Single;
     function BendSpeedSquaredAt(const Pos:TPathPosition;LaneOffset:Single=0):Single;
     procedure LimitCornerExitSpeed(const RiderPos,Heading:TVector3);
     function TrafficStation(const Pos:TPathPosition;out RouteKey:QWord):Single;
@@ -225,7 +230,8 @@ type
     function GetSmartRouteDirection(const WorldPosition: TVector3;
       const CurrentSpeed, DeltaTime: Single;
       const ALaneOffset: Single = 0.0;
-      const ResetDirection: Boolean = False; const TrafficLookAhead:Single=0): TVector3;
+      const ResetDirection: Boolean = False; const TrafficLookAhead:Single=0;
+      const RiderGuide:Boolean=True): TVector3;
 
     property PointCount: Integer read GetPointCount;
     property Position: TPathPosition read FPosition write FPosition;
@@ -250,6 +256,7 @@ const
 
 function TaperedLaneOffset(Offset,HereWidth,AheadWidth:Single):Single;inline;
 function RiderLaneChangeSeconds(ShiftM: Single): Single;
+function RiderLaneChangeMinimum(ShiftM,Speed:Single):Single;
 function RiderLaneChangeDistance(ShiftM,Speed:Single):Single;
 
 { Test harness: large periodic left/right carrot sway so lean + steer
@@ -315,9 +322,14 @@ begin
   Result:=0.8+Sqrt(6.0*Abs(ShiftM)/RouteComfortLateralAccel);
 end;
 
+function RiderLaneChangeMinimum(ShiftM,Speed:Single):Single;
+begin
+  Result:=Max(3.0,Abs(ShiftM)*2.5+Speed*0.35);
+end;
+
 function RiderLaneChangeDistance(ShiftM,Speed:Single):Single;
 begin
-  Result:=Max(3.0,Max(Abs(ShiftM)*2.5+Speed*0.35,Speed*RiderLaneChangeSeconds(ShiftM)));
+  Result:=Max(RiderLaneChangeMinimum(ShiftM,Speed),Speed*RiderLaneChangeSeconds(ShiftM));
 end;
 
 procedure PathTestWobbleConfigure(AEnabled: Boolean;
@@ -419,7 +431,8 @@ end;
 procedure TGamePath.Clear;
 begin
   SetLength(FPoints, 0);
-  SetLength(FPointWidths, 0);
+  SetLength(FPointWidths, 0);FLaneGuideWidths:=nil;
+  FWalledVerge:=nil;
   SetLength(FPointCenters, 0);
   SetLength(FWorldPoints, 0);
   FFitLoad:=Default(TFitLoadProfile);FFitLoadStations:=nil;FFitLoadReversed:=False;
@@ -553,10 +566,12 @@ begin
   Count := Length(FPoints);
   SetLength(ADest.FPoints, Count);
   SetLength(ADest.FPointWidths, Count);
+  if Length(FWalledVerge)=Count then SetLength(ADest.FWalledVerge,Count);
   for I := 0 to Count - 1 do
   begin
     J:=I;if Reversed then J:=(Count-I) mod Count;
     ADest.FPoints[I] := FPoints[J];
+    if Length(FWalledVerge)=Count then ADest.FWalledVerge[I]:=FWalledVerge[J];
     if J <= High(FPointWidths) then
       ADest.FPointWidths[I] := FPointWidths[J]
     else
@@ -786,6 +801,7 @@ begin
       FWorldCenters[I] := FPointCenters[I];
   FWorldPointsBaked := true;
   BuildNarrowPassages; { also builds the cumulative distances along the followed polyline }
+  BuildLaneGuides;
   BakeSteeringProfile;
   Logger.Info('[GamePath] ' + 'BakeWorldPoints: ' + IntToStr(C) + ' points baked');
 end;
@@ -1423,6 +1439,95 @@ begin
   end
 end;
 
+procedure TGamePath.SetWalledVerge(const Points: array of Boolean);
+var I:Integer;
+begin
+  FWalledVerge:=nil;
+  if (Length(Points)=0) or (Length(Points)<>PointCount) then Exit;
+  SetLength(FWalledVerge,PointCount);
+  for I:=0 to High(Points) do FWalledVerge[I]:=Points[I]
+end;
+
+{ A rider's available width stops inside the retaining wall. The strip
+  outside that width is not available for crowds or running dogs.
+  Test the whole leg so reversal and sparse GPS samples agree. }
+function TGamePath.WalledVergeAt(const Pos:TPathPosition):Boolean;
+var I:Integer;
+begin
+  I:=Pos.Segment;
+  Result:=(I>=0) and (I<Length(FWalledVerge)) and
+    (FWalledVerge[I] or FWalledVerge[(I+1) mod Length(FWalledVerge)])
+end;
+
+{ Lane selection along the through road. A fork may cost one or two
+  lanes in a single short map segment. Waiting until that segment can
+  send the bike sideways into an overtaking vehicle. Taper the guidance
+  grid in approach distance, never the road or the collision volumes. }
+procedure TGamePath.BuildLaneGuides;
+const
+  MinApproachWidth=12.0;
+  MinExitWidth=7.0;
+  MinLaneLoss=2.6;
+  MinAlignment=0.90;
+var
+  I,J,K,N,Prev,Steps:Integer;
+  Width,Through,Dist,Span,T,Cap:Single;
+  Axis,Leg:TVector3;
+
+  function Aligned(const A,B:Integer):Boolean;
+  begin
+    Leg:=GetFollowPointWorld(B)-GetFollowPointWorld(A);
+    Leg.Y:=0;
+    Result:=(Leg.LengthSqr>0.0001) and (Leg.LengthSqr<=Sqr(36.0)) and
+      (TVector3.DotProduct(Leg,Axis)>=MinAlignment*Leg.Length);
+  end;
+
+begin
+  FLaneGuideWidths:=nil;
+  N:=Length(FPointWidths);
+  if not FPreparedBuildingRoute or (N<>PointCount) or (N<4) then Exit;
+  for I:=0 to N-1 do begin
+    J:=(I+1) mod N;
+    Width:=FPointWidths[I];Through:=FPointWidths[J];
+    if (Width<MinApproachWidth) or (Through<MinExitWidth) or
+       (Width-Through<MinLaneLoss) or (FPointWidths[(J+1) mod N]<MinExitWidth) then Continue;
+    Axis:=GetFollowPointWorld(J)-GetFollowPointWorld(I);Axis.Y:=0;
+    if (Axis.LengthSqr<0.01) or (Axis.LengthSqr>Sqr(22.0)) then Continue;
+    Axis:=Axis.Normalize;
+    if not Aligned((I+N-1) mod N,I) or not Aligned(J,(J+1) mod N) then Continue;
+
+    { Leave one bicycle length plus steering look-ahead before the split.
+      Walk back only on the same approach, even at a closed route seam.
+      Overlapping tapers must never widen the available corridor. }
+    Span:=EnsureRange(8*(Width-Through),34.0,80.0);
+    K:=I;Dist:=0;
+    for Steps:=1 to Min(N-1,128) do begin
+      if (Dist>=Span+5) or (FPointWidths[K]<Through-0.1) then Break;
+      T:=Max(0.0,(Dist-5)/Span);
+      Cap:=Through+(Width-Through)*T*T*(3-2*T);
+      if FLaneGuideWidths=nil then FLaneGuideWidths:=Copy(FPointWidths);
+      FLaneGuideWidths[K]:=Min(FLaneGuideWidths[K],Cap);
+      Prev:=(K+N-1) mod N;
+      if not Aligned(Prev,K) then Break;
+      Dist:=Dist+(FPassageDistances[Prev+1]-FPassageDistances[Prev]);
+      K:=Prev;
+    end;
+  end;
+end;
+
+function TGamePath.LaneGuideWidthAt(const Pos:TPathPosition;const ForRider:Boolean):Single;
+var A,B:Integer;
+begin
+  Result:=TrafficWidthAt(Pos);
+  if not ForRider or (Result<=0) or not FPreparedBuildingRoute then Exit;
+  if not FWorldPointsBaked then BakeWorldPoints;
+  if FLaneGuideWidths=nil then Exit;
+  A:=EnsureRange(Pos.Segment,0,High(FLaneGuideWidths));
+  B:=(A+1) mod Length(FLaneGuideWidths);
+  Result:=Min(Result,FLaneGuideWidths[A]+(FLaneGuideWidths[B]-FLaneGuideWidths[A])*Pos.T);
+end;
+
+
 function TGamePath.TrafficWidthAt(const Pos:TPathPosition):Single;
 var I:Integer;
 begin
@@ -1541,7 +1646,8 @@ end;
 
 function TGamePath.GetSmartRouteDirection(const WorldPosition: TVector3;
   const CurrentSpeed, DeltaTime: Single;
-  const ALaneOffset: Single; const ResetDirection: Boolean; const TrafficLookAhead:Single): TVector3;
+  const ALaneOffset: Single; const ResetDirection: Boolean; const TrafficLookAhead:Single;
+  const RiderGuide:Boolean): TVector3;
 const
   { Below this speed, blend carrot direction with path tangent.
     On steep climbs the carrot's XZ projection shrinks → unreliable direction.
@@ -1699,7 +1805,8 @@ begin
   LaneShift:=ALaneOffset;
   if not AllowLateral then LaneShift:=0
   else if (LaneShift<>0) and (Length(FPointWidths)>1) then
-    LaneShift:=TaperedLaneOffset(LaneShift,TrafficWidthAt(FPosition),TrafficWidthAt(CarrotPos));
+    LaneShift:=TaperedLaneOffset(LaneShift,LaneGuideWidthAt(FPosition,RiderGuide),
+      LaneGuideWidthAt(CarrotPos,RiderGuide));
   LastLaneOffsetM:=LaneShift;
   if Abs(LaneShift)>0.001 then CarrotWorld:=CarrotWorld+RightVec*LaneShift;
   if AllowLateral then FollowInsideCorner;

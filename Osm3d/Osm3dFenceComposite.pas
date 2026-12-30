@@ -439,7 +439,7 @@ function BuildFenceIFS(Composite: TGroundCompositeMesh): TIndexedFaceSetNode;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1404);{$ENDIF}
   { Solid=False: fences are two-sided; the FS flips the shading normal toward the viewer. }
-  Result := BuildCompositeIFS(Composite, 'fncUV', 'fncNormal', False, False);
+  Result := BuildCompositeIFS(Composite, 'fncUV', 'fncNormal', False, False, True);
 end;
 
 function BuildFenceCompositeShape(Composite: TGroundCompositeMesh;

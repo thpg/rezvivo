@@ -11,11 +11,18 @@ type
     TowerHeight,MainSpan,SideOffset:Single;
     NegativeRail,PositiveRail:TBridgeRail;
     DeckGroup:string;
+    MedianPeer:Int64; { reciprocal road ID for a low island between skew abutments }
+    WalkwayOf:Int64; { optional motor span owning this shorter, parallel footway }
     DeckOffset:Single;
+    { LampSide uses the same local axes as the rails. Rows are opt-in:
+      ordinary lit roads cannot provide a reliable bridge edge or level. }
+    LampSpacing,LampHeight,LampInset:Single;
+    LampSide:Integer;
   end;
 function CanonicalBridgeDetails(Value:TJSONData):string;
 function ReadBridgeDetails(const Text:string):TBridgeDetails;
 procedure ValidateBridgeDetailsSource(Source:TJSONObject);
+procedure ApplyBridgeCatalogue(Id:Int64;var D:TBridgeDetails);
 procedure EmitBridgeMember(M:TMesh;const A,B:TVector3;W,D:Single);
 procedure EmitBridgeDetails(const D:TBridgeDetails;const Center:TXZArray;
   const Heights:array of Single; Width:Single;Mesh:TMesh);
@@ -42,7 +49,7 @@ var O:TJSONObject;I:Integer;S:string;
 begin
   Result:=Default(TBridgeDetails);Result.NegativeRail:=brConcrete;Result.PositiveRail:=brConcrete;
   Need(J is TJSONObject,'object required');O:=TJSONObject(J);
-  for I:=0 to O.Count-1 do Need(Pos('|'+O.Names[I]+'|','|version|structure|side|tower_height_m|main_span_m|side_offset_m|negative_rail|positive_rail|deck_group|deck_offset_m|')>0,'unknown field '+O.Names[I]);
+  for I:=0 to O.Count-1 do Need(Pos('|'+O.Names[I]+'|','|version|structure|side|tower_height_m|main_span_m|side_offset_m|negative_rail|positive_rail|deck_group|deck_offset_m|median_with|walkway_of|lamp_spacing_m|lamp_height_m|lamp_inset_m|lamp_side|')>0,'unknown field '+O.Names[I]);
   Need(Number(O,'version',1,1,0)=1,'version 1 required');
   S:=O.Get('structure','none');Need((S='none') or (S='suspension'),'unsupported structure');Result.Suspension:=S='suspension';
   Result.Side:=Round(Number(O,'side',-1,1,0));Need(Result.Side=Number(O,'side',-1,1,0),'side must be -1, 0 or 1');
@@ -53,6 +60,26 @@ begin
   Result.DeckGroup:=O.Get('deck_group','');Need(Length(Result.DeckGroup)<=80,'deck_group too long');
   Result.DeckOffset:=Number(O,'deck_offset_m',0,0.3,0);
   Need((Result.DeckOffset=0) or (Result.DeckGroup<>''),'deck offset requires a shared group');
+  if O.Find('median_with')<>nil then begin
+    Result.MedianPeer:=Round(Number(O,'median_with',1,9007199254740991,0));
+    Need(Result.MedianPeer=O.Find('median_with').AsFloat,'median_with must be an integer way id');
+    Need(not Result.Suspension and (Result.DeckGroup=''),'select either a deck group or median_with')
+  end;
+  if O.Find('walkway_of')<>nil then begin
+    Result.WalkwayOf:=Round(Number(O,'walkway_of',1,9007199254740991,0));
+    Need(Result.WalkwayOf=O.Find('walkway_of').AsFloat,'walkway_of must be an integer way id');
+    Need(not Result.Suspension and (Result.DeckGroup='') and (Result.MedianPeer=0),
+      'walkway_of requires a separate ordinary footway')
+  end;
+  if O.Find('lamp_spacing_m')<>nil then begin
+    Result.LampSpacing:=Number(O,'lamp_spacing_m',8,120,0);
+    Result.LampHeight:=Number(O,'lamp_height_m',3,18,9);
+    Result.LampInset:=Number(O,'lamp_inset_m',0,3,0.28);
+    Result.LampSide:=Round(Number(O,'lamp_side',-1,1,0));
+    Need(Result.LampSide=Number(O,'lamp_side',-1,1,0),'lamp_side must be -1, 0 or 1')
+  end else
+    Need((O.Find('lamp_height_m')=nil) and (O.Find('lamp_inset_m')=nil) and
+      (O.Find('lamp_side')=nil),'deck lighting requires lamp_spacing_m');
 end;
 function ReadBridgeDetails(const Text:string):TBridgeDetails;
 var J:TJSONData;
@@ -69,6 +96,12 @@ begin
     'main_span_m',D.MainSpan,'side_offset_m',D.SideOffset,'negative_rail',Names[D.NegativeRail],'positive_rail',Names[D.PositiveRail]]);
   { Preserve canonical old recipes that predate optional shared decks. }
   if D.DeckGroup<>'' then begin O.Add('deck_group',D.DeckGroup);O.Add('deck_offset_m',D.DeckOffset) end;
+  if D.MedianPeer>0 then O.Add('median_with',D.MedianPeer);
+  if D.WalkwayOf>0 then O.Add('walkway_of',D.WalkwayOf);
+  if D.LampSpacing>0 then begin
+    O.Add('lamp_spacing_m',D.LampSpacing);O.Add('lamp_side',D.LampSide);
+    O.Add('lamp_height_m',D.LampHeight);O.Add('lamp_inset_m',D.LampInset)
+  end;
   try Result:=O.AsJSON finally O.Free end;
 end;
 
@@ -80,6 +113,8 @@ begin
   S:=LowerCase(Tags.Get('bridge',''));
   Need((S<>'') and (S<>'no') and (S<>'false') and (S<>'0'),'source is not a bridge');
 end;
+
+{$I landmarks/GardenRingBridges.inc}
 
 { Closed, flat-shaded rectangular members. One shared baked mesh; no scene
   nodes, per-frame work, textures or new draw calls per cable/hanger. }

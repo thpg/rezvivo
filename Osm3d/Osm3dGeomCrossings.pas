@@ -12,7 +12,7 @@ type
     Center,Along,Across:TVector3;
     Width,Depth:Single;
     RoadId,SourceId:Int64;
-    PhotoLocated:Boolean;
+    PairedBumps:Boolean;
   end;
 
   TWalkBankEnd = record
@@ -72,7 +72,7 @@ constructor TCrossingPlan.Create(Data:TOSMDataset; Proj:TLocalProjection;
   const Roads:TRoadCenterlineSegArray);
 var
   PlacedGrid:TCrossingGrid;
-  RoadOK:array of Boolean;W:TOSMWay;Node,N0,N1:TOSMNode;RP:TRoadParams;
+  RoadOK,LocalStreet:array of Boolean;W:TOSMWay;Node,N0,N1:TOSMNode;RP:TRoadParams;
   I,J,K,X,Z,Best,CandidateCount:Integer;L:TCrossingIndices;P,A,B,D,Q:TVector3;
   F,T,U,Dist,BestDist:Single;
 
@@ -83,7 +83,8 @@ var
     if not G.TryGetValue(Id,Items) then begin Items:=TCrossingIndices.Create;G.Add(Id,Items) end;
     Items.Add(Value);
   end;
-  procedure AddCandidate(Seg:Integer; const Position,FootDirection:TVector3; Source:Int64);
+  procedure AddCandidate(Seg:Integer; const Position,FootDirection:TVector3; Source:Int64;
+    SourceTags:TOSMTags);
   var NewC:TCrossingSite;GX,GZ,Id:Integer;Items:TCrossingIndices;DotAcross:Single;
   begin
     NewC:=Default(TCrossingSite);
@@ -93,7 +94,15 @@ var
     NewC.Width:=RoadWidthAtPoint(Roads[Seg].Surface,Roads[Seg].Width,
       Roads[Seg].X0,Roads[Seg].Z0,Roads[Seg].X1,Roads[Seg].Z1,Position.X,Position.Z);NewC.Depth:=4;
     NewC.RoadId:=Roads[Seg].WayId;NewC.SourceId:=Source;
-    if Data.FindNode(Source)<>nil then NewC.PhotoLocated:=Data.FindNode(Source).Tags.HasKey('rezvivo:photo_crossing');
+    { A mapped crossing is evidence for paint. Restrict the optional pair
+      of synthetic humps to narrow local streets. Width is the carriageway
+      at this point, including a taper, not the combined way bounding box.
+      Use the actual source tags: way and node ids have separate namespaces. }
+    NewC.PairedBumps:=LocalStreet[Seg] and (NewC.Width<=8.4) and
+      not SourceTags.HasKey('rezvivo:photo_crossing') and
+      (SourceTags.Get('crossing')<>'traffic_signals') and
+      (SourceTags.Get('crossing:signals')<>'yes') and
+      (SourceTags.Get('traffic_calming')<>'no');
     { Keep skew crossings on their mapped footway, while stripes remain
       parallel to vehicle travel. Reject a nearly parallel footpath. }
     if FootDirection.Length>0.01 then begin
@@ -120,11 +129,14 @@ begin
   RoadGrid:=TCrossingGrid.Create([doOwnsValues]);PlacedGrid:=TCrossingGrid.Create([doOwnsValues]);
   try
     SetLength(RoadOK,Length(Roads));
+    SetLength(LocalStreet,Length(Roads));
     for I:=0 to High(Roads) do begin
       W:=Data.FindWay(Roads[I].WayId);if (W=nil)or Roads[I].IsBridge then Continue;
       RP:=TRoadBuilder.ParseRoadParams(W.Tags);
       if not(RP.Kind in [rkMajor,rkSecondary,rkMinor,rkService]) or not AtGrade(W.Tags) then Continue;
       if Roads[I].Width<=0 then Continue;
+      LocalStreet[I]:=(RP.Kind in [rkMinor,rkService]) and
+        (W.Tags.Get('traffic_calming')<>'no');
       RoadOK[I]:=(Pos('motorway',W.Tags.Get('highway'))<>1) and
         (Roads[I].Width>=2) and (Roads[I].Width<=40);
       { Index full road widths, including roads that cannot host a crossing.
@@ -155,7 +167,7 @@ begin
               F:=Cross2(D,Q);if Abs(F)<1e-6 then Continue;
               T:=Cross2(P-A,Q)/F;U:=Cross2(P-A,D)/F;
               if (T< -0.0001)or(T>1.0001)or(U< -0.0001)or(U>1.0001) then Continue;
-              AddCandidate(J,A+D*T,D.Normalize,W.Id);
+              AddCandidate(J,A+D*T,D.Normalize,W.Id,W.Tags);
             end;
       end;
     for Node in Data.Nodes.Values do if CrossingTags(Node.Tags) then begin
@@ -173,7 +185,7 @@ begin
               Best:=J;BestDist:=Dist;B:=Q;
             end;
           end;
-      if Best>=0 then AddCandidate(Best,B,Vector3(0,0,0),Node.Id);
+      if Best>=0 then AddCandidate(Best,B,Vector3(0,0,0),Node.Id,Node.Tags);
     end;
     SetLength(Candidates,CandidateCount);
   finally PlacedGrid.Free end;
@@ -200,7 +212,7 @@ begin
     Half:=Depth*0.5;
     Slack:=Margin*Across.Length;
     if Overlap(U,V,0,Half+Slack) then Exit(True);
-    if not PhotoLocated and (Overlap(U,V,-Half-3,0.58+Slack) or
+    if PairedBumps and (Overlap(U,V,-Half-3,0.58+Slack) or
         Overlap(U,V,Half+3,0.58+Slack)) then Exit(True);
   end;
 end;
@@ -777,9 +789,9 @@ begin
       Result.CurrentOsmId:=C.SourceId;
       PaintCrossing(Result,Ground,Query,C,Faces);
       HasBumpBefore:=False;HasBumpAfter:=False;
-      if not C.PhotoLocated then begin
+      if C.PairedBumps then begin
         HasBumpBefore:=Bump(-C.Depth*0.5-3);HasBumpAfter:=Bump(C.Depth*0.5+3);
-      end; { a photographed zebra is not evidence of speed bumps }
+      end;
       Sign(-1,HasBumpBefore);Sign(1,HasBumpAfter);
       Inc(Stats.Crossings);
     end;

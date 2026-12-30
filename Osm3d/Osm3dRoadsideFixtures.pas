@@ -1,7 +1,7 @@
 unit Osm3dRoadsideFixtures;
 {$mode objfpc}{$H+}
 interface
-uses CastleVectors,Osm3dTileX3D,Osm3dGeomMesh,Osm3dGpuGround,Osm3dPlateAtlas;
+uses CastleVectors,Osm3dTileX3D,Osm3dGeomMesh,Osm3dGpuGround,Osm3dPlateAtlas,Osm3dSignalArm;
 
 type
   TTriangleMask=array of Boolean;
@@ -20,7 +20,7 @@ function BridgeApproachMask(Model:TTileModel;const V:TMeshVertexArray;
   const Indices:TMeshIndexArray):TTriangleMask;
 function SignalPoleBase(Model:TTileModel;Ground:TGpuGroundTile;
   const P:TVector3;EastScale:Single;Lanes:IRoadsideLanes=nil;Lamp:Boolean=False;
-  SignalNode:PInt64=nil):TVector3;
+  SignalNode:PInt64=nil;Arm:PSignalArm=nil):TVector3;
 
 procedure FitApproachSigns(Plates:TMesh;Atlas:TPlateGlyphAtlas;
   Model:TTileModel;Ground:TGpuGroundTile;const Delta:TVector3;EastScale:Single);
@@ -213,7 +213,7 @@ end;
 
 function SignalPoleBase(Model:TTileModel;Ground:TGpuGroundTile;
   const P:TVector3;EastScale:Single;Lanes:IRoadsideLanes;Lamp:Boolean;
-  SignalNode:PInt64):TVector3;
+  SignalNode:PInt64;Arm:PSignalArm):TVector3;
 { Axis signals at a junction must clear BOTH carriageways. Preserve
   their logical OSM node for the controller. Search outward from it
   along the widest arm, then across to the nearest supported corner. }
@@ -221,8 +221,21 @@ const Setback:array[0..14] of Single=(0,1.6,-1.6,3.5,-3.5,4.6,-4.6,6,-6,
         7.5,-7.5,9.5,-9.5,12,-12);
 var I,J,K,Side:Integer;S:TTileRoadSeg;Width,DX,DZ,L,X,Z,Y,Offset:Single;
   OnPath,Fallback:Boolean;Along,SideDist,AnchorX,AnchorZ:Single;
+  MainFlags:LongWord;
+  procedure SetArm;
+  var A:TSignalArm;
+  begin
+    if Arm=nil then Exit;
+    Arm^:=Default(TSignalArm);
+    if Lamp or (SignalNode=nil) or (SignalNode^<=0) or
+       (Abs(Y-P.Y)>0.8) then Exit;
+    A:=PlanSignalArm(DX,DZ,Offset,EastScale,Width,MainFlags);
+    if (A.Reach.LengthSqr>1) and not Lanes.Clear(X+A.Reach.X/EastScale,Z+A.Reach.Z)
+      then Arm^:=A
+  end;
 begin
-  Result:=P;Width:=0;
+  Result:=P;Width:=0;MainFlags:=0;
+  if Arm<>nil then Arm^:=Default(TSignalArm);
   if SignalNode<>nil then SignalNode^:=0;
   if (Model=nil) or ((Ground=nil) and (Lamp or (SignalNode=nil))) then Exit;
   if Lanes=nil then Lanes:=RoadsideLanes(Model);
@@ -257,6 +270,7 @@ begin
         (Sqr(P.X-S.X1)+Sqr(P.Z-S.Z1)<0.04)) then begin
       L:=Hypot(S.X1-S.X0,S.Z1-S.Z0);if L<0.1 then Continue;
       Width:=S.Width;DX:=(S.X1-S.X0)/L;DZ:=(S.Z1-S.Z0)/L;
+      MainFlags:=S.Traffic.Flags;
     end;
   end;
   if Width<=0 then Exit;
@@ -267,8 +281,10 @@ begin
       Offset:=(Width*0.5+0.65+K*0.85)*(1-2*Side);
       X:=AnchorX+DX*Setback[J]-DZ*Offset;Z:=AnchorZ+DZ*Setback[J]+DX*Offset;
       if not FixtureSupport(Lanes,Ground,X,Z,P.Y,EastScale,Y,OnPath) then Continue;
-      if not OnPath then Exit(Vector3(X,Y-0.012,Z));
-      if not Fallback then begin Result:=Vector3(X,Y-0.012,Z);Fallback:=True end;
+      if not OnPath then begin SetArm;Exit(Vector3(X,Y-0.012,Z)) end;
+      if not Fallback then begin
+        Result:=Vector3(X,Y-0.012,Z);SetArm;Fallback:=True
+      end;
     end;
     { Prefer a nearby footway to a remote verge beyond the intersection. }
     if Fallback and (J>=8) then Exit

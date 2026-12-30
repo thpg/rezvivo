@@ -1,7 +1,12 @@
 unit Osm3dTravelRoads;
 {$mode objfpc}{$H+}
 interface
-uses Math, CastleVectors, Osm3dTileX3D, Osm3dVehicleData;
+uses Math, CastleVectors, Osm3dTileX3D, Osm3dVehicleData, Osm3dRoadSurface;
+const
+  { Retaining walls may start a full TUNNEL_WALL_RUN before the roof.
+    Reserve an additional open stretch to fade in from a wide shot. }
+  TunnelApproachBlend = 40.0;
+  TunnelApproachReach = TUNNEL_WALL_RUN + TunnelApproachBlend;
 type
   TTravelRoad = record
     A,B:TVector3;
@@ -11,6 +16,14 @@ type
     Traffic:TTrafficRoadInfo;
   end;
   TTravelRoads=array of TTravelRoad;
+  { Open approaches retain the real height and width of their own road.
+    AtA and AtB are metres to the adjoining portal, both zero in a bore. }
+  TTunnelPassage=record
+    Road:TTravelRoad;
+    AtA,AtB:Single;
+    Reach:Single; { known contiguous length of this approach }
+  end;
+  TTunnelPassages=array of TTunnelPassage;
   { Small, immutable road layer retained when the render source model is freed.
     Spatial bins are built once per tile; steering never reads files or OSM. }
   TTravelRoadIndex=class
@@ -25,12 +38,16 @@ type
     FBins:array of array of Integer;
     FSeen:array of Cardinal;
     FStamp:Cardinal;
+    FPassages:TTunnelPassages;
+    FBores:array of Integer;
     FX,FZ,FCell:Single;
     FNX,FNZ:Integer;
     procedure IndexIslands;
   public
+    procedure LinkPassages(const Neighbors:array of TTravelRoadIndex);
     constructor Create(Model:TTileModel;CenterX,CenterZ,ScaleX:Single);
     procedure Nearby(X,Z,Radius:Single;var Roads:TTravelRoads;var Count:Integer);
+    procedure NearbyTunnelRoads(X,Z,Radius:Single;var Passages:TTunnelPassages;var Count:Integer);
     function OnTrafficIsland(X,Y,Z:Single):Boolean;
   end;
 function RoadProjection(const P:TVector3;const R:TTravelRoad;out T:Single):TVector3;
@@ -200,6 +217,15 @@ begin
     end;
     if Pass=0 then for J:=0 to High(FBins)do begin SetLength(FBins[J],Counts[J]);Counts[J]:=0 end;
   end;
+  J:=0;
+  for I:=0 to High(FRoads) do
+    if (FRoads[I].Traffic.Flags and (TRAFFIC_TUNNEL or TRAFFIC_HEIGHT_VALID))=
+       (TRAFFIC_TUNNEL or TRAFFIC_HEIGHT_VALID) then begin
+      if J=Length(FBores) then SetLength(FBores,2*J+8);
+      FBores[J]:=I;Inc(J)
+    end;
+  SetLength(FBores,J);
+  LinkPassages([])
 end;
 procedure TTravelRoadIndex.Nearby(X,Z,Radius:Single;var Roads:TTravelRoads;var Count:Integer);
 var IX,IZ,X0,X1,Z0,Z1,I,K:Integer;P,Q:TVector3;T:Single;
@@ -218,5 +244,111 @@ begin
       if Count=Length(Roads)then SetLength(Roads,Max(64,Count*2));
       Roads[Count]:=FRoads[I];Inc(Count);
     end;
+end;
+
+{ Index covered roads and their unambiguous approach ramps once, while
+  the tile's immutable road grid is already warm. No full traffic search
+  is needed per frame. A link needs both a shared OSM node and a matching
+  end point. This excludes the upper road at a stacked intersection. }
+
+
+{ A portal and the next node of its ramp may belong to different tiles.
+  Trace through their shared nodes while the set of mounted tiles is stable.
+  A halo can contain the same edge twice. Keep one copy by value and never
+  retain a pointer into a neighbour that may unload. }
+procedure TTravelRoadIndex.LinkPassages(const Neighbors:array of TTravelRoadIndex);
+var I,N:Integer;
+
+  procedure Add(const R:TTravelRoad;AtA,AtB:Single);
+  begin
+    if N=Length(FPassages) then SetLength(FPassages,N*2+8);
+    FPassages[N].Road:=R;FPassages[N].Reach:=0;
+    FPassages[N].AtA:=AtA;FPassages[N].AtB:=AtB;Inc(N)
+  end;
+
+  procedure Approach(K,EndIndex:Integer);
+  var Step,IX,IZ,Cell,J,Q,First:Integer;
+    Node,FarNode,ToNode:Int64;
+    Dir,P,D,Other:TVector3;
+    Run,L,Len:Single;
+    FromA,SelectedA,Found:Boolean;
+    Idx:TTravelRoadIndex;
+    Selected:TTravelRoad;
+  begin
+    with FRoads[K] do begin
+      if Width<5.2 then Exit;
+      if EndIndex=0 then begin P:=A;Dir:=A-B;Node:=Traffic.NodeA end
+      else begin P:=B;Dir:=B-A;Node:=Traffic.NodeB end
+    end;
+    Selected:=Default(TTravelRoad);
+    Run:=0;Dir.Y:=0;Dir:=Dir.Normalize;First:=N;
+    try
+      for Step:=1 to 64 do begin
+        if (Node=0) or (Run>TunnelApproachReach) then Exit;
+        Found:=False;SelectedA:=False;FarNode:=0;
+        for Q:=-1 to High(Neighbors) do begin
+          if Q<0 then Idx:=Self else begin
+            Idx:=Neighbors[Q];
+            if (Idx=nil) or (Idx=Self) or (Idx.FNX=0) then Continue
+          end;
+          IX:=Floor((P.X-Idx.FX)/Idx.FCell);IZ:=Floor((P.Z-Idx.FZ)/Idx.FCell);
+          if (IX<0) or (IZ<0) or (IX>=Idx.FNX) or (IZ>=Idx.FNZ) then Continue;
+          Cell:=IZ*Idx.FNX+IX;
+          for J:=0 to High(Idx.FBins[Cell]) do
+            with Idx.FRoads[Idx.FBins[Cell][J]] do begin
+              FromA:=(Traffic.NodeA=Node) and (RoadDistanceSq(A,P)<0.04);
+              if FromA then begin Other:=B;ToNode:=Traffic.NodeB end
+              else if (Traffic.NodeB=Node) and (RoadDistanceSq(B,P)<0.04) then
+                begin Other:=A;ToNode:=Traffic.NodeA end
+              else Continue;
+              D:=Other-P;D.Y:=0;L:=D.Length;
+              if (L<0.05) or (TVector3.DotProduct(Dir,D)<0.75*L) then Continue;
+              if (Traffic.Flags and TRAFFIC_TUNNEL)<>0 then Exit;
+              if Bridge or (Width<4.75) or (Traffic.Flags and TRAFFIC_HEIGHT_VALID=0) then Continue;
+              if Found then begin
+                if (Selected.WayId=WayId) and (FarNode=ToNode) then Continue;
+                Exit { fork }
+              end;
+              Found:=True;Selected:=Idx.FRoads[Idx.FBins[Cell][J]];
+              FarNode:=ToNode;SelectedA:=FromA
+            end
+        end;
+        if not Found then Exit;
+        Node:=FarNode;
+        if SelectedA then begin Dir:=Selected.B-Selected.A;P:=Selected.B end
+        else begin Dir:=Selected.A-Selected.B;P:=Selected.A end;
+        Dir.Y:=0;Len:=Dir.Length;Dir:=Dir/Len;
+        if SelectedA then Add(Selected,Run,Run+Len)
+        else Add(Selected,Run+Len,Run);
+        Run+=Len
+      end
+    finally
+      for J:=First to N-1 do FPassages[J].Reach:=Run
+    end
+  end;
+
+begin
+  if Length(FBores)=0 then Exit;
+  N:=0;
+  for I:=0 to High(FBores) do begin
+    Add(FRoads[FBores[I]],0,0);
+    Approach(FBores[I],0);Approach(FBores[I],1)
+  end;
+  SetLength(FPassages,N)
+end;
+
+procedure TTravelRoadIndex.NearbyTunnelRoads(X,Z,Radius:Single;
+  var Passages:TTunnelPassages;var Count:Integer);
+var I:Integer;
+begin
+  if (Length(FPassages)=0) or (Radius<=0) or
+    (X+Radius+TunnelApproachReach<FX) or (Z+Radius+TunnelApproachReach<FZ) or
+    (X-Radius-TunnelApproachReach>FX+FNX*FCell) or (Z-Radius-TunnelApproachReach>FZ+FNZ*FCell) then Exit;
+  for I:=0 to High(FPassages) do with FPassages[I].Road do begin
+    if (X+Radius<Min(A.X,B.X)) or (X-Radius>Max(A.X,B.X)) or
+       (Z+Radius<Min(A.Z,B.Z)) or (Z-Radius>Max(A.Z,B.Z)) then Continue;
+    if Count=Length(Passages) then SetLength(Passages,Max(8,Count*2));
+    Passages[Count]:=FPassages[I];Inc(Count)
+  end
 end;
 end.

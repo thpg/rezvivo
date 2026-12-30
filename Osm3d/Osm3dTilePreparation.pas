@@ -1,6 +1,7 @@
 unit Osm3dTilePreparation;
 
 {$I castleconf.inc}
+{$modeswitch advancedrecords}
 
 interface
 
@@ -12,6 +13,28 @@ const
   GroundGridN = 64;
 
 type
+  { A face can belong to a different tile from the one containing the
+    contact point. Keep bounds in the same world frame as wheel patches.
+    There are no scene/mesh references in this small spatial index. }
+  TGroundRect = record
+    MinX, MinZ, MaxX, MaxZ: Single;
+    class function Box(X0,Z0,X1,Z1:Single):TGroundRect; static; inline;
+    function Touches(const B:TGroundRect):Boolean; inline;
+    procedure Include(const B:TGroundRect);
+  end;
+  TGroundLink = record
+    Key:Int64;
+    Bounds:TGroundRect;
+  end;
+  TGroundCoverage = record
+    Nominal, Surface:TGroundRect;
+    Links:array of TGroundLink;
+    procedure Init(const TileRect:TGroundRect);
+    procedure Link(Key:Int64;const Bounds:TGroundRect);
+    procedure Unlink(Key:Int64);
+    function Next(const Query:TGroundRect;Start:Integer):Integer; inline;
+  end;
+
   { A numeric snapshot, produced by the scene thread. Curbs consists of
     reference-counted arrays and remains read-only until publication.
     A nil model means an already resident or unaddressable tile. }
@@ -71,6 +94,64 @@ function PrepareTileCpu(Model:TTileModel;const Curbs:TCurbMesh;Serial:QWord;
 implementation
 
 uses Math, Osm3dManholeData, Osm3dGrassCover, Osm3dGeomMesh, Osm3dSceneMaterials, Osm3dGpuGround, Osm3dWaterProfile;
+
+class function TGroundRect.Box(X0,Z0,X1,Z1:Single):TGroundRect;
+begin
+  Result.MinX:=X0; Result.MinZ:=Z0; Result.MaxX:=X1; Result.MaxZ:=Z1;
+end;
+
+function TGroundRect.Touches(const B:TGroundRect):Boolean;
+begin
+  Result:=(MinX<=B.MaxX) and (MaxX>=B.MinX) and (MinZ<=B.MaxZ) and (MaxZ>=B.MinZ);
+end;
+
+procedure TGroundRect.Include(const B:TGroundRect);
+begin
+  MinX:=Min(MinX,B.MinX); MinZ:=Min(MinZ,B.MinZ);
+  MaxX:=Max(MaxX,B.MaxX); MaxZ:=Max(MaxZ,B.MaxZ);
+end;
+
+procedure TGroundCoverage.Init(const TileRect:TGroundRect);
+begin
+  Nominal:=TileRect;
+  Surface:=TileRect;
+  Links:=nil;
+end;
+
+procedure TGroundCoverage.Link(Key:Int64;const Bounds:TGroundRect);
+const WeldMargin=1.0; { maintain the previous tolerance on clipped seams }
+var I:Integer; Area:TGroundRect;
+begin
+  Area:=TGroundRect.Box(Bounds.MinX-WeldMargin,Bounds.MinZ-WeldMargin,
+                        Bounds.MaxX+WeldMargin,Bounds.MaxZ+WeldMargin);
+  if not Nominal.Touches(Area) then Exit;
+  for I:=0 to High(Links) do if Links[I].Key=Key then begin
+    Links[I].Bounds:=Area;
+    Exit;
+  end;
+  I:=Length(Links);
+  SetLength(Links,I+1);
+  Links[I].Key:=Key;
+  Links[I].Bounds:=Area;
+end;
+
+procedure TGroundCoverage.Unlink(Key:Int64);
+var I:Integer;
+begin
+  for I:=0 to High(Links) do if Links[I].Key=Key then begin
+    Links[I]:=Links[High(Links)];
+    SetLength(Links,Length(Links)-1);
+    Exit;
+  end;
+end;
+
+function TGroundCoverage.Next(const Query:TGroundRect;Start:Integer):Integer;
+var I:Integer;
+begin
+  for I:=Start to High(Links) do
+    if Links[I].Bounds.Touches(Query) then Exit(I);
+  Result:=-1;
+end;
 
 function PrepareTileGrass(Model:TTileModel;CenterX,CenterZ:Single;
   ScaleX:Double;const Rules:TGrassSourceRules;const Verges:TTileVerges;

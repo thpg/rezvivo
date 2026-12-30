@@ -316,11 +316,21 @@ begin
   Result:=True;
 end;
 
+{ A stationary car aligned with a wide road normally leaves space for a
+  lane change. Keep the low-speed escape planner for actual blockages. }
+function RollingPastStoppedCar(const Rider,Car:TLaneRider):Boolean; inline;
+begin
+  Result:=(Rider.Kind=tpkRider) and (Car.Kind=tpkVehicle) and (Car.Speed<0.5) and
+    (Rider.Speed>1) and (Rider.RoadWidth>=7) and
+    not (Rider.ExternalLine or Rider.ManualSteering or Rider.FreeMotion or Rider.BypassActive) and
+    (TVector3.DotProduct(Rider.ForwardDir,Car.ForwardDir)>0.90);
+end;
+
 function TLaneManager.LaneClear(AHandle: Integer; ALane, Clearance: Single): Boolean;
 var J: Integer; Target,OtherTarget,Gap,Across,FutureAcross,CurrentAcross,LowSide,HighSide,LongGap,SideGap: Single;
     Right,OtherRight,Delta,Future: TVector3;
     Cooperative,Separated:Boolean;
-    Closing,ShiftTime:Single;
+    Closing,ShiftTime,PassingSide:Single;
 begin
   Result:=True;
   if not FRiders[AHandle].PoseValid then begin
@@ -379,6 +389,14 @@ begin
     if FRiders[AHandle].CompanyLine and(FRiders[J].Kind=tpkRider)and(Gap>=Max(2.8,LongGap))and(FRiders[J].Speed>0.5)and
       (TVector3.DotProduct(FRiders[J].ForwardDir,FRiders[AHandle].ForwardDir)>0.95)then Continue;
     Across:=CurrentAcross+TVector3.DotProduct(Delta,Right);
+    if (Gap> -LongGap) and RollingPastStoppedCar(FRiders[AHandle],FRiders[J]) then begin
+      { Allow a margin for the heading during the pass. Once the planned
+        line clears one side, a new preview must not switch to the far side
+        through the car. Other traffic and the swept tests can still stop us. }
+      if Abs(Across-Target)<SideGap+0.65 then Exit(False);
+      PassingSide:=TargetOffset(AHandle)-Across;
+      if (Abs(PassingSide)>SideGap+0.3) and (PassingSide*(Target-Across)<0) then Exit(False);
+    end;
     { An overtaking car may be behind longitudinally but already
       committed to a free strip. A target *past* that strip looks
       clear at both endpoints. Reserve the time needed to cross it
@@ -882,6 +900,15 @@ begin
         ((Gap < LongGap+1.6) and (Across < PairSideClearance(AHandle,J)+0.35)))) then Continue;
     TightHorizon := Max(0.7, FRiders[AHandle].Speed*0.65);
     if not Oncoming then TightHorizon := Min(TightHorizon, Max(0.55,(Gap-LongGap)*0.5));
+    if not Oncoming and (Contact<0) and (Shift*SideHeading>=0) and
+       RollingPastStoppedCar(FRiders[AHandle],FRiders[J]) then begin
+      { A short target beside a stationary bumper can steer the whole
+        bike off the road. Keep steering proportional to the lateral
+        shift and resume the normal look-ahead as soon as we diverge. }
+      if (Across>PairSideClearance(AHandle,J)) and
+         (TVector3.DotProduct(Delta,Right)*SideHeading<0) then Continue;
+      TightHorizon:=Max(TightHorizon,Abs(Shift)*2.65);
+    end;
     if (Result = 0) or (TightHorizon < Result) then Result := TightHorizon;
   end;
 end;
@@ -1246,6 +1273,37 @@ var I:Integer;Alpha,Smoothed,Remaining,Preferred:Single;
          (ContactTimeLeft(A,B)>=0) then Exit(True);
     end;
   end;
+  { Holding both measured offsets indefinitely lets small steering errors
+    accumulate while a slow overtake is in progress. Bias the steering
+    targets apart within the same half of the carriageway. The accepted
+    line must still pass the normal checks for a third rider or a car. }
+  function AbreastLane(A,B:Integer):Single;
+  var Delta:TVector3;Side,Space,Offset,Candidate:Single;
+  begin
+    Offset:=FRiders[A].ActualOffset;
+    Result:=LaneForOffset(Offset,FRiders[A].RoadWidth);
+    if (B>=FCount) or (B>=Length(FForecast)) or not FForecast[B].Valid or
+       not FRiders[B].Active or not FRiders[B].PoseValid or
+       (FRiders[A].Kind<>tpkRider) or (FRiders[B].Kind<>tpkRider) or
+       (FRiders[A].Intent.RouteKey=0) or
+       (FRiders[A].Intent.RouteKey<>FRiders[B].Intent.RouteKey) or
+       not FRiders[A].Intent.Ready or not FRiders[B].Intent.Ready or
+       FRiders[B].FreeMotion or FRiders[B].BypassActive or FRiders[B].ManualSteering or
+       (FRiders[A].PassingTime>0) or (FRiders[B].PassingTime>0) or
+       (Min(FRiders[A].Speed,FRiders[B].Speed)<0.8) or
+       (Min(FForecast[A].TurnDistance,FForecast[B].TurnDistance)<18) then Exit;
+    Delta:=FRiders[B].WorldPosition-FRiders[A].WorldPosition;
+    if Abs(TVector3.DotProduct(Delta,FRiders[A].ForwardDir))>3 then Exit;
+    Side:=Delta.Z*FRiders[A].ForwardDir.X-Delta.X*FRiders[A].ForwardDir.Z;
+    if (Abs(Side)<0.85) or ((FRiders[B].ActualOffset-Offset)*Side<=0) then Exit;
+    Space:=PairSideClearance(A,B)+0.33-Abs(Side);
+    if Space<0.01 then Exit;
+    Candidate:=Offset-Sign(Side)*Min(0.18,Space*0.7);
+    if (Candidate<FRiders[A].HalfWidth+0.15) or
+       (Candidate>FRiders[A].RoadWidth*0.5-0.8) then Exit;
+    Candidate:=LaneForOffset(Candidate,FRiders[A].RoadWidth);
+    if LaneClear(A,Candidate,Max(7.0,FRiders[A].Speed*1.35)) then Result:=Candidate;
+  end;
   procedure SelectLane(I:Integer);
   var L,Best:Integer;Approach,Cost,BestCost,Preferred,Offset:Single;NearTurn:Boolean;
   begin
@@ -1261,7 +1319,7 @@ var I:Integer;Alpha,Smoothed,Remaining,Preferred:Single;
     FRiders[I].Lane:=EnsureRange(FRiders[I].Lane,0,FLaneCount-1);
     if (I<Length(FForecast)) and FForecast[I].Valid and
        (FForecast[I].Abreast>=0) and not FRiders[I].ManualSteering then begin
-      FRiders[I].Lane:=LaneForOffset(FRiders[I].ActualOffset,FRiders[I].RoadWidth);
+      FRiders[I].Lane:=AbreastLane(I,FForecast[I].Abreast);
       FRiders[I].SmoothLane:=FRiders[I].Lane;
       Exit;
     end;

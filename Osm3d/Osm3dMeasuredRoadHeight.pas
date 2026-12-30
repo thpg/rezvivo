@@ -15,7 +15,10 @@ type
   TBankStation=record AtM:Double; Points:TBankPoints end;
   TBankStations=array of TBankStation;
   TMeasuredProfile=record Stations:TMeasuredStations; Width,Feather:Double;
-    Banks:TBankStations; MaxExtent:Double end;
+    Banks:TBankStations; MaxExtent:Double;
+    EndFade:Double;  { nonzero for partial, station-based design lines }
+  end;
+  TDesignPoint=record Lat,Lon,H:Double end;
   TMeasuredRoadHeight=class
   private
     type
@@ -28,13 +31,18 @@ type
       FProfiles:array of TMeasuredProfile;
       FAreas:array of TMeasuredArea;
     procedure AddArea(const A:TMeasuredArea);
+    procedure AddCorridor(const Axis:array of TDesignPoint;Width,Feather,EndFade:Double);
+    procedure AddCatalogue(Dataset:TOSMDataset);
     procedure AddSegment(const A,B:TLatLon; H0,H1,At0,At1:Double;
       ProfileIndex:Integer; const P:TMeasuredProfile);
   public
     constructor Create(Dataset:TOSMDataset);
     destructor Destroy;override;
     function Empty:Boolean;
-    function TargetGeo(const P:TLatLon;out Height,Weight:Single):Boolean;
+    { Design corridors are soft terrain inputs to the junction solver.
+      Only an explicit survey may supersede its fitted carriageway. }
+    function TargetGeo(const P:TLatLon;out Height,Weight:Single;
+      SurveyOnly:Boolean=False):Boolean;
     function ApplyGeo(const P:TLatLon; BaseHeight:Single):Single;
   end;
 function CanonicalMeasuredRoadHeight(Value:TJSONData):string;
@@ -189,12 +197,55 @@ begin
       List.Add(-I-1);
     end;
 end;
+{ One design line for both carriageways, pavements and adjoining terrain.
+  The spatial grid and the sampler are identical to the surveyed-way path.
+  An axis can span OSM splits and tile borders. It ends on land, before the
+  bridge mouth. EndFade avoids projecting the last level into the pier. }
+procedure TMeasuredRoadHeight.AddCorridor(const Axis:array of TDesignPoint;
+  Width,Feather,EndFade:Double);
+var I,J:Integer;P:TMeasuredProfile;A,B:TLatLon;S,L:Double;
+begin
+  if (Length(Axis)<2) or (Width<=0) or (Feather<=0) then Exit;
+  P:=Default(TMeasuredProfile);P.Width:=Width;P.Feather:=Feather;
+  P.MaxExtent:=Width*0.5;P.EndFade:=EndFade;
+  J:=Length(FProfiles);SetLength(FProfiles,J+1);S:=0;
+  SetLength(P.Stations,Length(Axis));
+  A:=TLatLon.Make(Axis[0].Lat,Axis[0].Lon);
+  P.Stations[0].Height:=Axis[0].H;
+  for I:=1 to High(Axis) do begin
+    B:=TLatLon.Make(Axis[I].Lat,Axis[I].Lon);L:=A.DistanceTo(B);
+    AddSegment(A,B,Axis[I-1].H,Axis[I].H,S,S+L,J,P);
+    S+=L;P.Stations[I].AtM:=S;P.Stations[I].Height:=Axis[I].H;A:=B
+  end;
+  FProfiles[J]:=P
+end;
+
+procedure TMeasuredRoadHeight.AddCatalogue(Dataset:TOSMDataset);
+const
+  {$I landmarks/GardenRingProfile.inc}
+var W:TOSMWay;N:TOSMNode;I:Integer;
+begin
+  { A way which crosses the tile seam enables the same profile on both
+    sides. Explicit per-way surveys have priority over a design line. }
+  W:=Dataset.FindWay(344165599);
+  if (W=nil) or (Length(W.NodeRefs)<2) or not W.Tags.HasKey('highway') then Exit;
+  N:=Dataset.FindNode(W.NodeRefs[0]);
+  if (N=nil) or (Abs(N.Position.Lat-55.752)>0.003) or
+     (Abs(N.Position.Lon-37.656)>0.003) then Exit;
+  for I:=0 to High(YauzaWays) do begin
+    W:=Dataset.FindWay(YauzaWays[I]);
+    if (W<>nil) and (W.Tags.Get(MEASURED_ROAD_HEIGHT_TAG)<>'') then Exit
+  end;
+  AddCorridor(YauzaDescent,45,43,52)
+end;
+
 constructor TMeasuredRoadHeight.Create(Dataset:TOSMDataset);
 var W:TOSMWay;N:TOSMNode;P:TMeasuredProfile;J:TJSONData;I,K,ProfileIndex:Integer;
   Prev,LL,A,B:TLatLon;Along,L,Lo,Hi,T0,T1,H0,H1:Double;
 begin
   inherited Create;FCells:=TCells.Create([doOwnsValues]);
   if Dataset=nil then Exit;
+  AddCatalogue(Dataset);
   for W in Dataset.Ways.Values do begin
     if W.Tags.Get(MEASURED_AREA_HEIGHT_TAG)<>'' then
       AddArea(ReadMeasuredAreaText(W.Tags.Get(MEASURED_AREA_HEIGHT_TAG)));
@@ -253,10 +304,11 @@ begin
   H0:=CrossHeight(P.Banks[Lo],E0);H1:=CrossHeight(P.Banks[Hi],E1);
   Result:=H0+(H1-H0)*T;Extent:=E0+(E1-E0)*T;
 end;
-function TMeasuredRoadHeight.TargetGeo(const P:TLatLon;out Height,Weight:Single):Boolean;
+function TMeasuredRoadHeight.TargetGeo(const P:TLatLon;out Height,Weight:Single;
+  SurveyOnly:Boolean):Boolean;
 var List:TIndices;I:Integer;S:TSegment;AX,AZ,BX,BZ,T,D,Best,H:Double;
   Core:Boolean;U,W,SumW,SumH,SegmentHeight,Extent,Offset,Len,Envelope:Double;
-  AreaW,AreaSumW,AreaSumH:Double;
+  AreaW,AreaSumW,AreaSumH,Fade,AtM:Double;
 begin
   Result:=False;Height:=0;Weight:=0;
   if not FCells.TryGetValue(CellKey(Floor(P.Lon*CELL_DEG),Floor(P.Lat*CELL_DEG)),List) then Exit;
@@ -266,10 +318,12 @@ begin
     AreaW:=Max(AreaW,W);AreaSumW+=W;AreaSumH+=W*FAreas[-I-1].Height;
   end;
   if AreaW>=1 then begin Height:=AreaSumH/AreaSumW;Weight:=1;Exit(True) end;
-  Best:=1e100;H:=0;Core:=False;SumW:=0;SumH:=0;
+  Fade:=1;Best:=1e100;H:=0;Core:=False;SumW:=0;SumH:=0;
   for I in List do begin
     if I<0 then Continue;
-    S:=FSegments[I];AX:=(P.Lon-S.A.Lon)*DEG_M*S.CosLat;AZ:=(P.Lat-S.A.Lat)*DEG_M;
+    S:=FSegments[I];
+    if SurveyOnly and (FProfiles[S.ProfileIndex].EndFade>0) then Continue;
+    AX:=(P.Lon-S.A.Lon)*DEG_M*S.CosLat;AZ:=(P.Lat-S.A.Lat)*DEG_M;
     BX:=(S.B.Lon-S.A.Lon)*DEG_M*S.CosLat;BZ:=(S.B.Lat-S.A.Lat)*DEG_M;
     T:=EnsureRange((AX*BX+AZ*BZ)/(BX*BX+BZ*BZ),0,1);D:=Hypot(AX-BX*T,AZ-BZ*T);
     if D>=FProfiles[S.ProfileIndex].MaxExtent+S.Feather then Continue;
@@ -292,7 +346,14 @@ begin
     Weight:=Max(Weight,Envelope);
     if D>=Best then Continue;
     Best:=D;H:=SegmentHeight;Core:=D<=S.HalfWidth;
+    Fade:=1;
+    with FProfiles[S.ProfileIndex] do if EndFade>0 then begin
+      AtM:=S.At0+T*(S.At1-S.At0);
+      Fade:=EnsureRange(Min(AtM,Stations[High(Stations)].AtM-AtM)/EndFade,0,1);
+      Fade:=Fade*Fade*(3-2*Fade)
+    end;
   end;
+  Weight:=Weight*Fade;
   if (not Core) and (SumW>0) then H:=SumH/SumW;
   if AreaW>0 then begin
     W:=AreaW+Weight*(1-AreaW);

@@ -29,6 +29,7 @@ type
     procedure Advance;
     function GetStage:TWorkoutSegment;
     function GetTarget:Double;
+    function StagePowerAt(const TimeInStage:Double):Double;
     function GetStagePower:Double;
     function GetAutoPauseDelay:Double;
     function GetRemaining:Double;
@@ -52,6 +53,8 @@ type
     function AllowsKeyboardPower:Boolean;
     function CanHoldErgOnSignalLoss(PowerAgeSec:Double):Boolean;
     function NeedsTrainerControl:Boolean;
+    { Read-only forecast, clamped to the end of the current stage. }
+    function TargetWattsAhead(const Seconds:Double):Double;
     function TextMessage:String;
     function SaveState:TJSONObject;
     procedure RestoreState(O:TJSONObject);
@@ -376,22 +379,28 @@ begin
   if FInitialReference>0 then Result:=Result*FReference/FInitialReference;
 end;
 
-function TWorkoutPlayer.GetStagePower:Double;
+function TWorkoutPlayer.StagePowerAt(const TimeInStage:Double):Double;
 var S:TWorkoutSegment;Fraction,P:Double;
 begin
   Result:=0;S:=Stage;
   if(S=nil)or(S.Kind=wskFreeRide)then Exit;
   P:=S.PowerLow;
   if S.Kind in[wskWarmup,wskCooldown,wskRamp]then begin
-    Fraction:=0;if S.Duration>0 then Fraction:=EnsureRange(FStageTime/S.Duration,Double(0),Double(1));
+    Fraction:=0;if S.Duration>0 then Fraction:=EnsureRange(TimeInStage/S.Duration,Double(0),Double(1));
     P:=S.PowerLow+(S.PowerHigh-S.PowerLow)*Fraction;
   end;
   if IsNan(P)or IsInfinite(P)then Exit;
   if P>0 then Result:=P;
 end;
 
+function TWorkoutPlayer.GetStagePower:Double;
+begin Result:=StagePowerAt(FStageTime);end;
+
+function TWorkoutPlayer.TargetWattsAhead(const Seconds:Double):Double;
+begin Result:=StagePowerAt(FStageTime+Max(0.0,Seconds))*FReference*FIntensity;end;
+
 function TWorkoutPlayer.GetTarget:Double;
-begin Result:=GetStagePower*FReference*FIntensity;end;
+begin Result:=TargetWattsAhead(0);end;
 
 function TWorkoutPlayer.GetAutoPauseDelay:Double;
 begin

@@ -5,6 +5,11 @@ unit Osm3dRoadSurface;
 interface
 
 const ROAD_MAX_LANES = 32;
+  { Shared by the cut-and-cover mesh and the ride corridor. Metres. }
+  TUNNEL_LINING_MIN_WIDTH = 6.3;
+  TUNNEL_WALL_RUN = 160.0;
+  TUNNEL_WALL_TOE = 0.18;
+  TUNNEL_WALL_BATTER = 0.29;
   ROAD_SURFACE_UNKNOWN = 0;
   ROAD_SURFACE_ASPHALT = 1;
   ROAD_SURFACE_OTHER = 2;

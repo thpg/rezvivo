@@ -74,12 +74,20 @@ void main() {
     // At grazing incidence the solar disc projects to a much wider
     // penumbra on the receiver. Vary weights on a fixed lattice: rounding
     // scaled offsets used to count one noisy ray pair up to nine times.
-    float incidence=abs(dot(mat3(invView)*n,normalize(sun.xyz)));
+    vec3 surface=mat3(invView)*n;
+    float incidence=abs(dot(surface,normalize(sun.xyz)));
     float contact=clamp(radius*.35,.85,3.5);
     float projected=min(2.6,radius*.35/max(.035,incidence));
     float support=mix(max(contact,projected),contact,smoothstep(.04,.18,incidence));
+    float pixel=pixelWorldSize(eye,size);
+    // When window reveals project to a single sample, their shadow
+    // should cover only a fraction of that pixel. Reconstruct visibility
+    // across the shallow step between frame and wall, keeping silhouettes
+    // separated by depth. Use the same footprint and taps as before.
+    float facade=(1.-smoothstep(.16,.42,abs(surface.y)))*smoothstep(.035,.115,pixel);
+    support=max(support,mix(.85,2.25,facade));
     float falloff=1.6/(support*support);
-    float tolerance=max(.012,pixelWorldSize(eye,size)*.65);
+    float tolerance=max(.012,pixel*mix(.65,1.95,facade));
     float sum=0.,weights=0.;
     for(int y=-border;y<=border;++y)for(int x=-border;x<=border;++x) {
         ivec2 q=clamp(p+ivec2(x,y),ivec2(0),size-1);

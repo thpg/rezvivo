@@ -2,7 +2,7 @@ program InterchangeGeometryTests;
 {$mode objfpc}{$H+}
 uses SysUtils, Math, CastleVectors, Osm3dGeoMath, Osm3dGeomTerrain,
   Osm3dBankMesh,Osm3dGeomBuildings,Osm3dGaragePortals, Osm3dGeomMesh, Osm3dGeomRoads, Osm3dCarveGround, Osm3dCarveLattice, Osm3dGroundComposite,
-  Osm3dGeomFences, Osm3dBridgeDetails, Osm3dBridgeForks,
+  Osm3dAvenueJoins, Osm3dRoadSurface, Osm3dGeomFences, Osm3dBridgeDetails, Osm3dBridgeForks,
   Osm3dTrafficHeights, Osm3dVehicleData, Osm3dGeoTileGrid, Osm3dHeightmap,
   Osm3dOsmData, Osm3dJunctionGrades, Osm3dRailGrades, Osm3dRailPower,
   Osm3dGroundSurfaceQuery, Osm3dGeomTunnels,Osm3dTunnelClearance,Osm3dOsmIndex,
@@ -124,6 +124,207 @@ begin
     Check(Positive,'contact line continues through the span')
   finally M.Free;Q.Free;C.Free end
 end;
+procedure TestOpposingPavement;
+var Grid:TGeoTileGrid;HM:THeightmap;DS:TOSMDataset;Proj:TLocalProjection;
+    B:TBridgeSpecArray;Roads:TRoadCenterlineSegArray;Grades:TJunctionGrades;
+    Box:TLatLonBox;Terrain:TTerrainSampler;I,J,Pass:Integer;W:TOSMWay;
+    Y:array[0..2] of Single;
+begin
+  Grid:=TGeoTileGrid.Create(15,256,55.75);
+  Box:=Grid.TileBox(Grid.TileAt(TLatLon.Make(55.75,37.6)));
+  Proj:=TLocalProjection.Create(Box.Center);
+  HM:=THeightmap.Create(256,256,Box);DS:=TOSMDataset.Create;Terrain:=nil;
+  try
+    for J:=0 to 255 do for I:=0 to 255 do HM[I,J]:=19+(I-127.5)*0.15;
+    Terrain:=TTerrainSampler.Create(HM,Proj,2,15,1,nil,nil,nil);
+    SetLength(B,0);SetLength(Roads,3);
+    for I:=0 to 2 do with Roads[I] do begin
+      WayId:=100+I;Width:=17.1;
+      W:=TOSMWay.Create(WayId);W.Tags.Add('highway','primary');W.Tags.Add('oneway','yes');
+      Traffic.Flags:=TRAFFIC_KNOWN or TRAFFIC_MOTOR or TRAFFIC_FORWARD;
+      Traffic.NodeA:=20+2*I;Traffic.NodeB:=21+2*I;
+      SetLength(W.NodeRefs,2);W.NodeRefs[0]:=Traffic.NodeA;W.NodeRefs[1]:=Traffic.NodeB;
+      DS.AddWay(W)
+    end;
+    { No ramps, forks or junctions. Reverse which way has the lower ID.
+      Only the two ribbons sharing asphalt need to agree on their grade. }
+    for Pass:=0 to 1 do begin
+      for I:=0 to 2 do with Roads[I] do begin
+        X0:=7.65*(2*((I+Pass) mod 2)-1);
+        Z0:=120*Sign(X0);
+        if I=2 then X0:=64;
+        X1:=X0;Z1:=-Z0;
+        Y[I]:=Terrain.SampleAtXZ(Proj,X0,0)
+      end;
+      Check(Abs(Y[0]-Y[1])>0.6,'reference hillside is steep enough');
+      Grades:=BuildJunctionGrades(Roads,B,DS,Terrain,Proj);
+      for J:=1 to 9 do begin
+        Check(Abs(JunctionHeight(Grades,0,J/10,Y[0])-
+          JunctionHeight(Grades,1,1-J/10,Y[1]))<0.16,'shared central pavement changes level');
+        Check(Abs(JunctionHeight(Grades,2,J/10,Y[2])-Y[2])<0.001,'detached carriageway pulled to median')
+      end;
+      Roads[1].Z0:=Roads[0].Z0;Roads[1].Z1:=Roads[0].Z1;
+      Grades:=BuildJunctionGrades(Roads,B,DS,Terrain,Proj);
+      Check(Abs(JunctionHeight(Grades,0,0.5,Y[0])-Y[0])<0.001,'unrelated same-way grade altered')
+    end
+  finally Terrain.Free;HM.Free;Proj.Free;DS.Free;Grid.Free end
+end;
+function SlopingAvenue(Context:Pointer; X,Z:Single; Owner:Int64; out Height:Single):Boolean;
+begin
+  Height:=150+X*0.06;
+  if Owner=2 then Height:=Height-0.1;
+  Result:=(Context=nil);
+end;
+procedure TestAvenueJoins;
+var A,B,C,D,X,Y,Z:TRoadCenterlineSeg;Plan,Reverse:TAvenueJoin;I:Integer;
+    S:TRoadCenterlineSegArray;G:TAvenueGrades;H:Single;
+  function Arm(Id,First,Last:Int64;X0,Z0,X1,Z1,W:Single):TRoadCenterlineSeg;
+  begin
+    Result:=Default(TRoadCenterlineSeg);Result.WayId:=Id;
+    Result.X0:=X0;Result.Z0:=Z0;Result.X1:=X1;Result.Z1:=Z1;Result.Width:=W;
+    Result.Traffic.NodeA:=First;Result.Traffic.NodeB:=Last;
+    Result.Traffic.Flags:=TRAFFIC_KNOWN or TRAFFIC_MOTOR or TRAFFIC_FORWARD;
+    Result.Surface.Asphalt:=ROAD_SURFACE_ASPHALT;
+  end;
+  procedure Ordered(const Strip:TRibbonEdgePointArray);
+  var J:Integer;
+  begin
+    Check(Length(Strip)>=2,'missing junction strip');
+    for J:=0 to High(Strip) do begin
+      Check(Strip[J].Right.Z<Strip[J].Left.Z-0.1,'inverted junction strip');
+      if J<>0 then Check((Strip[J].Right.X>Strip[J-1].Right.X+0.05) and
+        (Strip[J].Left.X>Strip[J-1].Left.X+0.05),'folded join')
+    end
+  end;
+begin
+  A:=Arm(1,11,12,-30,1,0,0,17.1);
+  B:=Arm(2,12,13,0,0,25,0,10.5);
+  C:=Arm(3,12,14,0,0,30,4.8,7.5);
+  D:=Default(TRoadCenterlineSeg);
+  Check(BuildAvenueJoin(A,B,C,26,Plan),'missing diverging join');
+  Ordered(Plan.Seam);Ordered(Plan.Shoulders[0]);Ordered(Plan.Shoulders[1]);
+  Check(Plan.Shoulders[0][High(Plan.Shoulders[0])].Left.Z>7,'lane cut back through ramp');
+  Check(Plan.Shoulders[1][High(Plan.Shoulders[1])].Right.Z> -5.25,'join extends outside through lane');
+  X:=Arm(1,12,11,0,0,-30,1,17.1);Y:=Arm(2,13,12,25,0,0,0,10.5);
+  Z:=Arm(3,14,12,30,4.8,0,0,7.5);
+  Check(BuildAvenueJoin(Y,X,Z,26,Reverse),'missing merging join');
+  for I:=0 to High(Plan.Shoulders[0]) do
+    Check(Abs(Plan.Shoulders[0][I].Left.Z-Reverse.Shoulders[0][I].Left.Z)<0.001,'asymmetric merge');
+  Check(BuildAvenueJoin(A,B,D,20,Plan),'ordinary lane change');
+  Check(not BuildAvenueJoin(A,B,Z,20,Plan),'inbound ramp covered on split');
+  C.Traffic.Layer:=1;
+  Check(not BuildAvenueJoin(A,B,C,20,Plan),'joined two layers');
+  C.Traffic.Layer:=0;C.Traffic.Flags:=C.Traffic.Flags or TRAFFIC_TUNNEL;
+  Check(not BuildAvenueJoin(A,B,C,20,Plan),'paved a tunnel');
+  B.Surface.WidthStart:=12;
+  Check(not BuildAvenueJoin(A,B,D,20,Plan),'overrode measured width');
+  B.Surface.WidthStart:=0;B.X1:=3;
+  Check(not BuildAvenueJoin(A,B,D,20,Plan),'overran a short arm');
+  B.X1:=25;B.Z1:=15;
+  Check(not BuildAvenueJoin(A,B,D,20,Plan),'paved a sharp bend');
+  B.Z1:=0;B.Traffic.NodeA:=42;
+  Check(not BuildAvenueJoin(A,B,D,20,Plan),'unrelated endpoints joined');
+  SetLength(S,3);SetLength(G,1);
+  S[0]:=Arm(1,11,12,0,0,24,0,17.1);
+  S[1]:=Arm(1,12,13,24,0,48,0,17.1);
+  S[2]:=Arm(2,14,15,48,-16,0,-16,17.1);
+  Check(FitAvenueGrade(S,1,2,@SlopingAvenue,nil,G[0]),'shared cross-section');
+  for I:=-24 to 8 do begin
+    H:=151.9;ApplyAvenueGrade(G,19.5,I,H);
+    Check(Abs(H-151.12)<0.001,'U-turn has its own grade');
+  end;
+  H:=150;ApplyAvenueGrade(G,19.5,26,H);
+  Check(H=150,'outside bank moved');
+  ApplyAvenueGrade(G,0,0,H);
+  Check(H=150,'junction endpoint moved');
+  Check(not FitAvenueGrade(S,1,2,@SlopingAvenue,@H,G[0]),'measured road modified');
+  SetLength(S,4);S[3]:=Arm(1,13,16,48,0,168,12,17.1);
+  Check(not FitAvenueGrade(S,1,2,@SlopingAvenue,nil,G[0]),'graded around a bend');
+  Check(FitAvenueGrade(S,1,2,@SlopingAvenue,nil,G[0],13),'bounded straight portion rejected');
+  Check(not FitAvenueGrade(S,1,2,@SlopingAvenue,nil,G[0],17),'missing node ignored');
+  SetLength(S,3);
+  S[2].Traffic.Layer:=1;
+  Check(not FitAvenueGrade(S,1,2,@SlopingAvenue,nil,G[0]),'grade shared across layers');
+  S[2]:=Arm(2,14,15,48,-20,0,-20,17.1);
+  Check(not FitAvenueGrade(S,1,2,@SlopingAvenue,nil,G[0]),'grade shared across island');
+  S[2]:=Arm(2,14,15,0,-16,48,-16,17.1);
+  Check(not FitAvenueGrade(S,1,2,@SlopingAvenue,nil,G[0]),'same direction merge graded as U-turn');
+  S[2]:=Arm(2,11,15,0,0,4,0.6,4);
+  Check(FitExitGrade(S,1,2,11,@SlopingAvenue,nil,G[0]),'same-level turning lane');
+  H:=150;ApplyAvenueGrade(G,12,8,H);
+  Check(Abs(H-150.72)<0.001,'exit corner has an independent step');
+  H:=150;ApplyAvenueGrade(G,12,-7,H);
+  Check(H=150,'opposite road lifted at exit');
+  Check(not FitExitGrade(S,1,2,12,@SlopingAvenue,nil,G[0]),'unconnected exit accepted');
+  Check(not FitExitGrade(S,1,2,11,@SlopingAvenue,@H,G[0]),'recorded grade changed');
+  S[2].Traffic.Layer:=-1;
+  Check(not FitExitGrade(S,1,2,11,@SlopingAvenue,nil,G[0]),'exit at another level');
+  S[2]:=Arm(2,11,16,0,0,0,6,4);
+  Check(not FitExitGrade(S,1,2,11,@SlopingAvenue,nil,G[0]),'side street treated as exit')
+end;
+
+
+procedure TestJoinedApproaches;
+var Grid:TGeoTileGrid;HM:THeightmap;DS:TOSMDataset;Proj:TLocalProjection;
+    B:TBridgeSpecArray;R:TRoadCenterlineSegArray;G:TJunctionGrades;
+    Box:TLatLonBox;Terrain:TTerrainSampler;I,J,E,Pass,S:Integer;W:TOSMWay;
+    Diff,FreeDiff:Single;
+begin
+  Grid:=TGeoTileGrid.Create(15,256,55.75);
+  Box:=Grid.TileBox(Grid.TileAt(TLatLon.Make(55.75,37.6)));
+  Proj:=TLocalProjection.Create(Box.Center);
+  HM:=THeightmap.Create(256,256,Box);DS:=TOSMDataset.Create;Terrain:=nil;
+  try
+    for J:=0 to 255 do for I:=0 to 255 do HM[I,J]:=19+(I-127.5)*0.18;
+    Terrain:=TTerrainSampler.Create(HM,Proj,2,15,1,nil,nil,nil);
+    SetLength(B,2);SetLength(R,2);
+    for I:=0 to 1 do with R[I] do begin
+      WayId:=100+I;RibbonId:=500+I;Width:=10;
+      W:=TOSMWay.Create(WayId);W.Tags.Add('highway','primary');W.Tags.Add('oneway','yes');
+      Traffic.Flags:=TRAFFIC_KNOWN or TRAFFIC_MOTOR or TRAFFIC_FORWARD;
+      Traffic.NodeA:=20+2*I;Traffic.NodeB:=21+2*I;
+      SetLength(W.NodeRefs,2);W.NodeRefs[0]:=Traffic.NodeA;W.NodeRefs[1]:=Traffic.NodeB;
+      DS.AddWay(W)
+    end;
+    for E:=0 to 1 do for Pass:=0 to 6 do begin
+      for I:=0 to 1 do begin
+        S:=2*I-1;
+        B[I]:=Span(3*S,-E*40,3*S,(1-E)*40,19,1);
+        B[I].ApproachWidth[E]:=10;B[I].WayId:=600+I;
+        if E=0 then B[I].ApprStartWayId:=R[I].RibbonId
+        else B[I].ApprEndWayId:=R[I].RibbonId;
+        SetLength(B[I].Sections,2);
+        B[I].Sections[0].OpenSide:=-S;
+        with B[I].Sections[E] do begin Negative.X:=3*S-3;Positive.X:=3*S+3 end;
+        with R[I] do begin
+          X0:=3*S;X1:=X0;Z0:=0;Z1:=80*(2*E-1);Traffic.Layer:=0
+        end
+      end;
+      B[0].JoinedTaper[E]:=Pass>=5;
+      case Pass of
+        0:B[1].Sections[0].OpenSide:=0;
+        1:B[1].Sections[E].Negative.X:=0.8;
+        2:R[1].Traffic.Layer:=1;
+        3:B[1].CenterY[E]:=21;
+        6:R[1].Traffic.Layer:=1
+      end;
+      G:=BuildJunctionGrades(R,B,DS,Terrain,Proj);
+      Diff:=Abs(JunctionHeight(G,0,15/80,0)-JunctionHeight(G,1,15/80,0));
+      case Pass of
+        0:begin FreeDiff:=Diff;Check(FreeDiff>0.14,'separate approaches must retain the hillside') end;
+        1,2:Check(Abs(Diff-FreeDiff)<0.001,'unrelated strips must not be joined');
+        3:Check(Diff>0.14,'upper span pulled to lower one');
+        4:Check(Diff<0.05,'step across a shared fork outside the deck');
+        5:for I:=0 to 1 do for J:=1 to 5 do
+          Check(Abs(JunctionHeight(G,I,5*J/80,0)-19)<=0.00028*Sqr(5*J)+0.001,
+            'abrupt grade near a joined carriageway');
+        6:Check(Abs(Diff-FreeDiff)<0.001,'slope changed across layers')
+      end
+    end
+  finally Terrain.Free;HM.Free;Proj.Free;DS.Free;Grid.Free end
+end;
+
+
 procedure TestInsideJoint;
 var Grid:TGeoTileGrid;HM:THeightmap;DS:TOSMDataset;Proj:TLocalProjection;
     B:TBridgeSpecArray;Roads:TRoadCenterlineSegArray;Grades:TJunctionGrades;
@@ -255,10 +456,75 @@ begin
       Ramps[0].Seg.Traffic.NodeB:=500;Ramps[0].H1:=13+5*I;
       Ramps[1].Seg.Traffic.NodeA:=501;Ramps[1].H0:=18-5*I;
       Ramps[1].Seg.X0:=40;
-      Grades:=BuildJunctionGrades(Roads,nil,DS,Terrain,Proj,Ramps);
+      Grades:=BuildJunctionGrades(Roads,B,DS,Terrain,Proj,Ramps);
       for J:=0 to 8 do
         Check(Abs(JunctionHeight(Grades,0,J/8,19)-(13+5*I+(1-2*I)*5*J/8))<0.015,
           'short grade between opposing fixed approaches')
+    end
+  finally Terrain.Free;DS.Free;HM.Free;Proj.Free;Grid.Free end
+end;
+procedure TestGradedLanding;
+var Grid:TGeoTileGrid;HM:THeightmap;DS:TOSMDataset;Proj:TLocalProjection;
+    B:TBridgeSpecArray;R:TRoadCenterlineSegArray;F:TJunctionGrades;
+    Box:TLatLonBox;Terrain:TTerrainSampler;I,J,D,M,E,H:Integer;AtRoad,AtTip:Single;
+begin
+  Grid:=TGeoTileGrid.Create(15,256,55.75);
+  Box:=Grid.TileBox(Grid.TileAt(TLatLon.Make(55.75,37.6)));
+  Proj:=TLocalProjection.Create(Box.Center);
+  HM:=THeightmap.Create(256,256,Box);DS:=TOSMDataset.Create;Terrain:=nil;
+  try
+    for J:=0 to 255 do for I:=0 to 255 do HM[I,J]:=19;
+    Terrain:=TTerrainSampler.Create(HM,Proj,2,15,1,nil,nil,nil);
+    for D:=0 to 1 do for M:=0 to 1 do for E:=0 to 2 do begin
+      B:=nil;R:=nil;SetLength(B,3);SetLength(R,2);
+      B[0]:=Span(-80,0,80,0,19,1);
+      B[0].BridgeName:='City bridge';B[0].WayId:=77;B[0].ApprEndWayId:=42;
+      FitElevatedRoads(B);
+      B[0].ExplicitDetails:=True;
+      B[1]:=Span(20+D*66,5,86-D*66,5,18,1);
+      with B[1] do begin
+        Width:=2;Overpass:=False;WayId:=78;BridgeName:='City bridge';
+        ExplicitDetails:=True;Details.WalkwayOf:=77;
+        Mat:=GROUND_MAT_ROAD_FOOTWAY;
+        BankNode[0]:=Center[0];BankNode[1]:=Center[1];EndNodes[1-D]:=101;
+        if D=0 then ApprEndWayId:=43 else ApprStartWayId:=43
+      end;
+      B[2]:=Span(92,0,112,0,19+0.84*(2*M-1),1);
+      B[2].ApprStartWayId:=42;
+      TBridgeBuilder.JoinWalkways(B);
+      Check(B[1].WalkApproach[1-D]=42,'walk goes past its parent abutment');
+      Check(B[1].WalkApproach[D]=0,'no landing in the middle of the bridge');
+      with R[0] do begin
+        Width:=8;WayId:=42;Traffic.Flags:=TRAFFIC_MOTOR;
+        X0:=80;X1:=92;Traffic.NodeA:=22;Traffic.NodeB:=23
+      end;
+      with R[1] do begin
+        Width:=2;WayId:=43;Traffic.NodeA:=101;Traffic.NodeB:=102;
+        X0:=86;Z0:=5;X1:=136;Z1:=5
+      end;
+      if E=1 then B[1].WalkApproach[1-D]:=999;
+      if E=2 then begin
+        { Outside a bend the walk may continue a little way past a fork. }
+        R[0].X1:=84.6;
+        B[2].Center[0].X:=84.6;B[2].CenterY[0]:=19+0.322*(2*M-1)
+      end;
+      F:=BuildJunctionGrades(R,B,DS,Terrain,Proj);
+      AtRoad:=JunctionHeight(F,0,0.5,19);
+      H:=High(B[1].CenterY);
+      AtTip:=B[1].CenterY[H*(1-D)];
+      if E=2 then Check(Abs(AtTip-19.14-0.42*(2*M-1))<0.001,'continue approach grade at a fork')
+      else begin
+        Check(Abs(AtRoad-19-0.42*(2*M-1))<0.015,'approach grade unaffected by walk');
+        if E=0 then Check(Abs(AtTip-AtRoad-0.14)<0.001,'walk follows rising or falling bank')
+        else Check(Abs(AtTip-19.14)<0.001,'unrelated road cannot pull down a walkway')
+      end;
+      Check(Abs(JunctionHeight(F,1,0,19)-AtTip)<0.001,'shared bank elevation');
+      Check((Length(F[1])>1) and F[1][0].Abutment,'sidewalk abutment');
+      AtTip:=0;
+      for I:=1 to H do with B[1] do
+        AtTip+=Hypot(Hypot(Center[I].X-Center[I-1].X,Center[I].Z-Center[I-1].Z),
+          CenterY[I]-CenterY[I-1]);
+      Check(Abs(B[1].AccumLen[H]-AtTip)<0.001,'recompute walk texture distance')
     end
   finally Terrain.Free;DS.Free;HM.Free;Proj.Free;Grid.Free end
 end;
@@ -752,7 +1018,8 @@ begin
         D:=Hypot(Center[I].X-Center[I-1].X,Center[I].Z-Center[I-1].Z);
         Check(Abs(CenterY[I]-CenterY[I-1])<=D*0.205,'internal slope stays feasible')
       end;
-      F:=BuildJunctionGrades(R,nil,DS,Terrain,Proj,Ramps);
+      B:=nil;
+      F:=BuildJunctionGrades(R,B,DS,Terrain,Proj,Ramps);
       Check((R[0].Traffic.Flags and TRAFFIC_MOTOR)=0,'no new traffic permissions');
       Check(Length(Ramps)=1,'private driveway has a real connection');
       for J:=2 to 3 do for K:=0 to 10 do begin
@@ -983,7 +1250,19 @@ var S:TBridgeSpecArray;Flags,I,K,L,R,Parent,Left,Right,Open,Total:Integer;
       end;
       S[Idx].Width:=Width
     end;
-    procedure OuterInner(Arm,K:Integer;out O,I:TXZ);
+    procedure NearSplit(Idx:Integer;DX:Double);
+  begin
+    with S[Idx] do begin
+      SetLength(Center,3);SetLength(CenterY,3);SetLength(AccumLen,3);
+      Center[2]:=Center[1];CenterY[2]:=CenterY[1];
+      { 7 m combined half-width, 0.25 m/m spread. The fork ends at
+        station 28. A mapped point 14 mm later must not reverse a rail. }
+      Center[1].Z:=28.014;Center[1].X:=DX*28.014/80;
+      AccumLen[0]:=0;AccumLen[2]:=Hypot(80,DX);
+      AccumLen[1]:=Abs(Center[1].Z-Center[0].Z)*AccumLen[2]/80
+    end
+  end;
+  procedure OuterInner(Arm,K:Integer;out O,I:TXZ);
     begin
       with S[Arm].Sections[Row(Arm,K)] do
         if (S[Arm].EndNodes[0]=501)=(Arm=Left) then begin
@@ -992,13 +1271,19 @@ var S:TBridgeSpecArray;Flags,I,K,L,R,Parent,Left,Right,Open,Total:Integer;
     end;
 begin
   SetLength(S,3);
-  for Flags:=0 to 15 do begin
+  for Flags:=0 to 31 do begin
     Parent:=0;Left:=1;Right:=2;
-    if Flags>=8 then begin Parent:=2;Right:=1;Left:=0 end;
+    if (Flags and 8)<>0 then begin Parent:=2;Right:=1;Left:=0 end;
     Arm(Parent,0,-80,14,20,(Flags and 1)<>0);
     Arm(Left,-8,80,8,18,(Flags and 2)<>0);
     Arm(Right,12,80,6,20,(Flags and 4)<>0);
+    if (Flags and 16)<>0 then begin
+      S[Parent].ExplicitDetails:=True;
+      S[Parent].Details.DeckGroup:='painted-deck'
+    end;
     FitElevatedRoads(S);
+    TBridgeBuilder.AlignDetailDeckGroups(S);
+    Check(Length(S[Parent].Sections)=Length(S[Parent].Center),'joined deck survived refinement');
     Total:=0;Open:=0;
     for I:=0 to 2 do with S[I] do begin
       ValidateRamp(S[I]);
@@ -1028,6 +1313,22 @@ begin
       for I:=0 to High(F.Fences) do F.Fences[I].Free;
       C.Free
     end
+  end;
+  for Flags:=0 to 3 do begin
+    Arm(0,0,-80,14,20,False);Arm(1,-8,80,8,20,(Flags and 1)<>0);
+    Arm(2,12,80,6,20,(Flags and 2)<>0);
+    SetLength(S[0].AccumLen,2);S[0].AccumLen[1]:=80;
+    NearSplit(1,-8);NearSplit(2,12);
+    JoinElevatedRoads(S);
+    Check(Length(S[1].Sections)>4,'short-edge fork joined');
+    C:=TGroundCompositeMesh.Create;F:=Default(TFenceMeshes);
+    try
+      TBridgeBuilder.Emit(S,C,F,False,nil);
+      for K:=0 to C.TriangleCount-1 do
+        Check(TVector3.CrossProduct(C.PositionOf(C.Indices[3*K+1])-C.PositionOf(C.Indices[3*K]),
+          C.PositionOf(C.Indices[3*K+2])-C.PositionOf(C.Indices[3*K])).Y>0,
+          'no reversed triangles at a nearly coincident fork station')
+    finally C.Free end
   end;
   Arm(0,0,-80,14,20,False);Arm(1,-8,80,8,20,False);Arm(2,12,80,6,20,False);
   for I:=0 to 2 do S[I].EndNodes[0]:=I+1;
@@ -1180,6 +1481,43 @@ begin
   end
 end;
 
+procedure TestPortalPair;
+var G:TJunctionGrades;A,B,AH,BH,Factor,Prev:Single;J:Integer;
+begin
+  SetLength(G,2,2);
+  for J:=0 to 1 do begin
+    G[0][J].Y:=143.70;G[0][J].Weight:=1;
+    G[1][J].Y:=133.81;G[1][J].Weight:=1;G[1][J].PortalMix:=1
+  end;
+  AH:=JunctionProfile(G,0,0.01,140,A);
+  BH:=JunctionProfile(G,1,0.77,140,B);
+  Check((A=0) and (B=1) and (AH-BH>9.8),'separate upper and lower profiles');
+  Check(PortalGradeWeight(AH-BH,6.8,1,A,B)=0,'upper pavement dipped at tunnel');
+  Check(PortalGradeWeight(BH-AH,6.9,1,B,A)=0,'tunnel rose to upper pavement');
+  Check(PortalGradeWeight(6.5,6.9,1,A,B)=0,'outside edge of a wide junction');
+  Check(PortalGradeWeight(8,3,1,0,0)=1,'ordinary junction changed');
+  Check(PortalGradeWeight(1.15,3,1,0,1)=1,'same-level merge lost smoothing');
+  Check(PortalGradeWeight(8,3,0,1,1)=1,'outside the shoulder');
+  Check(Abs(PortalGradeWeight(8,3,0.5,0.4,0.6)-0.7)<1e-6,'double influence');
+  G[1][0].PortalMix:=0.5;G[1][1].Y:=134.01;
+  BH:=JunctionProfile(G,1,0.25,140,B);
+  Check((B=0.625) and (Abs(BH-133.86)<0.001),'contiguous profile');
+  BH:=JunctionProfile(G,1,1.5,140,B);
+  Check((B=1) and (BH>134.1),'hold endpoint while extrapolating');
+  BH:=JunctionProfile(G,1,-1,140,B);
+  Check((B=0.5) and (BH<133.8),'hold beginning while extrapolating');
+  BH:=JunctionProfile(G,2,0,140,B);
+  Check((B=0) and (BH=140),'clear missing influence');
+  Prev:=1;
+  for J:=0 to 120 do begin
+    Factor:=PortalGradeWeight(0.05*J,5,0.97,0.2,0.9);
+    Check((Factor>=0) and (Factor<=Prev+0.00001),'monotone level separation');
+    Check(Abs(Factor-PortalGradeWeight(-0.05*J,5,0.97,0.9,0.2))<1e-6,
+      'blend depends on road order');
+    Prev:=Factor
+  end
+end;
+
 procedure TestRail;
 var M:TMesh;S:TRoadCenterlineSegArray;Bag:TLatRingBag;I,J:Integer;
     X,MinX,MaxX:Single;
@@ -1204,12 +1542,13 @@ begin
   finally M.Free end
 end;
 begin
+  TestPortalPair;
   TestRailPower(True,False,22,2);
   TestRailPower(False,False,22,0);
   TestRailPower(True,False,19,0);
   TestRailPower(True,True,22,0);
-  TestThroughDeck;TestElevatedWalk;TestLanding;TestWalkOpening;TestSlopeSamples;
-  TestRailGrade;TestInsideJoint;TestPavedBank;TestBoreClearance;TestGarageWall;TestSplitTunnels;TestDrivewayTunnel;TestTouchingApproaches;TestRingStations;
+  TestThroughDeck;TestGradedLanding;TestElevatedWalk;TestLanding;TestWalkOpening;TestSlopeSamples;
+  TestRailGrade;TestOpposingPavement;TestAvenueJoins;TestJoinedApproaches;TestInsideJoint;TestPavedBank;TestBoreClearance;TestGarageWall;TestSplitTunnels;TestDrivewayTunnel;TestTouchingApproaches;TestRingStations;
   TestApproachCrossing;TestLevels;TestChannelPair;TestDeckForks;TestLaneGain;TestEntries;TestTrafficProfile;TestRail;
   WriteLn('Interchange geometry: PASS ',Checks)
 end.

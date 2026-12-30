@@ -27,7 +27,39 @@ begin
   Result := PreparedTileCpuMatches(Data, Model, Id, 42, Origin, 100, 200, 2);
 end;
 
+procedure CheckCoverage;
+var A,B,C:TGroundCoverage; I:Integer; P:TGroundRect;
 begin
+  A.Init(TGroundRect.Box(-340,-340,0,0));
+  B.Init(TGroundRect.Box(0,-340,340,0));
+  C.Init(TGroundRect.Box(0,0,340,340));
+  { An intact bridge triangle stored across an edge, a second one across
+    a corner. The surrounding terrain and water are in A. }
+  B.Surface.Include(TGroundRect.Box(-13.6,-120,4,-35));
+  C.Surface.Include(TGroundRect.Box(-20,-9,4,4));
+  A.Link(20,B.Surface);
+  A.Link(30,C.Surface);
+  A.Link(40,TGroundRect.Box(340,0,680,340));
+  Check(Length(A.Links)=2,'Only overlapping sources');
+  Check(A.Next(TGroundRect.Box(-80,-85,-80,-85),0)<0,'Interior hot path');
+  P:=TGroundRect.Box(-7,-80,-7,-80);
+  I:=A.Next(P,0);
+  Check((I>=0) and (A.Links[I].Key=20),'Bridge deck outside the owning tile');
+  Check(A.Next(P,I+1)<0,'Single source on edge');
+  P:=TGroundRect.Box(-8,-6,-8,-6);
+  I:=A.Next(P,0);
+  Check((I>=0) and (A.Next(P,I+1)>=0),'Corner must visit both sources');
+  Check(A.Next(TGroundRect.Box(-15,-80,-15,-80),0)<0,'Hub outside reach');
+  Check(A.Next(TGroundRect.Box(-15,-80,-13.5,-79),0)>=0,'Tyre straddles overlap');
+  A.Unlink(20);
+  Check((Length(A.Links)=1) and (A.Links[0].Key=30),'Evict one source');
+  A.Link(20,B.Nominal);
+  Check(A.Next(TGroundRect.Box(-7,-80,-7,-80),0)<0,'No stale deck on remount');
+  Check(A.Next(TGroundRect.Box(-0.2,-80,-0.2,-80),0)>=0,'Weld tolerance retained');
+end;
+
+begin
+  CheckCoverage;
   Model := TTileModel.Create;
   Replacement := TTileModel.Create;
   try

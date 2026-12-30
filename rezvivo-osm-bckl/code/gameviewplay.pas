@@ -11,12 +11,12 @@ uses GameRideRenderer, GameWheelContacts, GameVehicleShadows, Osm3dWheelProfile,
   CastleTransform, CastleInputs, CastleThirdPersonNavigation, CastleDebugTransform,
   CastleSceneCore, CastleColors, CastleShapes, X3DNodes, X3DFields,
   CastleQuaternions, CastleApplicationProperties, CastleRenderPrimitives,
-  GameWorkoutHud, GameWorkoutGates, GameTrainingFocus,GameTrainingWindow,GameFocusLayout,GameUiNavigation,GameEnemy, GamePhysicalAgent, GameBotAgent, GameLocalBots, GameLocalBotProfile, GameWorld, GameLoopbackSession,
+  GameWorkoutHud, GameWorkoutGates, GameWorkoutGateRoad, GameTrainingFocus,GameTrainingWindow,GameFocusLayout,GameUiNavigation,GameEnemy, GamePhysicalAgent, GameBotAgent, GameLocalBots, GameLocalBotProfile, GameWorld, GameLoopbackSession,
   GamePhysicsCommon, GameAgentControllers, GameAgentNetwork, GameMotionTrace, GameAmbientPeople, GameVehicleTraffic, GameVehicleAudioState, Osm3dVehicleData,
   TrainerData, GameRideClient, BikeParametric, GameBikeAvatar, RiderTripo,
   CastleTimeUtils,
   GameRemoteRiders, GameBLEHud, GameCameraControl, PBRTextureUnit,
-  GameCinematicCamera, GameCameraWarmup, GameRidePreparation, CastleShaderPreparation, CharacterGpuProgramPreparation, Osm3dCameraPrefetch, GameCameraTracking, GameCameraEncounters, GameCameraDetails, GameCameraRiderClearance, GameFreeCamera, GameWalkingCamera, GameScreenFX, GameTrip, GameSimClock, GameSimReplay, GameSimCameraTrack,
+  GameCinematicCamera, GameCameraWarmup, GameRidePreparation, CastleShaderPreparation, CharacterGpuProgramPreparation, Osm3dCameraPrefetch, GameCameraTracking, GameCameraEncounters, GameCameraDetails, GameCameraRiderClearance, GameTunnelCamera, GameFreeCamera, GameWalkingCamera, GameScreenFX, GameTrip, GameSimClock, GameSimReplay, GameSimCameraTrack,
   GameOsmStreaming, FitFile, GpxFile, GameRideStart, GamePath,
   Osm3dRoadMaterial, Osm3dStudioSettings, Osm3dWorldVisibility, GameTouchControls, GameSceneQualityPanel,
   GameRiderPoseControl, GameLocalRiderRuntime, GameLocalRiderCamera, WorkoutFile, VeloSiteAPI,
@@ -204,6 +204,7 @@ type
     FChaseCamActive: Boolean;
     FChaseTracking:TCameraTrackingState;
     FPeopleLens:TPeopleLensState;
+    FTunnelCameraRoads:TTunnelPassages;
     FChaseDist: Single;       { metres behind rider, negative in front }
     FChaseHeight: Single;     { meters above rider origin }
     FChaseSide: Single;       { meters lateral (+ = rider's right) }
@@ -558,6 +559,7 @@ type
     function UseSharedRiderShadows: Boolean;
     procedure ApplyChaseCameraFrame(Dt:Single=0);
     procedure ProtectFollowLens(Dt:Single);
+    procedure KeepCameraInTunnel;
     procedure ApplyWalkingCameraFrame(const Dt: Single);
     function CameraScenePrepared(Scene:TCastleScene):Boolean;
     procedure CameraResourcesInvalidated(Sender:TObject);
@@ -737,7 +739,7 @@ function CreateGameFpsControl(AOwner:TComponent):TCastleUserInterface;
 implementation
 
 
-uses Osm3dSignalPriority, Osm3dAccessoryAtlas, CharacterActors, AppRuntimePaths, RiderRuntimeAudit, RiderFrameWorkers, UiTranslations, GameRiderTraffic,GameRideRooms,GameAccountChange,GameClientUpdate,GameActivitySource,
+uses GameReadyRoutes, Osm3dSignalPriority, Osm3dAccessoryAtlas, CharacterActors, AppRuntimePaths, RiderRuntimeAudit, RiderFrameWorkers, UiTranslations, GameRiderTraffic,GameRideRooms,GameAccountChange,GameClientUpdate,GameActivitySource,
   GameRiderVisibility, CastleFrustum, CastleGLUtils, GameVectorMap,
   SysUtils, Math, jsonparser, CastleSoundEngine, CastleBoxes, CastleURIUtils, GameAudio, Osm3dSoundscape, {$IFDEF MSWINDOWS} Windows, MMSystem, {$ENDIF}
   GameVideoCapture, GameActivityAccounting, GameMenuTheme, GameRiderPalette, GameViewMenu, GameAssistantUI, GameDeviceService, BikeJSON, BikeParametric_Animation, GameSensorLog, DebugLog, RideUploadQueue, GameUserData, GameWorkoutPlayer, GameRideHistory, GameRideRecovery, GameDailyTraining,GameRideCommands,
@@ -917,7 +919,8 @@ begin
     ApplyShadowSettings separately prepares the shadow on/off transition. }
   if ((Changed - [goFrameLimit,goShadowSize,goShadowFilter,goShadowDistance,goRtxReflections,
     goWorldComplexity,goRiderComplexity,goVegetationComplexity,
-    goHair,goSoftening,goTextures])<>[]) and (ViewPlay<>nil) then begin
+    goHair,goSoftening,goTextures
+       {$ifdef ANDROID},goAntialiasing,goUpscaleSmoothing{$endif}])<>[]) and (ViewPlay<>nil) then begin
     if ViewPlay.HasActiveState then ViewPlay.InvalidateShaderLibrary('graphics settings changed');
     if ViewPlay.FCameraWarmup<>nil then ViewPlay.FCameraWarmup.InvalidateResources;
   end;
@@ -4692,13 +4695,7 @@ begin
   FAdminLayoutShown := ShowPanels;
   FAdminLayoutHeight := LayoutHeight;FAdminSceneHeight:=SceneHeight;FAdminHudBottom:=HudBottom;
   FAdminLayoutWidth:=LayoutWidth;FAdminLayoutScale:=UIScale;
-  L:=RideHudLayout(LayoutWidth,LayoutHeight);
-  if HudBottom>0 then begin
-    if LayoutWidth<640 then L.ButtonsTop:=Math.Max(L.ButtonsTop,HudBottom*UIScale+L.Margin);
-    L.RidersTop:=Math.Max(L.RidersTop,HudBottom*UIScale+L.Margin);
-    if Length(FLocalRiders)>1 then L.RidersMaxHeight:=Math.Max(0.0,LayoutHeight-L.RidersTop-12)
-    else L.RidersMaxHeight:=Math.Min(L.RidersMaxHeight,Math.Max(0.0,LayoutHeight-L.RidersTop-12));
-  end;
+  L:=RideHudLayout(LayoutWidth,LayoutHeight,HudBottom,Length(FLocalRiders)>1);
   if ShowPanels then begin
     L.RidersTop:=Math.Max(L.RidersTop,250);
     L.RidersMaxHeight:=Math.Max(RideRiderCardHeight,Math.Min(L.RidersMaxHeight,LayoutHeight-L.RidersTop-12));
@@ -4807,8 +4804,12 @@ end;
 procedure TViewPlay.BeginActivityRecord;
 var Title,WorldName:String;I:Integer;
 begin
-  Title:=ChangeFileExt(ExtractFileName(FCurrentFitPath),'');WorldName:='';
-  if FDreamWorld<>nil then begin Title:=FDreamWorld.DisplayTitle(UiLanguage);WorldName:=FDreamWorld.Id;end;
+  Title:='';WorldName:='';
+  if FDreamWorld<>nil then begin Title:=FDreamWorld.DisplayTitle(UiLanguage);WorldName:=FDreamWorld.Id end
+  else if FCurrentFitPath<>'' then
+    { Ready GPX files are named after the content hash. Use the same
+      localized catalog caption as the card, including a guest's result. }
+    Title:=ReadyRoutes.Title(FCurrentFitPath);
   if Title='' then Title:=UiText('Free ride');
   if WorldName<>'' then RememberRideMap(rmkDream,WorldName)
   else if not FPointExplore then RememberRideMap(rmkReal,FCurrentFitPath);
@@ -5698,6 +5699,7 @@ var
   CamPosV, CamDirV, CamUpV, CamClampedV: TVector3;   { manual-cam terrain clamp }
   PhysSteps: Integer;
   PhysDt, MetricsDt, CameraDt: Single;
+  GateSource:TGateRoadSource;
   TripFtp, TripCadence: Single;
   CrankInt: Single;
   LogRec: TTrainerDataRecord;     { сессия: скорость как на оверлее }
@@ -6253,6 +6255,7 @@ begin
         MainViewport.Camera.SetView(CamClampedV, CamDirV, CamUpV);
     end;
     ProtectFollowLens(CameraDt);
+    KeepCameraInTunnel;
   end;
   CaptureSimCamera;
   if HasActiveState then FActiveAvatarAgent.TracePosition(mtCamera);
@@ -6408,8 +6411,15 @@ begin
   UpdateRideAudio(SecondsPassed,PhysDt>0);
   if not FFreeExplore and (FWorkoutGates=nil) and (WorkoutPlayer.Plan<>nil) and HasActiveState then
     FWorkoutGates:=TWorkoutGates.Create(FreeAtStop,MainViewport.Items);
-  if(FWorkoutGates<>nil)and not FFocusMode and not FFreeExplore then
-    FWorkoutGates.Step(WorkoutPlayer,FActiveAvatarAgent,PhysDt,not RidePreparationHeld);
+  if(FWorkoutGates<>nil)and not FFocusMode and not FFreeExplore then begin
+    GateSource:=Default(TGateRoadSource);
+    if (FOsmStreaming<>nil) and FOsmStreaming.Active and
+      (FOsmStreaming.Session<>nil) and (FOsmStreaming.Session.Map<>nil) then begin
+      GateSource.Surface:={$ifdef FPC}@{$endif}FOsmStreaming.GroundNearYAtCpu;
+      GateSource.LoadHeight:={$ifdef FPC}@{$endif}FOsmStreaming.Session.Map.RoadLoadHeight;
+    end;
+    FWorkoutGates.Step(WorkoutPlayer,FActiveAvatarAgent,PhysDt,not RidePreparationHeld,GateSource);
+  end;
   SaveActivityCheckpoint;
   for I:=1 to High(FLocalRiders)do
     FLocalRiders[I].Checkpoint(not RidePreparationHeld,False,False);
@@ -6768,6 +6778,27 @@ begin
   MainViewport.Camera.SetView(FWalkingCam.Position,FWalkingCam.Direction,Vector3(0,1,0));
 end;
 
+{ Run last, after both the upward terrain clamp and the people clearance.
+  The replay records the resulting safe frame. The camera controller keeps
+  its original shot, including orbit, so leaving a portal restores it. }
+procedure TViewPlay.KeepCameraInTunnel;
+var Agent:TPhysicalAgent;N:Integer;P,D,U:TVector3;
+begin
+  if (FOsmStreaming=nil) or not FOsmStreaming.Active or
+     (MainViewport=nil) or (MainViewport.Camera=nil) or not HasActiveState or
+     ((FCameraMode=pcmFree) and not FChaseCamActive and not WalkingCameraActive) then Exit;
+  Agent:=FActiveAvatarAgent;
+  if (not FChaseCamActive) and Assigned(FCinematicCam) and FCinematicCam.Enabled and
+     (RiderAgent(FCameraLocalIndex)<>nil) then Agent:=RiderAgent(FCameraLocalIndex);
+  if (Agent=nil) or (Agent.State=nil) then Exit;
+  if (FOsmStreaming.Session=nil) or (FOsmStreaming.Session.Map=nil) then Exit;
+  FOsmStreaming.Session.Map.NearbyTunnelRoads(Agent.State.WorldPosition,TunnelCameraRadius,FTunnelCameraRoads,N);
+  if N=0 then Exit;
+  MainViewport.Camera.GetView(P,D,U);
+  if FitTunnelCamera(FTunnelCameraRoads,N,Agent.State.WorldPosition,Agent.State.ForwardDir,P,D,U) then
+    MainViewport.Camera.SetView(P,D,U)
+end;
+
 procedure TViewPlay.ProtectFollowLens(Dt:Single);
 var
   Lens:TPeopleLensPath;
@@ -6801,6 +6832,7 @@ begin
   if not FChaseCamActive then FCinematicCam.LensMotion(V,Aim);
   Lens.Start(FPeopleLens,P,V,Dt,Shot,FChaseCamActive);
   if FAmbientPeople<>nil then FAmbientPeople.OfferCameraPeople(Lens);
+  if FVehicleTraffic<>nil then FVehicleTraffic.OfferCameraVehicles(Lens);
   { Cinematic shots already sweep riders in KeepLensOutsideRiders. }
   if FChaseCamActive then begin
     if FBotAgents<>nil then for I:=0 to FBotAgents.Count-1 do

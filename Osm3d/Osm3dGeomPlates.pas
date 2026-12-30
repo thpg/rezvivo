@@ -2775,7 +2775,7 @@ begin
   if Atlas.Url = '' then Exit;   { без закэшированного PNG таблички не строим }
 
   { Solid=True: таблички односторонние, лицо наружу (+pltNormal). }
-  Geo := BuildCompositeIFS(Composite, 'pltUV', 'pltNormal', True, False);
+  Geo := BuildCompositeIFS(Composite, 'pltUV', 'pltNormal', True, False, True);
   if Geo = nil then Exit;
 
   Mat := TUnlitMaterialNode.Create;

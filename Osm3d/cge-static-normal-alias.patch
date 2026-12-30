@@ -1,0 +1,115 @@
+--- a/src/transform/castleinternalgeometryarrays.pas
++++ b/src/transform/castleinternalgeometryarrays.pas
+@@ -23,6 +23,11 @@
+ uses Generics.Collections,
+   CastleUtils, CastleVectors, CastleTriangles, CastleRenderOptions,
+   CastleInternalGLUtils;
++
++const
++  { Opt-in X3D metadata. Expose a static mesh's existing object-space
++    per-vertex normals under an additional GLSL input name. }
++  CastleNormalAttributeKey = 'castle.normalAttribute';
+ 
+ type
+   { Primitive geometry types. Analogous to OpenGL / OpenGLES primitives. }
+@@ -180,6 +185,7 @@
+     function GLSLAttributeIndex(const AType: TGeometryAttribType;
+       const A: TGeometryAttrib; const Index: Cardinal): PtrUInt; overload;
+   public
++    NormalAttributeAlias: String;
+     { Vertex expansion map retained after FreeData for immutable profile streams. }
+     SourceCoordinateIndices:TCardinalList;
+     constructor Create;
+--- a/src/scene/castleinternalarraysgenerator.pas
++++ b/src/scene/castleinternalarraysgenerator.pas
+@@ -24,6 +24,15 @@
+   CastleVectors;
+ 
+ type
++  { Optional immutable, procedural input. Nonzero StreamCount overrides
++    FdValue for rendering. WriteStream must be repeatable after context
++    loss and must write exactly NumComponents floats per element.
++    Unrelated FloatVertexAttribute nodes use the original path. }
++  TCastleFloatAttributeStream = class(TFloatVertexAttributeNode)
++    function StreamCount: SizeInt; virtual; abstract;
++    procedure WriteStream(const Dest: Pointer; const Stride: SizeInt); virtual; abstract;
++  end;
++
+   { Generate TGeometryArrays for a shape. This is the basis
+     of our renderer, TRenderer will pass such arrays to OpenGL.
+     Geometry must be based on coordinates when using this,
+@@ -836,6 +845,8 @@
+ begin
+   Arrays := TGeometryArrays.Create;
+   Result := Arrays;
++  if Geometry <> nil then
++    Arrays.NormalAttributeAlias := Geometry.MetadataString[CastleNormalAttributeKey];
+ 
+   { no geometry if coordinates are empty. Leave empty Arrays. }
+   if Coord = nil then Exit;
+@@ -2326,6 +2337,9 @@
+   I: Integer;
+   NumComponents: Integer;
+   AttributeName: String;
++  Stream: TCastleFloatAttributeStream;
++  Scratch: array of Single;
++  N: SizeInt;
+ begin
+   inherited;
+   for I := 0 to High(Attribs) do
+@@ -2337,6 +2351,25 @@
+     if Attribs[I].Node is TFloatVertexAttributeNode then
+     begin
+       NumComponents := TFloatVertexAttributeNode(Attribs[I].Node).NumComponents;
++      if Attribs[I].Node is TCastleFloatAttributeStream then
++      begin
++        Stream := TCastleFloatAttributeStream(Attribs[I].Node);
++        N := Stream.StreamCount;
++        if N > 0 then
++        begin
++          if Arrays.CoordinatePreserveGeometryOrder and (N = Arrays.Count) then
++            Stream.WriteStream(Pointer(Arrays.GLSLAttribute(Attribs[I].GeometryAttrib)), Arrays.AttributeSize)
++          else
++          begin
++            { The normal remapper also covers expansion into triangle soup. }
++            SetLength(Scratch, N * NumComponents);
++            Stream.WriteStream(@Scratch[0], NumComponents * SizeOf(Single));
++            SetAttrib(AttributeName, Attribs[I].GeometryAttrib, @Scratch[0], NumComponents * SizeOf(Single), N);
++            Scratch := nil;
++          end;
++          Continue;
++        end;
++      end;
+       { For NumComponents = 1, each TFloatVertexAttributeNode item is one attribute.
+         For NumComponents = 2,3,4:
+         Vector attributes in X3D are expressed using TFloatVertexAttributeNode,
+--- a/src/scene/castleinternalrenderer_meshrenderer.inc
++++ b/src/scene/castleinternalrenderer_meshrenderer.inc
+@@ -522,12 +522,27 @@
+   end;
+ 
+   procedure BindSourceCoordinates;
++  var
++    AliasAttrib: TGLSLAttribute;
+   begin
+     CurrentMeshShader.AttributeCastle_Vertex.EnableArrayVector3(Vao, Arrays.CoordinateSize, PtrUInt(Arrays.Position));
+ 
+     if Shader.NeedsNormals then
+     begin
+       CurrentMeshShader.AttributeCastle_Normal.EnableArrayVector3(Vao, Arrays.CoordinateSize, PtrUInt(Arrays.Normal));
++    end;
++
++    { An unlit effect may still consume object-space normals. The source
++      coordinate VBO is already bound here. Ignore depth-only passes that
++      optimized this input away. Opt in on static geometry only. }
++    if Arrays.NormalAttributeAlias <> '' then
++    begin
++      AliasAttrib := CurrentMeshShader.AttributeOptional(Arrays.NormalAttributeAlias);
++      if AliasAttrib.Location <> -1 then
++      begin
++        AliasAttrib.EnableArrayVector3(Vao, Arrays.CoordinateSize, PtrUInt(Arrays.Normal));
++        TrackAttribute(AliasAttrib);
++      end;
+     end;
+ 
+     if Arrays.HasTangent then

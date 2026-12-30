@@ -1483,6 +1483,7 @@ begin
       Env.ShadowPartition:=ShadowCapturePartition;
     end;
     Env.DirectBranches:=True;
+    if not Depth then Env.LensFoliageRadius:=2.8;
     Env.ViewportHeight:=Max(1,Viewport[3]);
     if Depth then begin Env.BranchSides:=4;Env.BranchSegments:=2;end
     else begin Env.BranchSides:=5;Env.BranchSegments:=3;end;

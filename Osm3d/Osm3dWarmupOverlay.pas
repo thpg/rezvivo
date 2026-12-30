@@ -1,4 +1,4 @@
-unit Osm3dWarmupOverlay;
+﻿unit Osm3dWarmupOverlay;
 
 { Оверлей «прогрева» маршрута — общая фича стримера Osm3d, одинаковая для
   Osm3dStudio и игры.
@@ -152,6 +152,7 @@ type
   private
     FOwner: TOsm3dWarmupOverlay;
     FMapHttp:THTTPFetcherWithCache;
+    FBuildStreetDetail:Boolean;
     FJoined:Boolean;
   protected
     procedure Execute; override;
@@ -308,6 +309,8 @@ uses
 constructor TWarmupRasterThread.Create(AOwner: TOsm3dWarmupOverlay);
 begin
   FOwner := AOwner;
+  { Capture on the UI thread. HideWarmup can clear FTiles before Join. }
+  FBuildStreetDetail := Length(AOwner.FTiles) = 0;
   FreeOnTerminate := False;
   FMapHttp:=THTTPFetcherWithCache.Create(AOwner.FHttp.Cache,False);
   FMapHttp.TimeoutMs:=5000;FMapHttp.MaxRetries:=1;
@@ -327,7 +330,10 @@ begin Terminate;FMapHttp.AbortAllRequests;end;
 procedure TWarmupRasterThread.Execute;
 var I,Pass:Integer;Img:TCastleImage;
 begin
-  for Pass:=0 to 1 do for I:=0 to High(FOwner.FRaster)do begin
+  { Pass 0 prefers cached detail, then the overview. Only the standalone
+    flat map should fetch raw Overpass data for a second, detailed pass.
+    The progress screen may already have the entire 3D scene prebuilt. }
+  for Pass:=0 to Ord(FBuildStreetDetail) do for I:=0 to High(FOwner.FRaster)do begin
     if Terminated then Exit;
     if(Pass=1)and(FOwner.FRaster[I].Z<FLAT_MAP_DETAIL_ZOOM)then Continue;
     Img:=nil;

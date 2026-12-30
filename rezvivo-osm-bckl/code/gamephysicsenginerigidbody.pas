@@ -92,7 +92,7 @@ begin
 
   { Направление — морковка на палке, как в kinematic }
   MoveDir := FPath.GetSmartRouteDirection(FState.WorldPosition, FState.CurrentSpeed, FixedDelta,
-    FState.LaneOffset, False, FState.TrafficLookAhead);
+    FState.LaneOffset, False, FState.TrafficLookAhead,not FState.Walking);
   SmoothRotateToDirection(MoveDir, FixedDelta, True);
   if Assigned(FProfiler) then FProfiler.Mark('dir');
 

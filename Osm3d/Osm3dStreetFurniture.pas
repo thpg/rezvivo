@@ -15,7 +15,7 @@ procedure GroundStreetFurniture(Surface:TGroundSurfaceQuery;
   var Items:TPOIInstanceArray;Signs:TMesh;var Anchors:TPlateTileAnchorArray;
   const Roads:TRoadCenterlineSegArray=nil);
 implementation
-uses Math, Osm3dGroundComposite, Osm3dGeoMath, Osm3dVehicleData;
+uses Math, Osm3dGroundComposite, Osm3dGeoMath, Osm3dVehicleData, Osm3dVergePlacement;
 
 procedure AppendStopAprons(const Items:TPOIInstanceArray;
   const Roads:TRoadCenterlineSegArray;var Paving:TLatRingBag;Data:TOSMDataset);
@@ -161,7 +161,7 @@ end;
 procedure GroundStreetFurniture(Surface:TGroundSurfaceQuery;
   var Items:TPOIInstanceArray;Signs:TMesh;var Anchors:TPlateTileAnchorArray;
   const Roads:TRoadCenterlineSegArray=nil);
-var I,J:Integer;Hit:TSurfaceHit;P,D:TVector3;StopHeight:Single;
+var I,J:Integer;Hit:TSurfaceHit;P,D:TVector3;StopHeight,Radius:Single;
 begin
   if Surface=nil then Exit;
   for I:=0 to High(Items) do with Items[I] do
@@ -170,8 +170,20 @@ begin
       pkxBench,pkxBin,pkxHydrant,pkxInfoBoard,pkxPole,pkxFountain,pkxMonument,
       pkxLampPark,pkxLampBollard,pkxLampDouble:
         if Surface.Sample(Position.X,Position.Z,Hit,False,Position.Y) then begin
-          if Hit.MaterialId<>GROUND_MAT_WATER then Position.Y:=Hit.Position.Y
-          else begin
+          if Hit.MaterialId<>GROUND_MAT_WATER then begin
+            Position.Y:=Hit.Position.Y;
+            { Preserve survey points unless the root falls on the carriageway.
+              Signals and road lamps have their own link to the traffic graph. }
+            if Hit.MaterialId in [GROUND_MAT_ROAD_MAJOR..GROUND_MAT_ROAD_SERVICE] then begin
+              case Kind of
+                pkxPole,pkxHydrant:Radius:=0.26;
+                pkxInfoBoard,pkxBin:Radius:=0.53;
+                pkxBench:Radius:=1.09;
+                else Radius:=0;
+              end;
+              if (Radius>0) and FindVerge(Hit,Surface,vpFixture,Radius,P) then Position:=P;
+            end;
+          end else begin
             { A mapped object over water can stand on the pedestrian
               deck above it. Keep ordinary land sites under flyovers. }
             if Surface.Sample(Position.X,Position.Z,Hit) and

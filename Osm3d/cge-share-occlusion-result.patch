@@ -1,0 +1,145 @@
+--- a/src/scene/castleinternalocclusionculling.pas
++++ b/src/scene/castleinternalocclusionculling.pas
+@@ -63,7 +63,8 @@
+     FViewIdentity: QWord;
+     FPreviousViewport:TVector4;
+     FPreviousViewFrame: Int64;
+-    FLastPrefetchedQuery: TGLQuery;
++    { Borrowed from the current opaque render list until EndGroupPrefetch. }
++    FLastPrefetchedGroup: TStaticOcclusionGroup;
+     function GroupNearPlaneSafe(const Group: TStaticOcclusionGroup;
+       const SceneTransform: TMatrix4): Boolean;
+     procedure AskGroup(const Group: TStaticOcclusionGroup;
+@@ -482,6 +483,21 @@
+   Result := NearDistance > 0.0001;
+ end;
+ 
++{ Read an issued query at most once. Some GLES implementations return
++  zero on the second read of a positive result, hiding the whole cluster
++  between camera cuts. Keep the answer separate from Visible, which may
++  have inherited its value from a parent. Callers still validate age,
++  pass, camera and instance before applying the answer. }
++function GroupQueryHit(const Group: TStaticOcclusionGroup): Boolean;
++begin
++  if not Group.QueryResultReady then
++  begin
++    Group.QueryHit := OcclusionQueryHit(Group.QueryId);
++    Group.QueryResultReady := True;
++  end;
++  Result := Group.QueryHit;
++end;
++
+ function TOcclusionCullingRenderer.ConfirmHiddenGroup(const Group: TStaticOcclusionGroup;
+   const SceneTransform: TMatrix4): Boolean;
+ var Frame: Int64;
+@@ -497,7 +513,8 @@
+     Leave its handle, age and renewal in GroupVisible. Never wait here. }
+   if Group.QueryAsked then
+     Result := (Group.QueryId <> GLObjectNone) and
+-      OcclusionQueryResultAvailable(Group.QueryId, True) and not OcclusionQueryHit(Group.QueryId)
++      (Group.QueryResultReady or OcclusionQueryResultAvailable(Group.QueryId, True)) and
++      not GroupQueryHit(Group)
+   else
+     Result := not Group.Visible and not Group.EvaluatedFromParent and
+       (Group.EvaluatedFrame = Frame - 1) and (Group.EvaluatedView = FViewIdentity) and
+@@ -513,6 +530,7 @@
+   Utils.SceneMatrix := CollectedShape.SceneTransform;
+   Utils.DrawBox(Group.Box);
+   glEndQuery(QueryTarget);
++  Group.QueryResultReady := False;
+   Group.QueryAsked := True;
+   Group.QueryFrame := TFramesPerSecond.RenderFrameId;
+   Group.QueryView := FViewIdentity;
+@@ -524,7 +542,7 @@
+ 
+ procedure TOcclusionCullingRenderer.BeginGroupPrefetch;
+ begin
+-  FLastPrefetchedQuery := GLObjectNone;
++  FLastPrefetchedGroup := nil;
+ end;
+ 
+ procedure TOcclusionCullingRenderer.PrefetchGroup(const CollectedShape: TCollectedShape;
+@@ -562,12 +580,13 @@
+     ownership of an unresolved old query and conservatively draw that group. }
+   if Group.QueryAsked and (Group.QueryId <> GLObjectNone) then
+   begin
+-    if not OcclusionQueryResultAvailable(Group.QueryId, True) then Exit;
++    if not Group.QueryResultReady and
++       not OcclusionQueryResultAvailable(Group.QueryId, True) then Exit;
+     Group.QueryAsked := False;
+   end;
+   if not GroupNearPlaneSafe(Group, CollectedShape.SceneTransform) then Exit;
+   AskGroup(Group, CollectedShape, Params);
+-  FLastPrefetchedQuery := Group.QueryId;
++  FLastPrefetchedGroup := Group;
+   Group.EvaluatedFrame := -1;
+   Inc(OcclusionCurrentQueries);
+ end;
+@@ -575,23 +594,23 @@
+ procedure TOcclusionCullingRenderer.EndGroupPrefetch;
+ {$ifndef CASTLE_WEBGL}
+ var
+-  SampleCount: TGLuint;
+   Started: TTimerResult;
+   Seconds: Double;
+ {$endif}
+ begin
+   {$ifndef CASTLE_WEBGL}
+-  if UseCurrentViewBatchRead and (FLastPrefetchedQuery <> GLObjectNone) then
++  if UseCurrentViewBatchRead and (FLastPrefetchedGroup <> nil) and
++     FLastPrefetchedGroup.QueryAsked and not FLastPrefetchedGroup.QueryResultReady then
+   begin
+     { A ready query guarantees readiness of earlier queries of the same
+       target (OpenGL 4.6, section 4.2). Read the LAST ACTUALLY ISSUED query
+       once, after all boxes. Without this, an early pending group can submit
+       thousands of hidden meshes and keep a moving view in perpetual reset.
+       This can wait for preceding GPU work, so measure its full wall cost.
+-      Keep ownership and evaluation untouched: normal consumers still read
+-      and validate each current-view result. No per-group waits or glFinish. }
++      Store the reply for the draw pass, which still validates its view
++      and issue frame. No per-group waits or glFinish. }
+     Started := Timer;
+-    glGetQueryObjectuiv(FLastPrefetchedQuery, GL_QUERY_RESULT, @SampleCount);
++    GroupQueryHit(FLastPrefetchedGroup);
+     Seconds := Started.ElapsedTime;
+     Inc(OcclusionCurrentSyncs);
+     OcclusionCurrentSyncSeconds := OcclusionCurrentSyncSeconds + Seconds;
+@@ -599,7 +618,7 @@
+       OcclusionCurrentSyncMaxSeconds := Seconds;
+   end;
+   {$endif}
+-  FLastPrefetchedQuery := GLObjectNone;
++  FLastPrefetchedGroup := nil;
+ end;
+ 
+ function TOcclusionCullingRenderer.GroupVisible(const Group: TStaticOcclusionGroup;
+@@ -666,7 +685,7 @@
+   CurrentResult := False;
+   if Group.QueryAsked and (Group.QueryId <> GLObjectNone) then
+   begin
+-    Available := OcclusionQueryResultAvailable(Group.QueryId, CurrentQuery);
++    Available := Group.QueryResultReady or OcclusionQueryResultAvailable(Group.QueryId, CurrentQuery);
+     if Available then
+     begin
+       if (FrameId - Group.QueryFrame <= 1) and
+@@ -674,7 +693,7 @@
+          (Group.QueryPass = Params.InternalPass) and
+          CompareMem(@Group.QueryTransform, @CollectedShape.SceneTransform, SizeOf(TMatrix4)) then
+       begin
+-        Group.Visible := OcclusionQueryHit(Group.QueryId);
++        Group.Visible := GroupQueryHit(Group);
+         CurrentResult := CurrentQuery;
+         if CurrentResult then
+         begin
+--- a/src/scene/castlesceneinternalshape.pas
++++ b/src/scene/castlesceneinternalshape.pas
+@@ -47,6 +47,9 @@
+     ParentGroup: TStaticOcclusionGroup;
+     QueryId: TGLQuery;
+     QueryAsked: Boolean;
++    { The early collector and draw pass can consult the same GPU reply.
++      Valid only for the current issue of QueryId. }
++    QueryResultReady, QueryHit: Boolean;
+     QueryFrame, EvaluatedFrame: Int64;
+     EvaluatedFromParent: Boolean;
+     QueryView, EvaluatedView: QWord;

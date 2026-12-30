@@ -2,7 +2,7 @@ program SpectatorBehaviorTests;
 {$mode objfpc}{$H+}
 { CPU-only synthetic routes and actual spectator decision state machine.
   Build with canonical app/engine source paths and private FU/FE; no GL/network. }
-uses SysUtils,Math,CastleVectors,GamePath,GameSpectatorBehavior,CharacterCheer;
+uses {$ifdef UNIX}cthreads,{$endif} SysUtils,Math,CastleVectors,GamePath,GameSpectatorBehavior,CharacterCheer;
 var Checks:Integer;
 procedure Check(Value:Boolean;const Msg:string);
 begin Inc(Checks);if not Value then raise Exception.Create(Msg)end;
@@ -11,6 +11,57 @@ begin Check(Abs(A-B)<=Tolerance,Format('%s: %.6f vs %.6f',[Msg,A,B]))end;
 function TerminalCount(const Sites:TSpectatorSites):Integer;
 var I:Integer;
 begin Result:=0;for I:=0 to High(Sites)do if Sites[I].Terminal then Inc(Result)end;
+procedure CheckDensity;
+var Site,Member,Q,People,Women:Integer;
+begin
+  {$ifdef ANDROID}
+  Check(SpectatorCapacity=8,'mobile fits two groups at the highest mobile setting');
+  {$else}
+  Check(SpectatorCapacity=24,'desktop spectator budget changed');
+  {$endif}
+  for Site:=0 to 15 do
+    for Q:=0 to 4 do begin
+      People:=0;Women:=0;
+      for Member:=0 to 7 do begin
+        if not SpectatorSelected(Site,Member,Q) then Continue;
+        Inc(People);
+        if ((Site+Member) and 3) in [0,3] then Inc(Women);
+        if Q<4 then Check(SpectatorSelected(Site,Member,Q+1),'lost an existing fan on raising density');
+      end;
+      Check(People=Q*2,'density no longer selects pairs');
+      if Q in [1,2,4] then Check(Women=Q,'unbalanced selection for the available models');
+    end;
+end;
+procedure CheckWalledVerge;
+var P,R:TGamePath; S:TSpectatorSites; I:Integer; Pos:TPathPosition;
+  V:array[0..9] of TVector3; Width:array[0..9] of Single;
+  Wall:array[0..9] of Boolean;
+begin
+  P:=TGamePath.Create; R:=TGamePath.Create;
+  try
+    for I:=0 to 9 do begin
+      V[I]:=Vector3(0,0,I*75);Width[I]:=8.7; Wall[I]:=True
+    end;
+    P.LoadFromMemory(V,Width);
+    Check(Length(BuildSpectatorSites(P,7))>=3,'open road missing spectators');
+    P.SetWalledVerge(Wall);
+    Check(Length(BuildSpectatorSites(P,7))=0,'sites inside motorway tunnel');
+    for I:=0 to 9 do Wall[I]:=(I>=2) and (I<=4);
+    P.SetWalledVerge(Wall);
+    P.CopyTo(R,True);
+    Pos.T:=0.5;
+    for I:=0 to 9 do begin
+      Pos.Segment:=I;
+      Check(P.WalledVergeAt(Pos)=((I>=1) and (I<=4)),'wall bounds');
+      Check(R.WalledVergeAt(Pos)=((I>=5) and (I<=8)),'reversed wall bounds')
+    end;
+    S:=BuildSpectatorSites(P,7);
+    Check(Length(S)>=2,'open shoulders away from tunnel');
+    for I:=0 to High(S) do Check(not P.WalledVergeAt(S[I].Position),'spectator at a wall');
+    R.LoadFromMemory(V,Width);
+    for I:=0 to 9 do begin Pos.Segment:=I;Check(not R.WalledVergeAt(Pos),'stale retaining wall') end
+  finally R.Free; P.Free end
+end;
 procedure CheckLayout;
 var P:TGamePath;Sites,Again:TSpectatorSites;I,J,Groups,Singles:Integer;
  Position:TPathPosition;Home,Center,Right,Offset:TVector3;Side,W,LastGroup:Single;Seed:Cardinal;
@@ -26,7 +77,7 @@ var P:TGamePath;Sites,Again:TSpectatorSites;I,J,Groups,Singles:Integer;
   end;
  end;
 begin
- Check(SpectatorCapacity=24,'spectator pool must remain bounded to requested24');
+ CheckDensity;
  Check(Length(BuildSpectatorSites(nil,1))=0,'nil route invented spectators');
  P:=TGamePath.Create;
  try
@@ -646,8 +697,8 @@ begin
       end;
     end;
     for I:=0 to High(Hits) do Check(Hits[I]>0,'starved spectator');
-    Check(Hits[0]>Hits[20]*2,'near motion lost priority');
-    Writeln('PASS pose budget fps=',Fps,' active=',Hits[0],' quiet=',Hits[20]);
+    Check(Hits[0]>Hits[High(Hits)]*2,'near motion lost priority');
+    Writeln('PASS pose budget fps=',Fps,' active=',Hits[0],' quiet=',Hits[High(Hits)]);
   end;
 end;
 
@@ -694,7 +745,7 @@ begin
   finally P.Free end;
 end;
 begin
- CheckVerge;CheckRestingCrowd;CheckConversationPair;CheckPoseIntervals;
+ CheckWalledVerge;CheckVerge;CheckRestingCrowd;CheckConversationPair;CheckPoseIntervals;
  CheckLostVerge(10);CheckLostVerge(30);CheckLostVerge(60);CheckLostVerge(144);
  CheckHandRelease(10);CheckHandRelease(30);CheckHandRelease(60);CheckHandRelease(144);
  CheckPasserSelection;CheckShoulderSpacing;CheckTurning;CheckStanceDecisions;CheckChangingRoles;CheckRoadsideMixture;CheckLayout;CheckJumpMotion;CheckGestures;CheckRunLifecycle(10);CheckRunLifecycle(30);CheckRunLifecycle(144);

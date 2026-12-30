@@ -5,7 +5,7 @@ unit Osm3dRoadMaterial;
 
 interface
 
-uses SysUtils, Classes, CastleVectors, X3DNodes, X3DFields, Osm3dRiderShadow, Osm3dRoadSurface;
+uses SysUtils, Classes, CastleVectors, X3DNodes, X3DFields, Osm3dAttributeRuns, Osm3dRiderShadow, Osm3dRoadSurface;
 
 type
   TRoadMaterialMode = (rmmLegacy, rmmDirect, rmmCached);
@@ -17,7 +17,7 @@ type
 
   { Lifetime follows geometry, including streamed tile eviction. Workers only
     publish immutable requests; GL work is confined to RoadMaterialRender. }
-  TRoadCoordAttribute = class(TFloatVertexAttributeNode)
+  TRoadCoordAttribute = class(TStaticFloatAttribute)
   private
     FNext: TRoadCoordAttribute;
     FPublished: Boolean;
@@ -43,6 +43,9 @@ function RoadMaterialGLSL: string;
 function RoadMaterialSamplingGLSL: string;
 function RoadMaterialRegister(AWay: Int64; AWidth: Single; MotorLanes: Integer; const Layout:TRoadLaneLayout; out Seed: Single; Condition: Integer = 0; Concrete: Boolean = False; Unpaved: Integer = 0): Integer;
 function RoadMaterialRegisterArea(Row: Integer; Condition: Integer = 0): Integer;
+{ A non-zero profile always has its lane layout. A bounded subset also
+  has virtual texture pages. Never put a direct-only handle in the atlas. }
+function RoadProfileHasPages(Profile:Integer):Boolean;inline;
 procedure SetRoadMaterialMode(Mode: TRoadMaterialMode; SavePreference: Boolean = True);
 function RoadMaterialMode: TRoadMaterialMode;
 function RoadMaterialModeName: string;
@@ -69,6 +72,11 @@ const
   BlocksPerRoad = 64;
   AreaDirectorySize = 64*64*6; // one directory per wear level, including legacy
   MaxProfiles = (TableSize*TableSize-AreaDirectorySize) div BlocksPerRoad;
+  { 16 immutable layouts per texture row keeps 32768 profiles within a
+    160 x 2048 texture, including renderers limited to 4096/8192 texels. }
+  LayoutsPerRow = 16;
+  LayoutStride = 1+(ROAD_MAX_LANES+4) div 4;
+  MaxLayouts = 32768;
   MaxMip = 4;
 
 type
@@ -133,7 +141,10 @@ var
 
 function RoadMaterialGLSL: string;
 begin
-  Result := {$I shaders/road_material.glsl.inc} + {$I shaders/unpaved_material.glsl.inc};
+  Result := '#define RP_LAYOUT_COLUMNS '+IntToStr(LayoutStride)+#10+
+    '#define RP_LAYOUTS_PER_ROW '+IntToStr(LayoutsPerRow)+#10+
+    '#define RP_PAGE_LIMIT '+IntToStr(MaxProfiles)+'.0'+#10+
+    {$I shaders/road_material.glsl.inc} + {$I shaders/unpaved_material.glsl.inc};
 end;
 
 function RoadMaterialSamplingGLSL: string;
@@ -158,7 +169,7 @@ begin
     '  float right=(idx==count-1 || (twoWay && count>2 && (abs(float(idx+1)-forward)<0.1 || abs(float(idx+1)-forward-central)<0.1))) ? 2.0 : 1.0;' + #10 +
     '  return vec4(a,b,left,right);' + #10 +
     '}' + #10 +
-    'void rp_sample(vec4 coord, vec4 style, vec2 dx, vec2 dy, vec3 viewTS,' + #10 +
+    'void rp_sample(vec4 coord, vec4 style, vec2 dx, vec2 dy, vec3 viewTS, vec2 median,' + #10 +
     '               float seam,vec2 worldP,vec2 worldDx,vec2 worldDy,' + #10 +
     '               out vec4 color, out vec4 normalData) {' + #10 +
     '  vec2 p=coord.xy;' + #10 +
@@ -172,13 +183,15 @@ begin
     '  float condition=floor(mod(style.z,128.0)/16.0);' + #10 +
     '  float unpaved=floor(style.z/1024.);' + #10 +
     '  int address=area ? int(condition)*4096+int(mod(row,64.0))*64+int(mod(block,64.0)) : 24576+int(coord.w)*64+int(mod(block,64.0));' + #10 +
-    '  vec4 entry=vec4(0); if(rp_mode>1.5 && (area || coord.w>0.5)) entry=texelFetch(rp_table,ivec2(address%1024,address/1024),0);' + #10 +
+    '  vec4 entry=vec4(0); if(rp_mode>1.5 && coord.w<RP_PAGE_LIMIT && (area || coord.w>0.5)) entry=texelFetch(rp_table,ivec2(address%1024,address/1024),0);' + #10 +
     '  bool cached=rp_mode>1.5 && (area || coord.w>0.5) && entry.x>0.5 && abs(entry.y-block)<0.1 && abs(entry.w-condition)<0.1 && (!area || abs(entry.z-row)<0.1);' + #10 +
     '  if(unpaved>.5 && abs(p.y)>width*.5)cached=false;' + #10 +
+    {$ifndef ANDROID}
     '  float surfaceHeight=0.0;' + #10 +
     '  vec2 detailP=p;' + #10 +
     '  float refine=cached ? 1.0-smoothstep(0.012,0.04,max(footprint.x,footprint.y)) : 1.0;' + #10 +
     '  if (cached && rz_complexity<1.5) refine=0.0;' + #10 +
+    {$endif}
     '  if (cached) {' + #10 +
     '    int page=int(entry.x)-1;' + #10 +
     '    vec2 cell=vec2(float(page%8),float(page/8));' + #10 +
@@ -186,6 +199,9 @@ begin
     '    vec2 at=(cell*256.0+8.0+clamp(uv,vec2(0),vec2(1))*240.0)/2048.0;' + #10 +
     '    vec2 gx=dx/vec2(16.0,width)*(240.0/2048.0);' + #10 +
     '    vec2 gy=dy/vec2(16.0,width)*(240.0/2048.0);' + #10 +
+    {$ifdef ANDROID}
+    '    // On mobile the cached albedo is already anti-aliased. No parallax pass.' + #10 +
+    {$else}
     '    // Two height taps, only where centimeter relief is visible. The' + #10 +
     '    // page apron covers the bounded offset across page boundaries.' + #10 +
     '    float reliefFade=1.0-smoothstep(0.025,0.09,max(footprint.x,footprint.y));' + #10 +
@@ -199,12 +215,31 @@ begin
     '      detailP+=ray*surfaceHeight;' + #10 +
     '      at=clamp(at,(cell*256.0+0.5)/2048.0,(cell*256.0+255.5)/2048.0);' + #10 +
     '    }' + #10 +
+    {$endif}
     '    color=textureGrad(rp_color,at,gx,gy);' + #10 +
+    {$ifdef ANDROID}
+    '    normalData=vec4(.5,.5,1.,0.);' + #10 +
+    '    float reach=rz_complexity>2.5 ? .17 : (rz_complexity>1.5 ? .09 : .04);' + #10 +
+    '    if(rz_complexity>.5 && max(footprint.x,footprint.y)<reach)' + #10 +
+    '      normalData=textureGrad(rp_normal,at,gx,gy);' + #10 +
+    {$else}
     '    normalData=textureGrad(rp_normal,at,gx,gy);' + #10 +
     '    // The 67 mm cache texel cannot decide whether a 6 mm seam is present.' + #10 +
     '    bool slab=unpaved<.5 && mod(style.z,256.)>=128. && floor(mod(style.z,16.)*.5)==5.;' + #10 +
     '    if(unpaved<.5 && !slab)refine*=max(smoothstep(0.005,0.08,1.0-normalData.z),smoothstep(0.001,0.004,abs(surfaceHeight)));' + #10 +
+    {$endif}
     '  } else { color=vec4(0); normalData=vec4(0.5,0.5,1.0,0.0); }' + #10 +
+    {$ifdef ANDROID}
+    '  // Missing pages and devices without floating-point targets use a bounded' + #10 +
+    '  // fallback. The page baker still owns full surface generation.' + #10 +
+    '  if(!cached){' + #10 +
+    '    vec2 salt=vec2(mod(style.w,251.),floor(style.w/251.));' + #10 +
+    '    float broad=rp_noise(p*vec2(.073,.242)+salt)-.5;' + #10 +
+    '    float value=(mod(style.z,256.)>=128. ? .43 : .301)-.003*condition;' + #10 +
+    '    color=vec4(vec3(value+.043*broad)*vec3(.994,.992,.99),.87);' + #10 +
+    '  }' + #10 +
+    '  if(unpaved<.5 && !area && coord.w>.5){' + #10 +
+    {$else}
     '  // The page stores centimeters per texel. Resolve subtexel fractures' + #10 +
     '  // at screen resolution nearby, smoothly returning to cached relief.' + #10 +
     '  if(refine>0.0) {' + #10 +
@@ -219,28 +254,36 @@ begin
     '  if(rz_complexity<0.5)normalData.xy=vec2(0.5);' + #10 +
     '  if(unpaved<0.5) {' + #10 +
     '    if(mod(style.z,256.)<128.)raJoin(detailP,dx,dy,style.w,max(footprint.x,footprint.y),seam,worldP,worldDx,worldDy,color,normalData);' + #10 +
-    '    rp_finish(p,width,style,footprint,rp_laneLayout(coord,style),color,normalData);' + #10 +
+    {$endif}
+    '    rp_finish(p,width,style,footprint,rp_laneLayout(coord,style),median,color,normalData);' + #10 +
     '  }' + #10 +
+    {$ifndef ANDROID}
     '  else {' + #10 +
     '    float fineFade=1.-smoothstep(.006,.045,max(footprint.x,footprint.y));' + #10 +
     '    if(fineFade>0.)color.rgb*=1.+(rp_gritGradient(p*65.,uint(style.w)^0xf5127u).x-.5)*.12*fineFade;' + #10 +
     '  }' + #10 +
+    {$endif}
     '}' + #10;
 end;
 
 { Lock is held. Profile zero means direct evaluation. Growing by one
   would repeatedly copy all live lane layouts inside the render lock. }
-function ReserveRoadProfile:Integer;
+function RoadProfileHasPages(Profile:Integer):Boolean;
+begin
+  Result:=(Profile>0) and (Profile<MaxProfiles)
+end;
+
+function ReserveRoadProfile(Limit:Integer=MaxProfiles):Integer;
 begin
   Result:=ProfileCount;
-  if Result>=MaxProfiles then Exit(0);
+  if Result>=Limit then Exit(0);
   if Result=Length(Profiles) then
-    SetLength(Profiles,Min(MaxProfiles,2*Result));
+    SetLength(Profiles,Min(Limit,2*Result));
   Inc(ProfileCount);
 end;
 
 function RoadMaterialRegister(AWay: Int64; AWidth: Single; MotorLanes: Integer; const Layout:TRoadLaneLayout; out Seed: Single; Condition: Integer; Concrete: Boolean; Unpaved: Integer): Integer;
-var Key: string; H: QWord; I:Integer;
+var Key: string; H: QWord; I,ShapeAt:Integer;
 begin
   H := QWord(AWay);
   H := (H xor (H shr 30))*QWord($BF58476D1CE4E5B9);
@@ -251,13 +294,27 @@ begin
   Condition:=EnsureRange(Condition,0,5);Key:=Key+':wear='+IntToStr(Condition);
   Key:=Key+':concrete='+IntToStr(Ord(Concrete));
   Unpaved:=EnsureRange(Unpaved,0,5);Key:=Key+':unpaved='+IntToStr(Unpaved);
-  Key:=Key+':'+IntToStr(Layout.Count)+':'+IntToStr(Layout.BothWays)+':'+IntToStr(Round(Layout.Edge*1000));
+  ShapeAt:=Length(Key)+1;
+  Key:=Key+':'+IntToStr(Layout.Count)+':'+IntToStr(Layout.BothWays)+':'+IntToStr(Layout.Custom)+':'+IntToStr(Round(Layout.Edge*1000));
   for I:=0 to Layout.Count-1 do Key:=Key+':'+IntToStr(Round(Layout.Widths[I]*1000));
   EnterCriticalSection(Lock);
   try
     if ProfileMap.TryGetValue(Key,Result) then Exit;
     Result:=ReserveRoadProfile;
-    if Result=0 then Exit;
+    if Result=0 then begin
+      { Direct shading already has its width, wear and per-way seed in
+        the attributes. Only the exact cross section must survive cache
+        saturation. Share equal layouts, never a neighbour's texture.
+        The first extra slot is the bounded, uniform-lane fallback. }
+      if ProfileCount=MaxProfiles then ReserveRoadProfile(MaxLayouts);
+      Key:='layout'+Copy(Key,ShapeAt,MaxInt);
+      if ProfileMap.TryGetValue(Key,Result) then Exit;
+      Result:=ReserveRoadProfile(MaxLayouts);
+      if Result=0 then Exit(MaxProfiles);
+      Profiles[Result].Layout:=Layout;
+      ProfileMap.Add(Key,Result);
+      Exit
+    end;
     Profiles[Result].Width := AWidth;
     Profiles[Result].Layout := Layout;
     Profiles[Result].MotorLanes := MotorLanes;
@@ -482,15 +539,16 @@ begin
 end;
 
 procedure TCache.UploadLayouts;
-var OldTex,I,J,K,Rows,Columns,Capacity,MaxSize:Integer;
+var OldTex,I,J,K,Rows,Columns,Capacity,MaxSize,Row0,Row1:Integer;
   Data:array of Single; Sum:Single;
 begin
   if UploadedLayouts=ProfileCount then Exit;
   { Header followed by exact lane boundaries, four per texel. Allocation
     no longer scales with the narrowest lane anywhere in the session. }
-  Columns:=1+(ROAD_MAX_LANES+4) div 4;
-  Capacity:=Max(256,LayoutCapacity);
-  while Capacity<ProfileCount do Capacity:=Min(MaxProfiles,Capacity*2);
+  Columns:=LayoutStride*LayoutsPerRow;
+  Row1:=(ProfileCount+LayoutsPerRow-1) div LayoutsPerRow;
+  Capacity:=Max(16,LayoutCapacity);
+  while Capacity<Row1 do Capacity:=Capacity*2;
   glGetIntegerv(GL_MAX_TEXTURE_SIZE,@MaxSize);
   if (Columns>MaxSize) or (Capacity>MaxSize) then
     raise Exception.Create('Road lane table exceeds GL_MAX_TEXTURE_SIZE');
@@ -506,11 +564,14 @@ begin
       glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAX_LEVEL,0);
       LayoutColumns:=Columns; LayoutCapacity:=Capacity; UploadedLayouts:=0;
     end;
-    Rows:=ProfileCount-UploadedLayouts; SetLength(Data,Rows*Columns*4);
-    for I:=0 to Rows-1 do
-    with Profiles[UploadedLayouts+I].Layout do
+    { Replay the partial first row as well, so appending a profile never
+      clears previously published bounds in the same row. }
+    Row0:=UploadedLayouts div LayoutsPerRow;
+    Rows:=Row1-Row0;SetLength(Data,Rows*Columns*4);
+    for I:=Row0*LayoutsPerRow to ProfileCount-1 do
+    with Profiles[I].Layout do
     begin
-      K:=I*Columns*4; Data[K]:=Count; Data[K+1]:=Edge;
+      K:=(I-Row0*LayoutsPerRow)*LayoutStride*4; Data[K]:=Count; Data[K+1]:=Edge;
       Data[K+2]:=BothWays; Data[K+3]:=Custom;
       if Custom=0 then Continue;
       Sum:=Edge; Data[K+4]:=Sum;
@@ -518,7 +579,7 @@ begin
         Sum:=Sum+Widths[J];Data[K+5+J]:=Sum;
       end;
     end;
-    glTexSubImage2D(GL_TEXTURE_2D,0,0,UploadedLayouts,Columns,Rows,GL_RGBA,GL_FLOAT,@Data[0]);
+    glTexSubImage2D(GL_TEXTURE_2D,0,0,Row0,Columns,Rows,GL_RGBA,GL_FLOAT,@Data[0]);
     UploadedLayouts:=ProfileCount;
   finally glBindTexture(GL_TEXTURE_2D,OldTex) end;
 end;
@@ -673,7 +734,7 @@ begin
       Dz:=Max(Max(R.MinZ-Focus.Z,Focus.Z-R.MaxZ),0.0);
       Distance:=Dx*Dx+Dz*Dz;
       Inc(RequestCount); ClosestSquared:=Min(ClosestSquared,Distance);
-      if (Distance>RadiusSquared) or (R.Profile<=0) or (R.Profile>=ProfileCount) then Continue;
+      if (Distance>RadiusSquared) or not RoadProfileHasPages(R.Profile) or (R.Profile>=ProfileCount) then Continue;
       Address:=PageAddress(R.Profile,R.Block);
       if not WantedByAddress.TryGetValue(Address,Index) or (Index>=WantedCount) or
          (Wanted[Index].Address<>Address) then begin
@@ -815,7 +876,8 @@ function RoadMaterialDebug: string;
 begin
   EnterCriticalSection(Lock);
   try
-    Result:='mode='+RoadMaterialModeName+' profiles='+IntToStr(ProfileCount-1);
+    Result:='mode='+RoadMaterialModeName+' profiles='+IntToStr(Min(ProfileCount,MaxProfiles)-1)
+      +' direct_layouts='+IntToStr(Max(0,ProfileCount-MaxProfiles-1));
     if Cache<>nil then
       Result:=Result+Format(' pages_generated=%d hits=%d misses=%d submit_ms=%.3f failed=%s',
         [Cache.Generated,Cache.Hits,Cache.Misses,Cache.LastSubmitMs,BoolToStr(Cache.Failed,True)])+

@@ -22,7 +22,15 @@ and ride records.
 [Report an issue on the website](https://rezvivo.com/feedback) or
 [GitHub Issues](https://github.com/thpg/rezvivo/issues) · [License](LICENSE)
 
-## What's new in 0.8.3-beta.1
+## What's new in 0.8.4-beta.1
+
+Open **Routes → Real roads** and choose **Moscow — Garden Ring** for a 15.45 km loop through central Moscow. Ride past the street façades, through five tunnels and across two bridges over the Moskva River.
+
+- **Android** starts with a lighter road surface shader and renders the 3D view at 50% of the screen width and height. The dashboard and menus stay at native resolution. Upgrades keep custom graphics settings. If your profile matches the old defaults exactly, it switches to the new scale once. You can change it under **Graphics**.
+- **City riding** has smoother approaches to bridges, steadier shadows on façades and a camera that stays inside tunnels. Riders plan their path around traffic earlier at junctions.
+- **Workouts** show the next gate 20 seconds before an interval change. The game uses your current effort, upcoming targets and the road gradient to predict where to place it.
+
+### Highlights from 0.8.3
 
 Open **History**, choose a ride and select **Ride charts**. Drag across a climb or an interval to zoom in. Move the cursor to compare power, heart rate, cadence and speed at the same instant. If you recorded a second power meter, you can see both readings and the difference between them. Charts are also available on your [ride page](https://rezvivo.com/me/rides).
 
@@ -57,7 +65,7 @@ Open **History**, choose a ride and select **Ride charts**. Drag across a climb 
 
 <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.8.0-alpha.1/start.png"><img src="docs/screenshots/0.8.0-alpha.1/start-preview.webp" alt="New start menu and ride setup" width="900"></a>
 
-[More screenshots](#screenshots) · [Watch the rides](#videos) · [Release notes](https://github.com/thpg/rezvivo/releases/tag/v0.8.3-beta.1)
+[More screenshots](#screenshots) · [Watch the rides](#videos) · [Release notes](https://github.com/thpg/rezvivo/releases/tag/v0.8.4-beta.1)
 
 ## Features
 
@@ -79,8 +87,8 @@ Read the guide below or [browse all features on the website](https://rezvivo.com
 
 3. **Routes.** Import FIT and GPX files, create routes on the map, keep a personal library or
     choose from a server catalogue that checks for updates. Prepare routes in advance and check
-    their cached data. REZVIVO remembers your last choice; a fresh installation starts with
-    Krylatskoye Island.
+    their cached data. A fresh installation offers Krylatskoye Island and the Moscow Garden Ring.
+    REZVIVO remembers your last choice.
 
 4. **Dream Worlds.** Ride and explore a castle island, Lighthouse Island with its coastal pines and stone sea wall, a forested mountain,
     a futuristic district, a red canyon or Demo-world, an environment showcase. You can also
@@ -121,7 +129,7 @@ Read the guide below or [browse all features on the website](https://rezvivo.com
 
 10. **Automatic workout cues.** Start and resume by pedalling. Workouts pause after 5 seconds
     without pedalling, or 15 seconds in recovery and free-ride sections. Coloured gates appear
-    before interval changes, with audio cues and a countdown.
+    20 seconds before interval changes, with audio cues and a countdown.
 
 11. **Workout editor.** Create and edit workouts, import and save ZWO files. Combine warm-ups,
     cool-downs, steady efforts, power ramps, repeated intervals and free-ride sections. Set

@@ -103,6 +103,9 @@ type
     {$endif}
     FScreenComposite:Cardinal;
     FScreenStrengthUniform:Integer;
+    FEmissionComposite:array[Boolean] of Cardinal;
+    FEmissionStrength:array[Boolean] of Integer;
+    FEmissionFrames,FMultisampleEmissionFrames:QWord;
     FScreenStrength:Single;
     FScreenFilter:Integer;
     FScreenCamera:TRtxReflectionCamera;
@@ -328,9 +331,9 @@ type
     DepthRange:array[0..1]of GLdouble;
     SRGB:GLBoolean;
   end;
-procedure SaveGL(out S:TGLState);
+procedure SaveGL(out S:TGLState;TextureCount:Integer=1);
 begin
-  S.Core.Capture(1);
+  S.Core.Capture(TextureCount);
   glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY,@S.TextureArray);
   glGetFloatv(GL_COLOR_CLEAR_VALUE,@S.ClearColor[0]);glGetDoublev(GL_DEPTH_RANGE,@S.DepthRange[0]);
   S.SRGB:=glIsEnabled(GL_FRAMEBUFFER_SRGB_RTX);
@@ -570,6 +573,9 @@ begin
   ClearRtxScreenShadow;
   Inc(FScreenRevision);FScreenLastScene:=0;FScreenReuseActive:=False;
   if FScreenComposite<>0 then glDeleteProgram(FScreenComposite);FScreenComposite:=0;
+  if FEmissionComposite[False]<>0 then glDeleteProgram(FEmissionComposite[False]);
+  if FEmissionComposite[True]<>0 then glDeleteProgram(FEmissionComposite[True]);
+  FEmissionComposite[False]:=0; FEmissionComposite[True]:=0; FEmissionFrames:=0; FMultisampleEmissionFrames:=0;
   FreeAndNil(FDynamicMeshes);FDynamicMeshes:=TRtxDynamicMeshes.Create;
   if FScreenFBO<>0 then glDeleteFramebuffers(1,@FScreenFBO);FScreenFBO:=0;
   FScreenError:='';FScreenWidth:=0;FScreenHeight:=0;
@@ -1549,6 +1555,28 @@ end;
 procedure TRtxShadow.PreparePrograms;
 const Project='uniform vec3 origin,du,dv,ray;uniform float rayLength;vec4 projected(vec3 p){p-=origin;return vec4(2.*dot(p,du)/dot(du,du)-1.,2.*dot(p,dv)/dot(dv,dv)-1.,2.*dot(p,ray)/rayLength-1.,1.);}';
 var S:TGLState;Shader:UnicodeString;
+  procedure PrepareEmissionComposite(Multisample:Boolean);
+  var Header,ReadReceiver:string; Id:Cardinal;
+  begin
+    if Multisample then begin
+      if not GL_VERSION_4_0 then Exit;
+      Header:='#version 400'#10'uniform sampler2DMS receiver;'#10;
+      ReadReceiver:='texelFetch(receiver,ivec2(gl_FragCoord.xy),gl_SampleID)';
+    end else begin
+      Header:='#version 330'#10'uniform sampler2D receiver;'#10;
+      ReadReceiver:='texelFetch(receiver,ivec2(gl_FragCoord.xy),0)';
+    end;
+    Id:=ProgramFor(Header+SCREEN_EMISSION_GLSL+
+      'in vec2 uv;out vec4 color;uniform sampler2D coverage;uniform float strength;'#10+
+      'void main(){float s=clamp(texture(coverage,uv).r*strength,0.,1.);'#10+
+      '  vec4 surface='+ReadReceiver+';'#10+
+      '  color=vec4(surface.rgb*mix(vec3(1.),vec3(.42,.45,.55),s*rzReadShade(surface.a)),surface.a);}'#10);
+    glUseProgram(Id);
+    glUniform1i(glGetUniformLocation(Id,'coverage'),0);
+    glUniform1i(glGetUniformLocation(Id,'receiver'),1);
+    FEmissionStrength[Multisample]:=glGetUniformLocation(Id,'strength');
+    FEmissionComposite[Multisample]:=Id;
+  end;
 begin
   SaveGL(S);
   try
@@ -1585,6 +1613,13 @@ begin
       glUseProgram(FScreenComposite);
       glUniform1i(glGetUniformLocation(FScreenComposite,'coverage'),0);
       FScreenStrengthUniform:=glGetUniformLocation(FScreenComposite,'strength');
+      { Compile both supported colour targets during the same shader warm-up.
+        The shadow pass must only attenuate daylight. A lit tunnel, a window
+        or a lamp receives no extra sun shadow on the emitted fraction. }
+      if (GL_VERSION_4_5 or GL_ARB_texture_barrier) and Assigned(glTextureBarrier) then begin
+        PrepareEmissionComposite(False);
+        PrepareEmissionComposite(True);
+      end;
     end;
         if FRgbaCopyProgram=0 then FRgbaCopyProgram:=ProgramFor('#version 330'#10'in vec2 uv;out vec4 color;uniform sampler2D source;void main(){color=texture(source,uv);}');
     if not FStandaloneRaster then FDynamicMeshes.PreparePrograms;
@@ -1671,6 +1706,8 @@ begin
   J.Add('fence_panels',FActiveFences);J.Add('fence_skipped',FActiveSkipped);
   J.Add('cached_tree_count',FSolarCount);
   J.Add('active_origin',TJSONArray.Create([FActiveOrigin.X,FActiveOrigin.Y,FActiveOrigin.Z]));
+  J.Add('shadow_emission_frames',Int64(FEmissionFrames));
+  J.Add('shadow_multisample_emission_frames',Int64(FMultisampleEmissionFrames));
   J.Add('screen_space',FScreenShadows);J.Add('screen_ready',ScreenReady);
   J.Add('screen_frames',FScreenFrames);J.Add('screen_error',FScreenError);
   J.Add('screen_width',FScreenWidth);J.Add('screen_height',FScreenHeight);
@@ -1922,22 +1959,60 @@ begin
   end;
 end;
 procedure TRtxShadow.CompositeScreenShadows;
-var S:TGLState;
+var
+  S:TGLState;
+  Multisample:Boolean;
+  Receiver,Kind,Samples,OldMS:GLint;
 begin
   if (RtxScreenTexture=0) or not ScreenReady then Exit;
   BeginStage(3);
-  SaveGL(S);
+  SaveGL(S,2);
+  Receiver:=0; Multisample:=False; OldMS:=0;
   try
     PreparePrograms;
     if FVAO=0 then glGenVertexArrays(1,@FVAO);
-    glUseProgram(FScreenComposite);glBindVertexArray(FVAO);
+    glBindVertexArray(FVAO);
     glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,RtxScreenTexture);
-    glUniform1f(FScreenStrengthUniform,FScreenStrength);
     glDisable(GL_DEPTH_TEST);glDepthMask(GL_FALSE);glDisable(GL_CULL_FACE);
-    glEnable(GL_BLEND);glBlendEquationSeparate(GL_FUNC_ADD,GL_FUNC_ADD);
-    glBlendFuncSeparate(GL_ZERO,GL_SRC_COLOR,GL_ZERO,GL_ONE);
-    glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_FALSE);glDrawArrays(GL_TRIANGLES,0,3);
+    if S.ScreenEmission and (S.Core.DrawFbo<>0) and (FEmissionComposite[False]<>0) then begin
+      glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,
+        GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,@Kind);
+      if Kind=GL_TEXTURE then begin
+        glGetIntegerv(GL_SAMPLES,@Samples);
+        Multisample:=Samples>0;
+        if FEmissionComposite[Multisample]<>0 then
+          glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,
+            GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,@Receiver);
+      end;
+    end;
+    if Receiver<>0 then begin
+      { ARB_texture_barrier: one oversized triangle, exactly one fetch from
+        the destination texel (same sample with MSAA) and one write. Never
+        filter this attachment or read neighbours. No colour copy or extra pass. }
+      glActiveTexture(GL_TEXTURE1);
+      if Multisample then begin
+        glGetIntegerv(GL_TEXTURE_BINDING_2D_MULTISAMPLE,@OldMS);
+        glBindTexture(GL_TEXTURE_2D_MULTISAMPLE,Receiver);
+      end else glBindTexture(GL_TEXTURE_2D,Receiver);
+      glUseProgram(FEmissionComposite[Multisample]);
+      glUniform1f(FEmissionStrength[Multisample],FScreenStrength);
+      glDisable(GL_BLEND);
+      glTextureBarrier();
+      Inc(FEmissionFrames);
+      if Multisample then Inc(FMultisampleEmissionFrames);
+    end else begin
+      glUseProgram(FScreenComposite);
+      glUniform1f(FScreenStrengthUniform,FScreenStrength);
+      glEnable(GL_BLEND);glBlendEquationSeparate(GL_FUNC_ADD,GL_FUNC_ADD);
+      glBlendFuncSeparate(GL_ZERO,GL_SRC_COLOR,GL_ZERO,GL_ONE);
+    end;
+    glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_FALSE);
+    glDrawArrays(GL_TRIANGLES,0,3);
   finally
+    if Multisample and (Receiver<>0) then begin
+      glActiveTexture(GL_TEXTURE1);
+      glBindTexture(GL_TEXTURE_2D_MULTISAMPLE,OldMS);
+    end;
     RestoreGL(S);
     EndStage(3);
   end;

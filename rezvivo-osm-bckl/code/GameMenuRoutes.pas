@@ -208,6 +208,8 @@ begin
   if (FReader<>nil)and FReader.Finished then begin
     Name:=Data.Name;Data:=FReader.FData;
     if Data.Name=''then Data.Name:=Name;
+    if (Kind=rmkReal) and not Data.Invalid then
+      ReadyRoutes.ApplyCardDetails(FileName,Data.Distance,Data.Ascent,Data.Description);
     Result:=True;FRead:=True;
     if not Data.Invalid and FCheckRequested and(Kind=rmkReal)and(Length(FReader.FRoute)>1)then
       FCheck:=TOfflineReadinessTask.CreateRoute(TStudioSettings.Defaults,FReader.FRoute,FileName);

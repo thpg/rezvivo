@@ -145,6 +145,7 @@ type
     ShadowHash: QWord;
     CenterX, CenterZ: Single;
     GeoMinX,GeoMaxX,GeoMinZ,GeoMaxZ:Single; { exact tile-grid bounds, world frame }
+    GroundCoverage:TGroundCoverage;
     HasMarineWater: Boolean; { captured before the source model is released }
     Soundscape: TSoundscapeField;
     TravelRoads:TTravelRoadIndex;
@@ -291,6 +292,7 @@ type
 
     { the secondary cache: tree of batch nodes + a flat tile index }
     FBatchList: TCacheBatchList;                              { root blocks }
+    FPassagesDirty:Boolean;
     FTileIndex: specialize TDictionary<Int64, TCacheTile>;  { ключ = Tile.ToKey }
     { Строковое зеркало FTileIndex — только для путей, где ключ приходит
       строкой извне (теневые очереди стримера: PeekShadowUpload, FShadowReReq).
@@ -319,6 +321,9 @@ type
     { Плейсхолдеры загрузки (ключ = tile.ToString). }
     FLoadOwner: TCastleTransform;
     FLoadTiles: specialize TDictionary<string, TLoadTile>;
+    { Shallow terrain from the tile, bounded by the base ring. }
+    FColdPreviews: specialize TDictionary<Int64, TCastleScene>;
+    FNextColdTrim: QWord;
 
     { Vegetation owner — a CGE child of the map. }
     FVegOwner:  TCastleTransform;
@@ -388,6 +393,7 @@ type
     FRouteSnapped: TRouteLatLonArray;
     FRouteRide, FPendingRide: TRouteLatLonArray;
     FRouteRideWidths, FPendingRideWidths: TRouteWidthArray;
+    FRouteWalledVerge, FPendingWalledVerge: TRouteWalledVerge;
     FRouteRideSource, FPendingRideSource: TRouteSourceArray;
     FRideOutAndBack, FPendingOutAndBack: Boolean;
     { Per-snapped-point road width (metres); 0 = off-road. Parallel to
@@ -722,10 +728,13 @@ type
       skipped (their Y is not ground). Feeds GroundYAt. }
     procedure BuildGroundField(ACT: TCacheTile; AModel: TTileModel;
       const Curbs: TCurbMesh);
+    procedure RegisterGroundCoverage(CT:TCacheTile);
+    procedure ForgetGroundCoverage(Key:Int64);
     function ContactMaterialAt(WorldX,WorldZ,ReferenceY:Single;out AY:Single;out Material:Integer;
       Island:PBoolean=nil):Boolean;
     function ResolveGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;
-      out AY:Single;const AllowGpuPatch:Boolean):Boolean;
+      out AY:Single;const AllowGpuPatch:Boolean;MaterialId:PInteger=nil;
+      Island:PBoolean=nil):Boolean;
 
     { Приварка граничных вершин делегатных моделей к уже загруженным
       соседям ДО сборки сцены. Для каждой модели пачки, у которой ещё нет
@@ -807,7 +816,10 @@ type
     procedure SwapGreenToDetail(const AId: TGeoTileId);
 
     { eviction — detach shared nodes, then full release (per-batch) }
-    procedure EvictBatch(ABatch: TCacheBatch);
+    procedure DropColdPreview(const Id:TGeoTileId);
+    procedure KeepColdPreview(CT:TCacheTile);
+    procedure TrimColdDetail(const ACamPos:TVector3);
+    procedure EvictBatch(ABatch: TCacheBatch; KeepCover:Boolean=False);
     procedure PurgeFarBatches(const ACamPos: TVector3);
 
     { full teardown WITH release — Destroy only }
@@ -955,6 +967,7 @@ type
     property BotCrossings:TBotCrossingArray read FBotCrossings;
     property RideRoute: TRouteLatLonArray read FRouteRide;
     property RideRouteWidths: TRouteWidthArray read FRouteRideWidths;
+    property RideWalledVerge: TRouteWalledVerge read FRouteWalledVerge;
     property RideRouteSource: TRouteSourceArray read FRouteRideSource;
     property RideOutAndBack: Boolean read FRideOutAndBack;
     { Per-point road width for the snapped route (metres; 0 = off-road).
@@ -982,6 +995,8 @@ type
       under the deck, missing green Y (disappearing spheres), way flips.
       Optionally refreshes Y from resident tiles first. }
     function NearbyTravelRoads(const P:TVector3;Radius:Single):TTravelRoads;
+    procedure NearbyTunnelRoads(const P:TVector3;Radius:Single;
+      var Roads:TTunnelPassages;out RoadCount:Integer);
     function NearbyVergeObjects(const P:TVector3;Radius:Single):TVergeDiscs;
     function NearbyParkedVehicles(const P:TVector3;Radius:Single):TTileVehicles;
     function AnalyzeSnapPathJSON(ARefreshY: Boolean = True;
@@ -1053,6 +1068,7 @@ type
     function FootwayNearYAt(WorldX,WorldZ,ReferenceY:Single;out AY:Single):Boolean;
     function VergeGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;AllowFootway:Boolean;
       out AY:Single;out Available:Boolean):Boolean;
+    function RoadLoadHeight(WorldX,WorldZ,GroundY:Single):Single;
     function GroundNearYCorrAt(WorldX,WorldZ,ReferenceY:Single; out AY:Single):Boolean;
     function NearestCurbPoint(WorldX,WorldZ:Single; out P:TVector3):Boolean;
     function GroundShadowAt(WorldX, WorldZ: Single): Single;
@@ -1590,6 +1606,7 @@ begin
   FLoadOwner.Visible := WorldLayerVisible(wrlGround);
   Add(FLoadOwner);
   FLoadTiles := specialize TDictionary<string, TLoadTile>.Create;
+  FColdPreviews := specialize TDictionary<Int64, TCastleScene>.Create;
   MemBudgetInit;
   FShadowReReq := specialize TDictionary<string, Byte>.Create;
 
@@ -1930,8 +1947,10 @@ begin
 end;
 
 procedure TOsm3dStreamingMap.RefreshRenderVisibility;
-var Tile: TCacheTile;
+var Tile: TCacheTile;Preview:TCastleScene;
 begin
+  if FColdPreviews<>nil then
+    for Preview in FColdPreviews.Values do Preview.Exists:=WorldLayerVisible(wrlGround);
   if FLoadOwner <> nil then FLoadOwner.Visible := WorldLayerVisible(wrlGround);
   if FFarGround <> nil then FFarGround.Scene.Visible := WorldLayerVisible(wrlGround);
   for Tile in FTileIndex.Values do
@@ -2881,6 +2900,7 @@ begin
     Batch.Tiles.Add(CT);
     Inc(FWheelSurfaceGen);
     FTileIndex.AddOrSetValue(Assembled.Tiles[I].TileId.ToKey, CT);
+    FPassagesDirty:=True;
     FTileIndexStr.AddOrSetValue(Key, CT);   { строковое зеркало — синхронно }
     LogMain(Format('TILE mount %s at world (%.1f, %.1f)',
       [Key, CT.CenterX, CT.CenterZ]));
@@ -2952,6 +2972,7 @@ begin
         Break;
       end;
 
+    RegisterGroundCoverage(CT);
     SumX := SumX + Assembled.Tiles[I].CenterX;
     SumZ := SumZ + Assembled.Tiles[I].CenterZ;
 
@@ -3637,6 +3658,26 @@ begin
   SetLength(Result,N);
 end;
 
+procedure TOsm3dStreamingMap.NearbyTunnelRoads(const P:TVector3;Radius:Single;
+  var Roads:TTunnelPassages;out RoadCount:Integer);
+var CT:TCacheTile;Indices:array of TTravelRoadIndex;I,N:Integer;
+begin
+  RoadCount:=0;
+  if FPassagesDirty then begin
+    { Once per mount batch. Only bore segments are revisited. A query
+      never has to stitch a street together or scan the driving graph. }
+    SetLength(Indices,FTileIndex.Count);N:=0;
+    for CT in FTileIndex.Values do if CT.TravelRoads<>nil then begin
+      Indices[N]:=CT.TravelRoads;Inc(N)
+    end;
+    SetLength(Indices,N);
+    for I:=0 to N-1 do Indices[I].LinkPassages(Indices);
+    FPassagesDirty:=False;
+  end;
+  for CT in FTileIndex.Values do if CT.TravelRoads<>nil then
+    CT.TravelRoads.NearbyTunnelRoads(P.X,P.Z,Radius,Roads,RoadCount)
+end;
+
 function TOsm3dStreamingMap.NearbyTravelRoads(const P:TVector3;Radius:Single):TTravelRoads;
 var CT:TCacheTile;N:Integer;
 begin
@@ -3749,13 +3790,45 @@ begin
   Result:=ResolveGroundNearYAt(WorldX,WorldZ,ReferenceY,AY,True);
 end;
 
+{ Long bridge and tunnel faces may be stored intact in the tile containing
+  their centroid. Index actual ground extents once on mount. GPU-only tiles
+  keep the same bounds in their bin headers even after CPU arrays are freed.
+  The links contain keys, never pointers into a batch that might be evicted. }
+procedure TOsm3dStreamingMap.RegisterGroundCoverage(CT:TCacheTile);
+var Other:TCacheTile; P:TGpuGroundPart; X,Z:Single;
+begin
+  if not CT.GroundHasField then Exit;
+  CT.GroundCoverage.Init(TGroundRect.Box(CT.GeoMinX,CT.GeoMinZ,CT.GeoMaxX,CT.GeoMaxZ));
+  X:=CT.CenterX;
+  Z:=CT.CenterZ;
+  if CT.GpuGround<>nil then begin
+    for P in CT.GpuGround.Parts do
+      if (P.InvX>0) and (P.InvZ>0) then
+        CT.GroundCoverage.Surface.Include(TGroundRect.Box(
+          X+P.MinX,Z+P.MinZ,X+P.MinX+P.BinCount/P.InvX,Z+P.MinZ+P.BinCount/P.InvZ));
+  end else
+    CT.GroundCoverage.Surface.Include(TGroundRect.Box(
+      X+CT.GroundMinX,Z+CT.GroundMinZ,X+CT.GroundMaxX,Z+CT.GroundMaxZ));
+  for Other in FTileIndex.Values do
+    if (Other<>CT) and Other.GroundHasField then begin
+      CT.GroundCoverage.Link(Other.Tile.ToKey,Other.GroundCoverage.Surface);
+      Other.GroundCoverage.Link(CT.Tile.ToKey,CT.GroundCoverage.Surface);
+    end;
+end;
+
+procedure TOsm3dStreamingMap.ForgetGroundCoverage(Key:Int64);
+var Other:TCacheTile;
+begin
+  for Other in FTileIndex.Values do Other.GroundCoverage.Unlink(Key);
+end;
+
 function TOsm3dStreamingMap.WheelSurfaceEpoch:QWord;
 begin
   Result:=(FWheelSurfaceGen shl 1)or QWord(Ord(CurbContactsEnabled));
 end;
 
 function TOsm3dStreamingMap.CollectWheelSurface(var Patch:TWheelPatch):Boolean;
-var Id,Other:TGeoTileId;CT,Tile:TCacheTile;I,J,DX,DZ:Integer;TX,TY:Int64;
+var Id:TGeoTileId;CT,Tile:TCacheTile;I:Integer;Area:TGroundRect;
     Curbs:Boolean;Pos:TVector3;
 
   procedure Collect(T:TCacheTile);
@@ -3799,20 +3872,14 @@ begin
   Patch.ValidMinX:=CT.GeoMinX;Patch.ValidMaxX:=CT.GeoMaxX;
   Patch.ValidMinZ:=CT.GeoMinZ;Patch.ValidMaxZ:=CT.GeoMaxZ;
   Collect(CT);
-  { A tyre and its anticipation interval may straddle a seam before
-    the hub does. Observe the same neighbour winding as the point query. }
-  DX:=0;DZ:=0;
-  if Pos.X+Patch.MinX<CT.GeoMinX+1 then DX:=1
-  else if Pos.X+Patch.MaxX>CT.GeoMaxX-1 then DX:=-1;
-  if Pos.Z+Patch.MinZ<CT.GeoMinZ+1 then DZ:=1
-  else if Pos.Z+Patch.MaxZ>CT.GeoMaxZ-1 then DZ:=-1;
-  for J:=0 to Ord(DZ<>0)do for I:=0 to Ord(DX<>0)do begin
-    if I+J=0 then Continue;
-    TX:=Int64(Id.TX)+I*DX;TY:=Int64(Id.TY)+J*DZ;
-    if(TX<0)or(TY<0)then Continue;
-    Other:=TGeoTileId.Make(0,True,TX,TY);
-    if FTileIndex.TryGetValue(Other.ToKey,Tile)and(Tile<>nil)and Tile.GroundHasField then
+  { The swept tyre patch may enter an overlap before the hub. }
+  Area:=TGroundRect.Box(Pos.X+Patch.MinX,Pos.Z+Patch.MinZ,
+                        Pos.X+Patch.MaxX,Pos.Z+Patch.MaxZ);
+  I:=CT.GroundCoverage.Next(Area,0);
+  while I>=0 do begin
+    if FTileIndex.TryGetValue(CT.GroundCoverage.Links[I].Key,Tile) and Tile.GroundHasField then
       Collect(Tile);
+    I:=CT.GroundCoverage.Next(Area,I+1);
   end;
   Result:=Patch.Count>0;
 end;
@@ -3824,43 +3891,52 @@ begin
 end;
 
 function TOsm3dStreamingMap.ResolveGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;
-  out AY:Single;const AllowGpuPatch:Boolean):Boolean;
-var TileId,OtherId:TGeoTileId; CT,Other:TCacheTile; GY,Low,HighY:Single; GHit,AnyHit:Boolean;
-  DX,DZ,I,J:Integer;TX,TY:Int64;
+  out AY:Single;const AllowGpuPatch:Boolean;MaterialId:PInteger;Island:PBoolean):Boolean;
+var TileId:TGeoTileId; CT,Other:TCacheTile; GY,Low,HighY:Single;
+    GHit:Boolean; Point:TGroundRect; I,LowM,HighM:Integer;
+
+  procedure Consider(Tile:TCacheTile);
+  var X,Z,H:Single; M:Integer; Mat:PInteger;
+  begin
+    X:=WorldX-Tile.CenterX;
+    Z:=WorldZ-Tile.CenterZ;
+    M:=-1;
+    if MaterialId<>nil then Mat:=@M else Mat:=nil;
+    if Tile.GpuGround<>nil then begin
+      if not Tile.GpuGround.SampleGeometry(X,Z,ReferenceY,CurbContactsEnabled,H,Mat) then Exit;
+    end else if not Tile.SampleGround(X,Z,ReferenceY,H,Mat) then Exit;
+    if H<Low then begin Low:=H; LowM:=M end;
+    if (H<=ReferenceY+0.75) and (H>HighY) then begin HighY:=H; HighM:=M end;
+  end;
+
 begin
   Result:=False; AY:=0;
+  if MaterialId<>nil then MaterialId^:=-1;
+  if Island<>nil then Island^:=False;
   if (FProj=nil) or (FCache=nil) or (FCache.Grid=nil) or (FTileIndex=nil) then Exit;
   TileId:=FCache.Grid.TileAt(FProj.Unproject(WorldX,WorldZ));
   if not FTileIndex.TryGetValue(TileId.ToKey,CT) then Exit;
   if (CT=nil) or not CT.GroundHasField then Exit;
-  { Baked/clipped edges are quantized and welded; their owning shape can
-    extend slightly beyond its nominal geographic tile. Selecting only the
-    nominal tile can see ground UNDER a bridge whose final strip belongs to
-    its neighbour. Near a seam query the existing indexed geometry on both
-    sides (at most four tiles). The normal GPU path is unchanged elsewhere. }
-  DX:=0;DZ:=0;
-  if WorldX<CT.GeoMinX+1 then DX:=1 else if WorldX>CT.GeoMaxX-1 then DX:=-1;
-  if WorldZ<CT.GeoMinZ+1 then DZ:=1 else if WorldZ>CT.GeoMaxZ-1 then DZ:=-1;
-  if(DX<>0)or(DZ<>0)then begin
-    Low:=1e30;HighY:=-1e30;AnyHit:=False;
-    for J:=0 to Ord(DZ<>0)do for I:=0 to Ord(DX<>0)do begin
-      TX:=Int64(TileId.TX)+I*DX;TY:=Int64(TileId.TY)+J*DZ;
-      if(TX<0)or(TY<0)then Continue;
-      OtherId:=TGeoTileId.Make(0,True,TX,TY);
-      if not FTileIndex.TryGetValue(OtherId.ToKey,Other)then Continue;
-      if not Other.GroundHasField then Continue;
-      if Other.GpuGround<>nil then
-        GHit:=Other.GpuGround.SampleGeometry(WorldX-Other.CenterX,WorldZ-Other.CenterZ,ReferenceY,CurbContactsEnabled,GY)
-      else GHit:=Other.SampleGround(WorldX-Other.CenterX,WorldZ-Other.CenterZ,ReferenceY,GY);
-      if not GHit then Continue;
-      AnyHit:=True;Low:=Min(Low,GY);
-      if GY<=ReferenceY+0.75 then HighY:=Max(HighY,GY);
+  Point:=TGroundRect.Box(WorldX,WorldZ,WorldX,WorldZ);
+  I:=CT.GroundCoverage.Next(Point,0);
+  if (I>=0) or (MaterialId<>nil) then begin
+    { Choose the highest reachable floor across all overlapping tiles.
+      Riders below an overpass keep their lower level. Material and height
+      must always describe the same triangle. }
+    Low:=1e30; HighY:=-1e30; LowM:=-1; HighM:=-1;
+    Consider(CT);
+    while I>=0 do begin
+      if FTileIndex.TryGetValue(CT.GroundCoverage.Links[I].Key,Other) and Other.GroundHasField then
+        Consider(Other);
+      I:=CT.GroundCoverage.Next(Point,I+1);
     end;
-    if AnyHit then begin
-      if HighY> -1e19 then AY:=HighY else AY:=Low;
-      Exit(True);
-    end;
-    Exit(False);
+    if Low>1e19 then Exit;
+    if HighY> -1e19 then AY:=HighY else begin AY:=Low; HighM:=LowM end;
+    if MaterialId<>nil then MaterialId^:=HighM;
+    if Island<>nil then
+      Island^:=(CT.TravelRoads<>nil) and IsVergeGround(HighM,False) and
+        CT.TravelRoads.OnTrafficIsland(WorldX,AY,WorldZ);
+    Exit(True);
   end;
 
   if (not AllowGpuPatch or LocalRiderTile(TileId))and(CT.GpuGround<>nil)then
@@ -3976,50 +4052,24 @@ end;
 
 function TOsm3dStreamingMap.ContactMaterialAt(WorldX,WorldZ,ReferenceY:Single;out AY:Single;out Material:Integer;
       Island:PBoolean=nil):Boolean;
-var Id,OtherId:TGeoTileId;CT,Other:TCacheTile;DX,DZ,I,J,M,LowM,HighM:Integer;
-  TX,TY:Int64;H,Low,HighY:Single;Hit:Boolean;
 begin
-  Result:=False;AY:=0;Material:=-1;
-  if(FProj=nil)or(FCache=nil)or(FCache.Grid=nil)or(FTileIndex=nil)then Exit;
-  Id:=FCache.Grid.TileAt(FProj.Unproject(WorldX,WorldZ));
-  if not FTileIndex.TryGetValue(Id.ToKey,CT)or(CT=nil)then Exit;
-  DX:=0;DZ:=0;
-  if WorldX<CT.GeoMinX+1 then DX:=1 else if WorldX>CT.GeoMaxX-1 then DX:=-1;
-  if WorldZ<CT.GeoMinZ+1 then DZ:=1 else if WorldZ>CT.GeoMaxZ-1 then DZ:=-1;
-  Low:=1e30;HighY:=-1e30;LowM:=-1;HighM:=-1;
-  for J:=0 to Ord(DZ<>0)do for I:=0 to Ord(DX<>0)do begin
-    TX:=Int64(Id.TX)+I*DX;TY:=Int64(Id.TY)+J*DZ;
-    if(TX<0)or(TY<0)then Continue;
-    OtherId:=TGeoTileId.Make(0,True,TX,TY);
-    if not FTileIndex.TryGetValue(OtherId.ToKey,Other)then Continue;
-    if not Other.GroundHasField then Continue;
-    M:=-1;
-    if Other.GpuGround<>nil then
-      Hit:=Other.GpuGround.SampleGeometry(WorldX-Other.CenterX,WorldZ-Other.CenterZ,
-        ReferenceY,CurbContactsEnabled,H,@M)
-    else Hit:=Other.SampleGround(WorldX-Other.CenterX,WorldZ-Other.CenterZ,ReferenceY,H,@M);
-    if not Hit then Continue;
-    if H<Low then begin Low:=H;LowM:=M end;
-    if(H<=ReferenceY+0.75)and(H>HighY)then begin HighY:=H;HighM:=M end;
-  end;
-  if Low>1e19 then Exit;
-  if HighY> -1e19 then begin AY:=HighY;M:=HighM end else begin AY:=Low;M:=LowM end;
-  if Island<>nil then
-    Island^:=(CT.TravelRoads<>nil) and IsVergeGround(M,False) and
-      CT.TravelRoads.OnTrafficIsland(WorldX,AY,WorldZ);
-  Material:=M;Result:=True;
+  Result:=ResolveGroundNearYAt(WorldX,WorldZ,ReferenceY,AY,False,@Material,Island);
+end;
+
+{ Correct a known sample without a second ground query. Read-only and
+  independent of the current render context. }
+function TOsm3dStreamingMap.RoadLoadHeight(WorldX,WorldZ,GroundY:Single):Single;
+begin
+  Result:=GroundY;
+  if (FFitPhysLayer<>nil) and FFitPhysLayer.Active then
+    Result:=FFitPhysLayer.CorrectHeightGeo(FProj.Unproject(WorldX,WorldZ),GroundY);
 end;
 
 function TOsm3dStreamingMap.GroundNearYCorrAt(WorldX,WorldZ,ReferenceY:Single;
   out AY:Single):Boolean;
-var LL:TLatLon;
 begin
   Result:=GroundNearYAt(WorldX,WorldZ,ReferenceY,AY);
-  if Result and (FFitPhysLayer<>nil) and FFitPhysLayer.Active then
-  begin
-    LL:=FProj.Unproject(WorldX,WorldZ);
-    AY:=FFitPhysLayer.CorrectHeightGeo(LL,AY);
-  end;
+  if Result then AY:=RoadLoadHeight(WorldX,WorldZ,AY);
 end;
 
 function TOsm3dStreamingMap.GroundYCorrAt(WorldX,WorldZ:Single; out AY:Single):Boolean;
@@ -7019,7 +7069,10 @@ begin
     if AOn then ActivateTile(CT) else DeactivateTile(CT)
   else if AOn then
     EnsureLoadTile(CellGeoId(AId));   { тайл затребован, но ещё не смонтирован }
-  if not AOn then RemoveLoadTile(Key);
+  if not AOn then begin
+    RemoveLoadTile(Key);
+    DropColdPreview(CellGeoId(AId));
+  end;
 end;
 
 procedure TOsm3dStreamingMap.HostReleaseBase(const AId: TLodCellId);
@@ -7031,6 +7084,7 @@ begin
   Key := CellGeoId(AId).ToString;
   FTreeWantBase.Remove(Key);
   RemoveLoadTile(Key);
+  DropColdPreview(CellGeoId(AId));
   if FTileIndex.TryGetValue(CellGeoId(AId).ToKey, CT) then
     DeactivateTile(CT);          { detail stays resident in the cache }
 end;
@@ -7052,9 +7106,67 @@ var
   CT:  TCacheTile;
 begin
   if not TileSceneReady(AId) then Exit;
+  DropColdPreview(AId);
   Key := AId.ToString;
   if FTileIndex.TryGetValue(AId.ToKey, CT) and FTreeWantBase.ContainsKey(Key) then
     ActivateTile(CT);
+end;
+
+procedure TOsm3dStreamingMap.DropColdPreview(const Id:TGeoTileId);
+var Sc:TCastleScene;
+begin
+  if (FColdPreviews=nil) or not FColdPreviews.TryGetValue(Id.ToKey,Sc) then Exit;
+  FColdPreviews.Remove(Id.ToKey);
+  Remove(Sc);
+  Sc.Free;
+end;
+
+procedure TOsm3dStreamingMap.KeepColdPreview(CT:TCacheTile);
+var Sc:TCastleScene;
+begin
+  if not CT.Active or (CT.UploadPreview=nil) then Exit;
+  { The staging preview owns an independent root, placed in map space.
+    Its old parent only supplied visibility. It contains no scene cache,
+    contact data, procedural objects or shadow receivers. }
+  DropColdPreview(CT.Tile);
+  Sc:=CT.UploadPreview;
+  CT.Batch.Owner.Remove(Sc);
+  CT.UploadPreview:=nil;
+  FColdPreviews.Add(CT.Tile.ToKey,Sc);
+  Sc.Exists:=WorldLayerVisible(wrlGround);
+  Add(Sc);
+end;
+
+procedure TOsm3dStreamingMap.TrimColdDetail(const ACamPos:TVector3);
+var B,Best:TCacheBatch; CT:TCacheTile; D,BestD:Double; Ready:Boolean; Now:QWord;
+begin
+  if (FStreamer=nil) or (FBatchList.Count<2) or (FColdPreviews=nil) then Exit;
+  Now:=GetTickCount64;
+  if Now<FNextColdTrim then Exit;
+  FNextColdTrim:=Now+500;
+  if not MemTrimRequested then Exit;
+  { The base ring can be much larger than the detailed upload window.
+    Replace at most one *whole* cold batch per pass. The LOD cell remains
+    active and retains ground until a new full scene takes over. Never trim a
+    pending scene, a mixed hot batch or a tile requested by a camera/rider. }
+  Best:=nil;BestD:=-1;
+  for B in FBatchList do begin
+    if (B.ActiveCount=0) or (B.Owner=nil) or LocalRiderBatch(B) then Continue;
+    D:=Sqr(ACamPos.X-B.CX)+Sqr(ACamPos.Z-B.CZ);
+    if D<=BestD then Continue;
+    Ready:=True;
+    for CT in B.Tiles do
+      if (CT.Scene=nil) or not CT.Scene.MountActivated or
+         (CT.Active and (CT.UploadPreview=nil)) or
+         not FStreamer.ColdScene(CT.Tile) or
+         FStreamer.HasPendingShadow(CT.Tile.ToString) then begin
+        Ready:=False;Break
+      end;
+    if not Ready then Continue;
+    Best:=B;BestD:=D;
+  end;
+  if Best=nil then Exit;
+  EvictBatch(Best,True);
 end;
 
 { eviction — detach shared nodes, then full release }
@@ -7080,7 +7192,7 @@ end;
   and the still-resident sibling tiles that USE them are untouched, so
   no missing-texture flicker. KeepExistingBegin already guarantees the
   shared node objects themselves survive. }
-procedure TOsm3dStreamingMap.EvictBatch(ABatch: TCacheBatch);
+procedure TOsm3dStreamingMap.EvictBatch(ABatch: TCacheBatch; KeepCover:Boolean);
 var
   CT: TCacheTile;
   I:  Integer;
@@ -7103,6 +7215,8 @@ begin
       if FStreamer.HasPendingShadow(CT.Tile.ToString) then Exit;
 
   { 1 — out of the render tree and the live set. }
+  if KeepCover then
+    for CT in ABatch.Tiles do KeepColdPreview(CT);
   if ABatch.Owner <> nil then
     Remove(ABatch.Owner);
   for CT in ABatch.Tiles do
@@ -7114,6 +7228,8 @@ begin
          PtrUInt(FAsmCache.GetTileMaskTexByKey(CT.Tile.ToString))]));
     DeactivateTile(CT);                     { Exists := False + cascade }
     Inc(FWheelSurfaceGen);
+    FPassagesDirty:=True;
+    ForgetGroundCoverage(CT.Tile.ToKey);
     FTileIndex.Remove(CT.Tile.ToKey);       { out of the cache index }
     FTileIndexStr.Remove(CT.Tile.ToString); { строковое зеркало — синхронно }
     if FAsmCache <> nil then
@@ -7201,9 +7317,7 @@ begin
   RefreshGroundWindFields;
 end;
 
-{ Evict batches that have drifted far behind and hold no active tile.
-  A batch with ActiveCount > 0 has visible tiles and is NEVER evicted —
-  the resident window is protected. }
+{ Local rider and camera pins protect all layers of their batches. }
 function TOsm3dStreamingMap.LocalRiderTile(const Id:TGeoTileId):Boolean;
 var I:Integer;
 begin
@@ -7450,7 +7564,14 @@ procedure TOsm3dStreamingMap.TeardownAll;
 var
   B:  TCacheBatch;
   CT: TCacheTile;
+  Preview:TCastleScene;
 begin
+  if FColdPreviews<>nil then begin
+    for Preview in FColdPreviews.Values do begin
+      Remove(Preview);Preview.Free;
+    end;
+    FreeAndNil(FColdPreviews);
+  end;
   {$IFDEF IAM_LIVE}IamLiveTrack(847);{$ENDIF}
   if FBatchList = nil then Exit;
 
@@ -7494,6 +7615,9 @@ var
   StreamPos: TVector3;
   StreamLL:  TLatLon;
   StreamTile: TGeoTileId;
+  {$ifdef ANDROID}
+  StreamX, StreamY, StreamEdge: Double;
+  {$endif}
   CurCT:   TCacheTile;   { current tile — gets accessory (blink) animation }
   Id:     TGeoTileId;
   Model:  TTileModel;
@@ -7757,7 +7881,19 @@ begin
       end;
 
       { Visibility: the base-tile ring toggles Exists on cached scenes. }
+      {$ifdef ANDROID}
+      { Active base cells prevent scene eviction. A square of 11x11
+        retained whole streets behind the rider. Limit that protection
+        at the same latitude and tile centres as the upload scheduler.
+        The local rider and next camera keep their independent pins. }
+      FCache.Grid.PixelOf(StreamLL, StreamX, StreamY);
+      StreamEdge := Max(1.0, FCache.Grid.EdgeMetersAt(StreamLL.Lat));
+      FLodTree.Update(StreamX / FCache.Grid.EdgePx, StreamY / FCache.Grid.EdgePx,
+        Max(FStreamer.ForwardRadius, FStreamer.UploadRadius) / StreamEdge,
+        FStreamer.SceneUnloadRadius / StreamEdge);
+      {$else}
       FLodTree.Update(Integer(StreamTile.TX) + 0.5, Integer(StreamTile.TY) + 0.5);
+      {$endif}
 
       { Drain the CPU profiler's per-window summary (CPU sections, drawn-tile
         geometry, scene-visit counts, wall-clock) to the main log. It is built
@@ -7963,6 +8099,7 @@ begin
 
       { Background work — disk loads + block generation on workers. }
       TPump0 := GetTickCount64;
+      FStreamer.ReserveForNextTile(MemTrimRequested,TPump0);
       FStreamer.Pump(StreamLL, SecondsPassed);
       WantLocalRiderTiles;
       WantFutureCameraTiles;
@@ -8017,6 +8154,7 @@ begin
       end;
       { смонтировать пакеты, которые фон-ассемблер уже собрал (при выкл. флаге — нет) }
       if GlobalAssembleInWorker then DrainAssembled;
+      TrimColdDetail(StreamPos);
 
       { Far-ground: перенацеливаем на камеру при пересечении ~ячейки (256 м) —
         высоты не пересобираются, а морфятся; покадрово двигаем морф. При
@@ -8387,6 +8525,7 @@ begin
     resident tile and froze the whole UI for the duration. }
   FRouteRide:=FPendingRide; FPendingRide:=nil;
   FRouteRideWidths:=FPendingRideWidths; FPendingRideWidths:=nil;
+  FRouteWalledVerge:=FPendingWalledVerge; FPendingWalledVerge:=nil;
   FRouteRideSource:=FPendingRideSource; FPendingRideSource:=nil;
   FRideOutAndBack:=FPendingOutAndBack;
   FRouteSnapped := FPendingSnapped;
@@ -8946,6 +9085,7 @@ var
   FootOrigin: TLatLon;
   FootCenter: TVector3;
   Ride: TRouteLatLonArray; RideWidths: TRouteWidthArray;
+  WalledVerge: TRouteWalledVerge;
   RideSource: TRouteSourceArray;
   DetourCount: Integer; PrepStart: QWord;
   DepartureRoads: TTravelRoads;
@@ -8968,7 +9108,7 @@ var
   SnapWidths:  TRouteWidthArray;
   SnapCenters: TRouteLatLonArray;
   SnapWays:    TRouteWayIdArray;
-  Decks: TDeckSegments;
+  Decks,Tunnels: TDeckSegments;
   Limited: Integer;
 
   procedure PushSeg(const ASeg: TSnapSegment);
@@ -8995,6 +9135,7 @@ var
   begin
     WorldSeg := RoadSegmentToFrame(HRS, HCtr, HKx);
     if WorldSeg.IsBridge then CollectDeckSegment(Decks,WorldSeg);
+    if (WorldSeg.Traffic.Flags and TRAFFIC_TUNNEL)<>0 then CollectTunnelSegment(Tunnels,WorldSeg);
     { BRIDGE_SNAP: pass IsBridge so snap prefers deck over under-road. }
     if TRouteSnapper.MakeSnapSegment(
          WorldSeg.X0, WorldSeg.Z0, WorldSeg.X1, WorldSeg.Z1,
@@ -9054,6 +9195,7 @@ var
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1745);{$ENDIF}
   Decks:=Default(TDeckSegments);
+  Tunnels:=Default(TDeckSegments);
   Segs   := nil;
   Tiles  := nil;
   CachedTiles  := 0;
@@ -9272,7 +9414,8 @@ begin
         Footprints:=nil;
       end;
       PrepareBuildingSafeRoute(Guide.Centers,Guide.Widths,FMap.FProj,ObstacleIndex,
-        Ride,RideWidths,DetourCount,@RideSource,Guide.Recorded,Guide.Ways);
+        Ride,RideWidths,DetourCount,@RideSource,Guide.Recorded,Guide.Ways,
+        MatchDeckHeights(Decks,FMap.FProj,Guide.Centers,Guide.Ways));
       FMap.FPendingOutAndBack:=RouteNeedsTurnarounds(Guide.Centers);
       if FMap.FPendingOutAndBack then
         FMap.LogMain(Format('route mode: out-and-back, endpoint gap %.1f m, no closing edge',
@@ -9282,12 +9425,15 @@ begin
     finally ObstacleIndex.Free end;
     if Terminated or FMap.FSnapCancel then Exit;
     Limited:=LimitDeckRideWidths(Decks,FMap.FProj,Ride,RideSource,Guide.Ways,RideWidths);
-    MapGuideSources(Guide,RideSource);
     if Limited>0 then FMap.LogMain(Format('route deck clearance: %d ride points',[Limited]));
+    Limited:=LimitTunnelRideWidths(Tunnels,FMap.FProj,Ride,RideSource,Guide.Ways,RideWidths,WalledVerge);
+    if Limited>0 then FMap.LogMain(Format('route tunnel clearance: %d ride points',[Limited]));
+    MapGuideSources(Guide,RideSource);
     FMap.FPendingBotCrossings:=TRouteSnapper.BotCrossings(Guide.Centers,Segs,FMap.FProj,Guide.Ways);
     FMap.LogMain(Format('route cross traffic: %d junction routes',[Length(FMap.FPendingBotCrossings)]));
     FMap.FPendingRide:=Ride;
     FMap.FPendingRideWidths:=RideWidths;
+    FMap.FPendingWalledVerge:=WalledVerge;
     FMap.FPendingRideSource:=RideSource;
     FMap.FPendingSnapped := SnapRes;
     FMap.FPendingWidths  := SnapWidths;

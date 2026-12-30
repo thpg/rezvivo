@@ -595,6 +595,164 @@ vec3 bldDeck(vec2 m,vec2 pixel,vec2 seed,float finish,float macro,float fine,int
     return sheet*tone;
 }
 
+// Integral of a periodic interval. Thin bars converge to their area at
+// grazing angles instead of flickering on and off as the rider moves.
+float bldPanelCoverage(float pos, float halfPixel, float lo, float hi) {
+    vec2 ends = pos + vec2(halfPixel,-halfPixel);
+    vec2 area = floor(ends)*(hi-lo) + clamp(fract(ends)-lo,0.,hi-lo);
+    return clamp((area.x-area.y)*.5/halfPixel,0.,1.);
+}
+
+// Large authored elevations. One independent quad for a row of arches, a
+// full tower face, etc. Direct and reflected views use the same pane mask.
+void bldPanel(vec3 paint, float style, vec3 N, bool capture) {
+    vec2 p = vBldMetric;
+    vec2 aa = clamp(fwidth(p)*.5,vec2(.0005),vec2(4.));
+    vec2 f = fract(p);
+    vec2 dist = abs(f-.5);
+    float footprint = max(aa.x,aa.y);
+    float detail = 1.-smoothstep(.07,.38,footprint);
+    bldMetallic = 0.;
+    bldRoughness = .78;
+    if (style==21. || style==22.) {
+        if (capture) return;
+        // Narrow floodlights on the deck illuminate a span from below.
+        // On repeated panels the light is stronger near a mounting joint.
+        // Average the band when the fixture spacing becomes subpixel.
+        float endWash=mix(.38, smoothstep(.08,.50,dist.x),detail);
+        float falloff=(.62+.26*endWash)*(.88-.24*N.y);
+        vec3 gel=style==21. ? vec3(1.,.817,.547) : vec3(.816,.926,1.);
+        bldAlbedo=gc_SRGBtoLINEAR(paint);
+        bldRoughness=.63;
+        bldCavity=1.;
+        bldEntryLight=paint*gel*falloff*rz_daylight.z;
+        return;
+    }
+    if (style < 7.5 || style>=19.) {
+        if (capture) return;
+        // Lining follows the deck. Masonry courses on vertical cladding
+        // are level even where the open ramp falls away from them.
+        float tile = bldPanelCoverage(p.x,aa.x,.006,.994);
+        float course = bldPanelCoverage(p.y,aa.y,.016,.984);
+        float grout = tile*course;
+        bldCavity = .81+.19*grout;
+        paint *= .73+.27*grout;
+        if (style==19.) {
+            bldAlbedo=gc_SRGBtoLINEAR(paint);
+        } else {
+            // Light in a covered cell is mostly from the fixed luminaires.
+            // Cap the direct sun contribution even on shadowless devices.
+            float wash=mix(.50,smoothstep(.015,.94,f.y),detail);
+            float light=.49+.291*wash+.059*cos(6.2831853*f.x)*detail;
+            if (style==20.) light=.55+.095*cos(6.2831853*f.x)*detail;
+            vec3 lining=gc_SRGBtoLINEAR(paint);
+            bldEnvironment=lining*vec3(.281,.218,.153)*light;
+            bldAlbedo=lining*.012;
+            bldEntryLight=paint*vec3(.86,.80,.71)*light;
+        }
+        return;
+    }
+    bool slot = style==18.;
+    bool arcade = style==10. || slot;
+    bool shop = style==16.;
+    bool base = style==17.;
+    bool stone = style==9. || arcade || style==11. || base || shop;
+    bool tower = style==11. || style==15.;
+    bool homes = style==14.;
+    bool ribbon = style==12.;
+    bool curtain = style==13.;
+    float halfWidth = arcade ? .361 : (tower ? .268 : (stone ? .235 :
+                      (homes ? .338 : (ribbon ? .479 : .466))));
+    float lo = arcade ? .07 : (stone ? .192 : (homes ? .19 :
+               (ribbon ? .275 : .075)));
+    float hi = arcade ? .91 : (stone ? .834 : (homes ? .806 :
+               (ribbon ? .872 : .95)));
+    if (shop) { halfWidth=.408; lo=.093; hi=.765; }
+    if (base) { halfWidth=.276; lo=.158; hi=.754; }
+    if (slot) { halfWidth=.143; lo=.224; }
+    if (arcade) {
+        float arc = sqrt(max(0.,1.-pow(min(1.,dist.x/halfWidth),2.)));
+        hi = slot ? mix(.70,.606+.115*arc,detail) : mix(.858,.63+.28*arc,detail);
+    }
+    float winX = bldPanelCoverage(p.x,aa.x,.5-halfWidth,.5+halfWidth);
+    float winY = bldPanelCoverage(p.y,aa.y,lo,hi);
+    float opening = winX*winY;
+    float glass = opening;
+    if (!curtain) {
+        float mullion = bldPanelCoverage(p.x,aa.x,.488,.512);
+        float transom = bldPanelCoverage(p.y,aa.y,.649,.673);
+        if (shop) {
+            mullion=bldPanelCoverage(p.x*3.,aa.x*3.,.446,.554)*winX;
+            transom=bldPanelCoverage(p.y,aa.y,.548,.579);
+        }
+        glass *= (1.-.86*mullion)*(1.-.78*transom);
+    }
+    if (slot) glass=0.;
+    rzBldRequest = vec4(N*.5+.5,glass);
+    if (capture) return;
+    float trim = bldPanelCoverage(p.x,aa.x,max(0.,.454-halfWidth),min(1.,.546+halfWidth))*
+                 bldPanelCoverage(p.y,aa.y,max(0.,lo-.048),min(1.,hi+.046));
+    float ledge = bldPanelCoverage(p.y,aa.y,.935,.994);
+    float recess = bldPanelCoverage(p.x,aa.x,.191,.809);
+    float shade = 1.;
+    if (stone || homes) {
+        shade += .155*(trim-opening)-.128*ledge;
+        if (tower) shade -= .395*recess;
+        if (arcade || base || shop) {
+            shade -= .205*bldPanelCoverage(p.y*7.,aa.y*7.,.015,.087);
+            shade -= .128*bldPanelCoverage(p.y,aa.y,0.,.115);
+        }
+        if (shop) {
+            shade -= .32*bldPanelCoverage(p.y,aa.y,.771,.928)*winX;
+            shade += .20*bldPanelCoverage(p.y,aa.y,.907,.942);
+        }
+        if (base) shade+=.12*bldPanelCoverage(p.y,aa.y,.785,.822)*trim;
+    } else {
+        shade *= .81+.16*winX-.31*ledge;
+        if (tower) shade -= .30*recess;
+    }
+    // A projecting cornice, recessed reveals and the cast band under a
+    // sill stay at the same storey in both triangles, also in reflections.
+    float fromCap=max(0.,vBldSeed.w-p.y);
+    shade*=.78+.22*smoothstep(-aa.y,.115+aa.y,fromCap);
+    float reveal=1.;
+    if (stone || homes) {
+        float head=bldPanelCoverage(p.y,aa.y,hi-.099,hi);
+        float jamb=bldPanelCoverage(p.x,aa.x,.5-halfWidth,.5-halfWidth+.055);
+        reveal-=.31*head+.19*jamb;
+        float sill=bldPanelCoverage(p.y,aa.y,lo-.058,lo-.009);
+        float under=bldPanelCoverage(p.y,aa.y,max(.001,lo-.13),lo-.058);
+        shade+=winX*(.177*sill-.215*under);
+    }
+    float house=floor(vBldSeed.z+.5);
+    vec2 key = floor(p)+vec2(mod(house,191.),mod(floor(house/191.),173.));
+    float variation = mix(.5,bldHash(key),detail);
+    vec3 frame=stone ? vec3(.48,.45,.39) : vec3(.29,.335,.37);
+    paint=mix(paint*shade,frame*reveal,opening);
+    if (slot) {
+        // Deep blind niches are not luminous or reflective windows.
+        float bars=bldPanelCoverage(3.*p.x,3.*aa.x,.435,.565);
+        paint=mix(paint,vec3(.175,.161,.14)+.087*bars,opening);
+    }
+    bldCavity = 1.-.24*opening;
+    bldRoughness = mix(.79,.165,glass);
+    vec3 paneTint = stone || homes ? vec3(.052,.063,.078) : vec3(.061,.108,.141);
+    vec3 room=paneTint*(.12+1.23*variation);
+    float blind=smoothstep(.67,.94,variation);
+    float blindBottom=.27+.54*fract(variation*8.01);
+    float slat=smoothstep(blindBottom-aa.y,blindBottom+aa.y,f.y);
+    room+=vec3(.184,.143,.091)*blind*slat*detail;
+    if (shop) room+=vec3(.043,.029,.018)*variation;
+    float sky=stone || homes ? 1.02 : 1.45;
+    bldEnvironment=glass*reveal*sky*bldGlazing(bldView,N,room,.32+.59*variation);
+    bldAlbedo = gc_SRGBtoLINEAR(min(vec3(1.),paint))*(1.-glass*.975);
+    if (rz_daylight.z>.001) {
+        vec4 lamp = (homes || style==9.) ? homeLight(key,rz_daylight.z) : officeLight(key,rz_daylight.z);
+        vec3 lit = mix(vec3(.21,.17,.13)*rz_daylight.z,lamp.rgb*lamp.w,detail);
+        bldWindowLight = lit*glass*.82;
+    }
+}
+
 void bldEvaluate(const vec3 toCamera)
 {
 #ifdef RZ_LEGACY_BUILDING_CAPTURE
@@ -623,6 +781,11 @@ void bldEvaluate(const vec3 toCamera)
         vec3 N=normalize(vBldNormalOS);
         if (dot(N,bldView)<0.0) N=-N;
         bldNormal=N;bldCavity=1.0;bldEnvironment=vec3(0);
+        if (surface==7. || (surface>=9. && surface<=22.)) {
+            bldPanel(paint,surface,N,capture);
+            return;
+        }
+        if (surface==8. && !capture) bldEntryLight=paint;
         if (capture) {
             if ((surface>0.5 && surface<1.5) || (surface>3.5 && surface<4.5))
                 rzBldRequest=vec4(N*.5+.5,1.0);
@@ -633,7 +796,7 @@ void bldEvaluate(const vec3 toCamera)
             // This is an integer identity carried in an otherwise continuous
             // UV varying. Perspective interpolation can perturb a constant by
             // a few ulps; feeding those into the hash makes panes/walls sparkle.
-            float identity=mod(floor(vBldUV.x+0.5),65536.0);
+            float identity=mod(floor(vBldSeed.w+0.5),65536.0);
             vec2 seed=vec2(mod(identity,251.0),floor(identity/251.0));
             float weather=bldNoise(vBldMetric*.21+seed);
             float age=bldAge(seed);
@@ -698,7 +861,7 @@ void bldEvaluate(const vec3 toCamera)
             bldSnow(paint,normalize(vBldNormalOS).y);
         bldAlbedo=gc_SRGBtoLINEAR(paint);
         if ((surface>0.5 && surface<1.5) || (surface>3.5 && surface<4.5)) {
-            float paneId=floor(vBldUV.x+.5);
+            float paneId=floor(vBldSeed.w+.5);
             rzBldRequest=vec4(N*.5+.5,1.0);
             // Opaque recessed pane: no alpha sorting, no sky leaking through
             // the shell. Reflection uses the same RTX request as atlas glass.
@@ -712,10 +875,10 @@ void bldEvaluate(const vec3 toCamera)
                 vec3 ray=vec3(-dot(bldView,T)/vBldUV.y,-bldView.y,-dot(bldView,N));
                 float detail=1.0-smoothstep(25.0,60.0,length(toCamera));
                 interior=bldRoom(clamp(vBldMetric,vec2(0),vec2(1)),ray,
-                    bldHash(vec2(floor(vBldUV.x+0.5),13.7))*233.0,detail,
+                    bldHash(vec2(paneId,13.7))*233.0,detail,
                     max(fwidth(vBldMetric),vec2(.001)),transmission);
             }
-            if(surface<1.5 && abs(N.y)<.65) bldWindowLight=roomLight(vec2(floor(vBldUV.x+.5),13.7),interior,transmission);
+            if(surface<1.5 && abs(N.y)<.65) bldWindowLight=roomLight(vec2(paneId,13.7),interior,transmission);
             bldEnvironment=bldGlazing(bldView,N,interior,bldHash(vec2(paneId,5.3)));
             bldAlbedo*=.035;bldMetallic=0.0;
         }

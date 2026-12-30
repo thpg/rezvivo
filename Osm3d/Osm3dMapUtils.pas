@@ -28,6 +28,7 @@ type
   { Per-route-point road width in metres: width of the road the point
     was snapped onto, or 0 when the point is off-road (not snapped). }
   TRouteWidthArray   = array of Single;
+  TRouteWalledVerge  = array of Boolean;
   { Fractional original route index for a prepared point. Includes detours,
     subdivisions and the reversed leg; avoids ambiguous nearest-point maps. }
   TRouteSourceArray  = array of Double;

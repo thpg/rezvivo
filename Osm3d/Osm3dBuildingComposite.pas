@@ -318,7 +318,7 @@ function BuildBuildingIFS(Composite: TGroundCompositeMesh): TIndexedFaceSetNode;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1358);{$ENDIF}
   { Solid=True: building shapes are single-sided (wound outward before the merge). }
-  Result := BuildCompositeIFS(Composite, 'bldUV', 'bldNormal', True, Osm3dStudioSettings.BuildingShadowsActive);
+  Result := BuildCompositeIFS(Composite, 'bldUV', 'bldNormal', True, Osm3dStudioSettings.BuildingShadowsActive, True);
   if Result<>nil then begin
     Result.MetadataBoolean['castle.spatialIndexStream']:=True;
     Result.MetadataDouble['castle.staticIndexRangePadding']:=0.25;

@@ -208,6 +208,27 @@ begin
       O:=M.RegisterRider(Peer);M.SetParticipantShape(O,tpkRider,1.1,0.45,1.75);
       Rider(22,1.2,0,5,D);M.SetRiderPose(O,D*32+R*1.1,D,6.4,1.1,5);
       Check(Decide and(Pass.ReturnAt>120+32+5),'short gap in a group chosen for merge');
+      { At a widening a car may already be driving next to another car
+        before it catches a bicycle. If it cannot overtake before the
+        junction, it must not return through that neighbouring car. }
+      M.UnregisterRider(O);
+      Paths[0]:=TestRoad(D,17.1,13,False);
+      Paths[0].Traffic.ForwardLanes:=5;
+      Path:=BuildMotorPath(Paths,0,False,0,42,0);
+      SampleMotorPath(Path,120,P,Tangent,Speed,W);
+      SetLength(Path,3);Path[2]:=Path[1];Path[1]:=Path[0];
+      Path[1].Distance:=200;Path[1].Position:=Path[0].Position+D*200;
+      Path[1].RoadCenter:=Path[0].RoadCenter+D*200;Path[1].Junction:=711;
+      M.SetRoad(17.1,1200);
+      M.SetRiderPose(A,P-R*3.1,D,17.1,-3.1,8.8);
+      M.SetRiderPose(B,P+D*32,D,17.1,0,8.75);
+      O:=M.RegisterRider(Peer);M.SetParticipantShape(O,tpkVehicle,2.54,1.0,1.5);
+      M.SetRiderPose(O,P+D*2.8,D,17.1,0,8.8);
+      Check(not Decide and (Pass.SpeedLimit<13),'failed to follow bicycle near a junction');
+      Check(Abs(Line+3.1)<0.001,'refused pass pulled follower through adjacent car');
+      M.SetRiderPose(O,P+D*88,D,17.1,0,8.8);
+      Check(not Decide and (Abs(Line)<0.001) and (Pass.SpeedLimit<13),
+        'clear lane still blocked after neighbouring car left');
     finally M.Free;SecondCar.Free;Peer.Free;BikeTag.Free;C.Free end;
   end;
   Writeln('PASS motor passing decisions, both road directions');

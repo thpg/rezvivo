@@ -534,6 +534,250 @@ begin
   WriteLn('PASS eight-car queue release scenarios=',N);
 end;
 
+{ An adjacent faster vehicle turns into a service road across a rider
+  continuing along the kerb. Same widths as the last Garden Ring approach. }
+procedure LeavingAvenue;
+const Width=17.1; Lane=7.68; CarLane=4.8; Radius=13;
+var F:TFixture;Bike,Car,Order,Variant,I:Integer; Gap,Run,Speed:Single;
+    X:TLaneReplayState;U0,V0,V1,Cap,Dist,MinBike,Drop:Single;Tick:Integer;
+  procedure Publish(A:Integer;IsBike:Boolean);
+  var T:TTrafficIntent;K:Integer;S,U,Bend,After,Offset:Single;P,D,Center:TVector3;
+  begin
+    T:=Default(TTrafficIntent);T.Ready:=True;T.Count:=61;
+    T.DesiredSpeed:=F.A[A].V;
+    if IsBike then begin
+      T.RouteKey:=42;T.RouteStation:=100;
+      T.PlannedOffset:=Lane;Offset:=Lane
+    end else begin
+      T.ApproachDirection:=Vector3(1,0,0);Offset:=CarLane;
+    end;
+    for K:=0 to T.Count-1 do begin
+      S:=(K-10)*1.5;
+      U:=S+U0;
+      if not IsBike then U:=S-Gap+V0;
+      D:=Vector3(1,0,0);P:=Vector3(U,0,Offset);
+      if not IsBike and (U>Run) then begin
+        Bend:=Min(0.65,(U-Run)/Radius);
+        After:=U-Run-Bend*Radius;
+        D:=Vector3(Cos(Bend),0,Sin(Bend));
+        P:=Vector3(Run+Radius*D.Z,0,Offset+Radius*(1-D.X))+D*After;
+      end;
+      Center:=P-Vector3(-D.Z,0,D.X)*Offset;
+      if (Variant=2) and not IsBike then Center.Z:=Center.Z-4;
+      T.Points[K].Position:=P;T.Points[K].Distance:=S;
+      T.Points[K].RoadHalfWidth:=Width*0.5;
+      T.Points[K].RoadCenter:=Center;
+      if K=10 then begin
+        F.A[A].P:=P;F.A[A].D:=D;
+        F.M.SetRiderPose(F.A[A].H,P,D,Width,IfThen(IsBike,Lane,0),F.A[A].V);
+      end;
+    end;
+    F.M.SetTrafficIntent(F.A[A].H,T);
+  end;
+begin
+  for Order:=0 to 1 do for Variant:=0 to 4 do for I:=0 to 2 do begin
+    if (I>0) and (Variant<>0) then Continue;
+    Gap:=4+I*3;Run:=32;Speed:=11.5;
+    case Variant of
+      1:Gap:=-6;
+      3:begin Gap:=4;Run:=4;Speed:=12.5 end;
+      4:begin Gap:=0;Run:=40 end;
+    end;
+    Bike:=Order;Car:=1-Order;
+    F:=TFixture.Create;try
+      F.M.SetRoad(Width,3000);
+      if Car=0 then F.Add(Vector3(0,0,0),Vector3(1,0,0),tpkVehicle,2.18,0.97,1.55,Speed);
+      F.Add(Vector3(0,0,0),Vector3(1,0,0),tpkRider,1.10,0.45,1.75,8.5);
+      if Car=1 then F.Add(Vector3(0,0,0),Vector3(1,0,0),tpkVehicle,2.18,0.97,1.55,Speed);
+      U0:=0;V0:=0;
+      Publish(Bike,True);Publish(Car,False);
+      F.M.Update(1/60);
+      X:=F.M.CaptureReplay;
+      Check(X[Bike].CrossingSeen and X[Car].CrossingSeen,'turn across cycle lane not detected');
+      if (Variant=0) or (Variant=4) then begin
+        Check(X[Bike].CrossingGranted and not X[Car].CrossingGranted,'car cuts off bicycle');
+        Check((X[Car].CrossingEntry>Run+Gap-6) and (X[Car].CrossingEntry<Run+Gap+1),
+          'car reserved whole avenue instead of turn');
+      end else Check(not X[Bike].CrossingGranted and X[Car].CrossingGranted,
+        'took priority from vehicle ahead, already committed or on independent approach');
+      if (Variant=0) or (Variant=4) then begin
+        MinBike:=100; Drop:=0;
+        { Follow both actors until the vehicle has actually entered the turn. }
+        for Tick:=1 to 540 do begin
+          V1:=F.A[Car].V; Cap:=F.M.JunctionLimit(Car);
+          V1:=Min(Cap,Min(Speed,V1+1.6/60));
+          Dist:=Min(F.A[Bike].V,F.M.TrafficLimit(Bike));
+          Drop:=Max(Drop,F.A[Car].V-V1);
+          F.A[Car].V:=V1;
+          MinBike:=Min(Dist,MinBike);
+          V0:=V0+V1/60;U0:=U0+Dist/60;
+          Publish(Bike,True);Publish(Car,False);F.M.Update(1/60);F.Safe;
+        end;
+        Check(MinBike>8.0,'bicycle stopped for turning car from behind');
+        Check(Drop<0.08,'unstable stop line at turn');
+        Check((U0>72) and (V0>Run+Gap+4) and (F.M.JunctionLimit(Car)>20),
+          'turn did not reopen after bicycle cleared');
+      end;
+    finally F.Free end;
+  end;
+  Writeln('PASS adjacent car turning across a through bicycle, in both registration orders');
+end;
+
+
+{ At the end of the broad avenue the slip has its own centreline
+  and higher priority. The car cannot move through the bicycle ahead. }
+procedure StoppedExit(Order,FPS:Integer;Gap,Across,Angle:Single);
+var F:TFixture;Bike,Car,J:Integer;P,D:TVector3;MaxHold,Held:Integer;
+begin
+  F:=TFixture.Create;
+  try
+    Bike:=Order;Car:=1-Order;
+    F.M.SetRoad(17.1,3000);F.PublishSpeed:=True;
+    P:=Vector3(-Gap,0,7.10-Across);D:=Vector3(Cos(DegToRad(Angle)),0,Sin(DegToRad(Angle)));
+    if Car=0 then F.Add(P,D,tpkVehicle,1.63,0.81,1.7,6);
+    F.Add(Vector3(0,0,7.10),Vector3(1,0,0),tpkRider,1.10,0.45,1.75,7.6);
+    if Car=1 then F.Add(P,D,tpkVehicle,1.63,0.81,1.7,6);
+    F.A[Car].RoadHalf:=1.875;F.A[Bike].RoadHalf:=8.55;
+    F.A[Bike].RoadShift:=Vector3(0,0,-7.10);F.A[Car].V:=0.04;F.A[Bike].V:=0.0;
+    F.A[Car].Priority:=1;
+    Held:=0;MaxHold:=0;
+    for J:=1 to 6*FPS do begin
+      F.Tick(1/FPS);
+      if (F.A[Bike].V<0.15) and (F.A[Car].V<0.15) then Inc(Held) else Held:=0;
+      MaxHold:=Max(MaxHold,Held);
+    end;
+    Check(MaxHold<FPS div 2,'straight bicycle and following car waited for each other');
+    Check((F.A[Bike].Travel>26) and (F.A[Car].Travel>8),'queue did not restart on slip road');
+  finally F.Free end;
+end;
+procedure StoppedAvenue;
+var Order:Integer;
+begin
+  for Order:=0 to 1 do begin
+    StoppedExit(Order,30,4.27,0.76,17.65);
+    StoppedExit(Order,60,4.87,1.18,18.58);
+    StoppedExit(Order,144,4.27,1.6,19.51);
+  end;
+end;
+{ An exit lane has its own centreline before it splits from the avenue.
+  A vehicle already following in the same strip cannot go through the
+  bicycle. The two predicted lines meet at the start of the exit curve. }
+procedure FollowingOnFork;
+const Lane=7.53;
+var F:TFixture;Bike,Car,Order,Variant,I:Integer;Gap,Across:Single;R:TLaneReplayState;
+  procedure Publish(A:Integer;IsBike:Boolean);
+  var T:TTrafficIntent;S,Station,Bend,After,Offset:Single;P,D:TVector3;K:Integer;
+  begin
+    T:=Default(TTrafficIntent);T.Ready:=True;T.Count:=61;
+    T.DesiredSpeed:=F.A[A].V;
+    if IsBike then begin
+      T.RouteKey:=42;T.RouteStation:=100;
+      T.PlannedOffset:=Lane;Offset:=Lane
+    end else begin
+      T.Priority:=1;Offset:=0;
+      T.SignalControlled:=Variant=3;
+    end;
+    for K:=0 to T.Count-1 do begin
+      S:=(K-10)*1.5;Station:=S;
+      D:=Vector3(1,0,0);P:=Vector3(S,0,Lane);
+      if not IsBike then begin
+        Station:=S-Gap;
+        P:=Vector3(Station,0,Lane-Across);
+        if Station>7 then begin
+          Bend:=Min(0.7,(Station-7)/8);
+          After:=Station-7-Bend*8;
+          D:=Vector3(Cos(Bend),0,Sin(Bend));
+          P:=Vector3(7+8*D.Z,0,Lane-Across+8*(1-D.X))+D*After;
+        end;
+        if (Variant=4) and (Station<5) and (S>0) then
+          P.Z:=P.Z-3*Sqr(Sin(Pi*S/(Gap+5)));
+      end;
+      T.Points[K].Position:=P;T.Points[K].Distance:=S;
+      T.Points[K].RoadHalfWidth:=IfThen(IsBike,8.55,1.875);
+      T.Points[K].RoadCenter:=P-Vector3(-D.Z,0,D.X)*Offset;
+      if K=10 then begin
+        F.A[A].P:=P;F.A[A].D:=D;
+        F.M.SetRiderPose(F.A[A].H,P,D,T.Points[K].RoadHalfWidth*2,Offset,F.A[A].V);
+      end;
+    end;
+    F.M.SetTrafficIntent(F.A[A].H,T);
+  end;
+begin
+  for Order:=0 to 1 do for Variant:=0 to 4 do for I:=1 to 2 do begin
+    Gap:=10.81;Across:=0.69;
+    case Variant of
+      0:if I=2 then Gap:=7.1;
+      1:Gap:=-4;
+      2:Across:=3.1;
+    end;
+    Bike:=Order;Car:=1-Order;
+    F:=TFixture.Create;
+    try
+      F.M.SetRoad(17.1,3000);
+      if Car=0 then F.Add(Vector3(0,0,0),Vector3(1,0,0),tpkVehicle,2.305,1.034,1.7,7);
+      F.Add(Vector3(0,0,0),Vector3(1,0,0),tpkRider,1.1,0.45,1.75,5.47);
+      if Car=1 then F.Add(Vector3(0,0,0),Vector3(1,0,0),tpkVehicle,2.305,1.034,1.7,7);
+      Publish(Bike,True);Publish(Car,False);
+      F.M.Update(1/(30*I));R:=F.M.CaptureReplay;
+      F.Safe;
+      if Variant=0 then begin
+        Check(not R[Bike].CrossingSeen,'a follower on the same approach claimed junction priority');
+        Check(F.M.TrafficLimit(Bike)>=5.47,'braked for a vehicle following in the same lane');
+        Check(F.M.TrafficLimit(Car)<7,'following car ceased to keep distance');
+      end else Check(R[Bike].CrossingSeen and R[Car].CrossingSeen,
+        'lost real crossing or signal, variant '+IntToStr(Variant));
+    finally F.Free end;
+  end;
+  Writeln('PASS bicycle leading a follower on an exit lane, independent approaches retained');
+end;
+
+
+{ The side road approaches a wide avenue at about 41 degrees. Contact
+  would only happen if the car accelerated past its assigned stop line. }
+procedure YieldingSlipRoad;
+var F:TFixture;Bike,Car,J,Order,FPS,Variant:Integer;P,D:TVector3;
+  MinV,StartV:Single;R:TLaneReplayState;Held:Boolean;
+begin
+  for Order:=0 to 1 do for FPS in [30,60,144] do for Variant:=0 to 1 do begin
+    F:=TFixture.Create;
+    Bike:=Order;Car:=1-Order;
+    try
+      F.M.SetRoad(19.32,3000);F.PublishSpeed:=True;
+      P:=Vector3(5,0,4.04);D:=Vector3(0.755,0,-0.655).Normalize;
+      if Car=0 then F.Add(P,D,tpkVehicle,1.63,0.805,1.7,9);
+      F.Add(Vector3(0,0,0),Vector3(1,0,0),tpkRider,1.10,0.45,1.75,9);
+      if Car=1 then F.Add(P,D,tpkVehicle,1.63,0.805,1.7,9);
+      F.A[Car].RoadHalf:=1.87;F.A[Bike].RoadHalf:=9.66;
+      F.A[Bike].RoadShift:=Vector3(0,0,-8.4);
+      F.A[Bike].Priority:=2;StartV:=1.6;F.A[Bike].V:=StartV;
+      F.A[Car].V:=0;
+      if Variant=1 then begin
+        F.A[Car].P:=P+D*3.4;F.A[Car].V:=2.5;
+        F.A[Car].Priority:=3
+      end;
+      MinV:=100;Held:=False;
+      for J:=1 to 9*FPS do begin
+        F.Tick(1/FPS);
+        if J=1 then begin
+          R:=F.M.CaptureReplay;
+          Check(R[Bike].CrossingSeen and R[Car].CrossingSeen,'missing slip road crossing');
+          if Variant=0 then Check(R[Bike].CrossingGranted and not R[Car].CrossingGranted,
+            'the through bicycle should have priority')
+          else Check(not R[Bike].CrossingGranted and R[Car].CrossingGranted,
+            'a car already entering the crossing must keep priority')
+        end;
+        if (F.A[Car].V<0.25) and (F.M.JunctionLimit(Car)<0.25) then Held:=True;
+        MinV:=Min(MinV,F.A[Bike].V)
+      end;
+      if Variant=0 then begin
+        Check(Held,'the car must wait at the assigned stop line');
+        Check(MinV>=StartV-0.05,'the preview braked for a car waiting outside the riding line')
+      end;
+      Check((F.A[Bike].Travel>16) and (F.A[Car].Travel>6),'slip road did not clear')
+    finally F.Free end
+  end
+end;
+
 procedure Cost;
 var F:TFixture;I,J:Integer;T:QWord;WithIntents,WithoutIntents:Double;Empty:TTrafficIntent;
 begin F:=TFixture.Create;try
@@ -562,6 +806,8 @@ begin
  if (ParamStr(1)='')or(ParamStr(1)='roadedge')then RoadEdgeStop;
  if (ParamStr(1)='')or(ParamStr(1)='compression')then Compression;
  if (ParamStr(1)='')or(ParamStr(1)='sharedbend')then SharedBend;
+ if (ParamStr(1)='')or(ParamStr(1)='sliproad')then YieldingSlipRoad;
+ if (ParamStr(1)='')or(ParamStr(1)='turnoff')then begin LeavingAvenue;StoppedAvenue;FollowingOnFork end;
  if (ParamStr(1)='')or(ParamStr(1)='rules')then begin JoiningTurn;PriorityRules;ManeuverRules;ExactTailRelease end;
  if (ParamStr(1)='')or(ParamStr(1)='occupied')then begin OccupiedReadyLoss(False);OccupiedReadyLoss(True)end;
  if (ParamStr(1)='')or(ParamStr(1)='queue')then QueueRelease(ParamStr(1)='queue');

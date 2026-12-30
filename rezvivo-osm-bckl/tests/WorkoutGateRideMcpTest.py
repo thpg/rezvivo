@@ -44,6 +44,10 @@ def run(out):
         while time.monotonic()-started<95:
             state=app.call('workout.inspect');samples.append(state)
             gate=state['gates'];up=gate['upcoming'];passed=gate['passed']
+            assert gate['lead_seconds']==20,gate
+            if up['visible']:
+                assert 0<up['remaining']<=20 and up['initial_ahead_m']>=0,up
+                assert up['correction_m']>=0,up
             assert not passed['visible'] and not passed['rendered'], 'A second gate was rendered behind the rider'
             assert up['rendered']==up['visible'] or up['opacity']<.001
             if up['visible'] and 2<up['remaining']<5:
@@ -55,7 +59,13 @@ def run(out):
         (out/'gates.json').write_text(json.dumps(samples,indent=2),encoding='utf-8')
         last=samples[-1];assert last['state']==4,last
         assert last['gates']['crossings']==3,last['gates']
-        assert 'finish' in captured,captured
+        assert captured=={'interval-1','interval-2','finish'},captured
+        for index in range(3):
+            visible=[s for s in samples if s['index']==index and s['gates']['upcoming']['rendered']]
+            assert visible and max(s['remaining'] for s in visible)>18, index
+            assert all(s['gates']['upcoming']['next_index']==index+1 for s in visible)
+            crossings=[s['gates'] for s in samples if s['gates']['crossings']==index+1]
+            assert crossings and crossings[0]['last_plane_gap_m']<0.5,crossings[:1]
         assert not last['gates']['upcoming']['rendered']
         assert last['gates']['crossing_plane_error_m']<.002
         # The course was sealed before a workout was chosen. Its first

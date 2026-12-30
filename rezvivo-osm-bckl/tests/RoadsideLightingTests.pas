@@ -242,6 +242,109 @@ begin
   Absent('pole in facade after widening');
 end;
 
+procedure Avenue;
+var I:Integer; P:TVector3; First:TPOIInstance;
+  procedure Trace(FromId,ToId:Int64;Lit:string);
+  var W:TOSMWay;
+  begin
+    FreeAndNil(D); D:=TOSMDataset.Create;
+    Fixtures:=nil; Forest:=Default(TForestBuildResult); Cars:=nil; Roads:=nil;
+    W:=TOSMWay.Create(209447983); D.AddWay(W);
+    W.Tags.Add('highway','primary');W.Tags.Add('lit',Lit);
+    W.Tags.Add('width','19.5');W.Tags.Add('lanes','6');W.Tags.Add('oneway','yes');
+    SetLength(W.NodeRefs,2); W.NodeRefs[0]:=FromId;W.NodeRefs[1]:=ToId;
+    Node(FromId,0,0);Node(ToId,200,0)
+  end;
+  procedure Flare;
+  var V:TMeshVertex; I:Integer;
+    procedure Corner(X,Z:Single);
+    begin
+      V.Position:=Vector3(X,100.02,Z);
+      C.AppendVertex(V,GROUND_MAT_ROAD_MAJOR)
+    end;
+  begin
+    Surface(GROUND_MAT_GRASS,0);
+    FreeAndNil(Q);
+    V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);
+    Corner(-60,0); Corner(280,0); Corner(280,10.64); Corner(-60,10.64);
+    C.AppendTriangle(4,6,5); C.AppendTriangle(4,7,6);
+    C.TrimArrays; Q:=TGroundSurfaceQuery.Create(C);
+    Trace(1675823745,60731212,'yes'); Generate;
+    Check(Length(Fixtures)=6,'losing the complete row at a flare');
+    for I:=0 to High(Fixtures) do
+      Check(Fixtures[I].Position.Z>10.99,'pedestal straddles the actual asphalt')
+  end;
+  procedure Border(Z:Double;Kind:string);
+  var F:TOSMWay;
+  begin
+    Trace(1675823745,60731212,'yes');
+    F:=TOSMWay.Create(77442); D.AddWay(F);
+    F.Tags.Add('barrier',Kind);
+    SetLength(F.NodeRefs,2); F.NodeRefs[0]:=701; F.NodeRefs[1]:=702;
+    Node(701,0,Z); Node(702,200,Z);
+  end;
+  procedure Walkway(Z:Double;Kind:string);
+  var F:TOSMWay;
+  begin
+    Trace(1675823745,60731212,'yes');
+    F:=TOSMWay.Create(77442); D.AddWay(F);
+    F.Tags.Add('highway','footway'); F.Tags.Add('footway',Kind);
+    F.Tags.Add('width','3.8');
+    SetLength(F.NodeRefs,2); F.NodeRefs[0]:=701; F.NodeRefs[1]:=702;
+    Node(701,0,Z); Node(702,200,Z);
+    SetLength(Roads,1);
+    Roads[0].WayId:=F.Id; Roads[0].Width:=3.8;
+    Roads[0].X0:=0; Roads[0].Z0:=Z; Roads[0].X1:=200; Roads[0].Z1:=Z
+  end;
+begin
+  Surface(GROUND_MAT_GRASS,0.03);
+  { Descending node IDs exercise the alignment reversal. }
+  Trace(1675823745,60731212,'yes');Generate;
+  Check(Length(Fixtures)=6,'missing tall row on wide carriageway');
+  for I:=0 to High(Fixtures) do begin
+    P:=Fixtures[I].Position;
+    Check((Fixtures[I].Kind=pkxLampBridge) and (Abs(Fixtures[I].Height-11.8)<0.01),'lamp template');
+    Check((P.Z>10.35) and (P.Z<11.5),'wrong verge');
+    Check(Cos(Fixtures[I].Rotation)< -0.99,'lens points away from road');
+    Check(Abs(P.Y-100-0.03*P.X)<0.02,'grade at pole');
+    if I>0 then Check(Abs(Abs(P.X-Fixtures[I-1].Position.X)-200/6)<0.02,'spacing')
+  end;
+  First:=Fixtures[0];
+  Trace(1675823745,60731212,'yes');SetLength(Fixtures,1);Fixtures[0]:=First;
+  Generate;
+  for I:=1 to High(Fixtures) do Check((Fixtures[I].Position-First.Position).Length>31.99,'duplicate at mapped streetlight');
+  Trace(1675823745,60731212,'yes');SetLength(Fixtures,1);Fixtures[0]:=First;
+  Fixtures[0].Kind:=pkxLampPark;Fixtures[0].Height:=4;
+  Fixtures[0].Position.Z:=First.Position.Z+15;
+  Generate;
+  Check(Length(Fixtures)=7,'a garden light across the verge removed a tall street light');
+  Flare;
+  Surface(GROUND_MAT_ROAD_FOOTWAY);
+  Walkway(12.38,'sidewalk');Generate;
+  Check(Length(Fixtures)=6,'missing fixtures on furniture strip');
+  for I:=0 to High(Fixtures) do
+    Check(Fixtures[I].Position.Z<11.06,'pole blocks the central walk');
+  Walkway(11.25,'sidewalk');Absent('pole across central walk');
+  Walkway(12.38,'crossing');Absent('pole at crossing');
+  Border(9.78,'kerb');
+  Quad(510,-8,8,208,20,'landuse','commercial');
+  Generate;
+  Check(Length(Fixtures)=6,'kerb and block land use cannot mask the whole furniture strip');
+  Border(10.73,'kerb');Generate;
+  for I:=0 to High(Fixtures) do
+    Check(Abs(Fixtures[I].Position.Z-10.73)>0.499,'base overlaps mapped kerb');
+  Border(9.78,'retaining_wall');Absent('retaining wall treated as a kerb');
+  Border(9.78,'fence');Absent('fence treated as a kerb');
+  Border(9.78,'kerb');
+  Quad(511,-8,8,208,20,'amenity','parking');Absent('pole on parking bay');
+  Trace(1675823745,60731212,'no');Absent('explicitly unlit');
+  Trace(1675823745,60731213,'yes');Absent('outdated row at changed OSM endpoint');
+  Surface(GROUND_MAT_WATER);Trace(1675823745,60731212,'yes');Absent('row over water');
+  Surface(GROUND_MAT_GRASS);
+  Trace(1675823745,60731212,'yes');
+  Quad(501,-8,8,208,20,'building','house');Absent('pole in frontage');
+end;
+
 begin
   Projection:=TLocalProjection.Create(TLatLon.Make(55.76,37.42));
   try
@@ -249,6 +352,7 @@ begin
     Limits;
     Layout;
     WalkEdge;
+    Avenue;
     WriteLn('RoadsideLightingTests PASS ',Checks,' checks');
   finally Q.Free; C.Free; D.Free; Projection.Free end;
 end.

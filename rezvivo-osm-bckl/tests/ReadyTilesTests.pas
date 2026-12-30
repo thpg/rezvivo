@@ -92,6 +92,83 @@ begin
     L.SaveToFile(CacheRoot+'-knowledge'+PathDelim+'active-recipes-v1.json');
   finally L.Free; Doc.Free end;
 end;
+
+procedure CheckStreamDigest;
+const Counts:array[0..11]of Integer=(0,1,55,56,63,64,65,65535,65536,65537,131072,131093);
+var Data:TBytes;S:TBytesStream;N,I:Integer;ShortRead:Boolean;
+begin
+  for N in Counts do begin
+    SetLength(Data,N+4);
+    for I:=0 to High(Data)do Data[I]:=Byte((I*37+9) and 255);
+    S:=TBytesStream.Create(Data);
+    try
+      S.Position:=3;
+      Check(SHA256Stream(S,N)=SHA256Bytes(Copy(Data,3,N)),'SHA256 chunk boundary');
+      Check(S.Position=N+3,'digest read into next record');
+    finally S.Free end;
+  end;
+  ShortRead:=False;
+  S:=TBytesStream.Create(Data);
+  try
+    try SHA256Stream(S,Length(Data)+1) except on EReadError do ShortRead:=True end;
+  finally S.Free end;
+  Check(ShortRead,'truncated input stream accepted');
+end;
+
+procedure CheckReadOnlyPack(F:TFixture;Http:THTTPFetcherWithCache;const Root:string);
+var Pack,Cache:TGeoTileCache; M:TTileModel; S:TFileStream; Deadline:QWord;
+    PackFile,Writable:string; Before,OldSize,I:Integer; NewLat:Double;
+begin
+  Prepare(F,Root,'ready-test',55.91);
+  Pack:=TGeoTileCache.Create(Root+'pack','ready-test',13,256,55.7);
+  try
+    PackFile:=Pack.PathFor(F.Id);
+    ForceDirectories(ExtractFilePath(PackFile));
+    S:=TFileStream.Create(PackFile,fmCreate);
+    try S.WriteBuffer(F.Payload[0],Length(F.Payload)) finally S.Free end;
+  finally Pack.Free end;
+  Cache:=TGeoTileCache.Create(Root+'pack-cache','ready-test',13,256,55.7,Root+'pack');
+  try Writable:=Cache.PathFor(F.Id) finally Cache.Free end;
+  Before:=F.ObjectCalls;
+  Cache:=TGeoTileCache.Create(Root+'pack-cache','private-route',13,256,55.7,Root+'pack');
+  try
+    Cache.ConfigureReadyTiles(Http,'ready-test');
+    Deadline:=GetTickCount64+5000;
+    repeat Sleep(10) until Cache.HasReady(F.Id) or (GetTickCount64>Deadline);
+    Check(Cache.HasReady(F.Id),'pack refresh fixture unavailable');
+    Check(Cache.TryLoad(F.Id,M),'bundled model not mounted');
+    Check(Abs(M.Origin.Lat-55.91)<0.00001,'wrong file served from pack');M.Free;
+    Deadline:=GetTickCount64+5000;
+    repeat Sleep(10) until (Cache.ReadyTiles.Status.PackHits>0) or
+      (Cache.ReadyTiles.Status.Downloaded>0) or (GetTickCount64>Deadline);
+    Check(Cache.ReadyTiles.Status.PackHits=1,'no verified local revision');
+    Check((F.ObjectCalls=Before) and not FileExists(Writable),'identical packed tile downloaded again');
+    Check(not FileExists(PackFile+'.ready'),'wrote a receipt into the read-only library');
+  finally Cache.Free end;
+
+  { Same generator and same byte count, different content. Size is not enough. }
+  OldSize:=Length(F.Payload);
+  for I:=1 to 128 do begin
+    NewLat:=55.91+I*0.0001;
+    Prepare(F,Root,'ready-test',NewLat);
+    if Length(F.Payload)=OldSize then Break;
+  end;
+  Check(Length(F.Payload)=OldSize,'same-size fixture unavailable');
+  Cache:=TGeoTileCache.Create(Root+'pack-cache','ready-test',13,256,55.7,Root+'pack');
+  try
+    Cache.ConfigureReadyTiles(Http);
+    Cache.ReadyTiles.RefreshCatalog;
+    Check(Cache.TryLoad(F.Id,M),'local pack lost during catalogue update'); M.Free;
+    Deadline:=GetTickCount64+5000;
+    repeat Sleep(10) until FileExists(Writable+'.ready') or (GetTickCount64>Deadline);
+    Check((F.ObjectCalls=Before+1) and FileExists(Writable+'.ready'),'changed pack revision not installed');
+    Check(Cache.TryLoad(F.Id,M),'updated pack tile unavailable');
+    Check(Abs(M.Origin.Lat-NewLat)<0.00001,'changed revision did not take priority'); M.Free;
+    M:=TTileBinary.LoadFile(PackFile);
+    Check(Abs(M.Origin.Lat-55.91)<0.00001,'update modified read-only pack'); M.Free;
+  finally Cache.Free end;
+end;
+
 var F:TFixture; Http:THTTPFetcherWithCache; Ready:TReadyTiles; M:TTileModel;
   Cache:TGeoTileCache; Stream:TTileStreamer; Root,Revision:string;
   BeforeCalls:Integer; StartTick,Deadline:QWord; Center:TLatLon; SizeBytes:Int64;
@@ -102,6 +179,7 @@ begin
   Check(SHA256Bytes(nil)='e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855','SHA empty');
   Check(SHA256Bytes(Bytes('abc'))='ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad','SHA abc');
   Check(SHA256Bytes(Bytes(StringOfChar('a',1000000)))='cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0','SHA multi-block');
+  CheckStreamDigest;
   F:=TFixture.Create; Http:=THTTPFetcherWithCache.Create(TMemoryCache.Create,True);
   Http.PublicGetTransport:=@F.Get; F.Id:=TGeoTileId.Make(0,True,4951,2550);
   Ready:=nil; Cache:=nil; Stream:=nil;
@@ -227,12 +305,14 @@ begin
     Check(Cache.ValidateCached(F.Id,SizeBytes) and (SizeBytes>0),'offline audit misses universal tile');
     Check(F.Calls=BeforeCalls,'offline universal lookup requested network');
     Cache.Free; Cache:=nil;
+    CheckReadOnlyPack(F,Http,Root);
+    Prepare(F,Root,'ready-test-k'+StringOfChar('b',32),56.2);
     LocalRecipe(Root+'local-owner',F.Id,Center);
     Cache:=TGeoTileCache.Create(Root+'local-owner','ready-test',13,256,55.7);
     Check(Cache.Recipes.TileHash(F.Id)<>'','local recipe fixture failed');
     Cache.ConfigureReadyTiles(Http); Sleep(100);
     Check(not Cache.HasReady(F.Id),'owner silently overrides a private local recipe');
     Check(not Cache.TryLoadReady(F.Id,M),'incompatible owner recipe payload installed');
-    Writeln('PASS: SHA256, read-only acquisition, common cache, offline reuse, malformed fallback, generation bypass, nonblocking cache, updates, partial coverage, owner photos without local knowledge, cross-route reuse and private recipe priority');
+    Writeln('PASS: SHA256, streamed digests, pack reuse and same-size updates, read-only acquisition, common cache, offline reuse, malformed fallback, generation bypass, nonblocking cache, updates, partial coverage, owner photos without local knowledge, cross-route reuse and private recipe priority');
   finally Stream.Free; Cache.Free; Ready.Free; Http.Free; F.Free end;
 end.

@@ -12,6 +12,11 @@ function MappedBuildingPassages(Building:TOSMWay;Roads:TOsmRoadIndex;
   Dataset:TOSMDataset;Projection:TLocalProjection;const Outer:array of TVector3;
   const Holes:TArchitectureVoidRings):TArchitecturePassages;
 
+type TPassageMask=array of Boolean;
+{ The wall may start or end in the middle of a mapped through-drive. }
+function PassageBays(const Passages:TArchitecturePassages;const A,B:TVector3;
+  TilesU:Single;out Clear:TPassageMask;out Top:Single):Boolean;
+
 function EmitThroughWall(const Passages:TArchitecturePassages;Mesh:TMesh;
   const A,B,NA,NB:TVector3;Eave,TilesU,TilesV:Single;Style:Byte):Boolean;
 
@@ -113,13 +118,9 @@ begin
     if PassageOverlap(Result[I],Result[J]) then Exit(nil)
 end;
 
-function EmitThroughWall(const Passages:TArchitecturePassages;Mesh:TMesh;
-  const A,B,NA,NB:TVector3;Eave,TilesU,TilesV:Single;Style:Byte):Boolean;
-{ Lay out whole window bays before clipping the wall. Keep upper floors
-  and neighbouring bays on their original facade grid. A wall split by
-  a portal node may own just the left or right half of the opening. }
-var Dir,Normal:TVector3;Len,StopV,U0,U1,Top:Single;
-    I,J:Integer;Clear:array of Boolean;Needed:Boolean;
+function PassageBays(const Passages:TArchitecturePassages;const A,B:TVector3;
+  TilesU:Single;out Clear:TPassageMask;out Top:Single):Boolean;
+var Dir,Normal:TVector3;Len:Single;I:Integer;Needed:Boolean;
   procedure Reserve(const Point:TVector3;Height:Single);
   var Delta:TVector3;X,Half:Single;L,R,K:Integer;
   begin
@@ -134,6 +135,26 @@ var Dir,Normal:TVector3;Len,StopV,U0,U1,Top:Single;
     for K:=L to R do Clear[K]:=True;
     Top:=Max(Top,Height);Needed:=True
   end;
+begin
+  Clear:=nil;Top:=0;Result:=False;
+  if (Length(Passages)=0) or (TilesU<=0) or (TilesU>4096) then Exit;
+  Dir:=B-A;Len:=Dir.Length;if Len<0.01 then Exit;
+  Dir/=Len;Normal:=Vector3(Dir.Z,0,-Dir.X);
+  Needed:=False;
+  for I:=0 to High(Passages) do if Passages[I].SourceWay>0 then begin
+    Reserve(Passages[I].A,Passages[I].Height);
+    Reserve(Passages[I].B,Passages[I].Height)
+  end;
+  Result:=Needed
+end;
+
+function EmitThroughWall(const Passages:TArchitecturePassages;Mesh:TMesh;
+  const A,B,NA,NB:TVector3;Eave,TilesU,TilesV:Single;Style:Byte):Boolean;
+{ Lay out whole window bays before clipping the wall. Keep upper floors
+  and neighbouring bays on their original facade grid. A wall split by
+  a portal node may own just the left or right half of the opening. }
+var StopV,U0,U1,Top:Single;
+  I,J:Integer;Clear:TPassageMask;
   procedure Panel(Left,Right,LowV,HighV:Single;Blank:Boolean);
   var K:Integer;P,Q,N0,N1:TVector3;L,R,Shift:Single;
   begin
@@ -155,14 +176,7 @@ begin
   Result:=False;
   if (Length(Passages)=0) or (TilesV<=0) or (TilesU<=0) or
      (TilesU>4096) or (Eave<=A.Y) then Exit;
-  Dir:=B-A;Len:=Dir.Length;if Len<0.01 then Exit;
-  Dir/=Len;Normal:=Vector3(Dir.Z,0,-Dir.X);
-  Needed:=False;Top:=0;
-  for I:=0 to High(Passages) do if Passages[I].SourceWay>0 then begin
-    Reserve(Passages[I].A,Passages[I].Height);
-    Reserve(Passages[I].B,Passages[I].Height)
-  end;
-  if not Needed then Exit;
+  if not PassageBays(Passages,A,B,TilesU,Clear,Top) then Exit;
   StopV:=Min(TilesV,Max(1,Ceil(Top*TilesV/(Eave-A.Y)-0.12)));
   I:=0;
   while I<Length(Clear) do begin

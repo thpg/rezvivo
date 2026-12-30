@@ -210,7 +210,7 @@ begin
     P:=Start; Agent.Path.AdvanceFollow(P,Advance);
     Center:=Agent.Path.RoadCenterAt(P); Dir:=Agent.Path.FollowDirectionXZ(P);
     Center.Y:=Agent.State.LastGroundY; { preserve the resolved start ground, not raw FIT elevation }
-    Width:=Agent.Path.TrafficWidthAt(P);
+    Width:=Agent.Path.LaneGuideWidthAt(P,not Agent.State.Walking);
     if Manager.ReservePlacement(H,Center,Dir,Width,Offset) then begin Found:=True;Break end;
     Advance:=Advance+2.5;
   end;
@@ -317,7 +317,7 @@ begin
     Cursor:=A.Path.Position;Center:=A.Path.RoadCenterAt(Cursor);Dir:=A.Path.FollowDirectionXZ(Cursor);
     Offset:=TVector3.DotProduct(A.State.WorldPosition-Center,Vector3(-Dir.Z,0,Dir.X));
     Target:=Manager.PlannedOffset(Handle);
-    StartWidth:=A.Path.TrafficWidthAt(Cursor);
+    StartWidth:=A.Path.LaneGuideWidthAt(Cursor,not A.State.Walking);
     { During the turn, projecting onto the incoming straight measures
       the bend itself as a lane change. Use the steering lane on the
       arc and anchor it at the real pose below. }
@@ -349,7 +349,7 @@ begin
       else begin
         FutureOffset:=Offset+(Target-Offset)*Blend;
         if (S>0) and not A.State.Walking then
-          FutureOffset:=TaperedLaneOffset(FutureOffset,StartWidth,Width)
+          FutureOffset:=TaperedLaneOffset(FutureOffset,StartWidth,A.Path.LaneGuideWidthAt(Cursor))
       end;
       P:=Center+Vector3(-Dir.Z,0,Dir.X)*FutureOffset+Vector3(0,BaseY,0);
       Rounded:=not A.State.Walking and (Width>=3.5) and
@@ -396,7 +396,7 @@ begin
       PublishRiderIntent(Manager,I,A);Continue;
     end;
     Center:=A.Path.RoadCenterAt(A.Path.Position); Dir:=A.Path.FollowDirectionXZ(A.Path.Position);
-    Right:=Vector3(-Dir.Z,0,Dir.X); Width:=A.Path.TrafficWidthAt(A.Path.Position);
+    Right:=Vector3(-Dir.Z,0,Dir.X); Width:=A.Path.LaneGuideWidthAt(A.Path.Position,not A.State.Walking);
     Manager.SetRiderPose(I,A.State.WorldPosition,Dir,Width,
       TVector3.DotProduct(A.State.WorldPosition-Center,Right),A.State.CurrentSpeed);
     Manager.SetRiderHeading(I,A.State.ForwardDir);
@@ -441,7 +441,7 @@ begin
       A.State.TrafficSpeedLimit:=Manager.TrafficLimit(I);Continue;
     end;
     BindTrafficConstraints(Manager,A);
-    A.State.LaneOffset:=Manager.GetSmoothOffset(I,A.Path.TrafficWidthAt(A.Path.Position));
+    A.State.LaneOffset:=Manager.GetSmoothOffset(I,A.Path.LaneGuideWidthAt(A.Path.Position,not A.State.Walking));
     A.State.TrafficSpeedLimit:=Manager.TrafficLimit(I);
     A.State.TrafficLookAhead:=Manager.TrafficLookAhead(I);
   end;

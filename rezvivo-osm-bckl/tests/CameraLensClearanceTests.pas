@@ -1,4 +1,4 @@
-program CameraLensClearanceTests;
+﻿program CameraLensClearanceTests;
 {$mode objfpc}{$H+}
 uses SysUtils,Math,CastleVectors,CastleTransform,CastleViewport,CastleCameras,
   GameCameraEncounters,GameCinematicCamera,GameCameraRiderClearance;
@@ -66,10 +66,47 @@ begin
     ' min headroom=',Margin:0:3,' max rate=',PeakRate:0:2);
 end;
 
+procedure CheckVehicleLens(FPS:Integer;RelativeSpeed:Single);
+var S:TPeopleLensState;Q:TPeopleLensPath;P,V,Base,F,Size:TVector3;
+    I:Integer;T,Dt,Correction,Prev:Single;
+begin
+  S:=Default(TPeopleLensState);
+  Dt:=1/FPS;Prev:=0;
+  F:=Vector3(0,0,1);Size:=Vector3(1.86,1.58,4.90);
+  V:=F*(16-RelativeSpeed);
+  for I:=0 to 5*FPS do begin
+    T:=I*Dt-1.6;Base:=F*(T*16);
+    P:=V*T+Vector3(0.35,0.75,0);
+    Q.Start(S,P,V,Dt,44,False);
+    Q.OfferVehicle(Base,F,Size,16);
+    Correction:=Q.Resolve(S,Dt);
+    if I=0 then Check(Correction=0,'premature lift over traffic');
+    if Abs(P.Z-Base.Z)<2.65 then
+      Check(P.Y+Correction>Size.Y+0.35,'camera inside vehicle');
+    Check(Abs(Correction-Prev)*FPS<4.5,'abrupt vehicle clearance');
+    Prev:=Correction
+  end;
+  Check(Correction=0,'camera remained high after passing car');
+  P:=Vector3(0,0.75,0);
+  Q.Start(S,P,V,Dt,45,False);
+  Q.OfferVehicle(Vector3(2.4,0,0),F,Vector3(2,2.4,11.0),16);
+  Q.OfferVehicle(Vector3(0,4.3,0),F,Size,16);
+  Q.OfferVehicle(Vector3(0,-4.3,0),F,Size,16);
+  Check(Q.Resolve(S,Dt)=0,'parallel lane or different deck affected camera');
+  Q.Start(S,P,V,Dt,46,False);
+  Q.OfferVehicle(Vector3(2.25,0,0),Vector3(-1,0,0),Size,0);
+  Check(Q.Resolve(S,Dt)>1.2,'cut into stationary crossing car');
+  Q.Start(S,P,V,Dt,47,False);
+  Check(Q.Resolve(S,Dt)=0,'previous vehicle affected new shot')
+end;
+
 var R:TCameraRider;A,B,P,D,U,Base,Expected:TVector3;
   View:TCastleViewport;Target:TCastleTransform;Cam:TCinematicCamera;
   Ground:TGround;FPS,I:Integer;Serial:Cardinal;Saved:TCameraReplayState;
 begin
+  for FPS in [15,30,60,144] do begin
+    CheckVehicleLens(FPS,5.5);CheckVehicleLens(FPS,-12);CheckVehicleLens(FPS,28)
+  end;
   for FPS in [30,60,144] do begin
     CheckPeopleLens(FPS,True); CheckPeopleLens(FPS,False)
   end;

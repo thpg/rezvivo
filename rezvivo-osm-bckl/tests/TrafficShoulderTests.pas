@@ -549,7 +549,90 @@ begin
     Check(Travel>=8,'stale bypass trapped the rider between two queues');
   finally A.Actor.Transform.Free;A.Free;S.Free;M.Free;for K:=0 to High(Cars)do Cars[K].Free end;
 end;
+{ Replay a widening avenue. A stopped car on a straight runs through
+  the ordinary lane planner while the bicycle has enough room to pass.
+  A late shoulder detour used to cancel the pass with a 78 degree pivot. }
+procedure WideningAvenue(FPS:Integer; CarShift,Speed,Side,Reveal:Single; Company:Boolean);
+var
+  M:TLaneManager; A:TPhysicalAgent; S:TSurface; C:TObject; Ctl:TPowerController;
+  H,Car,I:Integer; D,Lead,Origin,Heading,Right,CP,Axis:TVector3;
+  DT,Clear,Gap,Along,Offset:Single; Pose:TPathPosition;
+  function Pt(X,Z:Single):TVector3;
+  begin Result:=Vector3(X,0,Z) end;
+begin
+  M:=TLaneManager.Create; A:=TPhysicalAgent.Create(nil); S:=TSurface.Create; C:=TObject.Create;
+  try
+    S.Mode:=8; DT:=1/FPS; M.SetRoad(8,1000);
+    A.Path.LoadFromMemory([
+      Pt(0.000,0.000), Pt(3.637,2.030), Pt(8.215,4.496), Pt(12.431,6.766),
+      Pt(16.610,9.071), Pt(21.372,12.060), Pt(25.963,14.940), Pt(30.205,17.602),
+      Pt(30.205,17.602), Pt(40.187,23.999), Pt(45.475,27.387), Pt(50.377,30.529),
+      Pt(55.279,33.670), Pt(60.371,36.939), Pt(65.318,40.012), Pt(70.468,43.147),
+      Pt(75.817,46.413), Pt(81.310,49.768), Pt(86.281,52.806), Pt(91.442,55.956),
+      Pt(97.661,59.751), Pt(102.808,62.891), Pt(108.880,66.515), Pt(114.632,69.869),
+      Pt(120.746,73.434), Pt(126.676,76.891), Pt(132.753,80.526), Pt(138.971,84.293)],
+      [10.5,10.5,10.5,10.5,10.5,10.5,10.5,10.5,10.5,11.2,12.36,13.53,14.69,15.24,
+       15.61,16.02,16.63,17.15,17.36,17.36,17.36,17.36,17.36,17.36,17.36,17.36,17.36,17.36]);
+    A.Path.CarrotWobbleEnabled:=False;
+    A.Actor.Transform:=TCastleTransform.Create(nil);
+    A.State.GroundQuery:=@S.Ground; A.State.TraversableGroundQuery:=@S.Ground;
+    A.State.PositionConstraint:=@S.Wall; S.Half:=A.State.CollisionHalfSize;
+    A.State.PhysicsLOD:=plFull; A.RecreatePhysics(pmKinematicCurrent); A.InitializeAtStart;
+    Pose.Segment:=4; Pose.T:=0; A.TeleportToPath(Pose);
+    Heading:=Pt(0.8469775,0.5316287).Normalize;
+    Origin:=Pt(16.610,9.071)+Pt(-Heading.Z,Heading.X)*Side;
+    A.State.WorldPosition:=Origin; A.State.PrevWorldPosition:=Origin;
+    A.State.ForwardDir:=Heading; A.State.CurrentYawRad:=ArcTan2(Heading.Z,Heading.X);
+    A.Actor.Transform.SetView(Origin,Heading,Vector3(0,1,0));
+    Ctl:=TPowerController.Create; Ctl.SetDesiredPower(238); Ctl.SetAutoMove(True); A.SetController(Ctl);
+    A.State.CurrentSpeed:=Speed; A.State.AppliedPowerWatts:=238;
+    H:=RegisterTrafficAgent(M,A); M.SetRiderPose(H,Origin,Heading,10.5,Side,Speed);
+    if Company then M.SetCompanyLine(H,True,Side);
+    Lead:=Pt(0.84,0.543).Normalize; Right:=Pt(-Lead.Z,Lead.X);
+    CP:=Pt(57.735,39.890)+Right*CarShift;
+    Car:=-1; Along:=0; Gap:=TVector3.DotProduct(CP-Origin,Lead);
+    for I:=1 to FPS*18 do begin
+      if (Car<0) and (Gap<=Reveal) then begin
+        Car:=M.RegisterRider(C);
+        M.SetParticipantShape(Car,tpkVehicle,2.18,0.98,1.55);
+        M.SetRiderPose(Car,CP,Lead,14.9,3.8+CarShift,0)
+      end;
+      { Establish the approach speed before the intervention zone. }
+      if Along<14 then A.State.CurrentSpeed:=Speed;
+      UpdateRiderTraffic(M,DT);
+      A.UpdateOffline(DT,Min(DT,1/60),6);
+      D:=A.State.WorldPosition-CP;
+      Gap:=-TVector3.DotProduct(D,Lead);
+      Along:=TVector3.DotProduct(A.State.WorldPosition-Origin,Heading);
+      if Gap>32 then Continue;
+      Clear:=TrafficBoxClearance(D.X,D.Z,A.State.CurrentYawRad,ArcTan2(Lead.Z,Lead.X),
+        1.1,0.45,2.18,0.98);
+      Check(Clear>0.20,'insufficient clearance to the stopped car');
+      Check(A.State.CurrentSpeed>0.5,'stopped despite an open through lane');
+      Check(TVector3.DotProduct(Lead,A.State.ForwardDir)>Cos(DegToRad(31)),
+        'pivoted across the avenue');
+      Pose:=A.Path.ProjectFollow(A.State.WorldPosition,A.Path.Position,12);
+      Axis:=A.Path.FollowDirectionXZ(Pose);
+      Offset:=TVector3.DotProduct(A.State.WorldPosition-A.Path.RoadCenterAt(Pose),Pt(-Axis.Z,Axis.X));
+      Check(Abs(Offset)+0.4<A.Path.RoadWidthAt(Pose)*0.5,'swung past the kerb');
+      if Gap< -5 then Break;
+    end;
+    Check((Car>=0) and (Gap< -5) and (M.RecoveryCount=0),'failed to pass within the allotted time');
+  finally
+    A.Actor.Transform.Free; A.Free; S.Free; M.Free; C.Free
+  end
+end;
+
+procedure CheckWideningAvenue(FPS:Integer);
+begin
+  WideningAvenue(FPS,0,8.5,2.025,56,True);
+  WideningAvenue(FPS,1.32,6,3.225,56,False);
+  WideningAvenue(FPS,-1.32,11,2.025,16,False);
+  WideningAvenue(FPS,-1.32,8.5,2.625,16,True)
+end;
+
 begin try
+ CheckWideningAvenue(30); CheckWideningAvenue(60); CheckWideningAvenue(144);
  ParkedOutsideBend;
  RearQueueOnClimb;
  NarrowPair(30,16.2,2.39,-0.6,9.0);

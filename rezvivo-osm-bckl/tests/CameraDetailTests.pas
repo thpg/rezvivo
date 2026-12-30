@@ -3,7 +3,7 @@ program CameraDetailTests;
 { Headless exercise of the actual shot selector, forecast, lens protection,
   replay state and moving subjects. No engine window or device needed. }
 uses SysUtils,Math,CastleVectors,CastleTransform,CastleViewport,CastleCameras,
-  GameCameraDetails,GameCinematicCamera,Osm3dCameraPrefetch;
+  GamePath,GameCameraDetails,GameCinematicCamera,Osm3dCameraPrefetch;
 
 type
   TFixture=class
@@ -563,7 +563,41 @@ begin
   finally F.Free end;
 end;
 
+procedure SideClearance(Width,Shift:Single;Mode:TCameraMode);
+var F:TFixture;Path:TGamePath;P,D,U:TVector3;I:Integer;FirstSide,Travel:Single;
 begin
+  Path:=TGamePath.Create;F:=TFixture.Create;
+  try
+    Path.LoadFromMemory([Vector3(0,0,0),Vector3(0,0,160)],[Width,Width]);
+    F.T.Translation:=Vector3(-Shift,0,0);
+    F.C.Setup(F.V,F.T,Path);F.C.Update(1/60);
+    F.C.ForceMode(Mode);F.C.PresentManualShot;
+    Check(F.C.Mode=Mode,'side camera not admitted');
+    FirstSide:=0;
+    for I:=1 to 90 do begin
+      F.Tick(1/30);
+      F.V.Camera.GetView(P,D,U);
+      Travel:=P.X-F.T.Translation.X;
+      if I=1 then FirstSide:=Travel;
+      Check(Travel*FirstSide>0,'tracking camera changed sides');
+      if Abs(P.X)>0.5*Width-0.35 then WriteLn('out ',Ord(Mode),' i=',I,' lens=',P.X:0:3,' rider=',F.T.Translation.X:0:3,' width=',Path.RoadWidthAt(Path.Position):0:2,' forward=',Path.FollowDirectionXZ(Path.Position).Z:0:3);
+      Check(Abs(P.X)<=0.5*Width-0.35,'camera beyond the rail');
+      if Mode in [cmLowTrack,cmRideBy] then begin
+        Check(Abs(Travel)>2.0,'side shot collapsed against rider');
+        if Abs(Shift)>0.1 then Check(Travel*Shift>0,'did not choose the clear side')
+      end;
+    end
+  finally F.Free;Path.Free end
+end;
+
+begin
+  SideClearance(8.7,2.175,cmRideBy);
+  SideClearance(10.5,2.625,cmLowTrack);
+  SideClearance(10.5,2.625,cmWheel);
+  SideClearance(8.7,2.175,cmFrontQuarterRight);
+  SideClearance(8.7,-2.175,cmFrontQuarterLeft);
+  SideClearance(8.7,-2.175,cmRideBy);
+  SideClearance(12.0,0,cmLowTrack);
   ColdRise;
   Relevance;
   TimedShots(30);TimedShots(60);TimedShots(120);

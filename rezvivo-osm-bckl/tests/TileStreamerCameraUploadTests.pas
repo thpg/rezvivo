@@ -54,7 +54,7 @@ begin Streamer.Free;Cache.Free;inherited end;
 function TFixture.Accept(const Id:TGeoTileId):Boolean;
 begin case FilterMode of 1:Result:=(Id.TX and 1)=0;2:Result:=False;else Result:=True end end;
 procedure RunCase(const Name:string;Lat,FracX,FracY,UploadEdges,NearEdges,ForwardEdges,ClampEdges:Double;
- Scan,FilterMode,ExpectedCount:Integer;Recorded:Boolean=False);
+ Scan,FilterMode,ExpectedCount:Integer;Recorded:Boolean=False;Reserve:Boolean=False);
 var F:TFixture;Row:TJSONObject;Actual,Expected,Again:TStringList;Id:TGeoTileId;M:TTileModel;
  Edge:Double;Started,QuietAt:QWord;FrameBefore:Int64;I:Integer;AnyUpload:Boolean;
 begin
@@ -72,6 +72,21 @@ begin
   Row.Add('upload_m',F.Streamer.UploadRadius);Row.Add('near_m',F.Streamer.NearRadius);
   Row.Add('forward_m',F.Streamer.ForwardRadius);Row.Add('max_scan',Scan);
   {$ifndef BASELINE_STREAMER}
+  if Reserve then begin
+   IdSet(F.Streamer.CameraUploadTiles(F.Camera),Actual);
+   F.Streamer.ReserveForNextTile(True,2000);
+   IdSet(F.Streamer.CameraUploadTiles(F.Camera),Expected);
+   for I:=0 to Expected.Count-1 do
+    Check(Actual.IndexOf(Expected[I])>=0,Name+' no additional requests under pressure');
+   F.Streamer.ReserveForNextTile(False,16999);
+   IdSet(F.Streamer.CameraUploadTiles(F.Camera),Again);
+   Check(Expected.Text=Again.Text,Name+' headroom survives a short pressure dip');
+   F.Streamer.ReserveForNextTile(False,17000);
+   IdSet(F.Streamer.CameraUploadTiles(F.Camera),Again);
+   Check(Actual.Text=Again.Text,Name+' normal prefetch resumes after recovery');
+   F.Streamer.ReserveForNextTile(True,17500);
+   Actual.Clear;
+  end;
   FrameBefore:=F.Streamer.Frame;
   for I:=1 to 3 do begin IdSet(F.Streamer.CameraUploadTiles(F.Camera),Again)end;
   Check(F.Streamer.Frame=FrameBefore,Name+' query does not advance Pump frame');
@@ -125,6 +140,16 @@ begin
  OutputRoot:=IncludeTrailingPathDelimiter(ExpandFileName(ParamStr(1)));ForceDirectories(OutputRoot);
  Report:=TJSONObject.Create;Rows:=TJSONArray.Create;Report.Add('cases',Rows);
  try
+  {$ifndef BASELINE_STREAMER}
+  { At the centre, the four neighbours are a full grid step away. At
+    a corner all four cells are needed. Do not shrink the near disc
+    or postpone large configured prefetch windows by more than 10%. }
+  RunCase('reserve_reference',55.76,0.5,0.5,3.0,0.91,1.09,0,20000,0,5);
+  RunCase('reserve_centre',55.76,0.5,0.5,3.0,0.91,1.09,0,20000,0,1,False,True);
+  RunCase('reserve_corner',55.76,0.99,0.01,3.0,0.91,1.09,0,20000,0,4,False,True);
+  RunCase('reserve_near',55.76,0.5,0.5,3.0,1.02,1.09,0,20000,0,5,False,True);
+  RunCase('reserve_wide',55.76,0.5,0.5,3.0,0.91,1.16,0,20000,0,5,False,True);
+  {$endif}
   RunCase('equator_center',0,0.5,0.5,0.8,2.2,1.4,0,20000,0,1);
   RunCase('midlatitude_edge',55.77,0.96,0.04,1.3,2.4,2.0,0,20000,0,-1);
   { A 256 px fixture at this latitude has an edge around 2.47 km.

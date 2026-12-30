@@ -13,7 +13,7 @@ type
   end;
   TReadyTileEntries = array of TReadyTileEntry;
   TReadyTilesStatus = record
-    Available, Downloaded, Updated: Integer;
+    Available, Downloaded, Updated, PackHits: Integer;
     Checking, Offline: Boolean;
   end;
   TReadyTileInstall = procedure(const Id: TGeoTileId; Model: TTileModel;
@@ -21,7 +21,7 @@ type
   TReadyTileCompatibility = function(const Id: TGeoTileId; const GenHash: string): Boolean of object;
   TReadyTileRequest = record
     Id: TGeoTileId;
-    GenHash, Revision: string;
+    GenHash, Revision, PackFile: string;
   end;
   TReadyTiles = class;
   TReadyTilesWorker = class(TThread)
@@ -38,6 +38,7 @@ type
     FEntries: specialize TDictionary<Int64,TReadyTileEntry>;
     FFailed: specialize TDictionary<Int64,QWord>;
     FRequests: specialize TDictionary<Int64,TReadyTileRequest>;
+    FVerifiedPacks: specialize TDictionary<Int64,string>; { maintenance thread only }
     FLastRefresh: QWord;
     FWorker: TReadyTilesWorker;
     FJoined: Boolean;
@@ -48,6 +49,7 @@ type
     FStatus: TReadyTilesStatus;
     FInstall: TReadyTileInstall;
     FCompatible: TReadyTileCompatibility;
+    function PackMatches(const R:TReadyTileRequest; const E:TReadyTileEntry):Boolean;
     function ParseCatalog(const Bytes: TBytes; out Entries: TReadyTileEntries): Boolean;
     procedure SetCatalog(const Entries: TReadyTileEntries);
     function Find(const Id: TGeoTileId; const GenHash: string; out Entry: TReadyTileEntry): Boolean;
@@ -66,7 +68,8 @@ type
     function Acquire(const Id: TGeoTileId; const GenHash: string;
       out Model: TTileModel; out Revision: string): Boolean;
     { Cached geometry returns immediately after this cheap queue operation. }
-    procedure CheckLater(const Id: TGeoTileId; const GenHash, Revision: string);
+    procedure CheckLater(const Id: TGeoTileId; const GenHash, Revision: string;
+      const PackFile: string = '');
     function Status: TReadyTilesStatus;
     function Catalog: TReadyTileEntries;
   end;
@@ -117,6 +120,7 @@ begin
   FEntries:=specialize TDictionary<Int64,TReadyTileEntry>.Create;
   FFailed:=specialize TDictionary<Int64,QWord>.Create;
   FRequests:=specialize TDictionary<Int64,TReadyTileRequest>.Create;
+  FVerifiedPacks:=specialize TDictionary<Int64,string>.Create;
   FWake:=TEvent.Create(nil,False,False,'');
   FGenerator:=Generator; FZoom:=Zoom; FEdge:=Edge; FInstall:=Install; FCompatible:=Compatible;
   FTempDir:=IncludeTrailingPathDelimiter(TempDir);
@@ -162,6 +166,7 @@ end;
 destructor TReadyTiles.Destroy;
 begin
   Stop; JoinStopped; FreeAndNil(FWorker);
+  FVerifiedPacks.Free;
   FObjectHttp.Free; FHttp.Free; FWake.Free; FRequests.Free; FFailed.Free; FEntries.Free;
   FAcquireLock.Free; FRefreshLock.Free; FLock.Free; inherited;
 end;
@@ -292,6 +297,7 @@ begin
       CreateGUID(G); Temp:=FTempDir+GUIDToString(G)+'.download';
       F:=TFileStream.Create(Temp,fmCreate);
       try F.WriteBuffer(R.Data[0],Length(R.Data)) finally F.Free end;
+      R.Data:=nil; { Release the response before allocating the unpacked model. }
       Model:=TTileBinary.LoadFile(Temp);
       if not Model.TileId.Equals(Id) or (Model.GenHash<>E.GenHash) then
         raise Exception.Create('Ready tile identity incompatible');
@@ -309,11 +315,12 @@ begin
     if Temp<>'' then DeleteFile(Temp);
   finally FAcquireLock.Leave end;
 end;
-procedure TReadyTiles.CheckLater(const Id: TGeoTileId; const GenHash, Revision: string);
+procedure TReadyTiles.CheckLater(const Id: TGeoTileId; const GenHash, Revision: string;
+  const PackFile: string);
 var R: TReadyTileRequest;
 begin
   if (FHttp=nil) or FStop then Exit;
-  R.Id:=Id; R.GenHash:=GenHash; R.Revision:=Revision;
+  R.Id:=Id; R.GenHash:=GenHash; R.Revision:=Revision; R.PackFile:=PackFile;
   FLock.Enter;
   try if FRequests.Count<4096 then FRequests.AddOrSetValue(Id.ToKey,R)
   finally FLock.Leave end;
@@ -330,6 +337,30 @@ begin
     for E in FEntries.Values do begin Result[I]:=E; Inc(I) end;
   finally FLock.Leave end;
 end;
+function TReadyTiles.PackMatches(const R:TReadyTileRequest; const E:TReadyTileEntry):Boolean;
+var S:TFileStream; Verified:string;
+begin
+  Result:=False;
+  if (R.PackFile='') or (R.GenHash<>E.GenHash) then Exit;
+  { Packs are immutable throughout the session. A changed server digest
+    still triggers a fresh comparison and a normal writable-cache update. }
+  if FVerifiedPacks.TryGetValue(R.Id.ToKey,Verified) and (Verified=E.SHA256) then Exit(True);
+  try
+    S:=TFileStream.Create(R.PackFile,fmOpenRead or fmShareDenyWrite);
+    try
+      if S.Size<>E.SizeBytes then Exit;
+      Result:=SHA256Stream(S,SizeInt(E.SizeBytes))=E.SHA256;
+    finally S.Free end;
+  except
+    on EStreamError do Exit;
+    on EInOutError do Exit;
+  end;
+  if Result then begin
+    FVerifiedPacks.AddOrSetValue(R.Id.ToKey,E.SHA256);
+    FLock.Enter; try Inc(FStatus.PackHits) finally FLock.Leave end;
+  end;
+end;
+
 procedure TReadyTiles.Work;
 var Requests: array of TReadyTileRequest; R: TReadyTileRequest; E: TReadyTileEntry;
   I: Integer; Model: TTileModel; Revision: string; S: TReadyTilesStatus;
@@ -346,6 +377,7 @@ begin
       for R in Requests do begin
         if FStop then Break;
         if Find(R.Id,R.GenHash,E) and (E.SHA256<>R.Revision) and Assigned(FInstall) and
+          not PackMatches(R,E) and not FStop and
           Acquire(R.Id,R.GenHash,Model,Revision) then
         try
           if not FStop then begin

@@ -37,6 +37,8 @@ type
     procedure AppendFiles(Files:TStrings);
     function ResolveFile(const FileName:string):string;
     function Title(const FileName:string):string;
+    procedure ApplyCardDetails(const FileName:string;var Distance,Ascent:Double;
+      var Description:string);
     function Version(const FileName:string):Integer;
     function Identity(const FileName:string;out Id,SHA:string):Boolean;
     function Diagnostics:TJSONObject;
@@ -276,6 +278,21 @@ begin
  end else begin Result:=ChangeFileExt(ExtractFileName(FileName),'');O:=FindFile(FileName)end;
  if O=nil then Exit;
  Result:=O.Get('title','');if(CurrentAppliedLanguage<>'ru')and(O.Get('title_en','')<>'')then Result:=O.Get('title_en','')end;
+procedure TReadyRoutes.ApplyCardDetails(const FileName:string;var Distance,Ascent:Double;
+  var Description:string);
+var O:TJSONObject;D,A:Double;
+begin
+  O:=FindFile(FileName);
+  if O=nil then Exit;
+  { Use the same distance and noise-filtered elevation gain as the site.
+    Older catalogs can lack these fields. Keep the GPX values in that case. }
+  D:=O.Get('distance_m',0.0);
+  A:=O.Get('elevation_gain_m',-1.0);
+  if D>0 then Distance:=D;
+  if A>=0 then Ascent:=A;
+  if CurrentAppliedLanguage='ru' then Description:=O.Get('description',Description)
+  else Description:=O.Get('description_en',Description);
+end;
 function TReadyRoutes.Identity(const FileName:string;out Id,SHA:string):Boolean;
 var O:TJSONObject;
 begin Id:='';SHA:='';O:=FindFile(FileName);Result:=O<>nil;if Result then begin Id:=O.Get('id','');SHA:=O.Get('sha256','')end end;

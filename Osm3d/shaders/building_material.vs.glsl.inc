@@ -21,6 +21,7 @@
   'void PLUG_vertex_object_space(const in vec4 vertex_object,' + #10 +
   '                              const in vec3 normal_object)' + #10 +
   '{' + #10 +
+  '    vec3 world = (castle_ModelMatrix * vertex_object).xyz;' + #10 +
   '    vBldMatId = materialId;' + #10 +
   '    vBldUV = bldUV;' + #10 +
   '    vBldNormalOS = bldNormal;' + #10 +
@@ -35,12 +36,28 @@
   '    // Exact RGB24 + bounded surface payload in baked architectural meshes.' + #10 +
   '    // Flat transport avoids interpolation of packed integers at long range.' + #10 +
   '    if (bldUV.y <= -1000000.0) {' + #10 +
-  '        vBldSeed = vec4(bldUV,bldInfo.w,0.);' + #10 +
-  '        // Packed colour travels flat; the unused atlas UV carries the same' + #10 +
-  '        // house identity and height on every authored component.' + #10 +
+  '        vBldSeed = vec4(bldUV,bldInfo.w,bldInfo.z);' + #10 +
+  '        // Keep the house or pane id flat too. Even a sub-integer drift' + #10 +
+  '        // inside a triangle becomes flashing pixels after hashing.' + #10 +
   '        vBldUV = bldInfo.zw;' + #10 +
+  '        // PanelUV: do not interpolate the packed word. The high two bits' + #10 +
+  '        // select a grid corner, the low two fields set integral repeats.' + #10 +
+  '        float bits = -bldUV.y - 1000000.0;' + #10 +
+  '        float kind = floor(bits / 65536.0);' + #10 +
+  '        if (kind == 7.0 || (kind >= 9.0 && kind <= 22.0)) {' + #10 +
+  '            float corner = floor(mod(bits,65536.0)/16384.0);' + #10 +
+  '            float grid = mod(bits,16384.0);' + #10 +
+  '            vBldMetric = vec2(mod(corner,2.),floor(corner*.5)) *' + #10 +
+  '                         vec2(mod(grid,128.),floor(grid/128.));' + #10 +
+  '            vBldSeed.y += corner*16384.0;' + #10 +
+  '            vBldSeed.z = bldInfo.z;' + #10 +
+  '            vBldSeed.w = floor(grid/128.);' + #10 +
+  '            // Dressed open cuts use horizontal courses. The tops of the' + #10 +
+  '            // panels may slope, and adjacent panels may differ in height.' + #10 +
+  '            if (kind==19. && abs(bldNormal.y)<.2) vBldMetric.y=world.y*1.04;' + #10 +
+  '        }' + #10 +
   '    }' + #10 +
   '    // Subtract before interpolation; never reconstruct distant geometry by' + #10 +
   '    // undoing the camera rotation in the fragment shader.' + #10 +
-  '    vBldShadowPosition = (castle_ModelMatrix * vertex_object).xyz - gc_rider_camera;' + #10 +
+  '    vBldShadowPosition = world - gc_rider_camera;' + #10 +
   '}' + #10

@@ -961,6 +961,54 @@ begin
   finally S.Free;Model.Free;Comp.Free end;
 end;
 
+{ A central Moscow ride can exhaust the page table before a second tile
+  arrives. A later tile must keep exact lanes, markings and verge data. }
+procedure CheckLongRide;
+var L:TRoadLaneLayout;I,First,Direct,Twin:Integer;A,B:Single;
+    Model:TTileModel;Comp:TGroundCompositeMesh;S:TPreparedRoadSurface;
+    V:TMeshVertex;Seg:TTileRoadSeg;
+begin
+  L:=Default(TRoadLaneLayout);L.Count:=3;L.Custom:=1;L.Edge:=0.3;
+  L.Widths[0]:=3;L.Widths[1]:=3.1;L.Widths[2]:=3.3;
+  First:=RoadMaterialRegister(900000001,10,3,L,A);
+  Check(RoadProfileHasPages(First),'No space at start of cache stress test');
+  for I:=2 to 20000 do
+    Direct:=RoadMaterialRegister(900000000+I,10,3,L,A);
+  Twin:=RoadMaterialRegister(901000301,10,3,L,B,2);
+  Check((Direct>0) and not RoadProfileHasPages(Direct),'Layout dropped on page overflow');
+  Check((Direct=Twin) and (A<>B),'Share the layout only, preserve the material seed');
+  Check(First=RoadMaterialRegister(900000001,10,3,L,B),'Existing page handle was reassigned');
+  L.Widths[0]:=3.3;L.Widths[2]:=3;
+  Check(Direct<>RoadMaterialRegister(901000302,10,3,L,B),'Custom boundaries collapsed');
+  Model:=TTileModel.Create;Comp:=TGroundCompositeMesh.Create;S:=nil;
+  try
+    Seg:=Default(TTileRoadSeg);Seg.WayId:=154534765;Seg.Width:=16;Seg.X1:=64;
+    Seg.Surface.Asphalt:=ROAD_SURFACE_ASPHALT;Seg.Surface.UVMax:=1;Seg.Surface.UVScale:=4;
+    Seg.Surface.ForwardLanes:=5;Seg.Surface.Marked:=1;
+    Model.AddRoadSeg(Seg);
+    Seg.WayId:=154534768;Seg.X0:=64;Seg.X1:=0;Seg.Z0:=-15;Seg.Z1:=-15;
+    Model.AddRoadSeg(Seg);
+    { The surface has been joined to a previous way with its own id.
+      UV marks a junction where ordinary lane dashes must be suppressed. }
+    Seg.WayId:=903000000;Seg.Z0:=0;Seg.Z1:=0;Seg.X0:=-64;
+    Model.AddRoadSeg(Seg);
+    V:=Default(TMeshVertex);V.Normal:=Vector3(0,1,0);V.OsmId:=Seg.WayId;
+    for I:=0 to 2 do begin
+      V.Position:=Vector3(5+10*(I mod 2),0,-8+(I div 2));
+      V.UV:=Vector2(ROAD_JUNCTION_UV_SHIFT+(I div 2)/16,V.Position.X/4);
+      Comp.AppendVertex(V,GROUND_MAT_ROAD_MAJOR)
+    end;
+    Comp.AppendTriangle(0,2,1);Comp.TrimArrays;
+    S:=PrepareRoadSurface(Comp,Model,TVector3.Zero,TVector3.Zero,1,2);
+    Check((S<>nil) and (Length(S.Requests)=0),'Direct surface submitted an atlas request');
+    Check((S.Coord[3]>0) and not RoadProfileHasPages(Round(S.Coord[3])),'Missing direct layout');
+    A:=(5-S.Style[0])*128-32;B:=(5-S.Style[8])*128-32;
+    Check((Abs(Abs(A)-0.5)<0.001) and (Abs(A+B)<0.001),'Shared median lost across clipped triangle');
+    Check((Round(S.Style[2]) and 1)=0,'Extra dashed lines at junction');
+  finally S.Free;Comp.Free;Model.Free end;
+  CheckPavedBorders(GROUND_MAT_ROAD_MINOR,False);
+end;
+
 begin
   CheckTag('concrete',pmConcrete);
   CheckTag('concrete:plates',pmConcrete);
@@ -1023,5 +1071,6 @@ begin
   CheckCachedSurface('sand',ROAD_SURFACE_SAND,6,GROUND_MAT_ROAD_SAND,True,False);
   CheckCachedSurface('legacy dirt',ROAD_SURFACE_OTHER,6,GROUND_MAT_ROAD_DIRT,True,False);
   CheckCachedSurface('explicit dirt footpath',ROAD_SURFACE_DIRT,10,GROUND_MAT_ROAD_FOOTWAY,True,False);
+  CheckLongRide;
   Writeln('All road surface tests passed');
 end.
