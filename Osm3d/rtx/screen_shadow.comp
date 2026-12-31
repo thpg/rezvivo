@@ -111,8 +111,8 @@ bool worldAccepts(uvec4 scene,uint instance,uint primitive) {
     return instance<scene.z && layerAccepts(scene.w,primitive,SurfaceTable(scene.xy).refs[instance].range.w);
 }
 bool wallReceiver(inout vec3 pos,float depthTolerance,float halfPixel,vec3 eyeNormal,
-                  out vec3 normal,out bool empty,out bool prop) {
-    empty=false;prop=false;
+                  out vec3 normal,out bool empty,out bool prop,out uvec2 facade) {
+    empty=false;prop=false;facade=uvec2(0);
     if(staticScene.length()==0)return false;
     uvec4 scene=staticScene[0];
     if(scene.z==0u || all(equal(scene.xy,uvec2(0))))return false;
@@ -144,7 +144,33 @@ bool wallReceiver(inout vec3 pos,float depthTolerance,float halfPixel,vec3 eyeNo
     uint primitive=rayQueryGetIntersectionPrimitiveIndexEXT(q,true);
     if(primitive>=ref.range.y || (ref.range.z&0x80000000u)!=0u ||
        all(equal(ref.surface,uvec2(0))))return false;
-    vec4 wall=Surfaces(ref.surface).values[primitive+ref.range.x].normal;
+    Surface surface=Surfaces(ref.surface).values[primitive+ref.range.x];
+    float delta=rayQueryGetIntersectionTEXT(q,true)-tolerance;
+    vec3 toEye=pos-invView[3].xyz;
+    float depthSq=dot(toEye,toEye);
+    bool distant=depthSq>=88.*88.;
+    // At increasing range the uncertainty interval can include a side of
+    // a projecting fin. It is absent from the raster LOD. In that case
+    // only, look for the actual pane in the rest of the same interval.
+    if(distant && surface.normal.w==0. && surface.color.w< -32. && delta<0.){
+        float key=surface.color.w+32.;
+        rayQueryInitializeEXT(q,world,gl_RayFlagsNoOpaqueEXT,rayWorldMask(scene.w)&~2u,
+                              pos-dir*tolerance,delta+tolerance,dir,2.*tolerance);
+        while(rayQueryProceedEXT(q)){
+            if(rayQueryGetIntersectionTypeEXT(q,false)!=gl_RayQueryCandidateIntersectionTriangleEXT ||
+               rayQueryGetIntersectionInstanceIdEXT(q,false)!=instance ||
+               rayQueryGetIntersectionGeometryIndexEXT(q,false)!=0u)continue;
+            uint t=rayQueryGetIntersectionPrimitiveIndexEXT(q,false);
+            if(t>=ref.range.y || (selectLayer && !layerAccepts(scene.w,t,ref.range.w)))continue;
+            Surface pane=Surfaces(ref.surface).values[t+ref.range.x];
+            if(pane.normal.w==0. && pane.color.w==key)rayQueryConfirmIntersectionEXT(q);
+        }
+        if(rayQueryGetIntersectionTypeEXT(q,true)!=gl_RayQueryCommittedIntersectionNoneEXT){
+            surface=Surfaces(ref.surface).values[rayQueryGetIntersectionPrimitiveIndexEXT(q,true)+ref.range.x];
+            delta=rayQueryGetIntersectionTEXT(q,true)-tolerance;
+        }
+    }
+    vec4 wall=surface.normal;
     // A solid prop has no atlas id. It still provides an exact plane for
     // the visible point. At a tangent a few mm of normal offset can move
     // the ray's first hit tens of cm along that very same slanted face.
@@ -152,7 +178,6 @@ bool wallReceiver(inout vec3 pos,float depthTolerance,float halfPixel,vec3 eyeNo
     prop=wall.w==0. && abs(wall.y)<.58 && dot(wall.xyz,wall.xyz)>.90;
     if(!prop && (wall.w<1. || (wall.w>6. && wall.w<13.) || abs(wall.y)>.15))return false;
     normal=dot(wall.xyz,dir)<0. ? wall.xyz : -wall.xyz;
-    float delta=rayQueryGetIntersectionTEXT(q,true)-tolerance;
     // Do not turn a nearby sill, perpendicular wall or railing into the
     // receiver. Check the actual hit plane against the source pixel, then
     // launch from the centre-ray hit instead of the off-centre depth.
@@ -163,22 +188,46 @@ bool wallReceiver(inout vec3 pos,float depthTolerance,float halfPixel,vec3 eyeNo
                halfPixel*(abs(face.x)+abs(face.y)))return false;
     }
     pos+=dir*delta;
+    // During the material transition the glass already includes some
+    // of the relief. Match only its own chart in this tile instance.
+    // The alpha slot belongs to atlas UV indices on textured geometry.
+    if(depthSq>54.*54. && prop && surface.color.w<0. && surface.color.w>=-24.)
+        facade=uvec2(instance,uint(-surface.color.w));
     return true;
 }
 
-float shadowRay(vec3 pos,vec3 direction,vec3 receiver,vec3 normal,float cardTolerance,float cardMix,out float blocker) {
+float shadowRay(vec3 pos,vec3 direction,vec3 receiver,vec3 normal,float cardTolerance,float cardMix,uvec2 facade,out float blocker) {
     rayQueryEXT q;float foliage=0.;blocker=options.y;
     // Contact hardening needs the nearest blocker, not any-hit traversal order.
     uint layers=staticScene.length()>0?staticScene[0].w:0u;
-    rayQueryInitializeEXT(q,world,parkedRayFlags(sun.w,layers),parkedRayMask(sun.w,layers),pos,.001,direction,options.y);
+    bool projected=facade.y!=0u;
+    float trimDepth=options.y;
+    uint flags=projected?gl_RayFlagsNoOpaqueEXT:parkedRayFlags(sun.w,layers);
+    rayQueryInitializeEXT(q,world,flags,parkedRayMask(sun.w,layers),pos,.001,direction,options.y);
     while(rayQueryProceedEXT(q)) {
         if(rayQueryGetIntersectionTypeEXT(q,false)==gl_RayQueryCandidateIntersectionTriangleEXT) {
-            if(sun.w>0.||selectWorldLayer(layers)){
+            if(projected||sun.w>0.||selectWorldLayer(layers)){
                 uint kind=rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q,false);
                 if(kind==3u && selectWorldLayer(layers) && !worldAccepts(staticScene[0],
                    rayQueryGetIntersectionInstanceIdEXT(q,false),rayQueryGetIntersectionPrimitiveIndexEXT(q,false)))continue;
                 if(kind!=2u){
-                    if(kind!=1u||parkedInRange(rayQueryGetIntersectionObjectToWorldEXT(q,false),invView[3].xyz,sun.w))
+                    // Defer only relief baked into this receiver. Continue
+                    // the very same ray to test all other blockers, even a
+                    // second wall of the same building. Nearby views and
+                    // shadows cast onto the road keep the physical ribs.
+                    if(projected && kind!=1u && rayQueryGetIntersectionInstanceIdEXT(q,false)==facade.x &&
+                       rayQueryGetIntersectionGeometryIndexEXT(q,false)==0u){
+                        SurfaceReference ref=SurfaceTable(staticScene[0].xy).refs[facade.x];
+                        uint t=rayQueryGetIntersectionPrimitiveIndexEXT(q,false);
+                        if(t<ref.range.y) {
+                            Surface trim=Surfaces(ref.surface).values[ref.range.x+t];
+                            if(trim.normal.w==0. && trim.color.w==-(32.+float(facade.y))){
+                                trimDepth=min(trimDepth,rayQueryGetIntersectionTEXT(q,false));
+                                continue;
+                            }
+                        }
+                    }
+                    if(kind!=1u||(projected && sun.w<=0.)||parkedInRange(rayQueryGetIntersectionObjectToWorldEXT(q,false),invView[3].xyz,sun.w))
                         rayQueryConfirmIntersectionEXT(q);
                     continue;
                 }
@@ -214,7 +263,15 @@ float shadowRay(vec3 pos,vec3 direction,vec3 receiver,vec3 normal,float cardTole
     if(rayQueryGetIntersectionTypeEXT(q,true)!=gl_RayQueryCommittedIntersectionNoneEXT) {
         blocker=min(blocker,rayQueryGetIntersectionTEXT(q,true));return 1.;
     }
-    return foliage*cardMix;
+    float shade=foliage*cardMix;
+    if(trimDepth<options.y){
+        // Use the glass material's 54..88 m curve. Several triangles of
+        // one frame give one shadow. Another building can still block it.
+        float opacity=1.-smoothstep(54.,88.,distance(receiver,invView[3].xyz));
+        if(opacity>.05)blocker=min(blocker,trimDepth);
+        shade=mix(shade,1.,opacity);
+    }
+    return shade;
 }
 // Evaluate the angular term over a short chord at a nearby vertical
 // crease. No extra ray. Keep the actual surface normal, hit distance
@@ -250,6 +307,7 @@ void main() {
     // With grazing sun even depth quantization can invert the light angle.
     // Identify the receiving wall before applying any shadow-ray bias.
     bool wallResolved=false;
+    uvec2 facade=uvec2(0);
     float wallLight=1.,cardMix=1.;
     bool steep=abs(n.y)<.23;
     bool grazingSlope=abs(n.y)<.54 && abs(dot(n,light))<.142;
@@ -257,7 +315,7 @@ void main() {
         vec3 wall;
         bool empty,prop;
         if(wallReceiver(pos,max(.005,length(eyeError)),.5*pixelWorldSize(eye,size),
-                        eyeNormal,wall,empty,prop)){
+                        eyeNormal,wall,empty,prop,facade)){
             wallResolved=true;
             float cosine=dot(wall,light);
             if(cosine<=0.) {
@@ -304,7 +362,7 @@ void main() {
             float radius=options.x*sqrt((float(i)+.5)/float(count));
             direction=normalize(light+radius*(u*cos(angle)+v*sin(angle)));
         }
-        float hit,c=shadowRay(pos,direction,receiver,n,cardTolerance,cardMix,hit);coverage+=c;
+        float hit,c=shadowRay(pos,direction,receiver,n,cardTolerance,cardMix,facade,hit);coverage+=c;
         if(c>.05)nearest=min(nearest,hit);
     }
     float penumbra=nearest<options.y?min(48.,nearest*options.x/pixelWorldSize(eye,size)):0.;

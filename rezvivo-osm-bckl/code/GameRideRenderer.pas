@@ -5,7 +5,7 @@ unit GameRideRenderer;
 interface
 
 uses Classes, GameWheelContacts, CastleVectors, CastleTransform, BikeParametric, GameGraphicsOptions,
-  GameLocalRiderRuntime, GameLocalBots, GameRemoteRiders, GameVehicleTraffic,
+  GameLocalRiderRuntime, GameBrakeBatteries, GameLocalBots, GameRemoteRiders, GameVehicleTraffic,
   GameAmbientPeople, GameDreamWorldScene, Osm3dStreamingMap, Osm3dImpostorCache,
   Osm3dRiderShadow, Osm3dShadowPolicy;
 
@@ -27,6 +27,7 @@ type
     Map:TOsm3dStreamingMap;
     Dream:TDreamWorldVisual;
     Bike:TBikeInstance;
+    Batteries:TBrakeBatteries;
     LocalBots:TLocalBots;
     BotBikes,TestBikes:TList;
     OnCollectReflectionActors:TNotifyEvent;
@@ -229,6 +230,8 @@ var View:TOsmImpostorViewport; Tiles,Revision:QWord;
     Plan:TShadowPlan;
 begin
   View:=Scene.View;
+  if Scene.Batteries<>nil then
+    Scene.Batteries.Present(View,Locals,Scene.Riders and not Scene.FocusOnly and not Scene.PreparingPrograms);
   {$ifdef ANDROID}
   { Compile the upscaler before sealing the shader library even if the
     selected ride scale is 100%. Preview size never enters the settings. }

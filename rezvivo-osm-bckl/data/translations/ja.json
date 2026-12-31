@@ -475,5 +475,12 @@
   "Next interval": "次の区間",
   "Zoom to interval": "区間を拡大",
   "Yes": "はい",
-  "No": "いいえ"
+  "No": "いいえ",
+  "Preparing the ride…": "ライドを準備中…",
+  "Rider and bicycle": "ライダーと自転車",
+  "Pedestrian outfits": "歩行者の服装",
+  "Spectators": "観客",
+  "Character shaders": "キャラクターのシェーダー",
+  "Scenery shaders": "風景のシェーダー",
+  "Finishing graphics": "グラフィックスの最終調整"
 }

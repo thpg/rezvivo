@@ -13,6 +13,13 @@
   'varying vec2 vBldUV;' + #10 +
   'varying vec3 vBldNormalOS;' + #10 +
   'varying vec2 vBldMetric;' + #10 +
+  'varying vec3 vBldProjection;' + #10 +
+  '#ifndef GL_ES' + #10 +
+  'uniform mat4 castle_ModelViewMatrix;' + #10 +
+  '#endif' + #10 +
+  'uniform vec4 u_bld_planes[24];' + #10 +
+  'uniform vec4 u_bld_mapping[24];' + #10 +
+  'uniform vec4 u_bld_rooms[24];' + #10 +
   'varying vec2 vBldSnowXZ;' + #10 +
   '// Height shares a flat slot with the two per-face keys. Interpolating' + #10 +
   '// footing and eave independently used to switch trim at exact floor limits.' + #10 +
@@ -25,6 +32,46 @@
   '    vBldMatId = materialId;' + #10 +
   '    vBldUV = bldUV;' + #10 +
   '    vBldNormalOS = bldNormal;' + #10 +
+  '    vBldProjection=vec3(0.);' + #10 +
+  '    vec2 rooms=vec2(0.);' + #10 +
+  '    if(materialId<0.) {' + #10 +
+  '        int id=int(clamp(-materialId-1.,0.,23.));' + #10 +
+  '        vec4 plane=u_bld_planes[id],grid=u_bld_mapping[id];' + #10 +
+  '        vec3 n=vec3(plane.x,0.,plane.y);' + #10 +
+  '        vec3 t=vec3(plane.y,0.,-plane.x);' + #10 +
+  '        vec3 eye=(castle_ModelViewMatrix*vertex_object).xyz;' + #10 +
+  '        // Tiles are translated rigidly. Interpolate the homogeneous' + #10 +
+  '        // intersection with the *wall*, including over recessed glass,' + #10 +
+  '        // frame sides and sill tops. All fragments on a ray agree.' + #10 +
+  '        vec3 ray=eye*mat3(castle_ModelViewMatrix);' + #10 +
+  '        float den=dot(ray,n);' + #10 +
+  '        float depth=plane.z-dot(vertex_object.xyz,n);' + #10 +
+  '        vec2 st=vec2(dot(t,vertex_object.xyz),vertex_object.y)*grid.xy+grid.zw;' + #10 +
+  '        vec2 correction=vec2(dot(t,ray),ray.y)*grid.xy*depth;' + #10 +
+  '        // A curtain wall follows the chord coordinates on its real' + #10 +
+  '        // geometry. Projecting it on a flat wall would make the ribs' + #10 +
+  '        // slide across the glass as the camera passes the building.' + #10 +
+  '        vBldProjection=plane.w<0. ? vec3(st,1.) : vec3(st*den+correction,den);' + #10 +
+  '        if(plane.w!=0.) {' + #10 +
+  '            vec4 r=u_bld_rooms[id];' + #10 +
+  '            vec2 wall=vec2(dot(t,vertex_object.xyz),vertex_object.y);' + #10 +
+  '            // The plane and its glass cover share a room index at any' + #10 +
+  '            // viewing angle. Reuse the pane UV slot for the full strip.' + #10 +
+  '            float house=floor(bldInfo.z+.5);' + #10 +
+  '            vec2 room=(wall-r.zw)*r.xy+vec2(mod(house,191.),mod(floor(house/191.),173.));' + #10 +
+  '            // The same building can contain several identically sized wings.' + #10 +
+  '            room+=mod(floor(vec2(r.z,plane.z)*.125),127.);' + #10 +
+  '            if(plane.w>0.)' + #10 +
+  '                room=room*den+vec2(dot(t,ray),ray.y)*depth*r.xy;' + #10 +
+  '            rooms=room;' + #10 +
+  '            vBldMatId=-32.;' + #10 +
+  '        }' + #10 +
+  '        // Both sides of the trim are visible. Choose the closest' + #10 +
+  '        // orientation to avoid a zero vector midway through the blend.' + #10 +
+  '        if(dot(n,bldNormal)<0.)n=-n;' + #10 +
+  '        if(plane.w>=0.)' + #10 +
+  '            vBldNormalOS=mix(bldNormal,n,smoothstep(54.,88.,length(eye)));' + #10 +
+  '    }' + #10 +
   '    vBldSnowXZ = mod(castle_ModelMatrix[3].xz,4096.0)+(mat3(castle_ModelMatrix)*vertex_object.xyz).xz;' + #10 +
   '    vBldMetric = bldInfo.xy;' + #10 +
   '    vBldSeed = vec4(bldInfo.zw, floor((bldInfo.x+bldInfo.y)*100.0+0.5)*0.01,0.);' + #10 +
@@ -57,6 +104,9 @@
   '            if (kind==19. && abs(bldNormal.y)<.2) vBldMetric.y=world.y*1.04;' + #10 +
   '        }' + #10 +
   '    }' + #10 +
+  '    // Authored grid/paint uses neither the unpainted wall palette' + #10 +
+  '    // nor the UV slot reserved for recessed individual panes.' + #10 +
+  '    if(vBldMatId< -24.5)vBldUV=rooms;' + #10 +
   '    // Subtract before interpolation; never reconstruct distant geometry by' + #10 +
   '    // undoing the camera rotation in the fragment shader.' + #10 +
   '    vBldShadowPosition = world - gc_rider_camera;' + #10 +

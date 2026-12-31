@@ -466,5 +466,12 @@
   "Next interval": "下一區間",
   "Zoom to interval": "放大區間",
   "Yes": "是",
-  "No": "否"
+  "No": "否",
+  "Preparing the ride…": "正在準備騎乘…",
+  "Rider and bicycle": "騎手與自行車",
+  "Pedestrian outfits": "行人服裝",
+  "Spectators": "觀眾",
+  "Character shaders": "角色著色器",
+  "Scenery shaders": "場景著色器",
+  "Finishing graphics": "正在完成圖形設定"
 }

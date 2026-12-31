@@ -15,12 +15,33 @@ static void hashBytes(std::array<uint64_t,2>& h,const void* data,size_t size) {
     while(size--) {h[0]=(h[0]^*p)*1099511628211ull;h[1]=(h[1]^*p++)*0x100000001b3ull;}
 }
 
-void Context::stageImmutable(Scene& s,Buffer& data,VkCommandBuffer cmd) {
+// A large bottom-level build may read the entire vertex buffer several
+// times. Keep the optional local input short lived and leave room for the
+// OpenGL scene, the active frame and subsequent AS compaction. Query only
+// after allocating the acceleration structures, or reserve additional space for them.
+bool Context::localBuildInput(VkDeviceSize bytes,uint32_t i,VkDeviceSize reserve) {
+    constexpr VkDeviceSize MiB=1024u*1024u;
+    if(!deviceMaterials || !memoryBudget || props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
+       bytes<8*MiB || bytes>256*MiB)return false;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+    properties.pNext=&budget;
+    GetPhysicalDeviceMemoryProperties2(gpu,&properties);
+    // Only the heap chosen for this buffer matters. A discrete GPU may
+    // also expose a small CPU-visible BAR heap that will never receive it.
+    const auto& heap=memory.memoryHeaps[i];
+    if(!(heap.flags&VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) || bytes>heap.size/24 ||
+       budget.heapBudget[i]<=budget.heapUsage[i])return false;
+    return budget.heapBudget[i]-budget.heapUsage[i]>=bytes*2+512*MiB+reserve;
+}
+
+void Context::stageImmutable(Scene& s,Buffer& data,VkCommandBuffer cmd,bool optional) {
     if(!deviceMaterials || !data.mapped || !data.handle)return;
     // UMA (or a host-visible local heap) needs no copy. On a discrete GPU the
     // permanent material arrays should not be read across PCIe every ray.
     if(memory.memoryTypes[data.memoryType].propertyFlags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)return;
-    Buffer local=buffer(data.size,(data.usage&~VK_BUFFER_USAGE_TRANSFER_SRC_BIT)|VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    Buffer local=buffer(data.size,(data.usage&~VK_BUFFER_USAGE_TRANSFER_SRC_BIT)|VK_BUFFER_USAGE_TRANSFER_DST_BIT,false,optional);
+    if(!local.handle)return;
     try{s.uploads.push_back(data);}catch(...){destroy(local);throw;}
     VkBufferCopy copy{0,0,data.size};CmdCopyBuffer(cmd,data.handle,local.handle,1,&copy);
     data=local;uploadBytes+=copy.size;
@@ -30,11 +51,98 @@ void Context::uploadBarrier(VkCommandBuffer cmd) {
     CmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&b,0,nullptr,0,nullptr);
 }
 
+void Context::discardTransfer(Scene& s){
+    auto& p=*s.transfer;
+    if(p.cmd)FreeCommandBuffers(device,pool,1,&p.cmd);
+    destroy(p.staging);s.transfer.reset();
+}
+
+// Each fence retires exactly one window. The input ranges keep their
+// original positions, including any gap between opaque and ground faces.
+void Context::submitTransfer(Scene& s){
+    auto& p=*s.transfer;
+    if(!p.cmd)p.cmd=command();
+    else CHECK(ResetCommandBuffer(p.cmd,0));
+    begin(p.cmd);
+    VkDeviceSize offset=0;
+    for(uint32_t copied=0;p.next<p.blocks.size() && copied<MeshTransfer::perSubmit;++p.next){
+        auto& block=p.blocks[p.next];
+        if(!block)continue;
+        const VkDeviceSize first=VkDeviceSize(p.next)*MeshTransfer::perBlock;
+        const auto n=std::min<VkDeviceSize>(MeshTransfer::perBlock,s.vertices.size/36-first);
+        auto send=[&](const void* input,VkDeviceSize stride,const Buffer& dst){
+            const auto bytes=n*stride;
+            memcpy(static_cast<unsigned char*>(p.staging.mapped)+offset,input,size_t(bytes));
+            VkBufferCopy region{offset,first*stride,bytes};
+            CmdCopyBuffer(p.cmd,p.staging.handle,dst.handle,1,&region);
+            offset+=bytes;
+        };
+        send(block->vertices,36,s.vertices);
+        send(block->surfaces,sizeof(CompactSurface),s.surfaces);
+        block.reset();--p.resident;++copied;
+    }
+    uploadBytes+=offset;
+    CHECK(EndCommandBuffer(p.cmd));
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;
+    submit.pCommandBuffers=&p.cmd;
+    CHECK(QueueSubmit(queue,1,&submit,s.fence));s.submitted=true;
+}
+
+void Context::submitPart(Scene& s) {
+    if(s.transfer){submitTransfer(s);return;}
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;
+    submit.pCommandBuffers=s.step<s.stepCount?&s.steps[s.step]:&s.cmd;
+    CHECK(QueueSubmit(queue,1,&submit,s.fence));s.submitted=true;
+}
+
+// Unmapping and returning hundreds of MiB to the driver can stall a
+// frame even after the GPU fence has signalled. Transfer just the detached
+// input handles. One slot per device, no scene or command pool on the worker.
+// Defer compaction until the inputs are actually freed to bound peak usage.
+bool Context::releaseLargeInputs(Scene& s) {
+    if(inputRelease.valid()){
+        if(inputRelease.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return false;
+        inputRelease.get();
+    }
+    std::array<Buffer,8> buffers{s.vertices,s.scratch,s.instances};
+    if(s.uploads.size()>buffers.size()-3)return true;
+    std::copy(s.uploads.begin(),s.uploads.end(),buffers.begin()+3);
+    VkDeviceSize total=0;
+    for(const auto& b:buffers)total+=b.allocated;
+    if(total<32u*1024u*1024u)return true;
+    try{
+        inputRelease=std::async(std::launch::async,[this,buffers]()mutable{
+            for(auto& b:buffers)destroy(b);
+        });
+    }catch(const std::system_error&){return true;}
+     catch(const std::bad_alloc&){return true;}
+    s.vertices={};s.scratch={};s.instances={};s.uploads.clear();
+    return false;
+}
+
 void Context::releaseBuildInputs(Scene& s) {
     if(s.inputsReleased)return;
     VkResult status=GetFenceStatus(device,s.fence);
     if(status==VK_NOT_READY)return;
     CHECK(status);
+    if(s.transfer){
+        if(!s.transfer->resident)discardTransfer(s);
+        s.submitted=false;
+        CHECK(ResetFences(device,1,&s.fence));
+        submitPart(s);return;
+    }
+    // Never queue a whole city's transfers and both acceleration builds
+    // ahead of a frame that still traces the previous, complete scene.
+    if(s.step<s.stepCount){
+        ++s.step;s.submitted=false;
+        CHECK(ResetFences(device,1,&s.fence));
+        submitPart(s);return;
+    }
+    if(s.stepCount){
+        FreeCommandBuffers(device,pool,s.stepCount,s.steps.data());
+        s.step=s.stepCount=0;
+    }
+    if(!s.tlas && s.triangles>=131072 && !releaseLargeInputs(s))return;
     destroy(s.vertices);destroy(s.scratch);destroy(s.instances);
     for(auto& upload:s.uploads)destroy(upload);s.uploads.clear();
     if(s.compactBlas||s.compactGround){
@@ -72,8 +180,7 @@ void Context::releaseBuildInputs(Scene& s) {
             };
             copy(s.blas,s.compactBlas);copy(s.groundBlas,s.compactGround);
             CHECK(EndCommandBuffer(s.cmd));s.submitted=false;CHECK(ResetFences(device,1,&s.fence));
-            VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&s.cmd;
-            CHECK(QueueSubmit(queue,1,&submit,s.fence));s.submitted=true;return;
+            submitPart(s);return;
         }
     }
     s.inputsReleased=true;
@@ -85,6 +192,7 @@ uint64_t Context::sceneBytes(const Scene& s) const {
         s.compactBuffer.size+s.compactGroundBuffer.size;
     for(const auto& p:s.parts)n+=sceneBytes(*p);
     for(const auto& upload:s.uploads)n+=upload.size;
+    if(s.transfer)n+=s.transfer->staging.size+uint64_t(s.transfer->resident)*sizeof(MeshTransfer::Block);
     return n;
 }
 
@@ -171,13 +279,50 @@ void Context::finishPart(const std::shared_ptr<Scene>& s){
     bi.dstAccelerationStructure=s->blas;bi.scratchData.deviceAddress=scratch;
     gb.dstAccelerationStructure=s->groundBlas;gb.scratchData.deviceAddress=scratch;
     s->cmd=command();s->fence=newFence();begin(s->cmd);
+    const bool sliced=active && s->triangles>=524288;
+    auto nextStep=[&]{
+        if(s->stepCount>=s->steps.size())throw std::logic_error("Too many RTX build steps");
+        CHECK(EndCommandBuffer(s->cmd));
+        const auto next=command();
+        s->steps[s->stepCount++]=s->cmd;
+        s->cmd=next;begin(s->cmd);
+    };
+    if(s->transfer){
+        VkMemoryBarrier readyData{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        readyData.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+        readyData.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
+        CmdPipelineBarrier(s->cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0,1,&readyData,0,nullptr,0,nullptr);
+    }
     stageImmutable(*s,s->cards,s->cmd);stageImmutable(*s,s->surfaces,s->cmd);stageImmutable(*s,s->surfaceUV,s->cmd);
+    if(sliced && !s->transfer && !s->uploads.empty())nextStep();
+    if(!(memory.memoryTypes[s->vertices.memoryType].propertyFlags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+       memoryBudget && s->vertices.size>=8u*1024u*1024u){
+        const auto host=s->vertices.address;
+        // The host-visible buffer is always valid as a direct input. If
+        // memory pressure changes after the budget query, keep using it.
+        stageImmutable(*s,s->vertices,s->cmd,true);
+        if(host!=s->vertices.address) {
+            for(auto& g:geometries) {
+                auto& a=g.geometry.triangles.vertexData.deviceAddress;
+                a=s->vertices.address+(a-host);
+            }
+            VkMemoryBarrier transfer{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            transfer.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+            transfer.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
+            CmdPipelineBarrier(s->cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                 0,1,&transfer,0,nullptr,0,nullptr);
+        }
+    }
     if(!s->uploads.empty())uploadBarrier(s->cmd);
+    if(sliced && !s->uploads.empty())nextStep();
     VkAccelerationStructureBuildRangeInfoKHR ranges[3]{};ranges[0].primitiveCount=opaque;ranges[1].primitiveCount=count*2;ranges[2].primitiveCount=ground;
     const auto* rp=ranges;CmdBuildAccelerationStructuresKHR(s->cmd,1,&bi,&rp);
     VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
     barrier.dstAccessMask=VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR|VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
     CmdPipelineBarrier(s->cmd,VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,0,1,&barrier,0,nullptr,0,nullptr);
+    if(sliced && ground && opaque>=131072)nextStep();
     if(ground){rp=&ranges[2];CmdBuildAccelerationStructuresKHR(s->cmd,1,&gb,&rp);}
     if(compact){
         const uint32_t n=ground?2:1;
@@ -187,8 +332,7 @@ void Context::finishPart(const std::shared_ptr<Scene>& s){
         VkAccelerationStructureKHR handles[]={s->blas,s->groundBlas};
         CmdWriteAccelerationStructuresPropertiesKHR(s->cmd,n,handles,VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,s->compactQuery,0);
     }
-    CHECK(EndCommandBuffer(s->cmd));VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&s->cmd;
-    CHECK(QueueSubmit(queue,1,&submit,s->fence));s->submitted=true;
+    CHECK(EndCommandBuffer(s->cmd));submitPart(*s);
 }
 
 // Stream a whole tile into its final upload/material buffers. Opaque and ground
@@ -203,14 +347,50 @@ bool Context::meshReuse(uint64_t identity){
 void Context::meshBegin(uint32_t capacity,uint32_t uvCapacity,uint32_t groundCapacity,uint64_t identity){
     if(!assembling||uploading)throw std::runtime_error("Invalid RTX mesh begin");
     if(capacity>=UINT32_MAX/3 || uvCapacity>capacity || groundCapacity>capacity)throw std::runtime_error("Invalid RTX mesh capacity");
-    auto s=std::make_shared<Scene>();s->c=this;
+    openMesh(allocateMesh(capacity,uvCapacity,groundCapacity),capacity,uvCapacity,groundCapacity,identity);
+}
+
+std::shared_ptr<Scene> Context::allocateMesh(uint32_t capacity,uint32_t uvCapacity,uint32_t groundCapacity,
+                                              std::shared_ptr<Scene> s,bool sliced){
+    if(!s){s=std::make_shared<Scene>();s->c=this;}
     const auto input=VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR|VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     const auto material=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-    s->vertices=buffer(VkDeviceSize(capacity+1)*36,input,true);
-    s->surfaces=buffer(VkDeviceSize(capacity+1)*sizeof(CompactSurface),material,true);
+    // Reserve room for scratch, BLAS and the permanent material before
+    // choosing device-local input. Fall back to the original mapped path
+    // on UMA, on small heaps and on drivers without memory budget data.
+    if(sliced && !s->vertices.handle && memoryBudget && deviceMaterials &&
+       props.deviceType==VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU){
+        const auto reserve=VkDeviceSize(capacity+1)*128+VkDeviceSize(uvCapacity)*sizeof(SurfaceUV);
+        s->vertices=buffer(VkDeviceSize(capacity+1)*36,input|VK_BUFFER_USAGE_TRANSFER_DST_BIT,false,true,reserve);
+        if(s->vertices.handle){
+            s->surfaces=buffer(VkDeviceSize(capacity+1)*sizeof(CompactSurface),
+                material|VK_BUFFER_USAGE_TRANSFER_DST_BIT,false,true,reserve);
+            if(!s->surfaces.handle)destroy(s->vertices);
+            else{
+                s->transfer=std::make_unique<MeshTransfer>();
+                s->transfer->blocks.resize(capacity/MeshTransfer::perBlock+1);
+                s->transfer->staging=buffer(sizeof(MeshTransfer::Block)*MeshTransfer::perSubmit,
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT,true);
+            }
+        }
+    }
+    // Drivers can serialise other rendering calls even when allocation
+    // happens on a worker. Yield at each large host-visible allocation.
+    if(!s->vertices.handle){
+        s->vertices=buffer(VkDeviceSize(capacity+1)*36,input,true);
+        if(sliced)return s;
+    }
+    if(!s->surfaces.handle){
+        s->surfaces=buffer(VkDeviceSize(capacity+1)*sizeof(CompactSurface),material,true);
+        if(sliced)return s;
+    }
     s->surfaceUV=buffer(VkDeviceSize(uvCapacity)*sizeof(SurfaceUV),material,true);
     s->cards=buffer(16,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,true);
     s->groundOffset=capacity-groundCapacity+1;
+    return s;
+}
+
+void Context::openMesh(const std::shared_ptr<Scene>& s,uint32_t capacity,uint32_t uvCapacity,uint32_t groundCapacity,uint64_t identity){
     uploading=s;uploadCapacity=capacity;uploadUVCapacity=uvCapacity;uploadGroundCapacity=groundCapacity;
     uploadUVCount=uploadOpaque=uploadGround=0;
     uploadIdentity=identity;
@@ -218,6 +398,46 @@ void Context::meshBegin(uint32_t capacity,uint32_t uvCapacity,uint32_t groundCap
     hashBytes(uploadHash,&capacity,sizeof(capacity));hashBytes(uploadHash,&uvCapacity,sizeof(uvCapacity));
     hashBytes(uploadHash,&groundCapacity,sizeof(groundCapacity));
     for(auto& p:assembling->parts)releaseBuildInputs(*p);
+}
+
+// A cancelled snapshot must not keep an unpublished tile alive. A wait
+// is permitted only while destroying the device and unloading the bridge.
+void Context::discardMeshReservation(bool closing){
+    if(!meshReservation.valid())return;
+    if(!closing && meshReservation.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
+    try{meshReservation.get();}catch(...){/* obsolete request */}
+    reserveAbandoned=false;
+}
+
+bool Context::tryMeshBegin(uint32_t capacity,uint32_t uvCapacity,uint32_t groundCapacity,uint64_t identity){
+    if(!assembling||uploading)throw std::runtime_error("Invalid RTX mesh reservation");
+    if(capacity>=UINT32_MAX/3 || uvCapacity>capacity || groundCapacity>capacity)
+        throw std::runtime_error("Invalid RTX mesh capacity");
+    std::shared_ptr<Scene> part;
+    if(reserveAbandoned)discardMeshReservation(false);
+    if(meshReservation.valid()){
+        if(meshReservation.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return false;
+        if(!reserveAbandoned && capacity==reservedCapacity && uvCapacity==reservedUV && groundCapacity==reservedGround){
+            part=meshReservation.get();
+            if(part->cards.handle){
+                openMesh(part,capacity,uvCapacity,groundCapacity,identity);
+                return true;
+            }
+        }else discardMeshReservation(false);
+    }
+    // Keep tiny jobs and the synchronous ABI entry point inexpensive.
+    if(capacity<131072){meshBegin(capacity,uvCapacity,groundCapacity,identity);return true;}
+    reserveAbandoned=false;
+    reservedCapacity=capacity;reservedUV=uvCapacity;reservedGround=groundCapacity;
+    try {
+        const bool sliced=active && capacity>=524288;
+        meshReservation=std::async(std::launch::async,[this,capacity,uvCapacity,groundCapacity,part,sliced]{
+            return allocateMesh(capacity,uvCapacity,groundCapacity,part,sliced);
+        });
+    } catch(const std::system_error&) {
+        openMesh(allocateMesh(capacity,uvCapacity,groundCapacity,part),capacity,uvCapacity,groundCapacity,identity);return true;
+    }
+    return false;
 }
 
 void Context::meshAppend(const float* xyz,uint32_t triangles,const Surface* surfaces){
@@ -234,8 +454,14 @@ void Context::meshAppend(const float* xyz,uint32_t triangles,const Surface* surf
         if(ground?uploadGround>=uploadGroundCapacity:uploadOpaque>=uploadCapacity-uploadGroundCapacity)
             throw std::runtime_error("RTX mesh exceeded its declared surface range");
         const uint32_t at=ground?s.groundOffset+uploadGround++:uploadOpaque++;
-        memcpy(dst+size_t(at)*9,xyz+size_t(i)*9,36);
-        auto& v=material[at];memcpy(&v,&surfaces[i],sizeof(CompactSurface));
+        auto* points=dst;auto* values=material;
+        uint32_t slot=at;
+        if(s.transfer){
+            auto& block=s.transfer->at(at);
+            points=block.vertices;values=block.surfaces;slot=at%MeshTransfer::perBlock;
+        }
+        memcpy(points+size_t(slot)*9,xyz+size_t(i)*9,36);
+        auto& v=values[slot];memcpy(&v,&surfaces[i],sizeof(CompactSurface));
         if(surfaces[i].normal[3]>0){
             if(uploadUVCount>=uploadUVCapacity)throw std::runtime_error("RTX mesh exceeded its declared texture coordinates");
             memcpy(&uv[uploadUVCount],surfaces[i].uv0,sizeof(SurfaceUV));
@@ -257,7 +483,13 @@ void Context::meshEnd(){
         s=std::move(uploading);s->triangles=uint64_t(uploadOpaque)+uploadGround;
         s->opaqueCount=std::max(1u,uploadOpaque);s->groundCount=uploadGround;
         if(!uploadOpaque){
-            memcpy(s->vertices.mapped,inactiveTriangle,sizeof(inactiveTriangle));memset(s->surfaces.mapped,0,sizeof(CompactSurface));
+            if(s->transfer){
+                auto& b=s->transfer->at(0);
+                memcpy(b.vertices,inactiveTriangle,sizeof(inactiveTriangle));b.surfaces[0]={};
+            }else{
+                memcpy(s->vertices.mapped,inactiveTriangle,sizeof(inactiveTriangle));
+                memset(s->surfaces.mapped,0,sizeof(CompactSurface));
+            }
         }
         finishPart(s);meshCache[uploadHash]=s;++meshBuilds;uploadedTriangles+=s->triangles;
     }
@@ -296,6 +528,7 @@ void Context::placeParked(uint32_t model,const float* matrix,const float* tone){
 }
 
 void Context::sceneBegin(bool reuseStatic){
+    reserveAbandoned=meshReservation.valid();
     poll();if(pending)throw std::runtime_error("A BVH scene is already pending");
     uploading.reset();uploadingModel=-1;
     auto s=std::make_shared<Scene>();s->c=this;QueryPerformanceCounter(&s->start);
@@ -435,7 +668,11 @@ void Context::build(const float* xyz,uint32_t triangles,const Card* cards,uint32
 }
 
 void Context::poll(){
-    if(!pending)return;
+    if(reserveAbandoned)discardMeshReservation(false);
+    if(!pending){
+        if(assembling)for(auto& part:assembling->parts)if(part->transfer||part->stepCount)releaseBuildInputs(*part);
+        return;
+    }
     if(!pending->submitted){
         bool partsReady=true;
         for(auto& p:pending->parts){releaseBuildInputs(*p);partsReady&=p->inputsReleased;}
@@ -465,6 +702,13 @@ API int __cdecl rzrt_begin_building_range(Context* c){
         hashBytes(c->uploadHash,&c->uploadOpaque,sizeof(c->uploadOpaque));
         return 1;
     }catch(const std::exception& e){error=e.what();return 0;}
+}
+// Optional ABI 11 entry point. 0 = still preparing, 1 = ready, -1 = error.
+API int __cdecl rzrt_try_mesh_begin(Context* c,uint32_t capacity,uint32_t uv,uint32_t ground,uint64_t identity){
+    try{
+        if(!c)throw std::runtime_error("No RTX context");
+        return c->tryMeshBegin(capacity,uv,ground,identity)?1:0;
+    }catch(const std::exception& e){error=e.what();return -1;}
 }
 API int __cdecl rzrt_mesh_begin_identity(Context* c,uint32_t capacity,uint32_t uv,uint32_t ground,uint64_t identity){try{if(!c)throw std::runtime_error("No RTX context");c->meshBegin(capacity,uv,ground,identity);return 1;}catch(const std::exception& e){error=e.what();return 0;}}
 API int __cdecl rzrt_mesh_reuse(Context* c,uint64_t identity){try{if(!c)throw std::runtime_error("No RTX context");return c->meshReuse(identity)?1:0;}catch(const std::exception& e){error=e.what();return -1;}}

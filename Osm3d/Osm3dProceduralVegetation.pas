@@ -36,6 +36,17 @@ type
     FutureBufferVersion:TSpeciesVersions;
   end;
   TProceduralCells = array of TProceduralCell;
+  { Entries, bounds and species flags only. IDs, scene membership and GL
+    buffers are assigned by the renderer when it accepts the tile. }
+  TPreparedTreeCells=class
+  private
+    FCells:TProceduralCells;
+    FCount:Integer;
+  public
+    constructor Create(const Trees:TTileTreeRecArray;Projection:TLocalProjection);
+    destructor Destroy;override;
+    property Count:Integer read FCount;
+  end;
   TProceduralDrawEntry=record Cell:TProceduralCell;Entry,Order,Bin:Integer;end;
   TProceduralFarBatch = class
     Complete: Boolean;
@@ -183,6 +194,7 @@ type
     destructor Destroy; override;
     procedure AddTile(const Trees: TTileTreeRecArray; TileX, TileZ: Single;
       Projection: TLocalProjection);
+    procedure AdoptTile(Prepared:TPreparedTreeCells;TileX,TileZ:Single);
     procedure PreparePrograms;
     procedure RemoveTile(TileX, TileZ: Single);
     function LocalBoundingBox: TBox3D; override;
@@ -452,27 +464,34 @@ begin Result:=FBounds;end;
 function TOsmProceduralVegetation.FindCell(ID: Integer): TProceduralCell;
 var C: TProceduralCell;
 begin for C in FCells do if C.ID=ID then Exit(C);Result:=nil;end;
-procedure TOsmProceduralVegetation.AddTile(const Trees: TTileTreeRecArray;
-  TileX,TileZ: Single; Projection: TLocalProjection);
+constructor TPreparedTreeCells.Create(const Trees:TTileTreeRecArray;Projection:TLocalProjection);
 var Map: specialize TDictionary<string,TProceduralCell>; C: TProceduralCell;
     I,J,CX,CZ: Integer; K: string; A: TTreeParams; B: TBox3D; P: TVector3;
+    Profiles:array[TTreeSpecies] of TTreeParams;
+    S:TTreeSpecies;N:Integer;
 begin
-  RemoveTile(TileX,TileZ);Map:=specialize TDictionary<string,TProceduralCell>.Create;
+  inherited Create;
+  FCount:=Length(Trees);
+  if FCount=0 then Exit;
+  for S:=Low(S) to High(S) do Profiles[S]:=DefaultTreeParams(S);
+  N:=0;
+  Map:=specialize TDictionary<string,TProceduralCell>.Create;
   try
     for I:=0 to High(Trees) do begin
       CX:=Floor(Trees[I].X/CELL_METERS);CZ:=Floor(Trees[I].Z/CELL_METERS);
       K:=IntToStr(CX)+':'+IntToStr(CZ)+':'+IntToStr(Ord(Trees[I].IsShrub));
       if not Map.TryGetValue(K,C) then begin
-        C:=TProceduralCell.Create;Inc(FSerial);C.ID:=FSerial;
-        C.TileX:=TileX;C.TileZ:=TileZ;C.Shrub:=Trees[I].IsShrub;
+        if N=Length(FCells) then SetLength(FCells,16+2*N);
+        C:=TProceduralCell.Create;FCells[N]:=C;Inc(N);
+        C.Shrub:=Trees[I].IsShrub;
         C.Origin.X:=(CX+0.5)*CELL_METERS;C.Origin.Z:=(CZ+0.5)*CELL_METERS;
-        C.Bounds:=TBox3D.Empty;C.Dirty:=True;Map.Add(K,C);FCells.Add(C);
+        C.Bounds:=TBox3D.Empty;C.Dirty:=True;Map.Add(K,C);
       end;
       J:=C.Count;if J=Length(C.Entries) then SetLength(C.Entries,Max(16,J*2));
       C.Entries[J].Instance:=ProceduralTreeInstance(Trees[I],Projection);
       C.SpeciesPresent[C.Entries[J].Instance.Species]:=True;
       C.Entries[J].Position.X:=Trees[I].X;C.Entries[J].Position.Y:=Trees[I].Y;C.Entries[J].Position.Z:=Trees[I].Z;
-      A:=ResolveTreeParams(C.Entries[J].Instance,FProfiles[C.Entries[J].Instance.Species]);
+      A:=ResolveTreeParams(C.Entries[J].Instance,Profiles[C.Entries[J].Instance.Species]);
       C.Entries[J].ShadowBucket:=TreeModel.Hash32(A.Seed) and 3;
       C.Entries[J].Height:=A.Height;
       C.Entries[J].BranchScale:=BranchRangeScale(C.Shrub,A.Height);
@@ -482,9 +501,39 @@ begin
       B.Data[1]:=P+Vector3(C.Entries[J].Radius,A.Height*1.6+2,C.Entries[J].Radius);
       C.Entries[J].Bounds:=B;C.Bounds:=C.Bounds+B;Inc(C.Count);
     end;
-    for C in Map.Values do SetLength(C.Entries,C.Count);
+    SetLength(FCells,N);
+    for C in FCells do SetLength(C.Entries,C.Count);
   finally Map.Free;end;
+end;
+
+destructor TPreparedTreeCells.Destroy;
+var C:TProceduralCell;
+begin
+  for C in FCells do C.Free;
+  inherited;
+end;
+
+procedure TOsmProceduralVegetation.AdoptTile(Prepared:TPreparedTreeCells;TileX,TileZ:Single);
+var C:TProceduralCell;I:Integer;
+begin
+  if Prepared=nil then Exit;
+  RemoveTile(TileX,TileZ);
+  for I:=0 to High(Prepared.FCells) do begin
+    C:=Prepared.FCells[I];Inc(FSerial);C.ID:=FSerial;
+    C.TileX:=TileX;C.TileZ:=TileZ;
+    FCells.Add(C);
+    Prepared.FCells[I]:=nil;
+  end;
+  Prepared.FCells:=nil;Prepared.FCount:=0;
   RebuildBounds;FPlanTime:=0;
+end;
+
+procedure TOsmProceduralVegetation.AddTile(const Trees: TTileTreeRecArray;
+  TileX,TileZ: Single; Projection: TLocalProjection);
+var Prepared:TPreparedTreeCells;
+begin
+  Prepared:=TPreparedTreeCells.Create(Trees,Projection);
+  try AdoptTile(Prepared,TileX,TileZ) finally Prepared.Free end;
 end;
 procedure TOsmProceduralVegetation.RemoveTile(TileX,TileZ: Single);
 var I,J: Integer;C: TProceduralCell;S:TTreeSpecies;

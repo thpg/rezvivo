@@ -2261,5 +2261,9 @@
   "Next interval": "Следующий интервал",
   "Zoom to interval": "Показать интервал",
   "Yes": "Да",
-  "No": "Нет"
+  "No": "Нет",
+  "Pedestrian outfits": "Одежда прохожих",
+  "Character shaders": "Шейдеры персонажей",
+  "Scenery shaders": "Шейдеры окружения",
+  "Finishing graphics": "Завершаем настройку графики"
 }

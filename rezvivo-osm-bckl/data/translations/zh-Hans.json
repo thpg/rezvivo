@@ -475,5 +475,12 @@
   "Next interval": "下一区间",
   "Zoom to interval": "放大区间",
   "Yes": "是",
-  "No": "否"
+  "No": "否",
+  "Preparing the ride…": "正在准备骑行…",
+  "Rider and bicycle": "骑手和自行车",
+  "Pedestrian outfits": "行人服装",
+  "Spectators": "观众",
+  "Character shaders": "角色着色器",
+  "Scenery shaders": "场景着色器",
+  "Finishing graphics": "正在完成图形设置"
 }

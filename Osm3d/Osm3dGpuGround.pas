@@ -48,7 +48,7 @@ type
     VertexCount, TriangleCount, FirstCurb: Cardinal;
     BinCount: Integer;
     Buffer: GLuint;
-    BufferBytes: Int64;
+    BufferBytes,UploadedBytes: Int64;
     FirstBufferMissFrame: QWord;
     procedure Build(const Geo:TIndexedFaceSetNode; CurbStart:Cardinal;
       Prepared:TPreparedGroundIndex=nil);
@@ -119,6 +119,7 @@ type
     FGpuMs,FGpuMaxMs,FRenderTotalMs,FRenderMaxMs:Double;
     FOver2cm:QWord;
     FPreparedShapes:QWord;
+    FBinBudget:Int64;
     FPrepareMs,FPrepareMaxMs:Double;
     FReadbackMs,FUnpackMs,FSelectionMs,FDispatchMs,FRestoreMs:Double;
     FEdges,FEdgeMisses:QWord;
@@ -310,7 +311,7 @@ end;
 procedure TGpuGroundPart.CloseGpu;
 begin
   if Buffer<>0 then glDeleteBuffers(1,@Buffer);
-  Buffer:=0;Shape:=nil;FirstBufferMissFrame:=0;
+  Buffer:=0;UploadedBytes:=0;Shape:=nil;FirstBufferMissFrame:=0;
 end;
 destructor TGpuGroundPart.Destroy;
 begin CloseGpu;inherited end;
@@ -625,6 +626,28 @@ end;
 function TOsmGpuGround.PrepareTile(Tile:TGpuGroundTile;var PrepareBudget:Integer):Boolean;
 var P:TGpuGroundPart;Sh:TShape;VB,IB:GLuint;Stride,VC,IC:Cardinal;
     Started:TTimerResult;Ms:Double;AllReady,Deferred:Boolean;
+
+  function AdvanceBins:Boolean;
+  var Amount:Int64;
+  begin
+    if (P.Buffer<>0) and (P.UploadedBytes=P.BufferBytes) then Exit(True);
+    if FBinBudget=0 then Exit(False);
+    FStage:='upload bins';
+    if P.Buffer=0 then begin
+      if Length(P.Bins)=0 then P.Build(P.Geometry,P.FirstCurb);
+      if (P.BufferBytes<=0) or (P.BufferBytes<>Int64(Length(P.Bins))*SizeOf(Cardinal)) then
+        raise Exception.Create('GPU ground: invalid surface index size');
+      glGenBuffers(1,@P.Buffer);
+      glBindBuffer(GL_SHADER_STORAGE_BUFFER,P.Buffer);
+      glBufferData(GL_SHADER_STORAGE_BUFFER,P.BufferBytes,nil,GL_STATIC_DRAW);
+    end else glBindBuffer(GL_SHADER_STORAGE_BUFFER,P.Buffer);
+    Amount:=Min(FBinBudget,P.BufferBytes-P.UploadedBytes);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER,P.UploadedBytes,Amount,
+      @P.Bins[P.UploadedBytes div SizeOf(Cardinal)]);
+    Inc(P.UploadedBytes,Amount);Dec(FBinBudget,Amount);
+    Result:=P.UploadedBytes=P.BufferBytes;
+  end;
+
 begin
   FStage:='prepare scene';
   if Tile.PrepareFrame=FFrame then Exit(Tile.PrepareResult);
@@ -640,6 +663,10 @@ begin
       if Sh.Geometry=P.Geometry then begin P.Shape:=Sh;Break end;
     FStage:='shape buffers';
     if not(P.Shape is TX3DRendererShape) then begin AllReady:=False;Continue end;
+    { Stream the spatial index alongside the scene VBO. Both must be
+      complete before dispatch. CPU wheel contacts continue using Bins. }
+    if not AdvanceBins then AllReady:=False;
+    FStage:='shape buffers';
     if not TX3DRendererShape(P.Shape).SurfaceQueryBuffers(VB,IB,Stride,VC,IC) then begin
       { The normal world render follows this query pass. Give it two frames to
         prepare visible surfaces, avoiding two array builds in their first frame.
@@ -666,16 +693,6 @@ begin
     P.FirstBufferMissFrame:=0;
     if(VC<>P.VertexCount)or(IC<>P.TriangleCount*3) then
       raise Exception.Create('GPU ground: renderer changed topology');
-    if P.Buffer=0 then begin
-      FStage:='upload bins';
-      { After context loss the X3D geometry still exists; reconstruct only CSR. }
-      if Length(P.Bins)=0 then P.Build(P.Geometry,P.FirstCurb);
-      glGenBuffers(1,@P.Buffer);glBindBuffer(GL_SHADER_STORAGE_BUFFER,P.Buffer);
-      glBufferData(GL_SHADER_STORAGE_BUFFER,P.BufferBytes,@P.Bins[0],GL_STATIC_DRAW);
-      { Keep this shared spatial index for pending-cache contact reads.
-        Dropping it here caused a full tile index rebuild on the UI thread
-        at the very first wheel query outside a completed GPU patch. }
-    end;
   end;
   Result:=AllReady and(Tile.Parts.Count>0);
   Tile.PrepareResult:=Result;
@@ -703,6 +720,7 @@ begin
   try
     try
       FStage:='program';EnsureProgram;PrepareBudget:=1;
+      FBinBudget:=4*1024*1024; { shared across all requested tiles and parts }
       for I:=0 to High(FJobs) do if FJobs[I].Fence<>nil then begin
         Status:=glClientWaitSync(FJobs[I].Fence,0,0); { never wait on GPU }
         if(Status=GL_ALREADY_SIGNALED)or(Status=GL_CONDITION_SATISFIED)then begin

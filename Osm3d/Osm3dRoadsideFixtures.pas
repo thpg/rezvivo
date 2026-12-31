@@ -1,10 +1,19 @@
 unit Osm3dRoadsideFixtures;
 {$mode objfpc}{$H+}
 interface
-uses CastleVectors,Osm3dTileX3D,Osm3dGeomMesh,Osm3dGpuGround,Osm3dPlateAtlas,Osm3dSignalArm;
+uses CastleRectangles,CastleVectors,Osm3dTileX3D,Osm3dGeomMesh,Osm3dGpuGround,Osm3dPlateAtlas,Osm3dSignalArm;
 
 type
   TTriangleMask=array of Boolean;
+  IBridgeApproaches=interface
+    function Mask(const V:TMeshVertexArray;const Indices:TMeshIndexArray):TTriangleMask;
+  end;
+  { Metrics only. A worker must never access the atlas, its font or its glyph cache. }
+  TSignGlyphMetrics=record
+    ImageWidth,ImageHeight:Integer;
+    Valid:array['#'..'9'] of Boolean;
+    Rects:array['#'..'9'] of TRectangle;
+  end;
   { Tile-local and shared by the render batches during assembly only. }
   IRoadsideLanes=interface
     function First(X,Z:Single):Integer;
@@ -12,6 +21,10 @@ type
     function Clear(X,Z:Single):Boolean;
   end;
 
+function BridgeApproaches(Model:TTileModel):IBridgeApproaches;
+function CaptureSignGlyphMetrics(Atlas:TPlateGlyphAtlas):TSignGlyphMetrics;
+procedure FitApproachSignsToGround(Plates:TMesh;const Metrics:TSignGlyphMetrics;
+  Model:TTileModel;Ground:TGpuGroundTile;const Delta:TVector3;EastScale:Single);
 function RoadsideLanes(Model:TTileModel):IRoadsideLanes;
 
 { These operate once on tile-local data. Keep the cached way/POI and the
@@ -26,7 +39,7 @@ procedure FitApproachSigns(Plates:TMesh;Atlas:TPlateGlyphAtlas;
   Model:TTileModel;Ground:TGpuGroundTile;const Delta:TVector3;EastScale:Single);
 
 implementation
-uses Math,Generics.Collections,CastleTextureFontData,CastleRectangles,
+uses Math,Generics.Collections,CastleTextureFontData,
   Osm3dGeomPlates,Osm3dGeomBridges,Osm3dVehicleData,Osm3dGroundComposite;
 
 type
@@ -42,11 +55,20 @@ type
   end;
   TPortalHeads=specialize TDictionary<Int64,Integer>;
 
-function BridgeApproachMask(Model:TTileModel;const V:TMeshVertexArray;
-  const Indices:TMeshIndexArray):TTriangleMask;
+  TBridgeApproaches=class(TInterfacedObject,IBridgeApproaches)
+  private
+    Heads:TPortalHeads;
+    Portals:array of TPortal;
+  public
+    constructor Create(Model:TTileModel);
+    destructor Destroy;override;
+    function Mask(const V:TMeshVertexArray;const Indices:TMeshIndexArray):TTriangleMask;
+  end;
+
 const MaxRun=36.0;
-var Arms:TArms;Heads:TPortalHeads;Portals:array of TPortal;
-  I,N,K,A,B,C,D,EndIdx:Integer;S:TTileRoadSeg;Len:Single;
+
+constructor TBridgeApproaches.Create(Model:TTileModel);
+var Arms:TArms;I,N:Integer;S:TTileRoadSeg;Len:Single;
   procedure Link(Id,Other:Int64;L:Single;Deck:Boolean);
   var R:TArm;
   begin
@@ -73,24 +95,14 @@ var Arms:TArms;Heads:TPortalHeads;Portals:array of TPortal;
     Portals[N].HalfWidth:=S.Width*0.5;
     Portals[N].Next:=Head;Heads.AddOrSetValue(S.WayId,N);Inc(N);
   end;
-  function Outside(const E:TPortal;const P,Q:TVector3):Boolean;
-  var U,W,H:Single;
-  begin
-    U:=(P.X-E.X)*E.DX+(P.Z-E.Z)*E.DZ;
-    W:=(Q.X-E.X)*E.DX+(Q.Z-E.Z)*E.DZ;
-    { Keep every panel that extends back onto the bridge. The shared
-      end may be displaced a few cm by the offset polyline miter. }
-    H:=Max(U,W);
-    if (Min(U,W)<-0.12) or (H<0.15) or (H>MaxRun) then Exit(False);
-    Result:=(Abs((P.X-E.X)*E.DZ-(P.Z-E.Z)*E.DX)<E.HalfWidth+0.45+H*0.36)
-        and (Abs((Q.X-E.X)*E.DZ-(Q.Z-E.Z)*E.DX)<E.HalfWidth+0.45+H*0.36);
-  end;
 begin
-  Result:=nil;if (Model=nil) or (Length(Indices)<6) then Exit;
+  inherited Create;
+  if Model=nil then Exit;
   I:=0;
   while (I<Model.RoadSegCount) and not Model.RoadSegs[I].IsBridge do Inc(I);
   if I>=Model.RoadSegCount then Exit;
-  Arms:=TArms.Create;Heads:=TPortalHeads.Create;
+  Heads:=TPortalHeads.Create;
+  Arms:=TArms.Create;
   try
     for I:=0 to Model.RoadSegCount-1 do begin
       S:=Model.RoadSegs[I];
@@ -106,27 +118,65 @@ begin
       EndAt(S.Traffic.NodeA,S.X0,S.Z0,S.X0-S.X1,S.Z0-S.Z1);
       EndAt(S.Traffic.NodeB,S.X1,S.Z1,S.X1-S.X0,S.Z1-S.Z0);
     end;
-    if N=0 then Exit;
-    { Only upright quads emitted by EmitRailRun. Keep suspension details,
-      abutments, independent fences and the entire drivable mesh intact. }
-    for I:=0 to Length(Indices) div 3-2 do begin
-      K:=3*I;A:=Indices[K];B:=Indices[K+1];C:=Indices[K+2];D:=Indices[K+5];
-      if (Indices[K+3]<>A) or (Indices[K+4]<>C) or
-         not Heads.TryGetValue(V[A].OsmId,EndIdx) then Continue;
-      if (V[B].OsmId<>V[A].OsmId) or (V[C].OsmId<>V[A].OsmId) or
-         (V[D].OsmId<>V[A].OsmId) or (V[A].UV.Y<>0) or (V[B].UV.Y<>0) or
-         (V[C].UV.Y<>1) or (V[D].UV.Y<>1) or
-         (Abs(V[C].Position.Y-V[B].Position.Y-BRIDGE_RAIL_HEIGHT_M)>0.003) or
-         (Abs(V[D].Position.Y-V[A].Position.Y-BRIDGE_RAIL_HEIGHT_M)>0.003) then Continue;
-      while EndIdx>=0 do begin
-        if Outside(Portals[EndIdx],V[A].Position,V[B].Position) then begin
-          if Length(Result)=0 then SetLength(Result,Length(Indices) div 3);
-          Result[I]:=True;Result[I+1]:=True;Break;
-        end;
-        EndIdx:=Portals[EndIdx].Next;
+  finally Arms.Free end;
+end;
+
+destructor TBridgeApproaches.Destroy;
+begin
+  Heads.Free;
+  inherited;
+end;
+
+function TBridgeApproaches.Mask(const V:TMeshVertexArray;
+  const Indices:TMeshIndexArray):TTriangleMask;
+var I,K,A,B,C,D,EndIdx:Integer;
+  function Outside(const E:TPortal;const P,Q:TVector3):Boolean;
+  var U,W,H:Single;
+  begin
+    U:=(P.X-E.X)*E.DX+(P.Z-E.Z)*E.DZ;
+    W:=(Q.X-E.X)*E.DX+(Q.Z-E.Z)*E.DZ;
+    { Keep every panel that extends back onto the bridge. The shared
+      end may be displaced a few cm by the offset polyline miter. }
+    H:=Max(U,W);
+    if (Min(U,W)<-0.12) or (H<0.15) or (H>MaxRun) then Exit(False);
+    Result:=(Abs((P.X-E.X)*E.DZ-(P.Z-E.Z)*E.DX)<E.HalfWidth+0.45+H*0.36)
+        and (Abs((Q.X-E.X)*E.DZ-(Q.Z-E.Z)*E.DX)<E.HalfWidth+0.45+H*0.36);
+  end;
+begin
+  Result:=nil;
+  if (Length(Portals)=0) or (Length(Indices)<6) then Exit;
+  { Only upright quads emitted by EmitRailRun. Keep suspension details,
+    abutments, independent fences and the entire drivable mesh intact. }
+  for I:=0 to Length(Indices) div 3-2 do begin
+    K:=3*I;A:=Indices[K];B:=Indices[K+1];C:=Indices[K+2];D:=Indices[K+5];
+    if (Indices[K+3]<>A) or (Indices[K+4]<>C) or
+       not Heads.TryGetValue(V[A].OsmId,EndIdx) then Continue;
+    if (V[B].OsmId<>V[A].OsmId) or (V[C].OsmId<>V[A].OsmId) or
+       (V[D].OsmId<>V[A].OsmId) or (V[A].UV.Y<>0) or (V[B].UV.Y<>0) or
+       (V[C].UV.Y<>1) or (V[D].UV.Y<>1) or
+       (Abs(V[C].Position.Y-V[B].Position.Y-BRIDGE_RAIL_HEIGHT_M)>0.003) or
+       (Abs(V[D].Position.Y-V[A].Position.Y-BRIDGE_RAIL_HEIGHT_M)>0.003) then Continue;
+    while EndIdx>=0 do begin
+      if Outside(Portals[EndIdx],V[A].Position,V[B].Position) then begin
+        if Length(Result)=0 then SetLength(Result,Length(Indices) div 3);
+        Result[I]:=True;Result[I+1]:=True;Break;
       end;
+      EndIdx:=Portals[EndIdx].Next;
     end;
-  finally Heads.Free;Arms.Free end;
+  end;
+end;
+
+function BridgeApproaches(Model:TTileModel):IBridgeApproaches;
+begin
+  Result:=TBridgeApproaches.Create(Model);
+end;
+
+function BridgeApproachMask(Model:TTileModel;const V:TMeshVertexArray;
+  const Indices:TMeshIndexArray):TTriangleMask;
+begin
+  Result:=nil;
+  if (Model<>nil) and (Length(Indices)>=6) then
+    Result:=BridgeApproaches(Model).Mask(V,Indices);
 end;
 
 { Coordinates of the traffic graph are unscaled, the ground index uses
@@ -294,23 +344,37 @@ end;
 { Legacy tiles can include a diagnostic #NN before the river name.
   Match the embedded typeface by glyph rectangles, never by atlas offsets.
   Require both a number and a following word separated by a space. }
+function CaptureSignGlyphMetrics(Atlas:TPlateGlyphAtlas):TSignGlyphMetrics;
+var C:Char;G:TTextureFontData.TGlyph;
+begin
+  Result:=Default(TSignGlyphMetrics);
+  if (Atlas=nil) or (Atlas.Font=nil) then Exit;
+  Result.ImageWidth:=Atlas.ImageWidth;
+  Result.ImageHeight:=Atlas.ImageHeight;
+  for C:='#' to '9' do if C in ['#','0'..'9'] then begin
+    G:=Atlas.Font.Glyph(Ord(C),False);
+    if G=nil then Continue;
+    Result.Valid[C]:=True;
+    Result.Rects[C]:=Atlas.Font.GlyphDrawImageRect(G);
+  end;
+end;
+
 function NameStart(const V:TMeshVertexArray;First,Panel:Integer;
-  Atlas:TPlateGlyphAtlas):Integer;
+  const Metrics:TSignGlyphMetrics):Integer;
 var I,N:Integer;
   function Matches(K:Integer;C:Char):Boolean;
-  var G:TTextureFontData.TGlyph;R:TRectangle;
+  var R:TRectangle;
   begin
-    G:=Atlas.Font.Glyph(Ord(C),False);
-    if G=nil then Exit(False);
-    R:=Atlas.Font.GlyphDrawImageRect(G);
-    Result:=(Abs(V[K].UV.X*Atlas.ImageWidth-R.Left)<0.25)
-      and (Abs(V[K].UV.Y*Atlas.ImageHeight-R.Bottom)<0.25)
-      and (Abs(V[K+2].UV.X*Atlas.ImageWidth-R.Left-R.Width)<0.25)
-      and (Abs(V[K+2].UV.Y*Atlas.ImageHeight-R.Bottom-R.Height)<0.25);
+    if not Metrics.Valid[C] then Exit(False);
+    R:=Metrics.Rects[C];
+    Result:=(Abs(V[K].UV.X*Metrics.ImageWidth-R.Left)<0.25)
+      and (Abs(V[K].UV.Y*Metrics.ImageHeight-R.Bottom)<0.25)
+      and (Abs(V[K+2].UV.X*Metrics.ImageWidth-R.Left-R.Width)<0.25)
+      and (Abs(V[K+2].UV.Y*Metrics.ImageHeight-R.Bottom-R.Height)<0.25);
   end;
 begin
   Result:=First;
-  if (Atlas=nil) or (First+12>Panel) or not Matches(First,'#') then Exit;
+  if (First+12>Panel) or not Matches(First,'#') then Exit;
   I:=First+4;
   while I<Panel do begin
     N:=0;
@@ -330,6 +394,12 @@ end;
   Operate on the single, private render copy. Keep the immutable tile data
   and the atlas intact, including building numbers and standalone POI. }
 procedure FitApproachSigns(Plates:TMesh;Atlas:TPlateGlyphAtlas;
+  Model:TTileModel;Ground:TGpuGroundTile;const Delta:TVector3;EastScale:Single);
+begin
+  FitApproachSignsToGround(Plates,CaptureSignGlyphMetrics(Atlas),Model,Ground,Delta,EastScale);
+end;
+
+procedure FitApproachSignsToGround(Plates:TMesh;const Metrics:TSignGlyphMetrics;
   Model:TTileModel;Ground:TGpuGroundTile;const Delta:TVector3;EastScale:Single);
 const Setbacks:array[0..5] of Single=(0,1.5,3,5,8,11);
 var V:TMeshVertexArray;Indices:TMeshIndexArray;Drop:array of Boolean;
@@ -386,7 +456,7 @@ begin
     First:=Panel-4;
     while (First>=4) and (V[First-4].OsmId=Owner) and (V[First-4].UV.X>=0) do Dec(First,4);
     Start:=First;
-    if Sent=PLATE_SENT_BLUE then Start:=NameStart(V,First,Panel,Atlas);
+    if Sent=PLATE_SENT_BLUE then Start:=NameStart(V,First,Panel,Metrics);
     Trim:=0;
     if Start>First then begin
       Trim:=(V[Start].Position.X-P.X)/EastScale*RX+(V[Start].Position.Z-P.Z)*RZ-PLATE_PAD_X;

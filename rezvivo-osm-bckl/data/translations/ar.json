@@ -467,5 +467,12 @@
   "Next interval": "الفترة التالية",
   "Zoom to interval": "تكبير الفترة",
   "Yes": "نعم",
-  "No": "لا"
+  "No": "لا",
+  "Preparing the ride…": "جارٍ تجهيز الجولة…",
+  "Rider and bicycle": "الدرّاج والدراجة",
+  "Pedestrian outfits": "ملابس المشاة",
+  "Spectators": "المتفرجون",
+  "Character shaders": "مظللات الشخصيات",
+  "Scenery shaders": "مظللات البيئة",
+  "Finishing graphics": "جارٍ إنهاء إعداد الرسومات"
 }

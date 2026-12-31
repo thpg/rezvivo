@@ -16,6 +16,7 @@ type
     HadTriangles:Boolean; { preserve source-ID allocation, including density-zero legacy meshes }
     Triangles:TGrassTriangles;
     Trees:TGrassTrees;
+    Parapets:TEntryPads; { tile-space cutouts used only during grass preparation }
     Bounds:TBox3D;
   end;
   TPreparedGrassSources=array of TPreparedGrassSource;
@@ -108,7 +109,7 @@ procedure PrepareGrassAtStructures(var Source:TPreparedGrassSource;Model:TTileMo
 procedure ClipGrassAtStructures(var Source:TPreparedGrassSource;Model:TTileModel;
   const Rec:TTileMeshRec;OffX,OffZ:Single;ScaleX:Double;const Pads:TEntryPads=nil);
 implementation
-uses Generics.Collections,Osm3dManholeData,Osm3dGroundContacts,Osm3dSceneLighting, Osm3dRtxMaterials,CastleUriUtils,CastleLog,CastleApplicationProperties,Osm3dGlslLib,Osm3dWind,
+uses Generics.Collections,Osm3dSubwayGraph,Osm3dManholeData,Osm3dGroundContacts,Osm3dSceneLighting, Osm3dRtxMaterials,CastleUriUtils,CastleLog,CastleApplicationProperties,Osm3dGlslLib,Osm3dWind,
   Osm3dGpuAccount,Osm3dRenderInstanced,Osm3dStudioSettings,Osm3dVegetationQuality,TreeMath,CastleTimeUtils,VegetationRenderOptions,GrassRoots
   {$ifndef OpenGLES},GL,GLExt{$endif}
   {$IFDEF TILE_MEM_PROFILE},Osm3dMemCensus{$ENDIF};
@@ -279,7 +280,48 @@ function PrepareGrassTileSource(Mesh:TMesh;const MatIds:array of Integer;
   LegacyMaterial:Integer;const Verges:TVergeDistances;
   const GrassEdges:TGrassEdgeMasks):TPreparedGrassSource;
 var Verts:TMeshVertexArray;Indices:TMeshIndexArray;I,N,A,B,C,M:Integer;
-    Lo,Hi:TVector3;Legacy:Boolean;
+    Lo,Hi:TVector3;Legacy:Boolean;CapCount:Integer;
+  { Only the raised concrete cap at a stair opening. The subway
+    generator emits each half as a pair of triangles, followed by
+    the outer face under the back edge. Use positions and
+    normals rather than an OSM tag or the order of the openings. }
+  procedure PortalCap(K:Integer);
+  const Margin=0.035;
+  var U,W,P,Q:TVector3;L,R:Single;Back,Side:Integer;
+  begin
+    if (K+8>=Length(Indices)) or (A<>Indices[K+3]) or
+       (Verts[A].OsmId=0) or (Verts[A].Normal.Y<0.9999) then Exit;
+    Back:=Indices[K+6];
+    if (MatIds[Back]<>GROUND_MAT_PAVEMENT) or
+       (Verts[Back].OsmId<>Verts[A].OsmId) or
+       (Abs(Verts[Back].Normal.Y)>0.01) then Exit;
+    P:=Verts[A].Position;
+    if C=Indices[K+4] then begin
+      U:=Verts[B].Position-P;W:=Verts[C].Position-Verts[B].Position;
+      Side:=Indices[K+5];
+    end else if B=Indices[K+5] then begin
+      U:=Verts[C].Position-P;W:=Verts[B].Position-Verts[C].Position;
+      Side:=Indices[K+4];
+    end else Exit;
+    if (Abs(U.Y)>0.002) or (Abs(W.Y)>0.002) or
+       (Abs(W.LengthSqr-Sqr(ParapetWidth))>0.001) or
+       ((Verts[Side].Position-P-W).LengthSqr>0.00001) then Exit;
+    L:=U.Length;R:=W.Length;
+    Q:=Verts[Back].Position-P;
+    if (L<0.6) or (Abs(TVector3.DotProduct(U,W))>0.005*L*R) or
+       (TVector3.DotProduct(W,Verts[Back].Normal)<0.999*R) or
+       (Abs(TVector3.DotProduct(Q-W,Verts[Back].Normal))>0.003) then Exit;
+    { The terrain cut can coincide with the inner face of the lintel.
+      Exclude the wall thickness plus blade lean, not a strip of road. }
+    if CapCount=Length(Result.Parapets) then
+      SetLength(Result.Parapets,Max(4,CapCount*2));
+    with Result.Parapets[CapCount] do begin
+      Origin:=P-U*(Margin/L)-W*(Margin/R);
+      Across:=U*(1+2*Margin/L);
+      Along:=W*(1+2*Margin/R);
+    end;
+    Inc(CapCount);
+  end;
   function EdgeMask(Bits:Byte):Byte;inline;
   begin Result:=(Bits or (Bits shr 3)) and 7 end;
   { One signed distance plane per real path or shore edge. If two meet,
@@ -346,10 +388,13 @@ begin
   Verts:=Mesh.Vertices;Indices:=Mesh.Indices;Legacy:=Length(MatIds)=0;
   if not Legacy and(Length(MatIds)<>Length(Verts))then
     raise EArgumentException.Create('Grass source material/vertex count mismatch');
-  N:=0;for I:=0 to Mesh.TriangleCount-1 do if Accept(I)then begin
-    Inc(N);
-    if (I<Length(GrassEdges)) and (EdgeMask(GrassEdges[I]) in [3,5,6,7]) then Inc(N,2);
-  end;
+  N:=0;CapCount:=0;
+  for I:=0 to Mesh.TriangleCount-1 do
+    if Accept(I) then begin
+      Inc(N);
+      if (I<Length(GrassEdges)) and (EdgeMask(GrassEdges[I]) in [3,5,6,7]) then Inc(N,2);
+    end else if not Legacy and (M=GROUND_MAT_PAVEMENT) then PortalCap(I*3);
+  SetLength(Result.Parapets,CapCount);
   Result.HadTriangles:=Legacy or(N>0);
   SetLength(Result.Triangles,N);if N=0 then Exit;N:=0;
   Lo:=Vector3(1e30,1e30,1e30);Hi:=Vector3(-1e30,-1e30,-1e30);

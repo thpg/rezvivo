@@ -31,7 +31,7 @@ uses UiTranslations,
   Osm3dPrevTexFetcher,   { превью-текстуры по блокам (.ptex.png) }
   Osm3dWarmupOverlay,    { плоский прогрев маршрута — общий для студии и игры }
   Osm3dHeightmap,        { THeightmap / THeightmapSampler — source-height dump }
-  Osm3dTileX3D, Osm3dSoundscape, Osm3dTravelRoads, Osm3dVergeObjects, Osm3dVehicleData, Osm3dVehicleEnrichment,
+  Osm3dTileX3D, Osm3dSoundscape, Osm3dTravelRoads, Osm3dVergeObjects, Osm3dVehicleData, Osm3dVehicleRender, Osm3dVehicleEnrichment,
   Osm3dTilePreview,
   CastleRenderOptions,   { stVertex / stFragment для TEffectPartNode.ShaderType }
   Osm3dEffectUtils,   { ChainEffectApp — навесить блендинг-эффект на меш земли }
@@ -42,7 +42,7 @@ uses UiTranslations,
   Osm3dSceneMaterials,
   Osm3dGroundComposite,  { GROUND_MAT_* — id-ы grass-материалов в композите земли }
   Osm3dRenderGrass,
-  Osm3dTilePreparation, Osm3dSceneAssembler, Osm3dRoadCurbs, Osm3dWheelProfile, Osm3dGpuGround, Osm3dDeckSeams, Osm3dDeckClearance,
+  Osm3dStaticGeometry, Osm3dTilePreparation, Osm3dSceneAssembler, Osm3dRoadCurbs, Osm3dWheelProfile, Osm3dGpuGround, Osm3dDeckSeams, Osm3dDeckClearance,
   Osm3dAccessoryAtlas, Osm3dSignalPriority,
   Osm3dWind,
   Osm3dCacheHTTPFetcher,
@@ -96,6 +96,7 @@ type
   end;
   TBorderWorldArray = array of TBorderWorldPoint;
   TBorderWorldMap   = specialize TDictionary<string, TBorderWorldArray>;
+  TBorderScales = array of Double;
 
   { Плейсхолдер загрузки: сцена-коробка + billboard-текст на месте тайла,
     пока реальный тайл грузится/генерируется. Живёт в FLoadOwner, снимается
@@ -214,23 +215,57 @@ type
 
   TCacheBatchList = specialize TList<TCacheBatch>;
 
+  { Removed from the world, collision lookups and shadow registry. No scene
+    objects can cross the thread boundary. The owner is the streaming map. }
+  TDetachedTileBatch = class(TStaticTileRetirement)
+  private
+    FScenes:array of TCastleScene;
+    FShape:Integer;
+    FAssembled:TAssembledScenes;
+  public
+    destructor Destroy;override;
+    procedure AdoptScene(const Scene:TCastleScene);
+    function DrainFrame:Boolean;
+  end;
+
   TTilePreviewDataArray = array of TTilePreviewData;
 
   { The queue owns the job. The scene thread builds the graph, snapshots
     numeric inputs, and later adopts or discards both products. Workers
     never dereference Assembled, even during cancellation. }
   TTilePreparationStage = (tpsTraffic, tpsGraph, tpsDerived, tpsMount);
+  TUpcomingParking=record
+    Serial:QWord;
+    Batches:TVehicleBatchBuilders;
+    Cursor:Integer;
+  end;
+  { Snapshot the IDs on the scene thread. The worker must not traverse
+    Assembled even to partition trees crossing a tile boundary. }
+  TTreeBatchPlan=class
+  private
+    FIds:TGeoTileIdArray;
+    FValid:array of Boolean;
+  public
+    Parts:array of TPreparedTreeCells;
+    constructor Create(Graph:TAssembledScenes);
+    procedure Build(const Trees:TTileTreeRecArray;Projection:TLocalProjection;Grid:TGeoTileGrid);
+    destructor Destroy;override;
+  end;
   TAssembleJob = record
     Stage:       TTilePreparationStage;
     Ids:         TGeoTileIdArray;
     Models:      TTileModelArray;
     Previews:    TTilePreviewDataArray;
     BatchBorder: TBorderWorldMap;
+    BorderScales:TBorderScales;
     Assembled:   TAssembledScenes;
     PreparedGround:TPreparedCachedGround;
+    Draft:TTileGraphDraft;
     PrepareGround,PrepareBuildings:Boolean;
+    FeatureOptions:TTileFeatureOptions;
     ManualScaleLat:Double;
     Trees:       TTileTreeRecArray;
+    TreePlan:    TTreeBatchPlan;
     TAsm0:       QWord;
     TAsmMs:      QWord;
     Failed:      Boolean;
@@ -495,8 +530,19 @@ type
     FFitCorrWorker: TThread;
     { Numeric tile preparation. Graph assembly/mounting is drained on main. }
     FAssembleWorker: TThread;
+    { Main-thread only. Neither the queue nor its X3D nodes are shared
+      with the numerical assemblers. }
+    FUpcomingParking:array of TUpcomingParking;
     FAsmQueue:       specialize TQueue<TAssembleJob>;
     FAsmDoneQueue:   specialize TQueue<TAssembleJob>;
+    { Only detached, successfully published models enter this list.
+      A busy worker frees them before picking up another large tile. }
+    FRetiredModels: TTileModelArray;
+    { One job including any in-flight release. A second eviction never
+      waits for this slot and may use ordinary synchronous destruction. }
+    FRetiringGraph:TDetachedTileBatch;
+    FRetiredStorage:TStaticTileStorage;
+    FReleasingStorage:LongInt;
     FAsmLock:        TRTLCriticalSection;
     FAsmWake:        PRTLEvent;
     FAsmPending:     Integer;
@@ -659,18 +705,21 @@ type
       const Trees: TTileTreeRecArray; BatchBorder: TBorderWorldMap;
       const AModels: array of TTileModel; const AIds: array of TGeoTileId;
       TAsmMs: QWord; var CpuData: TPreparedTileCpuArray; CpuSerial: QWord;
-      const CpuGrassRules: TGrassSourceRules);
+      const CpuGrassRules: TGrassSourceRules; PreparedTrees:TTreeBatchPlan=nil);
     procedure EnqueueAssembleBatch(const AIds: array of TGeoTileId;
       const AModels: array of TTileModel);
     procedure QueueTilePreparation(const Job: TAssembleJob);
-    function BuildTileGraph(var Job:TAssembleJob):Boolean;
+    procedure StartParking(const Job:TAssembleJob);
+    procedure AdvanceParking;
+    function PopParking(Serial:QWord):TVehicleBatchBuilders;
+    function BuildTileGraph(var Job:TAssembleJob;const Parked:TVehicleBatchBuilders):Boolean;
     procedure PublishTileGraph(var Job:TAssembleJob);
     function PendingAssemblyJobs: Integer;
     procedure DrainAssembled;
     procedure FreeAssembleJob(const J: TAssembleJob);
     procedure FreeRemainingAssembleJobs;
     procedure MountTileTrees(const ACenter: TVector3;
-      const ATrees: TTileTreeRecArray);
+      ATrees:TPreparedTreeCells);
     procedure MountTileGrass(ACT: TCacheTile; AModel: TTileModel;const Curbs:TCurbMesh);
 
     { Отладочные FIT-сферы — ОДИН запечённый меш на цвет (замена кластеров
@@ -743,8 +792,10 @@ type
       же пачки), если те ближе TILE_BORDER_WELD_EPS_M. Всегда меняем
       НОВУЮ вершину на СТАРУЮ. Мировые границы каждой модели кладёт в
       ABatchBorder (ключ = TileId.ToString) — оттуда их берёт CT.BorderWorld. }
+    procedure CaptureBorderInputs(const Models:array of TTileModel;
+      out Borders:TBorderWorldMap;out Scales:TBorderScales);
     procedure SyncTileBorders(const AModels: array of TTileModel;
-      ABatchBorder: TBorderWorldMap);
+      ABatchBorder: TBorderWorldMap;const Scales:TBorderScales);
 
     { Completion handler — runs on the main thread (Queue'd from the
       snap worker). Publishes FRouteSnapped and arms FGreenRetrofit; the
@@ -818,6 +869,7 @@ type
     { eviction — detach shared nodes, then full release (per-batch) }
     procedure DropColdPreview(const Id:TGeoTileId);
     procedure KeepColdPreview(CT:TCacheTile);
+    procedure DrainRetiringGraph;
     procedure TrimColdDetail(const ACamPos:TVector3);
     procedure EvictBatch(ABatch: TCacheBatch; KeepCover:Boolean=False);
     procedure PurgeFarBatches(const ACamPos: TVector3);
@@ -1182,7 +1234,8 @@ procedure AdoptTileGround(Tile:TCacheTile; var Data:TPreparedTileGround);
 
 implementation
 
-uses {$ifdef ANDROID}CastleShaderPreparation,{$endif} Osm3dGenerationProgress,Osm3dRouteSnapCache,Osm3dCoastline,Osm3dWaterProfile,Osm3dWorldVisibility;
+uses CastleSceneInternalShape, CastleShapes, CastleTimeUtils, CastleInternalRenderer,
+  {$ifdef ANDROID}CastleShaderPreparation,{$endif} Osm3dGenerationProgress,Osm3dRouteSnapCache,Osm3dCoastline,Osm3dWaterProfile,Osm3dWorldVisibility;
 
 { Off by default: per-frame diagnostics (DIAG ~1 s, FRAME GAP, the SH drn /
   SH drn2 shadow traces, WATER DIAG) are render-loop chatter — thousands of
@@ -1281,6 +1334,53 @@ const
     a few hundred resident tiles clear in 1-3 s with no visible hitch,
     instead of the old single-call sweep that froze the UI outright. }
   GREEN_RETROFIT_PER_FRAME = 3;
+
+procedure TDetachedTileBatch.AdoptScene(const Scene:TCastleScene);
+begin
+  SetLength(FScenes,Length(FScenes)+1);
+  FScenes[High(FScenes)]:=Scene;
+end;
+
+destructor TDetachedTileBatch.Destroy;
+var Scene:TCastleScene;
+begin
+  { During shutdown CGE can close a scene even if some of its shapes
+    already released their resources in earlier frames. }
+  for Scene in FScenes do Scene.Free;
+  FAssembled.Free;
+  inherited;
+end;
+
+function TDetachedTileBatch.DrainFrame:Boolean;
+const Seconds=0.002;
+var
+  Started:TTimerResult;
+  Scene:TCastleScene;
+  List:TShapeList;
+begin
+  { Release render caches before freeing the scene. The scene's normal
+    GLContextClose is idempotent and will also run on context loss.
+    Never carry a raw shape pointer or a traversal list between frames. }
+  if Length(FScenes)<>0 then begin
+    Result:=False;
+    Started:=Timer;
+    Scene:=FScenes[High(FScenes)];
+    if Scene.Shapes<>nil then begin
+      List:=Scene.Shapes.TraverseList(False,False);
+      while FShape<List.Count do begin
+        TGLShape(List[FShape]).GLContextClose;
+        Inc(FShape);
+        if Started.ElapsedTime>=Seconds then Exit;
+      end;
+    end;
+    FShape:=0;
+    SetLength(FScenes,High(FScenes));
+    Scene.Free;
+    Exit;
+  end;
+  FreeAndNil(FAssembled);
+  Result:=Drain(Seconds);
+end;
 
 constructor TCacheBatch.Create;
 begin
@@ -1720,6 +1820,7 @@ begin
 
   { Завершить растровый поток до разборки карты и внешнего HTTP-фетчера.
     Уничтожение компонента также выпишет оверлей из UI-дерева хоста. }
+  FreeAndNil(FRetiringGraph);
   FreeAndNil(FWarmup);
   FWarmupShown := False;
   SceneLifecycleLog('OSM-DESTROY step 2: warmup hidden');
@@ -2541,8 +2642,28 @@ begin
   Result := True;
 end;
 
+procedure TOsm3dStreamingMap.CaptureBorderInputs(const Models:array of TTileModel;
+  out Borders:TBorderWorldMap;out Scales:TBorderScales);
+var CT:TCacheTile;I:Integer;
+begin
+  { Capture only immutable arrays. The resident tile, grid and camera may
+    change or leave the scene while the weld is running. }
+  SetLength(Scales,Length(Models));
+  for I:=0 to High(Models) do if Models[I]<>nil then
+    if (FManualScaleLat<>0) and (Abs(FManualScaleLat)<90) then
+      Scales[I]:=Cos(FManualScaleLat*DEG_TO_RAD)
+    else Scales[I]:=Cos(WorldScaleLatBand(BlockHaloBox(
+      BlockOf(Models[I].TileId),FCache.Grid,0).Center.Lat)*DEG_TO_RAD);
+  Borders:=TBorderWorldMap.Create;
+  try
+    for CT in FTileIndex.Values do if CT<>nil then
+      Borders.AddOrSetValue(CT.Tile.ToString,CT.BorderWorld);
+  except FreeAndNil(Borders);raise end;
+end;
+
 procedure TOsm3dStreamingMap.SyncTileBorders(
-  const AModels: array of TTileModel; ABatchBorder: TBorderWorldMap);
+  const AModels: array of TTileModel; ABatchBorder: TBorderWorldMap;
+  const Scales:TBorderScales);
 var
   Mi, K, V, Ni, BestI, OutN: Integer;
   M:        TTileModel;
@@ -2551,12 +2672,18 @@ var
   Rec:      TTileMeshRec;
   VRef:     TMeshVertexArray;
   Nbr, OutW: TBorderWorldArray;
-  ResCT:    TCacheTile;
+  Heads,Next:array of Integer;
+  Mask,CX,CZ,QX,QZ:Integer;
   Eps2, BestD2, D2, dxw, dzw, wx, wz, lx, lz: Double;
   NewLocal: TVector3;
 
   { Собрать в Nbr мировые точки границ всех 8 соседей ATid: из резидентных
     тайлов (FTileIndex — «старше всех») и из уже обработанных моделей пачки. }
+  function Bucket(X,Z:Integer):Integer;inline;
+  begin
+    Result:=Integer(((Int64(X)*73856093) xor (Int64(Z)*19349663)) and Mask);
+  end;
+
   procedure GatherNeighbours(const ATid: TGeoTileId);
   var
     ddx, ddy, j, base, cnt: Integer;
@@ -2577,15 +2704,8 @@ var
         nb := TGeoTileId.Make(ATid.Zone, ATid.North,
                 Cardinal(Integer(ATid.TX) + ddx),
                 Cardinal(Integer(ATid.TY) + ddy));
-        arr := nil;
-        if FTileIndex.TryGetValue(nb.ToKey, ResCT) and (ResCT <> nil) then
-          arr := ResCT.BorderWorld          { резидентный сосед }
-        else
-        begin
-          key := nb.ToString;
-          if not ABatchBorder.TryGetValue(key, arr) then
-            arr := nil;                      { сосед из этой же пачки }
-        end;
+        key:=nb.ToString;
+        if not ABatchBorder.TryGetValue(key,arr) then Continue;
 
         if Length(arr) = 0 then Continue;
         base := cnt;
@@ -2594,6 +2714,21 @@ var
           Nbr[base + j] := arr[j];
         cnt := cnt + Length(arr);
       end;
+    if cnt=0 then Exit;
+    { Nearest boundary vertex within 30 cm. Restrict exact 3-D seam
+      matching to nearby buckets instead of rescanning all neighbours. }
+    Mask:=15;
+    while Mask<cnt*2 do Mask:=Mask*2+1;
+    SetLength(Heads,Mask+1);
+    FillChar(Heads[0],Length(Heads)*SizeOf(Integer),$ff);
+    SetLength(Next,cnt);
+    for j:=0 to cnt-1 do begin
+      CX:=Floor((Nbr[j].X-OriginX)*BakeCos);
+      CZ:=Floor(Nbr[j].Z-OriginZ);
+      base:=Bucket(CX,CZ);
+      Next[j]:=Heads[base];
+      Heads[base]:=j;
+    end;
   end;
 
 begin
@@ -2607,15 +2742,8 @@ begin
     if M = nil then Continue;
     Tid := M.TileId;
     { Уже резидентный тайл — эталон, его не трогаем. }
-    if FTileIndex.ContainsKey(Tid.ToKey) then Continue;
-
-    { Cached X uses the latitude band of THIS tile, not the session. Keep
-      the seam registry in one geographic frame for all tiles and sessions. }
-    if (FManualScaleLat <> 0) and (Abs(FManualScaleLat) < 90) then
-      BakeCos := Cos(FManualScaleLat * DEG_TO_RAD)
-    else
-      BakeCos := Cos(WorldScaleLatBand(BlockHaloBox(
-        BlockOf(Tid), FCache.Grid, 0).Center.Lat) * DEG_TO_RAD);
+    if ABatchBorder.ContainsKey(Tid.ToString) then Continue;
+    BakeCos:=Scales[Mi];
     OriginX := -M.Origin.Lon * (DEG_TO_RAD * EARTH_RADIUS_M);
     OriginZ :=  M.Origin.Lat * (DEG_TO_RAD * EARTH_RADIUS_M);
     GatherNeighbours(Tid);
@@ -2643,15 +2771,18 @@ begin
           wz := OriginZ + lz;
 
           BestI := -1;  BestD2 := Eps2;
-          for Ni := 0 to High(Nbr) do
-          begin
-            dxw := (Nbr[Ni].X - wx) * BakeCos;
-            dzw := Nbr[Ni].Z - wz;
-            D2  := dxw*dxw + dzw*dzw;
-            if D2 <= BestD2 then
-            begin
-              BestD2 := D2;
-              BestI  := Ni;
+          CX:=Floor(lx);CZ:=Floor(lz);
+          for QZ:=CZ-1 to CZ+1 do for QX:=CX-1 to CX+1 do begin
+            Ni:=Heads[Bucket(QX,QZ)];
+            while Ni>=0 do begin
+              dxw:=(Nbr[Ni].X-wx)*BakeCos;
+              dzw:=Nbr[Ni].Z-wz;
+              D2:=dxw*dxw+dzw*dzw;
+              { Preserve the last equal-distance hit from the original scan. }
+              if (D2<BestD2) or ((D2=BestD2) and (Ni>BestI)) then begin
+                BestD2:=D2;BestI:=Ni;
+              end;
+              Ni:=Next[Ni];
             end;
           end;
 
@@ -2701,11 +2832,66 @@ end;
   пер-тайл сцены (Scene.Load уже уходит в фон-монтажник), трава/деревья, тени.
   Только главный поток (мутация графа). Владеет и освобождает Assembled и
   BatchBorder; AModels НЕ освобождает (вызывающий). }
+constructor TTreeBatchPlan.Create(Graph:TAssembledScenes);
+var I:Integer;
+begin
+  inherited Create;
+  SetLength(FIds,Length(Graph.Tiles));SetLength(FValid,Length(FIds));
+  SetLength(Parts,Length(FIds));
+  for I:=0 to High(FIds) do begin
+    FValid[I]:=Graph.Tiles[I].HasTileId;
+    if FValid[I] then FIds[I]:=Graph.Tiles[I].TileId;
+  end;
+end;
+
+destructor TTreeBatchPlan.Destroy;
+var P:TPreparedTreeCells;
+begin
+  for P in Parts do P.Free;
+  inherited;
+end;
+
+procedure TTreeBatchPlan.Build(const Trees:TTileTreeRecArray;
+  Projection:TLocalProjection;Grid:TGeoTileGrid);
+var I,J:Integer;
+  TreeBuckets: array of TTileTreeRecArray;
+  BucketN:     array of Integer;
+  TreeTid:     TGeoTileId;
+  Bi:          Integer;
+  TileLL:    TLatLon;
+begin
+  SetLength(TreeBuckets, Length(FIds));
+  SetLength(BucketN,     Length(FIds));
+  for I := 0 to High(FIds) do
+    BucketN[I] := 0;
+
+  for J := 0 to High(Trees) do
+  begin
+    TileLL  := Projection.Unproject(Trees[J].X, Trees[J].Z);
+    TreeTid := Grid.TileAt(TileLL);
+    Bi := -1;
+    for I := 0 to High(FIds) do
+      if FValid[I]
+         and TreeTid.Equals(FIds[I]) then
+      begin Bi := I; Break; end;
+    if Bi < 0 then Continue;          { tree outside this batch's tiles }
+    { Capacity-doubling — never SetLength per matching tree (O(n^2)). }
+    if BucketN[Bi] >= Length(TreeBuckets[Bi]) then
+      SetLength(TreeBuckets[Bi], BucketN[Bi] * 2 + 16);
+    TreeBuckets[Bi][BucketN[Bi]] := Trees[J];
+    Inc(BucketN[Bi]);
+  end;
+  for I:=0 to High(FIds) do if BucketN[I]>0 then begin
+    SetLength(TreeBuckets[I],BucketN[I]);
+    Parts[I]:=TPreparedTreeCells.Create(TreeBuckets[I],Projection);
+  end;
+end;
+
 procedure TOsm3dStreamingMap.MountAssembled(Assembled: TAssembledScenes;
   const Trees: TTileTreeRecArray; BatchBorder: TBorderWorldMap;
   const AModels: array of TTileModel; const AIds: array of TGeoTileId;
   TAsmMs: QWord; var CpuData:TPreparedTileCpuArray;CpuSerial:QWord;
-  const CpuGrassRules:TGrassSourceRules);
+  const CpuGrassRules:TGrassSourceRules;PreparedTrees:TTreeBatchPlan);
 var
   Batch:     TCacheBatch;
   Root:      TX3DRootNode;
@@ -2716,11 +2902,7 @@ var
   TAsm0, TLoadMs: QWord;
   MountProfile: Boolean;
   TreePartitionStarted: QWord;
-  TreeBuckets: array of TTileTreeRecArray;
-  BucketN:     array of Integer;
-  TreeTid:     TGeoTileId;
-  Bi:          Integer;
-  TileLL:    TLatLon;
+  FallbackTrees:TTreeBatchPlan;
   SumX, SumZ: Double;
   Centre,EdgeA,EdgeB:TVector3;
   GeoBox:TLatLonBox;
@@ -2798,6 +2980,9 @@ begin
     { Static native tile meshes share conservative spatial occlusion tests.
       Animated people/traffic and procedural vegetation use separate scenes. }
     Scene.StaticOcclusionGrouping := True;
+    { Only the native shadow-map path injects a casting light. The custom
+      shadow and RTX paths do not use CGE's per-shape receiver search. }
+    Scene.ShadowMaps:=Osm3dStudioSettings.BuildingShadowsActive;
     { bsmCGE (теневой источник байка, Global): в его shadow-volume проход
       попадают ВСЕ сцены с CastShadows=True. Тайловые сцены — миллионы
       вершин, silhouette-экстракция по ним вешает main thread навсегда
@@ -2951,16 +3136,16 @@ begin
           if FGrassRenderer<>nil then Inc(GrassFallback);
         end;
         Assembled.Tiles[I].CurbVertices:=Default(TCurbMesh);
-        if I<Length(CpuData)then CpuData[I]:=Default(TPreparedTileCpu);
 
         { BUILDING_OBSTACLE: register tile-local footprints in world space
           (offset by tile centre). Key = geo-tile ToKey for RemoveTile. }
-        if (FBuildingObstacles <> nil)
-           and (Length(AModels[J].BuildingObstacles) > 0) then
-          FBuildingObstacles.AddObstacles(
+        if (FBuildingObstacles<>nil) and (Length(AModels[J].BuildingObstacles)>0) then begin
+          if CpuReady then FBuildingObstacles.Adopt(CpuData[I].Buildings)
+          else FBuildingObstacles.AddObstacles(
             OffsetObstaclesXZ(AModels[J].BuildingObstacles,
-              CT.CenterX, CT.CenterZ, TileScaleX(CT.Tile)),
-            CT.Tile.ToKey);
+              CT.CenterX,CT.CenterZ,TileScaleX(CT.Tile)),CT.Tile.ToKey);
+        end;
+        if I<Length(CpuData)then CpuData[I]:=Default(TPreparedTileCpu);
 
         { Латч зелёного: тайл учтён, если оверлей выключен (снимать нечего)
           или снап уже готов — тогда CaptureRawGroundY(этот батч) снимет
@@ -3017,52 +3202,38 @@ begin
   begin
     MountProfile := GetEnvironmentVariable('REZVIVO_TILE_MOUNT_PROFILE') = '1';
     if MountProfile then TreePartitionStarted := GetTickCount64;
-    SetLength(TreeBuckets, Length(Assembled.Tiles));
-    SetLength(BucketN,     Length(Assembled.Tiles));
-    for I := 0 to High(Assembled.Tiles) do
-      BucketN[I] := 0;
+    FallbackTrees:=nil;
+    try
+      if PreparedTrees=nil then begin
+        FallbackTrees:=TTreeBatchPlan.Create(Assembled);
+        FallbackTrees.Build(Trees,FProj,FCache.Grid);
+        PreparedTrees:=FallbackTrees;
+      end;
 
-    for J := 0 to High(Trees) do
-    begin
-      TileLL  := FProj.Unproject(Trees[J].X, Trees[J].Z);
-      TreeTid := FCache.Grid.TileAt(TileLL);
-      Bi := -1;
+      if MountProfile then
+        LogMain(Format('TILE_MOUNT_PROFILE partition trees=%d tiles=%d ms=%d',
+          [Length(Trees), Length(Assembled.Tiles), GetTickCount64 - TreePartitionStarted]));
+
       for I := 0 to High(Assembled.Tiles) do
-        if Assembled.Tiles[I].HasTileId
-           and TreeTid.Equals(Assembled.Tiles[I].TileId) then
-        begin Bi := I; Break; end;
-      if Bi < 0 then Continue;          { tree outside this batch's tiles }
-      { Capacity-doubling — never SetLength per matching tree (O(n^2)). }
-      if BucketN[Bi] >= Length(TreeBuckets[Bi]) then
-        SetLength(TreeBuckets[Bi], BucketN[Bi] * 2 + 16);
-      TreeBuckets[Bi][BucketN[Bi]] := Trees[J];
-      Inc(BucketN[Bi]);
-    end;
-
-    if MountProfile then
-      LogMain(Format('TILE_MOUNT_PROFILE partition trees=%d tiles=%d ms=%d',
-        [Length(Trees), Length(Assembled.Tiles), GetTickCount64 - TreePartitionStarted]));
-
-    for I := 0 to High(Assembled.Tiles) do
-    begin
-      if TREE_DIAG and Assembled.Tiles[I].HasTileId then
-        LogMain(Format('TREEDIAG bucket %d,%d = %d trees (of %d in batch)',
-          [Integer(Assembled.Tiles[I].TileId.TX), Integer(Assembled.Tiles[I].TileId.TY),
-           BucketN[I], Length(Trees)]));
-      if BucketN[I] = 0 then Continue;
-      { Деревья монтируем ТОЛЬКО для тайлов, смонтированных ИМЕННО этим батчем.
-        Пропущенный (уже резидентный в другом батче) тайл обслуживается тем
-        батчем и уже имеет деревья: иначе добавим дубль, а EvictBatch пустого
-        батча снесёт деревья резидентной копии по совпадению центра — баг
-        «на обратной дороге тайл без леса». }
-      if not (Assembled.Tiles[I].HasTileId
-              and FTileIndex.TryGetValue(Assembled.Tiles[I].TileId.ToKey, CT)
-              and (CT.Batch = Batch)) then Continue;
-      SetLength(TreeBuckets[I], BucketN[I]);   { trim — MountTileTrees uses Length() }
-      Centre := Vector3(Assembled.Tiles[I].CenterX, 0.0,
-                        Assembled.Tiles[I].CenterZ);
-      MountTileTrees(Centre, TreeBuckets[I]);
-    end;
+      begin
+        if PreparedTrees.Parts[I]=nil then Continue;
+        if TREE_DIAG and Assembled.Tiles[I].HasTileId then
+          LogMain(Format('TREEDIAG bucket %d,%d = %d trees (of %d in batch)',
+            [Integer(Assembled.Tiles[I].TileId.TX), Integer(Assembled.Tiles[I].TileId.TY),
+             PreparedTrees.Parts[I].Count, Length(Trees)]));
+        { Деревья монтируем ТОЛЬКО для тайлов, смонтированных ИМЕННО этим батчем.
+          Пропущенный (уже резидентный в другом батче) тайл обслуживается тем
+          батчем и уже имеет деревья: иначе добавим дубль, а EvictBatch пустого
+          батча снесёт деревья резидентной копии по совпадению центра — баг
+          «на обратной дороге тайл без леса». }
+        if not (Assembled.Tiles[I].HasTileId
+                and FTileIndex.TryGetValue(Assembled.Tiles[I].TileId.ToKey, CT)
+                and (CT.Batch = Batch)) then Continue;
+        Centre := Vector3(Assembled.Tiles[I].CenterX, 0.0,
+                          Assembled.Tiles[I].CenterZ);
+        MountTileTrees(Centre, PreparedTrees.Parts[I]);
+      end;
+    finally FallbackTrees.Free end;
   end;
 
   { A batch that produced no tile leaves — nothing references the graph;
@@ -3141,6 +3312,7 @@ procedure TOsm3dStreamingMap.PrepareBatchForAssemble(
   out APreviews: TTilePreviewDataArray; out ABorder: TBorderWorldMap);
 var
   I, N: Integer;
+  Scales:TBorderScales;
 begin
   N := Length(AModels);
   { Красные сферы (CaptureRawGroundY) = опорная поверхность для сверки
@@ -3165,9 +3337,9 @@ begin
     загруженным соседям ДО сборки сцены. Делаем на моделях (до пула и до
     выпечки узлов), результат — мировые границы каждой модели в ABorder.
     Ошибка сварки не должна срывать монтаж. }
-  ABorder := TBorderWorldMap.Create;
+  CaptureBorderInputs(AModels,ABorder,Scales);
   try
-    SyncTileBorders(AModels, ABorder);
+    SyncTileBorders(AModels,ABorder,Scales);
   except
     on E: Exception do
       LogMain('border weld skipped: ' + E.Message);
@@ -3269,18 +3441,19 @@ begin
 end;
 
 procedure TOsm3dStreamingMap.MountTileTrees(const ACenter: TVector3;
-  const ATrees: TTileTreeRecArray);
-var MountProfile: Boolean; ProfileStarted: QWord;
+  ATrees:TPreparedTreeCells);
+var MountProfile: Boolean; ProfileStarted: QWord; NumTrees:Integer;
 begin
   { Keep source instances for live visibility switches, including tiles
     streamed while trees are hidden. The renderer skips their draw/update. }
-  if not FGenerateTrees or (Length(ATrees)=0) or (FProceduralRenderer=nil) then Exit;
+  if not FGenerateTrees or (ATrees=nil) or (ATrees.Count=0) or (FProceduralRenderer=nil) then Exit;
   MountProfile := GetEnvironmentVariable('REZVIVO_TILE_MOUNT_PROFILE')='1';
   if MountProfile then ProfileStarted:=GetTickCount64;
-  FProceduralRenderer.AddTile(ATrees,ACenter.X,ACenter.Z,FProj);
+  NumTrees:=ATrees.Count;
+  FProceduralRenderer.AdoptTile(ATrees,ACenter.X,ACenter.Z);
   if MountProfile then
     LogMain(Format('TILE_MOUNT_PROFILE trees c=(%.1f,%.1f) count=%d mount=%d ms',
-      [ACenter.X,ACenter.Z,Length(ATrees),GetTickCount64-ProfileStarted]));
+      [ACenter.X,ACenter.Z,NumTrees,GetTickCount64-ProfileStarted]));
 end;
 
 var
@@ -7140,7 +7313,8 @@ end;
 procedure TOsm3dStreamingMap.TrimColdDetail(const ACamPos:TVector3);
 var B,Best:TCacheBatch; CT:TCacheTile; D,BestD:Double; Ready:Boolean; Now:QWord;
 begin
-  if (FStreamer=nil) or (FBatchList.Count<2) or (FColdPreviews=nil) then Exit;
+  if (FStreamer=nil) or (FBatchList.Count<2) or (FColdPreviews=nil) or
+     (FRetiringGraph<>nil) then Exit;
   Now:=GetTickCount64;
   if Now<FNextColdTrim then Exit;
   FNextColdTrim:=Now+500;
@@ -7169,7 +7343,28 @@ begin
   EvictBatch(Best,True);
 end;
 
-{ eviction — detach shared nodes, then full release }
+{ The render thread owns GL caches and X3D branches. Release complete
+  shapes or branches up to the frame budget. Hand off numeric buffers
+  only after the final scene and all retained branches are gone. }
+procedure TOsm3dStreamingMap.DrainRetiringGraph;
+var Storage:TStaticTileStorage;
+begin
+  if not FRetiringGraph.DrainFrame then Exit;
+  Storage:=FRetiringGraph.TakeStorage;
+  FreeAndNil(FRetiringGraph);
+  if (Storage.Bytes=0) or (FAssembleWorker=nil) or FOwnWorkersJoined then begin
+    Storage.Free;
+    InterlockedExchange(FReleasingStorage,0);
+    Exit;
+  end;
+  EnterCriticalSection(FAsmLock);
+  try
+    FRetiredStorage:=Storage;
+  finally
+    LeaveCriticalSection(FAsmLock);
+  end;
+  RTLEventSetEvent(FAsmWake);
+end;
 
 { Take a batch fully out of the cache and the scene tree and release
   every object it owns. Order matters:
@@ -7180,12 +7375,13 @@ end;
     2. strip every reference to a pinned FAsmCache node out of the
        batch's X3D graph (DetachSharedFrom on each root). This is the
        key step: afterwards the graph reaches only tile-UNIQUE nodes;
-    3. free the tile scenes — Load'ed OwnsRootNode=False, so this frees
-       the TCastleScene and its owned FIT clusters, runs UnregisterScene
-       / resource-unprepare over the now tile-unique graph ONLY, and
-       does NOT free the X3D nodes;
-    4. free Assembled — owns and frees the tile-unique X3D graph;
-    5. free the Owner transform and the wrappers.
+    3. unparent the tile scenes and release them now or in DrainFrame.
+       They do not own their roots. Each scene still needs a valid root
+       to unregister and release its render resources;
+    4. transfer Assembled with the scenes or release its roots right away
+       if the single retirement slot is occupied. No new queue can grow;
+    5. free the Owner transform and wrappers immediately. This also removes
+       the ground tile and its pending surface queries.
 
   Because step 2 removed the shared atlas / effect / appearance / surface
   nodes from the graph, steps 3-4 never touch them — the shared nodes
@@ -7197,6 +7393,8 @@ var
   CT: TCacheTile;
   I:  Integer;
   RetiredTileKeys: array of Int64;
+  Retirement:TDetachedTileBatch;
+  CanDefer:Boolean;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1333);{$ENDIF}
   if ABatch = nil then Exit;
@@ -7273,47 +7471,50 @@ begin
 
   FBatchList.Remove(ABatch);
 
-  { 2 — unlink every shared FAsmCache node from this batch's graph, so
-    the frees below cannot touch a node a sibling tile still USE-shares. }
-  if (FAsmCache <> nil) and (ABatch.Assembled <> nil) then
-  begin
-    for I := 0 to High(ABatch.Assembled.Tiles) do
-      FAsmCache.DetachSharedFrom(ABatch.Assembled.Tiles[I].Root);
-    FAsmCache.DetachSharedFrom(ABatch.Assembled.GlobalRoot);
-  end;
-
-  { 3 — free the tile scenes (tile-unique graph only now). Батч с незавершённым
-    монтажом уже отложен выше (defer), как и с тенями — здесь сцены гарантированно
-    не на лету, блокирующий flush не нужен (он остался только в TeardownAll и
-    деструкторе, где defer недопустим). }
-  for CT in ABatch.Tiles do
-    if CT.Scene <> nil then
+  Retirement:=nil;
+  CanDefer:=(FAssembleWorker<>nil) and not FOwnWorkersJoined and
+    (InterlockedCompareExchange(FReleasingStorage,1,0)=0);
+  try
+    if CanDefer then Retirement:=TDetachedTileBatch.Create;
+    { 2 — unlink every shared FAsmCache node from this batch's graph, so
+      the frees below cannot touch a node a sibling tile still USE-shares. }
+    if (FAsmCache <> nil) and (ABatch.Assembled <> nil) then
     begin
-      if ABatch.Owner <> nil then
-        ABatch.Owner.Remove(CT.Scene);
-      CT.Scene.Free;                        { + owned FIT clusters }
-      CT.Scene := nil;
+      for I := 0 to High(ABatch.Assembled.Tiles) do
+        FAsmCache.DetachSharedFrom(ABatch.Assembled.Tiles[I].Root,Retirement);
+      FAsmCache.DetachSharedFrom(ABatch.Assembled.GlobalRoot,Retirement);
     end;
 
-  { 4 — free the assembled graph (tile-unique nodes), AFTER the scenes
-    that referenced it are gone. }
-  if ABatch.Assembled <> nil then
-  begin
-    ABatch.Assembled.Free;
-    ABatch.Assembled := nil;
+    { 3. Unparent the tile scenes now. Pending shadow jobs prevent eviction
+      above. A detached batch can release each scene after its GL caches. }
+    for CT in ABatch.Tiles do
+      if CT.Scene<>nil then begin
+        if ABatch.Owner<>nil then ABatch.Owner.Remove(CT.Scene);
+        if Retirement<>nil then Retirement.AdoptScene(CT.Scene)
+        else CT.Scene.Free;
+        CT.Scene:=nil;
+      end;
+
+    { 4. Keep each root alive at least as long as its non-owning scene. }
+    if Retirement<>nil then begin
+      Retirement.FAssembled:=ABatch.Assembled;
+      ABatch.Assembled:=nil;
+    end else FreeAndNil(ABatch.Assembled);
+
+    { 5 — Owner transform + lightweight wrappers. }
+    if ABatch.Owner <> nil then
+    begin
+      ABatch.Owner.Free;
+      ABatch.Owner := nil;
+    end;
+    ABatch.Free;
+  finally
+    if Retirement<>nil then FRetiringGraph:=Retirement
+    else if CanDefer then InterlockedExchange(FReleasingStorage,0);
   end;
 
-  { 5 — Owner transform + lightweight wrappers. }
-  if ABatch.Owner <> nil then
-  begin
-    ABatch.Owner.Free;
-    ABatch.Owner := nil;
-  end;
-  ABatch.Free;
-
-  { Resident set shrank and this batch's effects (with their wind fields)
-    are freed — rebuild the wind arrays from the remaining live batches.
-    ABatch is already out of FBatchList (step 1), so the rebuild skips it. }
+  { Rebuild borrowed uniforms now. Only batches still in the live list
+    may receive wind updates, even when a detached graph survives. }
   RefreshGroundWindFields;
 end;
 
@@ -7652,6 +7853,7 @@ var
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(837);{$ENDIF}
   TFrame0 := GetTickCount64;
+  if FRetiringGraph<>nil then DrainRetiringGraph;
   if FWarmup <> nil then FWarmup.CollectFinishedRaster;
 
   if FLastFrameTick <> 0 then
@@ -8660,6 +8862,8 @@ var
   Got: Boolean;
   I: Integer;
   CpuStarted:QWord;
+  Retired:TTileModelArray;
+  Storage:TStaticTileStorage;
 begin
   while not Terminated do
   begin
@@ -8669,11 +8873,21 @@ begin
       Got := False;
       EnterCriticalSection(FMap.FAsmLock);
       try
+        Storage:=FMap.FRetiredStorage;
+        FMap.FRetiredStorage:=nil;
+        Retired:=FMap.FRetiredModels;
+        FMap.FRetiredModels:=nil;
         if FMap.FAsmQueue.Count > 0 then
         begin Job := FMap.FAsmQueue.Dequeue; Got := True; end;
       finally
         LeaveCriticalSection(FMap.FAsmLock);
       end;
+      if Storage<>nil then begin
+        Storage.Free;
+        InterlockedExchange(FMap.FReleasingStorage,0);
+      end;
+      for I:=0 to High(Retired) do Retired[I].Free;
+      Retired:=nil;
       if not Got then Break;
       { No X3D construction, traversal or destruction on this thread. Even
         private nodes share CGE's destruction notifications and parent lists. }
@@ -8682,11 +8896,23 @@ begin
       case Job.Stage of
       tpsTraffic:
       begin
+        if Length(Job.BorderScales)>0 then begin
+          for I:=0 to High(Job.Models) do begin
+            if Terminated then Break;
+            MatchDeckApproaches(Job.Models[I]);
+            if (FMap.FStreamer<>nil) and (I<Length(Job.Ids)) then
+              Job.Previews[I]:=FMap.FStreamer.BuildHeightPreview(Job.Ids[I]);
+          end;
+          if not Terminated then try
+            FMap.SyncTileBorders(Job.Models,Job.BatchBorder,Job.BorderScales);
+          except on E:Exception do FMap.LogMain('border weld skipped: '+E.Message) end;
+          Job.BorderScales:=nil;
+        end;
         FMap.PrepareMotorTraffic(Job.Models);
         if Job.PrepareGround and not Terminated then begin
           CpuStarted:=GetTickCount64;
           Job.PreparedGround:=TPreparedCachedGround.Create(Job.Models,
-            Job.CpuOrigin,Job.CpuScaleX,Job.ManualScaleLat,Job.CpuHeightmapZoom,Job.PrepareBuildings);
+            Job.CpuOrigin,Job.CpuScaleX,Job.ManualScaleLat,Job.CpuHeightmapZoom,Job.PrepareBuildings,@Job.FeatureOptions);
           if(GetTickCount64-CpuStarted>=20)or
             (GetEnvironmentVariable('REZVIVO_TILE_MOUNT_PROFILE')='1')then
             FMap.LogMain(Format('TILE_GROUND_PREPARE worker=1 serial=%d elapsed_ms=%d',
@@ -8696,6 +8922,9 @@ begin
       end;
       tpsDerived:
       begin
+        { Drop the consumed numeric buffers off the render thread before
+          allocating any contact or grass data. }
+        FreeAndNil(Job.PreparedGround);
         if Job.CpuEnabled and not Terminated then begin
           CpuStarted:=GetTickCount64;
           try
@@ -8707,9 +8936,13 @@ begin
                   Job.CpuData[I]:=PrepareTileCpu(Model,Curbs,Job.CpuSerial,Job.CpuOrigin,
                     CenterX,CenterZ,ScaleX,CpuFieldRequired,Job.CpuGrass,Job.CpuGrassRules);
             end;
+            { Projection and grid are immutable and outlive the assembler. }
+            if (Job.TreePlan<>nil) and not Terminated then
+              Job.TreePlan.Build(Job.Trees,FMap.FProj,FMap.FCache.Grid);
           except on E:Exception do begin
             { Numeric preparation is optional; preserve the completed graph
               and let main use the same synchronous extraction on adoption. }
+            FreeAndNil(Job.TreePlan);
             Job.CpuData:=nil;
             Job.CpuError:=E.Message;
           end;end;
@@ -8750,12 +8983,77 @@ begin
     if J.Previews[k] <> nil then J.Previews[k].Free;
   if J.BatchBorder <> nil then J.BatchBorder.Free;
   if J.Assembled <> nil then J.Assembled.Free;
+  J.Draft.Free;
   J.PreparedGround.Free;
+  J.TreePlan.Free;
+end;
+
+procedure FreeParking(var Batches:TVehicleBatchBuilders);
+var I:Integer;
+begin
+  for I:=0 to High(Batches) do Batches[I].Free;
+  Batches:=nil;
+end;
+
+procedure TOsm3dStreamingMap.StartParking(const Job:TAssembleJob);
+var I,K:Integer;
+begin
+  { The first tile is behind a progress panel. Keep its one-pass path.
+    Bound concurrent, unpublished copies when the camera travels rapidly. }
+  if not RenderPOIActive or (FWarmupHoldRider and not FWarmupRiderPlaced) or
+    (Length(FUpcomingParking)>=2) then Exit;
+  K:=-1;
+  for I:=0 to High(Job.Models) do begin
+    if (Job.Models[I]=nil) or (Length(Job.Models[I].Vehicles)=0) then Continue;
+    if K<0 then begin
+      K:=Length(FUpcomingParking);SetLength(FUpcomingParking,K+1);
+      FUpcomingParking[K].Serial:=Job.CpuSerial;
+      SetLength(FUpcomingParking[K].Batches,Length(Job.Models));
+    end;
+    FUpcomingParking[K].Batches[I]:=NewVehicleBatch(Job.Models[I].Vehicles,Job.CpuScaleX[I]);
+  end;
+end;
+
+function TOsm3dStreamingMap.PopParking(Serial:QWord):TVehicleBatchBuilders;
+var I,J:Integer;
+begin
+  Result:=nil;
+  for I:=0 to High(FUpcomingParking) do if FUpcomingParking[I].Serial=Serial then begin
+    Result:=FUpcomingParking[I].Batches;
+    for J:=I+1 to High(FUpcomingParking) do FUpcomingParking[J-1]:=FUpcomingParking[J];
+    SetLength(FUpcomingParking,Length(FUpcomingParking)-1);
+    Exit;
+  end;
+end;
+
+procedure TOsm3dStreamingMap.AdvanceParking;
+var I:Integer;B:TVehicleBatchBuilder;
+begin
+  for I:=0 to High(FUpcomingParking) do with FUpcomingParking[I] do
+    while Cursor<Length(Batches) do begin
+      B:=Batches[Cursor];
+      if B=nil then begin Inc(Cursor);Continue end;
+      try
+        if B.Advance(0.0025) then Inc(Cursor);
+      except
+        on E:Exception do begin
+          LogMain('Parked preview deferred to assembly: '+E.Message);
+          FreeParking(Batches);
+        end;
+      end;
+      Exit;
+    end;
 end;
 
 procedure TOsm3dStreamingMap.FreeRemainingAssembleJobs;
-var Job: TAssembleJob;
+var Job: TAssembleJob; I:Integer;
 begin
+  for I:=0 to High(FUpcomingParking) do FreeParking(FUpcomingParking[I].Batches);
+  FUpcomingParking:=nil;
+  FreeAndNil(FRetiredStorage);
+  FReleasingStorage:=0;
+  for I:=0 to High(FRetiredModels) do FRetiredModels[I].Free;
+  FRetiredModels:=nil;
   if FAsmQueue <> nil then
     while FAsmQueue.Count > 0 do begin Job := FAsmQueue.Dequeue; FreeAssembleJob(Job); end;
   if FAsmDoneQueue <> nil then
@@ -8774,9 +9072,15 @@ begin
   if N = 0 then Exit;
   Job:=Default(TAssembleJob);
   Job.Stage:=tpsTraffic;
-  { Общий с MountBatch пролог: красные сферы, превью земли, сшивка границ,
-    альфа-маски деревьев. }
-  PrepareBatchForAssemble(AIds, AModels, Previews, Border);
+  { The editor overlays need the original surface immediately. In a ride
+    only snapshot the neighbours here. The worker exclusively owns the
+    incoming models after transfer from the streamer. }
+  if FShowFitPoints or FShowFitPointsSnapped then
+    PrepareBatchForAssemble(AIds,AModels,Previews,Border)
+  else begin
+    SetLength(Previews,N);
+    CaptureBorderInputs(AModels,Border,Job.BorderScales);
+  end;
   SetLength(Job.Ids, N); SetLength(Job.Models, N); SetLength(Job.Previews, N);
   for I := 0 to N - 1 do
   begin
@@ -8793,6 +9097,7 @@ begin
   Job.CpuHeightmapZoom:=FHeightmapZoom;
   Job.PrepareGround:=RenderRoadsActive and RenderLanduseActive;
   Job.PrepareBuildings:=RenderBuildingsActive;
+  if Job.PrepareGround then Job.FeatureOptions:=CaptureTileFeatureOptions(FAsmCache);
   Job.ManualScaleLat:=FManualScaleLat;
   SetLength(Job.CpuScaleX,N);
   for I:=0 to N-1 do if AModels[I]<>nil then
@@ -8808,6 +9113,7 @@ begin
     их, пока воркер читает (модель теперь живёт в job). }
   for I := 0 to N - 1 do
     FStreamer.ReleaseUploadOwnership(AIds[I]);
+  StartParking(Job);
   QueueTilePreparation(Job);
 end;
 
@@ -8844,7 +9150,7 @@ begin
     end;
 end;
 
-function TOsm3dStreamingMap.BuildTileGraph(var Job:TAssembleJob):Boolean;
+function TOsm3dStreamingMap.BuildTileGraph(var Job:TAssembleJob;const Parked:TVehicleBatchBuilders):Boolean;
 var Started:QWord; I:Integer;
 begin
   Result:=False;
@@ -8853,9 +9159,13 @@ begin
     try
       Job.Assembled:=TSceneAssembler.AssembleCachedTiles(Job.Models,FOrigin,
         FHeightmapZoom,FSunDir,Job.Trees,Job.Previews,nil,FAsmCache,False,
-        FManualScaleLat,Job.PreparedGround);
+        FManualScaleLat,Job.PreparedGround,Parked,Job.Draft);
       if Job.Assembled=nil then Exit;
-      if Job.CpuEnabled then SnapshotTileInputs(Job);
+      if Job.CpuEnabled then begin
+        SnapshotTileInputs(Job);
+        if FGenerateTrees and (Length(Job.Trees)>0) then
+          Job.TreePlan:=TTreeBatchPlan.Create(Job.Assembled);
+      end;
     except
       on E:Exception do begin
         LogMain('tile graph assembly FAILED: '+E.Message);
@@ -8863,7 +9173,9 @@ begin
       end;
     end;
   finally
-    FreeAndNil(Job.PreparedGround);
+    { The numeric job may go back to a worker after this. }
+    FreeAndNil(Job.Draft);
+    if not Job.CpuEnabled then FreeAndNil(Job.PreparedGround);
     for I:=0 to High(Job.Previews) do FreeAndNil(Job.Previews[I]);
     Job.Previews:=nil;
   end;
@@ -8883,7 +9195,7 @@ begin
   Graph:=Job.Assembled;Job.Assembled:=nil;
   Border:=Job.BatchBorder;Job.BatchBorder:=nil;
   MountAssembled(Graph, Job.Trees, Border, Job.Models, Job.Ids,
-    Job.TAsmMs, Job.CpuData, Job.CpuSerial, Job.CpuGrassRules);
+    Job.TAsmMs, Job.CpuData, Job.CpuSerial, Job.CpuGrassRules, Job.TreePlan);
   Job.CpuData:=nil;
   if Job.CpuEnabled and(GetEnvironmentVariable('REZVIVO_TILE_MOUNT_PROFILE')='1')then
     LogMain(Format('tile derived worker: serial=%d tiles=%d cpu_ms=%d failed=0',
@@ -8894,7 +9206,15 @@ begin
     FStreamer.MarkUploaded(Job.Ids[I]);
     { This model contains neighbour-specific seam adjustments. The
       generator already submitted the independent cache source. }
-    FreeAndNil(Job.Models[I]);
+    if FAssembleWorker<>nil then begin
+      EnterCriticalSection(FAsmLock);
+      try
+        SetLength(FRetiredModels,Length(FRetiredModels)+1);
+        FRetiredModels[High(FRetiredModels)]:=Job.Models[I];
+        Job.Models[I]:=nil;
+      finally LeaveCriticalSection(FAsmLock) end;
+      RTLEventSetEvent(FAsmWake);
+    end else FreeAndNil(Job.Models[I]);
     SwapGreenToDetail(Job.Ids[I]);
     Inc(FDiagMounted);
   end;
@@ -8906,8 +9226,10 @@ end;
 
 procedure TOsm3dStreamingMap.DrainAssembled;
 var Job:TAssembleJob; HandedOff:Boolean; I,Budget:Integer; DrainStarted:QWord;
+    Parked:TVehicleBatchBuilders;
 begin
   if (FAsmDoneQueue=nil) or FDestroying then Exit;
+  AdvanceParking;
   Budget:=Max(1,UploadsPerFrame);
   DrainStarted:=GetTickCount64;
   while Budget>0 do begin
@@ -8918,12 +9240,34 @@ begin
     finally LeaveCriticalSection(FAsmLock) end;
     Dec(Budget);
     HandedOff:=False;
+    Parked:=nil;
     try
+      { CGE manages global traversal state. Build independent groups on
+        separate frames, leaving the published graph intact until ready.
+        The initial scene is still behind the ride preparation panel. }
+      if not Job.Failed and (Job.Stage=tpsGraph) and (Job.PreparedGround<>nil) and
+         not (FWarmupHoldRider and not FWarmupRiderPlaced) then begin
+        try
+          if Job.Draft=nil then Job.Draft:=TTileGraphDraft.Create;
+          if not Job.Draft.Advance(Job.PreparedGround,FAsmCache,FSunDir) then begin
+            EnterCriticalSection(FAsmLock);
+            try FAsmDoneQueue.Enqueue(Job) finally LeaveCriticalSection(FAsmLock) end;
+            HandedOff:=True;
+            Break;
+          end;
+        except
+          on E:Exception do begin
+            Job.Failed:=True;
+            LogMain('tile group assembly FAILED: '+E.Message);
+          end;
+        end;
+      end;
+      Parked:=PopParking(Job.CpuSerial);
       if Job.Failed then Continue;
       case Job.Stage of
         tpsGraph:
           begin
-            if not BuildTileGraph(Job) then Continue;
+            if not BuildTileGraph(Job,Parked) then Continue;
             if Job.CpuEnabled then begin
               Job.Stage:=tpsDerived;
               QueueTilePreparation(Job);
@@ -8941,6 +9285,7 @@ begin
         else raise Exception.Create('Invalid main-thread tile preparation stage');
       end;
     finally
+      FreeParking(Parked);
       if not HandedOff then begin
         for I:=0 to High(Job.Ids) do
           FStreamer.RetryUpload(Job.Ids[I],Job.Models[I]);
@@ -8958,6 +9303,9 @@ end;
 procedure TOsm3dStreamingMap.MountScene(Sc: TProfiledScene;
   Root: TX3DRootNode);
 var Started, Elapsed: QWord;
+  {$if defined(FPC) and defined(WINDOWS) and not defined(OpenGLES) and not defined(GLIndexesShort)}
+  Shape: TShape;
+  {$endif}
 begin
   if Sc = nil then Exit;
   if Sc.Exists then FFarClipDirty := True;
@@ -8965,6 +9313,14 @@ begin
   Sc.MountRoot := Root; Sc.MountErrorHandled := False;
   Started := GetTickCount64;
   Sc.MountGraph(Root);
+  {$if defined(FPC) and defined(WINDOWS) and not defined(OpenGLES) and not defined(GLIndexesShort)}
+  { A newly mounted tile may be outside the camera frustum for minutes.
+    Submit medium geometry once, before the first shot requires it. }
+  if Sc.MountLoaded and (Sc.Shapes<>nil) then
+    for Shape in Sc.Shapes.TraverseList(True,True) do
+      if Shape is TX3DRendererShape then
+        TX3DRendererShape(Shape).PrefetchStaticMesh(Sc.RenderOptions);
+  {$endif}
   Elapsed := GetTickCount64 - Started;
   if (Elapsed >= 20) or
      (GetEnvironmentVariable('REZVIVO_TILE_MOUNT_PROFILE') = '1') then

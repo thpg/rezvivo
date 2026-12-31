@@ -37,6 +37,9 @@ type
     procedure Attach(const Runs: TAttributeRuns; var Data: TStaticFloatArray; Consume: Boolean);
     {$ifdef HAS_ATTRIBUTE_STREAM}
     function StreamCount: SizeInt; override;
+    {$if declared(TCastleFloatStreamSnapshot)}
+    function StaticSnapshot:TCastleFloatStreamSnapshot; override;
+    {$endif}
     procedure WriteStream(const Dest: Pointer; const Stride: SizeInt); override;
     {$endif}
   end;
@@ -176,6 +179,25 @@ begin
 end;
 
 {$ifdef HAS_ATTRIBUTE_STREAM}
+{$if declared(TCastleFloatStreamSnapshot)}
+type
+  TRetainedRuns=class(TCastleFloatStreamSnapshot)
+    Runs:TAttributeRuns;
+    procedure WriteStream(const Dest:Pointer;const Stride:SizeInt);override;
+  end;
+
+procedure TRetainedRuns.WriteStream(const Dest:Pointer;const Stride:SizeInt);
+begin
+  Runs.WriteTo(Dest,Stride);
+end;
+
+function TStaticFloatAttribute.StaticSnapshot:TCastleFloatStreamSnapshot;
+begin
+  Result:=TRetainedRuns.Create;
+  TRetainedRuns(Result).Runs:=FRuns;
+end;
+{$endif}
+
 function TStaticFloatAttribute.StreamCount: SizeInt;
 begin
   Result:=FRuns.Count;

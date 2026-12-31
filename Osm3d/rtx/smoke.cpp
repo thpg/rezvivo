@@ -26,6 +26,7 @@ int wmain(int argc,wchar_t** argv) {
     FN(rzrt_scene,int,void*,const float*,uint32_t,const Card*,uint32_t,uint64_t); FN(rzrt_trace,int,void*,const Zone*,uint64_t); FN(rzrt_device,const char*,void*);
     FN(rzrt_scene_begin,int,void*,int);FN(rzrt_scene_chunk,int,void*,const float*,uint32_t,const void*);
     FN(rzrt_scene_commit,int,void*,const Card*,uint32_t,uint64_t);FN(rzrt_cache_stat,uint64_t,void*,uint32_t);
+    FN(rzrt_try_mesh_begin,int,void*,uint32_t,uint32_t,uint32_t,uint64_t);
     FN(rzrt_mesh_begin_identity,int,void*,uint32_t,uint32_t,uint32_t,uint64_t);
     FN(rzrt_mesh_end,int,void*);FN(rzrt_mesh_reuse,int,void*,uint64_t);FN(rzrt_diagnostic,uint64_t,void*,uint32_t);
 #undef FN
@@ -89,6 +90,69 @@ int wmain(int argc,wchar_t** argv) {
         if(!rzrt_scene_begin(c,0)||rzrt_mesh_reuse(c,404)!=0||rzrt_mesh_reuse(c,42)!=1||
            !rzrt_scene_commit(c,&card,1,id)||!ready(id++))result=19;
         if(rzrt_diagnostic(c,2)!=hashes||rzrt_cache_stat(c,8)!=early+1)result=20;
+        // Exercise cancellation before publication. A second request with
+        // different capacities must get its own uninitialised buffers.
+        if(!rzrt_scene_begin(c,0)||rzrt_try_mesh_begin(c,500000,60000,20000,43)!=0||
+           !rzrt_scene_begin(c,0))result=21;
+        int reserved=0;
+        for(int i=0;i<2000 && !reserved;++i){
+            reserved=rzrt_try_mesh_begin(c,300000,0,0,44);
+            if(!reserved)Sleep(1);
+        }
+        if(reserved!=1||!rzrt_scene_chunk(c,vertices,2,surfaces)||!rzrt_mesh_end(c)||
+           !rzrt_scene_commit(c,&card,1,id)||!ready(id++))result=22;
+        if(!rzrt_scene_begin(c,0)||rzrt_mesh_reuse(c,43)!=0||rzrt_mesh_reuse(c,44)!=1||
+           !rzrt_scene_commit(c,&card,1,id)||!ready(id++))result=23;
+        // A streamed mesh large enough for background build, compaction
+        // and input retirement. Two visible triangles have a different
+        // depth from the old active scene. The rest are outside the view.
+        if(!result && cycle==0){
+            auto large=[&](uint64_t key,float height){
+                constexpr uint32_t step=8192, distant=64*step;
+                if(!rzrt_scene_begin(c,0))return false;
+                int available=0;
+                for(int i=0;i<2000 && !available;++i){
+                    available=rzrt_try_mesh_begin(c,distant+2,0,distant,key);
+                    if(!available)Sleep(1);
+                }
+                if(available!=1)return false;
+                std::array<float,18> front{};
+                std::copy(vertices,vertices+18,front.begin());
+                for(int at=2;at<18;at+=3)front[at]=height;
+                if(!rzrt_scene_chunk(c,front.data(),2,surfaces))return false;
+                std::vector<float> xyz(size_t(step)*9);
+                std::vector<Surface> ground(step);
+                for(auto& g:ground)g.normal[3]=-1.f;
+                for(uint32_t first=0;first<distant;first+=step){
+                    for(uint32_t i=0;i<step;++i){
+                        const float x=48.f+float((i+first)%1024)*.1f,y=48.f+float((i+first)/1024)*.1f;
+                        const float tri[]={x,y,4,x+.08f,y,4,x,y+.08f,4};
+                        std::copy(tri,tri+9,xyz.begin()+size_t(i)*9);
+                    }
+                    if(!rzrt_scene_chunk(c,xyz.data(),step,ground.data()))return false;
+                }
+                return rzrt_mesh_end(c)!=0;
+            };
+            auto depth=[&](float expected){
+                glBindTexture(GL_TEXTURE_2D,rzrt_output(c));
+                glGetTexImage(GL_TEXTURE_2D,0,GL_RED,GL_FLOAT,pixels.data());
+                for(int y=0;y<128;++y)for(int x=0;x<128;++x)
+                    if(std::abs(pixels[y*128+x]-(x%64<32?expected:1.f))>.0002f)return false;
+                return glGetError()==GL_NO_ERROR;
+            };
+            if(!large(51,6.f)||rzrt_trace(c,zones.data(),id-1)!=1||!depth(.3f)||
+               !rzrt_scene_commit(c,&card,1,id)||!ready(id++)||!depth(.6f))result=25;
+            // Start a different reservation, cancel it and request the
+            // same capacities again. Only the matching snapshot may appear.
+            if(!result && (!rzrt_scene_begin(c,0)||rzrt_try_mesh_begin(c,524290,0,524288,53)!=0))result=27;
+            // Abandon a different in-flight build, then reuse the
+            // completed one. Never expose a cancelled tile to ray queries.
+            if(!result && (!large(52,2.f)||!rzrt_scene_begin(c,0)||
+               rzrt_mesh_reuse(c,53)!=0||rzrt_mesh_reuse(c,52)!=0||rzrt_mesh_reuse(c,51)!=1||
+               !rzrt_scene_commit(c,&card,1,id)||!ready(id++)||!depth(.6f)))result=26;
+        }
+        // The last reservation is deliberately in flight during destruction.
+        if(!rzrt_scene_begin(c,0)||rzrt_try_mesh_begin(c,800000,0,0,45)!=0)result=24;
         printf("chunks=%llu builds=%llu hits=%llu tree-only=%llu status=%d\n",rzrt_cache_stat(c,0),rzrt_cache_stat(c,1),rzrt_cache_stat(c,2),rzrt_cache_stat(c,3),result);
         if(result)printf("error: %s\n",rzrt_error());
         rzrt_destroy(c);

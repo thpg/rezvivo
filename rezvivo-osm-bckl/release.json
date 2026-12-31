@@ -1,8 +1,8 @@
 {
-  "version": "0.8.4-beta.1",
-  "build": 36,
-  "file_version": "0.8.4.36",
+  "version": "0.8.5-beta.1",
+  "build": 37,
+  "file_version": "0.8.5.37",
   "channel": "beta",
   "neural_riders": false,
-  "notes": "Ride Moscow’s Garden Ring from the ready routes. Android uses lighter graphics by default and keeps the dashboard sharp. The camera follows tunnels, riders anticipate traffic earlier, and workout gates appear 20 seconds before the next interval."
+  "notes": "The new loading panel shows each stage of ride preparation. Distant buildings, railings and underpasses look steadier in motion. When the game slows your rider, a battery beside the rear wheel shows how much pedal energy is stored and when it helps you accelerate again."
 }

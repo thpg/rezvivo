@@ -2,7 +2,8 @@ program SubwayGeometryTests;
 {$mode objfpc}{$H+}
 uses SysUtils,Math,CastleVectors,Osm3dGeoMath,Osm3dOsmData,Osm3dGeomMesh,
   Osm3dGroundComposite,Osm3dGroundSurfaceQuery,Osm3dGeomFences,
-  Osm3dPedestrianLevels,Osm3dPedestrianSubways,Osm3dSubwayGraph,Osm3dWalkFittings;
+  Osm3dPedestrianLevels,Osm3dPedestrianSubways,Osm3dSubwayGraph,Osm3dWalkFittings,
+  Osm3dRenderGrass,Osm3dTileX3D;
 
 var Checks:Integer;
 procedure Check(B:Boolean;const Note:string);
@@ -27,6 +28,46 @@ begin
       Check(Ok=(Kinds[I]=wlOutdoor),'indoor wall appeared on ground')
     finally W.Free end
   end
+end;
+
+{ Use the generator's mesh as a streamed surface. Blades must not
+  originate inside the cap, while a separate grass level stays intact. }
+procedure CheckMouth(M:TGroundCompositeMesh;Expected:Boolean);
+var
+  Model:TTileModel;Rec:TTileMeshRec;V:TMeshVertex;Source:TPreparedGrassSource;
+  I,J:Integer;Area,Before:Single;
+  function Measure:Single;
+  var K:Integer;
+  begin
+    Result:=0;
+    for K:=0 to High(Source.Triangles) do with Source.Triangles[K] do
+      Result+=Abs(TVector3.CrossProduct(B-A,C-A).Y)*0.5
+  end;
+begin
+  Model:=TTileModel.Create;Rec:=Default(TTileMeshRec);
+  Rec.Mesh:=TMesh.Create('subway lawn');
+  try
+    V:=Default(TMeshVertex);SetLength(Rec.MatIds,M.VertexCount);
+    for I:=0 to M.VertexCount-1 do begin
+      V.Position:=M.PositionOf(I);V.Normal:=M.NormalOf(I);V.OsmId:=M.OsmIdOf(I);
+      Rec.Mesh.AddVertex(V);Rec.MatIds[I]:=M.MatIdOf(I)
+    end;
+    for I:=0 to M.TriangleCount-1 do
+      Rec.Mesh.AddTriangle(M.Indices[3*I],M.Indices[3*I+1],M.Indices[3*I+2]);
+    for J:=0 to 1 do begin
+      Source:=PrepareGrassTileSource(Rec.Mesh,Rec.MatIds,0,0,1,CaptureGrassSourceRules,GROUND_MAT_GRASS);
+      if not Expected then begin Check(Length(Source.Parapets)=0,'phantom stair cap');Exit end;
+      Check(Length(Source.Parapets)=2,'missing lintel halves');
+      if J<>0 then for I:=0 to High(Source.Triangles) do with Source.Triangles[I] do begin
+        A.Y+=3;B.Y+=3;C.Y+=3
+      end;
+      Before:=Measure;
+      ClipGrassAtStructures(Source,Model,Rec,0,0,1);
+      Area:=Before-Measure;
+      if J=0 then Check((Area>0.15) and (Area<0.7),'wrong grass exclusion at portal')
+      else Check(Abs(Area)<0.001,'changed grass on another level')
+    end
+  finally Rec.Mesh.Free;Model.Free end
 end;
 
 procedure Exercise(Reverse,Detached,Obstruction:Boolean);
@@ -78,6 +119,7 @@ begin
     Slab(1,3,IfThen(Obstruction,GROUND_MAT_ROAD_MINOR,GROUND_MAT_GRASS));
     Slab(3,20,GROUND_MAT_GRASS);
     Entries:=AppendPedestrianSubways(D,P,M,@Plan);
+    CheckMouth(M,not (Detached or Obstruction));
     Q:=TGroundSurfaceQuery.Create(M);
     Check(Q.Sample(0,-6,Hit) and (Hit.MaterialId=GROUND_MAT_ROAD_MAJOR)
       and (Abs(Hit.Position.Y-104)<0.005),'motor road above corridor changed');

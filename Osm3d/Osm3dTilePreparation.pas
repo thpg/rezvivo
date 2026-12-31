@@ -6,7 +6,7 @@ unit Osm3dTilePreparation;
 interface
 
 uses CastleVectors, Osm3dGeoMath, Osm3dGeoTileGrid, Osm3dTileX3D,
-  Osm3dGroundComposite, Osm3dRoadCurbs, Osm3dRenderGrass, Osm3dVergeObjects;
+  Osm3dBuildingObstacleIndex, Osm3dGroundComposite, Osm3dRoadCurbs, Osm3dRenderGrass, Osm3dVergeObjects;
 
 const
   { Must agree for index construction and every ground query. }
@@ -75,6 +75,7 @@ type
     Ground: TPreparedTileGround;
     Grass: TPreparedGrassSources;
     VergeObjects: TVergeObjectIndex;
+    Buildings:TPreparedObstacleGrid;
   end;
   TPreparedTileCpuArray = array of TPreparedTileCpu;
 
@@ -182,7 +183,9 @@ begin
       else LegacyMaterial:=GROUND_MAT_FOREST_FLOOR;
       Result[N]:=PrepareGrassTileSource(Rec.Mesh,[],X,Z,SX,Rules,LegacyMaterial);
     end else Continue;
-    if Local then PrepareGrassAtStructures(Result[N],Model,Rec,CenterX,CenterZ,ScaleX,Pads);
+    if Local then PrepareGrassAtStructures(Result[N],Model,Rec,CenterX,CenterZ,ScaleX,Pads)
+    else if Length(Result[N].Parapets)>0 then
+      ClipGrassAtStructures(Result[N],Model,Rec,CenterX,CenterZ,ScaleX);
     Inc(N);
   end;
   SetLength(Result,N);
@@ -221,6 +224,8 @@ begin
   Result.ModelGenHash:=Model.GenHash;Result.Origin:=Origin;
   Result.CenterX:=CenterX;Result.CenterZ:=CenterZ;Result.ScaleX:=ScaleX;
   Result.GroundWasCpu:=CpuFieldRequired;
+  Result.Buildings:=TBuildingObstacleIndex.Prepare(
+    OffsetObstaclesXZ(Model.BuildingObstacles,CenterX,CenterZ,ScaleX),Model.TileId.ToKey);
   Result.VergeObjects:=BuildVergeObjects(Model,CenterX,CenterZ,ScaleX);
   Result.Ground:=PrepareTileGround(Model,Curbs,ScaleX,CpuFieldRequired);
   if WithGrass then Result.Grass:=PrepareTileGrass(Model,CenterX,CenterZ,ScaleX,Rules,Curbs.Verges,Curbs.EntryPads);

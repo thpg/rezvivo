@@ -1,10 +1,25 @@
 unit Osm3dManholeRender;
 {$mode objfpc}{$H+}
 interface
-uses Osm3dManholeData, X3DNodes;
+uses Generics.Collections, CastleVectors, CastleBoxes, X3DNodes, Osm3dManholeData, Osm3dStaticGeometry;
+
+type
+  { Numeric tile data. The producer never creates or touches scene nodes. }
+  TPreparedManholes=class
+  private
+    Positions,Normals:TStaticVec3Array;
+    Tangents:specialize TArray<TVector4>;
+    TexCoords:TStaticVec2Array;
+    Indices:TStaticIndexArray;
+    Bounds:TBox3D;
+  public
+    constructor Create(const Points:TManholeArray; EastScale:Single);
+    function Consume:TAbstractChildNode;
+  end;
+
 function BuildManholeNode(const Points:TManholeArray; EastScale:Single):TAbstractChildNode;
 implementation
-uses SysUtils, Math, CastleVectors, CastleRenderOptions, CastleEffectSharing, Osm3dRiderShadow;
+uses SysUtils, Math, CastleRenderOptions, CastleEffectSharing, Osm3dRiderShadow;
 const BASE='castle-data:/Osm3d/resources/textures/Manholes/';
 function Texture(const S:string):TImageTextureNode;
 var P:TTexturePropertiesNode;
@@ -14,25 +29,33 @@ begin
   P:=TTexturePropertiesNode.Create;P.GenerateMipMaps:=True;
   P.AnisotropicDegree:=8;Result.TextureProperties:=P;
 end;
-function BuildManholeNode(const Points:TManholeArray; EastScale:Single):TAbstractChildNode;
+constructor TPreparedManholes.Create(const Points:TManholeArray;EastScale:Single);
 var
-  Shape:TShapeNode;Geo:TIndexedFaceSetNode;Coord:TCoordinateNode;
-  Normal:TNormalNode;UV:TTextureCoordinateNode;App:TAppearanceNode;
-  Mat:TPhysicalMaterialNode;Eff:TRiderShadowGroundEffect;Frag:TEffectPartNode;
-  I,J,First,Corners:Integer;M:TManhole;U,V,P,N:TVector3;S,T,TX,TY,Angle:Single;
+  I,J,First,Corners,K,Vertices,Triangles:Integer;
+  M:TManhole;U,V,P,N:TVector3;S,T,TX,TY,Angle:Single;Tangent:TVector4;
 begin
-  Result:=nil;if Length(Points)=0 then Exit;
-  Shape:=TShapeNode.Create(MANHOLE_SHAPE_NAME);Geo:=TIndexedFaceSetNode.Create;
-  Shape.Geometry:=Geo;
-  Coord:=TCoordinateNode.Create;Normal:=TNormalNode.Create;UV:=TTextureCoordinateNode.Create;
-  Geo.Coord:=Coord;Geo.Normal:=Normal;Geo.TexCoord:=UV;
-  Geo.Solid:=True;Geo.NormalPerVertex:=True;
+  inherited Create;
+  Bounds:=TBox3D.Empty;
+  Vertices:=0;Triangles:=0;
+  for I:=0 to High(Points) do begin
+    K:=Points[I].Kind;
+    if (K<0) or (K>=MANHOLE_COUNT) then Continue;
+    if K<=2 then Corners:=24 else Corners:=4;
+    Inc(Vertices,Corners);Inc(Triangles,Corners-2);
+  end;
+  SetLength(Positions,Vertices);SetLength(Normals,Vertices);
+  SetLength(Tangents,Vertices);SetLength(TexCoords,Vertices);
+  SetLength(Indices,Triangles*4);
+  First:=0;K:=0;
   for I:=0 to High(Points) do begin
     M:=Points[I];if (M.Kind<0)or(M.Kind>=MANHOLE_COUNT) then Continue;
     ManholeAxes(M,U,V);U:=U*(MANHOLE_SIZES[M.Kind].X*0.5);
     V:=V*(MANHOLE_SIZES[M.Kind].Y*0.5);
     N:=Vector3(M.Normal.X/EastScale,M.Normal.Y,M.Normal.Z).Normalize;
-    First:=Coord.FdPoint.Count;
+    { The tangent is constant over a cover, including on a grade. Use
+      the same +1 handedness as CGE's generated tangent and apply the
+      east scale to the surface axis, inversely to its normal. }
+    Tangent:=Vector4(Vector3(U.X*EastScale,U.Y,U.Z).Normalize,1);
     { The depth / ray visibility paths can see solid geometry even where
       the colour pass discards alpha. Bare circular covers therefore need
       a circular outline. Keep gratings and concrete surrounds rectangular.
@@ -47,13 +70,50 @@ begin
         2:begin S:=1;T:=1 end;else begin S:=1;T:=0 end;
       end;
       P:=M.Position+U*(S*2-1)+V*(T*2-1);P.X:=P.X*EastScale;
-      Coord.FdPoint.Items.Add(P);Normal.FdVector.Items.Add(N);
+      Positions[First+J]:=P;Normals[First+J]:=N;
+      Tangents[First+J]:=Tangent;
+      Bounds.Include(P);
       TX:=((M.Kind mod 4)*256+4+S*248)/1024;
       TY:=((M.Kind div 4)*256+4+T*248)/1024;
-      UV.FdPoint.Items.Add(Vector2(TX,TY));Geo.FdCoordIndex.Items.Add(First+J);
+      TexCoords[First+J]:=Vector2(TX,TY);
+      if J>=2 then begin
+        Indices[K]:=First;Indices[K+1]:=First+J-1;Indices[K+2]:=First+J;Indices[K+3]:=-1;
+        Inc(K,4);
+      end;
     end;
-    Geo.FdCoordIndex.Items.Add(-1);
+    Inc(First,Corners);
   end;
+end;
+
+function BuildManholeNode(const Points:TManholeArray;EastScale:Single):TAbstractChildNode;
+var Data:TPreparedManholes;
+begin
+  Data:=TPreparedManholes.Create(Points,EastScale);
+  try Result:=Data.Consume finally Data.Free end;
+end;
+
+function TPreparedManholes.Consume:TAbstractChildNode;
+var
+  Shape:TShapeNode;Geo:TIndexedFaceSetNode;Coord:TCoordinateNode;
+  Normal:TNormalNode;UV:TTextureCoordinateNode;App:TAppearanceNode;
+  Mat:TPhysicalMaterialNode;Eff:TRiderShadowGroundEffect;Frag:TEffectPartNode;
+  Tangent:TTangentNode;
+begin
+  Result:=nil;if Length(Positions)=0 then Exit;
+  Shape:=TShapeNode.Create(MANHOLE_SHAPE_NAME);Geo:=TIndexedFaceSetNode.Create;
+  Shape.Geometry:=Geo;
+  Coord:=TCoordinateNode.Create;Normal:=TNormalNode.Create;UV:=TTextureCoordinateNode.Create;
+  Geo.Coord:=Coord;Geo.Normal:=Normal;Geo.TexCoord:=UV;
+  Geo.Solid:=True;Geo.NormalPerVertex:=True;
+  Geo.MetadataBoolean['castle.staticMeshWorker']:=True;
+  ConsumeStaticField(Coord.FdPoint,Positions);ConsumeStaticField(Normal.FdVector,Normals);
+  ConsumeStaticField(UV.FdPoint,TexCoords);ConsumeStaticField(Geo.FdCoordIndex,Indices);
+  Tangent:=TTangentNode.Create;
+  if not Tangent.FdVector.Items.InternalAdoptArray(Tangents) then begin
+    Tangent.FdVector.Send(Tangents);Tangents:=nil;
+  end;
+  Geo.Tangent:=Tangent;
+  Shape.BBox:=Bounds.Grow(0.005);
   App:=TAppearanceNode.Create;Mat:=TPhysicalMaterialNode.Create;
   Mat.BaseColor:=Vector3(1,1,1);Mat.Metallic:=1;Mat.Roughness:=1;
   Mat.BaseTexture:=Texture('manholes_color');

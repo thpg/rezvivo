@@ -50,6 +50,9 @@ type
       RiderScene: TCastleScene;InstanceSource:TCastleTransform=nil): Boolean;
     procedure Finish;
     property DriverBusy:Boolean read FWaiting;
+    { Colour and depth, with and without instancing. }
+    const RenderPassCount=4;
+    function CompletedPasses:Integer;
     function Diagnostics: TJSONObject;
   end;
 
@@ -249,12 +252,12 @@ begin
             belongs to the same population; it never outlives its assets. }
           FPacketKey:=IntToStr(PtrUInt(RiderScene))+':'+IntToStr(PtrUInt(Parameters.ParameterLayout))+':'+
             MD5Print(MD5Buffer(ShapeIdentity[0],Length(ShapeIdentity)*SizeOf(PtrUInt)));
-          if FWarmedPackets.IndexOf(FPacketKey)>=0 then FPass:=4;
+          if FWarmedPackets.IndexOf(FPacketKey)>=0 then FPass:=RenderPassCount;
         end;
       end;
     end;
   end;
-  if FPass >= 4 then Exit;
+  if FPass >= RenderPassCount then Exit;
   LocationPrefix:='Shader warmup '+Model.Name+': ';
   FreezeDiagSetLocation(LocationPrefix+'save state');
 
@@ -393,7 +396,7 @@ begin
       FreezeDiagSetLocation(LocationPrefix+'end offscreen target');
       Target.RenderEnd;
     end;
-    Result := FPass >= 4;
+    Result := FPass >= RenderPassCount;
     if Result and(FPacketKey<>'')then FWarmedPackets.Add(FPacketKey);
     Inc(FSteps);
   finally
@@ -432,6 +435,11 @@ end;
 procedure TRiderShaderWarmup.Finish;
 begin
   ContextClose(nil);
+end;
+
+function TRiderShaderWarmup.CompletedPasses:Integer;
+begin
+  if FModel=nil then Result:=0 else Result:=FPass;
 end;
 
 function TRiderShaderWarmup.Diagnostics: TJSONObject;

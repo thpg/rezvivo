@@ -28,6 +28,8 @@
   'varying vec3 vBldNormalOS;' + #10 +
   'varying vec3 vBldShadowPosition;' + #10 +
   'varying vec2 vBldMetric;' + #10 +
+  'varying vec3 vBldProjection;' + #10 +
+  'uniform sampler2D u_bld_facade_sheet;' + #10 +
   'varying vec2 vBldSnowXZ;' + #10 +
   '// Height shares a flat slot with the two per-face keys. Interpolating' + #10 +
   '// footing and eave independently used to switch trim at exact floor limits.' + #10 +
@@ -596,12 +598,20 @@
   '    return sheet*tone;' + #10 +
   '}' + #10 +
   '' + #10 +
-  '// Integral of a periodic interval. Thin bars converge to their area at' + #10 +
-  '// grazing angles instead of flickering on and off as the rider moves.' + #10 +
+  '// Filter a repeated strip with a continuous pixel kernel. The second' + #10 +
+  '// edge matters even inside a thin bar, and a footprint crossing the' + #10 +
+  '// seam sees the next bay. Once unresolved only its area survives.' + #10 +
   'float bldPanelCoverage(float pos, float halfPixel, float lo, float hi) {' + #10 +
-  '    vec2 ends = pos + vec2(halfPixel,-halfPixel);' + #10 +
-  '    vec2 area = floor(ends)*(hi-lo) + clamp(fract(ends)-lo,0.,hi-lo);' + #10 +
-  '    return clamp((area.x-area.y)*.5/halfPixel,0.,1.);' + #10 +
+  '    float w=.5*max(0.,hi-lo);' + #10 +
+  '    float d=abs(fract(pos-.5*(lo+hi)+.5)-.5);' + #10 +
+  '    float s=clamp(halfPixel*1.89,.0005,.50);' + #10 +
+  '    vec3 e=smoothstep(vec3(-s),vec3(s),vec3(w-d,-w-d,w+d-1.));' + #10 +
+  '    return mix(e.x-e.y+e.z,2.*w,smoothstep(.15,.43,halfPixel));' + #10 +
+  '}' + #10 +
+  '' + #10 +
+  'float bldBay(vec2 p,vec2 lo,vec2 hi,vec2 aa) {' + #10 +
+  '    return bldPanelCoverage(p.x,.5*aa.x,lo.x,hi.x) *' + #10 +
+  '           bldPanelCoverage(p.y,.5*aa.y,lo.y,hi.y);' + #10 +
   '}' + #10 +
   '' + #10 +
   '// Large authored elevations. One independent quad for a row of arches, a' + #10 +
@@ -612,7 +622,7 @@
   '    vec2 f = fract(p);' + #10 +
   '    vec2 dist = abs(f-.5);' + #10 +
   '    float footprint = max(aa.x,aa.y);' + #10 +
-  '    float detail = 1.-smoothstep(.07,.38,footprint);' + #10 +
+  '    float detail = 1.-smoothstep(.055,.27,footprint);' + #10 +
   '    bldMetallic = 0.;' + #10 +
   '    bldRoughness = .78;' + #10 +
   '    if (style==21. || style==22.) {' + #10 +
@@ -686,7 +696,8 @@
   '            mullion=bldPanelCoverage(p.x*3.,aa.x*3.,.446,.554)*winX;' + #10 +
   '            transom=bldPanelCoverage(p.y,aa.y,.548,.579);' + #10 +
   '        }' + #10 +
-  '        glass *= (1.-.86*mullion)*(1.-.78*transom);' + #10 +
+  '        // Mullions lie *inside* the opening. Integrate their area once.' + #10 +
+  '        glass = max(0.,winX-.86*mullion)*max(0.,winY-.78*transom);' + #10 +
   '    }' + #10 +
   '    if (slot) glass=0.;' + #10 +
   '    rzBldRequest = vec4(N*.5+.5,glass);' + #10 +
@@ -727,9 +738,11 @@
   '    }' + #10 +
   '    float house=floor(vBldSeed.z+.5);' + #10 +
   '    vec2 key = floor(p)+vec2(mod(house,191.),mod(floor(house/191.),173.));' + #10 +
+  '    if(vBldMatId< -24.5 && abs(vBldProjection.z)>.1)key=floor(vBldUV/vBldProjection.z);' + #10 +
   '    float variation = mix(.5,bldHash(key),detail);' + #10 +
   '    vec3 frame=stone ? vec3(.48,.45,.39) : vec3(.29,.335,.37);' + #10 +
-  '    paint=mix(paint*shade,frame*reveal,opening);' + #10 +
+  '    vec3 wallPaint=paint*shade;' + #10 +
+  '    paint=mix(wallPaint,frame*reveal,opening);' + #10 +
   '    if (slot) {' + #10 +
   '        // Deep blind niches are not luminous or reflective windows.' + #10 +
   '        float bars=bldPanelCoverage(3.*p.x,3.*aa.x,.435,.565);' + #10 +
@@ -746,7 +759,15 @@
   '    if (shop) room+=vec3(.043,.029,.018)*variation;' + #10 +
   '    float sky=stone || homes ? 1.02 : 1.45;' + #10 +
   '    bldEnvironment=glass*reveal*sky*bldGlazing(bldView,N,room,.32+.59*variation);' + #10 +
-  '    bldAlbedo = gc_SRGBtoLINEAR(min(vec3(1.),paint))*(1.-glass*.975);' + #10 +
+  '    // A subpixel sample covers wall, sash and glass side by side.' + #10 +
+  '    // Avoid applying the silhouette to the same edge twice.' + #10 +
+  '    bldAlbedo=gc_SRGBtoLINEAR(min(vec3(1.),paint))*(1.-glass*.975);' + #10 +
+  '    if(!slot) {' + #10 +
+  '        vec3 wallColor=gc_SRGBtoLINEAR(clamp(wallPaint,vec3(0.),vec3(1.)));' + #10 +
+  '        vec3 sashColor=gc_SRGBtoLINEAR(frame*reveal);' + #10 +
+  '        vec3 integrated=wallColor*(1.-opening)+sashColor*(opening-.975*glass);' + #10 +
+  '        bldAlbedo=mix(bldAlbedo,integrated,.37*smoothstep(.024,.131,footprint));' + #10 +
+  '    }' + #10 +
   '    if (rz_daylight.z>.001) {' + #10 +
   '        vec4 lamp = (homes || style==9.) ? homeLight(key,rz_daylight.z) : officeLight(key,rz_daylight.z);' + #10 +
   '        vec3 lit = mix(vec3(.21,.17,.13)*rz_daylight.z,lamp.rgb*lamp.w,detail);' + #10 +
@@ -754,7 +775,7 @@
   '    }' + #10 +
   '}' + #10 +
   '' + #10 +
-  'void bldEvaluate(const vec3 toCamera)' + #10 +
+  'void bldClose(const vec3 toCamera)' + #10 +
   '{' + #10 +
   '#ifdef RZ_LEGACY_BUILDING_CAPTURE' + #10 +
   '    bool capture = false;' + #10 +
@@ -1024,7 +1045,7 @@
   '        panePoint+=shift/paneM;' + #10 +
   '        vec2 p=panePoint;' + #10 +
   '        float innerPane=bldRectangle(p,vec2(0.),vec2(1.),pa);' + #10 +
-  '        float opening=bldRectangle(uv,paneLo,paneHi,aa);' + #10 +
+  '        float opening=bldBay(uv,paneLo,paneHi,aa);' + #10 +
   '        vec2 halfBar=vec2(.022)/paneM;' + #10 +
   '        vec2 edge=min(p,1.-p);' + #10 +
   '        vec2 gasket=1.-smoothstep(vec2(.034)/paneM-pa,vec2(.034)/paneM+pa,edge);' + #10 +
@@ -1045,7 +1066,7 @@
   '        // their coverages at that distance erases the penumbra twice.' + #10 +
   '        glass=opening*mix(1.,innerPane,nearPane)*(1.-max(bars,lip));' + #10 +
   '        // The frame protects the same area from wear in both passes.' + #10 +
-  '        surround=bldRectangle(uv,paneLo-vec2(.035,.025),paneHi+vec2(.035,.025),aa);' + #10 +
+  '        surround=bldBay(uv,paneLo-vec2(.035,.025),paneHi+vec2(.035,.025),aa);' + #10 +
   '        if(!capture) {' + #10 +
   '            // Remove all the old atlas normal map from the frame, including' + #10 +
   '            // the part outside the opening and the wall return.' + #10 +
@@ -1227,7 +1248,8 @@
   '            // The entrance replaces this window and has no sill to leak from.' + #10 +
   '            if (entrance && runoffCell.x==doorBay && runoffCell.y==0.0) streak=0.0;' + #10 +
   '            // Per-pane frame paint. Derivative smoothing avoids thin-line shimmer.' + #10 +
-  '            float frame = bldRectangle(uv,paneLo-vec2(0.035,0.025),paneHi+vec2(0.035,0.025),aa)*nonGlass;' + #10 +
+  '            float frame=(authored && !balconyExit ?' + #10 +
+  '                bldBay(uv,paneLo-vec2(.035,.025),paneHi+vec2(.035,.025),aa) : surround)*nonGlass;' + #10 +
   '            vec3 sash=(office ? vec3(.245,.276,.285) : bldFrameColor(houseSeed))*frameTone;' + #10 +
   '            float trimWeight=mix(.42,1.,smoothstep(4.,18.,windowPixels));' + #10 +
   '            color=mix(color,sash,frame*trimWeight);' + #10 +
@@ -1503,6 +1525,234 @@
   '        bldRoughness = mix(bldRoughness,0.16,glass);' + #10 +
   '        bldMetallic *= 1.0-glass;' + #10 +
   '    }' + #10 +
+  '}' + #10 +
+  '' + #10 +
+  '// The per-tile sheet holds measured elevations and a small set of repeated' + #10 +
+  '// architectural bays. Derivatives come from the continuous wall, before' + #10 +
+  '// wrapping. Clamp to the gutters, including at a grazing view of a corner.' + #10 +
+  'vec4 bldSheet(vec2 at, vec2 dx, vec2 dy) {' + #10 +
+  '    vec2 inv=1.0/vec2(textureSize(u_bld_facade_sheet,0));' + #10 +
+  '    float m2=max(dot(dx,dx),dot(dy,dy));' + #10 +
+  '    float k=min(1.,7.75*inversesqrt(max(.00001,m2)));' + #10 +
+  '    return textureGrad(u_bld_facade_sheet,at*inv,dx*(k*inv),dy*(k*inv));' + #10 +
+  '}' + #10 +
+  'vec4 bldBaySample(float style,vec2 p,vec2 dx,vec2 dy) {' + #10 +
+  '    vec2 start=vec2(mod(style,4.),floor(style*.25))*64.+16.;' + #10 +
+  '    // Continuous gradients give one anisotropic lookup even across a' + #10 +
+  '    // wrap. At a grazing view several adjoining windows share a pixel,' + #10 +
+  '    // while storeys still cover different rows on the screen.' + #10 +
+  '    vec2 span=abs(dx)+abs(dy);' + #10 +
+  '    vec2 at=start+fract(p)*32.;' + #10 +
+  '    vec4 value=bldSheet(at,dx*46.,dy*46.);' + #10 +
+  '    if(max(span.x,span.y)<.135)return value;' + #10 +
+  '    vec2 inv=1./vec2(textureSize(u_bld_facade_sheet,0));' + #10 +
+  '    if(span.x>.135) {' + #10 +
+  '        float w=smoothstep(.135,.52,span.x);' + #10 +
+  '        float lod=clamp(log2(max(1.,span.y*36.)),0.,2.);' + #10 +
+  '        vec4 row=textureLod(u_bld_facade_sheet,vec2(start.x-14.,at.y)*inv,lod);' + #10 +
+  '        value=mix(value,row,w);' + #10 +
+  '    }' + #10 +
+  '    float flatness=smoothstep(.15,.55,span.y)*smoothstep(.085,.29,span.x);' + #10 +
+  '    if(flatness>0.) {' + #10 +
+  '        vec4 mean=textureLod(u_bld_facade_sheet,(start+16.)*inv,5.);' + #10 +
+  '        value=mix(value,mean,flatness);' + #10 +
+  '    }' + #10 +
+  '    return value;' + #10 +
+  '}' + #10 +
+  '' + #10 +
+  '// Keep the near shader for the actual rooms. Once they are too small to' + #10 +
+  '// resolve, use the premultiplied coat and continuous coverage of the pane.' + #10 +
+  '// The pane ID still belongs to the original glass and follows the same' + #10 +
+  '// lighting schedule as it did in the close-up.' + #10 +
+  'vec3 bldOfficeRadiance(vec2 key) {' + #10 +
+  '    vec4 lamp=officeLight(key,rz_daylight.z);' + #10 +
+  '    return lamp.rgb*lamp.w;' + #10 +
+  '}' + #10 +
+  '' + #10 +
+  '// Filter the room selection as well as the glazing. A footprint straddling' + #10 +
+  '// a bay boundary must not switch the full pixel to another occupant.' + #10 +
+  'vec3 bldStripLight(vec2 room,vec2 span) {' + #10 +
+  '    vec3 mean=vec3(.21,.17,.13)*rz_daylight.z;' + #10 +
+  '    float width=max(span.x,span.y);' + #10 +
+  '    if(width>=.35)return mean;' + #10 +
+  '    vec2 k=floor(room), side=fract(room)-.5;' + #10 +
+  '    vec2 w=max(vec2(0.),.5-(.5-abs(side))/max(span,vec2(.0001)));' + #10 +
+  '    vec2 stepX=vec2(sign(side.x),0.);' + #10 +
+  '    vec3 row=bldOfficeRadiance(k);' + #10 +
+  '    if(w.x>0.)row=mix(row,bldOfficeRadiance(k+stepX),w.x);' + #10 +
+  '    if(w.y>0.) {' + #10 +
+  '        k.y+=sign(side.y);' + #10 +
+  '        vec3 nextRow=bldOfficeRadiance(k);' + #10 +
+  '        if(w.x>0.)nextRow=mix(nextRow,bldOfficeRadiance(k+stepX),w.x);' + #10 +
+  '        row=mix(row,nextRow,w.y);' + #10 +
+  '    }' + #10 +
+  '    return mix(row,mean,smoothstep(.096,.35,width));' + #10 +
+  '}' + #10 +
+  '' + #10 +
+  'void bldProjected(vec3 n,float surface,float fade,vec2 uv,vec2 dx,vec2 dy) {' + #10 +
+  '    bool layered=vBldMatId< -24.5;' + #10 +
+  '    float filterWidth=layered ? 1.12 : 1.56;' + #10 +
+  '    vec4 tex=bldSheet(uv,dx*filterWidth,dy*filterWidth);' + #10 +
+  '    float glass=tex.a;' + #10 +
+  '    vec3 interior=vec3(.048,.051,.056);' + #10 +
+  '    vec3 glow=vec3(0.);' + #10 +
+  '    if(layered) {' + #10 +
+  '        interior=vec3(.061,.108,.141)*.735;' + #10 +
+  '        if(rz_daylight.z>.001) {' + #10 +
+  '            vec2 bay=vBldUV/vBldProjection.z;' + #10 +
+  '            vec2 footprint=fwidth(bay);' + #10 +
+  '            if(glass>0.)glow=bldStripLight(bay,footprint)*glass*.82;' + #10 +
+  '        }' + #10 +
+  '    } else if(rz_daylight.z>.001 && surface==1.)' + #10 +
+  '        glow=roomLight(vec2(floor(vBldSeed.w+.5),13.7),interior,glass);' + #10 +
+  '    vec3 env=bldGlazing(bldView,n,interior,.5);' + #10 +
+  '    bldWindowLight=mix(bldWindowLight,glow,fade);' + #10 +
+  '    if(layered)env*=1.45;' + #10 +
+  '    bldAlbedo=mix(bldAlbedo,tex.rgb*(layered ? .905-.70*glass*(1.-glass) : .958),fade);' + #10 +
+  '    bldEnvironment=mix(bldEnvironment,env*glass,fade);' + #10 +
+  '    bldMetallic*=1.-fade;' + #10 +
+  '    bldRoughness=mix(bldRoughness,mix(.8,.19,glass),fade);' + #10 +
+  '    bldCavity=mix(bldCavity,1.-.08*glass,fade);' + #10 +
+  '    rzBldRequest=mix(rzBldRequest,vec4(n*.5+.5,glass),fade);' + #10 +
+  '}' + #10 +
+  '' + #10 +
+  'void bldDistantPanel(vec3 paint,float style,vec3 n,vec2 p,vec2 dx,vec2 dy,float blend) {' + #10 +
+  '    vec4 tex=bldBaySample(style-9.,p,dx,dy);' + #10 +
+  '    bool stone=style<12. || style>=16.;' + #10 +
+  '    bool homes=style==14.;' + #10 +
+  '    vec3 frame=stone ? vec3(.48,.45,.39) : vec3(.29,.335,.37);' + #10 +
+  '    if(style==18.)frame=vec3(.19,.178,.155);' + #10 +
+  '    vec3 coat=gc_SRGBtoLINEAR(paint)*tex.r*2.+gc_SRGBtoLINEAR(frame)*tex.g;' + #10 +
+  '    float glass=tex.b;' + #10 +
+  '    vec2 key=floor(p)+vec2(mod(vBldSeed.z,191.),mod(floor(vBldSeed.z/191.),173.));' + #10 +
+  '    float resolved=1.-smoothstep(.096,.35,max(abs(dx.x)+abs(dy.x),abs(dx.y)+abs(dy.y)));' + #10 +
+  '    float variation=mix(.5,bldHash(key),resolved);' + #10 +
+  '    vec3 room=(stone || homes ? vec3(.052,.063,.078) : vec3(.061,.108,.141))*(.12+1.23*variation);' + #10 +
+  '    vec3 sky=bldGlazing(bldView,n,room,.32+.59*variation)*(stone || homes ? 1.02 : 1.45);' + #10 +
+  '    vec3 glow=vec3(0.);' + #10 +
+  '    if(rz_daylight.z>.001 && glass>0.) {' + #10 +
+  '        vec4 lamp=(homes || style==9.) ? homeLight(key,rz_daylight.z) : officeLight(key,rz_daylight.z);' + #10 +
+  '        glow=mix(vec3(.21,.17,.13)*rz_daylight.z,lamp.rgb*lamp.w,resolved)*glass*.82;' + #10 +
+  '    }' + #10 +
+  '    bldWindowLight=mix(bldWindowLight,glow,blend);' + #10 +
+  '    // A partially resolved opening includes the shadow of its reveal.' + #10 +
+  '    // Avoid a pale fringe where the pane and light wall share one pixel.' + #10 +
+  '    float reveal=glass*(1.-glass);' + #10 +
+  '    bldAlbedo=mix(bldAlbedo,coat*(.905-.70*reveal),blend);' + #10 +
+  '    bldEnvironment=mix(bldEnvironment,sky*tex.a,blend);' + #10 +
+  '    bldCavity=mix(bldCavity,1.-.24*glass,blend);' + #10 +
+  '    bldRoughness=mix(bldRoughness,mix(.79,.165,glass),blend);' + #10 +
+  '    rzBldRequest=mix(rzBldRequest,vec4(n*.5+.5,glass),blend);' + #10 +
+  '}' + #10 +
+  '' + #10 +
+  'void bldDistantBay(vec3 toCamera,vec2 p,vec2 dx,vec2 dy,int matId,int photoTint,' + #10 +
+  '                   float houseSeed,float style,bool office,float fade) {' + #10 +
+  '    vec4 tex=bldBaySample(style,p,dx,dy);' + #10 +
+  '    vec3 v=normalize(toCamera);' + #10 +
+  '    vec3 n=normalize(vBldNormalOS);' + #10 +
+  '    if(dot(n,v)<0.)n=-n;' + #10 +
+  '    vec2 grid=vec2(float(u_bld_grid_cols),float(u_bld_grid_rows));' + #10 +
+  '    vec2 cell=vec2(float(matId-matId/u_bld_grid_cols*u_bld_grid_cols),' + #10 +
+  '                   float(matId/u_bld_grid_cols));' + #10 +
+  '    // Sample only the painted jamb, excluding the atlas window itself.' + #10 +
+  '    vec2 uv=vec2(.144,.18+.64*fract(p.y));' + #10 +
+  '    vec2 unit=(1.-2.*u_bld_cell_inset)/grid;' + #10 +
+  '    vec3 wall=textureGrad(u_bld_atlas,(cell+u_bld_cell_inset)/grid+uv*unit,' + #10 +
+  '                            vec2(.093,0.)*unit,vec2(0.,.122)*unit).rgb;' + #10 +
+  '    wall*=mix(vec3(1),u_bld_fallback_rgb[matId],u_bld_tint_amount[matId]);' + #10 +
+  '    if(photoTint>0)wall=u_bld_photo_tints[photoTint]*clamp(dot(wall,vec3(.2126,.7152,.0722))/.72,.35,1.3);' + #10 +
+  '    vec2 seed=vec2(mod(houseSeed,251.),floor(houseSeed/251.));' + #10 +
+  '    wall*=mix(vec3(.91,.94,.98),vec3(1.02,.99,.94),bldHash(seed+1.7));' + #10 +
+  '    float glass=tex.b;' + #10 +
+  '    vec3 frame=office ? vec3(.245,.276,.285) : bldFrameColor(houseSeed);' + #10 +
+  '    vec3 paint=gc_SRGBtoLINEAR(clamp(wall,vec3(0.),vec3(1.)))*tex.r*2.+gc_SRGBtoLINEAR(frame)*tex.g;' + #10 +
+  '    // Match the near material''s construction family at the same floor' + #10 +
+  '    // boundaries. This paint covers wall only, never the glazing.' + #10 +
+  '    float family=mod(floor(houseSeed+.5),4.);' + #10 +
+  '    if(family==1. && vBldSeed.z>12.) {' + #10 +
+  '        float strip=bldPanelCoverage(p.y,.5*(abs(dx.y)+abs(dy.y)),-.13,.13);' + #10 +
+  '        paint*=mix(vec3(1.),vec3(.75,.80,.85),strip);' + #10 +
+  '    } else if(family==2. && vBldSeed.z>8.) {' + #10 +
+  '        paint*=1.-.14*bldPanelCoverage(p.y,.5*(abs(dx.y)+abs(dy.y)),-.025,.025);' + #10 +
+  '    }' + #10 +
+  '    float f=mod(vBldSeed.y,65536.);' + #10 +
+  '    vec2 key=vec2(mod(f,251.),floor(f/251.));' + #10 +
+  '    vec2 id=floor(p)+key;' + #10 +
+  '    float resolved=1.-smoothstep(.14,.43,max(abs(dx.x)+abs(dy.x),abs(dx.y)+abs(dy.y)));' + #10 +
+  '    float variation=mix(.5,bldHash(id),resolved);' + #10 +
+  '    vec3 room=(office ? vec3(.065,.092,.112) : vec3(.055,.058,.061))*(.45+variation);' + #10 +
+  '    vec3 glow=vec3(0.);' + #10 +
+  '    if(rz_daylight.z>.001 && glass>0.) {' + #10 +
+  '        if(office) {' + #10 +
+  '            vec4 source=officeLight(vec2(floor(p.x/3.),floor(p.y))+key,rz_daylight.z);' + #10 +
+  '            glow=source.rgb*source.w*.6;' + #10 +
+  '        } else if(style==14.) glow=vec3(.56,.51,.43)*rz_daylight.z;' + #10 +
+  '        else glow=roomLight(id,room,1.);' + #10 +
+  '        glow=glass*mix(vec3(.21,.17,.13)*rz_daylight.z,glow,resolved);' + #10 +
+  '    }' + #10 +
+  '    bldView=v;' + #10 +
+  '    bldNormal=mix(bldNormal,n,fade);' + #10 +
+  '    bldAlbedo=mix(bldAlbedo,paint*(.865-.41*glass*(1.-glass)),fade);' + #10 +
+  '    bldEnvironment=mix(bldEnvironment,.91*tex.a*bldGlazing(v,n,room,.45),fade);' + #10 +
+  '    bldWindowLight=mix(bldWindowLight,glow,fade);' + #10 +
+  '    bldCavity=mix(bldCavity,1.-.18*glass,fade);' + #10 +
+  '    bldRoughness=mix(bldRoughness,mix(.81,.16,glass),fade);' + #10 +
+  '    bldMetallic*=1.-fade;' + #10 +
+  '    rzBldRequest=mix(rzBldRequest,vec4(n*.5+.5,glass),fade);' + #10 +
+  '}' + #10 +
+  '' + #10 +
+  'void bldEvaluate(const vec3 toCamera) {' + #10 +
+  '    bldEyeDistance2=dot(toCamera,toCamera);' + #10 +
+  '    float d=sqrt(bldEyeDistance2);' + #10 +
+  '    // Keep a single near-material call site even on inlining-only drivers.' + #10 +
+  '    // Roofs, blank walls, tunnels, signs and bridge lamps never use a bay.' + #10 +
+  '    bool authored=vBldSeed.y<=-1000000.;' + #10 +
+  '    float surface=floor((-vBldSeed.y-1000000.+.25)/65536.);' + #10 +
+  '    bool sheet=authored && abs(vBldProjection.z)>.1;' + #10 +
+  '    bool panel=authored && surface>=9. && surface<=18.;' + #10 +
+  '    int matId=int(clamp(floor(vBldMatId+.5),0.,15.));' + #10 +
+  '    bool ordinary=(matId<6 || matId>=12) && vBldSeed.y>=131072.' + #10 +
+  '        && mod(floor(vBldSeed.y/262144.),2.)<.5;' + #10 +
+  '    bool entry=mod(floor(vBldSeed.y/65536.),2.)>.5;' + #10 +
+  '    vec2 p=vBldUV;' + #10 +
+  '    vec2 metric=sheet ? vBldProjection.xy/vBldProjection.z : (panel ? vBldMetric : p);' + #10 +
+  '    vec2 dx=dFdx(metric),dy=dFdy(metric);' + #10 +
+  '    float fade=0.;' + #10 +
+  '    if(rz_capture<.5) {' + #10 +
+  '        if(sheet)fade=smoothstep(54.,88.,d);' + #10 +
+  '        else if(panel)fade=smoothstep(92.,143.,d);' + #10 +
+  '        else if(ordinary && p.y>=0. && !(entry && p.y<1. && floor(p.x)==floor(vBldSeed.y/524288.)))' + #10 +
+  '            fade=smoothstep(115.,175.,d);' + #10 +
+  '    }' + #10 +
+  '    if(fade<1.)bldClose(toCamera);' + #10 +
+  '    if(fade<=0.)return;' + #10 +
+  '    if(authored) {' + #10 +
+  '        bldView=normalize(toCamera);' + #10 +
+  '        vec3 n=normalize(vBldNormalOS);' + #10 +
+  '        if(dot(n,bldView)<0.)n=-n;' + #10 +
+  '        bldNormal=n;' + #10 +
+  '        if(sheet) {' + #10 +
+  '            bldProjected(n,surface,fade,metric,dx,dy);' + #10 +
+  '        } else {' + #10 +
+  '            float rgb=floor(vBldSeed.x+.25);' + #10 +
+  '            vec3 paint=vec3(floor(rgb/65536.),mod(floor(rgb/256.),256.),mod(rgb,256.))/255.;' + #10 +
+  '            bldDistantPanel(paint,surface,n,vBldMetric,dx,dy,fade);' + #10 +
+  '        }' + #10 +
+  '        return;' + #10 +
+  '    }' + #10 +
+  '    float house=mod(vBldSeed.x,65536.);' + #10 +
+  '    int tint=int(mod(floor(vBldSeed.x/65536.),32.));' + #10 +
+  '    float spacing=5.+mod(floor(house/4.),4.);' + #10 +
+  '    float centre=entry ? floor(vBldSeed.y/524288.) : 2.+mod(floor(house/11.),3.);' + #10 +
+  '    float slot=mod(floor(p.x)-centre,spacing);' + #10 +
+  '    bool office=vBldSeed.x>=2097152.;' + #10 +
+  '    float style=matId==1 || matId==4 ? 11. : 10.;' + #10 +
+  '    if(office)style=p.y>=1. ? 12. : 15.;' + #10 +
+  '    else if(matId!=1 && p.y>=1.) {' + #10 +
+  '        if(vBldSeed.z>=8.4 && slot<.5)style=14.;' + #10 +
+  '        if(vBldSeed.z>=14. && (slot==2. || (vBldSeed.z>=21. && spacing>=7. && slot==3.)))style=13.;' + #10 +
+  '    }' + #10 +
+  '    bldDistantBay(toCamera,p,dx,dy,matId,tint,house,style,office,fade);' + #10 +
   '}' + #10 +
   '' + #10 +
   'void PLUG_fragment_end(inout vec4 color) {' + #10 +

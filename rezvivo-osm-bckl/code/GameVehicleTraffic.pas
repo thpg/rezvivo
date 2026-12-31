@@ -123,6 +123,7 @@ type
     function ProbeSpawn:Boolean;
     procedure PrepareNext;
     procedure InvalidateResources;
+    function PreparedModelCount:Integer;
     property ResourcesReady:Boolean read GetResourcesReady;
     property RoadQuery:TVehicleRoadQuery read FRoadQuery write FRoadQuery;
     property ParkedQuery:TVehicleParkedQuery read FParkedQuery write FParkedQuery;
@@ -190,6 +191,11 @@ begin
     if FParked[I].Handle>=0 then FLanes.UnregisterRider(FParked[I].Handle);FParked[I].Free;
   end;
   FreeAndNil(FScene);FRoot:=nil;ReleaseVehicleCatalogue(FCatalogue);inherited;
+end;
+
+function TVehicleTraffic.PreparedModelCount:Integer;
+begin
+  if FWarmInvalidated then Result:=0 else Result:=FWarmModel;
 end;
 
 function TVehicleTraffic.GetResourcesReady:Boolean;

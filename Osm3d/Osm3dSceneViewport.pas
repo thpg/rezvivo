@@ -31,7 +31,7 @@ type
     procedure DrawWorldColour(const Params:TRenderParams;UseCache:Boolean);virtual;abstract;
     procedure DrawScreenDepth(const Params:TRenderParams);virtual;abstract;
     procedure SaveWorldShadows(const Params:TRenderParams);virtual;abstract;
-    procedure DrawScreenRiders(const Params:TRenderParams);virtual;abstract;
+    procedure DrawScreenForeground(const Params:TRenderParams);virtual;abstract;
     procedure EndScreenFrame(const Started:TTimerResult);virtual;abstract;
   public
     constructor Create(AOwner:TComponent);override;
@@ -102,7 +102,10 @@ end;
 procedure TOsmSceneViewport.RenderWorldColour(const Params:TRenderParams;UseCache:Boolean);
 var Collector,Saved:TShapesCollector;Hidden:Integer;
 begin
-  if FScreenRiders.Count=0 then begin
+  { Blended objects write no receiver depth. If composited before the
+    screen shadow they inherit shadows from the wall or road behind them.
+    Keep the order identical as the last visible rider leaves the view. }
+  if not RtxScreenExclusive then begin
     DrawWorldColour(Params,UseCache);
     Exit;
   end;
@@ -178,8 +181,10 @@ begin
         FRtx.RenderScreenShadows(Params,@DrawScreenDepth);
         SaveWorldShadows(Params);
       end;
-      if RtxScreenExclusive then FRtx.CompositeScreenShadows;
-      DrawScreenRiders(Params);
+      if RtxScreenExclusive then begin
+        FRtx.CompositeScreenShadows;
+        DrawScreenForeground(Params);
+      end;
       FScreenStats:=Params.Statistics;
       Inc(FScreenFrames);
     finally

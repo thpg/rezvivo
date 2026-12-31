@@ -9,7 +9,7 @@ unit Osm3dBuildingComposite;
 
 interface
 
-uses CastleEffectSharing, Osm3dStaticGeometry, Osm3dSceneLighting, SceneDaylight,
+uses CastleBoxes, CastleEffectSharing, Osm3dStaticGeometry, Osm3dSceneLighting, SceneDaylight,
   Classes,
   SysUtils,
   CastleImages,
@@ -22,7 +22,7 @@ uses CastleEffectSharing, Osm3dStaticGeometry, Osm3dSceneLighting, SceneDaylight
   Osm3dGeomMesh,
   Osm3dGlslLib,
   Osm3dCompositeAtlas,    { TCompositeAtlasBase / TAtlasLayout — общая база атласов }
-  Osm3dGroundComposite, Osm3dGpuGround, Osm3dFacadeLayout, Osm3dBuildingFacade,
+  Osm3dGroundComposite, Osm3dGpuGround, Osm3dFacadeLayout, Osm3dBuildingFacade, Osm3dFacadeBake,
   Osm3dBuildingTextures   { FACADE_TEX_DIR / ROOF_TEX_DIR + name helpers }
   {$IFDEF IAM_LIVE}, Osm3dIamLive{$ENDIF}
 ;
@@ -443,7 +443,13 @@ var
   TintArr:    array of Single;
   I:          Integer;
   Sun:        TVector3;
-  DiffuseTex, NormalTex, MaskTex, GlowTex: TAbstractTexture2DNode;
+  DiffuseTex, NormalTex, MaskTex, GlowTex, FarTex: TAbstractTexture2DNode;
+  FacadeBox:TBox3D;
+  Trim:TShapeNode;
+  TrimLOD:TLODNode;
+  Bake:TFacadeBake;
+  Planes,Mapping,Rooms:TFacadePlanes;
+  TrimNodes:array of TShapeNode;
 begin
   {$IFDEF IAM_LIVE}IamLiveTrack(1359);{$ENDIF}
   Result := nil; DetailGroup := nil;
@@ -459,9 +465,32 @@ begin
   else if Length(Facade.Info)<>4*Composite.VertexCount then
     raise EArgumentException.Create('Prepared facade vertex count mismatch');
   try
-    Geo := BuildBuildingIFS(Composite);
-    if Geo = nil then Exit;
-    Facade.AttachInfo(Geo);
+    Bake:=Facade.Bake;
+    FacadeBox:=TBox3D.Empty;
+    if (Bake<>nil) and WantDetails then begin
+      Geo:=Bake.Geometry(0,BuildingShadowsActive);
+      if (Geo<>nil) then begin
+        FacadeBox.Data[0]:=Bake.Draws[0].LowPoint;
+        FacadeBox.Data[1]:=Bake.Draws[0].HighPoint;
+      end;
+    end
+    else begin
+      Geo:=BuildBuildingIFS(Composite);
+      if Geo<>nil then Facade.AttachInfo(Geo);
+    end;
+    if Geo=nil then Exit;
+    Planes:=Default(TFacadePlanes);Mapping:=Default(TFacadePlanes);
+    Rooms:=Default(TFacadePlanes);
+    if Bake<>nil then begin
+      FarTex:=Bake.Texture;
+      Planes:=Bake.Planes;Mapping:=Bake.Mapping;Rooms:=Bake.Rooms;
+    end
+    else begin
+      { Non-residential geometry (notably tunnel linings) shares the
+        material. It needs the same sampler layout for program reuse. }
+      Bake:=TFacadeBake.Create(nil,[],False);
+      try FarTex:=Bake.Texture finally Bake.Free;Bake:=nil end;
+    end;
     LampPoints:=nil; LampBases:=nil;
     LampCount:=0;
     for I:=0 to High(Facade.Frames) do with Facade.Frames[I] do if DoorBounds(DoorLo,DoorHi) then begin
@@ -491,6 +520,28 @@ begin
           DetailShape := BuildBuildingDetailShape(DetailGeos[I], SunDirToward, DetailApp);
           DetailApp := DetailShape.Appearance as TAppearanceNode;
           DetailGroup.AddChildren(BuildingDetailGroup(DetailShape));
+        end;
+      end;
+      if (Bake<>nil) and (Length(Bake.Draws)>1) then begin
+        if DetailGroup=nil then begin
+          DetailGroup:=TCollisionNode.Create;
+          DetailGroup.Enabled:=False;
+        end;
+        SetLength(TrimNodes,Length(Bake.Draws));
+        for I:=1 to High(Bake.Draws) do begin
+          if Length(Bake.Draws[I].Indices)=0 then Continue;
+          Trim:=TShapeNode.Create;
+          Trim.X3DName:=FacadeTrimShape;
+          Trim.Geometry:=Bake.Geometry(I,BuildingShadowsActive);
+          TrimNodes[I]:=Trim;
+          TrimLOD:=TLODNode.Create;
+          with Bake.Draws[I] do begin
+            TrimLOD.FdCenter.Send((LowPoint+HighPoint)*0.5);
+            TrimLOD.FdRange.Send([FacadeTrimRange+(HighPoint-LowPoint).Length*0.5]);
+          end;
+          TrimLOD.AddChildren(Trim);
+          TrimLOD.AddChildren(TGroupNode.Create);
+          DetailGroup.AddChildren(TrimLOD);
         end;
       end;
     end;
@@ -568,6 +619,11 @@ begin
     [TAbstractTexture2DNode], MaskTex));
   Effect.AddCustomField(TSFNode.Create(Effect, True, 'u_bld_glow_atlas',
     [TAbstractTexture2DNode], GlowTex));
+  Effect.AddCustomField(TSFNode.Create(Effect, True, 'u_bld_facade_sheet',
+    [TAbstractTexture2DNode], FarTex));
+  Effect.AddCustomField(TMFVec4f.Create(Effect,True,'u_bld_planes',Planes));
+  Effect.AddCustomField(TMFVec4f.Create(Effect,True,'u_bld_mapping',Mapping));
+  Effect.AddCustomField(TMFVec4f.Create(Effect,True,'u_bld_rooms',Rooms));
 
   Effect.AddCustomField(TSFInt32.Create(Effect, True,
     'u_bld_grid_cols', Atlas.Layout.GridCols));
@@ -632,6 +688,11 @@ begin
   RegisterFixedLamps(Result,LampPoints,LampBases);
   Result.Geometry   := Geo;
   Result.Appearance := App;
+  if not FacadeBox.IsEmpty then Result.BBox:=FacadeBox.Grow(0.005);
+  for I:=1 to High(TrimNodes) do if TrimNodes[I]<>nil then begin
+    TrimNodes[I].Appearance:=App;
+    CompactTileGeometry(TrimNodes[I]);
+  end;
   CompactTileGeometry(Result);
 
   { Profiling counters for the merged composite — the shape buildings actually

@@ -58,6 +58,7 @@ type
     FSceneBegin:function(Context:Pointer;ReuseStatic:LongInt):LongInt;cdecl;
     FMeshBegin:function(Context:Pointer;Capacity,UVCapacity,GroundCapacity:Cardinal):LongInt;cdecl;
     FMeshBeginIdentity:function(Context:Pointer;Capacity,UVCapacity,GroundCapacity:Cardinal;Identity:QWord):LongInt;cdecl;
+    FTryMeshBegin:function(Context:Pointer;Capacity,UVCapacity,GroundCapacity:Cardinal;Identity:QWord):LongInt;cdecl;
     FMeshReuse:function(Context:Pointer;Identity:QWord):LongInt;cdecl;
     FMeshEnd:function(Context:Pointer):LongInt;cdecl;
     FParkedModel:function(Context:Pointer;Model,Capacity:Cardinal):LongInt;cdecl;
@@ -132,13 +133,16 @@ type
     FVertices:array of TVector3;
     FSurfaces:array of TRtxSurface;
     FGroundColors:array of TVector4;
-    FReuseStatic,FMeshOpen:Boolean;
+    FReuseStatic,FMeshOpen,FMeshReserving:Boolean;
+    FReservedFaces,FReservedUV,FReservedGround:Cardinal;
     FCollectedTriangles,FPeakCollectionBytes:QWord;
     FSurfaceColor:TVector3;
     FShapeIFS:TIndexedFaceSetNode;
     FGroundShape:Boolean;
     FCompositeIndex:Integer;
+    FCompositeOwner:Pointer;
     FBldUV,FBldMat,FBldInfo:TFloatVertexAttributeNode;
+    FFacadeTrim:Boolean;
     FBuildingAtlas,FBuildBuildingAtlas:TAbstractTextureNode;
     FBuildingGrid:TVector2;
     FUploadedAtlas,FRgbaCopyProgram:Cardinal;
@@ -232,7 +236,7 @@ type
     function VisibleWorldMask:Cardinal;
     function ParkedVisibilityDistance:Single;
     procedure PublishBuildingAtlas;
-    function CollectComposite:Boolean;
+    function CollectComposite(const FurnitureUV:TTextureCoordinateNode):Boolean;
     procedure CopyLOD(const Layer:Integer;Texture:Cardinal;Source:Integer;
       Seasonal,Fruit:Boolean;Leaf,FruitAmount:Single);
     procedure AppendCard(const P:TRtxProjection;const Position:TVector3;Phase:Single);
@@ -314,7 +318,7 @@ uses Math, Osm3dFencePatterns, SceneDaylight, Osm3dSceneLighting, Osm3dWorldVisi
   Osm3dRoadFurniture, Osm3dManholeData, Osm3dStudioSettings, Osm3dRenderInstanced, Osm3dRtxMaterials, Osm3dVehicleMaterial,
   CastleRenderContext, CastleRectangles, CastleRenderOptions, X3DFields,
   CastleInternalRenderer, CastleRendererInternalShader, Osm3dSceneMaterials, Osm3dGroundComposite, Osm3dRtxScreenState,
-  Osm3dRawGLScope, Osm3dArchitecture;
+  Osm3dRawGLScope, Osm3dArchitecture, Osm3dFacadeBake;
 const
   ALPHA_SIZE=256;
   ALPHA_LAYERS=1024;
@@ -498,6 +502,7 @@ begin
   Pointer(FSceneBegin):=Proc('rzrt_scene_begin');Pointer(FSceneChunk):=Proc('rzrt_scene_chunk');
   Pointer(FMeshBegin):=Proc('rzrt_mesh_begin');Pointer(FMeshEnd):=Proc('rzrt_mesh_end');
   Pointer(FMeshBeginIdentity):=Proc('rzrt_mesh_begin_identity');Pointer(FMeshReuse):=Proc('rzrt_mesh_reuse');
+  Pointer(FTryMeshBegin):=GetProcedureAddress(FLibrary,'rzrt_try_mesh_begin');
   { The extension is additive to ABI 11. Older optional bridges still render
     the original tile geometry, including every parked vehicle. }
   if GetEnvironmentVariable('REZVIVO_RTX_PARKED_INSTANCES')<>'0' then begin
@@ -605,7 +610,7 @@ begin
   FSlots.Clear;FVertices:=nil;FCards:=nil;FReflectionDeclined:=False;FCollectionPaused:=False;FActive:=False;FCollecting:=False;FWaiting:=False;
   Pointer(FWorldVisibility):=nil;Pointer(FBeginBuildingRange):=nil;FBuildingPart:=False;
   FreeAndNil(FParkedTile);Pointer(FParkedModel):=nil;Pointer(FParkedPlace):=nil;Pointer(FParkedVisibility):=nil;
-  FMeshIdentities.Clear;FCurrentMeshIdentity:=0;
+  FMeshIdentities.Clear;FCurrentMeshIdentity:=0;FMeshReserving:=False;
   FillChar(FActiveLayers,SizeOf(FActiveLayers),0);FillChar(FBuildLayers,SizeOf(FBuildLayers),0);
   FStats:=Default(TRtxStats);FSubmittedID:=0;FRevision:=0;
   FDeferredTrees:=0;FActiveDeferredTrees:=0;
@@ -669,6 +674,18 @@ var I,J,Index,Coord,MatID,Matched:Integer;InfoY:Single;N,C:TVector3;S:TRtxSurfac
   P:array[0..2]of TVector3;
 begin
   if not Triangle.IsValid then Exit;
+  { The static ray mesh survives all camera LODs. A thin decorative
+    sheet in front of a solid facade would shade its own distant texture
+    whenever the reconstructed depth interval missed the sheet. Use
+    the permanent backing for rays, keeping real bays and ribs intact. }
+  if FFacadeTrim and (FBldUV<>nil) and (FBldMat<>nil) and (Face.IndexBegin>=0) and
+    (Face.IndexBegin<FShapeIFS.FdCoordIndex.Count) then begin
+    Coord:=FShapeIFS.FdCoordIndex.Items[Face.IndexBegin];
+    if (Coord>=0) and (Coord<FBldMat.FdValue.Count) and
+       (Coord<FBldUV.FdValue.Count div 2) and
+       IsFacadeOverlay(FBldMat.FdValue.Items[Coord],Vector2(FBldUV.FdValue.Items[Coord*2],
+         FBldUV.FdValue.Items[Coord*2+1])) then Exit;
+  end;
   MatID:=0;
   if FGroundShape and (FBldMat<>nil) and (Face.IndexBegin>=0) and
     (Face.IndexBegin<FShapeIFS.FdCoordIndex.Count) then begin
@@ -708,6 +725,9 @@ begin
        ArchitectureAlbedo(Vector2(FBldUV.FdValue.Items[Coord*2],
          FBldUV.FdValue.Items[Coord*2+1]),C) then begin
       S.Color:=Vector4(C.X,C.Y,C.Z,0);
+      if (Coord<FBldMat.FdValue.Count) and (FBldMat.FdValue.Items[Coord]<0) then
+        S.Color.W:=FacadeShadowTag(FBldMat.FdValue.Items[Coord],
+          Vector2(FBldUV.FdValue.Items[Coord*2],FBldUV.FdValue.Items[Coord*2+1]),FFacadeTrim);
       FSurfaces[Index]:=S;
       Exit;
     end;
@@ -748,14 +768,17 @@ begin
   end;
   FSurfaces[Index]:=S;
 end;
-function TRtxShadow.CollectComposite:Boolean;
+function TRtxShadow.CollectComposite(const FurnitureUV:TTextureCoordinateNode):Boolean;
 var Start,I,Coord,UntilDeadlineCheck:Integer;T,N:TTriangle3;UV:TTriangle4;Face:TFaceIndex;
     Src:TRtxGroundSource;Points:TCoordinateNode;
 begin
-  { BuildCompositeIFS writes one triangle per face for both terrain and
-    atlas buildings. Walk its original coordIndex in order so AddTriangle
-    can address the same UV, window and material attributes after a yield.
-    LocalTriangulate would build arrays for the whole tile in one call. }
+  { Sealed tile composites all store A,B,C,-1 faces. Resume by index
+    rather than allocating and triangulating a complete shape in one
+    frame. An intervening visibility change can skip the previous shape. }
+  if FCompositeOwner<>Pointer(FShapeIFS) then begin
+    FCompositeOwner:=Pointer(FShapeIFS);
+    FCompositeIndex:=0;
+  end;
   if FGroundShape and FScreenShadows then begin
     Points:=TCoordinateNode(FShapeIFS.Coord);
     Src:=Default(TRtxGroundSource);
@@ -792,7 +815,11 @@ begin
         T.Data[I]:=TCoordinateNode(FShapeIFS.Coord).FdPoint.Items[Coord];
       end;
       Face:=Default(TFaceIndex);Face.IndexBegin:=Start;Face.IndexEnd:=FCompositeIndex;
-      AddTriangle(nil,T,N,UV,Face);
+      { The furniture shader marks decals and net cutouts in U.
+        The atlas has a single texture coordinate per position. }
+      if (FurnitureUV=nil) or
+         RoadFurnitureOpaque(FurnitureUV.FdPoint.Items[FShapeIFS.FdCoordIndex.Items[Start]].X) then
+        AddTriangle(nil,T,N,UV,Face);
     end;
     Inc(FCompositeIndex);
   end;
@@ -907,6 +934,8 @@ procedure TRtxShadow.Prepare(const Casters:TCastleTransformList;Revision:QWord;
 var Scene:TCastleScene;Shapes:TShapeList;Shape:TShape;Box:TBox3D;I,K:Integer;
     M:TMatrix4;UpHint:TVector3;NativeReady:Boolean;
     TreeRevision,TreeKey,RasterKey,GeometryKey:QWord;RefreshTrees,Rebase,SunChanged,ExpandForReflections,RestartPaused:Boolean;SnapshotFocus,Lead:TVector3;
+    FurnitureUV:TTextureCoordinateNode;
+    Furniture,Streamed:Boolean;
     MeshIdentity:TRtxMeshIdentity;ReuseResult:LongInt;TransformWord:Cardinal;InputRevision:QWord;ContextAtlasSize:Integer;
     Attr:TFloatVertexAttributeNode;E:TEffectNode;App:TAppearanceNode;Field:TX3DField;TexNode:TX3DNode;
   function SceneSnapshotRevision(const S:TCastleScene):QWord;
@@ -972,7 +1001,7 @@ var Scene:TCastleScene;Shapes:TShapeList;Shape:TShape;Box:TBox3D;I,K:Integer;
     if Result and FilterWorldLayers then
       Result:=FBuildingPart=((S.Node<>nil) and (WorldShapeLayer(S.Node)=wrlBuildings));
   end;
-  procedure BeginTileMesh;
+  procedure MeasureTileMesh;
   var N,A:Integer;Count,UVCount,GroundCount,Triangles:QWord;S:TShape;IFS:TIndexedFaceSetNode;
   begin
     Count:=0;UVCount:=0;GroundCount:=0;
@@ -982,7 +1011,14 @@ var Scene:TCastleScene;Shapes:TShapeList;Shape:TShape;Box:TBox3D;I,K:Integer;
       if (FParkedTile<>nil) and FParkedTile.Contains(S) then Continue;
       if not FScreenShadows and not Accept(S) and not (FBuildReflections and IsRtxGround(S)) then Continue;
       if not Intersects(S.BoundingBox.Transform(Scene.WorldTransform)) then Continue;
-      Triangles:=S.TrianglesCount;Inc(Count,Triangles);
+      { This is a capacity reservation, not the number of submitted
+        rays. Only tagged triangle lists have a constant four-index stride. }
+      if (S.Geometry is TIndexedFaceSetNode) and
+         (S.Geometry.MetadataBoolean['castle.staticMeshWorker'] or
+          S.Geometry.MetadataBoolean['castle.stagedGroundUpload']) then
+        Triangles:=TIndexedFaceSetNode(S.Geometry).FdCoordIndex.Count div 4
+      else Triangles:=S.TrianglesCount;
+      Inc(Count,Triangles);
       if IsRtxGround(S) then Inc(GroundCount,Triangles);
       if S.Geometry is TIndexedFaceSetNode then begin
         IFS:=TIndexedFaceSetNode(S.Geometry);
@@ -994,8 +1030,28 @@ var Scene:TCastleScene;Shapes:TShapeList;Shape:TShape;Box:TBox3D;I,K:Integer;
       end;
     end;
     if (Count>=High(Cardinal) div 3) or (UVCount>Count) then raise Exception.Create('RTX tile geometry exceeds device addressing');
-    if FMeshBeginIdentity(FContext,Count,UVCount,GroundCount,FCurrentMeshIdentity)=0 then
+    FReservedFaces:=Count;
+    FReservedUV:=UVCount;
+    FReservedGround:=GroundCount;
+  end;
+
+  function BeginTileMesh:Boolean;
+  var Status:LongInt;
+  begin
+    { Save the reservation, not pointers into a previous shape list.
+      A superseded snapshot clears both the bridge and this cursor. }
+    if not FMeshReserving then MeasureTileMesh;
+    if Assigned(FTryMeshBegin) and (FReservedFaces>=131072) and FScreenShadows and
+      FFixedLodSnapshots and FActive then begin
+      Status:=FTryMeshBegin(FContext,FReservedFaces,FReservedUV,FReservedGround,FCurrentMeshIdentity);
+      if Status<0 then raise Exception.Create(string(FErrorText()));
+      FMeshReserving:=Status=0;
+      if FMeshReserving then Exit(False);
+    end else if FMeshBeginIdentity(FContext,FReservedFaces,FReservedUV,
+        FReservedGround,FCurrentMeshIdentity)=0 then
       raise Exception.Create(string(FErrorText()));
+    FMeshReserving:=False;
+    Result:=True;
     if FParkedTile<>nil then PlaceParkedModels(Scene.WorldTransform);
     FMeshOpen:=True;
   end;
@@ -1206,7 +1262,8 @@ begin
       FSun:=Sun.Normalize;UpHint:=Vector3(0,1,0);if Abs(FSun.Y)>0.99 then UpHint:=Vector3(0,0,1);
       FSide:=TVector3.CrossProduct(FSun,UpHint).Normalize;FUp:=TVector3.CrossProduct(FSide,FSun);
       FVertexCount:=0;FCardCount:=0;FSource:=0;FShape:=0;FCell:=0;FEntry:=0;FCompositeIndex:=0;
-      FCollectedTriangles:=0;FMeshOpen:=False;FBuildingPart:=False;FreeAndNil(FParkedTile);
+      FCollectedTriangles:=0;FMeshOpen:=False;FBuildingPart:=False;FMeshReserving:=False;
+      FreeAndNil(FParkedTile);
       { A full toggle changes only the placements in the TLAS. Keep the
         surface buffers, model BLAS and static tile identities alive. }
       FBuiltParkedHidden:=ParkedVisibilityDistance<0;
@@ -1253,7 +1310,7 @@ begin
           Shapes:=Scene.Shapes.TraverseFixedLodList(True,False)
         else Shapes:=Scene.Shapes.TraverseList(True,True,False);
         if FFenceSource<>FSource then CollectFencePanels;
-        if not FMeshOpen and (FParkedTile=nil) then begin
+        if not FMeshOpen and not FMeshReserving and (FParkedTile=nil) then begin
           FCurrentMeshIdentity:=0;
           if FScreenShadows and FEarlyMeshReuse then begin
             M:=Scene.WorldTransform;
@@ -1278,7 +1335,7 @@ begin
             if FParkedTile=nil then FParkedTile:=TRtxParkedTile.Create(Shapes,FilterParkedPlacements);
             if not PrepareParkedModels then Break;
           end;
-          BeginTileMesh;
+          if not BeginTileMesh then Break;
         end;
         while (FShape<Shapes.Count) and TimeAvailable do begin
           Shape:=Shapes[FShape];Inc(FShape);
@@ -1303,6 +1360,7 @@ begin
           FSurfaceColor:=Vector3(0.48,0.46,0.43);
           if Shape.State.MaterialInfo<>nil then FSurfaceColor:=Shape.State.MaterialInfo.MainColor;
           FBldUV:=nil;FBldMat:=nil;FBldInfo:=nil;FShapeIFS:=nil;
+          FFacadeTrim:=(Shape.Node<>nil) and (Shape.Node.X3DName=FacadeTrimShape);
           if Shape.Geometry is TIndexedFaceSetNode then begin
             FShapeIFS:=TIndexedFaceSetNode(Shape.Geometry);
             for I:=0 to FShapeIFS.FdAttrib.Count-1 do
@@ -1328,12 +1386,22 @@ begin
               end;
             end;
           end;
-          if (FShapeIFS<>nil) and (FShapeIFS.Coord is TCoordinateNode) and
-             (FGroundShape or ((FBldUV<>nil) and (FBldMat<>nil) and
-              (Shape.Node<>nil) and (Shape.Node.X3DName='AtlasBuildingComposite'))) then begin
-            if not CollectComposite then begin Dec(FShape);Break;end;
-          end else if (Shape.Node<>nil) and (Shape.Node.X3DName=ROAD_FURNITURE_SHAPE) then
-            Shape.LocalTriangulate(@AddFurnitureTriangle,False)
+          Furniture:=(Shape.Node<>nil) and (Shape.Node.X3DName=ROAD_FURNITURE_SHAPE);
+          FurnitureUV:=nil;
+          Streamed:=(FShapeIFS<>nil) and (FShapeIFS.Coord is TCoordinateNode) and
+            (FGroundShape or FShapeIFS.MetadataBoolean['castle.staticMeshWorker'] or
+             ((FBldUV<>nil) and (FBldMat<>nil) and (Shape.Node<>nil) and
+              (Shape.Node.X3DName='AtlasBuildingComposite')));
+          if Streamed and Furniture then begin
+            Streamed:=(FShapeIFS.TexCoord is TTextureCoordinateNode) and
+              (FShapeIFS.FdTexCoordIndex.Count=0) and
+              (TTextureCoordinateNode(FShapeIFS.TexCoord).FdPoint.Count=
+               TCoordinateNode(FShapeIFS.Coord).FdPoint.Count);
+            if Streamed then FurnitureUV:=TTextureCoordinateNode(FShapeIFS.TexCoord);
+          end;
+          if Streamed then begin
+            if not CollectComposite(FurnitureUV) then begin Dec(FShape);Break;end;
+          end else if Furniture then Shape.LocalTriangulate(@AddFurnitureTriangle,False)
           else Shape.LocalTriangulate(@AddTriangle,False);
         end;
         if FShape<Shapes.Count then Break;

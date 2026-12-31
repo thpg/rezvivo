@@ -123,10 +123,13 @@ begin
       S:=Model.RoadSegs[I];
       if S.IsBridge and (S.WayId<>0) then Owners.AddOrSetValue(S.WayId,1);
     end;
-    if (Owners.Count=0) and (Length(Model.Manholes)=0) and (Length(Pads)=0) then Exit;
+    if (Owners.Count=0) and (Length(Model.Manholes)=0) and (Length(Pads)=0) and
+       (Length(Source.Parapets)=0) then Exit;
     V:=Rec.Mesh.Vertices;Idx:=Rec.Mesh.Indices;Deck:=TGrassSource.Create;N:=0;
     for I:=0 to High(Model.Manholes) do AddSurround(Model.Manholes[I]);
     for I:=0 to High(Pads) do with Pads[I] do Rectangle(Origin,Across,Along);
+    for I:=0 to High(Source.Parapets) do with Source.Parapets[I] do Rectangle(Origin,Across,Along);
+    Source.Parapets:=nil;
     T:=Default(TGrassTriangle);
     if (Owners.Count>0) and (Length(Rec.MatIds)=Rec.Mesh.VertexCount) then
     for I:=0 to Rec.Mesh.TriangleCount-1 do begin

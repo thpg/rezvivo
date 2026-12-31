@@ -22,7 +22,15 @@ and ride records.
 [Report an issue on the website](https://rezvivo.com/feedback) or
 [GitHub Issues](https://github.com/thpg/rezvivo/issues) · [License](LICENSE)
 
-## What's new in 0.8.4-beta.1
+## What's new in 0.8.5-beta.1
+
+When the game slows your rider on a tight bend or behind traffic, look just to the right of the rear wheel. A **battery** shows how much of your effort is stored. Blue arrows point up as you charge it. Green arrows point down as the stored energy helps you accelerate. The battery disappears when empty. On Windows, hover over your power reading to see the reserve in joules.
+
+- **Ride preparation** now shows the current step, progress as a percentage and elapsed time on a larger panel.
+- **City riding** looks steadier as you move the camera. The game prepares textures for distant windows and balconies as each tile loads. Nearby buildings retain their 3D details.
+- **Moscow’s Garden Ring** has less flicker on the glass towers near the Yauza, the railings by the start and the walls of pedestrian underpasses. Your existing map tiles work with this update.
+
+### Highlights from 0.8.4
 
 Open **Routes → Real roads** and choose **Moscow — Garden Ring** for a 15.45 km loop through central Moscow. Ride past the street façades, through five tunnels and across two bridges over the Moskva River.
 
@@ -65,7 +73,7 @@ Open **History**, choose a ride and select **Ride charts**. Drag across a climb 
 
 <a href="https://media.githubusercontent.com/media/thpg/rezvivo/main/docs/screenshots/0.8.0-alpha.1/start.png"><img src="docs/screenshots/0.8.0-alpha.1/start-preview.webp" alt="New start menu and ride setup" width="900"></a>
 
-[More screenshots](#screenshots) · [Watch the rides](#videos) · [Release notes](https://github.com/thpg/rezvivo/releases/tag/v0.8.4-beta.1)
+[More screenshots](#screenshots) · [Watch the rides](#videos) · [Release notes](https://github.com/thpg/rezvivo/releases/tag/v0.8.5-beta.1)
 
 ## Features
 

@@ -470,5 +470,12 @@
   "Next interval": "Nächstes Intervall",
   "Zoom to interval": "Intervall anzeigen",
   "Yes": "Ja",
-  "No": "Nein"
+  "No": "Nein",
+  "Preparing the ride…": "Fahrt wird vorbereitet…",
+  "Rider and bicycle": "Fahrer und Fahrrad",
+  "Pedestrian outfits": "Kleidung der Fußgänger",
+  "Spectators": "Zuschauer",
+  "Character shaders": "Figuren-Shader",
+  "Scenery shaders": "Umgebungs-Shader",
+  "Finishing graphics": "Grafik wird fertiggestellt"
 }

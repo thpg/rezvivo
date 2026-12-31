@@ -467,5 +467,12 @@
   "Next interval": "다음 구간",
   "Zoom to interval": "구간 확대",
   "Yes": "예",
-  "No": "아니요"
+  "No": "아니요",
+  "Preparing the ride…": "라이딩 준비 중…",
+  "Rider and bicycle": "라이더와 자전거",
+  "Pedestrian outfits": "보행자 의상",
+  "Spectators": "관중",
+  "Character shaders": "캐릭터 셰이더",
+  "Scenery shaders": "배경 셰이더",
+  "Finishing graphics": "그래픽 준비 마무리"
 }

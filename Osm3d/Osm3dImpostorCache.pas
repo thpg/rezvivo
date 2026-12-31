@@ -162,7 +162,7 @@ type
     procedure DrawWorldColour(const Params:TRenderParams;UseCache:Boolean);override;
     procedure DrawScreenDepth(const Params:TRenderParams);override;
     procedure SaveWorldShadows(const Params:TRenderParams);override;
-    procedure DrawScreenRiders(const Params:TRenderParams);override;
+    procedure DrawScreenForeground(const Params:TRenderParams);override;
     procedure EndScreenFrame(const Started:TTimerResult);override;
     procedure Notification(AComponent:TComponent;Operation:TOperation); override;
   public
@@ -1683,12 +1683,21 @@ begin
     if FMeasuring then FStageTimers[7].EndSample;end;
 end;
 
-procedure TOsmImpostorViewport.DrawScreenRiders(const Params:TRenderParams);
+procedure TOsmImpostorViewport.DrawScreenForeground(const Params:TRenderParams);
+var Pass:TRenderOnePassParams;
 begin
-  if FScreenRiders.Count=0 then Exit;
+  FRenderer.OcclusionCulling:=OcclusionCulling;
+  if FScreenRiders.Count=0 then begin
+    { The deferred collector already contains just blended world shapes.
+      Draw them directly, with the same back-to-front sort as the combined
+      actor pass. No actor traversal or copy is needed in this case. }
+    Pass.Init;
+    Pass.UsingBlending:=True;
+    FRenderer.Render(FDeferredBlending,Params,Pass);
+    Exit;
+  end;
   SetRiderScreenSun(RtxScreenTexture,RtxScreenView,FRtx.ScreenStrength);
   try
-    FRenderer.OcclusionCulling:=OcclusionCulling;
     DrawTransforms(Params,nil,FScreenRiders);
   finally
     SetRiderScreenSun(0,Vector4(0,0,1,1),0);

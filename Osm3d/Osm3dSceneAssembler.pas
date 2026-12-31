@@ -9,7 +9,7 @@ unit Osm3dSceneAssembler;
 
 interface
 
-uses Osm3dSceneLighting,
+uses CastleBoxes, Osm3dSceneLighting,
   Classes,
   SysUtils,
   CastleVectors, Osm3dShadowReceiver, Osm3dGpuGround, Osm3dSoundscape,
@@ -29,6 +29,7 @@ uses Osm3dSceneLighting,
   Osm3dTilePreview,    { общий набор альфа-масок деревьев + ShadowIntensityFor }
   Osm3dRoadDistField,
   Osm3dAccessoryAtlas,
+  Osm3dRoadsideFixtures, Osm3dFenceContacts, Osm3dFixedLights,
   {$IFDEF TEX_SIZE_PROFILE}Osm3dTexProfile,{$ENDIF}
   Osm3dStudioSettings,
   Generics.Collections, Osm3dStaticGeometry, Osm3dAttributeRuns,
@@ -61,6 +62,20 @@ type
     uvFromMesh          { alias for uvWallVertical: UV already in mesh —
                           kept for compatibility with existing callers }
   );
+
+  { Packed, exclusively owned CPU arrays. Consume on the scene thread once,
+    after the job has left the worker queue. No live CGE object in the job. }
+  TPreparedMeshGeometry=class
+  private
+    FBox:TBox3D;
+    Positions,Normals:TStaticVec3Array;
+    TexCoords:TStaticVec2Array;
+    CoordIdx:TStaticIndexArray;
+  public
+    constructor Create(Mesh:TMesh;UVMode:TUVMode);
+    function Consume(ASolid:Boolean):TIndexedFaceSetNode;
+    function ConsumeShape(MaterialKind:TSceneMaterialKind):TShapeNode;
+  end;
 
   TMeshToX3D = class
   public
@@ -114,6 +129,7 @@ type
     is called only on the main thread to attach fields to new X3D nodes. }
   TPreparedGroundGeometry = class
   private
+    FBox:TBox3D;
     FAttachAttrs,FNormalAlias:Boolean;
     function BuildGeometry(KeepStandardUV,Consume:Boolean;
       LogProc:TLogProc):TIndexedFaceSetNode;
@@ -138,7 +154,7 @@ type
   { Numeric ground preparation owns no X3D nodes. The tile job may build it
     on its worker, then transfer each completed mesh to the main assembler. }
   TPreparedCachedGroundMesh = record
-    Composite:TGroundCompositeMesh;
+    Composite,Retired:TGroundCompositeMesh;
     Curbs:TCurbMesh;
     CurbStart:Integer;
     RoadSurface:TPreparedRoadSurface;
@@ -155,6 +171,42 @@ type
   { Completed numerical work for a cached tile. The same ordered mesh
     streams feed both the worker and immediate assembly paths. No nodes,
     appearances, GL objects or references to mutable settings here. }
+  TTileFeatureFlag=(tfTunnel,tfFences,tfPlates,tfFurniture,tfPoi,tfSignal,tfSignalAtlas);
+  TTileFeatureOptions=record
+    Enabled:set of TTileFeatureFlag;
+    Glyphs:TSignGlyphMetrics;
+  end;
+  PTileFeatureOptions=^TTileFeatureOptions;
+
+  TPreparedPoiBatch=class
+  private
+    Plain,Lamps,LampLenses,Glass:TPreparedMeshGeometry;
+    SignalBatch:TMesh;
+    FurnitureFaces:TStaticFloatArray;
+    LampPoints,LampBases:TFixedLampPoints;
+    InstanceCount:Integer;
+  public
+    constructor Create(Mdl:TTileModel;AKx:Double;SignalGround:TGpuGroundTile;
+      Signals,HasAtlas:Boolean);
+    destructor Destroy;override;
+    function Consume(Atlas:TAccessoryAtlas;out APhase:TSFVec4f;
+      out Count:Integer):TAbstractChildNode;
+  end;
+
+  TPreparedRoadside=class
+  private
+    Options:TTileFeatureOptions;
+    Tunnel,Plates:TGroundCompositeMesh;
+    Fences:array[Boolean] of TGroundCompositeMesh;
+    Furniture:array of TPreparedMeshGeometry;
+    Poi:TPreparedPoiBatch;
+  public
+    constructor Create(Mdl:TTileModel;const Delta:TVector3;AKx:Double;
+      Ground:TGpuGroundTile;const Settings:TTileFeatureOptions);
+    destructor Destroy;override;
+    function Matches(const Settings:TTileFeatureOptions):Boolean;
+  end;
+
   TPreparedTileFeatures = class
   public
     Model:TTileModel; { identity only, owned by the job }
@@ -166,8 +218,11 @@ type
     Trees:TTileTreeRecArray;
     Stats:TTreeGroundStats;
     Soundscape:TSoundscapeField;
+    Roadside:TPreparedRoadside;
+    Covers:TPreparedManholes;
     constructor Create(Mdl:TTileModel;const Meshes:TPreparedCachedGroundTile;
-      const Delta:TVector3;AKx:Double;Proj:TLocalProjection;PrepareBuildings:Boolean);
+      const Delta:TVector3;AKx:Double;Proj:TLocalProjection;PrepareBuildings:Boolean;
+      Extras:PTileFeatureOptions=nil);
     destructor Destroy;override;
   end;
 
@@ -180,8 +235,9 @@ type
       AKx:Double):TPreparedTileFeatures;
     constructor Create(const Models:TTileModelArray;const Origin:TLatLon;
       const ScaleX:array of Double;ManualScaleLat:Double;HeightmapZoom:Integer=13;
-      PrepareBuildings:Boolean=False);
+      PrepareBuildings:Boolean=False;Extras:PTileFeatureOptions=nil);
     destructor Destroy;override;
+    procedure RetireComposite(TileIndex,MeshIndex:Integer;var Composite:TGroundCompositeMesh);
     function TakeBridgeUnderside(TileIndex,MeshIndex:Integer):TMesh;
     function Take(TileIndex,MeshIndex:Integer;out Composite:TGroundCompositeMesh;
       var Curbs:TCurbMesh;out CurbStart:Integer):Boolean;overload;
@@ -453,7 +509,7 @@ type
       about to be evicted, immediately before the batch is freed, so a
       batch's geometry can be reclaimed mid-session without flickering
       the shared atlas on the tiles that remain. }
-    procedure DetachSharedFrom(Root: TX3DNode);
+    procedure DetachSharedFrom(Root: TX3DNode; Retirement:TStaticTileRetirement=nil);
 
     { Shadow-silhouette registry. RegisterTileShadow stores (a copy of) a
       tile's projected silhouettes; ApplyShadowsTo rasterizes every
@@ -733,6 +789,31 @@ type
     destructor Destroy; override;
   end;
 
+  { Job-local main-thread handoff. No X3D node is created, modified
+    or released by the numeric preparation worker. }
+  TTileGraphDraft=class
+  private type
+    TPart=record
+      Features:TPreparedTileFeatures;
+      Buildings,Tunnel:TShapeNode;
+      Details:TCollisionNode;
+      Poi:TAbstractChildNode;
+      Phase:TSFVec4f;
+      Count:Integer;
+      NativeShadow,WithPoi:Boolean;
+    end;
+    PPart=^TPart;
+  private
+    FParts:array of TPart;
+    FNext:Integer;
+    function Find(Index:Integer;Features:TPreparedTileFeatures):PPart;
+  public
+    { One nonempty group per frame. True means all groups are ready. }
+    function Advance(Data:TPreparedCachedGround;Cache:TCachedAssemblyResources;
+      const Sun:TVector3):Boolean;
+    destructor Destroy;override;
+  end;
+
   TSceneAssembler = class
   public
 
@@ -801,7 +882,9 @@ type
       ACache: TCachedAssemblyResources = nil;
       AWarmupOnly: Boolean = False;
       AManualScaleLat: Double = 0.0;
-      PreparedGround:TPreparedCachedGround = nil): TAssembledScenes;
+      PreparedGround:TPreparedCachedGround = nil;
+      const Parked:TVehicleBatchBuilders = nil;
+      Draft:TTileGraphDraft = nil): TAssembledScenes;
   end;
 
 { Six-light directional rig shared by all scene-assembly paths:
@@ -813,6 +896,7 @@ procedure AddSceneLights(Root: TX3DRootNode; const SunDirection: TVector3;
 
 { Runtime POI assembly is shared by fresh and cached tiles. Phase is borrowed
   from the returned graph; callers must not retain it after freeing the graph. }
+function CaptureTileFeatureOptions(Cache:TCachedAssemblyResources):TTileFeatureOptions;
 function BuildTrafficSignalNode(Atlas: TAccessoryAtlas;
   out APhase: TSFVec4f): TAbstractChildNode;
 function BuildPoiBatchNode(Mdl: TTileModel; AKx: Double;
@@ -829,8 +913,8 @@ procedure WrapTileLOD(Root: TX3DRootNode; const ACenter: TVector3;
 
 implementation
 
-uses CastleBoxes,Osm3dFixedLights,Osm3dFurnitureFinish,SceneDaylight, CastleEffectSharing, RenderComplexity, Osm3dShadowSample, Osm3dGeoTileBlock, Osm3dRtxMaterials,
-  Osm3dGenerationProgress, Osm3dRoadsideFixtures, Osm3dSignalArm;
+uses Osm3dFurnitureFinish,SceneDaylight, CastleEffectSharing, RenderComplexity, Osm3dShadowSample, Osm3dGeoTileBlock, Osm3dRtxMaterials,
+  Osm3dGenerationProgress, Osm3dSignalArm;
 
 { Off by default: per-texture load tracing (see TCachedAssemblyResources.LogTex)
   is thousands of lines per session and irrelevant to geometry-build perf.
@@ -1001,33 +1085,22 @@ end;
 
 class function TMeshToX3D.CreateGeometry(Mesh: TMesh; ASolid: Boolean;
   UVMode: TUVMode): TIndexedFaceSetNode;
-{ Performance-critical: called once per tile during AssembleTiled for
-  buildings, water, shadows, and POI. The previous version read Mesh.Vertices
-  / Mesh.Indices via property getter on every per-vertex access — each call
-  trims the underlying dynarray's length and bumps its ref-count. With dozens
-  of mesh categories × hundreds of tiles that cost dominated CreateShape
-  time.
+var Data:TPreparedMeshGeometry;
+begin
+  {$IFDEF IAM_LIVE}IamLiveTrack(1241);{$ENDIF}
+  Data:=TPreparedMeshGeometry.Create(Mesh,UVMode);
+  try Result:=Data.Consume(ASolid) finally Data.Free end;
+end;
 
-  Optimised: cache Mesh.Vertices and Mesh.Indices once into locals, use
-  a pointer into the vertex array, and merge the two vertex passes (copy
-  + UV) into one loop. Output X3D fields still receive freshly built
-  arrays — the win is purely in the source-side reads. }
+constructor TPreparedMeshGeometry.Create(Mesh:TMesh;UVMode:TUVMode);
 var
-  CoordNode:    TCoordinateNode;
-  NormalNode:   TNormalNode;
-  TexCoordNode: TTextureCoordinateNode;
-  Positions:  array of TVector3;
-  Normals:    array of TVector3;
-  TexCoords:  array of TVector2;
-  CoordIdx:   array of LongInt;
   I, TriIdx, VC, TriCount: Integer;
   VRef:       TMeshVertexArray;
   IRef:       TMeshIndexArray;
   PV:         ^TMeshVertex;
   WantUV:     Boolean;
 begin
-  {$IFDEF IAM_LIVE}IamLiveTrack(1241);{$ENDIF}
-  Result := nil;
+  inherited Create;
   if (Mesh = nil) or (Mesh.VertexCount = 0) or (Mesh.TriangleCount = 0) then Exit;
 
   VRef     := Mesh.Vertices;
@@ -1036,7 +1109,6 @@ begin
   TriCount := Mesh.TriangleCount;
   WantUV   := UVMode <> uvNone;
 
-  Positions := nil; Normals := nil; TexCoords := nil; CoordIdx := nil;
   SetLength(Positions, VC);
   SetLength(Normals,   VC);
   if WantUV then SetLength(TexCoords, VC);
@@ -1081,26 +1153,56 @@ begin
     CoordIdx[TriIdx * 4 + 2] := LongInt(IRef[TriIdx * 3 + 2]);
     CoordIdx[TriIdx * 4 + 3] := -1;
   end;
+  { Scene traversal, shadow collection and frustum tests all request the
+    same immutable bounds. Let CGE use the worker result. A small margin
+    covers conversion from min/max to X3D centre and size. }
+  FBox:=TBox3D.Empty;
+  if Length(Positions)>=4096 then
+    FBox:=CalculateBoundingBox(@Positions[0],Length(Positions),0).Grow(0.005);
+end;
 
+function TPreparedMeshGeometry.Consume(ASolid:Boolean):TIndexedFaceSetNode;
+var
+  CoordNode:    TCoordinateNode;
+  NormalNode:   TNormalNode;
+  TexCoordNode: TTextureCoordinateNode;
+begin
+  Result:=nil;
+  if Length(CoordIdx)=0 then Exit;
   CoordNode := TCoordinateNode.Create;
-  AssignStaticField(CoordNode.FdPoint, Positions);
+  ConsumeStaticField(CoordNode.FdPoint, Positions);
 
   NormalNode := TNormalNode.Create;
-  AssignStaticField(NormalNode.FdVector, Normals);
+  ConsumeStaticField(NormalNode.FdVector, Normals);
 
   Result := TIndexedFaceSetNode.Create;
   Result.Coord           := CoordNode;
   Result.Normal          := NormalNode;
   Result.NormalPerVertex := True;
   Result.Solid           := ASolid;
-  AssignStaticField(Result.FdCoordIndex, CoordIdx);
+  ConsumeStaticField(Result.FdCoordIndex, CoordIdx);
 
-  if WantUV then
+  if Length(TexCoords)>0 then
   begin
     TexCoordNode := TTextureCoordinateNode.Create;
-    AssignStaticField(TexCoordNode.FdPoint, TexCoords);
+    ConsumeStaticField(TexCoordNode.FdPoint, TexCoords);
     Result.TexCoord := TexCoordNode;
   end;
+end;
+
+function TPreparedMeshGeometry.ConsumeShape(MaterialKind:TSceneMaterialKind):TShapeNode;
+var Geo:TIndexedFaceSetNode;App:TAppearanceNode;
+begin
+  Result:=nil;
+  Geo:=Consume(True);
+  if Geo=nil then Exit;
+  Result:=TShapeNode.Create;
+  if not FBox.IsEmpty then Result.BBox:=FBox;
+  Result.Geometry:=Geo;
+  App:=TAppearanceNode.Create;
+  App.Material:=TSceneMaterials.CreateMaterialNode(MaterialKind);
+  Result.Appearance:=App;
+  CompactTileGeometry(Result);
 end;
 
 class function TMeshToX3D.CreateShape(Mesh: TMesh; MaterialKind: TSceneMaterialKind;
@@ -1306,42 +1408,44 @@ end;
 function BuildPoiBatchNode(Mdl: TTileModel; AKx: Double;
   Atlas: TAccessoryAtlas; out APhase: TSFVec4f;
   out InstanceCount: Integer;SignalGround:TGpuGroundTile): TAbstractChildNode;
+var Batch:TPreparedPoiBatch;
+begin
+  Batch:=TPreparedPoiBatch.Create(Mdl,AKx,SignalGround,RenderTrafficSignalsActive,Atlas<>nil);
+  try Result:=Batch.Consume(Atlas,APhase,InstanceCount) finally Batch.Free end;
+end;
+
+constructor TPreparedPoiBatch.Create(Mdl:TTileModel;AKx:Double;
+  SignalGround:TGpuGroundTile;Signals,HasAtlas:Boolean);
 var
   Templates,Lenses: array[TPOIKindExt] of TMesh;
   Lanes:IRoadsideLanes;
-  SignalTemplate, SignalBatch: TMesh;
+  SignalTemplate: TMesh;
   SignalNode:Int64;
   Arm:TSignalArm;
-  Plain, Caps, Lamps, LampLenses, StopMetal, StopGlass, StopPlinth, Glass: TMesh;
-  GlassGeo:TAbstractGeometryNode;
-  GlassApp:TAppearanceNode;
-  GlassMat:TMaterialNode;
-  Grp: TGroupNode;
-  Shape: TShapeNode;
+  Caps,StopMetal,StopGlass,StopPlinth:TMesh;
+  BaseMesh,LampMesh,LensesMesh,GlassMesh:TMesh;
   Kind: TPOIKindExt;
   I,LampCount: Integer;
-  LampPoints,LampBases:TFixedLampPoints;
   Poi: TTilePOIRec;
   Position: TVector3;
   Cells: TVector4;
 begin
-  Result := nil;
-  APhase := nil;
-  InstanceCount := 0;LampCount:=0;
+  inherited Create;
+  LampCount:=0;
   if Mdl.POICount = 0 then Exit;
   for Kind := Low(TPOIKindExt) to High(TPOIKindExt) do begin Templates[Kind] := nil;Lenses[Kind]:=nil end;
   SignalTemplate := nil; SignalBatch := nil;
-  Grp := nil;
-  StopMetal:=nil;StopGlass:=nil;StopPlinth:=nil;Glass:=nil;
-  Plain := TMesh.Create('poi_material_batch');
-  Lamps:=TMesh.Create('street_lamps');LampLenses:=TMesh.Create('lamp_lenses');
+  StopMetal:=nil;StopGlass:=nil;StopPlinth:=nil;GlassMesh:=nil;
+  BaseMesh:=nil;LampMesh:=nil;LensesMesh:=nil;
   try
+    BaseMesh := TMesh.Create('poi_material_batch');
+    LampMesh:=TMesh.Create('street_lamps');LensesMesh:=TMesh.Create('lamp_lenses');
     for I := 0 to Mdl.POICount - 1 do
     begin
       Poi := Mdl.POIs[I];
       Kind := Poi.Kind;
       if Kind = pkxNone then Continue;
-      if (Kind = pkxTrafficSignal) and not RenderTrafficSignalsActive then Continue;
+      if (Kind = pkxTrafficSignal) and not Signals then Continue;
       if Templates[Kind] = nil then
       begin
         if Kind = pkxTrafficSignal then
@@ -1349,7 +1453,7 @@ begin
           Templates[Kind] := TPOIBuilderExt.BuildTrafficSignalPoleMesh;
           Caps := TPOIBuilderExt.BuildTrafficSignalBoxCapsMesh;
           try Templates[Kind].AppendMesh(Caps) finally Caps.Free end;
-          if Atlas <> nil then
+          if HasAtlas then
           begin
             Cells := TrafficSignalCells(0);
             SignalTemplate := TPOIBuilderExt.BuildTrafficSignalBoxSidesMeshXZ(
@@ -1362,7 +1466,7 @@ begin
           Templates[Kind]:=TMesh.Create('stop_template');
           StopMetal:=TMesh.Create('stop_frame');
           StopGlass:=TMesh.Create('stop_panes');
-          Glass:=TMesh.Create('stop_glass_batch');
+          GlassMesh:=TMesh.Create('stop_glass_batch');
           StopPlinth:=TMesh.Create('stop_plinth');
           TPOIBuilderExt.AppendStopPlinth(StopPlinth,TVector3.Zero);
           TPOIBuilderExt.AppendBusStop(Templates[Kind],TVector3.Zero,StopMetal,StopGlass,False);
@@ -1385,50 +1489,91 @@ begin
       Position := Vector3(Poi.Position.X * AKx, Poi.Position.Y, Poi.Position.Z);
       if TPOIBuilderExt.IsLamp(Kind) then begin
         AddStreetLightPoints(Kind,Lenses[Kind],Position,Poi.Rotation,TPOIBuilderExt.LampScale(Kind,Poi.Height),LampPoints,LampBases,LampCount);
-        TPOIBuilderExt.AppendInstance(Lamps,Templates[Kind],Position,Poi.Rotation,TPOIBuilderExt.LampScale(Kind,Poi.Height));
-        TPOIBuilderExt.AppendInstance(LampLenses,Lenses[Kind],Position,Poi.Rotation,TPOIBuilderExt.LampScale(Kind,Poi.Height));
+        TPOIBuilderExt.AppendInstance(LampMesh,Templates[Kind],Position,Poi.Rotation,TPOIBuilderExt.LampScale(Kind,Poi.Height));
+        TPOIBuilderExt.AppendInstance(LensesMesh,Lenses[Kind],Position,Poi.Rotation,TPOIBuilderExt.LampScale(Kind,Poi.Height));
       end else begin
         if Kind=pkxStopPost then
-          TPOIBuilderExt.AppendInstance(Lamps,Templates[Kind],Position,Poi.Rotation)
-        else TPOIBuilderExt.AppendInstance(Plain,Templates[Kind],Position,Poi.Rotation);
+          TPOIBuilderExt.AppendInstance(LampMesh,Templates[Kind],Position,Poi.Rotation)
+        else TPOIBuilderExt.AppendInstance(BaseMesh,Templates[Kind],Position,Poi.Rotation);
         if Kind=pkxBusStop then begin
-          if Poi.Height=0 then TPOIBuilderExt.AppendInstance(Plain,StopPlinth,Position,Poi.Rotation);
-          TPOIBuilderExt.AppendInstance(Lamps,StopMetal,Position,Poi.Rotation);
-          TPOIBuilderExt.AppendInstance(Glass,StopGlass,Position,Poi.Rotation);
+          if Poi.Height=0 then TPOIBuilderExt.AppendInstance(BaseMesh,StopPlinth,Position,Poi.Rotation);
+          TPOIBuilderExt.AppendInstance(LampMesh,StopMetal,Position,Poi.Rotation);
+          TPOIBuilderExt.AppendInstance(GlassMesh,StopGlass,Position,Poi.Rotation);
         end else if Kind=pkxBench then
-          TPOIBuilderExt.AppendInstance(Lamps,Lenses[Kind],Position,Poi.Rotation);
+          TPOIBuilderExt.AppendInstance(LampMesh,Lenses[Kind],Position,Poi.Rotation);
       end;
       Inc(InstanceCount);
-      if (Kind = pkxTrafficSignal) and (Atlas <> nil) then begin
+      if (Kind = pkxTrafficSignal) and (HasAtlas) then begin
         SignalBatch.CurrentOsmId:=SignalNode;
         TPOIBuilderExt.AppendInstance(SignalBatch, SignalTemplate,
           Position, Poi.Rotation);
-        AppendSignalArm(Lamps,SignalBatch,Position,Arm,Cells);
+        AppendSignalArm(LampMesh,SignalBatch,Position,Arm,Cells);
       end;
     end;
 
+    SetLength(LampPoints,LampCount);
+    SetLength(LampBases,LampCount);
+    if (Templates[pkxBench]<>nil) or (Templates[pkxBusStop]<>nil) then
+      FurnitureFaces:=PrepareFurnitureFaces(BaseMesh);
+    Plain:=TPreparedMeshGeometry.Create(BaseMesh,uvNone);
+    FreeAndNil(BaseMesh);
+    Lamps:=TPreparedMeshGeometry.Create(LampMesh,uvNone);
+    FreeAndNil(LampMesh);
+    LampLenses:=TPreparedMeshGeometry.Create(LensesMesh,uvNone);
+    if GlassMesh<>nil then Glass:=TPreparedMeshGeometry.Create(GlassMesh,uvFromMesh);
+  finally
+    BaseMesh.Free;LampMesh.Free;LensesMesh.Free;GlassMesh.Free;
+    StopMetal.Free;StopGlass.Free;StopPlinth.Free;
+    for Kind := Low(TPOIKindExt) to High(TPOIKindExt) do begin Templates[Kind].Free;Lenses[Kind].Free end;
+    SignalTemplate.Free;
+  end;
+end;
+
+destructor TPreparedPoiBatch.Destroy;
+begin
+  Plain.Free;Lamps.Free;LampLenses.Free;Glass.Free;SignalBatch.Free;
+  inherited;
+end;
+
+function TPreparedPoiBatch.Consume(Atlas:TAccessoryAtlas;out APhase:TSFVec4f;
+  out Count:Integer):TAbstractChildNode;
+var
+  GlassGeo:TAbstractGeometryNode;
+  GlassApp:TAppearanceNode;
+  GlassMat:TMaterialNode;
+  Grp: TGroupNode;
+  Shape: TShapeNode;
+begin
+  Count:=InstanceCount;APhase:=nil;Result:=nil;
+  if Plain=nil then Exit;
+  Grp:=nil;
+  try
     Grp := TGroupNode.Create;
-    Shape := TMeshToX3D.CreateShape(Plain, smkPOI, True);
+    Shape := Plain.ConsumeShape(smkPOI);
     if Shape <> nil then
     begin
       Shape.X3DName := 'OsmPoiBatch';
-      if (Templates[pkxBench]<>nil) or (Templates[pkxBusStop]<>nil) then
-        AttachFurnitureFinish(Shape,Plain);
+      Shape.Geometry.MetadataBoolean['castle.staticMeshWorker']:=True;
+      if Length(FurnitureFaces)>0 then AttachPreparedFurnitureFinish(Shape,FurnitureFaces);
       Grp.AddChildren(Shape);
     end;
-    Shape:=TMeshToX3D.CreateShape(Lamps,smkStreetLamp,True);
-    if Shape<>nil then begin Shape.X3DName:='OsmStreetLampBatch';Grp.AddChildren(Shape) end;
-    Shape:=TMeshToX3D.CreateShape(LampLenses,smkLampLens,True);
+    Shape:=Lamps.ConsumeShape(smkStreetLamp);
     if Shape<>nil then begin
-      Shape.X3DName:='OsmLampLensBatch';SetLength(LampPoints,LampCount);
-      SetLength(LampBases,LampCount);
+      Shape.X3DName:='OsmStreetLampBatch';
+      Shape.Geometry.MetadataBoolean['castle.staticMeshWorker']:=True;
+      Grp.AddChildren(Shape);
+    end;
+    Shape:=LampLenses.ConsumeShape(smkLampLens);
+    if Shape<>nil then begin
+      Shape.X3DName:='OsmLampLensBatch';
+      Shape.Geometry.MetadataBoolean['castle.staticMeshWorker']:=True;
       RegisterFixedLamps(Shape,LampPoints,LampBases);
       BindLampEmission(Shape,Vector3(1,0.83,0.59));Grp.AddChildren(Shape);
     end;
     { One thin double-sided sheet per panel. The painted frames use the
       existing opaque metal batch. Glass must not cast an opaque shadow. }
     if Glass<>nil then begin
-      GlassGeo:=TMeshToX3D.CreateGeometry(Glass,False,uvFromMesh);
+      GlassGeo:=Glass.Consume(False);
       if GlassGeo<>nil then begin
         GlassMat:=TMaterialNode.Create;GlassMat.DiffuseColor:=Vector3(0.16,0.33,0.38);
         GlassMat.SpecularColor:=Vector3(0.58,0.66,0.7);
@@ -1453,10 +1598,6 @@ begin
     Grp := nil;
   finally
     Grp.Free;
-    Plain.Free;
-    Lamps.Free;LampLenses.Free;StopMetal.Free;StopGlass.Free;StopPlinth.Free;Glass.Free;
-    for Kind := Low(TPOIKindExt) to High(TPOIKindExt) do begin Templates[Kind].Free;Lenses[Kind].Free end;
-    SignalTemplate.Free; SignalBatch.Free;
   end;
 end;
 
@@ -2273,7 +2414,9 @@ begin
         HistLine := HistLine + Format(' [%d]=%d', [K, IdHistogram[K]]);
     LogProc('    Per-material vertex counts:' + HistLine);
   end;
-
+  FBox:=TBox3D.Empty;
+  if Length(Positions)>=4096 then
+    FBox:=CalculateBoundingBox(@Positions[0],Length(Positions),0).Grow(0.005);
 end;
 
 function TPreparedGroundGeometry.CreateGeometry(KeepStandardUV:Boolean;
@@ -3644,6 +3787,9 @@ begin
   Result.X3DName := 'GroundComposite';
   Result.Geometry   := Geo;
   Result.Appearance := App;
+  if (PreparedGeometry<>nil) and
+    not PreparedGeometry.FBox.IsEmpty then
+    Result.BBox:=PreparedGeometry.FBox;
   CompactTileGeometry(Result);
 
   { Per-fragment ground profiling counter. Composes onto the ground's own
@@ -4643,7 +4789,7 @@ begin
       Exit(True);
 end;
 
-procedure TCachedAssemblyResources.DetachSharedFrom(Root: TX3DNode);
+procedure TCachedAssemblyResources.DetachSharedFrom(Root: TX3DNode; Retirement:TStaticTileRetirement);
 { Recursive field walk. A shared node found in an SFNode/MFNode field is
   unlinked there and NOT recursed into (its own interior — e.g. the PBR
   textures inside a shared building appearance — belongs to other tiles
@@ -4663,6 +4809,7 @@ var
     {$IFDEF IAM_LIVE}IamLiveTrack(1648);{$ENDIF}
     if (N = nil) or Seen.ContainsKey(Pointer(N)) then Exit;
     Seen.Add(Pointer(N), True);
+    if Retirement<>nil then Retirement.Capture(N);
     for FI := 0 to N.FieldsCount - 1 do
     begin
       Fld := N.Fields[FI];
@@ -5463,7 +5610,8 @@ end;
 { Copy a cached plain mesh, shifting vertices by Delta into chunk
   space. Returns a new TMesh the caller owns. }
 function ShiftedMeshCopy(Src: TMesh; const Delta: TVector3;
-  AKx: Double;RailModel:TTileModel=nil): TMesh;
+  AKx: Double;Approaches:IBridgeApproaches=nil;
+  Contacts:TFenceContacts=nil; Open:Boolean=False): TMesh;
 var
   HiddenRails:TTriangleMask;
   Verts: TMeshVertexArray;
@@ -5484,7 +5632,9 @@ begin
     Result.AddVertex(Vtx);
   end;
   Result.ReserveIndices(Src.TriangleCount * 3);
-  HiddenRails:=BridgeApproachMask(RailModel,Verts,Idxs);
+  HiddenRails:=nil;
+  if Approaches<>nil then HiddenRails:=Approaches.Mask(Verts,Idxs);
+  if Contacts<>nil then Contacts.Resolve(Verts,Idxs,Result,AKx,Open,HiddenRails);
   for Tri := 0 to Src.TriangleCount - 1 do
     if (Length(HiddenRails)=0) or not HiddenRails[Tri] then
       Result.AddTriangle(Integer(Idxs[Tri*3]),
@@ -5579,8 +5729,108 @@ begin
   SetLength(Result,N);
 end;
 
+function CaptureTileFeatureOptions(Cache:TCachedAssemblyResources):TTileFeatureOptions;
+begin
+  Result:=Default(TTileFeatureOptions);
+  if RenderRoadsActive then Include(Result.Enabled,tfFurniture);
+  if RenderPOIActive and RenderPOIBatchingActive then begin
+    Include(Result.Enabled,tfPoi);
+    if RenderTrafficSignalsActive then Include(Result.Enabled,tfSignal);
+    if (Cache<>nil) and (Cache.AccessoryAtlas<>nil) then Include(Result.Enabled,tfSignalAtlas);
+  end;
+  if Cache=nil then Exit;
+  if RenderBuildingsActive and (Cache.BuildAtlas<>nil) and
+    (Cache.BuildAtlas.DiffuseUrl<>'') then Include(Result.Enabled,tfTunnel);
+  if RenderFencesActive and (Cache.FenceAtlas<>nil) and
+    (Cache.FenceAtlas.DiffuseUrl<>'') then Include(Result.Enabled,tfFences);
+  if RenderPlatesActive and (Cache.PlateAtlas<>nil) and (Cache.PlateAtlas.Url<>'') then begin
+    Include(Result.Enabled,tfPlates);
+    Result.Glyphs:=CaptureSignGlyphMetrics(Cache.PlateAtlas);
+  end;
+end;
+
+function TPreparedRoadside.Matches(const Settings:TTileFeatureOptions):Boolean;
+begin
+  Result:=(Options.Enabled=Settings.Enabled) and
+    CompareMem(@Options.Glyphs,@Settings.Glyphs,SizeOf(TSignGlyphMetrics));
+end;
+
+constructor TPreparedRoadside.Create(Mdl:TTileModel;const Delta:TVector3;AKx:Double;
+  Ground:TGpuGroundTile;const Settings:TTileFeatureOptions);
+var I,Pal:Integer;Rec:TTileMeshRec;CopyMesh:TMesh;Open:Boolean;
+    Rails:IBridgeApproaches;
+    Contacts:TFenceContacts;
+    Tube,Signs:TGroundCompositeBuilder;
+    Fence:array[Boolean] of TGroundCompositeBuilder;
+begin
+  inherited Create;
+  Options:=Settings;
+  Tube:=nil;Signs:=nil;Fence[False]:=nil;Fence[True]:=nil;
+  Contacts:=nil;
+  try
+    if tfFurniture in Settings.Enabled then SetLength(Furniture,Mdl.MeshCount);
+    for I:=0 to Mdl.MeshCount-1 do begin
+      Rec:=Mdl.Meshes[I];
+      if (Rec.Mesh=nil) or (Rec.Mesh.TriangleCount=0) or
+        (Length(Rec.MatIds)=Rec.Mesh.VertexCount) then Continue;
+      case Rec.Material of
+        smkTunnelWall:if tfTunnel in Settings.Enabled then begin
+          if Tube=nil then Tube:=TGroundCompositeBuilder.Create('building_composite_tunnel',0.999);
+          CopyMesh:=ShiftedMeshCopy(Rec.Mesh,Delta,AKx);
+          try Tube.Append(CopyMesh,MaterialIdForBuilding(2,False)) finally CopyMesh.Free end;
+        end;
+        smkFence0..smkFence5:if tfFences in Settings.Enabled then begin
+          { Every material sees exactly the same bridge mouths. }
+          if Rails=nil then Rails:=BridgeApproaches(Mdl);
+          Pal:=Ord(Rec.Material)-Ord(smkFence0);
+          Open:=Pal in [FENCE_MAT_CHAINLINK,FENCE_MAT_METAL];
+          if Fence[Open]=nil then Fence[Open]:=TGroundCompositeBuilder.Create('fence_composite',0.999);
+          if Open or (Pal=FENCE_MAT_STONE) then begin
+            if Contacts=nil then Contacts:=TFenceContacts.Create(Mdl,tfTunnel in Settings.Enabled);
+            CopyMesh:=ShiftedMeshCopy(Rec.Mesh,Delta,AKx,Rails,Contacts,Open);
+          end else CopyMesh:=ShiftedMeshCopy(Rec.Mesh,Delta,AKx,Rails);
+          try Fence[Open].Append(CopyMesh,MaterialIdForFence(Pal)) finally CopyMesh.Free end;
+        end;
+        smkPlate:if tfPlates in Settings.Enabled then begin
+          if Signs=nil then Signs:=TGroundCompositeBuilder.Create('plate_composite',0.999);
+          CopyMesh:=ShiftedMeshCopy(Rec.Mesh,Delta,AKx);
+          try
+            FitApproachSignsToGround(CopyMesh,Settings.Glyphs,Mdl,Ground,Delta,AKx);
+            Signs.Append(CopyMesh,0);
+          finally CopyMesh.Free end;
+        end;
+        smkRoadFurniture:if tfFurniture in Settings.Enabled then begin
+          CopyMesh:=ShiftedMeshCopy(Rec.Mesh,Delta,AKx);
+          try Furniture[I]:=TPreparedMeshGeometry.Create(CopyMesh,uvFromMesh)
+          finally CopyMesh.Free end;
+        end;
+      end;
+    end;
+    if Tube<>nil then Tunnel:=Tube.Finalize(nil);
+    if Signs<>nil then Plates:=Signs.Finalize(nil);
+    for Open:=False to True do
+      if Fence[Open]<>nil then Fences[Open]:=Fence[Open].Finalize(nil);
+  finally
+    Contacts.Free;
+    Tube.Free;Signs.Free;Fence[False].Free;Fence[True].Free;
+  end;
+  if tfPoi in Settings.Enabled then
+    Poi:=TPreparedPoiBatch.Create(Mdl,AKx,Ground,tfSignal in Settings.Enabled,
+      tfSignalAtlas in Settings.Enabled);
+end;
+
+destructor TPreparedRoadside.Destroy;
+var I:Integer;
+begin
+  for I:=0 to High(Furniture) do Furniture[I].Free;
+  Tunnel.Free;Plates.Free;Fences[False].Free;Fences[True].Free;Poi.Free;
+  inherited;
+end;
+
+
 constructor TPreparedTileFeatures.Create(Mdl:TTileModel;const Meshes:TPreparedCachedGroundTile;
-  const Delta:TVector3;AKx:Double;Proj:TLocalProjection;PrepareBuildings:Boolean);
+  const Delta:TVector3;AKx:Double;Proj:TLocalProjection;PrepareBuildings:Boolean;
+  Extras:PTileFeatureOptions);
 var Ground:TGpuGroundTile;Builder:TGroundCompositeBuilder;
     M:Integer;Rec:TTileMeshRec;RoofX,RoofZ:Single;
 begin
@@ -5596,6 +5846,8 @@ begin
     SetLength(Trees,Mdl.TreeCount);
     PlaceCachedTrees(Mdl,Delta,AKx,Ground,Trees,0,Stats);
     Soundscape:=TSoundscapeField.Create(Mdl,AKx,True,False);
+    if Length(Mdl.Manholes)>0 then Covers:=TPreparedManholes.Create(Mdl.Manholes,AKx);
+    if Extras<>nil then Roadside:=TPreparedRoadside.Create(Mdl,Delta,AKx,Ground,Extras^);
     if not PrepareBuildings then Exit;
 
     RoofX:=Frac(-Mdl.Origin.Lon*Proj.MetersPerDegreeLon/4.0);
@@ -5617,12 +5869,14 @@ begin
     if (Buildings<>nil) and (Buildings.TriangleCount>0) then
       Facade:=TBuildingFacadeData.Create(Buildings,True,Ground,Delta.X,Delta.Z,
         ScaleFacadeLayouts(Mdl.FacadeLayouts,AKx),Mdl.BuildingTints,FacadePanels(Mdl,Delta,AKx));
+    if Facade<>nil then Facade.PrepareDetailBatches(True);
     BuildingsPrepared:=True;
   finally Builder.Free;Ground.Free end;
 end;
 
 destructor TPreparedTileFeatures.Destroy;
 begin
+  Roadside.Free;Covers.Free;
   Facade.Free; Buildings.Free; Soundscape.Free;
   inherited;
 end;
@@ -5639,7 +5893,7 @@ end;
 
 constructor TPreparedCachedGround.Create(const Models:TTileModelArray;
   const Origin:TLatLon;const ScaleX:array of Double;ManualScaleLat:Double;HeightmapZoom:Integer;
-  PrepareBuildings:Boolean);
+  PrepareBuildings:Boolean;Extras:PTileFeatureOptions);
 var T,M:Integer;Proj:TLocalProjection;Rec:TTileMeshRec;
     Grid:TGeoTileGrid;TileOrigin:TVector3;
 begin
@@ -5679,7 +5933,7 @@ begin
            FTiles[T][M].Composite,Models[T],TileOrigin);
       end;
       FFeatures[T]:=TPreparedTileFeatures.Create(Models[T],FTiles[T],TileOrigin,
-        ScaleX[T],Proj,PrepareBuildings);
+        ScaleX[T],Proj,PrepareBuildings,Extras);
     end;
   finally Grid.Free;Proj.Free end;
 end;
@@ -5690,6 +5944,7 @@ begin
   for T:=0 to High(FFeatures) do FFeatures[T].Free;
   for T:=0 to High(FTiles)do for M:=0 to High(FTiles[T])do begin
     FTiles[T][M].Composite.Free;
+    FTiles[T][M].Retired.Free;
     FTiles[T][M].RoadSurface.Free;
     FTiles[T][M].Geometry.Free;
     FTiles[T][M].ContactIndex.Free;
@@ -5712,6 +5967,15 @@ begin
   Road.Free;Geo.Free;Contact.Free;
 end;
 
+procedure TPreparedCachedGround.RetireComposite(TileIndex,MeshIndex:Integer;
+  var Composite:TGroundCompositeMesh);
+begin
+  { Take is single-use. The worker can release the original pool and
+    its spatial index after the render thread has bound the arrays. }
+  FTiles[TileIndex][MeshIndex].Retired:=Composite;
+  Composite:=nil;
+end;
+
 function TPreparedCachedGround.Take(TileIndex,MeshIndex:Integer;
   out Composite:TGroundCompositeMesh;var Curbs:TCurbMesh;out CurbStart:Integer;
   out RoadSurface:TPreparedRoadSurface;out Geometry:TPreparedGroundGeometry;
@@ -5727,14 +5991,19 @@ begin
   Composite:=FTiles[TileIndex][MeshIndex].Composite;
   CurbStart:=FTiles[TileIndex][MeshIndex].CurbStart;
   BaseV:=Length(Curbs.Positions);BaseI:=Length(Curbs.Indices);
-  N:=Length(FTiles[TileIndex][MeshIndex].Curbs.Positions);
-  SetLength(Curbs.Positions,BaseV+N);
-  if N>0 then Move(FTiles[TileIndex][MeshIndex].Curbs.Positions[0],
-    Curbs.Positions[BaseV],N*SizeOf(TVector3));
-  N:=Length(FTiles[TileIndex][MeshIndex].Curbs.Indices);
-  SetLength(Curbs.Indices,BaseI+N);
-  for I:=0 to N-1 do
-    Curbs.Indices[BaseI+I]:=FTiles[TileIndex][MeshIndex].Curbs.Indices[I]+BaseV;
+  if (BaseV=0) and (BaseI=0) then begin
+    Curbs.Positions:=FTiles[TileIndex][MeshIndex].Curbs.Positions;
+    Curbs.Indices:=FTiles[TileIndex][MeshIndex].Curbs.Indices;
+  end else begin
+    N:=Length(FTiles[TileIndex][MeshIndex].Curbs.Positions);
+    SetLength(Curbs.Positions,BaseV+N);
+    if N>0 then Move(FTiles[TileIndex][MeshIndex].Curbs.Positions[0],
+      Curbs.Positions[BaseV],N*SizeOf(TVector3));
+    N:=Length(FTiles[TileIndex][MeshIndex].Curbs.Indices);
+    SetLength(Curbs.Indices,BaseI+N);
+    for I:=0 to N-1 do
+      Curbs.Indices[BaseI+I]:=FTiles[TileIndex][MeshIndex].Curbs.Indices[I]+BaseV;
+  end;
   FTiles[TileIndex][MeshIndex].Composite:=nil;
   FTiles[TileIndex][MeshIndex].Curbs:=Default(TCurbMesh);
   RoadSurface:=FTiles[TileIndex][MeshIndex].RoadSurface;
@@ -5745,6 +6014,67 @@ begin
   FTiles[TileIndex][MeshIndex].ContactIndex:=nil;
 end;
 
+destructor TTileGraphDraft.Destroy;
+var I:Integer;
+begin
+  { Transferred nodes are nil. A cancelled tile or changed graphics
+    settings leave only unparented, unpublished nodes here. }
+  for I:=0 to High(FParts) do with FParts[I] do begin
+    Details.Free;Buildings.Free;Tunnel.Free;Poi.Free;
+  end;
+  inherited;
+end;
+
+function TTileGraphDraft.Find(Index:Integer;Features:TPreparedTileFeatures):PPart;
+begin
+  Result:=nil;
+  if (Features<>nil) and (Index>=0) and (Index<Length(FParts)) and
+    (FParts[Index].Features=Features) then Result:=@FParts[Index];
+end;
+
+function TTileGraphDraft.Advance(Data:TPreparedCachedGround;Cache:TCachedAssemblyResources;
+  const Sun:TVector3):Boolean;
+const Stages=3;
+var I,Pass:Integer;Ready:TPreparedTileFeatures;Street:TPreparedRoadside;
+    Flags:TTileFeatureOptions;Part:PPart;
+begin
+  Result:=True;
+  if (Data=nil) or (Cache=nil) then Exit;
+  if FNext=0 then SetLength(FParts,Length(Data.FFeatures));
+  Flags:=CaptureTileFeatureOptions(Cache);
+  while FNext<Length(FParts)*Stages do begin
+    I:=FNext div Stages;Pass:=FNext mod Stages;Inc(FNext);
+    Ready:=Data.FFeatures[I];
+    if Ready=nil then Continue;
+    Part:=@FParts[I];Part^.Features:=Ready;
+    Street:=Ready.Roadside;
+    if (Street<>nil) and not Street.Matches(Flags) then Street:=nil;
+    case Pass of
+      0:begin
+        if not (Ready.BuildingsPrepared and RenderBuildingsActive and
+          RenderRoadsActive and RenderLanduseActive and (tfTunnel in Flags.Enabled)) or
+          (Ready.Buildings=nil) or (Ready.Buildings.TriangleCount=0) or (Ready.Facade=nil) then Continue;
+        Part^.NativeShadow:=BuildingShadowsActive;
+        Part^.Buildings:=BuildBuildingCompositeShape(Ready.Buildings,Cache.BuildAtlas,-Sun,
+          Part^.Details,nil,nil,0,0,nil,nil,Ready.Facade);
+      end;
+      1:begin
+        if (Street=nil) or (Street.Tunnel=nil) or (Street.Tunnel.TriangleCount=0) or
+          not (tfTunnel in Flags.Enabled) then Continue;
+        if (Part^.Buildings<>nil) and (Part^.NativeShadow<>BuildingShadowsActive) then Continue;
+        Part^.NativeShadow:=BuildingShadowsActive;
+        Part^.Tunnel:=BuildBuildingCompositeShape(Street.Tunnel,Cache.BuildAtlas,-Sun,nil);
+      end;
+      2:begin
+        if (Street=nil) or (Street.Poi=nil) or not (tfPoi in Flags.Enabled) then Continue;
+        Part^.Poi:=Street.Poi.Consume(Cache.AccessoryAtlas,Part^.Phase,Part^.Count);
+        Part^.WithPoi:=True;
+      end;
+    end;
+    Exit(False);
+  end;
+end;
+
 class function TSceneAssembler.AssembleCachedTiles(
   const Models: TTileModelArray; const AOrigin: TLatLon;
   AHeightmapZoom: Integer;
@@ -5752,7 +6082,8 @@ class function TSceneAssembler.AssembleCachedTiles(
   const APreviews: array of TTilePreviewData;
   LogProc: TLogProc; ACache: TCachedAssemblyResources;
   AWarmupOnly: Boolean; AManualScaleLat: Double;
-  PreparedGround:TPreparedCachedGround): TAssembledScenes;
+  PreparedGround:TPreparedCachedGround;
+  const Parked:TVehicleBatchBuilders; Draft:TTileGraphDraft): TAssembledScenes;
 var
   Proj:  TLocalProjection;
   Grid:  TGeoTileGrid;
@@ -6327,6 +6658,7 @@ var
     BldBuilder:    TGroundCompositeBuilder;
     BldComp:       TGroundCompositeMesh;
     BldShape: TShapeNode;
+    Part:TTileGraphDraft.PPart;
     BldDetailCollision: TCollisionNode;
     UseBldComp,UseReadyBuildings:Boolean;
     TileFacade:TBuildingFacadeData;
@@ -6334,24 +6666,10 @@ var
     { Трубы туннелей: та же бетонная геометрия стен, но в СВОЙ композит/
       шейп с ShadowCaster=False — подземная труба не отбрасывает тень на
       композит земли (маршрутка Material=smkTunnelWall из якорей). }
-    BldTunBuilder: TGroundCompositeBuilder;
-    BldTunComp:    TGroundCompositeMesh;
-    BldTunShape:   TShapeNode;
-    { Solid walls must write depth. The rail/chain batch keeps fractional
-      coverage even when the main framebuffer is single-sampled. }
-    FncBuilder:    array[Boolean] of TGroundCompositeBuilder;
-    OpenFence:     Boolean;
-    FncComp:       TGroundCompositeMesh;
-    FncShape:      TShapeNode;
-    UseFncComp:    Boolean;
-    FncPal:        Integer;
-    FncPlain:      TMesh;
-    { Plate composite accumulation — same pattern, single material. }
-    PltBuilder:    TGroundCompositeBuilder;
-    PltComp:       TGroundCompositeMesh;
-    PltShape:      TShapeNode;
-    UsePltComp:    Boolean;
-    PltPlain:      TMesh;
+    BldTunShape,FncShape,PltShape:TShapeNode;
+    OpenFence:Boolean;
+    Street,LocalStreet:TPreparedRoadside;
+    StreetOptions:TTileFeatureOptions;
     LodGround: TAbstractChildNode;
     GroundPlacement:TTransformNode;
     GroundOriginEffect:TEffectNode;
@@ -6410,20 +6728,19 @@ var
     { Settings and resource availability may have changed since queueing. }
     UseReadyBuildings:=UseBldComp and (Ready<>nil) and Ready.BuildingsPrepared
       and RenderBuildingsActive and RenderRoadsActive and RenderLanduseActive;
+    Part:=nil;
+    if Draft<>nil then Part:=Draft.Find(ModelIndex,Ready);
+    if (Part<>nil) and (Part^.Buildings<>nil) and
+      (Part^.NativeShadow<>BuildingShadowsActive) then UseReadyBuildings:=False;
     BldBuilder:=nil;
     if UseBldComp and not UseReadyBuildings then
       BldBuilder:=TGroundCompositeBuilder.Create('building_composite',0.999);
-    BldTunBuilder := nil;   { лениво — только если в тайле есть трубы туннелей }
-
-    UseFncComp := (ACache <> nil) and (ACache.FenceAtlas <> nil)
-                  and (ACache.FenceAtlas.DiffuseUrl <> '');
-    FncBuilder[False]:=nil;FncBuilder[True]:=nil;
-
-    UsePltComp := (ACache <> nil) and (ACache.PlateAtlas <> nil)
-                  and (ACache.PlateAtlas.Url <> '');
-    PltBuilder := nil;
-    if UsePltComp then
-      PltBuilder := TGroundCompositeBuilder.Create('plate_composite', 0.999);
+    Street:=nil;
+    LocalStreet:=nil;
+    StreetOptions:=CaptureTileFeatureOptions(ACache);
+    if (Ready<>nil) and (Ready.Roadside<>nil) and Ready.Roadside.Matches(StreetOptions) then
+      Street:=Ready.Roadside;
+    try
 
     for Mi := 0 to Mdl.MeshCount - 1 do
     begin
@@ -6599,42 +6916,34 @@ var
           end;
         finally
           PreparedRoad.Free;PreparedGeometry.Free;PreparedContact.Free;
-          Comp.Free;
+          if HasPreparedGround then PreparedGround.RetireComposite(ModelIndex,Mi,Comp)
+          else Comp.Free;
         end;
       end
       else if Rec.Material = smkTunnelWall then
       begin
-        { Труба туннеля: бетон стен (палитра 2, как в Osm3dGeomTunnels),
-          но шейп с ShadowCaster=False — труба под землёй, её тень на
-          композите — артефакт-полоса вдоль трассы туннеля. }
+        if UseBldComp then begin
+          Inc(TotBuilding);
+          Continue;
+        end;
         PlainCopy := ShiftedMeshCopy(Rec.Mesh, Delta, AKx);
         try
-          if UseBldComp then
+          BShape:=ExtractArchitectureFallback(PlainCopy);
+          if BShape<>nil then begin
+            (BShape.Geometry as TIndexedFaceSetNode).Solid:=False;
+            (BShape.Appearance as TAppearanceNode).ShadowCaster:=False;
+            Result.AddChildren(BShape);
+            PushLod(LodBld,LodBldN,BShape);
+          end;
+          BShape := BuildBuildingShapeCached(PlainCopy,
+            smkBuildingWall2, uvWallVertical, 2, False);
+          if BShape <> nil then
           begin
-            if BldTunBuilder = nil then
-              BldTunBuilder := TGroundCompositeBuilder.Create('building_composite_tunnel', 0.999);
-            BldTunBuilder.Append(PlainCopy, MaterialIdForBuilding(2, False));
+            (BShape.Geometry as TIndexedFaceSetNode).Solid:=False;
+            (BShape.Appearance as TAppearanceNode).ShadowCaster := False;
+            Result.AddChildren(BShape);
+            PushLod(LodBld, LodBldN, BShape);
             Inc(TotBuilding);
-          end
-          else
-          begin
-            BShape:=ExtractArchitectureFallback(PlainCopy);
-            if BShape<>nil then begin
-              (BShape.Geometry as TIndexedFaceSetNode).Solid:=False;
-              (BShape.Appearance as TAppearanceNode).ShadowCaster:=False;
-              Result.AddChildren(BShape);
-              PushLod(LodBld,LodBldN,BShape);
-            end;
-            BShape := BuildBuildingShapeCached(PlainCopy,
-              smkBuildingWall2, uvWallVertical, 2, False);
-            if BShape <> nil then
-            begin
-              (BShape.Geometry as TIndexedFaceSetNode).Solid:=False;
-              (BShape.Appearance as TAppearanceNode).ShadowCaster := False;
-              Result.AddChildren(BShape);
-              PushLod(LodBld, LodBldN, BShape);
-              Inc(TotBuilding);
-            end;
           end;
         finally
           PlainCopy.Free;
@@ -6669,53 +6978,25 @@ var
           end;
         finally PlainCopy.Free end;
       end
-      else if (Rec.Material >= smkFence0)
-          and (Rec.Material <= smkFence5) then
+      else if Rec.Material=smkRoadFurniture then
       begin
-        FncPal := Ord(Rec.Material) - Ord(smkFence0);
-        FncPlain := ShiftedMeshCopy(Rec.Mesh, Delta, AKx, Mdl);
-        try
-          { Fences carry UV (length/uvWidth, height 0..1) in the mesh —
-            the FS uses it verbatim, no bake. Append copies geometry into
-            the pool, so FncPlain can be freed right after. With no atlas
-            (UseFncComp=False) fences are simply skipped — the fence
-            composite has no per-palette legacy fallback. }
-          if UseFncComp then begin
-            OpenFence:=FncPal in [FENCE_MAT_CHAINLINK,FENCE_MAT_METAL];
-            if FncBuilder[OpenFence]=nil then
-              FncBuilder[OpenFence]:=TGroundCompositeBuilder.Create('fence_composite',0.999);
-            FncBuilder[OpenFence].Append(FncPlain,MaterialIdForFence(FncPal));
-          end;
-        finally
-          FncPlain.Free;
+        BShape:=TShapeNode.Create(ROAD_FURNITURE_SHAPE);
+        if Street<>nil then begin
+          BShape.Geometry:=Street.Furniture[Mi].Consume(True);
+          with Street.Furniture[Mi] do
+            if not FBox.IsEmpty then BShape.BBox:=FBox;
+        end
+        else begin
+          PlainCopy:=ShiftedMeshCopy(Rec.Mesh,Delta,AKx);
+          try BShape.Geometry:=TMeshToX3D.CreateGeometry(PlainCopy,True,uvFromMesh)
+          finally PlainCopy.Free end;
         end;
+        ApplyRoadFurnitureMaterial(BShape);
+        if BShape.Geometry<>nil then BShape.Geometry.MetadataBoolean['castle.staticMeshWorker']:=True;
+        Result.AddChildren(BShape);
       end
-      else if Rec.Material = smkPlate then
-      begin
-        { Plates carry glyph UV (and sentinel UV on backplate verts) in the
-          mesh — the FS uses it verbatim. Append copies geometry into the pool,
-          so PltPlain can be freed right after. With no atlas URL
-          (UsePltComp=False) plates are skipped (no legacy fallback). }
-        PltPlain := ShiftedMeshCopy(Rec.Mesh, Delta, AKx);
-        try
-          if UsePltComp then begin
-            FitApproachSigns(PltPlain,ACache.PlateAtlas,Mdl,GpuGround,Delta,AKx);
-            PltBuilder.Append(PltPlain, 0);
-          end;
-        finally
-          PltPlain.Free;
-        end;
-      end
-      else if Rec.Material = smkRoadFurniture then
-      begin
-        PlainCopy:=ShiftedMeshCopy(Rec.Mesh,Delta,AKx);
-        try
-          BShape:=TShapeNode.Create(ROAD_FURNITURE_SHAPE);
-          BShape.Geometry:=TMeshToX3D.CreateGeometry(PlainCopy,True,uvFromMesh);
-          ApplyRoadFurnitureMaterial(BShape);
-          Result.AddChildren(BShape);
-        finally PlainCopy.Free end;
-      end
+      else if (Rec.Material=smkPlate) or
+        ((Rec.Material>=smkFence0) and (Rec.Material<=smkFence5)) then Continue
       else if Copy(Rec.Name, 1, 8) = 'landuse_' then
       begin
         { Landuse surface not folded into the composite — name carries
@@ -6761,8 +7042,13 @@ var
         else TileFacade:=TBuildingFacadeData.Create(BldComp,True,GpuGround,Delta.X,Delta.Z,
           ScaleFacadeLayouts(Mdl.FacadeLayouts,AKx),Mdl.BuildingTints,FacadePanels(Mdl,Delta,AKx));
         try
-          BldShape:=BuildBuildingCompositeShape(BldComp,ACache.BuildAtlas,-ASunDir,
-            BldDetailCollision,nil,nil,0,0,nil,nil,TileFacade);
+          if UseReadyBuildings and (Part<>nil) and (Part^.Buildings<>nil) then begin
+            BldShape:=Part^.Buildings;Part^.Buildings:=nil;
+            BldDetailCollision:=Part^.Details;Part^.Details:=nil;
+          end else begin
+            BldShape:=BuildBuildingCompositeShape(BldComp,ACache.BuildAtlas,-ASunDir,
+              BldDetailCollision,nil,nil,0,0,nil,nil,TileFacade);
+          end;
           CurbVertices.EntryPads:=TileFacade.TileEntryPads(AKx);
         finally
           if not UseReadyBuildings then TileFacade.Free;
@@ -6770,6 +7056,7 @@ var
         if BldShape <> nil then
           begin
             BldShape.X3DName := 'AtlasBuildingComposite';
+            BldShape.Geometry.MetadataBoolean['castle.staticMeshWorker']:=True;
             Result.AddChildren(BldShape);
             PushLod(LodBld, LodBldN, BldShape);
           end;
@@ -6786,63 +7073,43 @@ var
 
     { Трубы туннелей — свой композит-шейп с ShadowCaster=False (бетон тех
       же атласов, но без тени на композите земли). }
-    if BldTunBuilder <> nil then
-    begin
-      BldTunComp := BldTunBuilder.Finalize(nil);
-      FreeAndNil(BldTunBuilder);
-      try
-        if (BldTunComp <> nil) and (BldTunComp.TriangleCount > 0) then
-        begin
-          BldTunShape := BuildBuildingCompositeShape(BldTunComp,
-            ACache.BuildAtlas, -ASunDir, nil);
-          if BldTunShape <> nil then
-          begin
-            BldTunShape.X3DName := 'TunnelComposite';
-            (BldTunShape.Geometry as TIndexedFaceSetNode).Solid:=False;
-            (BldTunShape.Appearance as TAppearanceNode).ShadowCaster := False;
-            Result.AddChildren(BldTunShape);
-            PushLod(LodBld, LodBldN, BldTunShape);
-          end;
-        end;
-      finally
-        BldTunComp.Free;
+    { Synchronous editor path, or a setting changed during preparation.
+      Furniture was already attached in source order. }
+    if Street=nil then begin
+      Exclude(StreetOptions.Enabled,tfFurniture);
+      LocalStreet:=TPreparedRoadside.Create(Mdl,Delta,AKx,GpuGround,StreetOptions);
+      Street:=LocalStreet;
+    end;
+    if (Street.Tunnel<>nil) and (Street.Tunnel.TriangleCount>0) then begin
+      if (Part<>nil) and (Part^.Tunnel<>nil) and (Street=Ready.Roadside) and
+        (Part^.NativeShadow=BuildingShadowsActive) then begin
+        BldTunShape:=Part^.Tunnel;Part^.Tunnel:=nil;
+      end else
+        BldTunShape:=BuildBuildingCompositeShape(Street.Tunnel,ACache.BuildAtlas,-ASunDir,nil);
+      if BldTunShape <> nil then
+      begin
+        BldTunShape.X3DName := 'TunnelComposite';
+        BldTunShape.Geometry.MetadataBoolean['castle.staticMeshWorker']:=True;
+        (BldTunShape.Geometry as TIndexedFaceSetNode).Solid:=False;
+        (BldTunShape.Appearance as TAppearanceNode).ShadowCaster := False;
+        Result.AddChildren(BldTunShape);
+        PushLod(LodBld, LodBldN, BldTunShape);
       end;
     end;
-
-    for OpenFence:=False to True do if FncBuilder[OpenFence]<>nil then
-    begin
-      try
-        FncComp:=FncBuilder[OpenFence].Finalize(nil);
-      finally
-        FreeAndNil(FncBuilder[OpenFence]);
+    { Keep solid and cutout fences in separate depth passes. }
+    for OpenFence:=False to True do
+      if (Street.Fences[OpenFence]<>nil) and (Street.Fences[OpenFence].TriangleCount>0) then begin
+        FncShape:=BuildFenceCompositeShape(Street.Fences[OpenFence],ACache.FenceAtlas,-ASunDir,nil,OpenFence);
+        if FncShape<>nil then begin
+        FncShape.Geometry.MetadataBoolean['castle.staticMeshWorker']:=True;
+        Result.AddChildren(FncShape);
       end;
-      try
-        if (FncComp<>nil) and (FncComp.TriangleCount>0) then begin
-          FncShape:=BuildFenceCompositeShape(FncComp,ACache.FenceAtlas,-ASunDir,nil,OpenFence);
-          if FncShape<>nil then Result.AddChildren(FncShape);
-        end;
-      finally
-        FncComp.Free;
       end;
-    end;
-
-    { One shape (one draw call) for all plates of this tile. Like the fence
-      composite, BuildPlateCompositeShape copies geometry into X3D nodes, so
-      PltComp can be freed after the shape is built. }
-    if PltBuilder <> nil then
-    begin
-      PltComp := PltBuilder.Finalize(nil);
-      FreeAndNil(PltBuilder);
-      try
-        if (PltComp <> nil) and (PltComp.TriangleCount > 0) then
-        begin
-          PltShape := BuildPlateCompositeShape(PltComp,
-            ACache.PlateAtlas, -ASunDir, nil);
-          if PltShape <> nil then
-            Result.AddChildren(PltShape);
-        end;
-      finally
-        PltComp.Free;
+    if (Street.Plates<>nil) and (Street.Plates.TriangleCount>0) then begin
+      PltShape:=BuildPlateCompositeShape(Street.Plates,ACache.PlateAtlas,-ASunDir,nil);
+      if PltShape<>nil then begin
+        PltShape.Geometry.MetadataBoolean['castle.staticMeshWorker']:=True;
+        Result.AddChildren(PltShape);
       end;
     end;
 
@@ -6853,14 +7120,18 @@ var
           if ACache.FVehicleCatalogue=nil then ACache.FVehicleCatalogue:=AcquireVehicleCatalogue;
         finally LeaveCriticalSection(ACache.FShadowLock) end;
       end;
-      PoiBatch:=BuildVehicleBatch(Mdl.Vehicles,AKx);
+      PoiBatch:=nil;
+      if (ModelIndex<Length(Parked)) and (Parked[ModelIndex]<>nil) then
+        PoiBatch:=Parked[ModelIndex].Take(Mdl.Vehicles,AKx);
+      if PoiBatch=nil then PoiBatch:=BuildVehicleBatch(Mdl.Vehicles,AKx);
       if PoiBatch<>nil then begin
         PoiXform:=TTransformNode.Create;PoiXform.Translation:=Delta;
         PoiXform.AddChildren(PoiBatch);Result.AddChildren(PoiXform);
       end;
     end;
     if (RenderRoadsActive or RenderLanduseActive) and (Length(Mdl.Manholes)>0) then begin
-      PoiBatch:=BuildManholeNode(Mdl.Manholes,AKx);
+      if (Ready<>nil) and (Ready.Covers<>nil) then PoiBatch:=Ready.Covers.Consume
+      else PoiBatch:=BuildManholeNode(Mdl.Manholes,AKx);
       if PoiBatch<>nil then begin
         PoiXform:=TTransformNode.Create;PoiXform.Translation:=Delta;
         PoiXform.AddChildren(PoiBatch);Result.AddChildren(PoiXform);
@@ -6872,7 +7143,11 @@ var
       RenderPOI gates both this path and legacy smkPOI meshes above. }
     if RenderPOIActive and RenderPOIBatchingActive then
     begin
-      PoiBatch := BuildPoiBatchNode(Mdl, AKx, ACache.AccessoryAtlas, TmpPhase, PoiInstanceCount, GpuGround);
+      if (Part<>nil) and Part^.WithPoi and (Street=Ready.Roadside) then begin
+        PoiBatch:=Part^.Poi;Part^.Poi:=nil;
+        TmpPhase:=Part^.Phase;PoiInstanceCount:=Part^.Count;
+      end else
+        PoiBatch:=Street.Poi.Consume(ACache.AccessoryAtlas,TmpPhase,PoiInstanceCount);
       if PoiBatch <> nil then
       begin
         PoiXform := TTransformNode.Create;
@@ -6940,6 +7215,9 @@ var
       Inc(TotPOI);
     end;
 
+    finally
+      LocalStreet.Free;
+    end;
     SetLength(LodBld, LodBldN);
     SetLength(LodWater, LodWaterN);
     WrapTileLOD(Result, Delta, AKx, LodGround, LodBld, LodWater, BldDetailCollision,

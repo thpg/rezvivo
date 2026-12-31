@@ -49,6 +49,8 @@ type
   public
     constructor Create(const CacheRoot:string);
     destructor Destroy;override;
+    property PreparedCount:Integer read FIndex;
+    property VariantCount:Integer read FCount;
     function Diagnostics:TJSONObject;
     procedure Invalidate;
     procedure BeginLocalObservation;

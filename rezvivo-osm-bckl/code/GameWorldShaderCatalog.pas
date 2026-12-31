@@ -27,6 +27,8 @@ type
     constructor Create(const AtlasCacheDir:string);
     destructor Destroy;override;
     function Step(Viewport:TCastleViewport):Boolean;
+    function SampleCount:Integer;
+    property PreparedCount:Integer read FIndex;
     function Ready:Boolean;
   end;
 
@@ -253,8 +255,11 @@ begin
   FBuilt:=True;
 end;
 
+function TWorldShaderCatalog.SampleCount:Integer;
+begin Result:=Length(FScenes)+Length(FAssembly.Tiles) end;
+
 function TWorldShaderCatalog.Ready:Boolean;
-begin Result:=FBuilt and(FIndex>=Length(FScenes)+Length(FAssembly.Tiles))end;
+begin Result:=FBuilt and (FIndex>=SampleCount) end;
 
 function TWorldShaderCatalog.Step(Viewport:TCastleViewport):Boolean;
 var S:TCastleScene;I:Integer;

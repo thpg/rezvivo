@@ -31,7 +31,6 @@ interface
 
 uses
   Classes, SysUtils, Math,
-  Generics.Collections,
   CastleVectors, Osm3dDetourTypes,
   Osm3dGeomBuildings,   { TBuildingShadowCaster / TBuildingShadowCasters }
   Osm3dGeoMath;         { PointInPolygonXZ }
@@ -51,10 +50,6 @@ const
 
 type
   TIntegerDynArray = array of Integer;
-  TObstacleCell = record
-    Indices: TIntegerDynArray;
-    Count: Integer;
-  end;
 
   { Compact obstacle used at runtime (and stored on TTileModel).
     Footprint XZ is tile-local on disk / on TTileModel; world-space after
@@ -68,23 +63,40 @@ type
   end;
   TBuildingObstacleArray = array of TBuildingObstacle;
 
+  { Flat tile-local chains are immutable after construction. Offsets into
+    FObs are assigned at publication, so removing one tile never rehashes
+    the footprints of its neighbours. }
+  TObstacleLink=record
+    X,Z,Index,Next:Integer;
+  end;
+  TPreparedObstacleGrid=record
+    Key:Int64;
+    Obstacles:TBuildingObstacleArray;
+    MinX,MinZ,MaxX,MaxZ:Integer;
+    Heads:TIntegerDynArray;
+    Links:array of TObstacleLink;
+  end;
+  TMountedObstacleGrid=record
+    Base:Integer;
+    Grid:TPreparedObstacleGrid;
+  end;
+  TObstacleCursor=record
+    Page,Link:Integer;
+  end;
+
   { Session-wide index: all loaded tiles' buildings. }
   TBuildingObstacleIndex = class
   private
     FObs: array of TBuildingObstacle;
     FCount: Integer;
-    { Spare capacity avoids copying a shared dynamic array for every part. }
-    FCells: specialize TDictionary<Int64, TObstacleCell>;
-    FOriginX, FOriginZ: Single;  { world origin for cell quantisation (0,0 ok) }
-    procedure ClearCells;
-    procedure InsertIntoGrid(AIdx: Integer);
-    function CellKey(CX, CZ: Integer): Int64; inline;
-    procedure WorldToCell(WX, WZ: Single; out CX, CZ: Integer); inline;
+    FPages:array of TMountedObstacleGrid;
+    class procedure WorldToCell(WX,WZ:Single;out CX,CZ:Integer);static;inline;
+    function NextInCell(CX,CZ:Integer;var Cursor:TObstacleCursor;out Idx:Integer):Boolean;
     function FindObstacleAt(WX, WZ: Single; out ObsIdx: Integer;
       Clearance: Single = 0; MinDeckY: Single = UNKNOWN_DECK_Y): Boolean;
   public
-    constructor Create;
-    destructor Destroy; override;
+    class function Prepare(const Arr:TBuildingObstacleArray;ATileKey:Int64):TPreparedObstacleGrid;static;
+    procedure Adopt(const Prepared:TPreparedObstacleGrid);
 
     procedure Clear;
 
@@ -235,86 +247,141 @@ begin
   end;
 end;
 
-constructor TBuildingObstacleIndex.Create;
-begin
-  inherited Create;
-  FCells := specialize TDictionary<Int64, TObstacleCell>.Create;
-  FCount := 0;
-  FOriginX := 0;
-  FOriginZ := 0;
-end;
-
-destructor TBuildingObstacleIndex.Destroy;
-begin
-  Clear;
-  FreeAndNil(FCells);
-  inherited;
-end;
-
-procedure TBuildingObstacleIndex.ClearCells;
-begin
-  FCells.Clear;
-end;
-
 procedure TBuildingObstacleIndex.Clear;
 begin
-  { BUILDING_OBSTACLE }
-  SetLength(FObs, 0);
-  FCount := 0;
-  ClearCells;
+  FPages:=nil;
+  FObs:=nil;
+  FCount:=0;
 end;
 
-function TBuildingObstacleIndex.CellKey(CX, CZ: Integer): Int64;
+class procedure TBuildingObstacleIndex.WorldToCell(WX,WZ:Single;out CX,CZ:Integer);
 begin
-  Result := (Int64(CX) shl 32) xor (Int64(CZ) and $FFFFFFFF);
+  CX:=Floor(WX/BUILDING_OBSTACLE_CELL_M);
+  CZ:=Floor(WZ/BUILDING_OBSTACLE_CELL_M);
 end;
 
-procedure TBuildingObstacleIndex.WorldToCell(WX, WZ: Single; out CX, CZ: Integer);
+function ObstacleBucket(X,Z,Mask:Integer):Integer;inline;
 begin
-  CX := Floor((WX - FOriginX) / BUILDING_OBSTACLE_CELL_M);
-  CZ := Floor((WZ - FOriginZ) / BUILDING_OBSTACLE_CELL_M);
+  Result:=Integer(((Int64(X)*73856093) xor (Int64(Z)*19349663)) and Mask);
 end;
 
-procedure TBuildingObstacleIndex.InsertIntoGrid(AIdx: Integer);
-var
-  CX0, CZ0, CX1, CZ1, CX, CZ: Integer;
-  Key: Int64;
-  Cell: TObstacleCell;
+class function TBuildingObstacleIndex.Prepare(const Arr:TBuildingObstacleArray;
+  ATileKey:Int64):TPreparedObstacleGrid;
+const MaxPageLinks=1024*1024;
+var I,X,Z,X0,X1,Z0,Z1,H,N,Mask:Integer;
+    CellWidth,CellHeight:Int64;
 begin
-  with FObs[AIdx] do
-  begin
-    WorldToCell(MinX, MinZ, CX0, CZ0);
-    WorldToCell(MaxX, MaxZ, CX1, CZ1);
+  Result:=Default(TPreparedObstacleGrid);
+  if Length(Arr)=0 then Exit;
+  Result.Key:=ATileKey;
+  Result.Obstacles:=Arr;
+  Result.MinX:=High(Integer);Result.MinZ:=High(Integer);
+  Result.MaxX:=Low(Integer);Result.MaxZ:=Low(Integer);
+  N:=0;
+  for I:=0 to High(Arr) do begin
+    WorldToCell(Arr[I].MinX,Arr[I].MinZ,X0,Z0);
+    WorldToCell(Arr[I].MaxX,Arr[I].MaxZ,X1,Z1);
+    Result.MinX:=Min(Result.MinX,X0);Result.MinZ:=Min(Result.MinZ,Z0);
+    Result.MaxX:=Max(Result.MaxX,X1);Result.MaxZ:=Max(Result.MaxZ,Z1);
+    { A country-scale footprint, or bad bounds in an old cache, must
+      never allocate a world-size grid. Only that page falls back to
+      testing its small list of boxes in the original order. }
+    CellWidth:=Int64(X1)-X0+1;
+    CellHeight:=Int64(Z1)-Z0+1;
+    if (CellWidth<=0) or (CellHeight<=0) then Continue;
+    if (CellWidth>MaxPageLinks) or (CellHeight>MaxPageLinks) or
+       (CellWidth*CellHeight>MaxPageLinks-N) then Exit;
+    Inc(N,CellWidth*CellHeight);
   end;
-  for CZ := CZ0 to CZ1 do
-    for CX := CX0 to CX1 do
-    begin
-      Key := CellKey(CX, CZ);
-      if not FCells.TryGetValue(Key, Cell) then Cell := Default(TObstacleCell);
-      if Cell.Count = Length(Cell.Indices) then
-        SetLength(Cell.Indices, Max(4, Cell.Count * 2));
-      Cell.Indices[Cell.Count] := AIdx;
-      Inc(Cell.Count);
-      FCells.AddOrSetValue(Key, Cell);
+  Mask:=7;
+  while Mask<N do Mask:=Mask*2+1;
+  SetLength(Result.Heads,Mask+1);
+  SetLength(Result.Links,N);
+  { Prepending in reverse order preserves the original first-hit and
+    equal-distance tie rules, including overlapping buildings. }
+  N:=0;
+  for I:=High(Arr) downto 0 do begin
+    WorldToCell(Arr[I].MinX,Arr[I].MinZ,X0,Z0);
+    WorldToCell(Arr[I].MaxX,Arr[I].MaxZ,X1,Z1);
+    for Z:=Z0 to Z1 do for X:=X0 to X1 do begin
+      H:=ObstacleBucket(X,Z,Mask);
+      Result.Links[N].X:=X;Result.Links[N].Z:=Z;
+      Result.Links[N].Index:=I;Result.Links[N].Next:=Result.Heads[H];
+      Inc(N);Result.Heads[H]:=N;
     end;
+  end;
 end;
 
-procedure TBuildingObstacleIndex.AddObstacles(const Arr: TBuildingObstacleArray;
-  ATileKey: Int64);
-var
-  I, Base: Integer;
+procedure TBuildingObstacleIndex.Adopt(const Prepared:TPreparedObstacleGrid);
+var I,Page,Start,N:Integer;
+    Joined:TPreparedObstacleGrid;
 begin
-  { BUILDING_OBSTACLE }
-  if Length(Arr) = 0 then Exit;
-  Base := FCount;
-  FCount := FCount + Length(Arr);
-  SetLength(FObs, FCount);
-  for I := 0 to High(Arr) do
-  begin
-    FObs[Base + I] := Arr[I];
-    FObs[Base + I].TileKey := ATileKey;
-    InsertIntoGrid(Base + I);
+  if Length(Prepared.Obstacles)=0 then Exit;
+  Page:=Length(FPages);SetLength(FPages,Page+1);
+  FPages[Page].Base:=FCount;
+  FPages[Page].Grid:=Prepared;
+  N:=FCount+Length(Prepared.Obstacles);
+  if N>Length(FObs) then SetLength(FObs,Max(N,Length(FObs)+Length(FObs) div 2));
+  for I:=0 to High(Prepared.Obstacles) do begin
+    FObs[FCount]:=Prepared.Obstacles[I];
+    FObs[FCount].TileKey:=Prepared.Key;
+    Inc(FCount);
   end;
+  { Only the cell chains need to survive along with the session array. }
+  FPages[Page].Grid.Obstacles:=nil;
+  { The editor and procedural sources may append one rectangle at a
+    time. Combine adjacent runs of the same tile in powers of two.
+    Normal publication of one prepared page per tile does no rehash. }
+  Start:=Page;
+  while (Start>0) and (FPages[Start-1].Grid.Key=Prepared.Key) and
+        (FPages[Start].Base-FPages[Start-1].Base<=FCount-FPages[Start].Base) do
+    Dec(Start);
+  if Start<>Page then begin
+    I:=FPages[Start].Base;
+    Joined:=Prepare(Copy(FObs,I,FCount-I),Prepared.Key);
+    Joined.Obstacles:=nil;
+    FPages[Start].Grid:=Joined;
+    SetLength(FPages,Start+1);
+  end;
+end;
+
+procedure TBuildingObstacleIndex.AddObstacles(const Arr:TBuildingObstacleArray;
+  ATileKey:Int64);
+begin
+  Adopt(Prepare(Arr,ATileKey));
+end;
+
+function TBuildingObstacleIndex.NextInCell(CX,CZ:Integer;var Cursor:TObstacleCursor;
+  out Idx:Integer):Boolean;
+var I,Limit:Integer;
+begin
+  while Cursor.Page<Length(FPages) do begin
+    with FPages[Cursor.Page].Grid do begin
+      if Length(Heads)=0 then begin
+        Idx:=FPages[Cursor.Page].Base+Cursor.Link;
+        Inc(Cursor.Link);
+        if Cursor.Page+1<Length(FPages) then Limit:=FPages[Cursor.Page+1].Base
+        else Limit:=FCount;
+        if Idx+1>=Limit then begin Inc(Cursor.Page);Cursor.Link:=0 end;
+        Exit(True);
+      end;
+      if Cursor.Link=0 then begin
+        if (CX>=MinX) and (CX<=MaxX) and (CZ>=MinZ) and (CZ<=MaxZ) then
+          Cursor.Link:=Heads[ObstacleBucket(CX,CZ,High(Heads))];
+      end;
+      while Cursor.Link>0 do begin
+        I:=Cursor.Link-1;
+        Cursor.Link:=Links[I].Next;
+        if (Links[I].X=CX) and (Links[I].Z=CZ) then begin
+          Idx:=FPages[Cursor.Page].Base+Links[I].Index;
+          if Cursor.Link=0 then Inc(Cursor.Page);
+          Exit(True);
+        end;
+      end;
+    end;
+    Inc(Cursor.Page);
+  end;
+  Result:=False;
 end;
 
 procedure TBuildingObstacleIndex.AddFromCasters(
@@ -329,31 +396,28 @@ begin
   RemoveTiles([ATileKey]);
 end;
 
-procedure TBuildingObstacleIndex.RemoveTiles(const TileKeys: array of Int64);
-var
-  I, K, NewN: Integer;
-  Remove: Boolean;
+procedure TBuildingObstacleIndex.RemoveTiles(const TileKeys:array of Int64);
+var I,J,K,First,Last,Pages,NewN:Integer;Remove:Boolean;
 begin
-  { One compaction/rebuild for a whole retiring batch, not per tile. }
-  if (FCount = 0) or (Length(TileKeys) = 0) then Exit;
-  NewN := 0;
-  for I := 0 to FCount - 1 do
-  begin
-    Remove := False;
-    for K := 0 to High(TileKeys) do
-      if FObs[I].TileKey = TileKeys[K] then begin Remove := True; Break end;
-    if not Remove then
-    begin
-      if NewN <> I then FObs[NewN] := FObs[I];
-      Inc(NewN);
-    end;
+  if (FCount=0) or (Length(TileKeys)=0) then Exit;
+  Pages:=0;NewN:=0;
+  for I:=0 to High(FPages) do begin
+    Remove:=False;
+    for K:=0 to High(TileKeys) do
+      if FPages[I].Grid.Key=TileKeys[K] then begin Remove:=True;Break end;
+    if Remove then Continue;
+    First:=FPages[I].Base;
+    if I<High(FPages) then Last:=FPages[I+1].Base else Last:=FCount;
+    if Pages<>I then FPages[Pages]:=FPages[I];
+    FPages[Pages].Base:=NewN;Inc(Pages);
+    if First<>NewN then
+      for J:=First to Last-1 do FObs[NewN+J-First]:=FObs[J];
+    Inc(NewN,Last-First);
   end;
-  if NewN = FCount then Exit;   { nothing removed }
-  ClearCells;
-  SetLength(FObs, NewN);
-  FCount := NewN;
-  for I := 0 to FCount - 1 do
-    InsertIntoGrid(I);
+  if NewN=FCount then Exit;
+  FCount:=NewN;
+  SetLength(FPages,Pages);
+  SetLength(FObs,FCount);
 end;
 
 function PointEdgeDist2(const V, E0, E1: TVector3): Single;
@@ -368,8 +432,8 @@ end;
 function TBuildingObstacleIndex.FindObstacleAt(WX, WZ: Single;
   out ObsIdx: Integer; Clearance, MinDeckY: Single): Boolean;
 var
-  CX, CZ, X0, X1, Z0, Z1, I, J, Idx: Integer;
-  Cell: TObstacleCell;
+  CX, CZ, X0, X1, Z0, Z1, J, Idx: Integer;
+  Cursor:TObstacleCursor;
   P: TVector3;
   Blocked: Boolean;
 begin
@@ -380,12 +444,9 @@ begin
   WorldToCell(WX-Clearance, WZ-Clearance, X0, Z0);
   WorldToCell(WX+Clearance, WZ+Clearance, X1, Z1);
   P := Vector3(WX, 0, WZ);
-  for CZ:=Z0 to Z1 do for CX:=X0 to X1 do
-  if FCells.TryGetValue(CellKey(CX,CZ), Cell) then
-  for I := 0 to Cell.Count - 1 do
-  begin
-    Idx := Cell.Indices[I];
-    if (Idx < 0) or (Idx >= FCount) then Continue;
+  for CZ:=Z0 to Z1 do for CX:=X0 to X1 do begin
+    Cursor:=Default(TObstacleCursor);
+    while NextInCell(CX,CZ,Cursor,Idx) do
     with FObs[Idx] do
     begin
       if MaxY+BUILDING_ROUTE_CLEARANCE_M<MinDeckY then Continue;
@@ -536,7 +597,7 @@ function TBuildingObstacleIndex.ConstrainBoxMove(const From,Forward,HalfSize:TVe
 var P,Move,Dir,Normal,Correction,Original:TVector3; Pass:Integer;
   HalfX,HalfZ,Width,Long,HitT,Along,T:Double;
   function Scan(Depenetrate:Boolean):Boolean;
-  var X0,X1,Z0,Z1,CX,CZ,OX,OZ,Idx,I,J:Integer; Cell:TObstacleCell;
+  var X0,X1,Z0,Z1,CX,CZ,OX,OZ,Idx,J:Integer; Cursor:TObstacleCursor;
     QueryMinX,QueryMaxX,QueryMinZ,QueryMaxZ,Fraction,Best:Double; Push,N:TVector3;
   begin
     Result:=False;HitT:=1;Best:=1e30;
@@ -546,10 +607,9 @@ var P,Move,Dir,Normal,Correction,Original:TVector3; Pass:Integer;
       QueryMinZ:=Min(QueryMinZ,P.Z+Move.Z-HalfZ);QueryMaxZ:=Max(QueryMaxZ,P.Z+Move.Z+HalfZ);
     end;
     WorldToCell(QueryMinX,QueryMinZ,X0,Z0);WorldToCell(QueryMaxX,QueryMaxZ,X1,Z1);
-    for CZ:=Z0 to Z1 do for CX:=X0 to X1 do
-    if FCells.TryGetValue(CellKey(CX,CZ),Cell) then
-    for I:=0 to Cell.Count-1 do begin
-      Idx:=Cell.Indices[I];
+    for CZ:=Z0 to Z1 do for CX:=X0 to X1 do begin
+      Cursor:=Default(TObstacleCursor);
+      while NextInCell(CX,CZ,Cursor,Idx) do
       with FObs[Idx] do begin
         if (Self.FObs[Idx].MaxX<QueryMinX) or (Self.FObs[Idx].MinX>QueryMaxX) or
           (Self.FObs[Idx].MaxZ<QueryMinZ) or (Self.FObs[Idx].MinZ>QueryMaxZ) then Continue;
@@ -633,7 +693,7 @@ var
   Prev: array[0..MaxNodes-1] of Integer;
   Done: array[0..MaxNodes-1] of Boolean;
   NC, OC, X0, X1, Z0, Z1, X, Z, I, J, K, Idx, Best, P, PointCount: Integer;
-  Cell: TObstacleCell;
+  Cursor:TObstacleCursor;
   Seen: Boolean;
   A, B, C, N1, N2, Q: TVector3;
   Area: Double;
@@ -675,11 +735,10 @@ begin
   OC:=0;
   WorldToCell(Min(Start.X,Target.X)-12,Min(Start.Z,Target.Z)-12,X0,Z0);
   WorldToCell(Max(Start.X,Target.X)+12,Max(Start.Z,Target.Z)+12,X1,Z1);
-  for Z:=Z0 to Z1 do for X:=X0 to X1 do
-    if FCells.TryGetValue(CellKey(X,Z),Cell) then
-      for I:=0 to Cell.Count-1 do
+  for Z:=Z0 to Z1 do for X:=X0 to X1 do begin
+    Cursor:=Default(TObstacleCursor);
+    while NextInCell(X,Z,Cursor,Idx) do
       begin
-        Idx:=Cell.Indices[I];
         { Filter before taking up space in the bounded visibility graph.
           A building below a flyover is still solid for the road below. }
         if FObs[Idx].MaxY+Clearance<MinDeckY then Continue;
@@ -689,6 +748,8 @@ begin
         if OC=MaxObstacles then Exit;
         Ids[OC]:=Idx; Inc(OC);
       end;
+  end;
+  { A clear path requires testing all cells in the search rectangle. }
   if ClearLine(Start,Target) then Exit(drClear);
   { The destination needs the same wall clearance as every graph edge.
     A point just outside a footprint can still be unreachable; let route

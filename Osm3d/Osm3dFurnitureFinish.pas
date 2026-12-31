@@ -1,9 +1,11 @@
 unit Osm3dFurnitureFinish;
 {$mode objfpc}{$H+}
 interface
-uses X3DNodes,Osm3dGeomMesh;
+uses X3DNodes,Osm3dGeomMesh,Osm3dStaticGeometry;
 
 { Only the opaque street-furniture batch uses these face coordinates. }
+function PrepareFurnitureFaces(Mesh:TMesh):TStaticFloatArray;
+procedure AttachPreparedFurnitureFinish(Shape:TShapeNode;var Values:TStaticFloatArray);
 procedure AttachFurnitureFinish(Shape:TShapeNode;Mesh:TMesh);
 
 implementation
@@ -70,23 +72,37 @@ const
     '    color.rgb*=wood;'+#10+
     '}';
 
-procedure AttachFurnitureFinish(Shape:TShapeNode;Mesh:TMesh);
-var I,Tag:Integer; UV:TVector2;Values:array of Single;
-    Geo:TIndexedFaceSetNode;Attribute:TFloatVertexAttributeNode;
-    Effect:TEffectNode;Vertex,Fragment:TEffectPartNode;
+function PrepareFurnitureFaces(Mesh:TMesh):TStaticFloatArray;
+var I,Tag:Integer;UV:TVector2;
 begin
-  if (Mesh=nil) or (Shape=nil) or not (Shape.Geometry is TIndexedFaceSetNode) then Exit;
-  Geo:=TIndexedFaceSetNode(Shape.Geometry);
-  SetLength(Values,Mesh.VertexCount*3);
+  Result:=nil;
+  if Mesh=nil then Exit;
+  SetLength(Result,Mesh.VertexCount*3);
   for I:=0 to Mesh.VertexCount-1 do begin
     UV:=Mesh.VertexAt[I].UV;
     { Keep the integer face key constant over both triangles. }
     Tag:=Trunc(UV.X*0.5)*2;
-    Values[3*I]:=UV.X-Tag; Values[3*I+1]:=UV.Y; Values[3*I+2]:=Tag;
+    Result[3*I]:=UV.X-Tag; Result[3*I+1]:=UV.Y; Result[3*I+2]:=Tag;
   end;
+end;
+
+procedure AttachFurnitureFinish(Shape:TShapeNode;Mesh:TMesh);
+var Values:TStaticFloatArray;
+begin
+  if (Mesh=nil) or (Shape=nil) then Exit;
+  Values:=PrepareFurnitureFaces(Mesh);
+  AttachPreparedFurnitureFinish(Shape,Values);
+end;
+
+procedure AttachPreparedFurnitureFinish(Shape:TShapeNode;var Values:TStaticFloatArray);
+var Geo:TIndexedFaceSetNode;Attribute:TFloatVertexAttributeNode;
+    Effect:TEffectNode;Vertex,Fragment:TEffectPartNode;
+begin
+  if (Shape=nil) or not (Shape.Geometry is TIndexedFaceSetNode) then Exit;
+  Geo:=TIndexedFaceSetNode(Shape.Geometry);
   Attribute:=TFloatVertexAttributeNode.Create;
   Attribute.NameField:='rzFurnitureFace';Attribute.NumComponents:=3;
-  Attribute.SetValue(Values);Geo.FdAttrib.Add(Attribute);
+  ConsumeStaticField(Attribute.FdValue,Values);Geo.FdAttrib.Add(Attribute);
   Effect:=TEffectNode.Create; Effect.Language:=slGLSL;
   Vertex:=TEffectPartNode.Create;Vertex.ShaderType:=stVertex;
   Vertex.Contents:='attribute vec3 rzFurnitureFace; varying vec3 vFurniture;'+#10+

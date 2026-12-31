@@ -1,0 +1,1179 @@
+diff --git a/src/base/castleutils_struct_list.inc b/src/base/castleutils_struct_list.inc
+--- a/src/base/castleutils_struct_list.inc
++++ b/src/base/castleutils_struct_list.inc
+@@ -25,6 +25,10 @@
+     This is just TList class from Generics.Collections, with some useful helpers. }
+   {$ifdef FPC}generic{$endif}
+   TStructList<T> = class({$ifdef FPC}specialize{$endif} TList<T>)
++    {$ifdef FPC}
++  private
++    FInternalStaticStorage: Boolean;
++    {$endif}
+   public
+     type
+       PtrT = ^T;
+@@ -37,10 +41,14 @@
+       PTypeList = ^TTypeList;
+ 
+     {$ifdef FPC}
++    destructor Destroy; override;
+     { Move an exclusively owned dynamic array into a new, empty list.
+       Intended for unpublished numeric data, without item notifications.
+       Returns false if the list must be populated through its normal API. }
+     function InternalAdoptArray(var Source: specialize TArray<T>): Boolean;
++    { For a sealed numeric list only. Retain the storage independently of
++      the node lifetime. Count, not capacity, is the valid prefix. }
++    function InternalStaticArray: specialize TArray<T>; inline;
+     {$endif}
+ 
+     { Access the list contents through a pointer to an array of items.
+@@ -177,6 +185,26 @@
+ { TStructList ---------------------------------------------------------------- }
+ 
+ {$ifdef FPC}
++destructor TStructList.Destroy;
++begin
++  { FPC TList.Destroy shrinks Count through DeleteRange. That routine
++    moves the elements into temporary storage and clears the old bytes,
++    even if another thread holds a reference to the dynamic array.
++    Release only our reference for explicitly sealed numeric stores.
++    Other lists retain their ordinary deletion notifications. }
++  if FInternalStaticStorage and not Assigned(OnNotify) then
++    FLength := 0;
++  inherited;
++end;
++
++function TStructList.InternalStaticArray: specialize TArray<T>;
++begin
++  if Assigned(OnNotify) then
++    Exit(Copy(FItems, 0, Count));
++  FInternalStaticStorage := True;
++  Result := FItems;
++end;
++
+ function TStructList.InternalAdoptArray(var Source: specialize TArray<T>): Boolean;
+ begin
+   Result := (Count = 0) and (Capacity = 0) and not Assigned(OnNotify);
+diff --git a/src/scene/castleinternalarraysgenerator.pas b/src/scene/castleinternalarraysgenerator.pas
+--- a/src/scene/castleinternalarraysgenerator.pas
++++ b/src/scene/castleinternalarraysgenerator.pas
+@@ -28,7 +28,13 @@
+     FdValue for rendering. WriteStream must be repeatable after context
+     loss and must write exactly NumComponents floats per element.
+     Unrelated FloatVertexAttribute nodes use the original path. }
++  TCastleFloatStreamSnapshot = class
++    procedure WriteStream(const Dest:Pointer; const Stride:SizeInt); virtual; abstract;
++  end;
++
+   TCastleFloatAttributeStream = class(TFloatVertexAttributeNode)
++    { Optional retained numeric data. Nil keeps the standard generator. }
++    function StaticSnapshot:TCastleFloatStreamSnapshot; virtual;
+     function StreamCount: SizeInt; virtual; abstract;
+     procedure WriteStream(const Dest: Pointer; const Stride: SizeInt); virtual; abstract;
+   end;
+@@ -836,6 +842,11 @@
+   Check(Geometry.InternalCoord(State, FCoord),
+     'TAbstractCoordinateRenderer is only for coordinate-based nodes');
+   CoordIndex := Geometry.CoordIndexField;
++end;
++
++function TCastleFloatAttributeStream.StaticSnapshot: TCastleFloatStreamSnapshot;
++begin
++  Result:=nil;
+ end;
+ 
+ function TArraysGenerator.GenerateArrays: TGeometryArrays;
+diff --git a/src/scene/castleinternalmeshindexranges.pas b/src/scene/castleinternalmeshindexranges.pas
+--- a/src/scene/castleinternalmeshindexranges.pas
++++ b/src/scene/castleinternalmeshindexranges.pas
+@@ -10,6 +10,9 @@
+ uses CastleVectors, CastleBoxes, CastleFrustum, CastleInternalGeometryArrays;
+ 
+ type
++  { Optional strictly increasing triangle ends of spatially coherent opaque
++    groups. The last end must cover the whole index stream. }
++  TOpaqueGroupEnds = array of LongInt;
+   TMeshIndexRange = record
+     First, Count: Cardinal;
+   end;
+@@ -24,6 +27,8 @@
+       end;
+     var
+       FNodes: array of TNode;
++      FBucket: array of Byte;
++      FDepthScale: Single;
+       FRanges: array of TMeshIndexRange;
+       FDrawCounts: array of LongInt;
+       FDrawOffsets: array of Pointer;
+@@ -36,13 +41,15 @@
+       FViewGap: Cardinal;
+       FViewMaxRanges: Integer;
+       FPositiveCorner: array[TFrustumPlane, 0..2] of Byte;
++    procedure FillDrawArrays;
+     procedure AppendRange(const First, Count: Cardinal);
+     procedure SelectNode(const Index: Integer; PlaneMask: Byte);
+     function GetRange(const Index: Integer): TMeshIndexRange;
+     function GetDrawCounts: PLongInt;
+     function GetDrawOffsets: Pointer;
+   public
+-    constructor Create(const Arrays: TGeometryArrays; const Padding: Single);
++    constructor Create(const Arrays: TGeometryArrays; const Padding: Single;
++      const OpaqueGroupEnds: TOpaqueGroupEnds = nil);
+     { Recomputed for each render pass, using that pass's actual matrices.
+       Returned ranges are ascending, non-overlapping, and triangle-aligned. }
+     procedure Select(const Frustum: TFrustum;
+@@ -55,7 +62,9 @@
+     property RangeCount: Integer read FRangeCount;
+     property Ranges[const Index: Integer]: TMeshIndexRange read GetRange;
+     { OpenGL-compatible arrays. Counts are signed 32-bit, offsets are
+-      pointer-sized byte offsets into the unchanged element VBO. }
++      pointer-sized byte offsets into the unchanged element VBO.
++      For explicitly opaque groups, only these two arrays are submitted
++      near first. Ranges[] always retains its original ascending order. }
+     property DrawCounts: PLongInt read GetDrawCounts;
+     property DrawOffsets: Pointer read GetDrawOffsets;
+   end;
+@@ -68,21 +77,29 @@
+   LeafTriangles = 512;
+ 
+ constructor TStaticMeshIndexRanges.Create(const Arrays: TGeometryArrays;
+-  const Padding: Single);
++  const Padding: Single; const OpaqueGroupEnds: TOpaqueGroupEnds);
+ var
+   TriangleCount: Cardinal;
+-
+-  function BuildNode(const FirstTriangle, Count: Cardinal): Integer;
++  Groups, G: Integer;
++
++  function BuildNode(const First, Units: Cardinal): Integer;
+   var
+-    I, VertexIndex, Half: Cardinal;
++    I, VertexIndex, Half, FirstTriangle, Count: Cardinal;
+     Left, Right: Integer;
+     B: TBox3D;
+   begin
+     Result := FNodeCount;
+     Inc(FNodeCount);
++    if Groups > 0 then
++    begin
++      if First=0 then FirstTriangle:=0 else FirstTriangle:=OpaqueGroupEnds[First-1];
++      Count:=Cardinal(OpaqueGroupEnds[First+Units-1])-FirstTriangle;
++    end else begin
++      FirstTriangle:=First; Count:=Units;
++    end;
+     FNodes[Result].First := FirstTriangle * 3;
+     FNodes[Result].Count := Count * 3;
+-    if Count <= LeafTriangles then
++    if (Units=1) or ((Groups=0) and (Count <= LeafTriangles)) then
+     begin
+       B := TBox3D.Empty;
+       for I := FirstTriangle * 3 to (FirstTriangle + Count) * 3 - 1 do
+@@ -90,14 +107,16 @@
+         VertexIndex := Arrays.Indexes[I];
+         B.Include(Arrays.Position(VertexIndex)^);
+       end;
+-      FNodes[Result].Bounds := B.Grow(Max(0, Padding));
++      { Rounding when extracting a normalised plane can put a point
++        exactly on it a fraction of a millimetre outside. }
++      FNodes[Result].Bounds := B.Grow(Max(0.001, Padding));
+       FNodes[Result].Left := -1;
+       FNodes[Result].Right := -1;
+     end else
+     begin
+-      Half := Count div 2;
+-      Left := BuildNode(FirstTriangle, Half);
+-      Right := BuildNode(FirstTriangle + Half, Count - Half);
++      Half := Units div 2;
++      Left := BuildNode(First, Half);
++      Right := BuildNode(First + Half, Units - Half);
+       FNodes[Result].Left := Left;
+       FNodes[Result].Right := Right;
+       B := FNodes[Left].Bounds;
+@@ -117,10 +136,24 @@
+     Exit;
+   end;
+   TriangleCount := FIndexCount div 3;
+-  { A balanced split has less than twice the rounded-up leaf count;
+-    two nodes per leaf fit this conservative reservation. }
+-  SetLength(FNodes, 4 * ((TriangleCount + LeafTriangles - 1) div LeafTriangles));
+-  BuildNode(0, TriangleCount);
++  Groups:=Length(OpaqueGroupEnds);
++  if (Groups<2) or (Groups>16384) or
++     (OpaqueGroupEnds[Groups-1]<>Int64(TriangleCount)) then Groups:=0;
++  for G:=0 to Groups-1 do
++    if (OpaqueGroupEnds[G]<=0) or ((G>0) and
++       (OpaqueGroupEnds[G]<=OpaqueGroupEnds[G-1])) then begin Groups:=0;Break end;
++  if Groups>0 then
++  begin
++    SetLength(FNodes,2*Groups-1);
++    SetLength(FBucket,Groups);
++    BuildNode(0,Groups);
++    FDepthScale:=255/Max(0.01,FNodes[0].Bounds.Size.Length);
++  end else begin
++    { A balanced split has less than twice the rounded-up leaf count;
++      two nodes per leaf fit this conservative reservation. }
++    SetLength(FNodes, 4 * ((TriangleCount + LeafTriangles - 1) div LeafTriangles));
++    BuildNode(0, TriangleCount);
++  end;
+   SetLength(FNodes, FNodeCount);
+   SetLength(FRanges, (FNodeCount + 1) div 2);
+   SetLength(FDrawCounts, Length(FRanges));
+@@ -130,7 +163,7 @@
+ procedure TStaticMeshIndexRanges.AppendRange(const First, Count: Cardinal);
+ var Gap: Cardinal;
+ begin
+-  if FRangeCount > 0 then
++  if (FRangeCount > 0) and (Length(FBucket)=0) then
+   begin
+     Gap := First - (FRanges[FRangeCount - 1].First + FRanges[FRangeCount - 1].Count);
+     if Gap <= FMergeGapIndices then
+@@ -149,9 +182,11 @@
+ procedure TStaticMeshIndexRanges.SelectNode(const Index: Integer; PlaneMask: Byte);
+ var Plane: TFrustumPlane; Bit: Byte; P: PVector4; B: ^TBox3D;
+   X, Y, Z: Byte;
++  V: TVector3;
+ begin
+   Inc(FTestedNodes);
+   B := @FNodes[Index].Bounds;
++  if PlaneMask<>0 then
+   for Plane := Low(Plane) to High(Plane) do
+   begin
+     Bit := 1 shl Ord(Plane);
+@@ -168,9 +203,20 @@
+        P^.Z * B^.Data[1-Z].Z + P^.W > 0 then
+       PlaneMask := PlaneMask and not Bit;
+   end;
+-  if (PlaneMask = 0) or (FNodes[Index].Left < 0) then
+-    AppendRange(FNodes[Index].First, FNodes[Index].Count)
+-  else
++  if ((PlaneMask = 0) and (Length(FBucket)=0)) or (FNodes[Index].Left < 0) then
++  begin
++    if Length(FBucket)<>0 then
++    begin
++      { Clip-space depth increases along the near plane's inward normal.
++        Measure relative to the mesh centre to avoid changing buckets on
++        translation. Never reorder triangles belonging to one group. }
++      P:=@FFrustum.Planes[fpNear];
++      V:=B^.Center-FNodes[0].Bounds.Center;
++      FBucket[FRangeCount]:=EnsureRange(Trunc(128+FDepthScale*
++        (P^.X*V.X+P^.Y*V.Y+P^.Z*V.Z)),0,255);
++    end;
++    AppendRange(FNodes[Index].First, FNodes[Index].Count);
++  end else
+   begin
+     SelectNode(FNodes[Index].Left, PlaneMask);
+     SelectNode(FNodes[Index].Right, PlaneMask);
+@@ -179,7 +225,7 @@
+ 
+ procedure TStaticMeshIndexRanges.Select(const Frustum: TFrustum;
+   const MergeGapTriangles: Cardinal; const MaxDrawRanges: Integer);
+-var Plane: TFrustumPlane; Mask: Byte; I: Integer;
++var Plane: TFrustumPlane; Mask: Byte;
+ begin
+   FViewValid := False;
+   FFrustum := Frustum;
+@@ -199,16 +245,37 @@
+   { A fragmented or almost completely visible mesh is cheaper as its
+     original single draw. This fallback only adds invisible triangles. }
+   if (FRangeCount > Max(1, MaxDrawRanges)) or
+-     ((FRangeCount > 1) and (QWord(FSelectedIndexCount) * 10 >= QWord(FIndexCount) * 9)) then
++     ((Length(FBucket)=0) and (FRangeCount > 1) and (QWord(FSelectedIndexCount) * 10 >= QWord(FIndexCount) * 9)) then
+   begin
+     FRangeCount := 0;
+     FSelectedIndexCount := 0;
+     AppendRange(0, FIndexCount);
+   end;
+-  for I := 0 to FRangeCount - 1 do
+-  begin
+-    FDrawCounts[I] := FRanges[I].Count;
+-    FDrawOffsets[I] := Pointer(PtrUInt(FRanges[I].First) * SizeOf(TGeometryIndex));
++  FillDrawArrays;
++end;
++
++procedure TStaticMeshIndexRanges.FillDrawArrays;
++var Offset:array[Byte] of Integer;
++    I,J,Sum,N:Integer;
++    Ordered:Boolean;
++begin
++  { Stable counting sort with no allocation or changes to the VBO. }
++  Ordered:=(Length(FBucket)<>0) and (FRangeCount>1);
++  if Ordered then
++  begin
++    FillChar(Offset,SizeOf(Offset),0);
++    for I:=0 to FRangeCount-1 do Inc(Offset[FBucket[I]]);
++    Sum:=0;
++    for I:=0 to High(Offset) do begin
++      N:=Offset[I];Offset[I]:=Sum;Inc(Sum,N);
++    end;
++  end;
++  for I:=0 to FRangeCount-1 do
++  begin
++    if Ordered then begin J:=Offset[FBucket[I]];Inc(Offset[FBucket[I]]) end
++    else J:=I;
++    FDrawCounts[J]:=FRanges[I].Count;
++    FDrawOffsets[J]:=Pointer(PtrUInt(FRanges[I].First)*SizeOf(TGeometryIndex));
+   end;
+ end;
+ 
+diff --git a/src/scene/castleinternalrenderer.pas b/src/scene/castleinternalrenderer.pas
+--- a/src/scene/castleinternalrenderer.pas
++++ b/src/scene/castleinternalrenderer.pas
+@@ -176,6 +176,10 @@
+   CastleInternalGeometryArrays, CastleInternalArraysGenerator, CastleRendererInternalShader,
+   CastleRendererInternalTextureEnv, CastleBoxes, CastleTransform, CastleRenderOptions,
+   CastleInternalShadowMaps, CastleInternalMeshIndexRanges, CastleInternalSpatialIndexStream,
++  {$if defined(FPC) and defined(WINDOWS) and not defined(OpenGLES) and not defined(GLIndexesShort)}
++  {$define STATIC_MESH_WORKER}
++  CastleInternalStaticMesh,
++  {$endif}
+   CastleInternalSharedGeometry, CastleInternalResourceWarmup, CastleRenderInstance, CastleRenderInstanceGeometry;
+ 
+ {$define read_interface}
+diff --git a/src/scene/castleinternalrenderer_cache_types.inc b/src/scene/castleinternalrenderer_cache_types.inc
+--- a/src/scene/castleinternalrenderer_cache_types.inc
++++ b/src/scene/castleinternalrenderer_cache_types.inc
+@@ -146,6 +146,10 @@
+     { Small CPU hierarchy over unchanged indexed triangle ranges, only
+       present on static geometry explicitly marked by its producer. }
+     IndexRangeCulling: TStaticMeshIndexRanges;
++    {$ifdef STATIC_MESH_WORKER}
++    StaticJob:TStaticMeshJob;
++    StaticBounds:TStaticMeshIndexRanges;
++    {$endif}
+     SpatialJob: TSpatialMeshJob;
+     SpatialStream: TSpatialMeshIndexStream;
+     SpatialVbo, SpatialIndirectVbo: TGLBuffer;
+@@ -447,6 +451,10 @@
+ var
+   I: TVboType;
+ begin
++  {$ifdef STATIC_MESH_WORKER}
++  CancelStaticMesh(StaticJob);
++  FreeAndNil(StaticBounds);
++  {$endif}
+   {$ifndef OpenGLES}
+   if GroundUploadPending then
+   begin
+@@ -491,6 +499,10 @@
+ 
+ procedure TShapeCache.InvalidateVertexData(const Changed: TVboTypes);
+ begin
++  {$ifdef STATIC_MESH_WORKER}
++  CancelStaticMesh(StaticJob);
++  FreeAndNil(StaticBounds);
++  {$endif}
+   {$ifndef OpenGLES}
+   if GroundUploadPending then
+   begin
+@@ -788,18 +800,23 @@
+     SpatialJob:=QueueSpatialMesh(Arrays,Geometry.MetadataDouble['castle.staticIndexRangePadding']);
+   {$endif}
+   FreeAndNil(IndexRangeCulling);
++  {$ifdef STATIC_MESH_WORKER}
++  IndexRangeCulling:=StaticBounds;
++  StaticBounds:=nil;
++  {$endif}
+   { The individual-draw fallback was slower in measurements. GLES and
+     desktop drivers without multi-draw keep the original single draw and
+     do not pay the hierarchy's construction or memory cost. }
+   {$ifndef OpenGLES}
+-  if GLFeatures.VertexBufferObject and Assigned(glMultiDrawElements) and
++  if (IndexRangeCulling=nil) and GLFeatures.VertexBufferObject and Assigned(glMultiDrawElements) and
+      (not DynamicGeometry) and (Geometry <> nil) and
+      Geometry.MetadataBoolean['castle.staticIndexRangeCulling'] and
+      (Arrays <> nil) and (not Arrays.DataFreed) and
+      (Arrays.Primitive = gpTriangles) and (Arrays.Counts = nil) and
+      (Arrays.Indexes <> nil) and (Arrays.Indexes.Count >= 4096 * 3) then
+     IndexRangeCulling := TStaticMeshIndexRanges.Create(Arrays,
+-      Geometry.MetadataDouble['castle.staticIndexRangePadding']);
++      Geometry.MetadataDouble['castle.staticIndexRangePadding']
++      {$ifdef STATIC_MESH_WORKER},OpaqueMeshGroups(Geometry){$endif});
+   {$endif}
+ 
+   if GLFeatures.VertexBufferObject then
+@@ -851,7 +868,10 @@
+     end;
+     VboAllocatedUsage := DataUsage;
+ 
+-    Arrays.FreeData;
++    {$ifdef STATIC_MESH_WORKER}
++    if GroundTransferred then ReleaseStaticUpload(Arrays) else
++    {$endif}
++      Arrays.FreeData;
+ 
+     if GLFeatures.VertexArrayObject and (Vao = nil) then
+       Vao := TVertexArrayObject.Create(nil);
+diff --git a/src/scene/castleinternalrenderer_final_globals.inc b/src/scene/castleinternalrenderer_final_globals.inc
+--- a/src/scene/castleinternalrenderer_final_globals.inc
++++ b/src/scene/castleinternalrenderer_final_globals.inc
+@@ -57,7 +57,11 @@
+   { Optional conservative overdraw experiment. Zero keeps every rejected
+     gap; e.g. 512 bridges gaps of at most 512 invisible triangles. }
+   StaticIndexCullMergeGapTriangles: Cardinal = 0;
+-  StaticIndexCullMultiDrawMaxRanges: Integer = 1024;
++  { The stream consists of tightly packed subranges of a shared VBO.
++    A dense tile may need several thousand ranges. The backend submits
++    them in a single multi-draw, without changing triangle order. }
++  StaticIndexCullMultiDrawMaxRanges: Integer =
++    {$if defined(WINDOWS) and not defined(OpenGLES)}8192{$else}1024{$endif};
+   StaticIndexCullPasses: QWord = 0;
+   StaticIndexCullCandidateIndices: QWord = 0;
+   StaticIndexCullSubmittedIndices: QWord = 0;
+diff --git a/src/scene/castleinternalrenderer_renderer.inc b/src/scene/castleinternalrenderer_renderer.inc
+--- a/src/scene/castleinternalrenderer_renderer.inc
++++ b/src/scene/castleinternalrenderer_renderer.inc
+@@ -1706,6 +1706,10 @@
+   CoordinateRenderer: TBaseCoordinateRenderer;
+   PrepareTick, PrepareMs: QWord;
+   PrepareBytes: Int64;
++  {$ifdef STATIC_MESH_WORKER}
++  StaticPrepared,StaticSlot:Boolean;
++  PreparedArrays:TGeometryArrays;
++  {$endif}
+ begin
+   { No point preparing VBO for clones, clones will need own VBOs anyway. }
+   if RenderMode = rmPrepareRenderClones then
+@@ -1730,10 +1734,43 @@
+     begin
+       if Shape.Cache.SurfaceQueryOnly or not FastUpdateArrays(Shape) then
+       begin
+-        if not Shape.GroundBuffersUploaded then
++        {$ifdef STATIC_MESH_WORKER}
++        StaticPrepared:=False;StaticSlot:=False;
++        if (Shape.Cache.Arrays=nil) and not Shape.Cache.SurfaceQueryOnly and
++           not Shape.DynamicGeometry and not Shape.Cache.RenderOptions.ShareSourceGeometry and
++           not FogVolumetric and (Shape.State.Skin=nil) and
++           (Shape.Geometry is TIndexedFaceSetNode) and SpatialIndexBuffersSupported and
++           (Shape.UsesStagedGroundUpload or Shape.Geometry.MetadataBoolean['castle.staticMeshWorker']) then
+         begin
+-          if not BeginGroundArrays then Exit;
+-        end;
++          if Shape.Cache.StaticJob<>nil then begin
++            if Shape.Cache.StaticJob.Prefetched then begin
++              { A late prefetch must not hide a small object on a camera cut.
++                Fall back to the original immediate generator without a wait. }
++              if not Shape.Cache.StaticJob.Ready then CancelStaticMesh(Shape.Cache.StaticJob);
++            end else begin
++              if not Shape.Cache.StaticJob.Ready then Exit;
++              if not BeginGroundArrays then Exit;
++              StaticSlot:=True;
++            end;
++          end;
++          case PrepareStaticMesh(Shape.Cache.StaticJob,TIndexedFaceSetNode(Shape.Geometry),
++            TexCoordsNeeded,Assigned(glMultiDrawElements),PreparedArrays,Shape.Cache.StaticBounds,
++            Shape.BumpMappingUsed) of
++            smsPending:Exit;
++            smsReady:begin
++              StaticPrepared:=True;
++              Shape.Cache.Arrays:=PreparedArrays;
++              if GetEnvironmentVariable('REZVIVO_TILE_MOUNT_PROFILE')='1' then
++                WritelnLog('ResourcePrepare','stage=worker_arrays shape="%s" vertices=%d uv=%d',
++                  [Shape.NiceName,PreparedArrays.Count,TexCoordsNeeded]);
++            end;
++          end;
++        end else if Shape.Cache.StaticJob<>nil then CancelStaticMesh(Shape.Cache.StaticJob);
++        if not StaticPrepared then begin
++          if not StaticSlot and not Shape.GroundBuffersUploaded and not BeginGroundArrays then Exit;
++        {$else}
++        if not Shape.GroundBuffersUploaded and not BeginGroundArrays then Exit;
++        {$endif}
+         if Shape.Cache.SurfaceQueryOnly then
+           Shape.Cache.InvalidateVertexData(AllVboTypes);
+         { REZVIVO: no timers on the normal cached render path. Include the
+@@ -1751,6 +1788,9 @@
+           Shape.Cache.Arrays := Generator.GenerateArrays;
+         finally FreeAndNil(Generator) end;
+         PrepareMs := GetTickCount64 - PrepareTick;
++        {$ifdef STATIC_MESH_WORKER}
++        end else PrepareMs:=0;
++        {$endif}
+         PrepareBytes := Int64(Shape.Cache.Arrays.Count) *
+           (Shape.Cache.Arrays.CoordinateSize + Shape.Cache.Arrays.AttributeSize) +
+           Int64(Shape.Cache.Arrays.IndexesCount) * SizeOf(TGLIndex);
+@@ -1763,6 +1803,9 @@
+         { Always after recreating Shape.Cache.Arrays, reload Shape.Cache.Vbo contents.
+           This also clears VboToReload. }
+         PrepareTick := GetTickCount64;
++        {$ifdef STATIC_MESH_WORKER}
++        if StaticPrepared and StaticSlot then Shape.Cache.LoadArraysToVbo(False,True) else
++        {$endif}
+         Shape.LoadArraysToVbo(True);
+         Shape.Cache.SurfaceQueryOnly := false;
+         PrepareMs := GetTickCount64 - PrepareTick;
+diff --git a/src/scene/castleinternalrenderer_shape.inc b/src/scene/castleinternalrenderer_shape.inc
+--- a/src/scene/castleinternalrenderer_shape.inc
++++ b/src/scene/castleinternalrenderer_shape.inc
+@@ -51,6 +51,9 @@
+ 
+     Cache: TShapeCache;
+     function GroundBuffersUploaded: Boolean;
++    { Best-effort preparation of sealed, moderately sized, untextured
++      vertex streams. No upload, draw or shader creation here. }
++    procedure PrefetchStaticMesh(const RenderOptions: TCastleRenderOptions);
+ 
+     { Read-only access for GPU surface queries. Borrowed GL names remain owned
+       by the renderer and must be refreshed after a context/cache rebuild. }
+@@ -209,6 +212,40 @@
+     Result:=Cache.ProfileStreams(TCastleRenderVertexData(Data)).GeometryId;
+ end;
+ 
++procedure TX3DRendererShape.PrefetchStaticMesh(const RenderOptions: TCastleRenderOptions);
++{$ifdef STATIC_MESH_WORKER}
++var
++  Job:TStaticMeshJob;
++  Unused:TGeometryArrays;
++  UnusedBounds:TStaticMeshIndexRanges;
++  Geo:TIndexedFaceSetNode;
++begin
++  if not (Geometry is TIndexedFaceSetNode) or (ParentScene=nil) or
++     (Cache<>nil) or (State.Skin<>nil) or DynamicGeometry or
++     RenderOptions.ShareSourceGeometry or not ApplicationProperties.IsGLContextOpen or
++     not SpatialIndexBuffersSupported then Exit;
++  Geo:=TIndexedFaceSetNode(Geometry);
++  if not CanPrefetchStaticMesh(Geo) or (Geo.TexCoord<>nil) or UsesStagedGroundUpload or
++     not Geo.MetadataBoolean['castle.staticMeshWorker'] then Exit;
++  Job:=nil;
++  try
++    PrepareStaticMesh(Job,Geo,0,Assigned(glMultiDrawElements),Unused,UnusedBounds,
++      Geo.InternalTangent<>nil,True);
++    if Job=nil then Exit;
++    TSurfaceQueryTransformAccess(ParentScene).RegisterGLContextClose;
++    Cache:=RendererCache.Shape_IncReference(Self,RenderOptions);
++    if (Cache.StaticJob=nil) and (Cache.Arrays=nil) and not Cache.SurfaceQueryOnly then
++    begin
++      Cache.StaticJob:=Job;
++      Job:=nil;
++    end;
++  finally CancelStaticMesh(Job) end;
++end;
++{$else}
++begin
++end;
++{$endif}
++
+ function TX3DRendererShape.PrepareSurfaceQueryBuffers(
+   const RenderOptions: TCastleRenderOptions; out Deferred: Boolean): Boolean;
+ {$ifdef CASTLE_WEBGL}
+@@ -225,6 +262,9 @@
+   GeneratorClass: TArraysGeneratorClass;
+   Generator: TArraysGenerator;
+   OldArray, OldIndex: GLint;
++  {$ifdef STATIC_MESH_WORKER}
++  StaticSlot:Boolean;
++  {$endif}
+ begin
+   Deferred := false;
+   if SurfaceQueryBuffers(Coordinates, Indices, Stride, VertexCount, IndexCount) then
+@@ -250,7 +290,34 @@
+     Deferred := Cache.GroundUploadPending;
+     Exit(SurfaceQueryBuffers(Coordinates, Indices, Stride, VertexCount, IndexCount));
+   end;
+-  if UsesStagedGroundUpload and not BeginGroundArrays then
++  {$ifdef STATIC_MESH_WORKER}
++  StaticSlot:=False;
++  { Never generate a duplicate set of buffers while the terrain worker
++    holds a snapshot. A query-only pass can also publish the completed job. }
++  if UsesStagedGroundUpload and not Cache.SurfaceQueryOnly and
++     (Cache.Arrays=nil) and (TIndexedFaceSetNode(Geometry).TexCoord=nil) then
++  begin
++    if Cache.StaticJob<>nil then
++    begin
++      if not Cache.StaticJob.Ready or not BeginGroundArrays then
++      begin Deferred:=True;Exit end;
++      StaticSlot:=True;
++    end;
++    case PrepareStaticMesh(Cache.StaticJob,TIndexedFaceSetNode(Geometry),0,
++        Assigned(glMultiDrawElements),Cache.Arrays,Cache.StaticBounds) of
++      smsPending:begin Deferred:=True;Exit end;
++      smsReady:begin
++        LoadArraysToVbo(True);
++        Deferred:=Cache.GroundUploadPending;
++        Exit(SurfaceQueryBuffers(Coordinates,Indices,Stride,VertexCount,IndexCount));
++      end;
++    end;
++  end;
++  {$endif}
++  { An unsupported result may already have reserved this frame's slot.
++    Reuse it for the ordinary generator instead of resubmitting forever. }
++  if UsesStagedGroundUpload and {$ifdef STATIC_MESH_WORKER}not StaticSlot and {$endif}
++    not BeginGroundArrays then
+   begin
+     Deferred := true;
+     Exit;
+@@ -447,7 +514,7 @@
+ procedure TX3DRendererShape.LoadArraysToVbo(const AllowStagedGround: Boolean);
+ begin
+   Assert(Cache <> nil);
+-  Cache.LoadArraysToVbo(DynamicGeometry, AllowStagedGround and not GroundBuffersUploaded);
++  Cache.LoadArraysToVbo(DynamicGeometry, AllowStagedGround and (Cache.GroundUploadPending or not GroundBuffersUploaded));
+ end;
+ 
+ {$endif}
+diff --git a/src/scene/castleinternalstaticmesh.pas b/src/scene/castleinternalstaticmesh.pas
+new file mode 100644
+--- /dev/null
++++ b/src/scene/castleinternalstaticmesh.pas
+@@ -0,0 +1,512 @@
++unit CastleInternalStaticMesh;
++
++{ Only explicitly sealed IndexedFaceSet meshes are eligible. Capture the
++  immutable numeric storage while the graph belongs to the calling thread.
++  The worker does not dereference a shape, an X3D node or a GL context. }
++{$I castleconf.inc}
++interface
++
++uses Classes, SysUtils, Generics.Collections, CastleVectors, X3DNodes,
++  CastleInternalArraysGenerator, CastleInternalGeometryArrays,
++  CastleInternalMeshIndexRanges;
++
++type
++  TStaticMeshState = (smsUnsupported, smsPending, smsReady);
++  TStaticStream = record
++    Name:string;
++    Width:Integer;
++    Values:specialize TArray<Single>;
++    Source:TCastleFloatStreamSnapshot;
++  end;
++
++  TStaticMeshJob = class
++  private
++    FRefs,FReady,FStop:LongInt;
++    FCount,FIndices,FTexCoords:Integer;
++    FPoints,FNormals:specialize TArray<TVector3>;
++    FUV:specialize TArray<TVector2>;
++    FTangent:specialize TArray<TVector4>;
++    FNeedsTangent:Boolean;
++    FIndex:specialize TArray<LongInt>;
++    FStreams:array of TStaticStream;
++    FAlias:string;
++    FRanges:Boolean;
++    FPadding:Single;
++    FGroupEnds:TOpaqueGroupEnds;
++    FArrays:TGeometryArrays;
++    FBounds:TStaticMeshIndexRanges;
++    FBytes,FLastWanted:QWord;
++    FDiscarded,FPrefetched:Boolean;
++    function Capture(const Geo:TIndexedFaceSetNode; UVCount:Integer;
++      WantRanges,NeedsTangent:Boolean):Boolean;
++    function Pack:Boolean;
++    procedure ReleaseSource;
++    procedure Work;
++    procedure Release;
++    function Stopped:Boolean;inline;
++  public
++    function Ready:Boolean;
++    property Prefetched:Boolean read FPrefetched;
++    destructor Destroy;override;
++  end;
++
++function PrepareStaticMesh(var Job:TStaticMeshJob; const Geo:TIndexedFaceSetNode;
++  UVCount:Integer; WantRanges:Boolean; out ResultArrays:TGeometryArrays;
++  out Bounds:TStaticMeshIndexRanges;NeedsTangent:Boolean=False;
++  Prefetch:Boolean=False):TStaticMeshState;
++procedure CancelStaticMesh(var Job:TStaticMeshJob);
++function OpaqueMeshGroups(const Geo:TAbstractNode):TOpaqueGroupEnds;
++function CanPrefetchStaticMesh(const Geo:TIndexedFaceSetNode):Boolean;
++
++procedure ReleaseStaticUpload(const Arrays:TGeometryArrays);
++
++implementation
++
++uses SyncObjs, CastleUtils;
++
++const
++  MaxPendingBytes = QWord(448)*1024*1024;
++  MaxMeshQueueLength = 12;
++  MinStreamingVertices = 32768;
++  { Reserve a separate, small amount for first-frame meshes. A ready
++    prefetched mesh must never starve a full-size ground transfer. }
++  MaxPrefetchBytes = QWord(24)*1024*1024;
++  MaxPrefetchMeshBytes = QWord(2)*1024*1024;
++  ColdResultMs = 2500;
++
++type
++  TStaticWorker=class(TThread)
++    procedure Execute;override;
++  end;
++
++var
++  Guard:TRTLCriticalSection;
++  MeshQueue,Completed:Classes.TList;
++  Wake:TEvent;
++  Worker:TStaticWorker;
++  Closing:Boolean;
++  PendingBytes,RetiredBytes,PrefetchBytes:QWord;
++  RetiredUpload:TObject;
++
++function OpaqueMeshGroups(const Geo:TAbstractNode):TOpaqueGroupEnds;
++var Node:TAbstractMetadataNode;
++begin
++  Result:=nil;
++  Node:=Geo.FindMetadata('castle.opaqueGroupEnds');
++  if Node is TMetadataIntegerNode then
++    with TMetadataIntegerNode(Node).FdValue do
++      if (Count>1) and (Count<=16384) then begin
++        SetLength(Result,Count);
++        Move(Items.L[0],Result[0],Count*SizeOf(LongInt));
++      end;
++end;
++
++function CanPrefetchStaticMesh(const Geo:TIndexedFaceSetNode):Boolean;
++var Count:Integer;
++begin
++  if (Geo=nil) or not (Geo.Coord is TCoordinateNode) then Exit(False);
++  Count:=TCoordinateNode(Geo.Coord).FdPoint.Count;
++  Result:=(Count>=16384) and (Count<MinStreamingVertices);
++end;
++
++function TStaticMeshJob.Capture(const Geo:TIndexedFaceSetNode; UVCount:Integer;
++  WantRanges,NeedsTangent:Boolean):Boolean;
++var I:Integer;Attr:TFloatVertexAttributeNode;
++begin
++  Result:=False;
++  if (Geo=nil) or (UVCount<0) or (UVCount>1) or
++     not (Geo.Coord is TCoordinateNode) or not (Geo.Normal is TNormalNode) or
++     not Geo.NormalPerVertex or not Geo.Ccw or not Geo.Convex or
++     (Geo.FdNormalIndex.Count<>0) or (Geo.FdColorIndex.Count<>0) or
++     (Geo.FdTexCoordIndex.Count<>0) or (Geo.Color<>nil) or
++     (Geo.FdAttrib.Count>24) then Exit;
++  FCount:=TCoordinateNode(Geo.Coord).FdPoint.Count;
++  FIndices:=Geo.FdCoordIndex.Count;
++  if FPrefetched then begin
++    if not CanPrefetchStaticMesh(Geo) then Exit;
++  end else if FCount<MinStreamingVertices then Exit;
++  if (FIndices<4) or ((FIndices mod 4)<>0) or
++     (FCount<>TNormalNode(Geo.Normal).FdVector.Count) then Exit;
++  FPoints:=TCoordinateNode(Geo.Coord).FdPoint.Items.InternalStaticArray;
++  FNormals:=TNormalNode(Geo.Normal).FdVector.Items.InternalStaticArray;
++  FIndex:=Geo.FdCoordIndex.Items.InternalStaticArray;
++  FAlias:=Geo.MetadataString[CastleNormalAttributeKey];
++  FTexCoords:=UVCount;
++  FRanges:=WantRanges and Geo.MetadataBoolean['castle.staticIndexRangeCulling'] and
++    (FIndices>=4096*4);
++  if FRanges then begin
++    FPadding:=Geo.MetadataDouble['castle.staticIndexRangePadding'];
++    FGroupEnds:=OpaqueMeshGroups(Geo);
++  end;
++  if UVCount>0 then begin
++    if not (Geo.TexCoord is TTextureCoordinateNode) or
++       (TTextureCoordinateNode(Geo.TexCoord).FdPoint.Count<>FCount) then Exit;
++    FUV:=TTextureCoordinateNode(Geo.TexCoord).FdPoint.Items.InternalStaticArray;
++  end;
++  FBytes:=QWord(FCount)*(24+8*UVCount)+QWord(FIndices div 4)*3*SizeOf(TGeometryIndex);
++  FNeedsTangent:=NeedsTangent;
++  if NeedsTangent then begin
++    { Only explicit per-vertex tangents are immutable inputs. If tangents
++      have to be derived, retain the regular arrays generator. }
++    if (Geo.InternalTangent=nil) or (Geo.InternalTangent.Count<>FCount) then Exit;
++    FTangent:=Geo.InternalTangent.InternalStaticArray;
++    Inc(FBytes,QWord(FCount)*SizeOf(TVector4));
++  end;
++  { Include the index hierarchy and the per-leaf draw arrays in the budget. }
++  if FRanges then begin
++    Inc(FBytes,QWord((FIndices div 4+255) div 256)*160);
++    Inc(FBytes,QWord(Length(FGroupEnds))*144);
++  end;
++  SetLength(FStreams,Geo.FdAttrib.Count);
++  for I:=0 to High(FStreams) do with FStreams[I] do begin
++    if not (Geo.FdAttrib[I] is TFloatVertexAttributeNode) then Exit;
++    Attr:=TFloatVertexAttributeNode(Geo.FdAttrib[I]);
++    Name:=Attr.NameField;
++    Width:=Attr.NumComponents;
++    if (Name='') or (Width<1) or (Width>4) then Exit;
++    if (Attr is TCastleFloatAttributeStream) and
++       (TCastleFloatAttributeStream(Attr).StreamCount>0) then begin
++      if TCastleFloatAttributeStream(Attr).StreamCount<>FCount then Exit;
++      Source:=TCastleFloatAttributeStream(Attr).StaticSnapshot;
++      if Source=nil then Exit;
++    end else begin
++      if Attr.FdValue.Count<>Int64(Width)*FCount then Exit;
++      Values:=Attr.FdValue.Items.InternalStaticArray;
++    end;
++    Inc(FBytes,QWord(FCount)*Width*4);
++  end;
++  Result:=(FBytes<=MaxPendingBytes) and (SizeOf(TGeometryIndex)=4) and
++    (not FPrefetched or (FBytes<=MaxPrefetchMeshBytes));
++end;
++
++function TStaticMeshJob.Stopped:Boolean;
++begin
++  Result:=InterlockedCompareExchange(FStop,0,0)<>0;
++end;
++
++function TStaticMeshJob.Pack:Boolean;
++type
++  TCoordPair=packed record Position,Normal:TVector3 end;
++  PCoordPair=^TCoordPair;
++  TCoordTangent=packed record Position,Normal:TVector3;Tangent:TVector4 end;
++  PCoordTangent=^TCoordTangent;
++  PV4=^TVector4;
++var
++  I,K,S,Stride,Base,Last:Integer;
++  Attr:array of TGeometryAttrib;
++  A,B,C:Cardinal;
++  Dest:PByte;
++  Coords:PCoordPair;
++  Tangents:PCoordTangent;
++  Output:^TGeometryIndex;
++begin
++  Result:=False;
++  FArrays:=TGeometryArrays.Create;
++  FArrays.Primitive:=gpTriangles;
++  FArrays.NormalAttributeAlias:=FAlias;
++  FArrays.CoordinatePreserveGeometryOrder:=True;
++  FArrays.Indexes:=TGeometryIndexList.Create;
++  FArrays.Indexes.Capacity:=(FIndices div 4)*3;
++  FArrays.Indexes.Count:=(FIndices div 4)*3;
++  Output:=Pointer(FArrays.Indexes.L);
++  I:=0;
++  while I<FIndices do begin
++    if ((I and 65535)=0) and Stopped then Exit;
++    A:=Cardinal(FIndex[I]);B:=Cardinal(FIndex[I+1]);C:=Cardinal(FIndex[I+2]);
++    if (A>=Cardinal(FCount)) or (B>=Cardinal(FCount)) or (C>=Cardinal(FCount)) or
++       (FIndex[I+3]<>-1) then Exit;
++    Output^:=A;Inc(Output);Output^:=B;Inc(Output);Output^:=C;Inc(Output);
++    Inc(I,4);
++  end;
++  if FNeedsTangent then FArrays.AddTangent;
++  if FTexCoords>0 then FArrays.AddTexCoord2D(0);
++  SetLength(Attr,Length(FStreams));
++  for S:=0 to High(FStreams) do with FStreams[S] do
++    case Width of
++      1:Attr[S]:=FArrays.AddGLSLAttributeFloat(Name,False);
++      2:Attr[S]:=FArrays.AddGLSLAttributeVector2(Name,False);
++      3:Attr[S]:=FArrays.AddGLSLAttributeVector3(Name,False);
++      4:Attr[S]:=FArrays.AddGLSLAttributeVector4(Name,False);
++    end;
++  FArrays.Count:=FCount;
++  if FNeedsTangent then begin
++    if FArrays.CoordinateSize<>SizeOf(TCoordTangent) then Exit;
++  end else if FArrays.CoordinateSize<>SizeOf(TCoordPair) then Exit;
++  Coords:=Pointer(FArrays.Position);Tangents:=Pointer(Coords);
++  Stride:=FArrays.AttributeSize;
++  { Write the interleaved layout by cache-sized strips. Streamed attributes
++    own their optional run-length source and can expand independently. }
++  Base:=0;
++  while Base<FCount do begin
++    if Stopped then Exit;
++    Last:=Base+4095;if Last>=FCount then Last:=FCount-1;
++    if FNeedsTangent then begin
++      for K:=Base to Last do begin
++        Tangents^.Position:=FPoints[K];Tangents^.Normal:=FNormals[K];
++        Tangents^.Tangent:=FTangent[K];Inc(Tangents);
++      end;
++    end else
++      for K:=Base to Last do begin
++        Coords^.Position:=FPoints[K];Coords^.Normal:=FNormals[K];Inc(Coords);
++      end;
++    if FTexCoords>0 then begin
++      Dest:=PByte(FArrays.TexCoord2D(0,Base));
++      for K:=Base to Last do begin PVector2(Dest)^:=FUV[K];Inc(Dest,Stride) end;
++    end;
++    for S:=0 to High(FStreams) do with FStreams[S] do if Source=nil then begin
++      Dest:=PByte(FArrays.GLSLAttribute(Attr[S]))+Base*Stride;
++      case Width of
++        1:for K:=Base to Last do begin PSingle(Dest)^:=Values[K];Inc(Dest,Stride) end;
++        2:for K:=Base to Last do begin PVector2(Dest)^:=PVector2(@Values[K*2])^;Inc(Dest,Stride) end;
++        3:for K:=Base to Last do begin PVector3(Dest)^:=PVector3(@Values[K*3])^;Inc(Dest,Stride) end;
++        4:for K:=Base to Last do begin PV4(Dest)^:=PV4(@Values[K*4])^;Inc(Dest,Stride) end;
++      end;
++    end;
++    Base:=Last+1;
++  end;
++  for S:=0 to High(FStreams) do with FStreams[S] do if Source<>nil then begin
++    if Stopped then Exit;
++    Source.WriteStream(Pointer(FArrays.GLSLAttribute(Attr[S])),Stride);
++  end;
++  if FRanges and not Stopped then
++    FBounds:=TStaticMeshIndexRanges.Create(FArrays,FPadding,FGroupEnds);
++  Result:=not Stopped;
++end;
++
++procedure TStaticMeshJob.ReleaseSource;
++var I:Integer;
++begin
++  for I:=0 to High(FStreams) do FreeAndNil(FStreams[I].Source);
++  FTangent:=nil;FGroupEnds:=nil;
++  FStreams:=nil;FPoints:=nil;FNormals:=nil;FIndex:=nil;FUV:=nil;
++end;
++
++function TStaticMeshJob.Ready:Boolean;
++begin
++  Result:=InterlockedCompareExchange(FReady,0,0)<>0;
++  if not Result then Exit;
++  { Waiting for a transfer slot counts as a live consumer. }
++  EnterCriticalSection(Guard);
++  try FLastWanted:=GetTickCount64 finally LeaveCriticalSection(Guard) end;
++end;
++
++{ Guard held. A completed entry belongs to a shape cache, which must
++  remove it before either consuming or releasing its reference. }
++procedure ReturnBudget(const Job:TStaticMeshJob);
++begin
++  if Job.FPrefetched then Dec(PrefetchBytes,Job.FBytes)
++  else Dec(PendingBytes,Job.FBytes);
++end;
++
++procedure ForgetCompleted(const Job:TStaticMeshJob);
++begin
++  if Completed.Remove(Job)>=0 then ReturnBudget(Job);
++end;
++
++procedure TStaticMeshJob.Work;
++var OK:Boolean;
++begin
++  OK:=False;
++  try
++    if not Stopped then OK:=Pack;
++  except
++    { A resource or unsupported layout can still use the ordinary generator. }
++    OK:=False;
++  end;
++  if not OK then begin FreeAndNil(FArrays);FreeAndNil(FBounds) end;
++  ReleaseSource;
++  EnterCriticalSection(Guard);
++  try
++    if OK and not Stopped then begin
++      FLastWanted:=GetTickCount64;
++      Completed.Add(Self);
++    end else ReturnBudget(Self);
++    InterlockedExchange(FReady,1);
++  finally LeaveCriticalSection(Guard) end;
++end;
++
++destructor TStaticMeshJob.Destroy;
++begin
++  ReleaseSource;
++  FArrays.Free;FBounds.Free;
++  inherited;
++end;
++
++procedure TStaticMeshJob.Release;
++begin
++  if InterlockedDecrement(FRefs)=0 then Free;
++end;
++
++procedure CancelStaticMesh(var Job:TStaticMeshJob);
++begin
++  if Job=nil then Exit;
++  EnterCriticalSection(Guard);
++  try
++    InterlockedExchange(Job.FStop,1);
++    ForgetCompleted(Job);
++  finally LeaveCriticalSection(Guard) end;
++  Job.Release;
++  Job:=nil;
++end;
++
++procedure ReleaseStaticUpload(const Arrays:TGeometryArrays);
++var Bytes:QWord;
++begin
++  { glBufferSubData has copied the last slice. The single active upload is
++    already allocated outside the pending queue. Move that same allocation
++    into a return slot even if the worker has refilled the queue meanwhile.
++    Charge it immediately to block new reservations until it is freed. }
++  Bytes:=QWord(Arrays.Count)*(Arrays.CoordinateSize+Arrays.AttributeSize)+
++    QWord(Arrays.IndexesCount)*SizeOf(TGeometryIndex);
++  if Bytes>=8*1024*1024 then begin
++    EnterCriticalSection(Guard);
++    try
++      if not Closing and (Worker<>nil) and (RetiredBytes=0) and
++         (Bytes<=MaxPendingBytes) then begin
++        RetiredUpload:=Arrays.DetachUploadData;
++        RetiredBytes:=Bytes;
++        Inc(PendingBytes,Bytes);
++        Wake.SetEvent;
++        Exit;
++      end;
++    finally LeaveCriticalSection(Guard) end;
++  end;
++  Arrays.FreeData;
++end;
++
++procedure TStaticWorker.Execute;
++var
++  Job,Old:TStaticMeshJob;
++  Upload:TObject;
++  DropArrays:TGeometryArrays;
++  DropBounds:TStaticMeshIndexRanges;
++  NowMs:QWord;
++  I:Integer;
++begin
++  while True do begin
++    Job:=nil;DropArrays:=nil;DropBounds:=nil;
++    EnterCriticalSection(Guard);
++    try
++      { A camera cut can hide a shape between submission and consumption.
++        Retain the reservation while its result is ready. Recycle stale
++        numeric buffers on this thread, never while holding the lock. }
++      NowMs:=GetTickCount64;
++      Upload:=RetiredUpload;RetiredUpload:=nil;
++      if Upload=nil then for I:=0 to Completed.Count-1 do begin
++        Old:=TStaticMeshJob(Completed[I]);
++        if Old.FPrefetched or (NowMs-Old.FLastWanted<ColdResultMs) then Continue;
++        DropArrays:=Old.FArrays;Old.FArrays:=nil;
++        DropBounds:=Old.FBounds;Old.FBounds:=nil;
++        Old.FDiscarded:=True;
++        ForgetCompleted(Old);
++        Break;
++      end;
++      if (Upload=nil) and (DropArrays=nil) then begin
++        if MeshQueue.Count>0 then begin
++          Job:=TStaticMeshJob(MeshQueue[0]);MeshQueue.Delete(0);
++        end else if Closing then Exit
++        else Wake.ResetEvent;
++      end;
++    finally LeaveCriticalSection(Guard) end;
++    if Upload<>nil then begin
++      Upload.Free;
++      EnterCriticalSection(Guard);
++      try
++        Dec(PendingBytes,RetiredBytes);RetiredBytes:=0;
++      finally LeaveCriticalSection(Guard) end;
++      Continue;
++    end;
++    if DropArrays<>nil then begin
++      DropArrays.Free;DropBounds.Free;
++      Continue;
++    end;
++    if Job=nil then Wake.WaitFor(1000)
++    else begin
++      Job.Work;
++      Job.Release;
++    end;
++  end;
++end;
++
++function PrepareStaticMesh(var Job:TStaticMeshJob; const Geo:TIndexedFaceSetNode;
++  UVCount:Integer; WantRanges:Boolean; out ResultArrays:TGeometryArrays;
++  out Bounds:TStaticMeshIndexRanges;NeedsTangent:Boolean=False;
++  Prefetch:Boolean=False):TStaticMeshState;
++var Pending:TStaticMeshJob; Resubmit:Boolean;
++begin
++  ResultArrays:=nil;Bounds:=nil;
++  if Prefetch and (Job<>nil) then Exit(smsPending);
++  if Job<>nil then begin
++    if InterlockedCompareExchange(Job.FReady,0,0)=0 then Exit(smsPending);
++    EnterCriticalSection(Guard);
++    try
++      { Keep a second large payload in the queue while the worker is
++        returning the previous one. Poll only. No added buffer or wait on GL. }
++      if not Job.FPrefetched and (RetiredBytes<>0) and
++         (Job.FBytes>=8*1024*1024) and (Job.FArrays<>nil) then begin
++        Job.FLastWanted:=GetTickCount64;
++        Exit(smsPending);
++      end;
++      ForgetCompleted(Job);
++      Resubmit:=Job.FDiscarded or (Job.FTexCoords<>UVCount) or
++        (Job.FNeedsTangent<>NeedsTangent);
++      if not Resubmit then begin
++        ResultArrays:=Job.FArrays;Job.FArrays:=nil;
++        Bounds:=Job.FBounds;Job.FBounds:=nil;
++      end;
++    finally LeaveCriticalSection(Guard) end;
++    Job.Release;Job:=nil;
++    if ResultArrays<>nil then Exit(smsReady);
++    if not Resubmit then Exit(smsUnsupported);
++  end;
++  Pending:=TStaticMeshJob.Create;
++  try
++    Pending.FPrefetched:=Prefetch;
++    if not Pending.Capture(Geo,UVCount,WantRanges,NeedsTangent) then Exit(smsUnsupported);
++    EnterCriticalSection(Guard);
++    try
++      if Closing then Exit(smsUnsupported);
++      if Prefetch then begin
++        if (MeshQueue.Count>=MaxMeshQueueLength div 2) or
++           (PrefetchBytes+Pending.FBytes>MaxPrefetchBytes) then Exit(smsUnsupported);
++      end else if (MeshQueue.Count>=MaxMeshQueueLength) or
++         (PendingBytes+Pending.FBytes>MaxPendingBytes) then Exit(smsPending);
++      if Worker=nil then begin
++        Worker:=TStaticWorker.Create(True);
++        Worker.FreeOnTerminate:=False;Worker.Start;
++      end;
++      Pending.FRefs:=2;
++      MeshQueue.Add(Pending);
++      if Prefetch then Inc(PrefetchBytes,Pending.FBytes)
++      else Inc(PendingBytes,Pending.FBytes);
++      Job:=Pending;Pending:=nil;
++      Wake.SetEvent;
++    finally LeaveCriticalSection(Guard) end;
++    Result:=smsPending;
++  finally Pending.Free end;
++end;
++
++procedure ShutdownWorker;
++var I:Integer;
++begin
++  if Worker=nil then Exit;
++  EnterCriticalSection(Guard);
++  try
++    Closing:=True;
++    for I:=0 to MeshQueue.Count-1 do
++      InterlockedExchange(TStaticMeshJob(MeshQueue[I]).FStop,1);
++    Wake.SetEvent;
++  finally LeaveCriticalSection(Guard) end;
++  Worker.WaitFor;Worker.Free;
++end;
++
++initialization
++  InitCriticalSection(Guard);
++  MeshQueue:=Classes.TList.Create;
++  Completed:=Classes.TList.Create;
++  Wake:=TEvent.Create(nil,True,False,'');
++finalization
++  ShutdownWorker;
++  Wake.Free;MeshQueue.Free;Completed.Free;
++  DoneCriticalSection(Guard);
++end.
+diff --git a/src/transform/castleinternalgeometryarrays.pas b/src/transform/castleinternalgeometryarrays.pas
+--- a/src/transform/castleinternalgeometryarrays.pas
++++ b/src/transform/castleinternalgeometryarrays.pas
+@@ -404,6 +404,11 @@
+       -- you should not need the data anymore, once loaded to VBO. }
+     procedure FreeData;
+ 
++    { Same postcondition as FreeData. Only move the three numeric upload
++      buffers. The caller owns the returned object and may release it on a
++      worker thread. Layout, offsets and cached index count stay here. }
++    function DetachUploadData: TObject;
++
+     { Was FreeData called. }
+     property DataFreed: boolean read FDataFreed;
+ 
+@@ -892,6 +897,35 @@
+   Result := PMatrix4(GLSLAttributeIndex(atMatrix4, A, Index));
+ end;
+ 
++type
++  TGeometryUploadData = class
++    Indexes: TGeometryIndexList;
++    Coordinates, Attributes: Pointer;
++    destructor Destroy; override;
++  end;
++
++destructor TGeometryUploadData.Destroy;
++begin
++  FreeAndNil(Indexes);
++  FreeMemNiling(Coordinates);
++  FreeMemNiling(Attributes);
++  inherited;
++end;
++
++function TGeometryArrays.DetachUploadData: TObject;
++var Buffers: TGeometryUploadData;
++begin
++  Buffers := TGeometryUploadData.Create;
++  Buffers.Indexes := FIndexes;
++  Buffers.Coordinates := FCoordinateArray;
++  Buffers.Attributes := FAttributeArray;
++  FIndexes := nil;
++  FCoordinateArray := nil;
++  FAttributeArray := nil;
++  FreeData;
++  Result := Buffers;
++end;
++
+ procedure TGeometryArrays.FreeData;
+ begin
+   FDataFreed := true;

@@ -5,7 +5,7 @@
 
 interface
 
-uses GameRideRenderer, GameWheelContacts, GameVehicleShadows, Osm3dWheelProfile, CastleEffectSharing, Classes,fpjson,GameRideMap,GameRidePanel,GameRiderBadge,GameTravel,Osm3dGeoMath,RiderGroundTurn,GameRoadGuidance,GameRouteReturn,Osm3dTravelRoads,Osm3dVergeObjects,
+uses GameRideRenderer, GameBrakeBatteries, GameWheelContacts, GameVehicleShadows, Osm3dWheelProfile, CastleEffectSharing, Classes,fpjson,GameRideMap,GameRidePanel,GameRiderBadge,GameTravel,Osm3dGeoMath,RiderGroundTurn,GameRoadGuidance,GameRouteReturn,Osm3dTravelRoads,Osm3dVergeObjects,
   CastleComponentSerialize, CastleUIControls, CastleControls,
   CastleKeysMouse, CastleViewport, CastleScene, CastleVectors, CastleCameras,
   CastleTransform, CastleInputs, CastleThirdPersonNavigation, CastleDebugTransform,
@@ -16,7 +16,7 @@ uses GameRideRenderer, GameWheelContacts, GameVehicleShadows, Osm3dWheelProfile,
   TrainerData, GameRideClient, BikeParametric, GameBikeAvatar, RiderTripo,
   CastleTimeUtils,
   GameRemoteRiders, GameBLEHud, GameCameraControl, PBRTextureUnit,
-  GameCinematicCamera, GameCameraWarmup, GameRidePreparation, CastleShaderPreparation, CharacterGpuProgramPreparation, Osm3dCameraPrefetch, GameCameraTracking, GameCameraEncounters, GameCameraDetails, GameCameraRiderClearance, GameTunnelCamera, GameFreeCamera, GameWalkingCamera, GameScreenFX, GameTrip, GameSimClock, GameSimReplay, GameSimCameraTrack,
+  GameCinematicCamera, GameCameraWarmup, GameRidePreparation, GameRidePreparationPanel, CastleShaderPreparation, CharacterGpuProgramPreparation, Osm3dCameraPrefetch, GameCameraTracking, GameCameraEncounters, GameCameraDetails, GameCameraRiderClearance, GameTunnelCamera, GameFreeCamera, GameWalkingCamera, GameScreenFX, GameTrip, GameSimClock, GameSimReplay, GameSimCameraTrack,
   GameOsmStreaming, FitFile, GpxFile, GameRideStart, GamePath,
   Osm3dRoadMaterial, Osm3dStudioSettings, Osm3dWorldVisibility, GameTouchControls, GameSceneQualityPanel,
   GameRiderPoseControl, GameLocalRiderRuntime, GameLocalRiderCamera, WorkoutFile, VeloSiteAPI,
@@ -150,7 +150,7 @@ type
     procedure LocalWarmContextClose(Sender:TObject);
     function LocalBotsParticipate:Boolean;
   private
-    FLocalBotLoading: TCastleLabel;
+    FPreparationPanel: TRidePreparationPanel;
     FBotBikes: TList; { aliases owned by FLocalBots }
     { Параллельный FBotBikes список агентов ботов (тот же порядок, тот же
       жизненный цикл) — нужен для shadow-LOD: State.ShadowPlaneWanted. }
@@ -181,6 +181,7 @@ type
     procedure SetTrainingFocus(Value:Boolean);
   private
     FWorkoutGates: TWorkoutGates;
+    FBrakeBatteries: TBrakeBatteries;
     FAudioSampleTimer: Single;
     FCamera: TCameraController;
 
@@ -1311,7 +1312,6 @@ begin
   FExploreHint.Exists:=FFreeExplore;
   if FRideMetricsHud<>nil then FRideMetricsHud.Exists:=FTravelMode=travelBicycle;
   if FFocusButton<>nil then FFocusButton.Exists:=FTravelMode=travelBicycle;
-  if FLocalBotLoading<>nil then FLocalBotLoading.Exists:=RidePreparationHeld;
   if (FTravelMode<>travelBicycle) and(FWorkoutHud<>nil) then begin
     FWorkoutHud.ReleaseTrainer;WorkoutPlayer.Stop;FWorkoutHud.Exists:=False;
   end;
@@ -1578,6 +1578,8 @@ begin
   if Length(FLocalRiders)>0 then Exit;
   SetLength(FLocalRiders,LocalRiderCount);SetLength(FLocalCameraAgents,LocalRiderCount);
   SetLength(FLocalRiderPositions,LocalRiderCount);
+  FBrakeBatteries:=TBrakeBatteries.CreateForRiders(FreeAtStop,Length(FLocalRiders));
+  MainViewport.Items.Add(FBrakeBatteries);
   FLocalRiders[0]:=TLocalRiderRuntime.Create(0);
   FLocalRiders[0].Bind(FActiveAvatarAgent,FActivePlayerController,FBikeInstance,FPoseManager,
     FBLEHud,FRideMetricsHud,FWorkoutHud);
@@ -3041,6 +3043,7 @@ begin
     Result.Map:=FOsmStreaming.Session.Map;
   Result.WorldReady:=(FDreamWorld<>nil) or ((FOsmStreaming<>nil) and FOsmStreaming.Active);
   Result.Bike:=FBikeInstance;
+  Result.Batteries:=FBrakeBatteries;
   Result.LocalBots:=FLocalBots;
   Result.BotBikes:=FBotBikes;
   Result.OnCollectReflectionActors:=@GatherReflectionActors;
@@ -3077,6 +3080,13 @@ begin
   if FVehicleTraffic<>nil then FVehicleTraffic.RefreshRenderQuality;
   UpdateRideLighting(Scene);
   PrepareRideFrame(FVisual,Scene,FLocalRiders,FShadowAtlas);
+  { Render and Update do not always alternate during a cold start. Keep the
+    route map, including its Cancel button, in charge until it releases. }
+  if FPreparationPanel<>nil then begin
+    if not FOsmPrepHold and RidePreparationHeld then
+      FPreparationPanel.ShowProgress(FPrograms.Progress(Scene,Length(FLocalRiders),LocalBotsParticipate))
+    else if FPreparationPanel.Exists then FPreparationPanel.HideProgress;
+  end;
   if HasActiveState and not FFocusMode then FActiveAvatarAgent.TracePosition(mtRenderReady);
   MotionTrace.EndFrame;
   inherited;
@@ -4117,10 +4127,11 @@ begin
     и без того, но rig-подграф тогда текал по KeepExisting каждый заезд. }
   { Pose managers BEFORE bikes: managers hold a non-owned bike pointer. }
   if FLocalBots<>nil then FLocalBots.OnRosterChanged:=nil;
+  FreeAndNil(FBrakeBatteries);
   FreeAndNil(FVehicleTraffic);
   FreeAndNil(FAmbientPeople);
   FreeAndNil(FLocalBots);
-  FBotPoseManagers:=nil;FBotBikes:=nil;FBotAgents:=nil;FLocalBotLoading:=nil;
+  FBotPoseManagers:=nil;FBotBikes:=nil;FBotAgents:=nil;FPreparationPanel:=nil;
 
   ProfileLogLine('=== Session ending ===');
   WriteSessionProfileToLog;
@@ -4334,9 +4345,8 @@ begin
   FAmbientPeople.OnReady:=@AmbientCharacterPrepared;FAmbientPeople.RoadQuery:=@NearbyPeopleRoads;
   FAmbientPeople.SetVergeSurface(@SpectatorVergeSurface,@NearbyVergeObjects);
   if FOsmStreaming<>nil then FAmbientPeople.FootwaySurface:=@FootwaySurface;
-  FLocalBotLoading:=TCastleLabel.Create(FreeAtStop);
-  FLocalBotLoading.FontSize:=20;FLocalBotLoading.Anchor(hpMiddle);FLocalBotLoading.Anchor(vpMiddle);
-  FLocalBotLoading.Color:=Vector4(1,1,1,1);InsertFront(FLocalBotLoading);
+  FPreparationPanel:=TRidePreparationPanel.Create(FreeAtStop);
+  InsertFront(FPreparationPanel);
 end;
 
 procedure TViewPlay.CreateVehicleTraffic;
@@ -5769,18 +5779,6 @@ begin
       FAmbientPeople.PrepareNext;
       FPrograms.RecordTime(PreparationStage,PreparationStarted);
     end;
-  end;
-  if FLocalBotLoading<>nil then begin
-    FLocalBotLoading.Exists:=RidePreparationHeld and not FOsmPrepHold;
-    if not FPrograms.Ready and LocalRiderResourcesReady and
-      ((not LocalBotsParticipate)or(FLocalBots=nil)or FLocalBots.Ready)and
-      ((FAmbientPeople=nil)or FAmbientPeople.Ready)then
-      FLocalBotLoading.Caption:=UiText('Preparing graphics')
-    else if (FAmbientPeople<>nil)and(FLocalBots<>nil)then
-      if not LocalBotsParticipate then FLocalBotLoading.Caption:=UiText('Preparing riders')+' '+
-        IntToStr(FAmbientPeople.PreparedCount)+'/'+IntToStr(AmbientPreparedCount)
-      else FLocalBotLoading.Caption:=UiText('Preparing riders')+' '+
-        IntToStr(FLocalBots.PreparedCount+FAmbientPeople.PreparedCount)+'/'+IntToStr(LocalBotCount+AmbientPreparedCount);
   end;
   UpdateTravelInput(SecondsPassed,HandleInput);
   PhysDt:=AdvanceSimFrame(SecondsPassed);

@@ -31,13 +31,6 @@ type
     Wheel: TCastleZoneWheel;
   end;
 
-  TRideBrakeEnergyGauge = class(TCastleUserInterfaceFont)
-  public
-    Joules:Double;
-    Releasing:Boolean;
-    procedure Render; override;
-  end;
-
   { Presentation only. TBLEHudUpdater remains the sole telemetry/accounting
     source, and the existing zone-wheel widget retains its signal/animation rules. }
   TRideMetricsHud = class(TCastleUserInterface)
@@ -51,7 +44,6 @@ type
     FRiderNumber:TCastleLabel;
     FRegularFont, FBoldFont: TCastleFont;
     FMetrics: array[0..2] of TRideHudMetric;
-    FBrakeEnergy:TRideBrakeEnergyGauge;
     FNextEnergyHint:QWord;
     FShownEnergy:Int64;
     FSpeedIcon, FTimeIcon, FWorkIcon, FGradeIcon: TCastleImageControl;
@@ -77,7 +69,7 @@ type
     procedure Update(const SecondsPassed:Single;var HandleInput:Boolean); override;
     procedure Render; override;
     procedure SetGridSlot(Index,Count:Integer);
-    procedure SetBrakeEnergy(const Joules:Double;const AssistWatts:Single;const ShowGauge:Boolean);
+    procedure SetStoredEnergy(const Joules:Double);
     property ProfileIndex:Integer read FProfileIndex write SetProfileIndex;
     { Logical distance from the parent top to the bottom of all HUD rows. }
     property GridBottom:Single read FGridBottom;
@@ -273,35 +265,20 @@ begin
   InsertFront(Result);
 end;
 
-procedure TRideBrakeEnergyGauge.Render;
-var R:TFloatRectangle; Fill,Radius:Single;Color:TCastleColor;
-begin
-  inherited;
-  R:=RenderRect;
-  if (R.Width<=0) or (R.Height<=0) then Exit;
-  Radius:=R.Width*0.5;
-  DrawMenuPanel(R,Radius,HudEdge);
-  if Joules<=0 then Exit;
-  { Half height at 1 kJ. Large reserves stay distinguishable without a
-    capacity limit; the tooltip gives the exact amount. }
-  Fill:=Min(R.Height,Max(1.0,R.Height*(Joules/(1000.0+Joules))));
-  if Releasing then Color:=Vector4(0.02,0.49,0.36,1) else Color:=HudBlue;
-  DrawMenuPanel(FloatRectangle(R.Left,R.Bottom,R.Width,Fill),Min(Radius,Fill*0.5),Color);
-end;
-
-procedure TRideMetricsHud.SetBrakeEnergy(const Joules:Double;const AssistWatts:Single;const ShowGauge:Boolean);
+procedure TRideMetricsHud.SetStoredEnergy(const Joules:Double);
 var Amount:Int64;NowTick:QWord;
 begin
-  FBrakeEnergy.Exists:=ShowGauge;
-  FBrakeEnergy.Joules:=Joules;
-  FBrakeEnergy.Releasing:=AssistWatts>0.01;
-  if not ShowGauge then Exit;
-  Amount:=Round(Joules);
+  { The HUD tooltip renderer is single-line. Restore the default at zero. }
+  if not (Joules>0) then begin
+    if FShownEnergy<>0 then FMetrics[0].Value.Tooltip:=UiText('Power');
+    FShownEnergy:=0;FNextEnergyHint:=0;Exit;
+  end;
+  Amount:=Max(Int64(1),Round(Min(Joules,1.0E15)));
   if FShownEnergy=Amount then Exit;
   NowTick:=GetTickCount64;
   if NowTick<FNextEnergyHint then Exit;
   FNextEnergyHint:=NowTick+200;FShownEnergy:=Amount;
-  FBrakeEnergy.Tooltip:=Format(UiText('Stored pedal energy · %d J'),[Amount]);
+  FMetrics[0].Value.Tooltip:=Format(UiText('Stored pedal energy · %d J'),[Amount]);
 end;
 
 constructor TRideMetricsHud.Create(AOwner: TComponent);
@@ -339,9 +316,7 @@ begin
     FMetrics[I].Wheel.FrameBackground:=HudSurface;
     FMetrics[I].Root.InsertFront(FMetrics[I].Wheel);
   end;
-  FBrakeEnergy:=TRideBrakeEnergyGauge.Create(Self);
-  FBrakeEnergy.Name:='BrakeEnergyGauge';FBrakeEnergy.Exists:=False;
-  FMetrics[0].Root.InsertFront(FBrakeEnergy);FShownEnergy:=-1;
+  FShownEnergy:=-1;
   FLabels.LabelRiderName:=NewValue('LabelRiderName');
   FLabels.LabelRiderName.CustomFont:=FRegularFont;FLabels.LabelRiderName.Alignment:=hpLeft;
   FLabels.LabelRiderName.Exists:=False;
@@ -599,7 +574,6 @@ begin
         Text(FMetrics[I].Units,28,25,28,14,10);
         Place(FMetrics[I].Wheel,4,41,52,10);FMetrics[I].Wheel.FontSize:=10*S;
       end;
-      Place(FBrakeEnergy,57,2,2.5,32);
       Exit;
     end;
     if FCompactLayout then begin
@@ -624,7 +598,6 @@ begin
         Text(FMetrics[I].Units,80,37,32,18,11);
         Place(FMetrics[I].Wheel,8,60,104,17);FMetrics[I].Wheel.FontSize:=12*S;
       end;
-      Place(FBrakeEnergy,114,7,4,41);
       Exit;
     end;
     for I:=0 to 2 do
@@ -640,7 +613,6 @@ begin
       Place(FMetrics[I].Wheel,(HudWidth/3-238)/2,73,238,24);
       FMetrics[I].Wheel.FontSize:=18*S;
     end;
-    Place(FBrakeEnergy,300,12,7,49);
     Place(FSpeedIcon,10,11,20,20);
     Text(FSpeedTitle,34,7,57,28,13);
     Text(FLabels.LabelSpeed,93,4,52,32,23);

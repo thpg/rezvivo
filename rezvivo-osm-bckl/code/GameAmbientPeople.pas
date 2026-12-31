@@ -146,6 +146,7 @@ type
     { Isolated MCP regression only; actual encounters always pass visibility checks. }
     function ProbeSpawn(Kind:TAmbientKind;Ahead:Single):Boolean;
     property Ready:Boolean read FReady;
+    function PreparedOutfits:Integer;
     property PreparedCount:Integer read GetPreparedCount;
     property OnReady:TCharacterReady read FOnReady write FOnReady;
     property FlagGeoQuery:TFlagGeoQuery write SetFlagGeoQuery;
@@ -468,6 +469,13 @@ begin
   Result:=nil;if(Index<0)or(Index>=AmbientModelCount)then Exit;
   if FLooks[Index].Actor<>nil then Result:=FLooks[Index].Actor.ReadEvaluation else Result:=FLooks[Index].Model;
 end;
+function TAmbientPeople.PreparedOutfits:Integer;
+begin
+  { Each walker loads two independent seasonal looks before FIndex advances. }
+  Result:=2*FIndex;
+  if (FIndex<AmbientModelCount) and (FOffSeason[FIndex]<>nil) then Inc(Result);
+end;
+
 function TAmbientPeople.GetPreparedCount:Integer;
 begin Result:=FIndex+FSpectators.PreparedCount end;
 

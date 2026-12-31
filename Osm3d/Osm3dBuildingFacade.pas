@@ -7,7 +7,7 @@ interface
 
 uses SysUtils, Math, FGL, CastleVectors, X3DNodes,
   Osm3dGroundComposite, Osm3dStaticGeometry, Osm3dGpuGround, Osm3dFacadeLayout, Osm3dArchitecture,
-  Osm3dGeomMesh, Osm3dArchitectureAtlas, Osm3dServiceWall;
+  Osm3dGeomMesh, Osm3dArchitectureAtlas, Osm3dServiceWall, Osm3dFacadeBake;
 
 const
   { bldInfo.z has the 16-bit house identity, 5-bit tint slot and
@@ -69,16 +69,29 @@ type
   end;
   TFacadePanels=array of TFacadePanel;
   TBuildingDetailGeometryArray = array of TIndexedFaceSetNode;
+  { Immutable numeric streams in draw order. Allocation, partitioning and
+    attribute conversion do not require a Castle scene or a GL context. }
+  TBuildingDetailBatch = record
+    P,N:TStaticVec3Array;
+    Colors,Normals,Anchors:TStaticFloatArray;
+    Indices:TStaticIndexArray;
+    Permanent:Boolean;
+    procedure Allocate(VertexCount,IndexCount:Integer);
+    procedure PutVertex(Index:Integer; const V:TBuildingDetailVertex);
+    function Geometry:TIndexedFaceSetNode;
+  end;
   TBuildingFacadeData = class
   private
     FDetailSpans:array of TBuildingDetailSpan;
     FDetailSpanCount:Integer;
+    FDetailBatches:array of TBuildingDetailBatch;
     procedure AddDetailSpan(V,VC,I,IC:Integer;const Center:TVector3;Permanent:Boolean);
   public
     { Wall: metres above footing / below eaves, house seed, facade seed.
       Roof: building-local X/Z, house seed, zero. Authored walls: local U/Y,
       house seed, eave height. Authored panes: local UV, pane seed, aspect.
       No world-coordinate hash. }
+    Bake:TFacadeBake;
     Info: TBuildingFloats;
     Frames: TBuildingFacadeFrames;
     EntryPads:TEntryPads;
@@ -92,8 +105,12 @@ type
       Ground:TGpuGroundTile=nil; GroundX:Single=0; GroundZ:Single=0;
       const Layouts:TFacadeLayouts=nil; const Tints:TBuildingTints=nil;
       const Panels:TFacadePanels=nil);
+    destructor Destroy;override;
     function TileEntryPads(EastScale:Double):TEntryPads;
     procedure AttachInfo(Geometry: TIndexedFaceSetNode);
+    { A sealed tile only needs the partitioned batches. Tools inspecting
+      individual vertices can keep the editable source instead. }
+    procedure PrepareDetailBatches(ReleaseSource:Boolean=False);
     function DetailGeometry: TIndexedFaceSetNode;
     function DetailGeometries: TBuildingDetailGeometryArray;
   end;
@@ -103,7 +120,7 @@ function BuildingFrameColor(Seed: Single): TVector3;
 
 implementation
 
-uses Osm3dBuildingFrontages;
+uses Osm3dBuildingFrontages, Osm3dLandmarkMesh;
 
 type
   TIdMap = specialize TFPGMap<Int64, Integer>;
@@ -265,7 +282,8 @@ var
   WallNext:array of Integer;
   Ids: TIdMap;
   Faces: TFaceMap;
-  VertexHouse, VertexFace: array of Integer;
+  VertexHouse, Cells:TFacadeCells;
+  VertexFace:array of Integer;
   I, J, K, H, F, M, A, B, C, N, UCell, VCell, AddedWindows, WindowLimit: Integer;
   Eligible, RemainingBoxes, RemainingHouses, Pass, AuthoredHouses, AuthoredBoxes, RailBoxes: Integer;
   Id: Int64;
@@ -276,11 +294,25 @@ var
   Key: string;
   Frame: TBuildingFacadeFrame;
   DV, DI, DVCapacity, DICapacity, BeforeLens: Integer;
-  HouseLimit, HasDoor, HasAuthoredGlass, RetryEntries: Boolean;
+  HouseLimit, HasDoor, HasAuthoredGlass, HasPanels, RetryEntries: Boolean;
   TintCount, FrameCount, EntryCount:Integer;
   AtlasMesh:TMesh;
   AtlasRecipe:TArchitectureRecipe;
   AtlasPart:TArchComponent;
+
+  function BuildingCell(const Lo,Hi:TVector3):Integer;
+  var X,Z,Bits:Integer;
+  begin
+    { Morton order of 32 m cells. It remains local across palette groups
+      and also keeps a building's roof together with its walls. }
+    X:=Floor((Lo.X+Hi.X)/64) and 127;
+    Z:=Floor((Lo.Z+Hi.Z)/64) and 127;
+    Result:=0;
+    for Bits:=0 to 6 do begin
+      Result:=Result or ((X and (1 shl Bits)) shl Bits)
+        or ((Z and (1 shl Bits)) shl (Bits+1));
+    end;
+  end;
 
   procedure NotePorchLens(const Position:TVector3);
   var K:Integer;
@@ -295,6 +327,7 @@ var
   type TPane=record Parent:Integer; Lo,Hi:TVector2; Identity:Single end;
   var Panes:array of TPane; Count,V,T,A,B,C,PIndex,R,Q,K:Integer;
       UV,Size,Point:TVector2; Kind:Integer; Seed:Single;
+      PoolPane:array of Integer;
     function Root(Index:Integer):Integer;
     var Next:Integer;
     begin
@@ -307,9 +340,9 @@ var
       X:=Root(X);Y:=Root(Y);if X<>Y then Panes[Y].Parent:=X;
     end;
   begin
-    { The house/face lookup arrays are no longer needed after Info is filled.
-      Reuse them for pane connectivity; only actual glazing needs records.
-      Pool indices join duplicated fan vertices without a string/spatial hash. }
+    { VertexFace is no longer needed. Keep VertexHouse for the spatial
+      index of the final draw. Glass uses its own pool-sized lookup: the
+      global coordinate pool may contain roads, roofs and other objects. }
     Count:=0;
     for V:=0 to Mesh.VertexCount-1 do begin
       VertexFace[V]:=-1;UV:=Mesh.UVOf(V);
@@ -319,13 +352,13 @@ var
       VertexFace[V]:=Count;Inc(Count);
     end;
     if Count=0 then Exit;
-    SetLength(Panes,Count);SetLength(VertexHouse,Mesh.Pool.Count);
-    for V:=0 to High(VertexHouse) do VertexHouse[V]:=-1;
+    SetLength(Panes,Count);SetLength(PoolPane,Mesh.Pool.Count);
+    for V:=0 to High(PoolPane) do PoolPane[V]:=-1;
     for V:=0 to Mesh.VertexCount-1 do begin
       K:=VertexFace[V];if K<0 then Continue;
       Panes[K].Parent:=K;Panes[K].Lo:=Vector2(1e30,1e30);Panes[K].Hi:=-Panes[K].Lo;
-      PIndex:=Mesh.Verts[V].PoolIdx;Q:=VertexHouse[PIndex];
-      if Q>=0 then Join(K,Q) else VertexHouse[PIndex]:=K;
+      PIndex:=Mesh.Verts[V].PoolIdx;Q:=PoolPane[PIndex];
+      if Q>=0 then Join(K,Q) else PoolPane[PIndex]:=K;
     end;
     for T:=0 to Mesh.TriangleCount-1 do begin
       A:=VertexFace[Mesh.Indices[T*3]];if A<0 then Continue;
@@ -714,7 +747,7 @@ begin
   if Mesh=nil then Exit;
   Houses:=nil;
   ServiceCount:=0; Services:=nil;
-  HouseCount:=0; FrameCount:=0; HasAuthoredGlass:=False;
+  HouseCount:=0; FrameCount:=0; HasAuthoredGlass:=False; HasPanels:=False;
   AtlasMesh:=nil;AtlasRecipe:=Default(TArchitectureRecipe);
   Ids:=TIdMap.Create; Faces:=TFaceMap.Create;
   Ids.Sorted:=True; Faces.Sorted:=True;
@@ -971,9 +1004,12 @@ begin
           Payload is forwarded directly by the vertex shader. No automatic
           windows, invented entrance or duplicate near-detail geometry. }
         NN:=Mesh.NormalOf(I);Rel:=P-Houses[H].MinP;
-        if Trunc((-UV0.Y+ARCHITECTURE_UV_MARKER+0.25)/65536)=5 then NotePorchLens(P);
-        if (Trunc((-UV0.Y+ARCHITECTURE_UV_MARKER+0.25)/65536)=1) and
-           (Abs(NN.Y)<=0.65) then HasAuthoredGlass:=True;
+        case Trunc((-UV0.Y+ARCHITECTURE_UV_MARKER+0.25)/65536) of
+          1:if Abs(NN.Y)<=0.65 then HasAuthoredGlass:=True;
+          5:NotePorchLens(P);
+          ARCH_RIBBON,ARCH_CURTAIN:if not HasPanels and (Abs(NN.Y)<0.01) and
+            ((Round(ARCHITECTURE_UV_MARKER-UV0.Y) and $3fff)>=3*128) then HasPanels:=True;
+        end;
         SetInfo(I,Rel.X*NN.Z-Rel.Z*NN.X,Rel.Y,Houses[H].Seed,
           Max(0.0,Houses[H].EaveY-Houses[H].MinP.Y));
       end else if not IsWall(Mesh.MatIdOf(I)) then
@@ -1162,6 +1198,23 @@ begin
     AtlasMesh.Free;
     Ids.Free; Faces.Free;
   end;
+  {$if defined(MSWINDOWS) and not defined(OpenGLES)}
+  if Mesh.TriangleCount>=4096 then begin
+    SetLength(Cells,Length(Houses));
+    for H:=0 to High(Houses) do
+      Cells[H]:=BuildingCell(Houses[H].MinP,Houses[H].MaxP);
+    for I:=0 to High(VertexHouse) do VertexHouse[I]:=Cells[VertexHouse[I]];
+  end else VertexHouse:=nil;
+  {$else}
+  VertexHouse:=nil;
+  {$endif}
+  Bake:=TFacadeBake.Create(Mesh,Info,HasAuthoredGlass,VertexHouse,HasPanels);
+end;
+
+destructor TBuildingFacadeData.Destroy;
+begin
+  Bake.Free;
+  inherited;
 end;
 
 procedure TBuildingFacadeData.AttachInfo(Geometry: TIndexedFaceSetNode);
@@ -1172,57 +1225,64 @@ begin
   AssignStaticField(A.FdValue,Info); Geometry.FdAttrib.Add(A);
 end;
 
-function MakeDetailGeometry(const Vertices: TBuildingDetailVertices;
-  const Indices: TBuildingDetailIndices): TIndexedFaceSetNode;
-var
-  P,N: array of TVector3;
-  Colors,Normals,Anchors: TBuildingFloats;
-  Coord: TCoordinateNode;
-  Norm: TNormalNode;
-  CA, NA, AA: TFloatVertexAttributeNode;
-  I,J: Integer;
+procedure TBuildingDetailBatch.Allocate(VertexCount,IndexCount:Integer);
 begin
-  Result:=nil;
-  if Length(Vertices)=0 then Exit;
-  SetLength(P,Length(Vertices)); SetLength(N,Length(P));
-  SetLength(Colors,Length(P)*4);
-  SetLength(Normals,Length(P)*3); SetLength(Anchors,Length(P)*3);
-  for I:=0 to High(P) do
-  begin
-    P[I]:=Vertices[I].Position; N[I]:=Vertices[I].Normal;
-    for J:=0 to 2 do
-    begin
-      Colors[I*4+J]:=Vertices[I].Color.Data[J];
-      Normals[I*3+J]:=N[I].Data[J];
-      Anchors[I*3+J]:=Vertices[I].Anchor.Data[J];
-    end;
-    Colors[I*4+3]:=Vertices[I].Roughness;
+  SetLength(P,VertexCount);SetLength(N,VertexCount);
+  SetLength(Colors,VertexCount*4);
+  SetLength(Normals,VertexCount*3);SetLength(Anchors,VertexCount*3);
+  SetLength(Indices,IndexCount);
+end;
+
+procedure TBuildingDetailBatch.PutVertex(Index:Integer;const V:TBuildingDetailVertex);
+var J:Integer;
+begin
+  P[Index]:=V.Position;N[Index]:=V.Normal;
+  for J:=0 to 2 do begin
+    Colors[Index*4+J]:=V.Color.Data[J];
+    Normals[Index*3+J]:=V.Normal.Data[J];
+    Anchors[Index*3+J]:=V.Anchor.Data[J];
   end;
-  Coord:=TCoordinateNode.Create; AssignStaticField(Coord.FdPoint,P);
-  Norm:=TNormalNode.Create; AssignStaticField(Norm.FdVector,N);
-  CA:=TFloatVertexAttributeNode.Create; CA.NameField:='bldDetailColor'; CA.NumComponents:=4;
-  AssignStaticField(CA.FdValue,Colors);
-  NA:=TFloatVertexAttributeNode.Create; NA.NameField:='bldDetailNormal'; NA.NumComponents:=3;
-  AssignStaticField(NA.FdValue,Normals);
-  AA:=TFloatVertexAttributeNode.Create; AA.NameField:='bldDetailAnchor'; AA.NumComponents:=3;
-  AssignStaticField(AA.FdValue,Anchors);
-  Result:=TIndexedFaceSetNode.Create; Result.Coord:=Coord; Result.Normal:=Norm;
-  Result.Solid:=True; Result.NormalPerVertex:=True;
-  AssignStaticField(Result.FdCoordIndex,Indices); Result.SetAttrib([CA,NA,AA]);
+  Colors[Index*4+3]:=V.Roughness;
 end;
 
-function TBuildingFacadeData.DetailGeometry: TIndexedFaceSetNode;
+function TBuildingDetailBatch.Geometry:TIndexedFaceSetNode;
+var Coord:TCoordinateNode;Norm:TNormalNode;
+    CA,NA,AA:TFloatVertexAttributeNode;
+    Data:TBuildingDetailBatch;
 begin
-  Result:=MakeDetailGeometry(DetailVertices,DetailIndices);
+  if Length(P)=0 then Exit(nil);
+  Data:=Self;
+  Coord:=TCoordinateNode.Create;ConsumeStaticField(Coord.FdPoint,Data.P);
+  Norm:=TNormalNode.Create;ConsumeStaticField(Norm.FdVector,Data.N);
+  CA:=TFloatVertexAttributeNode.Create; CA.NameField:='bldDetailColor'; CA.NumComponents:=4;
+  ConsumeStaticField(CA.FdValue,Data.Colors);
+  NA:=TFloatVertexAttributeNode.Create; NA.NameField:='bldDetailNormal'; NA.NumComponents:=3;
+  ConsumeStaticField(NA.FdValue,Data.Normals);
+  AA:=TFloatVertexAttributeNode.Create; AA.NameField:='bldDetailAnchor'; AA.NumComponents:=3;
+  ConsumeStaticField(AA.FdValue,Data.Anchors);
+  Result:=TIndexedFaceSetNode.Create;Result.Coord:=Coord;Result.Normal:=Norm;
+  Result.Solid:=True;Result.NormalPerVertex:=True;
+  ConsumeStaticField(Result.FdCoordIndex,Data.Indices);Result.SetAttrib([CA,NA,AA]);
+  if Permanent then Result.X3DName:='BuildingStructure';
 end;
 
-function TBuildingFacadeData.DetailGeometries: TBuildingDetailGeometryArray;
+function TBuildingFacadeData.DetailGeometry:TIndexedFaceSetNode;
+var Batch:TBuildingDetailBatch;I:Integer;
+begin
+  Batch:=Default(TBuildingDetailBatch);
+  Batch.Allocate(Length(DetailVertices),Length(DetailIndices));
+  for I:=0 to High(DetailVertices) do Batch.PutVertex(I,DetailVertices[I]);
+  if Length(DetailIndices)>0 then
+    Move(DetailIndices[0],Batch.Indices[0],Length(DetailIndices)*SizeOf(LongInt));
+  Result:=Batch.Geometry;
+end;
+
+procedure TBuildingFacadeData.PrepareDetailBatches(ReleaseSource:Boolean);
 var Cells:TIdMap; Heads,Next,VertexCounts,IndexCounts:array of Integer;
-    V:TBuildingDetailVertices; IX:TBuildingDetailIndices;
     I,J,C,N,B,AtV,AtI,CX,CZ:Integer; Key:Int64; Center:TVector3; Permanent:Boolean;
     Span:TBuildingDetailSpan;
 begin
-  Result:=nil;
+  if Length(FDetailBatches)>0 then Exit;
   Heads:=nil;VertexCounts:=nil;IndexCounts:=nil;
   N:=FDetailSpanCount;
   if N=0 then Exit;
@@ -1246,26 +1306,40 @@ begin
       Next[B]:=Heads[C]; Heads[C]:=B;
       Inc(VertexCounts[C],FDetailSpans[B].VertexCount);Inc(IndexCounts[C],FDetailSpans[B].IndexCount);
     end;
-    SetLength(Result,Length(Heads));
+    SetLength(FDetailBatches,Length(Heads));
     for C:=0 to High(Heads) do
     begin
-      SetLength(V,VertexCounts[C]); SetLength(IX,IndexCounts[C]);
+      FDetailBatches[C].Allocate(VertexCounts[C],IndexCounts[C]);
+      FDetailBatches[C].Permanent:=FDetailSpans[Heads[C]].Permanent;
       AtV:=0; AtI:=0; B:=Heads[C];
       while B>=0 do
       begin
         Span:=FDetailSpans[B];
-        for I:=0 to Span.VertexCount-1 do V[AtV+I]:=DetailVertices[Span.FirstVertex+I];
+        for I:=0 to Span.VertexCount-1 do
+          FDetailBatches[C].PutVertex(AtV+I,DetailVertices[Span.FirstVertex+I]);
         for I:=0 to Span.IndexCount-1 do
         begin
           J:=DetailIndices[Span.FirstIndex+I];
-          if J<0 then IX[AtI+I]:=-1 else IX[AtI+I]:=J-Span.FirstVertex+AtV;
+          if J<0 then FDetailBatches[C].Indices[AtI+I]:=-1
+          else FDetailBatches[C].Indices[AtI+I]:=J-Span.FirstVertex+AtV;
         end;
         Inc(AtV,Span.VertexCount);Inc(AtI,Span.IndexCount);B:=Next[B];
       end;
-      Result[C]:=MakeDetailGeometry(V,IX);
-      if FDetailSpans[Heads[C]].Permanent then Result[C].X3DName:='BuildingStructure';
     end;
   finally Cells.Free end;
+  if ReleaseSource then begin
+    DetailVertices:=nil;DetailIndices:=nil;
+    FDetailSpans:=nil;FDetailSpanCount:=0;
+  end;
+end;
+
+function TBuildingFacadeData.DetailGeometries:TBuildingDetailGeometryArray;
+var C:Integer;
+begin
+  PrepareDetailBatches;
+  Result:=nil;
+  SetLength(Result,Length(FDetailBatches));
+  for C:=0 to High(FDetailBatches) do Result[C]:=FDetailBatches[C].Geometry;
 end;
 
 end.

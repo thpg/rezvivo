@@ -7,6 +7,9 @@
 #include <vulkan/vulkan.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <future>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -100,7 +103,7 @@ struct GLInterop {
 
 #define INSTANCE_FUNCS(X) \
  X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceProperties2) \
- X(GetPhysicalDeviceFeatures2) X(GetPhysicalDeviceMemoryProperties) X(GetPhysicalDeviceQueueFamilyProperties) \
+ X(GetPhysicalDeviceFeatures2) X(GetPhysicalDeviceMemoryProperties) X(GetPhysicalDeviceMemoryProperties2) X(GetPhysicalDeviceQueueFamilyProperties) \
  X(EnumerateDeviceExtensionProperties) X(CreateDevice) X(GetDeviceProcAddr)
 #define DEVICE_FUNCS(X) \
  X(DestroyDevice) X(GetDeviceQueue) X(DeviceWaitIdle) X(CreateBuffer) X(DestroyBuffer) \
@@ -148,13 +151,33 @@ struct DynamicScene {
     std::vector<DynamicActor> actors;
     bool builtLocal{};
 };
+// Large discrete-GPU uploads use CPU blocks and a small transfer
+// window. No driver mapping of both complete, multi-million-face arrays.
+struct MeshTransfer {
+    static constexpr uint32_t perBlock=16384, perSubmit=8;
+    struct Block {float vertices[perBlock*9];CompactSurface surfaces[perBlock];};
+    std::vector<std::unique_ptr<Block>> blocks;
+    uint32_t next{},resident{};
+    VkCommandBuffer cmd{};
+    Buffer staging;
+    Block& at(uint32_t triangle){
+        auto& b=blocks[triangle/perBlock];
+        if(!b){b=std::make_unique<Block>();++resident;}
+        return *b;
+    }
+};
 struct Scene {
+    std::unique_ptr<MeshTransfer> transfer;
     Context* c{}; VkAccelerationStructureKHR blas{},groundBlas{},tlas{};
     Buffer vertices,cards,surfaces,surfaceUV,surfaceRefs,blasBuffer,groundBuffer,tlasBuffer,scratch,instances;
     std::vector<Buffer> uploads;
     Buffer compactBuffer,compactGroundBuffer;
     VkAccelerationStructureKHR compactBlas{},compactGround{};VkQueryPool compactQuery{};
     VkCommandBuffer cmd{}; VkFence fence{};
+    // Extra recorded commands for a large arriving mesh only. The main
+    // command buffer stays last, then is reused for compaction.
+    std::array<VkCommandBuffer,3> steps{};
+    uint32_t step{},stepCount{};
     uint32_t firstBuilding=UINT32_MAX;
     uint64_t id{},triangles{},cardCount{}; uint32_t opaqueCount{},groundCount{},groundOffset{}; LARGE_INTEGER start{};
     std::vector<std::shared_ptr<Scene>> parts;
@@ -193,10 +216,10 @@ struct Context {
     VkCommandPool pool{}; VkDescriptorSetLayout setLayout{}; VkPipelineLayout pipeLayout{}; VkPipeline pipeline{};
     VkDescriptorPool descPool{}; VkSampler sampler{},screenAlphaSampler{}; VkQueryPool queries{};
     VkQueryPool stageQueries{};std::array<double,4> stageMs{};
-    std::array<uint64_t,VK_MAX_MEMORY_TYPES> allocatedByType{};
+    std::array<std::atomic<uint64_t>,VK_MAX_MEMORY_TYPES> allocatedByType{};
     uint64_t uploadBytes{},hashBytesCount{},descriptorWrites{},descriptorSkipped{},handoffImages{};
     uint64_t inheritedGlErrors{};GLenum lastInheritedGlError{};
-    uint64_t resourceGeneration{1};
+    std::atomic<uint64_t> resourceGeneration{1};
     double handoffSubmitMs{};
     std::array<Frame,6> frames{}; unsigned frameIndex{}; uint32_t side{},alphaSide{},alphaLayers{};
     std::shared_ptr<Scene> active,pending,assembling,uploading; Stats stats{}; std::string name;
@@ -237,7 +260,9 @@ struct Context {
         if(stageQueries)CmdWriteTimestamp(f.cmd,at,stageQueries,frameIndex*5+stage);
     }
     uint32_t passMask(uint32_t mask) const {return passResources?mask:AllImages;}
-    void stageImmutable(Scene& s,Buffer& data,VkCommandBuffer cmd);
+    bool memoryBudget{};
+    bool localBuildInput(VkDeviceSize bytes,uint32_t heap,VkDeviceSize reserve);
+    void stageImmutable(Scene& s,Buffer& data,VkCommandBuffer cmd,bool optional=false);
     void uploadBarrier(VkCommandBuffer cmd);
     void beginImageWrite(uint32_t mask);
     void dynamicBarrier(VkCommandBuffer cmd,DynamicScene& d,bool acquire);
@@ -274,19 +299,28 @@ struct Context {
                    !(memory.memoryTypes[i].propertyFlags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))return i;
         return memoryType(bits,flags);
     }
-    Buffer buffer(VkDeviceSize size,VkBufferUsageFlags usage,bool host=false) {
+    Buffer buffer(VkDeviceSize size,VkBufferUsageFlags usage,bool host=false,bool optional=false,VkDeviceSize reserve=0) {
         Buffer b; b.size=std::max<VkDeviceSize>(size,16);
         b.usage=usage|(host?VK_BUFFER_USAGE_TRANSFER_SRC_BIT:0);
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; info.size=b.size; info.usage=b.usage;
-        CHECK(CreateBuffer(device,&info,nullptr,&b.handle));
+        const auto created=CreateBuffer(device,&info,nullptr,&b.handle);
+        if(optional && (created==VK_ERROR_OUT_OF_DEVICE_MEMORY || created==VK_ERROR_OUT_OF_HOST_MEMORY))return {};
+        CHECK(created);
         ++resourceGeneration;
         VkMemoryRequirements req; GetBufferMemoryRequirements(device,b.handle,&req);
         VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
         flags.flags=(usage&VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)?VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT:0;
         VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; alloc.pNext=&flags; alloc.allocationSize=req.size;
-        alloc.memoryTypeIndex=host?hostMemoryType(req.memoryTypeBits,b.size):memoryType(req.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         try {
-            CHECK(AllocateMemory(device,&alloc,nullptr,&b.memory));
+            alloc.memoryTypeIndex=host?hostMemoryType(req.memoryTypeBits,b.size):memoryType(req.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if(optional && !localBuildInput(req.size,memory.memoryTypes[alloc.memoryTypeIndex].heapIndex,reserve)) {
+                destroy(b);return {};
+            }
+            const auto allocated=AllocateMemory(device,&alloc,nullptr,&b.memory);
+            if(optional && (allocated==VK_ERROR_OUT_OF_DEVICE_MEMORY || allocated==VK_ERROR_OUT_OF_HOST_MEMORY)) {
+                b.memory=VK_NULL_HANDLE;destroy(b);return {};
+            }
+            CHECK(allocated);
             b.memoryType=alloc.memoryTypeIndex;b.allocated=alloc.allocationSize;allocatedByType[b.memoryType]+=b.allocated;
             CHECK(BindBufferMemory(device,b.handle,b.memory,0));
             if(host) CHECK(MapMemory(device,b.memory,0,b.size,0,&b.mapped));
@@ -344,6 +378,16 @@ struct Context {
     void poll();
     void sceneBegin(bool reuseStatic);
     void meshBegin(uint32_t capacity,uint32_t uvCapacity,uint32_t groundCapacity,uint64_t identity=0);
+    // A single, private allocation job. Only the renderer can publish a
+    // mesh, write mapped bytes or touch command pools and the Vulkan queue.
+    std::future<std::shared_ptr<Scene>> meshReservation;
+    uint32_t reservedCapacity{},reservedUV{},reservedGround{};
+    bool reserveAbandoned{};
+    std::shared_ptr<Scene> allocateMesh(uint32_t capacity,uint32_t uvCapacity,uint32_t groundCapacity,
+                                        std::shared_ptr<Scene> part={},bool sliced=false);
+    void openMesh(const std::shared_ptr<Scene>& s,uint32_t capacity,uint32_t uvCapacity,uint32_t groundCapacity,uint64_t identity);
+    bool tryMeshBegin(uint32_t capacity,uint32_t uvCapacity,uint32_t groundCapacity,uint64_t identity);
+    void discardMeshReservation(bool closing);
     bool meshReuse(uint64_t identity);
     void meshAppend(const float* xyz,uint32_t triangles,const Surface* surfaces);
     void meshEnd();
@@ -354,6 +398,11 @@ struct Context {
     void sceneCommit(const Card* cards,uint32_t count,uint64_t id);
     void buildTop(const std::shared_ptr<Scene>& s);
     std::shared_ptr<Scene> buildPart(const float* xyz,uint32_t triangles,const Card* cards,uint32_t count,const Surface* surfaces);
+    void submitPart(Scene& s);
+    void submitTransfer(Scene& s);
+    void discardTransfer(Scene& s);
+    std::future<void> inputRelease;
+    bool releaseLargeInputs(Scene& s);
     void releaseBuildInputs(Scene& s);
     uint64_t sceneBytes(const Scene& s) const;
     void build(const float* xyz,uint32_t triangles,const Card* cards,uint32_t count,uint64_t id,const Surface* surfaces=nullptr);
@@ -429,9 +478,13 @@ void Context::init(const wchar_t* shader,uint32_t size,uint32_t aSide,uint32_t a
         if(!memcmp(uuid,id.deviceUUID,VK_UUID_SIZE)) { gpu=d; props=p.properties; name=props.deviceName; break; }
     }
     if(!gpu) throw std::runtime_error("No Vulkan device matching the OpenGL GPU");
-    const char* wanted[]={VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,VK_KHR_RAY_QUERY_EXTENSION_NAME,VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME};
+    std::vector<const char*> wanted={VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,VK_KHR_RAY_QUERY_EXTENSION_NAME,VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME};
     CHECK(EnumerateDeviceExtensionProperties(gpu,nullptr,&count,nullptr)); std::vector<VkExtensionProperties> extensions(count); CHECK(EnumerateDeviceExtensionProperties(gpu,nullptr,&count,extensions.data()));
     for(auto w:wanted) if(std::none_of(extensions.begin(),extensions.end(),[&](const auto& e){return !strcmp(e.extensionName,w);})) throw std::runtime_error(std::string("GPU lacks ")+w);
+    memoryBudget=std::any_of(extensions.begin(),extensions.end(),[](const auto& e){
+        return !strcmp(e.extensionName,VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    });
+    if(memoryBudget)wanted.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     VkPhysicalDeviceRayQueryFeaturesKHR rq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
     VkPhysicalDeviceAccelerationStructureFeaturesKHR as{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR}; as.pNext=&rq;
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES}; f12.pNext=&as;
@@ -448,7 +501,7 @@ void Context::init(const wchar_t* shader,uint32_t size,uint32_t aSide,uint32_t a
     for(uint32_t j=0;j<count;++j) if((queues[j].queueFlags&VK_QUEUE_COMPUTE_BIT) && queues[j].timestampValidBits) { family=j; found=true; break; }
     if(!found) throw std::runtime_error("No timestamped compute queue");
     float priority=1; VkDeviceQueueCreateInfo qc{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; qc.queueFamilyIndex=family; qc.queueCount=1; qc.pQueuePriorities=&priority;
-    VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dc.pNext=&f12; dc.pEnabledFeatures=&features; dc.queueCreateInfoCount=1; dc.pQueueCreateInfos=&qc; dc.enabledExtensionCount=static_cast<uint32_t>(std::size(wanted)); dc.ppEnabledExtensionNames=wanted;
+    VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dc.pNext=&f12; dc.pEnabledFeatures=&features; dc.queueCreateInfoCount=1; dc.pQueueCreateInfos=&qc; dc.enabledExtensionCount=static_cast<uint32_t>(std::size(wanted)); dc.ppEnabledExtensionNames=wanted.data();
     CHECK(CreateDevice(gpu,&dc,nullptr,&device));
 #define LOAD_D(n) n=reinterpret_cast<PFN_vk##n>(GetDeviceProcAddr(device,"vk" #n)); if(!n) throw std::runtime_error("Missing vk" #n);
     DEVICE_FUNCS(LOAD_D)
@@ -606,6 +659,7 @@ Scene::~Scene() {
     // A cancelled collection may still have a BLAS build in flight. Published
     // scenes are also retained by every frame that references them.
     if(submitted && fence) c->WaitForFences(c->device,1,&fence,VK_TRUE,UINT64_MAX);
+    if(transfer)c->discardTransfer(*this);
     if(blas) c->DestroyAccelerationStructureKHR(c->device,blas,nullptr);
     if(groundBlas) c->DestroyAccelerationStructureKHR(c->device,groundBlas,nullptr);
     if(tlas) c->DestroyAccelerationStructureKHR(c->device,tlas,nullptr);
@@ -616,9 +670,12 @@ Scene::~Scene() {
     c->destroy(vertices); c->destroy(cards);c->destroy(surfaces);c->destroy(surfaceUV);c->destroy(surfaceRefs);
     for(auto& upload:uploads)c->destroy(upload);
     c->destroy(blasBuffer);c->destroy(groundBuffer); c->destroy(tlasBuffer); c->destroy(scratch); c->destroy(instances);
+    if(stepCount)c->FreeCommandBuffers(c->device,c->pool,stepCount,steps.data());
     if(fence) c->DestroyFence(c->device,fence,nullptr); if(cmd) c->FreeCommandBuffers(c->device,c->pool,1,&cmd);
 }
 Context::~Context() {
+    if(inputRelease.valid())inputRelease.wait();
+    discardMeshReservation(true);
     // Lifecycle only. Rendering uses GPU semaphores and polls, never glFinish.
     if(device && DeviceWaitIdle) { glFinish(); DeviceWaitIdle(device); }
     uploading.reset();assembling.reset();pending.reset(); active.reset();parkedModels.fill(nullptr);meshCache.clear();

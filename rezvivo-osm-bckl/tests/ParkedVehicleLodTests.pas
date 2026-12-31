@@ -141,8 +141,10 @@ begin
   finally Scene.Free end;
 end;
 
-procedure CheckScene;
+procedure CheckScene(Sliced:Boolean);
 var
+  Builder:TVehicleBatchBuilder;
+  Passes:Integer;
   Cars: TTileVehicles;
   G, Detail: TGroupNode;
   X, Proxy, Distant: TTransformNode;
@@ -184,7 +186,25 @@ begin
   FillChar(Seen,SizeOf(Seen),0);
   FillChar(Shells,SizeOf(Shells),0);
   Cells:=0;Total:=0;
-  G:=BuildVehicleBatch(Cars,0.82) as TGroupNode;
+  if Sliced then begin
+    Builder:=NewVehicleBatch(Cars,0.82);
+    try
+      Builder.Advance(0.0005);
+      Check(Builder.Take(Cars,1)=nil,'Wrong scale accepted');
+      Check(Builder.Take(Copy(Cars),0.82)=nil,'Wrong tile accepted');
+    finally Builder.Free end;
+    Builder:=NewVehicleBatch(Cars,0.82);
+    try
+      Passes:=0;
+      while not Builder.Advance(0.0005) do begin
+        Inc(Passes);
+        Check(Passes<512,'Parked preparation stalled');
+      end;
+      Check(Builder.Advance(0.0005),'Completed batch reopened');
+      G:=Builder.Take(Cars,0.82) as TGroupNode;
+      Check(Builder.Take(Cars,0.82)=nil,'Same graph adopted twice');
+    finally Builder.Free end;
+  end else G:=BuildVehicleBatch(Cars,0.82) as TGroupNode;
   try
     for J:=0 to G.FdChildren.Count-1 do begin
       if G.FdChildren[J] is TTransformNode then begin
@@ -246,6 +266,7 @@ begin
   if ParamCount>0 then ApplicationDataOverride:=IncludeTrailingPathDelimiter(ExpandFileName(ParamStr(1)))
   else ApplicationDataOverride:=IncludeTrailingPathDelimiter(GetCurrentDir)+'data/';
   CheckArchive;
-  CheckScene;
+  CheckScene(False);
+  CheckScene(True);
   Writeln('PASS parked catalogue, contact, transforms, visibility, checks=',Checks);
 end.

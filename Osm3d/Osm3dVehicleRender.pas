@@ -19,12 +19,20 @@ type
     function ParkedShell(ModelId:LongWord):TShapeNode;
     function Rig(ModelId:LongWord):TVehicleRigDefinition;
   end;
+  { Created, stepped and adopted on the scene thread. A detached batch
+    can be prepared while another thread processes the numerical terrain. }
+  TVehicleBatchBuilder=class
+    function Advance(BudgetSeconds:Double):Boolean;virtual;abstract;
+    function Take(const Source:TTileVehicles;Scale:Single):TAbstractChildNode;virtual;abstract;
+  end;
+  TVehicleBatchBuilders=array of TVehicleBatchBuilder;
+function NewVehicleBatch(const Cars:TTileVehicles;EastScale:Single):TVehicleBatchBuilder;
 function AcquireVehicleCatalogue:TVehicleCatalogue;
 procedure ReleaseVehicleCatalogue(var Catalogue:TVehicleCatalogue);
 function BuildVehicleBatch(const Cars:TTileVehicles;EastScale:Single):TAbstractChildNode;
 function VehicleRotation(const Car:TTileVehicle):TVector4;
 implementation
-uses SysUtils,Math,Generics.Collections,X3DLoad,Osm3dVehicleMaterial,Osm3dParkedContact,Osm3dVehicleDetail,Osm3dParkedPrototype;
+uses SysUtils,Math,Generics.Collections,CastleTimeUtils,X3DLoad,Osm3dVehicleMaterial,Osm3dParkedContact,Osm3dVehicleDetail,Osm3dParkedPrototype;
 var SharedCatalogue:TVehicleCatalogue;SharedUsers:Integer;CatalogueLock:TRTLCriticalSection;
 function AcquireVehicleCatalogue:TVehicleCatalogue;
 begin
@@ -108,18 +116,47 @@ type
   end;
   TParkedIndex = specialize TDictionary<TParkedCellKey, Integer>;
 
-function BuildVehicleBatch(const Cars:TTileVehicles;EastScale:Single):TAbstractChildNode;
+  TParkedBatchBuilder=class(TVehicleBatchBuilder)
+  private
+    Cars:TTileVehicles;
+    EastScale:Single;
+    NextCar,NextCell:Integer;
+    Catalogue:TVehicleCatalogue;
+    Details:array[0..VEHICLE_MODEL_COUNT-1] of TGroupNode;
+    Shells:array[0..VEHICLE_MODEL_COUNT-1] of TShapeNode;
+    Index:TParkedIndex;
+    Cells:array of TParkedCell;
+    G:TGroupNode;
+  public
+    constructor Create(const Source:TTileVehicles;Scale:Single);
+    destructor Destroy;override;
+    function Advance(BudgetSeconds:Double):Boolean;override;
+    function Take(const Source:TTileVehicles;Scale:Single):TAbstractChildNode;override;
+  end;
+
+constructor TParkedBatchBuilder.Create(const Source:TTileVehicles;Scale:Single);
+begin
+  inherited Create;
+  Cars:=Source;
+  EastScale:=Scale;
+end;
+
+destructor TParkedBatchBuilder.Destroy;
+begin
+  Index.Free;
+  G.Free;
+  ReleaseVehicleCatalogue(Catalogue);
+  inherited;
+end;
+
+function TParkedBatchBuilder.Advance(BudgetSeconds:Double):Boolean;
 const
   ParkedCellWidth = 36.0;
   ParkedCellHeight = 12.0;
 var
-  Catalogue: TVehicleCatalogue;
-  Details: array[0..VEHICLE_MODEL_COUNT-1] of TGroupNode;
-  Shells: array[0..VEHICLE_MODEL_COUNT-1] of TShapeNode;
-  Tone: TEffectNode;
-  Index: TParkedIndex;
-  Cells: array of TParkedCell;
-  G, Parent: TGroupNode;
+  Started:TTimerResult;
+  Tone:TEffectNode;
+  Parent:TGroupNode;
   X, Proxy: TTransformNode;
   Car: TTileVehicle;
   I, M, Color, CellIndex: Integer;
@@ -160,78 +197,95 @@ var
   end;
 
 begin
-  Result := nil;
-  if Length(Cars)=0 then Exit;
-  Catalogue := AcquireVehicleCatalogue;
-  Index := nil;
-  G := nil;
-  try
-    FillChar(Details,SizeOf(Details),0);
-    FillChar(Shells,SizeOf(Shells),0);
-    G := TGroupNode.Create;
-    Index := TParkedIndex.Create;
+  if Length(Cars)=0 then Exit(True);
+  if BudgetSeconds>0 then Started:=Timer;
+  if G=nil then begin
+    Catalogue:=AcquireVehicleCatalogue;
+    G:=TGroupNode.Create;
+    Index:=TParkedIndex.Create;
     SetLength(Cells,Length(Cars));
-    for I := 0 to High(Cars) do
-    begin
-      Car := Cars[I];
-      if Car.ModelId>=VEHICLE_MODEL_COUNT then Continue;
-      M := Car.ModelId;
-      Color := Car.ColorId mod VEHICLE_COLOR_COUNT;
-      Car.Position.X := Car.Position.X*EastScale;
-      Parent := G;
-      if Details[M]=nil then
-      begin
-        Details[M] := Catalogue.Template(M,Color);
-        Shells[M] := Catalogue.ParkedShell(M);
-      end;
-      if Shells[M]<>nil then
-      begin
-        CellIndex := CellFor(Car.Position);
-        Parent := Cells[CellIndex].Detail;
-      Cells[CellIndex].Shade.Add(Car,Catalogue.Rig(M));
-      end;
-      X := TTransformNode.Create;
-      Parent.AddChildren(X);
-      X.Translation := Car.Position;
-      X.Rotation := VehicleRotation(Car);
-      X.MetadataBoolean['castle.occlusionWholeObject'] := True;
-      X.MetadataBoolean['castle.occlusionWholeObjectCluster'] := True;
-      X.MetadataString['castle.occlusionCategory'] := 'parked_vehicle';
-      X.MetadataInteger['rezvivo.parkedModel'] := M+1;
-      X.MetadataInteger['rezvivo.parkedColor'] := Color;
-      Tone := CreateVehicleToneEffect(Color,Car.Seed);
-      X.AddChildren(Tone);
-      X.AddChildren(Details[M]);
-      if Shells[M]<>nil then
-      begin
-        { A single shell per model in the tile. The rigid batcher streams
-          only the transform and the tone, with one occlusion query per
-          visible cell instead of a separate query per distant car. }
-        Proxy := TTransformNode.Create;
-        Cells[CellIndex].Distant.AddChildren(Proxy);
-        Proxy.Translation := X.Translation;
-        Proxy.Rotation := X.Rotation;
-        Proxy.AddChildren(Tone);
-        Proxy.AddChildren(Shells[M]);
-      end;
-    end;
-    for I := 0 to Index.Count-1 do
-      with Cells[I] do
-      begin
-        { Local cell bounds already include east scaling and elevation.
-          Keep full detail while the closest car could be in range. }
-        Detail.AddChildren(Shade.MakeShape);
-      Center := (Lo+Hi)*0.5;
-        Level.FdCenter.Send(Center+Vector3(0,0.75,0));
-        Level.FdRange.Send([ParkedDetailDistance+(Hi-Center).Length]);
-      end;
-    Result := G;
-    G := nil;
-  finally
-    Index.Free;
-    G.Free;
-    ReleaseVehicleCatalogue(Catalogue);
   end;
+  { A template deep copy is indivisible. Check the clock before the
+    next placement, even when the previous placement opened a new model. }
+  while NextCar<Length(Cars) do begin
+    if (BudgetSeconds>0) and (TimerSeconds(Timer,Started)>=BudgetSeconds) then Exit(False);
+    I:=NextCar;Inc(NextCar);
+    Car:=Cars[I];
+    if Car.ModelId>=VEHICLE_MODEL_COUNT then Continue;
+    M := Car.ModelId;
+    Color := Car.ColorId mod VEHICLE_COLOR_COUNT;
+    Car.Position.X := Car.Position.X*EastScale;
+    Parent := G;
+    if Details[M]=nil then
+    begin
+      Details[M] := Catalogue.Template(M,Color);
+      Shells[M] := Catalogue.ParkedShell(M);
+    end;
+    if Shells[M]<>nil then
+    begin
+      CellIndex := CellFor(Car.Position);
+      Parent := Cells[CellIndex].Detail;
+      Cells[CellIndex].Shade.Add(Car,Catalogue.Rig(M));
+    end;
+    X := TTransformNode.Create;
+    Parent.AddChildren(X);
+    X.Translation := Car.Position;
+    X.Rotation := VehicleRotation(Car);
+    X.MetadataBoolean['castle.occlusionWholeObject'] := True;
+    X.MetadataBoolean['castle.occlusionWholeObjectCluster'] := True;
+    X.MetadataString['castle.occlusionCategory'] := 'parked_vehicle';
+    X.MetadataInteger['rezvivo.parkedModel'] := M+1;
+    X.MetadataInteger['rezvivo.parkedColor'] := Color;
+    Tone := CreateVehicleToneEffect(Color,Car.Seed);
+    X.AddChildren(Tone);
+    X.AddChildren(Details[M]);
+    if Shells[M]<>nil then
+    begin
+      { A single shell per model in the tile. The rigid batcher streams
+        only the transform and the tone, with one occlusion query per
+        visible cell instead of a separate query per distant car. }
+      Proxy := TTransformNode.Create;
+      Cells[CellIndex].Distant.AddChildren(Proxy);
+      Proxy.Translation := X.Translation;
+      Proxy.Rotation := X.Rotation;
+      Proxy.AddChildren(Tone);
+      Proxy.AddChildren(Shells[M]);
+    end;
+  end;
+  while NextCell<Index.Count do begin
+    if (BudgetSeconds>0) and (TimerSeconds(Timer,Started)>=BudgetSeconds) then Exit(False);
+    with Cells[NextCell] do begin
+      Detail.AddChildren(Shade.MakeShape);
+      Center:=(Lo+Hi)*0.5;
+      Level.FdCenter.Send(Center+Vector3(0,0.75,0));
+      Level.FdRange.Send([ParkedDetailDistance+(Hi-Center).Length]);
+    end;
+    Inc(NextCell);
+  end;
+  Result:=True;
+end;
+
+function TParkedBatchBuilder.Take(const Source:TTileVehicles;Scale:Single):TAbstractChildNode;
+begin
+  { The same immutable placement array must still belong to this tile.
+    If the scale changed, the caller falls back to the synchronous path. }
+  if (Pointer(Cars)<>Pointer(Source)) or (Length(Cars)<>Length(Source)) or
+    (EastScale<>Scale) then Exit(nil);
+  Advance(0);
+  Result:=G;G:=nil;Cars:=nil;
+end;
+
+function NewVehicleBatch(const Cars:TTileVehicles;EastScale:Single):TVehicleBatchBuilder;
+begin
+  Result:=TParkedBatchBuilder.Create(Cars,EastScale);
+end;
+
+function BuildVehicleBatch(const Cars:TTileVehicles;EastScale:Single):TAbstractChildNode;
+var Builder:TVehicleBatchBuilder;
+begin
+  if Length(Cars)=0 then Exit(nil);
+  Builder:=NewVehicleBatch(Cars,EastScale);
+  try Result:=Builder.Take(Cars,EastScale) finally Builder.Free end;
 end;
 initialization
   InitCriticalSection(CatalogueLock);

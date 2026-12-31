@@ -4,7 +4,7 @@ interface
 uses Classes,SysUtils,fpjson,CastleUIControls,CastleViewport,CastleScene,CastleTransform,
   CastleVectors,GamePhysicalAgent,GameAgentControllers,GameWorld,GamePath,GameTravel,
   BikeParametric,GameBLEHud,GameRiderPoseControl,GameRideMetricsHud,GameWorkoutHud,
-  GameDeviceService,GameWorkoutPlayer,GameRideHistory,GameRemoteRiders,GamePhysicsCommon,GameLiveRideRecorder;
+  GameDeviceService,GameWorkoutPlayer,GameRideHistory,GameRemoteRiders,GamePhysicsCommon,GameLiveRideRecorder,GameBrakeBatteryState;
 type
   { One local participant, including guests. The world owns physical agents;
     FreeAtStop owns scene/UI components. This class owns the plain bike, pose
@@ -25,6 +25,7 @@ type
     Pose:TRiderPoseManager;
     Hud:TBLEHudUpdater;
     Metrics:TRideMetricsHud;
+    Battery:TBrakeBatteryState;
     WorkoutHud:TWorkoutHud;
     Publisher:TRemoteRidersManager;
     RoomRetryAt:QWord;
@@ -315,6 +316,7 @@ end;
 procedure TLocalRiderRuntime.BeginRide(const Title,Route,WorldId:String;CopyWorkout:Boolean);
 var Reference:Double;
 begin
+  Battery:=Default(TBrakeBatteryState);
   FEnded:=False;FSimAccountedUntil:=0;FLastRideTick:=0;RoomRetryAt:=0;FLiveRecorder.Reset;Devices.ResetSession;
   if CopyWorkout and(FIndex<>0)then begin
     Workout.Stop;
@@ -344,8 +346,13 @@ var Accounting:TActivityAccounting;Paused:Boolean;Cur,Total:Integer;D:TTrainerDa
   MetricsSeconds,Distance:Double;Journal:TSensorLog;Tick:QWord;Simulation:Boolean;
 begin
   if(Agent=nil)or(Hud=nil)or FEnded then Exit;
-  if Metrics<>nil then Metrics.SetBrakeEnergy(Agent.State.BrakeEnergy.Joules,
-    Agent.State.BrakeEnergy.AssistWatts,Mode=travelBicycle);
+  if Mode=travelBicycle then
+    Battery.Sample(Agent.State.BrakeEnergy,Seconds,Agent.State.BrakeEnergyInputValid)
+  else Battery:=Default(TBrakeBatteryState);
+  if Metrics<>nil then begin
+    if Battery.Visible then Metrics.SetStoredEnergy(Agent.State.BrakeEnergy.Joules)
+    else Metrics.SetStoredEnergy(0);
+  end;
   MetricsSeconds:=Seconds;Tick:=GetTickCount64;Simulation:=Devices.IsSimulationActive;
   if Simulation then begin
     MetricsSeconds:=Min(Seconds,Max(0,Devices.SimPositionSec-FSimAccountedUntil));
@@ -437,6 +444,8 @@ begin FinishRide end;
 procedure TLocalRiderRuntime.FinishRide;
 begin
   if FEnded then Exit;FEnded:=True;
+  Battery:=Default(TBrakeBatteryState);
+  if Metrics<>nil then Metrics.SetStoredEnergy(0);
   if WorkoutHud<>nil then WorkoutHud.ReleaseTrainer;
   if Hud<>nil then Hud.SuspendTrainerControl;
   if Devices.HasControlDevice then

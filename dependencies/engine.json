@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/thpg/castle-engine.git",
   "branch": "rezvivo",
-  "commit": "4095ff6218618642b7f0abd47e2b6dfc841038ab",
+  "commit": "da75f588d0d42dda6625ab9f3bae9428f94af9ed",
   "upstream_repository": "https://github.com/castle-engine/castle-engine.git",
   "upstream_commit": "3ff3cf21a38183c5853b5c49fd3fe61569bb3c03",
   "modified_files": [
@@ -27,7 +27,7 @@
     },
     {
       "path": "src/base/castleutils_struct_list.inc",
-      "sha256_lf": "acdf21be02c93c2243291fdae59b832a304eb453172c7759211ad6df2b7de672"
+      "sha256_lf": "f7344ca7467eaa29ff0c6783c9d66df725e095acf1b7730de77adaddc72bb1d1"
     },
     {
       "path": "src/base_rendering/castlecomputeprogramcache.pas",
@@ -115,7 +115,7 @@
     },
     {
       "path": "src/scene/castleinternalarraysgenerator.pas",
-      "sha256_lf": "cff48f9aa76ff9b1386d0d74684659f93e147875adfdea58e4bac2ff61a4ce18"
+      "sha256_lf": "c47e58a14683770202751071b54e7cda0abcae6be32a55bd11564b36172d01d9"
     },
     {
       "path": "src/scene/castleinternalarraysgenerator_geometry3d.inc",
@@ -131,7 +131,7 @@
     },
     {
       "path": "src/scene/castleinternalmeshindexranges.pas",
-      "sha256_lf": "5d7db135f23159855b4a0556e8312de25812a0f9bfcc4d2191be5169d0c6093a"
+      "sha256_lf": "6159c741d3250319427de6daef6c80ed4457bbb13b49e85205a28106c0a1de8a"
     },
     {
       "path": "src/scene/castleinternalnormals.pas",
@@ -147,7 +147,7 @@
     },
     {
       "path": "src/scene/castleinternalrenderer.pas",
-      "sha256_lf": "52f3406daf32e1a156d86e94c82cebe29a116dab5384e2b147e05eea0bbb2ea4"
+      "sha256_lf": "a096d10465932958bdfd2d0626b4fe32f6e0590134ad9938cd7c078f4b6e026d"
     },
     {
       "path": "src/scene/castleinternalrenderer_cache.inc",
@@ -155,7 +155,7 @@
     },
     {
       "path": "src/scene/castleinternalrenderer_cache_types.inc",
-      "sha256_lf": "e7a3d1a6f95e20292d5dd05eadf0dc8da9764396ff73702be7793b9edc537e7b"
+      "sha256_lf": "4ec1c261ad9cd29b9e478330e58e0cf367a4b559d0f1912d3d784f68d1fff44a"
     },
     {
       "path": "src/scene/castleinternalrenderer_custom_shaders.inc",
@@ -163,7 +163,7 @@
     },
     {
       "path": "src/scene/castleinternalrenderer_final_globals.inc",
-      "sha256_lf": "438bb098d903098d314563b27b8901698dc8e7be274cb7ccd815da84122ffb6b"
+      "sha256_lf": "f5df0fb82053903302fd437020535e6614756eb04d9288b22ee807ca6c670e21"
     },
     {
       "path": "src/scene/castleinternalrenderer_glsl.inc",
@@ -179,7 +179,7 @@
     },
     {
       "path": "src/scene/castleinternalrenderer_renderer.inc",
-      "sha256_lf": "011001d219f6a2ed1e3cf332dd5cd0c4a5ab539f9ed1ab952defc05ea93c0ffa"
+      "sha256_lf": "ec020a7095ccdfde86fbcd97a1e189c582d0eb90d68798a0b7d3248115526bf4"
     },
     {
       "path": "src/scene/castleinternalrenderer_screen_effects.inc",
@@ -187,7 +187,7 @@
     },
     {
       "path": "src/scene/castleinternalrenderer_shape.inc",
-      "sha256_lf": "358e6021f7bc0576473c43cf00a5093337c6a064aead1acea04d5b5c0b4d1f9f"
+      "sha256_lf": "5e4f21afe57ad1c70e3126c03acf259cff22048cc929a7aea96f9f786fa348dd"
     },
     {
       "path": "src/scene/castleinternalrenderer_surfacetextures.inc",
@@ -216,6 +216,10 @@
     {
       "path": "src/scene/castleinternalspatialindexstream.pas",
       "sha256_lf": "51fec994a7ac66c9832804ef35a1d851d24342fe64b2a9d89e5db2a88a510751"
+    },
+    {
+      "path": "src/scene/castleinternalstaticmesh.pas",
+      "sha256_lf": "644cca4128119bf1ce1499d4fedf0f84e8970c2961e6ec057203c12d7892395c"
     },
     {
       "path": "src/scene/castlerendererinternalshader.pas",
@@ -339,7 +343,7 @@
     },
     {
       "path": "src/transform/castleinternalgeometryarrays.pas",
-      "sha256_lf": "16fb647ce6fe22f8641d8dfbeb282a3e34e1bc1a427711a39ed6d8f287ff4ccc"
+      "sha256_lf": "4fafbde30e5e78b116ef9e3685cddb690710784d1150c66feefb094e886229e5"
     },
     {
       "path": "src/transform/castleinternalglshadowvolumes.pas",

@@ -27,6 +27,8 @@ varying vec2 vBldUV;
 varying vec3 vBldNormalOS;
 varying vec3 vBldShadowPosition;
 varying vec2 vBldMetric;
+varying vec3 vBldProjection;
+uniform sampler2D u_bld_facade_sheet;
 varying vec2 vBldSnowXZ;
 // Height shares a flat slot with the two per-face keys. Interpolating
 // footing and eave independently used to switch trim at exact floor limits.
@@ -595,12 +597,20 @@ vec3 bldDeck(vec2 m,vec2 pixel,vec2 seed,float finish,float macro,float fine,int
     return sheet*tone;
 }
 
-// Integral of a periodic interval. Thin bars converge to their area at
-// grazing angles instead of flickering on and off as the rider moves.
+// Filter a repeated strip with a continuous pixel kernel. The second
+// edge matters even inside a thin bar, and a footprint crossing the
+// seam sees the next bay. Once unresolved only its area survives.
 float bldPanelCoverage(float pos, float halfPixel, float lo, float hi) {
-    vec2 ends = pos + vec2(halfPixel,-halfPixel);
-    vec2 area = floor(ends)*(hi-lo) + clamp(fract(ends)-lo,0.,hi-lo);
-    return clamp((area.x-area.y)*.5/halfPixel,0.,1.);
+    float w=.5*max(0.,hi-lo);
+    float d=abs(fract(pos-.5*(lo+hi)+.5)-.5);
+    float s=clamp(halfPixel*1.89,.0005,.50);
+    vec3 e=smoothstep(vec3(-s),vec3(s),vec3(w-d,-w-d,w+d-1.));
+    return mix(e.x-e.y+e.z,2.*w,smoothstep(.15,.43,halfPixel));
+}
+
+float bldBay(vec2 p,vec2 lo,vec2 hi,vec2 aa) {
+    return bldPanelCoverage(p.x,.5*aa.x,lo.x,hi.x) *
+           bldPanelCoverage(p.y,.5*aa.y,lo.y,hi.y);
 }
 
 // Large authored elevations. One independent quad for a row of arches, a
@@ -611,7 +621,7 @@ void bldPanel(vec3 paint, float style, vec3 N, bool capture) {
     vec2 f = fract(p);
     vec2 dist = abs(f-.5);
     float footprint = max(aa.x,aa.y);
-    float detail = 1.-smoothstep(.07,.38,footprint);
+    float detail = 1.-smoothstep(.055,.27,footprint);
     bldMetallic = 0.;
     bldRoughness = .78;
     if (style==21. || style==22.) {
@@ -685,7 +695,8 @@ void bldPanel(vec3 paint, float style, vec3 N, bool capture) {
             mullion=bldPanelCoverage(p.x*3.,aa.x*3.,.446,.554)*winX;
             transom=bldPanelCoverage(p.y,aa.y,.548,.579);
         }
-        glass *= (1.-.86*mullion)*(1.-.78*transom);
+        // Mullions lie *inside* the opening. Integrate their area once.
+        glass = max(0.,winX-.86*mullion)*max(0.,winY-.78*transom);
     }
     if (slot) glass=0.;
     rzBldRequest = vec4(N*.5+.5,glass);
@@ -726,9 +737,11 @@ void bldPanel(vec3 paint, float style, vec3 N, bool capture) {
     }
     float house=floor(vBldSeed.z+.5);
     vec2 key = floor(p)+vec2(mod(house,191.),mod(floor(house/191.),173.));
+    if(vBldMatId< -24.5 && abs(vBldProjection.z)>.1)key=floor(vBldUV/vBldProjection.z);
     float variation = mix(.5,bldHash(key),detail);
     vec3 frame=stone ? vec3(.48,.45,.39) : vec3(.29,.335,.37);
-    paint=mix(paint*shade,frame*reveal,opening);
+    vec3 wallPaint=paint*shade;
+    paint=mix(wallPaint,frame*reveal,opening);
     if (slot) {
         // Deep blind niches are not luminous or reflective windows.
         float bars=bldPanelCoverage(3.*p.x,3.*aa.x,.435,.565);
@@ -745,7 +758,15 @@ void bldPanel(vec3 paint, float style, vec3 N, bool capture) {
     if (shop) room+=vec3(.043,.029,.018)*variation;
     float sky=stone || homes ? 1.02 : 1.45;
     bldEnvironment=glass*reveal*sky*bldGlazing(bldView,N,room,.32+.59*variation);
-    bldAlbedo = gc_SRGBtoLINEAR(min(vec3(1.),paint))*(1.-glass*.975);
+    // A subpixel sample covers wall, sash and glass side by side.
+    // Avoid applying the silhouette to the same edge twice.
+    bldAlbedo=gc_SRGBtoLINEAR(min(vec3(1.),paint))*(1.-glass*.975);
+    if(!slot) {
+        vec3 wallColor=gc_SRGBtoLINEAR(clamp(wallPaint,vec3(0.),vec3(1.)));
+        vec3 sashColor=gc_SRGBtoLINEAR(frame*reveal);
+        vec3 integrated=wallColor*(1.-opening)+sashColor*(opening-.975*glass);
+        bldAlbedo=mix(bldAlbedo,integrated,.37*smoothstep(.024,.131,footprint));
+    }
     if (rz_daylight.z>.001) {
         vec4 lamp = (homes || style==9.) ? homeLight(key,rz_daylight.z) : officeLight(key,rz_daylight.z);
         vec3 lit = mix(vec3(.21,.17,.13)*rz_daylight.z,lamp.rgb*lamp.w,detail);
@@ -753,7 +774,7 @@ void bldPanel(vec3 paint, float style, vec3 N, bool capture) {
     }
 }
 
-void bldEvaluate(const vec3 toCamera)
+void bldClose(const vec3 toCamera)
 {
 #ifdef RZ_LEGACY_BUILDING_CAPTURE
     bool capture = false;
@@ -1023,7 +1044,7 @@ void bldEvaluate(const vec3 toCamera)
         panePoint+=shift/paneM;
         vec2 p=panePoint;
         float innerPane=bldRectangle(p,vec2(0.),vec2(1.),pa);
-        float opening=bldRectangle(uv,paneLo,paneHi,aa);
+        float opening=bldBay(uv,paneLo,paneHi,aa);
         vec2 halfBar=vec2(.022)/paneM;
         vec2 edge=min(p,1.-p);
         vec2 gasket=1.-smoothstep(vec2(.034)/paneM-pa,vec2(.034)/paneM+pa,edge);
@@ -1044,7 +1065,7 @@ void bldEvaluate(const vec3 toCamera)
         // their coverages at that distance erases the penumbra twice.
         glass=opening*mix(1.,innerPane,nearPane)*(1.-max(bars,lip));
         // The frame protects the same area from wear in both passes.
-        surround=bldRectangle(uv,paneLo-vec2(.035,.025),paneHi+vec2(.035,.025),aa);
+        surround=bldBay(uv,paneLo-vec2(.035,.025),paneHi+vec2(.035,.025),aa);
         if(!capture) {
             // Remove all the old atlas normal map from the frame, including
             // the part outside the opening and the wall return.
@@ -1226,7 +1247,8 @@ void bldEvaluate(const vec3 toCamera)
             // The entrance replaces this window and has no sill to leak from.
             if (entrance && runoffCell.x==doorBay && runoffCell.y==0.0) streak=0.0;
             // Per-pane frame paint. Derivative smoothing avoids thin-line shimmer.
-            float frame = bldRectangle(uv,paneLo-vec2(0.035,0.025),paneHi+vec2(0.035,0.025),aa)*nonGlass;
+            float frame=(authored && !balconyExit ?
+                bldBay(uv,paneLo-vec2(.035,.025),paneHi+vec2(.035,.025),aa) : surround)*nonGlass;
             vec3 sash=(office ? vec3(.245,.276,.285) : bldFrameColor(houseSeed))*frameTone;
             float trimWeight=mix(.42,1.,smoothstep(4.,18.,windowPixels));
             color=mix(color,sash,frame*trimWeight);
@@ -1502,6 +1524,234 @@ void bldEvaluate(const vec3 toCamera)
         bldRoughness = mix(bldRoughness,0.16,glass);
         bldMetallic *= 1.0-glass;
     }
+}
+
+// The per-tile sheet holds measured elevations and a small set of repeated
+// architectural bays. Derivatives come from the continuous wall, before
+// wrapping. Clamp to the gutters, including at a grazing view of a corner.
+vec4 bldSheet(vec2 at, vec2 dx, vec2 dy) {
+    vec2 inv=1.0/vec2(textureSize(u_bld_facade_sheet,0));
+    float m2=max(dot(dx,dx),dot(dy,dy));
+    float k=min(1.,7.75*inversesqrt(max(.00001,m2)));
+    return textureGrad(u_bld_facade_sheet,at*inv,dx*(k*inv),dy*(k*inv));
+}
+vec4 bldBaySample(float style,vec2 p,vec2 dx,vec2 dy) {
+    vec2 start=vec2(mod(style,4.),floor(style*.25))*64.+16.;
+    // Continuous gradients give one anisotropic lookup even across a
+    // wrap. At a grazing view several adjoining windows share a pixel,
+    // while storeys still cover different rows on the screen.
+    vec2 span=abs(dx)+abs(dy);
+    vec2 at=start+fract(p)*32.;
+    vec4 value=bldSheet(at,dx*46.,dy*46.);
+    if(max(span.x,span.y)<.135)return value;
+    vec2 inv=1./vec2(textureSize(u_bld_facade_sheet,0));
+    if(span.x>.135) {
+        float w=smoothstep(.135,.52,span.x);
+        float lod=clamp(log2(max(1.,span.y*36.)),0.,2.);
+        vec4 row=textureLod(u_bld_facade_sheet,vec2(start.x-14.,at.y)*inv,lod);
+        value=mix(value,row,w);
+    }
+    float flatness=smoothstep(.15,.55,span.y)*smoothstep(.085,.29,span.x);
+    if(flatness>0.) {
+        vec4 mean=textureLod(u_bld_facade_sheet,(start+16.)*inv,5.);
+        value=mix(value,mean,flatness);
+    }
+    return value;
+}
+
+// Keep the near shader for the actual rooms. Once they are too small to
+// resolve, use the premultiplied coat and continuous coverage of the pane.
+// The pane ID still belongs to the original glass and follows the same
+// lighting schedule as it did in the close-up.
+vec3 bldOfficeRadiance(vec2 key) {
+    vec4 lamp=officeLight(key,rz_daylight.z);
+    return lamp.rgb*lamp.w;
+}
+
+// Filter the room selection as well as the glazing. A footprint straddling
+// a bay boundary must not switch the full pixel to another occupant.
+vec3 bldStripLight(vec2 room,vec2 span) {
+    vec3 mean=vec3(.21,.17,.13)*rz_daylight.z;
+    float width=max(span.x,span.y);
+    if(width>=.35)return mean;
+    vec2 k=floor(room), side=fract(room)-.5;
+    vec2 w=max(vec2(0.),.5-(.5-abs(side))/max(span,vec2(.0001)));
+    vec2 stepX=vec2(sign(side.x),0.);
+    vec3 row=bldOfficeRadiance(k);
+    if(w.x>0.)row=mix(row,bldOfficeRadiance(k+stepX),w.x);
+    if(w.y>0.) {
+        k.y+=sign(side.y);
+        vec3 nextRow=bldOfficeRadiance(k);
+        if(w.x>0.)nextRow=mix(nextRow,bldOfficeRadiance(k+stepX),w.x);
+        row=mix(row,nextRow,w.y);
+    }
+    return mix(row,mean,smoothstep(.096,.35,width));
+}
+
+void bldProjected(vec3 n,float surface,float fade,vec2 uv,vec2 dx,vec2 dy) {
+    bool layered=vBldMatId< -24.5;
+    float filterWidth=layered ? 1.12 : 1.56;
+    vec4 tex=bldSheet(uv,dx*filterWidth,dy*filterWidth);
+    float glass=tex.a;
+    vec3 interior=vec3(.048,.051,.056);
+    vec3 glow=vec3(0.);
+    if(layered) {
+        interior=vec3(.061,.108,.141)*.735;
+        if(rz_daylight.z>.001) {
+            vec2 bay=vBldUV/vBldProjection.z;
+            vec2 footprint=fwidth(bay);
+            if(glass>0.)glow=bldStripLight(bay,footprint)*glass*.82;
+        }
+    } else if(rz_daylight.z>.001 && surface==1.)
+        glow=roomLight(vec2(floor(vBldSeed.w+.5),13.7),interior,glass);
+    vec3 env=bldGlazing(bldView,n,interior,.5);
+    bldWindowLight=mix(bldWindowLight,glow,fade);
+    if(layered)env*=1.45;
+    bldAlbedo=mix(bldAlbedo,tex.rgb*(layered ? .905-.70*glass*(1.-glass) : .958),fade);
+    bldEnvironment=mix(bldEnvironment,env*glass,fade);
+    bldMetallic*=1.-fade;
+    bldRoughness=mix(bldRoughness,mix(.8,.19,glass),fade);
+    bldCavity=mix(bldCavity,1.-.08*glass,fade);
+    rzBldRequest=mix(rzBldRequest,vec4(n*.5+.5,glass),fade);
+}
+
+void bldDistantPanel(vec3 paint,float style,vec3 n,vec2 p,vec2 dx,vec2 dy,float blend) {
+    vec4 tex=bldBaySample(style-9.,p,dx,dy);
+    bool stone=style<12. || style>=16.;
+    bool homes=style==14.;
+    vec3 frame=stone ? vec3(.48,.45,.39) : vec3(.29,.335,.37);
+    if(style==18.)frame=vec3(.19,.178,.155);
+    vec3 coat=gc_SRGBtoLINEAR(paint)*tex.r*2.+gc_SRGBtoLINEAR(frame)*tex.g;
+    float glass=tex.b;
+    vec2 key=floor(p)+vec2(mod(vBldSeed.z,191.),mod(floor(vBldSeed.z/191.),173.));
+    float resolved=1.-smoothstep(.096,.35,max(abs(dx.x)+abs(dy.x),abs(dx.y)+abs(dy.y)));
+    float variation=mix(.5,bldHash(key),resolved);
+    vec3 room=(stone || homes ? vec3(.052,.063,.078) : vec3(.061,.108,.141))*(.12+1.23*variation);
+    vec3 sky=bldGlazing(bldView,n,room,.32+.59*variation)*(stone || homes ? 1.02 : 1.45);
+    vec3 glow=vec3(0.);
+    if(rz_daylight.z>.001 && glass>0.) {
+        vec4 lamp=(homes || style==9.) ? homeLight(key,rz_daylight.z) : officeLight(key,rz_daylight.z);
+        glow=mix(vec3(.21,.17,.13)*rz_daylight.z,lamp.rgb*lamp.w,resolved)*glass*.82;
+    }
+    bldWindowLight=mix(bldWindowLight,glow,blend);
+    // A partially resolved opening includes the shadow of its reveal.
+    // Avoid a pale fringe where the pane and light wall share one pixel.
+    float reveal=glass*(1.-glass);
+    bldAlbedo=mix(bldAlbedo,coat*(.905-.70*reveal),blend);
+    bldEnvironment=mix(bldEnvironment,sky*tex.a,blend);
+    bldCavity=mix(bldCavity,1.-.24*glass,blend);
+    bldRoughness=mix(bldRoughness,mix(.79,.165,glass),blend);
+    rzBldRequest=mix(rzBldRequest,vec4(n*.5+.5,glass),blend);
+}
+
+void bldDistantBay(vec3 toCamera,vec2 p,vec2 dx,vec2 dy,int matId,int photoTint,
+                   float houseSeed,float style,bool office,float fade) {
+    vec4 tex=bldBaySample(style,p,dx,dy);
+    vec3 v=normalize(toCamera);
+    vec3 n=normalize(vBldNormalOS);
+    if(dot(n,v)<0.)n=-n;
+    vec2 grid=vec2(float(u_bld_grid_cols),float(u_bld_grid_rows));
+    vec2 cell=vec2(float(matId-matId/u_bld_grid_cols*u_bld_grid_cols),
+                   float(matId/u_bld_grid_cols));
+    // Sample only the painted jamb, excluding the atlas window itself.
+    vec2 uv=vec2(.144,.18+.64*fract(p.y));
+    vec2 unit=(1.-2.*u_bld_cell_inset)/grid;
+    vec3 wall=textureGrad(u_bld_atlas,(cell+u_bld_cell_inset)/grid+uv*unit,
+                            vec2(.093,0.)*unit,vec2(0.,.122)*unit).rgb;
+    wall*=mix(vec3(1),u_bld_fallback_rgb[matId],u_bld_tint_amount[matId]);
+    if(photoTint>0)wall=u_bld_photo_tints[photoTint]*clamp(dot(wall,vec3(.2126,.7152,.0722))/.72,.35,1.3);
+    vec2 seed=vec2(mod(houseSeed,251.),floor(houseSeed/251.));
+    wall*=mix(vec3(.91,.94,.98),vec3(1.02,.99,.94),bldHash(seed+1.7));
+    float glass=tex.b;
+    vec3 frame=office ? vec3(.245,.276,.285) : bldFrameColor(houseSeed);
+    vec3 paint=gc_SRGBtoLINEAR(clamp(wall,vec3(0.),vec3(1.)))*tex.r*2.+gc_SRGBtoLINEAR(frame)*tex.g;
+    // Match the near material's construction family at the same floor
+    // boundaries. This paint covers wall only, never the glazing.
+    float family=mod(floor(houseSeed+.5),4.);
+    if(family==1. && vBldSeed.z>12.) {
+        float strip=bldPanelCoverage(p.y,.5*(abs(dx.y)+abs(dy.y)),-.13,.13);
+        paint*=mix(vec3(1.),vec3(.75,.80,.85),strip);
+    } else if(family==2. && vBldSeed.z>8.) {
+        paint*=1.-.14*bldPanelCoverage(p.y,.5*(abs(dx.y)+abs(dy.y)),-.025,.025);
+    }
+    float f=mod(vBldSeed.y,65536.);
+    vec2 key=vec2(mod(f,251.),floor(f/251.));
+    vec2 id=floor(p)+key;
+    float resolved=1.-smoothstep(.14,.43,max(abs(dx.x)+abs(dy.x),abs(dx.y)+abs(dy.y)));
+    float variation=mix(.5,bldHash(id),resolved);
+    vec3 room=(office ? vec3(.065,.092,.112) : vec3(.055,.058,.061))*(.45+variation);
+    vec3 glow=vec3(0.);
+    if(rz_daylight.z>.001 && glass>0.) {
+        if(office) {
+            vec4 source=officeLight(vec2(floor(p.x/3.),floor(p.y))+key,rz_daylight.z);
+            glow=source.rgb*source.w*.6;
+        } else if(style==14.) glow=vec3(.56,.51,.43)*rz_daylight.z;
+        else glow=roomLight(id,room,1.);
+        glow=glass*mix(vec3(.21,.17,.13)*rz_daylight.z,glow,resolved);
+    }
+    bldView=v;
+    bldNormal=mix(bldNormal,n,fade);
+    bldAlbedo=mix(bldAlbedo,paint*(.865-.41*glass*(1.-glass)),fade);
+    bldEnvironment=mix(bldEnvironment,.91*tex.a*bldGlazing(v,n,room,.45),fade);
+    bldWindowLight=mix(bldWindowLight,glow,fade);
+    bldCavity=mix(bldCavity,1.-.18*glass,fade);
+    bldRoughness=mix(bldRoughness,mix(.81,.16,glass),fade);
+    bldMetallic*=1.-fade;
+    rzBldRequest=mix(rzBldRequest,vec4(n*.5+.5,glass),fade);
+}
+
+void bldEvaluate(const vec3 toCamera) {
+    bldEyeDistance2=dot(toCamera,toCamera);
+    float d=sqrt(bldEyeDistance2);
+    // Keep a single near-material call site even on inlining-only drivers.
+    // Roofs, blank walls, tunnels, signs and bridge lamps never use a bay.
+    bool authored=vBldSeed.y<=-1000000.;
+    float surface=floor((-vBldSeed.y-1000000.+.25)/65536.);
+    bool sheet=authored && abs(vBldProjection.z)>.1;
+    bool panel=authored && surface>=9. && surface<=18.;
+    int matId=int(clamp(floor(vBldMatId+.5),0.,15.));
+    bool ordinary=(matId<6 || matId>=12) && vBldSeed.y>=131072.
+        && mod(floor(vBldSeed.y/262144.),2.)<.5;
+    bool entry=mod(floor(vBldSeed.y/65536.),2.)>.5;
+    vec2 p=vBldUV;
+    vec2 metric=sheet ? vBldProjection.xy/vBldProjection.z : (panel ? vBldMetric : p);
+    vec2 dx=dFdx(metric),dy=dFdy(metric);
+    float fade=0.;
+    if(rz_capture<.5) {
+        if(sheet)fade=smoothstep(54.,88.,d);
+        else if(panel)fade=smoothstep(92.,143.,d);
+        else if(ordinary && p.y>=0. && !(entry && p.y<1. && floor(p.x)==floor(vBldSeed.y/524288.)))
+            fade=smoothstep(115.,175.,d);
+    }
+    if(fade<1.)bldClose(toCamera);
+    if(fade<=0.)return;
+    if(authored) {
+        bldView=normalize(toCamera);
+        vec3 n=normalize(vBldNormalOS);
+        if(dot(n,bldView)<0.)n=-n;
+        bldNormal=n;
+        if(sheet) {
+            bldProjected(n,surface,fade,metric,dx,dy);
+        } else {
+            float rgb=floor(vBldSeed.x+.25);
+            vec3 paint=vec3(floor(rgb/65536.),mod(floor(rgb/256.),256.),mod(rgb,256.))/255.;
+            bldDistantPanel(paint,surface,n,vBldMetric,dx,dy,fade);
+        }
+        return;
+    }
+    float house=mod(vBldSeed.x,65536.);
+    int tint=int(mod(floor(vBldSeed.x/65536.),32.));
+    float spacing=5.+mod(floor(house/4.),4.);
+    float centre=entry ? floor(vBldSeed.y/524288.) : 2.+mod(floor(house/11.),3.);
+    float slot=mod(floor(p.x)-centre,spacing);
+    bool office=vBldSeed.x>=2097152.;
+    float style=matId==1 || matId==4 ? 11. : 10.;
+    if(office)style=p.y>=1. ? 12. : 15.;
+    else if(matId!=1 && p.y>=1.) {
+        if(vBldSeed.z>=8.4 && slot<.5)style=14.;
+        if(vBldSeed.z>=14. && (slot==2. || (vBldSeed.z>=21. && spacing>=7. && slot==3.)))style=13.;
+    }
+    bldDistantBay(toCamera,p,dx,dy,matId,tint,house,style,office,fade);
 }
 
 void PLUG_fragment_end(inout vec4 color) {

@@ -1,10 +1,10 @@
 program StagedGroundTransferGLProbe;
 {$mode objfpc}{$H+}
-{ Hidden native GL test for cge-staged-ground-transfer.patch. Run under
+{ Hidden GL test for staged transfers and the static mesh worker. Run under
   McpHarness.GPULock. No game profiles, maps, networking or sensor access. }
 uses Osm3dOSHeap, SysUtils, CastleWindow, CastleViewport, CastleScene, CastleCameras,
   CastleVectors, CastleGL, CastleInternalRenderer, CastleSceneInternalShape,
-  CastleShapes, CastleTransform, CastleRectangles, CastleRenderContext, X3DNodes;
+  CastleShapes, CastleTransform, CastleRectangles, CastleRenderContext, X3DNodes, Osm3dStreamingMap;
 
 const Vertices = 1536000; { > 2 frames at 16 MiB per render frame }
 var W: TCastleWindow; V: TCastleViewport; Cam: TCastleCamera;
@@ -65,19 +65,47 @@ begin
 end;
 
 procedure Start(S: TCastleScene; ExpectSlot: Boolean);
-var Deferred: Boolean; Bytes: Int64; P: TX3DRendererShape; VB,IB,Stride,VC,IC: Cardinal;
+var Deferred: Boolean; P: TX3DRendererShape; VB,IB,Stride,VC,IC: Cardinal;
+    Deadline,Topology: QWord;
 begin
   P:=Ground(S);
-  Bytes:=GetOSLargeBytes;
-  Check(not P.PrepareSurfaceQueryBuffers(S.RenderOptions,Deferred),'partial transfer exposed');
-  Check(Deferred,'must retry on a subsequent frame');
-  if ExpectSlot then
-  begin
-    BufferBase:=Bytes;
-    Check(Int64(GetOSLargeBytes)-Bytes>=Vertices*12,'missing intermediate vertex buffer');
-  end else
-    Check(Int64(GetOSLargeBytes)-Bytes<1024*1024,'second staging buffer allocated before its turn');
-  Check(not P.SurfaceQueryBuffers(VB,IB,Stride,VC,IC),'incomplete buffer accepted as a contact surface');
+  Topology:=P.DeformedQueryTopology;
+  Deadline:=GetTickCount64+8000;
+  repeat
+    Check(not P.PrepareSurfaceQueryBuffers(S.RenderOptions,Deferred),'partial transfer exposed');
+    Check(Deferred,'must retry on a subsequent frame');
+    Check(not P.SurfaceQueryBuffers(VB,IB,Stride,VC,IC),'incomplete buffer exposed to contacts');
+    if not ExpectSlot then begin
+      { The numeric worker can get ahead, GL still owns only one transfer. }
+      Check(not P.GroundBuffersUploaded,'second transfer completed before its turn');
+      if Topology<>0 then Check(P.DeformedQueryTopology=Topology,'second transfer started early');
+      Exit;
+    end;
+    { An empty cache receives an identity on the first request. The identity
+      changes again when the first GPU slice is actually submitted. }
+    {$if defined(FPC) and defined(WINDOWS) and not defined(OpenGLES) and not defined(GLIndexesShort)}
+    if Topology=0 then Topology:=P.DeformedQueryTopology
+    else if P.DeformedQueryTopology<>Topology then Break;
+    {$else}
+    Break;
+    {$endif}
+    Check(GetTickCount64<Deadline,'worker did not produce the mesh');
+    Sleep(1);
+    Frame;
+  until False;
+  Check(not P.GroundBuffersUploaded,'partial transfer reported as complete');
+  Check(Int64(GetOSLargeBytes)-BufferBase>=Vertices*12,'missing intermediate vertex buffer');
+end;
+
+procedure AwaitRetirement;
+var Deadline: QWord;
+begin
+  { Freeing the upload buffers is asynchronous. Catch retained data after
+    both operations without demanding it in the final transfer frame. }
+  Deadline:=GetTickCount64+8000;
+  while (Int64(GetOSLargeBytes)-BufferBase>=1024*1024) and
+        (GetTickCount64<Deadline) do Sleep(2);
+  Check(Int64(GetOSLargeBytes)-BufferBase<1024*1024,'staging data retained');
 end;
 
 procedure Readback(S: TCastleScene; Y: Single);
@@ -94,7 +122,9 @@ begin
     glBindBuffer(GL_COPY_READ_BUFFER,Previous);
   end;
   Check(glGetError()=GL_NO_ERROR,'GL error on readback');
-  Check(Int64(GetOSLargeBytes)-BufferBase<1024*1024,'staging data retained after upload');
+  {$if defined(FPC) and defined(WINDOWS) and not defined(OpenGLES) and not defined(GLIndexesShort)}
+  Check(Ground(S).GroundBuffersUploaded,'incomplete worker upload after readback');
+  {$endif}
 end;
 
 procedure FinishHidden(S: TCastleScene; Y: Single);
@@ -106,6 +136,28 @@ begin
   end;
   Check(Ground(S).SurfaceQueryBuffers(VB,IB,Stride,VC,IC),'off-camera upload did not finish');
   Readback(S,Y);
+end;
+
+procedure RetireScenes;
+var Holder:TDetachedTileBatch; Count:Integer;
+begin
+  Holder:=TDetachedTileBatch.Create;
+  try
+    V.Items.Remove(A);
+    V.Items.Remove(B);
+    Holder.AdoptScene(A); A:=nil;
+    Holder.AdoptScene(B); B:=nil;
+    Check(not Holder.DrainFrame,'both scenes destroyed during one update');
+    W.Close(False);
+    W.Open;
+    Count:=0;
+    while not Holder.DrainFrame do begin
+      Inc(Count);
+      Check(Count<10,'lost retirement cursor after context change');
+      Frame;
+    end;
+    Check(glGetError()=GL_NO_ERROR,'GL error on retirement');
+  finally Holder.Free end;
 end;
 
 begin
@@ -120,6 +172,7 @@ begin
     A:=MakeTile(Vertices,1,True);
     B:=MakeTile(Vertices,2,True);
     Frame;
+    BufferBase:=GetOSLargeBytes;
     Start(A,True);
     Frame;
     Start(B,False);
@@ -127,16 +180,21 @@ begin
     Frame;
     Start(B,True);
     Ground(B).Cache.InvalidateVertexData([]);
-    Check(Int64(GetOSLargeBytes)-BufferBase<1024*1024,
-      'invalidation retained the pending arrays');
+    Check(not Ground(B).GroundBuffersUploaded,'invalidated transfer still renderable');
+    AwaitRetirement;
     Frame; Start(B,True);
     V.Items.Remove(B); FreeAndNil(B);
     Frame;
     B:=MakeTile(Vertices,3,True);
     Start(B,True);
     W.Close(False); W.Open;
-    Frame; Start(A,True); FinishHidden(A,1);
+    Frame;
+    BufferBase:=GetOSLargeBytes;
+    Start(A,True); FinishHidden(A,1);
+    AwaitRetirement;
     Frame; Start(B,True); FinishHidden(B,3);
+    AwaitRetirement;
+    RetireScenes;
     W.Close;
   finally
     W.Free;

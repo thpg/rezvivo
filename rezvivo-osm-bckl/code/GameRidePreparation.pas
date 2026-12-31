@@ -12,6 +12,13 @@ uses CastleTimeUtils, fpjson, BikeParametric, GameRideRenderer, GameRiderShaderW
 type
   TRidePreparationStage=(rpPlayerModel,rpPlayerWarm,rpBots,rpBotsWarm,
     rpWalkers,rpSpectators,rpPeopleWarm,rpVehicles,rpWorldPrograms,rpWorldCatalog);
+  TRideLoadStage=(rlRider,rlRiders,rlWalkers,rlSpectators,rlVehicles,
+    rlCharacterPrograms,rlWorldPrograms,rlFinish);
+  TRideLoadProgress=record
+    Stage:TRideLoadStage;
+    Completed,Total,Percent:Integer;
+  end;
+
   TCanPrepareRide=function:Boolean of object;
 
   { Owned by one ride. Work is stepped with the GL context current, after
@@ -54,6 +61,7 @@ type
     procedure Step(const Scene:TRideSceneSources;Agent:TPhysicalAgent;
       const Locals:array of TLocalRiderRuntime; Atlas:TRiderShadowAtlas;
       const CacheRoot:string;WithBots:Boolean;CanPrepare:TCanPrepareRide);
+    function Progress(const Scene:TRideSceneSources;LocalCount:Integer;WithBots:Boolean):TRideLoadProgress;
     function Diagnostics:TJSONObject;
     property Ready:Boolean read FReady;
     property SharedShadowsPrepared:Boolean read FSharedPrepared;
@@ -62,7 +70,8 @@ type
 implementation
 
 uses {$ifdef ANDROID}CharacterActors,{$endif} SysUtils, Math, CastleInternalRenderer, CastleShaderPreparation, CastleGLUtils, CastleRenderPrimitives,
-  CharacterModelLibrary, GameVectorMap, Osm3dStudioSettings, FreezeDiagLog, DebugLog;
+  CharacterModelLibrary, GameVectorMap, Osm3dStudioSettings, FreezeDiagLog, DebugLog,
+  GameLocalBotProfile, GameAmbientPeople, Osm3dVehicleData;
 
 procedure TRidePreparation.Start;
 begin
@@ -244,6 +253,7 @@ begin
   Scene.View.ScreenSpaceAmbientOcclusionAvailable;
   if Atlas<>nil then Atlas.PreparePrograms;
   Scene.View.PreparePrograms;
+  if Scene.Batteries<>nil then Scene.Batteries.WarmUp(Scene.View);
   if Scene.Map<>nil then Scene.Map.PrepareGpuPrograms;
   if Scene.Dream<>nil then Scene.Dream.InvalidatePrograms;
   ResetLocal;
@@ -349,6 +359,72 @@ begin
     FReady:=True;
     Logger.Info('[Shaders] Scene library ready; runtime compilation disabled');
   end;
+end;
+
+function TRidePreparation.Progress(const Scene:TRideSceneSources;
+  LocalCount:Integer;WithBots:Boolean):TRideLoadProgress;
+var
+  P:TRideLoadProgress;
+  Stages,LocalSteps,LocalDone:Integer;
+  CompletedStages:Double;
+
+  { A stage has the same span regardless of how many models it contains.
+    Count completed items, including work done in parallel. This measures
+    the work list, not time or a prediction of the driver's link latency. }
+  procedure Stage(Kind:TRideLoadStage;Done,Count:Integer);
+  begin
+    Inc(Stages);
+    Done:=EnsureRange(Done,0,Count);
+    if Count>0 then begin
+      CompletedStages:=CompletedStages+Done/Count;
+      if Done=Count then Exit;
+    end;
+    if P.Stage<>rlFinish then Exit;
+    P.Stage:=Kind;
+    P.Completed:=Done;
+    P.Total:=Count;
+  end;
+
+  procedure WorldPrograms;
+  begin
+    {$ifdef ANDROID}
+    if FMobileCatalogReady then begin Stage(rlWorldPrograms,1,1);Exit end;
+    {$endif}
+    if FShaderCatalog=nil then Stage(rlWorldPrograms,0,0)
+    else Stage(rlWorldPrograms,FShaderCatalog.PreparedCount,FShaderCatalog.SampleCount);
+  end;
+
+begin
+  P:=Default(TRideLoadProgress);
+  P.Stage:=rlFinish;
+  Stages:=0;
+  CompletedStages:=0;
+  LocalCount:=Max(1,LocalCount);
+  { One shared setup, then four real render passes per local rider. The
+    warmup may be reset for the final world or reacquired GL context. }
+  LocalSteps:=1+LocalCount*TRiderShaderWarmup.RenderPassCount;
+  if not FWorldPrepared then LocalDone:=0
+  else if LocalReady(LocalCount) then LocalDone:=LocalSteps
+  else LocalDone:=1+FLocalWarmIndex*TRiderShaderWarmup.RenderPassCount+
+    FLocalResourceWarmup.CompletedPasses;
+  Stage(rlRider,LocalDone,LocalSteps);
+  {$ifdef ANDROID}WorldPrograms;{$endif}
+  if WithBots and (Scene.LocalBots<>nil) then
+    Stage(rlRiders,Scene.LocalBots.PreparedCount,LocalBotCount);
+  if Scene.People<>nil then begin
+    Stage(rlWalkers,Scene.People.PreparedOutfits,2*AmbientModelCount);
+    Stage(rlSpectators,Scene.People.PreparedCount-AmbientModelCount,
+      AmbientPreparedCount-AmbientModelCount);
+  end;
+  if Scene.Traffic<>nil then Stage(rlVehicles,Scene.Traffic.PreparedModelCount,VEHICLE_MODEL_COUNT);
+  if FCharacterShaderCatalog=nil then Stage(rlCharacterPrograms,0,0)
+  else Stage(rlCharacterPrograms,FCharacterShaderCatalog.PreparedCount,
+    FCharacterShaderCatalog.VariantCount);
+  {$ifndef ANDROID}WorldPrograms;{$endif}
+  { Leave the last percent for the driver's outstanding program links. }
+  if FReady then P.Percent:=100
+  else P.Percent:=Min(99,Trunc(100*CompletedStages/Stages));
+  Result:=P;
 end;
 
 function TRidePreparation.Diagnostics:TJSONObject;
