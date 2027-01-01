@@ -22,6 +22,8 @@ and ride records.
 [Report an issue on the website](https://rezvivo.com/feedback) or
 [GitHub Issues](https://github.com/thpg/rezvivo/issues) · [License](LICENSE)
 
+**Android 0.8.6-beta.2** improves close-up views on phones and tablets. It fixes dark stripes on riders’ skin and clothing that appeared on some mobile GPUs. [Android update](https://github.com/thpg/rezvivo/releases/tag/android-v0.8.6-beta.2)
+
 ## What's new in 0.8.6-beta.1
 
 - **From the road to the water.** Ride a few metres into open water and your bike turns into a pedal catamaran. Keep pedalling to leave a wake. On shore, you’re back on the bike. Puddles and narrow streams won’t trigger the switch.

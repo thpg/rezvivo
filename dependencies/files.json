@@ -492,6 +492,7 @@
   "Osm3d/cache-tools/TILE_CACHE_FORMAT.md",
   "Osm3d/cache-tools/tile_cache.py",
   "Osm3d/cge-android-back-navigation.patch",
+  "Osm3d/cge-android-depth-precision.patch",
   "Osm3d/cge-android-draw-cache.patch",
   "Osm3d/cge-android-gamepad.patch",
   "Osm3d/cge-android-input-compile.patch",

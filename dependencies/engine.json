@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/thpg/castle-engine.git",
   "branch": "rezvivo",
-  "commit": "da75f588d0d42dda6625ab9f3bae9428f94af9ed",
+  "commit": "949822f7bbfae0defccbc60342475836a9b9fa2c",
   "upstream_repository": "https://github.com/castle-engine/castle-engine.git",
   "upstream_commit": "3ff3cf21a38183c5853b5c49fd3fe61569bb3c03",
   "modified_files": [
@@ -286,6 +286,10 @@
       "sha256_lf": "554720455e64abcda52c69188540216d556dcb19fcc351813ea61246f2f1a902"
     },
     {
+      "path": "src/scene/glsl/generated-pascal/screen_effect_library.glsl.inc",
+      "sha256_lf": "1384eace974141b4acbb07693e228d97904b0152b45b8aa34db52218e0ff5b56"
+    },
+    {
       "path": "src/scene/glsl/generated-pascal/tone_mapping.fs.inc",
       "sha256_lf": "be756b59726eb318acb966d6023f2253308349bc65f30564bbf85a16729c230f"
     },
@@ -300,6 +304,10 @@
     {
       "path": "src/scene/glsl/source/main_shading_phong.vs",
       "sha256_lf": "3f49b044ebc8a9dae062574d65d3d8287978c9a1418a6c7fe50c38e493182716"
+    },
+    {
+      "path": "src/scene/glsl/source/screen_effect_library.glsl",
+      "sha256_lf": "d1eb6d524b7a1f1b885ff993cf487dd339701f00211c24a107d57d741fd07815"
     },
     {
       "path": "src/scene/load/x3dload.pas",

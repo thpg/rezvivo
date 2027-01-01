@@ -1,7 +1,7 @@
 {
-  "version": "0.8.6-beta.1",
-  "build": 40,
+  "version": "0.8.6-beta.2",
+  "build": 41,
   "platform": "android",
   "channel": "beta",
-  "notes": "Ride onto open water to switch to a pedal catamaran and cycle again on shore. This patch fixes a crash when the energy battery appears, helps cars pass on multi-lane roads and prevents a rider waiting for a car queued behind. Water, coastlines, trees and windows have more detail. Android remains experimental."
+  "notes": "Fixes dark stripes on riders in close-up views on some Android GPUs. Natural shadows remain visible on skin and cycling kits. Android is experimental."
 }

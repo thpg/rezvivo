@@ -52,6 +52,7 @@ def mobile_patches():
     patches.append(ROOT.parent/'Osm3d/cge-staged-ground-transfer.patch')
     patches.append(ROOT.parent/'Osm3d/cge-share-occlusion-result.patch')
     patches.append(ROOT.parent/'Osm3d/cge-async-static-mesh.patch')
+    patches.append(ROOT.parent/'Osm3d'/'cge-android-depth-precision.patch')
     return patches
 
 

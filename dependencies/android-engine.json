@@ -30,7 +30,8 @@
     "cge-static-normal-alias.patch": "ac64912472e175c310eb3ea9dc8d0fc31f0b5037185f86268425dc326480b372",
     "cge-staged-ground-transfer.patch": "8193d32f90dde71f022af209d60fb369f0e2c5afc36242fd16dedd1f80cd2a2a",
     "cge-share-occlusion-result.patch": "90bf5824d3f9ea55a5dac3b063a79db4a9c6df51ce53758b13c5935fac3612ec",
-    "cge-async-static-mesh.patch": "7ef28a9ee7ef570c2afca5e97f263b2825d0721b8353a2fea237b77753e6724b"
+    "cge-async-static-mesh.patch": "7ef28a9ee7ef570c2afca5e97f263b2825d0721b8353a2fea237b77753e6724b",
+    "cge-android-depth-precision.patch": "bed8edcdf160dedbc18b7ca68cb6d645361ee89801e964c7295ad1388e9ec68f"
   },
   "files": {
     "src/base/android/castleandroidnativeappglue.pas": "5fed51b355b49b3c218c87ca94ff906a02989a8802e1bc5679ec39b8af9221c2",
@@ -71,6 +72,8 @@
     "src/scene/castlesceneinternalshape.pas": "6b9f5b5a787597f94dea165b7acd486b68fe6827726aa18fc3d2abacbdcd6171",
     "src/scene/castlescreeneffects.pas": "a71b566ca8a0eae3e313f5cbd34f5fe9d1a720eda18b68e71e9f74f87d1e5f9c",
     "src/scene/castlestaticinstancepackets.pas": "6de9e6c46f5918ec2e8875306d2a97ebf8ea9dfab8ef42709872cd114b4562ee",
+    "src/scene/glsl/generated-pascal/screen_effect_library.glsl.inc": "1384eace974141b4acbb07693e228d97904b0152b45b8aa34db52218e0ff5b56",
+    "src/scene/glsl/source/screen_effect_library.glsl": "d1eb6d524b7a1f1b885ff993cf487dd339701f00211c24a107d57d741fd07815",
     "src/scene/x3d/castlefields_x3dmultfield.inc": "8cdcc8860bb780f524441cef1398187e62dde85332a891fd214c1fb28e224438",
     "src/scene/x3d/x3dnodes_castle.inc": "5f271d3858c3b05196c402d6ea1aa53be199ac906785808f38102f6d95a62c74",
     "src/scene/x3d/x3dnodes_x3dnode.inc": "e755e7ada58adc5639f6b065509355b3e6d5ed986c32a8336a596aa5ea7ee4b3",

@@ -4,8 +4,8 @@ unit GameBuildInfo;
 interface
 const
   {$ifdef ANDROID}
-  ClientVersion = '0.8.6-beta.1';
-  ClientBuild = 40;
+  ClientVersion = '0.8.6-beta.2';
+  ClientBuild = 41;
   {$else}
   ClientVersion = '0.8.6-beta.1';
   ClientBuild = 38;

@@ -1,0 +1,34 @@
+diff --git a/src/scene/glsl/generated-pascal/screen_effect_library.glsl.inc b/src/scene/glsl/generated-pascal/screen_effect_library.glsl.inc
+--- a/src/scene/glsl/generated-pascal/screen_effect_library.glsl.inc
++++ b/src/scene/glsl/generated-pascal/screen_effect_library.glsl.inc
+@@ -17,5 +17,12 @@
+ '  uniform sampler2D screen;' + LineEnding +
+ '  #ifdef DEPTH' + LineEnding +
+-'    uniform sampler2D screen_depth;' + LineEnding +
++'    /* GLES sampler precision controls the fetch result independently of' + LineEnding +
++'       float precision. Keep depth differences for contact shadows, while' + LineEnding +
++'       leaving ordinary colour samples at the device default. */' + LineEnding +
++'    #if defined(GL_ES) && defined(GL_FRAGMENT_PRECISION_HIGH)' + LineEnding +
++'      uniform highp sampler2D screen_depth;' + LineEnding +
++'    #else' + LineEnding +
++'      uniform sampler2D screen_depth;' + LineEnding +
++'    #endif' + LineEnding +
+ '  #endif' + LineEnding +
+ '#endif' + LineEnding +
+diff --git a/src/scene/glsl/source/screen_effect_library.glsl b/src/scene/glsl/source/screen_effect_library.glsl
+--- a/src/scene/glsl/source/screen_effect_library.glsl
++++ b/src/scene/glsl/source/screen_effect_library.glsl
+@@ -15,5 +15,12 @@
+   uniform sampler2D screen;
+   #ifdef DEPTH
+-    uniform sampler2D screen_depth;
++    /* GLES sampler precision controls the fetch result independently of
++       float precision. Keep depth differences for contact shadows, while
++       leaving ordinary colour samples at the device default. */
++    #if defined(GL_ES) && defined(GL_FRAGMENT_PRECISION_HIGH)
++      uniform highp sampler2D screen_depth;
++    #else
++      uniform sampler2D screen_depth;
++    #endif
+   #endif
+ #endif
