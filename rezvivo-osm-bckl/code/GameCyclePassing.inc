@@ -28,7 +28,8 @@ var
   LastBike,MergeAt,Finish,OwnLaneAt,Sight,TrafficTime,CatchDistance,GapAtMerge:Single;
   PeerSpeed,PeerRadius,SweepMin,SweepMax,ReturnTime,EndGap:Single;
   Observation:TCyclePassBike;LateralMove:Single;
-  Borrow,CanStart,CanMerge,CanDropBehind:Boolean;
+  Borrow,CanStart,CanMerge,CanDropBehind,ForwardLane:Boolean;
+  LaneTarget,ShiftTime:Single;
 
   function PeerOnRoad(B:Integer;Behind,Ahead:Single;out Along,Side,HeadingDot:Single):Boolean;
   var Place,Tangent,Center,Projected:TVector3;HalfW,L,H,S:Single;
@@ -58,7 +59,7 @@ var
 
   procedure StartReturn;
   begin
-    Pass.Phase:=cpReturning;Line:=0;
+    Pass.Phase:=cpReturning;Pass.InForwardLane:=False;Line:=0;
     if Abs(Current)<0.05 then begin Pass.Phase:=cpFollowing;Pass.Borrowing:=False end;
   end;
 
@@ -156,8 +157,19 @@ begin
   TrafficTime:=TrafficTime+TimeReserve;
   Sight:=Finish;
   if Borrow then Sight:=Max(Finish,OwnLaneAt+Max(Cruise,10.0)*(TrafficTime+0.5));
-  CanStart:=(N>0)and(Closing>=1.0)and(not Borrow or(TrafficTime<23))and
-    MotorPassRoadClear(Path,Station,Finish,Sight,DesiredLine,Cruise,Borrow);
+  { A clear lane in our own direction needs no gap in opposing traffic
+    or predicted slot for a return. Re-evaluate the return after passing. }
+  ForwardLane:=(N>0) and not Borrow and (Pass.Phase<>cpReturning) and
+    MotorPassingLane(Path,Station,Current,DesiredLine,Cruise,Pass.InForwardLane,LaneTarget,ShiftTime);
+  if ForwardLane then begin
+    DesiredLine:=LaneTarget;
+    PassTime:=Max(2.0,ShiftTime)+1;InTime:=0;TrafficTime:=PassTime+TimeReserve;
+    Finish:=Station+Max(Cruise,4.0)*PassTime;Sight:=Finish;
+    MergeAt:=Path[High(Path)].Distance;
+    CanStart:=Closing>=1.0;
+  end else
+    CanStart:=(N>0)and(Closing>=1.0)and(not Borrow or(TrafficTime<23))and
+      MotorPassRoadClear(Path,Station,Finish,Sight,DesiredLine,Cruise,Borrow);
   CanMerge:=True;CanDropBehind:=True;
   ReturnTime:=Abs(Current)/LateralRate+0.5;
   for J:=0 to FCount-1 do begin
@@ -189,6 +201,14 @@ begin
       if I<GroupCount then Continue;
     end;
     SweepMin:=Min(Current,DesiredLine)-Margin;SweepMax:=Max(0.0,Current)+Margin;
+    if ForwardLane then begin
+      SweepMax:=Max(Current,DesiredLine)+Margin;
+      { A stopped queue behind us in our old lane does not own the
+        adjacent lane. Cars closing from behind still need a clear gap. }
+      if (Alignment>0.85) and (Gap< -PairLongClearance(A,J)) and
+         (Abs(Across-Current)<Margin) and (Abs(Across-DesiredLine)>Margin) and
+         (FRiders[J].Speed<=FRiders[A].Speed+0.1) then Continue;
+    end;
     if(Alignment< -0.5)and Borrow then begin
       { Include approaching traffic beyond the 10 s collision preview: its
         nose must still be clear after our tail has re-entered our lane. }
@@ -212,7 +232,7 @@ begin
   end;
   if(N>0)and CanStart then begin
     Pass.Phase:=cpPassing;Pass.Line:=DesiredLine;Pass.Borrowing:=Borrow;
-    Pass.ReturnAt:=MergeAt;Pass.SightEnd:=Sight;
+    Pass.InForwardLane:=ForwardLane;Pass.ReturnAt:=MergeAt;Pass.SightEnd:=Sight;
     Pass.SpeedLimit:=FollowCap;Line:=DesiredLine;Exit;
   end;
   if(Pass.Phase=cpPassing)and(not CanMerge or((N>0)and not CanDropBehind))then begin

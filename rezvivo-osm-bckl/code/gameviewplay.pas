@@ -11,7 +11,7 @@ uses GameRideRenderer, GameBrakeBatteries, GameWheelContacts, GameVehicleShadows
   CastleTransform, CastleInputs, CastleThirdPersonNavigation, CastleDebugTransform,
   CastleSceneCore, CastleColors, CastleShapes, X3DNodes, X3DFields,
   CastleQuaternions, CastleApplicationProperties, CastleRenderPrimitives,
-  GameWorkoutHud, GameWorkoutGates, GameWorkoutGateRoad, GameTrainingFocus,GameTrainingWindow,GameFocusLayout,GameUiNavigation,GameEnemy, GamePhysicalAgent, GameBotAgent, GameLocalBots, GameLocalBotProfile, GameWorld, GameLoopbackSession,
+  GameWorkoutHud, GameWorkoutGates, GameWorkoutGateRoad, GameTrainingFocus,GameTrainingWindow,GameFocusLayout,GameUiNavigation,GameEnemy, GamePhysicalAgent, GameWaterRide, GameBotAgent, GameLocalBots, GameLocalBotProfile, GameWorld, GameLoopbackSession,
   GamePhysicsCommon, GameAgentControllers, GameAgentNetwork, GameMotionTrace, GameAmbientPeople, GameVehicleTraffic, GameVehicleAudioState, Osm3dVehicleData,
   TrainerData, GameRideClient, BikeParametric, GameBikeAvatar, RiderTripo,
   CastleTimeUtils,
@@ -744,7 +744,7 @@ uses GameReadyRoutes, Osm3dSignalPriority, Osm3dAccessoryAtlas, CharacterActors,
   GameRiderVisibility, CastleFrustum, CastleGLUtils, GameVectorMap,
   SysUtils, Math, jsonparser, CastleSoundEngine, CastleBoxes, CastleURIUtils, GameAudio, Osm3dSoundscape, {$IFDEF MSWINDOWS} Windows, MMSystem, {$ENDIF}
   GameVideoCapture, GameActivityAccounting, GameMenuTheme, GameRiderPalette, GameViewMenu, GameAssistantUI, GameDeviceService, BikeJSON, BikeParametric_Animation, GameSensorLog, DebugLog, RideUploadQueue, GameUserData, GameWorkoutPlayer, GameRideHistory, GameRideRecovery, GameDailyTraining,GameRideCommands,
-  Osm3dProfiler, GameMcpServer, AppSettings, GameRideStyle, GameGraphicsOptions, GameCoastalSky, SceneDaylight, Osm3dSceneLighting, Osm3dVegetationBudget, Osm3dWind, Osm3dCompositeShader, RiderHair,
+  Osm3dProfiler, Osm3dWaterWake, GameMcpServer, AppSettings, GameRideStyle, GameGraphicsOptions, GameCoastalSky, SceneDaylight, Osm3dSceneLighting, Osm3dVegetationBudget, Osm3dWind, Osm3dCompositeShader, RiderHair,
   Osm3dImpostorCache,Osm3dSunSky,Osm3dStreamingMap,GameRideLayout,
   EliteSterzoProtocol,GameHudZones,RenderComplexity,TreeRenderer,GrassRenderer;
 
@@ -1245,6 +1245,8 @@ begin
     Result.Add('forward_z',FActiveAvatarAgent.State.ForwardDir.Z);
     Result.Add('camera_y',MainViewport.Camera.Translation.Y);
     Result.Add('avatar_visible',(FBikeInstance<>nil)and FBikeInstance.Group.Exists);
+    Result.Add('pedal_catamaran',(FBikeInstance<>nil)and FBikeInstance.OnCatamaran);
+    Result.Add('surface_height',FActiveAvatarAgent.State.LastGroundY);
     Result.Add('shared_character',(FBikeInstance<>nil)and(FBikeInstance.CharacterActor<>nil));
     if(FBikeInstance<>nil)and(FBikeInstance.CharacterActor<>nil)then
       Result.Add('character_frames',Int64(FBikeInstance.CharacterActor.PublishedFrames));
@@ -1735,6 +1737,7 @@ begin
     вместо raycast-а. No-op для нестриминговых карт. }
   if not Assigned(AAgent) then Exit;
   if not Assigned(AAgent.State) then Exit;
+  AAgent.WaterRide.Reset;
   AAgent.State.GroundQuery := nil;
   AAgent.State.EntryGroundQuery:=nil;
   AAgent.State.WheelSurface:=Default(TWheelSurface);
@@ -1742,8 +1745,14 @@ begin
   AAgent.State.PositionConstraint := nil;
   AAgent.State.SlopeQuery := nil;
   if FDreamWorld<>nil then begin
-    AAgent.State.GroundQuery:=@FDreamWorld.GroundNearYAt;
-    AAgent.State.SlopeQuery:=@FDreamWorld.GroundNearYAt;Exit;
+    if FTravelMode=travelBicycle then begin
+      AAgent.State.GroundQuery:=@FDreamWorld.RidingGroundNearYAt;
+      AAgent.State.SlopeQuery:=@FDreamWorld.RidingGroundNearYAt;
+    end else begin
+      AAgent.State.GroundQuery:=@FDreamWorld.GroundNearYAt;
+      AAgent.State.SlopeQuery:=@FDreamWorld.GroundNearYAt;
+    end;
+    Exit;
   end;
   if not Assigned(FOsmStreaming) then Exit;
   if not FOsmStreaming.Active then Exit;
@@ -1765,7 +1774,7 @@ begin
   ApplyGroundQueryToAgent(FActiveAvatarAgent);
   if Assigned(FCinematicCam) then begin
     FCinematicCam.GroundQuery := nil;
-    if FDreamWorld<>nil then FCinematicCam.GroundQuery:=@FDreamWorld.GroundNearYAt;
+    if FDreamWorld<>nil then FCinematicCam.GroundQuery:=@FDreamWorld.RidingGroundNearYAt;
   end;
   { Ground height for cinematic camera (same provider as rider physics).
     BuildingResolve is intentionally NOT wired here: TCinematicCamera has
@@ -2509,23 +2518,49 @@ var
   Screen:TRiderScreenRay;
   CameraValid,ShadowsActive:Boolean;
   I:Integer;
+  RideSurface:TRideSurfaceQuery;
+  Frozen:Boolean;
   procedure Apply(Bike:TBikeInstance;LocalAgent:TPhysicalAgent=nil);
-  var Needed,WasNeeded,RenderVisible:Boolean;
+  var Needed,WasNeeded,RenderVisible,Changed:Boolean;P:TVector3;RideDt:Single;
   begin
     if Bike=nil then Exit;
     Needed:=FPerfRiders and not FFocusMode and (Bike.Group.World<>nil) and Bike.Group.ExistsInRoot and
       (not RiderVisibilityEnabled or Context.Visible(
         Bike.Group.WorldTranslation,Bike.BodyParameters.HeightCm*0.01));
+    Changed:=False;
     WasNeeded:=Bike.VisualDetailRequired;
+    { Keep the player current in first-person mode. An unseen companion
+      can resume from the surface at its new position when visible again. }
+    if (LocalAgent<>nil) and WasNeeded and not Needed and
+       (LocalAgent<>FActiveAvatarAgent) then LocalAgent.WaterRide.Reset;
+    if (LocalAgent<>nil) and (LocalAgent.State<>nil) and
+       (Needed or (LocalAgent=FActiveAvatarAgent)) then begin
+      if Bike.OnFoot or ((LocalAgent=FActiveAvatarAgent) and (FTravelMode<>travelBicycle)) then
+        LocalAgent.WaterRide.Reset
+      else begin
+        P:=LocalAgent.State.WorldPosition;
+        P.Y:=LocalAgent.State.LastGroundY;
+        RideDt:=PhysicsDt;
+        if LocalAgent.FrameSecondsOverride>=0 then RideDt:=LocalAgent.FrameSecondsOverride;
+        LocalAgent.WaterRide.Update(P,LocalAgent.State.ForwardDir,RideDt,Frozen,RideSurface);
+      end;
+      Changed:=Bike.OnCatamaran<>LocalAgent.WaterRide.OnWater;
+      if Changed then Bike.OnCatamaran:=LocalAgent.WaterRide.OnWater;
+    end;
     Bike.VisualDetailRequired:=Needed;
     RenderVisible:=Needed;
     if Needed and(FLaneManager<>nil)and(LocalAgent<>nil)then
       RenderVisible:=FLaneManager.RecoveryModelVisible(FLaneManager.FindRider(LocalAgent));
     { Keep animation warm while the recovery cue hides only the render root. }
     Bike.Group.Visible:=RenderVisible;
+    if RenderVisible and Bike.OnCatamaran and (LocalAgent<>nil) and (LocalAgent.State<>nil) then begin
+      P:=LocalAgent.State.WorldPosition;P.Y:=LocalAgent.WaterRide.Level;
+      FVisual.Wakes.Add(FVisual.CameraPosition,P,LocalAgent.State.ForwardDir,
+        LocalAgent.State.CurrentSpeed,LocalAgent.State.CurrentCurvature,LocalAgent.WaterRide.WakeLength);
+    end;
     { Camera movement is possible while simulation is paused. Re-enter with
       the current pose immediately, not a buffer from the last visible frame. }
-    if Needed and not WasNeeded and (PhysicsDt<=0) then begin
+    if Needed and (Changed or not WasNeeded) and (PhysicsDt<=0) then begin
       if Bike.OnFoot then begin
         if LocalAgent<>nil then
           Bike.AnimateOnFoot(0,LocalAgent.State.CurrentSpeed,Pi/2,
@@ -2558,6 +2593,11 @@ begin
         Screen.MaxDistance,Screen.ConeTangent);
   end;
   Context:=PrepareFrameVisibility(Frustum,CameraValid,ShadowsActive,Sun,Screen);
+  FVisual.Wakes:=Default(TWaterWakeFrame);
+  Frozen:=WorldSnowCover>0.55;
+  RideSurface:=nil;
+  if FDreamWorld<>nil then RideSurface:=@FDreamWorld.RideSurfaceAt
+  else if (FOsmStreaming<>nil) and FOsmStreaming.Active then RideSurface:=@FOsmStreaming.RideSurfaceAt;
   if FAmbientPeople<>nil then FAmbientPeople.BeginVisibility(Context,FPerfRiders and not FFocusMode);
   Apply(FBikeInstance,FActiveAvatarAgent);
   for I:=1 to High(FLocalRiders)do Apply(FLocalRiders[I].Bike,FLocalRiders[I].Agent);
@@ -2962,7 +3002,7 @@ begin
   if DaylightPalette.Z>0.001 then begin
     if FPerfRiders and(FLocalBots<>nil)then
       BotCount:=FLocalBots.CollectHeadlights(Bots);
-    if FPerfRiders and (FBikeInstance<>nil) and not FBikeInstance.OnFoot and
+    if FPerfRiders and (FBikeInstance<>nil) and not FBikeInstance.OnFoot and not FBikeInstance.OnCatamaran and
        (FTravelMode<>travelFlight) and (AvatarTransform<>nil) then begin
       AvatarTransform.GetWorldView(P,D,U);
       Beams[0]:=BicycleHeadlight(P,D,U);
@@ -3973,7 +4013,7 @@ begin
   FFreeCam := TFreeCameraController.Create;
   FWalkingCam := TWalkingCamera.Create;
   FFreeCam.Camera := MainViewport.Camera;
-  if FDreamWorld<>nil then FCinematicCam.GroundQuery:=@FDreamWorld.GroundNearYAt;
+  if FDreamWorld<>nil then FCinematicCam.GroundQuery:=@FDreamWorld.RidingGroundNearYAt;
   FCameraMode := pcmCinematic;     { стартуем в кинематик-режиме }
   FChaseCamActive := False;
   FChaseDist := 3.0;
@@ -5631,6 +5671,8 @@ end;
 
 function TViewPlay.CameraScenePrepared(Scene:TCastleScene):Boolean;
 begin
+  { Already prepared by TRidePreparation even if the battery is empty. }
+  if FPrograms.Ready and (Scene=FBrakeBatteries) then Exit(True);
   { Streaming tiles use the production material catalogue sealed by
     TRidePreparation. The map pins both camera corridors and checks their
     publication in PrepareFutureCamera. Warming every mesh in every tile

@@ -508,7 +508,11 @@ void main(){
 #ifdef GRASS_SHADOW
   if(uBake==0){
     gc_riderRelativePosition=vShadowRelative;
+#ifdef GC_TURF_RELIGHT
+    fragColor.rgb=gcTurfShade(fragColor.rgb,gc_shadowCoverage());
+#else
     PLUG_fragment_modify(fragColor);
+#endif
   }
 #endif
   if(uBake==0 && uMode!=2)fragColor.a=clamp(bladeCover,0.,1.);

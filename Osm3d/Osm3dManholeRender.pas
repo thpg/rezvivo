@@ -152,13 +152,22 @@ begin
     '  mh_metal=clamp(metal,0.0,1.0); mh_rough=clamp(rough,0.0,1.0);'+#10+
     '}'+#10+
     'void PLUG_material_occlusion(inout vec4 color) {'+#10+
-    '  vec3 sky=vec3(0.45,0.52,0.62), ground=vec3(0.13,0.12,0.10);'+#10+
-    '  vec3 diffuse=mix(ground,sky,mh_normal.y*0.5+0.5);'+#10+
-    '  vec3 reflected=reflect(-mh_view,mh_normal);'+#10+
-    '  float h=mix(smoothstep(-0.3,0.6,reflected.y),0.5,mh_rough*mh_rough);'+#10+
-    '  vec3 environment=mix(ground,sky,h);'+#10+
-    '  color.rgb+=mh_albedo*diffuse*(1.0-mh_metal)'+#10+
-    '    +mix(vec3(0.04),mh_albedo,mh_metal)*environment;'+#10+
+    '  // Crests polished by traffic retain their image contrast even in'+#10+
+    '  // shade. The oxide in the grooves still tints the diffuse component.'+#10+
+    '  float lightness=dot(mh_albedo,vec3(.27,.64,.09));'+#10+
+    '  float wear=smoothstep(.004,.064,lightness);'+#10+
+    '  float exposed=mh_metal*(.38+.62*wear);'+#10+
+    '  vec3 sky=vec3(.52,.595,.69), earth=vec3(.14,.125,.11);'+#10+
+    '  vec3 diffuse=mix(earth,sky,clamp(mh_normal.y*.5+.5,0.,1.));'+#10+
+    '  float mu=clamp(dot(mh_normal,mh_view),0.,1.);'+#10+
+    '  float r=2.*mu*mh_normal.y-mh_view.y;'+#10+
+    '  float rough2=mh_rough*mh_rough;'+#10+
+    '  float h=mix(smoothstep(-.28,.56,r),.50,rough2);'+#10+
+    '  vec3 environment=mix(earth,sky,h);'+#10+
+    '  vec3 iron=mix(mh_albedo,vec3(lightness),.77);'+#10+
+    '  vec3 f0=iron*(1.75+1.38*wear);'+#10+
+    '  vec3 sheen=mix(f0,max(f0,vec3(.29+.22*wear)),pow(1.-mu,5.));'+#10+
+    '  color.rgb+=mh_albedo*diffuse*(1.-exposed)+sheen*environment*(1.-.49*rough2);'+#10+
     '}'+#10;
   Eff.SetParts([Frag]);Eff.SetGroundFragment(Frag);App.SetEffects([Eff]);
   ShareEffectProgram(Eff);

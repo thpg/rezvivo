@@ -20,6 +20,16 @@ const
   SUN_DISC_GLSL =
     'float rzSunDisc(vec3 ray,vec3 sun){float a=dot(normalize(ray),normalize(sun));'+#10+
     ' float w=max(fwidth(a),0.000001);return smoothstep(0.9999892-w,0.9999892+w,a)*min(1.,0.0000108/w);}' + #10;
+  { Also used by effects layered over this sky, in the same shader. }
+  SKY_LIGHT_GLSL =
+    '#ifndef RZ_SKY_LIGHT_UNIFORMS'+#10+
+    '#define RZ_SKY_LIGHT_UNIFORMS'+#10+
+    'uniform vec3 rz_sky_sun;'+#10+
+    '#endif'+#10+
+    '#ifndef RZ_DAYLIGHT_UNIFORM'+#10+
+    '#define RZ_DAYLIGHT_UNIFORM'+#10+
+    'uniform vec4 rz_daylight;'+#10+
+    '#endif'+#10;
 function CreateSunSkyEffect:TEffectNode;
 procedure SetSkySun(const LightDirection:TVector3;Visible:Boolean=True);
 implementation
@@ -49,11 +59,10 @@ begin
   BindDaylight(Self);
   BindAnimeMaterial(Self,'rz_painted_sky');
   P.Contents:=SUN_DISC_GLSL+SKY_AIR_GLSL+
-'uniform vec3 rz_sky_sun;'+#10+
+    SKY_LIGHT_GLSL+
 'uniform float rz_painted_sky;'+#10+
 'uniform bool castle_ScreenEmission;'+#10+
 'uniform float rz_sky_visible;'+#10+
-'uniform vec4 rz_daylight;'+#10+
 'varying vec3 rz_sky_ray;'+#10+
 'float skyHash(vec3 p){'+#10+
 '    p=fract(p*vec3(.1031,.1030,.0973));'+#10+

@@ -76,6 +76,20 @@ begin
     '"zoom":13,"edge_px":256,"tiles":[{"tx":%d,"ty":%d,"gen_hash":"%s",'+
     '"sha256":"%s","bytes":%d}]}',[F.Id.TX,F.Id.TY,Gen,Hash,Length(F.Payload)]);
 end;
+procedure WaitForFixtureRevision(Cache:TGeoTileCache; F:TFixture);
+var Deadline:QWord; Expected:string; Entry:TReadyTileEntry;
+begin
+  { HasReady also accepts the last cached catalogue. Only this fixture's
+    digest proves the new background result is visible to the reader. }
+  Expected:=SHA256Bytes(F.Payload);
+  Deadline:=GetTickCount64+5000;
+  repeat
+    for Entry in Cache.ReadyTiles.Catalog do
+      if Entry.Id.Equals(F.Id) and (Entry.SHA256=Expected) then Exit;
+    Sleep(10);
+  until GetTickCount64>Deadline;
+  Check(False,'expected fixture revision missing from refreshed catalogue');
+end;
 procedure LocalRecipe(const CacheRoot:string;const Id:TGeoTileId;const Center:TLatLon);
 var Doc,Target,Entry:TJSONObject; L:TStringList;
 begin
@@ -133,8 +147,7 @@ begin
   Cache:=TGeoTileCache.Create(Root+'pack-cache','private-route',13,256,55.7,Root+'pack');
   try
     Cache.ConfigureReadyTiles(Http,'ready-test');
-    Deadline:=GetTickCount64+5000;
-    repeat Sleep(10) until Cache.HasReady(F.Id) or (GetTickCount64>Deadline);
+    WaitForFixtureRevision(Cache,F);
     Check(Cache.HasReady(F.Id),'pack refresh fixture unavailable');
     Check(Cache.TryLoad(F.Id,M),'bundled model not mounted');
     Check(Abs(M.Origin.Lat-55.91)<0.00001,'wrong file served from pack');M.Free;
@@ -292,13 +305,14 @@ begin
     Cache.Free; Cache:=nil;
 
     Prepare(F,Root,'ready-test-k'+StringOfChar('b',32),56.2);
+    F.Delay:=90; { exercise a cached previous revision during the refresh }
     Cache:=TGeoTileCache.Create(Root+'owner','private-route-a',13,256,55.7);
-    Cache.ConfigureReadyTiles(Http,'ready-test'); Deadline:=GetTickCount64+5000;
-    repeat Sleep(10) until Cache.HasReady(F.Id) or (GetTickCount64>Deadline);
+    Cache.ConfigureReadyTiles(Http,'ready-test');
+    WaitForFixtureRevision(Cache,F);
     Check(Cache.HasReady(F.Id),'owner photo tile unavailable without local knowledge');
     Check(Cache.TryLoadReady(F.Id,M),'owner photo payload rejected');
     Check((M.GenHash='ready-test') and (Abs(M.Origin.Lat-56.2)<0.00001),'validated owner payload not retained');M.Free;
-    Cache.Free; Cache:=nil; BeforeCalls:=F.Calls;
+    Cache.Free; Cache:=nil; F.Delay:=0; BeforeCalls:=F.Calls;
     Cache:=TGeoTileCache.Create(Root+'owner','different-private-route-b',13,256,55.7);
     Cache.ConfigureReadyTiles(nil,'ready-test');
     Check(Cache.Has(F.Id) and Cache.TryLoad(F.Id,M),'another route cannot reuse canonical owner tile');M.Free;

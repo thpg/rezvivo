@@ -31,12 +31,20 @@ type
     FDirectory:string;
     FTriangles:array of record A,B,C:TVector3; end;
     FBins:array of array of Integer;
+    { Keep the sea out of the land grid. An ocean can span kilometres
+      beyond the island and would degrade every ordinary ground query. }
+    FWaterBlocks:array of record
+      Tile,Mesh,First,Last:Integer;
+      MinX,MaxX,MinZ,MaxZ,MaxY:Single;
+    end;
+    FHighWater:Single;
     FMinX,FMinZ,FCellX,FCellZ:Single;
     FGridX,FGridZ:Integer;
     FSurfCoast:TDreamPoints;
     FSurfNear,FSurfFar,FSurfHeightFade:Single;
     procedure PrepareStone(Cancel:TThread);
     function IsVergeBarrier(const MeshName:string):Boolean;
+    procedure IndexWater(Cancel:TThread);
     procedure BuildGround(Cancel:TThread);
     function CutCrossingTerrain(const InvalidPoint:TVector3;Cancel:TThread):Boolean;
   public
@@ -56,6 +64,8 @@ type
     function Material(const MeshName:string):TDreamMaterial;
     function NearbyVergeObjects(const Center:TVector3;Radius:Single):TVergeDiscs;
     function GroundNearYAt(X,Z,ReferenceY:Single;out Y:Single):Boolean;
+    function RideSurfaceAt(X,Z,ReferenceY:Single;out Y:Single;out Water:Boolean):Boolean;
+    function RidingGroundNearYAt(X,Z,ReferenceY:Single;out Y:Single):Boolean;
     function Diagnostics:TJSONObject;
     function EnvironmentSoundsAt(const P:TVector3):TEnvironmentMix;
     procedure PrepareMaterials(Cancel:TThread=nil);
@@ -130,7 +140,7 @@ var F:TFileStream;J:TJSONData;A:TJSONArray;O,R:TJSONObject;I,K:Integer;Path,Rel:
   var N:Integer;Y:Single;
   begin
     for N:=0 to High(Points)do
-      if not GroundNearYAt(Points[N].X,Points[N].Z,Points[N].Y,Y) or
+      if not RidingGroundNearYAt(Points[N].X,Points[N].Z,Points[N].Y,Y) or
         (Abs(Y-Points[N].Y)>0.20)then Exit(N);
     Result:=-1;
   end;
@@ -212,7 +222,7 @@ begin
       Inc(VertexCount,Tiles[I].Model.Meshes[K].Mesh.VertexCount);
     end;
   end;
-  CheckCancel(Cancel);BuildGround(Cancel);
+  CheckCancel(Cancel);IndexWater(Cancel);BuildGround(Cancel);
   I:=FirstInvalidPoint;
   if (I>=0) and CutCrossingTerrain(Points[I],Cancel) then begin
     BuildGround(Cancel);
@@ -332,6 +342,18 @@ begin
     (Result.GrassMaterial<-1)or(Result.GrassMaterial>=GROUND_MAT_COUNT)then
     raise Exception.Create('Invalid Dream World ground material');
   Name:=O.Get('material','');M:=Mats.Get(Name,TJSONObject(nil));if M=nil then Exit;
+  { Earlier coastal packages used four plain pigments on the same natural
+    slope. Decode that legacy material once, with the same meaning as new
+    ground metadata. Hand-modelled stone, barriers and contacts stay intact. }
+  if Coastal and Result.Walkable and not Result.Water and Result.CastShadow and
+     (Result.GroundMaterial<0) and (Result.GrassMaterial<0) and (Result.GrassKind<0) and
+     (Result.BuildingMaterial<0) and (Result.FenceMaterial<0) and
+     (Pos('cape_cliff_',MeshName)=1) and (Length(Name)=6) and
+     (Copy(Name,1,5)='cliff') and (Name[6] in ['0'..'3']) then
+  begin
+    Result.GroundMaterial:=GROUND_MAT_GRASS;
+    Result.GrassMaterial:=GROUND_MAT_GRASS;
+  end;
   if (Result.GroundMaterial<0) and not Result.Water then Result.Stone:=DreamStoneKind(Name,MeshName);
   if Result.Stone=dsStrata then M:=Mats.Get('sandstone',M);
   Result.Color:=Vec(M.Find('color'),Result.Color);
@@ -429,6 +451,65 @@ begin
     end;
   end;
 end;
+procedure TDreamWorld.IndexWater(Cancel:TThread);
+const BlockSize=32;
+var I,J,T,K,B:Integer;R:TTileMeshRec;V:TMeshVertexArray;Idx:TMeshIndexArray;P:TVector3;
+begin
+  B:=0;FHighWater:=-1e30;
+  for I:=0 to High(Tiles) do for J:=0 to Tiles[I].Model.MeshCount-1 do begin
+    R:=Tiles[I].Model.Meshes[J];
+    if not Material(R.Name).Water then Continue;
+    V:=R.Mesh.Vertices;Idx:=R.Mesh.Indices;T:=0;
+    while T<R.Mesh.TriangleCount do begin
+      CheckCancel(Cancel);
+      if B=Length(FWaterBlocks) then SetLength(FWaterBlocks,2*B+8);
+      with FWaterBlocks[B] do begin
+        Tile:=I;Mesh:=J;First:=T*3;
+        T:=Min(T+BlockSize,R.Mesh.TriangleCount);Last:=T*3-1;
+        MinX:=1e30;MinZ:=1e30;MaxX:=-1e30;MaxZ:=-1e30;MaxY:=-1e30;
+        for K:=First to Last do begin
+          P:=V[Idx[K]].Position+Tiles[I].Offset;
+          MinX:=Min(MinX,P.X);MaxX:=Max(MaxX,P.X);
+          MinZ:=Min(MinZ,P.Z);MaxZ:=Max(MaxZ,P.Z);MaxY:=Max(MaxY,P.Y);
+        end;
+        FHighWater:=Max(FHighWater,MaxY);
+      end;
+      Inc(B);
+    end;
+  end;
+  SetLength(FWaterBlocks,B);
+end;
+
+function TDreamWorld.RideSurfaceAt(X,Z,ReferenceY:Single;out Y:Single;out Water:Boolean):Boolean;
+var I,K:Integer;R:TTileMeshRec;Vertices:TMeshVertexArray;Idx:TMeshIndexArray;
+    A,B,C,Offset:TVector3;U,V,H:Double;
+begin
+  Result:=GroundNearYAt(X,Z,ReferenceY,Y);
+  Water:=False;
+  if Result and (Y>=FHighWater) then Exit;
+  for I:=0 to High(FWaterBlocks) do with FWaterBlocks[I] do begin
+    if (Result and (Y>=MaxY)) or (X<MinX) or (X>MaxX) or (Z<MinZ) or (Z>MaxZ) then Continue;
+    R:=Tiles[Tile].Model.Meshes[Mesh];Offset:=Tiles[Tile].Offset;
+    Vertices:=R.Mesh.Vertices;Idx:=R.Mesh.Indices;
+    K:=First;
+    while K<=Last do begin
+      A:=Vertices[Idx[K]].Position;B:=Vertices[Idx[K+1]].Position;
+      C:=Vertices[Idx[K+2]].Position;Inc(K,3);
+      if not DreamSurfaceWeights(A,B,C,X-Offset.X,Z-Offset.Z,U,V) then Continue;
+      H:=U*A.Y+V*B.Y+(1-U-V)*C.Y+Offset.Y;
+      if Result and (H<=Y) then Continue;
+      Water:=True;Y:=H;Result:=True;
+      if Y>=FHighWater then Exit;
+    end;
+  end;
+end;
+
+function TDreamWorld.RidingGroundNearYAt(X,Z,ReferenceY:Single;out Y:Single):Boolean;
+var Water:Boolean;
+begin
+  Result:=RideSurfaceAt(X,Z,ReferenceY,Y,Water);
+end;
+
 function TDreamWorld.Diagnostics:TJSONObject;
 begin Result:=TJSONObject.Create(['id',Id,'revision',Revision,'title',Title,'tiles',Length(Tiles),
   'road_condition',RoadCondition,

@@ -86,6 +86,28 @@ vec4 rotatedMoment(float layer,float rotation) {
     moment.xz=mat2(c,-s,s,c)*moment.xz;
     return vec4(moment,texel.a);
 }
+// Narrow horizontal lenticels cut through the paper-white periderm.
+// The angular cell count is integral. First and last columns wrap
+// together, even across a branch seam or when the crown changes LOD.
+float birchMark(vec2 uv,float shift,float circle,float footprint){
+    float resolved=1.-smoothstep(.012,.062,footprint);
+    if(resolved<=0.)return 0.;
+    float cells=clamp(floor(circle*4.8+.5),2.,11.);
+    float row=uv.y*6.7+shift*31.;
+    float ring=floor(row);
+    float x=uv.x*cells+fract(ring*.61803+shift*8.)*cells;
+    vec2 k=vec2(mod(floor(x),cells),ring);
+    float r=hash(k+shift*vec2(23.,31.));
+    float l=hash(k.yx+vec2(2.7,9.3)+shift);
+    vec2 p=fract(vec2(x,row))-.5;
+    p.y+=(r-.5)*.51+.068*p.x;
+    float width=.054+.263*l;
+    float taper=smoothstep(width*.18,width,abs(p.x));
+    float h=(.022+.086*r*r)*(1.-.83*taper);
+    float aa=max(.005,footprint*4.6);
+    float bar=1.-smoothstep(max(.0,h-aa),h+aa,abs(p.y));
+    return bar*(1.-taper)*min(1.,h/aa)*resolved;
+}
 // A depth-writing twig enlarged to a pixel must not carry a full
 // pixel of dark wood. Estimate the missing area from the surrounding
 // diffuse light, as a function of sky exposure and snow on the ground.
@@ -546,15 +568,36 @@ void main() {
                 paper=mix(paper,cork,.47*fissure);
                 float chipped=.65-scan.r+.21*detail.x+.25*detail.y;
                 float trunk=(1.-step(.5,vObject.z))*smoothstep(.045,.157,vObject.x);
-                float torn=y+chipped*.52+.203*sin(w*4.+y*4.)+.096*sin(w*9.+y*7.);
-                float base=trunk*(1.-smoothstep(.44,1.62,torn+value*.24));
-                float flake=trunk*(1.-smoothstep(.024,.20,abs(torn-1.11)));
-                vec3 root=mix(cork,scan*uBarkTint,.69);
-                float moss=trunk*(1.-smoothstep(.18,.67,torn+.22*chipped));
-                root=mix(root,root*vec3(.56,.94,.33)+vec3(.053,.102,.016),moss*.73);
-                paper=mix(paper,root,clamp(base+.35*flake,0.,1.));
-                color=mix(vec3(.13,.085,.05)*uBarkTint,paper,smoothstep(.011,.042,vObject.x));
-                strength=mix(.156,.84,clamp(base+.55*fissure,0.,1.));
+                // Old trunks expose a dark rhytidome at different heights.
+                // Keep the basal flare continuous around the UV seam.
+                float age=fract(73.81*vPhase+.42);
+                float rise=.87+age*.95+.33*sin(w*2.+.46*y);
+                float torn=y+chipped*.69+.243*sin(w*4.+y*4.)+.096*sin(w*9.+y*7.);
+                float base=trunk*(1.-smoothstep(.25,rise+.48,torn+.22*value));
+                float flake=trunk*(1.-smoothstep(.025,.205,abs(torn-rise)));
+                vec3 root=mix(cork,scan*uBarkTint,.64);
+                float moss=trunk*(1.-smoothstep(.11,.76,torn+.22*chipped));
+                root=mix(root,root*vec3(.46,.79,.30)+vec3(.042,.083,.012),moss*.71);
+                float pixel=max(length(foliageDx*vec2(circumference,1.)),length(foliageDy*vec2(circumference,1.)));
+                float scars=birchMark(vUV,vPhase,circumference,pixel);
+                // Old branch collars have a tapered triangular scar and a
+                // curved rim. Anchor them to the wood, never to the viewer.
+                float ring=y*.833+vPhase*7.;
+                float key=floor(ring)+floor(vPhase*209.);
+                float a=fract(vUV.x+key*.381966+vPhase)-.5;
+                float loc=fract(ring)-.50+.33*(fract(key*.1439)-.5);
+                float split=abs(a)*max(.48,circumference);
+                float notch=loc-.32*split+.039*sin(w*4.0);
+                float nick=length(vec2(split*5.8,notch*6.9));
+                float collar=(1.-smoothstep(.18,.79+min(.3,pixel*1.6),nick))*
+                    smoothstep(.16,.67,fract(key*.5677))*(1.-smoothstep(.08,.26,pixel));
+                float peel=clamp(.19*chipped+.48*fissure+.74*scars+.90*collar,0.,.95);
+                paper=mix(paper*mix(vec3(.79,.834,.86),vec3(1.09,1.02,.92),age),cork,peel);
+                paper=mix(paper,root,clamp(base+.36*flake,0.,1.));
+                // Most higher branches are visibly darker than the trunk.
+                float mature=smoothstep(.018,.074,vObject.x);
+                color=mix(vec3(.104,.069,.043)*uBarkTint,paper,mature);
+                strength=mix(.196,.86,clamp(base+.72*fissure+.46*collar,0.,1.));
             }
             if(vSpecies==6) {
                 // The young stems retain their smoother, paler surface.
@@ -926,6 +969,14 @@ void main() {
     // atlas already stores orientation dispersion from the actual needles.
     if(uKind==6 && vSpecies==2)color=foliageLighting(color,n*.45,.55)*ao;
     else if(uKind==1 || uKind==5 || uKind==6)color=foliageLighting(color,n,0.0)*ao;
+    else if(uKind==0 && uBakeMode==0) {
+        // Tilt the diffuse fill towards the sky. Inner branch forks
+        // receive less sky than the outer twigs and an unobstructed stem.
+        float shelter=step(.5,vObject.z)*smoothstep(.018,.075,vObject.x);
+        vec3 ambient=vec3(.317,.347,.384)*(.97+.29*n.y-.19*shelter);
+        float key=max(.0,dot(n,sun))*(.66-.13*shelter);
+        color*=(ambient+key)*ao;
+    }
     else color*=(.38+.58*max(0.0,dot(n,sun)))*ao;
     if(uKind==0 && vCrownLight.y>.001)color=fineWood(color,vCrownLight.y*.69);
     if(uKind==0 && uBakeMode==0 && vObject.z<.5) {

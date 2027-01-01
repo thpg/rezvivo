@@ -33,7 +33,7 @@ uses
   RiderMotion, RiderDynamics, RiderAttention, RiderHandGrip, AvatarGait, RiderGroundTurn, RiderDrift, RiderFootSupport,
   RiderTripo, RiderBodyParameters, RiderCorrectiveData, GltfCore,   { authored Tripo rig + CGE native skinning (TTripoRiderScene) }
   RiderFrameWorkers, BikeGpuSkin,  { GPU-скин райдера: процедурная поза в вершинном шейдере (этап 2) }
-  BikeGpuSpin, BikeFamilies, BikeHydration, RiderDrinking, BikeSurfaceMaterial; { GPU вращение и материалы велосипеда }
+  BikeGpuSpin, BikeFamilies, BikeHydration, BikePedalCatamaran, RiderDrinking, BikeSurfaceMaterial; { GPU вращение и материалы велосипеда }
 
 { ═══════════════════════════════════════════════════════════════════
   PARAMETERS
@@ -371,6 +371,7 @@ type
     Supports single-LOD and automatic X3D LODNode-based multi-LOD builds. }
   {$M+}  { generate RTTI for the published section of this plain class }
   TBikePlaybackState = record
+    OnCatamaran:Boolean;
     Drink: TDrinkState;
     Attention: TRiderAttentionFrame;
     PartnerContact:TRiderPartnerContact;
@@ -432,6 +433,10 @@ type
     FBikeScene: TCastleScene;
     FMainRoot: TX3DRootNode;
     FSubGroup: array[0..BSG_COUNT-1] of TTransformNode;
+    FVehicleSwitch:TSwitchNode;
+    FBicycleParts,FCraftParts:TTransformNode;
+    FCraft:TPedalCatamaran;
+    FOnCatamaran:Boolean;
     { Граф Tripo-райдера (GLB) — ОТДЕЛЬНО от FSubGroup: параметрические
       ребилды делают FSubGroup[i].ClearChildren (убивают граф и joint-
       ссылки rig'а), а этот узел чистится только при смене райдера.
@@ -808,6 +813,7 @@ type
     function SteerPoint(const P: TVector3): TVector3;
     { Copy runtime flags + Preset/DetailLevel from this instance onto the
       given transient Builder. Called by every Build* method. }
+    procedure ReleaseCatamaran;
     procedure FinishFrameBuild;
     procedure ApplyBottleTransform(const T: TBottleTransform; Away: Boolean);
     procedure ApplyRuntimeFlagsToBuilder(Builder: TBikeBuilder);
@@ -845,6 +851,9 @@ type
     { Pack the current Tripo* posture fields into a pose record. }
     function GroundShadowMap: TGeneratedShadowMapNode;
     procedure SetGroundShadowReceiver(const Enabled: Boolean);
+    function CatamaranLayout:TCatamaranLayout;inline;
+    procedure SetOnCatamaran(Value:Boolean);
+    property OnCatamaran:Boolean read FOnCatamaran write SetOnCatamaran;
     procedure SetOnFoot(Value: Boolean);
     function GetOnFootPhase: Single;
     function GetOnFootFrame: TGaitFrame;
@@ -2652,6 +2661,7 @@ begin
     FBreathPhase:=FCharacterActor.BreathPhase;
     FBreathLoad:=FCharacterActor.BreathLoad;
   end;
+  Result.OnCatamaran:=FOnCatamaran;
   Result.Attention:=FAttention;Result.PartnerContact:=FPartnerContact;
   Result.BodyDynamics:=FBodyDynamics;
   Result.BodyDynamicsInput:=FBodyDynamicsInput;
@@ -2706,6 +2716,7 @@ end;
 procedure TBikeInstance.RestoreReplay(const Saved: TBikePlaybackState);
 begin
   if FCycleForecast<>nil then FCycleForecast.Invalidate;
+  SetOnCatamaran(Saved.OnCatamaran);
   FAttention:=Saved.Attention;FPartnerContact:=Saved.PartnerContact;
   ApplyRiderPose(Saved.Pose,0);
   FSteerAngleDeg:=Saved.SteerAngleDeg;
@@ -2962,11 +2973,16 @@ begin
     в Build/BuildWithLOD/RebuildSub тащил свой комплект Background/Nav/
     3×Light/Viewpoint — 4 и 16 копий в одной сцене). Переживает Clear/Build. }
   AddBikeEnvironment(FMainRoot);
+  FVehicleSwitch:=TSwitchNode.Create;
+  FVehicleSwitch.WhichChoice:=0;
+  FBicycleParts:=TTransformNode.Create;
+  FVehicleSwitch.AddChildren(FBicycleParts);
+  FMainRoot.AddChildren(FVehicleSwitch);
   for I := 0 to BSG_COUNT - 1 do
   begin
     FSubGroup[I] := TTransformNode.Create;
     FSubGroup[I].X3DName := 'BSG_' + IntToStr(I);
-    FMainRoot.AddChildren(FSubGroup[I]);
+    FBicycleParts.AddChildren(FSubGroup[I]);
   end;
   FTripoGroup := TTransformNode.Create;
   FTripoGroup.X3DName := 'TripoRider';
@@ -3251,10 +3267,64 @@ begin
   Result := FBaseCrankCycle;
 end;
 
+procedure TBikeInstance.ReleaseCatamaran;
+begin
+  if FCraftParts=nil then Exit;
+  SetOnCatamaran(False);
+  FVehicleSwitch.RemoveChildren(FCraftParts);
+  FCraftParts:=nil;
+  FCraft:=Default(TPedalCatamaran);
+end;
+
+function TBikeInstance.CatamaranLayout:TCatamaranLayout;
+begin
+  Result:=FCraft.Layout;
+end;
+
+procedure TBikeInstance.SetOnCatamaran(Value:Boolean);
+var Node:TTransformNode;
+begin
+  Value:=Value and not FOnFoot;
+  if Value=FOnCatamaran then Exit;
+  if Value then begin
+    EnsureAnimationAnchors;
+    if not FAnimAnchorsHaveBB then Exit;
+    if FCraftParts=nil then begin
+      { One vehicle subtree with the existing rider, lighting and camera.
+        Do not build any boat geometry for a normal land-only ride. }
+      Node:=TTransformNode.Create;
+      try
+        Node.X3DName:='PedalCatamaran';
+        FCraft.Build(Node,FAnimSaddle-FAnimBB,FAnimCrankR,FAnimCrankL,
+          GetRiderStanceHalf*FBikeSkeleton.MM);
+      except
+        Node.Free;
+        raise;
+      end;
+      FVehicleSwitch.AddChildren(Node);
+      FCraftParts:=Node;
+    end;
+    FDrink:=Default(TDrinkState);
+    ApplyBottleTransform(FBottleFixture.Home,False);
+    FGroundTurn:=Default(TGroundTurnFrame);
+    FDrift:=Default(TRiderDriftState);
+    FStopFooting:=Default(TStopFooting);
+    ResetPartnerContact;
+  end;
+  FOnCatamaran:=Value;
+  { Shoulder and bottom-bracket contacts change discontinuously. Do not
+    apply a previous riding forecast after changing the support frame. }
+  if FCycleForecast<>nil then FCycleForecast.Invalidate;
+  ResetRiderDynamics(FBodyDynamics);
+  FFrameContactsValid:=False;
+  FVehicleSwitch.WhichChoice:=Ord(Value);
+end;
+
 procedure TBikeInstance.SetOnFoot(Value: Boolean);
 var CommonPose:Boolean;
 begin
   if FOnFoot=Value then Exit;
+  if Value then SetOnCatamaran(False);
   if FUseCharacterActors then PrepareCharacterPoseDriver;
   CommonPose:=FUseCharacterActors and (FGpuSkin<>nil) and FGpuSkin.Ready and
     FGpuSkin.UsesPreparedPose;
@@ -3375,7 +3445,10 @@ begin
   else P := BuildRiderPose('');
   { A fixed drive cannot coast while a foot is being placed on its pedal.
     Free-foot IK still handles the departure; the crank remains driven. }
-  AdvanceRiderDrift(FDrift,Dt,FForwardSpeedMps,FBodyDynamicsInput.LateralAccel,
+  if FOnCatamaran then begin
+    P.Grounded:=False;P.Motion.Pedalling:=1;P.LegFreeR:=0;P.LegFreeL:=0;
+    FGroundTurn:=Default(TGroundTurnFrame);
+  end else AdvanceRiderDrift(FDrift,Dt,FForwardSpeedMps,FBodyDynamicsInput.LateralAccel,
     FBodyDynamicsSituation and not FGroundTurn.Active and not P.Grounded);
   Coasting:=False;
   if FGroundTurn.Active or FDrift.Frame.HoldCrank then begin
@@ -3392,7 +3465,7 @@ begin
       if IsFixedGear and (FDrink.Elapsed<=0) then FPedalRate:=RequestedRate
       else FPedalRate:=AdvancePedalRate(FPedalRate,RequestedRate,Dt,
         PedalContactsReady(P.Motion.Pedalling,P.LegFreeR,P.LegFreeL,
-          FBaseRiderPose.Grounded));
+          FBaseRiderPose.Grounded and not FOnCatamaran));
       FPhase:=Frac(FPhase+Dt*FPedalRate);
     end;
   end;
@@ -3420,7 +3493,7 @@ begin
   if FVisualDetailRequired and BikeShadowMapDebugQuad and (FMapDbgScene = nil) then
     EnsureMapDebugQuad;
   T0c := Timer;   { TEMP-DIAG }
-  if FVisualDetailRequired then
+  if FVisualDetailRequired and not FOnCatamaran then
     for I := 0 to High(FComponents) do
       FComponents[I].AnimateFrame(ElapsedSec);
   T1c := Timer;
@@ -3492,6 +3565,8 @@ var
   TopDepth,LengthDown,MinBase,Bolt,Depth: Single;
 begin
   ActivateFrameAnim;
+  { A refit changes crank length, stance and saddle offset. }
+  ReleaseCatamaran;
   FBottleNode:=nil;
   FBottleAway:=False;
   FBottleFixture:=Default(TBottleFixture);
@@ -3847,6 +3922,7 @@ end;
 procedure TBikeInstance.Clear;
 var I: Integer;
 begin
+  ReleaseCatamaran;
   FAnimAnchorsValid := False;
   FSteerNodesValid := False;
   if FSteerRots <> nil then FSteerRots.Clear;
@@ -5006,7 +5082,7 @@ end;
 
 function TBikeInstance.NeedsFooting:Boolean;
 begin
-  Result:=FBaseRiderPose.Grounded and not FBaseRiderPose.Special and
+  Result:=not FOnCatamaran and FBaseRiderPose.Grounded and not FBaseRiderPose.Special and
     not FOnFoot and not FGroundTurn.Active and not FDrift.Frame.Active and
     ((FTripoLegFreeR>0.001)or(FTripoLegFreeL>0.001));
 end;
@@ -5128,7 +5204,7 @@ begin
   Result:=False;
   if not Wanted then begin FPartnerContact.Wanted:=False;Exit end;
   FPartnerContact.Rejected:=1;
-  if(FGroup=nil)or not FGroup.HasWorldTransform or FGroundTurn.Active or
+  if FOnCatamaran or (FGroup=nil)or not FGroup.HasWorldTransform or FGroundTurn.Active or
     FDrift.Frame.Active or FOnFoot or FHandAnimating or (FDrink.Elapsed>0) then begin
     FPartnerContact.Wanted:=False;Exit;
   end;
@@ -5168,7 +5244,7 @@ end;
 
 function TBikeInstance.BeginDrink: Boolean;
 begin
-  Result:=FBottleFixture.Valid and not FOnFoot and not FBaseRiderPose.Grounded
+  Result:=FBottleFixture.Valid and not FOnFoot and not FOnCatamaran and not FBaseRiderPose.Grounded
     and (FBaseRiderPose.Motion.Standing<0.1) and (FTripoHandPosR>0)
     and (FTripoHandPosL>0) and not PartnerContactActive and not RiderContactsChanging;
   if Result then begin
@@ -5251,6 +5327,7 @@ begin
   Result.Add('corner_demand',FDrift.Frame.Demand);
   Result.Add('drift_holds_crank',FDrift.Frame.HoldCrank);
   Result.Add('on_foot',FOnFoot);
+  Result.Add('pedal_catamaran',FOnCatamaran);
   if FOnFoot and (FTripoRider<>nil) then begin
     Result.Add('phase',GetOnFootPhase);
     Result.Add('seat_load_n',TJSONArray.Create([0,0]));
@@ -5519,6 +5596,9 @@ var
   i: Integer;
   BB, CrankR, CrankL, PedalR, PedalL, GripR, GripL, Saddle: TVector3;
   AnkleR, AnkleL, Pelvis, PelvisRot, LiveOffset, Support: TVector3;
+  BoatRight,BoatLeft:TVector3;
+  SoleAxis:TVector2;
+  BoatSteer:Single;
   BoneA, BoneB: TVector3;   { scratch для TryGetBone-резолвов }
   Rot4: TVector4;                          { rider orientation (axis+angle), for P^-1 }
   LivePose, GoalPose, TurnPose, DriftPose: TRiderPose;
@@ -5673,9 +5753,9 @@ begin
   Phase := FPhase;
   { этап 4: CPU-путь крутит именованные трансформы явно (замена TimeSensor/ROUTE);
     GPU-путь — шейдер из того же FPhase (см. ветку FGpuAnim ниже). }
-  if FVisualDetailRequired and not FGpuAnim then
+  if FVisualDetailRequired and not FOnCatamaran and not FGpuAnim then
     DriveSpinNodesCPU(Phase, FWheelPhase);
-  if FVisualDetailRequired and (FDrive<>nil) then
+  if FVisualDetailRequired and not FOnCatamaran and (FDrive<>nil) then
     TDrivetrainComponent(FDrive).DriveChain(Phase,FTripoPedalDir);
 
   { Sway/Bob amplitudes come from the live (animated) pose — evaluated AFTER LivePose
@@ -5765,6 +5845,20 @@ begin
     TurnPose.HandFreeRPos:=TurnGrip;
     LivePose:=LerpRiderPose(LivePose,TurnPose,FGroundTurn.Blend);
   end;
+  if FOnCatamaran then begin
+    { A seated pose at every power, including stops. Feet never look
+      for ground through the floor of a floating cockpit. }
+    BB:=FCraft.Layout.Drive+Vector3(CenterX,0,0);
+    Saddle:=FCraft.Layout.Seat+Vector3(CenterX,0,0);
+    BoatSteer:=DegToRad(EnsureRange(FSteerAngleDeg,-18.0,18.0));
+    FCraft.Steer(BoatSteer,BoatRight,BoatLeft);
+    LivePose:=BuiltinRiderPose(0);
+    LivePose.OffsetX:=-0.057;
+    LivePose.SpineAngles[0]:=-24;
+    LivePose.SpineAngles[4]:=16;
+    LivePose.ShoulderRoundDeg:=7;
+    LivePose.HandPosR:=5;LivePose.HandPosL:=5;
+  end;
   if (LivePose.LegFreeR>0.001)or(LivePose.LegFreeL>0.001) then
     ApplyStopFooting(LivePose)
   else if FStopFooting[0].Valid or FStopFooting[1].Valid then
@@ -5789,7 +5883,7 @@ begin
     DrinkGaze(D,ContactAttention);
   end;
   JerseyReach:=0;
-  if not Drinking and not HiddenNumeric and(FTripoRider.Garment<>nil)and not(FGroundTurn.Active or FDrift.Frame.Active or
+  if not FOnCatamaran and not Drinking and not HiddenNumeric and(FTripoRider.Garment<>nil)and not(FGroundTurn.Active or FDrift.Frame.Active or
     PartnerContactActive or FHandAnimating)and(LivePose.Motion.Standing<0.1)and
     (FTripoHandPosR>0)and(FTripoHandPosL>0)then JerseyReach:=FTripoRider.Garment.AdjustReach;
   if FDrift.Frame.Active then ContactAttention:=Default(TRiderAttentionFrame);
@@ -5855,6 +5949,7 @@ begin
     FBodyDynamicsInput.TorsoLength:=FBodyParameters.HeightCm*0.00292;
     BoneA:=GripPlace('r',LivePose.HandPosR,LivePose.HandFreeRPos,LivePose.HandFreeRWave);
     BoneB:=GripPlace('l',LivePose.HandPosL,LivePose.HandFreeLPos,LivePose.HandFreeLWave);
+    if FOnCatamaran then begin BoneA:=BoatRight;BoneB:=BoatLeft end;
     FBodyDynamicsInput.BarReach:=(BoneA.X+BoneB.X)*0.5-O(Saddle).X;
     FBodyDynamicsInput.BarWidth:=Abs(BoneA.Z-BoneB.Z);
     FBodyDynamicsInput.CrankRadius:=Sqrt(Sqr(CrankR.X)+Sqr(CrankR.Y));
@@ -5924,6 +6019,11 @@ begin
   begin
     Motion.Roll := Motion.Roll + Motion.BikeLean;
     Motion.BikeLean := 0; Motion.BikeSteer := 0;
+  end;
+  if FOnCatamaran then begin
+    { The rider balances above two floats rather than banking the hull. }
+    Motion.BikeLean:=EnsureRange(0.055*Motion.BikeLean,-1.2,1.2);
+    Motion.BikeSteer:=0;
   end;
   Sway := Motion.Z; Bob := Motion.Y;
   LiveOffset.X := LiveOffset.X + Motion.X;
@@ -6070,6 +6170,12 @@ begin
       LivePose.HandRelax[1]:=0.35*Alpha+0.45*Sin(Pi*Alpha);
       LivePose.ElbowDown[1]:=Alpha;
     end;
+  end;
+  if FOnCatamaran then begin
+    GripR:=BoatRight;GripL:=BoatLeft;
+    GoalTransform:=RotationMatrixRad(BoatSteer,0,1,0);
+    LivePose.HandFrameR:=TransformGripFrame(RiderGripFrame(5,0),GoalTransform);
+    LivePose.HandFrameL:=TransformGripFrame(RiderGripFrame(5,1),GoalTransform);
   end;
   FFrameHandR:=LivePose.HandFrameR;FFrameHandL:=LivePose.HandFrameL;
   FFrameContacts[2] := GripR; FFrameContacts[3] := GripL;
@@ -6237,7 +6343,7 @@ begin
     end;
     try
       { этап 4: колёса/шатуны/педали — вращение в шейдере из тех же фаз }
-      if FGpuSpin = nil then
+      if (FGpuSpin=nil) and not FOnCatamaran then
       begin
         FGpuSpin := TGpuBikeSpin.Create(FTripoPedalDir);
         if (FBikeScene = nil) or (FBikeScene.RootNode = nil)
@@ -6249,7 +6355,17 @@ begin
     finally
       if FGpuSkin<>nil then FGpuSkin.FinishCyclingFrame;
     end;
-    if FGpuSpin<>nil then begin
+    if FOnCatamaran then begin
+      { The sole includes knee IK as well as requested ankle flex. Reuse
+        the settled axes of this pose just like the normal drivetrain. }
+      if FGpuSkin<>nil then begin
+        SoleAxis:=FGpuSkin.PedalAxis(0);
+        FootPitchR:=ArcTan2(SoleAxis.Y,SoleAxis.X);
+        SoleAxis:=FGpuSkin.PedalAxis(1);
+        FootPitchL:=ArcTan2(SoleAxis.Y,SoleAxis.X);
+      end;
+      FCraft.Pedal(Ang,FootPitchR,FootPitchL,PedalR,PedalL);
+    end else if FGpuSpin<>nil then begin
       if FGpuSkin<>nil then
         FGpuSpin.SendFrame(Phase,FWheelPhase,FGpuSkin.PedalAxis(0),FGpuSkin.PedalAxis(1))
       else FGpuSpin.SendFrame(Phase,FWheelPhase,Vector2(1,0),Vector2(1,0));
@@ -6293,8 +6409,12 @@ begin
     end;
     FPedNodesValid := True;
   end;
-  if FPedFootR <> nil then FPedFootR.FdRotation.Send(Vector4(0, 0, 1, FTripoRider.FootSagittalRoll(0) * (1 - freeR)));
-  if FPedFootL <> nil then FPedFootL.FdRotation.Send(Vector4(0, 0, 1, FTripoRider.FootSagittalRoll(1) * (1 - freeL)));
+  if FOnCatamaran then
+    FCraft.Pedal(Ang,FTripoRider.FootSagittalRoll(0),FTripoRider.FootSagittalRoll(1),PedalR,PedalL)
+  else begin
+    if FPedFootR <> nil then FPedFootR.FdRotation.Send(Vector4(0, 0, 1, FTripoRider.FootSagittalRoll(0) * (1 - freeR)));
+    if FPedFootL <> nil then FPedFootL.FdRotation.Send(Vector4(0, 0, 1, FTripoRider.FootSagittalRoll(1) * (1 - freeL)));
+  end;
   T1u := Timer;
   FDiagPedals := FDiagPedals * 0.95 + TimerSeconds(T1u, T0u) * 1000 * 0.05;
 
@@ -6526,7 +6646,7 @@ var
   R: TVector4;
   NeedWrite: Boolean;
 begin
-  if BikeDebugDisableSteer then Exit;
+  if FOnCatamaran or BikeDebugDisableSteer then Exit;
   EnsureSteerAxisCache;
   { Collect once; invalidate on mount/build (FSteerNodesValid := False).
     Full tree walk every frame was a temporary steer-diag cost (~8 SteerRot
@@ -6581,7 +6701,7 @@ var
 begin
   if FGroup = nil then Exit;
   Yaw:=0;RearShift:=0;
-  if FBodyDynamicsEnabled and FAnimationEnabled and not BikeDebugDisableSteer then begin
+  if FBodyDynamicsEnabled and FAnimationEnabled and not FOnCatamaran and not BikeDebugDisableSteer then begin
     Yaw:=FBodyDynamics.Frame.HeadingRad;
     RearShift:=FBodyDynamics.Frame.RearTrackM;
   end;

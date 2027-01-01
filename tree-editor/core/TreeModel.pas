@@ -7,7 +7,7 @@ const
   TREE_LEAF_SPRAY_VERSION = 3;
   TREE_WOOD_VERSION = 1; { physical bark and structural branch geometry }
   TREE_CONIFER_ARCHITECTURE_VERSION = 1;
-  TREE_BIRCH_GEOMETRY_VERSION = 1; { invalidate only birch LOD atlases }
+  TREE_BIRCH_GEOMETRY_VERSION = 2; { invalidate only birch LOD atlases }
   TREE_FRUIT_GEOMETRY_VERSION = 1;
   TREE_ROWAN_GEOMETRY_VERSION = 2; { open pinnate foliage and terminal bunches }
   TREE_REGIONAL_GEOMETRY_VERSION = 1;

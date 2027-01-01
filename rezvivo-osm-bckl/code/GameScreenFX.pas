@@ -389,8 +389,8 @@ const
 '}'+#10+
 'vec3 fx_shelf(vec3 color,float mild){'+#10+
 '    float shelf=smoothstep(.22,.735,dot(color,vec3(.27,.64,.09)));'+#10+
-'    return mix(color,color*vec3(.263,.66,.774)+vec3(.012,.103,.109),'+#10+
-'            mild*shelf*(1.-smoothstep(.88,1.08,color.r)));'+#10+
+'    return mix(color,color*vec3(.527,.747,.854)+vec3(.009,.051,.041),'+#10+
+'            mild*shelf*(1.-smoothstep(.59,.87,color.r)));'+#10+
 '}'+#10+
 '#ifndef MULTI_SAMPLING'+#10+
 '// Resolve high-frequency detail in the existing lighting pass. Use the'+#10+
@@ -556,7 +556,7 @@ const
 '          float mild=(1.-fx_daylight.y)*(1.-.85*fx_daylight.x);'+#10+
 '          if(sea.a==1.)col=fx_shelf(col,mild);'+#10+
 '          else col+=fx_shelf(sea.rgb/sea.a,mild)*sea.a-sea.rgb;'+#10+
-'          scatter=mix(scatter,vec3(.183,.494,.622),.93*mild*sea.a);'+#10+
+'          scatter=mix(scatter,horizon*vec3(.505,.715,.803),.85*mild*sea.a);'+#10+
 '        }'+#10+
 '        col=mix(col,scatter,air);'+#10+
 '      }'+#10+
@@ -933,9 +933,14 @@ begin
     begin
       FUniSoftStrength.Send(Pick(AnimeRunning,0.44,0.98));
       FUniSoftRadius.Send(Pick(AnimeRunning,1.75,3.0));
-    end else begin
+    end else if AnimeRunning or TripRunning then begin
       FUniSoftStrength.Send(Pick(AnimeRunning,0.25,0.90));
       FUniSoftRadius.Send(Pick(AnimeRunning,1.0,2.0));
+    end else begin
+      { Mild optical softness should retain fine detail as a building
+        crosses the edge of the frame. Reserve the wide kernel for High. }
+      FUniSoftStrength.Send(0.52);
+      FUniSoftRadius.Send(1.05);
     end;
     FSoftening.Enabled:=FEnabled and (FSofteningLevel>0);
   end;

@@ -171,6 +171,7 @@ type
     function CollectWheelSurface(var Patch:TWheelPatch):Boolean;
     function EntryGroundAt(const Position,Direction:TVector3;out AY:Single):Boolean;
     function GroundNearYAtCpu(WorldX,WorldZ,ReferenceY:Single;out AY:Single):Boolean;
+    function RideSurfaceAt(WorldX,WorldZ,ReferenceY:Single;out AY:Single;out Water:Boolean):Boolean;
     function TraversableGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;out AY:Single):Boolean;
     function GroundNearYCorrAt(WorldX,WorldZ,ReferenceY:Single; out AY:Single):Boolean;
     function GroundYAt(WorldX, WorldZ: Single; out AY: Single): Boolean;
@@ -645,6 +646,14 @@ begin
   AY:=0;Result:=False;
   if not FActive or(FSession=nil)or(FSession.Map=nil)then Exit;
   Result:=FSession.Map.GroundNearYAtCpu(WorldX,WorldZ,ReferenceY,AY);
+end;
+
+function TGameOsmStreaming.RideSurfaceAt(WorldX,WorldZ,ReferenceY:Single;
+  out AY:Single;out Water:Boolean):Boolean;
+begin
+  AY:=ReferenceY;Water:=False;
+  if not FActive or (FSession=nil) or (FSession.Map=nil) then Exit(False);
+  Result:=FSession.Map.RideSurfaceAt(WorldX,WorldZ,ReferenceY,AY,Water);
 end;
 
 function TGameOsmStreaming.TraversableGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;

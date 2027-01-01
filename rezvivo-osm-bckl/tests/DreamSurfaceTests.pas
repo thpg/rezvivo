@@ -1,7 +1,7 @@
 program DreamSurfaceTests;
 {$mode objfpc}{$H+}
 uses SysUtils, Classes, Math, CastleVectors, CastleTransform, CastleTriangles, X3DNodes, Generics.Collections,
-  GameDreamCameraScene, Osm3dDreamWorld, Osm3dGeomMesh, Osm3dGroundComposite;
+  GameDreamCameraScene, GameWaterRide, Osm3dDreamWorld, Osm3dGeomMesh, Osm3dGroundComposite;
 
 var Checks: Integer;
 
@@ -231,11 +231,66 @@ begin
     end;
 end;
 
+{ Use the shipped geometry. Exercise the surf, not a special-case track
+  in the game or a fabricated all-water classification. }
+procedure CheckIslandRide(Course:TDreamWorld);
+var Ride:TWaterRide; FirstWet,Launch,Land,Bottom,Y,Z:Single;
+    Wet,Before:Boolean; I,Changes:Integer; P:TVector3;
+  procedure Step(const Dir:Single);
+  begin
+    Bottom:=Y;
+    Check(Course.RideSurfaceAt(-400,Z,Bottom,Y,Wet),'missing island support');
+    Before:=Ride.OnWater;
+    Ride.Update(Vector3(-400,Y,Z),Vector3(0,0,Dir),0.05,False,@Course.RideSurfaceAt);
+    if Wet and (FirstWet<0) then FirstWet:=Z;
+    if Before=Ride.OnWater then Exit;
+    Inc(Changes);
+    if Ride.OnWater then Launch:=Z else Land:=Z;
+  end;
+begin
+  Ride.Reset;
+  P:=Course.Points[0];
+  Check(Course.RideSurfaceAt(P.X,P.Z,P.Y,Y,Wet) and not Wet and
+    (Abs(P.Y-Y)<0.20),'pier road must stay solid above water');
+  Check(Course.RideSurfaceAt(-400,355,0,Y,Wet) and Wet and (Abs(Y)<0.02),
+    'open sea must support the vehicle at the waterline');
+  Check(not Course.GroundNearYAt(-400,355,0,Bottom) or (Bottom<Y),
+    'walking query must not invent a solid floor at sea level');
+  Check(Course.RideSurfaceAt(-400,304,2,Y,Wet) and not Wet,'beach');
+  Changes:=0;FirstWet:=-1;Launch:=-1;Land:=-1;
+  for I:=0 to 204 do begin Z:=304+I*0.25;Step(1) end;
+  Check(Ride.OnWater and (Changes=1) and (Launch-FirstWet>=4.49) and
+    (Launch-FirstWet<6.1),'shore approach must trigger exactly one launch');
+  Check(Abs(Ride.WakeLength-8)<0.01,'bounded wake length');
+  for I:=1 to 204 do begin Z:=355-I*0.25;Step(-1) end;
+  Check(not Ride.OnWater and (Changes=2) and (Abs(Land-FirstWet)<2.1),
+    'leave the water once just past the shore');
+  Ride.Reset;
+  Ride.Update(Vector3(-400,0,355),Vector3(0,0,1),0,False,@Course.RideSurfaceAt);
+  Check(Ride.OnWater,'paused replay at sea');
+  Ride.Update(Vector3(-400,0,355),Vector3(0,0,1),0,True,@Course.RideSurfaceAt);
+  Check(not Ride.OnWater,'frozen surface');
+end;
+
+procedure CheckRoadSupports(Course:TDreamWorld);
+var I:Integer; P:TVector3; Y:Single; Water:Boolean;
+begin
+  for I:=0 to High(Course.Points) do begin
+    P:=Course.Points[I];
+    Check(Course.RideSurfaceAt(P.X,P.Z,P.Y,Y,Water) and not Water,
+      Course.Id+' submerged route point '+IntToStr(I));
+  end;
+end;
+
 procedure CheckVergeOnly(const Name: string);
 var Course: TDreamWorld;
 begin
   Course := TDreamWorld.Create('data/dream-worlds/' + Name + '/world.json');
-  try CheckVerge(Course) finally Course.Free end;
+  try
+    CheckVerge(Course);
+    CheckRoadSupports(Course);
+    if Name='lighthouse-island' then CheckIslandRide(Course);
+  finally Course.Free end;
 end;
 
 procedure CheckRoute(const Name: string; VerifyFullWidth: Boolean);
@@ -248,6 +303,7 @@ begin
   Course := TDreamWorld.Create('data/dream-worlds/' + Name + '/world.json');
   try
     CheckVerge(Course);
+    CheckRoadSupports(Course);
     if Name<>'neon-district' then CheckStone(Course);
     if Name <> 'forest-mountain' then CheckPlantSupport(Course);
     Worst := 0;

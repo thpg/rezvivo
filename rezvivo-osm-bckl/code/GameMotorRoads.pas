@@ -5,9 +5,9 @@ uses CastleVectors,Generics.Collections,Osm3dTravelRoads,Osm3dVehicleData;
 type
   TMotorPathPoint=record
     Position,RoadCenter:TVector3;
-    Distance,Speed,Width,MinOffset,MaxOffset,BorrowLeft:Single;
+    Distance,Speed,Width,MinOffset,MaxOffset,BorrowLeft,LaneStep:Single;
     Junction:Int64;
-    Signal,Stop:Boolean;
+    Signal,Stop,Through:Boolean;
     Approach:TVector3;
     Priority:Integer;
     { Only a truncated path tail carries a continuation. Physical dead ends
@@ -22,7 +22,7 @@ type
   TMotorCyclePass=record
     Phase:TMotorCyclePassPhase;
     Line,ReturnAt,SightEnd,SpeedLimit:Single; { offsets and stations in the motor path frame }
-    Borrowing:Boolean;
+    Borrowing,InForwardLane:Boolean;
   end;
   TMotorEdges=array of Integer;
   TMotorAdjacency=specialize TDictionary<Int64,TMotorEdges>;
@@ -64,6 +64,8 @@ procedure MotorPathBounds(const Path:TMotorPath;Distance:Single;out LowOffset,Hi
   Passing:Boolean=False);
 function MotorPassRoadClear(const Path:TMotorPath;Start,Finish,Sight,Line,Cruise:Single;
   Borrowing:Boolean):Boolean;
+function MotorPassingLane(const Path:TMotorPath;Start,Current,Wanted,Cruise:Single;
+  Holding:Boolean;out Target,ShiftTime:Single):Boolean;
 procedure SampleMotorCorridor(const Path:TMotorPath;Distance:Single;out Center:TVector3;out HalfWidth:Single);
 function ProjectMotorPath(const Path:TMotorPath;const Position:TVector3;
   MinDistance,MaxDistance:Single;out Distance,Offset:Single;out Projected:TVector3):Boolean;
@@ -128,6 +130,17 @@ begin
   Lo:=Lo+Lane*LW;Hi:=Hi+Lane*LW;
   if(Road.Traffic.Flags and TRAFFIC_LEFT_HAND)<>0 then begin V:=Hi;Hi:=-Lo;Lo:=-V end;
 end;
+function PassingLaneStep(const Road:TTravelRoad;Reverse:Boolean;HalfWidth:Single):Single;
+var Count:Integer;
+begin
+  Result:=0;
+  if (Road.Traffic.Flags and (TRAFFIC_LEFT_HAND or TRAFFIC_ROUNDABOUT))<>0 then Exit;
+  Count:=Road.Traffic.ForwardLanes;
+  if Reverse then Count:=Road.Traffic.BackwardLanes;
+  if Count<2 then Exit;
+  Result:=Road.Width/(Road.Traffic.ForwardLanes+Road.Traffic.BackwardLanes);
+  if (Result<2*HalfWidth+0.3)or(Result>4.5)then Result:=0;
+end;
 function BorrowableLane(const Road:TTravelRoad;Reverse:Boolean;HalfWidth:Single):Single;
 var LW:Single;
 begin
@@ -166,7 +179,8 @@ function TMotorRoadNetwork.BuildFrom(Start:Integer;Reverse:Boolean;StartT:Single
 var N,Step,I,K,Next,J,Choices,Index,NextLane:Integer;Rev,NR,TryRev:Boolean;Edges:TMotorEdges;
   EndNode:Int64;A,B,C,D,E,F,Dir,ND,Dim,CenterShift,IncomingShift,OutgoingShift:TVector3;
   T,Len,NextLen,Radius,Handle,ChosenRadius,ChosenHandle,CurveRadius,Dot,Score,Best,Speed,Width,Lo,Hi,NLo,NHi:Single;
-  LastWay:Int64;Signal,Stop,Gate:Boolean;Borrow,NextBorrow,SegmentBorrow:Single;NodeFlags:LongWord;
+  LastWay:Int64;Signal,Stop,Gate,Through:Boolean;Borrow,NextBorrow,SegmentBorrow:Single;
+  StepWidth,NextWidth:Single;NodeFlags:LongWord;
   TurnKey:Int64;Turn:TMotorTurnResult;
   procedure Add(const P:TVector3;V,W,LowLane,HighLane:Single;Node:Int64=0;Sig:Boolean=False;Halt:Boolean=False);
   var L:Single;
@@ -181,7 +195,7 @@ var N,Step,I,K,Next,J,Choices,Index,NextLane:Integer;Rev,NR,TryRev:Boolean;Edges
     Result[N].RoadCenter:=P-CenterShift;
     Result[N].Approach:=Dir;
     Result[N].Priority:=TrafficApproachPriority(FRoads[Index].Traffic,Rev);
-    Result[N].BorrowLeft:=SegmentBorrow;
+    Result[N].BorrowLeft:=SegmentBorrow;Result[N].LaneStep:=StepWidth;
     Result[N].MinOffset:=LowLane;Result[N].MaxOffset:=HighLane;
     if N>0 then Result[N].Distance:=Result[N-1].Distance+L;
     Result[N].Junction:=Node;Result[N].Signal:=Sig;Result[N].Stop:=Halt;Inc(N);
@@ -196,6 +210,7 @@ begin
     Width:=FRoads[Index].Width;Speed:=FRoads[Index].Traffic.SpeedLimit;
     IncomingShift:=LanePosition(FRoads[Index],Rev,0,Lane)-FRoads[Index].A;CenterShift:=IncomingShift;
     LaneBounds(FRoads[Index],Rev,Dim.X*0.5,Lane,Lo,Hi);
+    StepWidth:=PassingLaneStep(FRoads[Index],Rev,Dim.X*0.5);
     Borrow:=BorrowableLane(FRoads[Index],Rev,Dim.X*0.5);SegmentBorrow:=Borrow;
     T:=1;if Rev then T:=0;B:=LanePosition(FRoads[Index],Rev,T,Lane);
     Dir:=FRoads[Index].B-FRoads[Index].A;if Rev then Dir:=-Dir;Dir.Y:=0;Dir:=Dir.Normalize;
@@ -267,7 +282,17 @@ begin
     Gate:=(Choices>1)or(Dot<0.985)or Signal or Stop or
       ((not Rev)and((NodeFlags and TRAFFIC_YIELD_B)<>0))or
       (Rev and((NodeFlags and TRAFFIC_YIELD_A)<>0));
-    if Gate then begin SegmentBorrow:=0;Add(D,Speed,Width,0,0,EndNode,Signal,Stop)end
+    NextWidth:=PassingLaneStep(FRoads[Next],NR,Dim.X*0.5);
+    Through:=Gate and (Dot>=0.997) and (StepWidth>0) and
+      (Abs(NextWidth-StepWidth)<0.25) and (Max(Lo,NLo)<=-StepWidth) and
+      (Abs(TVector3.DotProduct(C-B,TrafficRight(Dir)))<0.35);
+    if Gate then begin
+      SegmentBorrow:=0;
+      if Through then
+        Add(D,Speed,Width,Max(Lo,NLo),Min(Hi,NHi),EndNode,Signal,Stop)
+      else Add(D,Speed,Width,0,0,EndNode,Signal,Stop);
+      Result[N-1].Through:=Through;
+    end
     else Add(D,Speed,Width,Lo,Hi);
     for J:=1 to 10 do begin
       T:=J/10;
@@ -277,15 +302,15 @@ begin
         Leaving it at zero pinned cars to the centre for the entire segment,
         so a roadside obstacle could never be passed after the first turn. }
       if J=10 then begin
-        SegmentBorrow:=NextBorrow;
+        SegmentBorrow:=NextBorrow;StepWidth:=NextWidth;
         { Speed at a point applies to the following segment. The turn has
           ended here; its cap must not survive over the entire next street. }
         Add(F,FRoads[Next].Traffic.SpeedLimit,FRoads[Next].Width,NLo,NHi)
-      end else if Gate then Add(F,Speed,Min(Width,FRoads[Next].Width),0,0)
+      end else if Gate and not Through then Add(F,Speed,Min(Width,FRoads[Next].Width),0,0)
       else begin
         { Collinear OSM way splits do not close a through lane. Use the
           intersection of both carriageways across this short connection. }
-        SegmentBorrow:=Max(0.0,Max(Lo,NLo)-Max(Lo-Borrow,NLo-NextBorrow));
+        if not Gate then SegmentBorrow:=Max(0.0,Max(Lo,NLo)-Max(Lo-Borrow,NLo-NextBorrow));
         Add(F,Speed,Min(Width,FRoads[Next].Width),Max(Lo,NLo),Min(Hi,NHi));
       end;
     end;
@@ -421,6 +446,35 @@ begin
   SegmentBounds(Path,Segment(Path,Distance),Distance,Passing,LowOffset,HighOffset);
 end;
 
+{ Only a signed, same-direction lane can be held through a junction.
+  Reserve the shift and enough distance to change back before a lane ends.
+  Signals and priority still apply to the vehicle at the original gate. }
+function MotorPassingLane(const Path:TMotorPath;Start,Current,Wanted,Cruise:Single;
+  Holding:Boolean;out Target,ShiftTime:Single):Boolean;
+var I,First:Integer;Step,Finish,ChangeEnd,Lo,Hi:Single;
+begin
+  Result:=False;
+  if (Length(Path)<2)or(Wanted>=-0.01)then Exit;
+  First:=Segment(Path,Start);
+  Step:=Path[First].LaneStep;
+  if Step<=0 then Exit;
+  Target:=-Step*Max(1,Ceil((-Wanted-0.01)/Step));
+  ShiftTime:=Abs(Target-Current)/0.6;
+  ChangeEnd:=Start+Max(4.0,Cruise)*ShiftTime;
+  Finish:=ChangeEnd+Max(4.0,Cruise)*Abs(Target)/0.6+10;
+  if Finish>Path[High(Path)].Distance then Exit;
+  for I:=First to High(Path)-1 do begin
+    if Path[I].Distance>Finish then Break;
+    if (Abs(Path[I].LaneStep-Step)>0.25)or(Path[I].Speed<1)then Exit;
+    SegmentBounds(Path,I,Min(Finish,Path[I+1].Distance),False,Lo,Hi);
+    if (Target<Lo-0.001)or(Target>Hi+0.001)then Exit;
+    if (Path[I].Junction<>0)and
+       (not Path[I].Through or ((I=First) and not Holding and (Start-Path[I].Distance<8)))then Exit;
+    if (Path[I+1].Junction<>0)and(Path[I+1].Distance<=Finish)and
+       (not Path[I+1].Through or (Path[I+1].Distance<ChangeEnd+6))then Exit;
+  end;
+  Result:=True;
+end;
 function MotorPassRoadClear(const Path:TMotorPath;Start,Finish,Sight,Line,Cruise:Single;
   Borrowing:Boolean):Boolean;
 var I,First:Integer;V,Heading:TVector3;Horizontal,Grade,HighestGrade,Lo,Hi:Single;

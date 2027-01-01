@@ -7,11 +7,12 @@ uses
   CastleVectors, CastleScene, CastleTransform, CastleViewport,
   CastleThirdPersonNavigation, CastleShapes, CastleColors,
   GamePath, GamePhysicsCommon, GamePhysicsBase, castlerenderoptions,
-  GameAgentControl, GameAgentNetwork, GameProfiler;
+  GameAgentControl, GameAgentNetwork, GameProfiler, GameWaterRide;
 
 type
   TAgentReplayState = record
     Physics: TPhysicsReplayState;
+    WaterRide:TWaterRide;
     Path: TPathReplayState;
     Ground: TGroundTrackingReplay;
     ControlInput: TAgentControlInput;
@@ -95,6 +96,7 @@ type
   protected
     procedure AfterPhysicsCreated; virtual;
   public
+    WaterRide:TWaterRide;
     function CaptureReplay: TAgentReplayState;
     procedure RestoreReplay(const Saved: TAgentReplayState);
   public
@@ -225,6 +227,7 @@ begin
   Result.ControlInput:=FControlInput;
   Result.LocalClock:=FLocalClock;
   Result.LastGroundClock:=FLastGroundClock;
+  Result.WaterRide:=WaterRide;
   Result.PhysicsTranslation:=FPhysicsTranslation;
   Result.VisualExtrapolated:=FVisualExtrapolated;
   Result.HeadingStep:=FHeadingStep;
@@ -244,6 +247,7 @@ begin
   FControlInput:=Saved.ControlInput;
   FLocalClock:=Saved.LocalClock;
   FLastGroundClock:=Saved.LastGroundClock;
+  WaterRide:=Saved.WaterRide;
   FPhysicsTranslation:=Saved.PhysicsTranslation;
   FVisualExtrapolated:=Saved.VisualExtrapolated;
   FHeadingStep:=Saved.HeadingStep;

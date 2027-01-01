@@ -588,6 +588,42 @@ var A,B,I,J,OldStride,NewStride:Integer;C:PTrafficCrossing;
       FRiders[H].CrossingReady and not FRiders[H].Intent.SignalControlled and
       (FRiders[H].Speed>1) and (Entry<Sqr(FRiders[H].Speed)*0.25+0.6);
   end;
+  { A slip lane can have its own centreline and right of way. A queued
+    driver on it must not reserve a crossing several car lengths ahead
+    while the head of the queue is already at that crossing. Give the
+    leading bicycle a protected departure, never a concurrent grant.
+    Occupancy, the exit sweep and committed movements are tested first. }
+  function LeadsTurningQueue(Rider,Car:Integer;BikeNear,BikeFar,CarNear,StopAt:Single):Boolean;
+  var Axis,D,P,U:TVector3;Gap,Side,Room,SampleAt:Single;
+  begin
+    Result:=False;
+    if (FRiders[Rider].Kind<>tpkRider) or (FRiders[Car].Kind<>tpkVehicle) or
+       (FRiders[Rider].Intent.RouteKey=0) or (FRiders[Rider].Intent.DesiredSpeed<=0) or
+       FRiders[Rider].FreeMotion or FRiders[Rider].ManualSteering or
+       FRiders[Rider].Intent.BackOut or FRiders[Rider].BypassActive or
+       FRiders[Rider].Intent.SignalControlled or FRiders[Car].Intent.BackOut or
+       (BikeFar<=0) or (BikeNear>Max(5.0,Sqr(FRiders[Rider].Speed)*0.25+2)) then Exit;
+    Axis:=FRiders[Rider].ForwardDir;
+    if TVector3.DotProduct(Axis,FRiders[Car].ForwardDir)<0.95 then Exit;
+    D:=FRiders[Rider].WorldPosition-FRiders[Car].WorldPosition;
+    Gap:=TVector3.DotProduct(D,Axis);
+    Side:=Abs(D.Z*Axis.X-D.X*Axis.Z);
+    Room:=PairLongClearance(Rider,Car)+1.5;
+    if (Gap<Room) or (Side>Max(3.5,FRiders[Rider].RoadWidth*0.5)) or
+       (CarNear-BikeFar<Room) or (StopAt<Sqr(FRiders[Car].Speed)*0.25+1.5) or
+       (Abs(CarNear-BikeNear-Gap)>Room+Side) then Exit;
+    { Compare the incoming corridor, not just the two current headings.
+      A separate approach can curve back across the road in between. }
+    SampleAt:=Min(Gap*0.5,CarNear-1);
+    if not TrafficIntentAt(FRiders[Car].Intent,SampleAt,P,U) or
+       (TVector3.DotProduct(Axis,U)<0.9) then Exit;
+    D:=P-FRiders[Car].WorldPosition;
+    if (Abs(D.Z*Axis.X-D.X*Axis.Z)>Max(1.75,Side)) or
+       not TrafficIntentAt(FRiders[Rider].Intent,Max(0,BikeNear),P,U) or
+       (TVector3.DotProduct(Axis,U)<0.90) then Exit;
+    Result:=CrossingExitClear(Rider,0,FRiders[Rider].CrossingExit)
+  end;
+
   function CanPassStoppedCar(Rider,Car:Integer;Finish:Single):Boolean;
   var Delta,Axis:TVector3;Along,Across,Nose,Dot,Side:Single;
   begin
@@ -1049,7 +1085,9 @@ begin
     else if ReadyA and ReadyB and CommittedApproach(B,C^.EntryB) and
        not CommittedApproach(A,C^.EntryA) then C^.Winner:=B
     else if ReadyA and ReadyB then begin
-      if C^.ThroughBicycle then begin
+      if C^.ThroughBicycle or
+         LeadsTurningQueue(A,B,C^.BodyEntryA,C^.BodyExitA,C^.BodyEntryB,C^.EntryB) or
+         LeadsTurningQueue(B,A,C^.BodyEntryB,C^.BodyExitB,C^.BodyEntryA,C^.EntryA) then begin
         if FRiders[A].Kind=tpkRider then C^.Winner:=A else C^.Winner:=B;
         Continue
       end;

@@ -1,7 +1,7 @@
 unit GameDreamWorldScene;
 {$mode objfpc}{$H+}
 interface
-uses Classes,CastleScene,CastleViewport,CastleTransform,fpjson,X3DNodes,Osm3dDreamWorld,Osm3dWaterShader,
+uses Classes,CastleScene,CastleViewport,CastleTransform,fpjson,X3DNodes,Osm3dDreamWorld,GameCoastalWater,
   Osm3dRenderGrass,Osm3dProceduralVegetation,GameRiderShaderWarmup;
 type
   { Same material and vegetation renderers as Real World; local baked data. }
@@ -16,7 +16,7 @@ type
     FMaxDrawMs:QWord;
     FMaxDrawChunk:string;
     FUploaded,FGLStage,FSkyStep,FTextureStep:Integer;
-    FWater:TWaterCompositeShader;
+    FWater:TDreamWaterShader;
     FSky:TCastleBackground;
     FHorizon:TEffectNode;
     FCoastal:Boolean;
@@ -66,7 +66,7 @@ type
     function TakeVisual:TDreamWorldVisual;
   end;
 implementation
-uses GameCoastalRoad,GameTimberDeck,GameDreamCameraScene,Osm3dSceneLighting,Osm3dFixedLights,SceneDaylight,CastleEffectSharing,CastleApplicationProperties,SysUtils,Math,Generics.Collections,CastleVectors,CastleRenderOptions,CastleURIUtils,CastleImages,X3DLoad,X3DFields,CastleInternalRenderer,
+uses Osm3dWaterShader,GameCoastalRoad,GameTimberDeck,GameDreamCameraScene,Osm3dSceneLighting,Osm3dFixedLights,SceneDaylight,CastleEffectSharing,CastleApplicationProperties,SysUtils,Math,Generics.Collections,CastleVectors,CastleRenderOptions,CastleURIUtils,CastleImages,X3DLoad,X3DFields,CastleInternalRenderer,
   Osm3dTileX3D,Osm3dSceneAssembler,Osm3dRiderShadow,Osm3dRtxFoliage,Osm3dGeomMesh,
   Osm3dGroundComposite,Osm3dRoadSurfaceBinding,Osm3dGeomVegetation,Osm3dStudioSettings,Osm3dImageCodecLock,GameCoastalSky,
   Osm3dBuildingComposite,Osm3dFenceComposite,Osm3dWorldVisibility;
@@ -361,7 +361,7 @@ begin
   ApplicationProperties.OnGLContextCloseObject.Add(@ShaderContextClose);
   FChunks:=TList.Create;FCasterChunks:=TList.Create;FChunkParents:=TList.Create;
   FChunkRoots:=TList.Create;FTextureBindings:=TList.Create;FChunkTextures:=TList.Create;FTimings:=TJSONObject.Create;
-  FScene:=TDreamCameraScene.Create(nil);FScene.Exists:=False;FWater:=TWaterCompositeShader.Create;
+  FScene:=TDreamCameraScene.Create(nil);FScene.Exists:=False;FWater:=TDreamWaterShader.Create;
   FHorizon:=CreateCapeHorizon;
   FSky:=CreateCoastalSky(nil,FHorizon);
   FGrass:=TGrassRenderer.Create(nil);FScene.Add(FGrass);FGrass.Exists:=False;
@@ -389,6 +389,7 @@ var Root,CasterRoot:TX3DRootNode;Group,CastGroup:TTransformNode;Shape:TShapeNode
   Instance:TTileModelInstance;Placement:TTransformNode;FileName:string;
   Tick:QWord;ProceduralTrees:TTileTreeRecArray;
   OceanHeight:Single;HasOcean:Boolean;
+  Margin:TDuneMargin;
   GroundFragment:AnsiString;
   function SeaLevel(out Level:Single):Boolean;
   var Tile,Surface:Integer;Part:TTileMeshRec;
@@ -442,28 +443,66 @@ var Root,CasterRoot:TX3DRootNode;Group,CastGroup:TTransformNode;Shape:TShapeNode
       Scales.Items[M]:=Scale;Include(Checked,M);
     end;
   end;
+  { Ground material blending cannot remove the second, instanced grass
+    layer. Reduce its growth on the same interpolated sand boundary. The
+    verge field carries *either* distance or slope per triangle. Preserve
+    road distances and use the slope mask on steep banks too. }
+  procedure DuneCanopy(var Source:TPreparedGrassSource;const Bands:TBeachDistances;
+    const Idx:TMeshIndexArray;Start:Integer);
+  var N,Keep:Integer;
+    function Grow(Up,D:Single):Single;inline;
+    begin
+      if Up< -1.0 then Result:=Max(Up,-2.0-Max(-0.05,D-1.11))
+      else Result:=Min(Up,0.16+0.34*D)
+    end;
+  begin
+    Keep:=0;
+    for N:=0 to High(Source.Triangles) do begin
+      with Source.Triangles[N] do begin
+        UpA:=Grow(UpA,Bands[Idx[Start+3*N]]);
+        UpB:=Grow(UpB,Bands[Idx[Start+3*N+1]]);
+        UpC:=Grow(UpC,Bands[Idx[Start+3*N+2]]);
+        if (UpA>=0.0) and (Max(UpA,Max(UpB,UpC))<=0.44) then Continue;
+      end;
+      if Keep<>N then Source.Triangles[Keep]:=Source.Triangles[N];
+      Inc(Keep)
+    end;
+    SetLength(Source.Triangles,Keep)
+  end;
   procedure AddGround(B:TGroundCompositeBuilder;Parent:TTransformNode;Casts:Boolean);
   var Comp:TGroundCompositeMesh;S:TShapeNode;Effect:TEffectNode;Part:TEffectPartNode;N:Integer;
       Prepared:TPreparedRoadSurface;Source:TPreparedGrassSource;Dist:TVergeDistances;
       SubMesh:TTileMeshRec;Desc:TDreamMaterial;L,Kind,Start:Integer;
       CompositeIndices,MeshIndices:TMeshIndexArray;
-      Bands:TBeachDistances;Seams:Integer;VS,FS:AnsiString;
+      Bands:TBeachDistances;Seams:Integer;VS,FS:AnsiString;Dunes:Boolean;
       DistanceAttribute:TFloatVertexAttributeNode;
   begin
     Comp:=B.Finalize;
     try
       if Comp.TriangleCount=0 then Exit;
       VS:=GROUND_COMPOSITE_VS;FS:=GroundFragment;Seams:=0;
-      if World.Coastal and HasOcean then Seams:=BeachDistances(Comp,Bands);
+      Dunes:=False;
+      if Margin<>nil then begin
+        Seams:=BeachDistances(Comp,Bands);
+        Dunes:=Margin.FillTerrain(Comp,World.Tiles[I].Offset,Bands);
+      end;
+      if Length(Bands)>0 then begin
+        VS:='attribute float beachDist; varying float vBeachDist;'+#10+VS;
+        FS:='varying float vBeachDist;'+#10+FS;
+        if Dunes then begin
+          VS:='#define GC_DUNE'+#10+VS;
+          FS:='#define GC_DUNE'+#10+FS;
+        end;
+      end;
       if Seams>0 then begin
-        VS:='#define GC_BEACH_ROAD'+#10+'attribute float beachDist; varying float vBeachDist;'+#10+VS;
-        FS:='#define GC_BEACH_ROAD'+#10+'varying float vBeachDist;'+#10+FS;
+        VS:='#define GC_BEACH_ROAD'+#10+VS;
+        FS:='#define GC_BEACH_ROAD'+#10+FS;
         Mark('beach_road_'+IntToStr(I)+'_'+IntToStr(Ord(Casts))+'_ms');
         FTimings.Add('beach_joins_'+IntToStr(I)+'_'+IntToStr(Ord(Casts)),Seams);
       end;
       S:=TGroundCompositeShape.CreateShapeTiled(Comp,World.GroundAtlas,World.Sun,
         nil,nil,nil,nil,nil,VS,FS,True,True);
-      if Seams>0 then begin
+      if Length(Bands)>0 then begin
         DistanceAttribute:=TFloatVertexAttributeNode.Create;
         DistanceAttribute.NameField:='beachDist';DistanceAttribute.NumComponents:=1;
         DistanceAttribute.SetValue(Bands);
@@ -498,6 +537,9 @@ var Root,CasterRoot:TX3DRootNode;Group,CastGroup:TTransformNode;Shape:TShapeNode
           end;
           Source:=PrepareGrassTileSource(SubMesh.Mesh,[],World.Tiles[I].Offset.X,
             World.Tiles[I].Offset.Z,1,GrassRules,Kind,Dist);
+          { Single-material sources preserve the order of the input faces. }
+          if Dunes and (Length(Source.Triangles)=SubMesh.Mesh.TriangleCount) then
+            DuneCanopy(Source,Bands,CompositeIndices,FirstGroundTri[L]*3);
           if World.Tiles[I].Offset.Y<>0 then begin
             for N:=0 to High(Source.Triangles) do with Source.Triangles[N] do begin
               A.Y+=World.Tiles[I].Offset.Y;B.Y+=World.Tiles[I].Offset.Y;C.Y+=World.Tiles[I].Offset.Y;
@@ -517,7 +559,7 @@ var Root,CasterRoot:TX3DRootNode;Group,CastGroup:TTransformNode;Shape:TShapeNode
     finally Comp.Free;end;
   end;
 begin
-  Tick:=GetTickCount64;FCancel:=Cancel;
+  Tick:=GetTickCount64;FCancel:=Cancel;Margin:=nil;
   Root:=TX3DRootNode.Create;CasterRoot:=TX3DRootNode.Create;
   ModelRoots:=specialize TDictionary<string,TX3DRootNode>.Create;
   ModelGroups:=specialize TDictionary<string,TTransformNode>.Create;
@@ -530,6 +572,15 @@ begin
     TDreamCameraScene(FScene).BuildCameraSurface(World,Cancel);
     Mark('camera_surface_ms');
     HasOcean:=SeaLevel(OceanHeight);
+    if HasOcean and World.Coastal then begin
+      Margin:=TDuneMargin.Create;
+      for I:=0 to High(World.Tiles) do
+        for J:=0 to World.Tiles[I].Model.MeshCount-1 do
+          if World.Tiles[I].SurfaceMaterials[J].GroundMaterial=GROUND_MAT_SAND then begin
+            CheckCancelled;
+            Margin.IncludeSand(World.Tiles[I].Model.Meshes[J].Mesh,World.Tiles[I].Offset);
+          end;
+    end;
     GroundFragment:=GROUND_COMPOSITE_FS;
     if HasOcean then GroundFragment:='#define GC_COASTAL_SAND'+#10+
       'uniform float gc_tide;'+#10+GroundFragment;
@@ -591,7 +642,9 @@ begin
           Shape.Appearance:=App;
           if R.Name='road_lights' then AttachRoadLights(Shape,R.Mesh);
           if M.Water then begin
-            FWater.ApplyToShape(Shape);
+            if World.Coastal and HasOcean and (R.Name='ocean') then
+              FWater.ApplyOcean(Shape,World,I,OceanHeight,Cancel)
+            else FWater.ApplyToShape(Shape);
             SetLength(Values,R.Mesh.VertexCount);
             SetLength(R.MatIds,R.Mesh.VertexCount);SetLength(R.WaterScale,R.Mesh.VertexCount);
             for K:=0 to High(Values)do begin
@@ -654,7 +707,7 @@ begin
     Mark('vegetation_ms');
     AddSceneLights(Root,-World.Sun,False);
     FCoastal:=World.Coastal;
-    TSFFloat(FHorizon.Field('cape_distant')).Value:=Ord(World.Id='lighthouse-island');
+    EnableCapeHorizon(FHorizon,World.Id='lighthouse-island');
     if FCoastal then FSky.InternalBackgroundRenderer.InternalRootNode.EnumerateNodes(TImageTextureNode,@PreloadTexture,False);
     Root.EnumerateNodes(TImageTextureNode,@PreloadTexture,False);
     CasterRoot.EnumerateNodes(TImageTextureNode,@PreloadTexture,False);
@@ -663,7 +716,7 @@ begin
     QueueChunks(CasterRoot,FCasterScene);QueueChunks(Root,FScene);
     FSurfaceRoot:=Root;Root:=nil;
     FStaticCasterRoot:=CasterRoot;CasterRoot:=nil;Mark('scene_load_ms');FCancel:=nil;
-  finally ModelGroups.Free;ModelRoots.Free;CasterRoot.Free;Root.Free;end;
+  finally Margin.Free;ModelGroups.Free;ModelRoots.Free;CasterRoot.Free;Root.Free;end;
 end;
 
 destructor TDreamWorldVisual.Destroy;

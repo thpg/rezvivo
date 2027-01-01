@@ -1030,7 +1030,7 @@ begin
     '{' + #10 +
     '    vRoadCoord = roadCoord; vRoadStyle = roadStyle;' + #10 +
     '    // Keep side distances separate across triangles with different bank ids.' + #10 +
-    '#ifdef GC_BEACH_ROAD' + #10 +
+    '#if defined(GC_BEACH_ROAD) || defined(GC_DUNE)' + #10 +
     '    vBeachDist=beachDist;' + #10 +
     '#endif' + #10 +
     '    vDirtReach=vec4(0.);' + #10 +
@@ -1242,6 +1242,7 @@ begin
     '    return clamp(uv,origin+guard,origin+cell-guard);' + #10 +
     '}' + #10 +
     RockMaterialGLSL +
+    {$I shaders/ground_headland.glsl.inc}
     '' + #10 +
     '/* gc_ prefix avoids collision with CGE''s built-in LINEARtoSRGB /' + #10 +
     '   SRGBtoLINEAR injected when gamma correction is on. */' + #10 +
@@ -1624,7 +1625,25 @@ begin
     '        rockWeight=gcSlopeRockMask(rockPosition.xz,vGroundNormalOS.y);' + #10 +
     '    // The normal/mask/PBR result contributes nothing to purely grassy ground.' + #10 +
     '    // Keep every nonzero rock blend on the full path, including its fringe.' + #10 +
+    '#ifdef GC_DUNE' + #10 +
+    '    float dune=0.;' + #10 +
+    '    if(isGrassBase && vBeachDist<3.6){' + #10 +
+    '        // Wind-blown sand spreads farther into turf than up a rock face.' + #10 +
+    '        vec2 st=rockPosition.xz;' + #10 +
+    '        float drift=gcVergeNoise(st,.25,3319u)-.5;' + #10 +
+    '        float tuft=gcVergeNoise(st,1.,3343u)-.5;' + #10 +
+    '        float grain=0.;' + #10 +
+    '        if(rockFootprint<.37)' + #10 +
+    '            grain=(gcVergeNoise(st,4.,3361u)-.5)*(1.-smoothstep(.068,.37,rockFootprint));' + #10 +
+    '        float reach=1.42+1.53*drift+.88*tuft+.53*grain-.73*rockWeight;' + #10 +
+    '        float aa=min(.43,.58*rockFootprint);' + #10 +
+    '        dune=1.-smoothstep(max(.16,reach-.72-aa),max(.44,reach+.52+aa),vBeachDist);' + #10 +
+    '    }' + #10 +
+    '#endif' + #10 +
     '    bool flatGrass=isGrassBase && !proceduralRoad && rockWeight==0.0;' + #10 +
+    '#ifdef GC_DUNE' + #10 +
+    '    if(dune>0.)flatGrass=false;' + #10 +
+    '#endif' + #10 +
     '#if defined(DIAG_WORLDN) || defined(DIAG_SUN) || defined(DIAG_SUNDIR) || defined(DIAG_ROUGH)' + #10 +
     '    flatGrass=false;' + #10 +
     '#endif' + #10 +
@@ -2318,8 +2337,12 @@ begin
     '    }' + #10 +
     '    if (rockWeight>0.001) {' + #10 +
     '        vec3 rockAlbedo,rockNormal; vec2 rockSurface;' + #10 +
+    '#ifdef GC_COASTAL_SAND' + #10 +
+    '        gcHeadland(rockPosition,Ngeo,rockFootprint,dp1,dp2,rockAlbedo,rockNormal,rockSurface);' + #10 +
+    '#else' + #10 +
     '        gcRockMaterial(rockPosition,Ngeo,normalize(gLodToCamera),rockFootprint,' + #10 +
     '            length(gLodToCamera),dp1,dp2,rockAlbedo,rockNormal,rockSurface);' + #10 +
+    '#endif' + #10 +
     '        float blendRock=isGrassBase ? 1.0 : rockWeight;' + #10 +
     '        albedoLin=mix(albedoLin,mix(gc_SRGBtoLINEAR(rockAlbedo),snowAlbedo,snow),blendRock);' + #10 +
     '        worldN=normalize(mix(worldN,rockNormal,blendRock));' + #10 +
@@ -2420,6 +2443,12 @@ begin
     '    colorLin *= u_ground_exposure;' + #10 +
     '    // Water owns its animated lighting in fragment_modify. The late' + #10 +
     '    // ground resolve must not replace its waves/reflections with dry albedo.' + #10 +
+    '#if defined(GC_COASTAL_SAND) && !defined(GC_GRASS_NATIVE_LIGHTING)' + #10 +
+    '    // Sand and rock use the same light and shadow solve on both sides' + #10 +
+    '    // of the mesh seam. Only the remaining turf uses canopy display RGB.' + #10 +
+    '    bool mixCoast=isGrassBase && rockWeight>0. && snow<.001 && rz_scene.x>.5;' + #10 +
+    '    if(mixCoast)gc_grass_display_active=false;' + #10 +
+    '#endif' + #10 +
     '    if(rz_scene.x>.5 && !gc_grass_display_active && matId!=20){' + #10 +
     '      gc_scene_direct=directLight*(rzSceneSun()/(SUN_COLOR*SUN_INTENSITY));' + #10 +
     '      gc_scene_indirect=diffuseColor*rzSceneSky(worldN)*ao;gc_scene_valid=true;' + #10 +
@@ -2457,6 +2486,9 @@ begin
     '#endif' + #10 +
     '    ) {' + #10 +
     '        vec3 grassRGB=gcGrassDisplayColor(grassAlbedoLin,vGroundLocalPos.xz,grassFootprint,0.);' + #10 +
+    '#if defined(GC_COASTAL_SAND) && !defined(GC_GRASS_NATIVE_LIGHTING)' + #10 +
+    '        if(mixCoast)gc_road_land_display=vec4(grassRGB,1.-rockWeight);' + #10 +
+    '#endif' + #10 +
     '        fragment_color.rgb=mix(grassRGB,fragment_color.rgb,rockWeight);' + #10 +
     '    }' + #10 +
     '    if (isGrassBase || matId==10) gc_grass_display=fragment_color.rgb;' + #10 +
@@ -2468,19 +2500,18 @@ begin
     '}' + #10 +
     'void PLUG_fragment_end(inout vec4 color) {' + #10 +
     '    if(rz_ground_capture>.5){color=gp_request;return;}' + #10 +
-    '    /* The instanced canopy writes display RGB directly. Keep its base' + #10 +
-    '       in that space too: viewport ACES must not tone-map it a second time.' + #10 +
-    '       Apply the shared shadow here, after static coverage is collected. */' + #10 +
-    '    if (gc_grass_display_active) {' + #10 +
-    '        color.rgb=gc_grass_display; gc_grass_applyShadow(color);' + #10 +
-    '    }' + #10 +
-    '    // All coverage collectors have run now; keep indirect light in shadow.' + #10 +
+    '    // Sample the atlas once after static and moving coverage have accumulated.' + #10 +
     '    float sunVisibility=1.;' + #10 +
-    '    if(gc_scene_valid || gc_snowCover>0.)sunVisibility-=gc_shadowCoverage();' + #10 +
+    '    if(gc_scene_valid || gc_snowCover>0. || gc_grass_display_active || gc_road_land_display.a>0.)' + #10 +
+    '        sunVisibility-=gc_shadowCoverage();' + #10 +
+    '    // The canopy already has display-space lighting. Its base and the' + #10 +
+    '    // grass at the road margin must receive the same skylight as the blades.' + #10 +
+    '    if(gc_grass_display_active)' + #10 +
+    '        color.rgb=gcTurfShade(gc_grass_display,1.-sunVisibility);' + #10 +
     '    if(gc_scene_valid)color.rgb=rzSceneDisplay(gc_scene_direct*sunVisibility+gc_scene_indirect);' + #10 +
     '    if(gc_road_land_display.a>0.){' + #10 +
-    '      vec4 land=vec4(gc_road_land_display.rgb,1.);gc_grass_applyShadow(land);' + #10 +
-    '      color.rgb=mix(color.rgb,land.rgb,gc_road_land_display.a);' + #10 +
+    '      vec3 land=gcTurfShade(gc_road_land_display.rgb,1.-sunVisibility);' + #10 +
+    '      color.rgb=mix(color.rgb,land,gc_road_land_display.a);' + #10 +
     '    }' + #10 +
     '#ifndef GC_GRASS_NATIVE_LIGHTING' + #10 +
     '    if(gc_snowCover>0.){' + #10 +

@@ -82,6 +82,15 @@ begin
   { Shared by blades, their atlas and the terrain beyond the grass renderer.
     Bounded coordinates and integer hashes stay stable far from route start. }
   Result:=
+    '// Blades and the overhead field already contain display-space light.'+#10+
+    '// In shade the direct component goes away. Keep diffuse skylight and'+#10+
+    '// light scattered through nearby green blades, not a second exposure.'+#10+
+    '#define GC_TURF_RELIGHT'+#10+
+    'vec3 gcTurfShade(vec3 display,float coverage){'+#10+
+    '    float luma=dot(display,vec3(.2126,.7152,.0722));'+#10+
+    '    vec3 fill=mix(display,vec3(luma),.235)*vec3(.563,.619,.753);'+#10+
+    '    return mix(display,fill,coverage);'+#10+
+    '}'+#10+
     'float gcGrassHash(uvec2 p,uint mask){'+#10+
     ' p &= uvec2(mask); uint n=p.x*0x9e3779b9u ^ p.y*0x85ebca6bu;'+#10+
     ' n^=n>>16u; n*=0x7feb352du; n^=n>>15u; n*=0x846ca68bu; n^=n>>16u;'+#10+

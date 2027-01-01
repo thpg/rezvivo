@@ -1115,6 +1115,7 @@ type
     function WheelSurfaceEpoch:QWord;
     function CollectWheelSurface(var Patch:TWheelPatch):Boolean;
     function GroundNearYAtCpu(WorldX,WorldZ,ReferenceY:Single;out AY:Single):Boolean;
+    function RideSurfaceAt(WorldX,WorldZ,ReferenceY:Single;out AY:Single;out Water:Boolean):Boolean;
     function TraversableGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;out AY:Single):Boolean;
     function NaturalGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;out AY:Single):Boolean;
     function FootwayNearYAt(WorldX,WorldZ,ReferenceY:Single;out AY:Single):Boolean;
@@ -4185,6 +4186,17 @@ begin
   if Found then begin AY:=BestY;Tri:=BestTri end else begin AY:=LowestY;Tri:=LowTri end;
   if (MaterialId<>nil)and(Tri>=0)and(Tri<Length(GroundMaterials))then MaterialId^:=GroundMaterials[Tri];
   Result:=True;
+end;
+
+{ The contact resolver includes real decks and selects the level under
+  the rider. A projected lake outline would also catch roads on bridges. }
+function TOsm3dStreamingMap.RideSurfaceAt(WorldX,WorldZ,ReferenceY:Single;
+  out AY:Single;out Water:Boolean):Boolean;
+var M:Integer;
+begin
+  Result:=ContactMaterialAt(WorldX,WorldZ,ReferenceY,AY,M) and
+    ((M=GROUND_CONTACT_CURB) or ((M>=0) and (M<GROUND_MAT_COUNT)));
+  Water:=Result and (M=GROUND_MAT_WATER);
 end;
 
 function TOsm3dStreamingMap.TraversableGroundNearYAt(WorldX,WorldZ,ReferenceY:Single;

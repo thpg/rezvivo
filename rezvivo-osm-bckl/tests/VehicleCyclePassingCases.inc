@@ -229,14 +229,105 @@ begin
       M.SetRiderPose(O,P+D*88,D,17.1,0,8.8);
       Check(not Decide and (Abs(Line)<0.001) and (Pass.SpeedLimit<13),
         'clear lane still blocked after neighbouring car left');
+
+      { Rebuild the directed lane metadata, including a real through gate.
+        A vehicle in the target lane, even one coming up from behind, has
+        priority over a car initiating a pass. }
+      SetLength(Paths,2);
+      Paths[0]:=TestRoad(D,12.8,13,False);
+      Paths[0].Traffic.ForwardLanes:=4;Paths[1]:=Paths[0];
+      Paths[0].B:=D*91;Paths[1].A:=Paths[0].B;
+      Paths[0].Traffic.Flags:=Paths[0].Traffic.Flags or TRAFFIC_SIGNAL_B;
+      Paths[1].Traffic.NodeA:=32;Paths[1].Traffic.NodeB:=33;
+      Path:=BuildMotorPath(Paths,0,False,0,42,0);
+      SampleMotorPath(Path,120,P,Tangent,Speed,W);
+      M.SetRoad(12.8,1200);M.SetRiderPose(A,P,D,12.8,0,9);
+      M.SetRiderPose(B,P+D*31,D,12.8,4.8,4);
+      M.SetRiderPose(O,P-D*16-R*3.2,D,12.8,0,17);
+      Check(not Decide,'cut off a faster car approaching in the adjacent lane');
+      M.SetRiderPose(O,P+D*1.5-R*3.2,D,12.8,0,9);
+      Check(not Decide,'drove through an occupied lane to reach an empty one');
+      M.SetRiderPose(O,P+D*2-R*6.4,D,12.8,0,9);
+      Check(Decide and not Pass.Borrowing and (Abs(Line+3.2)<0.02),
+        'an unrelated third lane blocked a clear lane');
+      M.UnregisterRider(O);
+      Paths[1].Traffic.ForwardLanes:=1;Paths[1].Width:=3.2;
+      Path:=BuildMotorPath(Paths,0,False,0,42,0);
+      Check(not Decide,'ignored a disappearing lane');
+      Paths[1].Width:=12.8;Paths[1].Traffic.ForwardLanes:=4;
+      Paths[1].B:=Paths[1].A+R*180;
+      Path:=BuildMotorPath(Paths,0,False,0,42,0);
+      Check(not Decide,'passed across a right turn');
+      SetLength(Paths,1);
     finally M.Free;SecondCar.Free;Peer.Free;BikeTag.Free;C.Free end;
   end;
   Writeln('PASS motor passing decisions, both road directions');
 end;
 
+{ A protected, straight-through lane continues across a stop line.
+  Cars may use the next lane to pass, but still have to stop at the line. }
+procedure ThroughLaneCase(Fps:Integer;Moving,Queued:Boolean);
+const Width=12.8;
+var F:TFixture;Roads:TTravelRoads;D,P,V,Right,Bike:TVector3;
+  H,I,Other:Integer;Follower:TObject;DT,Speed,W,Clearance,Closest,Gap,At,Velocity:Single;
+  Waited,Passed,SideBySide:Boolean;
+begin
+  F:=TFixture.Create;Follower:=TObject.Create;
+  try
+    D:=Vector3(1,0,0);Right:=TrafficRight(D);DT:=1/Fps;
+    SetLength(Roads,2);Roads[0]:=TestRoad(D,Width,13,False);
+    Roads[0].Traffic.ForwardLanes:=4;Roads[1]:=Roads[0];
+    Roads[0].B:=D*91;Roads[1].A:=Roads[0].B;
+    Roads[0].Traffic.Flags:=Roads[0].Traffic.Flags or TRAFFIC_STOP_B;
+    Roads[1].Traffic.NodeA:=32;Roads[1].Traffic.NodeB:=33;
+    F.M.SetRoad(Width,1200);F.Path(0,False,0);
+    F.C.Path:=BuildMotorPath(Roads,0,False,0,42,0);
+    F.C.Dimensions:=VehicleDimensions(0);F.C.Distance:=120;
+    SampleMotorPath(F.C.Path,120,P,V,Speed,W);
+    F.C.Placement.Position:=P;F.C.Direction:=V;F.C.Width:=Width;
+    F.C.Speed:=0;if Moving then F.C.Speed:=10;
+    F.C.NextPlan:=0;F.C.Gate:=0;F.C.NextExtend:=1e20;
+    F.C.CyclePass:=Default(TMotorCyclePass);F.C.CyclePass.SpeedLimit:=MaxSpeed;
+    F.M.SetRiderPose(F.C.Handle,P,V,Width,0,F.C.Speed);
+    F.AddPeer(P+D*31,D,tpkRider,1.1,0.45,False);H:=F.PeerH;
+    Velocity:=0;if Moving then Velocity:=4.0;
+    At:=31;Other:=-1;
+    if Queued then begin
+      Other:=F.M.RegisterRider(Follower);F.M.SetParticipantShape(Other,tpkVehicle,2.1,0.9,1.55);
+      F.M.SetRiderPose(Other,P-D*5.25,D,Width,0,0);
+    end;
+    Closest:=100;Waited:=False;Passed:=False;SideBySide:=False;
+    for I:=1 to Fps*25 do begin
+      Bike:=P+D*At;F.M.SetRiderPose(H,Bike,D,Width,P.Z,Velocity);
+      F.Foci[0]:=F.C.Placement.Position;F.Tick(DT);
+      At:=At+Velocity*DT;Gap:=At-F.C.Placement.Position.X;
+      Check(not F.C.CyclePass.Borrowing,'through lane used opposing traffic');
+      if Abs(Gap)<F.C.Dimensions.Z*0.5+1.1 then begin
+        SideBySide:=True;
+        Clearance:=-F.C.Offset-0.45-F.C.Dimensions.X*0.5-
+          Abs(TVector3.DotProduct(Right,F.C.Direction))*F.C.Dimensions.Z*0.5;
+        Closest:=Min(Closest,Clearance);
+      end;
+      if Gap< -5 then Passed:=True;
+      if (F.C.Placement.Position.X>75) and (F.C.Speed<0.25) and
+         (F.C.PassedStop<0) then Waited:=True;
+      if (F.C.Placement.Position.X>100) and (F.C.PassedStop>=0) then Break;
+    end;
+    Writeln('through lane fps=',Fps,' moving=',Moving,' queue=',Queued,
+      ' clearance=',Closest:0:2,' end=',F.C.Placement.Position.X:0:2,' stop=',Waited);
+    Check(SideBySide and Passed,'car queued behind bicycle despite free adjacent lane');
+    Check(Closest>=1.0,'car cut across bicycle in through lane');
+    Check(Waited and (F.C.PassedStop>=0) and (F.C.Placement.Position.X>100),
+      'missed stop line or failed to leave it');
+    if Other>=0 then F.M.UnregisterRider(Other);
+  finally F.Free;Follower.Free end;
+end;
+
 procedure CyclePassingCases;
 begin
   CycleDecisionCases;
+  ThroughLaneCase(30,False,False);ThroughLaneCase(60,False,True);
+  ThroughLaneCase(144,True,False);
   RidePastCase(30,False,False);RidePastCase(144,True,True);
   RidePastCase(60,True,False,False,True);RidePastCase(60,False,True,True);RidePastCase(60,False,True,False,False,540);
 end;

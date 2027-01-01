@@ -28,7 +28,7 @@ type
 implementation
 
 uses Math, CastleVectors, CastleTransform, CastleRenderOptions, CastleEffectSharing,
-  BikeParametric, SceneDaylight, GameBrakeBatteryState;
+  BikeParametric, BikePedalCatamaran, SceneDaylight, GameBrakeBatteryState;
 
 const
   CellVS =
@@ -156,6 +156,9 @@ function CellAppearance(out Energy:TSFVec3f):TAppearanceNode;
 var Effect:TEffectNode;VS,FS:TEffectPartNode;Mat:TUnlitMaterialNode;
 begin
   Result:=TAppearanceNode.Create;
+  { CastShadows on a scene controls volumes. The shadow-map traversal
+    tests the shape appearance, including during camera prefetch. }
+  Result.ShadowCaster:=False;
   Mat:=TUnlitMaterialNode.Create;Mat.EmissiveColor:=Vector3(1,1,1);
   Result.Material:=Mat;
   Effect:=TEffectNode.Create;
@@ -217,7 +220,10 @@ begin
       B:=Riders[I].Bike;
       ShowCell:=(B<>nil) and not B.OnFoot and (B.Group<>nil) and B.Group.Visible and
         B.Group.ExistsInRoot and (B.Scene<>nil) and B.Scene.Visible and
-        B.Scene.ExistsInRoot and B.BikeAnchor('rear_axle',P);
+        B.Scene.ExistsInRoot;
+      if ShowCell then
+        if B.OnCatamaran then P:=Vector3(CatamaranPaddleX,0.50,CatamaranFloatOffset)
+        else ShowCell:=B.BikeAnchor('rear_axle',P);
     end;
     if ShowCell then begin
       { The centred skeleton points along local +X. Use the actual model

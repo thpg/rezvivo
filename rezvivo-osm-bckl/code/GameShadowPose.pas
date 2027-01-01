@@ -22,9 +22,10 @@ procedure ReadShadowPose(Bike:TBikeInstance; Character:TCharacterInstance; out P
   Compact:Boolean=False);
 
 implementation
+uses BikePedalCatamaran;
 procedure ReadShadowPose(Bike:TBikeInstance; Character:TCharacterInstance; out Pose:TShadowPose;
   Compact:Boolean);
-var A,B,D:TVector3;
+var A,B,D:TVector3;Afloat:Boolean;
   function Joint(const Name:string;out P:TVector3):Boolean;
   begin
     if Bike<>nil then Result:=Bike.RiderJointPos(Name,P)
@@ -48,16 +49,35 @@ var A,B,D:TVector3;
   procedure Frame(const First,Last:string;R:Single);
   var P,Q:TVector3;
   begin if Bike.BikeAnchor(First,P)and Bike.BikeAnchor(Last,Q)then Segment(P,Q,R) end;
+  procedure Craft;
+  var Fit:TCatamaranLayout;
+    procedure Pontoon(const Offset:Single);
+    begin
+      Segment(Vector3(-1.26,0.091,Offset),Vector3(1.34,0.144,Offset),0.19);
+    end;
+  begin
+    Pontoon(-CatamaranFloatOffset);
+    Pontoon(CatamaranFloatOffset);
+    if Compact then Exit;
+    Fit:=Bike.CatamaranLayout;
+    Segment(Vector3(-0.55,0.105,0),Fit.BarBase,0.263);
+    Segment(Fit.SeatBase,Fit.Seat,0.108);
+    Segment(Fit.Seat-Vector3(0.20,-0.05,0),Fit.Seat+Vector3(0.08,-0.04,0),0.142);
+    Segment(Fit.BarBase,Fit.Bar,0.065);
+  end;
 begin
   { A bike can already have its frame and wheels while the rider asset
     is absent. Clear a previous body pose and still update the bike. }
   Pose:=Default(TShadowPose);
+  Afloat:=(Bike<>nil) and Bike.OnCatamaran;
   if (Character<>nil) and Compact then begin
-    { Keep wheel circles exact, use three capsules for the distant body.
-      Read only these joints. Missing joints must not shift segment IDs. }
+    { The compact light format has room for three capsules. The two
+      visible floats take the place of the legs inside the cockpit. }
     Limb('Pelvis','Head',0.17);
-    Limb('R_Thigh','R_Foot',0.09);
-    Limb('L_Thigh','L_Foot',0.09);
+    if not Afloat then begin
+      Limb('R_Thigh','R_Foot',0.09);
+      Limb('L_Thigh','L_Foot',0.09);
+    end;
   end else if Character<>nil then begin
     Limb('Pelvis','Spine02',0.17);Limb('Spine02','NeckTwist01',0.18);
     Limb('R_Upperarm','R_Forearm',0.052);Limb('R_Forearm','R_Hand',0.040);
@@ -68,7 +88,8 @@ begin
       D:=B-A;if D.Length>0.001 then begin D:=D.Normalize;Segment(B-D*0.03,B+D*0.18,0.10) end;
     end;
   end;
-  if (Bike<>nil)and not Bike.OnFoot then begin
+  if Afloat then Craft
+  else if (Bike<>nil)and not Bike.OnFoot then begin
     if not Compact then begin
       Frame('bb','seat_tube_top',0.025);Frame('bb','head_tube_bottom',0.025);
       Frame('seat_tube_top','head_tube_top',0.022);Frame('bb','rear_axle',0.018);

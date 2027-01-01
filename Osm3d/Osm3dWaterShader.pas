@@ -25,6 +25,7 @@ type
   TWaterCompositeShader = class(TCompositeShader)
   protected
     function BuildEffect: TEffectNode; override;
+    function ShoreSource(const Effect: TEffectNode): AnsiString; virtual;
   public
     function MeshLift: Single; override;
     procedure Tick(SecondsElapsed: Single); override;
@@ -52,7 +53,7 @@ function WaterShaderClock: Single;
 implementation
 
 uses
-  CastleEffectSharing, Osm3dRtxMaterials, Osm3dSunSky, Osm3dStudioSettings, Osm3dSceneLighting,
+  CastleEffectSharing, Osm3dRtxMaterials, Osm3dSunSky, Osm3dStudioSettings, Osm3dSceneLighting, Osm3dWaterWake,
   SceneDaylight;
 
 {
@@ -146,6 +147,62 @@ const
     '#ifndef GC_SUN_DIR_UNIFORM' + #10 + '#define GC_SUN_DIR_UNIFORM' + #10 + 'uniform vec3 gc_SunDirToward;' + #10 + '#endif' + #10 +
     'vec4 position_eye_to_world_space(vec4 position_eye);' + #10 +
     'vec3 gWaterToCamera;vec4 rzWaterRequest=vec4(0);' + #10 +
+    '// Track is the waterline origin and a unit bow vector in scene XZ.' + #10 +
+    '// Drive is water level, relative speed, signed curvature and launch run.' + #10 +
+    '// Use the same coordinates on both sides of a streaming tile seam.' + #10 +
+    'uniform vec4 rz_wake_track0,rz_wake_track1,rz_wake_track2;' + #10 +
+    'uniform vec4 rz_wake_drive0,rz_wake_drive1,rz_wake_drive2;' + #10 +
+    'vec3 rzPontoon(vec3 eye,vec4 track,vec4 drive,float px){' + #10 +
+    '  vec2 d=(eye.xz-track.xy)-gWaterToCamera.xz;' + #10 +
+    '  if(dot(d,d)>103. || abs((eye.y-drive.x)-gWaterToCamera.y)>.65)return vec3(0.);' + #10 +
+    '  float x=dot(d,track.zw);' + #10 +
+    '  if(x>1.82 || x< -9.75)return vec3(0.);' + #10 +
+    '  float behind=max(0.,-x-.94);' + #10 +
+    '  float z=dot(d,vec2(-track.w,track.z))-.5*drive.z*behind*behind;' + #10 +
+    '  float side=abs(z);' + #10 +
+    '  if(side>1.85+behind*.47)return vec3(0.);' + #10 +
+    '  float run=min(8.,drive.w+.15);' + #10 +
+    '  float tail=1.-smoothstep(.0,run+.15,behind);' + #10 +
+    '  float flow=drive.y*(.32+.68*smoothstep(.0,.56,drive.w));' + #10 +
+    '  float taper=1.-smoothstep(.86,1.42,abs(x-.03));' + #10 +
+    '  float beam=abs(side-.502);' + #10 +
+    '  float hull=(1.-smoothstep(.12,.58+px,beam))*taper;' + #10 +
+    '  float shade=.40*hull+.21*(1.-smoothstep(.2,.8,side))*(1.-smoothstep(.55,1.4,abs(x)));' + #10 +
+    '  if(flow<.004 || (tail<=.001 && taper<=.001))return vec3(shade,0.,0.);' + #10 +
+    '  float clock=time*(.41+flow*1.52);' + #10 +
+    '  // Anchor the turbulent surface in the water. Small eddies drift aft' + #10 +
+    '  // more slowly than the paddle wash; fade subpixel detail at distance.' + #10 +
+    '  float chop=waterNoise(vec2(x*4.3+clock*2.7,z*6.7-clock*.31));' + #10 +
+    '  float fine=0.;' + #10 +
+    '  if(px<.075)fine=waterNoise(vec2(13.7*x+clock*8.9,19.5*z+1.9*chop))*(1.-smoothstep(.018,.075,px));' + #10 +
+    '  float jitter=.051*chop+.027*fine;' + #10 +
+    '  float shell=abs(beam-(.105+.074*taper)+jitter);' + #10 +
+    '  float bow=(1.-smoothstep(.002,.098+px,shell))*taper;' + #10 +
+    '  float lane=abs(side-.59-.26*(1.12-x)+jitter*(2.+behind));' + #10 +
+    '  float rail=(1.-smoothstep(.0,.106+behind*.064+px,lane))*smoothstep(-1.29,-.61,-x);' + #10 +
+    '  float width=.195+behind*.153;' + #10 +
+    '  float jet=(1.-smoothstep(.046,width+.084+px,abs(z+jitter*1.7)))*smoothstep(.80,1.18,-x);' + #10 +
+    '  float wash=jet*(.66+.22*sin(16.*x+clock*9.+5.*chop));' + #10 +
+    '  float foam=clamp(.82+chop*1.42+fine*1.27,.0,1.35);' + #10 +
+    '  float froth=flow*foam*(.71*bow+tail*(wash+.58*rail));' + #10 +
+    '  float bubbles=flow*(.46*bow+tail*(.64*jet+.32*rail));' + #10 +
+    '  return vec3(shade,min(.93,froth),min(.68,bubbles));' + #10 +
+    '}' + #10 +
+    'void rzWakeTint(inout vec3 c,float px){' + #10 +
+    '  if(dot(rz_wake_track0.zw,rz_wake_track0.zw)<.5 || px>.43)return;' + #10 +
+    '  vec3 eye=position_eye_to_world_space(vec4(0.,0.,0.,1.)).xyz;' + #10 +
+    '  vec3 w=rzPontoon(eye,rz_wake_track0,rz_wake_drive0,px);' + #10 +
+    '  if(dot(rz_wake_track1.zw,rz_wake_track1.zw)>.5)' + #10 +
+    '    w=max(w,rzPontoon(eye,rz_wake_track1,rz_wake_drive1,px));' + #10 +
+    '  if(dot(rz_wake_track2.zw,rz_wake_track2.zw)>.5)' + #10 +
+    '    w=max(w,rzPontoon(eye,rz_wake_track2,rz_wake_drive2,px));' + #10 +
+    '  w*=1.-smoothstep(.12,.43,px);' + #10 +
+    '  c*=1.-w.x;' + #10 +
+    '  vec3 light=mix(vec3(1.,.992,.963),vec3(.99,.835,.67),rz_daylight.x);' + #10 +
+    '  light=mix(light,vec3(.39,.54,.73),rz_daylight.y);' + #10 +
+    '  c=mix(c,vec3(.30,.75,.80)*light,w.z);' + #10 +
+    '  c=mix(c,vec3(.85,.96,.99)*light,w.y);' + #10 +
+    '}' + #10 +
     '#if __VERSION__ >= 330 || (defined(GL_ES) && __VERSION__ >= 300)' + #10 +
     '// Split each float into two 12-bit parts. The four products are exact.' + #10 +
     '// Reduce the large terms separately before adding local metres. Mali can' + #10 +
@@ -349,6 +406,9 @@ const
     '  vec4 pixelXZ=vec4(dFdx(gWaterToCamera.xz),dFdy(gWaterToCamera.xz));' + #10 +
     '  pixelXZ*=rz_capture>.5 ? .5 : 1.;' + #10 +
     '  float pixelMetres=max(length(pixelXZ.xy),length(pixelXZ.zw));' + #10 +
+    '#ifdef RZ_SHOALS' + #10 +
+    '  vec3 shore=rzWaterEdge(xz,time);' + #10 +
+    '#endif' + #10 +
     '  float sea=0.25+1.5*clamp(sea_state,0.0,1.0);' + #10 +
     '  // Only cull the entire spectrum when even the longest crests are far away.' + #10 +
     '  float ocean=smoothstep(.18,.90,scale);' + #10 +
@@ -362,16 +422,16 @@ const
     '  // they dominate the pond, at the same scale used for wave lengths.' + #10 +
     '  float stretch=smoothstep(2.6,9.,along/max(across,.0001));' + #10 +
     '  float filtered=stretch*smoothstep(mix(0.06,.7,ocean),mix(1.82,6.,ocean),along/scale);' + #10 +
-    '  // The footprint stretches as the view approaches the horizon.' + #10 +
-    '  // Integrate unresolved slopes into a rough reflection, but keep' + #10 +
-    '  // measurable crests for overhead and narrow inland views.' + #10 +
+    '  // The footprint may cover several ripples but only part of a long crest.' + #10 +
+    '  // waterBand already filters along each wave normal. Limit contrast of' + #10 +
+    '  // remaining parallel waves only when their projected extent is very long.' + #10 +
     '  float oblique=ocean*stretch;' + #10 +
-    '  float farSea=oblique*smoothstep(.036,.51,along/scale);' + #10 +
+    '  float units=along/scale;' + #10 +
+    '  float farSea=oblique*(.53*smoothstep(.25,2.32,units)+.47*smoothstep(1.81,8.35,units));' + #10 +
     '  float altitude=abs(gWaterToCamera.y)*inversesqrt(max(.00001,dot(gWaterToCamera,gWaterToCamera)));' + #10 +
-    '  float grazingSea=oblique*(1.-smoothstep(.012,0.188,altitude));' + #10 +
-    '  farSea=max(farSea,grazingSea*.89);' + #10 +
+    '  float grazingSea=oblique*(1.-smoothstep(.012,.205,altitude));' + #10 +
     '  filtered=max(filtered,farSea);' + #10 +
-    '  broadFade*=1.-mix(.68,.55,ocean)*filtered-.29*farSea;' + #10 +
+    '  broadFade*=1.-mix(.68,.27,ocean)*filtered-.24*farSea;' + #10 +
     '  float crest=0.0; vec3 n0=vec3(0,1,0);' + #10 +
     '  if (broadFade>0.001) {' + #10 +
     '    vec3 swell=waterSwell(p,t,scale,pixelXZ)*sea;' + #10 +
@@ -425,14 +485,21 @@ const
     '  // turn the full horizon contrast into a broad opaque stripe.' + #10 +
     '  float roughHorizon=smoothstep(-.08,.85,rawR.y);' + #10 +
     '  vec3 sky=mix(horizon,zenith,mix(oldSky,roughHorizon,rz_surface.z));' + #10 +
-    '  sky=mix(sky,horizon,grazingSea*0.62);' + #10 +
+    '  // At grazing incidence the slopes facing away from the viewer reflect' + #10 +
+    '  // other waves. Average that darker radiance as the normals disappear.' + #10 +
+    '  float behind=1.-smoothstep(-.095-.11*farSea,.048+.11*farSea,rawR.y);' + #10 +
+    '  float shadow=mix(behind,.52,farSea);' + #10 +
+    '  vec3 trough=mix(body,horizon*vec3(.29,.50,.61),.38);' + #10 +
+    '  sky=mix(sky,trough,ocean*shadow*(.52+.25*grazingSea));' + #10 +
     '  float sr=max(dot(R,L),0.0);' + #10 +
     '  sky+=sun*(pow(sr,180.0)*0.18+rzSunDisc(R,L)*30.0);' + #10 +
     '  float fresnel=0.02+0.98*pow(1.0-clamp(dot(N,V),0.0,1.0),5.0);' + #10 +
     '  float unresolved=max(filtered,.47*(1.-microFade));' + #10 +
-    '  unresolved=max(unresolved,ocean*smoothstep(.02,.39,footprint)*.38);' + #10 +
+    '  // Integrate the missing capillary band separately. Its variance should' + #10 +
+    '  // not erase the longer, still resolved, reflection of the sky.' + #10 +
+    '  unresolved=mix(unresolved,max(filtered,.24*(1.-microFade)),ocean);' + #10 +
     '  float flatF=pow(1.-clamp(V.y,0.,1.),5.);' + #10 +
-    '  fresnel=mix(fresnel,.023+.895*flatF,mix(0.81,.89,ocean)*unresolved);' + #10 +
+    '  fresnel=mix(fresnel,.023+.895*flatF,mix(.81,.76,ocean)*unresolved);' + #10 +
     '  vec3 color=mix(body,rzRippleEnvironment(sky,rawR.y),fresnel);' + #10 +
     '  vec3 H=normalize(L+V);' + #10 +
     '  float nh=max(dot(N,H),0.0);' + #10 +
@@ -443,6 +510,10 @@ const
     '    color=mix(color,vec3(0.82,0.88,0.9),clamp(foam*0.85,0.0,1.0));' + #10 +
     '  }' + #10 +
     '  // The game''s atmospheric fog runs after this plug; no demo-plane edge fade.' + #10 +
+    '#ifdef RZ_SHOALS' + #10 +
+    '  rzShoal(color,shore,xz,N.xz,V,time,pixelMetres);' + #10 +
+    '#endif' + #10 +
+    '  rzWakeTint(color,pixelMetres);' + #10 +
     '  fragment_color=vec4(color,1.0);' + #10 +
     '}' + #10;
 
@@ -452,6 +523,11 @@ const
  (ApplyToShape/Tick/Clear/Instance) живут в базовом TCompositeShader;
  здесь — только построение GLSL-эффекта и вертикальный подъём.
  }
+
+function TWaterCompositeShader.ShoreSource(const Effect: TEffectNode): AnsiString;
+begin
+  Result:='';
+end;
 
 function TWaterCompositeShader.BuildEffect: TEffectNode;
 var
@@ -477,7 +553,7 @@ begin
     declarations/helpers and their callers in one part: a separate noise part
     placed water_skip_zero after its use in the linked ground shader. }
   PartFrag.Contents   := RTX_MATERIAL_GLSL+SUN_DISC_GLSL+WATER_SKY_GLSL+WATER_NOISE_GLSL+
-    WATER_FRAGMENT_GLSL+#10+
+    ShoreSource(Result)+WATER_FRAGMENT_GLSL+#10+
     '#ifndef RZ_EMISSION_UNIFORM' + #10 +
     '#define RZ_EMISSION_UNIFORM' + #10 +
     'uniform bool castle_ScreenEmission;' + #10 +
@@ -492,6 +568,7 @@ begin
   AttachRtxMaterial(Result);
   AttachSceneLighting(Result,False,True);
   BindDaylight(Result);
+  BindWaterWakes(Result);
 
   Result.SetParts([PartVertex, PartFrag]);
 

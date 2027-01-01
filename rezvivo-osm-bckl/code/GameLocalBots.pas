@@ -587,7 +587,7 @@ begin
   for I:=0 to FBikes.Count-1 do begin
     A:=GetAgent(I);if (A=nil)or not A.Visible then Continue;
     B:=TBikeInstance(FBikes[I]);
-    if (B=nil)or B.OnFoot or not B.Group.ExistsInRoot or not B.Group.Visible then Continue;
+    if (B=nil)or B.OnFoot or B.OnCatamaran or not B.Group.ExistsInRoot or not B.Group.Visible then Continue;
     A.Actor.Transform.GetWorldView(P,D,U);
     T:=EnsureRange((Sqr(110.0)-(P-Camera).LengthSqr)/(Sqr(110.0)-Sqr(75.0)),0.0,1.0);
     if T<=0 then Continue;

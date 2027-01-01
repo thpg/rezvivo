@@ -778,6 +778,80 @@ begin
   end
 end;
 
+{ An exit lane bends right across the bicycle's line. The queued car
+  has a higher road priority but its nose is still well upstream. }
+procedure LeadingAtExit;
+const Gap=30.10; Lateral=2.41; Lane=7.1; Scale=0.035;
+var F:TFixture;Bike,Car,Order,I,Variant:Integer;R:TLaneReplayState;
+  procedure Publish(A:Integer;Cyclist:Boolean);
+  var T:TTrafficIntent;S,Station,Bend,After,Z,AtX,Speed:Single;
+      P,D:TVector3;K:Integer;
+  begin
+    T:=Default(TTrafficIntent);T.Count:=61;T.Ready:=True;
+    if Cyclist then begin
+      T.RouteKey:=42;T.RouteStation:=90;T.PlannedOffset:=Lane;T.DesiredSpeed:=4.4;
+      Speed:=0;
+      if Variant=3 then Speed:=3;
+      if Variant=4 then T.Ready:=False;
+    end else begin
+      T.Priority:=3;T.DesiredSpeed:=13;Speed:=0;
+      T.SignalControlled:=Variant=1;
+      if Variant=2 then Speed:=15;
+    end;
+    for K:=0 to T.Count-1 do begin
+      S:=(K-10)*1.5;Station:=S;
+      D:=Vector3(1,0,0);AtX:=Station;Z:=Lane;
+      if not Cyclist then begin
+        Station:=S-Gap;AtX:=Station;Z:=Lane-Lateral;
+        if Station>0 then begin
+          Bend:=Min(1.0,Station/5);After:=Station-Bend*5;
+          D:=Vector3(Cos(Bend),0,Sin(Bend));
+          AtX:=5*D.Z+D.X*After;Z:=Z+5*(1-D.X)+D.Z*After;
+        end;
+      end;
+      P:=Vector3(AtX,AtX*Scale,Z);
+      T.Points[K].Position:=P;T.Points[K].Distance:=S;
+      T.Points[K].RoadHalfWidth:=IfThen(Cyclist,8.55,1.875);
+      T.Points[K].RoadCenter:=P;
+      if Cyclist then T.Points[K].RoadCenter.Z:=0;
+      if K=10 then begin
+        F.A[A].P:=P;F.A[A].D:=D;
+        F.M.SetRiderPose(F.A[A].H,P,D,T.Points[K].RoadHalfWidth*2,
+          IfThen(Cyclist,Lane,0),Speed);
+      end;
+    end;
+    F.M.SetTrafficIntent(F.A[A].H,T);
+  end;
+begin
+  for Order:=0 to 1 do for Variant:=0 to 5 do begin
+    Bike:=Order;Car:=1-Order;F:=TFixture.Create;
+    try
+      F.M.SetRoad(17.1,3000);
+      if Car=0 then F.Add(Vector3(0,0,0),Vector3(1,0,0),tpkVehicle,2.1,0.92,1.55,0);
+      F.Add(Vector3(0,0,0),Vector3(1,0,0),tpkRider,1.1,0.45,1.75,0);
+      if Car=1 then F.Add(Vector3(0,0,0),Vector3(1,0,0),tpkVehicle,2.1,0.92,1.55,0);
+      if Variant=5 then begin
+        F.Add(Vector3(9,0.315,Lane),Vector3(1,0,0),tpkParkedVehicle,2.1,0.91,1.6,0);
+        F.M.SetRiderPose(F.A[2].H,F.A[2].P,F.A[2].D,17.1,Lane,0);
+      end;
+      for I:=1 to 5 do begin
+        Publish(Bike,True);Publish(Car,False);
+        F.M.Update(1/60);R:=F.M.CaptureReplay;
+        Check(R[Bike].CrossingSeen and R[Car].CrossingSeen,'missed leaving slip road');
+        if Variant in [2,4,5] then begin
+          Check(not R[Bike].CrossingGranted,'released into a committed car or blocked exit');
+          Continue
+        end;
+        Check(R[Bike].CrossingGranted and (F.M.TrafficLimit(Bike)>3.1),
+          'bicycle yielding to the queue behind it, case '+IntToStr(Variant));
+        Check((not R[Car].CrossingGranted) or (F.M.JunctionLimit(Car)>20),
+          'inconsistent independent crossing');
+      end;
+    finally F.Free end;
+  end;
+  Writeln('PASS exit lane behind a powered bicycle, both registration orders');
+end;
+
 procedure Cost;
 var F:TFixture;I,J:Integer;T:QWord;WithIntents,WithoutIntents:Double;Empty:TTrafficIntent;
 begin F:=TFixture.Create;try
@@ -807,6 +881,7 @@ begin
  if (ParamStr(1)='')or(ParamStr(1)='compression')then Compression;
  if (ParamStr(1)='')or(ParamStr(1)='sharedbend')then SharedBend;
  if (ParamStr(1)='')or(ParamStr(1)='sliproad')then YieldingSlipRoad;
+ if (ParamStr(1)='')or(ParamStr(1)='lead')then LeadingAtExit;
  if (ParamStr(1)='')or(ParamStr(1)='turnoff')then begin LeavingAvenue;StoppedAvenue;FollowingOnFork end;
  if (ParamStr(1)='')or(ParamStr(1)='rules')then begin JoiningTurn;PriorityRules;ManeuverRules;ExactTailRelease end;
  if (ParamStr(1)='')or(ParamStr(1)='occupied')then begin OccupiedReadyLoss(False);OccupiedReadyLoss(True)end;

@@ -2,17 +2,113 @@ unit GameCoastalRoad;
 {$mode objfpc}{$H+}
 
 interface
-uses Osm3dGroundComposite;
+uses Generics.Collections,CastleVectors,Osm3dGeomMesh,Osm3dGroundComposite;
 
 type
   TBeachDistances=array of Single;
+  { Sand, meadow and shadow-casting slopes can be in separate draw batches.
+    Index their common positions once, in metres including elevation.
+    Only the loader owns this grid. The GPU gets the existing beach stream. }
+  TDuneMargin=class
+  private
+    type
+      TPoint=record P:TVector3;Next:Integer;end;
+      TCells=specialize TDictionary<QWord,Integer>;
+    var
+      FCells:TCells;
+      FPoints:array of TPoint;
+      FCount:Integer;
+      FLow,FHigh:Single;
+    function Distance(const P:TVector3):Single;
+  public
+    constructor Create;
+    destructor Destroy;override;
+    procedure IncludeSand(const Sand:TMesh;const Offset:TVector3);
+    function FillTerrain(const Mesh:TGroundCompositeMesh;const Offset:TVector3;
+      var Data:TBeachDistances):Boolean;
+  end;
+
 
 { Distance on the connected road surface to an actual edge shared by sand
   and asphalt. Calculated on the world loader, before any graphics calls. }
 function BeachDistances(const Mesh:TGroundCompositeMesh;out Data:TBeachDistances):Integer;
 
 implementation
-uses Math,Generics.Collections,CastleVectors,Osm3dGeomMesh;
+uses Math;
+
+const DuneRange=6.0;
+
+function DuneKey(X,Z:Integer):QWord;inline;
+begin
+  Result:=(QWord(Cardinal(X)) shl 32) or Cardinal(Z)
+end;
+
+constructor TDuneMargin.Create;
+begin
+  inherited Create;
+  FCells:=TCells.Create;
+  FLow:=MaxSingle;FHigh:=-MaxSingle;
+end;
+
+destructor TDuneMargin.Destroy;
+begin
+  FCells.Free;
+  inherited;
+end;
+
+procedure TDuneMargin.IncludeSand(const Sand:TMesh;const Offset:TVector3);
+var I,N:Integer;Key:QWord;P:TVector3;
+begin
+  if (Sand=nil) or (Sand.VertexCount=0) then Exit;
+  SetLength(FPoints,FCount+Sand.VertexCount);
+  for I:=0 to Sand.VertexCount-1 do begin
+    P:=Sand.VertexAt[I].Position+Offset;
+    FLow:=Min(FLow,P.Y);FHigh:=Max(FHigh,P.Y);
+    Key:=DuneKey(Floor(P.X/DuneRange),Floor(P.Z/DuneRange));
+    if not FCells.TryGetValue(Key,N) then N:=-1;
+    FPoints[FCount].P:=P;FPoints[FCount].Next:=N;
+    FCells.AddOrSetValue(Key,FCount);Inc(FCount);
+  end;
+end;
+
+function TDuneMargin.Distance(const P:TVector3):Single;
+var X,Z,A,B,N:Integer;Best,D:Single;
+begin
+  Result:=DuneRange;
+  if (P.Y>FHigh+DuneRange) or (P.Y<FLow-DuneRange) then Exit;
+  X:=Floor(P.X/DuneRange);Z:=Floor(P.Z/DuneRange);
+  Best:=Sqr(DuneRange);
+  for B:=Z-1 to Z+1 do
+    for A:=X-1 to X+1 do
+      if FCells.TryGetValue(DuneKey(A,B),N) then
+        while N>=0 do begin
+          D:=(FPoints[N].P-P).LengthSqr;
+          if D<1e-8 then Exit(0);
+          Best:=Min(Best,D);
+          N:=FPoints[N].Next;
+        end;
+  Result:=Sqrt(Best)
+end;
+
+function TDuneMargin.FillTerrain(const Mesh:TGroundCompositeMesh;const Offset:TVector3;
+  var Data:TBeachDistances):Boolean;
+var I,J:Integer;D:Single;
+begin
+  Result:=False;
+  if (FCount=0) or (Mesh=nil) then Exit;
+  for I:=0 to Mesh.VertexCount-1 do
+    if Mesh.MatIdOf(I) in [GROUND_MAT_TERRAIN,GROUND_MAT_GRASS,
+      GROUND_MAT_FOREST_FLOOR,GROUND_MAT_MANIC_GRASS,GROUND_MAT_GARDEN] then begin
+      D:=Distance(Mesh.PositionOf(I)+Offset);
+      if D>=DuneRange then Continue;
+      if Length(Data)=0 then begin
+        SetLength(Data,Mesh.VertexCount);
+        for J:=0 to High(Data) do Data[J]:=8
+      end;
+      Data[I]:=D;Result:=True;
+    end
+end;
+
 
 function BeachDistances(const Mesh:TGroundCompositeMesh;out Data:TBeachDistances):Integer;
 const Sand=1;Paved=2;Both=Sand or Paved;Limit=8;

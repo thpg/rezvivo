@@ -254,12 +254,18 @@ vec3 bldReflectedGlass(vec3 sky) {
 // Where RTX has a hit its radiance still replaces the sky estimate.
 vec3 bldGlazing(vec3 viewDir,vec3 n,vec3 interior,float coating) {
     vec3 r=reflect(-viewDir,n);
-    // Use the reflected direction to integrate the sky above the horizon.
-    // Ground bounce remains darker. A real hit still supplies its own radiance.
-    float horizon=smoothstep(-.071,.103,r.y);
-    vec3 lower=mix(u_sky_ground,vec3(.31,.345,.276),.45);
+    // Wide, world-locked lobes approximate the sky and the darker,
+    // built-up part of the horizon when a ray misses the reflection buffer.
+    // They never depend on the window index, wall LOD or camera position.
+    float skyline=bldNoise(r.xz*6.25+vec2(.17,4.7));
+    float roof=.035+.198*skyline;
+    float horizon=smoothstep(roof-.13,roof+.12,r.y);
+    vec3 lower=mix(u_sky_ground,vec3(.265,.293,.255),.54);
+    lower*=.70+.50*skyline;
     vec3 sky=mix(lower,u_sky_horizon,horizon);
-    sky=mix(sky,u_sky_zenith,smoothstep(.076,.65,r.y));
+    sky=mix(sky,u_sky_zenith,smoothstep(.12,.79,r.y));
+    float vapour=bldNoise(r.xz*4.6+r.y*vec2(2.3,6.7));
+    sky+=horizon*smoothstep(.39,.81,vapour)*vec3(.136,.117,.086);
     float bright=clamp(dot(r,gc_SunDirToward)*.6+.4,0.,1.);
     sky*=mix(.85,1.14,bright)*mix(.92,1.08,coating);
     vec3 env=bldReflectedGlass(gc_SRGBtoLINEAR(sky));
@@ -741,6 +747,21 @@ void bldPanel(vec3 paint, float style, vec3 N, bool capture) {
     float variation = mix(.5,bldHash(key),detail);
     vec3 frame=stone ? vec3(.48,.45,.39) : vec3(.29,.335,.37);
     vec3 wallPaint=paint*shade;
+    // In the near field the plaster is porous. Let drainage from the
+    // corners of each sill interrupt broad changes in the wall coating.
+    // Use the facade's coordinates so both triangles share every mark.
+    float nearPanel=(1.-smoothstep(.017,.054,footprint))*
+        (1.-smoothstep(3249.,9604.,bldEyeDistance2));
+    if(nearPanel>.001 && (stone || homes)){
+        vec2 shift=vec2(mod(house,29.),mod(house,61.));
+        float patchy=bldNoise(p*vec2(.94,.49)+shift)-.5;
+        float grain=(bldNoise(p*vec2(14.,21.)+shift)-.5)*(1.-smoothstep(.007,.03,footprint));
+        float edgeDist=abs(dist.x-halfWidth+.026*grain);
+        float drained=(1.-smoothstep(.006,.065+aa.x,edgeDist))*
+                      (1.-smoothstep(.065,.31,lo-f.y))*step(f.y,lo);
+        float wear=.106*patchy+.078*grain-.109*drained;
+        wallPaint*=1.+nearPanel*wear;
+    }
     paint=mix(wallPaint,frame*reveal,opening);
     if (slot) {
         // Deep blind niches are not luminous or reflective windows.
@@ -756,6 +777,49 @@ void bldPanel(vec3 paint, float style, vec3 N, bool capture) {
     float slat=smoothstep(blindBottom-aa.y,blindBottom+aa.y,f.y);
     room+=vec3(.184,.143,.091)*blind*slat*detail;
     if (shop) room+=vec3(.043,.029,.018)*variation;
+    float transmission=1.;
+    if(nearPanel>.001 && glass>.001 && !slot && abs(N.y)<.72){
+        // Use the same apartment as individual panes and atlas windows.
+        // Cell-local UV and one identity per opening keep two sashes in
+        // the same room. All sub-pixel openings keep the integrated path.
+        vec2 span=vec2(2.*halfWidth,max(.1,hi-lo));
+        vec2 pane=clamp((f-vec2(.5-halfWidth,lo))/span,0.,1.);
+        vec3 right=normalize(vec3(N.z,0.,-N.x));
+        vec3 ray=vec3(-dot(bldView,right),-bldView.y,-dot(bldView,N));
+        vec2 pa=aa/span;
+        float facing=max(.075,abs(ray.z));
+        vec2 slope=ray.xy/facing;
+        float top=1.-smoothstep(.021,.16+pa.y,1.-pane.y);
+        float side=1.-smoothstep(.008,.11+pa.x,min(pane.x,1.-pane.x));
+        float bottom=1.-smoothstep(.012,.065+pa.y,pane.y);
+        float contact=(1.-.33*top)*(1.-.21*side)*(1.-.11*bottom);
+        vec3 interior;
+        if((stone || homes) && !shop && !arcade){
+            ray.xy/=max(vec2(.55),span*vec2(2.8,3.2));
+            float windowSeed=bldHash(key+vec2(.127,18.3))*233.;
+            interior=bldRoom(pane,ray,windowSeed,nearPanel,pa*2.,transmission);
+            interior*=.66+.48*variation;
+        }else{
+            // A recessed transom, roller shade and deeper ceiling. Close
+            // bays of a shop have shelves below the reflected skyline.
+            vec2 back=pane+slope*.31;
+            float skyward=smoothstep(.63,.91,back.y);
+            float narrow=1.-smoothstep(.005,.028,pa.y);
+            float strip=sin((pane.y+slope.y*.04)*87.+8.*variation);
+            float openShade=blind*smoothstep(blindBottom-pa.y,blindBottom+pa.y,pane.y+slope.y*.04);
+            interior=paneTint*(.21+.53*variation+.49*skyward);
+            if(shop){
+                float backwall=smoothstep(.22,.62,back.y)*(1.-smoothstep(.45,.87,back.y));
+                float row=.6+.4*bldNoise(vec2(back.x*9.,floor(back.y*6.))+key);
+                interior+=vec3(.137,.091,.058)*row*backwall;
+            }
+            interior=mix(interior,vec3(.193,.179,.154)*(.92+.079*strip*narrow),openShade);
+            transmission=1.-.24*openShade;
+        }
+        room=mix(room,interior*contact,nearPanel);
+        reveal*=mix(1.,.79+.21*contact,nearPanel);
+        transmission=mix(1.,transmission*contact,nearPanel);
+    }
     float sky=stone || homes ? 1.02 : 1.45;
     bldEnvironment=glass*reveal*sky*bldGlazing(bldView,N,room,.32+.59*variation);
     // A subpixel sample covers wall, sash and glass side by side.
@@ -770,7 +834,7 @@ void bldPanel(vec3 paint, float style, vec3 N, bool capture) {
     if (rz_daylight.z>.001) {
         vec4 lamp = (homes || style==9.) ? homeLight(key,rz_daylight.z) : officeLight(key,rz_daylight.z);
         vec3 lit = mix(vec3(.21,.17,.13)*rz_daylight.z,lamp.rgb*lamp.w,detail);
-        bldWindowLight = lit*glass*.82;
+        bldWindowLight = lit*glass*(.82*transmission);
     }
 }
 

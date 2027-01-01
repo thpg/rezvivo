@@ -7,7 +7,7 @@ interface
 uses Classes, GameWheelContacts, CastleVectors, CastleTransform, BikeParametric, GameGraphicsOptions,
   GameLocalRiderRuntime, GameBrakeBatteries, GameLocalBots, GameRemoteRiders, GameVehicleTraffic,
   GameAmbientPeople, GameDreamWorldScene, Osm3dStreamingMap, Osm3dImpostorCache,
-  Osm3dRiderShadow, Osm3dShadowPolicy;
+  Osm3dRiderShadow, Osm3dShadowPolicy, Osm3dWaterWake;
 
 type
   { One visual update. Contains no borrowed actor or GPU pointers. A camera
@@ -18,6 +18,7 @@ type
     HaveSun:Boolean;
     Sun, SkySun:TVector3;
     CameraPosition:TVector3;
+    Wakes:TWaterWakeFrame;
   end;
 
   { Borrowed only during visual preparation. The atlas belongs to the ride.
@@ -67,7 +68,7 @@ var
 
   function Riding(B: TBikeInstance): Boolean; inline;
   begin
-    Result := Assigned(B) and not B.OnFoot and Assigned(B.Group) and
+    Result := Assigned(B) and not B.OnFoot and not B.OnCatamaran and Assigned(B.Group) and
       B.Group.ExistsInRoot and B.Group.Visible;
   end;
 
@@ -230,6 +231,9 @@ var View:TOsmImpostorViewport; Tiles,Revision:QWord;
     Plan:TShadowPlan;
 begin
   View:=Scene.View;
+  if Scene.DrawWorld and Scene.Riders and not Scene.FocusOnly and not Scene.PreparingPrograms then
+    PresentWaterWakes(Frame.Wakes)
+  else PresentWaterWakes(Default(TWaterWakeFrame));
   if Scene.Batteries<>nil then
     Scene.Batteries.Present(View,Locals,Scene.Riders and not Scene.FocusOnly and not Scene.PreparingPrograms);
   {$ifdef ANDROID}
@@ -282,6 +286,7 @@ end;
 
 procedure ReleaseRideRenderer(View:TOsmImpostorViewport;var Atlas:TRiderShadowAtlas);
 begin
+  PresentWaterWakes(Default(TWaterWakeFrame));
   View.Rtx:=nil;
   View.OnCollectReflectionActors:=nil;
   View.NativePosePrograms:=False;

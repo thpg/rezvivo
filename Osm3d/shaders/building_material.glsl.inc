@@ -255,12 +255,18 @@
   '// Where RTX has a hit its radiance still replaces the sky estimate.' + #10 +
   'vec3 bldGlazing(vec3 viewDir,vec3 n,vec3 interior,float coating) {' + #10 +
   '    vec3 r=reflect(-viewDir,n);' + #10 +
-  '    // Use the reflected direction to integrate the sky above the horizon.' + #10 +
-  '    // Ground bounce remains darker. A real hit still supplies its own radiance.' + #10 +
-  '    float horizon=smoothstep(-.071,.103,r.y);' + #10 +
-  '    vec3 lower=mix(u_sky_ground,vec3(.31,.345,.276),.45);' + #10 +
+  '    // Wide, world-locked lobes approximate the sky and the darker,' + #10 +
+  '    // built-up part of the horizon when a ray misses the reflection buffer.' + #10 +
+  '    // They never depend on the window index, wall LOD or camera position.' + #10 +
+  '    float skyline=bldNoise(r.xz*6.25+vec2(.17,4.7));' + #10 +
+  '    float roof=.035+.198*skyline;' + #10 +
+  '    float horizon=smoothstep(roof-.13,roof+.12,r.y);' + #10 +
+  '    vec3 lower=mix(u_sky_ground,vec3(.265,.293,.255),.54);' + #10 +
+  '    lower*=.70+.50*skyline;' + #10 +
   '    vec3 sky=mix(lower,u_sky_horizon,horizon);' + #10 +
-  '    sky=mix(sky,u_sky_zenith,smoothstep(.076,.65,r.y));' + #10 +
+  '    sky=mix(sky,u_sky_zenith,smoothstep(.12,.79,r.y));' + #10 +
+  '    float vapour=bldNoise(r.xz*4.6+r.y*vec2(2.3,6.7));' + #10 +
+  '    sky+=horizon*smoothstep(.39,.81,vapour)*vec3(.136,.117,.086);' + #10 +
   '    float bright=clamp(dot(r,gc_SunDirToward)*.6+.4,0.,1.);' + #10 +
   '    sky*=mix(.85,1.14,bright)*mix(.92,1.08,coating);' + #10 +
   '    vec3 env=bldReflectedGlass(gc_SRGBtoLINEAR(sky));' + #10 +
@@ -742,6 +748,21 @@
   '    float variation = mix(.5,bldHash(key),detail);' + #10 +
   '    vec3 frame=stone ? vec3(.48,.45,.39) : vec3(.29,.335,.37);' + #10 +
   '    vec3 wallPaint=paint*shade;' + #10 +
+  '    // In the near field the plaster is porous. Let drainage from the' + #10 +
+  '    // corners of each sill interrupt broad changes in the wall coating.' + #10 +
+  '    // Use the facade''s coordinates so both triangles share every mark.' + #10 +
+  '    float nearPanel=(1.-smoothstep(.017,.054,footprint))*' + #10 +
+  '        (1.-smoothstep(3249.,9604.,bldEyeDistance2));' + #10 +
+  '    if(nearPanel>.001 && (stone || homes)){' + #10 +
+  '        vec2 shift=vec2(mod(house,29.),mod(house,61.));' + #10 +
+  '        float patchy=bldNoise(p*vec2(.94,.49)+shift)-.5;' + #10 +
+  '        float grain=(bldNoise(p*vec2(14.,21.)+shift)-.5)*(1.-smoothstep(.007,.03,footprint));' + #10 +
+  '        float edgeDist=abs(dist.x-halfWidth+.026*grain);' + #10 +
+  '        float drained=(1.-smoothstep(.006,.065+aa.x,edgeDist))*' + #10 +
+  '                      (1.-smoothstep(.065,.31,lo-f.y))*step(f.y,lo);' + #10 +
+  '        float wear=.106*patchy+.078*grain-.109*drained;' + #10 +
+  '        wallPaint*=1.+nearPanel*wear;' + #10 +
+  '    }' + #10 +
   '    paint=mix(wallPaint,frame*reveal,opening);' + #10 +
   '    if (slot) {' + #10 +
   '        // Deep blind niches are not luminous or reflective windows.' + #10 +
@@ -757,6 +778,49 @@
   '    float slat=smoothstep(blindBottom-aa.y,blindBottom+aa.y,f.y);' + #10 +
   '    room+=vec3(.184,.143,.091)*blind*slat*detail;' + #10 +
   '    if (shop) room+=vec3(.043,.029,.018)*variation;' + #10 +
+  '    float transmission=1.;' + #10 +
+  '    if(nearPanel>.001 && glass>.001 && !slot && abs(N.y)<.72){' + #10 +
+  '        // Use the same apartment as individual panes and atlas windows.' + #10 +
+  '        // Cell-local UV and one identity per opening keep two sashes in' + #10 +
+  '        // the same room. All sub-pixel openings keep the integrated path.' + #10 +
+  '        vec2 span=vec2(2.*halfWidth,max(.1,hi-lo));' + #10 +
+  '        vec2 pane=clamp((f-vec2(.5-halfWidth,lo))/span,0.,1.);' + #10 +
+  '        vec3 right=normalize(vec3(N.z,0.,-N.x));' + #10 +
+  '        vec3 ray=vec3(-dot(bldView,right),-bldView.y,-dot(bldView,N));' + #10 +
+  '        vec2 pa=aa/span;' + #10 +
+  '        float facing=max(.075,abs(ray.z));' + #10 +
+  '        vec2 slope=ray.xy/facing;' + #10 +
+  '        float top=1.-smoothstep(.021,.16+pa.y,1.-pane.y);' + #10 +
+  '        float side=1.-smoothstep(.008,.11+pa.x,min(pane.x,1.-pane.x));' + #10 +
+  '        float bottom=1.-smoothstep(.012,.065+pa.y,pane.y);' + #10 +
+  '        float contact=(1.-.33*top)*(1.-.21*side)*(1.-.11*bottom);' + #10 +
+  '        vec3 interior;' + #10 +
+  '        if((stone || homes) && !shop && !arcade){' + #10 +
+  '            ray.xy/=max(vec2(.55),span*vec2(2.8,3.2));' + #10 +
+  '            float windowSeed=bldHash(key+vec2(.127,18.3))*233.;' + #10 +
+  '            interior=bldRoom(pane,ray,windowSeed,nearPanel,pa*2.,transmission);' + #10 +
+  '            interior*=.66+.48*variation;' + #10 +
+  '        }else{' + #10 +
+  '            // A recessed transom, roller shade and deeper ceiling. Close' + #10 +
+  '            // bays of a shop have shelves below the reflected skyline.' + #10 +
+  '            vec2 back=pane+slope*.31;' + #10 +
+  '            float skyward=smoothstep(.63,.91,back.y);' + #10 +
+  '            float narrow=1.-smoothstep(.005,.028,pa.y);' + #10 +
+  '            float strip=sin((pane.y+slope.y*.04)*87.+8.*variation);' + #10 +
+  '            float openShade=blind*smoothstep(blindBottom-pa.y,blindBottom+pa.y,pane.y+slope.y*.04);' + #10 +
+  '            interior=paneTint*(.21+.53*variation+.49*skyward);' + #10 +
+  '            if(shop){' + #10 +
+  '                float backwall=smoothstep(.22,.62,back.y)*(1.-smoothstep(.45,.87,back.y));' + #10 +
+  '                float row=.6+.4*bldNoise(vec2(back.x*9.,floor(back.y*6.))+key);' + #10 +
+  '                interior+=vec3(.137,.091,.058)*row*backwall;' + #10 +
+  '            }' + #10 +
+  '            interior=mix(interior,vec3(.193,.179,.154)*(.92+.079*strip*narrow),openShade);' + #10 +
+  '            transmission=1.-.24*openShade;' + #10 +
+  '        }' + #10 +
+  '        room=mix(room,interior*contact,nearPanel);' + #10 +
+  '        reveal*=mix(1.,.79+.21*contact,nearPanel);' + #10 +
+  '        transmission=mix(1.,transmission*contact,nearPanel);' + #10 +
+  '    }' + #10 +
   '    float sky=stone || homes ? 1.02 : 1.45;' + #10 +
   '    bldEnvironment=glass*reveal*sky*bldGlazing(bldView,N,room,.32+.59*variation);' + #10 +
   '    // A subpixel sample covers wall, sash and glass side by side.' + #10 +
@@ -771,7 +835,7 @@
   '    if (rz_daylight.z>.001) {' + #10 +
   '        vec4 lamp = (homes || style==9.) ? homeLight(key,rz_daylight.z) : officeLight(key,rz_daylight.z);' + #10 +
   '        vec3 lit = mix(vec3(.21,.17,.13)*rz_daylight.z,lamp.rgb*lamp.w,detail);' + #10 +
-  '        bldWindowLight = lit*glass*.82;' + #10 +
+  '        bldWindowLight = lit*glass*(.82*transmission);' + #10 +
   '    }' + #10 +
   '}' + #10 +
   '' + #10 +

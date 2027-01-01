@@ -39,7 +39,7 @@ uses SysUtils, CastleVectors, CastleApplicationProperties, Osm3dRiderShadow,
   Osm3dSceneMaterials, Osm3dGroundComposite, Osm3dGeomBuildings, Osm3dGeomPOI,
   Osm3dGlslLib, Osm3dRoadSurface, Osm3dTilePreview, Osm3dGeomRoads,
   Osm3dEffectUtils, Osm3dVehicleData, Osm3dWorldVisibility, CastleImages,
-  GameGlobeMap, GameGlobeMath, GameGlobePatch, GameWorkoutGates;
+  GameGlobeMap, GameGlobeMath, GameGlobePatch, GameWorkoutGates, BikePedalCatamaran;
 
 procedure AddRideMapSamples(const Root:TX3DRootNode);
 var Tile:TGlobeTile; View:TGlobeProjection; Image:TRGBImage; I:Integer;
@@ -227,6 +227,7 @@ begin
     Shape.Appearance:=App;Root.AddChildren(Shape);
     AddRideMapSamples(Root);
     AddWorkoutGateSample(Root);
+    AddCatamaranShaderSample(Root);
     { Streaming placeholders and the far-ground ring use the same production
       distance-blend effect, outside the cached tile material table. The
       visible colour pass alone does not prepare its native depth variant

@@ -4277,13 +4277,13 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "Project-created runtime asset or procedural output",
-    "bytes": 73669,
-    "sha256": "11d0f7fab47fbb9df0552ac744271d06619831b022071e8adeab967875227411"
+    "bytes": 72464,
+    "sha256": "2168318eb7229e72d89b0acb492ffa996d0dfbd149c3948d5779840878f76c7b"
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/birch-wood.png",
-    "bytes": 106585,
-    "sha256": "96a97da6bfb620bdf7a1f4c264c0fa41b3e5d549987dd40b7f551163a084adc1",
+    "bytes": 99453,
+    "sha256": "b6957e64344a59705005cc3d756f8b747f54a4a54129d1a29b735d888db8bffc",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -4291,7 +4291,7 @@
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/lod-atlases/birch.json",
     "bytes": 14720,
-    "sha256": "af8f131caad7ca3c84d1e49a6c52a61307112f70b26c7ae10ebba73f561657cb",
+    "sha256": "1753b3beeeb36c32bb92fb94d2bb66cf8517c842aa19d1c212b52fd291584d8d",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -5130,8 +5130,8 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/shaders/grass.frag",
-    "bytes": 24528,
-    "sha256": "609664b38c088d2666969a36a3e9c683e74ff3494b1c8c79da5eec409625ba5c",
+    "bytes": 24634,
+    "sha256": "c22c427019360849dde91857371f97c97cfb12720e6dab098737fa8e1e39eaa7",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -5146,8 +5146,8 @@
   },
   {
     "path": "rezvivo-osm-bckl/data/procedural-trees/shaders/tree.frag",
-    "bytes": 51660,
-    "sha256": "02e0999fbe80238bf2ad26e5716ce74b062f9eda3edf49323a8b9e0d45833986",
+    "bytes": 54613,
+    "sha256": "a174c3c85c84bda4576eba74dc4c62daf5b5736b0cc23489467f7287431696a1",
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-created assets / procedural output"
@@ -5327,6 +5327,13 @@
     "license": "GPL-3.0-or-later",
     "source": "REZVIVO",
     "evidence": "project-generated model, texture or configuration"
+  },
+  {
+    "path": "rezvivo-osm-bckl/data/sky/coastal-clear/ridge-relief.png",
+    "bytes": 459839,
+    "sha256": "12d1e00e9e021877a4f17b43cfbe45c2d34cac22ac5d2a138c45c65909578c31",
+    "license": "GPL-3.0-or-later",
+    "source": "REZVIVO"
   },
   {
     "path": "rezvivo-osm-bckl/data/sky/coastal-clear/right.png",

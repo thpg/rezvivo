@@ -1,8 +1,8 @@
 {
-  "version": "0.8.5-beta.1",
-  "build": 37,
-  "file_version": "0.8.5.37",
+  "version": "0.8.6-beta.1",
+  "build": 38,
+  "file_version": "0.8.6.38",
   "channel": "beta",
   "neural_riders": false,
-  "notes": "The new loading panel shows each stage of ride preparation. Distant buildings, railings and underpasses look steadier in motion. When the game slows your rider, a battery beside the rear wheel shows how much pedal energy is stored and when it helps you accelerate again."
+  "notes": "Ride onto open water to switch to a pedal catamaran and cycle again on shore. This patch fixes a crash when the energy battery appears, helps cars pass on multi-lane roads and prevents a rider waiting for a car queued behind. Water, coastlines, trees and windows have more detail."
 }
